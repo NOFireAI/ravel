@@ -756,13 +756,15 @@ impl Shared {
 
     /// Scan one node while faults may run and assert the upper bounds only.
     fn check_bounds(&self, node: usize, after: &str) {
-        let verdict = match self.scan(node) {
-            Ok(v) => v,
-            Err(e) => {
-                println!("multiset scan on node {node} ({after}): {e}");
-                return;
-            }
-        };
+        match self.scan(node) {
+            Ok(verdict) => self.assert_bounds(node, after, &verdict),
+            Err(e) => println!("multiset scan on node {node} ({after}): {e}"),
+        }
+    }
+
+    /// The upper bounds on one no-token scan of `node`: for the drawn rules'
+    /// scans and the final multiset check's.
+    fn assert_bounds(&self, node: usize, after: &str, verdict: &multiset::Verdict) {
         assert_always!(
             verdict.upper_bounds_hold(),
             "catalog: no scan shows a phantom or an excess copy",
@@ -3061,6 +3063,15 @@ impl Shared {
         for node in 0..n {
             match self.settled_scan(node) {
                 Ok(v) => {
+                    // A drawn race can hold the gate for the whole workload
+                    // window, so no drawn scan may have run before this one.
+                    if let MultisetPhase::Final = phase {
+                        self.assert_bounds(node, "final multiset check", &v);
+                        println!(
+                            "eventually: node {node} final scan upper bounds hold: {}",
+                            v.upper_bounds_hold()
+                        );
+                    }
                     let tag = |l: &String| format!("node {node} scan: {l}");
                     seeded_missing.extend(v.seeded_missing.iter().map(tag));
                     seeded_over.extend(v.seeded_over.iter().map(tag));

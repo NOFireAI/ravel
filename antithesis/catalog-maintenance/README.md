@@ -118,7 +118,7 @@ compaction record is seen the workload jumps the clock twice more.
 | `audit` | The store audit below. |
 | `check_bounds` | The upper-bound check below, on one node. |
 | `token_lifecycle_read` | While faults may run: reads one acked write back with its commit tokens on a drawn node, drawing the write from all of them, from those with a compacted input, or from those whose input commit record the sweep check confirmed deleted, and drawing whether to read it twice on that node ("Token reads across the lifecycle"). |
-| `eventually` | Rarely (and always after `WORKLOAD_EVENTUALLY_AFTER_SECS` when that is set): stops faults, waits up to 300 s for every node to serve, jumps the clocks if no rule did, runs the early multiset check (folds, compacts, audits, folds, audits and checks the full multiset; "The multiset checks"), runs up to six fold races until a server fold lost its CAS, up to five record races until a server's record PUT lost, up to three divergent-record races and then up to three missing-part races until each reached its situation, the unfolded-record sweep unless one already reached its situation, the unreadable-HEAD sweep, and up to three late-records races until one reached its situation, then folds, compacts, audits, folds and audits again and token-reads up to six writes with a compacted input, then compacts a fresh bucket and token-reads one of its writes ("The fresh compaction read"), takes the sweep jumps if a compaction record was seen and no rule took them, sweeps every shard, folds and audits again, in the local loop has `local-run.sh` restart a node, token-reads up to six writes whose input commit record was swept, runs the full multiset check and ends the timeline. |
+| `eventually` | Rarely (and always after `WORKLOAD_EVENTUALLY_AFTER_SECS` when that is set): stops faults, waits up to 300 s for every node to serve, jumps the clocks if no rule did, runs the early multiset check (folds, compacts, audits, folds, audits and checks the full multiset; "The multiset checks"), runs up to six fold races until a server fold lost its CAS, up to five record races until a server's record PUT lost, up to three divergent-record races and then up to three missing-part races until each reached its situation, the unfolded-record sweep unless one already reached its situation, the unreadable-HEAD sweep, and up to three late-records races until one reached its situation, then folds, compacts, audits, folds and audits again and token-reads up to six writes with a compacted input, then compacts a fresh bucket and token-reads one of its writes ("The fresh compaction read"), takes the sweep jumps if a compaction record was seen and no rule took them, sweeps every shard, folds and audits again, in the local loop has `local-run.sh` restart a node, token-reads up to six writes whose input commit record was swept, runs the full multiset check, which also judges the upper bounds on each node's scan, and ends the timeline. |
 
 The forced eventually runs inside the state machine, like a drawn one: once
 `WORKLOAD_EVENTUALLY_AFTER_SECS` passes, the timer only sets a flag, and the
@@ -166,6 +166,15 @@ says why, when the s3 proxy does not lift its rules, when a tamper undo is
 still pending, or when the fold after the compaction fails: state a rule
 cut short by the stop can leave behind, which the forced situations clear
 before the final check.
+
+The final check also judges each node's scan under `catalog: no scan shows a
+phantom or an excess copy`. A drawn race holds the driver's gate, and one
+that runs for most of the workload window can leave no drawn `compact` or
+`check_bounds` scan before the eventually (#4734). The final check's own
+`holds` already implies those upper bounds, so this evaluation cannot fail
+where the multiset assertion passes. Its stdout line, `eventually: node <n>
+final scan upper bounds hold: <bool>`, shows the evaluation in a run where a
+drawn scan passed first and the SDK reported only that one.
 
 ### Token reads across the lifecycle
 
@@ -336,7 +345,7 @@ Every literal starts with `catalog: ` or `clock: `.
 
 | Literal | Type | Where | Holds when |
 |---|---|---|---|
-| `catalog: no scan shows a phantom or an excess copy` | always | `compact`, `check_bounds` | A no-token scan, while faults may run, stores no seeded record more than once, no live record more often than its attempts allow, and no record that was never written. |
+| `catalog: no scan shows a phantom or an excess copy` | always | `compact`, `check_bounds`, `eventually` | A no-token scan, while faults may run and in the final multiset check, stores no seeded record more than once, no live record more often than its attempts allow, and no record that was never written. |
 | `catalog: every object HEAD names exists` | always | `audit` | Every key the stable HEAD names is in the LIST taken while HEAD did not change, and the text parse of that HEAD matches its JSON form. |
 | `catalog: every data object the catalog resolves exists` | always | `audit` | Every data object `rlog footprint` reports is in that LIST. |
 | `catalog: the system recovers once faults stop` | always | `eventually` | Every node is ready and answers SQL, and every maintenance node is ready, within 300 s of faults stopping. |
