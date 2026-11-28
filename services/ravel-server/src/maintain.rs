@@ -4386,12 +4386,19 @@ async fn served_after_completion(
 /// ([`ravel_maintain::erasure_rewrite::ack_open_ingest_hours`]), and of those
 /// buckets the ones the completion gate may not judge yet
 /// ([`ravel_maintain::may_judge_completion`]). Per request: `Some(false)` when
-/// such a bucket had opened by the request's acknowledgement, `Some(true)` when
-/// none had, and `None` when a shard's listing failed and none of the buckets
-/// that could be listed had.
+/// such a bucket had opened by the request's acknowledgement plus the
+/// clock-skew allowance, the scope the gate's `bucket_in_scope_at_ack` applies;
+/// `Some(true)` when none had; and `None` when a shard's listing failed and
+/// none of the buckets that could be listed had.
 ///
 /// A judged bucket is left out: [`served_after_completion`] judges whether it
 /// still serves the subject.
+///
+/// Under the late-commit fence, `may_judge_completion` also reads the store's
+/// observed clock, which can move backwards. A bucket the pass judged can then
+/// read as not judgeable here, and a correct `.done` is reported as a
+/// violation. With the fence off the test is the process clock alone, which
+/// only moves forward between the pass and this read.
 async fn open_buckets_after_completion(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -4417,7 +4424,11 @@ async fn open_buckets_after_completion(
                 continue;
             }
             for entry in pending {
-                if bucket.start_ns() <= entry.request.created_unix_ns {
+                let opened_by = entry
+                    .request
+                    .created_unix_ns
+                    .saturating_add(compactor.clock_skew_allowance_ns);
+                if bucket.start_ns() <= opened_by {
                     open.insert(entry.request.request_id.clone());
                 }
             }
