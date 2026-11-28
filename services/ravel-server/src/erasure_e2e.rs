@@ -1340,6 +1340,88 @@ async fn mutant_completion_over_the_unsealed_ack_hour_is_judged() {
     );
 }
 
+/// The gate's scope at acknowledgement adds the clock-skew allowance, so a
+/// bucket that opens within it after the ack blocks completion while it is
+/// unsealed. Here the ack falls two minutes before its hour ends, the pass runs
+/// once that hour has sealed, and the subject's record sits in the next hour,
+/// which opened inside the allowance and is still unsealed. The shipped gate
+/// withholds `.done`; under the mutant, CompletionCoversEveryBucketOpenAtRequest
+/// must count that next hour and evaluate false.
+#[tokio::test]
+async fn mutant_completion_over_a_bucket_inside_the_skew_allowance_is_judged() {
+    let mut harness = TickHarness::new();
+    harness.compactor.clock_skew_allowance_ns = 300 * 1_000_000_000;
+    let tenant_id = TenantId::new("acme");
+    let tenant = tenant_id.hash();
+    let ack_hour = (TEST_NOW_NS / NS_PER_HOUR) as u32;
+    let next_hour = ack_hour + 1;
+    let ack_ns = TEST_NOW_NS + NS_PER_HOUR - 120 * 1_000_000_000;
+    let pass_ns = harness.ack_hour_sealed_ns(ack_ns);
+    let bucket = |hour| ravel_maintain::Bucket::new(tenant, Signal::Metrics, 0, hour);
+    assert!(
+        bucket(ack_hour).is_sealed(pass_ns, &harness.compactor),
+        "the ack hour is sealed at the completion attempt"
+    );
+    assert!(
+        !bucket(next_hour).is_sealed(pass_ns, &harness.compactor),
+        "the next hour is unsealed at the completion attempt"
+    );
+    assert!(
+        bucket(next_hour).start_ns() > ack_ns
+            && bucket(next_hour).start_ns() <= ack_ns + harness.compactor.clock_skew_allowance_ns,
+        "the next hour opens after the ack, inside the clock-skew allowance"
+    );
+
+    let attempt = |request_id: Uuid| {
+        let tenant_id = tenant_id.clone();
+        async move {
+            let store = MemoryStore::new();
+            publish_subject_l0_in(&store, &tenant_id, 1, next_hour).await;
+            submit_erasure_request(
+                &store,
+                &tenant,
+                Signal::Metrics,
+                request_id,
+                ERASED_SUBJECT,
+                ack_ns,
+            )
+            .await;
+            let done_key = keys::erasure_completion_key(&tenant, Signal::Metrics, request_id)
+                .expect("done key");
+            (store, done_key)
+        }
+    };
+
+    let shipped_id = Uuid::from_u128(0x4552_0003);
+    let (store, done_key) = attempt(shipped_id).await;
+    erasure_pass_at(&store, &mut harness, &tenant, pass_ns).await;
+    assert!(
+        !object_exists(&store, &done_key).await,
+        "the shipped gate withholds .done while the next hour is unsealed and in scope"
+    );
+
+    let Some(_mutant) = scoped_mutant("lifecycle/complete-ignores-served-set") else {
+        return;
+    };
+    let mutant_id = Uuid::from_u128(0x4552_0004);
+    let (store, done_key) = attempt(mutant_id).await;
+    erasure_pass_at(&store, &mut harness, &tenant, pass_ns).await;
+    assert!(
+        object_exists(&store, &done_key).await,
+        "the mutant writes .done over the block"
+    );
+    let open: Vec<bool> = captured_evaluations(COMPLETION_OPEN_BUCKETS_JUDGED)
+        .into_iter()
+        .filter(|(_, details)| details.contains(&mutant_id.to_string()))
+        .map(|(violation, _)| violation)
+        .collect();
+    assert_eq!(
+        open,
+        vec![true],
+        "CompletionCoversEveryBucketOpenAtRequest counts the bucket inside the skew allowance"
+    );
+}
+
 // === Metrics with key-index leaves and the label index on =================
 
 /// The metrics chain again, with the fold building the ADR-3694 decision 2
