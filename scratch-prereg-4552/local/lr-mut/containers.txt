@@ -1,0 +1,8 @@
+faketime exited 0
+rustfs running 0
+init exited 0
+ravel1 running 0
+ravel2 running 0
+maint1 running 0
+maint2 running 0
+driver exited 0

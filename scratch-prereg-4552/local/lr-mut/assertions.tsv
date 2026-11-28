@@ -1,0 +1,99 @@
+Always	2	2	catalog: a catalog sweep never deletes under an unreadable HEAD
+Always	4	4	catalog: a delete gate never clears under an unreadable HEAD
+Always	4	4	catalog: a fold reports as folded only a HEAD the store holds
+Always	0	0	catalog: a published compaction record is never replaced
+Always	2	2	catalog: a sweep never deletes an object the current HEAD names
+Reachable	2	2	catalog: compaction record published
+Reachable	0	0	catalog: delete pass refused on an unreadable HEAD
+Reachable	2	2	catalog: fold HEAD CAS lost
+Reachable	4	4	catalog: fold HEAD CAS won
+Reachable	2	2	catalog: superseded sweep delete
+Unreachable	0	0	clock: the clock jump did not reach the driver
+Reachable	1	1	clock: the clocks passed the protection horizon
+Unreachable	0	0	clock: the driver could not write the clock offset
+Reachable	1	1	clock: the retention jumps ran
+Always	2	2	commit: a commit record never exists without its data object
+Always	4	4	commit: a commit token never resolves to a stale answer
+Sometimes	2	2	commit: a commit token's stale-answer evidence read evaluated
+Sometimes	2	2	commit: a commit's data-object evidence read completes before it gives up
+Sometimes	0	0	commit: a marker's durability evidence read completes before it gives up
+Always	2	2	commit: a strict logs ack names a durable commit record
+Sometimes	2	2	commit: a strict logs ack's durable-commit evidence read completes before it gives up
+Always	2	2	commit: a strict metrics ack names a durable commit record
+Sometimes	2	2	commit: a strict metrics ack's durable-commit evidence read completes before it gives up
+Always	0	0	commit: a swept-token fallback never adds a rewrite's parts beside an object the rewrite replaced
+Sometimes	0	0	commit: an abandoned flush's commit record is absent at the abandon
+AlwaysOrUnreachable	0	0	commit: an abandoned flush's commit record never lands past the fold's seal margin
+Always	0	0	commit: an idempotency marker implies every shard's commit is durable
+Reachable	2	2	commit: commit record put
+Reachable	2	2	commit: data object put
+Reachable	0	0	commit: flush abandoned
+Reachable	0	0	commit: idempotency marker written
+Always	0	0	commit: one commit identity holds one content hash
+Reachable	0	0	commit: put retried
+Reachable	2	2	commit: strict ack sent
+Reachable	1	1	erasure: a .done was observed
+Reachable	1	1	erasure: a .dreq removal was observed
+Reachable	2	2	erasure: a completion .done was written
+Always	2	0	erasure: a completion is written only once every bucket open at its acknowledgement is judged
+Always	2	2	erasure: a completion is written only when no pre-rewrite object is still served
+Sometimes	2	1	erasure: a read after a .dreq removal ran
+Reachable	0	0	erasure: a rewrite record published
+Sometimes	1	0	erasure: a rewrite record was observed
+Always	0	0	erasure: a rewrite's output is its inputs minus the erased records
+Always	2	1	erasure: an erased subject is never returned after its request
+Reachable	1	1	erasure: an erasure request was acked
+Reachable	0	0	fault: ingest/data-put-refused fired
+Reachable	0	0	fault: ingest/encode-cancelled fired
+Reachable	0	0	gc: a failed hold re-read skips a delete batch
+Reachable	2	2	gc: a failed hold refresh skips the maintain tick
+Always	4	4	gc: a failed hold refresh sweeps nothing
+Always	2	2	gc: a held object is never deleted
+Reachable	1	1	gc: a hold was placed
+Reachable	0	0	gc: a legal hold is placed
+Reachable	0	0	gc: a legal hold is released
+Always	1	1	gc: an object under an acked hold is not deleted
+Always	1	1	gc: no object is deleted inside its protection window
+Reachable	0	0	gc: orphan sweep delete
+Reachable	1	1	gc: retention physical sweep delete
+Reachable	1	1	gc: the hold reads were made to fail
+Always	1	1	lifecycle: every acked survivor is read exactly once
+Always	1	1	lifecycle: no read returns a record more often than it was written
+Reachable	1	1	lifecycle: the workload starts
+Reachable	0	0	logs ingest: a keyed request replayed a stored idempotency receipt
+Reachable	0	0	logs ingest: a keyed request was refused because its marker lookup failed
+Reachable	0	0	logs ingest: a strict write timed out waiting for its shard ack
+Reachable	0	0	logs ingest: a write committed on some shards before a sibling shard failed
+Reachable	0	0	logs ingest: a write found its shard actor unavailable
+Reachable	0	0	logs ingest: a write was answered Abandoned
+Unreachable	0	0	logs ingest: an idempotency marker read back undecodable
+Reachable	0	0	logs ingest: the idempotency marker write failed after a durable commit
+Sometimes	2	0	maintain: a plan left a late commit record out
+Always	2	2	maintain: a published record names no late commit record
+Always	2	2	maintenance: a heartbeat write is an overwrite, never refused as a CAS
+Reachable	0	0	maintenance: a loser converged on the winner record
+Reachable	0	0	maintenance: a loser observed a divergent input set and alarmed
+Always	0	0	maintenance: a loser observing a divergent input-set hash fails closed and never overwrites the record
+Always	0	0	maintenance: a loser reports Converged only when the winner part is observed present in the store
+Reachable	2	2	maintenance: a memo snapshot was written
+Always	2	2	maintenance: a memo snapshot write is an overwrite, never refused as a CAS
+Reachable	1	1	maintenance: a memo was seeded from a snapshot
+Always	1	1	maintenance: a seeded memo entry is never fresher than its snapshot
+Reachable	2	2	maintenance: a worker heartbeat was written
+Always	2	2	maintenance: the store holds the record a winning compaction publish wrote
+Reachable	0	0	metrics ingest: a strict write timed out waiting for its shard ack
+Reachable	0	0	metrics ingest: a write committed on some shards before a sibling shard failed
+Reachable	0	0	metrics ingest: a write found its shard actor unavailable
+Reachable	0	0	metrics ingest: a write was answered Abandoned
+Always	0	0	resharding: a commit token whose record is durable resolves across a reshard
+Sometimes	0	0	resharding: a generation append's history re-read completes
+Always	0	0	resharding: a lost race never drops a committed generation
+Reachable	0	0	resharding: a stale writer routed on a grace-extended view
+Reachable	0	0	resharding: a token resolved at a shard index above the active count
+Reachable	0	0	resharding: a writer past the lead horizon was fenced
+Reachable	0	0	resharding: generation append CAS lost
+Reachable	0	0	resharding: generation append CAS won
+Always	0	0	resharding: grace routing continues only within the lead horizon of the last refresh; past it the writer stops
+Always	0	0	resharding: two concurrent reshards on the same base version: exactly one wins, the loser revalidates
+Reachable	0	0	server: a graceful drain did not complete cleanly
+Reachable	0	0	server: a shutdown signal started a graceful drain

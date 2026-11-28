@@ -1,0 +1,6 @@
+profile default
+placements record,resource,scope
+inject 0
+mutant lifecycle/complete-ignores-served-set
+server sha256:f94f516c4e534ffdb2a3e4ad4ba108fb4a111a04d6cf10bfa82314a53b6501fd ref 886eeab9c8102cb83b0e99762a9a69cc0ddd2cd9 features sql,antithesis,antithesis-mutants
+driver sha256:8692c0add004bc22f9bbd99d4650e40db542120f0cab1b24295a24e7c4b83e09 ref 886eeab9c8102cb83b0e99762a9a69cc0ddd2cd9

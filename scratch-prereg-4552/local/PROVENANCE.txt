@@ -1,0 +1,37 @@
+#4552 run prep on gcp2, main 886eeab9c8102cb83b0e99762a9a69cc0ddd2cd9 (the last commit of #4728, origin/main head at 18:50Z on 2026-11-28).
+
+Worktree: /home/builder/wt/r4552, detached at 886eeab9c, made by builder from
+/home/builder/src after fetching /home/builder/r4552-main.bundle (refs/heads/r4552-main-tmp,
+prerequisite d23dbb245; sha256 887dd4f9a9f93c488e377b19ddd7e16569140c60575a600c2d0118d8f5c904bb).
+
+Images: img.sh (tools/img.sh) as root under systemd-run unit r4552-img, 18:53:07-19:18:57Z, rc 0.
+  plain then MUTANTS=1 antithesis/lifecycle-gc/scripts/build.sh all. Free disk 90G -> 65G.
+  Build logs on gcp2: /home/builder/logs/r4552/img-plain-build.log, img-mutants-build.log.
+
+Mutant local run: lr-mut.sh (tools/lr-mut.sh) as root under systemd-run unit r4552-lr-mut,
+  LimitNOFILE=65536:524288, under flock /root/.gcp-docker.lock with no ravel-antithesis stack running,
+  19:19:23-19:33:52Z, local-run rc 0, down --remove-orphans rc 0, no lifecycle container left.
+  RAVEL_ANTITHESIS_MUTANT=lifecycle/complete-ignores-served-set. Image IDs identical before and after
+  (images-before-lr.txt, images-after-lr.txt) and equal to run.txt.
+  lr-mut/ is the run's output directory without compose.log (3522351 bytes; it is in lr-mut.tgz).
+
+prior/: catalogues of two earlier local runs from the #4552 fix work, at other trees, used as
+  supporting evidence only:
+  lr-plain-b  plain, 92541cc52 (the pre-rebase head of #4728), 16:51Z, rc 0, 0 violated.
+              92541cc52..886eeab9c touches no file under antithesis/lifecycle-gc,
+              antithesis/catalog-maintenance/ravel, crates/ravel-maintain, crates/ravel-invariant or
+              formal/tla/lifecycle; under services/ravel-server only the 0.37.0 version pins in
+              Cargo.toml. The rest is the 0.37.0 release (versions, changelog, kube for
+              RUSTSEC-2026-0600, docs, the ADR-4326 amendment text, catalog TLA notes).
+  lr-mut-pr2  mutant, 3963da3c8 (an earlier #4728 head), 15:24Z, rc 0.
+
+exports/: property tables (category, name, status, examples, counterexamples, is_group) of the four
+  lifecycle-gc Antithesis runs, from snouty runs properties --json on gcp2 (raw JSONL on gcp2 at
+  /home/builder/logs/r4552/exports/):
+  3879bb714e33d371a8ac5aaa513ecb36-67-29 lifecycle-smoke, plain, main 3d464a12f, 14.5 h
+  31a28908ce8c9428ef895b31051b44e4-67-29 lifecycle/refresh-failure-is-no-hold, main 30bba371b, 14.7 h
+  c9b73edd7ca11a82cfa27a27c9ecfcc4-67-29 lifecycle/delete-before-horizon, main 30bba371b, 14.4 h
+  6835a7965ad78b7e3d3103a646328a64-67-29 lifecycle/rewrite-keeps-erased-records, main 30bba371b, 14.2 h
+
+expected-set.tsv: tools/expected_set.py local/lr-mut-catalogue.tsv prior/lr-plain-b-catalogue.tsv
+  tools/local-run.sh.886eeab9c exports expected-set.tsv

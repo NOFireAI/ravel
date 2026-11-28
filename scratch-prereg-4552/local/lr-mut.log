@@ -1,0 +1,159 @@
+mutant config: lifecycle/complete-ignores-served-set over the lifecycle-gc-mutants images (4 image lines) in /home/builder/logs/r4552/lr-mut/mutant-config
+mutant lifecycle/complete-ignores-served-set: expecting "erasure: a completion is written only once every bucket open at its acknowledgement is judged" to be violated
+profile default
+placements record,resource,scope
+inject 0
+mutant lifecycle/complete-ignores-served-set
+server sha256:f94f516c4e534ffdb2a3e4ad4ba108fb4a111a04d6cf10bfa82314a53b6501fd ref 886eeab9c8102cb83b0e99762a9a69cc0ddd2cd9 features sql,antithesis,antithesis-mutants
+driver sha256:8692c0add004bc22f9bbd99d4650e40db542120f0cab1b24295a24e7c4b83e09 ref 886eeab9c8102cb83b0e99762a9a69cc0ddd2cd9
+ Network ravel-antithesis-lifecycle_default  Creating
+ Network ravel-antithesis-lifecycle_default  Created
+ Volume ravel-antithesis-lifecycle_faketime  Creating
+ Volume ravel-antithesis-lifecycle_faketime  Created
+ Container faketime  Creating
+ Container faketime  Created
+ Container rustfs  Creating
+ Container rustfs  Created
+ Container init  Creating
+ Container init  Created
+ Container ravel2  Creating
+ Container ravel1  Creating
+ Container driver  Creating
+ Container maint2  Creating
+ Container maint1  Creating
+ Container driver  Created
+ Container maint1  Created
+ Container ravel1  Created
+ Container maint2  Created
+ Container ravel2  Created
+ Container faketime  Starting
+ Container faketime  Started
+ Container faketime  Waiting
+ Container faketime  Exited
+ Container rustfs  Starting
+ Container rustfs  Started
+ Container faketime  Waiting
+ Container faketime  Exited
+ Container init  Starting
+ Container init  Started
+ Container faketime  Waiting
+ Container init  Waiting
+ Container faketime  Waiting
+ Container faketime  Waiting
+ Container init  Waiting
+ Container faketime  Waiting
+ Container init  Waiting
+ Container faketime  Waiting
+ Container init  Waiting
+ Container init  Waiting
+ Container faketime  Exited
+ Container faketime  Exited
+ Container faketime  Exited
+ Container faketime  Exited
+ Container faketime  Exited
+ Container init  Exited
+ Container init  Exited
+ Container ravel1  Starting
+ Container maint2  Starting
+ Container init  Exited
+ Container ravel2  Starting
+ Container init  Exited
+ Container maint1  Starting
+ Container init  Exited
+ Container driver  Starting
+ Container ravel1  Started
+ Container maint1  Started
+ Container ravel2  Started
+ Container maint2  Started
+ Container driver  Started
+setup complete after 5s
+driver peak memory 27 MiB over 142 samples
+Unreachable	0	0	clock: the clock jump did not reach the driver
+Reachable	1	1	clock: the clocks passed the protection horizon
+Unreachable	0	0	clock: the driver could not write the clock offset
+Reachable	1	1	clock: the retention jumps ran
+Reachable	1	1	erasure: a .done was observed
+Reachable	1	1	erasure: a .dreq removal was observed
+Reachable	2	2	erasure: a completion .done was written
+Always	2	0	erasure: a completion is written only once every bucket open at its acknowledgement is judged
+Always	2	2	erasure: a completion is written only when no pre-rewrite object is still served
+Sometimes	2	1	erasure: a read after a .dreq removal ran
+Reachable	0	0	erasure: a rewrite record published
+Sometimes	1	0	erasure: a rewrite record was observed
+Always	0	0	erasure: a rewrite's output is its inputs minus the erased records
+Always	2	1	erasure: an erased subject is never returned after its request
+Reachable	1	1	erasure: an erasure request was acked
+Reachable	0	0	gc: a failed hold re-read skips a delete batch
+Reachable	2	2	gc: a failed hold refresh skips the maintain tick
+Always	4	4	gc: a failed hold refresh sweeps nothing
+Always	2	2	gc: a held object is never deleted
+Reachable	1	1	gc: a hold was placed
+Reachable	0	0	gc: a legal hold is placed
+Reachable	0	0	gc: a legal hold is released
+Always	1	1	gc: an object under an acked hold is not deleted
+Always	1	1	gc: no object is deleted inside its protection window
+Reachable	0	0	gc: orphan sweep delete
+Reachable	1	1	gc: retention physical sweep delete
+Reachable	1	1	gc: the hold reads were made to fail
+Always	1	1	lifecycle: every acked survivor is read exactly once
+Always	1	1	lifecycle: no read returns a record more often than it was written
+Reachable	1	1	lifecycle: the workload starts
+would fail in a run:
+Always	catalog: a published compaction record is never replaced
+Always	commit: a swept-token fallback never adds a rewrite's parts beside an object the rewrite replaced
+Always	commit: an idempotency marker implies every shard's commit is durable
+Always	commit: one commit identity holds one content hash
+Always	erasure: a completion is written only once every bucket open at its acknowledgement is judged
+Always	erasure: a rewrite's output is its inputs minus the erased records
+Always	erasure: an erased subject is never returned after its request
+Always	maintenance: a loser observing a divergent input-set hash fails closed and never overwrites the record
+Always	maintenance: a loser reports Converged only when the winner part is observed present in the store
+Always	resharding: a commit token whose record is durable resolves across a reshard
+Always	resharding: a lost race never drops a committed generation
+Always	resharding: grace routing continues only within the lead horizon of the last refresh; past it the writer stops
+Always	resharding: two concurrent reshards on the same base version: exactly one wins, the loser revalidates
+Reachable	catalog: delete pass refused on an unreadable HEAD
+Reachable	commit: flush abandoned
+Reachable	commit: idempotency marker written
+Reachable	commit: put retried
+Reachable	erasure: a rewrite record published
+Reachable	fault: ingest/data-put-refused fired
+Reachable	fault: ingest/encode-cancelled fired
+Reachable	gc: a failed hold re-read skips a delete batch
+Reachable	gc: a legal hold is placed
+Reachable	gc: a legal hold is released
+Reachable	gc: orphan sweep delete
+Reachable	logs ingest: a keyed request replayed a stored idempotency receipt
+Reachable	logs ingest: a keyed request was refused because its marker lookup failed
+Reachable	logs ingest: a strict write timed out waiting for its shard ack
+Reachable	logs ingest: a write committed on some shards before a sibling shard failed
+Reachable	logs ingest: a write found its shard actor unavailable
+Reachable	logs ingest: a write was answered Abandoned
+Reachable	logs ingest: the idempotency marker write failed after a durable commit
+Reachable	maintenance: a loser converged on the winner record
+Reachable	maintenance: a loser observed a divergent input set and alarmed
+Reachable	metrics ingest: a strict write timed out waiting for its shard ack
+Reachable	metrics ingest: a write committed on some shards before a sibling shard failed
+Reachable	metrics ingest: a write found its shard actor unavailable
+Reachable	metrics ingest: a write was answered Abandoned
+Reachable	resharding: a stale writer routed on a grace-extended view
+Reachable	resharding: a token resolved at a shard index above the active count
+Reachable	resharding: a writer past the lead horizon was fenced
+Reachable	resharding: generation append CAS lost
+Reachable	resharding: generation append CAS won
+Reachable	server: a graceful drain did not complete cleanly
+Reachable	server: a shutdown signal started a graceful drain
+Sometimes	commit: a marker's durability evidence read completes before it gives up
+Sometimes	commit: an abandoned flush's commit record is absent at the abandon
+Sometimes	erasure: a rewrite record was observed
+Sometimes	maintain: a plan left a late commit record out
+Sometimes	resharding: a generation append's history re-read completes
+FAIL: always-type assertion never hit: erasure: a rewrite's output is its inputs minus the erased records
+FAIL: required assertion never held: erasure: a rewrite record was observed
+FAIL: required assertion never held: erasure: a completion is written only once every bucket open at its acknowledgement is judged
+REPORT (mutant run, not gated): always-type assertion violated besides the mutant's: erasure: an erased subject is never returned after its request
+REPORT (mutant run, not gated): always-type assertion never hit: erasure: a rewrite's output is its inputs minus the erased records
+REPORT (mutant run, not gated): required assertion never held: erasure: a rewrite record was observed
+REPORT (mutant run, not gated): required assertion never held: erasure: a completion is written only once every bucket open at its acknowledgement is judged
+mutant OK: lifecycle/complete-ignores-served-set violated "erasure: a completion is written only once every bucket open at its acknowledgement is judged"
+PASS
