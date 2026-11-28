@@ -208,12 +208,10 @@ row names a TLA+ action or property, its meaning, one Rust path and symbol,
 an existing test, and any test still needed. The traceability lane checks
 that every named path and symbol resolves in the real source tree.
 
-Four rows across the suite still have no test:
+The index's "Test debt" section lists every row that still has no test, with
+the reason. Today it holds 17 rows:
 
-- One row is in lifecycle. The pair `CompleteErasure` and
-  `CompletionImpliesNoPreRewriteExposure` names a gate that the code computes
-  and that a production symbol writes the completion object for. No test
-  drives that write through the served-set branch end-to-end.
+- Fourteen rows are in agents, where a test is still to be written.
 - Three rows are in maintenance, inside the proposed compaction-claims
   design. One test pins `GuardedPublish`, `AbandonPublish`, and
   `LostClaimNeverPublishesThroughGuardedPath` at the claim primitive. No code
