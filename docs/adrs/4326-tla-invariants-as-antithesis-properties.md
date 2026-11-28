@@ -843,7 +843,7 @@ This is the none-reason amendment. It changes two things.
 First, decision 3 records `none: <reason>` for a negative config whose
 invariant decision 2 puts out of scope. The `.tsv` files already hold
 `none:` lines of a second kind: a config whose invariant is in scope, but
-whose switch another line's mutant already turns off. Four lines are of this
+whose switch another line's mutant already turns off. Five lines are of this
 kind:
 
 - lifecycle `superseded-sweep-ungated`: the catalog mutant
@@ -853,7 +853,10 @@ kind:
 - maintenance `diverge-overwrites-record` and
   `missing-part-reports-converged`: the CompactionClaims twins of the
   `mo-diverge-overwrites-record` and `mo-missing-part-reports-converged`
-  lines, whose mutants break the same properties.
+  lines, whose mutants break the same properties;
+- maintenance `ownership-as-publication-authority`: the catalog mutant
+  `catalog/compaction-loser-overwrites` makes the property of its row,
+  `catalog: a published compaction record is never replaced`, false.
 
 Decision 3 now admits that kind too. Such a line names the mutant that
 carries its switch, and the line that counts it. It is not a gap to fill: a
