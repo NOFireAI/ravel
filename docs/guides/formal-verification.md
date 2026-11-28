@@ -208,10 +208,11 @@ row names a TLA+ action or property, its meaning, one Rust path and symbol,
 an existing test, and any test still needed. The traceability lane checks
 that every named path and symbol resolves in the real source tree.
 
-The index's "Test debt" section lists every row that still has no test, with
-the reason. Today it holds 17 rows:
+The index's "Test debt" section lists the rows with a test gap, with the
+reason. Today it holds 17 rows:
 
-- Fourteen rows are in agents, where a test is still to be written.
+- Fourteen rows are in agents, where the cited test leaves a clause
+  unasserted.
 - Three rows are in maintenance, inside the proposed compaction-claims
   design. One test pins `GuardedPublish`, `AbandonPublish`, and
   `LostClaimNeverPublishesThroughGuardedPath` at the claim primitive. No code
