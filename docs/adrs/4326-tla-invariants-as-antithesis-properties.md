@@ -86,11 +86,16 @@ site holding and each mutant breaking it.
 | maintenance (45) | SUT, ownership model: `MergeAttemptsConverge`, `DivergentInputSetNeverMutates`, `OwnershipIsNotPublicationAuthority`, the heartbeat and memo rows | The compaction-claim rows (no shipped caller; ADR-1029 is a proposal); type invariants |
 | agents (54) | none | the runtime does not exist yet |
 
+The row counts above are as of this decision; `formal/tla/TRACEABILITY.md`
+holds the current ones (see the none-reason amendment below).
+
 ### 3. Mutant controls
 
 A broken-switch negative config whose invariant decision 2 puts in scope
 becomes a test-only mutant at the same Rust site; one outside that scope is
-recorded `none: <reason>` in the area's `.tsv` (decision 6). The mutant form: `if inv_mutant!("commit/commit-before-data") { ... }`, named
+recorded `none: <reason>` in the area's `.tsv` (decision 6); so is one whose
+switch another line's mutant already carries (see the none-reason amendment
+below). The mutant form: `if inv_mutant!("commit/commit-before-data") { ... }`, named
 `<area>/<negative cfg stem>`. One cargo feature, `antithesis-mutants`,
 compiles every mutant in; `RAVEL_ANTITHESIS_MUTANT` selects at most one at
 start, and an unknown name refuses to start. Without the feature the macro is
@@ -828,3 +833,38 @@ this amendment does not describe, and it is looked at before it counts.
 The mutant's Antithesis run was already one of decision 7's 19 mutant runs,
 so the budget does not change. The local loop comes first. Owner decision
 (delegated), 2026-11-28 (#4552).
+
+## Amendment (2026-11-28): a second kind of `none:` reason, and current row counts (#4552)
+
+<!-- amendment-applies: sections="2. Rows in scope|3. Mutant controls" pointer="none-reason amendment" -->
+
+This is the none-reason amendment. It changes two things.
+
+First, decision 3 records `none: <reason>` for a negative config whose
+invariant decision 2 puts out of scope. The `.tsv` files already hold
+`none:` lines of a second kind: a config whose invariant is in scope, but
+whose switch another line's mutant already turns off. Four lines are of this
+kind:
+
+- lifecycle `superseded-sweep-ungated`: the catalog mutant
+  `catalog/sweep-superseded-no-head-gate` switches off the same gate;
+- lifecycle `completion-ignores-open-bucket`: `complete-ignores-served-set`
+  switches off both completion gates (the completion-mutant amendment above);
+- maintenance `diverge-overwrites-record` and
+  `missing-part-reports-converged`: the CompactionClaims twins of the
+  `mo-diverge-overwrites-record` and `mo-missing-part-reports-converged`
+  lines, whose mutants break the same properties.
+
+Decision 3 now admits that kind too. Such a line names the mutant that
+carries its switch, and the line that counts it. It is not a gap to fill: a
+second mutant at the same site would duplicate the first. `check-tla.sh`
+accepts any non-empty reason, so the rule is enforced in review, not by the
+checker.
+
+Second, decision 2's per-area row counts are as of the decision. Later
+amendments added rows: the late-fence mutant amendment added
+`PlanLeavesLateRecordsOut`, so the catalog table has 26 rows, not 25.
+`formal/tla/TRACEABILITY.md` is where the current counts live, and the
+decision 2 table is not updated each time.
+
+Owner decision (delegated), 2026-11-28, from the review of #4724 (#4552).
