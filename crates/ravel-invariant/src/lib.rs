@@ -496,6 +496,7 @@ pub mod mutant {
         "lifecycle/delete-before-horizon",
         "lifecycle/rewrite-keeps-erased-records",
         "lifecycle/complete-ignores-served-set",
+        "lifecycle/compaction-ignores-rewrite",
         "maintenance/mo-diverge-overwrites-record",
         "maintenance/mo-missing-part-reports-converged",
         "resharding/no-writer-fence",

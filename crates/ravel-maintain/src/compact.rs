@@ -1068,7 +1068,10 @@ fn listing_gate(listing: &BucketListing) -> Option<CompactionOutcome> {
     // compaction record over the same inputs is not overlap-harmless against
     // it: a snapshot including both resurrects the erased records
     // (ADR-0064 decision 3 point 5). Refuse rather than publish the second set.
-    if !listing.rewrite_record_keys.is_empty() {
+    // The mutant drops the refusal: the model's `CompactionIgnoresRewrite`.
+    if !listing.rewrite_record_keys.is_empty()
+        && !ravel_invariant::inv_mutant!("lifecycle/compaction-ignores-rewrite")
+    {
         return Some(CompactionOutcome::RewritePresent);
     }
     None

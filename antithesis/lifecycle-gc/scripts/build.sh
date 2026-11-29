@@ -13,7 +13,7 @@
 #   MUTANTS=1  build the mutant images instead (ADR-4326 decision 3):
 #              ravel-server with `sql,antithesis,antithesis-mutants`, tagged
 #              lifecycle-gc-mutants, and the driver over it under the same
-#              tag. The build checks that the binary registers the four
+#              tag. The build checks that the binary registers the five
 #              lifecycle mutants formal/tla/lifecycle/antithesis-mutants.tsv
 #              names. SERVER_FROM cannot be combined with it.
 set -euo pipefail
@@ -74,7 +74,7 @@ check() {
                 || { echo "FAIL $image: /symbols/$bin does not register the mutant $name"; return 1; }
             n=$((n + 1))
         done < <(awk -F '\t' '$2 ~ /^lifecycle\// { print $2 }' "$TSV")
-        [ "$n" -eq 4 ] || { echo "FAIL $image: expected the 4 lifecycle mutants in $TSV, read $n"; return 1; }
+        [ "$n" -eq 5 ] || { echo "FAIL $image: expected the 5 lifecycle mutants in $TSV, read $n"; return 1; }
         echo "ok $image: /symbols/$bin registers the $n lifecycle mutants"
     fi
     rm -rf "$dir"
