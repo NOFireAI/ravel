@@ -260,8 +260,14 @@ WORKLOAD_PROFILE=reshard-ownership RAVEL_ANTITHESIS_MUTANT=resharding/token-vali
   whose shard is at or above its hour's active count, so a straggler's read
   makes `resharding: a commit token whose record is durable resolves across a
   reshard` false.
-- The two `maintenance/` mutants need D5 item 7's forced situations; until
-  they land a run of one exits 1.
+- `maintenance/mo-diverge-overwrites-record` and
+  `maintenance/mo-missing-part-reports-converged`: the divergent-record and
+  missing-part races (`../catalog-maintenance/README.md`, "The forced
+  races") put a losing server in the situation each needs, here as in the
+  plain profile. The first makes `maintenance: a loser observing a divergent
+  input-set hash fails closed and never overwrites the record` false, the
+  second `maintenance: a loser reports Converged only when the winner part is
+  observed present in the store`.
 
 ## Build, run locally, launch
 

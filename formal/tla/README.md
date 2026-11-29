@@ -5,10 +5,10 @@ the harness that runs them. Decided by ADR-1113. The harness, the shared
 object-store module, and the CI lane are shipped, covering the seven areas
 below with eight specification modules in all: one per protocol area except
 maintenance, which holds two, `MaintenanceOwnership.tla` (ADR-0065, shipped
-behaviour) and `CompactionClaims.tla` (ADR-1029, a proposed design over a
-landed claim primitive nothing calls yet, checked as a design, not as
-shipped behaviour). The agents area (ADR-3331) models a runtime that is not
-built yet, so it too is checked as a design. `REPORT.md` is the suite-wide
+behaviour) and `CompactionClaims.tla` (ADR-1029, the advisory compaction
+claim, which the server maintenance tick and the CLI take through
+ravel-maintain's `ClaimGuard`). The agents area (ADR-3331) models a runtime
+that is not built yet, so it is checked as a design. `REPORT.md` is the suite-wide
 report over the six areas ADR-1113 planned; `TRACEABILITY.md` indexes every
 area's Rust traceability table.
 
@@ -47,7 +47,7 @@ config. All areas planned by ADR-1113 are shipped, and ADR-3331 adds agents:
 | [catalog](catalog/) | catalog fold, snapshots, compaction, MVCC | `CatalogMVCC.tla` | smoke, exhaustive, carryforward, overlap, 1 positive, 23 negative (15 broken-behavior, 8 reachability probes) | shipped |
 | [lifecycle](lifecycle/) | retention, erasure, legal holds, physical GC | `LifecycleGC.tla` | smoke, exhaustive, 7 negative, plus an ungated rejected-design candidate | shipped, with ADR-0064's out-of-window case open |
 | [resharding](resharding/) | generation-versioned online resharding | `OnlineResharding.tla` | smoke, exhaustive, 5 negative, plus several ungated liveness and simulation configs | shipped |
-| [maintenance](maintenance/) | maintenance ownership (shipped) and advisory claims (proposed) | `MaintenanceOwnership.tla`, `CompactionClaims.tla` | smoke, exhaustive (per spec), 12 negative | ownership: shipped; claims: proposed design over a landed primitive |
+| [maintenance](maintenance/) | maintenance ownership and advisory compaction claims | `MaintenanceOwnership.tla`, `CompactionClaims.tla` | smoke, exhaustive (per spec), 12 negative | shipped |
 | [agents](agents/) | agent HEAD enqueue, request identity, takeover, turn completion, cancellation, timers, the effect journal and dispatch policies, one agent end to end (ADR-3331) | `AgentProtocol.tla`, `AgentEffects.tla`, `AgentIntegrated.tla` | smoke, live, exhaustive (safety-only for the effects and integrated models; the protocol exhaustive config at MaxTimerGen 1; the integrated exhaustive config is unenrolled because it does not finish in 3000 s), 3 positive, 42 negative (24 broken-behavior, 18 reachability probes) | kernel, store and runtime rows traced against the landed crates; 14 test-debt rows; figures in [results.md](agents/results.md) |
 
 Each area's own `README.md` explains its abstraction boundary and what it
@@ -249,7 +249,9 @@ at face value. Files under a `tests/` directory are skipped, and a
 message may each be wrapped in one backtick code span. The
 ` -- ` separator keeps the path a whole token, so the `crates/...` sweep above
 resolves it too. A five-column table in an enrolled area fails, and so does a
-six-column table in an area with no `.tsv`; no area is enrolled yet.
+six-column table in an area with no `.tsv`. Six areas are enrolled:
+common, commit, catalog, lifecycle, resharding and maintenance; agents is
+not.
 
 `antithesis-mutants.tsv` has one tab-separated line per `negative/*.cfg` of
 the area; blank lines and `#` comments are skipped:

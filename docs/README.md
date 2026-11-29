@@ -258,3 +258,6 @@ rule as every other page.
   suite-wide report and
   [../formal/tla/TRACEABILITY.md](../formal/tla/TRACEABILITY.md) for the
   index into each area's Rust traceability table.
+- [../antithesis/README.md](../antithesis/README.md): the Antithesis
+  workloads that run Ravel under faults, and the assertions and mutant
+  switches that carry TLA+ invariants of six areas into those runs.

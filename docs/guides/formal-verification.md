@@ -19,8 +19,8 @@ and does not model storage semantics again.
 - The [resharding](../../formal/tla/resharding/README.md) model checks
   generation-versioned online resharding.
 - The [maintenance](../../formal/tla/maintenance/README.md) model checks
-  maintenance ownership and a proposed design for advisory compaction
-  claims.
+  maintenance ownership and the advisory compaction claim, which the server
+  maintenance tick and the CLI take.
 
 The [consistency model](../consistency-model.md) states the promises that
 these protocols keep in production.
@@ -203,21 +203,25 @@ of the suite.
 ## Trace properties to code
 
 Each area keeps a `traceability.md` table, and
-[TRACEABILITY.md](../../formal/tla/TRACEABILITY.md) indexes all six. Every
+[TRACEABILITY.md](../../formal/tla/TRACEABILITY.md) indexes all seven. Every
 row names a TLA+ action or property, its meaning, one Rust path and symbol,
 an existing test, and any test still needed. The traceability lane checks
 that every named path and symbol resolves in the real source tree.
 
+Six areas (all but agents) are enrolled in Antithesis. Their tables carry a
+sixth column that names the Antithesis assertion carrying each row, or why
+none does, and an
+`antithesis-mutants.tsv` maps each negative control to a Rust mutant or to
+the reason it has none. The traceability lane checks those too. The
+workloads are listed in [antithesis/README.md](../../antithesis/README.md).
+
 The index's "Test debt" section lists the rows with a test gap, with the
-reason. Today it holds 17 rows:
+reason. Today it holds 15 rows:
 
 - Fourteen rows are in agents, where the cited test leaves a clause
   unasserted.
-- Three rows are in maintenance, inside the proposed compaction-claims
-  design. One test pins `GuardedPublish`, `AbandonPublish`, and
-  `LostClaimNeverPublishesThroughGuardedPath` at the claim primitive. No code
-  outside that primitive calls it yet. A production test for these three
-  follows the first shipped caller.
+- One row is in maintenance: `AbandonPublish`. The shipped site of its
+  abandon-on-present-part step is not mapped yet, so no test covers it.
 
 ## Add or change a model
 

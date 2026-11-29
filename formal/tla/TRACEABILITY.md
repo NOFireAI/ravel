@@ -9,8 +9,8 @@ An area whose directory holds `antithesis-mutants.tsv` is enrolled in
 Antithesis: its tables carry a sixth column, `Antithesis property`, and the
 `.tsv` maps each `negative/*.cfg` to a Rust mutant and a property the table
 carries (ADR-4326 decision 6; grammar in [README.md](README.md#the-antithesis-property-column)).
-The common, commit, catalog and lifecycle areas are enrolled; the other
-area tables are five-column.
+The common, commit, catalog, lifecycle, resharding and maintenance areas
+are enrolled; the agents table is five-column.
 
 | Area | Specification | Rows | Rust crates covered | Table |
 |---|---|---|---|---|
@@ -30,18 +30,13 @@ Every row still lacking a test, gathered from each area's `traceability.md`
 and tagged by area, the Rust path the row cites, and the reason no test
 covers it.
 
-### maintenance (3 rows, proposal with no shipped caller)
+### maintenance (1 row, test gap)
 
-- `GuardedPublish` — `crates/ravel-fleet/src/claim.rs::renew` — no
-  `ClaimGuard` type exists; the guard is a caller convention over `renew`'s
-  outcome, and no code outside ravel-fleet calls the claim primitive
-  today (ADR-1029 is a proposed design). Pinned at the primitive by
-  `claim_guard_abandons_publish_when_the_claim_is_lost`; a production test
-  follows the first shipped caller
-- `AbandonPublish` — `crates/ravel-fleet/src/claim.rs::renew` — same
-  reason as `GuardedPublish`
-- `LostClaimNeverPublishesThroughGuardedPath` —
-  `crates/ravel-fleet/src/claim.rs::renew` — same reason as `GuardedPublish`
+- `AbandonPublish` —
+  `crates/ravel-maintain/src/claim_guard.rs::ClaimGuard::checkpoint` — the
+  shipped guard answers Cancel only once the claim is lost or gone, and the
+  shipped site of the abandon-on-present-part step is not mapped yet; a test
+  of that step follows its mapping (#4340)
 
 ### agents (14 rows, test gap)
 
