@@ -83,7 +83,7 @@ site holding and each mutant breaking it.
 | common (9) | All nine, from a raw S3 contract driver against RustFS | none |
 | lifecycle (29) | SUT and audit: the delete gates, hold, refresh-failure, rewrite and completion rows, including `CompletionImpliesNoPreRewriteExposure`. Driver: `ErasedSubjectNeverServedAfterRequest` | Flight ticket and cached-HEAD pin rows (the driver holds no long-pinned query); the horizon `ASSUME` (startup validation) |
 | resharding (19) | SUT: `OneCasWinner`, `CasAppendNeverDiscards`, the reader fence. With clock control (decision 5): `StaleWriterFailsClosed`, `EveryAdmittedWriteInScanSet`, `TokenResolvesAcrossReshards` | constants and CLI lead enforcement (unit tested) |
-| maintenance (45) | SUT, ownership model: `MergeAttemptsConverge`, `DivergentInputSetNeverMutates`, `OwnershipIsNotPublicationAuthority`, the heartbeat and memo rows | The compaction-claim rows (no shipped caller; ADR-1029 is a proposal); type invariants |
+| maintenance (45) | SUT, ownership model: `MergeAttemptsConverge`, `DivergentInputSetNeverMutates`, `OwnershipIsNotPublicationAuthority`, the heartbeat and memo rows | The compaction-claim rows (no shipped caller; ADR-1029 is a proposal; both corrected by the third-kind amendment below, and the rows stay out of scope); type invariants |
 | agents (54) | none | the runtime does not exist yet |
 
 The row counts above are as of this decision; `formal/tla/TRACEABILITY.md`
@@ -95,7 +95,8 @@ A broken-switch negative config whose invariant decision 2 puts in scope
 becomes a test-only mutant at the same Rust site; one outside that scope is
 recorded `none: <reason>` in the area's `.tsv` (decision 6); so is one whose
 switch another line's mutant already carries (see the none-reason amendment
-below). The mutant form: `if inv_mutant!("commit/commit-before-data") { ... }`, named
+below); so is an in-scope switch admitted under the rule of the third-kind
+amendment below. The mutant form: `if inv_mutant!("commit/commit-before-data") { ... }`, named
 `<area>/<negative cfg stem>`. One cargo feature, `antithesis-mutants`,
 compiles every mutant in; `RAVEL_ANTITHESIS_MUTANT` selects at most one at
 start, and an unknown name refuses to start. Without the feature the macro is
@@ -255,7 +256,9 @@ wave; any other exit does. The fix for #4325 removes both.
   that add them are high risk anyway. `antithesis_sdk` moves from ravel-server
   to `ravel-invariant`, and no published build links it.
 - `NoPublishAfterAbandon` and `TokenNeverServesStale` have no negative config,
-  so they are reached and checked but have no mutant control.
+  so they are reached and checked but have no mutant control. The
+  third-kind amendment below adds a property with no falsification control
+  and three in-scope switches that are gaps.
 - Unproven after this epic: agents; the claim rows; query pinning rows;
   liveness beyond "eventually after faults stop"; hour-bound rows if the clock
   spike fails; and anything RustFS gets wrong beyond the nine contract rows.
@@ -871,3 +874,106 @@ amendments added rows: the late-fence mutant amendment added
 decision 2 table is not updated each time.
 
 Owner decision (delegated), 2026-11-28, from the review of #4724 (#4552).
+
+## Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)
+
+<!-- amendment-applies: sections="2. Rows in scope|3. Mutant controls|Consequences" pointer="third-kind amendment" -->
+<!-- amendment-supersedes: phrase="no shipped caller; ADR-1029 is a proposal" pointer="third-kind amendment" -->
+
+This is the third-kind amendment. It changes three things.
+
+First, decision 3. Beside the two kinds of `none:` line that decision 3 and
+the none-reason amendment admit, the `.tsv` files hold a third kind: a broken
+switch whose invariant decision 2 puts in scope, that no other line's mutant
+carries, and that has no mutant. A mutant must pass decision 3's two-level
+pass rule. A switch that no run reaches, or that no property sees, cannot
+pass it. A switch that a run reaches and a property sees has no such excuse.
+Consequences already accepts properties with no mutant control.
+
+The rule: an in-scope broken switch may read `none:` only when its reason
+names the owning crate test, as file and function, and states one ground:
+
+- (a) no observer: no shipped property would go false, and the row's cell is
+  `none:`;
+- (b) no situation: no shipped workload reaches the state where the switch
+  changes behaviour, and the reason says what prevents it;
+- (c) a named capture-lane test shows the row's property can go false.
+
+"Decision 3 ships no mutant" is not a reason. A switch that a shipped
+workload reaches and a shipped property would observe is a gap. So is ground
+(a) for an invariant that decision 2 names and no row carries. A gap's
+`none:` line names the issue that tracks it. As for the second kind,
+`check-tla.sh` accepts any non-empty reason, so the rule is enforced in
+review, not by the checker.
+
+The 46 `none:` lines on this date, by kind:
+
+- Not a broken switch, decision 1 (15): catalog's eight `*-nonvacuity`
+  lines; commit's five `*-reachable` lines and `no-cross-shard-atomicity`;
+  maintenance `zero-ownership-phantom`, a liveness limit.
+- First kind, out of scope (15): catalog `fold-includes-tombstoned-entries`,
+  `fold-names-entry-above-watermark`, `metrics-dedup-dropped`,
+  `query-fails-closed-on-missing-index`, `reconcile-on-tick` and
+  `snapshot-changes-mid-attempt`; commit `query-reads-uncommitted-data`;
+  lifecycle `pinned-query-ungated`, `window-no-cache-delay` and
+  `window-three-skew`; maintenance `claim-as-publication-authority`,
+  `claim-completion-without-cas`, `claim-delete-unconditional` and
+  `guarded-publish-ignores-claim`; resharding `lead-one`.
+- Second kind (5): the five the none-reason amendment lists.
+- Third kind, admitted (8):
+
+| Line | Ground | Owning crate test |
+|---|---|---|
+| catalog `entry-corruption-ignores-delete-gate` | (b): the workload corrupts only HEAD | `crates/ravel-maintain/tests/superseded_head_gate.rs`, `an_undecodable_covering_entry_blocks_the_superseded_sweep_fail_closed` |
+| catalog `part-corruption-ignores-delete-gate` | (b): the workload corrupts only HEAD | `crates/ravel-maintain/tests/superseded_head_gate.rs`, `an_unreadable_covering_part_blocks_the_superseded_sweep_fail_closed` |
+| lifecycle `dreq-ignores-held-inputs` | (a) | `crates/ravel-maintain/tests/erasure_sweep.rs`, `dreq_sweep_keeps_request_markers_whose_chain_is_legally_held` |
+| lifecycle `marker-ignores-anchor` | (b): the workload's jumps pass each window whole | `crates/ravel-maintain/tests/pinned_window.rs`, `a_stale_marker_does_not_count_for_a_replacement_tombstone` and `a_marker_for_another_record_is_replaced_and_restarts_the_window` |
+| lifecycle `rewrite-identity-omits-requests` | (a): a pure function of the request ids | `crates/ravel-commit/src/erasure.rs`, `compute_rewrite_input_set_hash_differs_on_request_ids` |
+| maintenance `heartbeat-memo-cas` | (c): `heartbeat_never_cas_is_false_when_the_store_refuses_an_overwrite` shows the heartbeat property false | `crates/ravel-fleet/src/worker_set.rs`, `heartbeat_and_memo_puts_use_overwrite_not_cas`; `crates/ravel-maintain/src/memo_snapshot.rs`, `memo_snapshot_write_uses_overwrite_not_cas` |
+| maintenance `memo-overstamp` | (b): the model's `FutureEntry` step has no Rust transition (the maintenance traceability row) | `crates/ravel-maintain/src/scan.rs`, `future_dated_entry_is_clamped_to_snapshot_time` |
+| resharding `appender-skew-unbounded` | (b): every container reads one shared clock offset (the clock-jump amendment) | `crates/ravel-catalog/src/provisioning.rs`, `nf3_default_scan_slack_hours_includes_clock_skew_term` |
+
+- Third kind, gaps (3):
+  - catalog `head-names-unwritten-part`: its row's cell is the store audit's
+    `driver:` property `catalog: every object HEAD names exists`, and the
+    workload's folds reach the switch. Tracked on #4326.
+  - lifecycle `compaction-ignores-rewrite`: its row names the driver
+    property that would see two live record sets, `lifecycle: no read
+    returns a record more often than it was written`, and the lifecycle-gc
+    workload compacts and rewrites the same tenants
+    (`antithesis/lifecycle-gc/README.md`). Tracked on #4326.
+  - resharding `scan-slack-zero`: decision 2 names
+    `EveryAdmittedWriteInScanSet`, no row carries a property for it, and the
+    reshard profile's decrease cycles already produce stragglers
+    (`antithesis/reshard-ownership/README.md`). Tracked on #4520.
+
+This amendment builds and prices no mutant. Each line's reason in its `.tsv`
+now names its ground and its owning test, or the issue that tracks its gap.
+Two lines that gave the same "ships no mutant" phrase as a reason are
+reworded: maintenance `zero-ownership-phantom` now says it is not a broken
+switch, and commit `query-reads-uncommitted-data` now rests on decision 2's
+scope alone.
+
+Second, Consequences. Two more items have no control that shows they can
+fail:
+
+- The three gaps above. Each is an in-scope switch that a run reaches and a
+  property would see, with no mutant control until its issue lands one.
+- `maintenance: a seeded memo entry is never fresher than its snapshot`, the
+  SUT property of the maintenance `SeedMemo` row in
+  `crates/ravel-maintain/src/scan.rs`, has no falsification control. No
+  crate test shows it false: `memo_never_extends_freshness_past_snapshot_holds`
+  asserts that it holds, and `memo-overstamp`, whose switch would make it
+  false, is admitted on ground (b).
+
+Third, decision 2's maintenance row gives the reason the compaction-claim
+rows are out of scope as "no shipped caller; ADR-1029 is a proposal". Neither
+holds on main. ADR-1029 has been Accepted since 2026-09-01, and the server
+maintenance tick and `ravel-cli maintain` take the claim by default (the
+CLI takes none under `--no-claim` or `--dry-run`). The rows stay out of scope for the reason the
+maintenance `.tsv` and traceability rows give: the claim is advisory
+(ADR-1029), publication correctness never reads it, so no shipped assertion
+carries it.
+
+Owner decision (delegated), from the #4552 review follow-ups (#4552, #4326,
+#4520).
