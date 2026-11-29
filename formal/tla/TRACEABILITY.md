@@ -46,7 +46,9 @@ covers it.
   publish path twice; none has identity B list the bucket after identity A's
   lease expires and publish before A's own publish lands
 - `ExpireQuery` (exclusive deadline) —
-  `crates/ravel-query/src/log_series.rs::deadline_exceeded` — no test pins a
+  `crates/ravel-query/src/log_series.rs::deadline_exceeded` and
+  `crates/ravel-sql/src/flight/stream.rs::statement_stream::fragment_stream::SnapshotInvalidated`
+  — no test pins a
   redemption at exactly `now_ns == deadline_ns`:
   `an_expired_ticket_is_rejected` advances one second past the deadline, and
   `log_series_deadline_exceeded_before_any_fetch` pins at-or-past but not
