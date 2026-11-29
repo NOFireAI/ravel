@@ -930,7 +930,7 @@ The 46 `none:` lines on this date, by kind:
 | lifecycle `marker-ignores-anchor` | (b): the workload's jumps pass each window whole | `crates/ravel-maintain/tests/pinned_window.rs`, `a_stale_marker_does_not_count_for_a_replacement_tombstone` and `a_marker_for_another_record_is_replaced_and_restarts_the_window` |
 | lifecycle `rewrite-identity-omits-requests` | (a): a pure function of the request ids | `crates/ravel-commit/src/erasure.rs`, `compute_rewrite_input_set_hash_differs_on_request_ids` |
 | maintenance `heartbeat-memo-cas` | (c): `heartbeat_never_cas_is_false_when_the_store_refuses_an_overwrite` shows the heartbeat property false | `crates/ravel-fleet/src/worker_set.rs`, `heartbeat_and_memo_puts_use_overwrite_not_cas`; `crates/ravel-maintain/src/memo_snapshot.rs`, `memo_snapshot_write_uses_overwrite_not_cas` |
-| maintenance `memo-overstamp` | (b): the model's `FutureEntry` step has no Rust transition (the maintenance traceability row) | `crates/ravel-maintain/src/scan.rs`, `future_dated_entry_is_clamped_to_snapshot_time` |
+| maintenance `memo-overstamp` | (b): the model's `FutureEntry` step has no Rust transition (the maintenance traceability row); a gap instead, see the memo-overstamp correction below | `crates/ravel-maintain/src/scan.rs`, `future_dated_entry_is_clamped_to_snapshot_time` |
 | resharding `appender-skew-unbounded` | (b): every container reads one shared clock offset, and the driver's reshard and admitted writes run under its write gate, which it holds from before each offset write until the reread interval has passed (the clock-jump amendment) | `crates/ravel-catalog/src/provisioning.rs`, `nf3_default_scan_slack_hours_includes_clock_skew_term` |
 
 - Third kind, gaps (3):
@@ -967,7 +967,8 @@ fail:
   `crates/ravel-maintain/src/scan.rs`, has no falsification control. No
   crate test shows it false: `memo_never_extends_freshness_past_snapshot_holds`
   asserts that it holds, and `memo-overstamp`, whose switch would make it
-  false, is admitted on ground (b).
+  false, is admitted on ground (b). It is a gap instead (see the
+  memo-overstamp correction below).
 
 Third, decision 2's maintenance row gives the reason the compaction-claim
 rows are out of scope as "no shipped caller; ADR-1029 is a proposal". Neither
@@ -980,3 +981,41 @@ carries it.
 
 Owner decision (delegated), from the #4552 review follow-ups (#4552, #4326,
 #4520).
+
+## Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)
+
+<!-- amendment-applies: sections="Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)" pointer="memo-overstamp correction" -->
+
+This is the memo-overstamp correction. The third-kind amendment above admits
+maintenance `memo-overstamp` on ground (b): its table row says the model's
+`FutureEntry` step has no Rust transition. No single Rust step makes that
+state, but a sequence of steps the workload takes does. So by the
+amendment's own rule the line is a gap, the fourth.
+
+The sequence, traced from the code at 9a91d902a and not yet seen in a run:
+
+1. A drawn fold-race or seal nudge moves the clocks
+   (`antithesis/catalog-maintenance/driver/src/clock.rs`, `fold_race_nudge_s`
+   and `seal_nudge_s`). A nudge of at most 900 s keeps every store request
+   inside SigV4's skew limit. The driver freezes only the HEAD key around a
+   move, not the maintain workers.
+2. A maintain worker that has reread the offset re-verifies a bucket and
+   persists its memo snapshot stamped on the new clock.
+3. A sibling that has not reread yet seeds that snapshot during a pending
+   reseed and persists its own snapshot with an older header, all inside
+   the 2 s before it rereads the offset (`FAKETIME_CACHE_DURATION`, the
+   clock-jump amendment).
+4. A later reseed with no fresher verdict for the bucket seeds the sibling's
+   snapshot. The seed clamp in `crates/ravel-maintain/src/scan.rs` fires
+   there, and `maintenance: a seeded memo entry is never fresher than its
+   snapshot` would go false without it.
+
+Production is not affected: the clamp makes the entry read as older, so the
+bucket is re-verified sooner. The line's `.tsv` reason now names the gap,
+and the Consequences item for the seeded-memo property stands: it has no
+falsification control until the gap's issue lands one. The gaps tracked on
+#4326 are now `head-names-unwritten-part`, `compaction-ignores-rewrite` and
+`memo-overstamp`; `scan-slack-zero` stays on #4520.
+
+Found by a code reading of the clock nudge and the memo seed path, done
+after the third-kind amendment landed.
