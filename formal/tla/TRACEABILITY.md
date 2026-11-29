@@ -91,4 +91,4 @@ covers it.
   (`kernel.rs:1856`), but no test records a step after a cancel request and
   asserts whether `require_running` refuses it
 
-Total test-debt rows: 17 (maintenance 3, agents 14).
+Total test-debt rows: 15 (maintenance 1, agents 14).

@@ -16,8 +16,9 @@ it unless `--maintain-claims off` is set, the CLI takes it unless
 `--no-claim` or `--dry-run` is set, and
 `crates/ravel-maintain/src/claim_guard.rs::ClaimGuard::checkpoint` cancels a
 run once its claim is lost; `maintenance/traceability.md` traces those rows.
-No figure below depends on that change. Every figure below is copied from the area's own
-`results.md` and `bands.tsv`; no model was run to produce this report, and
+No figure below depends on that change. Every figure below is copied from
+the area's own `results.md` and `bands.tsv`; no model was run to produce
+this report, and
 no figure here was recomputed, rounded, or recalled from anything other than
 those files.
 
@@ -644,6 +645,7 @@ The workloads are listed in `antithesis/README.md`: `store-contract`,
 README names the areas it exercises and the mutants it runs, if any.
 
 An Antithesis assertion that held is evidence about Ravel's code on the
-timelines a run explored. It is not a TLC result and proves nothing about timelines no run reached. Run reports,
-with their pre-registered bands and counts, are posted on the task issues
-of epic #4326 (for resharding and maintenance, #4340).
+timelines a run explored. It is not a TLC result and proves nothing about
+timelines no run reached. Run reports, with their pre-registered bands and
+counts, are posted on the task issues of epic #4326 (for resharding and
+maintenance, #4340).

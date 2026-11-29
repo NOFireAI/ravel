@@ -71,7 +71,7 @@ measurably needs more than the rest.
 4,000 to 4,200 s hosted-runner projection. Every other exhaustive config in
 the suite keeps the 3600 s default.
 
-The nightly workflow (`.github/workflows/tla-nightly.yml`) runs the six areas
+The nightly workflow (`.github/workflows/tla-nightly.yml`) runs the seven areas
 as a matrix, one job per area. So the larger budget of one area extends only
 the job of that area.
 
@@ -123,8 +123,6 @@ These items are open or have no result:
 
 - One lifecycle case from an earlier retention decision stays open on the
   shipped retention path.
-- The proposed compaction-claims design sits on a claim primitive that
-  nothing in the repository calls yet.
 - The overlap configuration of catalog does not finish inside its time
   budget. It runs as a targeted check, with no gated pass or fail.
 - The skew configuration of resharding was killed at an internal timeout
