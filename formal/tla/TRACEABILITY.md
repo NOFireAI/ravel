@@ -38,6 +38,20 @@ covers it.
   shipped site of the abandon-on-present-part step is not mapped yet; a test
   of that step follows its mapping (#4340)
 
+### lifecycle (2 rows, test gap)
+
+- `PublishRewrite` (no lease fence) —
+  `crates/ravel-maintain/src/erasure_rewrite.rs::publish_rewrite_record` —
+  every convergence test in ravel-maintain replays one snapshot through the
+  publish path twice; none has identity B list the bucket after identity A's
+  lease expires and publish before A's own publish lands
+- `ExpireQuery` (exclusive deadline) —
+  `crates/ravel-query/src/log_series.rs::deadline_exceeded` — no test pins a
+  redemption at exactly `now_ns == deadline_ns`:
+  `an_expired_ticket_is_rejected` advances one second past the deadline, and
+  `log_series_deadline_exceeded_before_any_fetch` pins at-or-past but not
+  the exact tick
+
 ### agents (14 rows, test gap)
 
 - `Destroy` — `crates/ravel-agents-core/src/kernel.rs::Kernel::tombstone` —
@@ -91,4 +105,4 @@ covers it.
   (`kernel.rs:1856`), but no test records a step after a cancel request and
   asserts whether `require_running` refuses it
 
-Total test-debt rows: 15 (maintenance 1, agents 14).
+Total test-debt rows: 17 (maintenance 1, lifecycle 2, agents 14).
