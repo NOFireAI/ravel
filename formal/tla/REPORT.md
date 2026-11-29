@@ -10,7 +10,13 @@ modules: `MaintenanceOwnership.tla` (ADR-0065, shipped behaviour) and
 `CompactionClaims.tla` (ADR-1029, a proposed design over a landed
 CreateIfAbsent/CasVersion claim primitive that nothing in the repository
 calls yet; this suite checks that the design is internally consistent, not
-that it is implemented). Every figure below is copied from the area's own
+that it is implemented). That was the state at this report's commit. ADR-1029
+is now Accepted, and the claim has callers: the server maintenance tick takes
+it unless `--maintain-claims off` is set, the CLI takes it unless
+`--no-claim` or `--dry-run` is set, and
+`crates/ravel-maintain/src/claim_guard.rs::ClaimGuard::checkpoint` cancels a
+run once its claim is lost; `maintenance/traceability.md` traces those rows.
+No figure below depends on that change. Every figure below is copied from the area's own
 `results.md` and `bands.tsv`; no model was run to produce this report, and
 no figure here was recomputed, rounded, or recalled from anything other than
 those files.
@@ -19,7 +25,9 @@ Section 5 also carries an `agents` area (three modules, ADR-3331), added
 after the rest of this report from runs measured at commit
 `8ee0bd2564ab9b5cb70ea27c76f41d11723c9c35` and copied from
 `agents/results.md` and `agents/bands.tsv` under the same rule. The other
-sections cover the six areas above and do not discuss it.
+sections cover the six areas above and do not discuss it. Section 12 says
+how those six areas are enrolled in Antithesis and copies no Antithesis
+figure.
 
 ## 2. Method
 
@@ -71,7 +79,7 @@ exhaustive config, not a protocol under separate development.
 | Catalog | `catalog/CatalogMVCC.tla` | immutable L0 commits; content-addressed L1 parts; compaction records naming inputs and outputs; snapshot parts; HEAD CAS with racing folders; both seal predicates; fixed-window and retention-frontier reconcile guarded on watermark advance; query pinning with one re-resolve; corrupt HEAD handled four ways; late compaction and rewrite records; late commit records left out of compaction plans (ADR-4561); abandoned parts | shipped |
 | Lifecycle | `lifecycle/LifecycleGC.tla` | tombstone, exclusion, rewrite-and-supersede, completion verification, horizon-gated deletion, plaintext request cleanup; `sys/gc` validation; HEAD reachability on the retention path only; legal-hold refresh and its failure; hold scopes; rewrite-of-rewrite and rewrite-of-compaction predecessors; request-set-bound rewrite identity; pinned readers with `max_query_duration`; an abstract cache; the mass-orphan breaker as a recomputed predicate | shipped, with ADR-0064's out-of-window case recorded as open |
 | Resharding | `resharding/OnlineResharding.tla` | append-only generation history under CAS; concurrent reshards; lazy router refresh with interval `C`; activation lead `L`; degraded-grace routing; wall-clock routing versus pinned flush hour; scan slack `S`; safely-old HEAD rule; reader fail-closed; commit-token resolution independent of shard count; both increases and decreases | shipped |
-| Maintenance | `maintenance/MaintenanceOwnership.tla`, `maintenance/CompactionClaims.tla` | heartbeats, bidirectional staleness, rendezvous ownership over asymmetric live sets, per-cycle frozen live set, restart with a fresh identity, wedged workers, memos with expiry and corruption; claims with `CreateIfAbsent` acquisition, version-CAS renewal, server-time expiry, racing thieves, stale owners, no unconditional delete, and the terminal compaction record as the actual decision | ownership: shipped; claims: proposed design over a landed primitive |
+| Maintenance | `maintenance/MaintenanceOwnership.tla`, `maintenance/CompactionClaims.tla` | heartbeats, bidirectional staleness, rendezvous ownership over asymmetric live sets, per-cycle frozen live set, restart with a fresh identity, wedged workers, memos with expiry and corruption; claims with `CreateIfAbsent` acquisition, version-CAS renewal, server-time expiry, racing thieves, stale owners, no unconditional delete, and the terminal compaction record as the actual decision | shipped (claims: a proposed design at this report's commit, shipped since; section 1) |
 
 (D1 table, ADR-1113.)
 
@@ -542,11 +550,13 @@ inferred by this report.
 - **ADR-0064's out-of-window case** is recorded as open for lifecycle (D1
   table, section 4): the model covers the shipped retention path, not the
   out-of-window legal-hold interaction ADR-0064 leaves as a follow-up.
-- **CompactionClaims** (maintenance) models a proposed design (ADR-1029)
-  layered on a landed `CreateIfAbsent`/`CasVersion` claim primitive that
-  nothing in the repository calls yet; nothing in this suite establishes
-  that the proposal is implemented, only that the design is internally
-  consistent under the checked bounds.
+- **CompactionClaims** (maintenance) models ADR-1029's advisory claim,
+  layered on the `CreateIfAbsent`/`CasVersion` claim primitive. At this
+  report's commit nothing called that primitive; the server maintenance tick
+  and the CLI now take the claim through `ClaimGuard` (section 1). TLC
+  establishes only that the design is internally consistent under the
+  checked bounds; conformance of the shipped claim is argued in
+  `maintenance/traceability.md` and its named tests, not by this suite.
 - **catalog's `overlap.cfg`** does not complete a full exploration within its
   time budget at current bounds (section 5); it runs as a targeted safety
   check, not a gated pass/fail lane, and full coverage of that configuration
@@ -599,9 +609,10 @@ disclaiming that exact claim by name.
 
 This suite establishes that seven finite models, across the six areas, of
 Ravel's coordination protocols hold their stated safety invariants under the
-checked bounds (CompactionClaims as a proposed design, not shipped
-behaviour), that the negative controls demonstrate each invariant is
-non-vacuous (it can be made to fail), and that the stated liveness
+checked bounds (CompactionClaims checked as a design: a proposal at this
+report's commit, shipped since, section 1), that the negative controls
+demonstrate each invariant is non-vacuous (it can be made to fail), and that
+the stated liveness
 properties hold under the named fairness assumptions where checked. It does
 not establish that the Rust implementation conforms to these models beyond
 what each area's
@@ -609,3 +620,30 @@ traceability table and named tests assert; it does not establish anything
 about configurations, clock bounds, or worker counts wider than the ones
 each `results.md` records having run; and it does not establish, and does
 not claim, that Ravel is formally verified.
+
+## 12. Antithesis
+
+Sections 1 to 11 report TLC runs of the models only. ADR-4326 carries the
+models' invariants into Antithesis, which runs Ravel's own code under
+crashes, pauses and partitions and checks those invariants as assertions of
+the running system.
+
+Six areas are enrolled: common, commit, catalog, lifecycle, resharding and
+maintenance. Agents is not. An enrolled area's `traceability.md` tables carry
+a sixth column, `Antithesis property`, that names the assertion carrying
+each row, or a `none:` reason when no assertion does. Its
+`antithesis-mutants.tsv` maps each `negative/*.cfg` to a Rust mutant, an
+`inv_mutant!` switch compiled in only by the `antithesis-mutants` feature,
+that must make that property false, or to the reason it has none
+(ADR-4326 decisions 3 and 6; the grammar is in README.md, "The Antithesis
+property column"). `scripts/check-tla.sh traceability` checks both.
+
+The workloads are listed in `antithesis/README.md`: `store-contract`,
+`ingest-durability`, `catalog-maintenance`, `lifecycle-gc`, and the
+`reshard-ownership` profile of `catalog-maintenance`. Each workload's
+README names the areas it exercises and the mutants it runs, if any.
+
+An Antithesis assertion that held is evidence about Ravel's code on the
+timelines a run explored. It is not a TLC result and proves nothing about timelines no run reached. Run reports,
+with their pre-registered bands and counts, are posted on the task issues
+of epic #4326 (for resharding and maintenance, #4340).
