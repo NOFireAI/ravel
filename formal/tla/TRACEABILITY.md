@@ -36,7 +36,7 @@ covers it.
   `crates/ravel-maintain/src/claim_guard.rs::ClaimGuard::checkpoint` — the
   shipped guard answers Cancel only once the claim is lost or gone, and the
   shipped site of the abandon-on-present-part step is not mapped yet; a test
-  of that step follows its mapping (#4340)
+  of that step follows its mapping (#4520)
 
 ### lifecycle (2 rows, test gap)
 

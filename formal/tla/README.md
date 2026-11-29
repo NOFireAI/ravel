@@ -53,7 +53,7 @@ config. All areas planned by ADR-1113 are shipped, and ADR-3331 adds agents:
 Each area's own `README.md` explains its abstraction boundary and what it
 does and does not model; `results.md` carries its recorded figures;
 `REPORT.md` (this directory) is the suite-wide report across the six
-ADR-1113 areas; it does not cover agents yet.
+ADR-1113 areas; its section 5 also carries the agents area.
 
 ## Running
 

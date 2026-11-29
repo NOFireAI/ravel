@@ -947,6 +947,9 @@ module itself returns nothing. **Accepted-but-unimplemented in the wiring
 sense.** Racing compactors are still serialized only by
 `CreateIfAbsent` on the record plus content-addressed part keys , which is what
 the model should assume.
+Since bfae457a: ADR-1029 is Accepted and the claim has callers. The server
+maintenance tick and `ravel-cli maintain` take it through
+`crates/ravel-maintain/src/claim_guard.rs::ClaimGuard` (section 1 note).
 
 ### F3 , ADR-0979 is `Proposed` but decision 3 is already shipped
 `ravel_maintain::publish` cites "ADR-0979 decision 3" for
