@@ -22,6 +22,13 @@ and does not model storage semantics again.
   maintenance ownership and the advisory compaction claim, which the server
   maintenance tick and the CLI take.
 
+Two more areas sit beside these five. The common area checks the shared
+object-store module on its own. The
+[agents](../../formal/tla/agents/README.md) area models the agent HEAD
+protocol, the effect journal, and one agent end to end.
+[formal/tla/README.md](../../formal/tla/README.md) has the detail for every
+area.
+
 The [consistency model](../consistency-model.md) states the promises that
 these protocols keep in production.
 
@@ -208,16 +215,19 @@ that every named path and symbol resolves in the real source tree.
 
 Six areas (all but agents) are enrolled in Antithesis. Their tables carry a
 sixth column that names the Antithesis assertion carrying each row, or why
-none does, and an
-`antithesis-mutants.tsv` maps each negative control to a Rust mutant or to
-the reason it has none. The traceability lane checks those too. The
-workloads are listed in [antithesis/README.md](../../antithesis/README.md).
+none does, and an `antithesis-mutants.tsv` maps each negative control to a
+Rust mutant or to the reason it has none. The traceability lane checks those
+too. The workloads are listed in
+[antithesis/README.md](../../antithesis/README.md).
 
 The index's "Test debt" section lists the rows with a test gap, with the
-reason. Today it holds 15 rows:
+reason. Today it holds 17 rows:
 
 - Fourteen rows are in agents, where the cited test leaves a clause
   unasserted.
+- Two rows are in lifecycle: no test has a second identity publish a rewrite
+  after the first identity's lease expires, and no test pins a query
+  deadline at its exact tick.
 - One row is in maintenance: `AbandonPublish`. The shipped site of its
   abandon-on-present-part step is not mapped yet, so no test covers it.
 
