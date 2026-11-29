@@ -810,15 +810,6 @@ async fn gap2_diag_mutant_compaction_beside_a_rewrite() {
         .map(|p| keys::reconstruct_rewrite_part_key(&rewrite, p).expect("rewrite part key"))
         .collect();
     let clock = FixedClock::new(sealed_now_ns());
-    let outcome = compact_bucket(store.as_ref(), &clock, &cfg(), &b)
-        .await
-        .expect("compact");
-    eprintln!("gap2-diag: outcome {outcome:?}");
-    let listing = list_bucket(store.as_ref(), &b).await.expect("list");
-    eprintln!(
-        "gap2-diag: compaction records {:?} rewrite records {:?}",
-        listing.compaction_record_keys, listing.rewrite_record_keys
-    );
     let dyn_store: Arc<dyn ObjectStoreBackend> = store.clone();
     let catalog = ravel_catalog::Catalog::new(
         dyn_store,
@@ -828,6 +819,67 @@ async fn gap2_diag_mutant_compaction_beside_a_rewrite() {
         },
     )
     .expect("catalog");
+    let range = TimeRange {
+        start_ns: base,
+        end_ns: base + NS_PER_HOUR,
+    };
+    let fold1 = catalog
+        .fold(
+            &b.tenant_hash,
+            Signal::Logs,
+            Uuid::new_v4(),
+            clock.now_ns(),
+            &[],
+            None,
+        )
+        .await;
+    eprintln!("gap2-diag: fold1 (rewrite present, no compaction) {fold1:?}");
+    let outcome = compact_bucket(store.as_ref(), &clock, &cfg(), &b)
+        .await
+        .expect("compact");
+    eprintln!("gap2-diag: outcome {outcome:?}");
+    let listing = list_bucket(store.as_ref(), &b).await.expect("list");
+    eprintln!(
+        "gap2-diag: compaction records {:?} rewrite records {:?}",
+        listing.compaction_record_keys, listing.rewrite_record_keys
+    );
+    let after_fold1 = catalog
+        .resolve(&b.tenant_hash, Signal::Logs, range, &[], clock.now_ns())
+        .await
+        .map(|s| {
+            s.segments
+                .iter()
+                .map(|x| x.data_object_key.clone())
+                .collect::<BTreeSet<String>>()
+        });
+    eprintln!("gap2-diag: served after fold1 + mutant compaction {after_fold1:?}");
+    let fold2 = catalog
+        .fold(
+            &b.tenant_hash,
+            Signal::Logs,
+            Uuid::new_v4(),
+            clock.now_ns(),
+            &[],
+            None,
+        )
+        .await;
+    eprintln!("gap2-diag: fold2 {fold2:?}");
+    let after_fold2 = catalog
+        .resolve(&b.tenant_hash, Signal::Logs, range, &[], clock.now_ns())
+        .await
+        .map(|s| {
+            s.segments
+                .iter()
+                .map(|x| x.data_object_key.clone())
+                .collect::<BTreeSet<String>>()
+        });
+    eprintln!("gap2-diag: served after fold2 {after_fold2:?}");
+    let head_keys: Vec<String> = all_keys(store.as_ref())
+        .await
+        .into_iter()
+        .filter(|k| !k.contains("/l/c/") && !k.contains("/l/l0/") && !k.contains("/l/l1/"))
+        .collect();
+    eprintln!("gap2-diag: non-bucket keys {head_keys:?}");
     let snapshot = catalog
         .resolve(
             &b.tenant_hash,
