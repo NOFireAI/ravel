@@ -252,7 +252,8 @@ rule as every other page.
   TLA+ suite under `formal/tla/` checks, what it does not establish, and
   how to run it, read its results, and add a model.
 - [../formal/tla/README.md](../formal/tla/README.md): machine-checked models
-  of the commit, catalog, lifecycle, resharding, and maintenance protocols,
+  of the commit, catalog, lifecycle, resharding, maintenance, and agents
+  protocols, over the shared object-store model,
   and the harness that runs them. See
   [../formal/tla/REPORT.md](../formal/tla/REPORT.md) there for the
   suite-wide report and
