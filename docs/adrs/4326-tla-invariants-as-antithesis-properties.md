@@ -30,7 +30,8 @@ Two facts bound the design. Fold seal, compaction and retention work on whole
 ingest hours and a reshard needs a two-hour lead, while a run lasts minutes: a
 run uses 48 cores, so a cap of 12 compute hours is 15 minutes. And the task's
 budget, raised by the owner for this epic from 200 to about 490 compute hours,
-has about 452 left (38 billed before this epic).
+has about 452 left (38 billed before this epic; the gap-mutants amendment
+below records the later 1200-hour ceiling).
 
 ## Decision
 
@@ -191,14 +192,14 @@ says which line names the mutant.
 | Run class | Cap, compute hours | Band | Basis |
 |---|---|---|---|
 | Clean smoke, per workload config (5) | 12 | completes; every guarantee passes; every new SUT assertion reached | predicted; the 12-hour smoke run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 compute hours over 16 minutes of billable time (`snouty runs usage`), measured 2026-11-16 |
-| Overshoot above the cap, per run | about 1 | billed hours within cap + 1 | measured 2026-11-16: run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 under a cap of 12, run 5bafcae0c50b1efc354cb19c89294955-67-0 billed 25.0 under a cap of 24 (`snouty runs usage`); later runs overshoot by 2.6 to 3.2, see the gap-mutants amendment below |
+| Overshoot above the cap, per run | about 1 (about 3 per the gap-mutants amendment below) | billed hours within cap + 1 (cap + 3.5 per the gap-mutants amendment below) | measured 2026-11-16: run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 under a cap of 12, run 5bafcae0c50b1efc354cb19c89294955-67-0 billed 25.0 under a cap of 24 (`snouty runs usage`); later runs overshoot by 2.6 to 3.2, see the gap-mutants amendment below |
 | Mutant control in Antithesis, every mutant (19; 20 per the #4335 amendment below; 21 per the late-fence mutant amendment below; 22 per the gap-mutants amendment below) | 12 each | named property fails with a counterexample | predicted |
 | Mutant control, local loop, every mutant | 0 | named property false in the SDK's local output | predicted |
 | Long run, per workload config (5) | 24 | no new guarantee failure, or one issue per failure | predicted |
-| Whole epic | caps of 423, plus about 29 overshoot, about 452 of about 452 remaining | 5 smokes (60), 19 mutant runs (228; the twentieth the #4335 amendment below adds is not priced), 5 long runs (120), 15 for reruns; 29 runs at about 1 hour of overshoot each; one smoke and one long run per workload config, not per area | predicted; budget raised by the owner 2026-11-16 from 200 to about 490; 38 compute hours billed before this epic (13.0 and 25.0), measured 2026-11-16 (`snouty runs usage`, runs.md) |
+| Whole epic | caps of 423, plus about 29 overshoot, about 452 of about 452 remaining | 5 smokes (60), 19 mutant runs (228; the twentieth the #4335 amendment below adds is not priced), 5 long runs (120), 15 for reruns; 29 runs at about 1 hour of overshoot each; one smoke and one long run per workload config, not per area | predicted; budget raised by the owner 2026-11-16 from 200 to about 490, then to 1200 (the gap-mutants amendment below); 38 compute hours billed before this epic (13.0 and 25.0), measured 2026-11-16 (`snouty runs usage`, runs.md) |
 
-A cap is not a hard ceiling: the billed hours of both runs so far came in about
-one hour above it. Twenty-nine runs at that rate cost about 29 hours beyond
+A cap is not a hard ceiling: the billed hours of both runs as of 2026-11-16
+came in about one hour above it. Twenty-nine runs at that rate cost about 29 hours beyond
 their caps, so the rerun reserve is 15 hours, not 24, and the epic plans to the
 whole of the raised budget. Later runs came in 2.6 to 3.2 hours above their
 caps, so this paragraph's overshoot and reserve understate the cost; the
@@ -951,7 +952,9 @@ The 46 `none:` lines on this date, by kind:
   - resharding `scan-slack-zero`: decision 2 names
     `EveryAdmittedWriteInScanSet`, no row carries a property for it, and the
     reshard profile's decrease cycles already produce stragglers
-    (`antithesis/reshard-ownership/README.md`). Tracked on #4520.
+    (`antithesis/reshard-ownership/README.md`). Tracked on #4520; the
+    gap-mutants amendment below defers its mutant until #4520 ships the
+    property.
 
 This amendment builds and prices no mutant. Each line's reason in its `.tsv`
 now names its ground and its owning test, or the issue that tracks its gap.
@@ -1036,7 +1039,7 @@ after the third-kind amendment landed.
 
 ## Amendment (2026-11-29): mutants for the four gaps (#4326)
 
-<!-- amendment-applies: sections="3. Mutant controls|7. Budget|Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)|Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)" pointer="gap-mutants amendment" -->
+<!-- amendment-applies: sections="Context|3. Mutant controls|7. Budget|Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)|Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)" pointer="gap-mutants amendment" -->
 
 This is the gap-mutants amendment. It decides what happens to each of the
 four gaps the third-kind amendment and the memo-overstamp correction list:
@@ -1143,24 +1146,34 @@ lands with its mutant.
 Decision 7's overshoot band, about one hour above the cap, came from the
 two runs of 2026-11-16. Later runs overshoot more. Five cap-12 runs billed
 14.6 to 15.2 compute hours, 2.6 to 3.2 above the cap:
-a24b9bef81cfd009d7867accab47792d-67-29 (15.2, 2026-11-21), fe4abcfa6d7f5a4429d801c8da9439e2-67-29 (15.2,
-2026-11-24), c831d4475aed3939ff82a646d64360b1-67-29 (14.7),
+a24b9bef81cfd009d7867accab47792d-67-29 (15.2, 2026-11-21),
+fe4abcfa6d7f5a4429d801c8da9439e2-67-29 (15.2, 2026-11-24), c831d4475aed3939ff82a646d64360b1-67-29 (14.7),
 78b9b1312235fb7bf7bfac335e1c393a-67-29 (15.0) and
 ec3149f084963ca8008d5e3b7723e2a1-67-29 (14.6, all three 2026-11-28). The
 cap-24 run 8532623cd79865a4ac4040da2315c709-67-29 billed 27.2 on
-2026-11-28, 3.2 above. At that rate decision 7's 15-hour rerun reserve and
-its "about 29 overshoot" understate the epic's cost. This amendment does not
-re-derive decision 7's whole-epic row, which already leaves the twentieth to
-twenty-second mutant runs unpriced. It prices each of its own runs at the
-worst measured cap-12 bill, 15.2, and against the free pool the latest run
-result reports.
+2026-11-28, 3.2 above. So decision 7's overshoot band, about 1 and billed
+hours within cap + 1, is now about 3 and billed hours within cap + 3.5 for a
+run of either cap. At that rate decision 7's 15-hour rerun reserve and its
+"about 29 overshoot" understate the epic's cost.
+
+Decision 7's whole-epic row plans to a budget of about 490 compute hours,
+"about 452 of about 452 remaining". That budget no longer applies. On
+2026-11-16 the owner raised the ceiling for all Antithesis work, this epic
+included, to 1200 compute hours, and the status comments on #4326 count
+against it (issue comment 6994220571: "about 235 of 1200 hours"). The 192.9
+below is that 1200-hour ledger drawn down: 1007.1 hours were billed by
+2026-11-28 (issue comment 7245174565). The epic has already used more than
+decision 7's 452, and its whole-epic row is not re-derived here. It also
+leaves the twentieth to twenty-second mutant runs unpriced. This amendment
+prices each of its own runs at the worst measured cap-12 bill, 15.2, and
+fits them inside the 192.9 that remain.
 
 | Item | Compute hours | Status | Basis |
 |---|---|---|---|
 | Gap 1 run | 15.2 | the owner's go, given here | measured 2026-11-21 and 2026-11-24: cap-12 runs a24b9bef81cfd009d7867accab47792d-67-29 and fe4abcfa6d7f5a4429d801c8da9439e2-67-29 each billed 15.2, the worst of the five cap-12 runs above |
 | Gap 2 run | 15.2 | a go only once the over-count property is false in the local loop | as above |
 | One rerun reserve | 15.2 | any further rerun needs a new go | as above |
-| Ceiling | 45.6 | leaves about 147 of the 192.9 free | 192.9 free after run ec3149f084963ca8008d5e3b7723e2a1-67-29, measured 2026-11-28 (issue comment 7245174565) |
+| Ceiling | 45.6 | leaves about 147 of the 192.9 free in the owner's 1200-hour ceiling | 192.9 free after run ec3149f084963ca8008d5e3b7723e2a1-67-29, measured 2026-11-28 (issue comment 7245174565) |
 
 A run whose named property passes is not rerun blind. Owner decision
 (delegated), 2026-11-29 (#4326).
