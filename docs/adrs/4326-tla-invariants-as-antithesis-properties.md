@@ -191,7 +191,7 @@ says which line names the mutant.
 | Run class | Cap, compute hours | Band | Basis |
 |---|---|---|---|
 | Clean smoke, per workload config (5) | 12 | completes; every guarantee passes; every new SUT assertion reached | predicted; the 12-hour smoke run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 compute hours over 16 minutes of billable time (`snouty runs usage`), measured 2026-11-16 |
-| Overshoot above the cap, per run | about 1 | billed hours within cap + 1 | measured 2026-11-16: run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 under a cap of 12, run 5bafcae0c50b1efc354cb19c89294955-67-0 billed 25.0 under a cap of 24 (`snouty runs usage`) |
+| Overshoot above the cap, per run | about 1 | billed hours within cap + 1 | measured 2026-11-16: run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 under a cap of 12, run 5bafcae0c50b1efc354cb19c89294955-67-0 billed 25.0 under a cap of 24 (`snouty runs usage`); later runs overshoot by 2.6 to 3.2, see the gap-mutants amendment below |
 | Mutant control in Antithesis, every mutant (19; 20 per the #4335 amendment below; 21 per the late-fence mutant amendment below; 22 per the gap-mutants amendment below) | 12 each | named property fails with a counterexample | predicted |
 | Mutant control, local loop, every mutant | 0 | named property false in the SDK's local output | predicted |
 | Long run, per workload config (5) | 24 | no new guarantee failure, or one issue per failure | predicted |
@@ -200,7 +200,10 @@ says which line names the mutant.
 A cap is not a hard ceiling: the billed hours of both runs so far came in about
 one hour above it. Twenty-nine runs at that rate cost about 29 hours beyond
 their caps, so the rerun reserve is 15 hours, not 24, and the epic plans to the
-whole of the raised budget. A further rerun beyond that reserve needs the
+whole of the raised budget. Later runs came in 2.6 to 3.2 hours above their
+caps, so this paragraph's overshoot and reserve understate the cost; the
+gap-mutants amendment below gives the measured rate and prices its runs from
+the free pool instead. A further rerun beyond that reserve needs the
 owner's go. The #4335 amendment below brings the mutant count to 20; the
 twentieth mutant's Antithesis run is not priced here. The late-fence mutant
 amendment below adds a twenty-first mutant and records the owner's go for its
@@ -1049,7 +1052,8 @@ Decision 3's catalog row gains a seventh mutant,
 areas: the mutant lines of the six `.tsv` files (commit 4, catalog 6, common
 3, lifecycle 4, maintenance 2, resharding 2). That is the 18 names
 `ravel-invariant` registers and the common area's three, which live in the
-store-contract driver's broken store.
+store-contract driver's broken store. Until the pull request that adds the
+mutant lands, the `.tsv` files still hold 21 mutant lines.
 
 - **Site.** The fold's snapshot part PUT in
   `crates/ravel-catalog/src/fold.rs`, the `create_if_absent` PUT of
@@ -1064,8 +1068,9 @@ store-contract driver's broken store.
   is the one check that HEAD's references resolve.
 - **Situation.** No forced action. Every fold that builds a new part issues
   the PUT; only a part whose exact bytes the previous HEAD already names is
-  carried by reference and skips it. The local loop shows this before the run: if the property does
-  not go false there, the mutant blocks and is not widened.
+  carried by reference and skips it. The local loop shows this before the
+  run: if the property does not go false there, the mutant blocks and is not
+  widened.
 - **The `.tsv` line** moves from `none:` to the mutant in the pull request
   that adds the mutant, not in this amendment.
 
@@ -1085,7 +1090,9 @@ risks decide whether it earns a run.
   unless a rewrite lands on the raw level-0 inputs first. Expect a forced
   action: a `ravel-cli` erasure rewrite ahead of the server's compaction,
   which is a concurrent `ravel-cli` maintenance run, a step the
-  forced-situation amendment allows.
+  forced-situation amendment allows. As that amendment requires, the action
+  also runs in the plain config and asserts that it reached its situation
+  with a sometimes-assertion the local loop requires.
 - **It may fail another property.** The code says the pair "resurrects the
   erased records" through query-time dedup (the `listing_gate` comment;
   `formal/tla/lifecycle/README.md`). Dedup may collapse the duplicate, so
@@ -1133,12 +1140,27 @@ The order is this amendment, then gap 1, then gap 2. Gap 3's optional
 control goes last. Gap 4 is outside this plan. Each mutant's `.tsv` line
 lands with its mutant.
 
+Decision 7's overshoot band, about one hour above the cap, came from the
+two runs of 2026-11-16. Later runs overshoot more. Five cap-12 runs billed
+14.6 to 15.2 compute hours, 2.6 to 3.2 above the cap:
+a24b9bef81cfd009d7867accab47792d-67-29 (15.2, 2026-11-21), fe4abcfa6d7f5a4429d801c8da9439e2-67-29 (15.2,
+2026-11-24), c831d4475aed3939ff82a646d64360b1-67-29 (14.7),
+78b9b1312235fb7bf7bfac335e1c393a-67-29 (15.0) and
+ec3149f084963ca8008d5e3b7723e2a1-67-29 (14.6, all three 2026-11-28). The
+cap-24 run 8532623cd79865a4ac4040da2315c709-67-29 billed 27.2 on
+2026-11-28, 3.2 above. At that rate decision 7's 15-hour rerun reserve and
+its "about 29 overshoot" understate the epic's cost. This amendment does not
+re-derive decision 7's whole-epic row, which already leaves the twentieth to
+twenty-second mutant runs unpriced. It prices each of its own runs at the
+worst measured cap-12 bill, 15.2, and against the free pool the latest run
+result reports.
+
 | Item | Compute hours | Status | Basis |
 |---|---|---|---|
-| Gap 1 run | 15.2 | the owner's go, given here | measured 2026-11-21 and 2026-11-24: cap-12 runs a24b9bef81cfd009d7867accab47792d-67-29 and fe4abcfa6d7f5a4429d801c8da9439e2-67-29 each billed 15.2 |
+| Gap 1 run | 15.2 | the owner's go, given here | measured 2026-11-21 and 2026-11-24: cap-12 runs a24b9bef81cfd009d7867accab47792d-67-29 and fe4abcfa6d7f5a4429d801c8da9439e2-67-29 each billed 15.2, the worst of the five cap-12 runs above |
 | Gap 2 run | 15.2 | a go only once the over-count property is false in the local loop | as above |
 | One rerun reserve | 15.2 | any further rerun needs a new go | as above |
-| Ceiling | 45.6 | leaves about 147 of the 192.9 free | 192.9 free after run ec3149f0, measured 2026-11-28 (issue comment 7245174565) |
+| Ceiling | 45.6 | leaves about 147 of the 192.9 free | 192.9 free after run ec3149f084963ca8008d5e3b7723e2a1-67-29, measured 2026-11-28 (issue comment 7245174565) |
 
 A run whose named property passes is not rerun blind. Owner decision
 (delegated), 2026-11-29 (#4326).
