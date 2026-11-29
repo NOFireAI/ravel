@@ -1081,20 +1081,26 @@ other situations "The forced races" put the servers in. The
 unwritten-part mutant needs no forced race: every server fold that builds
 a new snapshot part skips its PUT, and the driver's audit of the HEAD that
 fold publishes lists the store and finds the part missing. Once HEAD names a
-missing part, the sweep paths go unreached: in the local mutant run the
-servers logged the part as not found and re-read HEAD, and no server sweep
-deleted a superseded input. So under this mutant
-four owned assertions are expected unreached, and a run that misses them is
+missing part, the sweep paths may go unreached. A server fold that finds the
+previous part unreadable rebuilds from the commit layout, so HEAD keeps
+moving and a sweep can still run between folds, but not in every timeline.
+Under this mutant, a run that misses any of these four owned assertions is
 not a finding:
+
 - the always `catalog: a sweep never deletes an object the current HEAD
-  names` is never hit;
+  names`;
 - the required `catalog: sweep deleted a superseded compaction input`,
   `catalog: a token read ran after its input commit record was swept` and
-  `commit: a commit token's stale-answer evidence read evaluated` never
-  hold.
-The mutant's local run reports these as other gates that failed and still
-passes on its named property (measured at the PR head: "4 other gate(s)
-failed in this mutant run").
+  `commit: a commit token's stale-answer evidence read evaluated`.
+
+A false evaluation of the always is still a finding. The evidence so far:
+
+- the local mutant run at the #4744 head reached none of the four, and
+  reported them as "4 other gate(s) failed in this mutant run";
+- the local mutant run at d7d6098a4 reached all four;
+- the Antithesis mutant run `5867ff6225aca332e3747171ab12504b-67-29` at
+  d7d6098a4 reached all four (the always 14 true and 0 false; the required
+  rows 19, 12 and 23 true), with the named property 84 false.
 
 `MUTANTS=1 scripts/build.sh` builds the mutant images:
 `ravel-antithesis-server:catalog-maintenance-mutants`, whose ravel-server is
