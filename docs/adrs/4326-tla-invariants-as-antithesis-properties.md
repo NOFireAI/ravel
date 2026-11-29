@@ -428,7 +428,8 @@ stays.
 Decision 7 prices 19 mutant runs. With this correction there are 20, and the
 twentieth run (a 12-hour cap and about one hour of overshoot) is not in the
 plan of about 452 hours. It comes out of the rerun reserve or needs the
-owner's go, as a rerun beyond the reserve does.
+owner's go, as a rerun beyond the reserve does. The gap-mutants amendment
+below records the later 1200-hour ceiling and the measured overshoot.
 
 ## Amendment (2026-11-18): per-workload expected set (#4336)
 
@@ -1039,7 +1040,7 @@ after the third-kind amendment landed.
 
 ## Amendment (2026-11-29): mutants for the four gaps (#4326)
 
-<!-- amendment-applies: sections="Context|3. Mutant controls|7. Budget|Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)|Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)" pointer="gap-mutants amendment" -->
+<!-- amendment-applies: sections="Context|3. Mutant controls|7. Budget|Amendment (2026-11-17): #4335 catalog mutants and the sweep site|Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)|Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)" pointer="gap-mutants amendment" -->
 
 This is the gap-mutants amendment. It decides what happens to each of the
 four gaps the third-kind amendment and the memo-overstamp correction list:
@@ -1087,9 +1088,9 @@ The mutant `lifecycle/compaction-ignores-rewrite` goes in `listing_gate` in
 `listing_gate` serves both the plan and the re-list before publish. Two
 risks decide whether it earns a run.
 
-- **It may be silent.** `listing_gate` checks `AlreadyCompacted` first, and
-  the server tick compacts before its erasure pass, so a sealed bucket is
-  normally compacted before it is rewritten. The mutant then changes nothing
+- **It may be silent.** `listing_gate` checks `AlreadyCompacted` before the
+  `RewritePresent` refusal, and the server tick compacts before its erasure
+  pass, so a sealed bucket is normally compacted before it is rewritten. The mutant then changes nothing
   unless a rewrite lands on the raw level-0 inputs first. Expect a forced
   action: a `ravel-cli` erasure rewrite ahead of the server's compaction,
   which is a concurrent `ravel-cli` maintenance run, a step the
@@ -1157,23 +1158,25 @@ run of either cap. At that rate decision 7's 15-hour rerun reserve and its
 "about 29 overshoot" understate the epic's cost.
 
 Decision 7's whole-epic row plans to a budget of about 490 compute hours,
-"about 452 of about 452 remaining". That budget no longer applies. On
-2026-11-16 the owner raised the ceiling for all Antithesis work, this epic
-included, to 1200 compute hours, and the status comments on #4326 count
-against it (issue comment 6994220571: "about 235 of 1200 hours"). The 192.9
-below is that 1200-hour ledger drawn down: 1007.1 hours were billed by
-2026-11-28 (issue comment 7245174565). The epic has already used more than
-decision 7's 452, and its whole-epic row is not re-derived here. It also
-leaves the twentieth to twenty-second mutant runs unpriced. This amendment
-prices each of its own runs at the worst measured cap-12 bill, 15.2, and
-fits them inside the 192.9 that remain.
+"about 452 of about 452 remaining". On 2026-11-16 the owner raised the
+ceiling for all Antithesis work, this epic included, to 1200 compute hours.
+The status comments on #4326 count every Antithesis run against it, not
+only this epic's (issue comment 6994220571: "about 235 of 1200 hours"). The
+192.9 below is that shared ledger drawn down: 1007.1 hours were billed by
+2026-11-28 (issue comment 7245174565). This amendment does not split those
+hours between this epic and other work, so it makes no claim about what is
+left of decision 7's 452, and it does not re-derive the whole-epic row,
+which also leaves the twentieth to twenty-second mutant runs unpriced. It
+prices each of its own runs at the worst measured cap-12 bill, 15.2. The
+45.6 is a plan against a pool that other Antithesis work also draws on, so
+the free hours are checked again before each run starts.
 
 | Item | Compute hours | Status | Basis |
 |---|---|---|---|
 | Gap 1 run | 15.2 | the owner's go, given here | measured 2026-11-21 and 2026-11-24: cap-12 runs a24b9bef81cfd009d7867accab47792d-67-29 and fe4abcfa6d7f5a4429d801c8da9439e2-67-29 each billed 15.2, the worst of the five cap-12 runs above |
 | Gap 2 run | 15.2 | a go only once the over-count property is false in the local loop | as above |
 | One rerun reserve | 15.2 | any further rerun needs a new go | as above |
-| Ceiling | 45.6 | leaves about 147 of the 192.9 free in the owner's 1200-hour ceiling | 192.9 free after run ec3149f084963ca8008d5e3b7723e2a1-67-29, measured 2026-11-28 (issue comment 7245174565) |
+| Ceiling | 45.6 | would leave about 147 of the 192.9 free in the shared 1200-hour ceiling on 2026-11-28 | 192.9 free after run ec3149f084963ca8008d5e3b7723e2a1-67-29, measured 2026-11-28 (issue comment 7245174565) |
 
 A run whose named property passes is not rerun blind. Owner decision
 (delegated), 2026-11-29 (#4326).
