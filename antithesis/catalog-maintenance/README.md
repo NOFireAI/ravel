@@ -1006,8 +1006,9 @@ dropped. The control port takes at most 8 connections and answers one more
 
 ## Mutants
 
-ADR-4326 decision 3 (as amended by #4335 and by the late-fence mutant
-amendment) gives the catalog area six mutants. Each is an `inv_mutant!("catalog/<stem>")` switch in ravel-server's
+ADR-4326 decision 3 (as amended by #4335, by the late-fence mutant
+amendment and by the gap-mutants amendment) gives the catalog area seven
+mutants. Each is an `inv_mutant!("catalog/<stem>")` switch in ravel-server's
 library code, compiled in only by the `antithesis-mutants` cargo feature and
 selected at start by `RAVEL_ANTITHESIS_MUTANT`; a name ravel-server does not
 register makes it refuse to start. `formal/tla/catalog/antithesis-mutants.tsv`
@@ -1022,6 +1023,7 @@ there.
 | `catalog/compaction-loser-overwrites` | a publisher that loses the record's create-only PUT writes its own payload over the winner's | `catalog: a published compaction record is never replaced` | `crates/ravel-maintain/src/publish.rs` |
 | `catalog/compaction-swaps-record` | compaction moves its last input identity to a writer id no writer is issued, before building the parts | `catalog: compaction preserves the acked multiset` | the driver (`driver/src/main.rs`) |
 | `catalog/plan-takes-late-record` | a plan takes every listed commit record, late ones included, while the listing still classifies which are late | `catalog: a server's compaction record names no late commit record` and `maintain: a published record names no late commit record`, both | the driver (`driver/src/late.rs`), `crates/ravel-maintain/src/late_commit.rs` |
+| `catalog/head-names-unwritten-part` | a fold skips its snapshot part PUT and still names the part in the HEAD it publishes | `catalog: every object HEAD names exists` | the driver (`driver/src/main.rs`) |
 
 The workload's scripts also select the mutants of two more areas (ADR-4326
 decision 3), over the same `-mutants` images. `scripts/mutant-tsv.sh` lists the
@@ -1031,7 +1033,7 @@ whose column 2 starts with `<area>/` (a `none:` line names no mutant):
 
 | Area | Mutants |
 |---|---|
-| `catalog` | the six above |
+| `catalog` | the seven above |
 | `resharding` | `resharding/no-writer-fence`, `resharding/token-validated-against-count` |
 | `maintenance` | `maintenance/mo-diverge-overwrites-record`, `maintenance/mo-missing-part-reports-converged` |
 
@@ -1075,7 +1077,10 @@ needs a server sweep past the protection horizon while HEAD does not decode;
 the driver's `corrupt_head` rule landing before a scheduled sweep after the
 sweep jumps ("The sweep jumps") rarely gets there, so the unreadable-HEAD
 sweep forces it. The lost-CAS, record-overwrite and sweep mutants need the
-other situations "The forced races" put the servers in.
+other situations "The forced races" put the servers in. The
+unwritten-part mutant needs no forced race: every server fold that builds
+a new snapshot part skips its PUT, and the driver's audit of the HEAD that
+fold publishes lists the store and finds the part missing.
 
 `MUTANTS=1 scripts/build.sh` builds the mutant images:
 `ravel-antithesis-server:catalog-maintenance-mutants`, whose ravel-server is
@@ -1085,7 +1090,7 @@ built with `--features sql,antithesis,antithesis-mutants` (the Dockerfile's
 carry the `org.ravel.antithesis.ref` label, and the server image also
 `org.ravel.antithesis.features`. Besides the instrumentation check, the build
 checks that the server binary registers every mutant name of the three areas
-and refuses unless the per-area counts are exactly catalog 6, resharding 2 and
+and refuses unless the per-area counts are exactly catalog 7, resharding 2 and
 maintenance 2, the mutants ADR-4326 decision 3 ships. Those counts are
 `EXPECTED_MUTANTS` in `scripts/mutant-tsv.sh`, beside the area list, and every
 script that reads the names (the build check, `mutant-config.sh`, and so
@@ -1100,9 +1105,9 @@ copy of `config/` where every workload image names its `-mutants` tag and the
 ravel-server environment's `RAVEL_ANTITHESIS_MUTANT: ""` names the mutant.
 It refuses, and so both scripts refuse:
 
-- a name that is not one of the ten mutants the three areas' `.tsv` files
+- a name that is not one of the eleven mutants the three areas' `.tsv` files
   list, including a `none:` stem and a name of another area such as
-  `lifecycle/` or `commit/` (the message lists the ten);
+  `lifecycle/` or `commit/` (the message lists the eleven);
 - a copy whose rewrite did not move every image line and set exactly one
   selector.
 
@@ -1314,12 +1319,13 @@ machine:
 # build host (x86_64, Docker)
 antithesis/catalog-maintenance/scripts/build.sh
 MUTANTS=1 antithesis/catalog-maintenance/scripts/build.sh
-# ok ravel-antithesis-server:catalog-maintenance-mutants: /symbols/ravel-server registers the 10 mutants (catalog 6, resharding 2, maintenance 2)
+# ok ravel-antithesis-server:catalog-maintenance-mutants: /symbols/ravel-server registers the 11 mutants (catalog 7, resharding 2, maintenance 2)
 
 antithesis/catalog-maintenance/scripts/local-run.sh out/plain
 # OK: no always-type assertion violated or unhit, ...
 for m in lost-cas-proceeds sweep-superseded-no-head-gate corrupt-head-ignores-delete-gate \
-    compaction-loser-overwrites compaction-swaps-record plan-takes-late-record; do
+    compaction-loser-overwrites compaction-swaps-record plan-takes-late-record \
+    head-names-unwritten-part; do
   RAVEL_ANTITHESIS_MUTANT=catalog/$m antithesis/catalog-maintenance/scripts/local-run.sh out/$m
 done
 # mutant OK: catalog/<stem> violated "<its property>"   (once per mutant;

@@ -10,7 +10,7 @@ fold-includes-tombstoned-entries	none: TombstonedBucketContributesNothing is out
 fold-names-entry-above-watermark	none: SnapshotEntriesBelowWatermark is out of the catalog scope of ADR-4326 decision 2; crate tests own the watermark bound
 frontier-reconcile-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); retention-frontier reconcile is out of the catalog scope of decision 2
 head-corruption-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); carried by the reachable "catalog: delete pass refused on an unreadable HEAD"
-head-names-unwritten-part	none: a gap, tracked on #4326 (ADR-4326, the third-kind amendment): the switch is in scope, the folds of the catalog-maintenance workload reach it, and its row's driver: cell, the store audit's "catalog: every object HEAD names exists", would see it, but no mutant carries it yet; crates/ravel-catalog/src/fold.rs::first_fold_rebuilds_from_commit_layout_and_second_call_is_idempotent is the row's crate test
+head-names-unwritten-part	catalog/head-names-unwritten-part	catalog: every object HEAD names exists
 late-record-left-out-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); the catalog-maintenance late-records race reaches it as "catalog: a server planned a bucket holding a late commit record"
 lost-cas-proceeds	catalog/lost-cas-proceeds	catalog: a fold reports as folded only a HEAD the store holds
 metrics-dedup-dropped	none: SignalDedupContract is out of scope (ADR-4326 decision 2); differential tests own it

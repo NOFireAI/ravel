@@ -25,4 +25,7 @@ The correct protocol publishes the content-addressed part first
 (`crates/ravel-catalog/src/fold.rs::part_object_key`) and only then CAS-swaps
 HEAD, so a reader that follows HEAD always finds the object. Dropping the
 ordering is exactly the dangling-HEAD bug the invariant forbids, and the model
-falsifies it precisely because the ordering is otherwise enforced.
+falsifies it precisely because the ordering is otherwise enforced. It is the
+model side of the Antithesis mutant `catalog/head-names-unwritten-part`
+(ADR-4326, the gap-mutants amendment), which skips the fold's part PUT in
+`crates/ravel-catalog/src/fold.rs` and still names the part in HEAD.

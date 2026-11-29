@@ -491,6 +491,7 @@ pub mod mutant {
         "catalog/sweep-superseded-no-head-gate",
         "catalog/corrupt-head-ignores-delete-gate",
         "catalog/plan-takes-late-record",
+        "catalog/head-names-unwritten-part",
         "lifecycle/refresh-failure-is-no-hold",
         "lifecycle/delete-before-horizon",
         "lifecycle/rewrite-keeps-erased-records",

@@ -6409,29 +6409,33 @@ impl Catalog {
                     }
                 };
 
-                let put_result = self
-                    .store()
-                    .put(
-                        &part_key,
-                        Bytes::from(part_bytes),
-                        PutOptions::create_if_absent()
-                            .with_checksum(UploadChecksum::Crc32c(part_crc)),
-                    )
-                    .await;
-                // Counted unconditionally, before matching the outcome: this
-                // is a request-issued counter, not a request-succeeded one
-                // (#1598).
-                counters.put_requests += 1;
-                if span_index != tail_index {
-                    counters.sealed_part_puts += 1;
-                }
-                match put_result {
-                    Ok(_) => {}
-                    // Content-addressed key: bytes are identical by
-                    // construction, so a losing folder's part is as good as
-                    // its own (mirrors `publish::put_data_object`).
-                    Err(StoreError::AlreadyExists) => {}
-                    Err(e) => return Err(CatalogError::Store(e)),
+                // The mutant skips the PUT and still names the part in HEAD
+                // below: the model's `HeadNamesUnwrittenPart`.
+                if !ravel_invariant::inv_mutant!("catalog/head-names-unwritten-part") {
+                    let put_result = self
+                        .store()
+                        .put(
+                            &part_key,
+                            Bytes::from(part_bytes),
+                            PutOptions::create_if_absent()
+                                .with_checksum(UploadChecksum::Crc32c(part_crc)),
+                        )
+                        .await;
+                    // Counted unconditionally, before matching the outcome:
+                    // this is a request-issued counter, not a
+                    // request-succeeded one (#1598).
+                    counters.put_requests += 1;
+                    if span_index != tail_index {
+                        counters.sealed_part_puts += 1;
+                    }
+                    match put_result {
+                        Ok(_) => {}
+                        // Content-addressed key: bytes are identical by
+                        // construction, so a losing folder's part is as good
+                        // as its own (mirrors `publish::put_data_object`).
+                        Err(StoreError::AlreadyExists) => {}
+                        Err(e) => return Err(CatalogError::Store(e)),
+                    }
                 }
                 total_part_bytes += part_bytes_len;
                 part_hashes.push(*part_hash.as_bytes());
@@ -14119,6 +14123,38 @@ pub(crate) mod tests {
         assert_eq!(lost.watermark_hour, Some(10));
         assert_ne!(lost.head_digest, won.head_digest);
         assert_eq!(read_head(store.inner()).await.watermark_hour, 11);
+    }
+
+    /// Under the mutant a fold publishes a HEAD whose part it never wrote,
+    /// the state the store audit's "catalog: every object HEAD names exists"
+    /// reports.
+    #[tokio::test]
+    async fn mutant_head_names_unwritten_part_publishes_a_head_naming_an_absent_part() {
+        if !capturing() {
+            return;
+        }
+        let Some(_mutant) = scoped_mutant("catalog/head-names-unwritten-part") else {
+            return;
+        };
+        let store = Arc::new(MemoryStore::new());
+        let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+        let now = now_at_seal(10);
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 10, now - NS_PER_HOUR).await;
+        let report = catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now, &[], None)
+            .await
+            .expect("the mutant fold publishes HEAD");
+        assert!(!report.no_op, "{report:?}");
+        assert_eq!(report.watermark_hour, Some(10));
+
+        let head = read_head(store.as_ref()).await;
+        assert_eq!(head.parts.len(), 1, "{:?}", head.parts);
+        let got = store.get(&head.parts[0].key, GetRange::Full).await;
+        assert!(
+            matches!(got, Err(StoreError::NotFound)),
+            "HEAD names {} and the store holds no object there: {got:?}",
+            head.parts[0].key
+        );
     }
 
     #[tokio::test]
