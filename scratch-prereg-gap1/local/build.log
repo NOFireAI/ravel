@@ -1,0 +1,16 @@
+HEAD d7d6098a49f1a13623ea343cd3cde2330f34f4ab dirty=0
+=== before 2026-11-29T15:38:39Z
+IMAGE ravel-antithesis-server:catalog-maintenance sha256:2e496c69c696f665f00c5ac05f77e5e6ada203fda1f63b94b2fe9ca63d16f29e 902cb10a17cbbd63c6cacce1399f9bfb9bf47a71 sql,antithesis
+IMAGE ravel-antithesis-driver:catalog-maintenance sha256:5e4e2b09cbcb8ab27b93d8ac17fc7dcfe589285fb32e54f5181e8d301a5ff2d2 902cb10a17cbbd63c6cacce1399f9bfb9bf47a71 <no value>
+IMAGE ravel-antithesis-server:catalog-maintenance-mutants sha256:185245a7c448035f99a13eccfd0be8a24aa41410c8ba5df15fa3c43b992ddeef 6b362218e33decc01c73f22ef6c4483dad6b58e7 sql,antithesis,antithesis-mutants
+IMAGE ravel-antithesis-driver:catalog-maintenance-mutants sha256:e140dc26413f1ffc7ae95b181c9872d7d56d3b8c7135a7ac7f58b7b4d791c4fb 6b362218e33decc01c73f22ef6c4483dad6b58e7 <no value>
+=== plain start 2026-11-29T15:38:39Z
+=== plain end 2026-11-29T15:52:38Z rc=0
+=== mutants start 2026-11-29T15:52:38Z
+=== mutants end 2026-11-29T16:03:46Z rc=0
+IMAGE ravel-antithesis-server:catalog-maintenance sha256:fb7f4ada9e6b5520dbff732a732fb58a5ac7f0f9e9034a8b0f01b51ce371d2ed d7d6098a49f1a13623ea343cd3cde2330f34f4ab sql,antithesis
+IMAGE ravel-antithesis-driver:catalog-maintenance sha256:921fca6d8a53d3d3083b090bef1178f57119811b81afad80553c2faf1221a24d d7d6098a49f1a13623ea343cd3cde2330f34f4ab <no value>
+IMAGE ravel-antithesis-server:catalog-maintenance-mutants sha256:b5bf01876e14701511e92375d610e51f14d5a1142f38b613e01b07812b151419 d7d6098a49f1a13623ea343cd3cde2330f34f4ab sql,antithesis,antithesis-mutants
+IMAGE ravel-antithesis-driver:catalog-maintenance-mutants sha256:7241a80f0648e06677453ff355df48e5d0dc81653f93ea3df54b6dfe82e88f0f d7d6098a49f1a13623ea343cd3cde2330f34f4ab <no value>
+/dev/root       968G  716G  253G  74% /
+BUILD-DONE rc=0
