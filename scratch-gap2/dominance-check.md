@@ -1,0 +1,27 @@
+ANSWER: not masked on query resolution, and so on every reader that shares `erasure_dominance`, once the compaction's inputs are more than the rewrite's. When the inputs are the same, which is the only case the default fence allows, it is masked on every path. All references are origin/main.
+
+**Why coverage decides it.** Dominance drops a v1 compaction record only when one live rewrite covers all of its inputs (`catalog.rs:6578`). A record that only shares inputs is a "conflict" (`6588`). It is logged at WARN and left to the selector, so it gets served. Both passes plan from `planning_commit_keys` (`read.rs:112`, `compact.rs:708`, `erasure_rewrite.rs:717`). With `--late-commit-fence on`, the default (`services/ravel-server/src/config.rs:2042`), the on-time set is fixed once the cutoff passes, so the mutant's inputs equal the rewrite's. With `--late-commit-fence off`, which is still a shipped flag (and the library default, `crates/ravel-maintain/src/config.rs:2671`), an L0 that arrives late, after the rewrite listed, makes the mutant's inputs the rewrite's set plus that L0. That record is a conflict and is not dropped.
+
+**Per path, for the covered record and then the uncovered one:**
+
+1. **Query resolution** (`process_bucket`): `catalog.rs:4029` computes dominance, `4063-4066` skips dominated records, and `4089` serves the rewrite's parts. The covered record is dropped. The uncovered record is mis-served: its parts and the rewrite's parts are both served. For logs and spans, every row the rewrite kept comes back twice. The erased rows return in the compaction's parts, hidden only while the `.dreq` stays pending.
+2. **Token reads:** `probe_min_token` and `token_input_replacement` (`catalog.rs:4954`) serve the live rewrite's parts for an identity the rewrite names. The fallback skips records marked non-authoritative (`5610-5622`, `5140`). Covered: dropped. Uncovered: the same mis-serve as resolution.
+3. **Folds:** `fold.rs:8006` runs dominance and `8043-8046` skips dominated records. Covered: dropped. Uncovered: mis-served. If the hour was folded before the compaction landed, the fold does not re-run (fold2 was a no-op in the capture run).
+4. **Flight SQL and other listers:** SQL resolves through `executor.rs:3288` (`resolve_pinned`). I saw it calls `resolve_pinned` but did not trace that into `Catalog::resolve`. The distributed path uses `resolve_snapshot_with_retry`. No reader lists commit records on its own. `ravel-cli maintain status` (`services/ravel-cli/src/maintain.rs:2126`) counts every compaction record with no dominance step, so its counts are wrong, but it serves no data. Scrub, `migrate` and `select_live_record` (`erasure_rewrite.rs:622`) all apply dominance.
+5. **Sweeps and `.done`:** the sweep runs dominance (`sweep.rs:2445`). A covered record joins its rewrite's group and is deleted before the chain records (`join_version_1`, `2567`; phase C order, `1881-1892`). So no wrong delete, and no on-time L0 is left behind to compact. The completion gate puts dominated records in `losing_records`. An uncovered record stays live and its parts block the `.done` (`erasure_rewrite.rs:3271`, `bucket_serves_subject`). No wrong `.done` in either case.
+
+**Does the duplicate or the erased record reach a reader?** For the covered pair, no. For the uncovered pair with the fence off, yes on paths 1 to 3: duplicate rows for logs and spans, and the erased rows are back in the compaction's parts. When an absent predecessor cuts a rewrite's chain, its effective inputs shrink. The sweep notes the conflict cannot then be detected (`sweep.rs`, the `served_compaction` check).
+
+**The RewritePresent refusal is still needed:**
+- It is the only guard when the inputs are not covered: fence off, or a late L0.
+- Release v0.34 has no coverage dominance; it arrived in c6855a602, first tagged v0.35.0. A v0.34 reader during a rolling upgrade serves both record sets.
+- Cost: a full merge, extra parts, an extra record GET on every resolve, a WARN, and the `dominated_compaction_records_total` counter going up.
+- `migrate_listing_gate` and the re-encode keep the same refusal.
+
+The mutant leaves the pre-publish re-list alone: a rewrite landing mid-run still ends as `Abandoned`.
+
+**Stale-doc claims.** The local-loop report and the three commit bodies on the branch say nothing about stale docs, so I checked the four places on main myself:
+- **Flip note, `overlapping_compaction_records.rs:547-551`:** stale. It says the result would be "the union of both record sets", but with the return removed, resolution serves only the rewrite's part. The test now fails only at its `RewritePresent` assertion. It also names `compact_bucket_scoped`, but the return now lives in `listing_gate` (`compact.rs:1071`).
+- **`formal/tla/lifecycle/README.md:94-100`:** accurate about the model (TLA has no dominance step) and about the store, where only the refusal stops the pair existing. "A snapshot naming both" is stale as a statement about Rust readers, except in the uncovered case.
+- **`listing_gate` comment:** true only for the uncovered case.
+- **Traceability row 41:** main's "would show as a record read twice" is stale for the covered pair. The branch's edit makes the driver's over-count property this row's measure, but with the fence on (the server default) that property cannot go false. It could only fail under fence off. The row's symbol path still points at `compact_bucket_scoped`.
