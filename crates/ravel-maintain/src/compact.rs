@@ -690,6 +690,18 @@ async fn compact_bucket_scoped(
 
     let mut listing =
         list_bucket_with_ledger(store, bucket, config.request_ledger.as_ref()).await?;
+    if listing.tombstone_key.is_none()
+        && listing.compaction_record_keys.is_empty()
+        && !listing.rewrite_record_keys.is_empty()
+    {
+        tracing::warn!(
+            rewrite_record_keys = ?listing.rewrite_record_keys,
+            commit_keys = listing.commit_keys.len(),
+            late_commit_keys = listing.late_commit_keys.len(),
+            gate = ?listing_gate(&listing),
+            "gap2-diag: compaction plan listing holds a rewrite record"
+        );
+    }
     if let Some(refused) = listing_gate(&listing) {
         return Ok((ClaimedCompaction::Ran(refused), None));
     }
@@ -1118,7 +1130,7 @@ async fn run_pipeline<C: SegmentCodec>(
     )
     .await?;
 
-    Ok(match fenced {
+    let result = match fenced {
         FencedRewrite::Ran(outcome) => CompactionOutcome::Compacted {
             parts: outcome.parts,
             publish: outcome.publish,
@@ -1132,7 +1144,16 @@ async fn run_pipeline<C: SegmentCodec>(
                 publish: PublishOutcome::Abandoned,
             })
         }
-    })
+    };
+    if !planned.rewrite_record_keys.is_empty() {
+        tracing::warn!(
+            rewrite_record_keys = ?planned.rewrite_record_keys,
+            commit_keys = planned.commit_keys.len(),
+            outcome = ?result,
+            "gap2-diag: compaction over a rewritten bucket finished"
+        );
+    }
+    Ok(result)
 }
 
 // Re-export the input-listing type so callers (and tests) can inspect a

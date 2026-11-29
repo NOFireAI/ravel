@@ -6452,6 +6452,20 @@ fn note_erasure_dominance(outcome: &ErasureDominance<'_>, bucket_prefix: &str) {
     DOMINATED_VERSION_1_RECORDS.fetch_add(outcome.version_1.len() as u64, Ordering::Relaxed);
     let conflicting: HashSet<&str> = outcome.conflicts.iter().map(|(key, _)| *key).collect();
     ERASURE_OVERLAP_CONFLICTS.fetch_add(conflicting.len() as u64, Ordering::Relaxed);
+    if !outcome.version_1.is_empty() {
+        let mut logged = CONFLICTS_LOGGED.lock();
+        let logged = logged.get_or_insert_with(HashSet::new);
+        for (compaction_key, rewrite_key) in &outcome.version_1 {
+            if logged.insert((format!("gap2-diag:{compaction_key}"), rewrite_key.clone())) {
+                tracing::warn!(
+                    bucket = %bucket_prefix,
+                    compaction_record_key = %compaction_key,
+                    rewrite_record_key = %rewrite_key,
+                    "gap2-diag: a version 1 compaction record is dominated by a live rewrite"
+                );
+            }
+        }
+    }
     if outcome.conflicts.is_empty() {
         return;
     }

@@ -756,3 +756,105 @@ async fn the_maintenance_tick_leaves_a_rewritten_bucket_uncompacted() {
         "the tick memoizes the refusal as terminal"
     );
 }
+
+#[tokio::test]
+async fn gap2_diag_mutant_compaction_beside_a_rewrite() {
+    let Some(_mutant) =
+        ravel_invariant::test_support::scoped_mutant("lifecycle/compaction-ignores-rewrite")
+            .expect("registered")
+    else {
+        eprintln!("gap2-diag: no mutant compiled in");
+        return;
+    };
+    let store = Arc::new(MemoryStore::new());
+    let b = logs_bucket();
+    let base = hour_ns();
+    let request_id = Uuid::from_u128(0x0E46);
+    let a_writer = Uuid::from_u128(0xC1);
+    let b_writer = Uuid::from_u128(0xC2);
+    seed_rlog_input(
+        store.as_ref(),
+        a_writer,
+        1,
+        1,
+        &[log_record(1, base + 1_000, "a")],
+    )
+    .await;
+    seed_rlog_input(
+        store.as_ref(),
+        b_writer,
+        1,
+        2,
+        &[log_record(1, base + 2_000, "b")],
+    )
+    .await;
+    let rewrite_key = put_rewrite_record(
+        store.as_ref(),
+        &b,
+        vec![
+            input_identity(a_writer, 1, 1),
+            input_identity(b_writer, 1, 2),
+        ],
+        "",
+        vec![part(0x77, base + 1_000, base + 2_000)],
+        &[request_id],
+        base + 3_000,
+    )
+    .await;
+    let rewrite: RewriteRecord =
+        RewriteRecord::decode(get_full(store.as_ref(), &rewrite_key).await.as_ref())
+            .expect("decode rewrite record");
+    let rewrite_part_keys: BTreeSet<String> = rewrite
+        .parts
+        .iter()
+        .map(|p| keys::reconstruct_rewrite_part_key(&rewrite, p).expect("rewrite part key"))
+        .collect();
+    let clock = FixedClock::new(sealed_now_ns());
+    let outcome = compact_bucket(store.as_ref(), &clock, &cfg(), &b)
+        .await
+        .expect("compact");
+    eprintln!("gap2-diag: outcome {outcome:?}");
+    let listing = list_bucket(store.as_ref(), &b).await.expect("list");
+    eprintln!(
+        "gap2-diag: compaction records {:?} rewrite records {:?}",
+        listing.compaction_record_keys, listing.rewrite_record_keys
+    );
+    let dyn_store: Arc<dyn ObjectStoreBackend> = store.clone();
+    let catalog = ravel_catalog::Catalog::new(
+        dyn_store,
+        ravel_catalog::CatalogConfig {
+            shard_count: SHARD + 1,
+            ..Default::default()
+        },
+    )
+    .expect("catalog");
+    let snapshot = catalog
+        .resolve(
+            &b.tenant_hash,
+            Signal::Logs,
+            TimeRange {
+                start_ns: base,
+                end_ns: base + NS_PER_HOUR,
+            },
+            &[],
+            clock.now_ns(),
+        )
+        .await
+        .expect("resolve");
+    let served: BTreeSet<String> = snapshot
+        .segments
+        .iter()
+        .map(|s| s.data_object_key.clone())
+        .collect();
+    eprintln!("gap2-diag: served {served:?}");
+    eprintln!("gap2-diag: rewrite parts {rewrite_part_keys:?}");
+    eprintln!(
+        "gap2-diag: dominated total {} conflicts total {}",
+        ravel_catalog::dominated_compaction_records_total(),
+        ravel_catalog::erasure_overlap_conflicts_total()
+    );
+    eprintln!(
+        "gap2-diag: served equals the rewrite parts: {}",
+        served == rewrite_part_keys
+    );
+}
