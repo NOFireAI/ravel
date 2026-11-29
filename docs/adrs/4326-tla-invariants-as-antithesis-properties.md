@@ -996,8 +996,9 @@ The sequence, traced from the code at 9a91d902a and not yet seen in a run:
 
 1. A drawn nudge moves the clocks forward by less than 900 s. Not every
    nudge is that small: `fold_race_nudge_s` in
-   `antithesis/catalog-maintenance/driver/src/clock.rs` ranges from 10 s to
-   about 3450 s, and `seal_nudge_s` can be larger. A fold-race nudge can be
+   `antithesis/catalog-maintenance/driver/src/clock.rs` ranges from about
+   76 s to about 3510 s (0 when a race already starts in its window), and
+   `seal_nudge_s` can be larger. A fold-race nudge can be
    small enough. The bound matters twice. Under 900 s, the lagging worker's
    requests stay inside SigV4's skew limit, so its snapshot PUT in step 3
    succeeds. Under an hour, the seed's `too_future` guard in
