@@ -108,7 +108,7 @@ as it does `format-drill`.
 | Area | Mutants (negative cfg stem); each also runs in Antithesis |
 |---|---|
 | commit | `ack-before-commit`, `commit-before-data`, `mismatched-identity-idempotent` (also pins the identity RNG), `marker-before-all-shards` |
-| catalog | `lost-cas-proceeds`, `compaction-swaps-record`, `sweep-superseded-no-head-gate`, `corrupt-head-ignores-delete-gate`; the #4335 amendment below adds `compaction-loser-overwrites` and names the property each compaction mutant breaks; the late-fence mutant amendment below adds `plan-takes-late-record` |
+| catalog | `lost-cas-proceeds`, `compaction-swaps-record`, `sweep-superseded-no-head-gate`, `corrupt-head-ignores-delete-gate`; the #4335 amendment below adds `compaction-loser-overwrites` and names the property each compaction mutant breaks; the late-fence mutant amendment below adds `plan-takes-late-record`; the gap-mutants amendment below adds `head-names-unwritten-part` |
 | common | `lost-response-not-applied`, `cas-accepts-stale-version`, `list-never-progresses` (bounded page count), in a driver-side broken store, since RustFS cannot be mutated |
 | lifecycle | `refresh-failure-is-no-hold`, `delete-before-horizon`, `rewrite-keeps-erased-records`, `complete-ignores-served-set` (it switches off both completion gates, and the completion-mutant amendment below names the property it breaks) |
 | resharding, maintenance | `mo-diverge-overwrites-record`, `mo-missing-part-reports-converged`, `no-writer-fence`, `token-validated-against-count` |
@@ -192,7 +192,7 @@ says which line names the mutant.
 |---|---|---|---|
 | Clean smoke, per workload config (5) | 12 | completes; every guarantee passes; every new SUT assertion reached | predicted; the 12-hour smoke run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 compute hours over 16 minutes of billable time (`snouty runs usage`), measured 2026-11-16 |
 | Overshoot above the cap, per run | about 1 | billed hours within cap + 1 | measured 2026-11-16: run 4d85276e32085a10291c9eddd59d34b3-67-0 billed 13.0 under a cap of 12, run 5bafcae0c50b1efc354cb19c89294955-67-0 billed 25.0 under a cap of 24 (`snouty runs usage`) |
-| Mutant control in Antithesis, every mutant (19; 20 per the #4335 amendment below; 21 per the late-fence mutant amendment below) | 12 each | named property fails with a counterexample | predicted |
+| Mutant control in Antithesis, every mutant (19; 20 per the #4335 amendment below; 21 per the late-fence mutant amendment below; 22 per the gap-mutants amendment below) | 12 each | named property fails with a counterexample | predicted |
 | Mutant control, local loop, every mutant | 0 | named property false in the SDK's local output | predicted |
 | Long run, per workload config (5) | 24 | no new guarantee failure, or one issue per failure | predicted |
 | Whole epic | caps of 423, plus about 29 overshoot, about 452 of about 452 remaining | 5 smokes (60), 19 mutant runs (228; the twentieth the #4335 amendment below adds is not priced), 5 long runs (120), 15 for reruns; 29 runs at about 1 hour of overshoot each; one smoke and one long run per workload config, not per area | predicted; budget raised by the owner 2026-11-16 from 200 to about 490; 38 compute hours billed before this epic (13.0 and 25.0), measured 2026-11-16 (`snouty runs usage`, runs.md) |
@@ -204,7 +204,8 @@ whole of the raised budget. A further rerun beyond that reserve needs the
 owner's go. The #4335 amendment below brings the mutant count to 20; the
 twentieth mutant's Antithesis run is not priced here. The late-fence mutant
 amendment below adds a twenty-first mutant and records the owner's go for its
-run. "Every new SUT
+run. The gap-mutants amendment below adds a twenty-second, with the owner's go
+for its run and its own budget. "Every new SUT
 assertion reached" counts only the areas a workload owns (see the
 per-workload amendment below).
 
@@ -936,12 +937,14 @@ The 46 `none:` lines on this date, by kind:
 - Third kind, gaps (3; four since the memo-overstamp correction below):
   - catalog `head-names-unwritten-part`: its row's cell is the store audit's
     `driver:` property `catalog: every object HEAD names exists`, and the
-    workload's folds reach the switch. Tracked on #4326.
+    workload's folds reach the switch. Tracked on #4326; the gap-mutants
+    amendment below gives it a mutant.
   - lifecycle `compaction-ignores-rewrite`: its row names the driver
     property that would see two live record sets, `lifecycle: no read
     returns a record more often than it was written`, and the lifecycle-gc
     workload compacts and rewrites the same tenants
-    (`antithesis/lifecycle-gc/README.md`). Tracked on #4326.
+    (`antithesis/lifecycle-gc/README.md`). Tracked on #4326; the
+    gap-mutants amendment below sets the local loop that decides its run.
   - resharding `scan-slack-zero`: decision 2 names
     `EveryAdmittedWriteInScanSet`, no row carries a property for it, and the
     reshard profile's decrease cycles already produce stragglers
@@ -1020,9 +1023,122 @@ The sequence, traced from the code at 9a91d902a and not yet seen in a run:
 Production is not affected: the clamp makes the entry read as older, so the
 bucket is re-verified sooner. The line's `.tsv` reason now names the gap,
 and the Consequences item for the seeded-memo property stands: it has no
-falsification control until the gap's issue lands one. The gaps tracked on
+falsification control until the gap's issue lands one (the gap-mutants
+amendment below accepts this gap with no Antithesis mutant). The gaps tracked on
 #4326 are now `head-names-unwritten-part`, `compaction-ignores-rewrite` and
 `memo-overstamp`; `scan-slack-zero` stays on #4520.
 
 Found by a code reading of the clock nudge and the memo seed path, done
 after the third-kind amendment landed.
+
+## Amendment (2026-11-29): mutants for the four gaps (#4326)
+
+<!-- amendment-applies: sections="3. Mutant controls|7. Budget|Amendment (2026-11-29): a third kind of `none:` reason, and the claim rows' scope (#4552)|Correction (2026-11-29): `memo-overstamp` is a gap, not ground (b) (#4326)" pointer="gap-mutants amendment" -->
+
+This is the gap-mutants amendment. It decides what happens to each of the
+four gaps the third-kind amendment and the memo-overstamp correction list:
+one mutant now, a second only if its local loop shows it can fail its
+property, one gap accepted, and one deferred to #4520. The code was read for
+this decision. Nothing was built or run for it.
+
+### Gap 1: catalog `head-names-unwritten-part`, a mutant now
+
+Decision 3's catalog row gains a seventh mutant,
+`catalog/head-names-unwritten-part`, and decision 7's mutant count goes from
+21 to 22. The 21 are every mutant decision 3 and its amendments ship, in all
+areas: the mutant lines of the six `.tsv` files (commit 4, catalog 6, common
+3, lifecycle 4, maintenance 2, resharding 2). That is the 18 names
+`ravel-invariant` registers and the common area's three, which live in the
+store-contract driver's broken store.
+
+- **Site.** The fold's snapshot part PUT in
+  `crates/ravel-catalog/src/fold.rs`, the `create_if_absent` PUT of
+  `part_key`. Under the mutant the fold skips the PUT and still adds the
+  part's `SnapshotPartRef` to the HEAD it publishes. This is the Rust form of
+  the model's `HeadNamesUnwrittenPart` switch, which waives `partWritten` in
+  the fold's CAS step (`formal/tla/catalog/CatalogMVCC.tla`).
+- **Property.** The store audit's `catalog: every object HEAD names exists`,
+  in `antithesis/catalog-maintenance/driver/src/main.rs`. Two catalog
+  traceability rows carry it, `HeadNamesOnlyCompleteParts` and
+  `SweepablePart`, and no `.tsv` line names it as a property to fail yet. It
+  is the one check that HEAD's references resolve.
+- **Situation.** No forced action. Every fold that builds a new part issues
+  the PUT; only a part whose exact bytes the previous HEAD already names is
+  carried by reference and skips it. The local loop shows this before the run: if the property does
+  not go false there, the mutant blocks and is not widened.
+- **The `.tsv` line** moves from `none:` to the mutant in the pull request
+  that adds the mutant, not in this amendment.
+
+The owner gives the go for its Antithesis run: a mutant run as decision 7
+defines one, cap 12. The bands are pre-registered on #4326 before it starts.
+
+### Gap 2: lifecycle `compaction-ignores-rewrite`, local loop first
+
+The mutant `lifecycle/compaction-ignores-rewrite` goes in `listing_gate` in
+`crates/ravel-maintain/src/compact.rs`, at the `RewritePresent` refusal.
+`listing_gate` serves both the plan and the re-list before publish. Two
+risks decide whether it earns a run.
+
+- **It may be silent.** `listing_gate` checks `AlreadyCompacted` first, and
+  the server tick compacts before its erasure pass, so a sealed bucket is
+  normally compacted before it is rewritten. The mutant then changes nothing
+  unless a rewrite lands on the raw level-0 inputs first. Expect a forced
+  action: a `ravel-cli` erasure rewrite ahead of the server's compaction,
+  which is a concurrent `ravel-cli` maintenance run, a step the
+  forced-situation amendment allows.
+- **It may fail another property.** The code says the pair "resurrects the
+  erased records" through query-time dedup (the `listing_gate` comment;
+  `formal/tla/lifecycle/README.md`). Dedup may collapse the duplicate, so
+  the lifecycle-gc over-count property, `lifecycle: no read returns a record
+  more often than it was written`, could hold while the erasure property
+  fails. Decision 3 makes that a block.
+
+Its local loop has three pre-registered outcomes:
+
+- The over-count property goes false: go to the Antithesis run.
+- Only the erasure property goes false: stop, and amend the row
+  (`formal/tla/lifecycle/traceability.md`, the `AtMostOneLiveRecordSetServed`
+  row) before any run.
+- The forced action needs more than one driver pull request: stop, write a
+  capture-lane test, and admit the line on ground (c).
+
+The over-count property has no control today; no `.tsv` line names it. The
+amendment that adds this mutant takes decision 7's count to 23 and names the
+property its local loop confirmed.
+
+### Gap 3: maintenance `memo-overstamp`, accepted with no Antithesis mutant
+
+The owner accepts this gap. Its situation needs one maintain worker still on
+the old clock offset inside libfaketime's 2 s reread window (the
+memo-overstamp correction). A forced action may only move every clock
+together (the forced-situation amendment), so it cannot force one worker to
+lag. Unforced, it is a race that a 12-hour run may never hit. Production is
+not affected: the clamp makes the entry read as older, and the bucket is
+re-verified sooner. Its `.tsv` line keeps naming the gap and #4326. A
+capture-lane control in `crates/ravel-maintain`, which costs no Antithesis
+hours, is optional and comes last.
+
+### Gap 4: resharding `scan-slack-zero`, deferred to #4520
+
+No property carries `EveryAdmittedWriteInScanSet` yet, so a mutant would
+have nothing to fail. When #4520 ships that property, the mutant goes where
+the slack is used: the `scan_count(.., DEFAULT_SCAN_SLACK_HOURS)` calls in
+`crates/ravel-catalog/src/fold.rs` and `crates/ravel-ingest/src/generation.rs`.
+The constant is `DEFAULT_SCAN_SLACK_HOURS` in
+`crates/ravel-catalog/src/provisioning.rs`. Its run is priced then, not here.
+
+### Order and budget
+
+The order is this amendment, then gap 1, then gap 2. Gap 3's optional
+control goes last. Gap 4 is outside this plan. Each mutant's `.tsv` line
+lands with its mutant.
+
+| Item | Compute hours | Status | Basis |
+|---|---|---|---|
+| Gap 1 run | 15.2 | the owner's go, given here | measured 2026-11-21 and 2026-11-24: cap-12 runs a24b9bef81cfd009d7867accab47792d-67-29 and fe4abcfa6d7f5a4429d801c8da9439e2-67-29 each billed 15.2 |
+| Gap 2 run | 15.2 | a go only once the over-count property is false in the local loop | as above |
+| One rerun reserve | 15.2 | any further rerun needs a new go | as above |
+| Ceiling | 45.6 | leaves about 147 of the 192.9 free | 192.9 free after run ec3149f0, measured 2026-11-28 (issue comment 7245174565) |
+
+A run whose named property passes is not rerun blind. Owner decision
+(delegated), 2026-11-29 (#4326).
