@@ -931,7 +931,7 @@ The 46 `none:` lines on this date, by kind:
 | lifecycle `rewrite-identity-omits-requests` | (a): a pure function of the request ids | `crates/ravel-commit/src/erasure.rs`, `compute_rewrite_input_set_hash_differs_on_request_ids` |
 | maintenance `heartbeat-memo-cas` | (c): `heartbeat_never_cas_is_false_when_the_store_refuses_an_overwrite` shows the heartbeat property false | `crates/ravel-fleet/src/worker_set.rs`, `heartbeat_and_memo_puts_use_overwrite_not_cas`; `crates/ravel-maintain/src/memo_snapshot.rs`, `memo_snapshot_write_uses_overwrite_not_cas` |
 | maintenance `memo-overstamp` | (b): the model's `FutureEntry` step has no Rust transition (the maintenance traceability row) | `crates/ravel-maintain/src/scan.rs`, `future_dated_entry_is_clamped_to_snapshot_time` |
-| resharding `appender-skew-unbounded` | (b): every container reads one shared clock offset (the clock-jump amendment) | `crates/ravel-catalog/src/provisioning.rs`, `nf3_default_scan_slack_hours_includes_clock_skew_term` |
+| resharding `appender-skew-unbounded` | (b): every container reads one shared clock offset, and the driver's reshard and admitted writes run under its write gate, which it holds from before each offset write until the reread interval has passed (the clock-jump amendment) | `crates/ravel-catalog/src/provisioning.rs`, `nf3_default_scan_slack_hours_includes_clock_skew_term` |
 
 - Third kind, gaps (3):
   - catalog `head-names-unwritten-part`: its row's cell is the store audit's
@@ -957,8 +957,11 @@ scope alone.
 Second, Consequences. Two more items have no control that shows they can
 fail:
 
-- The three gaps above. Each is an in-scope switch that a run reaches and a
-  property would see, with no mutant control until its issue lands one.
+- The three gaps above, each with no mutant control until its issue lands
+  one. `head-names-unwritten-part` and `compaction-ignores-rewrite` are
+  switches a run reaches and a shipped property would see.
+  `scan-slack-zero` is the other route: decision 2 names its invariant, and
+  no shipped property carries it yet.
 - `maintenance: a seeded memo entry is never fresher than its snapshot`, the
   SUT property of the maintenance `SeedMemo` row in
   `crates/ravel-maintain/src/scan.rs`, has no falsification control. No
