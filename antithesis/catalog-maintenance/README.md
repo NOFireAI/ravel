@@ -1275,10 +1275,15 @@ The same steps as ingest-durability, from this directory's `scripts/`:
   plus `forced::TAMPER_RACE_S` (842 s) for each of up to six
   divergent-record and missing-part races, 900 s for its fresh compaction
   read, 60 s for each of up to 25 clock moves, 150 s for the wait after the
-  window jump, 960 s for the early multiset check, and 2380 s for a drawn
-  race or sweep still holding the driver's gate when the `eventually` is
-  due. `local-run.sh` holds its own copy of the 842 s, and a driver unit
-  test checks it against the constant.
+  window jump, 960 s for the early multiset check, 8853 s for up to three
+  late-records races in the `eventually` (each 2831 s plus two 60 s clock
+  moves), and 2951 s for a drawn race or sweep still holding the driver's
+  gate when the `eventually` is due. The longest such rule is a drawn
+  late-records race with its two moves; without it the bound would be the
+  2380 s of the other forced races. The reshard-ownership profile adds
+  seven 60 s moves and 1500 s. `local-run.sh` holds its own copies of the
+  842 s and the 2831 s, and driver unit tests check them against the
+  constants.
 - `WORKLOAD_INJECT_SWAPPED_RECORD=1 scripts/local-run.sh <out-dir>` is the
   self-check. The model expects one seeded record moved to another write, so
   `catalog: compaction preserves the acked multiset` must appear in
