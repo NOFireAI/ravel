@@ -227,6 +227,11 @@ costs an erasure obligation as well as a reclamation delay.
 - For a tenant that declares a typed string or bytes attribute column, one of
   those objects is a per-part column-statistics object. It holds the subject's
   own column value.
+- For a tenant that declares a typed `I64` or `BOOL` attribute column, the
+  per-part column-statistics object holds that column's exact min and max
+  and a count for each distinct value, up to 10,000 distinct values a
+  segment. For an `I64` column it also holds the exact sum. The subject's
+  value can be read from those figures or recovered from them.
 - For a tenant that declares an `I64` or `BOOL` column, a replaced snapshot
   part is one of those objects. Its entries hold the same stamps as the
   commit records, the sum of an `I64` column included.
@@ -255,6 +260,13 @@ its erasure deadline has two options:
   true` ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
 - First shorten that retention to inside the deadline, and scope the catalog
   lock to `catalog/<signal>/HEAD`.
+
+The flag alone is not enough under a lock on the whole catalog keyspace
+(`t/*/catalog/*/*`) for a folded tenant with a typed attribute column. The
+flag does not change the column-statistics objects a fold writes. Their min,
+max, `I64` sum and per-value counts stay in place, and the lock keeps a
+replaced one past the deadline. Only a catalog lock scoped to
+`catalog/<signal>/HEAD` keeps those objects out of the lock.
 
 A sum or a zero count written to a locked record stays until its
 retain-until. The flag does not withhold the min and max.
