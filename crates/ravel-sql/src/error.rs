@@ -129,9 +129,16 @@ pub const MSG_SPILL_UNAVAILABLE: &str =
 pub enum ErrorClass {
     /// The request is malformed or outside the accepted SQL subset. 400.
     BadRequest,
-    /// The request is well-formed but cannot be served: budget exceeded,
-    /// memory pool exhausted, planning or execution failure. 422.
+    /// The request is well-formed but cannot be served, for a reason other
+    /// than a budget: for example a planning or execution failure, a result
+    /// the requested encoding cannot carry, an object outside this build's
+    /// reader window, or unusable spill scratch. 422.
     Unsupported,
+    /// A well-formed request refused by a per-query, per-tenant or process
+    /// budget, memory included, so a smaller request may succeed. 422, like
+    /// [`ErrorClass::Unsupported`]; the MCP tools report it as its own
+    /// failure class.
+    BudgetExceeded,
     /// A transient storage-layer fault. 503.
     Unavailable,
     /// The wall deadline expired. 504.
@@ -660,7 +667,7 @@ impl SqlError {
             // serve at this size (422), not a storage fault (503). Handled
             // ahead of the generic `Catalog(_)` arm so it does not collapse
             // into the transient-unavailable redaction.
-            SqlError::Catalog(CatalogError::WindowTooWide { .. }) => ErrorClass::Unsupported,
+            SqlError::Catalog(CatalogError::WindowTooWide { .. }) => ErrorClass::BudgetExceeded,
             // A memory-budget refusal on the fetch path or on a catalog
             // decode is a budget refusal of a well-formed request, the same
             // class as the SQL memory pool's own `ResourcesExhausted` (422),
@@ -670,7 +677,7 @@ impl SqlError {
             SqlError::Fetch(FetchError::FetchMemoryExhausted { .. })
             | SqlError::LogFetch(LogFetchError::FetchMemoryExhausted { .. })
             | SqlError::SpanFetch(SpanFetchError::FetchMemoryExhausted { .. })
-            | SqlError::Catalog(CatalogError::MemoryExhausted(_)) => ErrorClass::Unsupported,
+            | SqlError::Catalog(CatalogError::MemoryExhausted(_)) => ErrorClass::BudgetExceeded,
             // An object outside this build's reader window (ADR-2708 D5a): the
             // same 422 the PromQL surface answers, ahead of the generic fetch
             // arm so it does not collapse into the transient class.
@@ -689,18 +696,22 @@ impl SqlError {
             | SqlError::SnapshotInvalidated => ErrorClass::Unavailable,
             SqlError::Parquet(parquet) => parquet.class(),
             SqlError::DeadlineExceeded { .. } => ErrorClass::Timeout,
+            // The query's own budgets, the memory pool and the per-query spill
+            // quota: a smaller request may succeed. The pool's refusal is one
+            // variant however it reached the boundary (a direct pool refusal,
+            // the re-attributed spill-disabled refusal, a ceiling breach).
             SqlError::TooManySamples { .. }
             | SqlError::TooManySegments { .. }
             | SqlError::TooManySeries { .. }
             | SqlError::TooManyBytesScanned { .. }
             | SqlError::RequestBudgetExceeded { .. }
             | SqlError::ResourcesExhausted(_)
-            // Both spill failures are budget/resource refusals of a
-            // well-formed request, the same 422 class as the memory pool's
-            // own exhaustion. Neither is a storage fault: object storage,
+            | SqlError::SpillBudgetExhausted(_) => ErrorClass::BudgetExceeded,
+            // `SpillUnavailable`: scratch storage that is missing, unwritable
+            // or full is not the caller's budget, so it stays out of the
+            // budget class. It is not a storage fault either: object storage,
             // the only durable backend, is untouched by a scratch failure.
-            | SqlError::SpillBudgetExhausted(_)
-            | SqlError::SpillUnavailable(_)
+            SqlError::SpillUnavailable(_)
             | SqlError::Plan(_)
             | SqlError::UnencodableResult { .. }
             | SqlError::IntegerSumOverflow { .. }
@@ -1147,14 +1158,15 @@ mod tests {
     /// ADR-2633 section 5: every memory-budget refusal this surface answers
     /// (a catalog decode charge, ADR-1702 decision 6; a
     /// metrics, log or span fetch reservation, ADR-1170 decision 2) is a
-    /// budget refusal of a well-formed request, the 422 class the SQL memory
-    /// pool's own refusal takes, with a message that is the budget's own
-    /// text, class included. Before this they redacted to `MSG_UNAVAILABLE`
-    /// and answered 503. Both classes are pinned on every path, and the
-    /// message is checked for leaked detail like any other.
+    /// budget refusal of a well-formed request, the budget class (422) the
+    /// SQL memory pool's own refusal takes, with a message that is the
+    /// budget's own text, class included. Before this they redacted to
+    /// `MSG_UNAVAILABLE` and answered 503. Both exhaustion causes are pinned
+    /// on every path, and the message is checked for leaked detail like any
+    /// other.
     ///
     /// FLIP: drop the memory-refusal arm from `SqlError::class` and the
-    /// class assertion fails with `left: Unavailable`, `right: Unsupported`;
+    /// class assertion fails with `left: Unavailable`, `right: BudgetExceeded`;
     /// drop it from `client_message` and the message assertion fails with
     /// `left: "upstream storage temporarily unavailable"`.
     #[test]
@@ -1224,7 +1236,7 @@ mod tests {
             for (err, expected) in &cases {
                 assert_eq!(
                     err.class(),
-                    ErrorClass::Unsupported,
+                    ErrorClass::BudgetExceeded,
                     "a {cause:?} refusal takes the budget class: {err}"
                 );
                 assert_eq!(&err.client_message(), expected, "{err}");
@@ -1961,7 +1973,7 @@ mod tests {
         // Budget errors carry only counts and limits.
         let budget = SqlError::TooManySamples { count: 11, max: 10 };
         assert_eq!(budget.client_message(), budget.to_string());
-        assert_eq!(budget.class(), ErrorClass::Unsupported);
+        assert_eq!(budget.class(), ErrorClass::BudgetExceeded);
 
         // The S3 request budget is the same shape:
         // counts and limits only, echoed verbatim, HTTP 422.
@@ -1972,7 +1984,7 @@ mod tests {
             table: None,
         };
         assert_eq!(request_budget.client_message(), request_budget.to_string());
-        assert_eq!(request_budget.class(), ErrorClass::Unsupported);
+        assert_eq!(request_budget.class(), ErrorClass::BudgetExceeded);
         assert!(request_budget.client_message().contains("30001"));
         assert!(request_budget.client_message().contains("30000"));
         assert_redacted(&request_budget.client_message());
@@ -1991,8 +2003,8 @@ mod tests {
     /// resolve-boundary check and `scan.rs`'s per-segment check both perform,
     /// so a field dropped there would show up here as a message that lost its
     /// clause. The status is unchanged in both directions:
-    /// [`ErrorClass::Unsupported`], which the HTTP endpoint renders as 422 and
-    /// `flight::request::status_from_sql` as `FailedPrecondition`.
+    /// [`ErrorClass::BudgetExceeded`], which the HTTP endpoint renders as 422
+    /// and `flight::request::status_from_sql` as `FailedPrecondition`.
     #[test]
     fn fold_lag_text_and_status_survive_the_wrap_into_a_sql_error() {
         use std::time::Duration;
@@ -2026,7 +2038,7 @@ mod tests {
             // drift into two wordings for one refusal.
             assert_eq!(wrapped.to_string(), query_err.to_string());
             assert_eq!(wrapped.client_message(), wrapped.to_string());
-            assert_eq!(wrapped.class(), ErrorClass::Unsupported);
+            assert_eq!(wrapped.class(), ErrorClass::BudgetExceeded);
             assert_redacted(&wrapped.client_message());
         }
 
@@ -2203,7 +2215,7 @@ mod tests {
     #[test]
     fn window_too_wide_is_a_422_that_keeps_its_counts() {
         // An over-wide window refused before any LIST is a
-        // resource-budget rejection (422 Unsupported), not a storage fault
+        // resource-budget rejection (422 BudgetExceeded), not a storage fault
         // (503). Its text carries only the estimate and the limit, so it is
         // echoed to the client verbatim like the other budget errors, and it
         // is redaction-safe (no key, no tenant hash).
@@ -2211,7 +2223,7 @@ mod tests {
             estimate: 496_089,
             limit: 100_000,
         });
-        assert_eq!(err.class(), ErrorClass::Unsupported);
+        assert_eq!(err.class(), ErrorClass::BudgetExceeded);
         // The client sees the inner catalog message (the counts and the
         // "narrow the window" guidance), without the "snapshot resolution
         // failed:" wrapper the server logs.
@@ -2267,7 +2279,7 @@ mod tests {
     }
 
     /// Issue #3899: a pool refusal's attribution reaches the client whole,
-    /// as the 422 class, and names only operators and byte figures.
+    /// as the budget class (422), and names only operators and byte figures.
     #[test]
     fn an_attributed_pool_refusal_echoes_to_the_client_whole() {
         use std::sync::Arc;
@@ -2296,7 +2308,7 @@ mod tests {
         };
 
         let err = SqlError::resources_exhausted_reattributed(&raw, 70, 100);
-        assert_eq!(err.class(), ErrorClass::Unsupported);
+        assert_eq!(err.class(), ErrorClass::BudgetExceeded);
         assert_eq!(
             err.client_message(),
             "query memory budget exhausted: query memory pool exhausted: 40 more bytes on top \

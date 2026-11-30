@@ -175,7 +175,7 @@ pub(super) fn status_from_sql(err: &SqlError, tenant: TenantHash) -> Status {
     let message = err.client_message();
     let code = match err.class() {
         ErrorClass::BadRequest => tonic::Code::InvalidArgument,
-        ErrorClass::Unsupported => tonic::Code::FailedPrecondition,
+        ErrorClass::Unsupported | ErrorClass::BudgetExceeded => tonic::Code::FailedPrecondition,
         ErrorClass::Unavailable => tonic::Code::Unavailable,
         ErrorClass::Timeout => tonic::Code::DeadlineExceeded,
         ErrorClass::Internal => tonic::Code::Internal,
@@ -311,6 +311,13 @@ mod tests {
                 tonic::Code::FailedPrecondition,
             ),
             (
+                // The budget class keeps `FailedPrecondition`, the 422 class's
+                // code, on this surface; only the MCP tools report it apart
+                // from `Unsupported`.
+                SqlError::TooManySamples { count: 2, max: 1 },
+                tonic::Code::FailedPrecondition,
+            ),
+            (
                 // The structural-complexity rejection (issue #1680) reaches
                 // this surface through the same `validate` call the HTTP
                 // handler makes, and carries the same class: HTTP 400 here is
@@ -327,7 +334,7 @@ mod tests {
         ];
         for (err, code) in cases {
             let status = status_from_sql(&err, tenant);
-            assert_eq!(status.code(), code);
+            assert_eq!(status.code(), code, "{err:?}");
             assert!(
                 !status.message().contains("samples.nope"),
                 "plan detail must not reach the client"
