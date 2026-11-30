@@ -1617,6 +1617,70 @@ mod with_mcp {
         running.shutdown().await.expect("server stops");
     }
 
+    /// Issue #4655: a SQL query the engine refuses on a budget reaches the
+    /// MCP client as `budget_exceeded`, not `unsupported`, with no counter
+    /// (the engine names the counter in its message). The budget is the
+    /// per-query samples cap, `QueryBudgets::max_samples`, which
+    /// `apply_to_engine` hands to the engine config the SQL dedup stage reads;
+    /// two samples against a cap of one trip it. The control runs the same
+    /// statement over the same data with default budgets and returns rows.
+    ///
+    /// FLIP: the pre-fix `SqlError::class` (budget variants in the
+    /// `Unsupported` arm), or a `from_sql` arm that maps
+    /// `ErrorClass::BudgetExceeded` to `ServiceErrorKind::Unsupported`, fails
+    /// the class assertion with "unsupported".
+    #[tokio::test]
+    async fn query_sql_over_the_samples_budget_is_budget_exceeded() {
+        let arguments = serde_json::json!({
+            "query": "SELECT value FROM samples",
+            "time_range": sql_window(),
+        });
+
+        let (store, metrics) = instrumented_memory();
+        publish_samples(store.as_ref(), 0, 1, &[(1, 1.0), (2, 2.0)]).await;
+        let mut config = server_config(mcp_on());
+        config.query_budgets.max_samples = 1;
+        let running = start_with(config, store, metrics).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+
+        let (is_error, envelope) = call(&client, "ravel_query_sql", arguments.clone()).await;
+        assert_eq!(is_error, Some(true), "{envelope}");
+        let failure = &envelope["failure"];
+        assert_eq!(failure["class"], "budget_exceeded", "{envelope}");
+        assert_eq!(failure["counter"], serde_json::Value::Null, "{envelope}");
+        let message = failure["message"].as_str().expect("a failure message");
+        assert!(
+            message.contains("too many samples: 2 exceeds max 1"),
+            "{envelope}"
+        );
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+
+        // Control: the same statement over the same data under the default
+        // budgets returns both rows.
+        let (store, metrics) = instrumented_memory();
+        publish_samples(store.as_ref(), 0, 1, &[(1, 1.0), (2, 2.0)]).await;
+        let running = start_server(store, metrics, mcp_on()).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+        let (is_error, envelope) = call(&client, "ravel_query_sql", arguments).await;
+        assert_eq!(is_error, Some(false), "{envelope}");
+        assert_eq!(
+            envelope["data"]["row_count"],
+            serde_json::json!(2),
+            "{envelope}"
+        );
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
     /// Write the test tenant's metric metadata record with one gauge family
     /// per name.
     async fn write_families(store: &dyn ObjectStoreBackend, names: &[String]) {

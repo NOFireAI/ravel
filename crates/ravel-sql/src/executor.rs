@@ -9450,8 +9450,9 @@ pub(crate) mod tests {
             message.contains(ravel_query::FOLD_LAST_SUCCESS_GAUGE),
             "the message must name the fold-liveness gauge: {message}"
         );
-        // Unchanged status: 422 over HTTP, `FailedPrecondition` over Flight SQL.
-        assert_eq!(err.class(), crate::ErrorClass::Unsupported);
+        // The budget class: 422 over HTTP, `FailedPrecondition` over Flight
+        // SQL, `budget_exceeded` on the MCP tools.
+        assert_eq!(err.class(), crate::ErrorClass::BudgetExceeded);
 
         // Non-vacuity: the identical fixture and window with no lowered budget
         // runs to a result, so the assertions above are about the budget and
@@ -9652,6 +9653,45 @@ pub(crate) mod tests {
         assert_eq!(recovered.client_message(), want_message);
         assert!(recovered.client_message().contains("20"));
         assert!(recovered.client_message().contains("10"));
+    }
+
+    /// Issue #4655: the class a budget refusal carries across a `Shared`
+    /// boundary is the budget class itself, decided here, because past this
+    /// point the error is `SqlError::Shared` and its variant is gone. Pinned
+    /// through the real `take_sql_error` path, on a query budget and on a
+    /// fetch-memory refusal.
+    ///
+    /// FLIP: leaving `SqlError::class` (error.rs) with the budget variants in
+    /// the `Unsupported` arm fails the class assertion with `Unsupported`; no
+    /// mapping by variant downstream can repair it, since the result is
+    /// `Shared`.
+    #[test]
+    fn a_shared_budget_refusal_carries_the_budget_class() {
+        let refusals = [
+            SqlError::TooManySamples { count: 20, max: 10 },
+            SqlError::Fetch(ravel_query::FetchError::FetchMemoryExhausted {
+                requested: 4096,
+                reserved: 1024,
+                limit: 2048,
+                cause: ravel_memory::ExhaustionCause::Accounted,
+            }),
+        ];
+        for inner in refusals {
+            let label = format!("{inner:?}");
+            let df: DataFusionError = inner.into();
+            let shared = DataFusionError::Shared(Arc::new(df));
+
+            let recovered = take_sql_error(shared).expect("recovered");
+            assert!(
+                matches!(recovered, SqlError::Shared { .. }),
+                "{label}: {recovered:?}"
+            );
+            assert_eq!(
+                recovered.class(),
+                crate::ErrorClass::BudgetExceeded,
+                "{label}"
+            );
+        }
     }
 
     #[test]
