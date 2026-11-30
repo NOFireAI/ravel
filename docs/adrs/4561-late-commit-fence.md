@@ -1,8 +1,8 @@
 # ADR-4561: maintenance plans a sealed bucket only from on-time commit records
 
-Status: Accepted pending owner sign-off on the PR. Issue #4561, follow-up of
-#4449 and #4560. The full analysis, with `file:line` citations on the
-checkout it was written against, is
+Status: Accepted (2026-12-01). Issue #4561, follow-up of #4449 and #4560; the
+follow-ups and residuals below are tracked in #4750. The full analysis, with
+`file:line` citations on the checkout it was written against, is
 `antithesis/design-4561-late-commit-fence.md`.
 
 Migration classes touched (ADR-0066 decision 4): none. No persistent format,
