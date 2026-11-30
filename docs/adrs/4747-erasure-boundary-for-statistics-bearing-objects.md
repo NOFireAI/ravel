@@ -571,9 +571,186 @@ statistic or a key-index field.
 
 ## Open owner questions
 
+None is decided here. Each has one recommendation.
+
+1. **#4729: a reader for the `BOOL` zero count, or stop writing it?**
+   Option 1 adds a reader for `COUNT(*) WHERE f`, `WHERE NOT f` and the
+   rewritten not-equal shapes; option 2 stops every producer writing field
+   8 for `BOOL` until a reader exists. Recommendation: option 2. Nothing
+   reads the figure today (`crates/ravel-sql/tests/logs_stamp_guards.rs`
+   near 365), so stopping it costs no answer, and it removes a value from
+   commit and compaction records, which a commit-record lock can hold to
+   `R`. It does not remove the count from `.cstat` (decision (d)), and a
+   later reader can turn it back on under its own ADR.
+2. **#1848 item 1: does erasure trigger a fold for every part whose
+   statistics could carry the subject's value, and is a request complete
+   only once the stale `.cstat` is unreferenced and swept?**
+   Recommendation: the completion pass requests the refold itself and
+   withholds `.done` until HEAD no longer names a part built from a
+   superseded input (unreferenced); deletion stays in the physical stage
+   with the bound of decision (e), not in `.done` (decision (a)).
+3. **#1848 item 2: should the contract's Object Lock guidance for
+   `t/*/catalog/*/*` recommend locking only `catalog/<signal>/HEAD`?**
+   Recommendation: yes, for a deployment with erasure obligations, with
+   the HEAD slice-bound residual stated beside it (decision (b), Residuals
+   item 1), and a follow-up that cuts slices between indexed keys if the
+   owner wants that residual narrowed.
+4. **#1848 item 3: the ADR-0064 change.** Recommendation: the list under
+   "Changes to ADR-0064 and ADR-4628 on approval", landed one section at a
+   time, so that "disjoint by construction" is replaced by the rule this ADR
+   states for the catalog family.
+5. **#4716 item 4: should the opt-out also stop the fold writing `.cstat`
+   sums, or is the lock scope the only supported answer?** Recommendation:
+   the lock scope. A fold-side switch is not retroactive, leaves the
+   extrema, and costs `GROUP BY` counts (decision (d), Options considered
+   option 5).
+6. **Does any deployment with erasure obligations lock commit records or
+   the catalog family past its erasure deadline?** Not established in the
+   repository. Recommendation: the owner asks the operators of the
+   deployments that have erasure obligations, and records the answer on
+   #4747. Until then the stamp opt-out stays (ADR-4628 question 6b) and the
+   documents keep stating the locked bounds.
+
 ## Changes to ADR-0064 and ADR-4628 on approval
 
+Not applied here. Each line is one section to change and its new wording
+in one line; each lands as its own change, one at a time, after approval,
+because ADR-4628 is also changed by other pending work and serialized
+changes keep their markers from colliding. Items marked with a question
+number land only under the recommended answer to it.
+
+ADR-0064:
+
+- "Constraints already landed that this ADR must compose with", the
+  catalog-contents bullet: HEAD also holds values, as copies of the `.kidx`
+  slice bounds, each an indexed `key8` (ADR-4747 Residuals item 1).
+- "4. Completion, verification, and the stated worst-case bound", the
+  `.done` row and the out-of-window paragraph (question 2): completion also
+  needs HEAD to name no entry the bucket's live rewrite chain superseded,
+  and the pass requests the refold of any hour that fails it, so the
+  out-of-window case is closed by the pass, not left open.
+- "Amendment: a targeted refold closes the out-of-window gap on demand"
+  (question 2): the completion pass is a caller of the refold route, beside
+  the superseded-input sweep.
+- "Amendment: completion routes through the catalog resolver, and the
+  `.done` scope is stated to match what the pass verifies", the F3
+  determination (question 2): index objects are not value-free, and the
+  pass now verifies that HEAD no longer names a stale one; their deletion is
+  bounded by the physical stage.
+- "6. Interaction with ADR-0055 (WORM / credential scoping / legal hold) —
+  the landed-second obligation", the deny-delete bullet (question 4): the
+  catalog family is not disjoint from erasure; the completion rule and the
+  catalog sweep bound the values it holds.
+- The same section, the legal-hold bullet: a hold covering a catalog key
+  pauses that object's physical stage and pauses neither the rewrite nor
+  `.done`.
+- "7. Required bucket configuration" (question 3): a deployment with
+  erasure obligations locks `catalog/<signal>/HEAD` alone among catalog
+  keys, and keeps `R` on commit records inside its erasure SLA.
+
+ADR-4628:
+
+- "2. What is stored, and when absence means scan" (question 1): field 8 is
+  written for `I64` columns only; a `BOOL` stamp carries no zero count.
+- "6. Exactness: what forces the scan, and where", "On #1848" (question 2):
+  a replaced `.csnap` part's stamp is unnamed by `.done`, so its bound is
+  `max(T_done, T_w + protection_horizon) + S`, plus `E_v`, or `R` locked.
+- "8. Rollout and compatibility", the opt-out bullet (question 5): the
+  setting withholds stamp fields 6 to 8 only; `.cstat` and `.kidx` are not
+  affected, and the lock scope is the answer for them.
+- "Questions decided", item 6b (questions 3 and 5): the levers named in
+  the upgrade note are the commit-record `R` and a HEAD-only catalog lock,
+  and the HEAD lock keeps the `.kidx` slice bounds until `R`.
+- "Contradictions found, reported and not fixed", item 7: answered by
+  ADR-4747, which puts `.cstat` integer statistics in scope and bounds
+  them through decisions (a), (b) and (d).
+
 ## Format rule answers
+
+The proposed rules (a), (b), (c) and (e) change no persistent format: the
+completion pass reads HEAD and `.csnap` parts in their current formats, and
+the counter, the held count and the CLI flag are process surfaces. The
+answers below are for every option that changes what a producer writes.
+
+**Stopping the `BOOL` zero count (decision (d), question 1 option 2).**
+
+- Bullet: the stamp is a proto record. On a commit record (`commit-record`,
+  immutable, version 1) and a compaction part (`compaction-record`, content
+  versioned) it falls under "Any other proto record may add a field ...";
+  inside a `.csnap` part it is "A proto record carried inside such an
+  object", which points to the same bullet. Nothing is added: field 8 is
+  `optional` (`proto/ravel/commit.proto` near 93, `proto/ravel/catalog.proto`
+  near 109) and absent on every stamp written before v0.37.0.
+- Older reader ignoring it: no reader reads a `BOOL` zero count (#4729;
+  `bool_not_equal_shapes_match_the_scan`), so query answers, durability,
+  retention and fencing are unchanged.
+- Older writer rewriting without it: during a rolling upgrade an older
+  compactor writes field 8 on the parts it outputs, which changes no answer
+  and puts the figure back on those parts until they are recompacted.
+  A fold copies stamps verbatim and carries sealed parts by reference
+  (`existing_by_blake3`, `crates/ravel-catalog/src/fold.rs` near 5712), so a
+  stamp already written keeps field 8 in `.csnap` until the part is
+  re-encoded or rebuilt; the change is not retroactive, as ADR-4628 decision
+  8 says for an older fold. Upgrade order: maintain processes before ingest.
+- Dual-reader question: no family version changes; nothing is activated
+  through `sys/compat`. docs/compatibility.md: no inventory row changes
+  (no new constant; `commit-record` stays at 1 and `compaction-record` at
+  {1, 2} near 76 to 77); its regimes table is unaffected (near 113 to 119).
+  No changelog format-bump fragment is due; the release note states the
+  producer change.
+
+**Withholding `.cstat` sums and dictionaries (decision (d), the other
+answer to question 5).**
+
+- Bullet: `.cstat` is a class B catalog object with a versioned envelope
+  (`cstat` at 3, docs/compatibility.md near 83); `ColumnStat` is a proto
+  record inside it, so the proto-record bullet applies. Nothing is added:
+  an absent `sum` means no exact sum (`proto/ravel/catalog.proto` near 273
+  to 280), and `dictionary_present = false` means no per-value counts (near
+  253 to 259). Both states are written today, for an overflowed sum and a
+  capped dictionary.
+- Older reader ignoring it: it reads the absent sum and the missing
+  dictionary as "scan", so answers do not change.
+- Older writer rewriting without it: an older fold re-tallies the segments
+  it builds and writes both back, and a newer fold with the switch reuses a
+  baseline segment an older fold wrote, keeping both (`v3_content_baseline`,
+  `fold.rs` near 5837 and 6056). Answers, durability, retention and fencing
+  are unchanged, so the rule needs no bump; but the erasure property the
+  switch exists for holds only after every fold is upgraded and the parts
+  are rebuilt, which the two conditions do not test and the rollout would
+  have to state.
+- Dual-reader question: no `cstat` version change, no activation, no class
+  B rebuild from a version drop; no docs/compatibility.md row changes.
+
+**A new field on the completion record (not proposed).** If the owner wants
+`.done` to record that the catalog check ran:
+
+- Bullet: `ErasureCompletion` (`proto/ravel/commit.proto` near 269) is in
+  the `rewrite-record` family, immutable, single version
+  (docs/compatibility.md near 78 and 119); a new field takes number 10
+  under the proto-record bullet.
+- Older reader ignoring it: the `.dreq` sweep reads `completed_unix_ns`
+  (`crates/ravel-maintain/src/sweep.rs` near 4412) and nothing reads the
+  new field, so nothing changes.
+- Older writer rewriting without it: a `.done` is written once with
+  CreateIfAbsent and never rewritten (`proto/ravel/commit.proto` near 260
+  to 262), so no older writer strips it; an older maintain process writes
+  new `.done` records without it, and a reader has to read absence as "not
+  checked", which is true of those records. No version bump.
+- Dual-reader question: none; no constant, no inventory row.
+
+**Cutting `.kidx` slices between indexed keys (Residuals item 1).**
+
+- Bullet: the `.kidx` leaf is a versioned binary layout and HEAD a
+  content-versioned family. The layout and every field are unchanged, only
+  the chosen bound values differ, so neither the leaf version nor the HEAD
+  version moves (`head_format_version_for` depends on retired hours only,
+  docs/compatibility.md near 80).
+- Older reader: checks that the slices tile and that each entry lies inside
+  its leaf (`check_key_index_leaf_set`, `kidx.rs` near 2991 to 3033), which
+  a between-keys cut satisfies. Older writer: an older fold cuts at keys
+  again, with the same answers. Whether the carry path assumes a bound is
+  an indexed key is not established (Residuals item 1).
 
 ## Test plan
 
