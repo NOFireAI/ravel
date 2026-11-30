@@ -772,3 +772,28 @@ implementations before it lands.
 | (e) | `stale_catalog_objects_go_within_one_sweep_of_done`: after `.done`, with every stale object older than the horizon, the next catalog sweep deletes the pre-rewrite `.csnap`, `.cstat` and `.kidx` (exactly 3), and the new leaf holds no `key8` of the erased row | `crates/ravel-maintain/tests/erasure_sweep.rs` | A sweep that lists `snap/` only and leaves the stale `.cstat` and `.kidx` | A refold whose leaf carry (`derive_carry_keys_before_change`, `fold.rs` near 1656) carries the superseded entry's pairs into the new leaf |
 
 ## Task decomposition
+
+Every task starts only after the owner approves this ADR, and each task
+whose decision rests on an owner question starts only under the answer it
+names. Each is one crate or a small disjoint file set. Gate tiers and disk
+floors follow `.claude/skills/fleet-task-spec/SKILL.md` ("Every spec also
+declares its gate tier"): script-only is 10 GB; executor is 40 GB with no
+lane run and 60 GB with one or more, read from `scripts/gates.sh --tier
+executor -p <crate> --dry-run` at `d14905d`. Every crate named below runs
+at least one lane in that dry run, so every executor task is 60 GB.
+
+| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` | Dry-run lane commands |
+|---|---|---|---|---|---|---|
+| D1, ADR-0064 changes | `docs/adrs/0064-selective-subject-erasure.md` | the ADR-0064 lines of "Changes to ADR-0064 and ADR-4628 on approval", one section per change, each with its marker | approval | script-only | 10 | none, no cargo |
+| D2, ADR-4628 changes | `docs/adrs/4628-write-time-column-statistics.md` | the ADR-4628 lines, one section per change, serialized after any other pending ADR-4628 change | D1 and the other pending ADR-4628 work | script-only | 10 | none, no cargo |
+| T1, completion catalog check | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | check 2 of decision (a) in `bucket_erasure_completion`, returning the blocked hours; the held count in `CatalogSweepOutcome`; the (a) entry and part-key tests, (c) and (e) | approval, question 2 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
+| T2, refold route and documents | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/deletion-and-gc.md`, `docs/consistency-model.md`, `docs/object-store-contract.md` | send T1's hours to the `RefoldQueue`, the no-route counter, the (a) server test; the normative wording of decisions (a), (b), (c) and (e) | T1, and the separate #4716 documentation task merged | executor | 60 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
+| T3, operator surface | `services/ravel-cli` (`catalog.rs`, the `erase status` path) | a refold-hours flag on `catalog fold`; the paused physical-stage line in `erase status` | T1 | executor | 60 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
+| T4, `BOOL` zero count | `crates/ravel-ingest` (`log_declared_stats.rs`), `crates/ravel-maintain` (`rlog.rs`), `docs/ingest.md`, the stamp passage of `docs/catalog-and-mvcc.md`, a changelog fragment | stop writing field 8 for `BOOL`; the (d) producer test | approval, question 1 option 2 | executor (`-p ravel-ingest -p ravel-maintain`) | 60 | 6: `stage-timing` clippy, two invariants clippy runs, the standalone ravel-ingest clippy, one nextest run with `stage-timing` and invariants, plus the shared `cargo check` |
+| T5, `.kidx` HEAD bounds | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, tests), the leaf passage of `docs/catalog-and-mvcc.md` | the (b) characterization test first; the between-keys cut only if the owner wants Residuals item 1 narrowed | approval; the cut under question 3 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
+| T6, fold-side switch | `crates/ravel-catalog` (`fold.rs`, `column_stats_build.rs`, `config.rs`, tests) | only under the other answer to question 5: the `CatalogConfig` switch, bypassing the content-hash baseline for affected columns, and the (d) test in its other form | approval, question 5 other answer | executor | 60 | 3, as T5 |
+
+The `.cstat` documentation wording of #4716 items 2 and 3 is not here: a
+separate task is editing it now, and T2 waits for it.
+
+Refs: #4747, #4749, #1848, #4716, #4729, #1920, #4561, #4628
