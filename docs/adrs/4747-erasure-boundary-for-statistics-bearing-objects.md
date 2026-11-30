@@ -272,11 +272,171 @@ with the cause decision (c) gives.
 
 ### (b) Object Lock posture
 
+**Rule.** For a deployment with erasure obligations, the contract's point 4
+recommends per-object retention on `catalog/<signal>/HEAD` alone among
+catalog keys, not on the whole `t/*/catalog/*/*` family. Its argument is
+already in the contract: HEAD is the object the immutability argument rests
+on (`docs/object-store-contract.md` near 1880 to 1885). Retention on commit
+records (`t/*/*/c/*`) stays supported, with its stamps inside
+`max(bound + E_v, R)`, and the operator keeps `R` inside the erasure SLA
+(`docs/deletion-and-gc.md` near 1204 to 1213). A whole-family catalog lock
+stays a supported configuration for a deployment without erasure
+obligations; for one with them it is supported with the bound the
+contract states, which decision (a) shortens by making `T_f` no later than
+`.done`.
+
+A HEAD-only lock is not value-free. HEAD holds a copy of every `.kidx`
+slice bound (`SnapshotPartRef.key_index = 8`, `proto/ravel/catalog.proto`
+near 173), and every inner bound is an indexed `key8` (Value inventory,
+`.kidx` row). So every locked HEAD version keeps, until `R`, the `key8` at
+each inner slice boundary of every part's every key-index field: a value
+verbatim for an `I64` field, a hash prefix for a `STR` or `BYTES` field or
+a metrics label. The recommendation states that, and Residuals carries it.
+
+**Rests on** owner question 3 (#1848 item 2) and owner question 6 (whether
+any deployment with erasure obligations locks commit records or the
+catalog family past its erasure deadline).
+
+**Under the other answer.** If the whole-family lock stays the
+recommendation, every catalog carrier in the inventory is held to `R` for
+every tenant with a declared `I64` or `BOOL` column or a key-index field,
+not only for one with a `STR` or `BYTES` typed column, and decision (d) has
+to give `.cstat` a producer-side answer, because no lock scope would then
+keep it out. If owner question 6 finds no such deployment, the lock
+guidance is advice with no current reader, and ADR-4628 question 6b allows
+the stamp opt-out to be dropped.
+
 ### (c) Legal hold over catalog objects
+
+**What the code does.** Established, with these citations:
+
+- A hold whose prefix covers a catalog key stops the catalog sweep from
+  deleting it. `sweep_unreferenced_catalog_objects` checks
+  `lease.is_protected(&meta.key)` for every candidate
+  (`crates/ravel-maintain/src/sweep.rs` near 4195) and admits every delete
+  through the batch's hold re-read (near 4240). `LegalHoldCheck::is_protected`
+  is a prefix match (`crates/ravel-maintain/src/legal_hold.rs` near 365 to
+  369), and a hold scope is one key prefix (near 39). The production driver
+  passes the tick's `LegalHoldCheck` (`services/ravel-server/src/maintain.rs`
+  near 2550 to 2560, and the call near 3068). So a hold on
+  `t/<tenant_hex>/`, or on `t/<tenant_hex>/catalog/`, keeps every unnamed
+  `.csnap`, `.cstat` and `.kidx` of the tenant. A shard hold does not:
+  `shard_hold_scopes` returns the shard's `l0/`, `c/` and `l1/` prefixes
+  only (near 41 to 48, and near 135).
+- The erasure pass does not consult a hold on catalog keys.
+  `bucket_is_held` (`crates/ravel-maintain/src/erasure_rewrite.rs` near
+  673 to 683) checks the bucket's commit, compaction and rewrite record
+  keys only, and `bucket_erasure_completion` calls it (near 3222). So a
+  hold scoped to `t/<tenant_hex>/catalog/` pauses neither the rewrite nor
+  the completion.
+
+**Rule.** A hold wins over the physical stage for catalog objects, as for
+data (ADR-0064 decision 6): a held stale `.csnap`, `.cstat` or `.kidx`
+stays until the hold clears, and its erasure clock is paused. A hold on
+catalog keys does not pause the rewrite, the refold or `.done`, because
+under decision (a) none of them deletes a catalog object, and a stale
+object that HEAD no longer names is not resolved by any new snapshot. The
+catalog sweep counts the unnamed objects it kept because of a hold, per
+tenant and signal, and `ravel-cli erase status` reports, for a completed
+request whose signal has any, that its physical stage is paused under a
+hold. The status names the tenant and signal, not the request: the sweep
+does not know which request made an object stale.
+
+**Rests on** owner question 2 (#1848 item 1).
+
+**Under the other answer.** If `.done` waits for the stale objects to be
+swept, the completion pass has to consult holds on catalog keys too, and a
+held stale object then defers `.done` with
+`ERASURE_DEFERRAL_CAUSE_LEGAL_HOLD` (`proto/ravel/commit.proto` near 244 to
+247), as a held bucket does. The `.dreq`, and with it the query-time filter
+and the statistics gate, then stay for as long as the hold.
 
 ### (d) Opt-out scope
 
+**What the code does.** The ingest and compactor settings withhold stamp
+fields 6 to 8 and nothing else (`build_one`,
+`crates/ravel-ingest/src/log_declared_stats.rs` near 926; `build_stamps`,
+`crates/ravel-maintain/src/rlog.rs` near 6727). ravel-catalog never reads
+either setting (a grep of `crates/ravel-catalog` for
+`emit_declared_stat_aggregates` finds nothing), so every `.cstat` keeps its
+sum, its dictionaries, and the min and max of every declared column,
+`I64` and `BOOL` included, with the switch set. With the switch unset, the
+flush and the compactor write the `BOOL` zero count (`Figure for bool`,
+`log_declared_stats.rs` near 140 to 160, whose `attach_sum` adds nothing,
+then `with_zero_count`; `rlog.rs` near 6712 to 6722). The `.cstat`
+dictionary of a `BOOL` column has at most two entries, so the 10,000 cap
+never drops it, and the ADR-1413 byte-ceiling degradation drops the largest
+dictionaries first (`crates/ravel-catalog/src/fold.rs` near 6088 to 6110),
+so a `BOOL` one goes last if at all. A folded hour's `.cstat` therefore
+states the `false` count of every `BOOL` column, switch or not.
+
+**Rule.**
+
+- The switch stays a stamp switch. It withholds no `.cstat` field and no
+  `.kidx` entry, and the documents say so in one sentence beside the
+  switch. The supported answer to the `.cstat` exposure under a lock is the
+  lock scope of decision (b).
+- For `BOOL`, every producer stops writing the stamp zero count (field 8)
+  whatever the switch says, until a reader for it exists (owner question
+  1, option 2). The `I64` zero count is unchanged: `COUNT(*) WHERE col <> 0`
+  reads it (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs`
+  near 1224). What this removes is limited: the `.cstat` `BOOL` dictionary
+  states the same count once the hour is folded, so the change shortens the
+  `false` count's life only in commit and compaction records (their locks
+  included) and in `.csnap` entries, not in `.cstat`.
+- No switch withholds `.cstat` sums, dictionaries or whole `I64` and `BOOL`
+  entries in this ADR. A fold-side switch would not be retroactive: the
+  fold reuses a previous `.cstat` segment by content hash without
+  re-tallying it (`v3_content_baseline`, `fold.rs` near 5837 and its use
+  near 6056), and a part it reproduces byte for byte keeps its `.cstat`
+  reference unchanged (`existing_by_blake3`, near 5712). A switch applied at
+  tally time would therefore reach only segments tallied after it, while a
+  reused segment keeps its dictionary. It would also leave the min and max,
+  and it would make `GROUP BY` counts scan (`declared_group_counts` reads
+  the dictionaries, `crates/ravel-sql/src/logs_scan/mod.rs` near 3044 to
+  3060).
+
+**Rests on** owner question 5 (#4716 item 4) and owner question 1 (#4729).
+
+**Under the other answer.** If the owner wants a fold-side switch, it is a
+`CatalogConfig` setting that withholds `ColumnStat` fields 7 to 9 for
+declared `I64` and `BOOL` columns, and it has to bypass the content-hash
+baseline for those columns and re-encode or rebuild every part it should
+reach, or it reaches new segments only; its fold cost is predicted to fall
+(fewer bytes written), not measured, and question 5 is untouched because
+the default keeps tallying. If #4729 takes option 1 instead, the `BOOL`
+zero count stays, and a reader for `COUNT(*) WHERE f` and `WHERE NOT f`
+answers from it; both shapes are what the planner makes of `f <> false`
+and `f <> true` (`bool_not_equal_shapes_match_the_scan`,
+`crates/ravel-sql/tests/logs_stamp_guards.rs` near 365), and the switch
+then withholds it as it does the `I64` one.
+
 ### (e) Stale objects after an erasure
+
+**Rule.** After a rewrite applying request Q, these objects are stale, and
+each has one deletion path and one stated bound:
+
+| Stale object | Deleted by | Bound once decision (a) holds |
+|---|---|---|
+| Superseded commit records and compaction records, with their stamps | the superseded-input sweep, chain by chain (`docs/object-store-contract.md` near 1760) | `.done` + `protection_horizon` + up to two full sweeps (`docs/consistency-model.md` near 903), plus `E_v`; `max(bound + E_v, R)` if locked |
+| The pre-rewrite `.csnap` part, its `.cstat` and its `.kidx` leaves | the catalog sweep, once HEAD no longer names them and they are older than `protection_horizon` (`crates/ravel-maintain/src/sweep.rs` near 4180 to 4193) | `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked, because decision (a) makes `T_f` no later than `T_done` |
+| Earlier HEAD versions, with their `.kidx` slice bounds | never deleted by Ravel; each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it; `R` if HEAD is locked |
+| Copies in the query-node disk cache (ADR-0046) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
+
+The physical-stage row of the guarantee then states one bound for all five
+carriers as a function of `.done`, instead of one function of `T_f` for
+catalog objects that no record observes. No new sweep is needed: the
+existing catalog sweep already lists `snap/` and `idx/` and deletes what
+HEAD does not name (near 4134 to 4200).
+
+**Rests on** owner question 2 (#1848 item 1) and owner question 3 (#1848
+item 2).
+
+**Under the other answer.** If `.done` waits for the sweep (question 2),
+the second row moves into the `.done` row and its bound is the `.done`
+bound. If a whole-family lock stays recommended (question 3), the second
+and third rows are held to `R` for every tenant whose catalog holds a
+statistic or a key-index field.
 
 ## Options considered
 
