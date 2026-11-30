@@ -108,8 +108,10 @@ That closes the exposure by a chain of lifetimes, which #1848 comment
 5694272990 asks a fix not to rely on, and it has three costs. The stale
 objects stay in storage, readable by any principal with read on
 `catalog/<signal>/` keys, for as long as HEAD names them. Every
-metadata-only answer of the tenant and signal scans for that time, not
-only those over the erased hour. And the `.dreq`, which carries the
+metadata-only SQL answer over the tenant's logs scans for that time, not
+only those over the erased hour, because the scan takes every pending
+predicate of the snapshot (`snapshot_pending_erasure_predicates`,
+`crates/ravel-sql/src/logs_provider.rs` near 149). And the `.dreq`, which carries the
 subject identifier, is kept for that time too.
 
 ### What the statistics give back
@@ -170,7 +172,7 @@ noncurrent-version expiry and `R` a locked version's retain-until, as in
 | Carrier | Proto message and field numbers | Value-bearing figures | Which figure recovers an erased value, and how | Producer | Lifetime, no lock | Lifetime under a lock |
 |---|---|---|---|---|---|---|
 | Commit record stamp | `CommitRecord.declared_column_stats = 20` (`proto/ravel/commit.proto` near 47), each a `DeclaredColumnMinMax` (near 71): `min = 3`, `max = 4` as `DeclaredColumnStatValue` (`i64 = 1`, `b = 2`, near 56), `null_count = 5`, `sum = 6`, `sum_wide = 7`, `zero_count = 8` (near 84 to 93) | min, max (values), sum or sum_wide (`I64`), zero_count (`I64` and `BOOL`) | The pre-rewrite sum less the kept rows' sum is the erased rows' sum, one erased row's exact value (ADR-4628 decision 6, near 519 to 531). An extremum is a value. The zero count less the kept zeros is the count of erased zeros or `false` values | Logs flush and `ravel-cli load`: `build_one` (`crates/ravel-ingest/src/log_declared_stats.rs` near 907), which returns before the sum and zero count when the opt-out is set (near 926); `IngestConfig::emit_declared_stat_aggregates` (`crates/ravel-ingest/src/config.rs` near 868, default `true` near 970) | Swept first in its supersession chain (`docs/object-store-contract.md` near 1760), by `.done` + 25 h 5 min + up to two full sweeps (`docs/consistency-model.md` near 903), plus `E_v` on a versioned bucket | Locked on `t/*/*/c/*`: until `max(bound + E_v, R)` (`docs/deletion-and-gc.md` near 1204 to 1213). A HEAD-only catalog lock does not reach it |
-| Compaction record part stamp | `CompactionPart.declared_column_stats = 12` (`proto/ravel/commit.proto` near 125), same message and fields. `RewriteRecord.parts = 8` (near 325) carries `CompactionPart` too, always with an empty stamp (`crates/ravel-maintain/src/erasure_rewrite.rs` near 1595 to 1601), so a rewrite record is not a carrier | As the commit record | As the commit record, over the part's rows | Compactor, migrate and force 2: `build_stamps` (`crates/ravel-maintain/src/rlog.rs` near 6694), which calls `with_aggregates` (near 6743) only when the schema emits them (near 6727); `CompactorConfig::emit_declared_stat_aggregates` (`crates/ravel-maintain/src/config.rs` near 2663) | Swept last in its chain, after its inputs (`docs/object-store-contract.md` near 1760 to 1764); same bound as the commit record | As the commit record |
+| Compaction record part stamp | `CompactionPart.declared_column_stats = 12` (`proto/ravel/commit.proto` near 125), same message and fields. `RewriteRecord.parts = 8` (near 325) carries `CompactionPart` too, built with an empty stamp at every construction site read (`crates/ravel-maintain/src/erasure_rewrite.rs` near 1583 to 1601 and 1746; `crates/ravel-maintain/src/rewrite.rs` near 1942 to 1957 for metrics) and forced empty by the fold and the resolver (ADR-0873, as `docs/adrs/4628-write-time-column-statistics.md` near 113 to 117 states), so a rewrite record is not a carrier | As the commit record | As the commit record, over the part's rows | Compactor, migrate and force 2: `build_stamps` (`crates/ravel-maintain/src/rlog.rs` near 6694), which calls `with_aggregates` (near 6743) only when the schema emits them (near 6727); `CompactorConfig::emit_declared_stat_aggregates` (`crates/ravel-maintain/src/config.rs` near 2663) | Swept last in its chain, after its inputs (`docs/object-store-contract.md` near 1760 to 1764); same bound as the commit record | As the commit record |
 | Snapshot entry stamp in a `.csnap` part | `SnapshotEntry.declared_column_stats = 15` (`proto/ravel/catalog.proto` near 61), each the mirror `DeclaredColumnMinMax` (near 89) with the same fields 1 to 8 (near 95 to 109) | As the commit record | As the commit record; the fold copies the source record's stamp verbatim (`proto/ravel/catalog.proto` near 43 to 50) | The catalog fold, from field 20 or field 12 | Named by HEAD until `T_f`, then deleted by the catalog sweep at `max(T_f, T_w + 25 h 5 min) + S` (`sweep_unreferenced_catalog_objects`, `crates/ravel-maintain/src/sweep.rs` near 4134 to 4190), plus `E_v` | Locked on `t/*/catalog/*/*`: `max(max(T_f, T_w + protection_horizon) + S + E_v, R)` (`docs/object-store-contract.md` near 1861). A HEAD-only lock does not reach it |
 | `.cstat` `ColumnStat` | `.cstat` at `t/<h>/catalog/<signal>/idx/<hour>.<hash16>.cstat` (`crates/ravel-catalog/src/fold.rs` near 682 to 695), named by `SnapshotPartRef.column_stats = 7` (`proto/ravel/catalog.proto` near 165). Body: `ColumnStatsSegment.columns = 6` (near 293), each a `ColumnStat` (near 260): `non_null_count = 3`, `null_count = 4`, `min = 5`, `max = 6` as `ColumnValue` (near 239: `i64 = 1`, `b = 2`, `str_utf8 = 3`, `bytes_val = 4`), `dictionary_present = 7`, `dictionary = 8` of `DictEntry` (near 248: `value = 1`, `count = 2`), `sum = 9` | min, max, every dictionary value with its count, sum (`I64`) | A dictionary less a scan of the kept rows names each erased value and how many rows held it, with no arithmetic (#4716 comment 7240584069). A `BOOL` dictionary holds at most two entries, so it states the `false` count. min, max and sum as for the stamp. For `STR` and `BYTES` the value is verbatim | The fold only. `fold_value` (`crates/ravel-catalog/src/column_stats_build.rs` near 117) keeps min, max and a dictionary for all four types (`TallyState`, near 141); `I64` also keeps an `i128` sum, emitted when it fits `i64` (near 280 to 295). The dictionary is dropped past `DEFAULT_MAX_COLUMN_DICTIONARY_ENTRIES = 10_000` (`crates/ravel-catalog/src/snapshot_format/mod.rs` near 178) or by the ADR-1413 byte-ceiling degradation, largest first (`fold.rs` near 6088 to 6110); min, max, counts and sum are never dropped. No setting reaches it: a grep of `crates/ravel-catalog` for `emit_declared_stat_aggregates` finds nothing | As the `.csnap` part | As the `.csnap` part |
 | `.kidx` leaf | `.kidx` at `t/<h>/catalog/<signal>/idx/<hour>.<hash16>.kidx` (`crates/ravel-catalog/src/fold.rs` near 1836 to 1849), named by `SnapshotPartRef.key_index = 8` (`proto/ravel/catalog.proto` near 173). `KeyIndexLeafHeader` (near 321) `key8_lo = 7`, `key8_hi = 8`, and the body's `key8` entries. HEAD copies the bounds into `SnapshotKeyIndexLeafRef` `key8_lo = 6`, `key8_hi = 7` (near 309 to 310; `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 749 to 757) | Every indexed `key8`: an `I64` value as its sign-flipped big-endian bytes (`key8_i64`, `crates/ravel-codec/src/key_idx.rs` near 105), a `STR` or `BYTES` value as the first 8 bytes of its blake3 (`key8_str` near 110, `key8_bytes`). Each inner slice bound | A `key8` present before the rewrite and absent from the kept rows is an erased row's key: reversible for `I64`, a check of a guessed value for `STR`. An inner slice bound is an indexed `key8`: `split_sorted` cuts at the next slice's first key (`kidx.rs` near 842), and a pass ends at the highest held key (`fold.rs` near 3611), so the next slice's `key8_lo` is that key and the previous `key8_hi` is the key less one | The fold, for logs (declared key-index columns, `fold.rs` near 1855 to 1915), spans (trace id) and metrics (`label_value`, a hash, and the ADR-4146 series fields below) | As the `.csnap` part. Inner bounds also sit in every HEAD version, which a versioned bucket keeps `E_v` after the next fold replaces it | As the `.csnap` part for the leaf. A HEAD-only lock keeps every HEAD version, and its inner bounds, until `R` |
@@ -365,10 +367,14 @@ flush and the compactor write the `BOOL` zero count (`Figure for bool`,
 `log_declared_stats.rs` near 140 to 160, whose `attach_sum` adds nothing,
 then `with_zero_count`; `rlog.rs` near 6712 to 6722). The `.cstat`
 dictionary of a `BOOL` column has at most two entries, so the 10,000 cap
-never drops it, and the ADR-1413 byte-ceiling degradation drops the largest
-dictionaries first (`crates/ravel-catalog/src/fold.rs` near 6088 to 6110),
-so a `BOOL` one goes last if at all. A folded hour's `.cstat` therefore
-states the `false` count of every `BOOL` column, switch or not.
+does not drop it, and the ADR-1413 byte-ceiling degradation drops the
+largest dictionaries first (`crates/ravel-catalog/src/fold.rs` near 6088 to
+6110), so a `BOOL` one is among the last to go. A folded hour's `.cstat`
+therefore states, switch or not, the `false` count of each declared `BOOL`
+column whose dictionary the ceiling kept. Its basis is the record-level
+cells, where the stamp's is the merged view
+(`docs/adrs/4628-write-time-column-statistics.md` near 93), so the two
+counts agree when the column's values sit on the records.
 
 **Rule.**
 
@@ -381,7 +387,7 @@ states the `false` count of every `BOOL` column, switch or not.
   1, option 2). The `I64` zero count is unchanged: `COUNT(*) WHERE col <> 0`
   reads it (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs`
   near 1224). What this removes is limited: the `.cstat` `BOOL` dictionary
-  states the same count once the hour is folded, so the change shortens the
+  states a `false` count once the hour is folded, so the change shortens the
   `false` count's life only in commit and compaction records (their locks
   included) and in `.csnap` entries, not in `.cstat`.
 - No switch withholds `.cstat` sums, dictionaries or whole `I64` and `BOOL`
@@ -420,8 +426,8 @@ each has one deletion path and one stated bound:
 |---|---|---|
 | Superseded commit records and compaction records, with their stamps | the superseded-input sweep, chain by chain (`docs/object-store-contract.md` near 1760) | `.done` + `protection_horizon` + up to two full sweeps (`docs/consistency-model.md` near 903), plus `E_v`; `max(bound + E_v, R)` if locked |
 | The pre-rewrite `.csnap` part, its `.cstat` and its `.kidx` leaves | the catalog sweep, once HEAD no longer names them and they are older than `protection_horizon` (`crates/ravel-maintain/src/sweep.rs` near 4180 to 4193) | `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked, because decision (a) makes `T_f` no later than `T_done` |
-| Earlier HEAD versions, with their `.kidx` slice bounds | never deleted by Ravel; each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it; `R` if HEAD is locked |
-| Copies in the query-node disk cache (ADR-0046) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
+| Earlier HEAD versions, with their `.kidx` slice bounds | no sweep read for this draft deletes HEAD (the catalog sweep lists only `snap/` and `idx/`, `sweep.rs` near 4148 to 4153); each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it; `R` if HEAD is locked |
+| Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches was not checked for this draft) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
 
 The physical-stage row of the guarantee then states one bound for all five
 carriers as a function of `.done`, instead of one function of `T_f` for
@@ -458,8 +464,10 @@ statistic or a key-index field.
    `.cstat` entry needs the rewritten object decoded. That is a fold with
    fewer checks, so decision (a) asks for the fold itself.
 3. **The erasure pass runs `fold_with_refold_request` itself.** It would
-   remove the no-refold-route case. Lost because ADR-1693 assigns the fold
-   of a tenant and signal to one owner in the live set, and the pass would
+   remove the no-refold-route case. Lost because ADR-1693 partitions the
+   tenant and signal pairs of the scheduled fold across the maintenance
+   live set (`services/ravel-server/src/config.rs` near 64 to 68), and the
+   pass would
    be a second folder of the same pair; whether two concurrent folds of one
    pair always converge through the HEAD CAS without a failed or wasted
    cycle was not established for this draft. Worth revisiting if the
@@ -490,7 +498,9 @@ statistic or a key-index field.
    guarantee already states.
 9. **Move the `.kidx` slice bounds out of HEAD.** Lost for this draft
    because it changes HEAD's content, which raises the HEAD version
-   (ADR-4233, H2), to remove a figure that a writer-only change of the cut
+   (ADR-4233, H2): a reader compares HEAD's copies with the leaf header and
+   rejects the leaf on any disagreement (`proto/ravel/catalog.proto` near
+   297 to 302). That is a version change to remove a figure that a writer-only change of the cut
    point can narrow (Residuals, item 1).
 
 ## Consequences
@@ -499,10 +509,13 @@ statistic or a key-index field.
   refold, not before. With a refold route that is about one hour plus one
   fold interval after the pass queues it (decision (a), derived). With no
   route, `.done` waits for the operator and the deadline alarm fires.
-- The statistics gate and the `.dreq` close sooner for such an hour: the
-  stale part stops being named when the pass's refold lands, instead of
-  when the superseded-input sweep's hint lands 25 h 5 min or more after
-  the rewrite (Context).
+- The stale catalog objects stop being named when the pass's refold lands,
+  about one hour after it is queued, instead of when the superseded-input
+  sweep's hint lands 25 h 5 min or more after the rewrite (Context), so
+  they become sweepable about a day sooner (derived). The `.dreq`, and with
+  it the statistics gate, is released at `.done` + 25 h 5 min, which for an
+  hour with a refold route is about when today's code releases it; for an
+  hour with no route, neither rule releases it until the hour is refolded.
 - The completion pass reads HEAD and each part covering an in-scope hour,
   once per tick per tenant and signal with a pending request. Predicted
   cost: one HEAD GET and one `.csnap` GET per covering part. Not measured.
