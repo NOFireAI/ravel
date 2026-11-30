@@ -1261,7 +1261,10 @@ into them. An operator with erasure obligations must budget them deliberately.
   sweep deletes the snapshot and index objects the current HEAD no longer
   names, and for a tenant with a `STR` or `BYTES` typed attribute column a
   per-part `.cstat` index object among them holds that subject's own column
-  value. For a tenant with any declared `I64` or `BOOL` column the same
+  value. For a tenant with an `I64` or `BOOL` typed attribute column a
+  `.cstat` holds that column's exact min and max, its per-value dictionary
+  with a count per value, and for `I64` its exact sum, so it holds or can
+  recover that subject's value too. For a tenant with any declared `I64` or `BOOL` column the same
   holds of a replaced `.csnap` snapshot part, whose snapshot entries carry
   the stamp described under "Three index object kinds hold no string
   value" below, so the modifier applies to that tenant too. A lock over the
@@ -1367,9 +1370,14 @@ into them. An operator with erasure obligations must budget them deliberately.
     above states. The per-part `.cstat` column-statistics objects are the
     exception the catalog-keyspace `R` modifier above sets out: for a tenant with a `STR` or
     `BYTES` typed attribute column they hold that column's exact min, max,
-    and distinct-value dictionary (the dictionary only up to a fixed entry
-    cap; the min and max always), so an erased subject's own value can sit
-    in one verbatim. So the deny-deleted `prov` and `sys/*` prefixes hold
+    and distinct-value dictionary with a count per value (the dictionary
+    only up to 10,000 distinct values a segment, and dropped when a fold
+    needs the room to fit the object's byte ceiling; the min and max
+    always), so an erased subject's own value can sit in one verbatim. For
+    a tenant with an `I64` or `BOOL` typed attribute column they hold the
+    same figures for that column, and for `I64` its exact sum as well, so
+    an erased subject's value can sit in one verbatim or be recovered from
+    the sum as from a stamp's. So the deny-deleted `prov` and `sys/*` prefixes hold
     nothing an erasure subject can match, while the `catalog/` prefix does:
     the deny list's "disjoint by construction" claim no longer holds for the
     catalog family. ADR-0064's Decision still states the wider form;

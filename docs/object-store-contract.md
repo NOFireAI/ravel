@@ -1797,14 +1797,20 @@ adapter contract:
    identifiers never appear inside metric names). The per-part
    column-statistics objects post-date that ADR and were never analysed
    there, and they do hold values. A `ColumnStat` carries a `ColumnValue`
-   min, a `ColumnValue` max, and a repeated `DictEntry` dictionary, and a
-   `ColumnValue` admits `str_utf8` and `bytes_val`
-   (proto/ravel/catalog.proto). The fold tallies a declared `Str` or
-   `Bytes` column exactly: its distinct-value dictionary and its exact min
-   and max (`crates/ravel-catalog/src/column_stats_build.rs`; the
-   dictionary is kept only up to a fixed entry cap and dropped past it,
-   the min and max are always kept, so a subject value can sit in the
-   extrema of a high-cardinality column with no dictionary). A tenant
+   min (field 5), a `ColumnValue` max (field 6), a repeated `DictEntry`
+   dictionary of values each with its count (fields 7 and 8), and for an
+   `I64` column an optional exact `sum` (field 9, omitted when the sum
+   overflows `i64`); a `ColumnValue` admits `str_utf8` and `bytes_val`,
+   and `i64` and `b` as well (proto/ravel/catalog.proto). The fold tallies
+   a declared `Str` or `Bytes` column exactly, and a declared `I64` or
+   `Bool` column the same way: its distinct-value dictionary with a count
+   per value, its exact min and max, and for `I64` its exact sum
+   (`crates/ravel-catalog/src/column_stats_build.rs`; the dictionary is
+   kept only up to 10,000 distinct values a segment and dropped past that
+   cap, and a fold can also drop dictionaries to fit the object's byte
+   ceiling (ADR-1413), while the min, max and sum are kept, so a subject
+   value can sit in the extrema of a high-cardinality column with no
+   dictionary). A tenant
    may declare any attribute key, `user.id` among them, as a `STR` typed
    attribute column whose key is the SQL column name verbatim
    (proto/ravel/sys.proto, `TypedAttrColumn`). Those objects are written as
@@ -1833,7 +1839,10 @@ adapter contract:
    `max(bound + E_v, R)` bound.
 
    So for any tenant with a `STR` or `BYTES` typed attribute column, an
-   erased subject's own value can sit verbatim in a `.cstat`. Erasure does
+   erased subject's own value can sit verbatim in a `.cstat`, and so can it
+   for any tenant with an `I64` or `BOOL` typed attribute column: there it
+   sits in the column's min, max or per-value dictionary, and an `I64`
+   column's exact sum can recover it as a stamp's sum can. Erasure does
    not rewrite that object in place, and it does not refresh the catalog
    either: the rewrite pass publishes new data objects and a rewrite record
    and drives no tenant-catalog fold of its own
