@@ -175,7 +175,7 @@ pub(super) fn status_from_sql(err: &SqlError, tenant: TenantHash) -> Status {
     let message = err.client_message();
     let code = match err.class() {
         ErrorClass::BadRequest => tonic::Code::InvalidArgument,
-        ErrorClass::Unsupported => tonic::Code::FailedPrecondition,
+        ErrorClass::Unsupported | ErrorClass::BudgetExceeded => tonic::Code::FailedPrecondition,
         ErrorClass::Unavailable => tonic::Code::Unavailable,
         ErrorClass::Timeout => tonic::Code::DeadlineExceeded,
         ErrorClass::Internal => tonic::Code::Internal,
@@ -308,6 +308,12 @@ mod tests {
             ),
             (
                 SqlError::Plan("No field named samples.nope".to_string()),
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                // The budget class keeps the 422 code on this surface; only
+                // the MCP tools report it apart from `Unsupported`.
+                SqlError::TooManySamples { count: 2, max: 1 },
                 tonic::Code::FailedPrecondition,
             ),
             (

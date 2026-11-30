@@ -206,6 +206,13 @@ impl ServiceError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "execution",
             ),
+            // The same HTTP answer as `Unsupported`; only the kind differs,
+            // which the MCP envelope reports as `budget_exceeded`.
+            ErrorClass::BudgetExceeded => (
+                ServiceErrorKind::BudgetExceeded,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "execution",
+            ),
             ErrorClass::Unavailable => (
                 ServiceErrorKind::Unavailable,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -756,5 +763,334 @@ pub(crate) mod tests {
                 assert_eq!(error.kind, ServiceErrorKind::Internal, "{label}");
             }
         }
+    }
+
+    /// The position of `err`'s variant in `SqlError`. The match names every
+    /// variant with no wildcard, so a new variant does not compile here until
+    /// it has an index, and `from_sql_classes_every_variant` fails until that
+    /// index has a row.
+    #[cfg(feature = "sql")]
+    fn sql_variant_index(err: &ravel_sql::SqlError) -> usize {
+        use ravel_sql::SqlError;
+        match err {
+            SqlError::Validation(_) => 0,
+            SqlError::CrossSignalQuery => 1,
+            SqlError::OneTablePerStatement => 2,
+            SqlError::TicketPinsOneSignal => 3,
+            SqlError::RowWindowNotPinned => 4,
+            SqlError::PinnedSignalsMismatch { .. } => 5,
+            SqlError::CommitTokenNeedsQualifier { .. } => 6,
+            SqlError::CommitTokenQualifierNotRead { .. } => 7,
+            SqlError::CommitTokenOnParquetStatement => 8,
+            SqlError::TooManyTables { .. } => 9,
+            SqlError::ShadowedTableName { .. } => 10,
+            SqlError::Catalog(_) => 11,
+            SqlError::ColumnStats(_) => 12,
+            SqlError::Fetch(_) => 13,
+            SqlError::LogFetch(_) => 14,
+            SqlError::SpanFetch(_) => 15,
+            SqlError::CorruptStreamAttrs(_) => 16,
+            SqlError::RunInvariant(_) => 17,
+            SqlError::Parquet(_) => 18,
+            SqlError::SnapshotInvalidated => 19,
+            SqlError::DeadlineExceeded { .. } => 20,
+            SqlError::TooManySamples { .. } => 21,
+            SqlError::TooManySegments { .. } => 22,
+            SqlError::TooManySeries { .. } => 23,
+            SqlError::TooManyBytesScanned { .. } => 24,
+            SqlError::RequestBudgetExceeded { .. } => 25,
+            SqlError::ResourcesExhausted(_) => 26,
+            SqlError::SpillBudgetExhausted(_) => 27,
+            SqlError::SpillUnavailable(_) => 28,
+            SqlError::Plan(_) => 29,
+            SqlError::Execution(_) => 30,
+            SqlError::Internal(_) => 31,
+            SqlError::PlanNotAdmitted(_) => 32,
+            SqlError::UnencodableResult { .. } => 33,
+            SqlError::IntegerSumOverflow { .. } => 34,
+            SqlError::OperatorPanic(_) => 35,
+            SqlError::Shared { .. } => 36,
+        }
+    }
+
+    /// The number of indices `sql_variant_index` hands out.
+    #[cfg(feature = "sql")]
+    const SQL_VARIANTS: usize = 37;
+
+    /// One row per `SqlError` variant, and one per sub-case whose class
+    /// differs from its variant's other cases, each pinned to its kind, HTTP
+    /// status and `errorType` (issue #4655). Every budget or memory refusal is
+    /// `BudgetExceeded` with the same 422 and `"execution"` the HTTP surface
+    /// answered before; a planning or execution failure, an unencodable
+    /// result, an integer overflow and unusable spill scratch stay
+    /// `Unsupported`.
+    ///
+    /// FLIP: mapping every `ErrorClass::Unsupported` to `BudgetExceeded` in
+    /// `from_sql` fails the `Plan` row; giving the `BudgetExceeded` arm another
+    /// status or `errorType` fails the `TooManySamples` row; leaving
+    /// `SqlError::class` unchanged fails the `TooManySamples` row with
+    /// `Unsupported`.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn from_sql_classes_every_variant() {
+        use ravel_memory::{ExhaustionCause, MemoryExhausted};
+        use ravel_query::LogFetchError;
+        use ravel_sql::{ErrorClass, ParquetQueryError, SpanFetchError, SqlError, ValidationError};
+
+        const BAD: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::InvalidArgument,
+            StatusCode::BAD_REQUEST,
+            "bad_data",
+        );
+        const UNSUPPORTED: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::Unsupported,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "execution",
+        );
+        const BUDGET: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::BudgetExceeded,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "execution",
+        );
+        const UNAVAILABLE: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        );
+        const TIMEOUT: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::Deadline,
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+        );
+        const INTERNAL: (ServiceErrorKind, StatusCode, &str) = (
+            ServiceErrorKind::Internal,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+        );
+
+        let exhausted = MemoryExhausted {
+            requested: 4096,
+            reserved: 1024,
+            limit: 2048,
+            cause: ExhaustionCause::Accounted,
+        };
+        let store = || StoreError::Transient("down".to_string());
+        let key = || "k".to_string();
+        let rows: Vec<(SqlError, (ServiceErrorKind, StatusCode, &str))> = vec![
+            (
+                SqlError::Validation(ValidationError::NotReadOnly { kind: "INSERT" }),
+                BAD,
+            ),
+            (SqlError::CrossSignalQuery, BAD),
+            (SqlError::OneTablePerStatement, BAD),
+            (SqlError::TicketPinsOneSignal, BAD),
+            (SqlError::RowWindowNotPinned, BAD),
+            (
+                SqlError::PinnedSignalsMismatch {
+                    pinned: "samples".to_string(),
+                    tables: "logs".to_string(),
+                },
+                BAD,
+            ),
+            (
+                SqlError::CommitTokenNeedsQualifier {
+                    tables: "samples, logs".to_string(),
+                },
+                BAD,
+            ),
+            (
+                SqlError::CommitTokenQualifierNotRead {
+                    qualifier: "spans".to_string(),
+                    tables: "samples".to_string(),
+                },
+                BAD,
+            ),
+            (SqlError::CommitTokenOnParquetStatement, BAD),
+            (SqlError::TooManyTables { count: 9, max: 8 }, BAD),
+            (
+                SqlError::ShadowedTableName {
+                    kind: "alias",
+                    name: "logs".to_string(),
+                    table: "logs".to_string(),
+                },
+                BAD,
+            ),
+            (
+                SqlError::Catalog(CatalogError::WindowTooWide {
+                    estimate: 9,
+                    limit: 8,
+                }),
+                BUDGET,
+            ),
+            (
+                SqlError::Catalog(CatalogError::MemoryExhausted(exhausted)),
+                BUDGET,
+            ),
+            (SqlError::Catalog(CatalogError::Store(store())), UNAVAILABLE),
+            (
+                SqlError::ColumnStats(ravel_catalog::LoadColumnStatsError::Store {
+                    key: key(),
+                    source: store(),
+                }),
+                UNAVAILABLE,
+            ),
+            (
+                SqlError::Fetch(FetchError::FetchMemoryExhausted {
+                    requested: 4096,
+                    reserved: 1024,
+                    limit: 2048,
+                    cause: ExhaustionCause::Accounted,
+                }),
+                BUDGET,
+            ),
+            (
+                SqlError::Fetch(FetchError::UnsupportedVersion {
+                    key: key(),
+                    version: 3,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::Fetch(FetchError::Store {
+                    key: key(),
+                    source: store(),
+                }),
+                UNAVAILABLE,
+            ),
+            (
+                SqlError::LogFetch(LogFetchError::FetchMemoryExhausted {
+                    requested: 4096,
+                    reserved: 1024,
+                    limit: 2048,
+                    cause: ExhaustionCause::HostMemory {
+                        available: 100,
+                        floor: 200,
+                    },
+                }),
+                BUDGET,
+            ),
+            (
+                SqlError::LogFetch(LogFetchError::UnsupportedVersion {
+                    key: key(),
+                    version: 3,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::SpanFetch(SpanFetchError::FetchMemoryExhausted {
+                    requested: 4096,
+                    reserved: 1024,
+                    limit: 2048,
+                    cause: ExhaustionCause::Accounted,
+                }),
+                BUDGET,
+            ),
+            (
+                SqlError::SpanFetch(SpanFetchError::UnsupportedVersion {
+                    key: key(),
+                    version: 3,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::CorruptStreamAttrs("truncated".to_string()),
+                INTERNAL,
+            ),
+            (
+                SqlError::RunInvariant(QueryError::NonMonotonicSamples { prev: 2, next: 1 }),
+                UNAVAILABLE,
+            ),
+            (
+                SqlError::Parquet(Box::new(ParquetQueryError::NotConfigured {
+                    table: "t".to_string(),
+                })),
+                UNSUPPORTED,
+            ),
+            (SqlError::SnapshotInvalidated, UNAVAILABLE),
+            (SqlError::DeadlineExceeded { millis: 1 }, TIMEOUT),
+            (SqlError::TooManySamples { count: 9, max: 8 }, BUDGET),
+            (SqlError::TooManySegments { count: 9, max: 8 }, BUDGET),
+            (SqlError::TooManySeries { count: 9, max: 8 }, BUDGET),
+            (SqlError::TooManyBytesScanned { scanned: 9, max: 8 }, BUDGET),
+            (
+                SqlError::RequestBudgetExceeded {
+                    requests: 9,
+                    max: 8,
+                    fold_lag: FoldLag::Healthy,
+                    table: None,
+                },
+                BUDGET,
+            ),
+            (
+                SqlError::ResourcesExhausted("needs 40 bytes, limit 8".to_string()),
+                BUDGET,
+            ),
+            (SqlError::spill_budget_exhausted(9, 8), BUDGET),
+            (
+                SqlError::SpillUnavailable("/scratch".to_string()),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::Plan("No field named nope".to_string()),
+                UNSUPPORTED,
+            ),
+            (SqlError::Execution("x".to_string()), UNSUPPORTED),
+            (SqlError::Internal("x".to_string()), UNSUPPORTED),
+            (SqlError::PlanNotAdmitted("x".to_string()), INTERNAL),
+            (
+                SqlError::UnencodableResult {
+                    column: "c".to_string(),
+                    data_type: "Binary".to_string(),
+                    reason: "no JSON form",
+                },
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::IntegerSumOverflow {
+                    result_type: "Int64",
+                },
+                UNSUPPORTED,
+            ),
+            (SqlError::OperatorPanic("x".to_string()), UNSUPPORTED),
+            (
+                SqlError::Shared {
+                    class: ErrorClass::BudgetExceeded,
+                    message: "query materialized too many samples: 9 exceeds max 8".to_string(),
+                },
+                BUDGET,
+            ),
+        ];
+
+        let mut covered = [false; SQL_VARIANTS];
+        for (err, expected) in rows {
+            let label = format!("{err:?}");
+            covered[sql_variant_index(&err)] = true;
+            let error = ServiceError::from_sql(err, ravel_types::TenantHash([0; 16]));
+            assert_eq!(
+                (error.kind, error.status, error.error_type),
+                expected,
+                "{label}"
+            );
+        }
+        let missing: Vec<usize> = (0..SQL_VARIANTS).filter(|&i| !covered[i]).collect();
+        assert!(missing.is_empty(), "no row for variant indices {missing:?}");
+    }
+
+    /// The class comes from the variant, never from the text: an execution
+    /// failure whose message reads like a budget refusal stays `Unsupported`.
+    ///
+    /// FLIP: classifying in `from_sql` by the error's `Display` containing
+    /// "memory budget exhausted" fails the kind assertion with
+    /// `BudgetExceeded`.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn from_sql_does_not_class_by_message_text() {
+        let err = ravel_sql::SqlError::Execution(
+            "Resources exhausted: query memory budget exhausted: needs 40 bytes".to_string(),
+        );
+        let error = ServiceError::from_sql(err, ravel_types::TenantHash([0; 16]));
+        assert_eq!(error.kind, ServiceErrorKind::Unsupported);
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.error_type, "execution");
     }
 }

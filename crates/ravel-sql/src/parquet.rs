@@ -683,12 +683,12 @@ impl ParquetQueryError {
                     // ever reaches this `class()` call. The class it would
                     // take is the one that conversion gives it (ADR-2633
                     // decision 3).
-                    ParquetReadError::MemoryExhausted { .. } => ErrorClass::Unsupported,
+                    ParquetReadError::MemoryExhausted { .. } => ErrorClass::BudgetExceeded,
                     // Unreachable in practice: the same `From` impl converts
                     // these to `SqlError::RequestBudgetExceeded` /
                     // `SqlError::TooManyBytesScanned` first.
                     ParquetReadError::RequestBudgetExceeded { .. }
-                    | ParquetReadError::BytesBudgetExceeded { .. } => ErrorClass::Unsupported,
+                    | ParquetReadError::BytesBudgetExceeded { .. } => ErrorClass::BudgetExceeded,
                 }
             }
             // A checksum mismatch on a manifest or grants record Ravel wrote:

@@ -126,6 +126,7 @@ pub(super) fn sql_failure(error: &SqlError) -> Failure {
     let class = match error.class() {
         ErrorClass::BadRequest => FailureClass::InvalidArgument,
         ErrorClass::Unsupported => FailureClass::Unsupported,
+        ErrorClass::BudgetExceeded => FailureClass::BudgetExceeded,
         ErrorClass::Unavailable => FailureClass::Unavailable,
         ErrorClass::Timeout => FailureClass::Deadline,
         ErrorClass::Internal => FailureClass::Internal,
@@ -835,6 +836,28 @@ mod tests {
         let (failure, _) =
             request(json!({"query": "SELECT ts FROM samples"}), &ctx).expect_err("refused");
         assert_eq!(failure.class, FailureClass::MissingArgument);
+    }
+
+    /// An engine budget refusal is `budget_exceeded` with no counter (the
+    /// engine names the counter in its message), and a planning failure stays
+    /// `unsupported`.
+    ///
+    /// FLIP: mapping `ErrorClass::BudgetExceeded` to `FailureClass::Unsupported`
+    /// in [`sql_failure`] fails the first class assertion.
+    #[test]
+    fn sql_failure_separates_a_budget_refusal_from_an_unsupported_query() {
+        let budget = sql_failure(&SqlError::TooManySamples { count: 2, max: 1 });
+        assert_eq!(budget.class, FailureClass::BudgetExceeded);
+        assert_eq!(budget.counter, None);
+        assert!(
+            budget.message.contains("too many samples: 2 exceeds max 1"),
+            "{}",
+            budget.message
+        );
+
+        let plan = sql_failure(&SqlError::Plan("No field named nope".to_string()));
+        assert_eq!(plan.class, FailureClass::Unsupported);
+        assert_eq!(plan.counter, None);
     }
 
     /// The Parquet exemption in [`refuses`] is the one ADR-1374's 2026-11-02

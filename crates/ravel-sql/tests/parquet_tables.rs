@@ -3719,7 +3719,7 @@ async fn a_parquet_query_over_its_request_budget_is_refused() {
         ),
         "{err:?}"
     );
-    assert_eq!(err.class(), ErrorClass::Unsupported);
+    assert_eq!(err.class(), ErrorClass::BudgetExceeded);
     assert_eq!(Lake::gets(&lake.lake), 0, "no data GET before the refusal");
     assert_eq!(
         store_requests(&lake) - before,
