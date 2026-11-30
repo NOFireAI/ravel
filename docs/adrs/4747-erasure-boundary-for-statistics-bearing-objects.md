@@ -440,9 +440,134 @@ statistic or a key-index field.
 
 ## Options considered
 
+1. **Keep today's chain of lifetimes.** The statistics gate and the `.dreq`
+   hold keep stale statistics out of answers (Context). Lost because
+   `.done` then asserts completion while HEAD still names the stale
+   objects, and because for an hour outside the window, in a process with
+   no refold route, the stale objects, the `.dreq` and the tenant-wide scan
+   penalty last until a frontier reconcile or a rebuild (#1920). #1848
+   comment 5694272990 asks for a fix that does not rest on lifetimes lining
+   up.
+2. **A targeted `.cstat` rewrite.** Write a new `.cstat` for the part
+   without the erased rows' statistics. Lost because a `.cstat` is bound to
+   the exact part set it covers (`ColumnStatsHeader.part_blake3`,
+   `proto/ravel/catalog.proto` near 229, and the copy in
+   `SnapshotColumnStatsPartRef`, near 217 to 223) and is named only from
+   HEAD, so replacing it needs a new HEAD, which is a fold's CAS. The same
+   part's `.csnap` stamps and `.kidx` leaves need the same, and a new
+   `.cstat` entry needs the rewritten object decoded. That is a fold with
+   fewer checks, so decision (a) asks for the fold itself.
+3. **The erasure pass runs `fold_with_refold_request` itself.** It would
+   remove the no-refold-route case. Lost because ADR-1693 assigns the fold
+   of a tenant and signal to one owner in the live set, and the pass would
+   be a second folder of the same pair; whether two concurrent folds of one
+   pair always converge through the HEAD CAS without a failed or wasted
+   cycle was not established for this draft. Worth revisiting if the
+   no-fold maintain deployment proves common.
+4. **`.done` waits for the stale objects to be swept.** Kept as the other
+   answer to owner question 2. Not proposed because it lengthens the
+   `.dreq`'s life, and so the subject identifier's, by up to a protection
+   horizon; the pass has no durable place to keep the stale keys between
+   ticks; and a hold or a deny policy on one catalog key would block
+   `.done`.
+5. **A fold-side opt-out that withholds `.cstat` sums and dictionaries.**
+   Kept as the other answer to owner question 5. Not proposed because it is
+   not retroactive (content-hash baseline and by-reference parts, decision
+   (d)), it leaves the min and max, it makes `GROUP BY` counts scan, and a
+   HEAD-only lock already keeps `.cstat` out of `R`.
+6. **Drop `.cstat` entries for `I64` and `BOOL` under the opt-out.** Lost
+   for the same retroactivity reason, and because it would not remove the
+   value from the catalog: the stamp still carries the extrema, and a
+   `.kidx` leaf over an `I64` key-index column holds every value verbatim.
+7. **Encrypt catalog statistics under a deletable per-tenant key.** Lost
+   because one object holds the values of many subjects: shredding the key
+   erases the tenant's statistics, not one subject's, and no per-subject
+   key exists.
+8. **Refuse commit-record retention for a deployment with erasure
+   obligations.** Lost because commit-record retention is a documented
+   posture (contract point 4, `docs/object-store-contract.md` near 1680),
+   and a locked stamp sits inside `max(bound + E_v, R)`, a bound the
+   guarantee already states.
+9. **Move the `.kidx` slice bounds out of HEAD.** Lost for this draft
+   because it changes HEAD's content, which raises the HEAD version
+   (ADR-4233, H2), to remove a figure that a writer-only change of the cut
+   point can narrow (Residuals, item 1).
+
 ## Consequences
 
+- An erasure over an hour HEAD still serves pre-rewrite completes after the
+  refold, not before. With a refold route that is about one hour plus one
+  fold interval after the pass queues it (decision (a), derived). With no
+  route, `.done` waits for the operator and the deadline alarm fires.
+- The statistics gate and the `.dreq` close sooner for such an hour: the
+  stale part stops being named when the pass's refold lands, instead of
+  when the superseded-input sweep's hint lands 25 h 5 min or more after
+  the rewrite (Context).
+- The completion pass reads HEAD and each part covering an in-scope hour,
+  once per tick per tenant and signal with a pending request. Predicted
+  cost: one HEAD GET and one `.csnap` GET per covering part. Not measured.
+- The physical-stage bound covers all five carriers and is a function of
+  `.done`.
+- The only producer change proposed is the `BOOL` zero count (decision
+  (d)), and it adds no field and bumps no version (Format rule answers).
+- New surface: a counter of requests blocked with no refold route, a held
+  count in the catalog sweep's outcome, and a refold flag on `ravel-cli
+  catalog fold`.
+- A rolling upgrade has a window: an older maintain process writes `.done`
+  with the served-set check alone. The rule holds for a store once every
+  maintainer runs it, as ADR-4561's fence does.
+
 ## Residuals
+
+1. **HEAD carries `.kidx` slice bounds.** Every inner bound is an indexed
+   `key8` (Value inventory), and HEAD copies the bounds. A part's field gets
+   more than one slice when it holds more pairs than its share of
+   `DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS = 8_000_000`
+   (`crates/ravel-catalog/src/config.rs` near 404), split evenly over the
+   fields the build indexes (`key_index_field_share`,
+   `crates/ravel-catalog/src/fold.rs` near 3633), or more body bytes than
+   the leaf ceiling. A HEAD-only lock keeps those keys until `R`, and a
+   versioned bucket keeps them `E_v` after each HEAD replacement. A cut at
+   a `key8` strictly between two adjacent indexed keys would turn each
+   bound from a key into an interval. Readers check that the slices tile
+   `[0, u64::MAX]` and that each entry lies inside its leaf's bounds
+   (`check_key_index_leaf_set`,
+   `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 2991 to 3033);
+   whether any other path, such as the incremental build's carry, needs a
+   bound to be an indexed key was not established. This is the one value
+   carrier HEAD has. The contract (`docs/object-store-contract.md` near
+   1880 to 1885) and `CHANGELOG.md` near 76 to 78 present a HEAD-only lock
+   as the way to keep `.cstat` out of the lock, and none of the documents
+   read for this draft says HEAD itself holds a value.
+2. **Locked commit and compaction records** keep their stamps until `R`;
+   nothing in this ADR shortens that.
+3. **The `.kidx` carry path.** Whether a fold that reconciles an hour can
+   carry a superseded entry's pairs from a previous leaf into the new one
+   was not established for this draft. `derive_carry_keys_before_change`
+   runs before a reconcile changes entries (`fold.rs` near 1656), and
+   ADR-0064's kidx subject-values amendment states that the new leaf no
+   longer holds the subject's `key8`. Test plan item (e) pins it.
+4. **No refold route.** Decision (a) withholds `.done` but does not refold;
+   until the operator acts, the stale objects stay as today (#1920).
+5. **A hold on catalog keys** pauses their physical stage with no bound, by
+   design (decision (c)).
+6. **Readers outside ravel-sql.** A grep of `crates` and `services` finds
+   the stamp and dictionary readers in `crates/ravel-sql` only; ES|QL was
+   not checked separately. A Flight `SegmentPin` carries no stamp (ADR-4628
+   decision 4).
+7. **In-memory copies.** Record and token caches can hold a stamp after
+   the sweep; ADR-4628 test 6 covers what a statement may answer from them.
+   They are not durable and are outside this inventory.
+8. **Late commit records.** A late L0 in an in-scope bucket keeps blocking
+   completion, as under ADR-4561.
+9. **Read access.** A principal with read on `catalog/<signal>/` keys can
+   read a stale object until it is deleted. Credential scoping (ADR-0055) is
+   unchanged here.
+10. **Replicas.** A DR replica keeps its copies on its own lifecycle
+    (ADR-0077); unchanged.
+11. **Whether any deployment with erasure obligations locks commit records
+    or the catalog family past its erasure deadline** is not established
+    (owner question 6).
 
 ## Open owner questions
 
