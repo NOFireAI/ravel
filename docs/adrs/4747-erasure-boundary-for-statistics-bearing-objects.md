@@ -198,7 +198,77 @@ Residuals.
 
 ## Decision
 
+Proposed. Each subsection gives the rule, the owner question it rests on
+("Open owner questions" below), and what changes under the other answer.
+Nothing here is decided until the owner answers those questions.
+
 ### (a) Completion rule
+
+**Rule.** A request is complete, and its `.done` is written, only when both
+of these hold for every bucket in its scope:
+
+1. The served-set check of today: `bucket_erasure_completion` blocks
+   nothing for the request (`crates/ravel-maintain/src/erasure_rewrite.rs`
+   near 3185).
+2. A catalog check: the current HEAD of the tenant and signal names no
+   snapshot entry for an object that the bucket's live rewrite chain
+   superseded. The pass already reconstructs that chain to build the served
+   set (near 3284 to 3345, through `resolve_rewrite_supersession`); the
+   check compares the identities of the HEAD part entries for the bucket's
+   hour with the served set and blocks on any entry the served set does not
+   hold. An hour above HEAD's watermark has no HEAD entry and is judged by
+   check 1 alone.
+
+When check 2 blocks, the stale `.csnap` part, its `.cstat` and its `.kidx`
+leaves are still named, so they are still unsweepable. The pass then
+requests a targeted refold of that hour itself, by sending the hour to the
+process's `RefoldQueue`, the same hand-off the superseded-input sweep uses
+(`services/ravel-server/src/maintain.rs` near 3010). The pass re-derives
+its blocked set on every tick, so a lost or evicted queue entry is sent
+again and the queue stays a hint (`services/ravel-server/src/fold.rs` near
+289 to 297).
+
+- **An hour outside the 26 h reconcile window.** No special case. The
+  targeted pass re-lists the hours it is given whatever the window
+  (ADR-0064, targeted refold amendment). A fold that does not advance its
+  watermark reconciles no requested hour unless an hour is held open
+  (same amendment, no-op carve-out, and the held-open amendment), but the
+  watermark follows the clock (`sealed_watermark_hour(now_ns, ...)`,
+  `crates/ravel-catalog/src/fold.rs` near 4911 to 4914, and the advance
+  near 5101), so a fold runs the pass within about one hour of the request
+  being queued, plus one fold interval, even for a tenant with no new
+  ingest. Derived from the code, not run. The fold takes at most
+  `frontier_reconcile_max_hours` queued hours a cycle
+  (`services/ravel-server/src/fold.rs` near 280), so a request over more
+  hours than that takes more cycles.
+- **A maintain process with no scheduled fold.** `refold_queue_for_maintain`
+  returns `None` there (`services/ravel-server/src/fold.rs` near 599 to
+  605). The pass withholds `.done`, counts the request on a new counter of
+  requests blocked with no refold route, and logs the hours. The request
+  ages into the `erasure_rewrite_deadline` alarm (72 h,
+  `docs/consistency-model.md` near 902). The operator's levers are a
+  maintain process that runs the scheduled fold, or a targeted refold flag
+  on `ravel-cli catalog fold` that names the hours (a new flag; today the
+  command takes no hours, `services/ravel-cli/src/catalog.rs` near 678).
+  The pass does not run a fold of its own (Options considered, option 3).
+
+`.done` does not wait for the stale objects to be deleted. Their deletion
+belongs to the physical stage of the guarantee, and decision (e) states its
+bound.
+
+**Rests on** owner question 2 (#1848 item 1).
+
+**Under the other answer.** If a request is complete only once the stale
+objects are swept, `.done` also waits for the catalog sweep, which deletes
+an unnamed object only once it is older than `protection_horizon`
+(`crates/ravel-maintain/src/sweep.rs` near 4185 to 4193), so `.done` moves
+later by at least one sweep interval after the refold, and by up to
+25 h 5 min when the stale object is young. The `.dreq` release counts from
+`completed_unix_ns` (`crates/ravel-maintain/src/sweep.rs` near 4412), so
+the subject identifier is kept that much longer too. The pass would also
+have to remember the stale keys across ticks, with no durable state to hold
+them, and a legal hold or a deny policy on one of them would block `.done`
+with the cause decision (c) gives.
 
 ### (b) Object Lock posture
 
