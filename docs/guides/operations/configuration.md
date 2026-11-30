@@ -1334,7 +1334,13 @@ What it does not change:
 
 - Fields already written stay. A record under an Object Lock keeps them
   until its retain-until.
-- `.cstat` statistics are untouched; a fold still writes its sums there.
+- `.cstat` statistics are untouched. A fold still writes each typed
+  attribute column's min, max, `I64` sum and per-value counts there. So on
+  a folded tenant with a typed attribute column the flag is not enough under
+  a compliance lock on the whole catalog keyspace (`t/*/catalog/*/*`) that
+  outlasts an erasure deadline: the lock keeps a replaced `.cstat` past the
+  deadline. Only a catalog lock scoped to `catalog/<signal>/HEAD` keeps
+  those objects out of the lock.
 - It is not persisted. It applies only to the process that was started
   with it, so every process that flushes or compacts logs must carry it.
   A compaction by a process without it recomputes the sum and the zero

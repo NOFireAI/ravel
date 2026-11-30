@@ -1481,6 +1481,13 @@ to inside the deadline and scopes the catalog lock to
 `catalog/<signal>/HEAD`. A sum or a zero count written to a locked record
 stays until its retain-until.
 
+The flag alone is not enough under a lock on the whole catalog keyspace
+(`t/*/catalog/*/*`) for a folded tenant with a typed attribute column. The
+flag does not change the column-statistics objects a fold writes. Their
+min, max, `I64` sum and per-value counts stay in place, and the lock keeps a
+replaced one past the deadline. Only a catalog lock scoped to
+`catalog/<signal>/HEAD` keeps those objects out of the lock.
+
 ## Probe semantics
 
 All three modes serve two routes on the HTTP port, and the operator points a
