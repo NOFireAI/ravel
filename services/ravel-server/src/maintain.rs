@@ -2563,11 +2563,16 @@ pub(crate) fn claiming(
     compactor.with_claim_participant(ClaimParticipant::new(process_id, clock))
 }
 
-/// [`run_tick_with_clock`], also handing the scheduled fold the hours this
-/// tick's superseded-input sweeps held because the live catalog HEAD still
-/// names their superseded inputs
-/// ([`ravel_maintain::SweepReport::blocked_named_hours`], ADR-0063 section 4).
-/// Both sweep paths feed it, the zoned per-tick pass and the full pass.
+/// [`run_tick_with_clock`], also handing the scheduled fold the hours the
+/// live catalog HEAD blocks, from two senders:
+///
+/// - the superseded-input sweeps, the hours they held because HEAD still
+///   names their superseded inputs
+///   ([`ravel_maintain::SweepReport::blocked_named_hours`], ADR-0063 section
+///   4). Both sweep paths feed it, the zoned per-tick pass and the full pass;
+/// - the erasure pass, the hours whose HEAD entries block a pending request's
+///   `.done` ([`ErasurePassOutcome::refold_hours`], ADR-4747 decision (a)
+///   rule 1), sent after the pass has judged every bucket.
 ///
 /// The sweep pass of a `(tenant, signal)` pair runs only in the process that
 /// owns [`FOLD_UNIT_SHARD`] of it under `live_set`, which is the process whose
@@ -2577,7 +2582,11 @@ pub(crate) fn claiming(
 /// process that owns other shards of the pair runs their retention and
 /// compaction and sweeps none of them. So every hold the pair's sweep finds is
 /// found in the folding process: the hours of every shard's sweep are unioned
-/// and sent to `refold` once per pair. `None` sends nothing at all.
+/// and sent to `refold` once per pair. The erasure pass runs on the same owner
+/// of shard 0 and walks every shard, so its hours are sent once per pair too.
+/// A queue entry merges both senders' hours. `None` sends nothing at all;
+/// the erasure pass then logs one WARN line per pair per pass naming the
+/// hours it would have sent.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     clock: &C,
@@ -3197,8 +3206,12 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // runs before it publishes (ADR-1029, the compaction-fence
         // amendment); `CreateIfAbsent` alone does not fence them, since the
         // two records have different keys.
+        //
+        // The hours whose HEAD entries block a pending request are then sent
+        // to `refold`, the queue of the fold loop that folds this pair in this
+        // same process (ADR-4747 decision (a) rule 1).
         if worker.owns_unit(live_set, tenant, signal, 0) {
-            deleted += run_erasure_pass(
+            let erasure = run_erasure_pass(
                 store,
                 clock,
                 compactor,
@@ -3210,6 +3223,20 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
                 safety,
             )
             .await;
+            deleted += erasure.deleted;
+            match refold {
+                Some(queue) => queue.send(*tenant, signal, erasure.refold_hours),
+                None if !erasure.refold_hours.is_empty() => tracing::warn!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    hours = ?erasure.refold_hours,
+                    "maintenance: erasure completion blocked by catalog HEAD entries with no \
+                     refold route; no process here folds the pair, so no .done is written \
+                     until an operator fold re-lists these hours (ravel-cli catalog fold \
+                     --refold-from-hour and --refold-to-hour)"
+                ),
+                None => {}
+            }
         }
     }
 
@@ -3834,6 +3861,13 @@ struct ErasureRewritePass {
     /// [`BucketErasureCompletion::held_for_newer_head_hours`].
     held_for_newer_head: std::collections::BTreeSet<String>,
     held_for_newer_head_hours: std::collections::BTreeSet<u32>,
+    /// The union of every judged bucket's
+    /// [`BucketErasureCompletion::refold_hours`]: the hour of each chain whose
+    /// superseded inputs HEAD still names. [`run_tick_with_refold`] queues
+    /// these for the fold of the pair (ADR-4747 decision (a) rule 1). Unlike
+    /// the values of `blocked_by_head`, it keeps the hours of chains whose
+    /// targets the served set already blocked.
+    refold_hours: std::collections::BTreeSet<u32>,
 }
 
 impl ErasureRewritePass {
@@ -3859,6 +3893,8 @@ impl ErasureRewritePass {
             .extend(completion.held_for_newer_head.iter().cloned());
         self.held_for_newer_head_hours
             .extend(completion.held_for_newer_head_hours.iter().copied());
+        self.refold_hours
+            .extend(completion.refold_hours.iter().copied());
         self.catalog_blocked.extend(completion.blocked);
     }
 
@@ -4312,7 +4348,21 @@ async fn write_erasure_completion(
 /// the wait is bounded to
 /// [`ravel_maintain::erasure_rewrite::erasure_seal_wait_bound_ns`].
 ///
-/// Returns the `.dreq` objects the request sweep reported deleting.
+/// **The refold the pass asks for (ADR-4747 decision (a) rule 1).** A request
+/// the HEAD check blocks completes only once a fold re-lists the blocked hours and
+/// publishes a HEAD that names none of the superseded inputs. The pass does
+/// not send them itself: it returns them in [`ErasurePassOutcome::refold_hours`],
+/// the union of every judged bucket's
+/// [`BucketErasureCompletion::refold_hours`], taken after the last judge, so
+/// the first sights the pass took precede the refold it asks for. A deferred
+/// pass returns the hours of the buckets it judged too. The hours of the
+/// first-sight hold are not among them: that hold ends on any later HEAD
+/// version, and a refold of an hour in which HEAD names nothing writes no
+/// HEAD. The hours are derived afresh on every pass and never remembered.
+///
+/// Returns the `.dreq` objects the request sweep reported deleting and those
+/// refold hours, which are empty when nothing is pending or the pending
+/// listing failed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_erasure_pass(
     store: &dyn ObjectStoreBackend,
@@ -4324,8 +4374,8 @@ pub(crate) async fn run_erasure_pass(
     scan_shards: u32,
     memo: &mut MaintainMemo,
     safety: &MaintenanceSafetyMetrics,
-) -> usize {
-    match pending_erasure_requests(store, tenant, signal).await {
+) -> ErasurePassOutcome {
+    let refold_hours = match pending_erasure_requests(store, tenant, signal).await {
         Ok(pending) if !pending.is_empty() => {
             // Discovery unions the per-shard commit-prefix listing (inside
             // `erasure_rewrite_pass`) with the ingest hours open at each
@@ -4541,6 +4591,7 @@ pub(crate) async fn run_erasure_pass(
                 }
             }
             record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
+            pass.refold_hours
         }
         Ok(_) => {
             // Nothing pending gathers nothing, so no first sight is kept.
@@ -4548,22 +4599,27 @@ pub(crate) async fn run_erasure_pass(
                 memo.erasure_first_sights_mut(*tenant, signal)
                     .retain_gathered(&HashSet::new());
             }
+            std::collections::BTreeSet::new()
         }
-        Err(err) => tracing::warn!(
-            tenant = %tenant.to_hex(),
-            signal = ?signal,
-            error = %err,
-            "maintenance: pending erasure request listing failed; no rewrite or completion \
-             this tick, retried next tick"
-        ),
-    }
+        Err(err) => {
+            tracing::warn!(
+                tenant = %tenant.to_hex(),
+                signal = ?signal,
+                error = %err,
+                "maintenance: pending erasure request listing failed; no rewrite or completion \
+                 this tick, retried next tick"
+            );
+            std::collections::BTreeSet::new()
+        }
+    };
 
     // Rule 6 (ADR-0064 decision 5), last: a `.dreq` is deleted only once its
     // `.done` exists, the protection horizon has passed, and the legal-hold
     // check allows it. Runs unconditionally, including when nothing is
     // pending: a request completed by an earlier tick no longer appears in
     // `pending_erasure_requests`, and its `.dreq` still needs sweeping.
-    match sweep_erasure_requests(store, clock, compactor, hold, tenant, signal).await {
+    let deleted = match sweep_erasure_requests(store, clock, compactor, hold, tenant, signal).await
+    {
         Ok(outcome) => {
             tracing::info!(
                 tenant = %tenant.to_hex(),
@@ -4585,7 +4641,21 @@ pub(crate) async fn run_erasure_pass(
             );
             0
         }
+    };
+    ErasurePassOutcome {
+        deleted,
+        refold_hours,
     }
+}
+
+/// What one [`run_erasure_pass`] hands back to the tick.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ErasurePassOutcome {
+    /// The `.dreq` objects the request sweep reported deleting.
+    pub(crate) deleted: usize,
+    /// The hours whose HEAD entries block a pending request
+    /// ([`ErasureRewritePass::refold_hours`]), for the fold of the pair.
+    pub(crate) refold_hours: std::collections::BTreeSet<u32>,
 }
 
 /// The erasure deadline figures of one `(tenant, signal)` pass (issue #1375):
@@ -8876,6 +8946,223 @@ mod tests {
         );
         assert!(log.lines_with(&[HELD_LINE, &by_head]).is_empty());
         assert!(log.lines_with(&[SERVED_LINE, &by_head]).is_empty());
+    }
+
+    const NO_ROUTE_LINE: &str = "no refold route";
+
+    /// The erasable metrics bucket at hour 0 with one pending request for
+    /// [`TEST_ERASED_SUBJECT`] and a HEAD folded before any rewrite, so the
+    /// first pass's rewrite leaves HEAD naming the input it supersedes.
+    /// Returns the request's `.done` key.
+    async fn head_named_bucket(store: &Arc<MemoryStore>, tenant_id: &TenantId) -> String {
+        let tenant = tenant_id.hash();
+        publish_erasable_bucket(store, tenant_id).await;
+        let request_id = Uuid::from_u128(0x4747_0A00);
+        submit_erasure_request(
+            store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        crate::erasure_e2e::fold_once(
+            store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key")
+    }
+
+    /// One maintain tick of `tenant` at [`TEST_ERASURE_NOW_NS`] over one
+    /// shard, handing `refold` to [`run_tick_with_refold`].
+    async fn refold_tick(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        memo: &mut MaintainMemo,
+        worker: &WorkerSet,
+        refold: Option<&RefoldQueue>,
+    ) {
+        run_tick_with_refold(
+            &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
+            store,
+            tenant,
+            &CompactorConfig {
+                max_query_duration_ns: 0,
+                head_cache_ttl_ns: 0,
+                clock_skew_allowance_ns: 0,
+                ..CompactorConfig::default()
+            },
+            &RetentionConfig::default(),
+            1,
+            memo,
+            &MaintenanceSafetyMetrics::default(),
+            &MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS),
+            worker,
+            &worker.solo_live_set(),
+            refold,
+        )
+        .await;
+    }
+
+    /// The hours `refold` holds for the tenant's metrics.
+    fn queued(refold: &RefoldQueue, tenant: &TenantHash) -> Vec<u32> {
+        refold
+            .peek(tenant, Signal::Metrics, usize::MAX)
+            .hours()
+            .collect()
+    }
+
+    /// ADR-4747 decision (a) rule 1, "The pass asks for the refold itself".
+    /// HEAD names the input the rewrite of hour 0 superseded:
+    ///
+    /// - with a queue, one tick queues exactly hour 0 and writes no `.done`;
+    /// - with no queue, the tick writes no `.done` and logs one WARN line
+    ///   naming hour 0 and saying there is no refold route;
+    /// - with the judge's HEAD GET failing once, the tick writes no `.done`,
+    ///   queues nothing and logs the pass's own resolution warning once;
+    /// - with a queue of capacity 1, a send for another pair evicts the entry
+    ///   and the next tick sends hour 0 again.
+    ///
+    /// Rules out "no queue" read as "nothing to wait for" (a `.done`), and an
+    /// hour sent once and remembered (the queue stays empty after the
+    /// eviction).
+    #[tokio::test]
+    async fn erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route() {
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let worker = solo_worker();
+
+        // With a queue.
+        let store = Arc::new(MemoryStore::new());
+        let done_key = head_named_bucket(&store, &tenant_id).await;
+        let refold = RefoldQueue::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        assert_eq!(queued(&refold, &tenant), vec![0]);
+        assert_eq!(refold.pending_len(), 1);
+        assert!(store.get(&done_key, GetRange::Full).await.is_err());
+
+        // With no queue.
+        let log = CapturedLog::default();
+        let store = Arc::new(MemoryStore::new());
+        let done_key = head_named_bucket(&store, &tenant_id).await;
+        let mut memo = MaintainMemo::with_default_interval();
+        {
+            let _subscriber = log.install();
+            refold_tick(&store, &tenant, &mut memo, &worker, None).await;
+        }
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        let no_route = log.lines_with(&[NO_ROUTE_LINE]);
+        assert_eq!(no_route.len(), 1, "one no-route line: {no_route:?}");
+        assert!(
+            no_route[0].contains("WARN")
+                && no_route[0].contains("hours={0}")
+                && no_route[0].contains(&tenant.to_hex())
+                && no_route[0].contains("Metrics"),
+            "the line names the tenant, signal and hour 0: {}",
+            no_route[0]
+        );
+
+        // The judge's HEAD GET fails once. The unreferenced catalog object
+        // sweep reads the metrics HEAD earlier in the same tick, so the
+        // judge's read is the second.
+        let log = CapturedLog::default();
+        let inner = Arc::new(MemoryStore::new());
+        let done_key = head_named_bucket(&inner, &tenant_id).await;
+        let fault = FaultStore::new(
+            inner.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Transient("HEAD unavailable".into()))
+                    .with_key_contains(crate::fold::head_key(&tenant, Signal::Metrics))
+                    .with_occurrence(ravel_object_store::fault::Occurrence::Nth(
+                        JUDGE_HEAD_GET,
+                    )),
+            ),
+        );
+        let refold = RefoldQueue::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        {
+            let _subscriber = log.install();
+            refold_tick(&fault, &tenant, &mut memo, &worker, Some(&refold)).await;
+        }
+        assert_eq!(
+            fault.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
+            1
+        );
+        assert_eq!(rewrite_records(&inner, &tenant).await.len(), 1);
+        assert!(inner.get(&done_key, GetRange::Full).await.is_err());
+        assert!(queued(&refold, &tenant).is_empty());
+        assert_eq!(refold.pending_len(), 0);
+        let failed = log.lines_with(&["erasure completion resolution failed"]);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(log.lines_with(&[NO_ROUTE_LINE]).is_empty());
+
+        // Eviction: the next tick sends the hour again.
+        let store = Arc::new(MemoryStore::new());
+        let done_key = head_named_bucket(&store, &tenant_id).await;
+        let refold = RefoldQueue::new(1);
+        let mut memo = MaintainMemo::with_default_interval();
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        assert_eq!(queued(&refold, &tenant), vec![0]);
+        let other = TenantId::new("other").hash();
+        refold.send(other, Signal::Metrics, std::collections::BTreeSet::from([5]));
+        assert_eq!(refold.dropped_requests(), 1);
+        assert!(queued(&refold, &tenant).is_empty());
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        assert_eq!(queued(&refold, &tenant), vec![0], "sent again");
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        assert!(store.get(&done_key, GetRange::Full).await.is_err());
+    }
+
+    /// The occurrence of the metrics HEAD GET the erasure judge issues in one
+    /// [`refold_tick`] over [`head_named_bucket`]: the unreferenced catalog
+    /// object sweep's read comes first.
+    const JUDGE_HEAD_GET: u64 = 2;
+
+    /// The first-sight hold queues nothing. The tenant has no HEAD, so the
+    /// pass holds the request for a newer HEAD over hour 0 (the held line
+    /// names it), and the queue holds nothing for the pair after the tick.
+    ///
+    /// Rules out sending `held_for_newer_head_hours`: the queue would hold
+    /// hour 0.
+    #[tokio::test]
+    async fn held_hours_are_not_queued() {
+        let log = CapturedLog::default();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let worker = solo_worker();
+        let store = Arc::new(MemoryStore::new());
+        publish_erasable_bucket(&store, &tenant_id).await;
+        let request_id = Uuid::from_u128(0x4747_0C00);
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        let refold = RefoldQueue::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        {
+            let _subscriber = log.install_info();
+            refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        }
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        let held = log.lines_with(&[HELD_LINE, &request_id.to_string()]);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].contains("hours={0}"), "{}", held[0]);
+        assert!(queued(&refold, &tenant).is_empty());
+        assert_eq!(refold.pending_len(), 0);
+        assert!(log.lines_with(&[NO_ROUTE_LINE]).is_empty());
     }
 
     /// Issue #2580: one log object the writer refuses, in a bucket with no

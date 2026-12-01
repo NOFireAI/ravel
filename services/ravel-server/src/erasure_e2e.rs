@@ -2409,6 +2409,137 @@ mod metrics_leaves {
             );
         }
     }
+
+    /// Issue #4747, ADR-4747 decision (a) rule 1: the erasure pass asks for
+    /// the refold itself. From the fixture of
+    /// [`metrics_erasure_rewrites_refolds_a_new_leaf_and_sweeps_the_stale_one`]
+    /// through its t1 tick (a fold at t1 names both inputs of hour 0, then
+    /// the request and the rewrite at t1), the t1 tick queues exactly hour 0;
+    /// one scheduled fold a minute later re-lists it and moves HEAD to a
+    /// version that names neither input; and the tick at the ack hour's seal
+    /// writes `.done`, inside the protection horizon of the rewrite.
+    ///
+    /// Against the pass that sends nothing, the queue is empty after the t1
+    /// tick (the superseded-input sweep queues nothing before the horizon).
+    #[tokio::test]
+    async fn a_blocked_request_completes_after_the_refold_without_the_horizon() {
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStoreBackend> = mem.clone();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let set_clock = |now_ns: i64| mem.set_clock_ms(u64::try_from(now_ns / 1_000_000).unwrap());
+        const MINUTE_NS: i64 = NS_PER_HOUR / 60;
+
+        let s0 = publish_object(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            &[
+                (ERASED_INSTANCE, SHARED_JOB),
+                (ERASED_INSTANCE, ERASED_ONLY_JOB),
+                (SURVIVING_INSTANCE, SHARED_JOB),
+            ],
+        )
+        .await;
+        let s1 = publish_object(
+            store.as_ref(),
+            &tenant_id,
+            1,
+            &[(OTHER_INSTANCE, SHARED_JOB)],
+        )
+        .await;
+        let catalog = leaf_catalog(Arc::clone(&store));
+        let refold = RefoldQueue::default();
+        let mut harness = TickHarness::new();
+        let head_version = |store: Arc<dyn ObjectStoreBackend>| async move {
+            store
+                .get(
+                    &crate::fold::head_key(&tenant, Signal::Metrics),
+                    GetRange::Full,
+                )
+                .await
+                .expect("HEAD")
+                .version
+        };
+
+        let t1 = TEST_NOW_NS;
+        set_clock(t1);
+        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t1).await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        let v1 = head_version(Arc::clone(&store)).await;
+        let request_id = Uuid::from_u128(0x4747_00B0);
+        submit_erasure_request_on(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            "instance",
+            ERASED_INSTANCE,
+            t1,
+        )
+        .await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t1, SHARD_COUNT, &refold)
+            .await;
+        assert_eq!(
+            rewrite_records(store.as_ref(), &tenant, Signal::Metrics, 0, 0)
+                .await
+                .len(),
+            1
+        );
+        assert!(!object_exists(store.as_ref(), &done_key).await);
+        assert_eq!(
+            refold
+                .peek(&tenant, Signal::Metrics, usize::MAX)
+                .hours()
+                .collect::<Vec<_>>(),
+            vec![0],
+            "the t1 tick queues the hour whose HEAD entries block the request"
+        );
+
+        let t2 = t1 + MINUTE_NS;
+        set_clock(t2);
+        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t2).await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        assert!(report.no_op.is_empty(), "an entry changed: {report:?}");
+        assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+        assert_ne!(head_version(Arc::clone(&store)).await, v1);
+        let entries = head_entries(store.as_ref(), &read_head(store.as_ref(), &tenant).await).await;
+        assert!(
+            entries
+                .iter()
+                .all(|(_, _, hash)| hash[..] != s0.content_hash[..]
+                    && hash[..] != s1.content_hash[..]),
+            "HEAD names neither input: {entries:?}"
+        );
+        assert_eq!(refold.pending_len(), 0);
+
+        let t3 = harness.ack_hour_sealed_ns(t1);
+        assert!(t3 < t1 + harness.protection_horizon_ns());
+        set_clock(t3);
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
+            .await;
+        let done = ravel_commit::erasure::decode_completion(
+            &store
+                .get(&done_key, GetRange::Full)
+                .await
+                .expect("get .done")
+                .data,
+        )
+        .expect("decode .done");
+        assert_eq!(done.completed_unix_ns, t3);
+        let dones: Vec<String> = list_all(store.as_ref(), &keys::del_prefix(&tenant, Signal::Metrics))
+            .await
+            .expect("list del/")
+            .into_iter()
+            .map(|meta| meta.key)
+            .filter(|key| key.ends_with(".done"))
+            .collect();
+        assert_eq!(dones, vec![done_key], "exactly one .done");
+    }
 }
 
 // === Logs: full HTTP e2e chain (SQL surface) ==============================
