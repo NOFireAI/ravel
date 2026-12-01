@@ -333,7 +333,7 @@ mod tests {
         ];
         for (err, code) in cases {
             let status = status_from_sql(&err, tenant);
-            assert_eq!(status.code(), code);
+            assert_eq!(status.code(), code, "{err:?}");
             assert!(
                 !status.message().contains("samples.nope"),
                 "plan detail must not reach the client"

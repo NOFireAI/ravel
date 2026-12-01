@@ -825,11 +825,13 @@ pub(crate) mod tests {
     /// result, an integer overflow and unusable spill scratch stay
     /// `Unsupported`.
     ///
+    /// Every mismatched row is reported, not only the first.
+    ///
     /// FLIP: mapping every `ErrorClass::Unsupported` to `BudgetExceeded` in
-    /// `from_sql` fails the `Plan` row; giving the `BudgetExceeded` arm another
-    /// status or `errorType` fails the `TooManySamples` row; leaving
-    /// `SqlError::class` unchanged fails the `TooManySamples` row with
-    /// `Unsupported`.
+    /// `from_sql` fails every `Unsupported` row, `Plan`, `Execution`,
+    /// `UnencodableResult` and `IntegerSumOverflow` among them; giving the `BudgetExceeded` arm another
+    /// status or `errorType` fails every budget row; leaving `SqlError::class`
+    /// unchanged fails every budget row but `Shared` with `Unsupported`.
     #[cfg(feature = "sql")]
     #[test]
     fn from_sql_classes_every_variant() {
@@ -1062,16 +1064,17 @@ pub(crate) mod tests {
         ];
 
         let mut covered = [false; SQL_VARIANTS];
+        let mut mismatches = Vec::new();
         for (err, expected) in rows {
             let label = format!("{err:?}");
             covered[sql_variant_index(&err)] = true;
             let error = ServiceError::from_sql(err, ravel_types::TenantHash([0; 16]));
-            assert_eq!(
-                (error.kind, error.status, error.error_type),
-                expected,
-                "{label}"
-            );
+            let got = (error.kind, error.status, error.error_type);
+            if got != expected {
+                mismatches.push(format!("{label}: got {got:?}, want {expected:?}"));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         let missing: Vec<usize> = (0..SQL_VARIANTS).filter(|&i| !covered[i]).collect();
         assert!(missing.is_empty(), "no row for variant indices {missing:?}");
     }
