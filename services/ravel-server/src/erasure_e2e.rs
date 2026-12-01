@@ -4117,6 +4117,48 @@ mod fold_race {
         ))
     }
 
+    /// A store over the rig's base failing the second LIST under the commit
+    /// prefix of `(shard, hour)`. On a pass whose rewrite of the bucket is
+    /// already applied, the first is the rewrite's own LIST and the second the
+    /// gather's served-set LIST, so the gather of that bucket fails.
+    fn failing_bucket_gather(
+        rig: &Rig,
+        shard: u32,
+        hour: u32,
+    ) -> Arc<ravel_object_store::fault::FaultStore<Arc<dyn ObjectStoreBackend>>> {
+        use ravel_object_store::fault::{
+            FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        Arc::new(FaultStore::new(
+            rig.base.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(
+                    Op::List,
+                    ScriptedFault::Transient("bucket gather unavailable".into()),
+                )
+                .with_key_contains(hour_prefix(shard, hour))
+                .with_occurrence(Occurrence::Nth(2)),
+            ),
+        ))
+    }
+
+    /// Delete every object under the commit prefix of `(shard, hour)`.
+    async fn delete_bucket(store: &dyn ObjectStoreBackend, shard: u32, hour: u32) {
+        let listed = list_all(store, &hour_prefix(shard, hour))
+            .await
+            .expect("list the bucket");
+        assert!(!listed.is_empty(), "the bucket holds objects to delete");
+        for meta in listed {
+            store.delete(&meta.key).await.expect("delete");
+        }
+        assert!(
+            list_all(store, &hour_prefix(shard, hour))
+                .await
+                .expect("list the bucket")
+                .is_empty()
+        );
+    }
+
     fn list_faults(
         store: &ravel_object_store::fault::FaultStore<Arc<dyn ObjectStoreBackend>>,
     ) -> u64 {
@@ -4419,6 +4461,7 @@ mod fold_race {
 
     // --- F: the state's bound ---------------------------------------------------
 
+
     /// F1. A pass over six live records holds exactly six first sights; once
     /// the request completes, a pass that gathers none of them (nothing is
     /// pending) leaves exactly 0.
@@ -4439,46 +4482,56 @@ mod fold_race {
         assert_eq!(sights(&memo), Some(0), "nothing pending, nothing kept");
     }
 
-    /// F2. Pass 1 takes six first sights (HEAD absent); a fold moves HEAD;
-    /// pass 2 cannot list shard 1 and keeps exactly the three shard-0 first
-    /// sights; pass 3 gathers shard 1's records again, takes their first
-    /// sights at the new version and holds the request; after the next HEAD
-    /// version, pass 4 writes exactly one `.done`.
+    /// F2. Pass 1 takes six first sights (HEAD absent); a fold moves HEAD to
+    /// v1; pass 2 cannot list shard 1, defers, writes 0 `.done` and keeps all
+    /// six first sights, each still absent; pass 3, with no HEAD write since
+    /// v1, writes exactly one `.done`.
     ///
-    /// Rules out a state that never prunes (6 after pass 2, and pass 3
-    /// completes on the old "absent" first sights).
+    /// Rules out a prune on every pass: pass 2 keeps only shard 0's three,
+    /// pass 3 takes v1 as shard 1's first sights and holds, and the `.done`
+    /// waits for a second HEAD version.
     #[tokio::test]
-    async fn a_record_gathered_again_gets_a_new_first_sight() {
+    async fn a_deferred_pass_keeps_every_first_sight() {
         let (rig, done) = six_buckets().await;
+        let base = rig.base.as_ref();
         let now = sealed_after(H + 2);
         let erasure = rig.erasure();
         let mut memo = MaintainMemo::with_default_interval();
+        let mut after_each = Vec::new();
         pass(&erasure, &mut memo, now).await;
+        after_each.push(dones(&rig).await);
         assert_eq!(sights(&memo), Some(6));
         let v1 = new_head(&rig, now, 1).await;
 
         let fault = failing_shard_one_listing(&rig);
         pass(&rig.erasure_over(fault.clone()), &mut memo, now).await;
+        after_each.push(dones(&rig).await);
+        let after_pass_two = sights(&memo);
+        let mut records = shard_records(base, 0).await;
+        records.extend(shard_records(base, 1).await);
+        let absent_after_pass_two = records
+            .iter()
+            .filter(|key| sight_of(&memo, key) == Some(FirstSight::Absent))
+            .count();
+
+        pass(&erasure, &mut memo, now).await;
+        after_each.push(dones(&rig).await);
+        assert_eq!(
+            after_each,
+            vec![0, 0, 1],
+            ".done objects after passes 1 to 3 (first sights after pass 2: \
+             {after_pass_two:?})"
+        );
+        assert_eq!(head_version(base).await, v1, "no HEAD write since v1");
         assert_eq!(
             list_faults(&fault),
             1,
             "the shard 1 listing fault fired once"
         );
-        assert_eq!(dones(&rig).await, 0, "pass 2 defers");
-        assert_eq!(
-            sights(&memo),
-            Some(3),
-            "only shard 0's records were gathered"
-        );
-
-        pass(&erasure, &mut memo, now).await;
-        assert_eq!(dones(&rig).await, 0, "pass 3 holds shard 1's records again");
-        for key in shard_records(rig.base.as_ref(), 1).await {
-            assert_eq!(sight_of(&memo, &key), Some(FirstSight::Version(v1.clone())));
-        }
-        new_head(&rig, now + NS_PER_HOUR, 2).await;
-        pass(&erasure, &mut memo, now).await;
-        assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
+        assert_eq!(records.len(), 6);
+        assert_eq!(after_pass_two, Some(6), "pass 2 keeps every first sight");
+        assert_eq!(absent_after_pass_two, 6, "each still absent");
+        assert_eq!(done_keys(base).await, vec![done]);
     }
 
     /// F3. A request gathered on every pass, with a new HEAD version before
@@ -4508,5 +4561,143 @@ mod fold_race {
             ".done objects after passes 1, 2 and 3"
         );
         assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
+    }
+
+    /// F4. A bucket whose gather fails on every second pass. Pass 1 is clean
+    /// and takes six first sights (HEAD absent). Then three rounds of: a fold
+    /// that moves HEAD, a pass whose gather of `(1, H)` fails once, and a
+    /// clean pass. The first faulted pass defers and keeps all six first
+    /// sights, and the clean pass after it writes the `.done`. Nothing is
+    /// pending after pass 3, so the later faulted passes gather nothing and
+    /// their fault never fires.
+    ///
+    /// Rules out a prune on every pass: each faulted pass drops `(1, H)`'s
+    /// first sight (5 entries after pass 2), each clean pass takes it again
+    /// from the HEAD the fold just wrote, and no pass of the seven completes.
+    #[tokio::test]
+    async fn a_gather_failing_every_second_pass_still_completes() {
+        let (rig, done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        let mut after_each = Vec::new();
+        let mut faults = Vec::new();
+        let mut after_pass_two = None;
+        pass(&erasure, &mut memo, now).await;
+        after_each.push(dones(&rig).await);
+        assert_eq!(sights(&memo), Some(6));
+        for round in 0..3u32 {
+            new_head(
+                &rig,
+                now + i64::from(round) * NS_PER_HOUR,
+                u128::from(round) + 1,
+            )
+            .await;
+            let fault = failing_bucket_gather(&rig, 1, H);
+            pass(&rig.erasure_over(fault.clone()), &mut memo, now).await;
+            faults.push(list_faults(&fault));
+            after_each.push(dones(&rig).await);
+            if round == 0 {
+                after_pass_two = sights(&memo);
+            }
+            pass(&erasure, &mut memo, now).await;
+            after_each.push(dones(&rig).await);
+        }
+        assert_eq!(
+            after_each,
+            vec![0, 0, 1, 1, 1, 1, 1],
+            ".done objects after passes 1 to 7 (first sights after pass 2: \
+             {after_pass_two:?}, faults per faulted pass: {faults:?})"
+        );
+        assert_eq!(faults, vec![1, 0, 0], "faults per faulted pass");
+        assert_eq!(after_pass_two, Some(6), "pass 2 keeps every first sight");
+        assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
+    }
+
+    /// F5. Pass 1 takes six first sights and holds the request (HEAD absent).
+    /// Every object under the commit prefixes of `(1, H)` and `(1, H + 2)` is
+    /// then deleted, as a retention sweep finally does: `H` stays a derived
+    /// hour (the request's ack hour) and is gathered with an empty listing,
+    /// `H + 2` is not gathered at all. Pass 2 does not defer and still holds
+    /// the request: exactly 4 first sights, the four records still present.
+    /// The judge drops `(1, H)`'s entry (a listing with no rewrite record
+    /// determines the bucket's heads) and the complete pass's prune drops
+    /// `(1, H + 2)`'s.
+    ///
+    /// Rules out no pass-level prune (5) and a bucket with no rewrite record
+    /// classed as undetermined (6: no judge drop and no complete pass).
+    #[tokio::test]
+    async fn a_complete_pass_drops_the_first_sights_of_deleted_records() {
+        let (rig, _done) = six_buckets().await;
+        let base = rig.base.as_ref();
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(sights(&memo), Some(6));
+        let mut kept = shard_records(base, 0).await;
+        kept.extend(rewrite_record_keys(base, 1, H + 1).await);
+        assert_eq!(kept.len(), 4);
+        delete_bucket(base, 1, H).await;
+        delete_bucket(base, 1, H + 2).await;
+
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(dones(&rig).await, 0, "pass 2 holds the request");
+        assert!(!exists(base, &head_key()).await, "HEAD is absent");
+        assert_eq!(sights(&memo), Some(4));
+        for key in &kept {
+            assert_eq!(sight_of(&memo, key), Some(FirstSight::Absent), "{key}");
+        }
+    }
+
+    /// F6. As F5, but `(0, H)` holds a retention tombstone and only
+    /// `(1, H + 2)` is deleted. Pass 2 does not defer, and it gathers `(0, H)`
+    /// without determining its heads (it passes a tombstoned bucket before it
+    /// reads HEAD), so it is not a complete pass and drops nothing: exactly 6
+    /// first sights. After a fold to v1, pass 3 writes exactly one `.done`,
+    /// so a tombstoned bucket defers nothing.
+    ///
+    /// Rules out a complete pass that leaves out the gathered buckets'
+    /// determination: the prune drops `(0, H)`'s and `(1, H + 2)`'s entries
+    /// (4).
+    #[tokio::test]
+    async fn an_undetermined_bucket_makes_a_pass_incomplete() {
+        use prost::Message as _;
+        let (rig, done) = six_buckets().await;
+        let base = rig.base.as_ref();
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(sights(&memo), Some(6));
+        let tombstone = ravel_proto::commit::v1::RetentionTombstone {
+            format_version: 1,
+            tenant_hash: tenant().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics).into(),
+            shard: 0,
+            ingest_hour_bucket: H,
+            retired_at_ns: 0,
+            retention_window_ns: 0,
+            record_count_observed: 0,
+        };
+        base.put(
+            &keys::retention_tombstone_key_for(&tombstone).expect("tombstone key"),
+            bytes::Bytes::from(tombstone.encode_to_vec()),
+            PutOptions::create_if_absent(),
+        )
+        .await
+        .expect("put the retention tombstone");
+        delete_bucket(base, 1, H + 2).await;
+
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(dones(&rig).await, 0, "pass 2 holds the request");
+        assert_eq!(sights(&memo), Some(6));
+        for key in rewrite_record_keys(base, 0, H).await {
+            assert_eq!(sight_of(&memo, &key), Some(FirstSight::Absent), "{key}");
+        }
+
+        new_head(&rig, now, 1).await;
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(done_keys(base).await, vec![done]);
     }
 }
