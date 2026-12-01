@@ -2575,7 +2575,7 @@ pub(crate) fn claiming(
 ///   4). Both sweep paths feed it, the zoned per-tick pass and the full pass;
 /// - the erasure pass, the hours whose HEAD entries block a pending request's
 ///   `.done` (the refold hours `run_erasure_pass` returns, ADR-4747
-///   decision (a) rule 1), sent after the pass has judged every bucket.
+///   decision (a) rule 1), sent once the pass has finished judging.
 ///
 /// The sweep pass of a `(tenant, signal)` pair runs only in the process that
 /// owns [`FOLD_UNIT_SHARD`] of it under `live_set`, which is the process whose

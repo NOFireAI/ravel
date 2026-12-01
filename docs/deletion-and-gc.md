@@ -294,15 +294,18 @@ frontier band is not left to wait indefinitely for one of those two passes to
 eventually cover its hour: `Catalog::fold_with_refold_request` (the
 ADR-0063 amendment) takes a caller-supplied set of ingest hours and re-lists
 them in the same fold call, closing the gap on demand instead of on a
-schedule. The maintain-role sweep supplies those hours: each tick hands the
-hours it held because the live HEAD still names their superseded inputs to
-the scheduled fold of the pair, through an in-process queue, when the
-process runs the scheduled fold and owns shard 0 of the pair, and therefore
-folds it. Only that process sweeps the pair, every shard of it, so a hold on
-any shard reaches the fold
-(docs/catalog-and-mvcc.md, "Targeted re-fold requests"). A fold that does
-not advance the watermark (nothing newly sealed beyond the previous
-watermark) still runs the targeted pass whenever the request names hours,
+schedule. Two senders supply those hours. The first is the maintain-role
+sweep: each tick hands the hours it held because the live HEAD still names
+their superseded inputs to the scheduled fold of the pair, through an
+in-process queue, when the process runs the scheduled fold and owns shard 0
+of the pair, and therefore folds it. Only that process sweeps the pair,
+every shard of it, so a hold on any shard reaches the fold
+(docs/catalog-and-mvcc.md, "Targeted re-fold requests"). The second is the
+erasure pass, which runs in the same process and sends through the same
+queue the hours whose HEAD entries hold back a pending erasure request's
+`.done` (ADR-4747 decision (a) rule 1; "The stages in detail" below). A
+fold that does not advance the watermark (nothing newly sealed beyond the
+previous watermark) still runs the targeted pass whenever the request names hours,
 leaving out only the hours an operator-asserted seal holds open
 (docs/catalog-and-mvcc.md, "Operator-asserted seal"). Such a fold loads the
 whole snapshot, lists one bucket per shard of each hour it re-lists, and
@@ -320,7 +323,8 @@ of the pair's oldest queued hours, the most it reconciles, and the rest stay
 queued for the pair's next fold that advances the watermark or reconciles
 them. A request lost with the process on restart, evicted from the full
 queue, or cut past an entry's 1024-hour cap is sent again by the next sweep
-pass that finds the hold. `FoldReport`'s `refold_hours_reconciled` field
+pass that finds the hold, or by the next erasure pass that finds HEAD still
+naming a superseded input. `FoldReport`'s `refold_hours_reconciled` field
 reports the count, and is `0` on a plain `Catalog::fold` call, on a first
 fold or a rebuild, and on any request naming only hours the pass did not
 reach: hours another pass lists this fold, held-open hours, or hours no
@@ -934,7 +938,7 @@ marker (ADR-2993, erasure amendment):
   expected latency. That cadence bounds the rewrite, not `.done`: while the
   HEAD the completion check read still names an object the request's
   rewrites superseded, `.done` also waits until a fold re-lists that hour
-  (below). After it has judged every bucket, the pass queues that hour for
+  (below). Once it has finished judging, the pass queues that hour for
   the scheduled fold of the pair, which runs in the same process (the owner
   of shard 0 of the pair), and queues it again on every pass that finds it;
   one fold re-lists at most 168 queued hours. In a process with no scheduled

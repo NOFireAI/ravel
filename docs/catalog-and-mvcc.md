@@ -3340,8 +3340,8 @@ including the shards other processes own for retention and compaction
 (ADR-1693, the 2026-10-07 sweep ownership amendment). That is the process
 that folds the pair, so a hold found on any shard of the pair is queued in
 the process whose fold takes it. The erasure pass of a pair runs on the same
-owner of shard 0 and walks every shard of the pair. After it has judged
-every bucket of a pass, it sends the hour of each chain whose superseded
+owner of shard 0 and walks every shard of the pair. Once a pass has finished
+judging, it sends the hour of each chain whose superseded
 inputs the HEAD it read still names, the hours that hold back a pending
 request's `.done`; the queue merges them into the pair's one entry with the
 sweep's. It sends them again on every pass that finds them, so an entry lost
@@ -3352,9 +3352,9 @@ HEAD. Only a process that runs the scheduled fold feeds the queue: in
 `--mode all` no maintain loop runs, and a maintain process whose scheduled
 fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
 queue, so neither queues anything and every fold request in `--mode all` is
-empty. There the maintain tick logs the hours the erasure pass would have
-sent in one WARN line per pair per pass whose message contains `no refold
-route`.
+empty. A maintain process started with `--disable-fold` instead logs the
+hours its erasure pass would have sent, in one WARN line per pair per pass
+whose message contains `no refold route`.
 
 ## Commit sequence (strict mode)
 
