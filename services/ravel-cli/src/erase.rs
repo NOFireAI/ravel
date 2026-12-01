@@ -19,6 +19,7 @@
 //! deferral cause), or unknown.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::sync::Arc;
 
 use ravel_commit::erasure;
@@ -669,9 +670,27 @@ pub async fn request_state(
 }
 
 /// `erase status`: report one request id, or (when `request_id` is `None`)
-/// every request pending or completed for the (tenant, signal).
+/// every request pending or completed for the (tenant, signal), on stdout.
 pub async fn status(
     store: Arc<dyn ObjectStoreBackend>,
+    tenant: &str,
+    signal: SignalArg,
+    request_id: Option<Uuid>,
+) -> anyhow::Result<()> {
+    status_to(
+        &mut std::io::stdout(),
+        store.as_ref(),
+        tenant,
+        signal,
+        request_id,
+    )
+    .await
+}
+
+/// [`status`] writing to `out`: the lines `erase status` prints.
+pub async fn status_to(
+    out: &mut impl Write,
+    store: &dyn ObjectStoreBackend,
     tenant: &str,
     signal: SignalArg,
     request_id: Option<Uuid>,
@@ -681,13 +700,12 @@ pub async fn status(
 
     match request_id {
         Some(id) => {
-            let state = request_state(store.as_ref(), &tenant_hash, sig, id).await?;
-            print_state(id, &state);
-            Ok(())
+            let state = request_state(store, &tenant_hash, sig, id).await?;
+            write_state(out, id, &state)?;
         }
         None => {
             let prefix = keys::del_prefix(&tenant_hash, sig);
-            let metas = list_all(store.as_ref(), &prefix)
+            let metas = list_all(store, &prefix)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to list {prefix}: {err}"))?;
             // Collect distinct request ids in listing order, folding each
@@ -709,16 +727,18 @@ pub async fn status(
                 }
             }
             if ids.is_empty() {
-                println!("no erasure requests for tenant {tenant} signal {sig:?}");
-                return Ok(());
+                writeln!(
+                    out,
+                    "no erasure requests for tenant {tenant} signal {sig:?}"
+                )?;
             }
             for id in ids {
-                let state = request_state(store.as_ref(), &tenant_hash, sig, id).await?;
-                print_state(id, &state);
+                let state = request_state(store, &tenant_hash, sig, id).await?;
+                write_state(out, id, &state)?;
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Human-readable name for an [`ErasureDeferralCause`], rejecting an unknown
@@ -732,62 +752,74 @@ fn deferral_cause_name(raw: i32) -> String {
     }
 }
 
-/// Print one request's resolved state. Pending prints the predicate (which
+/// Write one request's resolved state. Pending writes the predicate (which
 /// necessarily names the subject -- the `.dreq` holds PII by design, and this
-/// is the operator who submitted it); Done prints only the PII-free completion
+/// is the operator who submitted it); Done writes only the PII-free completion
 /// evidence (per-bucket dropped counts, timestamps, deferral cause).
-fn print_state(request_id: Uuid, state: &RequestState) {
+fn write_state(
+    out: &mut impl Write,
+    request_id: Uuid,
+    state: &RequestState,
+) -> std::io::Result<()> {
     match state {
         RequestState::Pending(record) => {
-            println!("{request_id}: PENDING");
-            println!("  created_unix_ns: {}", record.created_unix_ns);
+            writeln!(out, "{request_id}: PENDING")?;
+            writeln!(out, "  created_unix_ns: {}", record.created_unix_ns)?;
             let predicate = record
                 .predicate
                 .iter()
                 .map(|m| format!("{}={}", m.key, m.value))
                 .collect::<Vec<_>>()
                 .join(" AND ");
-            println!("  predicate: {predicate}");
+            writeln!(out, "  predicate: {predicate}")?;
             if record.window_start_ns != 0 || record.window_end_ns != 0 {
-                println!(
+                writeln!(
+                    out,
                     "  event-time window: [{}, {})",
                     record.window_start_ns, record.window_end_ns
-                );
+                )?;
             } else {
-                println!("  event-time window: none (whole retained history)");
+                writeln!(out, "  event-time window: none (whole retained history)")?;
             }
             if !record.reason.is_empty() {
-                println!("  reason: {}", record.reason);
+                writeln!(out, "  reason: {}", record.reason)?;
             }
         }
         RequestState::Done(completion) => {
-            println!("{request_id}: COMPLETED");
-            println!("  requested_unix_ns: {}", completion.requested_unix_ns);
-            println!("  completed_unix_ns: {}", completion.completed_unix_ns);
-            println!(
+            writeln!(out, "{request_id}: COMPLETED")?;
+            writeln!(out, "  requested_unix_ns: {}", completion.requested_unix_ns)?;
+            writeln!(out, "  completed_unix_ns: {}", completion.completed_unix_ns)?;
+            writeln!(
+                out,
                 "  deferral cause: {}",
                 deferral_cause_name(completion.deferral_cause)
-            );
+            )?;
             let total: u64 = completion
                 .bucket_drops
                 .iter()
                 .map(|d| d.dropped_count)
                 .sum();
-            println!(
+            writeln!(
+                out,
                 "  per-bucket dropped counts ({} bucket(s), {total} record(s) total):",
                 completion.bucket_drops.len()
-            );
+            )?;
             for drop in &completion.bucket_drops {
-                println!(
+                writeln!(
+                    out,
                     "    signal={} shard={} ingest_hour_bucket={} dropped_count={}",
                     drop.signal, drop.shard, drop.ingest_hour_bucket, drop.dropped_count
-                );
+                )?;
             }
         }
         RequestState::Unknown => {
-            println!("{request_id}: UNKNOWN (no .dreq and no .done for this request id)");
+            writeln!(
+                out,
+                "{request_id}: UNKNOWN (no .dreq and no .done for this request id)"
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
