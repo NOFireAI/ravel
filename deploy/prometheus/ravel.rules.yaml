@@ -549,6 +549,8 @@ groups:
             failed rewrite, or a failing .done write. Query-time exclusion still hides the
             subject; physical erasure is overdue. The maintain log names each
             request in a WARN line. 72 h is a fixed threshold, not a flag.
+            The count can read low while a pair's erasure pass does not run;
+            the runbook lists the signals that show it.
           as_documented: >-
             The guide states this condition with no duration, so no for: is
             set.
