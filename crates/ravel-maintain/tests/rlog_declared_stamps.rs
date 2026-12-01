@@ -20,9 +20,12 @@
 //! 6. an erasure rewrite's parts stay unstamped even when the surviving records
 //!    carry eligible declared columns (the wave-3 staleness rule).
 //!
-//! ADR-4628 (issue #4671) adds the exact I64 sum and the I64/BOOL zero count to
-//! the same recompute: tests 1, 1b and 2 pin both per part, computed by hand
-//! from the rows each part holds, over inputs stamped without them.
+//! ADR-4628 (issue #4671) adds the exact I64 sum and zero count to the same
+//! recompute: tests 1, 1b and 2 pin both per part, computed by hand from the
+//! rows each part holds, over inputs stamped without them. A BOOL stamp carries
+//! neither (ADR-4628, BOOL zero count amendment, issue #4729), which the same
+//! tests pin, and `bool_zero_count_from_0_37_inputs_is_not_carried` pins over
+//! inputs stamped as 0.37.0 wrote them, a BOOL zero count included.
 //!
 //! (Test 5, the conservation gate under stamping, is a unit test beside the
 //! gate it exercises, in `publish.rs`.)
@@ -577,8 +580,8 @@ async fn each_output_part_stamps_exactly_its_own_records_with(inputs_carry_aggre
     );
     assert_eq!(
         part_aggs(p0, CACHE),
-        (None, Some(1)),
-        "part0 cache: no sum on BOOL, one false (A)"
+        (None, None),
+        "part0 cache: no sum and no zero count on BOOL, although A is false"
     );
     assert_eq!(
         part_aggs(p1, STATUS),
@@ -587,8 +590,8 @@ async fn each_output_part_stamps_exactly_its_own_records_with(inputs_carry_aggre
     );
     assert_eq!(
         part_aggs(p1, CACHE),
-        (None, Some(0)),
-        "part1 cache: C is true and D's NULL is not a false"
+        (None, None),
+        "part1 cache: no sum and no zero count on BOOL"
     );
     assert_eq!(
         part_drops(),
@@ -643,8 +646,8 @@ async fn part_stamps_the_stream_level_value_of_a_declared_column() {
     );
     assert_eq!(
         part_aggs(p, CACHE),
-        (None, Some(0)),
-        "an all-NULL BOOL column counts no false"
+        (None, None),
+        "an all-NULL BOOL column carries no sum and no zero count"
     );
 }
 
@@ -807,7 +810,8 @@ async fn boundary_record_folds_into_the_part_it_opens() {
 ///   R2 STATUS = i64::MAX, true    status MAX          cache true
 ///   R3 STATUS = i64::MAX          status MAX          cache false (stream)
 ///   R4 STATUS = "x" (Str)         status NULL         cache false (stream)
-/// so status sum 2 * MAX, zero count 1, null 1; cache zero count 3, null 0.
+/// so status sum 2 * MAX, zero count 1, null 1; cache null 0 and no zero count
+/// (three rows are false, and a BOOL stamp carries no zero count).
 #[tokio::test]
 async fn part_sum_past_i64_and_zero_counts_follow_the_merged_view() {
     let drops_before = part_drops();
@@ -851,8 +855,8 @@ async fn part_sum_past_i64_and_zero_counts_follow_the_merged_view() {
     assert_eq!(part_bool(p, CACHE), (Some(false), Some(true), 0));
     assert_eq!(
         part_aggs(p, CACHE),
-        (None, Some(3)),
-        "R1, R3 and R4 read the stream's false"
+        (None, None),
+        "R1, R3 and R4 read the stream's false, but a BOOL stamp carries no zero count"
     );
     let raw = p
         .declared_column_stats
@@ -861,6 +865,100 @@ async fn part_sum_past_i64_and_zero_counts_follow_the_merged_view() {
         .expect("raw STATUS entry");
     assert_eq!(raw.sum, None, "a sum past i64 is not written to field 6");
     assert_eq!(raw.sum_wide.len(), 16, "it is written to field 7");
+    assert_eq!(
+        part_drops(),
+        drops_before,
+        "no compaction stamp is dropped on read"
+    );
+}
+
+/// Inputs stamped as a 0.37.0 flush wrote them, a BOOL zero count included,
+/// compact into parts whose BOOL stamps carry no zero count and whose I64 zero
+/// counts are each part's own (ADR-4628, BOOL zero count amendment, issue
+/// #4729). The rows are chosen so that no part's I64 zero count equals an
+/// input's (2), the inputs' total (4) or the part's own non-null count (2), so
+/// a compactor that carried, added or confused an input figure is caught:
+///
+/// | ts   | input | status | cache | part |
+/// |------|-------|--------|-------|------|
+/// | 1000 | 1     | 0      | false | 0    |
+/// | 2000 | 2     | 5      | true  | 0    |
+/// | 3000 | 1     | 7      | false | 1    |
+/// | 4000 | 2     | 0      | false | 1    |
+/// | 5000 | 1     | 0      | true  | 2    |
+/// | 6000 | 2     | 3      | NULL  | 2    |
+/// | 7000 | 1     | 9      | true  | 3    |
+/// | 8000 | 2     | 0      | true  | 3    |
+///
+/// Input 1 stamps status zero count 2 and cache zero count 2; input 2 stamps
+/// status zero count 2 and cache zero count 1. Each part holds one status zero
+/// beside one nonzero status, so each part's status zero count is 1.
+#[tokio::test]
+async fn bool_zero_count_from_0_37_inputs_is_not_carried() {
+    let drops_before = part_drops();
+    let store = MemoryStore::new();
+    let input_1 = vec![
+        rec(0, 1000, Some(0), Some(false), &[]),
+        rec(0, 3000, Some(7), Some(false), &[]),
+        rec(0, 5000, Some(0), Some(true), &[]),
+        rec(0, 7000, Some(9), Some(true), &[]),
+    ];
+    let input_2 = vec![
+        rec(0, 2000, Some(5), Some(true), &[]),
+        rec(0, 4000, Some(0), Some(false), &[]),
+        rec(0, 6000, Some(3), None, &[]),
+        rec(0, 8000, Some(0), Some(true), &[]),
+    ];
+    let stamps_1 = l0_stamps_with_aggregates(&input_1);
+    let stamps_2 = l0_stamps_with_aggregates(&input_2);
+    let input_zero_counts: Vec<(Option<u64>, Option<u64>)> = [&stamps_1, &stamps_2]
+        .iter()
+        .map(|st| (st[0].zero_count(), st[1].zero_count()))
+        .collect();
+    assert_eq!(
+        input_zero_counts,
+        vec![(Some(2), Some(2)), (Some(2), Some(1))],
+        "the inputs carry the 0.37.0 shape: status and cache zero counts"
+    );
+    seed_with_stamps(&store, Uuid::from_u128(60), 1, &input_1, &stamps_1).await;
+    seed_with_stamps(&store, Uuid::from_u128(61), 2, &input_2, &stamps_2).await;
+
+    let record = compact_and_record(&store, &split_config()).await;
+    assert_eq!(record.parts.len(), 4, "two records per part -> four parts");
+
+    let expected = [
+        // (status triple, status sum, cache triple)
+        ((Some(0), Some(5), 0), 5, (Some(false), Some(true), 0)),
+        ((Some(0), Some(7), 0), 7, (Some(false), Some(false), 0)),
+        ((Some(0), Some(3), 0), 3, (Some(true), Some(true), 1)),
+        ((Some(0), Some(9), 0), 9, (Some(true), Some(true), 0)),
+    ];
+    for (p, (status, sum, cache)) in record.parts.iter().zip(expected) {
+        let i = p.part_index;
+        assert_eq!(p.sample_count, 2, "part {i} holds two records");
+        assert_eq!(part_i64(p, STATUS), status, "part {i} status triple");
+        assert_eq!(
+            part_aggs(p, STATUS),
+            (Some(sum), Some(1)),
+            "part {i} status: its own sum and its own one zero, never an \
+             input's 2 or their total 4"
+        );
+        assert_eq!(part_bool(p, CACHE), cache, "part {i} cache triple");
+        assert_eq!(
+            part_aggs(p, CACHE),
+            (None, None),
+            "part {i} cache: no sum and no zero count, whatever the inputs held"
+        );
+        let raw = p
+            .declared_column_stats
+            .iter()
+            .find(|e| e.name == CACHE)
+            .expect("raw CACHE entry");
+        assert_eq!(
+            raw.zero_count, None,
+            "part {i} raw cache entry has no field 8"
+        );
+    }
     assert_eq!(
         part_drops(),
         drops_before,
@@ -1100,7 +1198,8 @@ async fn resolve_answers_min_max_count_from_stamps_without_data_gets() {
 /// `is_empty` assertion here.
 ///
 /// Since ADR-4628 the empty stamp also means no sum and no zero count, while a
-/// compaction of the same two survivors carries both (sum 57, two falses).
+/// compaction of the same two survivors carries both on the I64 column (sum
+/// 57, zero count 0) and neither on the BOOL column.
 #[tokio::test]
 async fn erasure_rewrite_parts_stay_unstamped() {
     let store = MemoryStore::new();
@@ -1201,5 +1300,9 @@ async fn erasure_rewrite_parts_stay_unstamped() {
     let p = &compacted.parts[0];
     assert_eq!(p.sample_count, survivor_rows);
     assert_eq!(part_aggs(p, STATUS), (Some(57), Some(0)), "50 + 7");
-    assert_eq!(part_aggs(p, CACHE), (None, Some(2)), "both survivors false");
+    assert_eq!(
+        part_aggs(p, CACHE),
+        (None, None),
+        "both survivors are false, but a BOOL stamp carries no zero count"
+    );
 }

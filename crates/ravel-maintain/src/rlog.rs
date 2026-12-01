@@ -6444,8 +6444,9 @@ struct DeclaredSchema {
     /// then stamps nothing rather than an affirmative statement over a view the
     /// fold could not resolve.
     unresolved: bool,
-    /// Whether stamps carry the sum and zero count
-    /// ([`CompactorConfig::emit_declared_stat_aggregates`]).
+    /// Whether I64 stamps carry the sum and zero count
+    /// ([`CompactorConfig::emit_declared_stat_aggregates`]); a BOOL stamp
+    /// carries neither either way.
     emit_aggregates: bool,
 }
 
@@ -6682,10 +6683,11 @@ impl DeclaredStatAccum {
     /// `null_count = sample_count - non_null`), so `read_compaction_part` drops
     /// none of them.
     ///
-    /// Unless the schema withholds them, every stamp also carries the zero
-    /// count and, for I64, the exact sum, both over this part's rows only
-    /// (ADR-4628 decision 3); an I64 column with no non-null row stamps sum 0
-    /// and zero count 0.
+    /// Unless the schema withholds them, an I64 stamp also carries the exact
+    /// sum and the zero count, both over this part's rows only (ADR-4628
+    /// decision 3); an I64 column with no non-null row stamps sum 0 and zero
+    /// count 0. A BOOL stamp carries neither (ADR-4628, BOOL zero count
+    /// amendment), although [`Running`] still counts its false values.
     fn build_stamps(&self, sample_count: u64) -> Vec<DeclaredColumnStat> {
         if self.schema.unresolved {
             return Vec::new();
@@ -6702,7 +6704,7 @@ impl DeclaredStatAccum {
                         )
                     }),
                     Some(c.i64_run.map_or(0, |r| r.sum)),
-                    c.i64_run.map_or(0, |r| r.zero_count),
+                    Some(c.i64_run.map_or(0, |r| r.zero_count)),
                 ),
                 DeclaredStatType::Bool => (
                     c.bool_run.map(|r| {
@@ -6713,7 +6715,7 @@ impl DeclaredStatAccum {
                         )
                     }),
                     None,
-                    c.bool_run.map_or(0, |r| r.zero_count),
+                    None,
                 ),
             };
             let Some(stat) = build_one(name, *ty, observed, sample_count) else {
@@ -6732,19 +6734,23 @@ impl DeclaredStatAccum {
     }
 }
 
-/// Attach the sum (I64 only) and the zero count to `stat`, or `None` when the
-/// typed form refuses either, which drops the column's stamp exactly as
-/// [`build_one`] drops a refused triple.
+/// Attach the sum and the zero count to `stat`, each only when given (both are
+/// given for I64 and neither for BOOL), or `None` when the typed form refuses
+/// either, which drops the column's stamp exactly as [`build_one`] drops a
+/// refused triple.
 fn with_aggregates(
     stat: DeclaredColumnStat,
     sum: Option<i128>,
-    zero_count: u64,
+    zero_count: Option<u64>,
 ) -> Option<DeclaredColumnStat> {
     let stat = match sum {
         Some(sum) => stat.with_sum(sum).ok()?,
         None => stat,
     };
-    stat.with_zero_count(zero_count).ok()
+    match zero_count {
+        Some(zero_count) => stat.with_zero_count(zero_count).ok(),
+        None => Some(stat),
+    }
 }
 
 /// Build one declared-column stamp, or `None` when the accumulated non-null
@@ -9686,8 +9692,8 @@ mod tests {
         );
         assert_eq!(
             (bool_stat.sum(), bool_stat.zero_count()),
-            (None, Some(0)),
-            "a BOOL column carries no sum"
+            (None, None),
+            "a BOOL column carries no sum and no zero count"
         );
     }
 

@@ -2655,11 +2655,12 @@ pub struct CompactorConfig {
     /// The versions fixed for the run in flight; set per run on a clone, like
     /// [`Self::claim_guard`]. Callers leave it `None`.
     pub compat_run: Option<crate::compat_policy::CompatRun>,
-    /// Whether the declared-column stamps this process writes on a logs
+    /// Whether the I64 declared-column stamps this process writes on a logs
     /// compaction, migrate or force 2 output part carry the sum and the zero
     /// count (ADR-4628 decision 8, question 6b). Default `true`. When `false`
     /// each stamp keeps its min, max and null count and omits both fields, so
-    /// a statement that needs them scans that part.
+    /// a statement that needs them scans that part. A BOOL stamp carries
+    /// neither either way (ADR-4628, BOOL zero count amendment).
     pub emit_declared_stat_aggregates: bool,
 }
 
