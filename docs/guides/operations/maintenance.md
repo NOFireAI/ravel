@@ -42,9 +42,9 @@ nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
 tenant that storage holds data for, so a deployment that authenticates
 through OIDC or mTLS needs no flag. Once any of them names a tenant, a tenant
 with no durable config record is maintained only if one of them names it, and
-a tenant that carries a config record is maintained whatever the flags say
-(ADR-0048 decision 3, ADR-0066 decision 6). A tenant the restriction leaves
-out gets no maintenance, erasure included; `ravel_maintain_tenants_maintained`
+a tenant that carries a config record is maintained whatever the flags say.
+A tenant the restriction leaves out gets no maintenance, erasure included;
+`ravel_maintain_tenants_maintained`
 then reads below `ravel_maintain_tenants_discovered` and
 `RavelMaintainTenantsUnmaintained` fires.
 
