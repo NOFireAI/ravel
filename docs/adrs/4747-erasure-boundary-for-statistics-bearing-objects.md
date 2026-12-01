@@ -1190,12 +1190,13 @@ naming:
 
 ## Format rule answers
 
-The proposed rules (a), (b), (c) and (e) change no persistent format: the
-completion pass reads HEAD and `.csnap` parts in their current formats, and
-the counter, the held count and the CLI flag are process surfaces. The
-answers below are for every option that changes what a producer writes.
+Decisions (a), (b), (c), (e) and (f) change no persistent format: the
+completion pass reads HEAD and `.csnap` parts in their current formats,
+and the counter, the held count, the hold notice, the alarm and the CLI
+flag are process surfaces. The answers below are for every change to what
+a producer writes, decided or not.
 
-**Stopping the `BOOL` zero count (decision (d), question 1 option 2).**
+**Stopping the `BOOL` zero count (decision (d), decided).**
 
 - Bullet: the stamp is a proto record. On a commit record (`commit-record`,
   immutable, version 1) and a compaction part (`compaction-record`, content
@@ -1204,11 +1205,13 @@ answers below are for every option that changes what a producer writes.
   object", which points to the same bullet. Nothing is added: field 8 is
   `optional` (`proto/ravel/commit.proto` near 93, `proto/ravel/catalog.proto`
   near 109) and absent on every stamp written before v0.37.0.
-- Older reader ignoring it: no reachable statement reads a `BOOL` zero
-  count; the `BOOL` arm of `stamp_equal_count` is reached only through a
-  not-equal shape the planner rewrites away (#4729;
-  `bool_not_equal_shapes_match_the_scan`), so query answers, durability,
-  retention and fencing are unchanged.
+- Older reader ignoring it: the `BOOL` arm of `stamp_equal_count` is
+  reached only through a not-equal shape the planner rewrites away on the
+  routes checked (#4729; `bool_not_equal_shapes_match_the_scan`); a bound
+  parameter route is not established. Either way, with the count absent
+  the arm falls to its min and max path
+  (`crates/ravel-sql/src/logs_scan/mod.rs` near 1244 to 1263), so query
+  answers, durability, retention and fencing are unchanged.
 - Older writer rewriting without it: during a rolling upgrade an older
   compactor writes field 8 on the parts it outputs, which changes no answer
   and puts the figure back on those parts until they are recompacted.
@@ -1224,8 +1227,8 @@ answers below are for every option that changes what a producer writes.
   No changelog format-bump fragment is due; the release note states the
   producer change.
 
-**Withholding `.cstat` sums and dictionaries (decision (d), the other
-answer to question 5).**
+**Withholding `.cstat` sums and dictionaries (not planned, decision (d);
+kept for the issue that would reopen it).**
 
 - Bullet: `.cstat` is a class B catalog object with a versioned envelope
   (`cstat` at 3, docs/compatibility.md near 83); `ColumnStat` is a proto
@@ -1247,8 +1250,10 @@ answer to question 5).**
 - Dual-reader question: no `cstat` version change, no activation, no class
   B rebuild from a version drop; no docs/compatibility.md row changes.
 
-**A new field on the completion record (not proposed).** If the owner wants
-`.done` to record that the catalog check ran:
+**A new field on the completion record (not proposed, decision (c)).** A
+field number is permanent, and neither the hold notice nor safety needs
+one. For the record, if `.done` were ever to say that the catalog check
+ran:
 
 - Bullet: `ErasureCompletion` (`proto/ravel/commit.proto` near 269) is in
   the `rewrite-record` family, immutable, single version
@@ -1264,18 +1269,22 @@ answer to question 5).**
   checked", which is true of those records. No version bump.
 - Dual-reader question: none; no constant, no inventory row.
 
-**Cutting `.kidx` slices between indexed keys (Residuals item 1).**
+**Cutting `.kidx` slices between keys (decision (g), waiting for approval
+of the corrected rule).**
 
 - Bullet: the `.kidx` leaf is a versioned binary layout and HEAD a
   content-versioned family. The layout and every field are unchanged, only
   the chosen bound values differ, so neither the leaf version nor the HEAD
   version moves (`head_format_version_for` depends on retired hours only,
   docs/compatibility.md near 80).
-- Older reader: checks that the slices tile (`check_slice_tiling`, `kidx.rs`
-  near 2701) and that each entry lies inside its leaf (frame decode, near
-  1659 and 1798), which a between-keys cut satisfies. Older writer: an older fold cuts at keys
-  again, with the same answers. Whether the carry path assumes a bound is
-  an indexed key is not established (Residuals item 1).
+- Older reader: the reader contract is tiling and containment, and the
+  readers of this tree compare bounds by range only (decision (g)), which a
+  between-keys cut satisfies. The released readers from v0.33.0 on are not
+  established until the full read decision (g) asks for.
+- Older writer: an older fold cuts at keys again, with the same answers;
+  folders on different builds write different leaves for one part, and
+  decision (g) asks to confirm nothing compares leaf bytes across builds.
+  The carry compares ranges only (`fold.rs` near 3691 to 3697).
 
 ## Test plan
 
