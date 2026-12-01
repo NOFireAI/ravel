@@ -944,10 +944,10 @@ marker (ADR-2993, erasure amendment):
   tenant and signal that the pass read names no snapshot entry for an object
   one of the request's rewrites superseded (ADR-4747 decision (a)), except in
   a bucket holding a retention tombstone, which the pass passes before it
-  reads HEAD. That HEAD question is
-  asked per supersession chain and per request id, as the superseded-input
-  sweep's observing pass asks it, so a chain only another request's rewrite or
-  a compaction superseded holds nothing. A chain the pass cannot walk to its
+  reads HEAD. That HEAD question is asked per supersession chain and per
+  request id, as the superseded-input sweep's observing pass asks it, so a
+  chain only another request's rewrite or a compaction superseded holds
+  nothing. A chain the pass cannot walk to its
   end, because a generation's record is gone, names no request id, so while
   HEAD still names an object on it every pending request of the tenant and
   signal stays pending; once HEAD names none, the cut chain holds nothing.
