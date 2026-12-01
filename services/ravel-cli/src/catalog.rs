@@ -354,11 +354,12 @@ pub async fn fold_with_metrics_series_index(
 /// `--refold-to-hour` (issue #1920): the fold re-lists the ingest hours
 /// `refold_hours` names through the catalog's targeted re-fold pass
 /// ([`ravel_catalog::RefoldRequest`]), including hours outside its reconcile
-/// window, and the report gains `refold_hours_asked`, `refold_hours_relisted`
-/// and `refold_hours_left` ([`refold_figures`]).
+/// window, and the report gains the five [`RefoldFigures`] keys
+/// ([`refold_figures`]).
 ///
-/// A reversed range, or one ending after the hour bucket of `now_ns`, is
-/// refused before the store is read. When `refold_hours_left` is above 0 the
+/// A reversed range, one ending after the hour bucket of `now_ns`, and one
+/// longer than [`refold_hours_cap`] are refused before the store is read.
+/// When `refold_hours_unsealed` or `refold_hours_not_advanced` is above 0 the
 /// report is printed and then [`RefoldHoursLeft`] is returned: the fold
 /// itself succeeded and HEAD is published.
 #[allow(clippy::too_many_arguments)]
@@ -559,7 +560,6 @@ async fn fold_core(
     }
     let part_max_entries = catalog_config.snapshot_part_max_entries;
     let reconcile_window_hours = catalog_config.fold_reconcile_window_hours;
-    let refold_cap_hours = catalog_config.frontier_reconcile_max_hours;
     let seal_margin_ns = seal_margin_ns(&catalog_config)?;
     let tenant_hash = TenantId::new(tenant).hash();
     require_tenant_data_present(
@@ -591,13 +591,34 @@ async fn fold_core(
         .await
         .map_err(|err| anyhow::anyhow!("fold failed: {err}"))?;
 
-    let figures = (!refold_request.is_empty()).then(|| {
-        refold_figures(
+    let figures = if refold_request.is_empty() {
+        None
+    } else {
+        match refold_figures(
             refold_request,
             RefoldFoldOutcome::from(&report),
             reconcile_window_hours,
-        )
-    });
+        ) {
+            Ok(figures) => Some(figures),
+            Err(err) => {
+                let out = render_fold_report(
+                    &report,
+                    selection,
+                    signal,
+                    seal_margin_ns,
+                    part_max_entries,
+                    None,
+                    json,
+                )?;
+                print!("{out}");
+                anyhow::bail!(
+                    "catalog fold of tenant {tenant} signal {}: the fold itself succeeded and \
+                     its HEAD is published, but the refold figures could not be computed: {err}",
+                    signal_word(signal.to_signal()),
+                );
+            }
+        }
+    };
     let out = render_fold_report(
         &report,
         selection,
@@ -609,13 +630,12 @@ async fn fold_core(
     )?;
     print!("{out}");
     if let Some(figures) = figures
-        && figures.left > 0
+        && figures.pending() > 0
     {
         return Err(anyhow::Error::new(RefoldHoursLeft {
             tenant: tenant.to_string(),
             signal: signal.to_signal(),
             figures,
-            cap_hours: refold_cap_hours,
             report,
         }));
     }
@@ -635,16 +655,33 @@ pub struct RefoldHours {
     pub to_hour: u32,
 }
 
+/// The most hours one `--refold-from-hour`/`--refold-to-hour` range may name:
+/// the per-fold cap of the catalog's targeted re-fold pass, which re-lists the
+/// oldest that many and remembers nothing between folds, so a longer range
+/// would re-list the same oldest hours on every run.
+pub fn refold_hours_cap() -> u32 {
+    CatalogConfig::default().frontier_reconcile_max_hours
+}
+
 impl RefoldHours {
     /// The request this range makes of a fold at `now_ns`. Refuses a reversed
-    /// range and one ending after the hour bucket of `now_ns`, an hour that
-    /// has not begun.
+    /// range, one longer than [`refold_hours_cap`], and one ending after the
+    /// hour bucket of `now_ns`, an hour that has not begun.
     pub fn request(self, now_ns: i64) -> anyhow::Result<RefoldRequest> {
         let RefoldHours { from_hour, to_hour } = self;
         if from_hour > to_hour {
             anyhow::bail!(
                 "--refold-from-hour {from_hour} is later than --refold-to-hour {to_hour}; \
                  the range is inclusive and runs oldest first"
+            );
+        }
+        let hours = u64::from(to_hour - from_hour) + 1;
+        let cap = refold_hours_cap();
+        if hours > u64::from(cap) {
+            anyhow::bail!(
+                "--refold-from-hour {from_hour} through --refold-to-hour {to_hour} names {hours} \
+                 hours, more than the {cap} one fold re-lists; split the range into runs of at \
+                 most {cap} hours"
             );
         }
         let now_hour = hour_bucket(now_ns)?;
@@ -658,25 +695,44 @@ impl RefoldHours {
     }
 }
 
-/// The three figures `--refold-from-hour`/`--refold-to-hour` add to the fold
-/// report.
+/// The five figures `--refold-from-hour`/`--refold-to-hour` add to the fold
+/// report. Every requested hour is in exactly one of the last four, so they
+/// sum to `asked`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefoldFigures {
     /// Hours requested.
     pub asked: u64,
-    /// Requested hours this fold re-listed, as far as the report can tell.
+    /// Requested hours this fold re-listed.
     pub relisted: u64,
-    /// `asked - relisted`.
-    pub left: u64,
+    /// Sealed requested hours below the reconcile window of a fold that
+    /// advanced the watermark that its targeted pass did not re-list: no
+    /// snapshot entry names them, or the retention frontier pass listed them.
+    /// Nothing is left to do for them.
+    pub not_named: u64,
+    /// Requested hours above the watermark, which the seal margin has not
+    /// passed yet.
+    pub unsealed: u64,
+    /// Sealed requested hours a fold that did not advance the watermark did
+    /// not show re-listed.
+    pub not_advanced: u64,
 }
 
-/// The report keys of the three figures, in the order both report forms
-/// print them.
-fn refold_figure_lines(figures: RefoldFigures) -> [(&'static str, u64); 3] {
+impl RefoldFigures {
+    /// Requested hours a later run of the same command can still re-list.
+    pub fn pending(&self) -> u64 {
+        self.unsealed + self.not_advanced
+    }
+}
+
+/// The report keys of the five figures, in the order both report forms print
+/// them.
+fn refold_figure_lines(figures: RefoldFigures) -> [(&'static str, u64); 5] {
     [
         ("refold_hours_asked", figures.asked),
         ("refold_hours_relisted", figures.relisted),
-        ("refold_hours_left", figures.left),
+        ("refold_hours_not_named", figures.not_named),
+        ("refold_hours_unsealed", figures.unsealed),
+        ("refold_hours_not_advanced", figures.not_advanced),
     ]
 }
 
@@ -709,54 +765,94 @@ impl RefoldFoldOutcome {
     }
 }
 
-/// How many of `requested` the fold that produced `outcome` re-listed.
+/// Sorts each of `requested` into one [`RefoldFigures`] cause for the fold
+/// that produced `outcome`.
 ///
-/// A first fold or a rebuild derives every hour at or below its watermark
-/// from the commit layout. A fold that advanced the watermark lists every
-/// hour from `previous watermark - reconcile_window_hours` through the new
-/// watermark, and its targeted pass re-lists `refold_hours_reconciled`
-/// requested hours below that. Any other fold re-lists only what its
-/// targeted pass reports. Two kinds of re-listed hour are counted as left
-/// because the report does not say which hours they were: a requested hour the retention
-/// frontier pass listed, and one inside a held-open range on a fold that did
-/// not advance.
+/// Requested hours above the watermark are unsealed. A first fold or a
+/// rebuild derives every hour at or below its watermark from the commit
+/// layout, so it re-lists every sealed requested hour. A fold that advanced
+/// the watermark lists every hour from `lo` (`previous watermark -
+/// reconcile_window_hours`) through the new watermark, named or empty, and
+/// its targeted pass re-lists `refold_hours_reconciled` requested hours below
+/// `lo`; the rest below `lo` are not named. Any other fold re-lists only what
+/// its targeted pass reports, and every other sealed requested hour is not
+/// advanced: such a fold runs no targeted pass, or runs it with the hours an
+/// earlier `--writers-stopped` fold holds open excluded, and the report does
+/// not say which.
+///
+/// Refuses, rather than clamps, a `refold_hours_reconciled` the requested
+/// hours cannot account for, and any result whose causes do not sum to
+/// `asked`.
 pub fn refold_figures(
     requested: &RefoldRequest,
     outcome: RefoldFoldOutcome,
     reconcile_window_hours: u32,
-) -> RefoldFigures {
+) -> anyhow::Result<RefoldFigures> {
     let asked = requested.len() as u64;
-    let count_between =
-        |lo: u32, hi: u32| requested.hours().filter(|h| (lo..=hi).contains(h)).count() as u64;
+    let count = |keep: &dyn Fn(u32) -> bool| requested.hours().filter(|h| keep(*h)).count() as u64;
     let reconciled = outcome.refold_hours_reconciled as u64;
-    let relisted = match (outcome.previous_watermark_hour, outcome.watermark_hour) {
-        (None, Some(watermark)) => count_between(0, watermark),
-        (_, Some(watermark)) if outcome.rebuilt => count_between(0, watermark),
-        (Some(previous), Some(watermark)) if outcome.advanced() => {
-            let lo = previous.saturating_sub(reconcile_window_hours);
-            reconciled + count_between(lo, watermark)
-        }
-        _ => reconciled,
-    }
-    .min(asked);
-    RefoldFigures {
+    let sealed = outcome
+        .watermark_hour
+        .map_or(0, |watermark| count(&|h| h <= watermark));
+    let unsealed = asked - sealed;
+    let (relisted, not_named, not_advanced) =
+        match (outcome.previous_watermark_hour, outcome.watermark_hour) {
+            (None, Some(_)) => (sealed, 0, 0),
+            (_, Some(_)) if outcome.rebuilt => (sealed, 0, 0),
+            (Some(previous), Some(watermark)) if outcome.advanced() => {
+                let lo = previous.saturating_sub(reconcile_window_hours);
+                let in_window = count(&|h| (lo..=watermark).contains(&h));
+                let below = count(&|h| h < lo);
+                let not_named = below.checked_sub(reconciled).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "refold_hours_reconciled {reconciled} is more than the {below} requested \
+                         hours below the reconcile window floor {lo} (refold_hours_asked \
+                         {asked}, watermark_hour {watermark})"
+                    )
+                })?;
+                (reconciled + in_window, not_named, 0)
+            }
+            _ => {
+                let not_advanced = sealed.checked_sub(reconciled).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "refold_hours_reconciled {reconciled} is more than the {sealed} sealed \
+                         requested hours (refold_hours_asked {asked}, watermark_hour {:?})",
+                        outcome.watermark_hour
+                    )
+                })?;
+                (reconciled, 0, not_advanced)
+            }
+        };
+    let figures = RefoldFigures {
         asked,
         relisted,
-        left: asked - relisted,
+        not_named,
+        unsealed,
+        not_advanced,
+    };
+    let sum = [relisted, not_named, unsealed, not_advanced]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add);
+    if sum != Some(asked) {
+        anyhow::bail!(
+            "refold_hours_relisted {relisted}, refold_hours_not_named {not_named}, \
+             refold_hours_unsealed {unsealed} and refold_hours_not_advanced {not_advanced} do \
+             not sum to refold_hours_asked {asked}"
+        );
     }
+    Ok(figures)
 }
 
-/// `catalog fold --refold-from-hour/--refold-to-hour` re-listed fewer hours
-/// than it was asked to. Returned after the report is printed and HEAD is
-/// published; `ravel-cli` exits [`REFOLD_HOURS_LEFT_EXIT`] on it.
+/// `catalog fold --refold-from-hour/--refold-to-hour` left requested hours a
+/// later run of the same command can re-list: `refold_hours_unsealed` or
+/// `refold_hours_not_advanced` is above 0. Returned after the report is
+/// printed and HEAD is published; `ravel-cli` exits
+/// [`REFOLD_HOURS_LEFT_EXIT`] on it.
 #[derive(Debug)]
 pub struct RefoldHoursLeft {
     pub tenant: String,
     pub signal: Signal,
     pub figures: RefoldFigures,
-    /// The per-fold cap on the targeted pass
-    /// (`CatalogConfig::frontier_reconcile_max_hours`).
-    pub cap_hours: u32,
     pub report: FoldReport,
 }
 
@@ -765,43 +861,49 @@ impl std::fmt::Display for RefoldHoursLeft {
         let RefoldFigures {
             asked,
             relisted,
-            left,
+            not_named,
+            unsealed,
+            not_advanced,
         } = self.figures;
         write!(
             f,
-            "catalog fold of tenant {} signal {}: refold_hours_asked {asked}, \
-             refold_hours_relisted {relisted}, refold_hours_left {left}. The fold itself \
-             succeeded and its HEAD is published. ",
+            "catalog fold of tenant {} signal {}: {} of the {asked} requested hours are not \
+             re-listed yet (refold_hours_relisted {relisted}). The fold itself succeeded and \
+             its HEAD is published.",
             self.tenant,
             signal_word(self.signal),
+            self.figures.pending(),
         )?;
-        let outcome = RefoldFoldOutcome::from(&self.report);
-        let first_or_rebuilt = outcome.previous_watermark_hour.is_none() || outcome.rebuilt;
-        if !first_or_rebuilt && !outcome.advanced() {
-            if relisted == 0 {
-                f.write_str(
-                    "The fold did not advance the watermark, so it re-listed no requested hour",
-                )?;
-            } else {
-                f.write_str(
-                    "The fold did not advance the watermark, so it re-listed only requested \
-                     hours outside the range an earlier --writers-stopped fold holds open; one \
-                     inside that range is counted as left",
-                )?;
-            }
-            return f.write_str(
-                ". The next fold that advances the watermark (about one an hour) runs the \
-                 re-fold pass.",
-            );
+        if unsealed > 0 {
+            let watermark = self
+                .report
+                .watermark_hour
+                .map_or_else(|| "none".to_string(), |hour| hour.to_string());
+            write!(
+                f,
+                " refold_hours_unsealed {unsealed}: those hours are above watermark_hour \
+                 {watermark}, so the seal margin has not passed them; run the same command \
+                 again once the seal margin passes them."
+            )?;
         }
-        write!(
-            f,
-            "A requested hour is left when it is past the per-fold cap of {} hours, no \
-             snapshot entry names it, the retention frontier pass listed it (the report does \
-             not say which hours that pass listed), or it is not yet sealed (above \
-             watermark_hour {:?}).",
-            self.cap_hours, self.report.watermark_hour,
-        )
+        if not_advanced > 0 {
+            write!(
+                f,
+                " refold_hours_not_advanced {not_advanced}: this fold did not advance the \
+                 watermark, and the report does not show those hours re-listed; run the same \
+                 command again once its fold can advance the watermark: normally within the \
+                 hour, when the next hour seals, and after a --writers-stopped fold, once the \
+                 seal margin passes the watermark that fold raised."
+            )?;
+        }
+        if not_named > 0 {
+            write!(
+                f,
+                " refold_hours_not_named {not_named}: no snapshot entry names those hours, or \
+                 the retention frontier pass listed them; they need nothing."
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -3659,49 +3761,120 @@ mod tests {
         }
     }
 
-    fn figures(from: u32, to: u32, outcome: RefoldFoldOutcome) -> (u64, u64, u64) {
-        let f = refold_figures(&RefoldRequest::from_hours(from..=to), outcome, 26);
-        (f.asked, f.relisted, f.left)
+    /// `(asked, relisted, not_named, unsealed, not_advanced)`, after
+    /// asserting the last four sum to `asked`.
+    fn figures(
+        from: u32,
+        to: u32,
+        outcome: RefoldFoldOutcome,
+    ) -> anyhow::Result<(u64, u64, u64, u64, u64)> {
+        let f = refold_figures(&RefoldRequest::from_hours(from..=to), outcome, 26)?;
+        assert_eq!(
+            f.relisted + f.not_named + f.unsealed + f.not_advanced,
+            f.asked,
+            "{f:?}"
+        );
+        Ok((f.asked, f.relisted, f.not_named, f.unsealed, f.not_advanced))
     }
 
     #[test]
     fn refold_figures_follow_the_kind_of_fold() {
+        let figures = |from, to, outcome| figures(from, to, outcome).expect("figures");
         // First fold: every requested hour at or below the watermark.
         assert_eq!(
             figures(5, 205, outcome(None, Some(200), false, 0)),
-            (201, 196, 5)
+            (201, 196, 0, 5, 0)
         );
         // First fold that sealed nothing.
-        assert_eq!(figures(5, 5, outcome(None, None, false, 0)), (1, 0, 1));
+        assert_eq!(
+            figures(5, 5, outcome(None, None, false, 0)),
+            (1, 0, 0, 1, 0)
+        );
         // Rebuild: the same rule, whatever the previous watermark.
         assert_eq!(
             figures(5, 205, outcome(Some(300), Some(200), true, 0)),
-            (201, 196, 5)
+            (201, 196, 0, 5, 0)
         );
-        // Advancing fold from 200 to 201: lo = 174, so 174..=201 are listed
-        // anyway and the targeted pass reported 3 below that.
+        // Advancing fold from 200 to 201: lo = 174, so 174..=201 (28 hours)
+        // are listed anyway, the targeted pass reported 3 of the 74 below
+        // that, and 202..=210 are unsealed.
         assert_eq!(
             figures(100, 210, outcome(Some(200), Some(201), false, 3)),
-            (111, 31, 80)
+            (111, 31, 71, 9, 0)
         );
         // Inside the window alone, nothing from the targeted pass.
         assert_eq!(
             figures(199, 200, outcome(Some(201), Some(202), false, 0)),
-            (2, 2, 0)
+            (2, 2, 0, 0, 0)
         );
         // The window floor saturates at hour 0.
         assert_eq!(
             figures(0, 3, outcome(Some(10), Some(11), false, 0)),
-            (4, 4, 0)
+            (4, 4, 0, 0, 0)
         );
         // No advance: only the targeted pass counts, held-open hours or not.
         assert_eq!(
             figures(195, 201, outcome(Some(201), Some(201), false, 0)),
-            (7, 0, 7)
+            (7, 0, 0, 0, 7)
         );
         assert_eq!(
             figures(5, 201, outcome(Some(201), Some(201), false, 1)),
-            (197, 1, 196)
+            (197, 1, 0, 0, 196)
+        );
+        assert_eq!(
+            figures(200, 203, outcome(Some(201), Some(201), false, 0)),
+            (4, 0, 0, 2, 2)
+        );
+    }
+
+    #[test]
+    fn refold_figures_refuse_a_reconciled_count_the_request_cannot_hold() {
+        // Advancing: one reconciled, but no requested hour sits below lo.
+        let err = figures(199, 200, outcome(Some(201), Some(202), false, 1))
+            .expect_err("underflow below lo");
+        assert!(
+            err.to_string().contains(
+                "refold_hours_reconciled 1 is more than the 0 requested hours below the \
+                 reconcile window floor 175"
+            ),
+            "{err}"
+        );
+        // Not advancing: two reconciled out of one sealed requested hour.
+        let err = figures(5, 5, outcome(Some(201), Some(201), false, 2))
+            .expect_err("underflow of the sealed hours");
+        assert!(
+            err.to_string()
+                .contains("refold_hours_reconciled 2 is more than the 1 sealed requested hours"),
+            "{err}"
+        );
+        // Nothing sealed, yet the targeted pass reported an hour.
+        figures(5, 5, outcome(None, None, false, 1)).expect_err("nothing sealed");
+    }
+
+    #[test]
+    fn refold_hours_accept_exactly_the_cap() {
+        let cap = refold_hours_cap();
+        let now = 1_000 * NS_PER_HOUR;
+        let request = RefoldHours {
+            from_hour: 1,
+            to_hour: cap,
+        }
+        .request(now)
+        .expect("exactly the cap");
+        assert_eq!(request.len(), cap as usize);
+        let err = RefoldHours {
+            from_hour: 1,
+            to_hour: cap + 1,
+        }
+        .request(now)
+        .expect_err("cap + 1");
+        assert!(
+            err.to_string().contains(&format!(
+                "names {} hours, more than the {cap} one fold re-lists; split the range into \
+                 runs of at most {cap} hours",
+                cap + 1
+            )),
+            "{err}"
         );
     }
 

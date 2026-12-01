@@ -425,10 +425,12 @@ async fn fold_put_requests_counts_an_issued_postings_put_that_failed() {
     );
 }
 
-const REFOLD_KEYS: [&str; 3] = [
+const REFOLD_KEYS: [&str; 5] = [
     "refold_hours_asked",
     "refold_hours_relisted",
-    "refold_hours_left",
+    "refold_hours_not_named",
+    "refold_hours_unsealed",
+    "refold_hours_not_advanced",
 ];
 
 /// A first fold of one sealed segment, with `--refold-from-hour` and
@@ -465,13 +467,13 @@ async fn fold_with_refold_range(tenant: &str, refold: bool, json: bool) -> Strin
     printed
 }
 
-/// Issue #1920: with the refold range, `--json` carries each of the three
+/// Issue #1920: with the refold range, `--json` carries each of the five
 /// figures exactly once; without it, none of them.
 #[tokio::test]
 async fn fold_json_report_carries_the_refold_figures_only_with_the_range() {
     let printed = fold_with_refold_range("cli-fold-report-refold-json", true, true).await;
     let value: serde_json::Value = serde_json::from_str(&printed).expect("one JSON document");
-    for (key, expected) in REFOLD_KEYS.into_iter().zip([1u64, 1, 0]) {
+    for (key, expected) in REFOLD_KEYS.into_iter().zip([1u64, 1, 0, 0, 0]) {
         assert_eq!(
             printed.matches(&format!("\"{key}\":")).count(),
             1,
@@ -490,8 +492,9 @@ async fn fold_json_report_carries_the_refold_figures_only_with_the_range() {
     }
 }
 
-/// Issue #1920: the human report prints the three figures, once each, right
-/// after `refold_hours_reconciled`; without the range it prints none.
+/// Issue #1920: the human report prints the five figures, once each and in
+/// order, right after `refold_hours_reconciled`; without the range it prints
+/// none.
 #[tokio::test]
 async fn fold_human_report_prints_the_refold_figures_only_with_the_range() {
     let printed = fold_with_refold_range("cli-fold-report-refold-text", true, false).await;
@@ -501,11 +504,13 @@ async fn fold_human_report_prints_the_refold_figures_only_with_the_range() {
         .position(|line| line.starts_with("refold_hours_reconciled:"))
         .expect("refold_hours_reconciled line");
     assert_eq!(
-        lines[at + 1..at + 4],
+        lines[at + 1..at + 6],
         [
             "refold_hours_asked: 1",
             "refold_hours_relisted: 1",
-            "refold_hours_left: 0"
+            "refold_hours_not_named: 0",
+            "refold_hours_unsealed: 0",
+            "refold_hours_not_advanced: 0",
         ],
         "{printed}"
     );
