@@ -3842,9 +3842,9 @@ pub async fn judge_erasure_completion(
     }
     gate_head_chains(reach, store, bucket, &gathered.chains, &mut out).await?;
 
-    sights.entries.retain(|key, _| {
-        !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key)
-    });
+    sights
+        .entries
+        .retain(|key, _| !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key));
     let unseen: Vec<&String> = gathered
         .heads
         .iter()
@@ -3872,9 +3872,7 @@ pub async fn judge_erasure_completion(
         };
         if let Some(sight) = sight {
             for key in unseen {
-                sights
-                    .entries
-                    .insert(key.clone(), (sight.clone(), stamp));
+                sights.entries.insert(key.clone(), (sight.clone(), stamp));
             }
         }
     }

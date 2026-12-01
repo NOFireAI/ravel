@@ -23,7 +23,7 @@
 
 mod common;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -41,7 +41,9 @@ use ravel_maintain::{
     Bucket, BucketErasureCompletion, CompactorConfig, ErasureRewriteOutcome, FixedClock,
     MaintainMemo, NoLeases, PendingErasureRequest, SnapshotReachability, erasure_rewrite_bucket,
 };
-use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
+use ravel_object_store::fault::{
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
@@ -520,9 +522,8 @@ fn id_set(list: &[Uuid]) -> BTreeSet<String> {
 /// The shared store, the one ordered log, and the erasure side's logging
 /// handle.
 struct Rig {
-    mem: Arc<MemoryStore>,
-    /// What the folds and the erasure side read and write through: `mem`
-    /// itself, or a wrapper over it.
+    /// What the folds and the erasure side read and write through: a
+    /// `MemoryStore`, or a wrapper over one.
     base: Arc<dyn ObjectStoreBackend>,
     log: Log,
     erasure: Arc<HoldHeadPut>,
@@ -572,7 +573,7 @@ impl PassOut {
 }
 
 impl Rig {
-    fn over(mem: Arc<MemoryStore>, base: Arc<dyn ObjectStoreBackend>) -> Self {
+    fn over(base: Arc<dyn ObjectStoreBackend>) -> Self {
         let log: Log = Arc::default();
         let erasure = Arc::new(HoldHeadPut::new(
             base.clone(),
@@ -580,17 +581,12 @@ impl Rig {
             log.clone(),
             None,
         ));
-        Rig {
-            mem,
-            base,
-            log,
-            erasure,
-        }
+        Rig { base, log, erasure }
     }
 
     fn new() -> Self {
         let mem = Arc::new(MemoryStore::new());
-        Rig::over(mem.clone(), mem)
+        Rig::over(mem)
     }
 
     fn log(&self) -> Vec<Event> {
@@ -713,10 +709,8 @@ impl Rig {
         }
         let mut gathered: Vec<GatheredErasureCompletion> = Vec::new();
         for b in judge {
-            match gather_erasure_completion(
-                sights, check, &clock, &cfg(), &NoLeases, b, &pending,
-            )
-            .await
+            match gather_erasure_completion(sights, check, &clock, &cfg(), &NoLeases, b, &pending)
+                .await
             {
                 Ok(g) => gathered.push(g),
                 Err(_) => deferred = true,
@@ -926,10 +920,18 @@ async fn done_waits_for_a_newer_head(seeded: Seeded, start: HeadAtStart) {
         assert_eq!(pass.held_hours(), BTreeSet::from([HOUR]), "pass {n}");
         assert!(pass.blocked_by_head().is_empty(), "pass {n}");
         assert!(pass.refold_hours().is_empty(), "pass {n}");
-        assert_eq!(rig.head_gets(&pass.span), 1, "pass {n}: one erasure HEAD GET");
+        assert_eq!(
+            rig.head_gets(&pass.span),
+            1,
+            "pass {n}: one erasure HEAD GET"
+        );
     }
     assert_eq!(sights.len(), 1);
-    assert_eq!(sights.get(&record_key), Some(&v1), "the first sight is HEAD at the start");
+    assert_eq!(
+        sights.get(&record_key),
+        Some(&v1),
+        "the first sight is HEAD at the start"
+    );
 
     // The first sight (the cache's HEAD GET of pass 1) follows the erasure
     // LIST of the hour that follows the rewrite record PUT.
@@ -948,7 +950,10 @@ async fn done_waits_for_a_newer_head(seeded: Seeded, start: HeadAtStart) {
         "rewrite PUT {record_put} < erasure LIST {list_after} < first-sight GET {first_sight}"
     );
     let fold_list = only_position(&log, Actor::Fold, "list", &hour_prefix());
-    assert!(fold_list < record_put, "the held fold listed HOUR before the rewrite");
+    assert!(
+        fold_list < record_put,
+        "the held fold listed HOUR before the rewrite"
+    );
 
     // The released fold names exactly the two inputs.
     let report = folded.expect("the released fold returns Ok");
@@ -982,12 +987,18 @@ async fn done_waits_for_a_newer_head(seeded: Seeded, start: HeadAtStart) {
     let log = rig.log();
     let fold_put = fold_head_put_in(&log, &fold_span);
     let done_put = only_position(&log, Actor::Erasure, "put", &done_key());
-    assert!(fold_put < done_put, "HEAD PUT {fold_put} < .done PUT {done_put}");
+    assert!(
+        fold_put < done_put,
+        "HEAD PUT {fold_put} < .done PUT {done_put}"
+    );
 
     let last = rig.fold(now + 2 * NS_PER_HOUR, 5).await;
     assert!(!last.no_op, "{last:?}");
     let named = head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await;
-    assert!(named.is_disjoint(&input_data_keys), "HEAD names neither input");
+    assert!(
+        named.is_disjoint(&input_data_keys),
+        "HEAD names neither input"
+    );
 }
 
 /// Row 1, HEAD present: the held fold read HEAD v1 and listed `HOUR` before
@@ -1035,10 +1046,8 @@ async fn six_buckets_after_pass_one() -> (Rig, ErasureFirstSights, Version) {
     let rig = Rig::new();
     let store = rig.base.as_ref();
     seed_input(store, SHARD, HOUR - 3, 0xB0, 1, false).await;
-    let mut writer = 0xB1;
-    for b in six_buckets() {
+    for (writer, b) in (0xB1..).zip(six_buckets()) {
         seed_input(store, b.shard, b.ingest_hour_bucket, writer, 1, true).await;
-        writer += 1;
     }
     put_dreq(store, &pending_request()).await;
     let report = rig.fold(now - 3 * NS_PER_HOUR, 1).await;
@@ -1050,7 +1059,11 @@ async fn six_buckets_after_pass_one() -> (Rig, ErasureFirstSights, Version) {
     let p1 = rig.pass(&mut sights, now, &buckets, &buckets).await;
     assert_eq!(p1.judged.len(), 6);
     assert_eq!(rig.head_gets(&p1.span), 1, "one HEAD GET for six buckets");
-    assert_eq!(rig.head_gets(&p1.judges), 1, "the cache's GET, no fresh read");
+    assert_eq!(
+        rig.head_gets(&p1.judges),
+        1,
+        "the cache's GET, no fresh read"
+    );
     assert_eq!(sights.len(), 6);
     for b in &buckets {
         let records = rewrite_record_keys_in(store, b).await;
@@ -1064,9 +1077,21 @@ async fn six_buckets_after_pass_one() -> (Rig, ErasureFirstSights, Version) {
     assert_eq!(p1.held(), ids(request_id()));
     assert!(p1.blocked_by_head().is_empty());
     assert!(p1.done.is_empty());
-    assert_eq!(rig.requests(&p1.judges, "list", ""), 0, "the judges LIST nothing");
-    assert_eq!(rig.requests(&p1.judges, "put", ""), 0, "the judges PUT nothing");
-    assert_eq!(rig.requests(&p1.judges, "delete", ""), 0, "the judges DELETE nothing");
+    assert_eq!(
+        rig.requests(&p1.judges, "list", ""),
+        0,
+        "the judges LIST nothing"
+    );
+    assert_eq!(
+        rig.requests(&p1.judges, "put", ""),
+        0,
+        "the judges PUT nothing"
+    );
+    assert_eq!(
+        rig.requests(&p1.judges, "delete", ""),
+        0,
+        "the judges DELETE nothing"
+    );
     (rig, sights, v1)
 }
 
@@ -1158,11 +1183,10 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
         erasure_rewrite_bucket(store, &clock, &cfg(), &NoLeases, &h1, &pending, &mut memo)
             .await
             .expect("rewrite H1");
-        let g1 = gather_erasure_completion(
-            &mut sights, store, &clock, &cfg(), &NoLeases, &h1, &pending,
-        )
-        .await
-        .expect("gather H1");
+        let g1 =
+            gather_erasure_completion(&mut sights, store, &clock, &cfg(), &NoLeases, &h1, &pending)
+                .await
+                .expect("gather H1");
         let c1 = judge_erasure_completion(&mut reach, &mut sights, store, &g1)
             .await
             .expect("judge H1");
@@ -1177,9 +1201,7 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
 
         // A fold publishes v2 (a re-fold of H1 at the same watermark), and
         // fold S reads v2, lists H2 and is held.
-        let refolded = rig
-            .refold(now - NS_PER_HOUR, 2, &[HOUR - 1])
-            .await;
+        let refolded = rig.refold(now - NS_PER_HOUR, 2, &[HOUR - 1]).await;
         assert!(!refolded.no_op, "{refolded:?}");
         assert_eq!(refolded.watermark_hour, Some(HOUR - 1), "{refolded:?}");
         let v2 = head_version(rig.base.as_ref()).await;
@@ -1191,11 +1213,10 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
         erasure_rewrite_bucket(store, &clock, &cfg(), &NoLeases, &h2, &pending, &mut memo)
             .await
             .expect("rewrite H2");
-        let g2 = gather_erasure_completion(
-            &mut sights, store, &clock, &cfg(), &NoLeases, &h2, &pending,
-        )
-        .await
-        .expect("gather H2");
+        let g2 =
+            gather_erasure_completion(&mut sights, store, &clock, &cfg(), &NoLeases, &h2, &pending)
+                .await
+                .expect("gather H2");
         let before_judge = rig.mark();
         let c2 = judge_erasure_completion(&mut reach, &mut sights, store, &g2)
             .await
@@ -1220,8 +1241,16 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
             .into_iter()
             .rfind(|i| *i < before_judge)
             .expect("H2's gather LIST");
-        assert!(gather_list < fresh[0], "LIST {gather_list} < GET {}", fresh[0]);
-        assert_eq!(rig.head_gets(&(start..rig.mark())), 2, "pass 1: two HEAD GETs");
+        assert!(
+            gather_list < fresh[0],
+            "LIST {gather_list} < GET {}",
+            fresh[0]
+        );
+        assert_eq!(
+            rig.head_gets(&(start..rig.mark())),
+            2,
+            "pass 1: two HEAD GETs"
+        );
 
         // Judging H2 again with the same cache, state and gathered bucket.
         let again_start = rig.mark();
@@ -1235,7 +1264,13 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
         let empty = bucket_at(HOUR + 1);
         let empty_start = rig.mark();
         let g3 = gather_erasure_completion(
-            &mut sights, store, &clock, &cfg(), &NoLeases, &empty, &pending,
+            &mut sights,
+            store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            &empty,
+            &pending,
         )
         .await
         .expect("gather an empty bucket");
@@ -1380,7 +1415,14 @@ async fn loser_lists_again(seeded: Seeded) {
     let tenant = tenant_hash();
     let fold_a = async {
         let r = cat_a
-            .fold(&tenant, SIGNAL, Uuid::from_u128(2), now - NS_PER_HOUR, &[], None)
+            .fold(
+                &tenant,
+                SIGNAL,
+                Uuid::from_u128(2),
+                now - NS_PER_HOUR,
+                &[],
+                None,
+            )
             .await;
         a_done.notify_one();
         r
@@ -1424,7 +1466,10 @@ async fn loser_lists_again(seeded: Seeded) {
         .expect("B lists HOUR again");
     assert!(record_put < b_get && b_get < b_list);
     let named = head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await;
-    assert_eq!(named, part_keys, "B's HEAD names exactly the rewrite's part");
+    assert_eq!(
+        named, part_keys,
+        "B's HEAD names exactly the rewrite's part"
+    );
     assert!(named.is_disjoint(&input_data_keys));
     // Every HEAD PUT after the .done: B's, naming no input.
     let done_put = only_position(&log, Actor::Erasure, "put", &done_key());
@@ -1553,7 +1598,10 @@ async fn a_first_sight_is_never_refreshed() {
     assert_eq!(p1.blocked_by_head(), ids(request_id()));
     assert!(p1.done.is_empty());
     let (record_key, part_keys) = the_rewrite(rig.base.as_ref()).await;
-    assert_eq!(sights.get(&record_key), Some(&FirstSight::Version(v1.clone())));
+    assert_eq!(
+        sights.get(&record_key),
+        Some(&FirstSight::Version(v1.clone()))
+    );
 
     rig.fold(now + NS_PER_HOUR, 3).await;
     assert_eq!(
@@ -1626,12 +1674,24 @@ async fn a_second_rewrite_restarts_its_own_chain_only() {
     let mut sights = ErasureFirstSights::default();
     let p1 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
     assert!(p1.done.is_empty(), "{p1:?}");
-    assert_eq!(p1.held(), HashSet::from([Uuid::from_u128(R1).to_string(), Uuid::from_u128(R3).to_string()]));
+    assert_eq!(
+        p1.held(),
+        HashSet::from([
+            Uuid::from_u128(R1).to_string(),
+            Uuid::from_u128(R3).to_string()
+        ])
+    );
     let first_h1 = rewrite_record_keys_in(rig.base.as_ref(), &h1).await;
     let first_h2 = rewrite_record_keys_in(rig.base.as_ref(), &h2).await;
     assert_eq!((first_h1.len(), first_h2.len()), (1, 1));
-    assert_eq!(sights.get(&first_h1[0]), Some(&FirstSight::Version(v1.clone())));
-    assert_eq!(sights.get(&first_h2[0]), Some(&FirstSight::Version(v1.clone())));
+    assert_eq!(
+        sights.get(&first_h1[0]),
+        Some(&FirstSight::Version(v1.clone()))
+    );
+    assert_eq!(
+        sights.get(&first_h2[0]),
+        Some(&FirstSight::Version(v1.clone()))
+    );
 
     let report = rig.fold(now, 2).await;
     assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
@@ -1645,7 +1705,11 @@ async fn a_second_rewrite_restarts_its_own_chain_only() {
         .expect("the new record")
         .clone();
     assert_eq!(p2.done, id_set(&[Uuid::from_u128(R3)]), "only R3 completes");
-    assert_eq!(sights.get(&first_h1[0]), None, "the old head's entry is dropped");
+    assert_eq!(
+        sights.get(&first_h1[0]),
+        None,
+        "the old head's entry is dropped"
+    );
     assert_eq!(
         sights.get(&second),
         Some(&FirstSight::Version(head_version(rig.base.as_ref()).await))
@@ -1690,7 +1754,10 @@ async fn a_second_rewrite_restarts_its_own_chain_only_above_the_watermark() {
     .await
     .expect("compact HOUR - 1");
     assert!(
-        matches!(compacted, ravel_maintain::CompactionOutcome::Compacted { .. }),
+        matches!(
+            compacted,
+            ravel_maintain::CompactionOutcome::Compacted { .. }
+        ),
         "{compacted:?}"
     );
     let report = rig.refold(now - NS_PER_HOUR, 2, &[HOUR - 1]).await;
@@ -1718,7 +1785,10 @@ async fn a_second_rewrite_restarts_its_own_chain_only_above_the_watermark() {
     assert_eq!(p2.done, id_set(&[Uuid::from_u128(R3)]));
     assert_eq!(
         p2.held(),
-        HashSet::from([Uuid::from_u128(R1).to_string(), Uuid::from_u128(R2).to_string()])
+        HashSet::from([
+            Uuid::from_u128(R1).to_string(),
+            Uuid::from_u128(R2).to_string()
+        ])
     );
     let report = folded.expect("the held fold publishes");
     assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
@@ -1840,7 +1910,11 @@ const NS_PER_MINUTE: i64 = 60_000_000_000;
 
 /// A victim input in `(SHARD, HOUR)` stamped `created_unix_ns`. Returns its
 /// commit key.
-async fn seed_victim_stamped(store: &dyn ObjectStoreBackend, writer: u128, created_unix_ns: i64) -> String {
+async fn seed_victim_stamped(
+    store: &dyn ObjectStoreBackend,
+    writer: u128,
+    created_unix_ns: i64,
+) -> String {
     let ns = i64::from(HOUR) * NS_PER_HOUR;
     let mut spec = InputSpec::new_at(
         HOUR,
@@ -1939,7 +2013,10 @@ async fn covered_hour_waits(rig: Rig) {
     let log = rig.log();
     let fold_list = only_position(&log, Actor::Fold, "list", &hour_prefix());
     let record_put = only_position(&log, Actor::Erasure, "put", &record_key);
-    assert!(fold_list < record_put, "the held fold listed the commit before the rewrite");
+    assert!(
+        fold_list < record_put,
+        "the held fold listed the commit before the rewrite"
+    );
     let report = folded.expect("the held fold publishes");
     assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
     assert_eq!(
@@ -2003,12 +2080,17 @@ async fn a_later_created_time_from_another_clock_is_not_newer() {
     let v0 = head_version(store).await;
 
     let mut sights = ErasureFirstSights::default();
-    let p0 = rig.pass(&mut sights, at(-3), &[h0, bucket()], &[h0, bucket()]).await;
+    let p0 = rig
+        .pass(&mut sights, at(-3), &[h0, bucket()], &[h0, bucket()])
+        .await;
     assert!(p0.done.is_empty(), "{p0:?}");
     assert_eq!(rig.head_gets(&p0.span), 1, "pass 0 reads HEAD");
     let h0_record = rewrite_record_keys_in(store, &h0).await;
     assert_eq!(h0_record.len(), 1);
-    assert_eq!(sights.get(&h0_record[0]), Some(&FirstSight::Version(v0.clone())));
+    assert_eq!(
+        sights.get(&h0_record[0]),
+        Some(&FirstSight::Version(v0.clone()))
+    );
 
     let g = rig.fold(at(18), 2).await;
     assert_eq!(g.watermark_hour, Some(HOUR), "{g:?}");
@@ -2025,8 +2107,12 @@ async fn a_later_created_time_from_another_clock_is_not_newer() {
     let fold_s = catalog.fold(&tenant, SIGNAL, Uuid::from_u128(3), at(2), &[], None);
     let erasure = async {
         hold.reached.notified().await;
-        let p1 = rig.pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()]).await;
-        let p2 = rig.pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()]).await;
+        let p1 = rig
+            .pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()])
+            .await;
+        let p2 = rig
+            .pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()])
+            .await;
         hold.release.notify_one();
         (p1, p2)
     };
@@ -2212,7 +2298,7 @@ impl ObjectStoreBackend for ContentVersioned {
 fn content_rig() -> (Rig, Arc<ContentVersioned>) {
     let mem = Arc::new(MemoryStore::new());
     let content = Arc::new(ContentVersioned::new(mem.clone()));
-    (Rig::over(mem, content.clone()), content)
+    (Rig::over(content.clone()), content)
 }
 
 /// Row 10: rows 1, 2 and 5 again over a store that derives HEAD's version
