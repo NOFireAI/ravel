@@ -113,8 +113,8 @@ concrete failure rows:
   `.cstat` and `.kidx` hold attribute values; see the kidx subject-values
   amendment below. A snapshot entry's declared-column stamp holds numeric
   values; see the declared-column stamp amendment below. HEAD holds a copy
-  of each `.kidx` slice bound, and an inner bound is an indexed `key8`; see
-  the HEAD slice-bound amendment below.)
+  of each `.kidx` slice bound, and an inner bound can be an indexed `key8`
+  or confine one to an interval; see the HEAD slice-bound amendment below.)
 
 ## Decision
 
@@ -630,9 +630,10 @@ Stated explicitly, per ADR-0055's own consequence:
   are the exception, see the kidx subject-values amendment below, and so
   are `.csnap` snapshot parts through their numeric stamps, see the
   declared-column stamp amendment below, and so is `catalog/*/HEAD` itself
-  through its copy of the `.kidx` slice bounds, which leave HEAD when a fold
-  re-encodes the part and not by a delete, and which a replaced HEAD version
-  keeps for `E_v`, or under a lock until the later of that and its
+  through its copy of the `.kidx` slice bounds, which leave HEAD through a
+  fold that re-encodes the part and not by a delete, though a re-encode does
+  not always clear an erased value from them, and which a replaced HEAD
+  version keeps for `E_v`, or under a lock until the later of that and its
   retain-until, see the HEAD slice-bound amendment below), so the
   WORM boundary and subject erasure are
   disjoint by construction — except the audit keyspace, which ADR-0062
@@ -1063,25 +1064,44 @@ leaf header's inclusive slice, `key8_lo` and `key8_hi`
 these refs for the parts it re-encodes, and `ravel-cli catalog fold --rebuild-key-index` attaches them
 to parts already in HEAD.
 
-A field's slices tile `[0, u64::MAX]`. The fold cuts between two distinct
-`key8` values of the part: within a pass when the next `key8`'s entries
-would take the leaf body over its ceiling, and between passes when the field
-gives up its highest `key8` run, which ends that pass and starts the next.
-At every cut the later slice's `key8_lo` is the `key8` of a value indexed in
-the part and the earlier slice's `key8_hi` is that `key8` less one
-(`split_sorted` in `crates/ravel-catalog/src/snapshot_format/kidx.rs`,
-`FieldBuild::cut` and `key_index_pass_slices` in
-`crates/ravel-catalog/src/fold.rs`). So each inner bound is an indexed
-`key8` or one less than one, and a field with a single slice holds only 0
-and `u64::MAX`. What a bound gives back follows the key type
-(`crates/ravel-codec/src/key_idx.rs`): for an `I64` field the value itself,
-since its `key8` is the reversible sign-flipped big-endian bit pattern; for
-`trace_id` the first 8 bytes of the trace id; for a string or bytes field 8
-bytes of the value's blake3, which confirms a guessed value.
+A field's slices tile `[0, u64::MAX]`, so a field kept in one slice has
+only the bounds 0 and `u64::MAX`. The fold cuts between two neighbouring
+`key8` values of the part, `k_lo < k_hi`: within a pass when the next
+`key8`'s entries would take the leaf body over its ceiling, and between
+passes when the field gives up its highest `key8` run, which ends that pass
+and starts the next. At a cut `c` the later slice's `key8_lo` is `c` and the
+earlier slice's `key8_hi` is `c - 1` (`split_sorted` and `choose_slice_cut`
+in `crates/ravel-catalog/src/snapshot_format/kidx.rs`, `FieldBuild::cut`,
+`key_index_pass_cut` and `key_index_pass_slices` in
+`crates/ravel-catalog/src/fold.rs`). Where `c` falls depends on the build
+that wrote the leaf:
+
+- A build of v0.37.0 or earlier cuts at `k_hi`, so every inner bound is an
+  indexed `key8` or one less than one. The leaves it wrote, and the refs to
+  them in every HEAD that carries their parts, keep those bounds until the
+  part is re-encoded or rebuilt.
+- A later build cuts between the keys (ADR-4747 decision (g)). Where
+  `k_hi - k_lo` is 3 or more, `c` is the value with the most trailing zero
+  bits in `k_lo + 2` through `k_hi - 1`, so neither bound is a key, but the
+  cut still confines each neighbour to an interval of `2^t` values, `t` the
+  cut's trailing zero bits. Where the keys differ by 1 or 2, `c` is `k_hi`
+  and the bounds are a key and that key less one. A cut at the leaf body
+  ceiling sees only the covered entries' keys, so a bound can also equal
+  the key of an entry uncovered for the field.
+
+What a bound gives back follows the key type
+(`crates/ravel-codec/src/key_idx.rs`). An `I64` `key8` is the value's
+reversible sign-flipped big-endian bit pattern, so a bound at a key gives
+back the value, and a bound between keys gives an interval of values that
+is a few values, and can be one, when the column's values sit close
+together. A `trace_id` `key8` is the first 8 bytes of the trace id. A
+string or bytes `key8` is 8 bytes of the value's blake3, which confirms a
+guessed value. For trace ids and hashed keys, neighbouring keys are far
+apart, so a bound between them gives a wide interval.
 
 That makes HEAD a carrier of subject values on the same basis as the kidx
 subject-values amendment: a leaf's `key8` values are subject values, and HEAD
-holds some of them. The Context's catalog-contents bullet, the F3
+holds some of them, or values that narrow them. The Context's catalog-contents bullet, the F3
 determination and §6's deny-delete bullet each say or imply that HEAD holds
 none; that stops being true. docs/object-store-contract.md, "HEAD holds
 key-index slice bounds", states the same exposure.
@@ -1099,10 +1119,11 @@ What follows for erasure:
   an erasure rewrite, or when HEAD is rebuilt (docs/catalog-and-mvcc.md,
   "Per-part key-index leaves"). The re-encode cuts the slices again over
   the entries that survive, so it does not always clear an erased value:
-  when a slice starts at a surviving `key8` one above the erased value's
-  `key8`, the slice below it ends at the erased value's `key8`. For an
-  `I64` field that is the erased value itself, whenever the value one
-  above it survives and the cut falls there.
+  a new cut between two surviving neighbours can put a bound at the erased
+  value's `key8` or next to it. For an `I64` field whose erased value `e`
+  sits between surviving values `e - 1` and `e + 1`, a cut there falls at
+  `e + 1` under either build, and the slice below it ends at `e`, the
+  erased value itself.
 - A HEAD write is a compare-and-swap PUT, so on a versioned bucket a
   replaced HEAD version stays as a noncurrent version for the
   noncurrent-version expiry `E_v` (§7). Under a per-object lock it stays
