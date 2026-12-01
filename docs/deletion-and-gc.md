@@ -944,10 +944,31 @@ marker (ADR-2993, erasure amendment):
   tenant and signal that the pass read names no snapshot entry for an object
   one of the request's rewrites superseded (ADR-4747 decision (a)), except in
   a bucket holding a retention tombstone, which the pass passes before it
-  reads HEAD. That HEAD question is asked per supersession chain and per
-  request id, as the superseded-input sweep's observing pass asks it, so a
-  chain only another request's rewrite or a compaction superseded holds
-  nothing. A chain the pass cannot walk to its
+  reads HEAD; and, for a request that has a rewrite, that HEAD is present at a version different
+  from the HEAD this maintain process first read after it listed each of the
+  request's rewrite records (ADR-4747, the fold race amendment). That last
+  condition covers a fold that listed the hour before the rewrite record
+  existed and publishes its HEAD, naming the superseded inputs, after the pass
+  read an older one. So the pass that first lists a rewrite record never
+  completes its request, an absent HEAD never completes it, and the request
+  waits for a fold of its tenant and signal to write a new HEAD. The
+  amendment's waits, summed from the defaults and not measured: for an hour
+  above HEAD's watermark, at most about 25 min after the earliest possible
+  rewrite; for a covered hour HEAD names nothing of, until the next fold that
+  advances the watermark, at most about 1 h 11 min. The first sights are in
+  memory only, so a restart of the maintain process, or a move of shard 0 of
+  the pair to another process, starts the same wait again. With no fold of
+  the pair (`--disable-fold`, or a tenant the fold's tenant restriction
+  leaves out) such a request never completes. An operator sees, on every
+  pass that holds such a request, the INFO line `maintenance: erasure
+  completion held for a newer catalog HEAD` naming the ids of the requests
+  held only on this condition and their hours, then, as the request
+  ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
+  the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
+  WARN line. The question whether HEAD names such an object is
+  asked per supersession chain and per request id, as the superseded-input
+  sweep's observing pass asks it, so a chain only another request's rewrite or
+  a compaction superseded holds nothing. A chain the pass cannot walk to its
   end, because a generation's record is gone, names no request id, so while
   HEAD still names an object on it every pending request of the tenant and
   signal stays pending; once HEAD names none, the cut chain holds nothing.
@@ -1382,9 +1403,10 @@ into them. An operator with erasure obligations must budget them deliberately.
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
   segment data a snapshot resolves is subject-free, and it reads HEAD and the
   `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
-  entry for an object the request's rewrites superseded. ravel-maintain also
-  has a first-sight condition on the HEAD version for this check (ADR-4747),
-  which the server's pass does not apply yet. It reads no `.cstat` or
+  entry for an object the request's rewrites superseded. The server's pass
+  also applies the first-sight condition on the HEAD version for this check
+  (ADR-4747, the fold race amendment; above, under the 72 h rewrite bound).
+  It reads no `.cstat` or
   `.kidx` object and does NOT walk analytics. For analytics that is sound (below); for
   the catalog family it is sound for the string values of three of its four
   object kinds, and not for the fourth or for the numeric stamps on
