@@ -211,10 +211,11 @@ how long the sweep waits. The contract page's "Required bucket configuration"
 section gives the bound.
 
 A logs commit record holds a stamp for each declared `I64` and `BOOL`
-column: its min, max and null count, and by default its sum (`I64` only) and
-its count of zero values. The min and max are values of the column. A sum
-can give back an erased value, and a zero count can tell whether an erased
-value was 0 or `false`, which for a `BOOL` column is the value itself. A
+column: its min, max and null count, and by default, for an `I64` column,
+its sum and its count of zero values. A record written by 0.37.0 also holds
+the zero count of a `BOOL` column. The min and max are values of the column.
+A sum can give back an erased value, and a zero count can tell whether an
+erased value was 0 or `false`, which for a `BOOL` column is the value itself. A
 locked commit record of a tenant with such a column therefore costs an
 erasure obligation as well as a reclamation delay.
 
