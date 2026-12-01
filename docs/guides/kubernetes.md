@@ -1478,15 +1478,20 @@ on commit records or on the catalog keyspace longer than its erasure
 deadline starts every logs producer with `--no-declared-stat-aggregates`
 from its first start on this release, or first shortens that retention
 to inside the deadline and scopes the catalog lock to
-`catalog/<signal>/HEAD`. A sum or a zero count written to a locked record
-stays until its retain-until.
+`catalog/<signal>/HEAD`, with its retention inside the deadline as well. A
+sum or a zero count written to a locked record stays until its
+retain-until.
 
 The flag alone is not enough under a lock on the whole catalog keyspace
 (`t/*/catalog/*/*`) for a folded tenant with a typed attribute column. The
 flag does not change the column-statistics objects a fold writes. Their
 min, max, `I64` sum and per-value counts stay in place, and the lock keeps a
 replaced one past the deadline. Only a catalog lock scoped to
-`catalog/<signal>/HEAD` keeps those objects out of the lock.
+`catalog/<signal>/HEAD` keeps those objects out of the lock. HEAD itself
+holds key-index range bounds, which are index keys of values in the
+tenant's data, so keep the retain-until on HEAD inside the erasure deadline
+too. See [The catalog HEAD holds indexed
+keys](operations/deployment.md#the-catalog-head-holds-indexed-keys).
 
 ## Probe semantics
 
