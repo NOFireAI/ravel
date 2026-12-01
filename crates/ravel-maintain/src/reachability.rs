@@ -205,13 +205,14 @@ pub struct SnapshotReachability {
     parts: HashMap<String, Option<Arc<DecodedPart>>>,
     markers: MarkerCache,
     read_gate: MaintainReadGate,
-    /// The first-sight stamp of this cache's HEAD read (ADR-4747): drawn from
-    /// the caller's [`crate::erasure_rewrite::ErasureFirstSights`] just before
-    /// the HEAD GET, and set only by
-    /// [`crate::erasure_rewrite::judge_erasure_completion`]. A cache whose HEAD
-    /// was loaded anywhere else stays `None`, and its read is then neither a
-    /// first sight nor a completing read.
-    pub(crate) head_stamp: Option<u64>,
+    /// The first-sight stamp of this cache's HEAD read (ADR-4747), as the id
+    /// of the [`crate::erasure_rewrite::ErasureFirstSights`] it was drawn
+    /// from and the stamp, drawn just before the HEAD GET. Set only by
+    /// [`crate::erasure_rewrite::judge_erasure_completion`]. The stamp counts
+    /// only for the state whose id it carries: for any other state, and when
+    /// this is `None` (HEAD loaded anywhere else), the read is neither a first
+    /// sight nor a completing read.
+    pub(crate) head_stamp: Option<(u64, u64)>,
 }
 
 /// One HEAD read as the erasure completion check's first-sight condition sees
@@ -363,20 +364,23 @@ impl SnapshotReachability {
         })
     }
 
-    /// Load HEAD into this cache with `stamp` as its first-sight stamp, set
-    /// before the GET is issued. A cache that already holds a HEAD keeps it
-    /// and its stamp. A failed load leaves the cache unloaded and unstamped.
+    /// Load HEAD into this cache with `stamp`, drawn from the first-sight
+    /// state with id `owner`, as its first-sight stamp; both are set before
+    /// the GET is issued. A cache that already holds a HEAD keeps it, its
+    /// owner and its stamp, so a cache another state loaded is never reloaded
+    /// for this one. A failed load leaves the cache unloaded and unstamped.
     pub(crate) async fn load_head_stamped(
         &mut self,
         store: &dyn ObjectStoreBackend,
         tenant: &TenantHash,
         signal: Signal,
+        owner: u64,
         stamp: u64,
     ) -> Result<()> {
         if self.head.is_some() {
             return Ok(());
         }
-        self.head_stamp = Some(stamp);
+        self.head_stamp = Some((owner, stamp));
         if let Err(err) = self.ensure_head(store, tenant, signal).await {
             self.head_stamp = None;
             return Err(err);
