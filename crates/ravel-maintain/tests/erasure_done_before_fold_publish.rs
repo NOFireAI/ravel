@@ -1278,11 +1278,16 @@ async fn a_misordered_judge_takes_a_fresh_first_sight() {
 /// (`.done` at pass 2).
 #[tokio::test]
 async fn two_folders_the_loser_lists_again() {
+    loser_is_a_no_op(seed().await).await;
+}
+
+/// Row 5, variant 1, over `seeded`. B folds one minute after A.
+async fn loser_is_a_no_op(seeded: Seeded) {
     let now = sealed_now_ns();
     let Seeded {
         rig,
         input_data_keys,
-    } = seed().await;
+    } = seeded;
     earlier_fold(&rig).await;
     let mut sights = ErasureFirstSights::default();
     let (hold_a, hold_b) = (Hold::new(), Hold::new());
@@ -1299,7 +1304,14 @@ async fn two_folders_the_loser_lists_again() {
         a_done.notify_one();
         r
     };
-    let fold_b = cat_b.fold(&tenant, SIGNAL, Uuid::from_u128(3), now, &[], None);
+    let fold_b = cat_b.fold(
+        &tenant,
+        SIGNAL,
+        Uuid::from_u128(3),
+        now + NS_PER_MINUTE,
+        &[],
+        None,
+    );
     let erasure = async {
         hold_a.reached.notified().await;
         hold_b.reached.notified().await;
@@ -1345,11 +1357,16 @@ async fn two_folders_the_loser_lists_again() {
 /// Rules out: waiting for a HEAD that covers the hour (no `.done` at pass 2).
 #[tokio::test]
 async fn two_folders_the_loser_lists_again_after_a_lower_seal() {
+    loser_lists_again(seed().await).await;
+}
+
+/// Row 5, variant 2, over `seeded`.
+async fn loser_lists_again(seeded: Seeded) {
     let now = sealed_now_ns();
     let Seeded {
         rig,
         input_data_keys,
-    } = seed().await;
+    } = seeded;
     seed_input(rig.base.as_ref(), SHARD, HOUR - 2, 0xA3, 1, false).await;
     let v1_report = rig.fold(now - 2 * NS_PER_HOUR, 1).await;
     assert_eq!(v1_report.watermark_hour, Some(HOUR - 2), "{v1_report:?}");
@@ -1853,8 +1870,12 @@ async fn seed_victim_stamped(store: &dyn ObjectStoreBackend, writer: u128, creat
 /// pass 1).
 #[tokio::test]
 async fn a_head_that_covers_the_hour_is_not_newer_than_the_rewrite() {
+    covered_hour_waits(Rig::new()).await;
+}
+
+/// Row 2 over `rig`.
+async fn covered_hour_waits(rig: Rig) {
     let now = sealed_now_ns();
-    let rig = Rig::new();
     let store = rig.base.as_ref();
     seed_input(store, OTHER_SHARD, HOUR, 0xD0, 1, false).await;
     put_dreq(store, &pending_request()).await;
@@ -2026,4 +2047,201 @@ async fn a_later_created_time_from_another_clock_is_not_newer() {
         commit_data,
         "HEAD names exactly the commit's object"
     );
+}
+
+// --- Row 10 ------------------------------------------------------------------
+
+/// The content version of HEAD bytes, as an S3 or RustFS ETag derives it.
+fn content_version(data: &[u8]) -> Version {
+    Version(format!("cv-{}", blake3::hash(data).to_hex()))
+}
+
+/// A store over a `MemoryStore` whose HEAD version is derived from the HEAD's
+/// bytes, as the S3 and RustFS backends derive it from the content ETag. A
+/// CAS on HEAD succeeds only while the stored bytes have the conditioned
+/// content version. Every HEAD PUT attempt is recorded with the content
+/// version of its bytes and whether it was applied.
+struct ContentVersioned {
+    inner: Arc<MemoryStore>,
+    head_key: String,
+    attempts: Mutex<Vec<(Version, bool)>>,
+}
+
+impl ContentVersioned {
+    fn new(inner: Arc<MemoryStore>) -> Self {
+        ContentVersioned {
+            inner,
+            head_key: head_key(),
+            attempts: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn put_head(&self, data: Bytes, opts: PutOptions) -> Result<PutOutcome, StoreError> {
+        let version = content_version(&data);
+        let mode = match opts.mode {
+            PutMode::CasVersion(expected) => {
+                match self.inner.get(&self.head_key, GetRange::Full).await {
+                    Ok(current) if content_version(&current.data) == expected => {
+                        PutMode::CasVersion(current.version)
+                    }
+                    Ok(_) | Err(StoreError::NotFound) => {
+                        self.attempts.lock().unwrap().push((version, false));
+                        return Err(StoreError::PreconditionFailed);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            other => other,
+        };
+        let result = self
+            .inner
+            .put(&self.head_key, data, PutOptions { mode, ..opts })
+            .await;
+        self.attempts
+            .lock()
+            .unwrap()
+            .push((version.clone(), result.is_ok()));
+        result.map(|outcome| PutOutcome {
+            etag: outcome.etag,
+            version,
+        })
+    }
+
+    /// Every HEAD PUT attempt is distinct by content version: the number of
+    /// distinct versions equals the number of attempts. Returns the attempts
+    /// applied.
+    fn assert_distinct_versions(&self) -> usize {
+        let attempts = self.attempts.lock().unwrap().clone();
+        let distinct: HashSet<&str> = attempts.iter().map(|(v, _)| v.0.as_str()).collect();
+        assert_eq!(
+            distinct.len(),
+            attempts.len(),
+            "distinct HEAD versions equal HEAD PUT attempts: {attempts:?}"
+        );
+        attempts.iter().filter(|(_, ok)| *ok).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for ContentVersioned {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        if key == self.head_key {
+            return self.put_head(data, opts).await;
+        }
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        let mut got = self.inner.get(key, range).await?;
+        if key == self.head_key {
+            got.version = content_version(&got.data);
+        }
+        Ok(got)
+    }
+
+    async fn get_pinned(
+        &self,
+        key: &str,
+        range: GetRange,
+        pin: &Pin,
+    ) -> Result<PinnedRead, StoreError> {
+        self.inner.get_pinned(key, range, pin).await
+    }
+
+    async fn get_with_pin(&self, key: &str, range: GetRange) -> Result<PinnedRead, StoreError> {
+        self.inner.get_with_pin(key, range).await
+    }
+
+    async fn pin_of(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
+        self.inner.pin_of(key).await
+    }
+
+    async fn put_multipart<'a>(
+        &'a self,
+        key: &str,
+    ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+        self.inner.put_multipart(key).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        let mut meta = self.inner.head(key).await?;
+        if key == self.head_key {
+            let got = self.inner.get(key, GetRange::Full).await?;
+            meta.version = content_version(&got.data);
+        }
+        Ok(meta)
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        page: Option<PageToken>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_after(prefix, start_after, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn observed_store_time_ns(&self) -> Option<i64> {
+        self.inner.observed_store_time_ns()
+    }
+}
+
+/// A rig whose folds and erasure steps read and write through a
+/// [`ContentVersioned`] store.
+fn content_rig() -> (Rig, Arc<ContentVersioned>) {
+    let mem = Arc::new(MemoryStore::new());
+    let content = Arc::new(ContentVersioned::new(mem.clone()));
+    (Rig::over(mem, content.clone()), content)
+}
+
+/// Row 10: rows 1, 2 and 5 again over a store that derives HEAD's version
+/// from its bytes, each fold with its own `now_ns` and folder id. Every HEAD
+/// PUT attempt has a version no other attempt has, so a HEAD version the
+/// first sight recorded does not come back.
+///
+/// Rules out: a HEAD encoding without `created_unix_ns` or `folder_id`, and a
+/// fixture giving two folds one `now_ns` and folder id (either gives row 5's
+/// two folds the same bytes, and so the same version).
+#[tokio::test]
+async fn head_versions_do_not_repeat_on_a_content_versioned_store() {
+    let (rig, content) = content_rig();
+    done_waits_for_a_newer_head(seed_over(rig).await, HeadAtStart::Present).await;
+    assert_eq!(content.assert_distinct_versions(), 4, "row 1, HEAD present");
+
+    let (rig, content) = content_rig();
+    done_waits_for_a_newer_head(seed_over(rig).await, HeadAtStart::Absent).await;
+    assert_eq!(content.assert_distinct_versions(), 3, "row 1, HEAD absent");
+
+    let (rig, content) = content_rig();
+    covered_hour_waits(rig).await;
+    assert_eq!(content.assert_distinct_versions(), 4, "row 2");
+
+    let (rig, content) = content_rig();
+    loser_is_a_no_op(seed_over(rig).await).await;
+    assert_eq!(content.assert_distinct_versions(), 2, "row 5, variant 1");
+
+    let (rig, content) = content_rig();
+    loser_lists_again(seed_over(rig).await).await;
+    assert_eq!(content.assert_distinct_versions(), 3, "row 5, variant 2");
 }
