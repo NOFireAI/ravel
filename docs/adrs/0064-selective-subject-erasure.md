@@ -470,6 +470,8 @@ reading that field rather than assuming success from `no_op: false`.
 (Narrowed by the held-open refold amendment at the end of this ADR: a no-op
 fold over hours an operator-asserted seal holds open does run the targeted
 pass, and can report reconciled hours.)
+(Narrowed again by the refold without advance amendment at the end of this
+ADR: a no-op fold given a non-empty request runs the pass too.)
 
 ### Amendment: completion routes through the catalog resolver, and the `.done` scope is stated to match what the pass verifies
 
@@ -929,7 +931,9 @@ requested hours outside the held range, before it decides whether it is a
 no-op, so `FoldReport::refold_hours_reconciled` can be nonzero on a fold
 that reports `no_op: true`. The no-op carve-out above still holds for every
 other no-op fold: one with no held-open hour returns before the pass and
-reconciles zero hours. The scheduled folder removes a queued request after a
+reconciles zero hours. (Since the refold without advance amendment at the
+end of this ADR, that holds only for a fold with an empty request.) The
+scheduled folder removes a queued request after a
 fold that is not a no-op, as before, and after a no-op fold only when that
 fold reconciled at least one requested hour. A request whose hours all lie
 in the held range counts zero and stays queued until the first fold that
@@ -959,7 +963,9 @@ What follows for erasure:
   supersedes its inputs; the fold that applies the rewrite record
   re-encodes the covering part and builds its leaves from the rewritten
   entries' own KEY_IDX sections, so the new leaf no longer holds the
-  subject's `key8`; the stale leaf is then named by no HEAD, and the catalog
+  subject's `key8` (its slice bounds, which HEAD copies, can still be that
+  `key8` or sit beside it: see the HEAD slice-bound amendment below); the
+  stale leaf is then named by no HEAD, and the catalog
   sweep deletes it past the protection horizon and counts it in
   `ravel_maintain_catalog_objects_deleted_total{kind="kidx"}`. Leaves live
   under `catalog/*/idx/`, which ADR-0055's 2026-09-23 amendment lets
@@ -1013,7 +1019,8 @@ rule.
 ADR-0873 stamps the min, max and null count of each declared `I64` and
 `BOOL` column on logs commit records, compaction records and snapshot
 entries, and ADR-4628 adds the exact sum (`I64` only) and the zero count
-(`I64` and `BOOL`). The logs flush, `ravel-cli load` included, writes the
+(`I64` and `BOOL`). (No producer writes it for `BOOL` any more: see the
+BOOL zero count correction below.) The logs flush, `ravel-cli load` included, writes the
 sum and zero count from issue #4670 on. A producer process setting
 withholds them (`IngestConfig::emit_declared_stat_aggregates`, ADR-4628
 decision 8); docs/ingest.md names the server and loader flags that set it.
