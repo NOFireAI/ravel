@@ -1350,8 +1350,10 @@ was found by reading the code, not by a test.
 - A compaction part written before this change keeps field 8 on its BOOL
   stamp: its compaction record is immutable.
 - A `.csnap` entry folded from such a part, or from a 0.37.0 commit record,
-  keeps it until its part is re-encoded, because the fold carries the
-  validated stamp forward with every field it holds.
+  keeps it for as long as that part or record is served, through every
+  fold that re-encodes the `.csnap` part, because the fold carries the
+  validated stamp forward with every field it holds. A part this build
+  writes in its place, by compaction, migrate or force 2, carries none.
 - A record under Object Lock keeps it until its retain-until.
 - A folded hour's `.cstat` still states the count of false rows through the
   BOOL column's value dictionary, where the dictionary is kept.
