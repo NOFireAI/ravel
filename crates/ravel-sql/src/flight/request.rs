@@ -311,8 +311,9 @@ mod tests {
                 tonic::Code::FailedPrecondition,
             ),
             (
-                // The budget class keeps the 422 code on this surface; only
-                // the MCP tools report it apart from `Unsupported`.
+                // The budget class keeps `FailedPrecondition`, the 422 class's
+                // code, on this surface; only the MCP tools report it apart
+                // from `Unsupported`.
                 SqlError::TooManySamples { count: 2, max: 1 },
                 tonic::Code::FailedPrecondition,
             ),

@@ -129,14 +129,14 @@ pub const MSG_SPILL_UNAVAILABLE: &str =
 pub enum ErrorClass {
     /// The request is malformed or outside the accepted SQL subset. 400.
     BadRequest,
-    /// The request is well-formed but cannot be served: a planning or
-    /// execution failure, a result the requested encoding cannot carry, an
-    /// object outside this build's reader window, or unusable spill scratch.
-    /// 422.
+    /// The request is well-formed but cannot be served, for a reason other
+    /// than a budget: for example a planning or execution failure, a result
+    /// the requested encoding cannot carry, an object outside this build's
+    /// reader window, or unusable spill scratch. 422.
     Unsupported,
     /// A well-formed request refused by a per-query, per-tenant or process
-    /// budget, memory included: asking for less can succeed. 422, like
-    /// [`ErrorClass::Unsupported`]; the MCP surface reports it as its own
+    /// budget, memory included, so a smaller request may succeed. 422, like
+    /// [`ErrorClass::Unsupported`]; the MCP tools report it as its own
     /// failure class.
     BudgetExceeded,
     /// A transient storage-layer fault. 503.
@@ -697,7 +697,7 @@ impl SqlError {
             SqlError::Parquet(parquet) => parquet.class(),
             SqlError::DeadlineExceeded { .. } => ErrorClass::Timeout,
             // The query's own budgets, the memory pool and the per-query spill
-            // quota: a smaller request can succeed. The pool's refusal is one
+            // quota: a smaller request may succeed. The pool's refusal is one
             // variant however it reached the boundary (a direct pool refusal,
             // the re-attributed spill-disabled refusal, a ceiling breach).
             SqlError::TooManySamples { .. }
@@ -707,10 +707,10 @@ impl SqlError {
             | SqlError::RequestBudgetExceeded { .. }
             | SqlError::ResourcesExhausted(_)
             | SqlError::SpillBudgetExhausted(_) => ErrorClass::BudgetExceeded,
-            // Scratch storage that is missing, unwritable or full is not the
-            // caller's budget, so it stays out of the budget class; it is not
-            // a storage fault either: object storage, the only durable
-            // backend, is untouched by a scratch failure.
+            // `SpillUnavailable`: scratch storage that is missing, unwritable
+            // or full is not the caller's budget, so it stays out of the
+            // budget class. It is not a storage fault either: object storage,
+            // the only durable backend, is untouched by a scratch failure.
             SqlError::SpillUnavailable(_)
             | SqlError::Plan(_)
             | SqlError::UnencodableResult { .. }
