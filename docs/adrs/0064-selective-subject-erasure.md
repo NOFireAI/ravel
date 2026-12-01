@@ -350,7 +350,8 @@ LIST per bucket, the ADR-0048 re-verify discipline), the pass writes the
 `.done` record. Completion is verified, not assumed. The unsealed bucket
 completion amendment below adds a second condition: no `.done` while a
 bucket that was in the request's scope at the acknowledgement is still
-open.
+open. The catalog completion amendment at the end of this ADR adds a
+condition on the catalog HEAD.
 
 **The deletion guarantee Ravel makes**, to be stated normatively in a new
 "Deletion guarantees" section of docs/consistency-model.md:
@@ -358,7 +359,7 @@ open.
 | Stage | Guarantee | Worst-case bound (defaults) |
 |---|---|---|
 | Query exclusion | No query whose snapshot resolves after the request ack returns matching records, from store or any cache tier | immediate; all in-flight queries drained within `max_query_duration` (30 s) |
-| Rewrite complete (`.done`) | Every live segment, index entry, and derived dataset is free of matching records (scope narrowed, and proved sufficient, by the completion resolver amendment below) | `erasure_rewrite_deadline`, default 72 h; a pending request older than this raises an alarm metric |
+| Rewrite complete (`.done`) | Every live segment, index entry, and derived dataset is free of matching records (scope narrowed, and proved sufficient, by the completion resolver amendment below; the catalog completion amendment below adds a condition on the catalog HEAD) | `erasure_rewrite_deadline`, default 72 h; a pending request older than this raises an alarm metric |
 | Physical bytes gone from the bucket | Superseded inputs swept | `.done` + `protection_horizon` (default `max_query_duration` + 24 h grace) + one sweep interval — with defaults, under 4 days end to end |
 | Physical bytes gone from query-node disk caches | Non-durable local copies aged out | sweep + disk-tier entry max-age (24 h); or immediately, by deleting cache directories |
 
@@ -529,6 +530,8 @@ clear. docs/consistency-model.md's `.done` row and "Scope and interactions"
 section are narrowed to state this proof explicitly. The two honest
 residuals are unchanged and already tracked: the out-of-window folded
 snapshot (§4 open item, above) and the query-audit keyspace (ADR-0062).
+(The catalog completion amendment below makes the first of them hold
+`.done` back.)
 
 ### Amendment: completion waits for a bucket that was open at the acknowledgement
 
@@ -1218,9 +1221,11 @@ ADR-4628"), decided with ADR-4747 on 2026-12-01 (#4747, comments
 completes only when the served-set check blocks nothing for it and the
 catalog HEAD of the tenant and signal that the check read names no
 snapshot entry for an object the request's rewrites superseded. That HEAD
-must be read from a version newer than the one first seen after those
-rewrites were listed (ADR-4747 decision (a), rule 1, and its fold race
-amendment). The pass asks for the refold of the hours it blocks on. With
+must be present and readable, and its version must differ from the
+version first seen after the record heading each gated chain was listed;
+an absent HEAD is a first sight and never completes a request (ADR-4747
+decision (a), rule 1, and its fold race amendment, decision items 1 to
+3). The pass asks for the refold of the hours it blocks on. With
 no refold route, `.done` is withheld and the request is counted. Two cases
 read no HEAD, as ADR-4747 states: a request with no gated chain, none of
 whose rewrites' objects is left to name, completes as before (fold race
@@ -1233,7 +1238,8 @@ instead of staying an open gap.
 On main the HEAD check is in ravel-maintain: `bucket_erasure_completion`
 blocks a request while the HEAD it read names such an entry, and reports
 the hours in `refold_hours` (`crates/ravel-maintain/src/erasure_rewrite.rs`
-near 3160 to 3253, #4783). The first-sight condition, the pass's refold
+near 3160 to 3253, #4783), and an absent HEAD still blocks nothing there.
+The first-sight condition, the absent-HEAD rule, the pass's refold
 request and the no-route counter come with ADR-4747 tasks W1b and W2.
 Until both are in a release, the condition holds for the HEAD the check
 read, not for a HEAD that a fold already in flight publishes afterwards
@@ -1246,7 +1252,8 @@ sends its blocked hours through the same in-process queue, the process's
 run in the process that owns shard 0 of the pair, so the hand-off stays in
 one process (ADR-4747 decision (a), "The refold request reaches the
 process that folds"). On main only the sweeps send hours to that queue
-(`spawn` in `services/ravel-server/src/maintain.rs`); the completion
+(`run_tick_with_refold`, `services/ravel-server/src/maintain.rs` near
+3082); the completion
 pass's sending comes with task W2.
 
 **The completion resolver amendment, F3.** The pass also checks that the
