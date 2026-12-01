@@ -1415,16 +1415,22 @@ fold race amendment). For a `.done` written before that rule ships, the
 bound counts from the refold `T_f`, as before ADR-4747, and nothing on the
 record says which rule wrote it (ADR-4747, fold race amendment, Residuals
 item 15). This is the bound the sentence "the documentation condition below
-has to state one" asks for.
+has to state one" asks for. For a bucket under a retention tombstone the
+completion check returns clear before it reads HEAD (ADR-4747, fold race
+amendment, Residuals item 18), so this amendment states no bound counted
+from `.done` for such a bucket.
 
 **Decision 8, the opt-out bullet.** The setting, which ADR-4747 decision
 (d) reads as an ingest setting and a compactor setting, withholds stamp
 fields 6 to 8 only. The fold's `.cstat` sums and dictionaries and the
-`.kidx` leaves are not affected (ADR-4747 decision (d); with the switch set on ingest and the
-compactor, `the_opt_out_does_not_reach_cstat` in
-`crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` finds the `I64` sum
-and the `I64` and `BOOL` dictionaries in the folded `.cstat`). For them the
-operator's lever is the lock scope. A lock scoped to `catalog/<signal>/HEAD`
+`.kidx` leaves are not affected (ADR-4747 decision (d);
+`the_opt_out_does_not_reach_cstat` in
+`crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` folds commit records
+and a compaction part stamped by hand with min, max and null count only,
+the shape the ingest writer and the compactor write with the switch set,
+and finds the `I64` sum and the `I64` and `BOOL` dictionaries in the folded
+`.cstat`). For them the operator's lever is the lock scope. A lock scoped
+to `catalog/<signal>/HEAD`
 still holds HEAD's copy of the `.kidx` slice bounds (ADR-4747 decision
 (f); for bounds written since #4779, its implementation correction states
 what a cut between keys still gives back), so `R` on HEAD stays inside the
@@ -1432,9 +1438,11 @@ erasure deadline too.
 
 **"Questions decided", item 6b.** The two levers it names stand: `R` on
 `t/*/*/c/*` inside the erasure deadline, and a catalog lock scoped to HEAD
-alone. Under that lock HEAD has the bound ADR-4747 decision (f) states: a
-HEAD version, with its copy of the slice bounds, stays `E_v` after the fold
-that replaces it on a versioned bucket, or until `R` if locked. `R` on HEAD
+alone. HEAD has the bound ADR-4747 decision (f) states, in the form its
+posture table ("Retention on HEAD only") and decision (e)'s row for earlier
+HEAD versions give under a lock: a HEAD version, with its copy of the slice
+bounds, stays `E_v` after the fold that replaces it on a versioned bucket,
+and under that lock until the later of `R` and that `E_v`. `R` on HEAD
 stays inside the erasure deadline as well (ADR-4747 decision (b)). A lock
 past the deadline is not called unsupported; it stays a modifier the
 operator budgets (ADR-4747, owner question 2, decided 2026-12-01). The
