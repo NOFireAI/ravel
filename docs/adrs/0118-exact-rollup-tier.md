@@ -300,40 +300,49 @@ lists (`sweep.rs` near 4229 to 4234 and 4446 to 4448):
   (`first_series_id`, `last_series_id`, `proto/ravel/commit.proto` near
   108 to 109).
 - A rollup manifest, suffix `.rroot`, one per HEAD edition that names any
-  rollup, content addressed. For each day it lists the day, the source
-  coverage digest and the ingest-hour range of its sources (below), and
-  for each part its key,
-  blake3, size, series-id range and the offsets of its dictionary and row
-  index, so a reader issues ranged GETs without a footer read.
+  rollup, content addressed. For each day it lists the day, the 24 hourly
+  coverage digests and the ingest-hour range of its sources (below), and
+  for each part its key, blake3, size, series-id range and the offsets of
+  its dictionary and row index, so a reader issues ranged GETs without a
+  footer read.
 - `SnapshotHead` field 14, a `SnapshotRollupRef` (manifest key, blake3,
   size). Absent means no rollup, and a reader reads raw. Because HEAD
   carries a new field, a HEAD that carries it is version 3 ("Format rule
   answers").
 
 **Source coverage, and how a day finds its parts.** Rollups are per event
-day while parts are per ingest hour. A day's rollup binds to the exact set
-of snapshot entries, of every shard, whose event-time bounds
-(`SnapshotEntry.min_event_ts_ns` and `max_event_ts_ns`,
-`proto/ravel/catalog.proto` near 37 to 38) intersect `D`, each identified
-by its content hash (`SnapshotEntry.content_hash`, field 7, near 35), with
-the entries of retired hours (`SnapshotPartRef.retired_hours`, near 177 to
-185) left out as resolve leaves them out. Each `.rday` part's header
-stores that sorted list, for inspection and audit; the manifest stores
-only its blake3 (the coverage digest) and the ingest-hour range the
-sources sit in, so the manifest a reader GETs per statement grows by about
-40 B per day, not by the source count. The builder finds the entries through those bounds,
-searching only ingest hours from `start(D) - max_future_skew` to
-`end(D) + max_ingest_lag`, where the admission bounds can have put a sample
-of `D` (`docs/consistency-model.md` near 513 to 520): at most 27 ingest
-hours per shard at the 2 h default (derived in the baseline table), and
-about 1,105 on the bench's 45 d (derived: 45 x 24 + 24 + 1). The reader
-recomputes the same list from the snapshot it resolved for the statement
-and uses the day only when the two are equal. A late commit, a compaction,
-an erasure rewrite, a retention tombstone or a retired hour each changes
-the list, so each makes the rollup unusable for that day without any
-other check; this is the "source coverage in metadata" #118 comment
-5433209737 asks for, and the "resolution" it asks for is fixed at one hour
-by the format.
+day while parts are per ingest hour. Each event hour of a day's rollup
+binds to the exact set of snapshot entries, of every shard, whose
+event-time bounds (`SnapshotEntry.min_event_ts_ns` and `max_event_ts_ns`,
+`proto/ravel/catalog.proto` near 37 to 38) overlap that hour under the
+overlap test the resolve applies (`docs/catalog-and-mvcc.md` near 3703 to
+3704 and 4008 to 4011), each entry identified by its content hash
+(`SnapshotEntry.content_hash`, field 7, near 35), with the entries of
+retired hours (`SnapshotPartRef.retired_hours`, near 177 to 185) left out
+as resolve leaves them out. Each `.rday` part's header stores the sorted
+lists, for inspection and audit; the manifest stores only the blake3 of
+each hour's list (the hourly coverage digest) and the ingest-hour range the
+day's sources sit in, so the manifest a reader GETs per statement grows by
+about 800 B per day (24 digests of 32 B and the range), not by the source
+count. The builder finds the entries through those bounds, searching only
+ingest hours from `start(D) - max_future_skew` to `end(D) +
+max_ingest_lag`, where the admission bounds can have put a sample of `D`
+(`docs/consistency-model.md` near 513 to 520): at most 27 ingest hours per
+shard at the 2 h default (derived in the baseline table), and about 1,105
+on the bench's 45 d (derived: 45 x 24 + 24 + 1). The reader recomputes each
+served hour's list from the snapshot it resolved for the statement and
+uses the hour only when the digests are equal.
+
+The binding is per hour, not per day, because a statement's resolve keeps
+only the entries that overlap its window: every entry overlapping a whole
+hour inside the window is in the resolved set, but an entry that overlaps
+only the part of the day outside the window may not be, so a per-day
+digest would fail on every window that covers part of a day. A late
+commit, a compaction, an erasure rewrite, a retention tombstone or a
+retired hour each changes the lists of the hours it touches, so each makes
+those hours unusable without any other check. This is the "source coverage
+in metadata" #118 comment 5433209737 asks for; the "resolution" it asks to
+be recorded is an envelope field, one hour in version 1.
 
 Why entries and not parts: a series' samples for one event hour can sit in
 several entries (several ingest hours, or an L1 part beside a late L0
