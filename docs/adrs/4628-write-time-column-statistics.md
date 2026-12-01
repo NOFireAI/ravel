@@ -1178,8 +1178,8 @@ max and null count, and carries neither a sum nor a zero count.
   one `build_stamps` call of the logs flush.
 - Logs compaction, migrate and the force-2 re-encode stop in a second
   task, in `crates/ravel-maintain`. Until it lands they still write a BOOL
-  zero count on every part they build, through the compactor's
-  accumulator (decision 3).
+  zero count on the parts they build, through the compactor's
+  accumulator (decision 3), unless the compactor's opt-out is set.
 
 **Evidence, re-verified against the code on this date.**
 
