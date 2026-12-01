@@ -16,7 +16,9 @@
 //! `CreateIfAbsent`; a retry of the same request id is idempotent. `status`
 //! reports whether a request is still pending (a `.dreq` with no `.done`),
 //! completed (a `.done` exists, carrying per-bucket dropped counts and any
-//! deferral cause), or unknown.
+//! deferral cause), or unknown, then the legal-hold notice of ADR-4747
+//! decision (c) when an active hold keeps catalog objects of the tenant and
+//! signal that the current catalog HEAD does not name.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -689,7 +691,10 @@ pub async fn status(
     .await
 }
 
-/// [`status`] writing to `out`: the lines `erase status` prints.
+/// [`status`] writing to `out`: the lines `erase status` prints. After the
+/// request lines comes [`hold_notice_line`] when
+/// [`held_unnamed_catalog_objects`] is above 0. When that count fails, the
+/// request lines are already written and the error says so.
 pub async fn status_to(
     out: &mut impl Write,
     store: &dyn ObjectStoreBackend,
@@ -767,9 +772,9 @@ pub fn hold_notice_line(held: u64) -> String {
 
 /// The number of keys under `t/<tenant>/catalog/<signal>/snap/` and `idx/`
 /// that the current catalog HEAD does not name and that an active legal hold
-/// covers: the objects the catalog sweep keeps because of a hold. No age gate
-/// applies, so an object younger than the sweep's protection horizon counts
-/// too.
+/// covers. Past the sweep's protection horizon these are the objects the
+/// catalog sweep keeps because of a hold. No age gate applies here, so an
+/// object younger than that horizon counts too.
 ///
 /// Reads, in order: the hold refresh (a LIST and GETs under the tenant's audit
 /// shard); then, only when an active hold prefix overlaps one of the two

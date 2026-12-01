@@ -649,8 +649,8 @@ fn assert_could_not_compute(out: &str, result: anyhow::Result<()>, cause: &str) 
 }
 
 /// T5. A HEAD that does not decode (garbage, and a newer version), a LIST fault
-/// on `snap/`, and a hold-refresh fault each give the request lines, then an
-/// error, and no notice. An absent HEAD under a covering hold gives no notice,
+/// on `snap/`, a HEAD GET fault, and a hold-refresh fault each give the
+/// request lines, then an error, and no notice. Each fault fires exactly once. An absent HEAD under a covering hold gives no notice,
 /// no error, and 1 HEAD GET.
 #[tokio::test]
 async fn could_not_compute_is_an_error() {
@@ -699,6 +699,20 @@ async fn could_not_compute_is_an_error() {
     let (out, result) = run_status(&faulty, None).await;
     assert_could_not_compute(&out, result, "failed to list");
     assert_eq!(faulty.fault_count(Op::List, FaultKind::Permanent), 1);
+
+    // A HEAD GET failing with something other than not-found.
+    let memory = seeded_store(1000, true).await;
+    hold(memory.as_ref(), &catalog_prefix()).await;
+    let faulty = FaultStore::new(
+        memory.clone(),
+        FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(head_key()),
+        ),
+    );
+    let (out, result) = run_status(&faulty, None).await;
+    assert_could_not_compute(&out, result, "failed to read");
+    assert_eq!(faulty.fault_count(Op::Get, FaultKind::Permanent), 1);
 
     // A hold-refresh fault: the LIST under the audit signal.
     let memory = seeded_store(1000, true).await;
