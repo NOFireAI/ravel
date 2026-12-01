@@ -24,7 +24,9 @@ use std::sync::Arc;
 
 use ravel_commit::erasure;
 use ravel_commit::keys;
+use ravel_maintain::{LeaseCheck, LegalHoldCheck};
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, StoreError, list_all};
+use ravel_proto::catalog::v1::SnapshotHead;
 use ravel_proto::commit::v1::{
     ErasureCompletion, ErasureDeferralCause, ErasurePredicateMatcher, ErasureRequest,
 };
@@ -738,7 +740,118 @@ pub async fn status_to(
             }
         }
     }
+
+    let held = held_unnamed_catalog_objects(store, &tenant_hash, sig)
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "the request states above are complete, but the legal-hold notice for tenant \
+                 {tenant} signal {sig:?} could not be computed: {err:#}"
+            )
+        })?;
+    if held > 0 {
+        writeln!(out, "{}", hold_notice_line(held))?;
+    }
     Ok(())
+}
+
+/// The notice `erase status` prints when a legal hold keeps `held` catalog
+/// objects of the tenant and signal that the current HEAD does not name
+/// (ADR-4747 decision (c)). The wording is fixed by that decision.
+pub fn hold_notice_line(held: u64) -> String {
+    format!(
+        "A legal hold keeps {held} unnamed catalog objects of this tenant and signal. \
+         They may hold statistics of erased rows."
+    )
+}
+
+/// The number of keys under `t/<tenant>/catalog/<signal>/snap/` and `idx/`
+/// that the current catalog HEAD does not name and that an active legal hold
+/// covers: the objects the catalog sweep keeps because of a hold. No age gate
+/// applies, so an object younger than the sweep's protection horizon counts
+/// too.
+///
+/// Reads, in order: the hold refresh (a LIST and GETs under the tenant's audit
+/// shard); then, only when an active hold prefix overlaps one of the two
+/// catalog prefixes, every LIST page of `snap/`, every LIST page of `idx/`, and
+/// one GET of HEAD, the order the catalog sweep reads them in. Writes nothing.
+///
+/// An absent HEAD gives 0: the sweep keeps every object while HEAD is absent,
+/// so no hold is what keeps them. A failed refresh, a failed LIST, a HEAD GET
+/// failing other than not-found, and a HEAD that does not decode (a newer
+/// version included) are errors.
+pub async fn held_unnamed_catalog_objects(
+    store: &dyn ObjectStoreBackend,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+) -> anyhow::Result<u64> {
+    let holds = LegalHoldCheck::refresh(store, tenant_hash)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to refresh legal holds: {err}"))?;
+    let catalog_prefixes = [
+        format!(
+            "t/{}/catalog/{}/snap/",
+            tenant_hash.to_hex(),
+            signal.key_prefix()
+        ),
+        format!(
+            "t/{}/catalog/{}/idx/",
+            tenant_hash.to_hex(),
+            signal.key_prefix()
+        ),
+    ];
+    let reaches_catalog = holds.active_prefixes().iter().any(|held| {
+        catalog_prefixes
+            .iter()
+            .any(|prefix| prefix.starts_with(held.as_str()) || held.starts_with(prefix.as_str()))
+    });
+    if !reaches_catalog {
+        return Ok(0);
+    }
+
+    let mut listed = Vec::new();
+    for prefix in &catalog_prefixes {
+        listed.extend(
+            list_all(store, prefix)
+                .await
+                .map_err(|err| anyhow::anyhow!("failed to list {prefix}: {err}"))?,
+        );
+    }
+
+    let head_key = crate::catalog::head_key(tenant_hash, signal);
+    let named = match store.get(&head_key, GetRange::Full).await {
+        Ok(got) => {
+            let head = ravel_catalog::decode_head(got.data.as_ref())
+                .map_err(|err| anyhow::anyhow!("HEAD at {head_key} does not decode: {err}"))?;
+            head_named_keys(&head)
+        }
+        Err(StoreError::NotFound) => return Ok(0),
+        Err(err) => return Err(anyhow::anyhow!("failed to read {head_key}: {err}")),
+    };
+
+    let held = listed
+        .iter()
+        .filter(|meta| !named.contains(&meta.key) && holds.is_protected(&meta.key))
+        .count();
+    Ok(u64::try_from(held)?)
+}
+
+/// The keys a catalog HEAD names, the set the catalog sweep spares: every
+/// part key, each part's column-statistics key and key-index leaf keys, and
+/// the postings key.
+fn head_named_keys(head: &SnapshotHead) -> HashSet<String> {
+    let mut named = HashSet::new();
+    for part in &head.parts {
+        named.insert(part.key.clone());
+        if let Some(column_stats) = &part.column_stats {
+            named.insert(column_stats.key.clone());
+        }
+        named.extend(part.key_index.iter().map(|leaf| leaf.key.clone()));
+    }
+    if let Some(postings) = &head.postings {
+        named.insert(postings.key.clone());
+    }
+    named
 }
 
 /// Human-readable name for an [`ErasureDeferralCause`], rejecting an unknown
