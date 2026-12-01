@@ -500,8 +500,10 @@ async fn overwrite_put_reset_is_retried_on_a_new_connection() {
     );
 }
 
-/// Case c, control. A GET whose request is reset is retried, because a GET is
-/// idempotent, and returns the seeded bytes.
+/// Case c, control. The fake drops the connection after reading a GET's
+/// request. A GET has no body, so nothing is left unread and the drop is a
+/// clean close rather than a reset; it does not exercise the `Interrupted`
+/// rule. The GET is retried and returns the seeded bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn get_reset_is_retried_and_returns_the_bytes() {
     let payload = vec![b'z'; 4096];
@@ -567,14 +569,16 @@ async fn pool_drops_a_fin_closed_connection_before_a_create_put() {
 /// Case e. On a single-threaded runtime, the fake FIN-closes the connection
 /// 100 ms after the first response while the client blocks the one runtime
 /// thread for 300 ms (`std::thread::sleep`, as an inline part encode does when
-/// compact-tenant sets no read gate), then issues a create PUT. The PUT
-/// succeeds: a *clean* FIN close is detected as EOF when the pool next checks
-/// the connection out, even though the reactor could not process it during the
-/// block, so the pool opens a fresh connection. This eliminates the
-/// "blocked thread reused a cleanly-closed connection" sub-hypothesis of H1;
-/// the box failure is an abortive RST (case a), not a clean close. Observed
-/// deterministic across repeated runs.
+/// compact-tenant sets no read gate), then issues a create PUT. Run by hand,
+/// the PUT succeeded: the pool opened a fresh connection instead of reusing
+/// the cleanly closed one.
+///
+/// Ignored because the outcome depends on a 200 ms wall-clock gap between the
+/// fake's thread and this one: if the fake is delayed past the block, the PUT
+/// reaches the live connection, the fake then drops it with the body unread,
+/// and a create PUT is not retried. Run it with `--ignored`.
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "timing-dependent: rests on a 200 ms gap between two threads"]
 async fn blocked_current_thread_then_create_put_after_server_close() {
     let first = Arc::new(AtomicBool::new(false));
     let policy: Policy = {

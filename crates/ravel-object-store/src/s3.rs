@@ -1762,7 +1762,9 @@ fn typed_http_kind(
 ///
 /// Classification is decided by [`classify_generic`] from the same inputs
 /// before this runs, so the richer text never changes which [`StoreError`] is
-/// returned. Pinned by `classify::*` (synthetic chains) and
+/// returned. Pinned by
+/// `tests::transport_cause_is_appended_without_changing_classification` (a
+/// synthetic chain) and
 /// `s3_put_connection_reset::create_put_reset_on_reused_connection_is_not_retried`
 /// (the real transport path against a socket).
 fn with_cause_chain(
