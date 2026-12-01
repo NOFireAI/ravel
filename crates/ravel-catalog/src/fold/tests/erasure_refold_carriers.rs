@@ -403,6 +403,10 @@ async fn a_refold_of_a_rewritten_logs_hour_leaves_no_pair_segment_or_stamp_of_th
             "{segment:?}"
         );
     }
+    // If C's segment were reused from the baseline (the changed-hour filter
+    // dropped), every value check above would still pass: this count is the
+    // only assertion that catches the reuse. No known one-line change leaks
+    // A's segment into the new `.cstat`.
     assert_eq!(
         store.full_gets_of(&c_key),
         1,
