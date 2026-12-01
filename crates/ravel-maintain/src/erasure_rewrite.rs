@@ -3757,9 +3757,10 @@ impl GatheredErasureCompletion {
 /// The contract, per pass and per tenant and signal: rewrite every bucket,
 /// gather every bucket, then judge every bucket through one fresh
 /// [`SnapshotReachability`], with one [`ErasureFirstSights`] kept across
-/// passes. A caller that judges a bucket through a cache read before that
-/// bucket's gather pays one more HEAD GET; it never gets a completion the
-/// ordered pass would not give.
+/// passes. A caller that judges a bucket through a cache whose HEAD read
+/// predates that bucket's gather pays one fresh HEAD GET for it, and the
+/// stale read is never taken as a first sight or as a completing read for
+/// that bucket's new records: misordering costs a request, not safety.
 pub async fn gather_erasure_completion(
     sights: &mut ErasureFirstSights,
     store: &dyn ObjectStoreBackend,
@@ -3816,8 +3817,8 @@ pub async fn gather_erasure_completion(
 /// Its only store requests are the cache's HEAD GET when the cache has
 /// none, the part GETs of the gates through the cache, and at most one fresh
 /// HEAD GET. It issues no LIST, PUT or DELETE. A pass that gathers every
-/// bucket and then judges every bucket through one cache issues one HEAD GET
-/// in total, however many first sights it takes.
+/// bucket and then judges every bucket through one cache issues at most one
+/// HEAD GET in total, however many first sights it takes.
 pub async fn judge_erasure_completion(
     reach: &mut SnapshotReachability,
     sights: &mut ErasureFirstSights,
