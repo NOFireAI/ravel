@@ -516,6 +516,37 @@ async fn named_keys_are_never_counted() {
     );
 }
 
+/// A hold on a longer prefix inside `snap/` or `idx/` covers some unnamed
+/// objects only, and N counts only those: 1 for the old `.csnap`, 3 for the
+/// three old `idx/` objects, and 0 (no notice) for a hold that covers only the
+/// part HEAD names. Each case starts from a fresh store, since holds add up.
+#[tokio::test]
+async fn a_partial_hold_counts_only_what_it_covers() {
+    let cases: [(String, u64); 3] = [(snap("00000005"), 1), (idx(""), 3), (snap("00000010"), 0)];
+    for (scope, expected) in cases {
+        let memory = seeded_store(1000, true).await;
+        let store: Arc<dyn ObjectStoreBackend> = memory.clone();
+        hold(store.as_ref(), &scope).await;
+        assert_eq!(
+            held_unnamed_catalog_objects(store.as_ref(), &tenant_hash(), Signal::Metrics)
+                .await
+                .expect("count"),
+            expected,
+            "{scope}"
+        );
+        let notice = if expected == 0 {
+            String::new()
+        } else {
+            format!("{}\n", hold_notice_line(expected))
+        };
+        assert_eq!(
+            status_output(store.as_ref(), None).await.expect("status"),
+            format!("{PENDING_LINES}{COMPLETED_LINES}{notice}"),
+            "{scope}"
+        );
+    }
+}
+
 /// T3. No hold that reaches `t/<hex>/catalog/`: no notice and no request under
 /// it, for no hold, a signal scope, the shard scopes, and a hold on another
 /// signal's catalog prefix. With no hold, one list-form call costs exactly the
