@@ -1189,3 +1189,97 @@ async fn rebuild_key_index_defers_a_failed_read_and_counts_a_part_over_the_cap()
     let head = read_signal_head(inner.as_ref(), Signal::Metrics).await;
     assert_eq!(leaf_fields(&head.parts[0]), vec![METRICS_LABEL_VALUE_FIELD]);
 }
+
+/// `field`'s inner bound pairs in `part`, ascending, each with the field's
+/// neighbouring keys around it: `(lower key8_hi, upper key8_lo, k_lo, k_hi)`,
+/// `k_lo` the highest of `keys` in the lower slice and `k_hi` the lowest in
+/// the upper.
+fn inner_cuts(part: &SnapshotPartRef, field: &str, keys: &[u64]) -> Vec<(u64, u64, u64, u64)> {
+    let mut leaves: Vec<&SnapshotKeyIndexLeafRef> = part
+        .key_index
+        .iter()
+        .filter(|leaf| leaf.field == field)
+        .collect();
+    leaves.sort_by_key(|leaf| leaf.key8_lo);
+    leaves
+        .windows(2)
+        .map(|pair| {
+            let (lower_hi, upper_lo) = (pair[0].key8_hi, pair[1].key8_lo);
+            let k_lo = *keys
+                .iter()
+                .filter(|&&k| k <= lower_hi)
+                .max()
+                .expect("a key below the cut");
+            let k_hi = *keys
+                .iter()
+                .filter(|&&k| k >= upper_lo)
+                .min()
+                .expect("a key above the cut");
+            (lower_hi, upper_lo, k_lo, k_hi)
+        })
+        .collect()
+}
+
+/// ADR-4747 decision (g), #4754 item 2: the series index inherits the cut
+/// of `split_sorted`. Under a leaf body ceiling of 45 bytes (the largest
+/// posting) all three series fields take several slices. `series_label`
+/// (hashed label pairs) and `series_class` (series id prefixes) have
+/// neighbouring keys far apart, so each inner bound pair is `(c - 1, c)` with
+/// `c` the value with the most trailing zero bits strictly between the keys,
+/// and no bound is a key. `class_objects` is keyed by consecutive class
+/// ordinals, so each of its cuts takes the at-key fallback: the upper
+/// `key8_lo` is the next class's key8 and the lower `key8_hi` the class
+/// before it, ordinals rather than values.
+#[tokio::test]
+async fn series_index_cuts_fall_between_hashed_keys_and_at_class_ordinals() {
+    set_key_index_leaf_body_ceiling_for_test(Some(45));
+    let (store, report, head) = fold_fixture_at_ppm(1_000_000).await;
+    set_key_index_leaf_body_ceiling_for_test(None);
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    let part = &head.parts[0];
+    let leaves = series_leaves(store.as_ref(), part).await;
+    let label_keys: Vec<u64> = leaves
+        .label
+        .keys()
+        .map(|k| u64::from_be_bytes(*k))
+        .collect();
+    let class_keys: Vec<u64> = leaves.class.keys().copied().collect();
+    assert_eq!(label_keys.len(), 9);
+    assert_eq!(class_keys, skeys(&[A, B, C, D, E, F]));
+    for (field, keys) in [
+        (METRICS_SERIES_LABEL_FIELD, &label_keys),
+        (METRICS_SERIES_CLASS_FIELD, &class_keys),
+    ] {
+        let cuts = inner_cuts(part, field, keys);
+        assert!(!cuts.is_empty(), "{field}: several slices");
+        for (lower_hi, upper_lo, k_lo, k_hi) in cuts {
+            assert!(k_hi - k_lo >= 3, "{field}: hashed neighbours are far apart");
+            let c = super::kidx_slice_sweep::most_trailing_zeros_in(k_lo + 2, k_hi - 1);
+            assert_eq!(
+                (lower_hi, upper_lo),
+                (c - 1, c),
+                "{field}: the cut between {k_lo:#018x} and {k_hi:#018x}"
+            );
+            assert!(
+                !keys.contains(&lower_hi) && !keys.contains(&upper_lo),
+                "{field}: no bound is a key"
+            );
+        }
+    }
+    let classes: Vec<u64> = leaves.objects.keys().copied().collect();
+    assert_eq!(classes, (0..FIXTURE_CLASSES).collect::<Vec<u64>>());
+    let class_key8s: Vec<u64> = classes
+        .iter()
+        .map(|&class| u64::from_be_bytes(key8_i64(class as i64)))
+        .collect();
+    let cuts = inner_cuts(part, METRICS_CLASS_OBJECTS_FIELD, &class_key8s);
+    assert!(cuts.len() >= 2, "class_objects: several slices: {cuts:?}");
+    for (lower_hi, upper_lo, k_lo, k_hi) in cuts {
+        assert_eq!(k_hi - k_lo, 1, "class ordinals are consecutive");
+        assert_eq!(
+            (lower_hi, upper_lo),
+            (k_lo, k_hi),
+            "class_objects cuts at the next class's key8"
+        );
+    }
+}
