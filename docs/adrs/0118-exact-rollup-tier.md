@@ -380,6 +380,151 @@ decision (g) does not settle it. The recommendation is per-hour.
 
 ### (b) Eligibility
 
+**The matrix, copied.** The two tables below are copied from
+`docs/query-engine.md` "Exact acceleration matrix" (near 5349 to 5370 and
+5380 to 5410) with every column, unchanged. The float table has 20 rows
+and the native-histogram table 29, 49 in all (counted in this tree). The
+copy is for the reader of this ADR; the normative matrix stays in
+`docs/query-engine.md`, and a row that changes there changes what the tier
+may serve.
+
+| Function | Verdict | Sufficient statistic | Condition | Test |
+|---|---|---|---|---|
+| `count_over_time` | EXACT | hour sample count, summed as an integer | none | `count_over_time_exact_from_hour_counts` |
+| `min_over_time` | EXACT | the hour's own `min_over_time` fold (`min_over_time` in `functions/over_time.rs`), folded again over the hours in time order | none | `min_over_time_exact_from_hour_fold` |
+| `max_over_time` | EXACT | the hour's own `max_over_time` fold, folded again over the hours in time order | none | `max_over_time_exact_from_hour_fold` |
+| `last_over_time` | EXACT | the hour's last sample | none | `last_over_time_exact_from_hour_last_sample` |
+| `present_over_time` | EXACT | whether the hour holds a sample | none | `present_over_time_exact_from_hour_presence` |
+| `absent_over_time` | EXACT | whether the hour holds a sample | none | `absent_over_time_exact_from_hour_presence` |
+| `resets` | EXACT | in-hour count of adjacent pairs with `b < a`, plus the hour's first and last value so that each boundary pair is counted | none | `resets_exact_from_hour_pairs_and_edges` |
+| `changes` | EXACT | in-hour count of adjacent pairs with `b != a` (IEEE `!=`, with two NaNs counting as equal, `changes` in `functions/rate.rs`), plus the hour's first and last value | none | `changes_exact_from_hour_pairs_and_edges` |
+| `irate` | EXACT | the hour's last two samples, timestamps included | none | `irate_exact_from_hour_last_two_samples` |
+| `idelta` | EXACT | the hour's last two samples, timestamps included | none | `idelta_exact_from_hour_last_two_samples` |
+| `delta` | EXACT | first and last sample with timestamps, and the sample count; the combination ports `extrapolated_rate` (`functions/rate.rs`) | none | `delta_exact_from_hour_endpoints` |
+| `increase` | EXACT UNDER CONDITION | first and last sample with timestamps, the sample count, and the earlier value of each in-hour reset pair summed in time order; boundary resets and hour sums are added in time order, then extrapolated as `extrapolated_rate` does | at most one counter reset inside each hour segment (a reset across an hour boundary counts toward neither hour); fails on `two_resets_one_hour` over `(0m,120m]`, evaluator `0x402401dca01dca00`, combined `0x402401dca01dca01` | `increase_exact_with_one_reset_per_hour`, `increase_condition_fails_on_two_resets_in_one_hour` |
+| `rate` | EXACT UNDER CONDITION | as `increase` | as `increase`; fails on `two_resets_one_hour` over `(0m,120m]`, evaluator `0x3f56c38a61fb357a`, combined `0x3f56c38a61fb357b` | `rate_exact_with_one_reset_per_hour`, `rate_condition_fails_on_two_resets_in_one_hour` |
+| `sum_over_time` | RAW ONLY | per-hour compensated sum (`kahan_sum_inc`), combined by the same compensated sum over the hours | differs on `rounding` over `(0m,180m]`, evaluator `0x405c5147ae147ae2`, combined `0x405c5147ae147ae1` | `sum_over_time_raw_only_compensated_hour_sums_differ` |
+| `avg_over_time` | RAW ONLY | per-hour incremental mean times the hour count, compensated sum over the hours, divided by the total count | differs on `rounding` over `(0m,180m]`, evaluator `0x4022e0da740da742`, combined `0x4022e0da740da741` | `avg_over_time_raw_only_weighted_hour_means_differ` |
+| `stdvar_over_time` | RAW ONLY | per-hour compensated Welford `(count, mean, M2)`, merged by Chan's pairwise formula | differs on `rounding` over `(0m,180m]`, evaluator `0x4087624c8ae66094`, combined `0x4087624c8ae66095` | `stdvar_over_time_raw_only_merged_hour_moments_differ` |
+| `stddev_over_time` | RAW ONLY | as `stdvar_over_time`, then the square root | differs on `rounding` over `(0m,180m]`, evaluator `0x403b5ad6eadfdf79`, combined `0x403b5ad6eadfdf7a` | `stddev_over_time_raw_only_merged_hour_moments_differ` |
+| `quantile_over_time` | RAW ONLY | per-hour quantile, combined by the same quantile over the hour results; only the window's full multiset of values reproduces the evaluator, and that is the raw data | differs on `rounding` over `(0m,180m]` at 0.5, evaluator `0x3fd3333333333333` (0.3), combined `0x3fe0000000000000` (0.5) | `quantile_over_time_raw_only_median_of_hour_medians_differs` |
+| `predict_linear` | RAW ONLY | per-hour regression sums `(n, Σx, Σy, Σxy, Σx²)`, `x` in seconds from the evaluation timestamp, added over the hours | differs on `rounding` over `(0m,180m]` at 600 s, evaluator `0x401303a9f975b340`, combined `0x401303a9f975b348` | `predict_linear_raw_only_summed_hour_moments_differ` |
+| `deriv` | RAW ONLY | as `predict_linear`, with `x` measured from the window's first sample | differs on `rounding` over `(0m,180m]`, evaluator `0xbf4baa157caa451d`, combined `0xbf4baa157caa4526` | `deriv_raw_only_summed_hour_moments_differ` |
+
+| Function | Kind | Verdict | Sufficient statistic | Condition | Test |
+|---|---|---|---|---|---|
+| `histogram_count(increase(h[w]))` | exponential | EXACT UNDER CONDITION | first and last histogram with timestamps, the sample count, the hour's minimum scale, and the earlier histogram of each in-hour reset pair (`FloatHistogram::detect_reset`) summed in time order; the combination ports `histogram_rate` and its extrapolation with the library's `copy_to_scale`, `sub_assign`, `add_assign` and `mul` | at most one histogram reset inside each hour segment; fails on `hist_two_resets_one_hour` over `(0m,120m]`, evaluator `0x403401dca01dca00`, combined `0x403401dca01dca01` | `histogram_count_exact_with_one_reset_per_hour`, `histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `histogram_count(increase(h[w]))` | custom | EXACT UNDER CONDITION | as exponential | as exponential; fails on `hist_custom_two_resets_one_hour` over `(0m,120m]`, evaluator `0x403401dca01dca00`, combined `0x403401dca01dca01` | `histogram_count_custom_buckets_exact_with_one_reset_per_hour`, `custom_histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `histogram_sum(rate(h[w]))` | exponential | EXACT UNDER CONDITION | as `histogram_count` | as `histogram_count`; fails on both exponential two-reset fixtures over `(0m,120m]`, evaluator `0x3f56c38a61fb357b`, combined `0x3f56c38a61fb357c` | `histogram_sum_exact_with_one_reset_per_hour`, `histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `histogram_sum(rate(h[w]))` | custom | EXACT UNDER CONDITION | as `histogram_count` | as `histogram_count`; fails on `hist_custom_two_resets_one_hour` over `(0m,120m]`, evaluator `0x3f56c38a61fb357b`, combined `0x3f56c38a61fb357c` | `histogram_sum_custom_buckets_exact_with_one_reset_per_hour`, `custom_histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `histogram_quantile(0.9, rate(h[w]))` | exponential | EXACT UNDER CONDITION | as `histogram_count`, then `histogram::histogram_quantile` | as `histogram_count`; fails on `hist_two_resets_one_hour_offset` over `(0m,120m]`, evaluator `0x400feaf9372573ad`, combined `0x400feaf9372573ab` | `histogram_quantile_exact_with_one_reset_per_hour`, `histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `histogram_quantile(0.9, rate(h[w]))` | custom | EXACT UNDER CONDITION | as exponential | as `histogram_count`; on `hist_custom_two_resets_one_hour` over `(0m,120m]` the quantile agrees (`0x3fe0000000000000`) while `histogram_count` and `histogram_sum` of the same reduced histogram differ, so the row keeps the condition | `histogram_quantile_custom_buckets_exact_with_one_reset_per_hour`, `custom_histogram_rows_condition_fails_on_two_resets_in_one_hour` |
+| `delta` | exponential | EXACT | first and last histogram with timestamps, the sample count and the hour's minimum scale; no reset correction | none | `delta_histogram_exact_from_hour_endpoints` |
+| `delta` | custom | EXACT | as exponential | none | `delta_custom_histogram_exact_from_hour_endpoints` |
+| `irate` | exponential | EXACT | the hour's last two histograms, timestamps included; the combination ports `instant_value_hist` | none | `irate_histogram_exact_from_hour_last_two_samples` |
+| `irate` | custom | EXACT | as exponential | none | `irate_custom_histogram_exact_from_hour_last_two_samples` |
+| `idelta` | exponential | EXACT | as `irate` | none | `idelta_histogram_exact_from_hour_last_two_samples` |
+| `idelta` | custom | EXACT | as `irate` | none | `idelta_custom_histogram_exact_from_hour_last_two_samples` |
+| `resets` | exponential | EXACT | in-hour count of adjacent pairs where `detect_reset` holds, plus the hour's first and last histogram so that each boundary pair is counted | none | `resets_histogram_exact_from_hour_pairs_and_edges` |
+| `resets` | custom | EXACT | as exponential | none | `resets_custom_histogram_exact_from_hour_pairs_and_edges` |
+| `changes` | exponential | EXACT | in-hour count of adjacent pairs that are not `FloatHistogram::equals`, plus the hour's first and last histogram | none | `changes_histogram_exact_from_hour_pairs_and_edges` |
+| `changes` | custom | EXACT | as exponential | none | `changes_custom_histogram_exact_from_hour_pairs_and_edges` |
+| `count_over_time` | exponential | EXACT | hour sample count, summed as an integer | none | `count_over_time_histogram_exact_from_hour_counts` |
+| `count_over_time` | custom | EXACT | as exponential | none | `count_over_time_custom_histogram_exact_from_hour_counts` |
+| `present_over_time` | exponential | EXACT | whether the hour holds a histogram | none | `present_over_time_histogram_exact_from_hour_presence` |
+| `present_over_time` | custom | EXACT | as exponential | none | `present_over_time_custom_histogram_exact_from_hour_presence` |
+| `absent_over_time` | exponential | EXACT | whether the hour holds a histogram | none | `absent_over_time_histogram_exact_from_hour_presence` |
+| `absent_over_time` | custom | EXACT | as exponential | none | `absent_over_time_custom_histogram_exact_from_hour_presence` |
+| `last_over_time` | exponential | EXACT | the hour's last histogram | none | `last_over_time_histogram_exact_from_hour_last_sample` |
+| `last_over_time` | custom | EXACT | as exponential | none | `last_over_time_custom_histogram_exact_from_hour_last_sample` |
+| `sum_over_time` | exponential | RAW ONLY | per-hour `sum_histograms`, combined by `sum_histograms` over the hour sums | differs on `hist_two_resets_one_hour` and `hist_two_resets_one_hour_offset` over `(34m,167m]`, and on `hist_staleness` over `(0m,180m]`, `(0m,120m]` and `(34m,167m]` | `sum_over_time_histogram_raw_only_hour_sums_differ` |
+| `sum_over_time` | custom | RAW ONLY | as exponential | differs on `hist_custom_buckets` over `(0m,180m]`, `(0m,120m]` and `(34m,167m]`, and on `hist_custom_two_resets_one_hour` over `(34m,167m]` | `sum_over_time_custom_histogram_raw_only_hour_sums_differ` |
+| `avg_over_time` | exponential | RAW ONLY | as `sum_over_time`, divided by the total count | differs on the same fixtures and windows as `sum_over_time` | `avg_over_time_histogram_raw_only_hour_sums_differ` |
+| `avg_over_time` | custom | RAW ONLY | as exponential | differs on the same fixtures and windows as `sum_over_time` | `avg_over_time_custom_histogram_raw_only_hour_sums_differ` |
+| `min_over_time`, `max_over_time`, `stddev_over_time`, `stdvar_over_time`, `quantile_over_time`, `predict_linear`, `deriv` | both | NO VALUE | none: `histogram_over_time` drops the series (`HistOverTime::Drop`) | none | `float_only_range_functions_drop_histogram_windows` |
+
+**Rows the tier serves.** Every EXACT row (11 float, 18 histogram) and
+every EXACT UNDER CONDITION row (2 float, 6 histogram), with the condition
+checked through a stored witness (below). The NO VALUE row is served by
+dropping a histogram series, as the evaluator does, which the row's test
+pins. The RAW ONLY rows (7 float, 4 histogram) are never served: a
+statement using one reads raw. Counted from the tables: 11 + 2 + 7 = 20
+float rows; 18 + 6 + 4 + 1 = 29 histogram rows. For native histograms the
+tier serves exactly the forms the matrix names (`histogram_count(increase(...))`,
+`histogram_sum(rate(...))`, `histogram_quantile(0.9, rate(...))` and the
+bare `delta`, `irate`, `idelta`, `resets`, `changes`, `count_over_time`,
+`present_over_time`, `absent_over_time` and `last_over_time`). Any other
+form, a bare `rate(h[w])` returning a histogram or `histogram_quantile` at
+another level among them, reads raw until the matrix adds its row. A
+subquery as the range argument reads raw: the matrix has no row for it
+(near 5471 to 5474).
+
+**How the planner proves a statement eligible.** All of these, decided
+before any rollup byte is fetched, except the per-series checks of step 7,
+which read the rows:
+
+1. **Shape.** The range argument is a matrix selector under a served row.
+   Outer aggregation and arithmetic are unchanged: they consume the same
+   per-series values whichever source produced them.
+2. **No `min_commit_token`.** A request carrying one reads raw, whatever
+   the matrix says (ADR-3694 decision 8, near 446 to 448).
+3. **No pending erasure.** No `.dreq` request is among the resolved
+   snapshot's pending erasures for the tenant and signal; `.done` records
+   do not count (ADR-3694, #3865 correction, near 720 to 732). A pending
+   request applies query-time exclusion to raw records, which a rollup
+   cannot apply, so the whole statement reads raw.
+4. **A rollup manifest.** HEAD names one, it decodes, its blake3 and
+   version check. Otherwise raw.
+5. **The window, per evaluation step.** With `t` the step's time, or the
+   `@` value when the selector carries one, the window is
+   `(t - offset - range, t - offset]`. A range function selects exactly
+   its window: the plan carries the matrix selector's own `range`, and the
+   instant lookback applies only to instant selectors
+   (`crates/ravel-promql/src/plan.rs` near 27 to 31;
+   `Evaluator::eval_matrix_selector`, `crates/ravel-promql/src/eval.rs`
+   near 1241 to 1252, takes `window_start` as the selection time less
+   `range`). So lookback plays no part in eligibility. The whole hours
+   `(kH, (k+1)H]` inside the window are candidates; the partial hours at
+   each edge are read raw, as the matrix prescribes. A window shorter than
+   one whole hour reads raw.
+6. **Coverage, per day.** A candidate hour of day `D` is served only when
+   the manifest lists `D` and its source coverage equals the coverage
+   recomputed from the statement's resolved snapshot (decision (a)).
+   Otherwise every hour of `D` in the window reads raw, for every series.
+7. **Per series and hour.** For each matched series, a row stored as
+   "mixed" makes that hour raw. For `increase`, `rate` and the three
+   histogram rate rows, a row whose in-hour reset count is 2 or more fails
+   the condition, and that hour is raw. A raw hour is raw for every series
+   of the statement, so the combination sees one source per hour.
+8. **Staleness.** The builder computes each row from the merged stream of
+   the hour's sources after `merge_soa_runs` picks the winner at each
+   timestamp and only then drops `STALE_NAN_BITS` markers (ADR-0103's
+   amendment, near 415 to 430), and a raw hour does the same. The matrix
+   has never exercised that order (Context, fact 3). Task P1 adds the
+   missing fixture, two samples at one timestamp across two sources with a
+   marker winning one and losing the other, and no row is served before it
+   passes.
+9. **Native-histogram schema families.** Each row carries its family. A
+   window whose hours differ in family gives no value, on both paths; the
+   matrix pins that (`histogram_rows_exact_where_the_window_mixes_schemas_or_bounds`,
+   near 5321 to 5330), so mixing is served, not refused.
+
+A range query applies steps 5 to 7 per step; rows read for one step are
+reused by the others.
+
+**Raw edge hours against "never combine raw and rollup values for the same
+time range".** Each hour of a window is answered by exactly one source, a
+rollup row or the raw samples of that hour, and the hour results are
+combined by the one combination the matrix proves for hour segments,
+whatever computed them. No time range is answered from both. Read as "for
+the same time range", the requirement holds. Read as "within one
+statement", it would forbid every unaligned window, which is most of them
+(each baseline window ends 27 min 45 s past an hour), and the matrix
+itself prescribes raw edge hours. This ADR takes the first reading and
+reports the tension ("Contradictions found").
+
+**Owner question.** None for the rule itself.
+
 ### (c) No silent approximation
 
 ### (d) Build, supersession and sweep
