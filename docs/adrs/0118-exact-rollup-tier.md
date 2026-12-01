@@ -1069,9 +1069,10 @@ Each was re-read at the place cited. None is fixed by this ADR.
 
 This draft changes no format. The answers below are for each placement
 option of decision (a), the chosen one first, against CLAUDE.md
-"Invariants" and `.claude/skills/format-change/SKILL.md`. The tier is
-pre-v1.0 work under ADR-4233's two-version window from the baseline
-release v0.34.0 on (`docs/compatibility.md` near 20 to 23).
+"Invariants" and `.claude/skills/format-change/SKILL.md`. Under
+`docs/compatibility.md` the two-version window with activation applies
+from the baseline release v0.34.0 on (near 20 to 23), so the release that
+first writes a rollup is inside it.
 
 **A1, chosen: `.rday` and `.rroot` under `idx/`, named through
 `SnapshotHead` field 14.**
@@ -1178,6 +1179,31 @@ objects, with corrupt and truncated inputs giving typed errors (test plan);
 version changes, so no format-bump changelog fragment is due under step 7.
 
 ## Test plan
+
+Written by the implementing tasks, over `MemoryStore` objects written by
+the real writers (ingest, compaction, the erasure rewrite) and folded and
+built by the real fold, with `FaultStore` where a failure path is named
+and its counters asserted, and a counting store where requests are
+pinned. Every figure is asserted exactly, bit patterns through
+`f64::to_bits`, and each test is shown failing against both wrong
+implementations before it lands.
+
+| Decision | Test | File | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
+|---|---|---|---|---|
+| (b) | `staleness_marker_dropped_after_cross_source_dedup` (task P1): two sources hold one timestamp, a `STALE_NAN` marker winning it in one fixture and losing it in another; every EXACT float row's hour statistic, combined, equals `Evaluator::instant` bit for bit | `crates/ravel-promql/tests/exact_hour_statistics.rs` | Markers dropped before the merge, so a losing real sample is counted | The marker kept as a sample (the `Stale::Keep` branch) |
+| (a), (b) | `rollup_answers_equal_raw_on_every_matrix_fixture`: every matrix fixture ingested, compacted, folded and built; each served row over each fixture window evaluated with the reader on and off; every result equal by bit pattern, and the `rollup` block reports the exact hours from rollups for each window | `crates/ravel-query/tests/rollup_exact.rs` (new) | `increase` and `rate` combined by the telescoped hour sum, which differs on `reset_at_window_start` over `(0m,180m]` (matrix, near 5428 to 5434) | `min_over_time` and `max_over_time` combined under `f64::total_cmp`, which differs on `signed_zero` and `nan_payloads` |
+| (b) | `two_resets_in_one_hour_send_that_hour_raw`: `two_resets_one_hour` over `(0m,120m]`; `increase` gives evaluator bits `0x402401dca01dca00`, `rate` `0x3f56c38a61fb357a`; the `rollup` block reports exactly 1 hour raw by witness and 1 from rollups | same file | The witness ignored, which gives the matrix's combined `0x402401dca01dca01` | The whole statement sent raw on one failed witness (the test asserts 1 hour from rollups) |
+| (b) | `unaligned_window_reads_exactly_its_two_edge_hours_raw`: a window `(t - 1d, t]` with `t` 27 min 45 s past an hour reports 23 hours from rollups and 2 raw edge hours, with `count_over_time` and `changes` equal to raw | same file | Edges rounded out to whole hours from rollups, which over-counts `count_over_time` | Each edge read raw and its whole hour also taken from the rollup, which counts the edge's samples twice |
+| (b), (e) | `token_and_pending_erasure_read_raw`: with a `min_commit_token`, and separately with one `.dreq` listed, the statement issues zero `rollup`-phase requests on a counting store and reports the refusal cause; with only a `.done` listed it is served from rollups | same file | The token ignored when coverage happens to match | `.done` counted as pending, which disables the tier for good after a tenant's first erasure (ADR-3694, #3865 correction) |
+| (f) | `late_commit_makes_the_day_raw_until_rebuilt`: a day built; a late L0 record (stamped past the ADR-4561 cutoff) lands in a sealed source bucket; the next statement reports the day stale, reads it raw and counts the late sample; after a fold and a rebuild the day is served again and the late sample is in its rows | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` (new) | Coverage taken from compaction records and L1 parts only, which misses the late L0 record beside them | Coverage limited to the day's own 24 ingest hours, which misses a source in a lag hour |
+| (e) | `erasure_refold_leaves_no_rollup_holding_the_erased_value`: a subject's series in day `D`, built; erase, rewrite, refold: the fold's HEAD names no day whose coverage holds a superseded entry; after the rebuild no row holds the erased min, max, first, last or second-last bit pattern; past the horizon the catalog sweep deletes exactly the stale `.rday` parts and `.rroot` the test lists | `crates/ravel-maintain/tests/erasure_rollup.rs` (new) | A fold that leaves the stale day named, relying on the reader's coverage check alone; the extended completion check must then withhold `.done`, which the test asserts | A sweep that ignores the manifest and deletes live `.rday` parts (the test asserts the named parts survive) |
+| (e) | `completion_reads_the_rollup_manifest_once_per_pass`: over a counting store, one pass over one request reads the manifest exactly once; with a `FaultStore` failing that GET, `.done` is withheld and the fault counter reads exactly 1 | same file | The manifest read per bucket instead of per tenant and signal | A failed manifest GET read as "no rollups", which writes `.done` |
+| (b) | `mixed_schema_families_give_no_value_on_both_paths`: `hist_custom_beside_exponential` and `hist_custom_bounds_change` over their mixed windows give no value with the reader on and off, and a single-family window of the same series gives the same value on both | `crates/ravel-query/tests/rollup_exact.rs` | The schema family not stored, so the rollup combines across families and returns a value | A mixed window sent raw as a whole (the test asserts its hours are read from rollups) |
+| (c) | `data_stats_names_the_tier_per_phase`: an aligned one-day window cold on a counting store: resolve as for raw, plan 0, probe 0, scan 0, `rollup` 3 GETs (1 manifest, 2 for one day); warm, `rollup` 0 GETs and the same cache-served bytes; an unaligned window: `rollup` 5 GETs and the edge hours' requests under plan, probe and scan | same file | Rollup reads charged to the probe phase | A footer read per part, which gives 4 cold `rollup` GETs per day |
+| (d) | `two_builds_of_one_coverage_write_one_key`: two folders build the same day from the same snapshot; both PUTs target one key, the second returns `AlreadyExists` and counts as success, and exactly one `.rday` object exists | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` | A build that writes a creation time into the object, so two keys | Series written in hash-map order, so two byte layouts |
+| (f) | `a_retired_source_bucket_drops_the_day_and_never_rebuilds`: a tombstone on one source bucket of `D`; the next fold drops `D`; three later folds build nothing for `D`; statements read `D` raw | same file | Coverage that ignores `retired_hours`, so the day stays named | A rebuild of the remaining sources, which the rule forbids |
+| Format | `head_version_is_three_exactly_when_rollups_are_named`: field 14 present gives 3 with or without retired hours, absent gives today's 1 or 2; a version-3 HEAD fails a build whose read set is `[1, 2]` with the typed newer-version error | `crates/ravel-catalog/src/snapshot_format/head.rs` test module | Version 3 stamped on every HEAD | Version 2 kept when both retired hours and field 14 are present |
+| Format | `rday_and_rroot_round_trip_and_reject_corruption` (proptest, seed file checked in): every row field round-trips by bit pattern, NaN payloads and `-0.0` included; every truncation and single-bit flip gives a typed error | `crates/ravel-catalog/src/snapshot_format/` test module of the new codec | A checksum that skips the row index | A decoder that panics on a short section |
 
 ## Task decomposition
 
