@@ -55,7 +55,7 @@ from a rollup at all".
 Comment 5433209737 (2026-08-27) sets the design requirements, quoted:
 "Rollup segments are immutable and produced during maintenance"; "Each
 rollup records its resolution and its source coverage in metadata";
-"Requests needing min_commit_token visibility read raw"; "Never combine
+"Requests needing `min_commit_token` visibility read raw"; "Never combine
 raw and rollup values for the same time range". Its acceptance: list the
 supported and the rejected functions; counter resets and native
 histograms correct with known-answer tests; "Erasure and retention process
@@ -81,8 +81,10 @@ plan plus probe GETs are at least 40 % of `mb_long_range_7d_avg`'s GETs
 "after decisions 1 to 3". #3694 comment 6704570952 (2026-11-07, run
 mb-h1-20261106T123918Z-78d8e8fa3, L0, no compaction) recorded that share as
 1.00 (2 resolve GETs and 17,460 plan GETs, 3,986 MB, no probe or scan) on a
-statement graded incorrect at 113 ULP. Whether that run had decisions 1 to
-3 in place, and so meets the trigger, is not established, and no change in
+statement graded incorrect at 113 ULP. The comment calls 1.00 "Decision
+6's input ... at the baseline" and says "the trigger itself is evaluated in
+Stage 1 (T8) after T2, T3 and T5", so that figure is not the trigger's
+evaluation; whether T8 evaluated it is not established here, and no change in
 this tree schedules L2 (ADR-0593's status line, near 3 to 4, still reads
 "implementation not scheduled").
 
@@ -146,7 +148,8 @@ Four facts from that section bound everything below:
   `catalog/<signal>/idx/` only (near 4229 to 4234; the prefixes near 4436
   to 4448), takes its reference set from HEAD, and deletes an unnamed
   object once it is older than `protection_horizon_ns`, subject to the
-  lease and legal-hold check (near 4261 to 4278).
+  lease check (near 4271 to 4275) and the legal-hold re-read at
+  `batch.admit` (near 4318 to 4320).
 - `data.stats` phases are resolve, plan, probe, scan, keyIndex and fetch
   (`crates/ravel-query/src/phase_accounting.rs` near 16 to 40 and 57 to
   90).
@@ -157,10 +160,14 @@ Four facts from that section bound everything below:
 - A fold seals ingest hour `H` only `max_flush_lifetime +
   clock_skew_allowance + fold_safety_margin` after `H` ends, 1 h + 5 min +
   15 min = 1 h 20 min at the defaults (`crates/ravel-catalog/src/config.rs`
-  near 206 to 208 and 325 to 332). This ADR calls that sum the seal margin.
+  near 8 to 9, 206 to 208 and 325 to 332). This ADR calls that sum the fold
+  seal delay. It is not ADR-4561's seal margin, which is 65 min
+  (`max_flush_lifetime + clock_skew_allowance`,
+  `CompactorConfig::seal_margin_ns`, `crates/ravel-maintain/src/config.rs`
+  near 2816).
 - ADR-4561 (Accepted 2026-12-01) leaves a late commit record served and
-  kept beside the compaction record of a sealed bucket (decision R6,
-  `docs/adrs/4561-late-commit-fence.md` near 90 to 101).
+  kept beside the compaction record of a sealed bucket (decisions R4 and
+  R6, `docs/adrs/4561-late-commit-fence.md` near 80 to 101).
 - ADR-0019 retires whole ingest-hour buckets: "Enforcement unit is the
   ingest-hour bucket" (`docs/adrs/0019-age-based-retention.md` near 40 to
   45), and the resolver excludes a tombstoned bucket entirely (near 58 to
@@ -169,7 +176,9 @@ Four facts from that section bound everything below:
 ## The baseline
 
 Measured 2026-12-01 on #3941: readout comment 7312711199, detail comment
-7312712575, pre-registration comment 7306697188, run
+7312712575, the two corrections to both in comment 7313468170 (the rollup's
+baseline is the windowed pass, not the series listing; the slow windows
+opened 56 to 60 segments), pre-registration comment 7306697188, run
 mb-3941r-20261201T092735Z-c3ef576ff, outputs under
 `s3://ravel-clickbench-e28771/metricsbench/mb-3941r-20261201T092735Z-c3ef576ff/out-run/`
 (`stamps.json`, `readback-l1.json`). Run r resumed run
@@ -187,34 +196,34 @@ not measured.
 | Accepted total | 1,724,541,945 | 1,552,087,844 + 172,454,101, equal to points generated | derived | arithmetic on the two rows above |
 | Histogram series-equivalents | about 998 | 172,454,101 / 172,800 = 997.998 | derived | arithmetic; so the read-back's 1,000 histogram series are among the 10,000 |
 | Float series-equivalents | about 8,982 | 1,552,087,844 / 172,800 = 8,981.99 | derived | arithmetic |
-| Shards | 4 | shard count of the tenant | measured 2026-12-01 | readout comment 7312711199 |
-| Ingest hours | 498745 to 498750, 6 hours | ingest hours holding the backfill | measured 2026-12-01 | readout comment 7312711199 |
+| Shards | 4 | shard count of the tenant | measured 2026-12-01 | detail comment 7312712575, per-bucket table |
+| Ingest hours | 498745 to 498750, 6 hours | ingest hours holding the backfill | measured 2026-12-01 | detail comment 7312712575: 498746 to 498749 compacted by run r, 498745 and 498750 already compacted by run d |
 | Buckets | 24 | shard x ingest hour, 4 x 6; not the 2,880 (4 x 720) a live 30-day ingest would make | derived | arithmetic |
-| Event days per ingest hour | about 5 | 30 event days over 6 ingest hours | derived | arithmetic |
+| Event days per ingest hour | about 5 on an even split; not established per hour | 30 event days over 6 ingest hours. The hours are not equal: the 16 buckets of hours 498746 to 498749 hold 7 parts each and the 8 of hours 498745 and 498750 one each (L1 parts row), and `segmentsOpened` in `readback-l1.json` steps at windows 8, 15 and 22 of each probe, which fits about 7 event days in each middle hour | derived | arithmetic; the event bounds of each hour and part were not read |
 | Ingest hours one event day spans, steady state, 2 h lag | at most 27 | one hour before the day (the 10 min future-skew bound), the day's 24, and 2 for the lag; the brief's own figure is 24 to 26; which boundary convention the admission hour uses was not read | derived | arithmetic on `docs/consistency-model.md` near 513 to 520 |
 | L0 data objects | 87,609 | data objects at L0, inherited from run d | measured 2026-11-24 | `stamps.json`, `ravel_only.l0.objects.data` |
 | L0 object bytes | 20,000,162,508 B | stored object bytes at L0, inherited from run d | measured 2026-11-24 | `stamps.json` |
 | L1 parts | 120 | parts after compaction: 8 published by run d on image 7a92b76, 112 written by run r (7 per bucket in 16 buckets), 32 of them on keys run d had PUT without publishing | measured 2026-12-01 | readout comment 7312711199 |
 | L1 object bytes | 11,986,560,171 B | sum of catalog `object_size` over the 120 parts | measured 2026-12-01 | readout comment 7312711199 |
 | L1 over L0 bytes | 0.599 | 11,986,560,171 / 20,000,162,508 | derived | arithmetic; not attributable to compaction alone (last row) |
-| Parts per bucket | 5 on average | 120 / 24 | derived | arithmetic |
+| Parts per bucket | 5 on average: 7 in each of 16 buckets, 1 in each of 8 | 120 / 24 | derived | arithmetic; the per-bucket counts are in the L1 parts row |
 | Series listing, wall | 1,675 ms | `/api/v1/series` over L1, 10,000 of 10,000 series, first cold call | measured 2026-12-01 | `readback-l1.json` |
-| Series listing, requests | 240 GETs (230 fetch misses, 10 catalog), 235,386,986 B returned by successful GETs | process-wide store counters, because a listing carries no per-statement stats | measured 2026-12-01 | `readback-l1.json`; a control the rollup should leave unchanged, since a rollup answers range functions, not series discovery |
-| Windowed counts | 90 calls | 3 probes (two float, one histogram) x 30 one-day `count_over_time` windows, each selector matching 1 to 2 series (median 1) | measured 2026-12-01 | `readback-l1.json` |
+| Series listing, requests | 240 GETs (230 fetch misses, 10 catalog), 235,386,986 B returned by successful GETs | process-wide store counters (`process_store_get_delta`, `process_store_get_bytes_delta`), because a listing carries no per-statement stats; the bytes are object bytes with a ranged read counted as its range, not wire bytes (readout comment 7312711199) | measured 2026-12-01 | `readback-l1.json`; a control the rollup should leave unchanged, since a rollup answers range functions, not series discovery |
+| Windowed counts | 90 calls | 3 probes (two float, one histogram) x 30 one-day `count_over_time` windows, each selector matching 1 to 2 series (median 1); the oldest window of each probe has a `range_ms` of 86,385,001, 15 s short of a day | measured 2026-12-01 | `readback-l1.json` |
 | Window alignment | each ends 5,265,000 ms (01:27:45) past a UTC midnight, 1,665,000 ms (27 min 45 s) past an hour | where each one-day window ends; successive windows step back one day | measured 2026-12-01 | `readback-l1.json` |
 | Windowed counts, wall | 9,634 to 23,684 ms, median 11,274 ms | wall per call over the 90 | measured 2026-12-01 | `readback-l1.json` |
-| Segments opened per call | 29 to 60, median 31 to 32 | `segmentsOpened` per statement | measured 2026-12-01 | `readback-l1.json`, each statement's `data.stats` |
-| Store GETs per call | 9 to 15, median 9 | store requests of the statement | measured 2026-12-01 | same |
-| Wire bytes per call | median 37 B, max 2,021,790 B (a histogram call) | bytes returned by the store to the statement | measured 2026-12-01 | same |
-| LISTs per call | 5 to 9 | store listings of the statement | measured 2026-12-01 | same |
-| Probe bytes from cache per call | 52,118,593 to 115,072,795 B | bytes the probe phase was served from the server's cache | measured 2026-12-01 | same |
-| Plan bytes from cache per call | 1.6 to 3.7 MB | bytes the plan phase was served from cache | measured 2026-12-01 | same |
-| Decompressed bytes per call | 0.66 to 1.33 MB per float call, 4.8 to 9.6 MB per histogram call | decompressed sample bytes | measured 2026-12-01 | same |
+| Segments opened per call | 29 to 60, median 31 over the 90 (31, 32 and 31 per probe) | `accounting.segmentsOpened` per statement | measured 2026-12-01 | `readback-l1.json`, `readback.query_stats`, each statement's `data.stats` |
+| Store GETs per call | 9 to 15, median 9 | `accounting.s3GetRequests`, equal to the phases' `s3GetRequests` summed | measured 2026-12-01 | same |
+| Wire bytes per call | median 37 B, max 2,021,790 B (a histogram call) | GET wire bytes: the phases' `s3GetWireBytes` summed, equal to `accounting.s3GetBytes` | measured 2026-12-01 | same; comment 7313468170 |
+| LISTs per call | 5 to 9, median 5 | `accounting.s3ListRequests` | measured 2026-12-01 | same |
+| Probe bytes from cache per call | 52,118,593 to 115,072,795 B | the probe phase's `cacheServedBytes`: object bytes served from the server's cache, not wire bytes | measured 2026-12-01 | same |
+| Plan bytes from cache per call | 1.6 to 3.7 MB (1,638,400 to 3,696,572 B) | the plan phase's `cacheServedBytes` | measured 2026-12-01 | same |
+| Decompressed bytes per call | 0.66 to 1.33 MB per float call, 4.8 to 9.6 MB per histogram call (660,877 to 1,329,240 B and 4,782,035 to 9,648,416 B) | `accounting.decompressedBytes`: decompressed sample bytes | measured 2026-12-01 | same |
 | What bounds the windows | probing about 30 segment catalogs from cache, not store requests or wire bytes | the ratio of the probe-from-cache bytes to the wire bytes above | derived | the four rows above |
-| Slow windows | windows 8, 15 and 22 of each probe (0-based): 56 to 60 segments, 20.9 to 23.7 s | `segmentsOpened` of those calls; the detail comment says 56 to 59 | measured 2026-12-01 | `readback-l1.json`; detail comment 7312712575. The readout says why is not established. Hypothesis, derived and not tested: such a window crosses from one ingest hour's parts into the next (an even split of 30 days over 6 ingest hours would put a boundary about every 5 windows, and 8, 15 and 22 are 7 apart; the event span of each ingest hour was not read, so this neither confirms nor refutes it) |
-| Server memory | 5.82 GiB peak of an 8 GiB cap (6 GiB budget) | ravel-server resident memory during the windowed counts, 30 s samples | measured 2026-12-01 | readout comment 7312711199 |
-| Compaction wall | 43.8 min (2,628,038 ms) | compaction of 16 buckets | measured 2026-12-01 | readout comment 7312711199 |
-| L1 fold wall | 57.5 min (3,447,508 ms) | the fold over the L1 parts | measured 2026-12-01 | readout comment 7312711199 |
+| Slow windows | windows 8, 15 and 22 of each probe (0-based): 56 to 60 segments, 20.9 to 23.7 s | `segmentsOpened` of those calls; the detail comment says 56 to 59, which comment 7313468170 corrects to 56 to 60 | measured 2026-12-01 | `readback-l1.json`; detail comment 7312712575; comment 7313468170. The readout says why is not established. Hypothesis, derived and not tested: such a window crosses from one ingest hour's parts into the next (an even split of 30 days over 6 ingest hours would put a boundary about every 5 windows, and 8, 15 and 22 are 7 apart; the event span of each ingest hour was not read, so this neither confirms nor refutes it) |
+| Server memory | 5.82 GiB peak of an 8 GiB cap (6 GiB budget) | ravel-server resident memory during the windowed counts, 30 s samples | measured 2026-12-01 | readout comment 7312711199 (5.82 GiB, 8 GiB cap); detail comment 7312712575 (6 GiB budget) |
+| Compaction wall | 43.8 min (2,628,038 ms) | compaction of 16 buckets | measured 2026-12-01 | readout comment 7312711199 (43.8 min); `stamps.json` `stage1.l1_compact.wall_ms` and detail comment 7312712575 (ms) |
+| L1 fold wall | 57.5 min (3,447,508 ms) | the fold over the L1 parts | measured 2026-12-01 | readout comment 7312711199 (57.5 min); `stamps.json` `stage1.l1_fold.wall_ms` and detail comment 7312712575 (ms) |
 | L0 read-back | a 504 at 120,005 ms after 48,199 GETs and 10,959,775,376 B | the same read-back on run d at L0 | measured on run d | readout comment 7312711199 |
 
 Limits the readout states, carried here: one cold call each, so no
@@ -224,7 +233,9 @@ query and no 30-day window was run on either level: every 30-day figure in
 this ADR "from L1" is derived, and is marked so.
 
 The geometry matters to every cost formula below. The baseline is a
-backfill: 24 buckets, each L1 part holding about five event days. A live
+backfill: 24 buckets, each L1 part holding the several event days of its
+ingest hour (about five on an even split; derived, since no part's event
+bounds were read). A live
 tenant at the 2 h default lag would hold one event day in up to 27 ingest
 hours per shard (derived above), each part spanning a few event hours. The
 predictions in decision (g) state which geometry they assume.
@@ -512,6 +523,19 @@ which read the rows:
    histogram rate rows, a row whose in-hour reset count is 2 or more fails
    the condition, and that hour is raw. A raw hour is raw for every series
    of the statement, so the combination sees one source per hour.
+   **Open point, not proven by the matrix.** The matrix's condition holds
+   for every hour segment, the raw edge hours included, and a raw hour
+   "summarised ... with the same statistic" sums its reset corrections
+   inside the hour, which is the combination that fails on
+   `two_resets_one_hour` (the `increase` and `rate` rows,
+   `exact_hour_statistics.rs` near 1021 to 1045). So reading a two-reset
+   hour raw is exact only if that hour feeds its corrections to the
+   combination one by one in time order, and no fixture proves that mixed
+   form; and the rule above checks the witness on rollup rows, not on raw
+   edge or stale hours. Until task R1 adds a fixture that proves a form, the
+   default of decision (c) applies: a statement under one of these eight
+   rows whose window holds an hour, rollup or raw, with two or more resets
+   reads raw as a whole.
 8. **Staleness.** The builder computes each row from the merged stream of
    the hour's sources after `merge_soa_runs` picks the winner at each
    timestamp and only then drops `STALE_NAN_BITS` markers (ADR-0103's
@@ -662,8 +686,11 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    The day is rebuilt later from the rewritten entries, which hold no
    erased value, once rule 2 allows.
 4. **Completion.** ADR-4747's rule is that a request completes only when
-   the HEAD the check read names no snapshot entry its rewrites superseded
-   (ADR-4747 decision (a), rule 1). This ADR adds: and every rollup day
+   "the current HEAD of the tenant and signal names no snapshot entry for
+   an object that the request's rewrites superseded" (ADR-4747 decision
+   (a), rule 1, near 293 to 298; the check reads that HEAD once per pass,
+   `crates/ravel-maintain/src/erasure_rewrite.rs` near 3185 to 3198). This
+   ADR adds: and every rollup day
    that the manifest named by that HEAD lists, whose source ingest-hour
    range holds a bucket the request rewrote, carries for each of its hours
    the coverage digest recomputed from that HEAD's own snapshot entries.
@@ -700,7 +727,18 @@ is the same work. Leaving the completion check unchanged and relying on
 rule 3 alone was rejected because a `.done` is a compliance claim, and
 ADR-4747 decision (a) already reads HEAD for the same reason.
 
-**Owner question.** None; this follows ADR-4747 (Accepted 2026-12-01).
+**ADR-4747 needs an amendment.** ADR-4747 (Accepted 2026-12-01) names
+five carriers (near 3 to 7) and its completion rule names no rollup, so
+rules 4 and 5 above are not ADR-4747's rules until an amendment adds the
+rollup as a sixth carrier and rule 4's condition to its decision (a). A
+separate amendment to decision (a), for the fold race, was approved on
+#4747 (comment 7313262770) and was not in this tree when this draft was written; the rollup
+amendment is to be written against decision (a) as amended (task A1).
+Erasure semantics are the owner's, so that amendment is approved by the
+owner, not by approval of this ADR alone.
+
+**Owner question.** None beyond approving the ADR-4747 amendment of task
+A1, which follows ADR-4747's own rules.
 
 ### (f) Retention and late data
 
@@ -729,7 +767,7 @@ ADR-4747 decision (a) already reads HEAD for the same reason.
    neither path; the coverage rule makes the rollup and raw agree on what
    they see.
 3. **When a day is buildable.** At `end(D) + max_ingest_lag`, rounded up to
-   the end of that ingest hour, plus the seal margin (1 h 20 min at the
+   the end of that ingest hour, plus the fold seal delay (1 h 20 min at the
    defaults, Context), plus the next fold. At the 2 h default that is about
    `end(D) + 4 h 20 min` (derived: the hour holding `end(D) + 2 h` ends at
    most 3 h after `end(D)`, plus 1 h 20 min). Compaction under ADR-4561
@@ -793,12 +831,13 @@ the baseline table):
   998 x 24 x 30 x `R_h` = 172,454,400 to 689,817,600 B for 30 days,
   344,908,800 B at 480 B.
 - `M_day` is not established: no label-set byte figure for the profile was
-  read. The baseline bounds it loosely from above: the probe served about
-  1.7 to 1.9 MB of segment catalog per opened segment (52,118,593 B over
-  31 segments, 115,072,795 B over 60), for about 500 series per part
-  (10,000 series over 4 shards and 5 parts per bucket, derived), so at
-  most about 3.8 KB per series and part, which includes run indexes a
-  rollup does not carry.
+  read. The baseline bounds it loosely from above: the probe served 1.59
+  to 2.17 MB of segment catalog per opened segment over the 90 calls
+  (52,118,593 B over 29 segments, 115,072,795 B over 58, recomputed from
+  `readback-l1.json`), for about 357 to 417 series per part (2,500 series
+  per shard over the 7 parts, one of them small, of a compacted bucket,
+  derived; 500 on the 5-part average), so at most about 3.8 to 6.1 KB per
+  series and part, which includes run indexes a rollup does not carry.
 
 **Where the windows' edges leave the saving.** Each baseline window ends
 27 min 45 s past an hour, so a one-day window
@@ -806,13 +845,13 @@ the baseline table):
 D-1 to 01:00 on D) and two partial edge hours, 32 min 15 s and 27 min 45 s
 long, which are read raw (derived). On the backfilled baseline each edge
 hour sits in the same one or two ingest hours of each shard as the rest of
-the window, and each L1 part's event bounds span the about five event days
+the window, and each L1 part's event bounds span the several event days
 of its ingest hour (derived from the geometry; the per-part bounds were
 not read), so the resolve's event-time overlap filter on entries
 (`docs/catalog-and-mvcc.md` near 3703 to 3704 and 4008 to 4011) drops no
-part, and inside a
-part an L1 run spans the part's whole event span (ADR-3694 Context, near
-128 to 130). So the two raw edges open about the segments the whole window
+part. Inside a part, "An L1 part holds one run per series spanning the
+whole hour" (ADR-3694 Context, near 127 to 129); on this backfill the hour
+holds several event days, so a run spans them all (derived). So the two raw edges open about the segments the whole window
 opens today, and on these 90 windows the tier is predicted to save almost
 nothing. Aligned windows, 30-day windows and a live ingest geometry are
 where it is predicted to save; under the 2 h default lag an edge hour sits
@@ -832,7 +871,7 @@ baseline).
 | Float row size | any | 84 B per series-hour, 2,016 B per series-day | the builder's uncompressed row-byte counter differs from 84 x series-hours | predicted; field widths of decision (a) |
 | Baseline float rows, 30 days | backfill | 543,231,360 B before compression | outside 543,231,360 B +/- 1 % (series-hours with no sample only lower it) | predicted; 8,982 x 2,016 x 30 |
 | Baseline histogram rows, 30 days | backfill | 344,908,800 B before compression | outside 172,454,400 to 689,817,600 B | predicted; 998 x 24 x 30 x `R_h`, `R_h` 240 to 960 B |
-| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; the ceiling owner question 5 recommends; float and histogram rows at their upper ends are 1,233,048,960 B, so it holds only if `M_day` and `C_day` stay below 560 MB for 30 days, which is not established (the loose upper bound above allows 1.14 GB) |
+| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; the ceiling owner question 5 recommends; float and histogram rows at their upper ends are 1,233,048,960 B, so it holds only if `M_day` and `C_day` stay below 560 MB for 30 days, which is not established (the loose upper bound above, 10,000 series x 30 days x 6.1 KB, allows about 1.8 GB) |
 | One-day unaligned windows: hours from rollup and raw edges per call | backfill | 23 and 2 | any other split | predicted; window arithmetic above |
 | One-day unaligned windows: rollup-phase GETs per cold call | backfill | 5 (1 manifest, 2 per day, 2 days) | more than 5 | predicted; layout of decision (a) |
 | One-day unaligned windows: segments opened per call | backfill | 0.8 to 1.0 x L1 (29 to 60, median 31 to 32) | below 0.8 x or above 1.0 x L1 | predicted; edges open the window's parts |
@@ -846,7 +885,7 @@ baseline).
 | 30-day unaligned window: rollup-phase GETs, cold | backfill | 63 (1 + 2 x 31 days) | more than 63 | predicted; layout of decision (a) |
 | 30-day unaligned window: segments opened, raw tier only | backfill | 120, every L1 part | below 100 or above 120 | predicted; every part's event span overlaps 30 days |
 | 30-day unaligned window: segments opened with rollups | backfill | 29 to 60 (the edges of one one-day window) | above 60 | predicted; edges as in the one-day rows |
-| 30-day unaligned window: probe bytes from cache, raw tier only | backfill | 202 to 230 MB | outside 150 to 300 MB | predicted; 120 x 1.68 to 1.92 MB per segment |
+| 30-day unaligned window: probe bytes from cache, raw tier only | backfill | 190 to 260 MB | outside 150 to 300 MB | predicted; 120 x 1.59 to 2.17 MB per segment |
 | 30-day unaligned window: wall with rollups | backfill | 5 to 25 s | above 25 s | predicted; edges as in a one-day call plus 63 small reads |
 | 30-day aligned window: segments opened, and rollup-phase GETs cold | backfill | 0 and 61 (1 + 2 x 30) | any segment, or more than 61 GETs | predicted; no raw hour |
 | Series listing | backfill | unchanged: 240 GETs, 235,386,986 B cold | any change attributable to the tier | predicted; the tier serves no listing |
@@ -928,7 +967,8 @@ the tier as a whole.
   day once, predicted 22 to 88 min on the baseline (decision (g)), and
   every later compaction, erasure rewrite, late record or L2 rewrite of a
   day's sources makes that day rebuild.
-- Erasure gains a sixth carrier. Completion reads the rollup manifest, and
+- Erasure gains a sixth carrier, which ADR-4747 does not list until the
+  amendment of task A1 lands. Completion reads the rollup manifest, and
   the stale objects follow ADR-4747's physical stage. Retention reaches the
   tier through coverage, within one fold plus `protection_horizon` plus one
   catalog sweep.
@@ -967,6 +1007,11 @@ the tier as a whole.
    resharding (ADR-0052; that a series can change shard was taken from
    ADR-0052's index title, not read in the ADR) is still one merged stream; its coverage spans both generations' entries. Only
    test plan item 1's fixtures cover it, and they hold no reshard.
+10. **A raw hour with two resets.** Whether an hour read raw beside rollup
+    hours keeps `increase`, `rate` and the histogram rate rows exact when it
+    holds two or more resets is not proven (decision (b) step 7, open
+    point). Until task R1 proves a form, such a statement reads raw as a
+    whole.
 
 ## Open owner questions
 
@@ -1063,6 +1108,8 @@ Each was re-read at the place cited. None is fixed by this ADR.
    7312711199, as quoted in the brief) names the series listing as the
    rollup's baseline; a rollup answers range functions, not series
    discovery, so the listing is a control the tier should leave unchanged.
+   Comment 7313468170 on #3941 since corrects the readout to the same
+   effect: the rollup's baseline is the windowed pass.
 7. **#118's premise against the baseline geometry.** #118 says a 30-day
    query "opens at least one object per hour per shard"; the measured
    tenant was backfilled into 24 buckets (6 ingest hours x 4 shards), not
@@ -1092,10 +1139,13 @@ Each was re-read at the place cited. None is fixed by this ADR.
 
 This draft changes no format. The answers below are for each placement
 option of decision (a), the chosen one first, against CLAUDE.md
-"Invariants" and `.claude/skills/format-change/SKILL.md`. Under
-`docs/compatibility.md` the two-version window with activation applies
-from the baseline release v0.34.0 on (near 20 to 23), so the release that
-first writes a rollup is inside it.
+"Invariants" and `.claude/skills/format-change/SKILL.md`. The baseline
+release is v0.34.0 (`docs/compatibility.md` near 20 to 23), and from the
+baseline on a release that introduces version N+1 of a family ships the
+reader and the writer for N and N+1 (ADR-4233,
+`docs/adrs/4233-retained-data-compatibility-contract.md` near 129 to 132
+and 172 to 176), so the release that first writes a rollup is inside that
+window.
 
 **A1, chosen: `.rday` and `.rroot` under `idx/`, named through
 `SnapshotHead` field 14.**
@@ -1112,10 +1162,13 @@ first writes a rollup is inside it.
   `HEAD_FORMAT_VERSIONS` becomes `[1, 2, 3]`. A version-3 reader knows
   retired hours too, so version 3 implies version 2's semantics. Field 14
   is free: 1 to 10 are used, 11 and 13 reserved, 12 claimed by ADR-0913
-  (`proto/ravel/catalog.proto` near 112 to 147). (3) "The object key layout
-  gets a new prefix": not triggered; the objects take new suffixes under
-  the existing `idx/` prefix, the shape ADR-0849 decision 1 and ADR-0913
-  section 2a used, and `docs/catalog-and-mvcc.md`'s key layout (near 27 to
+  (`proto/ravel/catalog.proto` near 112 to 147). The number 3 assumes
+  this is the next HEAD field to ship: ADR-0913's field 12 falls under
+  the same HEAD bullet, and whichever of the two is built first takes 3
+  and the other the next version. (3) "The object key layout gets a new
+  prefix": read as not triggered, by precedent rather than by a stated
+  rule; the objects take new suffixes under the existing `idx/` prefix,
+  the shape ADR-0849 decision 1 and ADR-0913 section 2a used, and `docs/catalog-and-mvcc.md`'s key layout (near 27 to
   31) gains two rows. (4) The new proto messages (`SnapshotRollupRef`, the
   manifest's day entry, the part header) are new records, so no field
   number is reused or renumbered.
@@ -1218,7 +1271,7 @@ implementations before it lands.
 |---|---|---|---|---|
 | (b) | `staleness_marker_dropped_after_cross_source_dedup` (task P1): two sources hold one timestamp, a `STALE_NAN` marker winning it in one fixture and losing it in another; every EXACT float row's hour statistic, combined, equals `Evaluator::instant` bit for bit | `crates/ravel-promql/tests/exact_hour_statistics.rs` | Markers dropped before the merge, so a losing real sample is counted | The marker kept as a sample (the `Stale::Keep` branch) |
 | (a), (b) | `rollup_answers_equal_raw_on_every_matrix_fixture`: every matrix fixture ingested, compacted, folded and built; each served row over each fixture window evaluated with the reader on and off; every result equal by bit pattern, and the `rollup` block reports the exact hours from rollups for each window | `crates/ravel-query/tests/rollup_exact.rs` (new) | `increase` and `rate` combined with every reset correction summed once, which differs on `reset_at_window_start` over `(0m,180m]` (matrix, near 5422 to 5430) | `min_over_time` and `max_over_time` combined under `f64::total_cmp`, which differs on the fixture `*_rejects_total_order_combination` names (matrix, near 5436 to 5438) |
-| (b) | `two_resets_in_one_hour_send_that_hour_raw`: `two_resets_one_hour` over `(0m,120m]`; `increase` gives evaluator bits `0x402401dca01dca00`, `rate` `0x3f56c38a61fb357a`; the `rollup` block reports exactly 1 hour raw by witness and 1 from rollups | same file | The witness ignored, which gives the matrix's combined `0x402401dca01dca01` | The whole statement sent raw on one failed witness (the test asserts 1 hour from rollups) |
+| (b) | `two_resets_in_one_hour_send_that_hour_raw`: `two_resets_one_hour` over `(0m,120m]`; `increase` gives evaluator bits `0x402401dca01dca00`, `rate` `0x3f56c38a61fb357a`; the `rollup` block reports exactly 1 hour raw by witness and 1 from rollups, once task R1's fixture proves that mixed form, and otherwise reports the whole statement raw (decision (b) step 7, open point) | same file | The witness ignored, which gives the matrix's combined `0x402401dca01dca01` | The two-reset hour read raw but summarised with the hour statistic, which gives the same combined bits as the first |
 | (b) | `unaligned_window_reads_exactly_its_two_edge_hours_raw`: a window `(t - 1d, t]` with `t` 27 min 45 s past an hour reports 23 hours from rollups and 2 raw edge hours, with `count_over_time` and `changes` equal to raw | same file | Edges rounded out to whole hours from rollups, which over-counts `count_over_time` | Each edge read raw and its whole hour also taken from the rollup, which counts the edge's samples twice |
 | (b), (e) | `token_and_pending_erasure_read_raw`: with a `min_commit_token`, and separately with one `.dreq` listed, the statement issues zero `rollup`-phase requests on a counting store and reports the refusal cause; with only a `.done` listed it is served from rollups | same file | The token ignored when coverage happens to match | `.done` counted as pending, which disables the tier for good after a tenant's first erasure (ADR-3694, #3865 correction) |
 | (f) | `late_commit_makes_the_day_raw_until_rebuilt`: a day built; a late L0 record (stamped past the ADR-4561 cutoff) lands in a sealed source bucket; the next statement reports exactly the hours the late record overlaps as stale, reads them raw, serves the day's other hours from the rollup and counts the late sample; after a fold and a rebuild the day is served again and the late sample is in its rows | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` (new) | Coverage taken from compaction records and L1 parts only, which misses the late L0 record beside them | Coverage limited to the day's own 24 ingest hours, which misses a source in a lag hour |
@@ -1262,9 +1315,10 @@ Wait for the owner's approval and owner question 1.
 
 | Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
 |---|---|---|---|---|---|
-| R1 | `crates/ravel-promql` (a new hour-statistics module, the matrix test) | the row statistic and the combination for every served row as library code; the matrix test computes both through it and keeps the evaluator as the oracle | P1 | executor (`-p ravel-promql`) | 40 |
+| R1 | `crates/ravel-promql` (a new hour-statistics module, the matrix test) | the row statistic and the combination for every served row as library code; the matrix test computes both through it and keeps the evaluator as the oracle; a fixture for a window with a raw hour holding two resets beside rollup hours (decision (b) step 7, open point) | P1 | executor (`-p ravel-promql`) | 40 |
+| A1 | `docs/adrs/4747-erasure-boundary-for-statistics-bearing-objects.md` | the ADR-4747 amendment that this ADR's decision (e) asks for: the rollup as a sixth carrier, and rule 4's condition added to ADR-4747 decision (a), written against the fold-race amendment | approval, and the owner's approval of the amendment text | script-only | 10 |
 | R2 | `proto/ravel/catalog.proto`, `crates/ravel-catalog` (`snapshot_format/head.rs`, the new `.rday` and `.rroot` codecs), `docs/catalog-and-mvcc.md`, `docs/compatibility.md` | the reader side: HEAD read set `[1, 2, 3]` and `head_format_version_for`, both codecs with checksums and proptests, the `sys/compat` family answer and the rollback statement of "Format rule answers"; no writer | approval | executor (`-p ravel-catalog`) | 60 |
-| R3 | `crates/ravel-maintain` (`sweep.rs`, `erasure_rewrite.rs`, tests), the `.done` row of `docs/consistency-model.md`, `docs/deletion-and-gc.md` | the catalog sweep protects manifest-named parts and fails closed on an unreadable manifest, the held count includes rollups, the completion check reads the manifest (decision (e) rule 4) | R2 | executor (`-p ravel-maintain`) | 60 |
+| R3 | `crates/ravel-maintain` (`sweep.rs`, `erasure_rewrite.rs`, tests), the `.done` row of `docs/consistency-model.md`, `docs/deletion-and-gc.md` | the catalog sweep protects manifest-named parts and fails closed on an unreadable manifest, the held count includes rollups, the completion check reads the manifest (decision (e) rule 4) | R2, A1 | executor (`-p ravel-maintain`) | 60 |
 | R4 | `crates/ravel-catalog` (`fold.rs`, a rollup build module, tests) | the builder: coverage, settled days, the per-fold budget, the build override, the erasure refusal, supersession in the HEAD CAS (decisions (d), (e), (f)) | R1, R3, and a release carrying R2 and R3 deployed with `catalog-head` activated at 3 | executor (`-p ravel-catalog`) | 60 |
 | R5 | `crates/ravel-query` (the PromQL read path, `phase_accounting.rs`, a rollup reader module, tests), with a `crates/ravel-promql` seam if the planner needs one, and the matrix section of `docs/query-engine.md` | eligibility (decision (b)), coverage recomputation, the reader, raw hours combined with rollup hours, the `rollup` phase and block (decision (c)) | R1, R2 | executor (`-p ravel-query -p ravel-promql`) | 40 |
 | R6 | `services/ravel-server` (`config.rs` flags, the maintenance wiring, the `data.stats` JSON), `docs/guides/` | the per-tenant build flag, the reader-off flag, the settle override, the build metrics | R4, R5 | executor (`-p ravel-server`) | 60 |
@@ -1285,6 +1339,13 @@ through `.kidx` leaves, and anything lossy.
   baseline figure is quoted from the brief, and which output file holds
   each figure is as the brief says, or the readout comment where it did
   not say.
+- Checked before this ADR landed, outside the draft: the windowed-pass
+  rows of the baseline table were recomputed from a copy of
+  `readback-l1.json`, and `stamps.json`'s wall and L0 byte figures read;
+  the quotes from #118, comments 5396007275 and 5433209737, #3694 comment
+  6704570952 and #3941 comment 7313468170 were checked against GitHub; and
+  the closing date of #3694 (2026-11-13) was confirmed. `ingest.json` was
+  not read.
 - The per-part event bounds of the baseline's L1 parts, which decide
   whether its edge hours can be pruned; decision (g) derives them from the
   geometry.
