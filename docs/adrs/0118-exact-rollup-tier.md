@@ -146,12 +146,12 @@ Four facts from that section bound everything below:
   else 1; `HEAD_FORMAT_VERSIONS` is `[1, 2]` (near 20), and `validate_head`
   rejects any other version (near 58 to 60).
 - `sweep_unreferenced_catalog_objects` (`crates/ravel-maintain/src/sweep.rs`
-  near 4214 to 4320) lists `catalog/<signal>/snap/` and
-  `catalog/<signal>/idx/` only (near 4229 to 4234; the prefixes near 4436
-  to 4448), takes its reference set from HEAD, and deletes an unnamed
+  near 4234 to 4340) lists `catalog/<signal>/snap/` and
+  `catalog/<signal>/idx/` only (near 4249 to 4254; the prefixes near 4456
+  to 4468), takes its reference set from HEAD, and deletes an unnamed
   object once it is older than `protection_horizon_ns`, subject to the
-  lease check (near 4271 to 4275) and the legal-hold re-read at
-  `batch.admit` (near 4318 to 4320).
+  lease check (near 4291 to 4295) and the legal-hold re-read at
+  `batch.admit` (near 4338 to 4340).
 - `data.stats` phases are resolve, plan, probe, scan, keyIndex and fetch
   (`crates/ravel-query/src/phase_accounting.rs` near 16 to 40 and 57 to
   90).
@@ -173,7 +173,13 @@ Four facts from that section bound everything below:
 - ADR-0019 retires whole ingest-hour buckets: "Enforcement unit is the
   ingest-hour bucket" (`docs/adrs/0019-age-based-retention.md` near 40 to
   45), and the resolver excludes a tombstoned bucket entirely (near 58 to
-  60).
+  60). In the code that holds for the listing path, which checks the
+  tombstone (`crates/ravel-catalog/src/catalog.rs` near 3192 and 3921 to
+  3936); a snapshot-served hour drops its entries only once a fold has
+  recorded it in `retired_hours` (`extract_into`,
+  `crates/ravel-catalog/src/snapshot_resolve.rs` near 126 to 157), and a
+  HEAD folded before the tombstone keeps naming them until then (#4747
+  comment 7316771251).
 
 ## The baseline
 
@@ -300,7 +306,7 @@ stored as "mixed" with no statistics, and is read raw (decision (b)).
 
 **Layout.** Two new object kinds under the existing
 `t/<tenant>/catalog/metrics/idx/` prefix, which the catalog sweep already
-lists (`sweep.rs` near 4229 to 4234 and 4446 to 4448):
+lists (`sweep.rs` near 4249 to 4254 and 4466 to 4468):
 
 - A rollup part, suffix `.rday`, key `idx/<day>.<hash16>.rday`, content
   addressed. A versioned envelope with a checksum per section, holding:
@@ -649,7 +655,7 @@ every other read cost is reported, and the MetricsBench read-back reads
    every named `.rday` key, ADR-0913 section 2c's decode-the-root choice
    (near 283 to 312), and it fails closed, deleting nothing, when the
    manifest is named and cannot be read, as it does for an undecodable HEAD
-   (`sweep.rs` near 4200 to 4202). That sweep change lands before any fold
+   (`sweep.rs` near 4220 to 4222). That sweep change lands before any fold
    names a rollup ("Format rule answers").
 
 **Options weighed.** Compaction was rejected as the builder: it works on
@@ -695,23 +701,36 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    (d), rule 4).
    The day is rebuilt later from the rewritten entries, which hold no
    erased value, once rule 2 allows.
-4. **Completion.** ADR-4747's rule is that a request completes only when
-   "the current HEAD of the tenant and signal names no snapshot entry for
-   an object that the request's rewrites superseded" (ADR-4747 decision
-   (a), rule 1, near 293 to 298; the check reads that HEAD once per pass,
-   `crates/ravel-maintain/src/erasure_rewrite.rs` near 3185 to 3198). This
+4. **Completion.** ADR-4747's rule, as amended for the fold race (#4790),
+   is that a request completes only when "the current HEAD of the tenant
+   and signal names no snapshot entry for an object that the request's
+   rewrites superseded" (ADR-4747 decision (a), rule 1, near 293 to 302),
+   and that HEAD is present and readable and its version differs from the
+   first-sight version of every rewrite record whose chain was gated for
+   the request (the fold race amendment's decision, near 1552 to 1580). The
+   first-sight state is in `crates/ravel-maintain` (`ErasureFirstSights`,
+   `erasure_rewrite.rs` near 3648 to 3740, #4792). The server half that
+   keeps it across passes and gates `.done` on it (ADR-4747 task W2) has
+   not landed, so ravel-server does not apply that condition yet. This
    ADR adds: and every rollup day
-   that the manifest named by that HEAD lists, whose source ingest-hour
+   that the manifest named by that same HEAD lists, whose source ingest-hour
    range holds a bucket the request rewrote, carries for each of its hours
    the coverage digest recomputed from that HEAD's own snapshot entries.
    Those entries hold no superseded entry once rule 1 passes, so matching
    digests prove the day holds none either. The check reads HEAD and the
-   covering `.csnap`
-   parts once per pass already; it adds one GET of the manifest per tenant
-   and signal per pass when HEAD names one, plus one GET of each further
-   `.csnap` part a checked day's ingest-hour range reaches (up to 27 hours
-   at the default lag), and withholds `.done` when any of those GETs fails,
-   as for HEAD. Rule 3 makes the added check pass whenever the entry check
+   covering `.csnap` parts already: once per tenant and signal through the
+   cache form, and once per bucket call in the per-call form the server
+   uses today (ADR-4747's implementation correction, near 1865 to 1877).
+   It adds one GET of the manifest per HEAD read that names one, plus one
+   GET of each further `.csnap` part a checked day's ingest-hour range
+   reaches (up to 27 hours at the default lag), and withholds `.done` when
+   any of those GETs fails, as for HEAD. A bucket under a retention
+   tombstone is not covered: ADR-4747's check returns clear for it before
+   any HEAD read (`erasure_rewrite.rs` near 3345 to 3349; the fold race
+   amendment's residual 18, near 1830), and #4747 comment 7316771251
+   records that `.done` can then be written while HEAD still names that
+   bucket's entries. A rollup day built from such a bucket has the same
+   gap until the owner chooses a rule there; task A1 follows that rule. Rule 3 makes the added check pass whenever the entry check
    passes; it exists so that a
    fold defect cannot let `.done` stand while a named rollup still holds
    an erased value.
@@ -722,7 +741,9 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    rollup part built but never named is swept the same way.
 6. **Legal hold.** A hold on catalog keys pauses the catalog sweep's
    deletes (ADR-4747 decision (c)), so stale rollups under it stay, are
-   counted in that decision's held count, and are never served (unnamed,
+   counted in that decision's held count (which ADR-4747's implementation
+   correction, near 1919 to 1926, moves to its server half, not landed),
+   and are never served (unnamed,
    and their coverage no longer matches). It does not defer `.done`. A hold
    on a bucket's data keys defers the rewrite, so the request stays
    pending and the tier reads raw for the tenant and signal until it
@@ -740,10 +761,12 @@ ADR-4747 decision (a) already reads HEAD for the same reason.
 **ADR-4747 needs an amendment.** ADR-4747 (Accepted 2026-12-01) names
 five carriers (near 3 to 7) and its completion rule names no rollup, so
 rules 4 and 5 above are not ADR-4747's rules until an amendment adds the
-rollup as a sixth carrier and rule 4's condition to its decision (a). A
-separate amendment to decision (a), for the fold race, was approved on
-#4747 (comment 7313262770) and was not in this tree when this draft was written; the rollup
-amendment is to be written against decision (a) as amended (task A1).
+rollup as a sixth carrier and rule 4's condition to its decision (a).
+ADR-4747 now carries the fold race amendment to decision (a) (approved on
+#4747, comment 7313262770; landed as #4790) and a correction section
+(#4796); the rollup amendment is written against decision (a) as amended
+and against the owner's answer to #4747 comment 7316771251 on tombstoned
+buckets (task A1).
 Erasure semantics are the owner's, so that amendment is approved by the
 owner, not by approval of this ADR alone.
 
@@ -757,7 +780,9 @@ A1, which follows ADR-4747's own rules.
 1. **Retention.** A tombstone retires one ingest-hour bucket, and the
    resolver excludes it whole (ADR-0019 decisions 1 and 3, near 40 to 60);
    a retired hour on a part (`retired_hours`) does the same for its
-   entries. A rollup is per event day, so the two units differ. The
+   entries, and a snapshot-served hour is excluded only that way, once a
+   fold has observed the tombstone (Context). A rollup is per event day,
+   so the two units differ. The
    coverage rule settles it: once a bucket holding a source entry of day
    `D` is excluded, the coverage of every hour of `D` its entries overlap
    no longer matches, the tier reads those hours raw, and the next fold
@@ -1224,7 +1249,7 @@ window.
   a version-3 HEAD fails closed, as for any HEAD it cannot decode: its
   `read_head_reference` calls `decode_head`, which rejects an unknown
   version, and on that error the pass deletes nothing (`sweep.rs` near
-  4379 to 4396, and the doc comment near 4200 to 4202), so it never
+  4399 to 4416, and the doc comment near 4220 to 4222), so it never
   deletes a named part.
 - Migration class B, derived catalog objects. The class B rule "the release
   that drops a catalog version rebuilds parts below its window from commit
@@ -1339,12 +1364,12 @@ Wait for the owner's approval and owner question 1.
 | Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
 |---|---|---|---|---|---|
 | R1 | `crates/ravel-promql` (a new hour-statistics module, the matrix test) | the row statistic and the combination for every served row as library code; the matrix test computes both through it and keeps the evaluator as the oracle; a fixture for a window with a raw hour holding two resets beside rollup hours (decision (b) step 7, open point) | P1 | executor (`-p ravel-promql`) | 40 |
-| A1 | `docs/adrs/4747-erasure-boundary-for-statistics-bearing-objects.md` | the ADR-4747 amendment that this ADR's decision (e) asks for: the rollup as a sixth carrier, and rule 4's condition added to ADR-4747 decision (a), written against the fold-race amendment | approval, and the owner's approval of the amendment text | script-only | 10 |
+| A1 | `docs/adrs/4747-erasure-boundary-for-statistics-bearing-objects.md` | the ADR-4747 amendment that this ADR's decision (e) asks for: the rollup as a sixth carrier, and rule 4's condition added to ADR-4747 decision (a), written against decision (a) as the fold race amendment (#4790) and the correction section (#4796) state it, including the first-sight condition, and against the owner's rule for tombstoned buckets (#4747 comment 7316771251) | approval, the owner's rule for tombstoned buckets, and the owner's approval of the amendment text | script-only | 10 |
 | R2 | `proto/ravel/catalog.proto`, `crates/ravel-catalog` (`snapshot_format/head.rs`, the new `.rday` and `.rroot` codecs), `docs/catalog-and-mvcc.md`, `docs/compatibility.md` | the reader side: HEAD read set `[1, 2, 3]` and `head_format_version_for`, both codecs with checksums and proptests, the `sys/compat` family answer and the rollback statement of "Format rule answers"; no writer | approval | executor (`-p ravel-catalog`) | 60 |
-| R3 | `crates/ravel-maintain` (`sweep.rs`, `erasure_rewrite.rs`, tests), the `.done` row of `docs/consistency-model.md`, `docs/deletion-and-gc.md` | the catalog sweep protects manifest-named parts and fails closed on an unreadable manifest, the held count includes rollups, the completion check reads the manifest (decision (e) rule 4) | R2, A1 | executor (`-p ravel-maintain`) | 60 |
+| R3 | `crates/ravel-maintain` (`sweep.rs`, `erasure_rewrite.rs`, tests), the `.done` row of `docs/consistency-model.md`, `docs/deletion-and-gc.md` | the catalog sweep protects manifest-named parts and fails closed on an unreadable manifest, the completion check reads the manifest (decision (e) rule 4) | R2, A1 | executor (`-p ravel-maintain`) | 60 |
 | R4 | `crates/ravel-catalog` (`fold.rs`, a rollup build module, tests) | the builder: coverage, settled days, the per-fold budget, the build override, the erasure refusal, supersession in the HEAD CAS (decisions (d), (e), (f)) | R1, R3, and a release carrying R2 and R3 deployed with `catalog-head` activated at 3 | executor (`-p ravel-catalog`) | 60 |
 | R5 | `crates/ravel-query` (the PromQL read path, `phase_accounting.rs`, a rollup reader module, tests), with a `crates/ravel-promql` seam if the planner needs one, and the matrix section of `docs/query-engine.md` | eligibility (decision (b)), coverage recomputation, the reader, raw hours combined with rollup hours, the `rollup` phase and block (decision (c)) | R1, R2 | executor (`-p ravel-query -p ravel-promql`) | 40 |
-| R6 | `services/ravel-server` (`config.rs` flags, the maintenance wiring, the `data.stats` JSON), `docs/guides/` | the per-tenant build flag, the reader-off flag, the settle override, the build metrics | R4, R5 | executor (`-p ravel-server`) | 60 |
+| R6 | `services/ravel-server` (`config.rs` flags, the maintenance wiring, the `data.stats` JSON), `docs/guides/` | the per-tenant build flag, the reader-off flag, the settle override, the build metrics, and rollups in the catalog sweep's held count once ADR-4747's server half adds that count | R4, R5 | executor (`-p ravel-server`) | 60 |
 | R7 | `services/ravel-cli` (`catalog.rs`) | `catalog inspect` prints the manifest and each rollup part | R2 | executor (`-p ravel-cli`) | 60 |
 | R8 | `deploy/metricsbench` | the read-back records the `rollup` phase; M1's statements run with rollups built, against decision (g)'s rollup-side predictions posted first | R6 | script-only | 10 |
 
