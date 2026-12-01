@@ -788,7 +788,9 @@ long, which are read raw (derived). On the backfilled baseline each edge
 hour sits in the same one or two ingest hours of each shard as the rest of
 the window, and each L1 part's event bounds span the about five event days
 of its ingest hour (derived from the geometry; the per-part bounds were
-not read), so time pruning at part granularity drops no part, and inside a
+not read), so the resolve's event-time overlap filter on entries
+(`docs/catalog-and-mvcc.md` near 3703 to 3704 and 4008 to 4011) drops no
+part, and inside a
 part an L1 run spans the part's whole event span (ADR-3694 Context, near
 128 to 130). So the two raw edges open about the segments the whole window
 opens today, and on these 90 windows the tier is predicted to save almost
@@ -1191,7 +1193,7 @@ implementations before it lands.
 | Decision | Test | File | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
 |---|---|---|---|---|
 | (b) | `staleness_marker_dropped_after_cross_source_dedup` (task P1): two sources hold one timestamp, a `STALE_NAN` marker winning it in one fixture and losing it in another; every EXACT float row's hour statistic, combined, equals `Evaluator::instant` bit for bit | `crates/ravel-promql/tests/exact_hour_statistics.rs` | Markers dropped before the merge, so a losing real sample is counted | The marker kept as a sample (the `Stale::Keep` branch) |
-| (a), (b) | `rollup_answers_equal_raw_on_every_matrix_fixture`: every matrix fixture ingested, compacted, folded and built; each served row over each fixture window evaluated with the reader on and off; every result equal by bit pattern, and the `rollup` block reports the exact hours from rollups for each window | `crates/ravel-query/tests/rollup_exact.rs` (new) | `increase` and `rate` combined by the telescoped hour sum, which differs on `reset_at_window_start` over `(0m,180m]` (matrix, near 5428 to 5434) | `min_over_time` and `max_over_time` combined under `f64::total_cmp`, which differs on `signed_zero` and `nan_payloads` |
+| (a), (b) | `rollup_answers_equal_raw_on_every_matrix_fixture`: every matrix fixture ingested, compacted, folded and built; each served row over each fixture window evaluated with the reader on and off; every result equal by bit pattern, and the `rollup` block reports the exact hours from rollups for each window | `crates/ravel-query/tests/rollup_exact.rs` (new) | `increase` and `rate` combined with every reset correction summed once, which differs on `reset_at_window_start` over `(0m,180m]` (matrix, near 5422 to 5430) | `min_over_time` and `max_over_time` combined under `f64::total_cmp`, which differs on the fixture `*_rejects_total_order_combination` names (matrix, near 5436 to 5438) |
 | (b) | `two_resets_in_one_hour_send_that_hour_raw`: `two_resets_one_hour` over `(0m,120m]`; `increase` gives evaluator bits `0x402401dca01dca00`, `rate` `0x3f56c38a61fb357a`; the `rollup` block reports exactly 1 hour raw by witness and 1 from rollups | same file | The witness ignored, which gives the matrix's combined `0x402401dca01dca01` | The whole statement sent raw on one failed witness (the test asserts 1 hour from rollups) |
 | (b) | `unaligned_window_reads_exactly_its_two_edge_hours_raw`: a window `(t - 1d, t]` with `t` 27 min 45 s past an hour reports 23 hours from rollups and 2 raw edge hours, with `count_over_time` and `changes` equal to raw | same file | Edges rounded out to whole hours from rollups, which over-counts `count_over_time` | Each edge read raw and its whole hour also taken from the rollup, which counts the edge's samples twice |
 | (b), (e) | `token_and_pending_erasure_read_raw`: with a `min_commit_token`, and separately with one `.dreq` listed, the statement issues zero `rollup`-phase requests on a counting store and reports the refusal cause; with only a `.done` listed it is served from rollups | same file | The token ignored when coverage happens to match | `.done` counted as pending, which disables the tier for good after a tenant's first erasure (ADR-3694, #3865 correction) |
@@ -1206,5 +1208,46 @@ implementations before it lands.
 | Format | `rday_and_rroot_round_trip_and_reject_corruption` (proptest, seed file checked in): every row field round-trips by bit pattern, NaN payloads and `-0.0` included; every truncation and single-bit flip gives a typed error | `crates/ravel-catalog/src/snapshot_format/` test module of the new codec | A checksum that skips the row index | A decoder that panics on a short section |
 
 ## Task decomposition
+
+Each task is one crate or a small file set and one behaviour change. Gate
+tiers and disk floors follow `.claude/skills/fleet-task-spec/SKILL.md`
+(near 778 to 789, "Every spec also declares its gate tier and disk
+floor"): script-only is 10 GB; executor is 40 GB when
+`scripts/gates.sh --tier executor -p <crate> --dry-run` runs no lane and
+60 GB when it runs one or more. The dry runs, in this tree on 2026-12-01,
+all exit 0 (a lane run is a command beyond the crate's own clippy,
+nextest and doctest runs and the closure's one `cargo check`):
+
+| Crate | Cargo commands | Lane runs | Floor |
+|---|---|---|---|
+| ravel-promql | 4 | 0 | 40 |
+| ravel-query | 4 | 0 | 40 |
+| ravel-catalog | 7 | 3: two invariants clippy runs, the invariants nextest run | 60 |
+| ravel-maintain | 7 | 3: two invariants clippy runs, the invariants nextest run | 60 |
+| ravel-server | 12 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them | 60 |
+| ravel-cli | 6 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both (no closure `cargo check`) | 60 |
+
+Could start before approval; neither prejudges an owner question.
+
+| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| P1 | `crates/ravel-promql/tests/exact_hour_statistics.rs`, the matrix section of `docs/query-engine.md` | the missing fixture: two samples at one timestamp across two sources, a staleness marker winning and losing; the matrix's gap sentence (near 5272 to 5278) updated | none | executor (`-p ravel-promql`) | 40 |
+| M1 | `deploy/metricsbench` (`run.sh`'s read-back statement list and a `stage1-bands` file for the new statements, with `tests/run.test.sh`), then a bench run on the baseline tenant | aligned and unaligned one-day and 30-day windows at L1, each statement's own `data.stats` recorded; decision (g)'s L1-side predictions posted on #118 before the run | none | script-only | 10 |
+
+Wait for the owner's approval and owner question 1.
+
+| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| R1 | `crates/ravel-promql` (a new hour-statistics module, the matrix test) | the row statistic and the combination for every served row as library code; the matrix test computes both through it and keeps the evaluator as the oracle | P1 | executor (`-p ravel-promql`) | 40 |
+| R2 | `proto/ravel/catalog.proto`, `crates/ravel-catalog` (`snapshot_format/head.rs`, the new `.rday` and `.rroot` codecs), `docs/catalog-and-mvcc.md`, `docs/compatibility.md` | the reader side: HEAD read set `[1, 2, 3]` and `head_format_version_for`, both codecs with checksums and proptests, the `sys/compat` family answer and the rollback statement of "Format rule answers"; no writer | approval | executor (`-p ravel-catalog`) | 60 |
+| R3 | `crates/ravel-maintain` (`sweep.rs`, `erasure_rewrite.rs`, tests), the `.done` row of `docs/consistency-model.md`, `docs/deletion-and-gc.md` | the catalog sweep protects manifest-named parts and fails closed on an unreadable manifest, the held count includes rollups, the completion check reads the manifest (decision (e) rule 4) | R2 | executor (`-p ravel-maintain`) | 60 |
+| R4 | `crates/ravel-catalog` (`fold.rs`, a rollup build module, tests) | the builder: coverage, settled days, the per-fold budget, the build override, the erasure refusal, supersession in the HEAD CAS (decisions (d), (e), (f)) | R1, R3, and a release carrying R2 and R3 deployed with `catalog-head` activated at 3 | executor (`-p ravel-catalog`) | 60 |
+| R5 | `crates/ravel-query` (the PromQL read path, `phase_accounting.rs`, a rollup reader module, tests), with a `crates/ravel-promql` seam if the planner needs one, and the matrix section of `docs/query-engine.md` | eligibility (decision (b)), coverage recomputation, the reader, raw hours combined with rollup hours, the `rollup` phase and block (decision (c)) | R1, R2 | executor (`-p ravel-query -p ravel-promql`) | 40 |
+| R6 | `services/ravel-server` (`config.rs` flags, the maintenance wiring, the `data.stats` JSON), `docs/guides/` | the per-tenant build flag, the reader-off flag, the settle override, the build metrics | R4, R5 | executor (`-p ravel-server`) | 60 |
+| R7 | `services/ravel-cli` (`catalog.rs`) | `catalog inspect` prints the manifest and each rollup part | R2 | executor (`-p ravel-cli`) | 60 |
+| R8 | `deploy/metricsbench` | the read-back records the `rollup` phase; M1's statements run with rollups built, against decision (g)'s rollup-side predictions posted first | R6 | script-only | 10 |
+
+Not planned: per-day statistics, a coarser tier, routing rollup parts
+through `.kidx` leaves, and anything lossy.
 
 ## What this draft did not read
