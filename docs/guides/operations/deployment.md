@@ -285,9 +285,9 @@ part. Each fold that swaps HEAD writes a new version of it, and the
 versioned bucket keeps each replaced version until the noncurrent-version
 expiration removes it, or under a lock until the later of that and its
 retain-until. No erasure step and no maintenance sweep deletes HEAD. For a
-tenant with erasure obligations, lock HEAD alone among catalog keys, and
-keep the retain-until on HEAD inside the erasure deadline, as for commit
-records. A HEAD lock whose retain-until passes the deadline keeps those keys
+tenant with erasure obligations, the recommended catalog posture is to lock
+HEAD alone among catalog keys and keep the retain-until on HEAD inside the
+erasure deadline, as for commit records. A HEAD lock whose retain-until passes the deadline keeps those keys
 past the deadline.
 
 | Catalog lock | What stays after an erasure | Until |
