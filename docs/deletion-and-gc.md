@@ -1428,7 +1428,11 @@ into them. An operator with erasure obligations must budget them deliberately.
     configuration" point 5). A snapshot entry whose object a rewrite
     superseded is refreshed only when the fold reconciles that hour, through
     the fixed window or the retention-frontier band (docs/catalog-and-mvcc.md,
-    "Fold reconcile pass"), or when a HEAD rebuild re-derives every hour.
+    "Fold reconcile pass"), through a targeted re-fold request, which a fold
+    that does not advance the watermark runs too (same document, "Targeted
+    re-fold requests"), or because an operator-asserted seal holds the hour
+    open, which every fold then re-lists (same document, "Operator-asserted
+    seal"), or when a HEAD rebuild re-derives every hour.
     The request's `.done` waits for that refresh too: the completion pass
     withholds it while HEAD still names such an entry.
     Until then the superseded-input sweep holds those inputs rather than
