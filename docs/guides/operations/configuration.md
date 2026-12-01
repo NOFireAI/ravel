@@ -1341,7 +1341,12 @@ What it does not change:
   a compliance lock on the whole catalog keyspace (`t/*/catalog/*/*`) that
   outlasts an erasure deadline: the lock keeps a replaced `.cstat` past the
   deadline. Only a catalog lock scoped to `catalog/<signal>/HEAD` keeps
-  those objects out of the lock.
+  those objects out of the lock. HEAD itself holds key-index range bounds,
+  which are index keys of values in the tenant's data (for logs, of the
+  fields [Exact-key index fields](#exact-key-index-fields) names), so keep the
+  retain-until on HEAD inside the erasure deadline too
+  ([The catalog HEAD holds indexed
+  keys](deployment.md#the-catalog-head-holds-indexed-keys)).
 - It is not persisted. It applies only to the process that was started
   with it, so every process that flushes or compacts logs must carry it.
   A compaction by a process without it recomputes the sum and the zero
