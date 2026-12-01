@@ -1380,7 +1380,9 @@ into them. An operator with erasure obligations must budget them deliberately.
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
   segment data a snapshot resolves is subject-free, and it reads HEAD and the
   `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
-  entry for an object the request's rewrites superseded. It reads no `.cstat` or
+  entry for an object the request's rewrites superseded. ravel-maintain also
+  has a first-sight condition on the HEAD version for this check (ADR-4747),
+  which the server's pass does not apply yet. It reads no `.cstat` or
   `.kidx` object and does NOT walk analytics. For analytics that is sound (below); for
   the catalog family it is sound for the string values of three of its four
   object kinds, and not for the fourth or for the numeric stamps on
