@@ -944,25 +944,32 @@ marker (ADR-2993, erasure amendment):
   tenant and signal that the pass read names no snapshot entry for an object
   one of the request's rewrites superseded (ADR-4747 decision (a)), except in
   a bucket holding a retention tombstone, which the pass passes before it
-  reads HEAD; and, for a request that has a rewrite, that HEAD is present at a version different
-  from the HEAD this maintain process first read after it listed each of the
-  request's rewrite records (ADR-4747, the fold race amendment). That last
-  condition covers a fold that listed the hour before the rewrite record
-  existed and publishes its HEAD, naming the superseded inputs, after the pass
-  read an older one. So the pass that first lists a rewrite record never
-  completes its request, an absent HEAD never completes it, and the request
-  waits for a fold of its tenant and signal to write a new HEAD. The
-  amendment's waits, summed from the defaults and not measured: for an hour
-  above HEAD's watermark, at most about 25 min after the earliest possible
-  rewrite; for a covered hour HEAD names nothing of, until the next fold that
-  advances the watermark, at most about 1 h 11 min. The first sights are in
-  memory only, so a restart of the maintain process, or a move of shard 0 of
-  the pair to another process, starts the same wait again. With no fold of
-  the pair (`--disable-fold`, or a tenant the fold's tenant restriction
-  leaves out) such a request never completes. An operator sees, on every
-  pass that holds such a request, the INFO line `maintenance: erasure
-  completion held for a newer catalog HEAD` naming the ids of the requests
-  held only on this condition and their hours, then, as the request
+  reads HEAD; and, for a request that has a rewrite, that HEAD is present at
+  a version different from the HEAD this maintain process first read after
+  it listed each live rewrite record heading a chain of a bucket where a
+  chain the check gates holds the request, other requests' records included
+  (ADR-4747, the fold race amendment). This condition, like the HEAD check, skips a bucket
+  holding a retention tombstone, which the pass passes before it reads HEAD.
+  It covers a fold that listed the hour before the rewrite record existed and
+  publishes its HEAD, naming the superseded inputs, after the pass read an
+  older one. So, outside such a bucket, the pass that first lists a rewrite
+  record never completes its request, an absent HEAD never completes it, and
+  the request waits for a fold of its tenant and signal to write a new HEAD.
+  The amendment's waits, summed from the defaults and not measured: for an
+  hour above HEAD's watermark, at most about 25 min after the earliest
+  possible rewrite; for a covered hour HEAD names nothing of, until the next
+  fold that advances the watermark, at most about 1 h 11 min. The first
+  sights are in memory only, so a restart of the maintain process, or a move
+  of shard 0 of the pair to another process, starts the same wait again. A
+  failed listing or gather does not: a pass drops the first sights of records
+  it did not gather only when it deferred nothing and learned which rewrite
+  records head the chains of every bucket it gathered. With
+  no fold of the pair (`--disable-fold`, or a tenant the fold's tenant
+  restriction leaves out) such a request stays pending until an operator
+  runs a fold. An operator sees, on every pass that holds a request only on
+  this condition, the INFO line `maintenance: erasure completion held for a
+  newer catalog HEAD` naming the ids of those requests and the hours this
+  condition held any request in on that pass, then, as the request
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
   WARN line. The question whether HEAD names such an object is
