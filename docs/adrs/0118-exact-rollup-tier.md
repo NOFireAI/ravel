@@ -35,7 +35,10 @@ answer its questions; no task below starts before approval.
 
 Line numbers below are approximate, read in this tree (dispatch base, the
 commit "docs(cli): say what an advancing run reports for an unnamed refold
-hour"). GitHub and object-storage facts come from the dispatch brief of
+hour"), except the erasure and retention citations to ADR-4747,
+`erasure_rewrite.rs`, `sweep.rs`, `catalog.rs` and `snapshot_resolve.rs`,
+which were re-read on `main` at the commit "docs(adr): state the locked
+HEAD bound and the tombstone case in 4628" and resolve only there. GitHub and object-storage facts come from the dispatch brief of
 this task, which quoted them; they are cited by comment id or `s3://` path
 and were not re-read here.
 
@@ -706,8 +709,10 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    and signal names no snapshot entry for an object that the request's
    rewrites superseded" (ADR-4747 decision (a), rule 1, near 293 to 302),
    and that HEAD is present and readable and its version differs from the
-   first-sight version of every rewrite record whose chain was gated for
-   the request (the fold race amendment's decision, near 1552 to 1580). The
+   first-sight version of "the live record at the head of each chain the
+   check gates (the record that superseded the chain)", for every such
+   chain gated for the request (the fold race amendment's decision, near
+   1552 to 1580). The
    first-sight state is in `crates/ravel-maintain` (`ErasureFirstSights`,
    `erasure_rewrite.rs` near 3648 to 3740, #4792). The server half that
    keeps it across passes and gates `.done` on it (ADR-4747 task W2) has
@@ -1324,7 +1329,7 @@ implementations before it lands.
 | (b), (e) | `token_and_pending_erasure_read_raw`: with a `min_commit_token`, and separately with one `.dreq` listed, the statement issues zero `rollup`-phase requests on a counting store and reports the refusal cause; with only a `.done` listed it is served from rollups | same file | The token ignored when coverage happens to match | `.done` counted as pending, which disables the tier for good after a tenant's first erasure (ADR-3694, #3865 correction) |
 | (f) | `late_commit_makes_the_day_raw_until_rebuilt`: a day built; a late L0 record (stamped past the ADR-4561 cutoff) lands in a sealed source bucket; the next statement reports exactly the hours the late record overlaps as stale, reads them raw, serves the day's other hours from the rollup and counts the late sample; after a fold and a rebuild the day is served again and the late sample is in its rows | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` (new) | Coverage taken from compaction records and L1 parts only, which misses the late L0 record beside them | Coverage limited to the day's own 24 ingest hours, which misses a source in a lag hour |
 | (e) | `erasure_refold_leaves_no_rollup_holding_the_erased_value`: a subject's series in day `D`, built; erase, rewrite, refold: the fold's HEAD names no day whose coverage holds a superseded entry; after the rebuild no row holds the erased min, max, first, last or second-last bit pattern; past the horizon the catalog sweep deletes exactly the stale `.rday` parts and `.rroot` the test lists | `crates/ravel-maintain/tests/erasure_rollup.rs` (new) | A fold that leaves the stale day named, relying on the reader's coverage check alone; the extended completion check must then withhold `.done`, which the test asserts | A sweep that ignores the manifest and deletes live `.rday` parts (the test asserts the named parts survive) |
-| (e) | `completion_reads_the_rollup_manifest_once_per_pass`: over a counting store, one pass over one request reads the manifest exactly once; with a `FaultStore` failing that GET, `.done` is withheld and the fault counter reads exactly 1 | same file | The manifest read per bucket instead of per tenant and signal | A failed manifest GET read as "no rollups", which writes `.done` |
+| (e) | `completion_reads_the_rollup_manifest_once_per_head_read`: over a counting store and one request over six buckets of one tenant and signal, the cache form reads the manifest exactly once and the per-call form exactly six times, once with each HEAD read, as ADR-4747's `the_completion_check_reads_head_once_per_tenant_and_signal` pins for HEAD; with a `FaultStore` failing the first manifest GET, `.done` is withheld and the fault counter reads exactly 1 in either form | same file | The manifest read once per `.csnap` part or per checked day instead of once per HEAD read | A failed manifest GET read as "no rollups", which writes `.done` |
 | (b) | `mixed_schema_families_give_no_value_on_both_paths`: `hist_custom_beside_exponential` and `hist_custom_bounds_change` over their mixed windows give no value with the reader on and off, and a single-family window of the same series gives the same value on both | `crates/ravel-query/tests/rollup_exact.rs` | The schema family not stored, so the rollup combines across families and returns a value | A mixed window sent raw as a whole (the test asserts its hours are read from rollups) |
 | (c) | `data_stats_names_the_tier_per_phase`: a window that is exactly one UTC day, cold on a counting store: resolve as for raw, plan 0, probe 0, scan 0, `rollup` 3 GETs (1 manifest, 2 for one day); warm, `rollup` 0 GETs and the same cache-served bytes; an unaligned window: `rollup` 5 GETs and the edge hours' requests under plan, probe and scan | same file | Rollup reads charged to the probe phase | A footer read per part, which gives 4 cold `rollup` GETs per day |
 | (d) | `two_builds_of_one_coverage_write_one_key`: two folders build the same day from the same snapshot; both PUTs target one key, the second returns `AlreadyExists` and counts as success, and exactly one `.rday` object exists | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` | A build that writes a creation time into the object, so two keys | Series written in hash-map order, so two byte layouts |
