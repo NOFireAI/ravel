@@ -1814,3 +1814,191 @@ is kept until W1b lands.
 - The waits are sums of defaults, not measurements.
 
 Refs: #4747, #4749, #1920, #1375
+
+## Correction (2026-12-01, #4747): what the implementation tasks found
+
+<!-- amendment-applies: sections="Three facts the draft stated wrongly|Value inventory|(a) Completion rule|(b) Object Lock posture|(c) Legal hold over catalog objects|(e) Stale objects after an erasure|(f) HEAD exposure stated in the documents now|(g) Slice cut between keys|Consequences|Residuals|Changes to ADR-0064 and ADR-4628|Contradictions found, reported and not fixed|Test plan|Task decomposition" pointer="implementation correction" -->
+
+The implementation tasks of epic #4749 showed parts of the text above out
+of date. This section states what this tree shows. It changes no decision
+and no persistent format. What the fold race amendment above already
+records (tasks W1 and W6 landed, the tombstoned bucket, the order of the
+check cache's HEAD read, and the HEAD GET figure on a tick that first lists
+a live record) is not repeated here. Line numbers are approximate and were
+read in this tree.
+
+**The HEAD GET count and its test (decision (a), Consequences, Test
+plan).** The figure of one HEAD GET per tenant and signal per tick changes
+on a tick that first lists a live record; the fold race amendment states
+how. The landed test is
+`the_completion_check_reads_head_once_per_tenant_and_signal`
+(`crates/ravel-maintain/tests/erasure_catalog_completion.rs` near 807):
+over six buckets of one tenant and signal,
+`bucket_erasure_completion_with_reach` through one cache reads HEAD exactly
+once, and the per-call `bucket_erasure_completion` reads it six times. The
+server calls the per-call form, in its erasure pass
+(`services/ravel-server/src/maintain.rs` near 3971) and in the invariant
+evidence (near 4475), so each bucket call that reaches the check reads HEAD
+once, until the server half passes a cache down.
+
+**The cache's contract (decision (a)).** `bucket_erasure_completion_with_reach`
+(`crates/ravel-maintain/src/erasure_rewrite.rs` near 3261 to 3266) states
+it: one cache per tenant and signal per pass, never shared across tenants
+or signals, and its HEAD read after every rewrite record of the buckets it
+judges was published. The fresh cache the per-call form builds for each
+call meets it. Why that order is no longer the safety argument is in the
+fold race amendment.
+
+**A late compaction cannot follow a rewrite in its bucket (Test plan).**
+The row `a_late_compaction_that_touched_no_subject_row_does_not_block`
+cannot be built as written, one hour with two chains: compaction refuses a
+bucket that holds a rewrite record (`CompactionOutcome::RewritePresent`,
+`crates/ravel-maintain/src/compact.rs` near 52 and 1074). The landed test
+(`erasure_catalog_completion.rs` near 1086 to 1099) uses three hours on one
+shard: hour A rewritten for windowed request P, hour B compacted, hour C
+rewritten for windowed request Q. P blocks only in A, Q only in C, and B
+blocks neither.
+
+**The hold notice's test (Test plan).** The (c) row's file,
+`crates/ravel-maintain/tests/legal_hold_catalog.rs`, is not in this tree,
+and ravel-maintain cannot depend on ravel-cli, which depends on it. The
+`erase status` half landed in
+`services/ravel-cli/tests/erase_status_hold_notice.rs` (task W3, #4784),
+for example `the_count_agrees_with_the_catalog_sweep`. The catalog sweep's
+held count and its test go with that count to the server half (below).
+
+**The `.dreq` release asks more than completion does (decision (a)).**
+"With that fallback `.done` and the `.dreq` release ask the same question"
+holds for the supersession chains only. The `.dreq` release also keeps a
+request for a chain group held by the pinned-query window or by a legal
+hold over the shard's data prefixes, for a compaction record that conflicts
+with a live rewrite applying the request, for a late commit record the
+request's window may overlap, and under a hold over `del/` (the rule list
+of `sweep_erasure_requests`, `crates/ravel-maintain/src/sweep.rs` near 4490
+to 4545; a pinned-window group adds its request ids through `note_hold`
+near 1617 to 1620). Completion consults a hold only over the bucket's own
+records (`bucket_is_held`, called in `erasure_rewrite.rs` near 3309), and
+waits under the late-commit fence only until the bucket may be judged
+(`may_judge_completion`, near 3294). Finding: #4747 comment 7303743316,
+item 5.
+
+**The catalog sweep's held count (decision (c), Consequences, Task
+decomposition).** Task W1 (#4783) did not add the count of unnamed catalog
+objects the sweep keeps because of a hold. `CatalogSweepOutcome`
+(`sweep.rs` near 4096 to 4115) holds `deleted`, `kept` and the per-kind
+delete counts, and no held count. The count moves to the server half
+(#4747 comment 7303743316, item 6). This covers the held count among the
+new surface Consequences lists too.
+
+**Slice bounds since task W5 (Value inventory, decisions (b), (e) and (f),
+Residuals, Changes to ADR-0064 and ADR-4628).** The text above states the
+slice bounds as they were before #4779: each inner lower bound an indexed
+`key8`, and each inner upper bound that key less one. The shipped rule: at
+a cut `c` between neighbouring keys `k_lo < k_hi`, the later slice's
+`key8_lo` is `c` and the earlier slice's `key8_hi` is `c - 1`. Where the
+keys are 3 or more apart, `c` is the value with the most trailing zero bits
+in `k_lo + 2` through `k_hi - 1`, and neither bound is a key; otherwise `c`
+is `k_hi` (`choose_slice_cut`,
+`crates/ravel-catalog/src/snapshot_format/kidx.rs` near 818 to 840). Bounds
+written by v0.37.0 or earlier stay until their part is re-encoded or
+rebuilt.
+
+**What a cut between keys still gives back (Residuals, decision (g)).** It
+confines each neighbouring key to an interval of `2^t` values, `t` the
+cut's trailing zero bits: `k_hi` lies in `c + 1` through `c + 2^t`, and
+`k_lo` in `c - 2^t - 1` through `c - 2` (`choose_slice_cut`). Keys 1 or 2
+apart still cut at the key. For an `I64` field with small gaps the interval
+is a few values and can be one. Rule item 3's move of an `I64` cut to the
+nearest gap of 3 or more inside the pair budget was not built in #4779; it
+stays open as #4754 item 2. A cut at the leaf body ceiling sees the covered
+entries' keys only, so a bound can equal the key of an entry uncovered for
+the field (`docs/object-store-contract.md`, "HEAD holds key-index slice
+bounds").
+
+**A refold can leave a bound at an erased key (decision (e)).** "So no
+bound in the new HEAD is derived from an erased row's key" is false. A
+re-encode cuts again over the surviving entries, and the new cut can put a
+bound at the erased `key8` or beside it: for an `I64` field whose erased
+value `e` sits between surviving values `e - 1` and `e + 1`, the cut falls
+at `e + 1` and the slice below it ends at `e` (ADR-0064, HEAD slice-bound
+amendment, the bullet beginning "The current HEAD keeps a part's bounds").
+The current HEAD can keep such a bound after the refold. This correction
+decides nothing about it.
+
+**Two cut sites (decision (g), Test plan).** Rule item 4 names four; there
+are two. One is `split_sorted` (`kidx.rs` near 846), which
+`split_key_index_entries` and `split_key_index_postings` call, so the
+postings split and the series leaves
+(`crates/ravel-catalog/src/fold/series_index.rs` near 869 and 887) go
+through it. The other is the pass end: `end_key_index_pass`
+(`crates/ravel-catalog/src/fold.rs` near 4569) applies `key_index_pass_cut`
+(near 4698) to the key `FieldBuild::cut` (near 3616) gave up.
+`FieldBuild::cut` records that key and chooses no bound; the (f) and (g)
+test rows name it as the site that writes the pass end in the same way.
+
+**The deadline alarm (Three facts, decision (a), Consequences, Residuals,
+Contradictions).** Task S6 landed as #4780, so the sentences saying no code
+raises the 72 h deadline alarm, Residuals item 4's "once task S6 lands" and
+Contradictions item 2 are out of date. The gauges
+`ravel_maintain_erasure_requests_past_deadline` and
+`ravel_maintain_erasure_oldest_pending_request_age_seconds`
+(`services/ravel-server/src/metrics.rs` near 7024 to 7070), a WARN line for
+each request past the deadline (`record_erasure_deadline`, `maintain.rs`
+near 4421 to 4430) and the alert `RavelMaintainErasureRequestPastDeadline`
+(`deploy/prometheus/ravel.rules.yaml` near 537) raise it. The deadline
+stays the fixed 72 h of `ERASURE_REWRITE_DEADLINE_NS`, with no flag. That
+constant's doc comment (`erasure_rewrite.rs` near 3152 to 3157) still says
+"no knob or metric implements it yet"; reported here, not fixed.
+
+**A fold that does not advance the watermark (Three facts, decision (a),
+Consequences).** Task W6 landed as #4786. A fold over a valid HEAD that
+does not advance the watermark and holds no hour open runs the targeted
+pass whenever its request names hours: over every requested hour a
+snapshot entry names, oldest first, capped at
+`frontier_reconcile_max_hours`. It writes one HEAD at the same watermark
+only when an entry changed or an hour retired (the doc of
+`Catalog::fold_with_refold_request`, `fold.rs` near 4803 to 4815; the
+`refold_only` branch near 5157 to 5215). The rate and wait figures above
+are not recomputed here.
+
+**A tombstoned bucket (decision (a), rule 1).** See the fold race
+amendment, residual 18.
+
+**The `erase status` notice with no HEAD (decision (c)).** With no catalog
+HEAD the command prints no notice: the catalog sweep keeps every catalog
+object while HEAD is absent, so no hold is what keeps them
+(`held_unnamed_catalog_objects`, `services/ravel-cli/src/erase.rs` near 773
+to 836).
+
+**Which `LegalHoldCheck` (decision (c)).** `LegalHoldCheck` is
+ravel-maintain's (`crates/ravel-maintain/src/legal_hold.rs` near 294).
+`services/ravel-cli/src/hold.rs` holds the `ravel-cli hold` subcommands and
+imports it, and `erase.rs` calls `LegalHoldCheck::refresh` (near 793).
+
+**The ADR-0064 and ADR-4628 changes.** Change A ("now (task S3, under
+#4754)") landed as #4776, ADR-0064's HEAD slice-bound amendment. ADR-4628's
+"Now (task S7)" landed as #4762, with the compactor half's amendment in
+#4775. Change B and the ADR-4628 amendment on approval are still task W4:
+ADR-0064 has no amendment that adds the HEAD condition to completion, and
+ADR-4628 none after its two `BOOL` zero count amendments.
+
+**Task status (Task decomposition, Test plan).** Landed: S1 #4758, S2
+#4771, S3 #4776, S4 #4769, S5 #4767, S6 #4780, S7 #4762, S8 #4775, S9
+#4773, W3 #4784 and W5 #4779; W1 and W6 as the fold race amendment
+records. Not landed in this tree: W1b, W2 and W4. Task W3 needed nothing
+from W1, because the CLI counts the held objects itself. Task W6 changed
+ravel-catalog, ravel-cli and ravel-server (#4786), not `fold.rs` alone.
+#4779 renamed the S4 tests the (f) row names to
+`head_key_index_bounds_fall_between_keys_at_the_pass_end` and
+`head_key_index_bounds_fall_between_keys_at_the_leaf_ceiling`, over an
+`I64` and an `Id16` field
+(`crates/ravel-catalog/src/fold/tests/kidx_head_bounds.rs`); with
+`every_key8_selects_one_slice_and_the_leaf_answers_it_exactly`
+(`crates/ravel-catalog/src/fold/tests/kidx_slice_sweep.rs`) they are the
+(g) row's pin. The (g) row's "the leaves are the same carried, from scratch
+and after a restart" is pinned by
+`the_leaves_are_the_same_carried_from_scratch_and_after_a_restart`
+(`crates/ravel-catalog/src/fold.rs` near 20286), which runs once more with
+every value times 100 so that every pass end falls strictly between keys.
+
+Refs: #4747, #4749, #4754
