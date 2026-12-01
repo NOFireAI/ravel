@@ -231,7 +231,152 @@ predictions in decision (g) state which geometry they assume.
 
 ## Decision
 
+Proposed. Each subsection states the rule, the options weighed and why one
+won, and the owner question it rests on, if any ("Open owner questions"
+below). The tier is called the rollup tier everywhere in this ADR, never
+L2: ADR-0593 owns that name.
+
+Out of scope, by decision: a tier coarser than the one chosen in (a) (a
+week or month object, or per-day statistics as a second level); any
+approximation or lossy resolution (ADR-3694 decision 8 makes that a
+request-time opt-in in its own ADR); recording rules; ADR-0593's exact L2.
+
 ### (a) The rollup object
+
+**Rule.** A rollup is a set of immutable catalog objects for one tenant,
+signal `metrics` and one UTC event day `D`, across all shards. It holds,
+for each series with a sample in `D`, one row per event hour of `D` that
+holds a sample, and each row holds the sufficient statistics the matrix
+names for the rows the tier serves (decision (b)), at hour resolution.
+
+What a float hour row holds, each field named from the matrix's
+"Sufficient statistic" column, with the fixed widths the cost formula of
+decision (g) uses:
+
+| Field | Width | Matrix rows it serves |
+|---|---|---|
+| sample count | 4 B | `count_over_time`, `present_over_time`, `absent_over_time`, and the count of `delta`, `increase`, `rate` |
+| the hour's own `min_over_time` fold | 8 B | `min_over_time` |
+| the hour's own `max_over_time` fold | 8 B | `max_over_time` |
+| first sample, timestamp and value | 16 B | `resets`, `changes`, `delta`, `increase`, `rate` |
+| last sample, timestamp and value | 16 B | `last_over_time`, `resets`, `changes`, `irate`, `idelta`, `delta`, `increase`, `rate` |
+| second-last sample, timestamp and value | 16 B | `irate`, `idelta` |
+| in-hour reset count (adjacent pairs with `b < a`) | 4 B | `resets`, and the witness for the `increase` and `rate` condition |
+| in-hour changes count (adjacent pairs with `b != a`, two NaNs equal) | 4 B | `changes` |
+| reset correction: the earlier value of each in-hour reset pair, summed in time order | 8 B | `increase`, `rate` |
+
+That is 84 B per row (4 + 8 + 8 + 16 + 16 + 16 + 4 + 4 + 8), so 2,016 B
+per series and day when all 24 hours hold samples (derived). A row carries
+no sum, compensated sum, moment or quantile state: the RAW ONLY rows are
+never answered from a rollup (decision (b)), so storing their statistics
+would add bytes and no answer.
+
+A native-histogram hour row holds, from the matrix's histogram table: the
+sample count; the schema family (exponential, or custom with one set of
+bounds, stored by value so bit-pattern equality can be tested); the
+hour's minimum scale; the first, last and second-last histogram with their
+timestamps; the in-hour reset count (`FloatHistogram::detect_reset`) and
+changes count (not `FloatHistogram::equals`); and the reset correction, the
+earlier histogram of each in-hour reset pair summed in time order. Its
+width depends on the bucket count of the stored histograms, which this
+ADR does not know for the baseline tenant (decision (g)).
+
+A row also records which sample kinds the series held in that hour. An
+hour in which one series holds both float and histogram samples is
+stored as "mixed" with no statistics, and is read raw (decision (b)).
+
+**Layout.** Two new object kinds under the existing
+`t/<tenant>/catalog/metrics/idx/` prefix, which the catalog sweep already
+lists (`sweep.rs` near 4229 to 4234 and 4446 to 4448):
+
+- A rollup part, suffix `.rday`, key `idx/<day>.<hash16>.rday`, content
+  addressed. A versioned envelope with a checksum per section, holding:
+  the label dictionary and the series metadata of the series it covers,
+  sorted by series id (canonical series identity, ADR-0005), so a selector
+  is matched inside the rollup and no raw segment is opened to resolve it;
+  a row index from series to the byte offset of its rows; and the rows,
+  24 hour slots per series behind a presence bitmap. A day is cut into
+  parts by series-id range under a byte ceiling, the L1 part shape
+  (`first_series_id`, `last_series_id`, `proto/ravel/commit.proto` near
+  108 to 109).
+- A rollup manifest, suffix `.rroot`, one per HEAD edition that names any
+  rollup, content addressed. For each day it lists the day, the source
+  coverage (below), the digest of that coverage, and for each part its key,
+  blake3, size, series-id range and the offsets of its dictionary and row
+  index, so a reader issues ranged GETs without a footer read.
+- `SnapshotHead` field 14, a `SnapshotRollupRef` (manifest key, blake3,
+  size). Absent means no rollup, and a reader reads raw. Because HEAD
+  carries a new field, a HEAD that carries it is version 3 ("Format rule
+  answers").
+
+**Source coverage, and how a day finds its parts.** Rollups are per event
+day while parts are per ingest hour. A day's rollup binds to the exact set
+of snapshot entries, of every shard, whose event-time bounds
+(`SnapshotEntry.min_event_ts_ns` and `max_event_ts_ns`,
+`proto/ravel/catalog.proto` near 37 to 38) intersect `D`, each identified
+by its content hash (`SnapshotEntry.content_hash`, field 7, near 35), with
+the entries of retired hours (`SnapshotPartRef.retired_hours`, near 177 to
+185) left out as resolve leaves them out. The manifest stores that sorted
+list and its blake3. The builder finds the entries through those bounds,
+searching only ingest hours from `start(D) - max_future_skew` to
+`end(D) + max_ingest_lag`, where the admission bounds can have put a sample
+of `D` (`docs/consistency-model.md` near 513 to 520): at most 27 ingest
+hours per shard at the 2 h default (derived in the baseline table), and
+about 1,105 on the bench's 45 d (derived: 45 x 24 + 24 + 1). The reader
+recomputes the same list from the snapshot it resolved for the statement
+and uses the day only when the two are equal. A late commit, a compaction,
+an erasure rewrite, a retention tombstone or a retired hour each changes
+the list, so each makes the rollup unusable for that day without any
+other check; this is the "source coverage in metadata" #118 comment
+5433209737 asks for, and the "resolution" it asks for is fixed at one hour
+by the format.
+
+Why entries and not parts: a series' samples for one event hour can sit in
+several entries (several ingest hours, or an L1 part beside a late L0
+record, ADR-4561 R6), and the evaluator merges them, dedups equal
+timestamps and only then drops staleness markers (ADR-0103's amendment,
+`docs/adrs/0103-order-insensitive-aggregation-pushdown.md` near 415 to
+430). Per-entry or per-part statistics of the same hour cannot be combined
+exactly: a sample count double-counts a duplicate, and `changes`, `resets`
+and `irate` need the adjacent pairs of the merged stream. So a row is
+computed from the merged stream of every source of its hour, and the
+rollup binds to all of them at once.
+
+**Options weighed.**
+
+- Resolution. (i) Per-hour statistics in one object per event day (chosen):
+  keeps the matrix's hour proof as it is, lets a window use any whole hour
+  and read only its partial edge hours raw, and keeps the rate condition at
+  one reset per hour. (ii) Per-day statistics: about 24 times fewer rows,
+  but the matrix proves no day segment, so the matrix test would first
+  need day segments as its own task; under it the `increase`, `rate` and
+  histogram-rate condition becomes at most one reset per day, which a
+  restarted process breaks more often; and a window can use only whole
+  days, so a one-day window not aligned to midnight reads all of itself
+  raw. (iii) One object per event hour: the same rows in 24 times as many
+  objects, so 24 times the GETs per day read. (i) wins on proof and
+  coverage at a storage cost decision (g) states.
+- Placement. A1, the chosen catalog-side manifest above. A2, a rollup bound
+  to one snapshot part's blake3, the ADR-0913 `.magg` shape (ADR-0913
+  section 2a, `docs/adrs/0913-declared-exact-materialisation.md` near 217
+  to 247), referenced from `SnapshotPartRef` field 10: it inherits a proven
+  lifecycle, but a part covers a range of ingest hours (ADR-0063) and a
+  day's sources span up to 27 of them across part boundaries, and per-part
+  statistics of one hour do not combine (above). A3, data-side objects
+  under a new key prefix (for example `t/<tenant>/m/r/<day>/`): no listing
+  reaches it today, so the resolver needs a new LIST per query and the
+  sweep a new deletion path; retention and erasure are per ingest hour and
+  the day key fits neither (ADR-0593 decision 4 hit the same wall for
+  cross-hour records); and it needs a new versioned binary layout and key
+  prefix. A4, a record reusing `CompactionRecord` (for example `level = 3`)
+  in the hourly namespace: version 2 is taken, so it needs version 3 or a
+  flag, and an event-day object has no single ingest hour to live under.
+  A1 wins because it is derived data like `.cstat` and `.kidx`, is
+  protected and swept by the mechanism that already protects and sweeps
+  them, and costs one HEAD field and two object kinds.
+
+**Owner question.** Question 4 (per-hour or per-day) if the evidence of
+decision (g) does not settle it. The recommendation is per-hour.
 
 ### (b) Eligibility
 
