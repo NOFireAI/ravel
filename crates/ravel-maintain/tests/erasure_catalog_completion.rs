@@ -1237,7 +1237,10 @@ async fn done_does_not_wait_for_the_sweep() {
         defaults.max_query_duration_ns > 0,
         "the pinned window is on"
     );
-    for lease in [&NoLeases as &dyn LeaseCheck, &hold] {
+    for (what, lease) in [
+        ("no hold", &NoLeases as &dyn LeaseCheck),
+        ("a hold on the chain's l0/ prefix", &hold),
+    ] {
         let store = CountingStore::new(mem.clone());
         let out = bucket_erasure_completion(
             &store,
@@ -1249,7 +1252,7 @@ async fn done_does_not_wait_for_the_sweep() {
         )
         .await
         .expect("completion");
-        assert_clear(&out, "right after the refold");
+        assert_clear(&out, &format!("right after the refold, {what}"));
         assert_eq!(store.lists_matching("maint/unn").len(), 0);
         assert_eq!(store.gets_matching("maint/unn").len(), 0);
         assert_eq!(store.gets_matching(".cstat").len(), 0, "no .cstat read");
