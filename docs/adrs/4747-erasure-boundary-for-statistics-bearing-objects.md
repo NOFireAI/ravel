@@ -1310,27 +1310,50 @@ implementations before it lands.
 
 ## Task decomposition
 
-Every task starts only after the owner approves this ADR, and each task
-whose decision rests on an owner question starts only under the answer it
-names. Each is one crate or a small disjoint file set. Gate tiers and disk
-floors follow `.claude/skills/fleet-task-spec/SKILL.md` ("Every spec also
-declares its gate tier"): script-only is 10 GB; executor is 40 GB with no
-lane run and 60 GB with one or more, read from `scripts/gates.sh --tier
-executor -p <crate> --dry-run` at `d14905d`. Every crate named below runs
-at least one lane in that dry run, so every executor task is 60 GB.
+Settled by the delegated review on #4747 (comment 7297723050), given the
+decisions above; the order inside each crate follows the epic ledger on
+#4749. Each task is one crate or a small file set. Gate tiers and disk
+floors follow `.claude/skills/fleet-task-spec/SKILL.md` (near 778, "Every
+spec also declares its gate tier and disk floor"): script-only is 10 GB;
+executor is 40 GB with no lane run and 60 GB with one or more, read from
+`scripts/gates.sh --tier executor -p <crate> --dry-run` in this tree.
+Every crate named below runs at least one lane in that dry run, so every
+executor task is 60 GB. The dry runs, all exit 0:
 
-| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` | Dry-run lane commands |
-|---|---|---|---|---|---|---|
-| D1, ADR-0064 changes | `docs/adrs/0064-selective-subject-erasure.md` | the ADR-0064 lines of "Changes to ADR-0064 and ADR-4628 on approval", one section per change, each with its marker | approval | script-only | 10 | none, no cargo |
-| D2, ADR-4628 changes | `docs/adrs/4628-write-time-column-statistics.md` | the ADR-4628 lines, one section per change, serialized after any other pending ADR-4628 change | D1 and the other pending ADR-4628 work | script-only | 10 | none, no cargo |
-| T1, completion catalog check | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | check 2 of decision (a) in `bucket_erasure_completion`, returning the blocked hours; the held count in `CatalogSweepOutcome`; the (a) entry and part-key tests, (c) and (e) | approval, question 2 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
-| T2, refold route and documents | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/deletion-and-gc.md`, `docs/consistency-model.md`, `docs/object-store-contract.md` | send T1's hours to the `RefoldQueue`, the no-route counter, the (a) server test; the normative wording of decisions (a), (b), (c) and (e) | T1, and the separate #4716 documentation task merged | executor | 60 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
-| T3, operator surface | `services/ravel-cli` (`catalog.rs` for the flag, `erase.rs` for `erase status`, using `LegalHoldCheck` as `hold.rs` does) | a refold-hours flag on `catalog fold`; the paused physical-stage line in `erase status`, derived by the CLI from a LIST of the catalog keys, HEAD and the active holds (decision (c)) | T1 | executor | 60 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
-| T4, `BOOL` zero count | `crates/ravel-ingest` (`log_declared_stats.rs`), `crates/ravel-maintain` (`rlog.rs`), `docs/ingest.md`, the stamp passage of `docs/catalog-and-mvcc.md`, a changelog fragment | stop writing field 8 for `BOOL`; the (d) producer test. The `BOOL` arm of `stamp_equal_count` in ravel-sql is left unchanged: no statement reaches it, and an absent count falls through to its min and max path, as on a stamp written before v0.37.0 | approval, question 1 option 2 | executor (`-p ravel-ingest -p ravel-maintain`) | 60 | 5: `stage-timing` clippy, two invariants clippy runs, the standalone ravel-ingest clippy, and one nextest run with `stage-timing` and invariants |
-| T5, `.kidx` HEAD bounds | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, tests), the leaf passage of `docs/catalog-and-mvcc.md` | the (b) characterization test first; the between-keys cut only if the owner wants Residuals item 1 narrowed | approval; the cut under question 3 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
-| T6, fold-side switch | `crates/ravel-catalog` (`fold.rs`, `column_stats_build.rs`, `config.rs`, tests) | only under the other answer to question 5: the `CatalogConfig` switch, bypassing the content-hash baseline for affected columns, and the (d) test in its other form | approval, question 5 other answer | executor | 60 | 3, as T5 |
+| Crate | Cargo commands | Lane runs |
+|---|---|---|
+| ravel-ingest | 8 | 4: `stage-timing` clippy, two invariants clippy runs, one nextest run with `stage-timing` and invariants |
+| ravel-catalog | 7 | 3: two invariants clippy runs, the invariants nextest run |
+| ravel-maintain | 7 | 3: two invariants clippy runs, the invariants nextest run |
+| ravel-server | 12 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
+| ravel-cli | 6 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
 
-The `.cstat` documentation wording of #4716 items 2 and 3 is not here: a
-separate task is editing it now, and T2 waits for it.
+Can start before approval. None of these prejudges an open owner question.
+
+| Task | Files | Work | Notes | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| S1 | `docs/guides/operations/configuration.md`, `docs/guides/ingest.md`, `docs/deletion-and-gc.md`, next release notes | the four #4716 leftovers | before S2; they share files | script-only | 10 |
+| S2 | `docs/object-store-contract.md`, `docs/deletion-and-gc.md`, `docs/consistency-model.md`, the three operator guides, next release notes | #4754 item 1: the HEAD exposure and the `R` rule for HEAD (decision (f)) | after S1 | script-only | 10 |
+| S3 | `docs/adrs/0064-selective-subject-erasure.md` | ADR-0064 change A | after S2 | script-only | 10 |
+| S4 | `crates/ravel-catalog` tests only | the (f) pin that an inner HEAD bound is an indexed key (`I64` and `Id16`); a pin that a refold of a rewritten hour leaves no pair, no `.cstat` segment and no stamp of the superseded entry; the pin that the opt-out does not reach `.cstat` | check it against the in-flight #4146 task first. ravel-catalog cannot depend on ravel-maintain, so the refold pin builds its rewrite record by hand. The metrics case is already pinned end to end (`services/ravel-server/src/erasure_e2e.rs` near 1921 to 1935) | executor (`-p ravel-catalog`) | 60 |
+| S5 | `crates/ravel-maintain` tests only | the logs held-input sweep test (E3 on the epic ledger) | after #3829, same crate | executor (`-p ravel-maintain`) | 60 |
+| S6 | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/consistency-model.md` | #1375: the pending-request deadline alarm the documents already promise | queue behind the ravel-server tasks on the ledger; lands before or with W2 | executor (`-p ravel-server`) | 60 |
+| S7 | `docs/adrs/4628-write-time-column-statistics.md`, `crates/ravel-ingest` (`log_declared_stats.rs`, tests), `docs/ingest.md`, a changelog fragment | decision (d): the ADR-4628 `BOOL` amendment and the ingest half | repeat the text search of the tests in ravel-catalog, ravel-sql, ravel-cli and ravel-server for a `BOOL` zero count; a test that reads one from the real writers makes the task cross-crate | executor (`-p ravel-ingest`) | 60 |
+| S8 | `crates/ravel-maintain` (`rlog.rs`, tests), the stamp passage of `docs/catalog-and-mvcc.md` | decision (d): the compactor half | after #3829 and S5; same release as S7 | executor (`-p ravel-maintain`) | 60 |
+| S9 | `services/ravel-cli` (`catalog.rs`) | a refold-hours flag on `catalog fold`, under #1920; it refuses or says so when it re-listed fewer hours than asked, and a fold that does not advance re-lists none | useful today for an out-of-window erasure with no route | executor (`-p ravel-cli`) | 60 |
+
+Must wait for the owner's approval of this ADR.
+
+| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| W1 | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | the completion check with the shared HEAD cache (decision (a)); the held count in the catalog sweep's outcome (decision (c)) | approval, S5, S8 | executor (`-p ravel-maintain`) | 60 |
+| W2 | `services/ravel-server` (`maintain.rs`, `metrics.rs`, the `config.rs` help text), the three normative documents | pass the cache down, send blocked hours to the refold queue, the no-route counter, the wording of decisions (a), (c) and (e), the `--disable-fold` text | W1, S6 | executor (`-p ravel-server`) | 60 |
+| W3 | `services/ravel-cli` (`erase.rs`) | the tenant-and-signal hold notice in `erase status` (decision (c)) | W1 | executor (`-p ravel-cli`) | 60 |
+| W4 | `docs/adrs/0064-selective-subject-erasure.md`, then `docs/adrs/4628-write-time-column-statistics.md` | ADR-0064 change B, then the ADR-4628 amendment on approval | approval; one at a time | script-only | 10 |
+| W5 | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, `fold/series_index.rs`), the leaf passage of `docs/catalog-and-mvcc.md` | the slice cut of decision (g) | approval of the corrected rule, S4 | executor (`-p ravel-catalog`) | 60 |
+| W6 | `crates/ravel-catalog` (`fold.rs`) | the targeted pass on a fold that does not advance, when hours are queued | only if the owner takes it for owner question 1 | executor (`-p ravel-catalog`) | 60 |
+
+Not planned: the fold-side `.cstat` switch (the draft's T6). It needs the
+fact of owner question 3 and its own issue with the fold cost measured.
 
 Refs: #4747, #4749, #1848, #4716, #4729, #1920, #4561, #4628
