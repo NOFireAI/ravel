@@ -249,7 +249,7 @@ noncurrent-version expiry and `R` a locked version's retain-until, as in
 | Compaction record part stamp | `CompactionPart.declared_column_stats = 12` (`proto/ravel/commit.proto` near 125), same message and fields. `RewriteRecord.parts = 8` (near 325) carries `CompactionPart` too, built with an empty stamp at every construction site read (metrics in `crates/ravel-maintain/src/erasure_rewrite.rs` near 1583 to 1601; spans in `crates/ravel-maintain/src/rspan_codec.rs` near 1038 to 1044; logs through an empty declared set, `erasure_rewrite.rs` near 1746 and `crates/ravel-maintain/src/rlog.rs` near 8345 to 8374) and forced empty by the fold and the resolver (ADR-0873, as `docs/adrs/4628-write-time-column-statistics.md` near 113 to 117 states), so a rewrite record is not a carrier | As the commit record | As the commit record, over the part's rows | Compactor, migrate and force 2: `build_stamps` (`crates/ravel-maintain/src/rlog.rs` near 6694), which calls `with_aggregates` (near 6743) only when the schema emits them (near 6727); `CompactorConfig::emit_declared_stat_aggregates` (`crates/ravel-maintain/src/config.rs` near 2663) | Swept last in its chain, after its inputs (`docs/object-store-contract.md` near 1760 to 1764); same bound as the commit record | As the commit record |
 | Snapshot entry stamp in a `.csnap` part | `SnapshotEntry.declared_column_stats = 15` (`proto/ravel/catalog.proto` near 61), each the mirror `DeclaredColumnMinMax` (near 89) with the same fields 1 to 8 (near 95 to 109) | As the commit record | As the commit record; the fold copies each stamp entry that passes the validity check against the source record's row count, unchanged (`proto/ravel/catalog.proto` near 43 to 50 and 85) | The catalog fold, from field 20 or field 12 | Named by HEAD until `T_f`, then deleted by the catalog sweep at `max(T_f, T_w + 25 h 5 min) + S` (`sweep_unreferenced_catalog_objects`, `crates/ravel-maintain/src/sweep.rs` near 4134 to 4190), plus `E_v` | Locked on `t/*/catalog/*/*`: `max(max(T_f, T_w + protection_horizon) + S + E_v, R)` (`docs/object-store-contract.md` near 1861). A HEAD-only lock does not reach it |
 | `.cstat` `ColumnStat` | `.cstat` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.cstat` (`crates/ravel-catalog/src/fold.rs` near 682 to 695), named by `SnapshotPartRef.column_stats = 7` (`proto/ravel/catalog.proto` near 165). Body: `ColumnStatsSegment.columns = 6` (near 293), each a `ColumnStat` (near 260): `non_null_count = 3`, `null_count = 4`, `min = 5`, `max = 6` as `ColumnValue` (near 239: `i64 = 1`, `b = 2`, `str_utf8 = 3`, `bytes_val = 4`), `dictionary_present = 7`, `dictionary = 8` of `DictEntry` (near 248: `value = 1`, `count = 2`), `sum = 9` | min, max, every dictionary value with its count, sum (`I64`) | A dictionary less a scan of the kept rows names each erased value and how many rows held it, with no arithmetic (#4716 comment 7240584069). A `BOOL` dictionary holds at most two entries, so it states the `false` count. min, max and sum as for the stamp. For `STR` and `BYTES` the value is verbatim | The fold only. `fold_value` (`crates/ravel-catalog/src/column_stats_build.rs` near 117) keeps min, max and a dictionary for all four types (`TallyState`, near 141); `I64` also keeps an `i128` sum, emitted when it fits `i64` (near 280 to 295). The dictionary is dropped past `DEFAULT_MAX_COLUMN_DICTIONARY_ENTRIES = 10_000` (`crates/ravel-catalog/src/snapshot_format/mod.rs` near 178) or by the ADR-1413 byte-ceiling degradation, largest first (`fold.rs` near 6088 to 6110); min, max, counts and sum are never dropped. No setting reaches it: a grep of `crates/ravel-catalog` for `emit_declared_stat_aggregates` finds nothing | As the `.csnap` part | As the `.csnap` part |
-| `.kidx` leaf | `.kidx` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.kidx` (`crates/ravel-catalog/src/fold.rs` near 1836 to 1849), named by `SnapshotPartRef.key_index = 8` (`proto/ravel/catalog.proto` near 173). `KeyIndexLeafHeader` (near 321) `key8_lo = 7`, `key8_hi = 8`, and the body's `key8` entries. HEAD copies the bounds into `SnapshotKeyIndexLeafRef` `key8_lo = 6`, `key8_hi = 7` (near 309 to 310; `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 749 to 757) | Every indexed `key8`: an `I64` value as its sign-flipped big-endian bytes (`key8_i64`, `crates/ravel-codec/src/key_idx.rs` near 105), a `STR` or `BYTES` value as the first 8 bytes of its blake3 (`key8_str` near 110, `key8_bytes`), an `Id16` trace id as its own first 8 bytes, unhashed (`key8_id16` near 98). Each inner slice bound | A `key8` present before the rewrite and absent from the kept rows is an erased row's key: reversible for `I64`, the trace id's first half for `Id16`, a check of a guessed value for `STR`. An inner slice bound is an indexed `key8`: `split_sorted` cuts at the next slice's first key (`kidx.rs` near 842 to 849), and a pass ends at the key it gave up, which "becomes the exclusive end of the pass's range" (`FieldBuild::cut`, `fold.rs` near 3596 to 3612), so the next slice's `key8_lo` is that key and the previous `key8_hi` is the key less one | The fold, for logs (declared key-index columns, and `trace_id` when `index_trace_id` is set, `fold.rs` near 1855 to 1915), spans (`trace_id`, always) and metrics (`label_value`, a hash, and the ADR-4146 series fields below); `ravel-cli catalog fold --rebuild-key-index` writes the same leaves through the fold's build (`crates/ravel-catalog/src/key_index_rebuild.rs`) | As the `.csnap` part. Inner bounds also sit in every HEAD version, which a versioned bucket keeps `E_v` after the next fold replaces it | As the `.csnap` part for the leaf. A HEAD-only lock keeps every HEAD version, and its inner bounds, until `R` |
+| `.kidx` leaf | `.kidx` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.kidx` (`crates/ravel-catalog/src/fold.rs` near 1836 to 1849), named by `SnapshotPartRef.key_index = 8` (`proto/ravel/catalog.proto` near 173). `KeyIndexLeafHeader` (near 321) `key8_lo = 7`, `key8_hi = 8`, and the body's `key8` entries. HEAD copies the bounds into `SnapshotKeyIndexLeafRef` `key8_lo = 6`, `key8_hi = 7` (near 309 to 310; `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 749 to 757) | Every indexed `key8`: an `I64` value as its sign-flipped big-endian bytes (`key8_i64`, `crates/ravel-codec/src/key_idx.rs` near 105), a `STR` or `BYTES` value as the first 8 bytes of its blake3 (`key8_str` near 110, `key8_bytes`), an `Id16` trace id as its own first 8 bytes, unhashed (`key8_id16` near 98). Each inner slice bound | A `key8` present before the rewrite and absent from the kept rows is an erased row's key: reversible for `I64`, the trace id's first half for `Id16`, a check of a guessed value for `STR`. An inner lower bound is an indexed `key8` and an inner upper bound that key less one: `split_sorted` cuts at the next slice's first key (`kidx.rs` near 842 to 849), and a pass ends at the key it gave up, which "becomes the exclusive end of the pass's range" (`FieldBuild::cut`, `fold.rs` near 3596 to 3612), so the next slice's `key8_lo` is that key and the previous `key8_hi` is the key less one | The fold, for logs (declared key-index columns, and `trace_id` when `index_trace_id` is set, `fold.rs` near 1855 to 1915), spans (`trace_id`, always) and metrics (`label_value`, a hash, and the ADR-4146 series fields below); `ravel-cli catalog fold --rebuild-key-index` writes the same leaves through the fold's build (`crates/ravel-catalog/src/key_index_rebuild.rs`) | As the `.csnap` part. Inner bounds also sit in every HEAD version, which a versioned bucket keeps `E_v` after the next fold replaces it | As the `.csnap` part for the leaf. A HEAD-only lock keeps every HEAD version, and its inner bounds, until `R` |
 
 Class closure. A grep of `proto/` for a field of type `ColumnValue` or
 `DeclaredColumnStatValue` finds `DictEntry.value` and `ColumnStat.min` and
@@ -331,7 +331,7 @@ revision.
 (`retention_sweep_bucket_with_reach` and `maintain_bucket_with_reach`,
 `crates/ravel-maintain/src/retention.rs` near 301 and 516), that takes the
 pass's `SnapshotReachability`. That cache reads HEAD at most once for a
-pass and each covering part at most once, and its own comment calls a HEAD
+pass and each part it names at most once, and its own comment calls a HEAD
 GET per candidate "an S3-request-cost regression"
 (`crates/ravel-maintain/src/reachability.rs` near 175 to 199).
 `run_erasure_pass` builds one per tenant and signal and passes it down; the
@@ -351,12 +351,19 @@ blocked hour (`crates/ravel-maintain/src/sweep.rs` near 1852 to 1856), and
 the request ids applied on a held chain are its `held_request_ids` (near
 1185 to 1189). A request is blocked only by a chain that one of its own
 rewrites applied, so a late compaction that touched no row of the subject
-does not block it, and `.done` and the `.dreq` release ask the same
+does not block it. A chain the check cannot walk to its end, because a
+generation's record is missing or unreadable, names no request id, so the
+check also blocks every pending request of the tenant and signal while it
+finds such a chain, as the `.dreq` release does: it holds every request
+while any truncated bucket exists (`sweep.rs` near 1190 to 1194 and
+4621). With that fallback `.done` and the `.dreq` release ask the same
 question. The gate has the three answers this rule needs: `Clear`;
 `Blocked(Named)`, which blocks the request and queues the hour; and
 `Blocked(Unreadable)`, which blocks it fail-closed (`SnapshotBlock` near
 82 to 99, `SnapshotGate` near 108 to 114). An hour above HEAD's watermark
-has no HEAD entry and is judged by the served-set check alone. A HEAD
+has no covering part, so no HEAD entry names its inputs; the gate still
+reads every part HEAD names to prove the skip, and an unreadable part
+blocks the request fail-closed (`reachability.rs` near 848 to 860). A HEAD
 read that fails is an error for the bucket, which defers every request
 that tick as a failed served-set check does today
 (`services/ravel-server/src/maintain.rs` near 3899 to 3916); it is not read
@@ -365,10 +372,13 @@ catalog object, and the catalog sweep keeps every catalog object while
 HEAD is absent (`sweep.rs` near 4156 to 4176).
 
 **Request budget, predicted, not measured.** At most one HEAD GET per
-tenant and signal per tick, each covering `.csnap` part read at most once,
-no LIST of `maint/unn/` and no write, and zero requests when no bucket
-reaches the check. A build with the invariant evidence on calls the
-completion function a second time per bucket (`maintain.rs` near 4181 and
+tenant and signal per tick, and at most one GET of each `.csnap` part
+HEAD names, no LIST of `maint/unn/` and no write, and zero requests when
+no bucket reaches the check. The part figure is HEAD's part count, not the
+covering parts: before it answers `Clear`, `object_gate` reads every part
+the hour filter skipped (`clear_or_block_on_skipped`, `reachability.rs`
+near 848 to 860), and the cache keeps each part to one GET per pass. A
+build with the invariant evidence on calls the completion function a second time per bucket (`maintain.rs` near 4181 and
 4353); that call shares the pass's cache, or the figure for such a build
 is two HEAD GETs.
 
@@ -491,10 +501,11 @@ general advice.
 
 A HEAD-only lock is not value-free. HEAD holds a copy of every `.kidx`
 slice bound (`SnapshotPartRef.key_index = 8`, `proto/ravel/catalog.proto`
-near 173), and every inner bound is an indexed `key8` (Value inventory,
-`.kidx` row). So every locked HEAD version keeps, until `R`, the `key8` at
-each inner slice boundary of every part's every key-index field: a value
-verbatim for an `I64` field, the first 8 bytes of a trace id for `trace_id`
+near 173), and every inner lower bound is an indexed `key8` and every
+inner upper bound is one less than the next slice's first key (Value
+inventory, `.kidx` row). So every locked HEAD version keeps, until `R`,
+the `key8` at each inner slice boundary of every part's every key-index
+field: a value verbatim for an `I64` field, the first 8 bytes of a trace id for `trace_id`
 (every spans tenant, and a logs tenant with `index_trace_id`), a hash
 prefix for a `STR` or `BYTES` field or a metrics label. Those keys are
 covered: ADR-4628 question 6a covers "every label and attribute value of
@@ -740,9 +751,11 @@ The sentences to correct, at this tree's lines:
 What the new text states:
 
 - What a bound holds, per key type (`crates/ravel-codec/src/key_idx.rs`
-  near 69 to 115). For an `I64` field an inner bound is the `key8` of a
-  stored value, which is the value itself in order. For an `Id16` field
-  (`trace_id`) it is the first 8 bytes of a stored id. For a `Str` or
+  near 69 to 115). An inner lower bound is the `key8` of a stored value,
+  and the upper bound of the slice before it is that `key8` less one, so
+  both disclose the same stored key. For an `I64` field that key is the
+  value itself in order. For an `Id16` field (`trace_id`) it is the first
+  8 bytes of a stored id. For a `Str` or
   `Bytes` field it is the first 8 bytes of the unkeyed blake3 of a stored
   value, which does not hold the value but lets anyone who can guess it
   confirm the guess.
@@ -951,8 +964,8 @@ considered, option 9).
   hour with a refold route is about when today's code releases it; for an
   hour with no route, neither rule releases it until the hour is refolded.
 - The completion pass reads HEAD once per tenant and signal per tick
-  through the pass's reachability cache, and each covering `.csnap` part at
-  most once, with no LIST of `maint/unn/` and no write; zero requests when
+  through the pass's reachability cache, and each `.csnap` part HEAD names
+  at most once, with no LIST of `maint/unn/` and no write; zero requests when
   no bucket reaches the check (decision (a), predicted, not measured). Any
   HEAD GET count above one per tenant and signal per tick is a defect. A
   build with the invariant evidence on shares the pass's cache, or its
@@ -974,8 +987,9 @@ considered, option 9).
 
 ## Residuals
 
-1. **HEAD carries `.kidx` slice bounds.** Every inner bound is an indexed
-   `key8` (Value inventory), and HEAD copies the bounds. A part's field gets
+1. **HEAD carries `.kidx` slice bounds.** Every inner lower bound is an
+   indexed `key8` and every inner upper bound that key less one (Value
+   inventory), and HEAD copies the bounds. A part's field gets
    more than one slice when it holds more pairs than its share of
    `DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS = 8_000_000`
    (`crates/ravel-catalog/src/config.rs` near 404), split evenly over the
@@ -1117,8 +1131,9 @@ owner question. One amendment naming three sections:
 - Decision 6, the section whose heading begins "6. Interaction with
   ADR-0055", at the deny-delete bullet (near 622 to 632).
 
-Its text: HEAD holds a copy of each `.kidx` slice bound, and each inner
-bound is an indexed `key8`. HEAD is delete-denied. No erasure step and no
+Its text: HEAD holds a copy of each `.kidx` slice bound; each inner lower
+bound is an indexed `key8`, and each inner upper bound is that key less
+one. HEAD is delete-denied. No erasure step and no
 sweep deletes it. The current HEAD loses a part's bounds when a fold
 re-encodes that part. A replaced HEAD version stays `E_v` on a versioned
 bucket, or until `R` if locked.
@@ -1301,10 +1316,10 @@ implementations before it lands.
 | (a) | `an_out_of_window_rewrite_completes_only_after_head_is_reissued`: fold an hour, rewrite it with the watermark 30 h past it, run completion: the request is blocked and the hour is returned for refold; after `fold_with_refold_request` on that hour the next run completes it; with a `FaultStore` failing the HEAD GET the call returns `Err` and the fault counter reads exactly 1 | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | Completion from the served set alone, today's code: `.done` while HEAD names the pre-rewrite part | A check that HEAD was replaced after the rewrite record was created, which a fold of a newer hour satisfies while the old part is still named for the rewritten hour |
 | (a) | `the_catalog_check_reads_entries_not_part_keys`: a part covering two hours, one rewritten; a fold re-encodes the part because the other hour changed, without re-listing the rewritten one, so the new part key still holds the superseded entry; completion stays blocked | same file | A check that the part key changed, which passes when a re-encoded part still holds the superseded entry | A check limited to hours inside `fold_reconcile_window_hours`, which never looks at a 30 h-old hour |
 | (a) | `erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route`: with a `RefoldQueue` the blocked hour is queued and no `.done` is written that tick; with `None` no `.done` is written and the no-route counter reads exactly 1; with a `FaultStore` failing the HEAD GET no `.done` is written that tick | test module of `services/ravel-server/src/maintain.rs` | With no queue, "nothing to send" read as "nothing to wait for", so `.done` is written | Sending an hour once and remembering it, so a queue entry lost to eviction or a restart is never sent again (the test evicts it and asserts the next tick re-sends) |
-| (a) | `the_completion_pass_reads_head_once_per_tenant_and_signal`: one request over 3 hours and 2 shards, over a counting store: exactly one HEAD GET for the tenant and signal in the tick, each covering `.csnap` part read at most once, no LIST of `maint/unn/` and no write by the check; a second tick on which no bucket reaches the check issues zero catalog requests; a capture build with the invariant evidence on also reads HEAD exactly once. More than one HEAD GET fails the test | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | The check placed inside `bucket_erasure_completion` with its own HEAD read, so the pass reads HEAD once per in-scope bucket (6 GETs here) | The check built on `marker_gate`, which LISTs `maint/unn/` |
+| (a) | `the_completion_pass_reads_head_once_per_tenant_and_signal`: one request over 3 hours and 2 shards, over a counting store: exactly one HEAD GET for the tenant and signal in the tick, one GET of each `.csnap` part HEAD names and no more (the covering parts and, on a clear answer, the parts the hour filter skipped), no LIST of `maint/unn/` and no write by the check; a second tick on which no bucket reaches the check issues zero catalog requests; a capture build with the invariant evidence on also reads HEAD exactly once. More than one HEAD GET fails the test | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | The check placed inside `bucket_erasure_completion` with its own HEAD read, so the pass reads HEAD once per in-scope bucket (6 GETs here) | The check built on `marker_gate`, which LISTs `maint/unn/` |
 | (a) | `a_late_compaction_that_touched_no_subject_row_does_not_block`: an hour with two chains; the request's rewrite supersedes an input on one chain, and a late compaction on the other chain, which touched no subject row, supersedes an input HEAD still names; completion is not blocked by the second chain and is blocked by the first until the refold | same file | A bucket-wide test that blocks on any superseded input HEAD still names, so routine compaction holds `.done` | A test that ignores the request id, so another request's rewrite in the same hour blocks this one |
 | (f) | `head_key_index_bounds_hold_indexed_keys` (task S4, characterization now): fold an `I64` and an `Id16` key-index field under a pair budget small enough for two slices; the second slice's `key8_lo` in HEAD equals the `key8` of a stored value for each | `crates/ravel-catalog/tests/kidx_head_bounds.rs` (new) | A document sentence saying HEAD holds no value, which this pin contradicts | A pin on `split_sorted` alone, which misses the pass end `FieldBuild::cut` writes (`fold.rs` near 3611) |
-| (g) | `head_key_index_bounds_fall_between_keys` (task W5, replaces the (f) pin's `Id16` case): with neighbouring keys 3 or more apart, every inner bound in HEAD is the value with the most trailing zero bits in `k_lo + 2` through `k_hi - 1`, asserted exactly; for a dense `I64` column with no gap of 3 or more inside the budget, the cut is at the key, as the residual states; the leaves are the same carried, from scratch and after a restart | same file | A cut fixed in `split_sorted` only, while the pass end of `FieldBuild::cut` still puts an indexed key in a bound | A midpoint cut, from which twice the cut less the kept key gives the erased neighbour back |
+| (g) | `head_key_index_bounds_fall_between_keys` (task W5, replaces the (f) pin's `Id16` case): with neighbouring keys 3 or more apart, every cut in HEAD (each inner `key8_lo`, with the `key8_hi` below it one less) is the value with the most trailing zero bits in `k_lo + 2` through `k_hi - 1`, asserted exactly; for a dense `I64` column with no gap of 3 or more inside the budget, the cut is at the key, as the residual states; the leaves are the same carried, from scratch and after a restart | same file | A cut fixed in `split_sorted` only, while the pass end of `FieldBuild::cut` still puts an indexed key in a bound | A midpoint cut, from which twice the cut less the kept key gives the erased neighbour back |
 | (c) | `a_catalog_hold_keeps_stale_objects_and_does_not_defer_done`: a hold on `t/<tenant>/catalog/`, a rewrite and its refold, then two more folds of routine ingest; `.done` is written; the catalog sweep past the horizon deletes nothing under the hold and reports a held count equal to the number of unnamed `snap/` and `idx/` objects the test LISTs, including those routine folding left; `erase status` shows the tenant-and-signal notice with that count; after the hold clears the next sweep deletes all of them and the notice is absent | `crates/ravel-maintain/tests/legal_hold_catalog.rs` (new) | A count of the erased part's three objects only, which misses what routine folding left under the hold | `bucket_is_held` widened to catalog keys, so a catalog-only hold pauses the rewrite and keeps the `.dreq` and the scan penalty |
 | (d) | `no_producer_writes_a_bool_zero_count` (tasks S7 and S8, one test per crate): the row path, the columnar path and the compactor write no field 8 for a `BOOL` column with the switch unset, and still write it for `I64` | `crates/ravel-ingest/tests/declared_column_stamps.rs` and `crates/ravel-maintain/tests/rlog_declared_stamps.rs` | Clearing field 8 in `build_one` of ravel-ingest while `with_aggregates` in `rlog.rs` still writes it | Clearing the zero count for both types, which turns `COUNT(*) WHERE col <> 0` on `I64` into a scan (the test asserts the `I64` figure) |
 | (d) | `the_opt_out_does_not_reach_cstat` (task S4): with the switch set on ingest and the compactor, a folded `.cstat` still holds the `I64` sum and the `I64` and `BOOL` dictionaries, so the documents' sentence is pinned | `crates/ravel-catalog/tests/declared_stats_carriage.rs` | A fold that reads the opt-out from an absent stamp sum and drops the `.cstat` sum too (the test asserts the sum) | A fold that takes the `BOOL` false count from the stamp's field 8 instead of tallying it (the test asserts the dictionary's false count with field 8 absent) |
