@@ -41,8 +41,9 @@ pub(crate) const TRAILER_LEN: u64 = 8;
 /// the footer is read. parquet 58.4.0's writer puts about 65 bytes per
 /// column chunk in a footer without statistics and 120 to 230 with page
 /// statistics (measured on Int64 columns, whose path the footer repeats per
-/// chunk; re-measured on 59.3.0: unchanged, 64 to 66 and 124 to 127 with a
-/// 2- or 3-byte name, 225 to 236 with page statistics at a 104-byte name), so
+/// chunk; re-measured on 59.3: unchanged, 64 to 66 and 124 to 127 with a
+/// 2- or 3-byte name, 225 to 236 with page statistics at a 104-byte name;
+/// 59.3.3 writes footers of the same length for the same columns), so
 /// 64 MiB holds about 300,000 column chunks with statistics:
 /// 1,000 columns in 300 row groups, or 10,000 columns in 30. At a writer's
 /// default row group of a million rows, that is hundreds of millions of
@@ -1047,7 +1048,7 @@ mod tests {
     ///
     /// The header (the filter's algorithm, hash, compression and bitset
     /// size) is the Thrift-compact encoding of four i32 fields, each 1 to 5
-    /// bytes, so at most 20 bytes total; parquet-59.3.0's own internal test
+    /// bytes, so at most 20 bytes total; parquet-59.3.3's own internal test
     /// `bloom_filter::mod::test_bloom_filter_header_size_assumption` uses
     /// the same bound. The bitset itself is always a whole number of
     /// 32-byte blocks (the SBBF block size), so `bloom_filter_length % 32`
@@ -2638,7 +2639,7 @@ mod tests {
     /// page).
     ///
     /// Retyping an actual dictionary page's own top-level header as a data
-    /// page does not reach this panic in parquet-59.3.0:
+    /// page does not reach this panic in parquet-59.3.3:
     /// `decode_page` has an explicit typed-error path for a mismatch between
     /// a `PageHeader`'s `type` field and the nested header struct it carries,
     /// which a type that no longer matches its own nested header always is.

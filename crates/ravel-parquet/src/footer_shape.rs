@@ -1,13 +1,14 @@
 //! A structural check of a Parquet footer's Thrift compact encoding, run
 //! before the footer is handed to the `parquet` decoder.
 //!
-//! The decoder sizes a collection from the count its header declares and
-//! does not compare that count with the bytes that remain, so a footer of a
-//! few bytes can ask for an allocation of many gigabytes before a single
-//! element is read; an allocation the allocator refuses aborts the process,
-//! which no `catch_unwind` contains.
+//! The decoder sizes a list from the count its header declares, before a
+//! single element is read. It refuses a count larger than the bytes that
+//! remain, but a decoded struct is many times the one byte that bound
+//! allows each element, so a footer can still ask for an allocation far
+//! larger than itself; an allocation the allocator refuses aborts the
+//! process, which no `catch_unwind` contains.
 //!
-//! [`check_footer_shape`] walks the footer the way parquet 59.3.0's decoder
+//! [`check_footer_shape`] walks the footer the way parquet 59.3.3's decoder
 //! reads it, without building anything. The decoder picks how to read a
 //! field by its id, not by the type in the field header, so the walk does
 //! the same: [`field`] is the decoder's table of the fields it reads, per
@@ -246,7 +247,7 @@ enum Field {
     Refuse(&'static str),
 }
 
-/// The decoder's field table: parquet 59.3.0's `parquet_metadata_from_bytes`,
+/// The decoder's field table: parquet 59.3.3's `parquet_metadata_from_bytes`,
 /// `read_row_group`, `read_column_chunk` and `read_column_metadata`
 /// (src/file/metadata/thrift/mod.rs, called with no options), the
 /// `thrift_struct!`/`thrift_union!` definitions they read, and the
@@ -325,7 +326,7 @@ fn field(shape: Shape, id: i16) -> Field {
         (S::KeyValue, 1 | 2) => Read(Binary),
         (S::ColumnOrder, 1) => Read(Empty),
 
-        // parquet 59.3.0's `PageHeader::read_thrift` and
+        // parquet 59.3.3's `PageHeader::read_thrift` and
         // `read_thrift_without_stats` and the page structs they read
         // (src/file/metadata/thrift/mod.rs). A page's `PageStatistics` has
         // the fields of `Statistics`; the reader reads it or skips it
@@ -1056,7 +1057,7 @@ mod tests {
         ))
     }
 
-    /// Footers parquet 59.3.0's writer produces, covering every footer
+    /// Footers parquet 59.3.3's writer produces, covering every footer
     /// struct it writes: many row groups, nested groups, key-value metadata
     /// beside `ARROW:schema`, page statistics with column and offset
     /// indexes, bloom filters, sorting columns, and a schema of logical
@@ -1197,14 +1198,14 @@ mod tests {
         files
     }
 
-    /// The walk mirrors parquet 59.3.0's decoder; any other version needs
+    /// The walk mirrors parquet 59.3.3's decoder; any other version needs
     /// the field table and the decoder's allocations checked again.
     #[test]
     fn the_parquet_version_the_walk_mirrors_is_the_one_resolved() {
         assert_eq!(
             resolved_parquet(include_str!("../../../Cargo.lock")),
-            "59.3.0",
-            "ravel-parquet no longer resolves parquet 59.3.0: re-check footer_shape's field \
+            "59.3.3",
+            "ravel-parquet no longer resolves parquet 59.3.3: re-check footer_shape's field \
              table and decode estimate against the new decoder before changing this test"
         );
     }
@@ -1379,7 +1380,7 @@ mod tests {
         assert_eq!(long - short, 10 * 3 + 2 * 10);
     }
 
-    /// parquet 59.3.0 checks that an INT96 column's statistics are exactly
+    /// parquet 59.3.3 checks that an INT96 column's statistics are exactly
     /// 12 bytes and returns an error otherwise, so a binary column retyped as
     /// INT96, its statistics 13 and 20 bytes long, passes the walk and is
     /// refused by the decoder with a typed error rather than a panic.
@@ -1760,8 +1761,9 @@ mod tests {
     }
 
     /// Guards: the `count_fits` call in `read_list`. Without it the walk
-    /// accepts a footer declaring two billion key-value pairs, which the
-    /// decoder sizes an allocation from.
+    /// accepts a footer declaring two billion key-value pairs, a count the
+    /// decoder refuses before it sizes an allocation from it, and the walk
+    /// would no longer be as strict as the decoder.
     #[test]
     fn a_list_declaring_more_elements_than_bytes_is_refused() {
         let mut shape = vec![0x59];

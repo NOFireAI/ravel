@@ -1370,7 +1370,7 @@ marker yet.
 ## New external dependencies
 
 The driver adds `arrow-array`, `arrow-schema` and `parquet` (major version
-59, the major the repository root's Cargo.lock pins at 59.3.0) to write the
+59, the major the repository root's Cargo.lock pins at 59.3.3) to write the
 seed file. The driver has its own Cargo.lock, which resolves them to 59.3.3.
 It reuses the ingest-durability driver's model and client through a path
 dependency. It names `reqwest` 0.13 (`blocking`, `json`) directly, for the
