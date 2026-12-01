@@ -2330,7 +2330,7 @@ stamps `ravel_only.resume.verify.CHECK` as `failed: ...`. Each check that
 passes stamps `passed: ...`. The checks:
 
 - `objects`: the bucket's data objects, counted into `ravel_only.l0.objects`,
-  are inside `--ravel-objects-band` (case re-v1). The same count stamps
+  are inside `--ravel-objects-band` (case re-v1). The same listing also stamps
   `ravel_only.resume.verify.inherited_l1_objects`, the `m/l1` keys the bucket
   held before `stage1-l1-compact`;
 - `head_identity`: a catalog inspect of the inherited HEAD, written to
