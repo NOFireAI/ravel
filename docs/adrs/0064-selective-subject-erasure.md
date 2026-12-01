@@ -937,7 +937,10 @@ scheduled folder removes a queued request after a
 fold that is not a no-op, as before, and after a no-op fold only when that
 fold reconciled at least one requested hour. A request whose hours all lie
 in the held range counts zero and stays queued until the first fold that
-advances the watermark, which removes it.
+advances the watermark, which removes it. (Since the refold without advance
+amendment at the end of this ADR, the first fold once no hour is held open
+re-lists the named ones and removes it, which can come before the watermark
+advances.)
 
 ## Amendment (2026-10-15, #2994): `.kidx` leaves carry subject values
 
@@ -1165,10 +1168,14 @@ branch (near 5157 to 5215; the no-op return near 5713 to 5730).
 
 The scheduled fold removes the hours it passed after a fold that returned
 `Ok` and either was not a no-op or reconciled at least one of them. A
-request whose hours are all held open or named by no snapshot entry stays
-queued, and costs that snapshot load on each fold, until a fold that
-advances the watermark (`services/ravel-server/src/fold.rs`, the
-`RefoldQueue` doc near 273 to 293 and the `run_tick` doc near 853 to 875).
+request whose hours no snapshot entry names stays queued, and costs that
+snapshot load on each fold, until a fold that advances the watermark
+(`services/ravel-server/src/fold.rs`, the `RefoldQueue` doc near 273 to 293
+and the `run_tick` doc near 853 to 875). A request whose hours are all held
+open costs that load on each fold while they are held; once no hour is held
+open, the next fold re-lists the named ones and removes the request, which
+can come before the watermark advances (docs/catalog-and-mvcc.md, "Targeted
+re-fold requests").
 
 ## Correction (2026-12-01, #4729): no producer writes a BOOL zero count
 
@@ -1183,5 +1190,5 @@ figure (`attach_zero_count`, `crates/ravel-ingest/src/log_declared_stats.rs`
 near 114 to 180 and 958), and compaction, migrate and force 2 pass none for
 a `BOOL` column (`build_stamps`, `crates/ravel-maintain/src/rlog.rs` near
 6691 to 6725). A `BOOL` stamp written by a v0.37.0 process, an older
-compactor during a rolling upgrade included, still carries one (ADR-4747,
+compactor during a rolling upgrade included, can still carry one (ADR-4747,
 "Format rule answers"). Nothing else in that amendment changes.
