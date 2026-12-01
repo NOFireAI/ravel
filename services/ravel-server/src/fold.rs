@@ -2,7 +2,8 @@
 //! set is ADR-0048 decision 3). Periodically calls
 //! [`Catalog::fold_with_refold_request`] so query resolve can serve sealed
 //! history from snapshots instead of full listing, passing each tenant the
-//! hours the maintain loop's sweeps queued on the [`RefoldQueue`].
+//! hours the maintain loop's sweeps and erasure pass queued on the
+//! [`RefoldQueue`].
 //!
 //! Never runs on the ingest or query path, and never affects correctness:
 //! every failure here is logged and retried on the next tick. Disabling this
@@ -270,10 +271,14 @@ struct RefoldPending {
     entries: HashMap<(TenantHash, Signal), RefoldEntry>,
 }
 
-/// The in-process hand-off from the maintain loop's superseded-input sweep to
-/// the scheduled fold of the same `(tenant, signal)` pair (ADR-0063 section
-/// 4): the ingest hours a sweep held because the live catalog HEAD still names
-/// their superseded inputs ([`ravel_maintain::SweepReport::blocked_named_hours`]).
+/// The in-process hand-off from the maintain loop to the scheduled fold of the
+/// same `(tenant, signal)` pair, with two senders: the superseded-input sweep
+/// (ADR-0063 section 4), the ingest hours a sweep held because the live
+/// catalog HEAD still names their superseded inputs
+/// ([`ravel_maintain::SweepReport::blocked_named_hours`]); and the erasure
+/// pass (ADR-4747 decision (a) rule 1), the hours whose HEAD entries block a
+/// pending request's `.done`
+/// ([`crate::maintain::run_tick_with_refold`]).
 ///
 /// The queue holds one entry per pair, and a send for a pair already queued
 /// merges its hours into that entry. The fold tick reads at most the catalog's
@@ -298,9 +303,9 @@ struct RefoldPending {
 /// younger) and counts it in [`Self::dropped_requests`]. One entry holds at
 /// most [`REFOLD_ENTRY_HOURS_MAX`] hours, the smallest ones, and the hours cut
 /// past that are not counted. An evicted pair, hours past the entry cap, and
-/// an entry lost with the process all cost the same thing: the sweep
-/// re-derives its blocked set on each pass, so a still-held hour is sent again
-/// by the next sweep that finds it.
+/// an entry lost with the process all cost the same thing: the sweep and the
+/// erasure pass each re-derive their hours on each pass, so a still-held hour
+/// is sent again by the next pass that finds it.
 #[derive(Debug)]
 pub struct RefoldQueue {
     capacity: usize,
@@ -523,12 +528,12 @@ pub struct FoldTickReport {
 /// after a bounded backoff.
 ///
 /// `refold` is the process's one [`RefoldQueue`], fed by the maintain loop's
-/// sweeps ([`crate::maintain::spawn`]). Each signal's tick folds each
-/// maintained tenant with at most the catalog's per-fold cap of that pair's
-/// oldest pending hours ([`run_tick`]). In `Mode::All` no maintain loop runs,
-/// nothing feeds the queue, and every request is empty; a maintain process
-/// whose fold is disabled spawns nothing here and hands its sweeps no queue
-/// ([`refold_queue_for_maintain`]).
+/// sweeps and erasure pass ([`crate::maintain::spawn`]). Each signal's tick
+/// folds each maintained tenant with at most the catalog's per-fold cap of
+/// that pair's oldest pending hours ([`run_tick`]). In `Mode::All` no
+/// maintain loop runs, nothing feeds the queue, and every request is empty; a
+/// maintain process whose fold is disabled spawns nothing here and hands its
+/// sweeps and erasure pass no queue ([`refold_queue_for_maintain`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     catalog: Arc<Catalog>,
@@ -595,7 +600,8 @@ pub fn spawn(
     Ok(FoldTasks { shutdown, handles })
 }
 
-/// The queue [`crate::maintain::spawn`] sends its sweeps' held hours to:
+/// The queue [`crate::maintain::spawn`] sends its sweeps' held hours and its
+/// erasure pass's blocked hours to:
 /// `queue` when this process spawns the scheduled fold loops that take from
 /// it (`mode` runs the scheduled fold and `config` enables it, the same
 /// condition [`spawn`] starts them under), otherwise `None`, so a process
