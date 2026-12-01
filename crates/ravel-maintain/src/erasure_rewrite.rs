@@ -3015,9 +3015,9 @@ async fn output_erased_leak(
 /// because it is computed by the same code the query runs.
 ///
 /// The served set is the first of two conditions (ADR-4747 decision (a)). The
-/// second is the catalog: a request is also blocked while the current HEAD of
-/// the tenant and signal names a snapshot entry for an object one of its
-/// rewrites superseded ([`Self::blocked_by_head`]).
+/// second is the catalog: a request is also blocked while the HEAD of the
+/// tenant and signal that the check read names a snapshot entry for an object
+/// one of its rewrites superseded ([`Self::blocked_by_head`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BucketErasureCompletion {
     /// `request_id`s whose `.done` must not be written. A request is here when
@@ -3182,17 +3182,19 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    name the request. Each of those is a record a snapshot would resolve and
 ///    that could still carry the subject.
 /// 3. A request the served set left unblocked is then `blocked` while the
-///    current catalog HEAD of the tenant and signal still names a snapshot
-///    entry for an object one of its rewrites superseded (ADR-4747 decision
-///    (a)). The question is asked per supersession chain and per request id,
-///    as the superseded-input sweep's observing pass asks it, so a chain only
-///    another request's rewrite (or a compaction) superseded blocks nothing.
+///    catalog HEAD of the tenant and signal that the check read still names a
+///    snapshot entry for an object one of its rewrites superseded (ADR-4747
+///    decision (a)). The question is asked per supersession chain and per
+///    request id, as the superseded-input sweep's observing pass asks it, so a
+///    chain only another request's rewrite (or a compaction) superseded blocks
+///    nothing.
 ///    A chain in this bucket that cannot be walked to its end blocks every
 ///    request the served set left open while HEAD still names an object on
 ///    it, and a chain whose walk was refused blocks every such request without
-///    a HEAD read. An unreadable HEAD or HEAD-named part
-///    blocks fail-closed; a HEAD or part GET that fails is an `Err`. An absent
-///    HEAD names nothing and blocks nothing. The check reads HEAD and the
+///    a HEAD read. When the check has to read HEAD or a HEAD-named snapshot
+///    part and cannot, it blocks fail-closed; a HEAD or part GET that fails is
+///    an `Err`. An absent HEAD names nothing and blocks nothing. The check
+///    reads HEAD and the
 ///    snapshot parts HEAD names, and no `.cstat`, `.kidx` or `maint/unn/`
 ///    object; it writes nothing. It issues no request at all when every
 ///    pending request is already blocked or the bucket holds no rewrite
@@ -3251,11 +3253,9 @@ pub async fn bucket_erasure_completion(
 /// The contract: one cache per tenant and signal per pass, never shared across
 /// tenants or signals (it holds one HEAD and does not check which tenant and
 /// signal it was read for), and its HEAD read after every rewrite record of the
-/// buckets it judges was published. A fold may start naming an input up to
-/// the moment a rewrite record supersedes it and never after, so only a HEAD
-/// read after that record was published shows that no current HEAD names the
-/// input. A cache first used after the pass's rewrites meets this, as the
-/// fresh one [`bucket_erasure_completion`] builds per call does.
+/// buckets it judges was published. A cache first used after the pass's
+/// rewrites meets this, as the fresh one [`bucket_erasure_completion`] builds
+/// per call does.
 ///
 /// The cache is always present and the check always runs; there is no form of
 /// this function that skips it.
@@ -3452,9 +3452,9 @@ pub async fn bucket_erasure_completion_with_reach(
 }
 
 /// The catalog half of completion (ADR-4747 decision (a), rule 1): block each
-/// pending request the served set left open while the current HEAD still
-/// names a snapshot entry for an object one of its rewrites superseded in
-/// `bucket`.
+/// pending request the served set left open while the HEAD this check read
+/// still names a snapshot entry for an object one of its rewrites superseded
+/// in `bucket`.
 ///
 /// The chains are gathered as the superseded-input sweep's observing pass
 /// gathers them, every chain whatever its age, and each is gated with

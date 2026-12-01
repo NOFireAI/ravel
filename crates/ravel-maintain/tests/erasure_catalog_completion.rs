@@ -575,9 +575,13 @@ async fn out_of_window_case(signal: Signal) {
 
 /// An unreadable HEAD, then a HEAD-named part that is missing: each blocks the
 /// request fail-closed with `refold_hours` empty, since no refold clears
-/// either. An absent HEAD names nothing and blocks nothing.
+/// either. A timed-out GET of the HEAD-named part, with HEAD readable and the
+/// part present, is an `Err`, with exactly one fault fired. An absent HEAD
+/// names nothing and blocks nothing.
 ///
-/// Rules out treating an unreadable HEAD, or an unreadable part, as clear.
+/// Rules out treating an unreadable HEAD, or an unreadable part, as clear, and
+/// treating a failed part GET as an unreadable part (a fail-closed block) or
+/// as clear.
 #[tokio::test]
 async fn an_unreadable_head_or_part_blocks_fail_closed() {
     let signal = Signal::Metrics;
@@ -665,6 +669,23 @@ async fn an_unreadable_head_or_part_blocks_fail_closed() {
         .await,
         "the part restored",
     );
+
+    // A GET of the HEAD-named part that times out is an error for the bucket,
+    // never a block and never a clear.
+    let plan = FaultPlan::empty()
+        .with_rule(Rule::new(Op::Get, ScriptedFault::Timeout).with_key_contains(part_key.clone()));
+    let faulted = FaultStore::new(mem.clone(), plan);
+    let err = bucket_erasure_completion(
+        &faulted,
+        &clock,
+        &cfg(),
+        &NoLeases,
+        &bucket,
+        std::slice::from_ref(&request),
+    )
+    .await;
+    assert!(err.is_err(), "a failed part GET is an Err, got {err:?}");
+    assert_eq!(faulted.fault_count(Op::Get, FaultKind::Timeout), 1);
 
     // No HEAD at all: nothing names a superseded object.
     mem.delete(&head_key).await.unwrap();
@@ -759,6 +780,12 @@ fn catalog_gets(store: &CountingStore<Arc<MemoryStore>>) -> u64 {
     CountingStore::<Arc<MemoryStore>>::total(&store.gets_matching("/catalog/"))
 }
 
+/// GETs of every key outside the catalog (commit, compaction and rewrite
+/// records, data objects, `.dreq`s).
+fn non_catalog_gets(store: &CountingStore<Arc<MemoryStore>>) -> u64 {
+    CountingStore::<Arc<MemoryStore>>::total(&store.gets_matching("")) - catalog_gets(store)
+}
+
 /// One request over 3 hours x 2 shards, judged through one cache: exactly one
 /// HEAD GET for the six buckets, each part HEAD names read exactly once, no
 /// LIST of `maint/unn/`, no PUT and no DELETE. Judging a bucket a second time
@@ -770,7 +797,9 @@ fn catalog_gets(store: &CountingStore<Arc<MemoryStore>>) -> u64 {
 /// Also pins what the chain gather adds per bucket: one LIST of the bucket's
 /// commit prefix, one GET of its rewrite record and one GET of the commit
 /// record of each input the rewrite superseded, each on top of the served-set
-/// check's own.
+/// check's own, and no other GET outside the catalog (4 for the one-input
+/// bucket; [`a_second_superseded_input_adds_two_record_gets`] pins how that
+/// figure scales with the inputs).
 ///
 /// Rules out: a check that reads HEAD per bucket through the shared cache (6
 /// HEAD GETs), and a check built on the marker step (a LIST of `maint/unn/`).
@@ -870,6 +899,7 @@ async fn the_completion_check_reads_head_once_per_tenant_and_signal() {
         .unwrap_or(0);
     let rewrite_gets_before = store.gets(&rewrite_key);
     let commit_gets_before = store.gets(&superseded_commit);
+    let non_catalog_before = non_catalog_gets(&store);
     let out = bucket_erasure_completion_with_reach(
         &mut reach,
         &store,
@@ -909,6 +939,11 @@ async fn the_completion_check_reads_head_once_per_tenant_and_signal() {
         store.gets(&superseded_commit) - commit_gets_before,
         2,
         "superseded input commit record GETs: served set 1, gather 1"
+    );
+    assert_eq!(
+        non_catalog_gets(&store) - non_catalog_before,
+        4,
+        "every GET outside the catalog: the two above twice each, nothing else"
     );
 
     // No rewrite record: no catalog request, with a fresh cache.
@@ -955,6 +990,96 @@ async fn the_completion_check_reads_head_once_per_tenant_and_signal() {
         store.gets(&head_key_for(signal)),
         6,
         "one HEAD GET per bucket"
+    );
+}
+
+/// How the completion check's GETs outside the catalog scale with the inputs a
+/// rewrite superseded: a one-input and a two-input bucket on one shard, each
+/// rewritten for the same request and refolded, each judged a second time
+/// through a warm cache. The served set reads the rewrite record and each
+/// listed commit record once, and the chain gather reads the rewrite record and
+/// each superseded input's commit record once more: 4 GETs for one input, 6
+/// for two, and no catalog GET either time.
+///
+/// Rules out a count that ignores how many inputs the rewrite superseded (6
+/// would equal 4), and a doubled read (8 and 12). Flipped line: the loop in
+/// `gather_l0_inputs` reading only the first input's commit record, which
+/// gives 5 for the two-input bucket.
+#[tokio::test]
+async fn a_second_superseded_input_adds_two_record_gets() {
+    let signal = Signal::Metrics;
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let (one_hour, two_hour) = (OLD_HOUR, OLD_HOUR + 1);
+    seed_metrics_input(mem.as_ref(), SHARD, one_hour, 0xF1, 1).await;
+    seed_metrics_input(mem.as_ref(), SHARD, two_hour, 0xF2, 1).await;
+    seed_metrics_input(mem.as_ref(), SHARD, two_hour, 0xF3, 2).await;
+    seed_metrics_input(mem.as_ref(), SHARD, RECENT_HOUR, 0xB1, 1).await;
+    let one = bucket_in(signal, SHARD, one_hour);
+    let two = bucket_in(signal, SHARD, two_hour);
+    let request = pending_in(signal, request_id_n(0), victim(signal));
+    let pending = std::slice::from_ref(&request);
+
+    fold_head(&mem, signal, created, 1, None).await;
+    for b in [&one, &two] {
+        run_rewrite_in(mem.as_ref(), &clock, b, pending).await;
+    }
+    let report = refold(
+        &mem,
+        signal,
+        created + 3 * NS_PER_HOUR,
+        2,
+        &[one_hour, two_hour],
+    )
+    .await;
+    assert_eq!(report.refold_hours_reconciled, 2, "{report:?}");
+    let two_rewrite = rewrite_record_keys(mem.as_ref(), &two).await;
+    assert_eq!(two_rewrite.len(), 1);
+    let record =
+        erasure::decode_rewrite(&get_full(mem.as_ref(), &two_rewrite[0]).await).expect("rewrite");
+    assert_eq!(record.inputs.len(), 2, "one rewrite superseded both inputs");
+
+    let store = CountingStore::new(mem.clone());
+    let mut reach = SnapshotReachability::new();
+    for b in [&one, &two] {
+        let out = bucket_erasure_completion_with_reach(
+            &mut reach,
+            &store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            b,
+            pending,
+        )
+        .await
+        .expect("completion");
+        assert_clear(&out, "the first call");
+    }
+    let mut deltas = Vec::new();
+    for b in [&one, &two] {
+        let catalog_before = catalog_gets(&store);
+        let before = non_catalog_gets(&store);
+        let out = bucket_erasure_completion_with_reach(
+            &mut reach,
+            &store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            b,
+            pending,
+        )
+        .await
+        .expect("completion");
+        assert_clear(&out, "the second call");
+        assert_eq!(catalog_gets(&store), catalog_before, "no catalog GET");
+        deltas.push(non_catalog_gets(&store) - before);
+    }
+    assert_eq!(
+        deltas,
+        [4, 6],
+        "GETs outside the catalog: rewrite record and each input's commit record, \
+         once in the served set and once in the gather"
     );
 }
 
