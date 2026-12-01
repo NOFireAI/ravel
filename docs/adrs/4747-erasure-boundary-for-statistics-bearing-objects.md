@@ -46,7 +46,15 @@ quotes its text.
 The guarantee's `.done` row says every record that existed at the
 acknowledgement is gone from every live segment a snapshot resolves, and
 names `.cstat` as the exception the pass does not cover
-(`docs/consistency-model.md` near 899 to 905). ADR-4628 question 6a reads
+(`docs/consistency-model.md` near 902: "Every record that existed when the
+request was acknowledged is gone from every live commit-record segment a
+snapshot resolves"). In this tree that row names the `.cstat` exposure for
+a tenant "with a `STR` or `BYTES` typed attribute column". The #4716
+documentation wording, which the draft of this ADR said a separate task was
+writing, has since landed in #4751, after this ADR's basis; it widens that
+scope to `I64` and `BOOL` columns. The same row publishes the
+`erasure_rewrite_deadline` as "default 72 h; a pending request older than
+this raises an alarm metric". ADR-4628 question 6a reads
 the guarantee as covering every value of an erased record, numeric
 included, and any figure one can be recovered from
 (`docs/adrs/4628-write-time-column-statistics.md` near 866 to 890).
@@ -112,6 +120,43 @@ already folded:
 So an hour outside the window, in a deployment whose maintain process runs
 no scheduled fold, is re-listed only by the frontier band or a rebuild.
 That case is issue #1920, open; its text was not available for this draft.
+
+### Three facts the draft stated wrongly
+
+- **The deadline alarm does not exist in code.** The `.done` row promises
+  an alarm for a request pending past 72 h (above). The constant's own
+  comment says "no knob or metric implements it yet"
+  (`ERASURE_REWRITE_DEADLINE_NS`, `crates/ravel-maintain/src/erasure_rewrite.rs`
+  near 3129 to 3135), and its only use in this tree is a test
+  (`crates/ravel-maintain/tests/erasure_sweep.rs` near 1537 to 1592). A
+  search of `deploy/prometheus/ravel.rules.yaml` finds no rule that names an
+  erasure deadline. The doc comment of `run_erasure_pass` says a blocked
+  request "alarms on `erasure_rewrite_deadline`"
+  (`services/ravel-server/src/maintain.rs` near 4064), which no code backs
+  ("Contradictions found, reported and not fixed", item 2). Issues #1375
+  and #1129 track the alarm; their texts were not read for this revision.
+  A request held past the deadline today raises nothing.
+- **The refold rate has a cap the draft did not count.** One fold
+  re-lists at most `frontier_reconcile_max_hours` requested hours, default
+  168 (`DEFAULT_FRONTIER_RECONCILE_MAX_HOURS`,
+  `crates/ravel-catalog/src/config.rs` near 467; the cap applied to a
+  refold request in `crates/ravel-catalog/src/fold.rs` near 7826, oldest
+  first, the remainder "carried to whichever later fold the requester asks
+  for it again"). A fold that does not advance its watermark runs no
+  targeted pass unless an hour is held open (`fold.rs` near 5101 to 5102,
+  the held-open path near 5125 to 5130, the no-op return near 5142 to
+  5151), and the watermark follows the clock, so the effective rate is one
+  targeted pass an hour. One `RefoldQueue` entry keeps at most 1,024 hours,
+  and "a merge past it keeps the smallest hours"
+  (`REFOLD_ENTRY_HOURS_MAX`, `services/ravel-server/src/fold.rs` near 255
+  to 257). Decision (a) states what that means for a wide request.
+- **`--disable-fold` says it changes no result.** Its help text reads
+  "Folding is a pure optimization for query resolve cost; disabling it
+  never changes query results, only their cost (ADR-0020)"
+  (`services/ravel-server/src/config.rs` near 1101 to 1108). That holds
+  for answers. Under decision (a) the flag also keeps erasure requests from
+  completing for a tenant that has a HEAD, so the text changes with the
+  code (decision (a), task W2).
 
 ### What closes the query side today, and what it costs
 
