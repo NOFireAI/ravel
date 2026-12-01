@@ -47,10 +47,11 @@ use crate::snapshot_format::{
     self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSIONS,
     KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
     KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexLeafSummary, KeyIndexSlice,
-    NamePostings, NewerPartVersion, PartLimits, SnapshotFormatError, column_stats_segments_concat,
-    encode_key_index_leaf, encoded_entry_len, key_index_leaf_format_version,
-    key_index_leaf_prefix_range, key_index_leaf_version_accepted, key_index_leaf_version_is_newer,
-    select_key_index_slice, split_key_index_entries, verify_key_index_leaf_frames,
+    NamePostings, NewerPartVersion, PartLimits, SnapshotFormatError, choose_slice_cut,
+    column_stats_segments_concat, encode_key_index_leaf, encoded_entry_len,
+    key_index_leaf_format_version, key_index_leaf_prefix_range, key_index_leaf_version_accepted,
+    key_index_leaf_version_is_newer, select_key_index_slice, split_key_index_entries,
+    verify_key_index_leaf_frames,
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
@@ -2899,20 +2900,28 @@ pub(crate) fn build_part_key_index_leaves(
 /// The exclusive key8 ends of a field's passes over `entries`, sorted by
 /// `(key8, entry_ordinal)`, under `share`: greedy over the key8 runs in
 /// ascending order, a pass taking whole runs while their pairs fit `share`,
-/// and a run over `share` a pass of its own. The budget cut of
-/// [`FieldBuild::cut`] converges to these ends whatever order the pairs
+/// and a run over `share` a pass of its own. Each end is
+/// [`choose_slice_cut`] of the pass's last key8 and the next run's. The
+/// budget cut of [`FieldBuild::cut`] and the pass close of
+/// [`end_key_index_pass`] converge to these ends whatever order the pairs
 /// arrive in.
 #[cfg(test)]
 fn key_index_pass_ends(entries: &[KeyIndexLeafEntry], share: u64) -> Vec<u64> {
     let mut ends = Vec::new();
     let mut held = 0u64;
+    let mut last: Option<u64> = None;
     for run in entries.chunk_by(|a, b| a.key8 == b.key8) {
         let pairs = run.len() as u64;
-        if held > 0 && held.saturating_add(pairs) > share {
-            ends.push(u64::from_be_bytes(run[0].key8));
+        let key8 = u64::from_be_bytes(run[0].key8);
+        if let Some(last) = last
+            && held > 0
+            && held.saturating_add(pairs) > share
+        {
+            ends.push(choose_slice_cut(last, key8));
             held = 0;
         }
         held = held.saturating_add(pairs);
+        last = Some(key8);
     }
     ends
 }
@@ -3758,7 +3767,11 @@ pub(crate) struct KeyIndexPassRecord {
     pub(crate) field: String,
     pub(crate) attempt: u32,
     pub(crate) lo: u64,
+    /// The pass's exclusive end, the cut between its highest held key8 and
+    /// [`Self::given_up`]; `None` for a pass that runs to `u64::MAX`.
     pub(crate) end: Option<u64>,
+    /// The key8 the budget gave up last this pass.
+    pub(crate) given_up: Option<u64>,
     pub(crate) share: u64,
     pub(crate) held: u64,
     /// The most pairs held at once during the pass.
@@ -3796,7 +3809,13 @@ fn record_key_index_pass(name: &str, field: &FieldBuild, share: u64) {
         field: name.to_string(),
         attempt: field.attempt,
         lo: field.lo,
-        end: field.end,
+        end: field.end.map(|given_up| {
+            key_index_pass_cut(
+                field.held.peek().map(|top| u64::from_be_bytes(top.0.key8)),
+                given_up,
+            )
+        }),
+        given_up: field.end,
         share,
         held: field.held.len() as u64,
         held_peak: field.held_peak as u64,
@@ -4536,7 +4555,9 @@ pub(crate) async fn build_part_key_index(
 /// the uncovered entries' pairs in place and, unless the attempt is stale,
 /// queues the pass's slices ([`key_index_pass_slices`]) on `pending`,
 /// encoded from that buffer. The buffer is freed when the pass ends, so the
-/// pairs a field holds at any moment are the pairs of one pass.
+/// pairs a field holds at any moment are the pairs of one pass. A pass the
+/// budget cut ends, and the next starts, at [`choose_slice_cut`] of its
+/// highest held key8 and the key8 [`FieldBuild::cut`] gave up last.
 #[allow(clippy::too_many_arguments)]
 fn end_key_index_pass(
     tenant: &TenantHash,
@@ -4552,7 +4573,11 @@ fn end_key_index_pass(
     field.pairs += held.len() as u64;
     field.held_min = None;
     field.held_peak = 0;
-    let end = field.end.take();
+    let highest = held.last().map(|pair| u64::from_be_bytes(pair.key8));
+    let end = field
+        .end
+        .take()
+        .map(|given_up| key_index_pass_cut(highest, given_up));
     for run in held.chunk_by(|a, b| a.key8 == b.key8) {
         let body = run
             .iter()
@@ -4655,6 +4680,18 @@ fn end_key_index_pass(
             field.give_up();
         }
         None => field.state = FieldBuildState::Done,
+    }
+}
+
+/// Where a pass the budget cut ends and the next starts: the pass held every
+/// pair below `given_up`, the key8 [`FieldBuild::cut`] gave up last, so its
+/// highest held key8 `highest` (a pair of an entry the ceiling then uncovers
+/// included) and `given_up` are neighbouring keys, and the end is
+/// [`choose_slice_cut`] of the two.
+fn key_index_pass_cut(highest: Option<u64>, given_up: u64) -> u64 {
+    match highest {
+        Some(highest) if highest < given_up => choose_slice_cut(highest, given_up),
+        _ => given_up,
     }
 }
 
@@ -18498,14 +18535,30 @@ pub(crate) mod tests {
     /// writer's values include 7. Returns the first HEAD, with the GET record
     /// cleared.
     async fn advancing_fixture(inner: &Arc<RangeRecordingStore>) -> SnapshotHead {
+        advancing_fixture_scaled(inner, 1).await
+    }
+
+    /// The `user_id` values writer `seq` holds in [`advancing_fixture`]
+    /// scaled by `scale`: 7, `seq` and `seq + 1`, each times `scale`.
+    fn advancing_values(seq: u64, scale: i64) -> [i64; 3] {
+        let own = seq as i64;
+        [7 * scale, own * scale, (own + 1) * scale]
+    }
+
+    /// [`advancing_fixture`] with every `user_id` value times `scale`. At
+    /// scale 100 neighbouring keys differ by 100 or more, so every cut falls
+    /// strictly between keys.
+    async fn advancing_fixture_scaled(
+        inner: &Arc<RangeRecordingStore>,
+        scale: i64,
+    ) -> SnapshotHead {
         declare_user_id_key_index(inner.as_ref()).await;
         for seq in [10u64, 20, 30] {
-            let own = seq as i64;
             publish_user_id_logs(
                 inner.as_ref(),
                 seq,
                 KIDX_HOUR,
-                &[7, own, own + 1],
+                &advancing_values(seq, scale),
                 2,
                 0,
                 true,
@@ -18518,8 +18571,18 @@ pub(crate) mod tests {
         assert_eq!(first.parts.len(), 1);
         assert_eq!(first.parts[0].key_index.len(), 1);
         assert_eq!(first.parts[0].key_index[0].uncovered_count, 0);
-        publish_user_id_logs(inner.as_ref(), 15, KIDX_HOUR, &[7, 15, 16], 2, 0, true).await;
-        publish_user_id_logs(inner.as_ref(), 35, KIDX_HOUR, &[7, 35, 36], 2, 0, true).await;
+        for seq in [15u64, 35] {
+            publish_user_id_logs(
+                inner.as_ref(),
+                seq,
+                KIDX_HOUR,
+                &advancing_values(seq, scale),
+                2,
+                0,
+                true,
+            )
+            .await;
+        }
         inner.gets.lock().expect("lock").clear();
         first
     }
@@ -19930,9 +19993,13 @@ pub(crate) mod tests {
     /// The pass rule (ADR-3692 decision 5, the #3704 amendment): a field's
     /// passes are the greedy partition of its key8 runs under the budget, not
     /// ceil(pairs / budget) once a key8 is shared across entries. 17 pairs
-    /// at budget 6 take 4 passes, [1, 7), [7, 20), [20, 30) and [30, MAX],
-    /// where ceil(17 / 6) is 3; every budget from 1 to 20 matches the greedy
-    /// count. A restart doubles it: under a 40-byte ceiling the first
+    /// at budget 6 take 4 passes, holding 1 to 6, then 7, then 20 to 22, then
+    /// 30, where ceil(17 / 6) is 3; every budget from 1 to 20 matches the
+    /// greedy count. Each pass ends at the cut between its highest key and the
+    /// next (ADR-4747 decision (g)): at 7, the key itself, after 6 (a gap of
+    /// 1); at 16, the most trailing zeros value of 9 to 19, between 7 and 20;
+    /// and at 24, that of 24 to 29, between 22 and 30. A pass end left at the
+    /// key given up would read 20 and 30. A restart doubles it: under a 40-byte ceiling the first
     /// attempt's 4 passes find the uncovered entries and the rebuild's 4
     /// write the leaf, 8 in all.
     #[tokio::test]
@@ -19945,9 +20012,9 @@ pub(crate) mod tests {
             pass_ranges(&log, USER_ID, 4),
             vec![
                 (0, 0, Some(k(7))),
-                (0, k(7), Some(k(20))),
-                (0, k(20), Some(k(30))),
-                (0, k(30), None),
+                (0, k(7), Some(k(16))),
+                (0, k(16), Some(k(24))),
+                (0, k(24), None),
             ]
         );
         assert_eq!(report.key_index_sections_read, 6 * 4, "{report:?}");
@@ -19999,7 +20066,9 @@ pub(crate) mod tests {
     /// Carried pairs count against the budget (ADR-3692 decision 5): the
     /// advancing fixture's tail holds 15 pairs, 9 carried and 6 read, key8 7
     /// in all five entries. Budget 5 takes 3 passes, [7], [10 to 20] and
-    /// [21 to 36], each holding exactly 5 pairs, so no pass holds more than
+    /// [21 to 36], each holding exactly 5 pairs (the first ends at 9, the
+    /// one allowed cut between 7 and 10, and the second at 21, the key after
+    /// 20), so no pass holds more than
     /// the budget of read and carried pairs together. The fold GETs the one
     /// previous leaf once and decodes it from memory in each pass, reads the
     /// two new sections in each pass, and writes one leaf per pass, the
@@ -20011,11 +20080,7 @@ pub(crate) mod tests {
         let k = |v: i64| u64::from_be_bytes(key8_i64(v));
         assert_eq!(
             pass_ranges(&log, USER_ID, 5),
-            vec![
-                (0, 0, Some(k(10))),
-                (0, k(10), Some(k(21))),
-                (0, k(21), None),
-            ]
+            vec![(0, 0, Some(k(9))), (0, k(9), Some(k(21))), (0, k(21), None),]
         );
         assert!(log.iter().all(|r| r.held == 5), "{log:?}");
         assert_eq!(report.key_index_build_passes, 3, "{report:?}");
@@ -20043,8 +20108,20 @@ pub(crate) mod tests {
         FoldReport,
         Vec<KeyIndexPassRecord>,
     ) {
+        advancing_budget_fold_scaled(max_pairs, 1).await
+    }
+
+    /// [`advancing_budget_fold`] over [`advancing_fixture_scaled`].
+    async fn advancing_budget_fold_scaled(
+        max_pairs: u64,
+        scale: i64,
+    ) -> (
+        Arc<RangeRecordingStore>,
+        FoldReport,
+        Vec<KeyIndexPassRecord>,
+    ) {
         let inner = recording_store();
-        advancing_fixture(&inner).await;
+        advancing_fixture_scaled(&inner, scale).await;
         let catalog = Catalog::new(
             inner.clone(),
             CatalogConfig {
@@ -20148,22 +20225,46 @@ pub(crate) mod tests {
     /// writes at the same budget. The restart stores the leaves the
     /// one-call build writes with writer 35's read failed, the same leaves
     /// as a fold whose first-pass read of writer 35 failed and needed no
-    /// restart. The metrics series fields (ADR-4146) are built in one pass
-    /// with no restart, and store the same bytes carried, from scratch and in
-    /// one fold ([`series_index::assert_series_leaves_carried_equal_from_scratch`]).
+    /// restart. The tail is built at its own values and again with every
+    /// value times 100, where each pass end falls strictly between keys
+    /// (ADR-4747 decision (g)). The metrics series fields (ADR-4146) are
+    /// built in one pass with no restart, and store the same bytes carried,
+    /// from scratch and in one fold
+    /// ([`series_index::assert_series_leaves_carried_equal_from_scratch`]).
     #[tokio::test]
     async fn the_leaves_are_the_same_carried_from_scratch_and_after_a_restart() {
+        for scale in [1i64, 100] {
+            leaves_are_the_same_carried_from_scratch_and_after_a_restart(scale).await;
+        }
+        series_index::assert_series_leaves_carried_equal_from_scratch().await;
+    }
+
+    /// One scale of
+    /// [`the_leaves_are_the_same_carried_from_scratch_and_after_a_restart`]
+    /// over [`advancing_fixture_scaled`]. At scale 100 every pass end and
+    /// every slice bound falls strictly between keys, so a cut that depended
+    /// on the order the pairs arrive in, carried or read, would differ
+    /// between the three builds or from the one-call build.
+    async fn leaves_are_the_same_carried_from_scratch_and_after_a_restart(scale: i64) {
         let writer_35 = {
             let scratch = MemoryStore::new();
-            let (commit, _) =
-                publish_user_id_logs(&scratch, 35, KIDX_HOUR, &[7, 35, 36], 2, 0, true).await;
+            let (commit, _) = publish_user_id_logs(
+                &scratch,
+                35,
+                KIDX_HOUR,
+                &advancing_values(35, scale),
+                2,
+                0,
+                true,
+            )
+            .await;
             keys::reconstruct_data_key(&commit).expect("data key")
         };
         // Writer 35 sorts last in the tail of 10, 15, 20, 30 and 35.
         let writer_35_ordinal = 4u64;
         let all_pairs: [u64; 11] = [5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
         for max_pairs in [1, 2, 3, 5, 6, 7, 15, u64::MAX] {
-            let (carried_store, carried, _) = advancing_budget_fold(max_pairs).await;
+            let (carried_store, carried, _) = advancing_budget_fold_scaled(max_pairs, scale).await;
             assert_eq!(carried.key_index_leaf_gets, 1, "budget {max_pairs}");
             assert_eq!(carried.key_index_entries_carried, 3, "budget {max_pairs}");
             assert_eq!(
@@ -20181,10 +20282,29 @@ pub(crate) mod tests {
                 user_id_leaves_at(carried_store.as_ref(), &part, max_pairs).await,
                 "budget {max_pairs}: carried"
             );
+            if scale == 100 {
+                let keys: BTreeSet<u64> = [10u64, 15, 20, 30, 35]
+                    .into_iter()
+                    .flat_map(|seq| advancing_values(seq, scale))
+                    .map(|v| u64::from_be_bytes(key8_i64(v)))
+                    .collect();
+                assert_eq!(
+                    part.key_index.len() as u64,
+                    greedy_passes(&all_pairs, max_pairs),
+                    "budget {max_pairs}: one leaf per pass"
+                );
+                for leaf in part.key_index.iter().filter(|leaf| leaf.key8_lo != 0) {
+                    assert!(
+                        !keys.contains(&leaf.key8_lo) && !keys.contains(&(leaf.key8_lo - 1)),
+                        "budget {max_pairs}: the bound at {:#018x} falls between keys",
+                        leaf.key8_lo
+                    );
+                }
+            }
 
             let fault_fold = |rule: Rule| async move {
                 let inner = recording_store();
-                advancing_fixture(&inner).await;
+                advancing_fixture_scaled(&inner, scale).await;
                 let store = Arc::new(FaultStore::new(
                     Arc::clone(&inner),
                     FaultPlan::empty().with_rule(rule),
@@ -20271,7 +20391,6 @@ pub(crate) mod tests {
                 "budget {max_pairs}: after a restart"
             );
         }
-        series_index::assert_series_leaves_carried_equal_from_scratch().await;
     }
 
     /// The share is fixed for the build (ADR-3692 decision 5): with two

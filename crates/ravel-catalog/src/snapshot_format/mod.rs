@@ -24,6 +24,7 @@ pub use head::{
     HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2, HEAD_FORMAT_VERSIONS, decode_head, encode_head,
     head_format_version_for, head_format_version_is_newer,
 };
+pub(crate) use kidx::choose_slice_cut;
 pub use kidx::{
     DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES, EncodedKeyIndexLeaf, KEY_INDEX_LEAF_FORMAT_VERSION,
     KEY_INDEX_LEAF_FORMAT_VERSION_1, KEY_INDEX_LEAF_FORMAT_VERSION_3,
