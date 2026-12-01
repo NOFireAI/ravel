@@ -1292,9 +1292,10 @@ into them. An operator with erasure obligations must budget them deliberately.
   the snapshot and index objects out of the lock, but it still keeps the
   slice bounds on every locked HEAD version until the later of the
   noncurrent-version expiration (`E_v` after its replacement) and `R`. For
-  a tenant with erasure obligations, lock HEAD alone among catalog keys and
-  keep the retain-until on HEAD inside the erasure deadline, as for commit
-  records. The four-step mechanism,
+  a tenant with erasure obligations, the recommended catalog posture is to
+  lock HEAD alone among catalog keys and keep the retain-until on HEAD
+  inside the erasure deadline, as for commit records (ADR-4747 decision
+  (b)). The four-step mechanism,
   the exact bound, the IAM ceiling, the slice bounds HEAD holds, and that
   rule for a HEAD-only lock are in
   docs/object-store-contract.md's "Required bucket configuration" section,
