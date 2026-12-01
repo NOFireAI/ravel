@@ -1008,6 +1008,67 @@ mod tests {
         }
     }
 
+    /// A memory refusal and a count budget reach the client as the same
+    /// `budget_exceeded`, with the same 422 `execution`, whichever service path
+    /// raised them: the SQL tools' `from_sql`, the PromQL and label tools'
+    /// `From<ravel_query::http::ApiError>`, and the analytics and describe
+    /// tools' `from_query`.
+    ///
+    /// FLIP: mapping only `ravel_query::http::ApiError::BudgetExceeded` to
+    /// `ServiceErrorKind::Unsupported` fails the PromQL path of both cases on
+    /// the kind while the other two paths pass.
+    #[test]
+    fn every_service_path_reports_a_budget_refusal_alike() {
+        use ravel_memory::ExhaustionCause;
+        use ravel_query::{FetchError, QueryError};
+        use ravel_sql::SqlError;
+
+        let memory = || FetchError::FetchMemoryExhausted {
+            requested: 4096,
+            reserved: 1024,
+            limit: 2048,
+            cause: ExhaustionCause::Accounted,
+        };
+        let cases: [(&str, SqlError, fn() -> QueryError); 2] = [
+            ("FetchMemoryExhausted", SqlError::Fetch(memory()), || {
+                QueryError::Fetch(FetchError::FetchMemoryExhausted {
+                    requested: 4096,
+                    reserved: 1024,
+                    limit: 2048,
+                    cause: ExhaustionCause::Accounted,
+                })
+            }),
+            (
+                "TooManySamples",
+                SqlError::TooManySamples { count: 2, max: 1 },
+                || QueryError::TooManySamples { count: 2, max: 1 },
+            ),
+        ];
+        for (name, sql, query) in cases {
+            let paths = [
+                ("sql", ServiceError::from_sql(sql, TenantHash([0; 16]))),
+                (
+                    "promql",
+                    ServiceError::from(ravel_query::http::ApiError::from(query())),
+                ),
+                ("analytics", ServiceError::from_query(query())),
+            ];
+            for (path, error) in paths {
+                let label = format!("{name} via {path}");
+                assert_eq!(error.kind, ServiceErrorKind::BudgetExceeded, "{label}");
+                assert_eq!(error.status.as_u16(), 422, "{label}");
+                assert_eq!(error.error_type, "execution", "{label}");
+                let failure = failure(&error);
+                assert_eq!(
+                    serde_json::to_value(failure.class).expect("class serializes"),
+                    json!("budget_exceeded"),
+                    "{label}"
+                );
+                assert!(failure.counter.is_none(), "{label}");
+            }
+        }
+    }
+
     /// The pooled figures and the per-phase split are both reported, and the
     /// split names every phase exactly once.
     #[test]

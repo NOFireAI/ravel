@@ -1681,6 +1681,77 @@ mod with_mcp {
         running.shutdown().await.expect("server stops");
     }
 
+    /// Issue #4655: a PromQL range query the engine refuses on its samples
+    /// budget reaches the MCP client as `budget_exceeded`, not `unsupported`,
+    /// with no counter. The budget is `QueryBudgets::max_samples`, which
+    /// `apply_to_engine` hands to the engine config the PromQL fetch reads;
+    /// two samples against a cap of one trip it. The control runs the same
+    /// call over the same data with default budgets and returns the series.
+    ///
+    /// FLIP: the pre-fix `From<QueryError> for ApiError` (budget trips in
+    /// `ApiError::Unsupported`) fails the class assertion with "unsupported".
+    #[tokio::test]
+    async fn query_promql_over_the_samples_budget_is_budget_exceeded() {
+        let arguments = serde_json::json!({
+            "query": "m",
+            "time_range": {
+                "start_ns": (60 * NS_PER_SEC).to_string(),
+                "end_ns": (150 * NS_PER_SEC).to_string(),
+            },
+            "step": "30s",
+        });
+        let samples = [(60 * NS_PER_SEC, 1.5), (90 * NS_PER_SEC, 2.5)];
+
+        let (store, metrics) = instrumented_memory();
+        publish_samples(store.as_ref(), 0, 1, &samples).await;
+        let mut config = server_config(mcp_on());
+        config.query_budgets.max_samples = 1;
+        let running = start_with(config, store, metrics).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+
+        let (is_error, envelope) = call(&client, "ravel_query_promql", arguments.clone()).await;
+        assert_eq!(is_error, Some(true), "{envelope}");
+        let failure = &envelope["failure"];
+        assert_eq!(failure["class"], "budget_exceeded", "{envelope}");
+        assert_eq!(failure["counter"], serde_json::Value::Null, "{envelope}");
+        let message = failure["message"].as_str().expect("a failure message");
+        assert!(
+            message.contains("samples, exceeding the limit of 1"),
+            "{envelope}"
+        );
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+
+        // Control: the same call over the same data under the default budgets
+        // returns the series.
+        let (store, metrics) = instrumented_memory();
+        publish_samples(store.as_ref(), 0, 1, &samples).await;
+        let running = start_server(store, metrics, mcp_on()).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+        let (is_error, envelope) = call(&client, "ravel_query_promql", arguments).await;
+        assert_eq!(is_error, Some(false), "{envelope}");
+        assert_eq!(
+            envelope["data"]["rows"].as_array().map(Vec::len),
+            Some(1),
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["data"]["rows"][0][0],
+            serde_json::json!({"__name__": "m"}),
+            "{envelope}"
+        );
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
     /// Write the test tenant's metric metadata record with one gauge family
     /// per name.
     async fn write_families(store: &dyn ObjectStoreBackend, names: &[String]) {

@@ -198,6 +198,7 @@ fn api_failure(error: ApiError) -> Failure {
     let (class, message) = match error {
         ApiError::BadData(message) => (FailureClass::InvalidArgument, message),
         ApiError::Unsupported(message) => (FailureClass::Unsupported, message),
+        ApiError::BudgetExceeded(message) => (FailureClass::BudgetExceeded, message),
         ApiError::Corrupt(message) => (FailureClass::Internal, message),
         ApiError::Unavailable(message) => (FailureClass::Unavailable, message),
         ApiError::Timeout(message) => (FailureClass::Deadline, message),
@@ -508,5 +509,23 @@ mod tests {
                 envelope.warnings
             );
         }
+    }
+
+    /// A budget refusal keeps its own class through `api_failure` and a
+    /// query-shape refusal keeps `unsupported`, neither with a counter.
+    ///
+    /// FLIP: mapping `ApiError::BudgetExceeded` to `FailureClass::Unsupported`
+    /// fails the first class assertion.
+    #[test]
+    fn api_failure_keeps_budget_exceeded_apart_from_unsupported() {
+        let budget = api_failure(ApiError::BudgetExceeded("over the limit".to_string()));
+        assert_eq!(budget.class, FailureClass::BudgetExceeded);
+        assert_eq!(budget.message, "over the limit");
+        assert!(budget.counter.is_none());
+
+        let unsupported = api_failure(ApiError::Unsupported("no such construct".to_string()));
+        assert_eq!(unsupported.class, FailureClass::Unsupported);
+        assert_eq!(unsupported.message, "no such construct");
+        assert!(unsupported.counter.is_none());
     }
 }

@@ -279,7 +279,7 @@ async fn a_tiny_configured_budget_cancels_a_real_promql_query_over_http() {
     let body: serde_json::Value = response.json().await.expect("response body is JSON");
 
     // The exact mapping ravel_query/src/http/error.rs applies:
-    // QueryError::TooManyBytesScanned -> ApiError::Unsupported ->
+    // QueryError::TooManyBytesScanned -> ApiError::BudgetExceeded ->
     // 422 UNPROCESSABLE_ENTITY, errorType "execution", the error's own Display.
     assert_eq!(
         status, 422,
