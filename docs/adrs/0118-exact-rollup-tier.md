@@ -759,9 +759,9 @@ day's set of ingest hours is closed, which `max_ingest_lag` decides.
 
 Every figure in this subsection is a prediction to be checked later, under
 CLAUDE.md "Measurement and cost discipline": it is posted on #118 as a
-pre-registration before the measurement of task M1 runs, and a figure
-outside its range is a miss, investigated before anything is built on it.
-None was measured.
+pre-registration, the raw-tier rows before task M1 runs and the
+rollup-side rows before task R8 runs, and a figure outside its range is a
+miss, investigated before anything is built on it. None was measured.
 
 **Storage formula.** Per tenant and event day, before compression:
 
@@ -769,8 +769,9 @@ None was measured.
 
 with `H_f` and `H_h` the float and histogram series-hours that hold a
 sample, `R_h` the bytes of a histogram row, `M_day` the dictionary, series
-metadata and row index of the day's parts, and `C_day` the coverage list
-(32 B per source entry) in the part headers. A series sampled in all 24
+metadata and row index of the day's parts, and `C_day` the hourly
+coverage lists in the part headers (32 B per source entry for each hour
+it overlaps). A series sampled in all 24
 hours costs 2,016 B of float rows a day (24 x 84).
 
 Applied to the baseline tenant (derived, using the series-equivalents of
@@ -831,7 +832,7 @@ baseline).
 | Float row size | any | 84 B per series-hour, 2,016 B per series-day | the builder's uncompressed row-byte counter differs from 84 x series-hours | predicted; field widths of decision (a) |
 | Baseline float rows, 30 days | backfill | 543,231,360 B before compression | outside 543,231,360 B +/- 1 % (series-hours with no sample only lower it) | predicted; 8,982 x 2,016 x 30 |
 | Baseline histogram rows, 30 days | backfill | 344,908,800 B before compression | outside 172,454,400 to 689,817,600 B | predicted; 998 x 24 x 30 x `R_h`, `R_h` 240 to 960 B |
-| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; float and histogram rows at their upper ends (1,233,048,960 B) plus `M_day` and `C_day` below 560 MB for 30 days |
+| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; the ceiling owner question 5 recommends; float and histogram rows at their upper ends are 1,233,048,960 B, so it holds only if `M_day` and `C_day` stay below 560 MB for 30 days, which is not established (the loose upper bound above allows 1.14 GB) |
 | One-day unaligned windows: hours from rollup and raw edges per call | backfill | 23 and 2 | any other split | predicted; window arithmetic above |
 | One-day unaligned windows: rollup-phase GETs per cold call | backfill | 5 (1 manifest, 2 per day, 2 days) | more than 5 | predicted; layout of decision (a) |
 | One-day unaligned windows: segments opened per call | backfill | 0.8 to 1.0 x L1 (29 to 60, median 31 to 32) | below 0.8 x or above 1.0 x L1 | predicted; edges open the window's parts |
@@ -839,6 +840,7 @@ baseline).
 | One-day unaligned windows: store GETs per call | backfill | L1 (9 to 15) plus 0 to 5 | more than L1 plus 5 | predicted; edges unchanged, rollup reads added |
 | One-day unaligned windows: wall, median of 90 | backfill | 9,019 to 12,401 ms (0.8 to 1.1 x 11,274 ms) | outside that range | predicted; probe-bound as at L1 |
 | One-day aligned windows (end on an hour; not in the baseline): segments opened | backfill | 0 | any | predicted; no raw hour |
+| One-day aligned windows: rollup-phase GETs per cold call | backfill | 3 when the window is a UTC day, 5 otherwise (2 days touched) | more than 5 | predicted; layout of decision (a) |
 | One-day aligned windows: wall, median | backfill | at most 2,819 ms (25 % of the unaligned L1 median) | above 2,819 ms | predicted; the probe, the measured bound, is gone |
 | 30-day unaligned window: hours from rollup and raw edges | backfill | 719 and 2 | any other split | predicted; 22 + 29 x 24 + 1 whole hours |
 | 30-day unaligned window: rollup-phase GETs, cold | backfill | 63 (1 + 2 x 31 days) | more than 63 | predicted; layout of decision (a) |
@@ -853,8 +855,8 @@ baseline).
 No wire-byte figure for the rollup phase is predicted, because `M_day` is
 not established; the structural miss is that a selector matching at most
 2 series reads a whole `.rday` part. The task that builds the codec
-(R2) measures `M_day` on the bench's label set and posts the wire-byte
-range before M1.
+(R2) measures `M_day` on the bench's label set, and the wire-byte range is
+posted with the rollup-side rows before R8.
 
 **What this says for building now.** On the measured baseline windows the
 tier is predicted to change almost nothing, because they are unaligned and
@@ -951,7 +953,7 @@ the tier as a whole.
 5. **Hour granularity.** A window never avoids its partial edge hours; a
    sub-hour statistic is out of scope.
 6. **Coverage recomputation** runs per statement over the resolved entries
-   of each touched day; its CPU cost is not measured.
+   of each served hour; its CPU cost is not measured.
 7. **The read cache.** Whether the query-node read cache (ADR-0046) holds
    `idx/` objects was not verified, so the warm-call figures of decision
    (g) assume it does; a cold-only figure holds either way.
@@ -1216,11 +1218,11 @@ implementations before it lands.
 | (b) | `two_resets_in_one_hour_send_that_hour_raw`: `two_resets_one_hour` over `(0m,120m]`; `increase` gives evaluator bits `0x402401dca01dca00`, `rate` `0x3f56c38a61fb357a`; the `rollup` block reports exactly 1 hour raw by witness and 1 from rollups | same file | The witness ignored, which gives the matrix's combined `0x402401dca01dca01` | The whole statement sent raw on one failed witness (the test asserts 1 hour from rollups) |
 | (b) | `unaligned_window_reads_exactly_its_two_edge_hours_raw`: a window `(t - 1d, t]` with `t` 27 min 45 s past an hour reports 23 hours from rollups and 2 raw edge hours, with `count_over_time` and `changes` equal to raw | same file | Edges rounded out to whole hours from rollups, which over-counts `count_over_time` | Each edge read raw and its whole hour also taken from the rollup, which counts the edge's samples twice |
 | (b), (e) | `token_and_pending_erasure_read_raw`: with a `min_commit_token`, and separately with one `.dreq` listed, the statement issues zero `rollup`-phase requests on a counting store and reports the refusal cause; with only a `.done` listed it is served from rollups | same file | The token ignored when coverage happens to match | `.done` counted as pending, which disables the tier for good after a tenant's first erasure (ADR-3694, #3865 correction) |
-| (f) | `late_commit_makes_the_day_raw_until_rebuilt`: a day built; a late L0 record (stamped past the ADR-4561 cutoff) lands in a sealed source bucket; the next statement reports the day stale, reads it raw and counts the late sample; after a fold and a rebuild the day is served again and the late sample is in its rows | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` (new) | Coverage taken from compaction records and L1 parts only, which misses the late L0 record beside them | Coverage limited to the day's own 24 ingest hours, which misses a source in a lag hour |
+| (f) | `late_commit_makes_the_day_raw_until_rebuilt`: a day built; a late L0 record (stamped past the ADR-4561 cutoff) lands in a sealed source bucket; the next statement reports exactly the hours the late record overlaps as stale, reads them raw, serves the day's other hours from the rollup and counts the late sample; after a fold and a rebuild the day is served again and the late sample is in its rows | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` (new) | Coverage taken from compaction records and L1 parts only, which misses the late L0 record beside them | Coverage limited to the day's own 24 ingest hours, which misses a source in a lag hour |
 | (e) | `erasure_refold_leaves_no_rollup_holding_the_erased_value`: a subject's series in day `D`, built; erase, rewrite, refold: the fold's HEAD names no day whose coverage holds a superseded entry; after the rebuild no row holds the erased min, max, first, last or second-last bit pattern; past the horizon the catalog sweep deletes exactly the stale `.rday` parts and `.rroot` the test lists | `crates/ravel-maintain/tests/erasure_rollup.rs` (new) | A fold that leaves the stale day named, relying on the reader's coverage check alone; the extended completion check must then withhold `.done`, which the test asserts | A sweep that ignores the manifest and deletes live `.rday` parts (the test asserts the named parts survive) |
 | (e) | `completion_reads_the_rollup_manifest_once_per_pass`: over a counting store, one pass over one request reads the manifest exactly once; with a `FaultStore` failing that GET, `.done` is withheld and the fault counter reads exactly 1 | same file | The manifest read per bucket instead of per tenant and signal | A failed manifest GET read as "no rollups", which writes `.done` |
 | (b) | `mixed_schema_families_give_no_value_on_both_paths`: `hist_custom_beside_exponential` and `hist_custom_bounds_change` over their mixed windows give no value with the reader on and off, and a single-family window of the same series gives the same value on both | `crates/ravel-query/tests/rollup_exact.rs` | The schema family not stored, so the rollup combines across families and returns a value | A mixed window sent raw as a whole (the test asserts its hours are read from rollups) |
-| (c) | `data_stats_names_the_tier_per_phase`: an aligned one-day window cold on a counting store: resolve as for raw, plan 0, probe 0, scan 0, `rollup` 3 GETs (1 manifest, 2 for one day); warm, `rollup` 0 GETs and the same cache-served bytes; an unaligned window: `rollup` 5 GETs and the edge hours' requests under plan, probe and scan | same file | Rollup reads charged to the probe phase | A footer read per part, which gives 4 cold `rollup` GETs per day |
+| (c) | `data_stats_names_the_tier_per_phase`: a window that is exactly one UTC day, cold on a counting store: resolve as for raw, plan 0, probe 0, scan 0, `rollup` 3 GETs (1 manifest, 2 for one day); warm, `rollup` 0 GETs and the same cache-served bytes; an unaligned window: `rollup` 5 GETs and the edge hours' requests under plan, probe and scan | same file | Rollup reads charged to the probe phase | A footer read per part, which gives 4 cold `rollup` GETs per day |
 | (d) | `two_builds_of_one_coverage_write_one_key`: two folders build the same day from the same snapshot; both PUTs target one key, the second returns `AlreadyExists` and counts as success, and exactly one `.rday` object exists | `crates/ravel-catalog/src/fold/tests/rollup_coverage.rs` | A build that writes a creation time into the object, so two keys | Series written in hash-map order, so two byte layouts |
 | (f) | `a_retired_source_bucket_drops_the_day_and_never_rebuilds`: a tombstone on one source bucket of `D`; the next fold drops `D`; three later folds build nothing for `D`; statements read `D` raw | same file | Coverage that ignores `retired_hours`, so the day stays named | A rebuild of the remaining sources, which the rule forbids |
 | Format | `head_version_is_three_exactly_when_rollups_are_named`: field 14 present gives 3 with or without retired hours, absent gives today's 1 or 2; a version-3 HEAD fails a build whose read set is `[1, 2]` with the typed newer-version error | `crates/ravel-catalog/src/snapshot_format/head.rs` test module | Version 3 stamped on every HEAD | Version 2 kept when both retired hours and field 14 are present |
