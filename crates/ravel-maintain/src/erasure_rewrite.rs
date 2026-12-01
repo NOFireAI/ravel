@@ -84,7 +84,7 @@ use ravel_commit::erasure;
 use ravel_commit::keys;
 use ravel_logseg::AttrValue as LogAttrValue;
 use ravel_object_store::{
-    GetRange, ObjectStoreBackend, PutOptions, StoreError, UploadChecksum, list_all,
+    GetRange, ObjectStoreBackend, PutOptions, StoreError, UploadChecksum, Version, list_all,
 };
 use ravel_proto::commit::v1::{
     CompactionInputIdentity, CompactionPart, CompactionRecord, ErasurePredicateMatcher,
@@ -106,7 +106,9 @@ use crate::compact::{ClaimAcquisition, CompactionInputSkipReason};
 use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::error::{MaintainError, Result};
 use crate::publish::PublishOutcome;
-use crate::reachability::{SnapshotBlock, SnapshotGate, SnapshotReachability};
+use crate::reachability::{
+    HeadRead, SnapshotBlock, SnapshotGate, SnapshotObject, SnapshotReachability,
+};
 use crate::read::{BucketListing, InputCatalog, RunPlan, SeriesPlan};
 use crate::rewrite::relist_changed;
 use crate::scan::MaintainMemo;
@@ -3053,6 +3055,20 @@ pub struct BucketErasureCompletion {
     /// `Err` from [`bucket_erasure_completion`] instead, so the caller can log
     /// and defer it exactly as the rewrite pass defers its own failures.
     pub unresolved: bool,
+    /// The `request_id`s [`judge_erasure_completion`] held on the first-sight
+    /// condition (ADR-4747): the HEAD check left each open, but no HEAD read
+    /// after the first sights of the bucket's rewrite heads was present,
+    /// readable and at a version different from each of them. Each is also in
+    /// [`Self::blocked`] and never in [`Self::blocked_by_head`]. Both older
+    /// entry points, [`bucket_erasure_completion`] and
+    /// [`bucket_erasure_completion_with_reach`], leave it empty.
+    pub held_for_newer_head: HashSet<String>,
+    /// The ingest hours of the chains whose targets are in
+    /// [`Self::held_for_newer_head`]. The condition names no hour to refold:
+    /// a HEAD at another version, read by a later pass, meets it whichever
+    /// hours that HEAD covers. They are never added to
+    /// [`Self::refold_hours`]. Both older entry points leave it empty.
+    pub held_for_newer_head_hours: BTreeSet<u32>,
 }
 
 /// Whether `bucket` could hold records that already existed when `request` was
@@ -3276,9 +3292,31 @@ pub async fn bucket_erasure_completion_with_reach(
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
 ) -> Result<BucketErasureCompletion> {
+    let (mut out, lists_rewrite) =
+        served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    if lists_rewrite {
+        withhold_while_head_names_superseded(
+            reach, store, clock, config, bucket, pending, &mut out,
+        )
+        .await?;
+    }
+    Ok(out)
+}
+
+/// The served-set half of completion: every step of
+/// [`bucket_erasure_completion_with_reach`] before the HEAD check, and whether
+/// that check applies (the bucket was judged and lists a rewrite record).
+async fn served_set_answer(
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    lease: &dyn LeaseCheck,
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+) -> Result<(BucketErasureCompletion, bool)> {
     let mut out = BucketErasureCompletion::default();
     if pending.is_empty() {
-        return Ok(out);
+        return Ok((out, false));
     }
     // Not yet judgeable: `erasure_rewrite_bucket` defers the REWRITE to a later
     // pass (ADR-0064 decision 3 point 1), so completion must not run ahead of
@@ -3298,19 +3336,19 @@ pub async fn bucket_erasure_completion_with_reach(
                     .insert(pending_request.request.request_id.clone());
             }
         }
-        return Ok(out);
+        return Ok((out, false));
     }
     let listing = crate::read::list_bucket(store, bucket).await?;
     if listing.tombstone_key.is_some() {
         // A retention tombstone hides the whole bucket from every snapshot, so
         // it serves nothing and blocks no request.
-        return Ok(out);
+        return Ok((out, false));
     }
     if bucket_is_held(&listing, lease) {
         // Legal hold wins over erasure (ADR-0064 §6): the request stays pending
         // and the query-time filter keeps hiding the data until the hold clears.
         out.unresolved = true;
-        return Ok(out);
+        return Ok((out, false));
     }
 
     // Decode every compaction and rewrite record present, exactly as
@@ -3450,13 +3488,7 @@ pub async fn bucket_erasure_completion_with_reach(
             out.blocked.insert(request.request_id.clone());
         }
     }
-    if !listing.rewrite_record_keys.is_empty() {
-        withhold_while_head_names_superseded(
-            reach, store, clock, config, bucket, pending, &mut out,
-        )
-        .await?;
-    }
-    Ok(out)
+    Ok((out, !listing.rewrite_record_keys.is_empty()))
 }
 
 /// The catalog half of completion (ADR-4747 decision (a), rule 1): block each
@@ -3479,6 +3511,47 @@ async fn withhold_while_head_names_superseded(
     pending: &[PendingErasureRequest],
     out: &mut BucketErasureCompletion,
 ) -> Result<()> {
+    let gathered = gather_head_chains(store, clock, config, bucket, pending, out).await?;
+    gate_head_chains(reach, store, bucket, &gathered.chains, out).await
+}
+
+/// One chain the HEAD check gates: its hour, the objects it superseded, and
+/// the open request ids it holds while HEAD names one of them.
+#[derive(Debug, Clone)]
+struct HeadChain {
+    ingest_hour_bucket: u32,
+    objects: Vec<SnapshotObject>,
+    targets: Vec<String>,
+}
+
+/// The chain gather of the HEAD check: the chains to gate, and the heads (the
+/// rewrite records the gather read that no other of them supersedes).
+#[derive(Debug, Clone, Default)]
+struct HeadChains {
+    chains: Vec<HeadChain>,
+    heads: Vec<String>,
+}
+
+/// Add each of `ids` to [`BucketErasureCompletion::blocked`], and to
+/// [`BucketErasureCompletion::blocked_by_head`] when it was not blocked yet.
+fn block_by_head<'a>(out: &mut BucketErasureCompletion, ids: impl IntoIterator<Item = &'a str>) {
+    for id in ids {
+        if out.blocked.insert(id.to_string()) {
+            out.blocked_by_head.insert(id.to_string());
+        }
+    }
+}
+
+/// The part of [`withhold_while_head_names_superseded`] before it reads HEAD:
+/// the chain gather, and the block a refused walk gives without a HEAD read.
+async fn gather_head_chains(
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+    out: &mut BucketErasureCompletion,
+) -> Result<HeadChains> {
     let open: Vec<(&str, String)> = pending
         .iter()
         .map(|p| p.request.request_id.as_str())
@@ -3486,7 +3559,7 @@ async fn withhold_while_head_names_superseded(
         .map(|id| (id, canonical_request_id(id)))
         .collect();
     if open.is_empty() {
-        return Ok(());
+        return Ok(HeadChains::default());
     }
     let gathered = gather_superseded_groups(
         store,
@@ -3499,58 +3572,343 @@ async fn withhold_while_head_names_superseded(
         SweepMode::GateOnly,
     )
     .await?;
-    let block = |out: &mut BucketErasureCompletion, ids: &[&str]| {
-        for id in ids {
-            if out.blocked.insert((*id).to_string()) {
-                out.blocked_by_head.insert((*id).to_string());
-            }
-        }
-    };
     let every_open: Vec<&str> = open.iter().map(|(id, _)| *id).collect();
     // A refused walk gathered nothing of its chain, so no group can say which
     // requests the generations below the refusing record applied.
     if !gathered.refused_buckets.is_empty() {
-        block(out, &every_open);
-        return Ok(());
+        block_by_head(out, every_open);
+        return Ok(HeadChains::default());
     }
-    for group in &gathered.groups {
+    let heads = gathered.rewrite_heads();
+    let mut chains = Vec::new();
+    for group in gathered.groups {
         let applied: HashSet<String> = group
             .request_ids
             .iter()
             .map(|id| canonical_request_id(id))
             .collect();
-        let targets: Vec<&str> = if group.truncated {
-            every_open.clone()
+        let targets: Vec<String> = if group.truncated {
+            every_open.iter().map(|id| (*id).to_string()).collect()
         } else {
             open.iter()
                 .filter(|(_, canonical)| applied.contains(canonical))
-                .map(|(id, _)| *id)
+                .map(|(id, _)| (*id).to_string())
                 .collect()
         };
         if targets.is_empty() {
             continue;
         }
+        chains.push(HeadChain {
+            ingest_hour_bucket: group.ingest_hour_bucket,
+            objects: group.objects,
+            targets,
+        });
+    }
+    Ok(HeadChains { chains, heads })
+}
+
+/// The part of [`withhold_while_head_names_superseded`] that reads HEAD: gate
+/// each chain with [`SnapshotReachability::object_gate`] and block its targets
+/// on any answer but clear.
+async fn gate_head_chains(
+    reach: &mut SnapshotReachability,
+    store: &dyn ObjectStoreBackend,
+    bucket: &Bucket,
+    chains: &[HeadChain],
+    out: &mut BucketErasureCompletion,
+) -> Result<()> {
+    for chain in chains {
         let gate = reach
             .object_gate(
                 store,
                 &bucket.tenant_hash,
                 bucket.signal,
-                group.ingest_hour_bucket,
-                &group.objects,
+                chain.ingest_hour_bucket,
+                &chain.objects,
             )
             .await?;
+        let targets = chain.targets.iter().map(String::as_str);
         match gate {
             SnapshotGate::Clear => {}
             SnapshotGate::Blocked(SnapshotBlock::Named) => {
-                block(out, &targets);
-                out.refold_hours.insert(group.ingest_hour_bucket);
+                block_by_head(out, targets);
+                out.refold_hours.insert(chain.ingest_hour_bucket);
             }
             SnapshotGate::Blocked(SnapshotBlock::Unreadable | SnapshotBlock::PinnedWindow) => {
-                block(out, &targets);
+                block_by_head(out, targets);
             }
         }
     }
     Ok(())
+}
+
+/// The first sight of one rewrite record (ADR-4747): the HEAD of its tenant
+/// and signal as read by a GET issued after this process listed the record.
+/// Versions are compared for equality only, as opaque store versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstSight {
+    /// HEAD answered NotFound.
+    Absent,
+    /// HEAD was present and readable at this store version.
+    Version(Version),
+}
+
+/// The first-sight condition's state for one tenant and signal (ADR-4747):
+/// for each live rewrite record heading a chain the HEAD check gates, the
+/// [`FirstSight`] taken for it and its stamp, plus the stamp counter.
+///
+/// The rule it carries, on top of the served set and the HEAD check of
+/// [`bucket_erasure_completion_with_reach`]:
+///
+/// - R1. A record's first sight is the store version of HEAD, or "absent",
+///   read by a GET issued after this process listed the record. It is taken
+///   once per record and never replaced by a later read.
+/// - R2. A request completes only on a present and readable HEAD whose
+///   version differs from the first sight of every such record, read after
+///   those first sights were taken. A record with no first sight gets one on
+///   this pass and cannot complete on it.
+/// - R3. An absent HEAD is a first sight and never a completing read. An
+///   unreadable HEAD blocks as the HEAD check does and gives no first sight.
+/// - R4. Nothing is written for first sights, on the store or on local disk.
+///   They live in this value only; a restart loses them, and the next owner
+///   takes its own.
+/// - R5. A request with no gated chain is untouched and completes as the
+///   older entry points complete it.
+///
+/// The order of reads is kept by stamps from this value's counter: each
+/// [`gather_erasure_completion`] draws one after its last LIST returns, and
+/// [`judge_erasure_completion`] draws one just before the cache's HEAD GET
+/// and just before a fresh HEAD GET. A cache read serves as a record's first
+/// sight only when its stamp is above that bucket's gather stamp, and permits
+/// a request only when its stamp is above every head's first-sight stamp and
+/// its version is present, readable and different from each.
+///
+/// The caller owns it, one per tenant and signal, kept across passes. There
+/// is no global or static copy.
+#[derive(Debug, Default)]
+pub struct ErasureFirstSights {
+    entries: HashMap<String, (FirstSight, u64)>,
+    stamps: u64,
+}
+
+impl ErasureFirstSights {
+    /// The first sight taken for the rewrite record at `record_key`, if any.
+    pub fn get(&self, record_key: &str) -> Option<&FirstSight> {
+        self.entries.get(record_key).map(|(sight, _)| sight)
+    }
+
+    /// The number of records with a first sight.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no record has a first sight.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drop every first sight. The stamp counter is kept, so a later stamp is
+    /// still above every earlier one.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.stamps = self.stamps.saturating_add(1);
+        self.stamps
+    }
+}
+
+/// One bucket gathered by [`gather_erasure_completion`] for
+/// [`judge_erasure_completion`]: the served-set answer, the chains to gate
+/// with their target request ids, the heads (the rewrite records the chain
+/// gather read that no other of them names as superseded), and the stamp
+/// drawn after the gather's last LIST returned.
+#[derive(Debug, Clone)]
+pub struct GatheredErasureCompletion {
+    bucket: Bucket,
+    served: BucketErasureCompletion,
+    commit_prefix: String,
+    chains: Vec<HeadChain>,
+    heads: Vec<String>,
+    stamp: u64,
+}
+
+impl GatheredErasureCompletion {
+    /// The bucket gathered.
+    pub fn bucket(&self) -> &Bucket {
+        &self.bucket
+    }
+
+    /// The keys of the rewrite records heading the bucket's chains, sorted.
+    /// Every gated chain of the bucket counts as headed by all of them.
+    pub fn heads(&self) -> &[String] {
+        &self.heads
+    }
+}
+
+/// The first step of completion with the first-sight condition (ADR-4747;
+/// the rule is on [`ErasureFirstSights`]): every step of
+/// [`bucket_erasure_completion_with_reach`] before its HEAD check, with the
+/// same requests. It reads the served set and, when the bucket lists a
+/// rewrite record and a request is still open, gathers the chains. It reads
+/// no HEAD, and draws its stamp from `sights` after its last LIST returns.
+///
+/// The contract, per pass and per tenant and signal: rewrite every bucket,
+/// gather every bucket, then judge every bucket through one fresh
+/// [`SnapshotReachability`], with one [`ErasureFirstSights`] kept across
+/// passes. A caller that judges a bucket through a cache whose HEAD read
+/// predates that bucket's gather pays one fresh HEAD GET for it, and the
+/// stale read is never taken as a first sight or as a completing read for
+/// that bucket's new records: misordering costs a request, not safety.
+pub async fn gather_erasure_completion(
+    sights: &mut ErasureFirstSights,
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    lease: &dyn LeaseCheck,
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+) -> Result<GatheredErasureCompletion> {
+    let (mut served, lists_rewrite) =
+        served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    let HeadChains { chains, heads } = if lists_rewrite {
+        gather_head_chains(store, clock, config, bucket, pending, &mut served).await?
+    } else {
+        HeadChains::default()
+    };
+    let commit_prefix = keys::commit_shard_hour_prefix(
+        &bucket.tenant_hash,
+        bucket.signal,
+        bucket.shard,
+        bucket.ingest_hour_bucket,
+    )?;
+    Ok(GatheredErasureCompletion {
+        bucket: *bucket,
+        served,
+        commit_prefix,
+        chains,
+        heads,
+        stamp: sights.next_stamp(),
+    })
+}
+
+/// The second step of completion with the first-sight condition (ADR-4747;
+/// R1 to R5 and the stamp rule are on [`ErasureFirstSights`]).
+///
+/// 1. Each chain is gated as [`bucket_erasure_completion_with_reach`] gates
+///    it, through `reach`, so every answer that check blocks stays blocked.
+///    When no chain is gated with a non-empty object list, the answer is
+///    exactly that check's and nothing below runs.
+/// 2. The entries of `sights` for rewrite records of this bucket that are no
+///    longer heads are dropped. Each head without an entry gets one: from the
+///    cache's HEAD read when its stamp is above the gather's, otherwise from
+///    one fresh HEAD GET, stamped just before it is issued, which leaves the
+///    cache's read as it was. An absent HEAD records [`FirstSight::Absent`],
+///    a readable one [`FirstSight::Version`], and an unreadable one nothing.
+/// 3. Each request id the HEAD check left open is held, in
+///    [`BucketErasureCompletion::blocked`] and
+///    [`BucketErasureCompletion::held_for_newer_head`], with its chain's hour
+///    in [`BucketErasureCompletion::held_for_newer_head_hours`], unless the
+///    cache's HEAD read is stamped, present and readable at a version V,
+///    every head has an entry stamped strictly lower, and no entry is V. A
+///    gated chain with no head holds its targets.
+///
+/// Its only store requests are the cache's HEAD GET when the cache has
+/// none, the part GETs of the gates through the cache, and at most one fresh
+/// HEAD GET. It issues no LIST, PUT or DELETE. A pass that gathers every
+/// bucket and then judges every bucket through one cache issues at most one
+/// HEAD GET in total, however many first sights it takes.
+pub async fn judge_erasure_completion(
+    reach: &mut SnapshotReachability,
+    sights: &mut ErasureFirstSights,
+    store: &dyn ObjectStoreBackend,
+    gathered: &GatheredErasureCompletion,
+) -> Result<BucketErasureCompletion> {
+    let bucket = &gathered.bucket;
+    let mut out = gathered.served.clone();
+    let gated: Vec<&HeadChain> = gathered
+        .chains
+        .iter()
+        .filter(|chain| !chain.objects.is_empty())
+        .collect();
+    if gated.is_empty() {
+        return Ok(out);
+    }
+    if reach.head_read().is_none() {
+        let stamp = sights.next_stamp();
+        reach
+            .load_head_stamped(store, &bucket.tenant_hash, bucket.signal, stamp)
+            .await?;
+    }
+    gate_head_chains(reach, store, bucket, &gathered.chains, &mut out).await?;
+
+    sights
+        .entries
+        .retain(|key, _| !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key));
+    let unseen: Vec<&String> = gathered
+        .heads
+        .iter()
+        .filter(|key| !sights.entries.contains_key(key.as_str()))
+        .collect();
+    if !unseen.is_empty() {
+        let cached = match (reach.head_stamp, reach.head_read()) {
+            (Some(stamp), Some(read)) if stamp > gathered.stamp => Some((read, stamp)),
+            _ => None,
+        };
+        let (read, stamp) = match cached {
+            Some(cached) => cached,
+            None => {
+                let stamp = sights.next_stamp();
+                let read = reach
+                    .fresh_head_read(store, &bucket.tenant_hash, bucket.signal)
+                    .await?;
+                (read, stamp)
+            }
+        };
+        let sight = match read {
+            HeadRead::Absent => Some(FirstSight::Absent),
+            HeadRead::Version(version) => Some(FirstSight::Version(version)),
+            HeadRead::Unreadable => None,
+        };
+        if let Some(sight) = sight {
+            for key in unseen {
+                sights.entries.insert(key.clone(), (sight.clone(), stamp));
+            }
+        }
+    }
+
+    let permitted = match (reach.head_stamp, reach.head_read()) {
+        (Some(read_stamp), Some(HeadRead::Version(version))) => {
+            let newer = FirstSight::Version(version);
+            !gathered.heads.is_empty()
+                && gathered.heads.iter().all(|key| {
+                    matches!(
+                        sights.entries.get(key),
+                        Some((sight, stamp)) if *stamp < read_stamp && *sight != newer
+                    )
+                })
+        }
+        _ => false,
+    };
+    if permitted {
+        return Ok(out);
+    }
+    let left_open: HashSet<String> = gated
+        .iter()
+        .flat_map(|chain| chain.targets.iter())
+        .filter(|id| !out.blocked.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for chain in gated {
+        for id in chain.targets.iter().filter(|id| left_open.contains(*id)) {
+            out.blocked.insert(id.clone());
+            out.held_for_newer_head.insert(id.clone());
+            out.held_for_newer_head_hours
+                .insert(chain.ingest_hour_bucket);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the catalog-resolved live view still serves any record that could

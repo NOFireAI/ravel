@@ -1879,6 +1879,26 @@ pub(crate) struct GatheredChains {
     record_versions: HashMap<String, String>,
 }
 
+impl GatheredChains {
+    /// The keys of the rewrite records this gather read that no other of them
+    /// names as its `superseded_record_key`, sorted.
+    pub(crate) fn rewrite_heads(&self) -> Vec<String> {
+        let superseded: HashSet<&str> = self
+            .rewrites
+            .values()
+            .map(|r| r.superseded_record_key.as_str())
+            .collect();
+        let mut heads: Vec<String> = self
+            .rewrites
+            .keys()
+            .filter(|k| !superseded.contains(k.as_str()))
+            .cloned()
+            .collect();
+        heads.sort();
+        heads
+    }
+}
+
 /// Phase A of a superseded-input pass over `shard`, or over the hours in
 /// `hours` of it: list the commit prefix, read every compaction and rewrite
 /// record once, and gather every chain group the pass could delete
