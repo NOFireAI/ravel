@@ -3037,14 +3037,13 @@ pub struct BucketErasureCompletion {
     /// repeated here. HEAD names a snapshot entry for an object superseded on
     /// a chain one of the request's own rewrites applied, or HEAD or a part it
     /// names could not be read, or a chain in this bucket could not be walked
-    /// to its end and HEAD still names an object on it (then every pending
-    /// request is here, since no surviving record says which requests the
-    /// missing generation applied).
+    /// to its end and HEAD still names an object on it (then every request
+    /// the served set left open is here, since no surviving record says which
+    /// requests the missing generation applied).
     pub blocked_by_head: HashSet<String>,
-    /// The ingest hours whose HEAD entries still name an object a pending
-    /// request's rewrite superseded. A fold that re-lists such an hour drops
-    /// those entries. An unreadable HEAD or part adds no hour: no refold
-    /// clears that.
+    /// The ingest hours of the chains the HEAD check found HEAD still naming.
+    /// A fold that re-lists such an hour drops those entries. An unreadable
+    /// HEAD or part adds no hour: no refold clears that.
     pub refold_hours: BTreeSet<u32>,
     /// The catalog view could not be established for a reason that must block
     /// completion for every pending request, not just the overlapping ones: the
@@ -3189,8 +3188,9 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    as the superseded-input sweep's observing pass asks it, so a chain only
 ///    another request's rewrite (or a compaction) superseded blocks nothing.
 ///    A chain in this bucket that cannot be walked to its end blocks every
-///    pending request while HEAD still names an object on it, and a refused
-///    walk blocks every pending request. An unreadable HEAD or HEAD-named part
+///    request the served set left open while HEAD still names an object on
+///    it, and a chain whose walk was refused blocks every such request without
+///    a HEAD read. An unreadable HEAD or HEAD-named part
 ///    blocks fail-closed; a HEAD or part GET that fails is an `Err`. An absent
 ///    HEAD names nothing and blocks nothing. The check reads HEAD and the
 ///    snapshot parts HEAD names, and no `.cstat`, `.kidx` or `maint/unn/`
