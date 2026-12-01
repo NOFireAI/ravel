@@ -12,8 +12,9 @@
 //!
 //! Exit codes: 0 the report was written; 65 the list names no L0 object;
 //! 66 an input is unreadable, a list line does not parse, or an object is
-//! missing or does not decode; 70 the synthetic ingest or fold failed; 74
-//! the report could not be written.
+//! missing or does not decode; 70 the synthetic ingest or fold failed, or
+//! the synthetic analysis does not match the fold's own figures; 74 the
+//! report could not be written.
 
 use std::fs;
 use std::path::PathBuf;
@@ -122,9 +123,19 @@ fn main() -> ExitCode {
                 Ok(runtime) => runtime,
                 Err(e) => return fail(70, format!("tokio runtime: {e}")),
             };
-            match runtime.block_on(run_synthetic(&config)) {
-                Ok(run) => write(&out, &run),
-                Err(e) => fail(70, e.to_string()),
+            let run = match runtime.block_on(run_synthetic(&config)) {
+                Ok(run) => run,
+                Err(e) => return fail(70, e.to_string()),
+            };
+            let written = write(&out, &run);
+            match &run.synthetic {
+                Some(summary) if !summary.analysis_matches_fold => fail(
+                    70,
+                    "the analysis does not match the fold's own figures; see \
+                     synthetic.fold and report.today in the report"
+                        .to_string(),
+                ),
+                _ => written,
             }
         }
         Mode::Objects {
