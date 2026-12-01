@@ -184,6 +184,9 @@ async fn t1_one_sender_classes_are_exactly_the_batching_model_and_t4_t5_t6_hold_
         a.mean_fraction_of_shard_objects,
         report.objects_per_series.mean
     );
+    // Predicted band, not measured: an object of k hashed keys spans about
+    // (k - 1) / (k + 1) of its shard's key range, and here k is about 10
+    // (a batch of 40 over 4 shards), so about 0.82.
     assert!(
         (0.6..=1.0).contains(&a.mean_fraction_of_shard_objects),
         "(a) fraction of shard {}",
@@ -281,6 +284,114 @@ async fn t1_one_sender_classes_are_exactly_the_batching_model_and_t4_t5_t6_hold_
     )
     .expect("half");
     assert_ne!(half.decompressed_bytes, b_sum, "half the classes");
+
+    // Every figure the report prints, against the model, the regenerated
+    // stream or the encoders above.
+    let shards: BTreeSet<u32> = predicted.slices.iter().map(|s| s.shard).collect();
+    assert_eq!(report.objects, predicted.slices.len() as u64);
+    assert_eq!(report.shards, shards.len() as u64);
+    assert_eq!(report.series, predicted.series);
+    assert_eq!(
+        report.classes_per_series.to_bits(),
+        predicted.classes_per_series().to_bits()
+    );
+    assert_eq!(report.class_size_histogram, predicted.class_size_histogram);
+    let incidence: u64 = present.values().sum();
+    assert_eq!(report.holder_incidence, incidence);
+    assert_eq!(
+        report.objects_per_series.min,
+        *present.values().min().expect("series")
+    );
+    assert_eq!(
+        report.objects_per_series.max,
+        *present.values().max().expect("series")
+    );
+    let per_series_mean = incidence as f64 / present.len() as f64;
+    assert_eq!(
+        report.objects_per_series.mean.to_bits(),
+        per_series_mean.to_bits()
+    );
+
+    let mut gap_counts: BTreeMap<u64, u64> = BTreeMap::new();
+    for list in &cls.lists {
+        for w in list.windows(2) {
+            *gap_counts.entry(w[1] - w[0]).or_insert(0) += 1;
+        }
+    }
+    let gaps: u64 = gap_counts.values().sum();
+    let listed: u64 = cls.lists.iter().map(|l| l.len() as u64).sum();
+    assert_eq!(report.ordinal_gaps.gaps, gaps);
+    assert_eq!(gaps, listed - report.classes, "n - 1 gaps per class");
+    let histogram = &report.ordinal_gaps.histogram;
+    assert_eq!(histogram.first().map(|b| (b.lo, b.hi)), Some((1, 1)));
+    let largest = *gap_counts.keys().next_back().expect("gaps");
+    assert!(histogram.last().expect("gaps").hi >= largest);
+    for bucket in histogram {
+        let in_bucket: u64 = gap_counts
+            .range(bucket.lo..=bucket.hi)
+            .map(|(_, c)| c)
+            .sum();
+        assert_eq!(
+            bucket.count, in_bucket,
+            "gaps {}..={}",
+            bucket.lo, bucket.hi
+        );
+    }
+    let mut entropy = 0.0f64;
+    for &c in gap_counts.values() {
+        let p = c as f64 / gaps as f64;
+        entropy -= p * p.log2();
+    }
+    assert_eq!(
+        report.ordinal_gaps.entropy_bits_per_gap.to_bits(),
+        entropy.to_bits()
+    );
+
+    // (a): 16 bytes per object and today's series_label beside it.
+    assert_eq!(a.cost.bytes, 16 * report.objects);
+    assert_eq!(
+        a.cost.index_bytes,
+        report.today.series_label.bytes + a.cost.bytes
+    );
+    assert_eq!(a.cost.routed_incidence, a.cost.extra_objects + incidence);
+
+    // (b), (c), (d) route exactly the holders: no extra objects.
+    let candidates = &report.candidates;
+    for (name, cost) in [
+        ("b", &candidates.b_class_postings),
+        ("c", &candidates.c_series_postings),
+        ("d", &candidates.d_class_diff_model.cost),
+    ] {
+        assert_eq!(cost.routed_incidence, incidence, "({name}) incidence");
+        assert_eq!(cost.extra_objects, 0, "({name}) extra objects");
+        assert_eq!(
+            cost.routed_objects_per_series_mean.to_bits(),
+            per_series_mean.to_bits(),
+            "({name}) routed per series"
+        );
+    }
+    assert_eq!(candidates.b_class_postings.bytes, b_field.bytes);
+    assert_eq!(candidates.b_class_postings.decompressed_bytes, Some(b_sum));
+    assert_eq!(
+        candidates.b_class_postings.index_bytes,
+        report.today.total_bytes - report.today.class_objects.bytes + b_field.bytes
+    );
+    assert_eq!(candidates.c_series_postings.bytes, c_field.bytes);
+    assert_eq!(candidates.c_series_postings.decompressed_bytes, Some(c_sum));
+    assert_eq!(
+        candidates.c_series_postings.index_bytes,
+        report.today.series_label.bytes + c_field.bytes
+    );
+    // (d)'s bytes are the model T6 decoded to exactly the holders.
+    let d = &candidates.d_class_diff_model;
+    assert_eq!(d.cost.bytes, model.bytes());
+    assert_eq!(d.cost.decompressed_bytes, Some(model.decompressed_bytes));
+    assert_eq!(d.chunks, report.classes.div_ceil(d.keyframe_every));
+    assert_eq!(d.chunks, model.chunks.len() as u64);
+    assert_eq!(
+        d.cost.index_bytes,
+        report.today.series_label.bytes + d.series_class_by_rank_bytes + d.cost.bytes
+    );
 }
 
 /// T2: with every step identical (no missing scrapes) and the series count
@@ -366,6 +477,10 @@ async fn t7_three_senders_stay_within_the_predicted_band() {
         "T7: {measured} classes measured, {} predicted, ratio {ratio:.4}",
         predicted.classes
     );
+    // The upper bound holds at any timing: a batch slice is never split, so
+    // the model's classes can only merge. The 0.85 floor is predicted: two
+    // senders' series share a class only when their objects coincide on
+    // every step, which shifting cuts and missing scrapes make rare.
     assert!(measured <= predicted.classes);
     assert!(ratio >= 0.85, "ratio {ratio}");
 }
