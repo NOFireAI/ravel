@@ -93,9 +93,9 @@ async fn get_flight_info_then_do_get_returns_the_http_rows() {
 // ---------------------------------------------------------------------------
 
 /// The IPC validity-buffer length written for a column with no nulls:
-/// arrow-ipc 59.3.0 writes the full bitmap, 59.3.2 and later write none.
-fn no_null_validity_len(rows: usize) -> usize {
-    rows.div_ceil(8)
+/// arrow-ipc 59.3.3 writes none, where 59.3.0 wrote the full bitmap.
+fn no_null_validity_len(_rows: usize) -> usize {
+    0
 }
 
 /// One IPC record batch message header: its row count, each column's
@@ -168,8 +168,8 @@ fn stream_record_batch_layouts(bytes: &[u8]) -> Vec<RecordBatchLayout> {
 /// each column's null counts sum to `nulls[column]`, every column is fixed
 /// width (one validity and one values buffer), every column a message carries
 /// no nulls for has validity length `no_null_validity_len` of that message's
-/// FieldNode length, and one message holds 9 rows or more, so that figure is 2
-/// or more somewhere.
+/// FieldNode length, and one message holds 9 rows or more, so the full bitmap
+/// 59.3.0 wrote would be 2 bytes there and could not pass as the empty one.
 fn assert_validity_layout(form: &str, layouts: &[RecordBatchLayout], rows: usize, nulls: &[usize]) {
     assert!(!layouts.is_empty(), "{form}: no record batch message");
     assert_eq!(
@@ -312,17 +312,17 @@ async fn assert_no_null_answer_reads_back(
 /// encoder.
 ///
 /// The record batch headers of both forms pin the validity length written for
-/// each no-null column, so the arrow-ipc 59.3.3 upgrade (#4695) has to re-pin
-/// `no_null_validity_len` to 0, and these same reads then prove the client
-/// readers accept the empty validity buffer. The `NULLIF` statement is a
-/// control: its value column holds exactly 3 nulls.
+/// each no-null column at arrow-ipc 59.3.3's empty validity buffer (#4695),
+/// so these same reads prove the client readers accept it. The `NULLIF`
+/// statement is a control: its value column holds exactly 3 nulls.
 ///
 /// Limit: the readers here are this build's arrow-rs. No non-Rust client runs
 /// in CI, and the claim that a 59.3.0 reader accepts the new layout rests on
 /// that reader ignoring the validity buffer when null_count is 0; no
 /// assertion here covers it.
 ///
-/// FLIP: `no_null_validity_len` returning 0 fails the layout pin; changing
+/// FLIP: `no_null_validity_len` returning the full bitmap length,
+/// `rows.div_ceil(8)`, fails the layout pin; changing
 /// one value of the expected batch fails the equality; a `NULLIF` operand the
 /// fixture does not hold fails the control's null count.
 #[tokio::test]
