@@ -108,7 +108,10 @@ async fn fold_and_assert_bounds(config: CatalogConfig) -> (FoldReport, FoldRepor
 
     let logs = fold_through(&catalog, Signal::Logs, KIDX_HOUR).await;
     let ids = user_ids();
-    let stored: BTreeSet<u64> = ids.iter().map(|v| u64::from_be_bytes(key8_i64(*v))).collect();
+    let stored: BTreeSet<u64> = ids
+        .iter()
+        .map(|v| u64::from_be_bytes(key8_i64(*v)))
+        .collect();
     let head = read_signal_head(store.as_ref(), Signal::Logs).await;
     let inner = assert_inner_bounds_are_keys(&head, USER_ID, &stored);
     let decoded: Vec<i64> = inner.iter().map(|lo| (lo ^ (1u64 << 63)) as i64).collect();
