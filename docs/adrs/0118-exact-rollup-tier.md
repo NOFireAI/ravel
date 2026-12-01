@@ -1,6 +1,8 @@
 # ADR-0118: an exact rollup tier for long-range metrics, bound to the acceleration matrix
 
-Status: Proposed (2026-12-01). Ticket #118, epic #4749.
+Status: Proposed (2026-12-01). Ticket #118, epic #4749. It amends no ADR
+as it stands; if it is accepted, decision (e) needs an amendment to
+ADR-4747 (task A1), approved by the owner on its own.
 
 Builds on ADR-3694 (decision 8: exact acceleration is a matrix and an
 oracle, no lossy tier; decision 6: the L2 trigger), the exact acceleration
@@ -519,8 +521,12 @@ which read the rows:
    reasons a rollup does not share. Otherwise that hour reads raw, for
    every series.
 7. **Per series and hour.** For each matched series, a row stored as
-   "mixed" makes that hour raw. For `increase`, `rate` and the three
-   histogram rate rows, a row whose in-hour reset count is 2 or more fails
+   "mixed" makes that hour raw. A series whose rows in the window's hours
+   differ in sample kind (float rows in some hours, histogram rows in
+   others) sends the statement raw as a whole: the matrix's float and
+   histogram fixtures are disjoint, so it proves no window in which a
+   series changes kind. For `increase`, `rate` and the six histogram rate
+   rows (three forms, each for both schema kinds), a row whose in-hour reset count is 2 or more fails
    the condition, and that hour is raw. A raw hour is raw for every series
    of the statement, so the combination sees one source per hour.
    **Open point, not proven by the matrix.** The matrix's condition holds
@@ -832,9 +838,12 @@ the baseline table):
   344,908,800 B at 480 B.
 - `M_day` is not established: no label-set byte figure for the profile was
   read. The baseline bounds it loosely from above: the probe served 1.59
-  to 2.17 MB of segment catalog per opened segment over the 90 calls
-  (52,118,593 B over 29 segments, 115,072,795 B over 58, recomputed from
-  `readback-l1.json`), for about 357 to 417 series per part (2,500 series
+  to 2.17 MB of segment catalog per opened segment over the 90 calls, the
+  lowest and highest per-call ratio (55,539,964 B over 35 segments on
+  window 29 of the second float probe, 62,814,690 B over 29 on window 0 of
+  the first; recomputed from `readback-l1.json`; the calls with the least
+  and most probe bytes, 52,118,593 B over 29 and 115,072,795 B over 58,
+  give 1.80 and 1.98 MB), for about 357 to 417 series per part (2,500 series
   per shard over the 7 parts, one of them small, of a compacted bucket,
   derived; 500 on the 5-part average), so at most about 3.8 to 6.1 KB per
   series and part, which includes run indexes a rollup does not carry.
@@ -871,7 +880,7 @@ baseline).
 | Float row size | any | 84 B per series-hour, 2,016 B per series-day | the builder's uncompressed row-byte counter differs from 84 x series-hours | predicted; field widths of decision (a) |
 | Baseline float rows, 30 days | backfill | 543,231,360 B before compression | outside 543,231,360 B +/- 1 % (series-hours with no sample only lower it) | predicted; 8,982 x 2,016 x 30 |
 | Baseline histogram rows, 30 days | backfill | 344,908,800 B before compression | outside 172,454,400 to 689,817,600 B | predicted; 998 x 24 x 30 x `R_h`, `R_h` 240 to 960 B |
-| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; the ceiling owner question 5 recommends; float and histogram rows at their upper ends are 1,233,048,960 B, so it holds only if `M_day` and `C_day` stay below 560 MB for 30 days, which is not established (the loose upper bound above, 10,000 series x 30 days x 6.1 KB, allows about 1.8 GB) |
+| Rollup bytes stored, 30 days, all objects | backfill | at most 15 % of L1, 1,797,984,026 B | above 1,797,984,026 B | predicted; the ceiling owner question 5 recommends; float and histogram rows at their upper ends are 1,233,048,960 B, so it holds only if `M_day` and `C_day` stay below 564,935,066 B (about 565 MB) for 30 days, which is not established (the loose upper bound above, 10,000 series x 30 days x 6.1 KB, allows about 1.8 GB) |
 | One-day unaligned windows: hours from rollup and raw edges per call | backfill | 23 and 2 | any other split | predicted; window arithmetic above |
 | One-day unaligned windows: rollup-phase GETs per cold call | backfill | 5 (1 manifest, 2 per day, 2 days) | more than 5 | predicted; layout of decision (a) |
 | One-day unaligned windows: segments opened per call | backfill | 0.8 to 1.0 x L1 (29 to 60, median 31 to 32) | below 0.8 x or above 1.0 x L1 | predicted; edges open the window's parts |
@@ -1008,7 +1017,7 @@ the tier as a whole.
    ADR-0052's index title, not read in the ADR) is still one merged stream; its coverage spans both generations' entries. Only
    test plan item 1's fixtures cover it, and they hold no reshard.
 10. **A raw hour with two resets.** Whether an hour read raw beside rollup
-    hours keeps `increase`, `rate` and the histogram rate rows exact when it
+    hours keeps `increase`, `rate` and the six histogram rate rows exact when it
     holds two or more resets is not proven (decision (b) step 7, open
     point). Until task R1 proves a form, such a statement reads raw as a
     whole.
@@ -1031,7 +1040,10 @@ other answer.
    answer) and task M1 (the pre-registered measurement of aligned and
    unaligned one-day and 30-day windows at L1, with the predictions of
    decision (g) posted first). Schedule R1 to R7 when M1 shows a 30-day
-   window at L1 above 25 s or above 300 MB of probe bytes from cache.
+   window at L1 above 25 s or above 300 MB of probe bytes from cache. The
+   wall arm is the expected trigger; the byte arm can fire only when
+   decision (g)'s prediction (190 to 260 MB) misses, and is kept as a guard
+   for that case.
    **Under the other answer:** R1 to R7 start in the order of the task
    table; the first measurable saving would be on aligned or 30-day
    windows, and the storage and fold cost of decision (g) is paid before
