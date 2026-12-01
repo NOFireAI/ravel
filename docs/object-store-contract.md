@@ -1798,7 +1798,8 @@ adapter contract:
    column-statistics objects post-date that ADR and were never analysed
    there, and they do hold values. A `ColumnStat` carries a `ColumnValue`
    min (field 5), a `ColumnValue` max (field 6), a repeated `DictEntry`
-   dictionary of values each with its count (fields 7 and 8), and for an
+   dictionary of values each with its count (field 8, with field 7
+   saying whether it is present), and for an
    `I64` column an optional exact `sum` (field 9, omitted when the sum
    overflows `i64`); a `ColumnValue` admits `str_utf8` and `bytes_val`,
    and `i64` and `b` as well (proto/ravel/catalog.proto). The fold tallies

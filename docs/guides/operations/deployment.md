@@ -228,9 +228,11 @@ costs an erasure obligation as well as a reclamation delay.
   those objects is a per-part column-statistics object. It holds the subject's
   own column value.
 - For a tenant that declares a typed `I64` or `BOOL` attribute column, the
-  per-part column-statistics object holds that column's exact min and max
-  and a count for each distinct value, up to 10,000 distinct values a
-  segment. For an `I64` column it also holds the exact sum. The subject's
+  per-part column-statistics object holds that column's exact min and max.
+  It can also hold a count for each distinct value: a segment with more
+  than 10,000 distinct values has no counts, and a fold can drop the counts
+  to keep the object under its size limit. For an `I64` column it also
+  holds the exact sum. The subject's
   value can be read from those figures or recovered from them.
 - For a tenant that declares an `I64` or `BOOL` column, a replaced snapshot
   part is one of those objects. Its entries hold the same stamps as the

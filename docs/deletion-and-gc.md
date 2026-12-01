@@ -1262,8 +1262,9 @@ into them. An operator with erasure obligations must budget them deliberately.
   names, and for a tenant with a `STR` or `BYTES` typed attribute column a
   per-part `.cstat` index object among them holds that subject's own column
   value. For a tenant with an `I64` or `BOOL` typed attribute column a
-  `.cstat` holds that column's exact min and max, its per-value dictionary
-  with a count per value, and for `I64` its exact sum, so it holds or can
+  `.cstat` holds that column's exact min and max, for `I64` its exact sum,
+  and its per-value dictionary with a count per value where the fold keeps
+  one (the cap and the byte-ceiling drop are below), so it holds or can
   recover that subject's value too. For a tenant with any declared `I64` or `BOOL` column the same
   holds of a replaced `.csnap` snapshot part, whose snapshot entries carry
   the stamp described under "Three index object kinds hold no string

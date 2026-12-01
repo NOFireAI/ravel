@@ -1335,7 +1335,8 @@ What it does not change:
 - Fields already written stay. A record under an Object Lock keeps them
   until its retain-until.
 - `.cstat` statistics are untouched. A fold still writes each typed
-  attribute column's min, max, `I64` sum and per-value counts there. So on
+  attribute column's min, max and `I64` sum there, and per-value counts
+  where it keeps them. So on
   a folded tenant with a typed attribute column the flag is not enough under
   a compliance lock on the whole catalog keyspace (`t/*/catalog/*/*`) that
   outlasts an erasure deadline: the lock keeps a replaced `.cstat` past the
