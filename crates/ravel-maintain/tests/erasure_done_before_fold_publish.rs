@@ -1816,3 +1816,214 @@ async fn an_unreadable_head_gives_no_first_sight_when_the_rebuild_follows_the_re
     let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
     assert_eq!(p3.done, id_set(&[request_id()]));
 }
+
+// --- Row 2 -------------------------------------------------------------------
+
+const NS_PER_MINUTE: i64 = 60_000_000_000;
+
+/// A victim input in `(SHARD, HOUR)` stamped `created_unix_ns`. Returns its
+/// commit key.
+async fn seed_victim_stamped(store: &dyn ObjectStoreBackend, writer: u128, created_unix_ns: i64) -> String {
+    let ns = i64::from(HOUR) * NS_PER_HOUR;
+    let mut spec = InputSpec::new_at(
+        HOUR,
+        Uuid::from_u128(writer),
+        1,
+        1,
+        vec![
+            raw_series("keep", &[("k", "a")], &[(ns + 1_000, 1.0)]),
+            raw_series("victim", &[("k", "b")], &[(ns + 2_001, 5.0)]),
+        ],
+    );
+    spec.created_unix_ns = created_unix_ns;
+    seed_input_on(store, SHARD, &spec).await
+}
+
+/// Row 2: HEAD v0 is sealed through `HOUR` by `fold_with_seal_through` and
+/// holds no entry for `SHARD` there. An on-time commit lands in
+/// `(SHARD, HOUR)`; a fold's held-open pass lists it and is held. Once the
+/// erasure may plan the bucket, the rewrite supersedes the commit. HEAD's
+/// watermark is at or above `HOUR` and it names nothing in the bucket, yet
+/// passes 1 and 2 write no `.done`: the released fold names the commit's
+/// object. Then as row 1: blocked by HEAD, a fold one hour later, the one
+/// `.done`, and a HEAD naming neither.
+///
+/// Rules out: waiting only for a HEAD that covers the hour, and a rule applied
+/// only above the watermark or to an absent HEAD (either writes `.done` at
+/// pass 1).
+#[tokio::test]
+async fn a_head_that_covers_the_hour_is_not_newer_than_the_rewrite() {
+    let now = sealed_now_ns();
+    let rig = Rig::new();
+    let store = rig.base.as_ref();
+    seed_input(store, OTHER_SHARD, HOUR, 0xD0, 1, false).await;
+    put_dreq(store, &pending_request()).await;
+    let in_hour = i64::from(HOUR) * NS_PER_HOUR;
+    let sealed = rig
+        .catalog(None)
+        .fold_with_seal_through(
+            &tenant_hash(),
+            SIGNAL,
+            Uuid::from_u128(1),
+            in_hour + 30 * NS_PER_MINUTE,
+            &[],
+            None,
+            &ravel_catalog::RefoldRequest::new(),
+            Some(HOUR),
+        )
+        .await
+        .expect("seal-through fold");
+    assert_eq!(sealed.watermark_hour, Some(HOUR), "{sealed:?}");
+    assert!(head_named_data_keys(store, SHARD, HOUR).await.is_empty());
+    let v0 = head_version(store).await;
+
+    let commit = seed_victim_stamped(store, 0xD1, in_hour + 40 * NS_PER_MINUTE).await;
+    let commit_data = data_keys_of(store, &[commit]).await;
+
+    let mut sights = ErasureFirstSights::default();
+    let hold = Hold::new();
+    let catalog = rig.catalog(Some(hold.clone()));
+    let tenant = tenant_hash();
+    let fold = catalog.fold(
+        &tenant,
+        SIGNAL,
+        Uuid::from_u128(2),
+        in_hour + 50 * NS_PER_MINUTE,
+        &[],
+        None,
+    );
+    let erasure = async {
+        hold.reached.notified().await;
+        let p1 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+        let p2 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+        let head = read_head(rig.base.as_ref()).await;
+        assert!(head.watermark_hour >= HOUR);
+        assert_eq!(head_version(rig.base.as_ref()).await, v0);
+        assert!(
+            head_named_data_keys(rig.base.as_ref(), SHARD, HOUR)
+                .await
+                .is_empty()
+        );
+        hold.release.notify_one();
+        (p1, p2)
+    };
+    let (folded, (p1, p2)) = tokio::join!(fold, erasure);
+    for (n, pass) in [(1, &p1), (2, &p2)] {
+        assert!(pass.done.is_empty(), "pass {n} writes no .done: {pass:?}");
+        assert_eq!(pass.held(), ids(request_id()), "pass {n}");
+        assert_eq!(pass.held_hours(), BTreeSet::from([HOUR]), "pass {n}");
+    }
+    let (record_key, part_keys) = the_rewrite(rig.base.as_ref()).await;
+    assert_eq!(sights.get(&record_key), Some(&FirstSight::Version(v0)));
+    let log = rig.log();
+    let fold_list = only_position(&log, Actor::Fold, "list", &hour_prefix());
+    let record_put = only_position(&log, Actor::Erasure, "put", &record_key);
+    assert!(fold_list < record_put, "the held fold listed the commit before the rewrite");
+    let report = folded.expect("the held fold publishes");
+    assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        commit_data,
+        "HEAD names exactly the commit's object"
+    );
+
+    let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p3.blocked_by_head(), ids(request_id()));
+    assert_eq!(p3.refold_hours(), BTreeSet::from([HOUR]));
+    assert!(p3.done.is_empty());
+    let before_fold = rig.mark();
+    let next = rig.fold(now + NS_PER_HOUR, 4).await;
+    assert_eq!(next.watermark_hour, Some(HOUR + 1), "{next:?}");
+    let fold_span = before_fold..rig.mark();
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        part_keys
+    );
+    let p4 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p4.done, id_set(&[request_id()]));
+    let log = rig.log();
+    let fold_put = fold_head_put_in(&log, &fold_span);
+    let done_put = only_position(&log, Actor::Erasure, "put", &done_key());
+    assert!(fold_put < done_put);
+    rig.fold(now + 2 * NS_PER_HOUR, 5).await;
+    assert!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR)
+            .await
+            .is_disjoint(&commit_data)
+    );
+}
+
+// --- Row 3 -------------------------------------------------------------------
+
+/// Row 3, offsets from `C`, the late-commit cutoff of `(SHARD, HOUR)` under the
+/// default maintain config. Pass 0 at C - 3 min rewrites `HOUR - 1` and reads
+/// HEAD v0. Fold G, whose clock runs 20 minutes ahead, folds at C + 18 min:
+/// its v1 covers `HOUR`, holds nothing for `SHARD` there, and carries
+/// `created_unix_ns` C + 18 min. A commit stamped C - 1 min lands in
+/// `(SHARD, HOUR)`. Fold S at C + 2 min reads v1, lists `HOUR` and is held.
+/// The rewrite at C + 3 min supersedes the commit; passes 1 and 2 write no
+/// `.done`, and the released S names the commit's object.
+///
+/// Rules out: accepting a HEAD whose `created_unix_ns` exceeds the rewrite
+/// record's plus the skew allowance (C + 18 min against C + 3 + 5 min), and
+/// one first-sight version per tenant and signal taken before the record was
+/// listed (v0, from pass 0). Either writes `.done` at pass 1.
+#[tokio::test]
+async fn a_later_created_time_from_another_clock_is_not_newer() {
+    let cutoff = bucket().late_commit_cutoff_ns(&CompactorConfig::default());
+    let at = |minutes: i64| cutoff + minutes * NS_PER_MINUTE;
+    let rig = Rig::new();
+    let store = rig.base.as_ref();
+    let h0 = bucket_at(HOUR - 1);
+    seed_input(store, SHARD, HOUR - 1, 0xE0, 1, true).await;
+    seed_input(store, OTHER_SHARD, HOUR, 0xE1, 1, false).await;
+    put_dreq(store, &pending_request()).await;
+    earlier_fold(&rig).await;
+    let v0 = head_version(store).await;
+
+    let mut sights = ErasureFirstSights::default();
+    let p0 = rig.pass(&mut sights, at(-3), &[h0, bucket()], &[h0, bucket()]).await;
+    assert!(p0.done.is_empty(), "{p0:?}");
+    assert_eq!(rig.head_gets(&p0.span), 1, "pass 0 reads HEAD");
+    let h0_record = rewrite_record_keys_in(store, &h0).await;
+    assert_eq!(h0_record.len(), 1);
+    assert_eq!(sights.get(&h0_record[0]), Some(&FirstSight::Version(v0.clone())));
+
+    let g = rig.fold(at(18), 2).await;
+    assert_eq!(g.watermark_hour, Some(HOUR), "{g:?}");
+    let v1 = head_version(store).await;
+    assert_eq!(read_head(store).await.created_unix_ns, at(18));
+    assert!(head_named_data_keys(store, SHARD, HOUR).await.is_empty());
+
+    let commit = seed_victim_stamped(store, 0xE2, at(-1)).await;
+    let commit_data = data_keys_of(store, &[commit]).await;
+
+    let hold = Hold::new();
+    let catalog = rig.catalog(Some(hold.clone()));
+    let tenant = tenant_hash();
+    let fold_s = catalog.fold(&tenant, SIGNAL, Uuid::from_u128(3), at(2), &[], None);
+    let erasure = async {
+        hold.reached.notified().await;
+        let p1 = rig.pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()]).await;
+        let p2 = rig.pass(&mut sights, at(3), &[h0, bucket()], &[h0, bucket()]).await;
+        hold.release.notify_one();
+        (p1, p2)
+    };
+    let (folded, (p1, p2)) = tokio::join!(fold_s, erasure);
+    for (n, pass) in [(1, &p1), (2, &p2)] {
+        assert!(pass.done.is_empty(), "pass {n} writes no .done: {pass:?}");
+        assert_eq!(pass.held(), ids(request_id()), "pass {n}");
+    }
+    let (record_key, _) = the_rewrite(store).await;
+    let record =
+        erasure::decode_rewrite(&get_full(store, &record_key).await).expect("rewrite record");
+    assert_eq!(record.created_unix_ns, at(3));
+    assert_eq!(sights.get(&record_key), Some(&FirstSight::Version(v1)));
+    let report = folded.expect("fold S publishes");
+    assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
+    assert_eq!(
+        head_named_data_keys(store, SHARD, HOUR).await,
+        commit_data,
+        "HEAD names exactly the commit's object"
+    );
+}
