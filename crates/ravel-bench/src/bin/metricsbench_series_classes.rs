@@ -11,10 +11,11 @@
 //! fields are [`ravel_bench::metrics_series_classes`].
 //!
 //! Exit codes: 0 the report was written; 65 the list names no L0 object;
-//! 66 an input is unreadable, a list line does not parse, or an object is
-//! missing or does not decode; 70 the synthetic ingest or fold failed, or
-//! the synthetic analysis does not match the fold's own figures; 74 the
-//! report could not be written.
+//! 66 an input is unreadable, a list line does not parse or names a level
+//! other than L0 or L1, or an object is missing or does not decode; 70 the
+//! synthetic ingest or fold failed, or the synthetic analysis does not match
+//! the fold's own figures; 74 the report could not be written, which is
+//! checked before the fold match.
 
 use std::fs;
 use std::path::PathBuf;
@@ -76,21 +77,17 @@ fn fail(code: u8, message: String) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn write(out: &PathBuf, run: &SeriesClassRun) -> ExitCode {
-    let text = match serde_json::to_string_pretty(run) {
-        Ok(text) => text,
-        Err(e) => return fail(74, e.to_string()),
-    };
-    if let Err(e) = fs::write(out, text + "\n") {
-        return fail(74, format!("{}: {e}", out.display()));
-    }
+/// Writes the report; `Err` carries exit 74.
+fn write(out: &PathBuf, run: &SeriesClassRun) -> Result<(), ExitCode> {
+    let text = serde_json::to_string_pretty(run).map_err(|e| fail(74, e.to_string()))?;
+    fs::write(out, text + "\n").map_err(|e| fail(74, format!("{}: {e}", out.display())))?;
     let r = &run.report;
     println!(
         "metricsbench_series_classes: {} mode, {} objects, {} series, {} classes ({:.4} per \
          series), today's index {} B",
         run.mode, r.objects, r.series, r.classes, r.classes_per_series, r.today.total_bytes
     );
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -127,16 +124,20 @@ fn main() -> ExitCode {
                 Ok(run) => run,
                 Err(e) => return fail(70, e.to_string()),
             };
-            let written = write(&out, &run);
-            match &run.synthetic {
-                Some(summary) if !summary.analysis_matches_fold => fail(
-                    70,
-                    "the analysis does not match the fold's own figures; see \
-                     synthetic.fold and report.today in the report"
-                        .to_string(),
-                ),
-                _ => written,
+            if let Err(code) = write(&out, &run) {
+                return code;
             }
+            if run.disagrees_with_fold() {
+                return fail(
+                    70,
+                    format!(
+                        "the analysis does not match the fold's own figures; see \
+                         synthetic.fold and report.today in {}",
+                        out.display()
+                    ),
+                );
+            }
+            ExitCode::SUCCESS
         }
         Mode::Objects {
             objects_list,
@@ -169,9 +170,22 @@ fn main() -> ExitCode {
                 let file = objects_dir.join(key);
                 fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))
             };
-            match run_objects(&listed, read) {
-                Ok(run) => write(&out, &run),
-                Err(e) => fail(66, e.to_string()),
+            let run = match run_objects(&listed, read) {
+                Ok(run) => run,
+                Err(e) => return fail(66, e.to_string()),
+            };
+            if let Some(input) = &run.objects_input
+                && input.skipped_not_l0 > 0
+            {
+                eprintln!(
+                    "metricsbench_series_classes: skipped {} listed L1 objects; ordinals run \
+                     over the {} L0 objects only (see order_basis)",
+                    input.skipped_not_l0, input.l0_loaded
+                );
+            }
+            match write(&out, &run) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
             }
         }
     }

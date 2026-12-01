@@ -13,8 +13,8 @@ use ravel_bench::metrics_ingest::{GeneratedStream, SampleBatches};
 use ravel_bench::metrics_series_classes::{
     DiffEncoding, MinMaxRouter, ObjectOrder, ObjectSeries, PartSeries, SyntheticConfig, analyze,
     class_postings, classes, decode_diff_model, decode_min_max, decode_postings, drive_synthetic,
-    encode_diff_model, encode_min_max, encode_posting_field, is_superset, part_series, point_route,
-    series_postings, today_fields,
+    encode_diff_model, encode_min_max, encode_posting_field, is_superset, matches_fold,
+    part_series, point_route, series_postings, today_fields,
 };
 use ravel_catalog::{
     METRICS_CLASS_OBJECTS_FIELD, METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD,
@@ -91,6 +91,11 @@ async fn t1_one_sender_classes_are_exactly_the_batching_model_and_t4_t5_t6_hold_
         assert_eq!(cost.bytes, field_bytes(fold, field), "{field} bytes");
     }
     assert_eq!(Some(report.today.total_bytes), fold.leaf_bytes);
+    // The bin's exit 70 reads matches_fold: true here, false on one class off.
+    assert!(matches_fold(&report, fold));
+    let mut off = fold.clone();
+    off.classes += 1;
+    assert!(!matches_fold(&report, &off), "one class off");
 
     // T1: the ingest's classes are exactly the model's.
     assert!(
@@ -691,4 +696,46 @@ fn objects_mode_orders_l0_objects_by_writer_sequence_and_skips_l1() {
     assert_eq!(report.per_object[1].series, 2);
     assert_eq!(report.series, 2);
     assert_eq!(report.classes, 2, "{{0, 1}} and {{1}}");
+
+    // A level other than L0 or L1 is refused, not skipped.
+    let unknown = vec![
+        listed(key(1), "L0"),
+        listed("t/elsewhere/l2-object".to_string(), "L2"),
+    ];
+    let err = run_objects(&unknown, |k| {
+        files.get(k).cloned().ok_or_else(|| k.to_string())
+    })
+    .expect_err("an unknown level is refused");
+    assert!(err.to_string().contains("unknown level `L2`"), "{err}");
+}
+
+/// A report that cannot be written exits 74, ahead of any other verdict.
+#[test]
+fn the_bin_exits_74_when_the_report_cannot_be_written() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("missing").join("series_classes.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
+        .args([
+            "synthetic",
+            "--senders",
+            "1",
+            "--series-per-sender",
+            "410",
+            "--batch-size",
+            "40",
+            "--steps",
+            "10",
+            "--missing-one-in",
+            "83",
+            "--max-flush-delay-ms",
+            "20",
+            "--seed",
+            "4146",
+            "--out",
+        ])
+        .arg(&out)
+        .status()
+        .expect("run the bin");
+    assert_eq!(status.code(), Some(74), "{status}");
+    assert!(!out.exists());
 }
