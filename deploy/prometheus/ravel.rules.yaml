@@ -545,7 +545,10 @@ groups:
             signal is still pending more than 72 h after its acknowledgement
           description: >-
             The maintenance pass withheld its .done: a legal hold, a bucket the
-            catalog resolver still serves, an unsealed or unwritable bucket, a
+            catalog resolver still serves, a catalog HEAD that still names an
+            object the request's rewrites superseded, a request with a rewrite
+            that waits for a fold to write the next catalog HEAD version
+            (--disable-fold stops that), an unsealed or unwritable bucket, a
             failed rewrite, or a failing .done write. Query-time exclusion still hides the
             subject; physical erasure is overdue. The maintain log names each
             request in a WARN line. 72 h is a fixed threshold, not a flag.
