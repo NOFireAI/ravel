@@ -295,7 +295,9 @@ as four rules:
    (`bucket_erasure_completion`, `crates/ravel-maintain/src/erasure_rewrite.rs`
    near 3185) and the current HEAD of the tenant and signal names no
    snapshot entry for an object that the request's rewrites superseded. The
-   pass asks for the refold itself.
+   pass asks for the refold itself. Rule 1 has a second condition: the HEAD
+   read must be newer than the request's rewrites (see the fold race
+   amendment below).
 2. Completion does not wait for the stale catalog objects to be swept.
    Their deletion stays in the physical stage, with a bound counted from
    `.done` (decision (e)).
@@ -368,8 +370,9 @@ blocks the request fail-closed (`reachability.rs` near 848 to 860). A HEAD
 read that fails is an error for the bucket, which defers every request
 that tick as a failed served-set check does today
 (`services/ravel-server/src/maintain.rs` near 3899 to 3916); it is not read
-as an empty HEAD. An absent HEAD passes: with no HEAD no snapshot names a
-catalog object, and the catalog sweep keeps every catalog object while
+as an empty HEAD. An absent HEAD passes (no longer for a request that has a
+rewrite: see the fold race amendment below): with no HEAD no snapshot names
+a catalog object, and the catalog sweep keeps every catalog object while
 HEAD is absent (`sweep.rs` near 4156 to 4176).
 
 **Request budget, predicted, not measured.** At most one HEAD GET per
@@ -713,6 +716,9 @@ each has one deletion path and one stated bound:
 | Earlier HEAD versions, with their `.kidx` slice bounds | nothing: no erasure step and no sweep deletes HEAD. The catalog sweep lists only `snap/` and `idx/` (`sweep.rs` near 4148 to 4154), and the shipped Maintain policy denies delete on `catalog/<signal>/HEAD` only (`docs/object-store-contract.md` near 1872 to 1873). Each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it. Every version naming the pre-rewrite part is replaced no later than the refold decision (a) waits for, so `.done` + `E_v`; under a HEAD lock `max(.done + E_v, R)`, with the operator keeping `R` inside the erasure deadline (decision (b)) |
 | Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches is not established) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
 
+`T_f` no later than `T_done` holds under the condition the fold race
+amendment below adds to decision (a).
+
 Settled by the delegated review on #4747 (comment 7297723050), through
 decisions (a) and (b). The physical-stage row of the guarantee then states
 one bound for every carrier as a function of `.done`, instead of one
@@ -999,6 +1005,9 @@ considered, option 9).
   HEAD GET count above one per tenant and signal per tick is a defect. A
   build with the invariant evidence on shares the pass's cache, or its
   figure is two.
+- `.done` also waits for one HEAD published after the rewrite was first
+  seen, and a tick that first lists a live record may read HEAD twice; the
+  waits and the no-fold case are in the fold race amendment below.
 - The physical-stage bound covers every carrier and is a function of
   `.done`, with HEAD's own row and the `R` rule (decisions (b) and (e)).
 - The only producer change is the `BOOL` zero count (decision (d)), and it
@@ -1072,6 +1081,8 @@ considered, option 9).
 12. **The query-node disk cache.** Which catalog objects it holds (ADR-0046)
     was not verified for this revision, so its row in decision (e) is not
     established.
+
+Items 13 to 18 are in the fold race amendment below.
 
 ## Open owner questions
 
@@ -1363,6 +1374,8 @@ implementations before it lands.
 | (d) | `the_opt_out_does_not_reach_cstat` (task S4, landed): with the switch set on ingest and the compactor, a folded `.cstat` still holds the `I64` sum and the `I64` and `BOOL` dictionaries, so the documents' sentence is pinned | `crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` | A fold that reads the opt-out from an absent stamp sum and drops the `.cstat` sum too (the test asserts the sum) | A fold that takes the `BOOL` false count from the stamp's field 8 instead of tallying it (the test asserts the dictionary's false count with field 8 absent) |
 | (e) | `stale_catalog_objects_go_within_one_sweep_of_done`: after `.done`, with every stale object older than the horizon, the next catalog sweep deletes the pre-rewrite `.csnap`, `.cstat` and `.kidx` (exactly 3), and the new leaf holds no `key8` of the erased row | `crates/ravel-maintain/tests/erasure_sweep.rs` | A sweep that lists `snap/` only and leaves the stale `.cstat` and `.kidx` | A refold whose leaf carry (`derive_carry_keys_before_change`, `fold.rs` near 1656) carries the superseded entry's pairs into the new leaf |
 
+Eleven more rows for decision (a) are in the fold race amendment below.
+
 ## Task decomposition
 
 Settled by the delegated review on #4747 (comment 7297723050), given the
@@ -1407,6 +1420,8 @@ Waited for the owner's approval of this ADR, given on 2026-12-01.
 | W4 | `docs/adrs/0064-selective-subject-erasure.md`, then `docs/adrs/4628-write-time-column-statistics.md` | ADR-0064 change B, then the ADR-4628 amendment on approval | approval; one at a time | script-only | 10 |
 | W5 | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, `fold/series_index.rs`), the leaf passage of `docs/catalog-and-mvcc.md` | the slice cut of decision (g) | approval of the corrected rule, S4 | executor (`-p ravel-catalog`) | 60 |
 | W6 | `crates/ravel-catalog` (`fold.rs`) | the targeted pass on a fold that does not advance, when hours are queued (owner question 1) | approval, W5 (same crate) | executor (`-p ravel-catalog`) | 60 |
+
+Task W1b and the change to task W2 are in the fold race amendment below.
 
 Not planned: the fold-side `.cstat` switch (the draft's T6). It needs the
 fact of owner question 3 and its own issue with the fold cost measured.
