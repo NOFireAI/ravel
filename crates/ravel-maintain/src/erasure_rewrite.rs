@@ -3296,9 +3296,8 @@ pub async fn bucket_erasure_completion_with_reach(
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
 ) -> Result<BucketErasureCompletion> {
-    let (mut out, lists_rewrite) =
-        served_set_answer(store, clock, config, lease, bucket, pending).await?;
-    if lists_rewrite {
+    let (mut out, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    if end == ServedSetEnd::ListsRewrite {
         withhold_while_head_names_superseded(
             reach, store, clock, config, bucket, pending, &mut out,
         )
@@ -3307,9 +3306,24 @@ pub async fn bucket_erasure_completion_with_reach(
     Ok(out)
 }
 
+/// Which return [`served_set_answer`] took, as far as the HEAD check and the
+/// first-sight condition need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServedSetEnd {
+    /// Nothing is pending, or the bucket was listed and lists no rewrite
+    /// record: it has no heads, and that is known.
+    NoHeads,
+    /// The bucket was not judged: not yet judgeable, holding a retention
+    /// tombstone, or under a legal hold. Its heads are not known.
+    NotJudged,
+    /// The bucket was judged and lists a rewrite record, so the HEAD check
+    /// applies and the chain gather finds the heads.
+    ListsRewrite,
+}
+
 /// The served-set half of completion: every step of
-/// [`bucket_erasure_completion_with_reach`] before the HEAD check, and whether
-/// that check applies (the bucket was judged and lists a rewrite record).
+/// [`bucket_erasure_completion_with_reach`] before the HEAD check, and which
+/// return it took ([`ServedSetEnd`]).
 async fn served_set_answer(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -3317,10 +3331,10 @@ async fn served_set_answer(
     lease: &dyn LeaseCheck,
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
-) -> Result<(BucketErasureCompletion, bool)> {
+) -> Result<(BucketErasureCompletion, ServedSetEnd)> {
     let mut out = BucketErasureCompletion::default();
     if pending.is_empty() {
-        return Ok((out, false));
+        return Ok((out, ServedSetEnd::NoHeads));
     }
     // Not yet judgeable: `erasure_rewrite_bucket` defers the REWRITE to a later
     // pass (ADR-0064 decision 3 point 1), so completion must not run ahead of
@@ -3340,19 +3354,19 @@ async fn served_set_answer(
                     .insert(pending_request.request.request_id.clone());
             }
         }
-        return Ok((out, false));
+        return Ok((out, ServedSetEnd::NotJudged));
     }
     let listing = crate::read::list_bucket(store, bucket).await?;
     if listing.tombstone_key.is_some() {
         // A retention tombstone hides the whole bucket from every snapshot, so
         // it serves nothing and blocks no request.
-        return Ok((out, false));
+        return Ok((out, ServedSetEnd::NotJudged));
     }
     if bucket_is_held(&listing, lease) {
         // Legal hold wins over erasure (ADR-0064 §6): the request stays pending
         // and the query-time filter keeps hiding the data until the hold clears.
         out.unresolved = true;
-        return Ok((out, false));
+        return Ok((out, ServedSetEnd::NotJudged));
     }
 
     // Decode every compaction and rewrite record present, exactly as
@@ -3492,7 +3506,12 @@ async fn served_set_answer(
             out.blocked.insert(request.request_id.clone());
         }
     }
-    Ok((out, !listing.rewrite_record_keys.is_empty()))
+    let end = if listing.rewrite_record_keys.is_empty() {
+        ServedSetEnd::NoHeads
+    } else {
+        ServedSetEnd::ListsRewrite
+    };
+    Ok((out, end))
 }
 
 /// The catalog half of completion (ADR-4747 decision (a), rule 1): block each
@@ -3528,12 +3547,14 @@ struct HeadChain {
     targets: Vec<String>,
 }
 
-/// The chain gather of the HEAD check: the chains to gate, and the heads (the
-/// rewrite records the gather read that no other of them supersedes).
+/// The chain gather of the HEAD check: the chains to gate, the heads (the
+/// rewrite records the gather read that no other of them supersedes), and
+/// whether the gather walked the bucket's chains, so `heads` are all of them.
 #[derive(Debug, Clone, Default)]
 struct HeadChains {
     chains: Vec<HeadChain>,
     heads: Vec<String>,
+    determined: bool,
 }
 
 /// Add each of `ids` to [`BucketErasureCompletion::blocked`], and to
@@ -3548,6 +3569,8 @@ fn block_by_head<'a>(out: &mut BucketErasureCompletion, ids: impl IntoIterator<I
 
 /// The part of [`withhold_while_head_names_superseded`] before it reads HEAD:
 /// the chain gather, and the block a refused walk gives without a HEAD read.
+/// [`HeadChains::determined`] is set only at the normal end: no open request
+/// gathers nothing, and a refused walk drops its chains.
 async fn gather_head_chains(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -3608,7 +3631,11 @@ async fn gather_head_chains(
             targets,
         });
     }
-    Ok(HeadChains { chains, heads })
+    Ok(HeadChains {
+        chains,
+        heads,
+        determined: true,
+    })
 }
 
 /// The part of [`withhold_while_head_names_superseded`] that reads HEAD: gate
@@ -3682,6 +3709,17 @@ pub enum FirstSight {
 /// - R5. A request with no gated chain is untouched and completes as the
 ///   older entry points complete it.
 ///
+/// An entry is dropped only once its record is known to head no chain: by
+/// [`judge_erasure_completion`] for a bucket whose gather determined its
+/// heads ([`GatheredErasureCompletion::heads_determined`]), by
+/// [`Self::retain_gathered`], which a caller runs only after a complete pass
+/// (every bucket gathered, nothing deferred, every gathered bucket's heads
+/// determined), or by [`Self::clear`]. A pass that defers, or gathers a bucket
+/// whose heads it could not determine, drops nothing at pass level, because
+/// the amendment's decision point 1 says a first sight "is taken once per
+/// record and never replaced by a later read", and a record dropped while it
+/// still heads a chain would get a later one.
+///
 /// The order of reads is kept by stamps from this value's counter: each
 /// [`gather_erasure_completion`] draws one after its last LIST returns, and
 /// [`judge_erasure_completion`] draws one just before the cache's HEAD GET
@@ -3749,9 +3787,17 @@ impl ErasureFirstSights {
 
     /// Keep only the first sights of the records in `gathered`, the union of
     /// [`GatheredErasureCompletion::heads`] over every bucket a pass gathered.
-    /// The id and the stamp counter are kept. A record dropped here and
-    /// gathered again later gets a new first sight, taken after the old one,
-    /// which can only delay a completion, never permit one early.
+    /// The id and the stamp counter are kept.
+    ///
+    /// Call it only after a complete pass: every bucket the pass judges was
+    /// gathered, nothing deferred, and every gathered bucket's
+    /// [`GatheredErasureCompletion::heads_determined`] is true. After any
+    /// other pass a record outside `gathered` may still head a chain, and a
+    /// first sight "is taken once per record and never replaced by a later
+    /// read" (ADR-4747, the fold race amendment, decision point 1). A record
+    /// dropped here and gathered again later gets a new first sight, taken
+    /// after the old one, which can only delay a completion, never permit one
+    /// early.
     pub fn retain_gathered(&mut self, gathered: &HashSet<String>) {
         self.entries.retain(|key, _| gathered.contains(key));
     }
@@ -3765,8 +3811,9 @@ impl ErasureFirstSights {
 /// One bucket gathered by [`gather_erasure_completion`] for
 /// [`judge_erasure_completion`]: the served-set answer, the chains to gate
 /// with their target request ids, the heads (the rewrite records the chain
-/// gather read that no other of them names as superseded), and the stamp
-/// drawn after the gather's last LIST returned.
+/// gather read that no other of them names as superseded), whether the
+/// gather determined those heads, and the stamp drawn after the gather's last
+/// LIST returned.
 #[derive(Debug, Clone)]
 pub struct GatheredErasureCompletion {
     bucket: Bucket,
@@ -3774,6 +3821,7 @@ pub struct GatheredErasureCompletion {
     commit_prefix: String,
     chains: Vec<HeadChain>,
     heads: Vec<String>,
+    heads_determined: bool,
     owner: u64,
     stamp: u64,
 }
@@ -3789,6 +3837,17 @@ impl GatheredErasureCompletion {
     pub fn heads(&self) -> &[String] {
         &self.heads
     }
+
+    /// Whether [`Self::heads`] are every rewrite record heading a chain of
+    /// the bucket. True when nothing was pending, when the bucket was listed
+    /// and lists no rewrite record, and when its chains were walked. False
+    /// when the bucket was not yet judgeable, held a retention tombstone, was
+    /// under a legal hold, a chain walk was refused, or the served set already
+    /// blocked every pending request; [`Self::heads`] is then empty and says
+    /// nothing about the bucket's records.
+    pub fn heads_determined(&self) -> bool {
+        self.heads_determined
+    }
 }
 
 /// The first step of completion with the first-sight condition (ADR-4747;
@@ -3797,7 +3856,16 @@ impl GatheredErasureCompletion {
 /// same requests. It reads the served set and, when the bucket lists a
 /// rewrite record and a request is still open, gathers the chains. It reads
 /// no HEAD, and draws its stamp from `sights` after its last LIST returns;
-/// the result records `sights`' id with the stamp.
+/// the result records `sights`' id with the stamp. It issues no store request
+/// beyond the served set and the chain gather.
+///
+/// The result says whether it determined the bucket's heads
+/// ([`GatheredErasureCompletion::heads_determined`]). Only a determined
+/// bucket lets the judge drop its entries, and a caller prunes `sights` at
+/// pass level ([`ErasureFirstSights::retain_gathered`]) only after a complete
+/// pass, so a first sight "is taken once per record and never replaced by a
+/// later read" (ADR-4747, the fold race amendment, decision point 1). A gather
+/// that returns an error determines nothing either.
 ///
 /// The contract, per pass and per tenant and signal: rewrite every bucket,
 /// gather every bucket, then judge every bucket through one fresh
@@ -3817,12 +3885,20 @@ pub async fn gather_erasure_completion(
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
 ) -> Result<GatheredErasureCompletion> {
-    let (mut served, lists_rewrite) =
-        served_set_answer(store, clock, config, lease, bucket, pending).await?;
-    let HeadChains { chains, heads } = if lists_rewrite {
-        gather_head_chains(store, clock, config, bucket, pending, &mut served).await?
-    } else {
-        HeadChains::default()
+    let (mut served, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    let HeadChains {
+        chains,
+        heads,
+        determined,
+    } = match end {
+        ServedSetEnd::ListsRewrite => {
+            gather_head_chains(store, clock, config, bucket, pending, &mut served).await?
+        }
+        ServedSetEnd::NoHeads => HeadChains {
+            determined: true,
+            ..HeadChains::default()
+        },
+        ServedSetEnd::NotJudged => HeadChains::default(),
     };
     let commit_prefix = keys::commit_shard_hour_prefix(
         &bucket.tenant_hash,
@@ -3836,6 +3912,7 @@ pub async fn gather_erasure_completion(
         commit_prefix,
         chains,
         heads,
+        heads_determined: determined,
         owner: sights.id,
         stamp: sights.next_stamp(),
     })
@@ -3844,11 +3921,16 @@ pub async fn gather_erasure_completion(
 /// The second step of completion with the first-sight condition (ADR-4747;
 /// R1 to R5 and the stamp rule are on [`ErasureFirstSights`]).
 ///
-/// 1. The entries of `sights` for rewrite records of this bucket that are
-///    not among the gathered heads are dropped, before anything else. A
-///    bucket with no heads drops all its entries; its heads are empty when it
-///    lists no rewrite record, is not yet judgeable, is tombstoned or legally
-///    held, its chain walk was refused, or no request is open on it.
+/// 1. When the gather determined the bucket's heads
+///    ([`GatheredErasureCompletion::heads_determined`]), the entries of
+///    `sights` for rewrite records of this bucket that are not among them are
+///    dropped, before anything else; a bucket that lists no rewrite record,
+///    or was gathered with nothing pending, drops all its entries. A bucket
+///    not yet judgeable, holding a retention tombstone, under a legal hold,
+///    with a refused chain walk, or with every pending request blocked by its
+///    served set drops nothing: its records may still head chains, and a
+///    first sight "is taken once per record and never replaced by a later
+///    read" (ADR-4747, the fold race amendment, decision point 1).
 /// 2. Each chain is gated as [`bucket_erasure_completion_with_reach`] gates
 ///    it, through `reach`, so every answer that check blocks stays blocked.
 ///    When no chain is gated with a non-empty object list, the answer is
@@ -3894,9 +3976,11 @@ pub async fn judge_erasure_completion(
         .iter()
         .filter(|chain| !chain.objects.is_empty())
         .collect();
-    sights
-        .entries
-        .retain(|key, _| !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key));
+    if gathered.heads_determined {
+        sights.entries.retain(|key, _| {
+            !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key)
+        });
+    }
     if gated.is_empty() {
         return Ok(out);
     }
