@@ -1858,8 +1858,9 @@ Each logs commit record carries a declared-column stamp: for every declared
 `I64` or `BOOL` column, its min, max and null count over the object, and,
 for an `I64` column only, the exact sum and the count of rows equal to 0. A
 `BOOL` column's stamp carries neither; a record written by 0.37.0 keeps the
-`BOOL` zero count it was written with. On an unfolded catalog, queries answer `SUM`, `AVG` and `<> 0`
-counts from these without reading the data objects.
+`BOOL` zero count it was written with. On an unfolded catalog, queries
+answer `SUM`, `AVG` and `<> 0` counts from these without reading the data
+objects.
 
 `--no-declared-stat-aggregates` withholds the sum and the zero count (stamp
 fields 6 to 8) from the commit records this logs load writes.
