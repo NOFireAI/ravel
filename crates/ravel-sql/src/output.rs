@@ -1020,8 +1020,8 @@ mod tests {
     /// validity lengths pin today's layout, so the arrow-ipc 59.3.3 upgrade
     /// (#4695) has to re-pin `no_null_validity_len` to 0, and this same read
     /// then proves the reader accepts the empty validity buffer. The third
-    /// column holds 3 nulls; it is a control whose full bitmap every version
-    /// writes.
+    /// column holds 3 nulls; it is a control, and its validity length is
+    /// pinned at the full 2-byte bitmap, which no version drops.
     ///
     /// Limit: the reader here is this build's arrow-rs. No non-Rust client
     /// runs in CI, and the claim that a 59.3.0 reader accepts the new layout
