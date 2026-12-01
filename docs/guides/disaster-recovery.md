@@ -99,7 +99,8 @@ The cost differs for each prefix family:
   retain-until. See "Required bucket configuration" in the object store
   contract for the bound. A logs commit record of a tenant that declares an
   `I64` or `BOOL` column holds a stamp for each such column: its min and
-  max and, by default, its zero count and, for an `I64` column, its sum. The
+  max and, by default, for an `I64` column, its sum and its zero count. A
+  record written by 0.37.0 also holds the zero count of a `BOOL` column. The
   min and max are values of the column. A sum can give back an erased
   value, and a zero count can tell whether an erased value was 0 or
   `false`, which for a `BOOL` column is the value itself. The lock on
@@ -125,7 +126,9 @@ column:
   can be read from those figures or recovered from them.
 - For an `I64` or `BOOL` column, a replaced snapshot part among the swept
   objects holds the stamps of its entries: the min and max of the column
-  and, by default, its zero count and, for an `I64` column, its sum.
+  and, by default, for an `I64` column, its sum and its zero count. An entry
+  folded from a record written by 0.37.0 or from a compaction part also
+  holds the zero count of a `BOOL` column.
 - The sweep deletes the object only once the fold has reconciled that hour
   and the object is older than `protection_horizon`.
 - The delete succeeds as a delete marker, but the locked version keeps the
