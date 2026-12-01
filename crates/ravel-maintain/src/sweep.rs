@@ -9740,4 +9740,240 @@ mod tests {
             }
         }
     }
+
+    /// A store wrapper, modelled on [`HeadSwapStore`], that leaves `hide` out of
+    /// the first full LIST drain of `prefix` and out of no later one, records
+    /// what that first drain returned, and counts GETs per key. Every other
+    /// operation delegates straight to the inner [`MemoryStore`].
+    struct FirstDrainHidingStore {
+        inner: MemoryStore,
+        prefix: String,
+        hide: String,
+        drains: std::sync::atomic::AtomicUsize,
+        hidden: std::sync::Mutex<Vec<String>>,
+        first_drain: std::sync::Mutex<Vec<String>>,
+        gets: std::sync::Mutex<HashMap<String, usize>>,
+    }
+
+    impl FirstDrainHidingStore {
+        fn new(inner: MemoryStore, prefix: String, hide: String) -> Self {
+            FirstDrainHidingStore {
+                inner,
+                prefix,
+                hide,
+                drains: std::sync::atomic::AtomicUsize::new(0),
+                hidden: std::sync::Mutex::new(Vec::new()),
+                first_drain: std::sync::Mutex::new(Vec::new()),
+                gets: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn hidden(&self) -> Vec<String> {
+            self.hidden.lock().expect("hidden").clone()
+        }
+
+        fn first_drain(&self) -> Vec<String> {
+            self.first_drain.lock().expect("first drain").clone()
+        }
+
+        fn gets_where(&self, matches: impl Fn(&str) -> bool) -> usize {
+            self.gets
+                .lock()
+                .expect("gets")
+                .iter()
+                .filter(|(key, _)| matches(key))
+                .map(|(_, n)| *n)
+                .sum()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreBackend for FirstDrainHidingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> std::result::Result<ravel_object_store::PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: GetRange,
+        ) -> std::result::Result<ravel_object_store::GetOutcome, StoreError> {
+            *self
+                .gets
+                .lock()
+                .expect("gets")
+                .entry(key.to_string())
+                .or_insert(0) += 1;
+            self.inner.get(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> std::result::Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<ravel_object_store::PageToken>,
+        ) -> std::result::Result<ravel_object_store::ListPage, StoreError> {
+            if prefix != self.prefix {
+                return self.inner.list(prefix, page).await;
+            }
+            let drain = if page.is_none() {
+                self.drains
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1
+            } else {
+                self.drains.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            let mut listed = self.inner.list(prefix, page).await?;
+            if drain == 1 {
+                let before = listed.objects.len();
+                listed.objects.retain(|meta| meta.key != self.hide);
+                if listed.objects.len() < before {
+                    self.hidden.lock().expect("hidden").push(self.hide.clone());
+                }
+                self.first_drain
+                    .lock()
+                    .expect("first drain")
+                    .extend(listed.objects.iter().map(|meta| meta.key.clone()));
+            }
+            Ok(listed)
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<ravel_object_store::DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> ravel_object_store::Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn observed_store_time_ns(&self) -> Option<i64> {
+            self.inner.observed_store_time_ns()
+        }
+    }
+
+    /// A windowless pending logs erasure request with id `id` on [`tenant`].
+    fn pending_logs_request(id: Uuid) -> crate::erasure_rewrite::PendingErasureRequest {
+        crate::erasure_rewrite::PendingErasureRequest {
+            request_key: keys::erasure_request_key(&tenant(), Signal::Logs, id).expect("dreq key"),
+            request: ravel_proto::commit::v1::ErasureRequest {
+                format_version: 1,
+                tenant_hash: tenant().0.to_vec(),
+                signal: ravel_commit::signal::to_proto(Signal::Logs).into(),
+                request_id: id.to_string(),
+                predicate: vec![ravel_proto::commit::v1::ErasurePredicateMatcher {
+                    key: "service.name".to_string(),
+                    value: "victim".to_string(),
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The erasure completion check's refused-walk branch: a chain one past
+    /// the depth bound, whose top record the served set's LIST does not see
+    /// and the chain gather's LIST does. The served set resolves the 64
+    /// rewrites it lists and blocks nothing (no record has parts or live L0
+    /// inputs), the gather walks the top record's chain and refuses it, and
+    /// the check then blocks both open requests, the one the top record
+    /// applied and one no record names, without reading HEAD or any other
+    /// catalog object. The same store without the wrapper is an `Err`, since
+    /// the served set's own resolve refuses the full chain.
+    ///
+    /// Flipped lines: the refused branch in
+    /// `withhold_while_head_names_superseded` removed, so a refused walk is
+    /// skipped and neither request is blocked; and that branch blocking only
+    /// `refused_request_ids`, so the unnamed request is left open.
+    #[tokio::test]
+    async fn a_refused_walk_blocks_every_open_request_without_a_head_read() {
+        let inner = MemoryStore::new();
+        let (chain, _) =
+            put_rewrite_chain(&inner, MAX_CHAIN_DEPTH + 1, ChainEnd::PresentVersion1).await;
+        let (top_key, top) = chain.last().expect("a rewrite");
+        let bucket = Bucket::new(tenant(), Signal::Logs, DEPTH_SHARD, 1);
+        let prefix = keys::commit_shard_hour_prefix(&tenant(), Signal::Logs, DEPTH_SHARD, 1)
+            .expect("prefix");
+        let named_id = Uuid::parse_str(&top.drops[0].request_id).expect("drop id");
+        let unnamed_id = Uuid::from_u128(0xBEEF);
+        assert!(
+            chain
+                .iter()
+                .all(|(_, r)| r.drops[0].request_id != unnamed_id.to_string()),
+            "no record names the unnamed request"
+        );
+        let pending = [
+            pending_logs_request(named_id),
+            pending_logs_request(unnamed_id),
+        ];
+        let both: HashSet<String> = pending
+            .iter()
+            .map(|p| p.request.request_id.clone())
+            .collect();
+        let clock = FixedClock::new(1_000 * NS_PER_HOUR);
+        let config = CompactorConfig::default();
+        assert!(crate::late_commit::may_judge_completion(
+            &inner,
+            &bucket,
+            clock.now_ns(),
+            &config
+        ));
+
+        let control = crate::erasure_rewrite::bucket_erasure_completion(
+            &inner, &clock, &config, &NoLeases, &bucket, &pending,
+        )
+        .await;
+        assert!(
+            control.is_err(),
+            "the served set refuses the full chain, got {control:?}"
+        );
+
+        let store = FirstDrainHidingStore::new(inner, prefix, top_key.clone());
+        let out = crate::erasure_rewrite::bucket_erasure_completion(
+            &store, &clock, &config, &NoLeases, &bucket, &pending,
+        )
+        .await
+        .expect("completion");
+
+        // The served set's LIST held every rewrite but the top one, so the
+        // HEAD check ran; `blocked_by_head` holding both ids shows the served
+        // set had left both open.
+        let listed_rewrites = store
+            .first_drain()
+            .iter()
+            .filter(|key| {
+                matches!(
+                    keys::partition_bucket_entry(key),
+                    Ok(BucketEntry::RewriteRecord(_))
+                )
+            })
+            .count();
+        assert_eq!(listed_rewrites, MAX_CHAIN_DEPTH);
+        assert_eq!(store.hidden(), vec![top_key.clone()]);
+
+        assert_eq!(out.blocked, both);
+        assert_eq!(out.blocked_by_head, both);
+        assert_eq!(out.refold_hours, BTreeSet::new());
+        assert!(!out.unresolved);
+        let head_key = crate::reachability::catalog_head_key(&tenant(), Signal::Logs);
+        assert_eq!(store.gets_where(|key| key == head_key), 0, "no HEAD GET");
+        assert_eq!(
+            store.gets_where(|key| key.contains("/catalog/")),
+            0,
+            "no catalog GET"
+        );
+    }
 }
