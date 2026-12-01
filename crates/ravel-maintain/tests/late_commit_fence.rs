@@ -458,9 +458,10 @@ async fn a_commit_record_stamped_at_the_cutoff_is_left_out_of_every_plan() {
 /// `C(H) + 1 h`, the compaction publishes a record naming exactly the first,
 /// and the logs late-record counter moves by exactly the two it left out.
 ///
-/// Flip-line proof: in `late_commit.rs`, call `listing.classify_late(...)` only
-/// when `bucket.signal` is `Signal::Metrics`. The logs plan then names all
-/// three identities and the counter delta is 0.
+/// Flip-line proof: in `fence_planning_listing`, call
+/// `listing.classify_late(...)` only when `bucket.signal` is `Signal::Metrics`.
+/// The logs plan then names all three identities and the "compaction inputs"
+/// assertion fails, while the metrics test above still passes.
 #[tokio::test]
 async fn a_logs_commit_record_stamped_at_the_cutoff_is_left_out_of_the_compaction_plan() {
     let _serial = SERIAL.lock().await;

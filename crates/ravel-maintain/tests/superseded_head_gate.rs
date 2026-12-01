@@ -3735,9 +3735,10 @@ async fn logs_dreq_outlives_every_superseded_input_case(drops: Drops) {
 /// all three `.dreq` objects.
 ///
 /// Flip-line proof: stop the walk in `gather_superseded_chain` after one
-/// generation instead of following `superseded_record_key`. The chain is then
-/// collected from the top down and the `records_deleted == 0` and
-/// `held_by_superseded_inputs == 3` assertions fail.
+/// generation (`break` where `walk_superseded_chain` follows
+/// `superseded_record_key`). R1 and its inputs then fall outside the group R3's
+/// entry gates, a generation's record and part are deleted, and the
+/// `(records_deleted, data_deleted) == (0, 0)` assertion fails with `(1, 1)`.
 #[tokio::test]
 async fn logs_three_deep_chain_holds_every_generation_and_every_request() {
     logs_three_deep_chain_holds_case(Drops::Present).await;
