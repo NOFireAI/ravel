@@ -1029,30 +1029,30 @@ mod tests {
             limit: 2048,
             cause: ExhaustionCause::Accounted,
         };
-        let cases: [(&str, SqlError, fn() -> QueryError); 2] = [
-            ("FetchMemoryExhausted", SqlError::Fetch(memory()), || {
-                QueryError::Fetch(FetchError::FetchMemoryExhausted {
-                    requested: 4096,
-                    reserved: 1024,
-                    limit: 2048,
-                    cause: ExhaustionCause::Accounted,
-                })
-            }),
+        let samples = || QueryError::TooManySamples { count: 2, max: 1 };
+        let cases = [
+            (
+                "FetchMemoryExhausted",
+                SqlError::Fetch(memory()),
+                QueryError::Fetch(memory()),
+                QueryError::Fetch(memory()),
+            ),
             (
                 "TooManySamples",
                 SqlError::TooManySamples { count: 2, max: 1 },
-                || QueryError::TooManySamples { count: 2, max: 1 },
+                samples(),
+                samples(),
             ),
         ];
         let mut mismatches = Vec::new();
-        for (name, sql, query) in cases {
+        for (name, sql, for_promql, for_analytics) in cases {
             let paths = [
                 ("sql", ServiceError::from_sql(sql, TenantHash([0; 16]))),
                 (
                     "promql",
-                    ServiceError::from(ravel_query::http::ApiError::from(query())),
+                    ServiceError::from(ravel_query::http::ApiError::from(for_promql)),
                 ),
-                ("analytics", ServiceError::from_query(query())),
+                ("analytics", ServiceError::from_query(for_analytics)),
             ];
             for (path, error) in paths {
                 let failure = failure(&error);
