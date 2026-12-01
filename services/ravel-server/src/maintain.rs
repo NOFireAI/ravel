@@ -4401,7 +4401,7 @@ pub(crate) async fn run_erasure_pass(
 /// oldest age and the count older than [`ERASURE_REWRITE_DEADLINE_NS`] into
 /// the current cycle, and logs one WARN line per request past the deadline.
 /// The line names the tenant, signal, request id and age only: the request's
-/// predicate holds the subject and is never logged.
+/// predicate holds the subject, so it stays out of the line.
 fn record_erasure_deadline(
     now_ns: i64,
     tenant: &TenantHash,
