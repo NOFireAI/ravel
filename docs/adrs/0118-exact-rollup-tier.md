@@ -940,13 +940,130 @@ the tier as a whole.
    follows ADR-4233 and ADR-0531's rollback stance, which this draft did
    not read; task R2 states it.
 9. **A day spanning a reshard.** A rollup covers all shards of a day, so a
-   series that moves shard generation inside the day (ADR-0052) is still
-   one merged stream; its coverage spans both generations' entries. Only
+   series whose samples land in two shards inside one day after a
+   resharding (ADR-0052; that a series can change shard was taken from
+   ADR-0052's index title, not read in the ADR) is still one merged stream; its coverage spans both generations' entries. Only
    test plan item 1's fixtures cover it, and they hold no reshard.
 
 ## Open owner questions
 
+Real decisions only. Each has a recommendation and what changes under the
+other answer.
+
+1. **Build the tier now?** The evidence: the baseline windows are bound by
+   probing about 30 segment catalogs from cache, not by store requests or
+   wire bytes (baseline table); they are unaligned, and on the backfilled
+   geometry their raw edge hours open about the same parts the whole
+   window does, so the tier is predicted to save almost nothing on them
+   (decision (g)); ADR-3694 decision 6's trigger was recorded only on an
+   L0 run whose answer was graded incorrect, and whether it is met is not
+   established; no 30-day window and no aligned window has been measured at
+   L1. **Recommendation:** approve the design, and build nothing of the
+   tier yet. Run task P1 (the matrix's missing fixture, useful whatever the
+   answer) and task M1 (the pre-registered measurement of aligned and
+   unaligned one-day and 30-day windows at L1, with the predictions of
+   decision (g) posted first). Schedule R1 to R7 when M1 shows a 30-day
+   window at L1 above 25 s or above 300 MB of probe bytes from cache.
+   **Under the other answer:** R1 to R7 start in the order of the task
+   table; the first measurable saving would be on aligned or 30-day
+   windows, and the storage and fold cost of decision (g) is paid before
+   that saving has been measured.
+2. **Does ADR-0593's L2 land first?** L2 rewrites L1 into cross-hour parts,
+   so every rollup over the rewritten hours goes stale and is rebuilt
+   (decision (d)). Nothing in this design depends on L2, and L2's own
+   preconditions (the `CompactionRecord` version collision, erasure
+   replication) are unresolved. **Recommendation:** no ordering between the
+   two; if both are scheduled, the rollup builder's first run waits until
+   L2 has rewritten the hours it will cover, so the first build is not
+   thrown away. **Under the other answer (L2 first):** the rollup tasks wait
+   for ADR-0593's four follow-ups, rollups then read L2 parts with no
+   design change, and the edge-hour cost of decision (g) changes with L2's
+   part geometry, which would need its own prediction.
+3. **On by default, or opt-in per tenant?** The reader is on wherever a
+   rollup exists, since it changes no answer (decision (c)). The question is
+   which tenants get rollups built. **Recommendation:** opt-in per tenant
+   at first, through a maintenance process flag naming the tenants, so no
+   tenant config field is added; on by default only after M1 and one
+   opted-in tenant's measured storage and fold time fall inside the
+   predictions. **Under the other answer:** every tenant pays the storage
+   and the first-build decode of decision (g), including tenants that never
+   run a long-range query.
+4. **Per-hour or per-day resolution?** Asked only if the evidence of M1
+   does not settle it. **Recommendation:** per-hour (decision (a)): the
+   matrix proves it today, a window uses any whole hour, and the rate
+   condition stays one reset per hour. **Under per-day:** a task extending
+   the matrix test to day segments comes first; storage falls by about 24
+   times; the rate condition becomes one reset per day; and a window not
+   aligned to midnight reads all its partial days raw, which on the
+   baseline windows is the whole window.
+5. **The storage cost.** Predicted 4.53 % of L1 bytes for float rows on
+   the baseline, and at most 15 % of L1 with histogram rows and metadata
+   (decision (g)). **Recommendation:** accept up to 15 % of L1 bytes per
+   tenant; above it, the tier is not turned on by default for any tenant
+   until the cause is known. **Under a lower ceiling:** rows would have to
+   drop fields, and each dropped field removes the matrix rows it serves
+   (the second-last sample removes `irate` and `idelta`; the histogram rows
+   remove every histogram row).
+
 ## Contradictions found, reported and not fixed
+
+Each was re-read at the place cited. None is fixed by this ADR.
+
+1. **#118's body against ADR-3694 decision 8.** The body asks for a tier "at
+   lower sample resolution"; ADR-3694 decision 8 (near 446 to 448) makes a
+   lossy resolution "a request-time opt-in ... never a default", and its
+   rejected alternative "A downsampled tier now" (near 484 to 486) rejects
+   building one now.
+2. **#118 comment 5396007275 against the matrix, twice.** It says
+   "rate/increase/quantile_over_time are not recoverable from a rollup at
+   all"; the matrix rates `rate` and `increase` EXACT UNDER CONDITION (at
+   most one reset per hour segment) and only `quantile_over_time` RAW ONLY
+   (`docs/query-engine.md` near 5362 to 5368). It puts min and max "under
+   ADR-0023's total order"; the matrix uses PromQL's own `min_over_time`
+   and `max_over_time` folds and tests `f64::total_cmp` as a wrong
+   combination (near 5436 to 5438), and ADR-0103's amendment excluded
+   `total_cmp` because it differs from PromQL on NaN and signed zero
+   (`docs/adrs/0103-order-insensitive-aggregation-pushdown.md` near 396 to
+   410).
+3. **"Never combine raw and rollup values for the same time range"
+   (comment 5433209737) against the matrix's raw edge hours.** The matrix
+   says an accelerated read of an unaligned window "still reads its edge
+   hours raw" (near 5275 to 5278). Decision (b) reads the requirement as
+   per time range and reports the other reading here.
+4. **ADR-3694's status.** Its status line reads "Status: Proposed" (near
+   3), while its epic #3694 closed on 2026-11-13 (from the dispatch brief;
+   not re-read on GitHub).
+5. **ADR-0913's status.** The file says "Status: Accepted (2026-08-30)"
+   (`docs/adrs/0913-declared-exact-materialisation.md` near 3), while its
+   index row in `docs/adrs/README.md` says Proposed.
+6. **The #3941 readout's baseline for the rollup.** The readout (comment
+   7312711199, as quoted in the brief) names the series listing as the
+   rollup's baseline; a rollup answers range functions, not series
+   discovery, so the listing is a control the tier should leave unchanged.
+7. **#118's premise against the baseline geometry.** #118 says a 30-day
+   query "opens at least one object per hour per shard"; the measured
+   tenant was backfilled into 24 buckets (6 ingest hours x 4 shards), not
+   2,880, so that premise does not describe the one baseline that exists.
+8. **The epic's working name.** Epic #4749's working name "daily L2 rollup"
+   (from the brief) uses L2, which ADR-0593 owns for a cross-hour exact
+   run-merge recorded at `CompactionRecord` level 2 (near 76 to 80).
+9. **ADR-3694 decision 8's description of the condition.** It says the
+   matrix would state "exact under a condition (window aligned to hour
+   boundaries, no staleness marker inside the window, no counter reset)"
+   (near 438 to 440); the matrix that landed states "at most one counter
+   reset inside each hour segment", handles unaligned windows by raw edge
+   hours, and drops staleness markers before segmenting (near 5268 to 5284
+   and 5362).
+10. **Two L2 triggers.** ADR-0593 decision 5 makes "the bench's 80% gate"
+    (L1 bytes above 80 % of L0 bytes, near 49 and 114) the trigger for
+    scheduling L2; ADR-3694 decision 6 (near 404 to 408) schedules it on a
+    40 % share of resolve, plan and probe GETs. On the baseline L1 is 59.9
+    % of L0 (derived), so the first gate is not met there.
+11. **ADR-0913's HEAD field 11.** Section 2a says field 12 takes "the
+    `SnapshotColumnStatsRef` shape at field 11" and that "fields 9 and 11"
+    carry the absence rule (near 240 to 245); field 11 is now reserved,
+    retired by ADR-1413 decision 6 (`proto/ravel/catalog.proto` near 132 to
+    136).
 
 ## Format rule answers
 
