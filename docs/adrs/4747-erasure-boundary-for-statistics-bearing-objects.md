@@ -16,7 +16,7 @@ statistics). It does not reopen ADR-4628 question 6a (the guarantee covers
 numeric values) or question 5 (the fold keeps tallying `.cstat` sums).
 
 This revision carries the conclusions of the delegated review on #4747
-(comment 7297723050). Where that review settled a question from the code
+(comment 7297723050). Where the delegated review settled a question from the code
 and the accepted ADRs, the text below states the proposed decision and
 says "Settled by the delegated review on #4747 (comment 7297723050)". Every
 code and document line it cites was read again in this tree before a
@@ -623,7 +623,7 @@ for #4729 (the draft's question 1) and #4716 item 4 (the draft's question
   whatever the switch says. It narrows what a locked record holds, it can
   be undone (turning the write back on is one line per producer), and it
   needs no format version. It lands as its own ADR-4628 amendment
-  (decisions 2 and 3, "Changes to ADR-0064 and ADR-4628 on approval"), not
+  (decisions 2 and 3, "Changes to ADR-0064 and ADR-4628"), not
   as part of this ADR's approval: the ingest half now (task S7), the
   compactor half after (task S8), in the same release. The `I64` zero
   count is unchanged: `COUNT(*) WHERE col <> 0` reads it
