@@ -483,6 +483,27 @@
 #                                       422 (refused), a samples 422
 #                                       (error, also at ingest) and null
 #                                       listing GET deltas (a miss).
+#                                       --resume-l1-from (issue #4748): re0
+#                                       a ro7-shaped source stopped at
+#                                       stage1-l1-compact; re1 resumed from
+#                                       its out-dir: the resumed steps, no
+#                                       ingest, createbuckets or fold before
+#                                       compact-tenant, up --no-deps with
+#                                       the fold off, one read-back of the
+#                                       source's ingest.json at its anchor,
+#                                       every ravel_only.resume key, the
+#                                       run difference and the published
+#                                       L1 parts (5 published, 8 m/l1 keys,
+#                                       300 catalog rows); re-i1 a source
+#                                       on another image (same_image false,
+#                                       said); re-u1 to re-u4 usage 64;
+#                                       re-r1 to re-r14 and re-r-FILE each
+#                                       refusal 65 naming its check, nothing
+#                                       brought up; re-v1 to re-v6 each
+#                                       verify check failing alone, 70, no
+#                                       compact-tenant; re-p1 more
+#                                       unpublished m/l1 keys than inherited
+#                                       70; re-d ro7 unchanged.
 #                                       stage1-check.sh: the ci band file
 #                                       clean on z1 (arm figures n/a), za
 #                                       (the reference prune band n/a),
@@ -513,6 +534,11 @@
 #                                       every figure in band on ro8 with
 #                                       history's object counts, the L1
 #                                       listing at 40000 ms out of band.
+#                                       Resumed (re1), stub-scale copies:
+#                                       the history file fails on
+#                                       ravel_only_l0_series_query_ms alone,
+#                                       the resume file passes; the resume
+#                                       file's shipped bands.
 #                                       box-run.sh, sourced: the band file
 #                                       per profile (refused for cardinality
 #                                       without MB_STAGE1_BANDS) and
@@ -729,7 +755,9 @@ case "$1" in
         echo up >"${STUB_STATE}"
         if [ "$#" -gt 1 ]; then
           shift
-          printf '%s\n' "$@" >"${STUB_STATE}.services"
+          for s in "$@"; do
+            case "$s" in -*) ;; *) printf '%s\n' "$s" ;; esac
+          done >"${STUB_STATE}.services"
         else
           printf '%s\n' s3s prometheus victoriametrics mimir ravel-server >"${STUB_STATE}.services"
           printf '%s\n' createbuckets ravel-qualify >"${STUB_STATE}.oneshots"
@@ -789,6 +817,14 @@ JSON
       run)
         printf 'docker-image run RAVEL_IMAGE=%s\n' "${RAVEL_IMAGE-<unset>}" >>"${STUB_LOG}"
         case " $* " in
+          # ravel-qualify with its default command (ravel.yml: --store s3
+          # store qualify), as the resumed shape runs it in place of the
+          # one-shots up starts; exit STUB_QUALIFY_RUN_EXIT.
+          " --rm --no-deps -T ravel-qualify ")
+            echo 'docker-qualify default-command' >>"${STUB_LOG}"
+            [ "${STUB_QUALIFY_RUN_EXIT:-0}" -eq 0 ] || exit "${STUB_QUALIFY_RUN_EXIT}"
+            echo 'store qualify: ok'
+            ;;
           # The Stage 1 arms' HEAD save and restore (aws s3 cp on
           # createbuckets): a download to /stage1-s3/NAME/ writes the HEAD
           # $STUB_STATE.head holds (default head-0) under the host directory
@@ -891,14 +927,21 @@ JSON
             # The objects step's listing of Ravel's bucket: STUB_LISTING's
             # file, else STUB_LIST_DATA (default 300) data objects and one
             # key of every other kind, and once compact-tenant ran the two L1
-            # parts it wrote, 400 bytes each; exit STUB_LIST_EXIT.
+            # parts it wrote (STUB_L1_PUBLISHED instead, the L1 rows catalog
+            # list then reports), 400 bytes each; STUB_L1_UNPUBLISHED more
+            # m/l1 keys no catalog row names, from the start, and
+            # STUB_L1_UNPUBLISHED_NEW more once compact-tenant ran; exit
+            # STUB_LIST_EXIT.
             [ "${STUB_LIST_EXIT:-0}" -eq 0 ] || exit "${STUB_LIST_EXIT}"
             if [ -n "${STUB_LISTING:-}" ]; then
               cat "${STUB_LISTING}"
             else
-              l1=0
-              [ ! -e "${STUB_STATE}.compacted" ] || l1=2
-              python3 -I -c 'import json,sys; n=int(sys.argv[1]); l1=int(sys.argv[2]); print(json.dumps({"Contents": [{"Key": f"t/h1/m/l0/{i:06d}.rseg", "Size": 100} for i in range(n)] + [{"Key": f"t/h1/m/l1/0000/{490000+h}/{0xe0+h:016x}.0000.{0xe1+h:016x}.rseg", "Size": 400} for h in range(l1)] + [{"Key": "t/h1/m/c/a", "Size": 10}, {"Key": "sys/qualify/p", "Size": 1}, {"Key": "t/h1/catalog/x", "Size": 5}]}))' "${STUB_LIST_DATA:-300}" "$l1"
+              l1=0 stray="${STUB_L1_UNPUBLISHED:-0}"
+              if [ -e "${STUB_STATE}.compacted" ]; then
+                l1="${STUB_L1_PUBLISHED:-2}"
+                stray=$((stray + ${STUB_L1_UNPUBLISHED_NEW:-0}))
+              fi
+              python3 -I -c 'import json,sys; n=int(sys.argv[1]); l1=int(sys.argv[2]); k=int(sys.argv[3]); print(json.dumps({"Contents": [{"Key": f"t/h1/m/l0/{i:06d}.rseg", "Size": 100} for i in range(n)] + [{"Key": f"t/h1/m/l1/0000/{490000+h}/{0xe0+h:016x}.0000.{0xe1+h:016x}.rseg", "Size": 400} for h in range(l1)] + [{"Key": f"t/h1/m/l1/0001/490000/{0xf0+s:016x}.0000.{0xf1+s:016x}.rseg", "Size": 400} for s in range(k)] + [{"Key": "t/h1/m/c/a", "Size": 10}, {"Key": "sys/qualify/p", "Size": 1}, {"Key": "t/h1/catalog/x", "Size": 5}]}))' "${STUB_LIST_DATA:-300}" "$l1" "$stray"
             fi
             ;;
           # stage1-holders' download: the STUB_LIST_DATA (default 300) data
@@ -922,7 +965,8 @@ JSON
           # 30 hours over two ingest hours, 100 bytes each, the store header
           # line on stderr as the CLI prints it under --json (on stdout with
           # STUB_SPANS_HEADER_STDOUT); STUB_SPANS_L1 makes every third
-          # segment an L1 part; exit STUB_SPANS_LIST_EXIT /
+          # segment an L1 part, as compact-tenant does (the first
+          # STUB_L1_PUBLISHED instead); exit STUB_SPANS_LIST_EXIT /
           # STUB_SPANS_INSPECT_EXIT. Once the erasure completed (and without
           # STUB_ERASURE_UNCHANGED) every listed object is gone, in every
           # hour the extra hour 490002 included, since a windowless erasure
@@ -950,11 +994,11 @@ JSON
             [ "${STUB_SPANS_LIST_EXIT:-0}" -eq 0 ] || exit "${STUB_SPANS_LIST_EXIT}"
             [ -z "${STUB_SPANS_OBJECTS_GONE:-}" ] || rm -f "${STUB_SPANS_OBJECTS_GONE}"
             if [ -n "${STUB_SPANS_HEADER_STDOUT:-}" ]; then echo 'store: s3'; else echo 'store: s3' >&2; fi
-            l1="${STUB_SPANS_L1:-0}" extra=0 erased=0
-            [ ! -e "${STUB_STATE}.compacted" ] || l1=1
+            l1="${STUB_SPANS_L1:-0}" extra=0 erased=0 pub=""
+            [ ! -e "${STUB_STATE}.compacted" ] || { l1=1 pub="${STUB_L1_PUBLISHED:-}"; }
             [ ! -e "${STUB_STATE}.extra" ] || extra=1
             [ ! -e "${STUB_STATE}.erased" ] || [ -n "${STUB_ERASURE_UNCHANGED:-}" ] || erased=1
-            python3 -I -c 'import json,sys; n=int(sys.argv[1]); l1=sys.argv[2]=="1"; x=sys.argv[3]=="1"; e=sys.argv[4]=="1"; part=sys.argv[5]!=""; H=3600*10**9; spans=[H//2,3*H//2,3*H,12*H,30*H]; rows=[{"key":f"t/h1/m/l0/{i:06d}.rseg","level":"L1" if l1 and i%3==0 else "L0","shard":i%4,"ingest_hour_bucket":490002 if x and i%10==9 else 490000+i%2,"object_size":100,"min_event_ts_ns":10**18,"max_event_ts_ns":10**18+spans[i%5]} for i in range(n)]; gone=lambda r: e and (not part or r["ingest_hour_bucket"]==490000); print("\n".join([json.dumps(r) for r in rows if not gone(r)] + [json.dumps({"key":f"t/h1/m/l1/{s:04d}/{h}/{0xe0+s+16*(h-490000):016x}.0000.{0xe1+s+16*(h-490000):016x}.rseg","level":"L1","shard":s,"ingest_hour_bucket":h,"object_size":100,"min_event_ts_ns":10**18,"max_event_ts_ns":10**18+H//2}) for s, h in sorted({(r["shard"], r["ingest_hour_bucket"]) for r in rows if gone(r)})]))' "${STUB_LIST_DATA:-300}" "$l1" "$extra" "$erased" "${STUB_ERASURE_PARTIAL:-}"
+            python3 -I -c 'import json,sys; n=int(sys.argv[1]); l1=sys.argv[2]=="1"; x=sys.argv[3]=="1"; e=sys.argv[4]=="1"; part=sys.argv[5]!=""; pub=sys.argv[6]; H=3600*10**9; spans=[H//2,3*H//2,3*H,12*H,30*H]; rows=[{"key":f"t/h1/m/l0/{i:06d}.rseg","level":"L1" if l1 and (i<int(pub) if pub else i%3==0) else "L0","shard":i%4,"ingest_hour_bucket":490002 if x and i%10==9 else 490000+i%2,"object_size":100,"min_event_ts_ns":10**18,"max_event_ts_ns":10**18+spans[i%5]} for i in range(n)]; gone=lambda r: e and (not part or r["ingest_hour_bucket"]==490000); print("\n".join([json.dumps(r) for r in rows if not gone(r)] + [json.dumps({"key":f"t/h1/m/l1/{s:04d}/{h}/{0xe0+s+16*(h-490000):016x}.0000.{0xe1+s+16*(h-490000):016x}.rseg","level":"L1","shard":s,"ingest_hour_bucket":h,"object_size":100,"min_event_ts_ns":10**18,"max_event_ts_ns":10**18+H//2}) for s, h in sorted({(r["shard"], r["ingest_hour_bucket"]) for r in rows if gone(r)})]))' "${STUB_LIST_DATA:-300}" "$l1" "$extra" "$erased" "${STUB_ERASURE_PARTIAL:-}" "$pub"
             ;;
           *" catalog inspect "*)
             [ "${STUB_SPANS_INSPECT_EXIT:-0}" -eq 0 ] || exit "${STUB_SPANS_INSPECT_EXIT}"
@@ -977,6 +1021,8 @@ JSON
               # label_value leaf unless STUB_ERASURE_STALE keeps the old one;
               # STUB_ERASURE_UNCHANGED rewrites nothing. STUB_EXTRA_REENCODE
               # re-encodes part 2 once the extra hour folds.
+              # STUB_INSPECT_CREATED_NS replaces created_unix_ns and
+              # STUB_INSPECT_BLAKE3_PART changes that part's blake3.
               [ -z "${STUB_UNRELATED_PART:-}" ] || parts="${parts} 4"
               erased=""
               [ ! -e "${STUB_STATE}.erased" ] || [ -n "${STUB_ERASURE_UNCHANGED:-}" ] || erased=1
@@ -988,7 +1034,7 @@ JSON
               printf 'shard_count: 4\n'                           # catalog.rs:883
               printf 'watermark_hour: %s\n' "$wm"                 # catalog.rs:884
               printf 'folder_id: 0b5e2c1a-4d6f-4e3a-9b7c-1f2e3d4c5b6a\n' # catalog.rs:885-888, 1005-1009
-              printf 'created_unix_ns: 1764000000000000000\n'     # catalog.rs:889
+              printf 'created_unix_ns: %s\n' "${STUB_INSPECT_CREATED_NS:-1764000000000000000}" # catalog.rs:889
               printf 'parts: %s\n' "${STUB_INSPECT_PARTS_LINE:-$(echo $parts | wc -w)}" # catalog.rs:890
               leaf_parts="${STUB_INSPECT_LEAF_PARTS:-0}"
               [ ! -e "${STUB_STATE}.labelled" ] || leaf_parts="${STUB_INSPECT_LEAF_PARTS:-3}"
@@ -1013,6 +1059,7 @@ JSON
                     done
                   fi
                 fi
+                [ "${STUB_INSPECT_BLAKE3_PART:-}" != "$i" ] || b3=$((b3 + 336))
                 if [ -n "$rewrite" ]; then
                   key="${key}-e" b3=$((b3 + 224))
                   [ -n "${STUB_ERASURE_STALE:-}" ] || [ "$i" -eq 4 ] || leaf="${leaf}-e"
@@ -1093,7 +1140,7 @@ JSON
                 if [ ! -e "${STUB_STATE}.extra" ]; then
                   leaves=0
                   [ "${STUB_LEAKED_LEAVES_FOLD:-}" != stage1-fold ] || [ "$n" -ne 1 ] || leaves="${STUB_LEAKED_LEAVES:-3}"
-                  foldreport json "{\"watermark_hour\": 490001, \"previous_watermark_hour\": 490001, \"no_op\": true, \"list_requests\": 4, \"get_requests\": 6, \"key_index_leaves_written\": ${leaves}, \"key_index_switch_off_over_leaves\": ${switch_off}}"
+                  foldreport json "{\"watermark_hour\": 490001, \"previous_watermark_hour\": 490001, \"no_op\": true, \"list_requests\": 4, \"get_requests\": 6, \"key_index_leaves_written\": ${leaves}, \"key_index_switch_off_over_leaves\": ${switch_off}, \"postings_built\": ${STUB_FOLD_POSTINGS_BUILT:-false}}"
                 else
                   leaves=0 bytes=0
                   [ -z "$leafy" ] || { leaves=2 bytes="${STUB_EXTRA_LEAF_BYTES:-10}"; }
@@ -1550,6 +1597,8 @@ if [ -n "${STUB_INGEST_EXIT:-}" ]; then
   echo "stub ingest: remote write refused" >&2
   exit "${STUB_INGEST_EXIT}"
 fi
+# STUB_INGEST_COMMIT_TOKENS (a JSON object) becomes the ravel row's
+# commit_tokens_by_shard.
 anchor=""
 rows=""
 args=("$@")
@@ -1570,7 +1619,9 @@ for ((i = 0; i < ${#args[@]}; i++)); do
       elif [ "${STUB_INGEST_READBACK_504OTHER:-}" = "$sys" ]; then
         rows="${rows}${rows:+,}{\"system\":\"${sys}\",\"readback_error\":\"query series failed after 60004 ms: GET /api/v1/series answered 504 Gateway Timeout: upstream request timeout\"}"
       else
-        rows="${rows}${rows:+,}{\"system\":\"${sys}\",\"readback\":{\"series_count\":1000,\"sample_count\":120000,\"matches_expected\":true,\"mismatches\":[]}}"
+        tokens=""
+        [ "$sys" != ravel ] || [ -z "${STUB_INGEST_COMMIT_TOKENS:-}" ] || tokens=",\"commit_tokens_by_shard\":${STUB_INGEST_COMMIT_TOKENS}"
+        rows="${rows}${rows:+,}{\"system\":\"${sys}\"${tokens},\"readback\":{\"series_count\":1000,\"sample_count\":120000,\"matches_expected\":true,\"mismatches\":[]}}"
       fi
       ;;
   esac
@@ -4289,6 +4340,203 @@ check "ro7: still a non-comparable Ravel-only diagnostic" 'j("stamps.json")["com
 OUT="${TMP}/ro1/out"
 check "ro1: the portable lane's store is stamped" 'j("stamps.json")["ravel_only"]["store"] == {"lane": "portable", "bucket": "ravel-metricsbench", "region": None, "endpoint": "http://s3s:9000"} and all(j("stamps.json")["ravel_only"][s]["readback"]["bucket"] == "ravel-metricsbench" for s in ("l0", "l1"))'
 
+# --- re: the Ravel-only shape resumed at stage1-l1-compact (issue #4748) ------
+# re0: the source run, ro7-shaped on mb-re-ravel, its fold reporting postings
+# built and its ingest report carrying commit tokens, stops at
+# stage1-l1-compact; its out-dir is the DIR every resumed case reads.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_COMPACT_EXIT=1 STUB_FOLD_POSTINGS_BUILT=true \
+  STUB_INGEST_COMMIT_TOKENS='{"0":"tok-0","1":"tok-1","2":"tok-2","3":"tok-3"}' \
+  run_stage1 re0 history --ravel-only --real-s3-bucket-prefix mb-re --real-s3-region us-east-1
+expect_rc re0 70
+expect_err "re0: the source stops at stage1-l1-compact" "step stage1-l1-compact failed"
+check "re0: the source's steps end at readback-l0, its ingest_end_hour 490001" 'j("stamps.json")["steps_completed"][-3:] == ["stage1-l0","objects-l0","readback-l0"] and j("stamps.json")["ravel_only"]["l0"]["catalog"]["ingest_end_hour"] == 490001 and j("ingest.json")["systems"][0]["commit_tokens_by_shard"]["0"] == "tok-0" and j("stage1-l0-fold.json")["postings_built"] is True'
+RE_SRC="${TMP}/re0/out"
+RE_BAND="200:400"
+
+# re_src NAME: a copy of re0's out-dir under NAME, for a case that edits it.
+re_src() {
+  rm -rf "${TMP}/$1" && cp -R "${RE_SRC}" "${TMP}/$1"
+}
+# re_edit FILE PYTHON: run PYTHON over the JSON document d in FILE and write it back.
+re_edit() {
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); exec(sys.argv[2]); json.dump(d,open(p,"w"))' "$1" "$2"
+}
+# run_resume NAME DIR [ARGS]: a resumed run of DIR on mb-re's bucket, with no
+# --anchor-ms, the bucket's HEAD carrying the source's label_value leaves
+# (re0's state.labelled) and every fold building postings. The bucket keeps
+# 3 m/l1 keys no catalog row references (STUB_L1_UNPUBLISHED) and the
+# compaction publishes 5 L1 parts (STUB_L1_PUBLISHED) of the catalog's 300
+# rows, so published, the bucket's m/l1 count and the row count all differ.
+run_resume() {
+  local name="$1" dir="$2"
+  shift 2
+  OUT="${TMP}/${name}/out"
+  mkdir -p "${TMP}/${name}"
+  cp "${TMP}/re0/state.labelled" "${TMP}/${name}/state.labelled"
+  STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_FOLD_POSTINGS_BUILT=true STUB_L1_PUBLISHED="${STUB_L1_PUBLISHED:-5}" \
+    STUB_L1_UNPUBLISHED="${STUB_L1_UNPUBLISHED:-3}" \
+    run_case "$name" --profile history --ravel-image "${IMAGE}" --ravel-source-commit "${COMMIT}" \
+    --bin-dir "${BIN}" --out-dir "${OUT}" --ravel-only --real-s3-bucket-prefix mb-re --real-s3-region us-east-1 \
+    --ravel-objects-band "${RE_BAND}" --resume-l1-from "${dir}" --resume-source-run mb-re0 "$@"
+}
+
+# re1: the happy path.
+run_resume re1 "${RE_SRC}"
+expect_rc re1 0
+check "re1: the resumed steps in order, status passed" 'j("stamps.json")["steps_completed"] == ["stage1-flags","qualify","objects-resume","resume-verify","up","image","ready","stage1-l1-compact","stage1-l1-fold","stage1-l1","objects-l1","readback-l1"] and j("stamps.json")["status"] == "passed"'
+expect_no_log "re1: no ingest" "metricsbench_ingest --workload"
+expect_log "re1: ravel-qualify runs its default command" "docker-qualify default-command"
+if [ ! -e "${TMP}/re1/state.oneshots" ] && ! grep -q '^docker-compose-up -d ravel-server' "${LOG}" &&
+  [ "$(grep -c '^docker-compose-up ' "${LOG}")" -eq 2 ] && grep -qx 'docker-compose-up -d --no-deps ravel-server' "${LOG}"; then
+  pass "re1: no createbuckets one-shot: up names ravel-server alone with --no-deps"
+else
+  fail "re1: compose up lines $(grep '^docker-compose-up ' "${LOG}" | tr '\n' '|'), oneshots $(cat "${TMP}/re1/state.oneshots" 2>&1)"
+fi
+expect_log "re1: up starts ravel-server with the fold off" "docker-env up RAVEL_SERVER_EXTRA_FLAGS=${ROUTED_FLAGS}"
+if python3 -I - "${LOG}" <<'PY'; then
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+first = lambda s: next((i for i, l in enumerate(lines) if s in l), None)
+compact, fold = first(" compact-tenant "), first("--tenant-hash-unkeyed catalog fold ")
+sys.exit(0 if compact is not None and fold is not None and fold > compact else 1)
+PY
+  pass "re1: no catalog fold before compact-tenant"
+else
+  fail "re1: a catalog fold ran before compact-tenant, or neither ran"
+fi
+if [ "$(grep -c '^metricsbench_ingest --readback-only ' "${LOG}")" -eq 1 ] &&
+  grep -q "^metricsbench_ingest --readback-only --ingest-report ${RE_SRC}/ingest.json .* --anchor-ms ${ANCHOR} " "${LOG}"; then
+  pass "re1: one read-back, of the source's ingest.json at the source's anchor"
+else
+  fail "re1: read-back lines $(grep '^metricsbench_ingest --readback-only' "${LOG}" | tr '\n' '|')"
+fi
+expect_no_file re1 ingest.json
+expect_file re1 resume-l0.inspect.txt
+check "re1: the anchor is the source's and says so" 'j("stamps.json")["anchor_ms"] == '"${ANCHOR}"' and j("stamps.json")["anchor_source"] == "resumed: the anchor of mb-re0'"'"'s stamps.json"'
+check "re1: comparability_reason names the source run and bucket" 'j("stamps.json")["comparability"] == "non-comparable" and j("stamps.json")["comparability_reason"] == "Ravel-only diagnostic, L0 state inherited from mb-re0 on mb-re-ravel"'
+check "re1: ravel_only.resume names the source, its digests, image and anchor" 'all(j("stamps.json")["ravel_only"]["resume"][k] == v for k, v in {"source_run": "mb-re0", "source_dir": "'"${RE_SRC}"'", "bucket": "mb-re-ravel", "source_ravel_image": j("stamps.json")["ravel_image"]["reference"], "source_ravel_source_commit": "'"${COMMIT}"'", "ravel_image": "'"${IMAGE}"'", "same_image": True, "anchor_ms": '"${ANCHOR}"', "anchor_source": j("stamps.json")["anchor_source"], "ingest_end_hour": 490001}.items())'
+if [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ravel_only"]["resume"]["source_stamps_sha256"])' "${OUT}/stamps.json")" = "$(sha256sum "${RE_SRC}/stamps.json" | cut -d' ' -f1)" ] &&
+  [ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ravel_only"]["resume"]["source_ingest_sha256"])' "${OUT}/stamps.json")" = "$(sha256sum "${RE_SRC}/ingest.json" | cut -d' ' -f1)" ]; then
+  pass "re1: source_stamps_sha256 and source_ingest_sha256 are the source files' sha256"
+else
+  fail "re1: the source digests are not the files' sha256"
+fi
+check "re1: source_l0 carries the source's L0 read-back, this run's l0 says inherited" 'j("stamps.json")["ravel_only"]["resume"]["source_l0"] == {k: j("../../re0/out/stamps.json")["ravel_only"]["l0"][k] for k in ("readback", "series_query_ms", "verdict")} and j("stamps.json")["ravel_only"]["resume"]["source_l0"]["verdict"] == "matched" and all(j("stamps.json")["ravel_only"]["l0"][k] == "inherited: not measured in this run" for k in ("readback", "series_query_ms", "verdict"))'
+check "re1: every verify check passed, the basis names the postings checks" 'all(j("stamps.json")["ravel_only"]["resume"]["verify"][k].startswith("passed: ") for k in ("objects", "head_identity", "fold_postings_built", "fold_watermark", "head_covers_ingest")) and j("stamps.json")["ravel_only"]["resume"]["verify"]["failed_check"] is None and j("stamps.json")["ravel_only"]["resume"]["verify"]["basis"].startswith("postings are checked through head_identity") and "fold_postings_built and fold_watermark" in j("stamps.json")["ravel_only"]["resume"]["verify"]["basis"]'
+check "re1: inherited_l1_objects is the bucket's m/l1 count before compact, 3" 'j("stamps.json")["ravel_only"]["resume"]["verify"]["inherited_l1_objects"] == 3 == j("stamps.json")["ravel_only"]["l0"]["objects"]["l1"]["count"]'
+check "re1: the inherited L0 objects, catalog and postings stamped" 'j("stamps.json")["ravel_only"]["l0"]["objects"]["bucket"] == "mb-re-ravel" and j("stamps.json")["ravel_only"]["l0"]["catalog"]["watermark_hour"] == 490001 and j("stamps.json")["ravel_only"]["l0"]["catalog"]["ingest_end_hour"] == 490001 and j("stamps.json")["ravel_only"]["l0"]["postings_built"] is True and j("stamps.json")["stage1"]["l0_catalog"]["watermark_hour"] == 490001'
+check "re1: stage1.l0_fold and l0_restart are the source's" 'j("stamps.json")["stage1"]["l0_fold"] == j("../../re0/out/stamps.json")["stage1"]["l0_fold"] and j("stamps.json")["stage1"]["l0_restart"] == j("../../re0/out/stamps.json")["stage1"]["l0_restart"] and isinstance(j("stamps.json")["stage1"]["l0_fold"], dict)'
+check "re1: the background fold off from up onward" 'j("stamps.json")["stage1"]["background_fold"].startswith("off from up onward: ")'
+check "re1: differences: run differs, image same, so not attributable to compaction" 'j("stamps.json")["ravel_only"]["differences"]["run"] == {"l0": "mb-re0", "l1": "this run", "verdict": "differs", "basis": j("stamps.json")["ravel_only"]["differences"]["run"]["basis"]} and j("stamps.json")["ravel_only"]["differences"]["image"]["verdict"] == "same" and j("stamps.json")["ravel_only"]["differences"]["image"]["l0"] == "'"${IMAGE}"'" and j("stamps.json")["ravel_only"]["differences"]["differs"] == ["run"] and j("stamps.json")["ravel_only"]["differences"]["attributable_to_compaction"] is False'
+check "re1: published L1 parts against the bucket's m/l1 keys" 'j("stamps.json")["ravel_only"]["l1"]["l1_parts"] == {"published": 5, "bucket_objects": 8, "unpublished": 3, "inherited_bucket_objects": 3, "basis": j("stamps.json")["ravel_only"]["l1"]["l1_parts"]["basis"]} and j("stamps.json")["ravel_only"]["l1"]["catalog_objects"]["l1_objects"] == 5 and j("stamps.json")["ravel_only"]["l1"]["verdict"] == "matched"'
+
+# re-i: a source run on another image: same_image false, said, and the image
+# among the differences.
+re_src src-i1 && re_edit "${TMP}/src-i1/stamps.json" 'd["ravel_image"]["reference"]="ghcr.io/nofireai/ravel-server:older@sha256:'"$(printf '%064d' 1)"'"'
+run_resume re-i1 "${TMP}/src-i1"
+expect_rc re-i1 0
+expect_err "re-i1: the image change is said" "the source run mb-re0 ran ghcr.io/nofireai/ravel-server:older@sha256:$(printf '%064d' 1), this run ${IMAGE}: readback-l0 and readback-l1 differ in image as well as catalog level"
+check "re-i1: same_image false, the image differs" 'j("stamps.json")["ravel_only"]["resume"]["same_image"] is False and j("stamps.json")["ravel_only"]["differences"]["image"]["verdict"] == "differs" and j("stamps.json")["ravel_only"]["differences"]["differs"] == ["run", "image"]'
+
+# re_refused NAME CODE MESSAGE: the run exited CODE before anything came up,
+# its stderr naming MESSAGE.
+re_refused() {
+  expect_rc "$1" "$2"
+  expect_err "$1: the refusal names the failed check" "$3"
+  expect_no_log "$1: nothing brought up" "docker-compose-up "
+  expect_no_log "$1: ravel-qualify never ran" "docker-qualify "
+}
+# re-u: the switch's usage errors (64).
+run_resume re-u1 "${RE_SRC}" --resume-source-run ""
+re_refused re-u1 64 "--resume-l1-from and --resume-source-run go together"
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 re-u2 history --ravel-only --real-s3-bucket-prefix mb-re \
+  --real-s3-region us-east-1 --ravel-objects-band "${RE_BAND}" --resume-source-run mb-re0
+re_refused re-u2 64 "--resume-l1-from and --resume-source-run go together"
+STUB_CLOCK="${RO_CLOCK}" run_stage1 re-u3 history --real-s3-bucket-prefix mb-re --real-s3-region us-east-1 \
+  --ravel-objects-band "${RE_BAND}" --resume-l1-from "${RE_SRC}" --resume-source-run mb-re0
+re_refused re-u3 64 "--resume-l1-from resumes the Ravel-only shape at stage1-l1-compact and needs --ravel-only"
+run_resume re-u4 "${RE_SRC}" --resume-source-run "re0"
+re_refused re-u4 64 "--resume-source-run takes the source run's id, mb- followed by letters, digits, dots and hyphens, got 're0'"
+
+# re-r: the refusals before anything starts (65), each naming its check.
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 re-r1 history --ravel-only \
+  --ravel-objects-band "${RE_BAND}" --resume-l1-from "${RE_SRC}" --resume-source-run mb-re0
+re_refused re-r1 65 "refused: check real-s3 failed: "
+STUB_CLOCK="${RO_CLOCK}" MB_STAGE1=1 MB_STAGE1_ARMS=l1 run_stage1 re-r2 history --ravel-only --real-s3-bucket-prefix mb-re \
+  --real-s3-region us-east-1 --resume-l1-from "${RE_SRC}" --resume-source-run mb-re0
+re_refused re-r2 65 "refused: check objects-band failed: "
+for f in stamps.json ingest.json stage1-l0-fold.json stage1-l0.inspect.txt; do
+  re_src "src-${f}" && rm "${TMP}/src-${f}/${f}"
+  run_resume "re-r-${f}" "${TMP}/src-${f}"
+  re_refused "re-r-${f}" 65 "check source-files failed: ${TMP}/src-${f} lacks ${f}"
+done
+# re_refuse_edit NAME FILE PYTHON CHECK: a copy of re0's out-dir with FILE
+# edited by PYTHON is refused, 65, naming CHECK.
+re_refuse_edit() {
+  re_src "src-$1" && re_edit "${TMP}/src-$1/$2" "$3"
+  run_resume "$1" "${TMP}/src-$1"
+  re_refused "$1" 65 "refused: --resume-l1-from ${TMP}/src-$1: check $4 failed: "
+}
+re_refuse_edit re-r3 stamps.json 'd["profile"]="ci"' source-profile
+re_refuse_edit re-r4 stamps.json 'd["ravel_only"]["enabled"]=False' source-ravel-only
+re_refuse_edit re-r5 stamps.json 'd["ravel_only"]["store"]["lane"]="portable"' source-store
+re_refuse_edit re-r6 stamps.json 'd["ravel_only"]["store"]["bucket"]="mb-other-ravel"' source-store
+re_refuse_edit re-r7 stamps.json 'd["steps_completed"].remove("stage1-l0")' source-steps
+re_refuse_edit re-r8 stamps.json 'd["steps_completed"].append("stage1-l1-fold")' source-steps
+re_refuse_edit re-r9 stamps.json 'd["ravel_only"]["l0"]["catalog"]["ingest_end_hour"]=490001.5' source-ingest-end-hour
+re_refuse_edit re-r10 ingest.json 'd["systems"].append({"system": "mimir"})' ingest-rows
+re_refuse_edit re-r11 ingest.json 'd["systems"][0]["commit_tokens_by_shard"]={}' ingest-commit-tokens
+re_refuse_edit re-r12 ingest.json 'd["profile"]["run"]["anchor_ms"]+=1' ingest-anchor
+run_resume re-r13 "${RE_SRC}" --anchor-ms $((ANCHOR + 1))
+re_refused re-r13 65 "check anchor failed: --anchor-ms $((ANCHOR + 1)) is not the source's anchor_ms ${ANCHOR}"
+run_resume re-r14 "${RE_SRC}" --anchor-ms "${ANCHOR}"
+expect_rc re-r14 0
+check "re-r14: an --anchor-ms equal to the source's is taken as given" 'j("stamps.json")["anchor_ms"] == '"${ANCHOR}"' and j("stamps.json")["ravel_only"]["resume"]["anchor_source"] == j("stamps.json")["anchor_source"] and not j("stamps.json")["anchor_source"].startswith("resumed")'
+
+# re-v: each verify check failing alone exits 70, names the check and never
+# reaches stage1-l1-compact.
+# re_verify_failed NAME STEP CHECK MESSAGE
+re_verify_failed() {
+  expect_rc "$1" 70
+  expect_err "$1: the failure names ravel_only.resume.verify.$3" "step $2 failed: check ravel_only.resume.verify.$3 failed: "
+  expect_err "$1: the failure says why" "$4"
+  check "$1: verify.failed_check is $3, its entry failed" 'j("stamps.json")["ravel_only"]["resume"]["verify"]["failed_check"] == "'"$3"'" and j("stamps.json")["ravel_only"]["resume"]["verify"]["'"$3"'"].startswith("failed: ") and j("stamps.json")["failed_step"] == "'"$2"'"'
+  expect_no_log "$1: no compact-tenant" " compact-tenant "
+  expect_no_log "$1: ravel-server never came up" "docker-compose-up "
+}
+RE_BAND="1:2" run_resume re-v1 "${RE_SRC}"
+re_verify_failed re-v1 objects-resume objects "data count 300 above --ravel-objects-band 1:2"
+STUB_INSPECT_CREATED_NS=1764000000000000001 run_resume re-v2 "${RE_SRC}"
+re_verify_failed re-v2 resume-verify head_identity "created_unix_ns is 1764000000000000001, the source's stage1-l0.inspect.txt says 1764000000000000000"
+STUB_INSPECT_BLAKE3_PART=1 run_resume re-v3 "${RE_SRC}"
+re_verify_failed re-v3 resume-verify head_identity "part[1] blake3 is "
+re_src src-v4 && re_edit "${TMP}/src-v4/stage1-l0-fold.json" 'd["postings_built"]=False'
+run_resume re-v4 "${TMP}/src-v4"
+re_verify_failed re-v4 resume-verify fold_postings_built "the source's stage1-l0-fold.json says postings_built False"
+re_src src-v5 && re_edit "${TMP}/src-v5/stage1-l0-fold.json" 'd["watermark_hour"]=490000'
+run_resume re-v5 "${TMP}/src-v5"
+re_verify_failed re-v5 resume-verify fold_watermark "the source's stage1-l0-fold.json watermark_hour is 490000, the inherited HEAD's 490001"
+re_src src-v6 && re_edit "${TMP}/src-v6/stamps.json" 'd["ravel_only"]["l0"]["catalog"]["ingest_end_hour"]=490002'
+run_resume re-v6 "${TMP}/src-v6"
+re_verify_failed re-v6 resume-verify head_covers_ingest "490002"
+check "re-v6: the uncovered HEAD's identity and postings passed first" 'all(j("stamps.json")["ravel_only"]["resume"]["verify"][k].startswith("passed: ") for k in ("objects", "head_identity", "fold_postings_built", "fold_watermark"))'
+
+# re-p: a resumed compaction that leaves one more unpublished m/l1 key than
+# the bucket held before it fails objects-l1 with the parts stamped.
+STUB_L1_UNPUBLISHED_NEW=1 run_resume re-p1 "${RE_SRC}"
+expect_rc re-p1 70
+expect_err "re-p1: objects-l1 fails on the unpublished keys" "step objects-l1 failed: the bucket's m/l1 keys do not account for the published L1 parts: "
+check "re-p1: the parts stamped, 4 unpublished against 3 inherited" '{k: v for k, v in j("stamps.json")["ravel_only"]["l1"]["l1_parts"].items() if k != "basis"} == {"published": 5, "bucket_objects": 9, "unpublished": 4, "inherited_bucket_objects": 3} and j("stamps.json")["failed_step"] == "objects-l1" and j("stamps.json")["steps_completed"][-1] == "stage1-l1"'
+expect_no_log "re-p1: no read-back of L1" "metricsbench_ingest --readback-only "
+
+# re-d: without the switch nothing changes: ro7's full real-S3 up carries no
+# --no-deps, and its stamps carry no resume and no run or image difference.
+OUT="${TMP}/ro7/out"
+LOG="${TMP}/ro7/calls.log"
+expect_no_log "re-d: ro7's compose up carries no --no-deps on the first up" "docker-compose-up -d --no-deps ravel-server"
+expect_no_log "re-d: ro7 never runs ravel-qualify on its own" "docker-qualify "
+check "re-d: ro7's stamps carry no resume, its differences no run or image" '"resume" not in j("stamps.json")["ravel_only"] and not {"run", "image"} & set(j("stamps.json")["ravel_only"]["differences"]) and j("stamps.json")["anchor_source"] != "" and not j("stamps.json")["anchor_source"].startswith("resumed")'
+
 # zg: a routed HEAD that does not read back as saved refuses the leaf-on fold.
 MB_STAGE1=1 MB_STAGE1_ARMS=extra-hour STUB_HEAD_RESTORE_BROKEN=1 run_stage1 zg ci
 expect_rc zg 70
@@ -4860,6 +5108,57 @@ expect_rc "check ravel-only L1 parts and listing GETs below their lower bounds" 
 expect_check_err "check ravel-only: 25 L1 parts is below the band" 'out of band ravel_only_l1_parts = 25 not in [76, 260] (stamps.json ravel_only.l1.objects.l1.count)'
 expect_check_err "check ravel-only: 40 listing GETs is below the band" 'out of band ravel_only_l1_series_store_get_calls = 40 not in [150, 800] (stamps.json ravel_only.l1.readback.series_store_get_calls)'
 expect_check_err "check ravel-only: two failures counted" "stage1-check: 2 of ${RO_FIGURES} figures failed"
+
+# The resumed shape (issue #4748) against both history files, at stub scale:
+# copies of each band file with the object, part and GET bands moved to case
+# re1's figures (300 data objects, 5 published L1 parts of 8 m/l1 keys, 40
+# listing GETs, compacted: 2 and already: 0). The shipped file fails on
+# ravel_only_l0_series_query_ms alone, which a resumed run stamps as
+# inherited; the resume file has no such figure and passes.
+re_scale() {
+  python3 -I -c '
+import json, sys
+src, dst, bands = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+d = json.load(open(src))
+for f in d["figures"]:
+    if f["name"] in bands:
+        f["min"], f["max"] = bands[f["name"]]
+json.dump(d, open(dst, "w"))' "$1" "$2" "$3"
+}
+re_scale "${HERE}/../stage1-bands.ravel-only.history.json" "${TMP}/re-history-bands.json" \
+  '{"ravel_only_l0_data_objects": [200, 400], "ravel_only_l1_parts": [5, 10], "ravel_only_l1_series_store_get_calls": [20, 80]}'
+run_check re-history "${TMP}/re-history-bands.json" "${TMP}/re1/out"
+expect_rc "check resumed run against the shipped history file" 1
+expect_check_err "check resumed: the L0 listing is inherited, not a number" 'out of band ravel_only_l0_series_query_ms = "inherited: not measured in this run": not a number, band [100000, 130000] (stamps.json ravel_only.l0.series_query_ms)'
+expect_check_err "check resumed: that is the one failure" "stage1-check: 1 of 5 figures failed"
+RE_BANDS="${HERE}/../stage1-bands.ravel-only.history.resume.json"
+re_scale "${RE_BANDS}" "${TMP}/re-resume-bands.json" \
+  '{"ravel_only_l0_data_objects": [200, 400], "ravel_only_l1_compact_already": [0, 0], "ravel_only_l1_parts_published": [5, 5], "ravel_only_l1_series_store_get_calls": [20, 80]}'
+run_check re-resume "${TMP}/re-resume-bands.json" "${TMP}/re1/out"
+if [ "${rc}" -eq 0 ] && [ "$(grep -c '^ok ' "${CHECK_OUT}")" -eq 5 ] &&
+  grep -qxF 'ok ravel_only_l1_parts_published = 5 in [5, 5] (stamps.json ravel_only.l1.l1_parts.published)' "${CHECK_OUT}" &&
+  grep -qxF 'ok ravel_only_l1_compact_already = 0 in [0, 0] (stamps.json stage1.l1_compact.already)' "${CHECK_OUT}" &&
+  grep -qxF 'ok ravel_only_l0_data_objects = 300 in [200, 400] (stamps.json ravel_only.l0.objects.data.count)' "${CHECK_OUT}"; then
+  pass "check resumed: every figure of a stub-scale copy of the resume file in band on re1"
+else
+  fail "check resumed: exit ${rc}, stdout $(cat "${CHECK_OUT}"), stderr $(cat "${CHECK_ERR}")"
+fi
+if python3 -I - "${RE_BANDS}" <<'PY'; then
+import json, sys
+d = json.load(open(sys.argv[1]))
+want = {"ravel_only_l0_data_objects": (79000, 96000), "ravel_only_l1_compact_already": (8, 8),
+        "ravel_only_l1_parts_published": (76, 260), "ravel_only_l1_series_query_ms": (0, 30000),
+        "ravel_only_l1_series_store_get_calls": (150, 800)}
+ok = (d["schema"] == "metricsbench-stage1-bands/1" and d["profile"] == "history"
+      and d["status"].startswith("predicted: draft for resuming mb-3941l1d's bucket")
+      and {f["name"]: (f["min"], f["max"]) for f in d["figures"]} == want
+      and all(f["basis"] for f in d["figures"]))
+sys.exit(0 if ok else 1)
+PY
+  pass "check resumed: the shipped resume file's bands, each with a basis"
+else
+  fail "check resumed: the resume file's figures or bands are not the predicted ones"
+fi
 
 # The arms' bands: every figure in band on case za's run, every arm on, but
 # the reference prune band, n/a since the extra-hour and l1 arms changed the
