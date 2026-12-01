@@ -1391,6 +1391,10 @@ fixed constant, not a flag. The maintenance pass withholds the request's
   (`ravel_maintain_erasure_unwritable_objects_total`), or its rewrite fails
   with an error.
 - The `.done` write itself fails.
+- A shard's bucket listing or a bucket's completion check fails, or a rewrite
+  publishes nothing, for example because another process holds the bucket's
+  claim. No `.done` is written for any request of that tenant and signal that
+  tick.
 
 Query-time exclusion keeps hiding the subject while the request is pending.
 What the deadline guards is physical erasure from storage.
@@ -1407,18 +1411,27 @@ What the deadline guards is physical erasure from storage.
   with the tenant hash, signal, `request_id` and `age_seconds`. The pass log
   around it names why the `.done` was withheld: a bucket under legal hold, a
   completion withheld because the catalog resolver still serves the subject, a
-  failed bucket rewrite, or a failed `.done` write.
+  failed bucket rewrite, listing or completion check, or a failed `.done`
+  write.
 - `ravel-cli erase status --tenant <name> --signal <signal>` lists the request
   as `PENDING` with its `created_unix_ns`.
-- Both gauges count nothing for a (tenant, signal) pair whose pending-request
-  listing failed that cycle, so they can read low while it fails. The `WARN`
-  line `pending erasure request listing failed` is the signal then.
+- Both gauges count nothing for a (tenant, signal) pair whose erasure pass
+  did not run that cycle, so they can read low while one of these lasts:
+  - The pair's pending-request listing failed. The `WARN` line `pending
+    erasure request listing failed` is the signal, and
+    `ravel_store_errors_total{op="list"}` rises with it, though that counter
+    counts every failed listing.
+  - The legal-hold refresh failed, which skips the tenant's whole tick:
+    `ravel_maintain_legal_hold_refresh_failures_total`, see
+    [legal hold refresh fails](#legal-hold-refresh-fails).
+  - The pair's provisioning check or shard-generation read failed:
+    `ravel_maintain_units_scan_failed`.
 
 **Action.**
 
 | Cause | Action |
 |---|---|
-| Legal hold | A hold wins over erasure, so the alert fires for as long as the hold stands. Accept the alert for that tenant while the hold stands. Do not release a hold to silence a page. |
+| Legal hold | A hold wins over erasure, so the alert fires for as long as the hold stands. The alert carries no tenant label, so a silence on it hides every other tenant's late request on that signal too; compare the count against the late requests the `WARN` lines name for the held tenant. Do not release a hold to silence a page. |
 | Catalog resolver still serves the subject | Check for a late commit record in the bucket: see [late commit records](#late-commit-records). Otherwise inspect the bucket with `ravel-cli maintain status`. |
 | Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
 | Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |
