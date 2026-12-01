@@ -18,6 +18,7 @@ use crate::claim_guard::ClaimSkip;
 use crate::clock::Clock;
 use crate::compact::{ClaimedCompaction, CompactionOutcome, compact_bucket};
 use crate::config::{CompactorConfig, NS_PER_HOUR, RetentionConfig};
+use crate::erasure_rewrite::ErasureFirstSights;
 use crate::error::{MaintainError, Result};
 use crate::reachability::MarkerStats;
 use crate::retention::{
@@ -931,7 +932,10 @@ struct MemoEntry {
 /// re-verify interval) or redundant work -- never a missed retention or
 /// compaction action, and never an object deleted early. No durability,
 /// visibility, or query path reads it.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: it holds the erasure first-sight state, which has an identity
+/// a copy would share ([`ErasureFirstSights`]).
+#[derive(Debug)]
 pub struct MaintainMemo {
     entries: HashMap<BucketKey, MemoEntry>,
     /// Buckets another attempt holds an advisory compaction claim on, and the
@@ -980,6 +984,14 @@ pub struct MaintainMemo {
     /// `retain_present`: hold records are few and immutable, so the map keeps
     /// every record this process has read for its lifetime.
     hold_records: crate::legal_hold::HoldRecordCache,
+    /// The erasure pass's first-sight state, one per `(tenant, signal)` pair
+    /// whose pass this process runs (ADR-4747, the fold race amendment).
+    ///
+    /// In memory only, never in the durable snapshot: a first sight taken by
+    /// another process, or by an earlier run of this one, must not be read as
+    /// this process's. Not split or merged with a unit: it stays on the memo
+    /// the erasure pass gets.
+    erasure_first_sights: HashMap<(TenantHash, Signal), ErasureFirstSights>,
 }
 
 impl MaintainMemo {
@@ -996,7 +1008,36 @@ impl MaintainMemo {
             exact_expiry_ns: HashMap::new(),
             rewrites_keep_nominal_bound: HashMap::new(),
             hold_records: crate::legal_hold::HoldRecordCache::default(),
+            erasure_first_sights: HashMap::new(),
         }
+    }
+
+    /// The erasure first-sight state of `(tenant, signal)`, created empty on
+    /// first use and kept until [`Self::drop_erasure_first_sights`].
+    pub fn erasure_first_sights_mut(
+        &mut self,
+        tenant: TenantHash,
+        signal: Signal,
+    ) -> &mut ErasureFirstSights {
+        self.erasure_first_sights
+            .entry((tenant, signal))
+            .or_default()
+    }
+
+    /// The erasure first-sight state of `(tenant, signal)`, if this memo
+    /// holds one.
+    pub fn erasure_first_sights(
+        &self,
+        tenant: TenantHash,
+        signal: Signal,
+    ) -> Option<&ErasureFirstSights> {
+        self.erasure_first_sights.get(&(tenant, signal))
+    }
+
+    /// Drop the erasure first-sight state of `(tenant, signal)`, as a process
+    /// that no longer runs the pair's erasure pass must.
+    pub fn drop_erasure_first_sights(&mut self, tenant: TenantHash, signal: Signal) {
+        self.erasure_first_sights.remove(&(tenant, signal));
     }
 
     /// A cold memo with the default re-verify interval
@@ -1191,6 +1232,7 @@ impl MaintainMemo {
             exact_expiry_ns: moved_expiry,
             rewrites_keep_nominal_bound: moved_bound,
             hold_records: self.hold_records.clone(),
+            erasure_first_sights: HashMap::new(),
         }
     }
 

@@ -3169,11 +3169,12 @@ pub fn erasure_seal_wait_bound_ns(config: &CompactorConfig, max_ingest_lag_ns: i
 }
 
 /// `erasure_rewrite_deadline` (ADR-0064 §4): a request pending longer than this
-/// raises an alarm. Stated here as the documented default because no knob or
-/// metric implements it yet, so this is the only place the value the deletion
-/// guarantees publish can be checked against
-/// [`erasure_seal_wait_bound_ns`] -- which it must exceed, or a completion wait
-/// that is working exactly as designed would alarm as a stuck request.
+/// raises an alarm. It is a fixed default with no knob: the server's erasure
+/// pass counts each pending request older than it on the gauge
+/// `ravel_maintain_erasure_requests_past_deadline`, which the alert
+/// `RavelMaintainErasureRequestPastDeadline` reads. It must exceed
+/// [`erasure_seal_wait_bound_ns`], or a completion wait that is working
+/// exactly as designed would alarm as a stuck request.
 pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 
 /// Whether one bucket, resolved through the SAME supersession logic the query
@@ -3744,6 +3745,15 @@ impl ErasureFirstSights {
     /// later stamp is still above every earlier one.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Keep only the first sights of the records in `gathered`, the union of
+    /// [`GatheredErasureCompletion::heads`] over every bucket a pass gathered.
+    /// The id and the stamp counter are kept. A record dropped here and
+    /// gathered again later gets a new first sight, taken after the old one,
+    /// which can only delay a completion, never permit one early.
+    pub fn retain_gathered(&mut self, gathered: &HashSet<String>) {
+        self.entries.retain(|key, _| gathered.contains(key));
     }
 
     fn next_stamp(&mut self) -> u64 {
