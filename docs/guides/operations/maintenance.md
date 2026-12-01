@@ -446,8 +446,10 @@ records, which only the Maintain policy grants (see
   index prints `outcome=PartIndexRefused refusal=<kind> error=<text>`, where
   the kind is `part_key_space` or `part_range_window`, and counts on the
   `geometry_unsupported` line. Both count among the buckets that succeeded,
-  and neither makes the run exit nonzero: the same build refuses the bucket
-  again, so a nonzero exit would fail every rerun with nothing to fix.
+  and neither makes the run exit nonzero. The same build refuses a
+  reader-bound bucket again, so a nonzero exit for it would fail every rerun
+  with nothing to fix. A part-index refusal seen under a non-default
+  `--range-records` can compact on a rerun at the default.
 - With no `--shards` and no provisioning record, `compact-tenant` refuses and
   names the tenant. With both, the two must agree.
 

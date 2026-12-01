@@ -369,7 +369,9 @@
 #               --signal metrics --max-flush-lifetime 0s --late-commit-fence off into
 #               <out>/stage1-l1-compact.txt (stage1.l1_compact), with
 #               --max-l1-part-bytes N when MB_L1_MAX_PART_BYTES=N is set
-#               (stage1.l1_max_part_bytes: N, or default when it is not)
+#               (stage1.l1_max_part_bytes: N, or default when it is not);
+#               fails after the stamp when held_reader_bound is above 0,
+#               since the run then compacted fewer buckets than planned
 #   stage1-l1-fold  catalog fold --writers-stopped --key-index-leaves with
 #               the label index on (stage1.l1_fold)
 #   stage1-l1   ravel-server recreated with the routed flags, the listing's
@@ -5000,7 +5002,7 @@ stage1_extra_hour_step() {
 # runs routed as stage1-l1; <out>/stage1-l1-compare.json compares its hashes
 # with stage1-routed's.
 stage1_l1_step() {
-  local code=0 t0 t1 line
+  local code=0 t0 t1 line held
   local cmd="ravel-cli maintain compact-tenant --tenant ${RAVEL_TENANT} --signal metrics --shards ${RAVEL_SHARDS} --max-flush-lifetime 0s --late-commit-fence off${l1_max_part_bytes:+ --max-l1-part-bytes ${l1_max_part_bytes}}"
   stage1_seal_wait stage1-l1-compact "compaction takes only hours sealed past the 5 minute clock-skew allowance"
   stage1_stop stage1-l1-compact
@@ -5023,6 +5025,11 @@ stage1_l1_step() {
     fail_step stage1-l1-compact "$line"
   fi
   stamp_set stage1.l1_compact "$line"
+  held="$(py get "$STAMPS" stage1.l1_compact.held_reader_bound)" ||
+    fail_step stage1-l1-compact "stage1.l1_compact.held_reader_bound could not be read"
+  if [ "$held" -gt 0 ]; then
+    fail_step stage1-l1-compact "compact-tenant held ${held} bucket(s) (held_reader_bound: ${held}): the run compacted fewer buckets than planned"
+  fi
   step_done stage1-l1-compact
   # shellcheck disable=SC2086 # each STAGE1_CLI_*_INDEX_ON is empty or one flag
   stage1_catalog_fold stage1-l1-fold stage1.l1_fold stage1-fold stage1-l1-fold \

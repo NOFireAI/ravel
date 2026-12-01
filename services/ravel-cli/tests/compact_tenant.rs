@@ -1183,6 +1183,171 @@ async fn a_transient_part_put_failure_is_retried_and_reported() {
     );
 }
 
+/// A store over `inner` whose `put` and `put_multipart` panic on any key that
+/// holds both `/l1/` and `bucket_path`, counting the panics.
+struct PanickingStore {
+    inner: Arc<dyn ObjectStoreBackend>,
+    l1_dir: String,
+    bucket_path: String,
+    panics: std::sync::atomic::AtomicUsize,
+}
+
+impl PanickingStore {
+    fn new(inner: Arc<dyn ObjectStoreBackend>, shard: u32, hour: u32) -> Arc<Self> {
+        Arc::new(PanickingStore {
+            inner,
+            l1_dir: format!("/{}/", keys::L1_DIR),
+            bucket_path: format!("/{:04}/{}/", shard, keys::ingest_hour_string(hour)),
+            panics: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn panic_on(&self, key: &str) {
+        if key.contains(&self.l1_dir) && key.contains(&self.bucket_path) {
+            self.panics
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("injected store panic on {key}");
+        }
+    }
+
+    fn panics(&self) -> usize {
+        self.panics.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for PanickingStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.panic_on(key);
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.inner.get(key, range).await
+    }
+
+    async fn get_pinned(
+        &self,
+        key: &str,
+        range: GetRange,
+        pin: &Pin,
+    ) -> Result<PinnedRead, StoreError> {
+        self.inner.get_pinned(key, range, pin).await
+    }
+
+    async fn get_with_pin(&self, key: &str, range: GetRange) -> Result<PinnedRead, StoreError> {
+        self.inner.get_with_pin(key, range).await
+    }
+
+    async fn pin_of(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
+        self.inner.pin_of(key).await
+    }
+
+    async fn put_multipart<'a>(
+        &'a self,
+        key: &str,
+    ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+        self.panic_on(key);
+        self.inner.put_multipart(key).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        page: Option<PageToken>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_after(prefix, start_after, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn observed_store_time_ns(&self) -> Option<i64> {
+        self.inner.observed_store_time_ns()
+    }
+}
+
+/// A bucket task that panics on its L1 part PUT is reported once, as a
+/// failure: one `outcome=Failed error=compaction task panicked:` line, `failed:
+/// 1`, the bucket named once in `BucketsFailed`, and every other bucket
+/// counted by a summary counter. The panicked bucket publishes nothing and
+/// shard 1's sealed bucket still publishes.
+///
+/// Shown failing: with `run_bucket_walk`'s join-error arm returning the error,
+/// the walk aborts; with it leaving the slot empty, the bucket goes
+/// unreported.
+#[tokio::test]
+async fn a_panicked_bucket_task_is_failed_once() {
+    let mem: Arc<dyn ObjectStoreBackend> = Arc::new(seed_tenant_det().await);
+    let panicking = PanickingStore::new(mem, 0, HOUR_OLD);
+    let store: Arc<dyn ObjectStoreBackend> = panicking.clone();
+
+    let (result, text) = compact_tenant_text(store.clone()).await;
+    assert_eq!(panicking.panics(), 1, "{text}");
+    let err = result.expect_err("a panicked bucket makes the run exit non-zero");
+    match err.downcast_ref::<CompactTenantError>() {
+        Some(CompactTenantError::BucketsFailed {
+            failed,
+            succeeded,
+            details,
+        }) => {
+            assert_eq!(*failed, 1, "{text}");
+            assert_eq!(*succeeded, bucket_counters_sum(&text), "{text}");
+            assert_eq!(
+                details.matches(&format!("shard 0 hour {HOUR_OLD}")).count(),
+                1,
+                "{details}"
+            );
+        }
+        other => panic!("expected BucketsFailed, got {other:?}: {err}"),
+    }
+    let failed_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(" outcome=Failed "))
+        .collect();
+    assert_eq!(failed_lines.len(), 1, "{text}");
+    assert!(
+        failed_lines[0].starts_with(&format!(
+            "shard=0 hour={HOUR_OLD} outcome=Failed error=compaction task panicked: "
+        )),
+        "{text}"
+    );
+    assert_eq!(summary_value(&text, "failed"), 1, "{text}");
+    assert_eq!(
+        bucket_output(store.as_ref(), 0, HOUR_OLD).await,
+        (0, 0),
+        "the panicked bucket published nothing"
+    );
+    assert_eq!(
+        bucket_output(store.as_ref(), 1, HOUR_OLD).await,
+        (1, 1),
+        "shard 1's sealed bucket published"
+    );
+}
+
 /// Records the part-index refused bucket holds between its two L0 objects: at
 /// a range quantum of one record, one past the part key's 10,000 indexes, so
 /// ravel-maintain's real build refuses it with `PartKeySpace`.
@@ -1227,6 +1392,15 @@ async fn seed_refusal_tenant() -> MemoryStore {
 async fn refusal_walk_text(
     store: Arc<dyn ObjectStoreBackend>,
 ) -> (anyhow::Result<CompactTenantReport>, String) {
+    refusal_walk_text_at(store, Some(1)).await
+}
+
+/// [`refusal_walk_text`] at the range quantum `range_records`, the default
+/// when `None`.
+async fn refusal_walk_text_at(
+    store: Arc<dyn ObjectStoreBackend>,
+    range_records: Option<u64>,
+) -> (anyhow::Result<CompactTenantReport>, String) {
     let mut out: Vec<u8> = Vec::new();
     let result = compact_tenant_to(
         &mut out,
@@ -1248,7 +1422,7 @@ async fn refusal_walk_text(
         now_ns(),
         &ClaimOptions::fresh(),
         &ScratchOptions {
-            range_records: Some(1),
+            range_records,
             ..ScratchOptions::default()
         },
     )
@@ -1345,6 +1519,45 @@ async fn a_part_index_refusal_is_held_not_failed() {
     }
 }
 
+/// A bucket refused for its part index under a range quantum of one record
+/// compacts on a rerun at the default range quantum: the rerun returns `Ok`,
+/// prints one `outcome=Compacted` line for it, counts the two buckets the
+/// first walk compacted as `already`, and publishes the bucket.
+#[tokio::test]
+async fn a_part_index_refusal_compacts_on_a_rerun_at_the_default_range() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(seed_refusal_tenant().await);
+
+    let (first, first_text) = refusal_walk_text(store.clone()).await;
+    let first = first.unwrap_or_else(|err| panic!("{err}\n{first_text}"));
+    assert_eq!(first.geometry_unsupported, 1, "{first_text}");
+    assert_eq!(
+        bucket_output(store.as_ref(), 0, HOUR_OLD).await,
+        (0, 0),
+        "{first_text}"
+    );
+
+    let (rerun, text) = refusal_walk_text_at(store.clone(), None).await;
+    let rerun = rerun.unwrap_or_else(|err| panic!("the rerun compacts: {err}\n{text}"));
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with(&format!("shard=0 hour={HOUR_OLD} outcome=Compacted ")))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(rerun.compacted, 1, "{text}");
+    assert_eq!(rerun.already, 2, "{text}");
+    assert_eq!(rerun.geometry_unsupported, 0, "{text}");
+    assert_eq!(summary_value(&text, "compacted"), 1, "{text}");
+    assert_eq!(summary_value(&text, "already"), 2, "{text}");
+    assert_eq!(summary_value(&text, "geometry_unsupported"), 0, "{text}");
+    assert_ne!(
+        bucket_output(store.as_ref(), 0, HOUR_OLD).await,
+        (0, 0),
+        "{text}"
+    );
+}
+
 /// A part-index refused bucket and a bucket whose part PUT fails every
 /// attempt, in one walk: the run exits through `BucketsFailed` with one
 /// failure, and the refused bucket counts as succeeded beside the compacted
@@ -1360,9 +1573,15 @@ async fn a_held_and_a_failed_bucket_in_one_walk() {
         )
         .with_key_contains(failing_path),
     );
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(FaultStore::new(mem, plan));
+    let fault = Arc::new(FaultStore::new(mem, plan));
+    let store: Arc<dyn ObjectStoreBackend> = fault.clone();
 
     let (result, text) = refusal_walk_text(store.clone()).await;
+    assert_eq!(
+        fault.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Permanent),
+        1,
+        "the bucket's first PUT, its L1 part PUT, failed once and was not retried: {text}"
+    );
     let err = result.expect_err("the failed bucket makes the run exit non-zero");
     match err.downcast_ref::<CompactTenantError>() {
         Some(CompactTenantError::BucketsFailed {
