@@ -300,8 +300,9 @@ another type is null.
   what makes Q3 answerable at all.
 - **Zero count.** For an I64 or BOOL column, the count of non-null rows
   whose value is 0 or false (see the BOOL zero count amendment below).
-  This is the one value-to-count entry ClickHouse's default-value count corresponds to. No dictionary is
-  written; see "Rejected alternatives" and question 1.
+  This is the one value-to-count entry ClickHouse's default-value count
+  corresponds to. No dictionary is written; see "Rejected alternatives"
+  and question 1.
 - **Non-null count.** Not stored. It stays `sample_count - null_count`, as
   ADR-0873 defines it.
 
