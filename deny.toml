@@ -102,7 +102,7 @@ ignore = [
   "RUSTSEC-2024-0449",
   # RUSTSEC-2026-0391 (zstd 0.13.3), RUSTSEC-2026-0398 and RUSTSEC-2026-0403
   # (zstd-safe 7.2.4): fixed only in zstd 0.14.3 and zstd-safe 8.2.0, which
-  # this lock file cannot take. arrow-ipc 59.3.0 and parquet 59.3.0 require
+  # this lock file cannot take. arrow-ipc 59.3.3 and parquet 59.3.3 require
   # zstd ^0.13, and zstd 0.13.3 requires zstd-safe ^7, so a workspace bump
   # alone would leave the affected copies in place. Each advisory names the
   # API it affects, and nothing in this workspace calls those APIs:

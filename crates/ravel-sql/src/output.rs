@@ -939,9 +939,9 @@ mod tests {
     }
 
     /// The IPC validity-buffer length written for a column with no nulls:
-    /// arrow-ipc 59.3.0 writes the full bitmap, 59.3.2 and later write none.
-    fn no_null_validity_len(rows: usize) -> usize {
-        rows.div_ceil(8)
+    /// arrow-ipc 59.3.3 writes none, where 59.3.0 wrote the full bitmap.
+    fn no_null_validity_len(_rows: usize) -> usize {
+        0
     }
 
     /// One IPC record batch message header: its row count, each column's
@@ -1017,18 +1017,19 @@ mod tests {
     /// batch header pins which validity layout the writer chose for them.
     ///
     /// Batch equality is the proof that the reader accepted the bytes. The
-    /// validity lengths pin today's layout, so the arrow-ipc 59.3.3 upgrade
-    /// (#4695) has to re-pin `no_null_validity_len` to 0, and this same read
-    /// then proves the reader accepts the empty validity buffer. The third
-    /// column holds 3 nulls; it is a control, and its validity length is
-    /// pinned at the full 2-byte bitmap, which no version drops.
+    /// validity lengths pin arrow-ipc 59.3.3's layout, an empty validity
+    /// buffer for each no-null column (#4695), so this read proves the reader
+    /// accepts it. The third column holds 3 nulls; it is a control, and its
+    /// validity length is pinned at the full 2-byte bitmap, which no version
+    /// drops.
     ///
     /// Limit: the reader here is this build's arrow-rs. No non-Rust client
     /// runs in CI, and the claim that a 59.3.0 reader accepts the new layout
     /// rests on that reader ignoring the validity buffer when null_count is 0;
     /// no assertion here covers it.
     ///
-    /// FLIP: `no_null_validity_len` returning 0 fails the buffer 0 pin;
+    /// FLIP: `no_null_validity_len` returning the full bitmap length,
+    /// `rows.div_ceil(8)`, fails the buffer 0 pin;
     /// changing one value of the expected batch fails the equality; removing
     /// the control's nulls fails its null_count assertion.
     #[test]
