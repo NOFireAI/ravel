@@ -1428,8 +1428,9 @@ recommended (issue #4747, comments 7307336244 and 7313262770): the wait is
 accepted and "An absent HEAD passes" is retired for a request that has a
 rewrite; the first-sight state is in memory and compares no clocks.
 
-Line numbers are approximate, at `9f7b4ec`, the completion-check change on
-`3ee37ab`, and every cited site was read in that tree. A statement marked
+The argument was made in the tree at `9f7b4ec`, the completion-check change
+on `3ee37ab`, and every cited site was read in that tree. Line numbers are
+approximate and were re-checked at `76c2672af` on `main`. A statement marked
 derived was reasoned from those sites and not run.
 
 **The finding.** For an hour `h`:
@@ -1465,12 +1466,12 @@ test helper mirrors the server's writer; the server path was not run.
 **Why nothing stops it.**
 
 - Each fold attempt reads HEAD once (`crates/ravel-catalog/src/fold.rs` near
-  5067), lists (near 5314 to 5604), and writes HEAD conditional on the
-  version it read (near 6584 to 6611). It does not list again before the
+  5121), lists (near 5379 to 5693), and writes HEAD conditional on the
+  version it read (near 6674 to 6701). It does not list again before the
   write. Only a refused write sends it back to a fresh read and listing
-  (near 6621 to 6639).
+  (near 6711 to 6729).
 - A fold whose listing shows the rewrite record leaves the superseded
-  objects out (`classify_bucket`, near 7966 to 8087). So a listing taken
+  objects out (`classify_bucket`, near 8058 to 8179). So a listing taken
   before the record was listable is the only way in.
 - Nothing orders the fold and the erasure pass. The finding on #4747 states
   that the scheduled fold, the on-demand fold and `ravel-cli catalog fold`
@@ -1534,8 +1535,8 @@ sight, and V the HEAD a later pass reads, with V different from w and V
 naming no object of the chain.
 
 1. HEAD has one line of versions. Every writer of HEAD reads it and writes
-   conditional on the version it read: the fold (`fold.rs` near 6584 to
-   6588) and the key-index rebuild (`publish_batch`,
+   conditional on the version it read: the fold (`fold.rs` near 6674 to
+   6678) and the key-index rebuild (`publish_batch`,
    `crates/ravel-catalog/src/key_index_rebuild.rs` near 966 to 1000). Store
    guarantee: the version CAS and create-if-absent rows of
    `docs/object-store-contract.md` (near 610 to 618).
@@ -1552,8 +1553,8 @@ naming no object of the chain.
 4. An attempt whose base is V or later read that base after w was read, so
    its listing of the bucket shows K, and `classify_bucket` contributes no
    object K's chain superseded. An attempt carries the entries of its base
-   and adds only what its listings contribute (`fold.rs` near 5160 to 5354
-   and 7745 to 7781); the key-index rebuild adds no entry.
+   and adds only what its listings contribute (`fold.rs` near 5225 to 5419
+   and 7835 to 7871); the key-index rebuild adds no entry.
 5. V names no object of the chain, so by induction over the line no later
    version does. The records below K in the chain became listable before
    K, because each record names its predecessor (derived, not read at the
@@ -1570,7 +1571,7 @@ not safety.
   (`docs/object-store-contract.md` near 1052 to 1056 and 1160 to 1164). On
   a store whose version is a content ETag, a valid HEAD's bytes carry
   `folder_id` and `created_unix_ns`, "so its version does not recur"
-  (`fold.rs` near 6650 to 6659). The same comment names the exception: a
+  (`fold.rs` near 6740 to 6749). The same comment names the exception: a
   corrupt body written twice with the same bytes. An absent HEAD recurs
   only if HEAD is deleted, which no Ravel code does.
 - The first-sight read is issued after the listing that showed the record.
@@ -1591,8 +1592,8 @@ not safety.
 |---|---|
 | HEAD absent, a first fold in flight | First sight is "absent", which never completes. The fold's create lands and the next pass reads its HEAD (blocked by its entries, or clear if it listed after the record), or it loses to another create and lists again |
 | The hour above HEAD's watermark | The reproduction. First sight is v1. The held fold's write on v1 lands and is read, or is refused |
-| An hour HEAD covers, an input HEAD does not name, a re-listing fold in flight | Same argument: the rule does not ask whether HEAD covers the hour. Reachable through a held-open hour, where a fold adds a commit HEAD does not hold (`fold.rs` near 7694 to 7704), and through any re-listed bucket that holds a compaction or rewrite record, whose whole contribution is taken again (near 7729 to 7781) |
-| Two folders, one loses its write | One write per base version lands. The loser reads HEAD and lists again (near 6621 to 6639) |
+| An hour HEAD covers, an input HEAD does not name, a re-listing fold in flight | Same argument: the rule does not ask whether HEAD covers the hour. Reachable through a held-open hour, where a fold adds a commit HEAD does not hold (`fold.rs` near 7784 to 7794), and through any re-listed bucket that holds a compaction or rewrite record, whose whole contribution is taken again (near 7819 to 7871) |
+| Two folders, one loses its write | One write per base version lands. The loser reads HEAD and lists again (near 6711 to 6729) |
 | A rebuild after a corrupt HEAD | The corrupt HEAD blocks and gives no first sight. The first readable HEAD is the first sight, and the next version can complete |
 | Folds disabled or not advancing, or a tenant the fold's restriction leaves out | `.done` is withheld. The gauge, the no-route counter (counted per pair) and the 72 h gauges (`ravel_maintain_erasure_requests_past_deadline`, `ravel_maintain_erasure_oldest_pending_request_age_seconds`) show it |
 | A restart between rewrite and completion | The first sight is gone. The new process takes one on its first pass and completes on a later version |
@@ -1604,8 +1605,8 @@ not safety.
 1. **Accept only a HEAD whose fold started after the rewrite record was
    created.** No new field is needed for the fold's side: HEAD's
    `created_unix_ns` is the caller's clock, read before the fold's first
-   request and kept across its retries (`fold.rs` near 6577;
-   `services/ravel-server/src/fold.rs` near 1002). Lost because it compares
+   request and kept across its retries (`fold.rs` near 6667;
+   `services/ravel-server/src/fold.rs` near 1009). Lost because it compares
    clocks of different processes. A folder whose clock runs ahead by more
    than the allowance publishes v1 before the rewrite with a later
    `created_unix_ns`; a fold that read v1 and listed before the rewrite is
@@ -1643,9 +1644,9 @@ not safety.
    such an entry can only come from a listing that showed the record. Lost
    as the rule because it cannot complete two cases. A rewrite that erases
    every row of its bucket publishes a record with no part
-   (`erasure_rewrite.rs`, the test near 4519), so no entry can ever show
+   (`erasure_rewrite.rs`, the test near 4527), so no entry can ever show
    it. And a covered hour that HEAD names nothing in is dropped by the
-   targeted pass (`fold.rs` near 7818 to 7825). It would need the rule
+   targeted pass (`fold.rs` near 7910 to 7917). It would need the rule
    above as its fallback. It stays available as a later fast path that
    skips the wait after a restart.
 6. **The erasure pass rewrites HEAD to fence folds.** Lost: it makes the
@@ -1677,7 +1678,7 @@ not safety.
   covered hour HEAD names nothing of, until the next fold that advances the
   watermark: at most about 1 h 11 min. After a restart or a move of the
   pair, the same wait again. A fold that changes nothing publishes no HEAD
-  (`fold.rs` near 5130 to 5151 and 5627 to 5640), a targeted pass that
+  (`fold.rs` near 5192 to 5216 and 5717 to 5730), a targeted pass that
   finds nothing dirty included, so task W6 does not shorten these waits.
 - With no fold of the pair, a request that has a rewrite never completes.
   Before this amendment such a request completed when the tenant had no
@@ -1685,7 +1686,7 @@ not safety.
   W2 changes to say so, and a tenant the fold's restriction leaves out
   while the maintain loop still runs its erasure pass. Both loops narrow
   tenants through `services/ravel-server/src/tenant_discovery.rs`
-  (`fold.rs` of the server near 900, `maintain.rs` near 2150); that they
+  (`fold.rs` of the server near 905, `maintain.rs` near 2222); that they
   are always given the same allow-list was not read.
 
 **A `.done` already written.** The record is immutable and is not
@@ -1769,7 +1770,7 @@ is kept until W1b lands.
     bound on how long a fold may be in flight, not by this rule. Not
     changed here.
 18. **A tombstoned bucket** returns clear before the HEAD check
-    (`erasure_rewrite.rs` near 3296). Unchanged.
+    (`erasure_rewrite.rs` near 3304). Unchanged.
 
 **Not established.**
 
@@ -1777,9 +1778,9 @@ is kept until W1b lands.
   would show it.
 - What can head a chain other than a rewrite record, and whether the live
   record of every gated chain names the request it was gated for.
-- `fold.rs` between 5658 and 6500 was not read line by line. That an
+- `fold.rs` between 5748 and 6590 was not read line by line. That an
   advancing fold always publishes a HEAD, an idle tenant's included, rests
-  on the early returns read near 5130 to 5151 and 5627 to 5640.
+  on the early returns read near 5192 to 5216 and 5717 to 5730.
 - HEAD's writers were found by a search for the two HEAD key helpers in
   `crates` and `services`; a writer that builds the key another way would
   not be found. The key-index rebuild was read at `publish_batch` only.
