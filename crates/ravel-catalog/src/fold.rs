@@ -5137,16 +5137,24 @@ impl Catalog {
             };
             let advance_to = target_hour
                 .filter(|target| head_state.watermark_hour().is_none_or(|old| *target > old));
-            // `held_listings` is `Some` only on a fold that does not advance
-            // the watermark and runs solely to fold a late commit into a
-            // held-open hour: its reconcile pass is those listings, plus a
-            // targeted re-fold pass over any `refold_request` hours outside
-            // the held range (see the reconcile-pass match below).
+            // On a Valid HEAD a fold that does not advance the watermark
+            // still reconciles at the same watermark in two cases.
+            // `held_listings` is `Some` when it holds hours open: its
+            // reconcile pass is those listings, plus a targeted re-fold pass
+            // over any `refold_request` hours outside the held range.
+            // `refold_only` is `true` when it holds no hour open and the
+            // request names hours: its reconcile pass is the targeted re-fold
+            // pass alone, excluding nothing (see the reconcile-pass match
+            // below). With neither, it returns before loading the snapshot.
             //
             // `held_open_probe_cache` holds the parts the held-open pre-check
             // already read, keyed by part object key, so the main load below
             // reads each part once per fold. Empty on every other path.
             let mut held_open_probe_cache: HashMap<String, ChargedEntries> = HashMap::new();
+            let refold_only = advance_to.is_none()
+                && held_open.is_none()
+                && matches!(head_state, HeadState::Valid { .. })
+                && !refold_request.is_empty();
             let (watermark_hour, held_listings) = match (advance_to, held_open, &head_state) {
                 (Some(target), _, _) => (target, None),
                 (None, Some(held), HeadState::Valid { head, .. }) => {
@@ -5175,6 +5183,9 @@ impl Catalog {
                         )?);
                     }
                     (head.watermark_hour, Some(listings))
+                }
+                (None, None, HeadState::Valid { head, .. }) if refold_only => {
+                    (head.watermark_hour, None)
                 }
                 _ => {
                     return Ok(no_op_report(
@@ -5420,10 +5431,10 @@ impl Catalog {
             if let (Some(listings), Some(held), Some(_)) =
                 (&held_listings, held_open, reconcile_watermark)
             {
-                // A fold that does not advance the watermark re-lists the
-                // held-open hours, and below them only the requested hours of
-                // a queued re-fold request: every other hour is reconciled by
-                // the next fold that does advance it.
+                // A fold that holds hours open without advancing the
+                // watermark re-lists the held-open hours, and below them only
+                // the requested hours of a queued re-fold request: every other
+                // hour is reconciled by the next fold that does advance it.
                 for (shard, hour, listing) in listings {
                     self.reconcile_one_bucket(
                         tenant,
@@ -5453,6 +5464,30 @@ impl Catalog {
                         &generations,
                         refold_request,
                         |hour| (held.0..=held.1).contains(&hour),
+                        &accounting,
+                        &mut entries,
+                        &carry_sources,
+                        &mut seen,
+                        &mut dirty_hours,
+                        &mut retire,
+                        &mut counters,
+                        &mut layout_drift_count,
+                        &mut coverage,
+                    )
+                    .await?;
+            } else if refold_only && reconcile_watermark.is_some() {
+                // A fold that neither advances the watermark nor holds an
+                // hour open lists no fixed window and no frontier band, so
+                // the targeted pass excludes nothing: a requested hour inside
+                // the reconcile window is re-listed here, not left to the next
+                // advancing fold.
+                refold_hours_reconciled = self
+                    .run_targeted_refold_pass(
+                        tenant,
+                        signal,
+                        &generations,
+                        refold_request,
+                        |_| false,
                         &accounting,
                         &mut entries,
                         &carry_sources,
@@ -5658,10 +5693,11 @@ impl Catalog {
                 tenant,
                 signal,
             );
-            // A fold run only for the held-open hours whose reconcile found
-            // every listed commit already folded writes nothing. The report
+            // A fold that does not advance the watermark, run for the
+            // held-open hours or for a refold request, writes nothing when
+            // its reconcile changed no entry and retired no hour. The report
             // still carries the hours the targeted pass re-listed.
-            if held_listings.is_some()
+            if (held_listings.is_some() || refold_only)
                 && !rebuilt
                 && dirty_hours.is_empty()
                 && retired_grown.is_empty()
@@ -15360,19 +15396,16 @@ pub(crate) mod tests {
         assert_eq!(first.entry_count, 2);
     }
 
-    /// #1763 part (a), the #1781 review item: a [`RefoldRequest`] submitted
-    /// to a fold call that turns out to be a no-op (nothing newly sealed
-    /// beyond the previous watermark) reconciles zero hours, not the count
-    /// of hours the request named. The targeted pass sits inside the same
-    /// reconcile branch as the fixed window and the frontier band, and that
-    /// branch never runs once the top-of-loop watermark check has already
-    /// returned a no-op report -- the request is never denied, it is never
-    /// reached.
+    /// #1763 part (a), the #1781 review item, under ADR-4747 task W6: a
+    /// [`RefoldRequest`] submitted to a fold that does not advance the
+    /// watermark and holds no hour open runs the targeted pass. The
+    /// requested hour is clean, so the fold re-lists and counts it, changes
+    /// no entry, and stays a no-op.
     ///
     /// Prove-the-test: hardcode `no_op_report`'s `refold_hours_reconciled` to
-    /// `1` and the final assertion below fails.
+    /// `0` and the count assertion below fails.
     #[tokio::test]
-    async fn refold_request_to_a_no_op_fold_reconciles_zero_hours_and_reports_it() {
+    async fn refold_request_to_a_fold_that_does_not_advance_counts_a_clean_hour_as_a_no_op() {
         let store = Arc::new(MemoryStore::new());
         let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
 
@@ -15390,10 +15423,8 @@ pub(crate) mod tests {
             .await
             .expect("first fold");
 
-        // Same `now_ns` as the first fold: the watermark cannot advance, so
-        // this call is a no-op regardless of what the request names. Hour 5
-        // is a real, snapshot-named hour a reachable targeted pass would
-        // happily reconcile.
+        // Same `now_ns` as the first fold: the watermark cannot advance.
+        // Hour 5 is a snapshot-named hour holding only its level-0 record.
         let second = catalog
             .fold_with_refold_request(
                 &tenant(),
@@ -15406,10 +15437,11 @@ pub(crate) mod tests {
             )
             .await
             .expect("second fold");
-        assert!(second.no_op, "the watermark did not advance");
+        assert!(second.no_op, "the requested hour is clean: {second:?}");
+        assert_eq!(second.watermark_hour, Some(40), "{second:?}");
         assert_eq!(
-            second.refold_hours_reconciled, 0,
-            "a request against a no-op fold reconciles nothing, however many hours it names"
+            second.refold_hours_reconciled, 1,
+            "a fold that does not advance re-lists the requested hour: {second:?}"
         );
     }
 
