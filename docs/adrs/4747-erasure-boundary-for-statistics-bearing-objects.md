@@ -704,6 +704,139 @@ sites in decision (g), not run). No new sweep is needed:
 the existing catalog sweep already lists `snap/` and `idx/` and deletes
 what HEAD does not name (near 4134 to 4200).
 
+### (f) HEAD exposure stated in the documents now
+
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050).
+The documents state HEAD's exposure now, as a fact, in task S2. No open
+owner question bears on it, and a stale document is a defect. ADR-0064
+gets change A ("Changes to ADR-0064 and ADR-4628", below); the lever text
+of ADR-4628 question 6b is an accepted decision and waits for its own
+amendment.
+
+The sentences to correct, at this tree's lines:
+
+- `docs/object-store-contract.md` near 1790 to 1794 lists "The HEAD
+  pointer" among the objects that carry "identities, hashes, counts,
+  timestamps, and metric names only".
+- `docs/object-store-contract.md` near 1880 to 1885: an operator who wants
+  the immutability guarantee "without the retention half" scopes the lock
+  to `catalog/<signal>/HEAD` alone. HEAD has a retention half: its `.kidx`
+  slice bounds.
+- `docs/deletion-and-gc.md` near 1258 to 1288, the bullet on retention over
+  the catalog keyspace, which points to the contract's HEAD-scoping advice
+  (near 1286 to 1288).
+- `docs/consistency-model.md` near 902, the `.done` row.
+- The operator guides that repeat the HEAD-scoping advice:
+  `docs/guides/operations/deployment.md` near 249 to 256,
+  `docs/guides/disaster-recovery.md` near 140 to 148 and the "Every level"
+  row near 931, and `docs/guides/kubernetes.md` near 1476 to 1481.
+- The next release notes correct the v0.37.0 known issue (`CHANGELOG.md`
+  near 71 to 79: "A catalog lock scoped to `catalog/<signal>/HEAD`, the
+  second option above, keeps `.cstat` out of the lock"). The old entry
+  stays.
+
+What the new text states:
+
+- What a bound holds, per key type (`crates/ravel-codec/src/key_idx.rs`
+  near 69 to 115). For an `I64` field an inner bound is the `key8` of a
+  stored value, which is the value itself in order. For an `Id16` field
+  (`trace_id`) it is the first 8 bytes of a stored id. For a `Str` or
+  `Bytes` field it is the first 8 bytes of the unkeyed blake3 of a stored
+  value, which does not hold the value but lets anyone who can guess it
+  confirm the guess.
+- That only a field with more than one slice is affected. A field with one
+  slice has the bounds 0 and `u64::MAX`, which name no key (`kidx.rs` near
+  778 and 800).
+- The bound: `E_v` after the fold that replaces that HEAD version on a
+  versioned bucket, or `R` if locked.
+- The `R` rule of decision (b): a deployment with erasure obligations keeps
+  `R` on HEAD inside its erasure deadline.
+
+### (g) Slice cut between keys
+
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050)
+as safe for the format, with the corrected design below. The cut waits for
+the owner's approval of this corrected rule, because it changes normative
+text in `docs/catalog-and-mvcc.md`; it does not wait on an owner question.
+It replaces the draft's design (the draft's Residuals item 1, its Format
+rule answer and its test plan row).
+
+Why no format version moves:
+
+- The reader contract is tiling and containment. The normative text says
+  "the reader needs only that the slices tile the key space"
+  (`docs/catalog-and-mvcc.md` near 1528 to 1530) and defines the bounds as
+  "the inclusive key slice this leaf covers" (near 1204 to 1205); the proto
+  comment says the same (`proto/ravel/catalog.proto` near 296 to 311).
+- Every reader in this tree that the delegated review names compares a bound by
+  range only: tiling (`check_slice_tiling`,
+  `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 2701 to 2720),
+  slice choice (`select_key_index_slice`, near 2728 to 2756), the ref copy
+  against the header (near 1379 to 1380), an entry inside its slice (near
+  1659 to 1663 and 1796 to 1800), and the series route (`in_slice`,
+  `crates/ravel-query/src/key_index_route/series.rs` near 927 to 929). The
+  delegated review reports the same for every bound comparison at the tags v0.33.0,
+  v0.35.0 and v0.37.0 from a search of comparisons, not a full read; that
+  was not re-checked for this revision and is not established.
+- Readers already meet bounds that are not keys: 0 and `u64::MAX`
+  (`kidx.rs` near 778 and 800).
+- The carry compares ranges only (`crates/ravel-catalog/src/fold.rs` near
+  3691 to 3697) and maps entries by object key (near 3414 to 3421). It does
+  not need a bound to be a key.
+- No layout changes and HEAD gains no field, so neither the leaf version
+  nor the HEAD version moves.
+
+The corrected rule:
+
+1. **It cannot always be done.** Bounds are inclusive on both sides: for a
+   cut `c`, the lower slice ends at `c - 1` and the upper starts at `c`
+   (`split_sorted`, `kidx.rs` near 843 to 849). For neighbouring keys
+   `k_lo < k_hi`, neither bound is a key only when `k_hi - k_lo` is 3 or
+   more. The allowed range for a cut is `k_lo + 2` through `k_hi - 1`. An
+   `I64` key is the value in order (`key_idx.rs` near 104 to 107), and a
+   dense column has neighbours that differ by 1, where every cut is a key.
+   So "no HEAD bound is an indexed key" cannot be promised for `I64`
+   fields.
+2. **The cut function matters.** Inside the allowed range, take the value
+   with the most trailing zero bits. It depends on the keys only through
+   their common prefix; for hashed keys and trace ids it shows about
+   log2(N) leading bits of two neighbours among N keys, not a key (the
+   delegated review's figure, derived, not measured). A midpoint is wrong: twice the
+   cut less the kept key is the erased neighbour.
+3. **By key type.** For `Id16` and hashed fields a clean cut almost always
+   exists; two neighbours closer than 3 are possible but rare, and fall
+   back to a cut at the key. For `I64`, move the cut to the nearest gap of
+   3 or more inside the pair budget, and otherwise cut at the key and keep
+   the residual stated. The documents keep the `I64` residual either way
+   (Residuals item 1).
+4. **Four cut sites.** `split_sorted` (`kidx.rs` near 842), `FieldBuild::cut`
+   (`fold.rs` near 3611), the postings split (`split_key_index_postings`,
+   `kidx.rs` near 804 to 811) and the series leaves
+   (`crates/ravel-catalog/src/fold/series_index.rs` near 878 to 897). At
+   the pass site the end is known only when the pass closes: `cut` moves
+   the end down while pairs are still being fed (`fold.rs` near 3586 to
+   3612), so the cut value is chosen at pass close, from the highest held
+   key and the last key given up.
+
+What must be checked first:
+
+- The cut must be a pure function of the pair set. The documents promise
+  leaves that are the same carried, from scratch and after a restart
+  (`docs/catalog-and-mvcc.md` near 1950 to 1955), and describe the pass
+  end as the key given up (near 1935 to 1937). Those tests and that text
+  change with the cut.
+- A full read of each released reader from v0.33.0 on, the inspector and
+  the tier-2 lookups included.
+- Folders on different builds write different leaves for one part. Confirm
+  nothing compares leaf bytes across builds.
+- It is not retroactive. A sealed part keeps its leaves until it is
+  re-encoded or rebuilt, and a locked HEAD version keeps its old bounds
+  until `R`.
+
+Taking the bounds out of HEAD removes the `I64` residual fully, but it is a
+HEAD version change; it is the owner's, and not recommended now (Options
+considered, option 9).
+
 ## Options considered
 
 1. **Keep today's chain of lifetimes.** The statistics gate and the `.dreq`
