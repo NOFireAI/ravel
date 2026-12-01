@@ -2982,8 +2982,10 @@ the compact-then-seal order the listing still names the compacted level-0
 records until garbage collection removes them. A compacted held-open hour
 and a queued request each cost that load on every fold while hours are held
 open, and both still end in a no-op when nothing changed. A fold whose
-margin hour is at or above HEAD's watermark issues no extra request. The
-query resolve path is unchanged. Once the margin passes an hour it is
+margin hour is at or above HEAD's watermark issues no extra request when no
+targeted re-fold request is queued; with one it pays the same snapshot load
+(see Targeted re-fold requests below). The query resolve path is
+unchanged. Once the margin passes an hour it is
 sealed by the lemma like any other, and a commit published into it after that is not
 folded by a later fold, because the reconcile window re-lists hours below the
 watermark but skips a bucket holding only level-0 commit records, so it is
@@ -2991,10 +2993,10 @@ invisible to a read without a commit token until HEAD is rebuilt from the
 commit records. The assertion is therefore
 still unsafe under a live writer whose commit lands after the natural seal,
 or when no fold runs between that commit and the natural seal. A fold that
-does not advance the watermark reconciles the held-open hours, and the hours
-of a queued targeted re-fold request outside them, only when it takes the
-full path above: a held-open listing names a commit HEAD does not hold, or a
-request is queued. A quiet held-open fold with no request returns before
+holds hours open without advancing the watermark reconciles the held-open
+hours, and the hours of a queued targeted re-fold request outside them, only
+when it takes the full path above: a held-open listing names a commit HEAD
+does not hold, or a request is queued. A quiet held-open fold with no request returns before
 reconciling anything, so a compaction record or tombstone landing in a
 sealed hour after the asserted seal may wait for the first later fold that
 advances the watermark: compact before sealing, not after. `FoldReport.seal_through_hour` carries S when S was above
@@ -3102,7 +3104,10 @@ already-sealed hours:
 - **Skipped when redundant.** The pass does not run on the first fold for a
   tenant (no previous watermark exists) or on a rebuilt fold (absent, corrupt,
   or unreadable-part HEAD): a rebuild already re-derives every hour from the
-  commit layout, so reconcile would repeat that work.
+  commit layout, so reconcile would repeat that work. Nor does it run on a
+  fold that does not advance the watermark, which re-lists only the
+  held-open hours and the hours of a targeted re-fold request (see Targeted
+  re-fold requests below).
 - **Cheap common case.** Each window bucket is re-listed (bounded by the same
   `fold_bucket_concurrency` semaphore the incremental path uses). A bucket
   holding only immutable L0 records cannot have changed since it was folded
@@ -3209,7 +3214,8 @@ of snapshot-named hours at or approaching the tenant's retirement frontier:
   contributes nothing, so its entries are dropped from the snapshot and its
   covering part is marked dirty and re-PUT under the same single HEAD CAS.
 - **Skipped when redundant.** Like the fixed window, the frontier pass does not
-  run on a first fold or a rebuilt fold.
+  run on a first fold, a rebuilt fold, or a fold that does not advance the
+  watermark.
 
 Once the fold drops a tombstoned bucket, HEAD no longer names it and the
 retention sweep's HEAD-reachability gate clears, so the physical delete
@@ -3246,13 +3252,17 @@ an hour whose snapshot entries still name superseded inputs.
 
 `Catalog::fold_with_refold_request` is the receiving end. It takes a
 `RefoldRequest` (a set of ingest hours) and runs a third reconcile pass over
-those hours, after the fixed window and the frontier band:
+those hours, after the fixed window and the frontier band on a fold that
+advances the watermark, and on its own on one that does not:
 
 - **Which hours.** Of the hours requested, the pass re-lists only those
-  below the fixed window's floor (which also excludes every hour at or above
-  the old watermark, since the incremental range folds those fresh), not
-  already listed by the frontier band this fold, and named by at least one
-  snapshot entry. An hour no entry names cannot be blocking a delete on HEAD
+  named by at least one snapshot entry and not listed by another pass this
+  fold. On a fold that advances the watermark that means below the fixed
+  window's floor (which also excludes every hour at or above the old
+  watermark, since the incremental range folds those fresh) and not already
+  listed by the frontier band. On a fold that does not advance it, every
+  named requested hour outside the hours HEAD holds open, a requested hour
+  inside the reconcile window included. An hour no entry names cannot be blocking a delete on HEAD
   reachability, so listing it would be pure cost.
 - **Bounded per fold.** What survives those filters is capped oldest-first at
   `frontier_reconcile_max_hours`, the same runtime value the frontier band
@@ -3269,14 +3279,18 @@ those hours, after the fixed window and the frontier band:
   request: both re-derive every hour from the commit layout. Neither is a
   no-op, so the requester below removes the hours it passed to one, which
   reconciles none of them from the request. A fold that does not advance the
-  watermark runs the pass only while HEAD holds hours open (see the
-  held-open hours above). It then loads the whole snapshot even when the
-  held-open range is quiet, re-lists the held-open hours as usual, and runs
-  the pass over the requested hours outside them, so a quiet pair whose
-  watermark sits above its margin is not starved of the pass. Such a fold
-  can be a no-op and still report the hours it reconciled. Every other fold
-  that does not advance the watermark returns before the reconcile block
-  and reconciles nothing from the request.
+  watermark runs the pass whenever the request names hours, so a quiet pair
+  is not starved of the pass until its watermark next advances. Such a fold
+  loads the whole snapshot, lists one bucket per shard of each hour the pass
+  re-lists, re-lists the held-open hours as usual when HEAD holds any (see
+  the held-open hours above), and publishes one HEAD at the same watermark
+  only when an entry changed or an hour retired. Otherwise it is a no-op and
+  still reports the hours it re-listed. A requested hour no snapshot entry
+  names is dropped before any LIST and not counted, so a request made only
+  of such hours, or only of held-open hours, lists nothing beyond the
+  held-open hours and still costs the snapshot load. With an empty request,
+  a fold that does not advance the watermark and holds no hour open returns
+  before loading the snapshot and reconciles nothing.
 - **A hint, never a durability dependency.** An hour nobody requests
   degrades to the behaviour above (it keeps naming its pre-rewrite inputs
   until the frontier band reaches it), and the sweep's HEAD-reachability
@@ -3297,8 +3311,11 @@ successful fold of the pair that advances the watermark or whose targeted
 pass re-lists one of them outside the held-open range, without waiting for
 another sweep. A request whose hours all lie in
 HEAD's held-open range counts none of them, so it stays queued, and each
-fold while hours are held open pays the whole snapshot load for it, until
-the margin passes the watermark and the advancing fold removes it. The
+fold while hours are held open pays the whole snapshot load for it; once no
+hour is held open, the next fold re-lists the named ones and removes the
+request. A request whose hours no snapshot entry names counts none of them
+either: it stays queued, and costs that snapshot load on each fold, until a
+fold that advances the watermark removes it. The
 hours past the cap stay queued for the pair's next such fold, so a request
 larger than the cap takes more than one.
 Hours a sweep sends while a fold runs stay queued after it. The queue holds

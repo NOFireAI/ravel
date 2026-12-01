@@ -141,12 +141,17 @@ pub struct Transaction {
 /// pre-rewrite inputs until retention drops it), and the sweep's gate remains
 /// the delete blocker either way.
 ///
-/// Three kinds of fold ignore a request entirely: a first fold, a rebuild,
-/// and a no-op fold over a HEAD with no held-open hour (the watermark did not
-/// advance, so the fold returns before any reconcile work). A fold over
-/// held-open hours does run the targeted pass for the requested hours outside
-/// the held range, even when it then reports a no-op. Nothing records the
-/// ignored hours; the requester re-derives its blocked set on each sweep and
+/// Two kinds of fold ignore a request entirely: a first fold and a rebuild,
+/// which derive every hour from the commit layout. A fold that does not
+/// advance the watermark still runs the targeted pass for a non-empty
+/// request, leaving out the hours an operator-asserted seal holds open: it
+/// loads the whole snapshot to do so, lists one bucket per shard of each
+/// hour it re-lists (requested, named by a snapshot entry, at most
+/// `frontier_reconcile_max_hours` of them), and publishes one HEAD at the same
+/// watermark only when an entry changed or an hour retired, otherwise
+/// reporting a no-op with the hours it re-listed. With an empty request such
+/// a fold returns before loading the snapshot. Nothing records the ignored
+/// hours; the requester re-derives its blocked set on each sweep and
 /// resubmits a still-held hour.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefoldRequest {
@@ -196,9 +201,11 @@ pub struct FoldReport {
     pub watermark_hour: Option<u32>,
     /// HEAD's watermark_hour before this call.
     pub previous_watermark_hour: Option<u32>,
-    /// `true` if nothing was sealed beyond `previous_watermark_hour` and no
+    /// `true` if nothing was sealed beyond `previous_watermark_hour`, no
     /// hour an operator-asserted seal holds open listed a commit HEAD does
-    /// not hold: HEAD was left untouched, no part was written.
+    /// not hold, and the targeted re-fold pass changed no entry: HEAD was
+    /// left untouched, no part was written. A no-op report can still count
+    /// re-listed hours in `refold_hours_reconciled`.
     pub no_op: bool,
     /// `true` if this fold discovered entries by listing every commit
     /// prefix up to the watermark (HEAD absent, corrupt, or its parts
@@ -295,16 +302,16 @@ pub struct FoldReport {
     /// Bounded by the same `frontier_reconcile_max_hours` cap the frontier
     /// band uses; a request naming more hours than the cap allows carries the
     /// remainder to whichever later fold the requester asks again, and this
-    /// field counts only the hours this call actually re-listed. `0` on a
-    /// [`Catalog::fold`] call (an empty [`RefoldRequest`]), on a first fold or
-    /// a rebuild (both derive every hour from the commit layout, so the pass
-    /// does not run), on a no-op fold over a HEAD with no held-open hours
-    /// (it returns before any reconcile), and when every requested hour is
-    /// one this fold lists anyway (the fixed window, the frontier band, or
-    /// the held-open hours) or one no snapshot entry names. A fold that
-    /// re-lists held-open hours without advancing the watermark runs the
-    /// pass before deciding `no_op`, so this field can be nonzero on a no-op
-    /// report. The requester resubmits a still-held hour on its next sweep.
+    /// field counts only the hours this call actually re-listed, changed or
+    /// not. `0` on a [`Catalog::fold`] call (an empty [`RefoldRequest`]), on
+    /// a first fold or a rebuild (both derive every hour from the commit
+    /// layout, so the pass does not run), and when every requested hour is
+    /// one this fold lists anyway (the fixed window or the frontier band of a
+    /// fold that advances the watermark, or the held-open hours of one that
+    /// does not) or one no snapshot entry names. A fold that does not
+    /// advance the watermark runs the pass before deciding `no_op`, so this
+    /// field can be nonzero on a no-op report. The requester resubmits a
+    /// still-held hour on its next sweep.
     pub refold_hours_reconciled: usize,
     /// Stamped carriers this fold read: L0 commit records whose
     /// `declared_column_stats` (field 20) was non-empty, plus L1 compaction
@@ -4791,12 +4798,21 @@ impl Catalog {
     /// no part covers would be pure cost). It also inherits ADR-0063 section
     /// 4's carve-outs: a first fold and a rebuild do no reconcile work at all,
     /// so a request made against either is ignored rather than adding LISTs to
-    /// a fold that already derives every hour from the commit layout, and a
-    /// fold that does not advance the watermark ignores a request too: it
-    /// either returns before the reconcile block or reconciles only the hours
+    /// a fold that already derives every hour from the commit layout.
+    ///
+    /// A fold that does not advance the watermark runs the pass too whenever
+    /// `refold_request` names hours, over every requested hour except those
     /// an operator-asserted seal holds open (see
-    /// [`Catalog::fold_with_seal_through`]). The requester resubmits a
-    /// still-held hour on its next sweep.
+    /// [`Catalog::fold_with_seal_through`]), since it lists no fixed window
+    /// and no frontier band. It loads the whole snapshot to do so, lists one
+    /// bucket per shard of each re-listed hour, and writes one HEAD at the
+    /// same watermark only when an entry changed or an hour retired;
+    /// otherwise it is a no-op whose `refold_hours_reconciled` counts the
+    /// hours it re-listed. A request whose hours no snapshot entry names
+    /// lists nothing but still costs that snapshot load. With an empty
+    /// request it returns before loading the snapshot, as
+    /// [`Catalog::fold`] does. The requester resubmits a still-held hour on
+    /// its next sweep.
     #[allow(clippy::too_many_arguments)]
     pub async fn fold_with_refold_request(
         &self,
@@ -4840,7 +4856,8 @@ impl Catalog {
     /// HEAD's `created_unix_ns`, the retention frontier, and the outcome
     /// metrics. A target at or below HEAD's watermark is a no-op, exactly as
     /// for [`Catalog::fold`], unless that re-listing finds a commit HEAD does
-    /// not hold, in which case the fold writes a HEAD at the same watermark.
+    /// not hold, or the targeted re-fold pass over `refold_request` changes an
+    /// entry, in which case the fold writes a HEAD at the same watermark.
     ///
     /// A `seal_through_hour` later than the hour bucket of `now_ns` is
     /// refused with [`CatalogError::InvalidConfig`] before anything is read:
@@ -5137,16 +5154,24 @@ impl Catalog {
             };
             let advance_to = target_hour
                 .filter(|target| head_state.watermark_hour().is_none_or(|old| *target > old));
-            // `held_listings` is `Some` only on a fold that does not advance
-            // the watermark and runs solely to fold a late commit into a
-            // held-open hour: its reconcile pass is those listings, plus a
-            // targeted re-fold pass over any `refold_request` hours outside
-            // the held range (see the reconcile-pass match below).
+            // On a Valid HEAD a fold that does not advance the watermark
+            // still reconciles at the same watermark in two cases.
+            // `held_listings` is `Some` when it holds hours open: its
+            // reconcile pass is those listings, plus a targeted re-fold pass
+            // over any `refold_request` hours outside the held range.
+            // `refold_only` is `true` when it holds no hour open and the
+            // request names hours: its reconcile pass is the targeted re-fold
+            // pass alone, excluding nothing (see the reconcile-pass match
+            // below). With neither, it returns before loading the snapshot.
             //
             // `held_open_probe_cache` holds the parts the held-open pre-check
             // already read, keyed by part object key, so the main load below
             // reads each part once per fold. Empty on every other path.
             let mut held_open_probe_cache: HashMap<String, ChargedEntries> = HashMap::new();
+            let refold_only = advance_to.is_none()
+                && held_open.is_none()
+                && matches!(head_state, HeadState::Valid { .. })
+                && !refold_request.is_empty();
             let (watermark_hour, held_listings) = match (advance_to, held_open, &head_state) {
                 (Some(target), _, _) => (target, None),
                 (None, Some(held), HeadState::Valid { head, .. }) => {
@@ -5175,6 +5200,9 @@ impl Catalog {
                         )?);
                     }
                     (head.watermark_hour, Some(listings))
+                }
+                (None, None, HeadState::Valid { head, .. }) if refold_only => {
+                    (head.watermark_hour, None)
                 }
                 _ => {
                     return Ok(no_op_report(
@@ -5420,10 +5448,10 @@ impl Catalog {
             if let (Some(listings), Some(held), Some(_)) =
                 (&held_listings, held_open, reconcile_watermark)
             {
-                // A fold that does not advance the watermark re-lists the
-                // held-open hours, and below them only the requested hours of
-                // a queued re-fold request: every other hour is reconciled by
-                // the next fold that does advance it.
+                // A fold that holds hours open without advancing the
+                // watermark re-lists the held-open hours, and below them only
+                // the requested hours of a queued re-fold request: every other
+                // hour is reconciled by the next fold that does advance it.
                 for (shard, hour, listing) in listings {
                     self.reconcile_one_bucket(
                         tenant,
@@ -5453,6 +5481,30 @@ impl Catalog {
                         &generations,
                         refold_request,
                         |hour| (held.0..=held.1).contains(&hour),
+                        &accounting,
+                        &mut entries,
+                        &carry_sources,
+                        &mut seen,
+                        &mut dirty_hours,
+                        &mut retire,
+                        &mut counters,
+                        &mut layout_drift_count,
+                        &mut coverage,
+                    )
+                    .await?;
+            } else if refold_only && reconcile_watermark.is_some() {
+                // A fold that neither advances the watermark nor holds an
+                // hour open lists no fixed window and no frontier band, so
+                // the targeted pass excludes nothing: a requested hour inside
+                // the reconcile window is re-listed here, not left to the next
+                // advancing fold.
+                refold_hours_reconciled = self
+                    .run_targeted_refold_pass(
+                        tenant,
+                        signal,
+                        &generations,
+                        refold_request,
+                        |_| false,
                         &accounting,
                         &mut entries,
                         &carry_sources,
@@ -5658,10 +5710,11 @@ impl Catalog {
                 tenant,
                 signal,
             );
-            // A fold run only for the held-open hours whose reconcile found
-            // every listed commit already folded writes nothing. The report
+            // A fold that does not advance the watermark, run for the
+            // held-open hours or for a refold request, writes nothing when
+            // its reconcile changed no entry and retired no hour. The report
             // still carries the hours the targeted pass re-listed.
-            if held_listings.is_some()
+            if (held_listings.is_some() || refold_only)
                 && !rebuilt
                 && dirty_hours.is_empty()
                 && retired_grown.is_empty()
@@ -7822,11 +7875,13 @@ impl Catalog {
     /// The targeted re-fold pass (issue #526): re-lists and reconciles the
     /// `refold_request` hours that survive `exclude` and are named by
     /// `entries`, oldest-first, capped at `frontier_reconcile_max_hours`.
-    /// Both the advancing path and the held-open-only path call it.
+    /// The advancing path calls it, and so does a fold that does not advance
+    /// the watermark, with or without held-open hours.
     ///
     /// `exclude` drops the hours the caller already lists this fold (the
-    /// fixed window and frontier band when advancing, the held-open range
-    /// otherwise), so no bucket is listed twice. An hour no entry names
+    /// fixed window and frontier band when advancing, the held-open range on
+    /// a fold that holds hours open, nothing on a fold that does neither), so
+    /// no bucket is listed twice. An hour no entry names
     /// cannot be blocking a delete on HEAD reachability, so it is dropped
     /// uncounted.
     ///
@@ -8359,10 +8414,10 @@ fn no_op_report(
         layout_drift_count: 0,
         frontier_hours_reconciled: 0,
         frontier_hours_deferred: 0,
-        // Usually `0` (a no-op fold normally never reaches a reconcile
-        // branch at all), but the held-open-only path runs the targeted
-        // re-fold pass BEFORE deciding `no_op`, so the caller can tell a
-        // fully-reconciled request apart from one this fold never looked at.
+        // `0` on the early returns, which run no reconcile. A fold that does
+        // not advance the watermark runs the targeted re-fold pass for a
+        // non-empty request BEFORE deciding `no_op`, so the caller can tell a
+        // re-listed request apart from one this fold never looked at.
         refold_hours_reconciled: refold_hours_reconciled as usize,
         // A no-op fold reads no commit record and writes no entry, so it has
         // no coverage to report and contributes nothing to the process-global
@@ -15360,19 +15415,16 @@ pub(crate) mod tests {
         assert_eq!(first.entry_count, 2);
     }
 
-    /// #1763 part (a), the #1781 review item: a [`RefoldRequest`] submitted
-    /// to a fold call that turns out to be a no-op (nothing newly sealed
-    /// beyond the previous watermark) reconciles zero hours, not the count
-    /// of hours the request named. The targeted pass sits inside the same
-    /// reconcile branch as the fixed window and the frontier band, and that
-    /// branch never runs once the top-of-loop watermark check has already
-    /// returned a no-op report -- the request is never denied, it is never
-    /// reached.
+    /// #1763 part (a), the #1781 review item, under ADR-4747 task W6: a
+    /// [`RefoldRequest`] submitted to a fold that does not advance the
+    /// watermark and holds no hour open runs the targeted pass. The
+    /// requested hour is clean, so the fold re-lists and counts it, changes
+    /// no entry, and stays a no-op.
     ///
     /// Prove-the-test: hardcode `no_op_report`'s `refold_hours_reconciled` to
-    /// `1` and the final assertion below fails.
+    /// `0` and the count assertion below fails.
     #[tokio::test]
-    async fn refold_request_to_a_no_op_fold_reconciles_zero_hours_and_reports_it() {
+    async fn refold_request_to_a_fold_that_does_not_advance_counts_a_clean_hour_as_a_no_op() {
         let store = Arc::new(MemoryStore::new());
         let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
 
@@ -15390,10 +15442,8 @@ pub(crate) mod tests {
             .await
             .expect("first fold");
 
-        // Same `now_ns` as the first fold: the watermark cannot advance, so
-        // this call is a no-op regardless of what the request names. Hour 5
-        // is a real, snapshot-named hour a reachable targeted pass would
-        // happily reconcile.
+        // Same `now_ns` as the first fold: the watermark cannot advance.
+        // Hour 5 is a snapshot-named hour holding only its level-0 record.
         let second = catalog
             .fold_with_refold_request(
                 &tenant(),
@@ -15406,10 +15456,11 @@ pub(crate) mod tests {
             )
             .await
             .expect("second fold");
-        assert!(second.no_op, "the watermark did not advance");
+        assert!(second.no_op, "the requested hour is clean: {second:?}");
+        assert_eq!(second.watermark_hour, Some(40), "{second:?}");
         assert_eq!(
-            second.refold_hours_reconciled, 0,
-            "a request against a no-op fold reconciles nothing, however many hours it names"
+            second.refold_hours_reconciled, 1,
+            "a fold that does not advance re-lists the requested hour: {second:?}"
         );
     }
 
@@ -25018,5 +25069,6 @@ pub(crate) mod tests {
     mod erasure_refold_carriers;
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
+    mod refold_without_advance;
     mod series_index;
 }
