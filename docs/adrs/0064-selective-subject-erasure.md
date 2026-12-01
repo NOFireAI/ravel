@@ -457,7 +457,8 @@ that would otherwise only run the fixed reconcile window and the
 retention-frontier band, so a DSAR against an out-of-window hour can be
 re-folded without waiting for the horizon-gated sweep or a coincidental later
 write into that bucket. (The catalog completion amendment at the end of this
-ADR makes the erasure completion pass a requester of this refold.)
+ADR adds the erasure completion pass as a requester of this refold, and
+says which part of that is on main.)
 
 **The no-op carve-out (#1781 review item):** a request submitted to a fold
 call that turns out to be a no-op (nothing newly sealed beyond the previous
@@ -1220,10 +1221,14 @@ snapshot entry for an object the request's rewrites superseded. That HEAD
 must be read from a version newer than the one first seen after those
 rewrites were listed (ADR-4747 decision (a), rule 1, and its fold race
 amendment). The pass asks for the refold of the hours it blocks on. With
-no refold route, `.done` is withheld and the request is counted. Neither
-approach the binding requirement names is enough without this condition,
-and a stale folded snapshot outside the reconcile window holds the request
-pending instead of staying an open gap.
+no refold route, `.done` is withheld and the request is counted. Two cases
+read no HEAD, as ADR-4747 states: a request with no gated chain, none of
+whose rewrites' objects is left to name, completes as before (fold race
+amendment, decision item 5), and a tombstoned bucket blocks no request
+before the HEAD check (fold race amendment, residual 18). The condition
+applies to either approach the binding requirement names, and a stale
+folded snapshot outside the reconcile window holds the request pending
+instead of staying an open gap.
 
 On main the HEAD check is in ravel-maintain: `bucket_erasure_completion`
 blocks a request while the HEAD it read names such an entry, and reports
