@@ -1,9 +1,11 @@
-//! ADR-4747 decision (f), #4754: the `.kidx` slice bounds HEAD copies into
-//! each `SnapshotKeyIndexLeafRef` are indexed keys. Both cut sites put a
-//! stored key in HEAD: the pass end [`FieldBuild::cut`] writes when the pair
-//! budget is spent, and the cut `split_sorted` makes when a slice reaches the
-//! leaf body ceiling. These tests pin today's exposure; task W5's cut between
-//! keys (decision (g)) re-pins them on purpose.
+//! ADR-4747 decision (f), #4754: every inner `key8_lo` HEAD copies into a
+//! `SnapshotKeyIndexLeafRef` (each but the field's first) is the key8 of a
+//! stored key, and the `key8_hi` of the slice before it is that key8 less
+//! one. Both cut sites put a stored key in HEAD: the pass end
+//! [`FieldBuild::cut`] writes when the pair budget is spent, and the cut
+//! `split_sorted` makes when a slice reaches the leaf body ceiling. These
+//! tests pin today's exposure; task W5's cut between keys (decision (g))
+//! re-pins them on purpose.
 
 use super::*;
 
@@ -15,10 +17,10 @@ const KEYS_PER_SLICE: usize = 2;
 const SLICES: usize = KEYS / KEYS_PER_SLICE;
 
 /// The `user_id` values, 10 apart, so a cut between two neighbouring keys
-/// exists. Negative values included, so the I64 key8 mapping's sign flip is
-/// exercised.
+/// exists. The first inner bound falls on -20, so decoding it back to a
+/// value goes through the I64 key8 sign flip.
 fn user_ids() -> Vec<i64> {
-    (0..KEYS as i64).map(|i| -20 + 10 * i).collect()
+    (0..KEYS as i64).map(|i| -40 + 10 * i).collect()
 }
 
 /// Trace ids whose first 8 bytes, read big-endian, are 10 apart.
@@ -151,8 +153,8 @@ async fn fold_and_assert_bounds(config: CatalogConfig) -> (FoldReport, FoldRepor
 
 /// ADR-4747 decision (f), #4754: under a pair budget of [`KEYS_PER_SLICE`]
 /// and the default leaf body ceiling, only [`FieldBuild::cut`] cuts: each
-/// pass ends at the key8 of the first key it gave up, and HEAD's next slice
-/// starts there. For both an I64 and an Id16 field, every inner `key8_lo`
+/// pass but the last ends at the key8 of the first key it gave up, and
+/// HEAD's next slice starts there. For both an I64 and an Id16 field, every inner `key8_lo`
 /// in HEAD is an indexed key. This pins today's exposure; task W5's cut
 /// between keys re-pins it on purpose.
 #[tokio::test]
@@ -170,7 +172,8 @@ async fn head_key_index_bounds_hold_indexed_keys_at_the_pass_end() {
 
 /// ADR-4747 decision (f), #4754: under the default pair budget and a leaf
 /// body ceiling of [`KEYS_PER_SLICE`] pairs, the build takes one pass and
-/// only `split_sorted` cuts: each slice starts at the key8 of its first key.
+/// only `split_sorted` cuts: each slice after the first starts at the key8
+/// of its first key.
 /// For both an I64 and an Id16 field, every inner `key8_lo` in HEAD is an
 /// indexed key. This pins today's exposure; task W5's cut between keys
 /// re-pins it on purpose.

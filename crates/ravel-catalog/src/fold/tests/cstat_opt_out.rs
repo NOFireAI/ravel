@@ -1,8 +1,7 @@
-//! ADR-4747 decision (d), "Opt-out scope": the stamp-aggregate opt-out
-//! (`emit_declared_stat_aggregates` off) withholds stamp fields 6 to 8 and
-//! nothing else. The fold tallies `.cstat` from the data objects, so a
-//! folded `.cstat` still holds the I64 sum and the I64 and BOOL
-//! dictionaries when every stamp carries min and max only.
+//! ADR-4747 decision (d), "Opt-out scope": with every stamp carrying min
+//! and max only, the shape the ingest writer and the compactor stamp with
+//! the stamp-aggregate opt-out set, a folded `.cstat` still holds the I64
+//! sum and the I64 and BOOL dictionaries.
 
 use super::*;
 use ravel_proto::catalog::v1::ColumnStat;

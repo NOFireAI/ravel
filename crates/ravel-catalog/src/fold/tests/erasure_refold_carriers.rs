@@ -65,8 +65,7 @@ fn user_id_rlog(
 }
 
 /// Publishes one L0 logs object of [`user_id_rlog`] and its commit record,
-/// stamped with `user_id`'s min and max over `user_ids` and no NULLs, as
-/// the ingest writer stamps it.
+/// stamped with `user_id`'s min and max over `user_ids` and no NULLs.
 async fn publish_stamped_user_id_logs(
     store: &dyn ObjectStoreBackend,
     writer_seq: u64,
@@ -296,14 +295,14 @@ fn stamps_of(entry: &SnapshotEntry) -> Vec<(String, Option<i64>, Option<i64>)> {
 /// refold at H + 2 re-lists H inside the reconcile window and re-encodes
 /// the part as exactly P and C:
 ///
-/// - the `user_id` leaves hold exactly P's and C's pairs, none for 4242. C's
-///   pairs are carried from the previous leaves by data object key, and P's
-///   section is read;
+/// - the `user_id` leaves hold exactly P's and C's pairs, none for 4242.
+///   C's pairs are carried from the previous leaves (one entry carried), and
+///   P's section is the one section read;
 /// - the `.cstat` holds exactly P's and C's segments, keyed by their content
 ///   hashes, with no 4242. The baseline leaves out the previous part because
 ///   it covers the changed hour H, so the content-hash reuse does not run
 ///   for C either: C's segment is rebuilt, with one full GET of its data
-///   object, the only GET of it the refold issues;
+///   object;
 /// - no entry carries a stamp with 4242, and P's entry carries none.
 #[tokio::test]
 async fn a_refold_of_a_rewritten_logs_hour_leaves_no_pair_segment_or_stamp_of_the_superseded_entry()
@@ -387,7 +386,7 @@ async fn a_refold_of_a_rewritten_logs_hour_leaves_no_pair_segment_or_stamp_of_th
         "{report:?}"
     );
 
-    // .cstat: exactly P's and C's segments, rebuilt from their objects.
+    // .cstat: exactly P's and C's segments; C's is rebuilt, not reused.
     let segments = cstat_segments(store.as_ref(), &head).await;
     let writer_ids: BTreeSet<Vec<u8>> = segments.iter().map(|s| s.writer_id.clone()).collect();
     assert_eq!(segments.len(), 2, "{segments:?}");
