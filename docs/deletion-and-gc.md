@@ -300,28 +300,33 @@ the scheduled fold of the pair, through an in-process queue, when the
 process runs the scheduled fold and owns shard 0 of the pair, and therefore
 folds it. Only that process sweeps the pair, every shard of it, so a hold on
 any shard reaches the fold
-(docs/catalog-and-mvcc.md, "Targeted re-fold requests"). A request
-submitted to a fold call that turns out to be a **no-op** (nothing newly
-sealed beyond the previous watermark) reconciles **zero hours**, whatever
-hours it named: the targeted pass sits inside the same reconcile branch as
-the fixed window and the frontier band, and a no-op fold returns before
-that branch ever runs. The exception is a fold over hours an
-operator-asserted seal holds open (docs/catalog-and-mvcc.md,
-"Operator-asserted seal"): it runs the targeted pass for the requested
-hours outside the held range before it decides it is a no-op, so it can
-reconcile hours and still report a no-op. The queue keeps a request after a
-no-op fold that reconciled none of its hours, and removes it after any fold
-that is not a no-op or that reconciled at least one of them, so the
-hand-off does not wait for another sweep. Each fold takes at
-most `frontier_reconcile_max_hours` of the pair's oldest queued hours, the
-most it reconciles, and the rest stay queued for the pair's next fold that
-advances the watermark or reconciles them on a held-open no-op. A request lost with the process on restart, evicted
-from the full queue, or cut past an entry's 1024-hour cap is sent again by
-the next sweep pass that finds the hold. `FoldReport`'s
-`refold_hours_reconciled` field reports the count, and is `0` on a no-op
-fold with no held-open hours, on a plain `Catalog::fold` call, and on any request naming hours the pass
-did not reach (docs/adrs/0064-selective-subject-erasure.md, the no-op
-carve-out).
+(docs/catalog-and-mvcc.md, "Targeted re-fold requests"). A fold that does
+not advance the watermark (nothing newly sealed beyond the previous
+watermark) still runs the targeted pass whenever the request names hours,
+leaving out only the hours an operator-asserted seal holds open
+(docs/catalog-and-mvcc.md, "Operator-asserted seal"). Such a fold loads the
+whole snapshot, lists one bucket per shard of each hour it re-lists, and
+publishes one HEAD at the same watermark only when an entry changed or an
+hour retired; otherwise it is a no-op that still reports the hours it
+re-listed. A requested hour no snapshot entry names is not listed and not
+counted. With an empty request such a fold returns before loading the
+snapshot. The queue keeps a request after a no-op fold that reconciled none
+of its hours, and removes it after any fold that is not a no-op or that
+reconciled at least one of them, so the hand-off does not wait for another
+sweep. A request whose hours no snapshot entry names therefore stays queued,
+and costs that snapshot load on each fold, until a fold that advances the
+watermark removes it. Each fold takes at most `frontier_reconcile_max_hours`
+of the pair's oldest queued hours, the most it reconciles, and the rest stay
+queued for the pair's next fold that advances the watermark or reconciles
+them. A request lost with the process on restart, evicted from the full
+queue, or cut past an entry's 1024-hour cap is sent again by the next sweep
+pass that finds the hold. `FoldReport`'s `refold_hours_reconciled` field
+reports the count, and is `0` on a plain `Catalog::fold` call, on a first
+fold or a rebuild, and on any request naming only hours the pass did not
+reach: hours another pass lists this fold, held-open hours, or hours no
+snapshot entry names (docs/adrs/0064-selective-subject-erasure.md, the
+no-op carve-out, which ADR-4747 owner question 1 narrows to a fold given an
+empty request).
 
 HEAD read failures are explicit. An **absent** HEAD is NOT a block: with no
 snapshot naming anything, the sweep proceeds (ADR-0020: the catalog index is a
