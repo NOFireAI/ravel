@@ -932,7 +932,17 @@ marker (ADR-2993, erasure amendment):
   (`resolve_rewrite_supersession`, the exact supersession chase a snapshot
   resolve and the index fold use) serves nothing that could carry the subject:
   no live raw L0 input, no un-rewritten compaction part, and no live
-  sibling rewrite whose drops omit this request. Deriving completion from the
+  sibling rewrite whose drops omit this request; and the current catalog HEAD
+  of the tenant and signal names no snapshot entry for an object one of the
+  request's rewrites superseded (ADR-4747 decision (a)). That HEAD question is
+  asked per supersession chain and per request id, as the superseded-input
+  sweep's observing pass asks it, so a chain only another request's rewrite or
+  a compaction superseded holds nothing. A chain the pass cannot walk to its
+  end, because a generation's record is gone, names no request id, so while
+  HEAD still names an object on it every pending request of the tenant and
+  signal stays pending; once HEAD names none, the cut chain holds nothing. A
+  HEAD or HEAD-named part that cannot be read withholds `.done`, and an absent
+  HEAD names nothing. Deriving completion from the
   rewrite pass's own one-hop live-record view instead would let a `.done` land
   while a snapshot still resolves an L0 input the one hop never excluded
   (ADR-0064 §4); the completion gate blocks exactly
@@ -1360,8 +1370,10 @@ into them. An operator with erasure obligations must budget them deliberately.
 
 - **What the `.done` pass verifies, and the one object it does not.** The
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
-  segment data a snapshot resolves is subject-free. It does NOT separately
-  walk index objects or analytics. For analytics that is sound (below); for
+  segment data a snapshot resolves is subject-free, and it reads the current
+  HEAD and the `.csnap` parts HEAD names to check that no snapshot entry
+  names an object the request's rewrites superseded. It reads no `.cstat` or
+  `.kidx` object and does NOT walk analytics. For analytics that is sound (below); for
   the catalog family it is sound for the string values of three of its four
   object kinds, and not for the fourth or for the numeric stamps on
   snapshot entries:
@@ -1409,6 +1421,8 @@ into them. An operator with erasure obligations must budget them deliberately.
     superseded is refreshed only when the fold reconciles that hour, through
     the fixed window or the retention-frontier band (docs/catalog-and-mvcc.md,
     "Fold reconcile pass"), or when a HEAD rebuild re-derives every hour.
+    The request's `.done` waits for that refresh too: the completion pass
+    withholds it while HEAD still names such an entry.
     Until then the superseded-input sweep holds those inputs rather than
     deleting them, because the live HEAD still names them. A query over that
     hour keeps resolving the pre-rewrite inputs from the stale part and the
@@ -1436,7 +1450,12 @@ into them. An operator with erasure obligations must budget them deliberately.
   So the pass's commit-record scope covers the data objects a snapshot
   resolves and the three value-free index kinds, and it covers no `.cstat`:
   a stale column-statistics object the live HEAD still names sits outside
-  everything the pass verifies. What covers that gap is not the pass and
+  everything the pass verifies. At a `.done` written under the HEAD check
+  above, HEAD names no entry for an object the request's rewrites
+  superseded, and the refold that drops such an entry leaves no `.cstat`
+  segment of it (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`),
+  so HEAD names no stale column-statistics segment of the request's
+  pre-rewrite objects then. What covers that gap is not the pass and
   not the row-level exclusion filter (no row is ever sourced from a
   `.cstat`) but the statistics gate named below, which declines every
   metadata-only answer while an erasure predicate is pending; the filter
