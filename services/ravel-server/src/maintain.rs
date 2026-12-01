@@ -3883,11 +3883,27 @@ impl ErasureRewritePass {
 /// gather every bucket (listed and derived hours) with the pair's
 /// [`ravel_maintain::erasure_rewrite::ErasureFirstSights`] from `memo`; judge
 /// every gathered bucket through one [`ravel_maintain::SnapshotReachability`]
-/// built after the last gather, with that same state; then keep only the
-/// first sights of the rewrite records this pass gathered. A gather or judge
-/// error sets `deferred`, and after a judge error no further bucket is judged
-/// this pass. A deferred pass still judges what it gathered, so the first
-/// sights of its records are taken.
+/// built after the last gather, with that same state; then, only after a
+/// complete pass, keep only the first sights of the rewrite records this pass
+/// gathered. A pass is complete when `deferred` is false and every gathered
+/// bucket determined its heads
+/// ([`ravel_maintain::erasure_rewrite::GatheredErasureCompletion::heads_determined`]).
+/// Any other pass drops no first sight at pass level, since a record it did
+/// not gather may still head a chain and a first sight is never replaced by a
+/// later read (ADR-4747, the fold race amendment, decision point 1); the judge
+/// still drops the entries of each determined bucket that no longer head a
+/// chain of it, on every pass. A gather or judge error sets `deferred`, and
+/// after a judge error no further bucket is judged this pass. A deferred pass
+/// still judges what it gathered, so the first sights of its records are
+/// taken.
+///
+/// The bound: the state holds at most one entry for each rewrite record the
+/// pair's passes gathered heading a chain on or since its last complete pass.
+/// A pair with no complete pass (a deferral, or a bucket that holds a
+/// retention tombstone, is not yet judgeable, has a refused chain walk or has
+/// every pending request blocked by its served set, on every pass) keeps the
+/// entries no judge drops until nothing is pending, bounded by the records it
+/// gathered.
 ///
 /// `pending` is passed whole to every bucket: `erasure_rewrite_bucket` does
 /// its own per-bucket overlap prefilter and batches every overlapping request
@@ -4100,11 +4116,16 @@ async fn erasure_rewrite_pass(
             }
         }
     }
-    let heads: HashSet<String> = gathered
-        .iter()
-        .flat_map(|found| found.heads().iter().cloned())
-        .collect();
-    sights.retain_gathered(&heads);
+    // A pass that deferred, or gathered a bucket whose heads it could not
+    // determine, may have missed a record that still heads a chain, and its
+    // first sight must not be retaken later (ADR-4747, decision point 1).
+    if !pass.deferred && gathered.iter().all(|found| found.heads_determined()) {
+        let heads: HashSet<String> = gathered
+            .iter()
+            .flat_map(|found| found.heads().iter().cloned())
+            .collect();
+        sights.retain_gathered(&heads);
+    }
     pass
 }
 
@@ -4204,7 +4225,9 @@ async fn write_erasure_completion(
 ///    resolver proves every bucket in its scope no longer serves the subject,
 ///    the catalog HEAD this pass read names no object the request's rewrites
 ///    superseded, and that HEAD is present at a version different from the
-///    first sight of each of the request's rewrite records.
+///    first sight of every rewrite record heading a chain of each bucket
+///    where a chain the check gates holds the request, other requests'
+///    records included.
 /// 3. **Sweep** the `.dreq`s whose `.done` is older than
 ///    `protection_horizon` ([`sweep_erasure_requests`]).
 ///
@@ -4231,7 +4254,8 @@ async fn write_erasure_completion(
 /// via `ravel_catalog::resolve_rewrite_supersession` -- the same resolver a
 /// snapshot resolve and the fold run -- and then judges every gathered bucket
 /// through [`ravel_maintain::erasure_rewrite::judge_erasure_completion`] and
-/// one cache: one HEAD GET a pass, read after the last gather. A request is
+/// one cache: at most one HEAD GET a pass, read after the last gather, and
+/// none when no gathered bucket has a gated chain. A request is
 /// recorded in `pass.catalog_blocked` if any in-scope bucket blocks it: it
 /// still serves it (a live L0 record, a live compaction part, or a live
 /// sibling rewrite that does not name it, overlapping its window), HEAD still
@@ -4244,20 +4268,24 @@ async fn write_erasure_completion(
 /// So the pass keeps, in `memo`, the HEAD version (or "absent") it first read
 /// after it first listed each live rewrite record of a gated chain, and a
 /// request with such a record completes only on a present, readable HEAD at a
-/// version different from each of those first sights. A record first listed
-/// on a pass cannot complete on it, and an absent HEAD never completes such a
-/// request, so it waits for a fold of the pair to publish a new HEAD; with no
-/// fold of the pair it stays pending. A request with no gated chain is not
-/// held. The state is per `(tenant, signal)`, in memory only, and dropped by
+/// version different from each of those first sights. Outside a bucket
+/// holding a retention tombstone, which the pass passes before it reads HEAD,
+/// a record first listed on a pass cannot complete on it, and an absent HEAD
+/// never completes such a request, so it waits for a fold of the pair to
+/// publish a new HEAD; with no fold of the pair it stays pending until an
+/// operator's fold writes one. A request with no gated chain is not held. The
+/// state is per `(tenant, signal)`, in memory only, and dropped by
 /// [`run_tick_with_refold`] on a tick where this process does not own shard 0
-/// of the pair; a pass keeps only the first sights of records it gathered.
+/// of the pair, and here when nothing is pending. A failed listing or gather
+/// drops no first sight: only a complete pass ([`erasure_rewrite_pass`])
+/// keeps just the first sights of records it gathered.
 ///
 /// A `.done` is written only for a request that is neither `deferred` nor
 /// `catalog_blocked`. If any bucket was held, errored, abandoned its publish,
 /// could not be listed, or could not be gathered or judged, `deferred` is set
 /// and NO `.done` is written this tick: completion is verified against the
 /// query path, never assumed. A deferred pass still judges every bucket it
-/// gathered, so it takes their first sights.
+/// gathered, so it takes their first sights, and it drops none at pass level.
 ///
 /// **Residual (stated honestly, tracked by ADR-0064 §4's open item).** Because
 /// the rewrite still resolves its own live inputs one-hop, a genuinely
