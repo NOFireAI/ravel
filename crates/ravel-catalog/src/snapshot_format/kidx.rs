@@ -811,8 +811,32 @@ pub fn split_key_index_postings(
     split_sorted(postings, max_body_bytes, |p| p.key8, encoded_posting_len)
 }
 
+/// The cut between neighbouring keys `k_lo < k_hi` (ADR-4747 decision (g)):
+/// the lower slice ends at the cut less one and the upper starts at the cut.
+/// When `k_hi - k_lo` is 3 or more it is the value with the most trailing
+/// zero bits in `k_lo + 2..=k_hi - 1`, so neither bound is a key; that value
+/// is unique in the range and depends on the two keys only through their
+/// common prefix. A midpoint is not used: twice it less one key gives the
+/// other back. When the keys differ by less than 3 (or `k_hi <= k_lo`) the
+/// cut is `k_hi`, and the bounds are a key and a key less one.
+pub(crate) fn choose_slice_cut(k_lo: u64, k_hi: u64) -> u64 {
+    if k_hi.saturating_sub(k_lo) < 3 {
+        return k_hi;
+    }
+    let (lo, hi) = (k_lo + 2, k_hi - 1);
+    // The highest multiple of 2^t at or below `hi`, for the largest t that
+    // keeps it at or above `lo`; t = 0 gives `hi` itself.
+    (0..64u32)
+        .rev()
+        .map(|t| (hi >> t) << t)
+        .find(|&m| m >= lo)
+        .unwrap_or(hi)
+}
+
 /// Cuts `items`, sorted by `key8`, between distinct `key8` values into
-/// slices whose summed `len` stays at or below `max_body_bytes`.
+/// slices whose summed `len` stays at or below `max_body_bytes`, each cut
+/// placed by [`choose_slice_cut`] from the last key of the lower slice and
+/// the first of the upper.
 fn split_sorted<T>(
     items: &[T],
     max_body_bytes: u64,
