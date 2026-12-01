@@ -470,6 +470,8 @@ reading that field rather than assuming success from `no_op: false`.
 (Narrowed by the held-open refold amendment at the end of this ADR: a no-op
 fold over hours an operator-asserted seal holds open does run the targeted
 pass, and can report reconciled hours.)
+(Narrowed again by the refold without advance amendment at the end of this
+ADR: a no-op fold given a non-empty request runs the pass too.)
 
 ### Amendment: completion routes through the catalog resolver, and the `.done` scope is stated to match what the pass verifies
 
@@ -929,7 +931,9 @@ requested hours outside the held range, before it decides whether it is a
 no-op, so `FoldReport::refold_hours_reconciled` can be nonzero on a fold
 that reports `no_op: true`. The no-op carve-out above still holds for every
 other no-op fold: one with no held-open hour returns before the pass and
-reconciles zero hours. The scheduled folder removes a queued request after a
+reconciles zero hours. (Since the refold without advance amendment at the
+end of this ADR, that holds only for a fold with an empty request.) The
+scheduled folder removes a queued request after a
 fold that is not a no-op, as before, and after a no-op fold only when that
 fold reconciled at least one requested hour. A request whose hours all lie
 in the held range counts zero and stays queued until the first fold that
@@ -959,7 +963,9 @@ What follows for erasure:
   supersedes its inputs; the fold that applies the rewrite record
   re-encodes the covering part and builds its leaves from the rewritten
   entries' own KEY_IDX sections, so the new leaf no longer holds the
-  subject's `key8`; the stale leaf is then named by no HEAD, and the catalog
+  subject's `key8` (its slice bounds, which HEAD copies, can still be that
+  `key8` or sit beside it: see the HEAD slice-bound amendment below); the
+  stale leaf is then named by no HEAD, and the catalog
   sweep deletes it past the protection horizon and counts it in
   `ravel_maintain_catalog_objects_deleted_total{kind="kidx"}`. Leaves live
   under `catalog/*/idx/`, which ADR-0055's 2026-09-23 amendment lets
@@ -1013,7 +1019,9 @@ rule.
 ADR-0873 stamps the min, max and null count of each declared `I64` and
 `BOOL` column on logs commit records, compaction records and snapshot
 entries, and ADR-4628 adds the exact sum (`I64` only) and the zero count
-(`I64` and `BOOL`). The logs flush, `ravel-cli load` included, writes the
+(`I64` and `BOOL`). (No producer writes it for `BOOL` any more: see the
+BOOL zero count correction below.) The logs flush, `ravel-cli load`
+included, writes the
 sum and zero count from issue #4670 on. A producer process setting
 withholds them (`IngestConfig::emit_declared_stat_aggregates`, ADR-4628
 decision 8); docs/ingest.md names the server and loader flags that set it.
@@ -1133,3 +1141,47 @@ What follows for erasure:
 
 This amendment records a fact and changes no rule of this ADR. A later
 amendment may follow.
+
+## Amendment (2026-12-01, #4747): a fold that does not advance runs a queued refold
+
+<!-- amendment-applies: sections="Amendment: a targeted refold closes the out-of-window gap on demand|Amendment (2026-10-10, #2691): a no-op held-open fold runs the targeted pass" pointer="refold without advance amendment" -->
+
+ADR-4747's owner question 1 was decided on 2026-12-01 (#4747, comments
+7303013492 and 7303121381): a fold that does not advance the watermark runs
+the targeted pass whenever hours are queued. It landed in #4786.
+
+A fold over a valid HEAD that does not advance the watermark and holds no
+hour open now runs the targeted pass whenever its refold request names
+hours, over every requested hour a snapshot entry names, oldest first and
+capped at `frontier_reconcile_max_hours`. It loads the whole snapshot to do
+so, lists no fixed window and no frontier band, and writes one HEAD at the
+same watermark only when an entry changed or an hour retired; otherwise it
+is a no-op whose `FoldReport::refold_hours_reconciled` counts the hours it
+re-listed. With an empty request it still returns before loading the
+snapshot, and a first fold or a rebuild still reconciles nothing from the
+request. Source: the `Catalog::fold_with_refold_request` doc
+(`crates/ravel-catalog/src/fold.rs` near 4795 to 4815) and the `refold_only`
+branch (near 5157 to 5215; the no-op return near 5713 to 5730).
+
+The scheduled fold removes the hours it passed after a fold that returned
+`Ok` and either was not a no-op or reconciled at least one of them. A
+request whose hours are all held open or named by no snapshot entry stays
+queued, and costs that snapshot load on each fold, until a fold that
+advances the watermark (`services/ravel-server/src/fold.rs`, the
+`RefoldQueue` doc near 273 to 293 and the `run_tick` doc near 853 to 875).
+
+## Correction (2026-12-01, #4729): no producer writes a BOOL zero count
+
+<!-- amendment-applies: sections="Amendment (2026-11-23, #4670): declared-column stamps carry subject values" pointer="BOOL zero count correction" -->
+
+That amendment says ADR-4628 adds a zero count for `I64` and `BOOL` columns
+and that the logs flush, `ravel-cli load`, logs compaction, migrate and
+force 2 write it. Since ADR-4628's two amendments of 2026-12-01 (pull
+requests #4762 and #4775), each of those producers attaches the zero count
+to an `I64` stamp only: the flush and the loader attach it only to an `I64`
+figure (`attach_zero_count`, `crates/ravel-ingest/src/log_declared_stats.rs`
+near 114 to 180 and 958), and compaction, migrate and force 2 pass none for
+a `BOOL` column (`build_stamps`, `crates/ravel-maintain/src/rlog.rs` near
+6691 to 6725). A `BOOL` stamp written by a v0.37.0 process, an older
+compactor during a rolling upgrade included, still carries one (ADR-4747,
+"Format rule answers"). Nothing else in that amendment changes.
