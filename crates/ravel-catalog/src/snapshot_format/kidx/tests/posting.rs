@@ -1202,3 +1202,155 @@ proptest! {
         }
     }
 }
+
+/// Key8 sets for the posting sweep: sparse, hashed label pairs, dense
+/// (every gap 1), mixed gaps of 1, 2, 3, 4 and 10, and the two ends of the
+/// key space present.
+fn posting_sweep_key_sets() -> Vec<(&'static str, Vec<u64>)> {
+    let gapped = |start: u64, gaps: &[u64], count: usize| {
+        let mut keys = vec![start];
+        for gap in gaps.iter().cycle().take(count - 1) {
+            let last = *keys.last().expect("one key");
+            keys.push(last + gap);
+        }
+        keys
+    };
+    let mut hashed: Vec<u64> = (0..24)
+        .map(|i| {
+            u64::from_be_bytes(series_label_pair_key8("job", &format!("svc-{i}")).expect("key8"))
+        })
+        .collect();
+    hashed.sort_unstable();
+    vec![
+        ("sparse", gapped(1 << 40, &[1_000, 777, 4_096], 16)),
+        ("hashed", hashed),
+        ("dense", gapped(100, &[1], 16)),
+        ("mixed gaps", gapped(50, &[1, 2, 3, 4, 10], 21)),
+        (
+            "key space ends",
+            vec![
+                0,
+                1,
+                4,
+                8,
+                1 << 63,
+                u64::MAX - 8,
+                u64::MAX - 4,
+                u64::MAX - 1,
+                u64::MAX,
+            ],
+        ),
+    ]
+}
+
+/// The value with the most trailing zero bits in `a..=b`, `a <= b`.
+fn sweep_most_trailing_zeros_in(a: u64, b: u64) -> u64 {
+    for t in (0..64).rev() {
+        let m = (b >> t) << t;
+        if m >= a {
+            return m;
+        }
+    }
+    b
+}
+
+/// ADR-4747 decision (g), #4754 item 2: the posting split's full sweep.
+/// For each key set, split at a ceiling of one, two and three postings, the
+/// slices tile the key space, and every probed key8 (every key, 0 and
+/// `u64::MAX`, every absent key8 of a gap under 16 wide, and in a wider gap
+/// its two ends, each slice bound in it and the most trailing-zeros value of
+/// `k_lo + 2..=k_hi - 1`, each with its two neighbours) lies in exactly one
+/// slice, which [`select_key_index_slice`] picks, and whose leaf answers a
+/// present key with its posting and an absent one with none.
+#[test]
+fn posting_split_sweep_every_key8_selects_one_slice_and_answers_exactly() {
+    let part = part_hash(b"posting sweep part");
+    let req = posting_request(&part);
+    for (what, keys) in posting_sweep_key_sets() {
+        let postings: Vec<KeyIndexPostingEntry> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| posting(k.to_be_bytes(), &[i as u64, 200 + i as u64]))
+            .collect();
+        let one = encoded_posting_len(&postings[0]);
+        assert!(postings.iter().all(|p| encoded_posting_len(p) == one));
+        for per_slice in 1..=3u64 {
+            let ceiling = per_slice * one;
+            let slices = split_key_index_postings(&postings, ceiling).expect("split");
+            assert!(slices.len() >= 3, "{what}: {} slices", slices.len());
+            let limits = KeyIndexLeafLimits {
+                max_body_bytes: ceiling,
+            };
+            let leaves: Vec<EncodedKeyIndexLeaf> = slices
+                .iter()
+                .map(|slice| {
+                    encode_key_index_posting_leaf(
+                        &KeyIndexPostingLeafInput {
+                            key8_lo: slice.key8_lo,
+                            key8_hi: slice.key8_hi,
+                            ..posting_input(part, &postings[slice.entries.clone()], &UNCOVERED)
+                        },
+                        &limits,
+                    )
+                    .expect("every slice encodes")
+                })
+                .collect();
+            let refs: Vec<SnapshotKeyIndexLeafRef> = leaves
+                .iter()
+                .enumerate()
+                .map(|(i, leaf)| SnapshotKeyIndexLeafRef {
+                    key: format!("leaf-{i}"),
+                    ..leaf.leaf_ref.clone()
+                })
+                .collect();
+            let present: BTreeMap<u64, Vec<u64>> = postings
+                .iter()
+                .map(|p| (u64::from_be_bytes(p.key8), p.values.clone()))
+                .collect();
+            let mut probes: std::collections::BTreeSet<u64> = present.keys().copied().collect();
+            probes.extend([0, u64::MAX]);
+            for pair in keys.windows(2) {
+                let (lo, hi) = (pair[0], pair[1]);
+                if hi - lo < 16 {
+                    probes.extend(lo + 1..hi);
+                    continue;
+                }
+                let m = sweep_most_trailing_zeros_in(lo + 2, hi - 1);
+                probes.extend([lo + 1, hi - 1, m - 1, m, m + 1]);
+                for slice in slices.iter().filter(|s| lo < s.key8_lo && s.key8_lo <= hi) {
+                    let b = slice.key8_lo;
+                    probes.extend([b - 1, b, b.saturating_add(1)]);
+                }
+            }
+            for key in probes {
+                let key8 = key.to_be_bytes();
+                let holding: Vec<usize> = refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.key8_lo <= key && key <= r.key8_hi)
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(
+                    holding.len(),
+                    1,
+                    "{what}, {per_slice} per slice: key8 {key:#018x} in exactly one slice of {slices:x?}"
+                );
+                let selected = select_key_index_slice(&refs, POSTING_FIELD, &key8)
+                    .expect("the slices tile")
+                    .expect("a leaf for the field");
+                assert_eq!(
+                    selected.key, refs[holding[0]].key,
+                    "{what}: key8 {key:#018x}"
+                );
+                let i = holding[0];
+                assert_eq!(
+                    posting_probe(&leaves[i].bytes, &leaves[i].leaf_ref, &req, &key8),
+                    Ok(present.get(&key).cloned()),
+                    "{what}, {per_slice} per slice: key8 {key:#018x} in [{:#018x}, {:#018x}]",
+                    refs[i].key8_lo,
+                    refs[i].key8_hi
+                );
+            }
+        }
+    }
+}

@@ -24898,5 +24898,6 @@ pub(crate) mod tests {
     mod cstat_opt_out;
     mod erasure_refold_carriers;
     mod kidx_head_bounds;
+    mod kidx_slice_sweep;
     mod series_index;
 }
