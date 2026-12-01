@@ -1097,7 +1097,12 @@ What follows for erasure:
   A part the fold carries forward by reference keeps its refs unchanged; a
   sealed part re-encodes when the fold reconciles its hour, as it does for
   an erasure rewrite, or when HEAD is rebuilt (docs/catalog-and-mvcc.md,
-  "Per-part key-index leaves").
+  "Per-part key-index leaves"). The re-encode cuts the slices again over
+  the entries that survive, so it does not always clear an erased value:
+  when a slice starts at a surviving `key8` one above the erased value's
+  `key8`, the slice below it ends at the erased value's `key8`. For an
+  `I64` field that is the erased value itself, whenever the value one
+  above it survives and the cut falls there.
 - A HEAD write is a compare-and-swap PUT, so on a versioned bucket a
   replaced HEAD version stays as a noncurrent version for the
   noncurrent-version expiry `E_v` (§7). Under a per-object lock it stays
