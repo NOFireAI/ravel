@@ -521,13 +521,14 @@ which read the rows:
    reasons a rollup does not share. Otherwise that hour reads raw, for
    every series.
 7. **Per series and hour.** For each matched series, a row stored as
-   "mixed" makes that hour raw. A series whose rows in the window's hours
-   differ in sample kind (float rows in some hours, histogram rows in
-   others) sends the statement raw as a whole: the matrix's float and
-   histogram fixtures are disjoint, so it proves no window in which a
-   series changes kind. For `increase`, `rate` and the six histogram rate
-   rows (three forms, each for both schema kinds), a row whose in-hour reset count is 2 or more fails
-   the condition, and that hour is raw. A raw hour is raw for every series
+   "mixed" makes that hour raw. A series that holds float samples in some
+   hours of the window and histogram samples in others, however each hour
+   is read (rollup row, raw edge hour or raw stale hour), sends the
+   statement raw as a whole: the matrix's float and histogram fixtures are
+   disjoint, so it proves no window in which a series changes kind. For
+   `increase`, `rate` and the six histogram rate rows (three forms, each
+   for both schema kinds), a row whose in-hour reset count is 2 or more
+   fails the condition, and that hour is raw. A raw hour is raw for every series
    of the statement, so the combination sees one source per hour.
    **Open point, not proven by the matrix.** The matrix's condition holds
    for every hour segment, the raw edge hours included, and a raw hour
@@ -593,7 +594,9 @@ answered, per phase:
 - A `rollup` block: hours answered from rollups, hours read raw split by
   cause (edge, stale coverage, witness, mixed kinds), and,
   when the whole statement read raw, the one refusal cause (shape, RAW
-  ONLY row, `min_commit_token`, pending erasure, no manifest).
+  ONLY row, `min_commit_token`, pending erasure, no manifest, a series
+  changing sample kind across the window, or an hour with two or more
+  resets under one of the eight conditioned rows; decision (b) step 7).
 
 A process flag turns the reader off for a differential comparison and
 for an operator who wants raw reads; it changes no answer, only cost.
@@ -899,6 +902,12 @@ baseline).
 | 30-day aligned window: segments opened, and rollup-phase GETs cold | backfill | 0 and 61 (1 + 2 x 30) | any segment, or more than 61 GETs | predicted; no raw hour |
 | Series listing | backfill | unchanged: 240 GETs, 235,386,986 B cold | any change attributable to the tier | predicted; the tier serves no listing |
 | First build of the 30 days | backfill | 22 to 88 min of fold-process time, one-off | above 88 min | predicted; 0.5 to 2 x the 43.8 min compaction, which reads and re-encodes the same samples |
+
+Every rollup-phase GET row above assumes one `.rday` part per day. The
+part byte ceiling is not set here (task R2 sets it); with `P` parts in a
+day that a statement's selector reaches, a cold call reads 1 + 2 x `P`
+GETs per day touched instead of 1 + 2, and those rows are posted again
+with `P` known before R8 runs.
 
 No wire-byte figure for the rollup phase is predicted, because `M_day` is
 not established; the structural miss is that a selector matching at most
