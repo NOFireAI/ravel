@@ -31,16 +31,19 @@
 //! |---|---|---|
 //! | `BadRequest` | 400 | `INVALID_ARGUMENT` |
 //! | `Unsupported` | 422 | `FAILED_PRECONDITION` |
+//! | `BudgetExceeded` | 422 | `FAILED_PRECONDITION` |
 //! | `Unavailable` | 503 | `UNAVAILABLE` |
 //! | `Timeout` | 504 | `DEADLINE_EXCEEDED` |
 //! | `Internal` | 500 | `INTERNAL` |
 //!
-//! `Unsupported` is `FAILED_PRECONDITION` rather than `INVALID_ARGUMENT`
-//! because the class covers requests that are well-formed but cannot be
-//! served in the current state (budget exceeded, pool exhausted, unplannable),
-//! which is what gRPC defines that code for. `INVALID_ARGUMENT` is reserved
-//! for input that is wrong regardless of state, which is exactly the
-//! `BadRequest` class.
+//! `Unsupported` and `BudgetExceeded` are `FAILED_PRECONDITION` rather than
+//! `INVALID_ARGUMENT` because both classes cover requests that are
+//! well-formed but cannot be served in the current state: `Unsupported`, for
+//! example, a statement that cannot be planned or executed, and
+//! `BudgetExceeded` one over a query budget or the memory pool. That is what gRPC defines the code for.
+//! `INVALID_ARGUMENT` is reserved for input that is wrong regardless of
+//! state, which is exactly the `BadRequest` class. Only the MCP tools report
+//! `BudgetExceeded` apart from `Unsupported`.
 
 use std::time::Duration;
 
