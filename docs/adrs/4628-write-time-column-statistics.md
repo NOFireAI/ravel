@@ -1319,8 +1319,9 @@ The tests that pin it, all in `crates/ravel-maintain`:
 
 - `duplicate_key_stamp_follows_the_readers_rule` (unit test in `rlog.rs`):
   the BOOL stamp has no sum and no zero count beside an I64 stamp with both.
-- `tests/rlog_declared_stamps.rs`: every compaction test asserts no zero
-  count on the BOOL column while each I64 assertion keeps its figure, and
+- `tests/rlog_declared_stamps.rs`: each compaction test that asserted a
+  BOOL zero count now asserts none, while each I64 assertion keeps its
+  figure, and
   `bool_zero_count_from_0_37_inputs_is_not_carried` compacts two inputs
   stamped with a BOOL zero count into four parts, each with an exact BOOL
   triple and no BOOL zero count, validated and raw, and an I64 zero count
