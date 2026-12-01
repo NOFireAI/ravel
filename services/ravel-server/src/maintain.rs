@@ -93,7 +93,10 @@ use ravel_fleet::query_workers::{
     QUERY_WORKERS_PREFIX, ReapPass, default_liveness_window_ns, reap_dead_query_workers,
 };
 use ravel_ingest::{Clock as _, SystemClock};
-use ravel_maintain::erasure_rewrite::ERASURE_REWRITE_DEADLINE_NS;
+use ravel_maintain::erasure_rewrite::{
+    BucketErasureCompletion, ERASURE_REWRITE_DEADLINE_NS, gather_erasure_completion,
+    judge_erasure_completion,
+};
 use ravel_maintain::memo_snapshot::MemoReseedBudget;
 use ravel_maintain::scan::{
     MaintainMemo, MaintainReport, Zone, classify_zone, scan_and_maintain_with_memo,
@@ -2615,6 +2618,17 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     // faults could hold the alarm off indefinitely.
     note_owned_units(ownership, worker, live_set, tenant, shard_count);
 
+    // The erasure pass of a pair runs only on the owner of its shard 0 (below),
+    // and its first sights are this process's alone (ADR-4747, the fold race
+    // amendment): a process that does not own shard 0 this tick drops them,
+    // so a later return of ownership starts with fresh ones. Done here, before
+    // anything that can skip the tenant's tick.
+    for signal in MAINTAINED_SIGNALS {
+        if !worker.owns_unit(live_set, tenant, signal, 0) {
+            memo.drop_erasure_first_sights(*tenant, signal);
+        }
+    }
+
     // The tick's snapshot and every delete batch's re-read (ADR-0042, the
     // delete-batch re-read amendment) go through one source, whose record
     // cache lives as long as the memo.
@@ -3795,19 +3809,85 @@ struct ErasureRewritePass {
     /// written this tick and every request stays pending.
     deferred: bool,
     /// `request_id`s the CATALOG resolver
-    /// ([`ravel_maintain::bucket_erasure_completion`], built on
+    /// ([`ravel_maintain::erasure_rewrite::gather_erasure_completion`], built on
     /// `ravel_catalog::resolve_rewrite_supersession`) proves are still served
     /// out of at least one in-scope bucket -- an L0 input, a compaction part,
     /// or a sibling rewrite the query would resolve but the rewrite pass's
     /// one-hop `resolve_live_record` was blind to (ADR-0064 §4 F1). Their
     /// `.done` is withheld even when `deferred` is false: completion follows the
     /// resolver the query path trusts, not the pass's own live-record hop.
+    ///
+    /// Every request any judged bucket blocked: by the served set, by the HEAD
+    /// check, or on the first-sight condition. The three fields below say
+    /// which.
     catalog_blocked: std::collections::HashSet<String>,
+    /// Requests a bucket's served set blocked (its answer before the HEAD
+    /// check): a live object that could carry the subject, or a bucket not yet
+    /// judgeable.
+    served_blocked: std::collections::HashSet<String>,
+    /// Requests the HEAD check blocked, each with the union of
+    /// [`BucketErasureCompletion::refold_hours`] of the buckets whose check
+    /// blocked it (empty when HEAD or a part it names could not be read).
+    blocked_by_head: std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+    /// Requests held on the first-sight condition (ADR-4747, the fold race
+    /// amendment) in at least one bucket, and the union of those buckets'
+    /// [`BucketErasureCompletion::held_for_newer_head_hours`].
+    held_for_newer_head: std::collections::BTreeSet<String>,
+    held_for_newer_head_hours: std::collections::BTreeSet<u32>,
+}
+
+impl ErasureRewritePass {
+    /// Fold one judged bucket's completion into the pass.
+    fn absorb(&mut self, completion: BucketErasureCompletion) {
+        if completion.unresolved {
+            self.deferred = true;
+        }
+        for id in &completion.blocked {
+            if !completion.blocked_by_head.contains(id)
+                && !completion.held_for_newer_head.contains(id)
+            {
+                self.served_blocked.insert(id.clone());
+            }
+        }
+        for id in &completion.blocked_by_head {
+            self.blocked_by_head
+                .entry(id.clone())
+                .or_default()
+                .extend(completion.refold_hours.iter().copied());
+        }
+        self.held_for_newer_head
+            .extend(completion.held_for_newer_head.iter().cloned());
+        self.held_for_newer_head_hours
+            .extend(completion.held_for_newer_head_hours.iter().copied());
+        self.catalog_blocked.extend(completion.blocked);
+    }
+
+    /// The requests held only on the first-sight condition: no bucket's
+    /// served set or HEAD check blocked them.
+    fn held_only_for_newer_head(&self) -> Vec<&str> {
+        self.held_for_newer_head
+            .iter()
+            .filter(|id| {
+                !self.served_blocked.contains(*id) && !self.blocked_by_head.contains_key(*id)
+            })
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// Rewrite every bucket of one `(tenant, signal)` against `pending`
-/// (ADR-0064 decision 3), and classify what happened for the completion
-/// decision the caller then makes.
+/// (ADR-0064 decision 3), then judge every bucket for completion, and classify
+/// what happened for the completion decision the caller then makes.
+///
+/// The steps, in this order: rewrite every listed bucket of every shard;
+/// gather every bucket (listed and derived hours) with the pair's
+/// [`ravel_maintain::erasure_rewrite::ErasureFirstSights`] from `memo`; judge
+/// every gathered bucket through one [`ravel_maintain::SnapshotReachability`]
+/// built after the last gather, with that same state; then keep only the
+/// first sights of the rewrite records this pass gathered. A gather or judge
+/// error sets `deferred`, and after a judge error no further bucket is judged
+/// this pass. A deferred pass still judges what it gathered, so the first
+/// sights of its records are taken.
 ///
 /// `pending` is passed whole to every bucket: `erasure_rewrite_bucket` does
 /// its own per-bucket overlap prefilter and batches every overlapping request
@@ -3834,6 +3914,8 @@ async fn erasure_rewrite_pass(
     memo: &mut MaintainMemo,
 ) -> ErasureRewritePass {
     let mut pass = ErasureRewritePass::default();
+    // Every bucket the completion check judges, in shard then hour order.
+    let mut judged: Vec<Bucket> = Vec::new();
     for shard in 0..scan_shards {
         let listed = match list_erasure_scan_hours(store, tenant, signal, shard).await {
             Ok(hours) => hours,
@@ -3857,7 +3939,7 @@ async fn erasure_rewrite_pass(
         // the bucket the subject's pre-ack records will later seal into and the
         // request completes while that bucket resurrects the subject. Whether
         // the derived bucket puts records in a request's scope stays the single
-        // judgement inside `bucket_erasure_completion`; this only makes the
+        // judgement inside `gather_erasure_completion`; this only makes the
         // bucket present for that gate to judge.
         let listed: std::collections::BTreeSet<u32> = listed.into_iter().collect();
         let mut hours = listed.clone();
@@ -3956,48 +4038,73 @@ async fn erasure_rewrite_pass(
             // Completion gate (ADR-0064 §4, the 2026-08-08 F1 correction): the
             // outcome above classified the bucket off ravel-maintain's one-hop
             // `resolve_live_record`, which is blind to an L0 input a query still
-            // resolves through the full supersession chain. Re-derive "is this
-            // bucket's contribution to every pending request current" through
-            // the SAME resolver the query path runs
-            // (`ravel_catalog::resolve_rewrite_supersession`, via
-            // `bucket_erasure_completion`), on a fresh listing that reflects any
-            // rewrite just published, so a `.done` can never be written while a
-            // resolvable snapshot still serves the subject. This runs for every
-            // bucket regardless of the rewrite outcome, and for every derived
-            // hour whether or not the listing returned it (issue #1290): a
-            // bucket the pass called `AlreadyApplied` or `NoApplicableRequests`
-            // off its one-hop view, or a derived ack-open hour still unsealed,
-            // is exactly where completion must be withheld.
-            match ravel_maintain::bucket_erasure_completion(
-                store, clock, compactor, hold, &bucket, pending,
-            )
+            // resolves through the full supersession chain. Every bucket is
+            // judged below through the SAME resolver the query path runs
+            // (`ravel_catalog::resolve_rewrite_supersession`), on a fresh
+            // listing taken after every rewrite of this pass, whatever the
+            // rewrite outcome, and for every derived hour whether or not the
+            // listing returned it (issue #1290): a bucket the pass called
+            // `AlreadyApplied` or `NoApplicableRequests` off its one-hop view,
+            // or a derived ack-open hour still unsealed, is exactly where
+            // completion must be withheld.
+            judged.push(bucket);
+        }
+    }
+
+    // Gather every bucket with the pair's first-sight state, then judge every
+    // gathered bucket through one cache whose HEAD read follows the last
+    // gather, so one HEAD GET serves as the read and as the first sight of
+    // every record this pass lists first (ADR-4747, the fold race amendment).
+    let sights = memo.erasure_first_sights_mut(*tenant, signal);
+    let mut gathered = Vec::with_capacity(judged.len());
+    for bucket in &judged {
+        match gather_erasure_completion(sights, store, clock, compactor, hold, bucket, pending)
             .await
-            {
-                Ok(completion) => {
-                    if completion.unresolved {
-                        pass.deferred = true;
-                    }
-                    pass.catalog_blocked.extend(completion.blocked);
-                }
-                Err(err) => {
-                    // The resolver could not establish this bucket's served
-                    // view (list/decode/supersession failure). Treat it exactly
-                    // as a rewrite failure: defer every request this tick rather
-                    // than complete on an unverified view.
-                    pass.deferred = true;
-                    tracing::warn!(
-                        tenant = %tenant.to_hex(),
-                        signal = ?signal,
-                        shard,
-                        hour,
-                        error = %err,
-                        "maintenance: erasure completion resolution failed; no completion \
-                         written this tick, retried next tick"
-                    );
-                }
+        {
+            Ok(found) => gathered.push(found),
+            Err(err) => {
+                // The resolver could not establish this bucket's served view
+                // (list/decode/supersession failure). Treat it exactly as a
+                // rewrite failure: defer every request this tick rather than
+                // complete on an unverified view.
+                pass.deferred = true;
+                tracing::warn!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    shard = bucket.shard,
+                    hour = bucket.ingest_hour_bucket,
+                    error = %err,
+                    "maintenance: erasure completion resolution failed; no completion \
+                     written this tick, retried next tick"
+                );
             }
         }
     }
+    let mut reach =
+        ravel_maintain::SnapshotReachability::new().with_read_gate(compactor.read_gate.clone());
+    for found in &gathered {
+        match judge_erasure_completion(&mut reach, sights, store, found).await {
+            Ok(completion) => pass.absorb(completion),
+            Err(err) => {
+                pass.deferred = true;
+                tracing::warn!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    shard = found.bucket().shard,
+                    hour = found.bucket().ingest_hour_bucket,
+                    error = %err,
+                    "maintenance: erasure completion resolution failed; no completion \
+                     written this tick, retried next tick"
+                );
+                break;
+            }
+        }
+    }
+    let heads: HashSet<String> = gathered
+        .iter()
+        .flat_map(|found| found.heads().iter().cloned())
+        .collect();
+    sights.retain_gathered(&heads);
     pass
 }
 
@@ -4091,10 +4198,13 @@ async fn write_erasure_completion(
 /// One `(tenant, signal)` selective-erasure pass (ADR-0064 decisions 3, 4,
 /// and 5), in the order those decisions require:
 ///
-/// 1. **Rewrite** every bucket against every pending `.dreq`
-///    ([`erasure_rewrite_pass`]).
+/// 1. **Rewrite** every bucket against every pending `.dreq`, then gather and
+///    judge every bucket for completion ([`erasure_rewrite_pass`]).
 /// 2. **Complete**: write each pending request's `.done` only when the CATALOG
-///    resolver proves every bucket in its scope no longer serves the subject.
+///    resolver proves every bucket in its scope no longer serves the subject,
+///    the catalog HEAD this pass read names no object the request's rewrites
+///    superseded, and that HEAD is present at a version different from the
+///    first sight of each of the request's rewrite records.
 /// 3. **Sweep** the `.dreq`s whose `.done` is older than
 ///    `protection_horizon` ([`sweep_erasure_requests`]).
 ///
@@ -4114,19 +4224,40 @@ async fn write_erasure_completion(
 /// subject out of an L0 input the chain failed to exclude -- the
 /// absent-predecessor / partial-input case, or a live sibling rewrite, that §4
 /// names. Completion therefore is NOT derived from the pass's own outcomes.
-/// After the rewrite pass, [`erasure_rewrite_pass`] re-derives each in-scope
-/// bucket's served view through [`ravel_maintain::bucket_erasure_completion`],
-/// which reconstructs exactly what `ravel_catalog::Catalog::process_bucket`
-/// serves via `ravel_catalog::resolve_rewrite_supersession` -- the same
-/// resolver a snapshot resolve and the fold run. A request is recorded in
-/// `pass.catalog_blocked` if any in-scope bucket still serves it (a live L0
-/// record, a live compaction part, or a live sibling rewrite that does not name
-/// it, overlapping its window). A `.done` is written only for a request that is
-/// neither `deferred` nor `catalog_blocked`, so completion can never diverge
-/// from what queries return. If any bucket was held, errored, abandoned its
-/// publish, could not be listed, or could not be resolved through the catalog
-/// resolver, `deferred` is set and NO `.done` is written this tick: completion
-/// is verified against the query path, never assumed.
+/// After every rewrite of the pass, [`erasure_rewrite_pass`] gathers each
+/// in-scope bucket's served view through
+/// [`ravel_maintain::erasure_rewrite::gather_erasure_completion`], which
+/// reconstructs exactly what `ravel_catalog::Catalog::process_bucket` serves
+/// via `ravel_catalog::resolve_rewrite_supersession` -- the same resolver a
+/// snapshot resolve and the fold run -- and then judges every gathered bucket
+/// through [`ravel_maintain::erasure_rewrite::judge_erasure_completion`] and
+/// one cache: one HEAD GET a pass, read after the last gather. A request is
+/// recorded in `pass.catalog_blocked` if any in-scope bucket blocks it: it
+/// still serves it (a live L0 record, a live compaction part, or a live
+/// sibling rewrite that does not name it, overlapping its window), HEAD still
+/// names an object one of its rewrites superseded or cannot be read, or the
+/// first-sight condition holds it.
+///
+/// **The first-sight condition (ADR-4747, the fold race amendment).** A fold
+/// that listed a bucket before its rewrite record existed can publish a HEAD
+/// naming the superseded inputs after the check read a HEAD that named none.
+/// So the pass keeps, in `memo`, the HEAD version (or "absent") it first read
+/// after it first listed each live rewrite record of a gated chain, and a
+/// request with such a record completes only on a present, readable HEAD at a
+/// version different from each of those first sights. A record first listed
+/// on a pass cannot complete on it, and an absent HEAD never completes such a
+/// request, so it waits for a fold of the pair to publish a new HEAD; with no
+/// fold of the pair it stays pending. A request with no gated chain is not
+/// held. The state is per `(tenant, signal)`, in memory only, and dropped by
+/// [`run_tick_with_refold`] on a tick where this process does not own shard 0
+/// of the pair; a pass keeps only the first sights of records it gathered.
+///
+/// A `.done` is written only for a request that is neither `deferred` nor
+/// `catalog_blocked`. If any bucket was held, errored, abandoned its publish,
+/// could not be listed, or could not be gathered or judged, `deferred` is set
+/// and NO `.done` is written this tick: completion is verified against the
+/// query path, never assumed. A deferred pass still judges every bucket it
+/// gathered, so it takes their first sights.
 ///
 /// **Residual (stated honestly, tracked by ADR-0064 §4's open item).** Because
 /// the rewrite still resolves its own live inputs one-hop, a genuinely
@@ -4146,8 +4277,8 @@ async fn write_erasure_completion(
 /// absent from the commit-prefix listing, so discovery derives it from the
 /// request's timestamp ([`ravel_maintain::erasure_rewrite::ack_open_ingest_hours`])
 /// and unions it into every shard's listed hours. That derived bucket is
-/// unsealed at the ack, so [`ravel_maintain::bucket_erasure_completion`] blocks
-/// completion until it seals and a later pass rewrites it. Only the hour open at
+/// unsealed at the ack, so the completion check blocks completion until it
+/// seals and a later pass rewrites it. Only the hour open at
 /// the ack is derived: a later hour that opened after the ack is out of the
 /// request's scope, so ingest that never stops does not stall completion, and
 /// the wait is bounded to
@@ -4175,7 +4306,7 @@ pub(crate) async fn run_erasure_pass(
             // listing, so deriving it here is the only way the completion gate
             // ever considers that bucket. This mirrors the crate-level test's
             // `erasure_tick`. Scope stays one judgement in
-            // `bucket_erasure_completion`; this only decides the bucket is
+            // `gather_erasure_completion`; this only decides the bucket is
             // present for it to judge.
             let derived_hours = ravel_maintain::erasure_rewrite::ack_open_ingest_hours(&pending);
             let pass = erasure_rewrite_pass(
@@ -4212,6 +4343,19 @@ pub(crate) async fn run_erasure_pass(
                 catalog_blocked = pass.catalog_blocked.len(),
                 "maintenance: erasure rewrite pass complete"
             );
+            let held_only = pass.held_only_for_newer_head();
+            if !held_only.is_empty() {
+                tracing::info!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    request_ids = ?held_only,
+                    hours = ?pass.held_for_newer_head_hours,
+                    "maintenance: erasure completion held for a newer catalog HEAD; no HEAD \
+                     read since this process first listed the requests' rewrite records is \
+                     at another version yet, so no .done is written until a fold of the \
+                     pair publishes one"
+                );
+            }
 
             // Request ids whose `.done` this tick wrote or found present; every
             // other listed request is still pending for the deadline gauges.
@@ -4230,7 +4374,7 @@ pub(crate) async fn run_erasure_pass(
                 for entry in &pending {
                     // Completion follows the CATALOG resolver, not the rewrite
                     // pass's one-hop live-record classification (ADR-0064 §4
-                    // F1): if `bucket_erasure_completion` proved any in-scope
+                    // F1): if `judge_erasure_completion` proved any in-scope
                     // bucket still serves this request's subject, its `.done` is
                     // withheld this tick even though no bucket deferred. This is
                     // the exact gate the divergence test flips -- drop the
@@ -4244,14 +4388,29 @@ pub(crate) async fn run_erasure_pass(
                     if pass.catalog_blocked.contains(&entry.request.request_id)
                         && !ravel_invariant::inv_mutant!("lifecycle/complete-ignores-served-set")
                     {
-                        tracing::info!(
-                            tenant = %tenant.to_hex(),
-                            signal = ?signal,
-                            request_id = %entry.request.request_id,
-                            "maintenance: erasure completion withheld; the catalog resolver \
-                             still serves the subject from an in-scope bucket, so no .done is \
-                             written and the request stays pending"
-                        );
+                        if pass.served_blocked.contains(&entry.request.request_id) {
+                            tracing::info!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                "maintenance: erasure completion withheld; the catalog resolver \
+                                 still serves the subject from an in-scope bucket, so no .done \
+                                 is written and the request stays pending"
+                            );
+                        }
+                        if let Some(hours) = pass.blocked_by_head.get(&entry.request.request_id) {
+                            tracing::info!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                refold_hours = ?hours,
+                                "maintenance: erasure completion withheld; the catalog HEAD \
+                                 still names an object the request's rewrites superseded, or \
+                                 HEAD or a part it names could not be read, so no .done is \
+                                 written and the request stays pending; a fold that re-lists \
+                                 refold_hours drops those entries"
+                            );
+                        }
                         continue;
                     }
                     completing.push(entry);
@@ -4355,7 +4514,13 @@ pub(crate) async fn run_erasure_pass(
             }
             record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
         }
-        Ok(_) => {}
+        Ok(_) => {
+            // Nothing pending gathers nothing, so no first sight is kept.
+            if memo.erasure_first_sights(*tenant, signal).is_some() {
+                memo.erasure_first_sights_mut(*tenant, signal)
+                    .retain_gathered(&HashSet::new());
+            }
+        }
         Err(err) => tracing::warn!(
             tenant = %tenant.to_hex(),
             signal = ?signal,
@@ -4435,19 +4600,25 @@ fn record_erasure_deadline(
 
 /// The evidence for CompletionImpliesNoPreRewriteExposure (ADR-4326
 /// lifecycle), built apart from the pass that decided the completions: the
-/// tenant's hours listed again from the store, and for each one the completion
+/// tenant's hours listed again from the store, and each one the completion
 /// gate may judge ([`ravel_maintain::may_judge_completion`]: sealed, and under
-/// the late-commit fence plannable) the catalog resolver asked again whether it
-/// still serves each pending request's subject. Per request: `Some(true)` when
-/// no judged bucket serves it, `Some(false)` when one does, and `None` when a
-/// listing, a resolve or a held bucket leaves that unknown. A bucket the gate
-/// may not judge yet is left out: [`open_buckets_after_completion`] is the
-/// evidence for that case (CompletionCoversEveryBucketOpenAtRequest).
+/// the late-commit fence plannable) judged again on two questions: whether
+/// the catalog resolver still serves each pending request's subject (the
+/// served set), and whether the catalog HEAD, read once for this call, still
+/// names an object one of the request's rewrites superseded or cannot be read
+/// (the HEAD check). Per request: `Some(true)` when no judged bucket blocks it
+/// on either, `Some(false)` when one does, and `None` when a listing, a
+/// resolve or a held bucket leaves that unknown. A bucket the gate may not
+/// judge yet is left out: [`open_buckets_after_completion`] is the evidence
+/// for that case (CompletionCoversEveryBucketOpenAtRequest).
 ///
-/// The listing is fresh, but each bucket is judged by the same
-/// [`ravel_maintain::bucket_erasure_completion`] the pass uses. This checks
-/// the pass's decision against a fresh listing; a bug inside
-/// `bucket_erasure_completion` itself is not visible to it.
+/// The listing is fresh, but each bucket is judged by the same served set and
+/// HEAD check the pass applies, through
+/// [`ravel_maintain::erasure_rewrite::bucket_erasure_completion_with_reach`]
+/// and one fresh cache per call, without the first-sight condition (a fresh
+/// first-sight state would hold every request with a rewrite). This checks
+/// the pass's decision against a fresh listing and a fresh HEAD read; a bug
+/// inside those checks themselves is not visible to it.
 #[allow(clippy::too_many_arguments)]
 async fn served_after_completion(
     store: &dyn ObjectStoreBackend,
@@ -4462,6 +4633,8 @@ async fn served_after_completion(
     let mut known = true;
     let mut served: std::collections::HashSet<String> = std::collections::HashSet::new();
     let now_ns = clock.now_ns();
+    let mut reach =
+        ravel_maintain::SnapshotReachability::new().with_read_gate(compactor.read_gate.clone());
     for shard in 0..scan_shards {
         let Ok(hours) = list_erasure_scan_hours(store, tenant, signal, shard).await else {
             known = false;
@@ -4472,8 +4645,8 @@ async fn served_after_completion(
             if !ravel_maintain::may_judge_completion(store, &bucket, now_ns, compactor) {
                 continue;
             }
-            match ravel_maintain::bucket_erasure_completion(
-                store, clock, compactor, hold, &bucket, pending,
+            match ravel_maintain::erasure_rewrite::bucket_erasure_completion_with_reach(
+                &mut reach, store, clock, compactor, hold, &bucket, pending,
             )
             .await
             {
@@ -7271,7 +7444,7 @@ mod tests {
     #[tokio::test]
     async fn run_erasure_pass_discovers_the_ack_open_hour_the_listing_misses() {
         const ACK_HOUR: u32 = 10_000;
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("acme");
         let tenant = tenant_id.hash();
 
@@ -7368,9 +7541,37 @@ mod tests {
             vec![subject_labels(TEST_SURVIVING_SUBJECT)],
             "the subject is gone from the survivors and the bystander is intact"
         );
+        // Tick 2 is the first pass that lists the rewrite record, and the
+        // tenant has no HEAD: the request waits for a fold (ADR-4747, the fold
+        // race amendment). After one, tick 3 completes it.
+        assert!(
+            store.get(&done_key, GetRange::Full).await.is_err(),
+            "the pass that first lists the rewrite record does not complete the request"
+        );
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, sealed_ns).await;
+        run_erasure_pass(
+            &store,
+            &clock,
+            &compactor,
+            &hold,
+            &tenant,
+            Signal::Metrics,
+            1,
+            &mut memo,
+            &MaintenanceSafetyMetrics::default(),
+        )
+        .await;
+        assert_eq!(
+            rewrite_records_at_hour(&store, &tenant, ACK_HOUR)
+                .await
+                .len(),
+            1,
+            "tick 3 rewrites nothing again"
+        );
         assert!(
             store.get(&done_key, GetRange::Full).await.is_ok(),
-            "every in-scope bucket now carries the request, so it completes exactly once"
+            "every in-scope bucket now carries the request and a fold published a HEAD, so it \
+             completes exactly once"
         );
     }
 
@@ -7681,17 +7882,19 @@ mod tests {
 
     /// Back to zero. A request past its deadline whose bucket the pass can
     /// rewrite (`publish_erasable_bucket`: one sealed L0 input holding the
-    /// subject) gets its `.done` written in the tick and reads 0 in that same
-    /// cycle. A request whose `.done` write fails in one cycle is counted
-    /// there, and once the next cycle writes the `.done` it reads 0 again.
+    /// subject) waits on the cycle that first lists its rewrite record, and,
+    /// after a fold, gets its `.done` written in the next cycle and reads 0 in
+    /// that same cycle. A request whose `.done` write fails in one cycle is
+    /// counted there, and once the next cycle writes the `.done` it reads 0
+    /// again.
     #[tokio::test]
     async fn erasure_deadline_gauges_return_to_zero_once_done_is_written() {
         const T: i64 = TEST_ERASURE_NOW_NS;
         let tenant_id = TenantId::new("acme");
         let tenant = tenant_id.hash();
 
-        // Completed in the same tick.
-        let store = MemoryStore::new();
+        // Completed in the cycle after the fold.
+        let store = Arc::new(MemoryStore::new());
         publish_erasable_bucket(&store, &tenant_id).await;
         let request_id = Uuid::from_u128(0xC1);
         submit_erasure_request(
@@ -7704,18 +7907,38 @@ mod tests {
         )
         .await;
         let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
         erasure_deadline_cycle(
             &store,
             T + D + 1,
             &ravel_maintain::NoLeases,
             &[tenant],
-            &mut MaintainMemo::with_default_interval(),
+            &mut memo,
             &safety,
         )
         .await;
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         let done_key =
             keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (1, D + 1),
+            "the cycle that first lists the rewrite record leaves the request pending"
+        );
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, T + D + 1).await;
+        erasure_deadline_cycle(
+            &store,
+            T + D + 2,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
         assert!(store.get(&done_key, GetRange::Full).await.is_ok());
         assert_eq!(
             (
@@ -7729,7 +7952,7 @@ mod tests {
 
         // Counted in one cycle, complete before the next.
         let faulted = FaultStore::new(
-            MemoryStore::new(),
+            Arc::new(MemoryStore::new()),
             FaultPlan::empty().with_rule(
                 Rule::new(Op::Put, ScriptedFault::Permanent(".done refused".into()))
                     .with_key_contains(".done"),
@@ -7757,6 +7980,23 @@ mod tests {
             &safety,
         )
         .await;
+        crate::erasure_e2e::fold_once(
+            faulted.inner().clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            T + D + 1,
+        )
+        .await;
+        erasure_deadline_cycle(
+            &faulted,
+            T + D + 2,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
         assert_eq!(
             faulted.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Permanent),
             1,
@@ -7767,12 +8007,12 @@ mod tests {
                 safety.erasure_requests_past_deadline(Signal::Metrics),
                 safety.erasure_oldest_pending_age_ns(Signal::Metrics),
             ),
-            (1, D + 1),
+            (1, D + 2),
             "a request whose .done write failed stays pending and is counted"
         );
         erasure_deadline_cycle(
             faulted.inner(),
-            T + D + 2,
+            T + D + 3,
             &ravel_maintain::NoLeases,
             &[tenant],
             &mut memo,
@@ -8413,8 +8653,13 @@ mod tests {
         (healthy_only, covering)
     }
 
-    /// One logs erasure pass over shard 0 at [`TEST_ERASURE_NOW_NS`].
-    async fn logs_erasure_tick(store: &dyn ObjectStoreBackend, tenant: &TenantHash) {
+    /// One logs erasure pass over shard 0 at [`TEST_ERASURE_NOW_NS`], with
+    /// `memo` holding the pass's first sights across ticks.
+    async fn logs_erasure_tick(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        memo: &mut MaintainMemo,
+    ) {
         run_erasure_pass(
             store,
             &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
@@ -8423,10 +8668,16 @@ mod tests {
             tenant,
             Signal::Logs,
             1,
-            &mut MaintainMemo::with_default_interval(),
+            memo,
             &MaintenanceSafetyMetrics::default(),
         )
         .await;
+    }
+
+    /// A catalog fold of the tenant's logs at [`TEST_ERASURE_NOW_NS`], the new
+    /// HEAD version a request with a rewrite waits for.
+    async fn logs_fold(store: Arc<dyn ObjectStoreBackend>, tenant: &TenantHash) {
+        crate::erasure_e2e::fold_once(store, tenant, Signal::Logs, 1, TEST_ERASURE_NOW_NS).await;
     }
 
     fn unwritable_total() -> u64 {
@@ -8468,6 +8719,28 @@ mod tests {
             )
         }
 
+        /// [`Self::install`] at INFO, for the completion lines.
+        fn install_info(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            )
+        }
+
+        /// Captured lines holding every one of `parts`.
+        fn lines_with(&self, parts: &[&str]) -> Vec<String> {
+            let bytes = self.0.lock().expect("log buffer lock").clone();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|l| parts.iter().all(|p| l.contains(p)))
+                .map(str::to_string)
+                .collect()
+        }
+
         /// Captured warn lines saying an erasure rewrite is blocked, naming
         /// `key` escaped (in quotes).
         fn blocked_warnings_naming(&self, key: &str) -> Vec<String> {
@@ -8484,11 +8757,106 @@ mod tests {
         }
     }
 
+    const HELD_LINE: &str = "erasure completion held for a newer catalog HEAD";
+    const SERVED_LINE: &str = "the catalog resolver still serves the subject";
+    const HEAD_LINE: &str = "the catalog HEAD still names an object";
+
+    /// G. Each pending request's completion line says what holds it. A
+    /// request held only on the first-sight condition (no HEAD yet) gets the
+    /// held line naming its id and hour, and neither the served-set nor the
+    /// HEAD line; one whose superseded input HEAD names (a fold before the
+    /// rewrite) gets the HEAD line naming its refold hour, and neither of the
+    /// others.
+    ///
+    /// Against the pass before this line split, the held request gets the
+    /// served-set line and no held line.
+    #[tokio::test]
+    async fn completion_lines_name_what_holds_each_request() {
+        let log = CapturedLog::default();
+        let _subscriber = log.install_info();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let pass = |store: Arc<MemoryStore>| async move {
+            run_erasure_pass(
+                &store,
+                &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
+                &CompactorConfig::default(),
+                &ravel_maintain::NoLeases,
+                &TenantId::new("acme").hash(),
+                Signal::Metrics,
+                1,
+                &mut MaintainMemo::with_default_interval(),
+                &MaintenanceSafetyMetrics::default(),
+            )
+            .await;
+        };
+
+        // Held: the tenant has no HEAD.
+        let held_store = Arc::new(MemoryStore::new());
+        publish_erasable_bucket(&held_store, &tenant_id).await;
+        let held = Uuid::from_u128(0x4747_0001).to_string();
+        submit_erasure_request(
+            &held_store,
+            &tenant,
+            Signal::Metrics,
+            Uuid::from_u128(0x4747_0001),
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        pass(held_store.clone()).await;
+
+        // Blocked by HEAD: a fold names the input before the rewrite.
+        let head_store = Arc::new(MemoryStore::new());
+        publish_erasable_bucket(&head_store, &tenant_id).await;
+        let by_head = Uuid::from_u128(0x4747_0002).to_string();
+        submit_erasure_request(
+            &head_store,
+            &tenant,
+            Signal::Metrics,
+            Uuid::from_u128(0x4747_0002),
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        crate::erasure_e2e::fold_once(
+            head_store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        pass(head_store.clone()).await;
+
+        let held_lines = log.lines_with(&[HELD_LINE, &held]);
+        assert_eq!(held_lines.len(), 1, "one held line: {held_lines:?}");
+        assert!(
+            held_lines[0].contains("hours={0}"),
+            "the held line names hour 0: {}",
+            held_lines[0]
+        );
+        assert!(log.lines_with(&[SERVED_LINE, &held]).is_empty());
+        assert!(log.lines_with(&[HEAD_LINE, &held]).is_empty());
+
+        let head_lines = log.lines_with(&[HEAD_LINE, &by_head]);
+        assert_eq!(head_lines.len(), 1, "one HEAD line: {head_lines:?}");
+        assert!(
+            head_lines[0].contains("refold_hours={0}"),
+            "the HEAD line names refold hour 0: {}",
+            head_lines[0]
+        );
+        assert!(log.lines_with(&[HELD_LINE, &by_head]).is_empty());
+        assert!(log.lines_with(&[SERVED_LINE, &by_head]).is_empty());
+    }
+
     /// Issue #2580: one log object the writer refuses, in a bucket with no
-    /// compaction record, blocks only its own bucket. After one tick the
-    /// request whose window covers only the healthy bucket is complete, the
-    /// request with no window (which covers the unwritable object) is not, the
-    /// counter moved by exactly 1, and exactly one warn line names the key.
+    /// compaction record, blocks only its own bucket. After one tick, a fold
+    /// and a second tick, the request whose window covers only the healthy
+    /// bucket is complete, the request with no window (which covers the
+    /// unwritable object) is not, the counter moved by exactly 1, and exactly
+    /// one warn line names the key. The fold is the new HEAD version the
+    /// healthy bucket's rewrite waits for (ADR-4747, the fold race amendment).
     ///
     /// Against the pre-change code the unwritable bucket's rewrite fails with
     /// the writer's `Corrupted`, `erasure_rewrite_pass`'s `Err` arm sets
@@ -8500,14 +8868,21 @@ mod tests {
         let _serial = UNWRITABLE_SERIAL.lock().await;
         let log = CapturedLog::default();
         let _subscriber = log.install();
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let tenant = TenantId::new("acme").hash();
         let unwritable_key = seed_two_log_buckets(&store, &tenant, 0x2580_0000, false).await;
         let (healthy_only, covering) =
             submit_healthy_and_covering_requests(&store, &tenant, 0x2580_0010).await;
         let before = unwritable_total();
+        let mut memo = MaintainMemo::with_default_interval();
 
-        logs_erasure_tick(&store, &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut memo).await;
+        assert!(
+            store.get(&healthy_only, GetRange::Full).await.is_err(),
+            "the tick that first lists the healthy bucket's rewrite record does not complete it"
+        );
+        logs_fold(store.clone(), &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut memo).await;
 
         assert!(
             store.get(&healthy_only, GetRange::Full).await.is_ok(),
@@ -8531,9 +8906,9 @@ mod tests {
         );
     }
 
-    /// The counter counts objects, not occurrences: a second tick meets the
-    /// same unwritable object again, still leaves the covering request
-    /// pending, and neither counts nor warns again.
+    /// The counter counts objects, not occurrences: a second tick, after a
+    /// fold, meets the same unwritable object again, still leaves the
+    /// covering request pending, and neither counts nor warns again.
     ///
     /// With the early `return` on `seen.keys.insert` in
     /// `note_erasure_unwritable_object` removed, the counter reads 2 and two
@@ -8543,18 +8918,20 @@ mod tests {
         let _serial = UNWRITABLE_SERIAL.lock().await;
         let log = CapturedLog::default();
         let _subscriber = log.install();
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let tenant = TenantId::new("acme").hash();
         let unwritable_key = seed_two_log_buckets(&store, &tenant, 0x2580_0100, false).await;
         let (healthy_only, covering) =
             submit_healthy_and_covering_requests(&store, &tenant, 0x2580_0110).await;
         let before = unwritable_total();
+        let mut memo = MaintainMemo::with_default_interval();
 
-        logs_erasure_tick(&store, &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut memo).await;
         assert_eq!(unwritable_total() - before, 1);
         assert_eq!(log.blocked_warnings_naming(&unwritable_key).len(), 1);
 
-        logs_erasure_tick(&store, &tenant).await;
+        logs_fold(store.clone(), &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut memo).await;
         assert_eq!(
             unwritable_total() - before,
             1,
@@ -8603,7 +8980,7 @@ mod tests {
         );
         let before = unwritable_total();
 
-        logs_erasure_tick(&store, &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut MaintainMemo::with_default_interval()).await;
 
         assert!(
             store.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient) > 0,
@@ -8691,7 +9068,7 @@ mod tests {
         .await;
         let before = unwritable_total();
 
-        logs_erasure_tick(&store, &tenant).await;
+        logs_erasure_tick(&store, &tenant, &mut MaintainMemo::with_default_interval()).await;
 
         assert_eq!(
             unwritable_total() - before,
@@ -8876,9 +9253,11 @@ mod tests {
     /// submit a `.dreq` naming the subject, and run a tick. The tick must
     /// publish a `RewriteRecord` that names the request, drops exactly the
     /// subject's one sample, and leaves the bystander's series intact in the
-    /// output part -- and must write the request's `.done` in the same tick,
-    /// because every bucket in the request's scope now carries a rewrite
-    /// naming it. The `.dreq` must still be there: the protection horizon has
+    /// output part. That tick first lists the rewrite record, so it writes no
+    /// `.done` (ADR-4747, the fold race amendment); after a fold, the next
+    /// tick must write the request's `.done`, because every bucket in the
+    /// request's scope now carries a rewrite naming it and HEAD has a new
+    /// version. The `.dreq` must still be there: the protection horizon has
     /// not elapsed. Advance the injected clock past that horizon, tick again,
     /// and the `.dreq` must be gone while the (permanent, PII-free) `.done`
     /// survives.
@@ -8891,7 +9270,7 @@ mod tests {
     /// final assertion instead.
     #[tokio::test]
     async fn run_tick_rewrites_for_an_erasure_request_then_sweeps_its_dreq() {
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("acme");
         let tenant = tenant_id.hash();
         publish_erasable_bucket(&store, &tenant_id).await;
@@ -8932,7 +9311,7 @@ mod tests {
         let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
         let worker = solo_worker();
 
-        // Tick 1: the rewrite runs and the request completes.
+        // Tick 1: the rewrite runs; the request waits for a newer HEAD.
         run_tick_with_clock(
             &clock,
             &store,
@@ -8972,10 +9351,38 @@ mod tests {
             vec![subject_labels(TEST_SURVIVING_SUBJECT)],
             "the bystander series survives the rewrite intact and the subject is gone"
         );
+        assert!(
+            store.get(&done_key, GetRange::Full).await.is_err(),
+            "the tick that first lists the rewrite record writes no .done"
+        );
 
+        // A fold, then the next tick at the same clock completes the request.
+        crate::erasure_e2e::fold_once(
+            store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        run_tick_with_clock(
+            &clock,
+            &store,
+            &tenant,
+            &compactor,
+            &retention,
+            1,
+            &mut memo,
+            &safety,
+            &ownership,
+            &worker,
+            &worker.solo_live_set(),
+        )
+        .await;
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(
             store.get(&done_key, GetRange::Full).await.is_ok(),
-            "every bucket in scope carries the request, so the tick writes .done"
+            "every bucket in scope carries the request and HEAD moved, so the tick writes .done"
         );
         assert!(
             store.get(&dreq_key, GetRange::Full).await.is_ok(),
@@ -9013,18 +9420,19 @@ mod tests {
     /// A `.dreq` the erasure-request sweep holds past its horizon reaches the
     /// tick's safety snapshot, exactly once, under the signal it belongs to.
     ///
-    /// Tick 1 rewrites the bucket and writes `.done`. A legal hold over the
-    /// shard's L0 data prefix then covers the input the rewrite superseded, but
-    /// not `del/`, so the `.dreq` itself is not protected: past the horizon it
-    /// is a candidate, and rule 6's observing pass holds it because a held
-    /// chain group names the request.
+    /// Tick 1 rewrites the bucket; after a fold, the next tick writes `.done`
+    /// (the first-sight condition of ADR-4747 holds it on tick 1). A legal
+    /// hold over the shard's L0 data prefix then covers the input the rewrite
+    /// superseded, but not `del/`, so the `.dreq` itself is not protected:
+    /// past the horizon it is a candidate, and rule 6's observing pass holds
+    /// it because a held chain group names the request.
     ///
     /// Watch it fail: delete the `safety.record_erasure_sweep(signal, &outcome)`
     /// call in `run_erasure_pass`. The `.dreq` is still held, and the metrics
     /// count reads 0 instead of 1.
     #[tokio::test]
     async fn a_tick_counts_a_dreq_the_erasure_request_sweep_holds() {
-        let store = MemoryStore::new();
+        let store = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("acme");
         let tenant = tenant_id.hash();
         publish_erasable_bucket(&store, &tenant_id).await;
@@ -9065,8 +9473,34 @@ mod tests {
         )
         .await;
         assert!(
+            store.get(&done_key, GetRange::Full).await.is_err(),
+            "tick 1 first lists the rewrite record and holds the request"
+        );
+        crate::erasure_e2e::fold_once(
+            store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        run_tick_with_clock(
+            &clock,
+            &store,
+            &tenant,
+            &compactor,
+            &retention,
+            1,
+            &mut memo,
+            &safety,
+            &ownership,
+            &worker,
+            &worker.solo_live_set(),
+        )
+        .await;
+        assert!(
             store.get(&done_key, GetRange::Full).await.is_ok(),
-            "tick 1 completes the request"
+            "the tick after the fold completes the request"
         );
 
         let l0_prefix = &shard_hold_scopes(&tenant, Signal::Metrics, 0).expect("scopes")[0];
@@ -9188,7 +9622,7 @@ mod tests {
     /// is `AlreadyApplied` by then).
     #[tokio::test]
     async fn a_failed_done_write_keeps_the_dreq_and_completes_on_a_later_tick() {
-        let inner = MemoryStore::new();
+        let inner = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("acme");
         let tenant = tenant_id.hash();
         publish_erasable_bucket(&inner, &tenant_id).await;
@@ -9217,7 +9651,7 @@ mod tests {
             .with_key_contains(".done")
             .with_occurrence(ravel_object_store::fault::Occurrence::Nth(1)),
         );
-        let store = FaultStore::new(inner, plan);
+        let store = FaultStore::new(inner.clone(), plan);
 
         let compactor = CompactorConfig::default();
         let retention = RetentionConfig::default();
@@ -9226,9 +9660,41 @@ mod tests {
         let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
         let worker = solo_worker();
 
-        // Tick 1 under the fault, already past the horizon: the rewrite lands,
-        // the `.done` write fails, and the `.dreq` must survive regardless.
+        // Tick 0, already past the horizon: the rewrite lands, and the tick
+        // that first lists its record attempts no `.done` (ADR-4747, the fold
+        // race amendment). A fold then publishes the HEAD version the next
+        // tick completes on.
         clock.set(TEST_ERASURE_NOW_NS + compactor.protection_horizon_ns + 1);
+        run_tick_with_clock(
+            &clock,
+            &store,
+            &tenant,
+            &compactor,
+            &retention,
+            1,
+            &mut memo,
+            &safety,
+            &ownership,
+            &worker,
+            &worker.solo_live_set(),
+        )
+        .await;
+        assert_eq!(
+            store.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Transient),
+            0,
+            "tick 0 attempts no .done write"
+        );
+        crate::erasure_e2e::fold_once(
+            inner.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS + compactor.protection_horizon_ns + 1,
+        )
+        .await;
+
+        // Tick 1 under the fault: the `.done` write fails, and the `.dreq`
+        // must survive regardless.
         run_tick_with_clock(
             &clock,
             &store,
