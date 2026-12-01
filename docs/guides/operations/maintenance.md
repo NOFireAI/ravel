@@ -37,11 +37,16 @@ registry records maintain processes divide the work through, and refuses to
 start without it; see
 [the maintain key file](deployment.md#the-maintain-key-file).
 
-`--maintain-tenant <name>`, repeatable, names a tenant that this process
-maintains in addition to every tenant named by `--tenant-token` or
-`--tenant-token-file`. A deployment that authenticates through OIDC or mTLS
-requires it. Those tenants are known only after a request arrives, and
-maintenance has no other way to learn about them.
+`--maintain-tenant <name>`, repeatable, restricts the loop. With neither it
+nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
+tenant that storage holds data for, so a deployment that authenticates
+through OIDC or mTLS needs no flag. Once any of them names a tenant, a tenant
+with no durable config record is maintained only if one of them names it, and
+a tenant that carries a config record is maintained whatever the flags say
+(ADR-0048 decision 3, ADR-0066 decision 6). A tenant the restriction leaves
+out gets no maintenance, erasure included; `ravel_maintain_tenants_maintained`
+then reads below `ravel_maintain_tenants_discovered` and
+`RavelMaintainTenantsUnmaintained` fires.
 
 These flags size how much work one tick does, where the two-level log merge
 writes its level-1 runs, and how quickly a stuck unit is visible:
