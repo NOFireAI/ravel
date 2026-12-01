@@ -527,11 +527,203 @@ reports the tension ("Contradictions found").
 
 ### (c) No silent approximation
 
+**Rule.** Raw is the default. A statement, an hour or a day is answered
+from a rollup only when every step of decision (b) proves it exact;
+anything not proven reads raw, and a rollup that is absent, stale,
+undecodable, of an unknown version or failing its checksum subtracts its
+own coverage and is read raw, never as an error. There is no code path in
+this design that returns a value the raw path would not return, so there
+is nothing to opt into: the reader is on wherever a rollup exists. Which
+tenants get rollups built is owner question 3.
+
+**What the statement says.** Each statement's `data.stats` says which tier
+answered, per phase:
+
+- A new phase, `rollup`, beside resolve, plan, probe, scan, keyIndex and
+  fetch (`QueryPhase`, `crates/ravel-query/src/phase_accounting.rs` near
+  57 to 90), carrying the requests, wire bytes and cache-served bytes of
+  the manifest and rollup-part reads. The raw hours' reads stay in the
+  phases that issue them today, so the two tiers' costs are never pooled.
+- A `rollup` block: hours answered from rollups, hours read raw split by
+  cause (edge, stale day, witness, mixed kinds), days found stale, and,
+  when the whole statement read raw, the one refusal cause (shape, RAW
+  ONLY row, `min_commit_token`, pending erasure, no manifest).
+
+A process flag turns the reader off for a differential comparison and
+for an operator who wants raw reads; it changes no answer, only cost.
+
+**Options weighed.** A per-request opt-in was rejected because the tier
+returns the raw answer bit for bit (decision (b) and the test plan), so an
+opt-in would only hide the saving; ADR-3694 decision 8 asks for an opt-in
+for a lossy resolution, which this ADR does not propose. Reporting the
+tier in a response header only was rejected: the per-phase split is where
+every other read cost is reported, and the MetricsBench read-back reads
+`data.stats` (ADR-3694 decision 5).
+
+**Owner question.** None.
+
 ### (d) Build, supersession and sweep
+
+**Rule.**
+
+1. **Who builds.** The fold process, after it publishes a HEAD, builds
+   rollups for settled days that lack a current one, under a per-fold
+   budget of decoded bytes and days, and names them in its next HEAD
+   edition after recomputing each day's coverage from that edition's
+   snapshot. A day whose coverage changed in between is not named; its
+   parts stay unnamed and are swept. A build failure drops that day for
+   that fold and never fails the fold, the ADR-0913 section 7 rule (near
+   685 to 737). A runaway build pauses the builder for the tenant and is
+   reported; the fold's own work never waits on it.
+2. **From which parts.** From every source entry in the day's coverage,
+   whatever its level: L0, L1, a late L0 record beside a compaction record
+   (ADR-4561 R6) or a rewrite part. Exactness comes from coverage equality,
+   not from the level. To avoid building twice, a day is settled only when
+   (i) every ingest hour that can hold a sample of the day is sealed
+   (decision (f)), (ii) every sealed bucket holding a source entry has its
+   compaction record, apart from late records, and (iii) no pending
+   erasure request may overlap the day (decision (e)).
+3. **Keys.** `.rday` and `.rroot` keys carry the first 16 hex digits of
+   the blake3 of the object's bytes, as `.cstat` and `.kidx` keys do
+   (`docs/catalog-and-mvcc.md` near 27 to 31). The build is deterministic
+   (series sorted by id, fixed field order, fixed compression settings), so
+   two builders of one coverage write the same bytes to the same key, and a
+   create-if-absent `AlreadyExists` is success.
+4. **Supersession.** A fold whose snapshot changes a day's coverage drops
+   that day from the manifest in the same HEAD CAS. Old `.rday` and
+   `.rroot` objects become unnamed; nothing is rewritten in place.
+5. **Sweep.** `sweep_unreferenced_catalog_objects` already lists `idx/`.
+   Its reference set is extended to decode the HEAD-named manifest and add
+   every named `.rday` key, ADR-0913 section 2c's decode-the-root choice
+   (near 283 to 312), and it fails closed, deleting nothing, when the
+   manifest is named and cannot be read, as it does for an undecodable HEAD
+   (`sweep.rs` near 4200 to 4202). That sweep change lands before any fold
+   names a rollup ("Format rule answers").
+
+**Options weighed.** Compaction was rejected as the builder: it works on
+one bucket `(shard, ingest hour)` at a time (`keys.rs` near 517 to 562),
+and a day needs up to 27 ingest hours of every shard. A separate
+maintenance pass was rejected for now: it recreates ADR-0849 section 1a's
+carrier problem (objects no HEAD names, made by one stage for another to
+adopt) and needs its own discovery LIST; the fold already holds the
+snapshot the coverage is computed from and is the only stage that
+publishes HEAD. Its cost is real: on the baseline the fold already took
+57.5 min, and a first build decodes every sample of every settled day once
+(1,724,541,945 points for the 30 days, measured on ingest). Building from
+L1 only was rejected because a late record (ADR-4561) stays L0 for good
+beside its bucket's compaction record, so an L1-only build of such a day
+would never match its coverage.
+
+**Owner question.** Question 2 (whether ADR-0593's L2 lands first). L2
+rewrites L1 parts into cross-hour parts, which changes every content hash
+it touches and so makes every rollup over those hours stale until rebuilt.
 
 ### (e) Erasure and legal hold
 
+A rollup row holds sample values verbatim (the min and max folds, the
+first, last and second-last samples) and sums from which a value can be
+recovered (the reset correction). It is derived data that can give back an
+erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
+5433209737: "A rollup derived from erased raw data is a deletion leak".
+
+**Rule.**
+
+1. **Query side.** While a `.dreq` request is pending for the tenant and
+   signal, every statement reads raw (decision (b), step 3). Query
+   exclusion is therefore the raw path's, unchanged.
+2. **Build side.** The builder does not build a day that a pending
+   request's window may overlap, using the overlap test the
+   erasure-request sweep uses (`bucket_may_overlap`, ADR-4561 R9, near 115
+   to 121); a request with no window overlaps every day.
+3. **Invalidation.** An erasure rewrite supersedes the inputs it rewrote,
+   and its rewrite part has a new content hash. The refold ADR-4747
+   decision (a) asks for replaces those entries in the snapshot, so every
+   day whose coverage holds a superseded entry no longer matches, and the
+   fold drops it from the manifest in that same CAS (decision (d), rule 4).
+   The day is rebuilt later from the rewritten entries, which hold no
+   erased value, once rule 2 allows.
+4. **Completion.** ADR-4747's rule is that a request completes only when
+   the HEAD the check read names no snapshot entry its rewrites superseded
+   (ADR-4747 decision (a), rule 1). This ADR adds: and the manifest that
+   HEAD names lists no rollup day whose coverage holds a superseded entry's
+   content hash. The check reads HEAD once per pass already; it adds one
+   GET of the manifest per tenant and signal per pass when HEAD names one,
+   and withholds `.done` when that GET fails, as for HEAD. Rule 3 makes the
+   added check pass whenever the entry check passes; it exists so that a
+   fold defect cannot let `.done` stand while a named rollup still holds
+   an erased value.
+5. **Physical stage.** A dropped `.rday` or `.rroot` is unnamed, and the
+   catalog sweep deletes it once it is older than `protection_horizon`,
+   the path ADR-4747 decision (e) gives stale `.cstat` and `.kidx` objects.
+   `.done` does not wait for that delete (ADR-4747 decision (a), rule 2). A
+   rollup part built but never named is swept the same way.
+6. **Legal hold.** A hold on catalog keys pauses the catalog sweep's
+   deletes (ADR-4747 decision (c)), so stale rollups under it stay, are
+   counted in that decision's held count, and are never served (unnamed,
+   and their coverage no longer matches). It does not defer `.done`. A hold
+   on a bucket's data keys defers the rewrite, so the request stays
+   pending and the tier reads raw for the tenant and signal until it
+   completes.
+
+**Options weighed.** Refusing every rollup build while any request is
+pending was rejected: a request can stay pending for days (the 72 h
+`erasure_rewrite_deadline`, `docs/consistency-model.md` near 902), and an
+unrelated day has no reason to wait. Rewriting the affected rollup in place
+was rejected: objects are immutable, and a rebuild from rewritten entries
+is the same work. Leaving the completion check unchanged and relying on
+rule 3 alone was rejected because a `.done` is a compliance claim, and
+ADR-4747 decision (a) already reads HEAD for the same reason.
+
+**Owner question.** None; this follows ADR-4747 (Accepted 2026-12-01).
+
 ### (f) Retention and late data
+
+**Rule.**
+
+1. **Retention.** A tombstone retires one ingest-hour bucket, and the
+   resolver excludes it whole (ADR-0019 decisions 1 and 3, near 40 to 60);
+   a retired hour on a part (`retired_hours`) does the same for its
+   entries. A rollup is per event day, so the two units differ. The
+   coverage rule settles it: once a bucket holding a source entry of day
+   `D` is excluded, `D`'s coverage no longer matches, the tier reads `D`
+   raw, and the next fold drops `D` from the manifest in the CAS that
+   stops naming the bucket's entries. A day any of whose source buckets is
+   retired is not rebuilt: it is at the end of its retention, and the raw
+   path serves its remaining samples. The retired samples leave the rollup
+   tier within one fold of the tombstone plus `protection_horizon` plus one
+   catalog sweep (derived from rules (d) 4 and 5), the same bound as a
+   stale `.cstat`.
+2. **Late data.** A late commit record whose event span overlaps a day
+   that has a rollup adds an entry to `D`'s coverage once a snapshot
+   includes it, so `D` reads raw from then on and the next fold drops it.
+   The builder rebuilds `D` with the late record as a source once `D` is
+   settled again. A late record that no snapshot includes yet is read by
+   neither path; the coverage rule makes the rollup and raw agree on what
+   they see.
+3. **When a day is buildable.** At `end(D) + max_ingest_lag`, rounded up to
+   the end of that ingest hour, plus the seal margin (1 h 20 min at the
+   defaults, Context), plus the next fold. At the 2 h default that is about
+   `end(D) + 4 h 20 min` (derived: the hour holding `end(D) + 2 h` ends at
+   most 3 h after `end(D)`, plus 1 h 20 min). Compaction under ADR-4561
+   plans a bucket at `end(H) + 65 min + 60 s` at the earliest (R1 and R3,
+   near 64 to 82), inside that. On the bench's 45 d lag the rule gives
+   `end(D) + 45 d` and more, so no day of a 30-day run would ever be
+   built; an operator override lets a backfilled tenant build a day once
+   its source buckets are sealed and compacted. The override changes when
+   a day is built, never what is served, because coverage is checked on
+   every read.
+4. **A stale rollup at read time.** The day reads raw, per decision (b)
+   step 6. No partial use of a stale day.
+
+**Options weighed.** Binding retention to the rollup itself (an event-day
+tombstone) was rejected: ADR-0019's tombstone is per ingest hour and
+durable, and a second retention unit would let the rollup tier keep data
+the raw tier has dropped, or the reverse. Rebuilding a partly retired day
+was rejected as churn with no reader. Waiting for the late-commit fence's
+own cutoff alone was rejected: it bounds compaction's inputs, not when a
+day's set of ingest hours is closed, which `max_ingest_lag` decides.
+
+**Owner question.** None.
 
 ### (g) Cost, as predictions
 
