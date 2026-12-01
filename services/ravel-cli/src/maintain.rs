@@ -1166,8 +1166,10 @@ async fn shard_hours(
 /// part-index windows ([`MaintainError::is_part_index_refusal`]) prints
 /// `outcome=PartIndexRefused` with the refusal and its text, and counts under
 /// `geometry_unsupported`. Both count as succeeded, and neither makes the run
-/// exit non-zero: the same build refuses the bucket again, so a held bucket
-/// leaves the exit code to the buckets that failed.
+/// exit non-zero. The same build refuses a reader-bound bucket again, so a
+/// non-zero exit for it would fail every rerun with nothing to fix; a
+/// part-index refusal seen under a non-default `--range-records` can compact
+/// on a rerun at the default.
 ///
 /// Every bucket asks for its claim before its
 /// merge, one independent claim per bucket, all under `claims`'s one process id

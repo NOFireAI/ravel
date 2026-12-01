@@ -332,7 +332,13 @@
 #                                       stamped skipped; zb (control), zc
 #                                       (extra hour), zd (l1), ze (erasure):
 #                                       each arm alone, with figures out of
-#                                       its bands; zb2: a 6% excess inside
+#                                       its bands; zd2: zd with one bucket
+#                                       held over a reader bound, stamped,
+#                                       then stage1-l1-compact fails (70);
+#                                       zd3: zd with no held_reader_bound
+#                                       line (70), and the stage1-compact
+#                                       op alone on such a text (3);
+#                                       zb2: a 6% excess inside
 #                                       the spread is not slower; zc2: the
 #                                       leaf bytes over every object a tail
 #                                       part covers; zf1: a control image
@@ -858,7 +864,9 @@ JSON
             ;;
           # maintain compact-tenant (services/ravel-cli/src/maintain.rs):
           # the header, 2 hours compacted on shard 0 and 2 parts written;
-          # exit STUB_COMPACT_EXIT.
+          # exit STUB_COMPACT_EXIT. STUB_COMPACT_HELD=1 adds one bucket held
+          # over a reader bound and prints held_reader_bound: 1; =absent
+          # prints no held_reader_bound line.
           *" compact-tenant "*)
             [ "${STUB_COMPACT_EXIT:-0}" -eq 0 ] || exit "${STUB_COMPACT_EXIT}"
             echo 'store: s3'                                      # maintain.rs:1134 (store.rs:90-96)
@@ -877,7 +885,14 @@ JSON
             echo 'claims: on process_id=stub min_input_bytes=67108864 lease_ms=300000' # maintain.rs:171-176, 1169
             echo 'shard=0 hour=490000 outcome=Compacted parts=1 publish=Published' # maintain.rs:1463-1466
             echo 'shard=0 hour=490001 outcome=Compacted parts=1 publish=Published' # maintain.rs:1463-1466
-            printf 'compacted: 2\nalready: 0\nrewrite_present: 0\nnot_sealed: 0\nbelow_min: 0\ntombstoned: 0\nclaim_skipped: 0\nclaim_cancelled: 0\nheld_out_of_window: 0\ngeometry_unsupported: 0\nheld_reader_bound: 0\n' # maintain.rs:1232-1241
+            [ "${STUB_COMPACT_HELD:-}" != 1 ] ||
+              echo 'shard=1 hour=490000 outcome=HeldReaderBound series_id=7 quantity="runs" count=4473925 bound=4473924'
+            printf 'compacted: 2\nalready: 0\nrewrite_present: 0\nnot_sealed: 0\nbelow_min: 0\ntombstoned: 0\nclaim_skipped: 0\nclaim_cancelled: 0\nheld_out_of_window: 0\ngeometry_unsupported: 0\n' # maintain.rs:1232-1241
+            case "${STUB_COMPACT_HELD:-}" in
+              1) echo 'held_reader_bound: 1' ;;
+              absent) ;;
+              *) echo 'held_reader_bound: 0' ;;
+            esac
             printf 'parts (wrote): 2\nwall_time_ms: 40\n'        # maintain.rs:1242-1243
             printf 'failed: 0\nbucket_concurrency: 4\n'           # maintain.rs:1258-1259
             : >"${STUB_STATE}.compacted"
@@ -3935,6 +3950,19 @@ MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_RUN_FIGURES="${TMP}/run-l1.json" run_stage1 z
 expect_rc zd 0
 check "zd: the l1 steps alone, after stage1-holders, with compact-tenant waiting for the seal" 'j("stamps.json")["steps_completed"][-4:] == ["stage1-holders","stage1-l1-compact","stage1-l1-fold","stage1-l1"] and j("stamps.json")["stage1"]["arms"] == {"control": False, "extra_hour": False, "l1": True, "erasure": False}'
 expect_log "zd: the wait before compact-tenant goes through the sleep" "stubsleep "
+# zd2: zd with one bucket held over a reader bound: the stamp records the
+# hold, then the step fails, since the run compacted fewer buckets than
+# planned.
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_COMPACT_HELD=1 STUB_RUN_FIGURES="${TMP}/run-l1.json" run_stage1 zd2 ci
+expect_rc zd2 70
+expect_err "zd2: the held bucket fails the step" "step stage1-l1-compact failed: compact-tenant held 1 bucket(s) (held_reader_bound: 1): the run compacted fewer buckets than planned"
+check "zd2: stage1-l1-compact named, the hold and the compacted count stamped, no fold after it" 'j("stamps.json")["failed_step"] == "stage1-l1-compact" and j("stamps.json")["stage1"]["l1_compact"]["held_reader_bound"] == 1 and j("stamps.json")["stage1"]["l1_compact"]["compacted"] == 2 and "stage1-l1-fold" not in j("stamps.json")["steps_completed"]'
+# zd3: zd on an image whose compact-tenant prints no held_reader_bound line:
+# the parser exits 3 naming the line and the run exits 70.
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 STUB_COMPACT_HELD=absent STUB_RUN_FIGURES="${TMP}/run-l1.json" run_stage1 zd3 ci
+expect_rc zd3 70
+expect_err "zd3: the missing counter fails the step" "step stage1-l1-compact failed: stage1-l1-compact.txt carries 0 'held_reader_bound:' lines, want 1 whole number"
+check "zd3: the stamp is the parser's line" 'j("stamps.json")["stage1"]["l1_compact"] == "failed: stage1-l1-compact.txt carries 0 '"'"'held_reader_bound:'"'"' lines, want 1 whole number"'
 # ze: an erasure-pending pass the label index pruned, with one record
 # carrying no prune figure, a reference pass pruning fewer segments than the
 # routed pass, and a post-erasure snapshot whose rewritten parts still
@@ -5948,6 +5976,21 @@ rc=0
 expect_rc "erasure corpus: the rewrite exits 0" 0
 OUT="${EC}"
 check "erasure corpus: a bare group_left or group_right leaves the next call's selectors rewritten; a listed one copies its list" '{e["id"]: e["promql"] for e in j("out.json")["entries"]} == {"bare": "a{instance!=\"metricsbench-instance-0\"} * on (job) group_left max(b{instance!=\"metricsbench-instance-0\"})", "listed": "a{instance!=\"metricsbench-instance-0\"} * on (job) group_left (v) max(b{instance!=\"metricsbench-instance-0\"})", "right": "a{instance!=\"metricsbench-instance-0\"} * ignoring (x) group_right sum by (job) (rate(b{instance!=\"metricsbench-instance-0\"}[5m]))"}'
+
+# stage1-compact on its own: a compact-tenant text with no held_reader_bound
+# line exits 3 naming the line; the run turns that into exit 70 (zd3).
+SC="${TMP}/stage1-compact-absent"
+mkdir -p "${SC}"
+cp "${TMP}/erasure-corpus/mbpylib.py" "${SC}/mbpylib.py"
+printf 'compacted: 2\nalready: 0\nrewrite_present: 0\nnot_sealed: 0\nbelow_min: 0\ntombstoned: 0\nclaim_skipped: 0\nclaim_cancelled: 0\nheld_out_of_window: 0\ngeometry_unsupported: 0\nparts (wrote): 2\nwall_time_ms: 40\nfailed: 0\n' >"${SC}/stage1-l1-compact.txt"
+rc=0
+(cd "${SC}" && python3 -I -c 'import sys; sys.path.insert(0, "."); import mbpylib' stage1-compact stage1-l1-compact.txt 5 cmd >stdout.txt 2>&1) || rc=$?
+expect_rc "stage1-compact absent: the op" 3
+if [ "$(cat "${SC}/stdout.txt")" = "stage1-l1-compact.txt carries 0 'held_reader_bound:' lines, want 1 whole number" ]; then
+  pass "stage1-compact absent: the missing held_reader_bound line named"
+else
+  fail "stage1-compact absent: stdout $(cat "${SC}/stdout.txt")"
+fi
 
 # stage1-erasure-corpus with entries pinned to the subject: an entry every
 # selector of which carries instance="metricsbench-instance-0" is marked
