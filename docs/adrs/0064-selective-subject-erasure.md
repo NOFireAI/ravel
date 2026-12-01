@@ -1225,8 +1225,8 @@ must be present and readable, and its version must differ from the
 version first seen after the record heading each gated chain was listed;
 an absent HEAD is a first sight and never completes a request (ADR-4747
 decision (a), rule 1, and its fold race amendment, decision items 1 to
-3). The pass asks for the refold of the hours it blocks on. With
-no refold route, `.done` is withheld and the request is counted. Two cases
+3). The pass asks for the refold of the hours it blocks on. With no
+refold route, `.done` is withheld and the request is counted. Two cases
 read no HEAD, as ADR-4747 states: a request with no gated chain, none of
 whose rewrites' objects is left to name, completes as before (fold race
 amendment, decision item 5), and a tombstoned bucket blocks no request
@@ -1253,8 +1253,7 @@ run in the process that owns shard 0 of the pair, so the hand-off stays in
 one process (ADR-4747 decision (a), "The refold request reaches the
 process that folds"). On main only the sweeps send hours to that queue
 (`run_tick_with_refold`, `services/ravel-server/src/maintain.rs` near
-3082); the completion
-pass's sending comes with task W2.
+3082); the completion pass's sending comes with task W2.
 
 **The completion resolver amendment, F3.** The pass also checks that the
 HEAD it read names no stale catalog object: no snapshot entry for an
@@ -1294,7 +1293,8 @@ it (#1129).
 recommended catalog lock scope is `catalog/<signal>/HEAD` alone, with the
 retain-until `R` on HEAD, and on commit records, inside the erasure
 deadline. Each locked HEAD version keeps its `.kidx` slice bounds until
-`R` (the HEAD slice-bound amendment above). A lock with `R` past the
+the later of `R` and `E_v` after the fold that replaced it (the HEAD
+slice-bound amendment above). A lock with `R` past the
 deadline stays a modifier the operator budgets, with the bound its
 posture states, not an unsupported configuration (ADR-4747 decision (b),
 owner question 2).
