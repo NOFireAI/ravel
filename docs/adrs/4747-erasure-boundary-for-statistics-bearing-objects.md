@@ -540,32 +540,53 @@ catalog keys does not pause the rewrite, the refold or `.done`, because
 under decision (a) none of them deletes a catalog object, and a stale
 object that HEAD no longer names is not resolved by any new snapshot. The
 catalog sweep counts the unnamed objects it kept because of a hold, per
-tenant and signal, as an operator metric; the count is a per-run figure in
-`CatalogSweepOutcome` (`crates/ravel-maintain/src/sweep.rs` near 4016 to
-4035) and is not stored anywhere. `ravel-cli erase status` does not read
-it: today the command builds its answer from a LIST of `del/` and each
-request's state only (`services/ravel-cli/src/erase.rs` near 673 to 700).
-For a completed request, the command re-derives the condition itself: it
-lists the tenant's `catalog/<signal>/snap/` and `idx/` keys, reads HEAD,
-and tests each unnamed key against the active holds with the CLI's own
-`LegalHoldCheck` (`services/ravel-cli/src/hold.rs`), and reports that the
-physical stage is paused under a hold when any unnamed key is held. The
-status names the tenant and signal, not the request: nothing records which
-request made an object stale.
+tenant and signal, as an operator metric (task W1); `CatalogSweepOutcome`
+has no such count today, only `deleted`, `kept` and the per-kind deletes
+(`crates/ravel-maintain/src/sweep.rs` near 4014 to 4036), and the count is
+a per-run figure that is not stored anywhere. This agrees with ADR-0064
+decision 6: a hold wins over destruction, and a refold destroys nothing.
+The rule describes what the code does today: the catalog sweep honours a
+hold (`sweep.rs` near 4195 to 4198), and the completion pass checks holds
+on bucket records only (`erasure_rewrite.rs` near 3222).
 
-**Rests on** owner question 2 (#1848 item 1).
+**The `erase status` notice.** Settled by the delegated review on #4747
+(comment 7297723050). `ravel-cli erase status` builds its answer today from
+a LIST of `del/` and each request's state only
+(`services/ravel-cli/src/erase.rs` near 673 to 700). It gains one notice
+for the tenant and signal, not per request, in this wording: "A legal hold
+keeps N unnamed catalog objects of this tenant and signal. They may hold
+statistics of erased rows." With a count of zero the notice is absent. The
+command derives N itself: it lists the tenant's `catalog/<signal>/snap/`
+and `idx/` keys, reads HEAD, and tests each unnamed key against the active
+holds with the CLI's own `LegalHoldCheck` (`services/ravel-cli/src/hold.rs`).
+The notice makes no claim about any one request.
 
-**Under the other answer.** If `.done` waits for the stale objects to be
-swept, the completion pass has to consult holds on catalog keys too, and a
-held stale object then defers `.done` as a held bucket does today: the
-bucket sets `unresolved` (`crates/ravel-maintain/src/erasure_rewrite.rs`
-near 3223 to 3227), and the pass then writes no `.done` for any pending
-request of that tenant and signal (`services/ravel-server/src/maintain.rs`
-near 4135), not only for the request the object concerns. No producer
-writes `ERASURE_DEFERRAL_CAUSE_LEGAL_HOLD` (`proto/ravel/commit.proto` near
-244 to 247) today: every `.done` carries an unspecified cause (`maintain.rs`
-near 4005). The `.dreq`, and with it the query-time filter and the
-statistics gate, then stay for as long as the hold.
+Neither narrowing to the request works:
+
+- **By hours.** A catalog key holds the part's watermark hour and a hash,
+  nothing else (`crates/ravel-catalog/src/fold.rs` near 682 to 695). The
+  hours a part covers are in its header, so matching by hours costs one GET
+  per held object. A request's window is event time and parts are keyed by
+  ingest hour, so the match also needs the entries.
+- **By time.** "Written after `.done`, so clean" holds only for a `.done`
+  written under the catalog check of decision (a). Every `.done` that
+  exists today was written without it, and so is one an older maintain
+  process writes during a rolling upgrade. For those, a later fold can
+  re-encode a part without re-listing the stale hour; the new `.cstat` then
+  reuses the old segment by content hash (`fold.rs` near 6055 to 6058) and
+  the new leaf carries the old pairs (near 3729 to 3746), in objects
+  written after `.done`. A time filter would hide them.
+
+A line per request would need the completion record to say that the
+catalog check ran. That is the new field Format rule answers lists as not
+proposed. The format rule allows it, but a field number is permanent, and a
+status line does not earn one. Safety does not need it either: the `.dreq`
+release still waits while HEAD names a superseded input (`sweep.rs` near
+4421 to 4430). No completion-record field is proposed.
+
+ADR-0064 decision 6 promises a cause for a held request that no producer
+writes; that is reported under "Contradictions found, reported and not
+fixed", item 1, and this ADR does not repeat the promise.
 
 ### (d) Opt-out scope
 
