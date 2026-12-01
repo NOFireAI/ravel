@@ -1563,3 +1563,256 @@ async fn a_first_sight_is_never_refreshed() {
     let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
     assert_eq!(p3.done, id_set(&[request_id()]));
 }
+
+// --- Row 8 -------------------------------------------------------------------
+
+const R1: u128 = 0x81;
+const R2: u128 = 0x82;
+const R3: u128 = 0x83;
+
+/// A request over the event times of `hour` only.
+fn request_over(id: u128, hour: u32) -> PendingErasureRequest {
+    let start = i64::from(hour) * NS_PER_HOUR;
+    request_with(Uuid::from_u128(id), Some((start, start + NS_PER_HOUR)))
+}
+
+/// Row 8's state: victim inputs in H1 = `HOUR` and H2 = `HOUR + 1`, a keep
+/// input in `HOUR - 1`, HEAD v1 at watermark `HOUR - 1`, and R1 over H1 and
+/// R3 over H2 acknowledged.
+async fn seed_two_requests() -> Rig {
+    let rig = Rig::new();
+    let store = rig.base.as_ref();
+    seed_input(store, SHARD, HOUR - 1, 0xC0, 1, false).await;
+    seed_input(store, SHARD, HOUR, 0xC1, 1, true).await;
+    seed_input(store, SHARD, HOUR + 1, 0xC2, 1, true).await;
+    put_dreq(store, &request_over(R1, HOUR)).await;
+    put_dreq(store, &request_over(R3, HOUR + 1)).await;
+    let report = rig.fold(sealed_now_ns() - NS_PER_HOUR, 1).await;
+    assert_eq!(report.watermark_hour, Some(HOUR - 1), "{report:?}");
+    rig
+}
+
+/// Row 8: R1's rewrite of H1 and R3's of H2 get first sight v1. A fold
+/// publishes v2; R2 over H1 is acknowledged and pass 2 rewrites H1 again. The
+/// new record heads H1's chain with no first sight, so R1 and R2 wait, while
+/// R3 completes on v2 against its own first sight. The refold of H1 publishes
+/// v3, and pass 3 completes R1 and R2.
+///
+/// Rules out: one version per tenant and signal reset by any new record (R3
+/// would not complete at pass 2).
+#[tokio::test]
+async fn a_second_rewrite_restarts_its_own_chain_only() {
+    let now = sealed_now_ns();
+    let (h1, h2) = (bucket_at(HOUR), bucket_at(HOUR + 1));
+    let rig = seed_two_requests().await;
+    let v1 = head_version(rig.base.as_ref()).await;
+    let mut sights = ErasureFirstSights::default();
+    let p1 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
+    assert!(p1.done.is_empty(), "{p1:?}");
+    assert_eq!(p1.held(), HashSet::from([Uuid::from_u128(R1).to_string(), Uuid::from_u128(R3).to_string()]));
+    let first_h1 = rewrite_record_keys_in(rig.base.as_ref(), &h1).await;
+    let first_h2 = rewrite_record_keys_in(rig.base.as_ref(), &h2).await;
+    assert_eq!((first_h1.len(), first_h2.len()), (1, 1));
+    assert_eq!(sights.get(&first_h1[0]), Some(&FirstSight::Version(v1.clone())));
+    assert_eq!(sights.get(&first_h2[0]), Some(&FirstSight::Version(v1.clone())));
+
+    let report = rig.fold(now, 2).await;
+    assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
+    put_dreq(rig.base.as_ref(), &request_over(R2, HOUR)).await;
+    let p2 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
+    let h1_records = rewrite_record_keys_in(rig.base.as_ref(), &h1).await;
+    assert_eq!(h1_records.len(), 2, "pass 2 rewrote H1 again");
+    let second = h1_records
+        .iter()
+        .find(|k| **k != first_h1[0])
+        .expect("the new record")
+        .clone();
+    assert_eq!(p2.done, id_set(&[Uuid::from_u128(R3)]), "only R3 completes");
+    assert_eq!(sights.get(&first_h1[0]), None, "the old head's entry is dropped");
+    assert_eq!(
+        sights.get(&second),
+        Some(&FirstSight::Version(head_version(rig.base.as_ref()).await))
+    );
+
+    let report = rig.fold(now + NS_PER_HOUR, 3).await;
+    assert_eq!(report.watermark_hour, Some(HOUR + 1), "{report:?}");
+    let p3 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
+    assert_eq!(p3.done, id_set(&[Uuid::from_u128(R1), Uuid::from_u128(R2)]));
+}
+
+/// Row 8, variant: H1 stays above the watermark through pass 2, and a fold
+/// that listed H1 between the two rewrites is held. The new record has no
+/// first sight, so R1 waits with R2 even though its own first rewrite had
+/// one; R3 completes. The released fold then names the first rewrite's
+/// parts, which the second rewrite superseded.
+///
+/// Rules out: an entry keyed by request id, or by chain, kept when a new
+/// record heads the chain (R1 would complete at pass 2).
+#[tokio::test]
+async fn a_second_rewrite_restarts_its_own_chain_only_above_the_watermark() {
+    let now = sealed_now_ns();
+    let (h1, h2) = (bucket_at(HOUR), bucket_at(HOUR + 1));
+    let rig = seed_two_requests().await;
+    let v1 = head_version(rig.base.as_ref()).await;
+    let mut sights = ErasureFirstSights::default();
+    let p1 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
+    assert!(p1.done.is_empty(), "{p1:?}");
+    let first_h1 = rewrite_record_keys_in(rig.base.as_ref(), &h1).await;
+    assert_eq!(first_h1.len(), 1);
+    let first_parts = rewrite_part_keys(rig.base.as_ref(), &first_h1[0]).await;
+
+    // v2: a compaction of HOUR - 1 and a re-fold of that hour at the same
+    // watermark, so H1 stays above it.
+    seed_input(rig.base.as_ref(), SHARD, HOUR - 1, 0xC3, 1, false).await;
+    let compacted = ravel_maintain::compact_bucket(
+        rig.base.as_ref(),
+        &FixedClock::new(now),
+        &cfg(),
+        &bucket_at(HOUR - 1),
+    )
+    .await
+    .expect("compact HOUR - 1");
+    assert!(
+        matches!(compacted, ravel_maintain::CompactionOutcome::Compacted { .. }),
+        "{compacted:?}"
+    );
+    let report = rig.refold(now - NS_PER_HOUR, 2, &[HOUR - 1]).await;
+    assert!(!report.no_op, "{report:?}");
+    assert_eq!(report.watermark_hour, Some(HOUR - 1), "{report:?}");
+    let v2 = head_version(rig.base.as_ref()).await;
+    assert_ne!(v2, v1);
+
+    let hold = Hold::new();
+    let catalog = rig.catalog(Some(hold.clone()));
+    let tenant = tenant_hash();
+    let fold = catalog.fold(&tenant, SIGNAL, Uuid::from_u128(3), now, &[], None);
+    let erasure = async {
+        hold.reached.notified().await;
+        put_dreq(rig.base.as_ref(), &request_over(R2, HOUR)).await;
+        let p2 = rig.pass(&mut sights, now, &[h1, h2], &[h1, h2]).await;
+        hold.release.notify_one();
+        p2
+    };
+    let (folded, p2) = tokio::join!(fold, erasure);
+    assert!(
+        !p2.done.contains(&Uuid::from_u128(R1).to_string()),
+        "no .done for R1 at pass 2: {p2:?}"
+    );
+    assert_eq!(p2.done, id_set(&[Uuid::from_u128(R3)]));
+    assert_eq!(
+        p2.held(),
+        HashSet::from([Uuid::from_u128(R1).to_string(), Uuid::from_u128(R2).to_string()])
+    );
+    let report = folded.expect("the held fold publishes");
+    assert_eq!(report.watermark_hour, Some(HOUR), "{report:?}");
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        first_parts,
+        "the held fold names the first rewrite's parts"
+    );
+}
+
+// --- Row 9 -------------------------------------------------------------------
+
+/// Overwrite HEAD with bytes that do not decode.
+async fn corrupt_head(store: &dyn ObjectStoreBackend) {
+    store
+        .put(
+            &head_key(),
+            Bytes::from_static(b"not a snapshot head"),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put corrupt HEAD");
+}
+
+/// Row 9: HEAD is corrupt; a rebuilding fold lists every hour before the
+/// rewrite and is held. Pass 1 blocks on the unreadable HEAD and takes no
+/// first sight. The released rebuild names both inputs; pass 2 takes its
+/// first sight from that HEAD and blocks on its entries; the refold
+/// publishes; pass 3 completes.
+///
+/// Rules out: an unreadable HEAD read as absent or recorded as a first sight
+/// (the state is not empty after pass 1).
+#[tokio::test]
+async fn an_unreadable_head_gives_no_first_sight() {
+    let now = sealed_now_ns();
+    let Seeded {
+        rig,
+        input_data_keys,
+    } = seed().await;
+    corrupt_head(rig.base.as_ref()).await;
+    let mut sights = ErasureFirstSights::default();
+    let hold = Hold::new();
+    let catalog = rig.catalog(Some(hold.clone()));
+    let tenant = tenant_hash();
+    let fold = catalog.fold(&tenant, SIGNAL, Uuid::from_u128(2), now, &[], None);
+    let erasure = async {
+        hold.reached.notified().await;
+        let p1 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+        hold.release.notify_one();
+        p1
+    };
+    let (folded, p1) = tokio::join!(fold, erasure);
+    assert_eq!(p1.blocked_by_head(), ids(request_id()));
+    assert!(p1.refold_hours().is_empty());
+    assert!(p1.held().is_empty());
+    assert!(p1.done.is_empty());
+    assert!(sights.is_empty(), "an unreadable HEAD is no first sight");
+    let report = folded.expect("the rebuild publishes");
+    assert!(report.rebuilt, "{report:?}");
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        input_data_keys
+    );
+    let v2 = head_version(rig.base.as_ref()).await;
+
+    let p2 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p2.blocked_by_head(), ids(request_id()));
+    assert_eq!(p2.refold_hours(), BTreeSet::from([HOUR]));
+    assert!(p2.done.is_empty());
+    let (record_key, _) = the_rewrite(rig.base.as_ref()).await;
+    assert_eq!(sights.get(&record_key), Some(&FirstSight::Version(v2)));
+
+    rig.fold(now + NS_PER_HOUR, 3).await;
+    let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p3.done, id_set(&[request_id()]));
+}
+
+/// Row 9, the rebuild lists after the rewrite: pass 1 reads the corrupt HEAD
+/// and takes no first sight; the rebuild names only the rewrite's part; the
+/// pass that first reads that HEAD takes its first sight and writes no
+/// `.done`; the pass after the next HEAD PUT writes it.
+///
+/// Rules out: a readable HEAD after an unreadable one counted as newer, and
+/// an unreadable HEAD read as absent (either writes `.done` on the pass that
+/// first reads the rebuilt HEAD).
+#[tokio::test]
+async fn an_unreadable_head_gives_no_first_sight_when_the_rebuild_follows_the_rewrite() {
+    let now = sealed_now_ns();
+    let Seeded {
+        rig,
+        input_data_keys,
+    } = seed().await;
+    corrupt_head(rig.base.as_ref()).await;
+    let mut sights = ErasureFirstSights::default();
+    let p1 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p1.blocked_by_head(), ids(request_id()));
+    assert!(p1.done.is_empty());
+    let report = rig.fold(now, 2).await;
+    assert!(report.rebuilt, "{report:?}");
+    let (record_key, part_keys) = the_rewrite(rig.base.as_ref()).await;
+    let named = head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await;
+    assert_eq!(named, part_keys);
+    assert!(named.is_disjoint(&input_data_keys));
+    let p2 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert!(p2.done.is_empty(), "{p2:?}");
+    assert_eq!(p2.held(), ids(request_id()));
+    assert_eq!(
+        sights.get(&record_key),
+        Some(&FirstSight::Version(head_version(rig.base.as_ref()).await))
+    );
+    rig.fold(now + NS_PER_HOUR, 3).await;
+    let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p3.done, id_set(&[request_id()]));
+}
