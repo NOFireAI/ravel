@@ -1381,8 +1381,8 @@ into them. An operator with erasure obligations must budget them deliberately.
     the sum as from a stamp's. So the deny-deleted `prov` and `sys/*` prefixes hold
     nothing an erasure subject can match, while the `catalog/` prefix does:
     the deny list's "disjoint by construction" claim no longer holds for the
-    catalog family. ADR-0064's Decision still states the wider form;
-    amending it is tracked separately. The three kinds are free of string
+    catalog family. ADR-0064 §6 names these exceptions inline, through its
+    kidx subject-values and declared-column stamp amendments. The three kinds are free of string
     values *only if* subject identifiers appear as label/attribute
     values and never inside metric names (a documented requirement; see
     docs/object-store-contract.md "Required bucket

@@ -1868,7 +1868,14 @@ fields 6 to 8) from the commit records this logs load writes.
 - On an unfolded catalog, `SUM`, `AVG` and a `<> 0` count where 0 lies
   inside a segment's min and max scan the data objects of those segments.
   On a folded catalog the `.cstat` statistics can still answer them: the
-  flag does not touch `.cstat`, and a fold still writes its sums there.
+  flag does not touch `.cstat`. A fold still writes each typed attribute
+  column's min, max and `I64` sum there, and per-value counts where it
+  keeps them. So on a folded tenant with a typed attribute column the flag
+  is not enough under a compliance lock on the whole catalog keyspace
+  (`t/*/catalog/*/*`) that outlasts an erasure deadline: the lock keeps a
+  replaced `.cstat` past the deadline. See
+  [Withholding stamp sums](operations/configuration.md#withholding-stamp-sums)
+  for the lock advice.
 - The reason to set it: a sum is a subject value for erasure, and a sum
   written to a commit record under an Object Lock stays until that record's
   retain-until. The flag keeps new records free of
