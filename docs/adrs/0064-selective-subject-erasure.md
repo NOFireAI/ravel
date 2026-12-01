@@ -1202,3 +1202,87 @@ a `BOOL` column (`build_stamps`, `crates/ravel-maintain/src/rlog.rs` near
 6691 to 6725). A `BOOL` stamp written by a v0.37.0 process, an older
 compactor during a rolling upgrade included, can still carry one (ADR-4747,
 "Format rule answers"). Nothing else in that amendment changes.
+
+## Amendment (2026-12-01, #4747): completion waits for the catalog HEAD
+
+<!-- amendment-applies: sections="4. Completion, verification, and the stated worst-case bound|Amendment: a targeted refold closes the out-of-window gap on demand|Amendment: completion routes through the catalog resolver, and the `.done` scope is stated to match what the pass verifies|6. Interaction with ADR-0055 (WORM / credential scoping / legal hold) — the landed-second obligation|7. Required bucket configuration" pointer="catalog completion amendment" -->
+<!-- amendment-supersedes: phrase="disjoint by construction" pointer="catalog completion amendment" -->
+
+This applies ADR-4747's change B to this ADR ("Changes to ADR-0064 and
+ADR-4628"), decided with ADR-4747 on 2026-12-01 (#4747, comments
+7303013492 and 7303121381). Its basis is ADR-4747's decisions (a), (b),
+(c) and (e) and its fold race amendment.
+
+**Section 4, the `.done` row and the out-of-window paragraphs.** A request
+completes only when the served-set check blocks nothing for it and the
+catalog HEAD of the tenant and signal that the check read names no
+snapshot entry for an object the request's rewrites superseded. That HEAD
+must be read from a version newer than the one first seen after those
+rewrites were listed (ADR-4747 decision (a), rule 1, and its fold race
+amendment). The pass asks for the refold of the hours it blocks on. With
+no refold route, `.done` is withheld and the request is counted. Neither
+approach the binding requirement names is enough without this condition,
+and a stale folded snapshot outside the reconcile window holds the request
+pending instead of staying an open gap.
+
+On main the HEAD check is in ravel-maintain: `bucket_erasure_completion`
+blocks a request while the HEAD it read names such an entry, and reports
+the hours in `refold_hours` (`crates/ravel-maintain/src/erasure_rewrite.rs`
+near 3160 to 3253, #4783). The first-sight condition, the pass's refold
+request and the no-route counter come with ADR-4747 tasks W1b and W2.
+Until both are in a release, the condition holds for the HEAD the check
+read, not for a HEAD that a fold already in flight publishes afterwards
+(ADR-4747, fold race amendment).
+
+**The targeted refold amendment.** The completion pass becomes a second
+requester of the targeted refold, beside the superseded-input sweep, and
+sends its blocked hours through the same in-process queue, the process's
+`RefoldQueue`. The erasure pass and the fold of a tenant and signal both
+run in the process that owns shard 0 of the pair, so the hand-off stays in
+one process (ADR-4747 decision (a), "The refold request reaches the
+process that folds"). On main only the sweeps send hours to that queue
+(`spawn` in `services/ravel-server/src/maintain.rs`); the completion
+pass's sending comes with task W2.
+
+**The completion resolver amendment, F3.** The pass also checks that the
+HEAD it read names no stale catalog object: no snapshot entry for an
+object the request's rewrites superseded. Deleting the stale `.csnap`,
+`.cstat` and `.kidx` objects that HEAD stops naming stays in the physical
+stage, by the catalog sweep, and completion does not wait for it. ADR-4747
+decision (e) states that bound. It counts from `.done` only for a `.done`
+written under the whole of decision (a), the fold race condition included;
+for any other `.done` it counts from the fold that stops naming the
+objects (ADR-4747, fold race amendment, "Residuals added", item 15). The
+out-of-window folded snapshot that F3 names as a residual now holds
+`.done` back, as section 4 above says.
+
+**Section 6, the deny-delete bullet.** "Disjoint by construction" is
+replaced. Erasure deletes no catalog object itself. A catalog object that
+holds a value is replaced by the refold that completion waits for, and
+deleted by the catalog sweep, which lists only the `snap/` and `idx/`
+prefixes (`sweep_unreferenced_catalog_objects`,
+`crates/ravel-maintain/src/sweep.rs` near 4141 to 4230). HEAD is the
+exception: no erasure step and no sweep deletes it, and its bound is the
+one the HEAD slice-bound amendment above states.
+
+**Section 6, the legal-hold bullet.** A hold over a catalog key pauses
+that object's physical stage only. The catalog sweep keeps a held stale
+`.csnap`, `.cstat` or `.kidx` until the hold clears, and that object's
+erasure clock is paused. The hold does not pause the rewrite, the refold
+or `.done`, because none of them deletes a catalog object (ADR-4747
+decision (c)). That is what the code on main does: the catalog sweep
+checks the hold for every candidate, and the completion check consults
+holds on the bucket's records only (`bucket_is_held`,
+`crates/ravel-maintain/src/erasure_rewrite.rs` near 674). This amendment
+does not restate the deferral cause that bullet names for a held request;
+ADR-4747, "Contradictions found, reported and not fixed", item 1, reports
+it (#1129).
+
+**Section 7, point 4.** For a tenant with erasure obligations, the
+recommended catalog lock scope is `catalog/<signal>/HEAD` alone, with the
+retain-until `R` on HEAD, and on commit records, inside the erasure
+deadline. Each locked HEAD version keeps its `.kidx` slice bounds until
+`R` (the HEAD slice-bound amendment above). A lock with `R` past the
+deadline stays a modifier the operator budgets, with the bound its
+posture states, not an unsupported configuration (ADR-4747 decision (b),
+owner question 2).
