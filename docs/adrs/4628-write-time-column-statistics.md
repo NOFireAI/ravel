@@ -1390,3 +1390,60 @@ answers what the scan answers. Query answers, durability, retention and
 fencing do not change, so no version moves: the compaction record and the
 `.csnap` part keep their versions, and no row of the docs/compatibility.md
 inventory changes.
+
+## Amendment (2026-12-01, #4747): the erasure bound and the levers for a stamp
+
+<!-- amendment-applies: sections="6. Exactness: what forces the scan, and where|8. Rollout and compatibility|Questions decided|Contradictions found, reported and not fixed" pointer="erasure bound amendment" -->
+
+ADR-4747 (the erasure boundary for statistics-bearing objects), approved by
+the owner on 2026-12-01 (#4747, comments 7303013492 and 7303121381), orders
+this amendment after ADR-0064's amendment "completion waits for the catalog
+HEAD". It answers one point in each of the four sections below. It changes
+no format and no producer.
+
+**Decision 6, "On #1848".** A replaced `.csnap` part's stamp now has a
+stated bound: the one ADR-4747 decision (e) gives the pre-rewrite `.csnap`
+part, with its `.cstat` and its `.kidx` leaves. The catalog sweep deletes
+the part once HEAD no longer names it and it is older than
+`protection_horizon`, so the bound is
+`max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the
+outer `max` if locked (the terms as ADR-4747 defines them). It counts from
+`.done` only for a `.done` written under ADR-4747's completion rule, which
+holds after `.done` once tasks W1, W1b and W2 are in one release (ADR-4747,
+fold race amendment). For a `.done` written before that rule ships, the
+bound counts from the refold `T_f`, as before ADR-4747, and nothing on the
+record says which rule wrote it (ADR-4747, fold race amendment, Residuals
+item 15). This is the bound the sentence "the documentation condition below
+has to state one" asks for.
+
+**Decision 8, the opt-out bullet.** The setting withholds stamp fields 6 to
+8 only. The fold's `.cstat` sums and dictionaries and the `.kidx` leaves are
+not affected (ADR-4747 decision (d); with the switch set on ingest and the
+compactor, `the_opt_out_does_not_reach_cstat` in
+`crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` finds the `I64` sum
+and the `I64` and `BOOL` dictionaries in the folded `.cstat`). For them the
+operator's lever is the lock scope. A lock scoped to `catalog/<signal>/HEAD`
+still holds HEAD's copy of the `.kidx` slice bounds (ADR-4747 decision
+(f)), so `R` on HEAD stays inside the erasure deadline too.
+
+**"Questions decided", item 6b.** The two levers it names stand: `R` on
+`t/*/*/c/*` inside the erasure deadline, and a catalog lock scoped to HEAD
+alone. Under that lock HEAD has the bound ADR-4747 decision (f) states: a
+HEAD version, with its copy of the slice bounds, stays `E_v` after the fold
+that replaces it on a versioned bucket, or until `R` if locked. `R` on HEAD
+stays inside the erasure deadline as well (ADR-4747 decision (b)). A lock
+past the deadline is not called unsupported; it stays a modifier the
+operator budgets (ADR-4747, owner question 2, decided 2026-12-01). The
+opt-out stays until the retention facts of ADR-4747 owner question 3 are
+known. Items 6 and 6a, which state no bound for a locked `.csnap` part's
+stamp, point here for a replaced part; its bound is the one the paragraph
+on decision 6 above states.
+
+**"Contradictions found, reported and not fixed", item 7.** Answered. Pull
+request #4751 widened the documents' `.cstat` scope to `I64` and `BOOL`
+columns (ADR-4747 Context, "What `.done` claims, and what the pass
+checks"). In this tree the `.done` row of `docs/consistency-model.md` (near
+902) names the `.cstat` exposure for a tenant with an `I64` or `BOOL` typed
+attribute column beside the `STR` and `BYTES` case, and the contract's "A
+lock on the catalog family" states that the fold tallies a declared `I64`
+or `Bool` column's dictionary, min, max and, for `I64`, sum.
