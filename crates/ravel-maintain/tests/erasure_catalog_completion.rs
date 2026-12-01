@@ -1,9 +1,9 @@
 //! The catalog half of erasure completion (ADR-4747 decision (a), rule 1).
 //!
 //! A request is complete, and its `.done` may be written, only when the
-//! served-set check blocks nothing for it AND the current catalog HEAD of the
-//! tenant and signal names no snapshot entry for an object the request's
-//! rewrites superseded. A rewrite in an hour outside the fold's reconcile
+//! served-set check blocks nothing for it AND the catalog HEAD of the tenant
+//! and signal that the check read names no snapshot entry for an object the
+//! request's rewrites superseded. A rewrite in an hour outside the fold's reconcile
 //! window leaves HEAD naming the pre-rewrite inputs until a fold re-lists that
 //! hour, so these tests rewrite an hour 100 hours behind the watermark, as
 //! tests/superseded_head_gate.rs does, whose fixtures they reuse.
