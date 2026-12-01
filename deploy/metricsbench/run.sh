@@ -13,6 +13,7 @@
 #     [--diagnostic-prometheus-max-samples N] [--folded-catalog-get-max-fraction F]
 #     [--folded-catalog-get-floor N]
 #     [--real-s3-bucket-prefix PREFIX --real-s3-region REGION]
+#     [--resume-l1-from DIR --resume-source-run RUN_ID]
 #
 # The Ravel image comes in one of two forms, and stamps.json says which ran
 # (ravel_image.kind):
@@ -675,7 +676,7 @@ say() {
 }
 
 usage() {
-  sed -n '7,15p' "$0" >&2
+  sed -n '7,16p' "$0" >&2
 }
 
 usage_error() {
@@ -1456,10 +1457,158 @@ elif op == "ravel-only-differences":
     doc["server"]["basis"] = "the ravel-server recreate before each read-back (stage1.STATE_restart); its flags carry --disable-fold, so no background fold runs during either read-back"
     doc["label_index"]["basis"] = "same when every snapshot part carries a label_value leaf in both states, as the series route reads it"
     doc["postings_built"]["basis"] = "the fold report's postings_built (ravel_only.STATE.postings_built, from stage1-STATE-fold.json); same only when both are true or both false, so an unreadable report differs"
-    differs = [k for k in ("label_index", "server", "covers_ingest", "postings_built") if doc[k]["verdict"] != "same"]
+    names = ["label_index", "server", "covers_ingest", "postings_built"]
+    resume = ro.get("resume")
+    if isinstance(resume, dict):
+        doc["run"] = field(resume.get("source_run"), "this run", False)
+        doc["run"]["basis"] = "a resumed run: readback-l0 ran in the source run, on its host and at its time, and readback-l1 in this one"
+        doc["image"] = field(resume.get("source_ravel_image"), resume.get("ravel_image"), resume.get("same_image") is True)
+        doc["image"]["basis"] = "the Ravel image reference each run stamped (ravel_image.reference); a digest-pinned reference names one build"
+        names += ["run", "image"]
+    differs = [k for k in names if doc[k]["verdict"] != "same"]
     doc["differs"] = differs
     doc["attributable_to_compaction"] = not differs
     print(json.dumps(doc))
+elif op == "resume-source":
+    # --resume-l1-from DIR, --profile, the bucket this run reads, --anchor-ms
+    # ("" when not given) and this run's image reference: the source run's
+    # out-dir checked as one that stopped after stage1-l0 on that bucket.
+    # Prints what the resumed run inherits; exit 3 and "check NAME failed:
+    # why" on the first check that fails.
+    import hashlib
+    src, profile, bucket, anchor_flag, image = args
+    def refuse(name, why):
+        print(f"check {name} failed: {why}")
+        sys.exit(3)
+    files = ("stamps.json", "ingest.json", "stage1-l0-fold.json", "stage1-l0.inspect.txt")
+    missing = [f for f in files if not os.path.isfile(os.path.join(src, f))]
+    if missing:
+        refuse("source-files", f"{src} lacks {', '.join(missing)}")
+    def digest(name):
+        with open(os.path.join(src, name), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    try:
+        stamps, ingest = load(os.path.join(src, "stamps.json")), load(os.path.join(src, "ingest.json"))
+        assert isinstance(stamps, dict) and isinstance(ingest, dict)
+    except (OSError, ValueError, AssertionError) as e:
+        refuse("source-files", f"stamps.json or ingest.json in {src} is not a JSON object ({type(e).__name__})")
+    if stamps.get("profile") != profile:
+        refuse("source-profile", f"the source ran profile {stamps.get('profile')!r}, this run --profile {profile}")
+    ro = stamps.get("ravel_only") if isinstance(stamps.get("ravel_only"), dict) else {}
+    if ro.get("enabled") is not True:
+        refuse("source-ravel-only", "the source's ravel_only.enabled is not true")
+    store = ro.get("store") if isinstance(ro.get("store"), dict) else {}
+    if store.get("lane") != "real-s3" or store.get("bucket") != bucket:
+        refuse("source-store", f"the source's ravel_only.store is lane {store.get('lane')!r} on bucket {store.get('bucket')!r}, "
+                               f"this run reads real-s3 bucket {bucket}")
+    steps = stamps.get("steps_completed") if isinstance(stamps.get("steps_completed"), list) else []
+    if "stage1-l0" not in steps or "stage1-l1-fold" in steps:
+        refuse("source-steps", f"the source's steps_completed {steps} must hold stage1-l0 and not stage1-l1-fold")
+    l0 = ro.get("l0") if isinstance(ro.get("l0"), dict) else {}
+    l0_catalog = l0.get("catalog") if isinstance(l0.get("catalog"), dict) else {}
+    end_hour = l0_catalog.get("ingest_end_hour")
+    if not whole(end_hour):
+        refuse("source-ingest-end-hour", f"the source's ravel_only.l0.catalog.ingest_end_hour is {end_hour!r}, not a whole number")
+    systems = ingest.get("systems") if isinstance(ingest.get("systems"), list) else []
+    names = [r.get("system") if isinstance(r, dict) else None for r in systems]
+    if names != ["ravel"]:
+        refuse("ingest-rows", f"ingest.json's rows are {names}, want the ravel row alone")
+    tokens = systems[0].get("commit_tokens_by_shard")
+    if not (isinstance(tokens, dict) and tokens
+            and all(isinstance(t, str) and t.strip() for t in tokens.values())):
+        refuse("ingest-commit-tokens", f"the ravel row's commit_tokens_by_shard is {tokens!r}, want a token for each shard it wrote")
+    anchor = stamps.get("anchor_ms")
+    run = (ingest.get("profile") or {}).get("run") if isinstance(ingest.get("profile"), dict) else None
+    ingest_anchor = run.get("anchor_ms") if isinstance(run, dict) else None
+    if not whole(anchor) or ingest_anchor != anchor:
+        refuse("ingest-anchor", f"ingest.json's profile.run.anchor_ms is {ingest_anchor!r}, the source's stamps.json anchor_ms {anchor!r}")
+    if anchor_flag and int(anchor_flag) != anchor:
+        refuse("anchor", f"--anchor-ms {anchor_flag} is not the source's anchor_ms {anchor}")
+    stage1 = stamps.get("stage1") if isinstance(stamps.get("stage1"), dict) else {}
+    source_image = (stamps.get("ravel_image") or {}).get("reference") if isinstance(stamps.get("ravel_image"), dict) else None
+    print(json.dumps({
+        "anchor_ms": anchor, "ingest_end_hour": end_hour,
+        "source_stamps_sha256": digest("stamps.json"), "source_ingest_sha256": digest("ingest.json"),
+        "source_ravel_image": source_image, "source_ravel_source_commit": stamps.get("ravel_source_commit"),
+        "ravel_image": image, "same_image": source_image == image,
+        "source_l0": {k: l0.get(k) for k in ("readback", "series_query_ms", "verdict")},
+        "l0_fold": stage1.get("l0_fold"), "l0_restart": stage1.get("l0_restart"),
+    }))
+elif op == "resume-verify":
+    # The source's stage1-l0.inspect.txt, this run's inspect of the HEAD it
+    # inherited, and the source's stage1-l0-fold.json: the HEAD must be the
+    # one the source left (header and every part the same) and the fold that
+    # wrote it must have built postings at that watermark. Prints
+    # "CHECK<TAB>passed: ..." per check; exit 3 and "CHECK<TAB>why" on the
+    # first that fails.
+    source_path, now_path, fold_path = args
+    def fail(check, why):
+        print(f"{check}\t{why}")
+        sys.exit(3)
+    def head(path):
+        with open(path) as f:
+            lines = f.read().splitlines()
+        h = {}
+        for key in ("watermark_hour", "folder_id", "created_unix_ns", "parts"):
+            hits = [m.group(1) for m in (re.match(rf"^{key}: (\S+)$", l) for l in lines) if m]
+            if len(hits) != 1:
+                fail("head_identity", f"{os.path.basename(path)} carries {len(hits)} '{key}:' lines, want 1")
+            h[key] = hits[0]
+        h["part_list"] = [{k: p[k] for k in ("lo", "hi", "key", "blake3", "size")} for p in inspect_parts(path)]
+        return h
+    try:
+        was, now = head(source_path), head(now_path)
+    except OSError as e:
+        fail("head_identity", f"an inspect could not be read ({type(e).__name__})")
+    for key in ("watermark_hour", "folder_id", "created_unix_ns", "parts"):
+        if was[key] != now[key]:
+            fail("head_identity", f"{key} is {now[key]}, the source's stage1-l0.inspect.txt says {was[key]}")
+    if len(was["part_list"]) != len(now["part_list"]):
+        fail("head_identity", f"{len(now['part_list'])} part lines, the source's {len(was['part_list'])}")
+    for i, (a, b) in enumerate(zip(was["part_list"], now["part_list"])):
+        for k in ("lo", "hi", "key", "blake3", "size"):
+            if a[k] != b[k]:
+                fail("head_identity", f"part[{i}] {k} is {b[k]}, the source's {a[k]}")
+    try:
+        fold = load(fold_path)
+        assert isinstance(fold, dict)
+    except (OSError, ValueError, AssertionError) as e:
+        fail("fold_postings_built", f"stage1-l0-fold.json is not a JSON object ({type(e).__name__})")
+    if fold.get("postings_built") is not True:
+        fail("fold_postings_built", f"the source's stage1-l0-fold.json says postings_built {fold.get('postings_built')!r}")
+    if str(fold.get("watermark_hour")) != now["watermark_hour"]:
+        fail("fold_watermark", f"the source's stage1-l0-fold.json watermark_hour is {fold.get('watermark_hour')!r}, "
+                               f"the inherited HEAD's {now['watermark_hour']}")
+    print(f"head_identity\tpassed: watermark_hour {now['watermark_hour']}, folder_id, created_unix_ns and "
+          f"{len(now['part_list'])} parts (range, key, blake3, size) as the source's stage1-l0.inspect.txt")
+    print("fold_postings_built\tpassed: the source's stage1-l0-fold.json says postings_built true")
+    print(f"fold_watermark\tpassed: the source's stage1-l0-fold.json watermark_hour {fold.get('watermark_hour')} is the inherited HEAD's")
+elif op == "resume-l1-parts":
+    # stamps.json after objects-l1 of a resumed run: the L1 parts the folded
+    # catalog publishes against the m/l1 keys in the bucket. Keys left by the
+    # source run's compaction that no HEAD references may stay unpublished;
+    # more unpublished keys than the bucket held before stage1-l1-compact, or
+    # fewer keys than published parts, fail (exit 3).
+    (stamps_path,) = args
+    try:
+        ro = load(stamps_path)["ravel_only"]
+        published = ro["l1"]["catalog_objects"]["l1_objects"]
+        bucket_objects = ro["l1"]["objects"]["l1"]["count"]
+        inherited = ro["resume"]["verify"]["inherited_l1_objects"]
+        assert whole(published) and whole(bucket_objects) and whole(inherited)
+    except (OSError, ValueError, KeyError, TypeError, AssertionError) as e:
+        print(f"ravel_only.l1.catalog_objects.l1_objects, ravel_only.l1.objects.l1.count or "
+              f"ravel_only.resume.verify.inherited_l1_objects could not be read ({type(e).__name__})")
+        sys.exit(4)
+    unpublished = bucket_objects - published
+    doc = {"published": published, "bucket_objects": bucket_objects, "unpublished": unpublished,
+           "inherited_bucket_objects": inherited,
+           "basis": "published is the folded catalog's L1 rows (catalog list), bucket_objects the m/l1 keys in the bucket; "
+                    "the source run's compaction may have written keys no HEAD references, at most the m/l1 keys "
+                    "the bucket held before stage1-l1-compact (inherited_bucket_objects)"}
+    print(json.dumps(doc))
+    if unpublished < 0 or unpublished > inherited:
+        sys.exit(3)
 elif op == "override":
     # docker compose config --format json on stdin; Prometheus' command with
     # --query.max-samples replaced by N, as a compose override document.
@@ -2814,6 +2963,8 @@ ravel_only=0
 real_s3_prefix=""
 real_s3_region=""
 objects_band=""
+resume_dir=""
+resume_run=""
 bands=()
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
@@ -2837,7 +2988,8 @@ while [ $# -gt 0 ]; do
     --profile | --ravel-image | --ravel-image-id | --ravel-source-commit | --bin-dir | --out-dir | \
       --anchor-ms | --passes | --reps | --rss-band | --diagnostic-prometheus-max-samples | \
       --real-s3-bucket-prefix | --real-s3-region | --ravel-objects-band | \
-      --folded-catalog-get-max-fraction | --folded-catalog-get-floor)
+      --folded-catalog-get-max-fraction | --folded-catalog-get-floor | \
+      --resume-l1-from | --resume-source-run)
       [ $# -ge 2 ] || usage_error "$1 needs a value"
       ;;
     *)
@@ -2867,6 +3019,8 @@ while [ $# -gt 0 ]; do
       folded_catalog_get_flags="${folded_catalog_get_flags} $1"
       ;;
     --ravel-objects-band) objects_band="$2" ;;
+    --resume-l1-from) resume_dir="$2" ;;
+    --resume-source-run) resume_run="$2" ;;
   esac
   shift 2
 done
@@ -2931,6 +3085,16 @@ fi
 if [ "$ravel_only" -eq 1 ]; then
   [ "$stage1" -eq 1 ] && [ "${MB_STAGE1_ARMS:-}" = "l1" ] ||
     usage_error "--ravel-only runs the Stage 1 l1 arm alone and needs MB_STAGE1=1 MB_STAGE1_ARMS=l1"
+fi
+resume=0
+if [ -n "$resume_dir" ] || [ -n "$resume_run" ]; then
+  resume=1
+  [ -n "$resume_dir" ] && [ -n "$resume_run" ] ||
+    usage_error "--resume-l1-from and --resume-source-run go together"
+  [ "$ravel_only" -eq 1 ] ||
+    usage_error "--resume-l1-from resumes the Ravel-only shape at stage1-l1-compact and needs --ravel-only"
+  [[ "$resume_run" =~ ^mb-[A-Za-z0-9.-]+$ ]] ||
+    usage_error "--resume-source-run takes the source run's id, mb- followed by letters, digits, dots and hyphens, got '$resume_run'"
 fi
 l1_max_part_bytes="${MB_L1_MAX_PART_BYTES:-}"
 if [ -n "$l1_max_part_bytes" ]; then
@@ -3092,8 +3256,23 @@ fi
 interval_secs="${grid%% *}"
 duration_secs="${grid##* }"
 interval_ms=$((interval_secs * 1000))
+# The resumed run reads the bucket and the ingest report an earlier run left,
+# so every check on them runs here, before anything starts.
+resume_source=""
+if [ "$resume" -eq 1 ]; then
+  [ "$real_s3" -eq 1 ] ||
+    refuse "check real-s3 failed: --resume-l1-from resumes on the real-S3 bucket the source run left; give --real-s3-bucket-prefix and --real-s3-region"
+  [ -n "$objects_band" ] ||
+    refuse "check objects-band failed: --resume-l1-from checks the inherited L0 data objects against --ravel-objects-band; give one"
+  resume_source="$(py resume-source "$resume_dir" "$profile" "${real_s3_prefix}-ravel" "$anchor_ms" "$ravel_image")" ||
+    refuse "--resume-l1-from ${resume_dir}: ${resume_source:-resume-source could not read the source}"
+  resume_dir="$(cd "$resume_dir" && pwd)"
+fi
 anchor_source="flag"
-if [ -n "$anchor_ms" ]; then
+if [ "$resume" -eq 1 ] && [ -z "$anchor_ms" ]; then
+  anchor_ms="$(printf '%s' "$resume_source" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["anchor_ms"])')"
+  anchor_source="resumed: the anchor of ${resume_run}'s stamps.json"
+elif [ -n "$anchor_ms" ]; then
   [ $((anchor_ms % interval_ms)) -eq 0 ] ||
     refuse "--anchor-ms $anchor_ms is not on profile '$profile''s ${interval_ms} ms scrape grid (remainder $((anchor_ms % interval_ms)))"
 else
@@ -3297,7 +3476,11 @@ fi
 if [ "$ravel_only" -eq 1 ]; then
   stamp_set ravel_only.enabled true
   stamp_str comparability non-comparable
-  stamp_str comparability_reason "Ravel-only diagnostic"
+  if [ "$resume" -eq 1 ]; then
+    stamp_str comparability_reason "Ravel-only diagnostic, L0 state inherited from ${resume_run} on ${real_s3_prefix}-ravel"
+  else
+    stamp_str comparability_reason "Ravel-only diagnostic"
+  fi
   if [ "$real_s3" -eq 1 ]; then
     stamp_set ravel_only.store "$(python3 -I -c 'import json,sys; print(json.dumps({"lane":"real-s3","bucket":sys.argv[1]+"-ravel","region":sys.argv[2],"endpoint":"regional AWS endpoint"}))' \
       "$real_s3_prefix" "$real_s3_region")"
@@ -3309,6 +3492,26 @@ if [ "$ravel_only" -eq 1 ]; then
     stamp_set "ravel_only.${key}" '{"catalog": null, "objects": null, "catalog_objects": null, "readback": null, "series_query_ms": null, "verdict": null}'
   done
   stamp_set ravel_only.differences null
+  if [ "$resume" -eq 1 ]; then
+    stamp_set ravel_only.resume "$(printf '%s' "$resume_source" | python3 -I -c '
+import json, sys
+src = json.load(sys.stdin)
+run, d, bucket, anchor_source = sys.argv[1:5]
+print(json.dumps({
+    "source_run": run, "source_dir": d, "bucket": bucket,
+    "source_stamps_sha256": src["source_stamps_sha256"], "source_ingest_sha256": src["source_ingest_sha256"],
+    "source_ravel_image": src["source_ravel_image"], "source_ravel_source_commit": src["source_ravel_source_commit"],
+    "ravel_image": src["ravel_image"], "same_image": src["same_image"],
+    "anchor_ms": src["anchor_ms"], "anchor_source": anchor_source, "ingest_end_hour": src["ingest_end_hour"],
+    "source_l0": src["source_l0"],
+    "verify": {"objects": None, "head_identity": None, "fold_postings_built": None, "fold_watermark": None,
+               "head_covers_ingest": None, "inherited_l1_objects": None, "failed_check": None,
+               "basis": "postings are checked through head_identity (the inherited HEAD is the one the source inspected after its stage1-l0-fold) plus fold_postings_built and fold_watermark (that fold built postings, at that HEAD'"'"'s watermark)"},
+}))' "$resume_run" "$resume_dir" "${real_s3_prefix}-ravel" "$anchor_source")"
+    for key in l0_fold l0_restart; do
+      stamp_set "stage1.${key}" "$(printf '%s' "$resume_source" | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[sys.argv[1]]))' "$key")"
+    done
+  fi
 fi
 stamp_set steps_completed '[]'
 stamp_set failed_after_ingest '[]'
@@ -3320,6 +3523,9 @@ stamp_set teardown null
 # --- teardown ----------------------------------------------------------------
 
 STACK_UP=0
+# Set while a resumed run checks what it inherited: the
+# ravel_only.resume.verify check a failed step stamps as failed_check.
+RESUME_VERIFY_CHECK=""
 # Set by folded_readback: why its steps were skipped, or that they ran.
 FOLDED_SKIPPED=""
 FOLDED_RAN=0
@@ -3335,6 +3541,10 @@ INGEST_FAILURE=""
 # Stage 1 compaction waits to see sealed.
 INGEST_END_HOUR=0
 STAGE1_LAST_INGEST_HOUR=0
+# The ingest report the Ravel-only read-backs replay: this run's, or in a
+# resumed run the source run's.
+RAVEL_ONLY_INGEST_REPORT="${out_dir}/ingest.json"
+[ "$resume" -eq 0 ] || RAVEL_ONLY_INGEST_REPORT="${resume_dir}/ingest.json"
 # The sha256 of the HEADs stage1_steps saves for the extra-hour arm.
 STAGE1_LEAFLESS_HEAD=""
 STAGE1_ROUTED_HEAD=""
@@ -3450,6 +3660,12 @@ fail_step() {
   fi
   FAILED_STEP="$1"
   shift
+  if [ -n "$RESUME_VERIFY_CHECK" ]; then
+    stamp_str ravel_only.resume.verify.failed_check "$RESUME_VERIFY_CHECK"
+    stamp_str "ravel_only.resume.verify.${RESUME_VERIFY_CHECK}" "failed: $*"
+    say "step $FAILED_STEP failed: check ravel_only.resume.verify.${RESUME_VERIFY_CHECK} failed: $*"
+    exit "$EXIT_STEP"
+  fi
   say "step $FAILED_STEP failed: $*${also}"
   exit "$EXIT_STEP"
 }
@@ -3844,7 +4060,8 @@ fetch_s3s_fs() {
 # follows every continuation token itself unless told not to. The Ravel-only
 # shape counts twice: STEP names the step, SUFFIX goes after ravel-objects in
 # both file names, STAMP_KEY takes the stamp and BAND replaces
-# --ravel-objects-band.
+# --ravel-objects-band. THEN, a function, runs once the counts are stamped,
+# before STEP is done.
 count_ravel_objects() {
   local step="${1:-objects}" suffix="${2:-}" key="${3:-ravel_objects}" band="${4-$objects_band}"
   local bucket endpoint code=0 line
@@ -3871,6 +4088,7 @@ count_ravel_objects() {
   fi
   [ "$code" -eq 0 ] || fail_step "$step" "$line"
   say "${step}: $line"
+  [ -z "${5:-}" ] || "$5"
   step_done "$step"
 }
 
@@ -5060,7 +5278,7 @@ ravel_only_readback() {
   local after="${out_dir}/ravel-metrics-after-readback-${1}.txt" after_arg
   before_arg="$before"
   scrape_ravel_metrics "$before" || before_arg=""
-  "${bin_dir}/metricsbench_ingest" --readback-only --ingest-report "${out_dir}/ingest.json" \
+  "${bin_dir}/metricsbench_ingest" --readback-only --ingest-report "$RAVEL_ONLY_INGEST_REPORT" \
     --readback-system ravel --workload "$WORKLOAD" --profile "$profile" --anchor-ms "$anchor_ms" \
     --ravel-query-url "$RAVEL_BASE" --ravel-bearer-token-env "$RAVEL_TOKEN_ENV" \
     --readback-timeout-secs "$readback_timeout_secs" --readback-settle-secs "$READBACK_SETTLE_SECS" \
@@ -5101,32 +5319,51 @@ ravel_only_readback() {
 # by kind (ravel_only.STATE.objects). --ravel-objects-band bounds the L0
 # count, before any compaction.
 ravel_only_objects() {
-  local state="$1" step="objects-$1" band="" code=0 line
+  local state="$1" step="objects-$1" band="" code=0 line then=""
   [ "$state" != l0 ] || band="$objects_band"
+  [ "$resume" -eq 0 ] || [ "$state" != l1 ] || then=resume_l1_parts
   stage1_list "$step" "ravel-only-${state}.objects.jsonl"
   line="$(py stage1-l1 "${out_dir}/ravel-only-${state}.objects.jsonl")" || code=$?
   [ "$code" -eq 0 ] || fail_step "$step" "$line"
   stamp_set "ravel_only.${state}.catalog_objects" "$line"
-  count_ravel_objects "$step" "-${state}" "ravel_only.${state}.objects" "$band"
+  count_ravel_objects "$step" "-${state}" "ravel_only.${state}.objects" "$band" "$then"
 }
 
-# ravel_only_catalog STATE STEP: the catalog state readback-STATE is about to
-# read, from the inspect stage1_catalog_state STATE wrote and the fold and
-# restart stamps before it, stamped as ravel_only.STATE.catalog. A snapshot
-# that does not cover the ingest refuses the read-back: STEP fails (exit 70)
-# and ravel_only.STATE.readback names what is missing.
+# resume_l1_parts: in a resumed run, the L1 parts the folded catalog publishes
+# against the m/l1 keys objects-l1 counted, stamped as ravel_only.l1.l1_parts.
+resume_l1_parts() {
+  local code=0 line
+  line="$(py resume-l1-parts "$STAMPS")" || code=$?
+  case "$code" in
+    0 | 3) stamp_set ravel_only.l1.l1_parts "$line" ;;
+    *) stamp_str ravel_only.l1.l1_parts "failed: $line" ;;
+  esac
+  [ "$code" -eq 0 ] ||
+    fail_step objects-l1 "the bucket's m/l1 keys do not account for the published L1 parts: ${line}"
+}
+
+# ravel_only_catalog STATE STEP [INSPECT FOLD_REPORT]: the catalog state
+# readback-STATE is about to read, from the inspect stage1_catalog_state STATE
+# wrote (or INSPECT) and the fold and restart stamps before it, stamped as
+# ravel_only.STATE.catalog, with postings_built from the fold's report (or
+# FOLD_REPORT). A snapshot that does not cover the ingest refuses the
+# read-back: STEP fails (exit 70) and ravel_only.STATE.readback names what is
+# missing.
 ravel_only_catalog() {
   local state="$1" step="$2" code=0 line uncovered postings
-  postings="$(py ravel-only-postings "${out_dir}/stage1-${state}-fold.json")" || postings=null
+  local inspect="${3:-${out_dir}/stage1-${1}.inspect.txt}" report="${4:-${out_dir}/stage1-${1}-fold.json}"
+  postings="$(py ravel-only-postings "$report")" || postings=null
   stamp_set "ravel_only.${state}.postings_built" "${postings:-null}"
-  line="$(py ravel-only-catalog "$STAMPS" "$state" "$INGEST_END_HOUR" "${out_dir}/stage1-${state}.inspect.txt")" ||
+  line="$(py ravel-only-catalog "$STAMPS" "$state" "$INGEST_END_HOUR" "$inspect")" ||
     code=$?
   case "$code" in
     0) stamp_set "ravel_only.${state}.catalog" "$line" ;;
     3)
       stamp_set "ravel_only.${state}.catalog" "$line"
       uncovered="$(py get "$STAMPS" "ravel_only.${state}.catalog.uncovered")"
-      stamp_str "ravel_only.${state}.readback" "refused: the ${state} catalog does not cover the ingest: ${uncovered}"
+      # A resumed run's readback-l0 ran in the source run, not here.
+      [ "$resume" -eq 1 ] && [ "$state" = l0 ] ||
+        stamp_str "ravel_only.${state}.readback" "refused: the ${state} catalog does not cover the ingest: ${uncovered}"
       fail_step "$step" "refused: readback-${state} would read a catalog that does not cover the ingest: ${uncovered}"
       ;;
     *)
@@ -5156,17 +5393,13 @@ ravel_only_l0_catalog() {
 # run_ravel_only: the Ravel-only shape (--ravel-only). ravel-server and what
 # it depends on come up, never a comparator; the listing is timed on the L0
 # catalog, the tenant compacted to L1 and folded, and timed again.
-run_ravel_only() {
-  local code=0 key line why="not applicable: Ravel-only diagnostic"
+ravel_only_skip_stamps() {
+  local key why="not applicable: Ravel-only diagnostic"
   local skip="skipped: Ravel-only diagnostic: the query step needs the Prometheus oracle"
   stamp_str in_process_row skipped
   stamp_str comparator_images "${why}: no comparator starts"
   stamp_str mimir_readiness "${why}: no Mimir starts"
   stamp_str ravel_catalog_fold "${why}: no query step reads the fold gauge"
-  stamp_str ravel_catalog_fold_writers_stopped "${why}: stage1-l0-fold and stage1-l1-fold are the run's writers-stopped folds (stage1.l0_fold, stage1.l1_fold)"
-  stamp_str ravel_restart "${why}: stage1-l0-fold and stage1-l1-compact stop ravel-server, stage1-l0 and stage1-l1 recreate it (stage1.l0_restart, stage1.l1_restart)"
-  stamp_str readback_folded "${why}: readback-l0 and readback-l1 read back instead (ravel_only.l0.readback, ravel_only.l1.readback)"
-  stamp_str ravel_objects "${why}: objects-l0 and objects-l1 count instead (ravel_only.l0.objects, ravel_only.l1.objects)"
   stamp_str object_spans "${why}: the object spans step runs after the query step"
   stamp_str cold_ravel_diagnostic "${why}: the cold pass runs the query corpus"
   stamp_str query "$skip"
@@ -5174,6 +5407,15 @@ run_ravel_only() {
   for key in $STAGE1_KEYS; do
     stamp_str "stage1.${key}" "skipped: Ravel-only diagnostic: the l1 arm runs alone"
   done
+}
+
+run_ravel_only() {
+  local code=0 line why="not applicable: Ravel-only diagnostic"
+  ravel_only_skip_stamps
+  stamp_str ravel_catalog_fold_writers_stopped "${why}: stage1-l0-fold and stage1-l1-fold are the run's writers-stopped folds (stage1.l0_fold, stage1.l1_fold)"
+  stamp_str ravel_restart "${why}: stage1-l0-fold and stage1-l1-compact stop ravel-server, stage1-l0 and stage1-l1 recreate it (stage1.l0_restart, stage1.l1_restart)"
+  stamp_str readback_folded "${why}: readback-l0 and readback-l1 read back instead (ravel_only.l0.readback, ravel_only.l1.readback)"
+  stamp_str ravel_objects "${why}: objects-l0 and objects-l1 count instead (ravel_only.l0.objects, ravel_only.l1.objects)"
   stamp_str stage1.background_fold "on, with the label index, from up until stage1-l0-fold stops ravel-server; stage1-l0 and stage1-l1 recreate ravel-server with --disable-fold, so only stage1-l0-fold changes the snapshot readback-l0 reads and only stage1-l1-fold the one readback-l1 reads"
 
   if [ "$real_s3" -eq 1 ]; then
@@ -5213,12 +5455,102 @@ run_ravel_only() {
   ravel_only_objects l0
   ravel_only_readback l0
   stage1_l1_step
-  code=0
+  ravel_only_differences
+  ravel_only_objects l1
+  ravel_only_readback l1
+}
+
+# ravel_only_differences: ravel_only.differences, after stage1-l1.
+ravel_only_differences() {
+  local code=0 line
   line="$(py ravel-only-differences "$STAMPS")" || code=$?
   [ "$code" -eq 0 ] || fail_step stage1-l1 "$line"
   stamp_set ravel_only.differences "$line"
   [ "$(py get "$STAMPS" ravel_only.differences.attributable_to_compaction)" = True ] ||
     say "stage1-l1: readback-l0 and readback-l1 differ in more than catalog level: $(py get "$STAMPS" ravel_only.differences.differs)"
+}
+
+# run_ravel_only_resume: the Ravel-only shape resumed at stage1-l1-compact
+# (--resume-l1-from DIR --resume-source-run RUN_ID) on the bucket a source run
+# left. createbuckets never runs, since it refuses a bucket that holds an
+# object; the inherited L0 state is checked against the source's out-dir
+# before ravel-server starts, and ravel-server starts with --disable-fold, so
+# the HEAD stage1-l1-compact reads is the one checked.
+run_ravel_only_resume() {
+  local code=0 line why="not applicable: Ravel-only diagnostic"
+  local inherited="inherited: not measured in this run"
+  ravel_only_skip_stamps
+  stamp_str ravel_catalog_fold_writers_stopped "${why}: stage1-l1-fold is the run's writers-stopped fold (stage1.l1_fold); stage1.l0_fold is the source run's"
+  stamp_str ravel_restart "${why}: stage1-l1-compact stops ravel-server and stage1-l1 recreates it (stage1.l1_restart); stage1.l0_restart is the source run's"
+  stamp_str readback_folded "${why}: readback-l1 reads back instead (ravel_only.l1.readback); readback-l0 ran in the source run (ravel_only.resume.source_l0)"
+  stamp_str ravel_objects "${why}: objects-resume and objects-l1 count instead (ravel_only.l0.objects, ravel_only.l1.objects)"
+  stamp_str stage1.background_fold "off from up onward: ravel-server starts with --disable-fold and stage1-l1 recreates it with the same, so only stage1-l1-fold changes the snapshot readback-l1 reads"
+  stamp_str ravel_only.ingest_readback "${inherited}: the source run's ingest step wrote the tenant"
+  stamp_str ravel_only.l0.readback "$inherited"
+  stamp_str ravel_only.l0.series_query_ms "$inherited"
+  stamp_str ravel_only.l0.verdict "$inherited"
+  stamp_real_s3_object_store
+  fold_flags_step
+  stage1_label_index_flags
+  STAGE1_UP_FLAGS="$STAGE1_ROUTED_FLAGS"
+  stamp_str stage1.server_flags_up "$STAGE1_UP_FLAGS"
+
+  STACK_UP=1
+  compose run --rm --no-deps -T ravel-qualify >"${out_dir}/qualify.log" 2>&1 || code=$?
+  if [ "$code" -ne 0 ]; then
+    show_log "${out_dir}/qualify.log"
+    fail_step qualify "docker compose run --rm --no-deps -T ravel-qualify (ravel-cli --store s3 store qualify) exited $code"
+  fi
+  step_done qualify
+
+  RESUME_VERIFY_CHECK=objects
+  count_ravel_objects objects-resume -resume ravel_only.l0.objects "$objects_band"
+  stamp_str ravel_only.resume.verify.objects "passed: $(py get "$STAMPS" ravel_only.l0.objects.data.count) data objects inside --ravel-objects-band ${objects_band}"
+  stamp_set ravel_only.resume.verify.inherited_l1_objects "$(py get "$STAMPS" ravel_only.l0.objects.l1.count)"
+
+  RESUME_VERIFY_CHECK=head_identity
+  stage1_inspect resume-verify resume-l0.inspect.txt
+  code=0
+  line="$(py resume-verify "${resume_dir}/stage1-l0.inspect.txt" "${out_dir}/resume-l0.inspect.txt" "${resume_dir}/stage1-l0-fold.json")" ||
+    code=$?
+  if [ "$code" -ne 0 ]; then
+    RESUME_VERIFY_CHECK="${line%%$'\t'*}"
+    fail_step resume-verify "${line#*$'\t'}"
+  fi
+  while IFS=$'\t' read -r check result; do
+    stamp_str "ravel_only.resume.verify.${check}" "$result"
+  done <<<"$line"
+  code=0
+  line="$(py stage1-inspect "${out_dir}/resume-l0.inspect.txt" resume-l0.inspect.txt "ravel-cli catalog inspect --tenant ${RAVEL_TENANT} --signal metrics")" ||
+    code=$?
+  [ "$code" -eq 0 ] || fail_step resume-verify "$line"
+  stamp_set stage1.l0_catalog "$line"
+  RESUME_VERIFY_CHECK=head_covers_ingest
+  INGEST_END_HOUR="$(py get "$STAMPS" ravel_only.resume.ingest_end_hour)"
+  ravel_only_catalog l0 resume-verify "${out_dir}/resume-l0.inspect.txt" "${resume_dir}/stage1-l0-fold.json"
+  stamp_str ravel_only.resume.verify.head_covers_ingest "passed: watermark_hour $(py get "$STAMPS" ravel_only.l0.catalog.watermark_hour) reaches ingest_end_hour ${INGEST_END_HOUR} with $(py get "$STAMPS" ravel_only.l0.catalog.entry_count) entries"
+  RESUME_VERIFY_CHECK=""
+  step_done resume-verify
+
+  export RAVEL_SERVER_EXTRA_FLAGS="$STAGE1_UP_FLAGS"
+  code=0
+  compose up -d --no-deps ravel-server >"${out_dir}/compose-up.log" 2>&1 || code=$?
+  if [ "$code" -ne 0 ]; then
+    show_log "${out_dir}/compose-up.log"
+    fail_step up "docker compose up -d --no-deps ravel-server exited $code"
+  fi
+  step_done up
+
+  image_step
+  wait_ready ravel "${RAVEL_BASE}/api/v1/status/buildinfo"
+  step_done ready
+  [ "$(py get "$STAMPS" ravel_only.resume.same_image)" = True ] ||
+    say "the source run ${resume_run} ran $(py get "$STAMPS" ravel_only.resume.source_ravel_image), this run ${ravel_image}: readback-l0 and readback-l1 differ in image as well as catalog level"
+
+  export "${RAVEL_TOKEN_ENV}=${RAVEL_TOKEN_VALUE}"
+  STAGE1_LAST_INGEST_HOUR="$INGEST_END_HOUR"
+  stage1_l1_step
+  ravel_only_differences
   ravel_only_objects l1
   ravel_only_readback l1
 }
@@ -5500,6 +5832,8 @@ run_full() {
 
 if [ "$diagnostic" -eq 1 ]; then
   run_diagnostic
+elif [ "$resume" -eq 1 ]; then
+  run_ravel_only_resume
 elif [ "$ravel_only" -eq 1 ]; then
   run_ravel_only
 else
