@@ -2376,6 +2376,12 @@ proptest! {
         prop_assert!(k_lo < c && c <= k_hi);
         if gap >= 3 {
             prop_assert!(c - 1 != k_lo && c != k_hi, "{c:#x} between {k_lo:#x} and {k_hi:#x}");
+            // What the cut gives back: with t its trailing zero bits, k_hi
+            // lies in c + 1..=c + 2^t and k_lo in c - 2^t - 1..=c - 2.
+            let (c, lo, hi) = (u128::from(c), u128::from(k_lo), u128::from(k_hi));
+            let span = 1u128 << c.trailing_zeros();
+            prop_assert!(c < hi && hi <= c + span, "k_hi within 2^t above the cut");
+            prop_assert!(c <= lo + span + 1 && lo + 2 <= c, "k_lo within 2^t below the cut");
         }
     }
 }

@@ -1528,7 +1528,30 @@ slice, so a lookup opens exactly one leaf per (part, field). A build that
 runs in passes under the pair budget (below) also ends a slice at every
 pass end, so it can write several leaves for a body under the ceiling; the
 reader needs only that the slices tile the key space. A slice cuts
-only between distinct `key8` values, so a single `key8` whose own entries'
+only between distinct `key8` values. At a cut `c` between the last key
+`k_lo` of one slice and the first key `k_hi` of the next, the lower slice's
+`key8_hi` is `c - 1` and the upper slice's `key8_lo` is `c` (ADR-4747
+decision (g); `choose_slice_cut` in
+`crates/ravel-catalog/src/snapshot_format/kidx.rs`). Where `k_hi - k_lo` is
+3 or more, `c` is the value with the most trailing zero bits in `k_lo + 2`
+through `k_hi - 1`, unique in that range, so neither bound is a key; it
+still confines each neighbour to an interval of `2^t` values, `t` the
+cut's trailing zero bits (`k_hi` in `c + 1` through `c + 2^t`, `k_lo` in
+`c - 2^t - 1` through `c - 2`), which is wide for hashed keys and trace ids
+and a few values, possibly one, for an `I64` field with small gaps. A
+midpoint is not used, since twice it less one key gives the other back.
+Where the keys differ by 1 or 2 (a dense `I64` column, rarely a hashed
+field), `c` is `k_hi`, a key, and the lower bound that key less one. A cut
+at the leaf body ceiling sees only the covered entries' keys, so a bound
+can equal the key of an entry uncovered for the field, which is no
+neighbour. Leaves and HEAD versions written before this rule keep their
+bounds, a key and that key less one, until the part is re-encoded or
+rebuilt or the version replaced (tests
+`head_key_index_bounds_fall_between_keys_at_the_pass_end` and
+`head_key_index_bounds_fall_between_keys_at_the_leaf_ceiling`; the sweep
+`every_key8_selects_one_slice_and_the_leaf_answers_it_exactly` probes every
+key, the absent key8s around every gap and bound, 0 and `u64::MAX`). A
+single `key8` whose own entries'
 encodings exceed the ceiling cannot be sliced: every entry carrying that
 `key8` is listed in `uncovered_entry_ordinals` for the field (it stays a
 candidate, so the lookup stays exact; an uncovered entry is uncovered for
@@ -1934,7 +1957,11 @@ the new one. R, the longest run of one key8, is at most the part's entry
 count, since an entry contributes at most one pair per key8. A field holds every pair in its
 pass's range as it is read or decoded; when its held pairs pass the share,
 it gives up its highest key8 run, and that key8 becomes the exclusive end
-of the pass's range. So a pass holds, for each field, the longest run of
+of the pass's range while the pass runs. Every pair below it is held, so no
+key8 lies between the highest key8 held and the last one given up: they are
+neighbours, and when the pass closes its end, and the next pass's start,
+is the cut between the two by the slice rule above, a function of those two
+keys and not of the order the pairs arrived in. So a pass holds, for each field, the longest run of
 whole key8s from where its last pass ended whose pairs fit the share, or
 that one key8 alone when its own pairs exceed it, which is held whole. A
 pass then sorts its pairs in their heap buffer, encodes them into slices
@@ -1954,7 +1981,9 @@ same whether the pairs were carried or read, and the same after a restart:
 they equal the leaves the one-call build over the final read set writes at
 that budget (test
 `the_leaves_are_the_same_carried_from_scratch_and_after_a_restart`, at
-budgets 1, 2, 3, 5, 6, 7, 15 and `u64::MAX`). They equal a one-pass build only
+budgets 1, 2, 3, 5, 6, 7, 15 and `u64::MAX`, over a fixture whose
+neighbouring keys differ by as little as 1 and again over one where every
+cut falls between keys). They equal a one-pass build only
 when every field's pairs fit its share. The `--rebuild-key-index` repair
 runs the same build in the same passes, so at the same budget its leaves
 match a fold's byte for byte only when it builds the same fields the fold

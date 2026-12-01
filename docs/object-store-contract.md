@@ -1859,21 +1859,38 @@ adapter contract:
    slice bounds, `key8_lo` and `key8_hi` (fields 6 and 7, an inclusive
    slice; proto/ravel/catalog.proto). A field's slices tile `[0,
    u64::MAX]`, so the outer slice bounds are 0 and `u64::MAX`. The fold cuts
-   between two distinct `key8` values of the part: within a pass when the
-   next `key8`'s entries would take the leaf body over its ceiling, and
-   between passes when the field holds more than its share of the build's
-   pair budget and gives up its highest `key8` run, which ends that pass and
-   starts the next (docs/catalog-and-mvcc.md, "Per-part key-index leaves";
-   `split_sorted` in `crates/ravel-catalog/src/snapshot_format/kidx.rs`,
-   `FieldBuild::cut` and `key_index_pass_slices` in
-   `crates/ravel-catalog/src/fold.rs`). At every cut the later slice's
-   `key8_lo` is the `key8` of a value indexed in the part and the earlier
-   slice's `key8_hi` is that `key8` less one, so every inner bound is an
-   indexed key. What a bound gives back depends on the key type
-   (`crates/ravel-codec/src/key_idx.rs`): an `I64` `key8` is the value's
-   sign-flipped big-endian bit pattern, which is reversible, so the bound
-   gives back the value; an `Id16` (`trace_id`) `key8` is the first 8 bytes
-   of the trace id verbatim; a `Str` or `Bytes` `key8` is the first 8 bytes
+   between two neighbouring `key8` values of the part, `k_lo < k_hi`: within
+   a pass when the next `key8`'s entries would take the leaf body over its
+   ceiling, and between passes when the field holds more than its share of
+   the build's pair budget and gives up its highest `key8` run, which ends
+   that pass and starts the next (docs/catalog-and-mvcc.md, "Per-part
+   key-index leaves"; `split_sorted` and `choose_slice_cut` in
+   `crates/ravel-catalog/src/snapshot_format/kidx.rs`, `FieldBuild::cut`,
+   `end_key_index_pass` and `key_index_pass_slices` in
+   `crates/ravel-catalog/src/fold.rs`). At a cut `c` the later slice's
+   `key8_lo` is `c` and the earlier slice's `key8_hi` is `c - 1`. In a HEAD
+   this build writes, where the two keys differ by 3 or more, `c` is the
+   value with the most trailing zero bits in `k_lo + 2` through `k_hi - 1`
+   (ADR-4747 decision (g)), so the inner bound lies strictly between the
+   two keys and neither bound is a key. It still confines each neighbour to
+   an interval of `2^t` values, `t` the cut's trailing zero bits: `k_hi`
+   lies in `c + 1` through `c + 2^t` and `k_lo` in `c - 2^t - 1` through
+   `c - 2`. For hashed keys and trace ids neighbouring keys are far apart
+   and so the intervals are wide; for an `I64` field with small gaps they
+   are a few values, and one when the cut is odd. Where the two keys differ
+   by less than 3 (a dense `I64` column, rarely a hashed field), `c` is
+   `k_hi`: the later bound is a key and the earlier that key less one. A
+   cut at the leaf body ceiling sees only the covered entries' keys, so a
+   bound can also equal the key of an entry uncovered for the field, which
+   is no neighbour. Leaves and HEAD versions written before this rule keep
+   inner bounds that are a key and that key less one until the part is
+   re-encoded or rebuilt or the version replaced, and a locked HEAD version
+   keeps them until its retain-until. What a `key8` gives back depends on
+   the key type (`crates/ravel-codec/src/key_idx.rs`): an `I64` `key8` is
+   the value's sign-flipped big-endian bit pattern, which is reversible, so
+   a bound at a key gives back the value and a bound near one an interval
+   of values; an `Id16` (`trace_id`) `key8` is the first 8 bytes of the
+   trace id verbatim; a `Str` or `Bytes` `key8` is the first 8 bytes
    of an unkeyed blake3 of the value, which confirms a guessed value. A
    leaf's `key8` values are subject values (ADR-0064, kidx subject-values
    amendment), and the erasure guarantee covers numeric values (ADR-4628,
@@ -1983,7 +2000,7 @@ adapter contract:
    catalog posture is both of these: lock HEAD alone among catalog keys,
    and keep the retain-until on HEAD inside the erasure deadline, as for
    commit records. A HEAD-only lock whose retain-until passes the deadline
-   keeps slice-bound keys past the deadline. ADR-4747 decision (b) records
+   keeps the slice bounds past the deadline. ADR-4747 decision (b) records
    this rule and the comparison below.
 
    What stays after an erasure under each catalog posture, on the

@@ -1287,8 +1287,17 @@ into them. An operator with erasure obligations must budget them deliberately.
   narrowing denies it outright, which fails the whole `(tenant, signal)`
   pass of that sweep every tick and leaves the bound open-ended until it is
   re-applied. HEAD is part of that keyspace and holds the key-index slice
-  bounds: each part ref copies its leaves' `key8_lo` and `key8_hi`, and an
-  inner bound is an indexed `key8` or one less. A lock on HEAD alone keeps
+  bounds: each part ref copies its leaves' `key8_lo` and `key8_hi`. In a
+  HEAD this build writes, an inner bound lies strictly between two
+  neighbouring indexed `key8` values of the part wherever they differ by 3
+  or more, and still confines each neighbour to an interval of `2^t`
+  values (`t` the cut's trailing zero bits), which for an `I64` field with
+  small gaps is a few values and can be one; where they differ by less (a
+  dense `I64` column, rarely a hashed field) it is an indexed `key8` or one
+  less, and it can equal the `key8` of an entry uncovered for the field.
+  Leaves and HEAD versions written before keep bounds that are an indexed
+  `key8` or one less until the part is re-encoded or rebuilt or the version
+  replaced (ADR-4747 decision (g)). A lock on HEAD alone keeps
   the snapshot and index objects out of the lock, but it still keeps the
   slice bounds on every locked HEAD version until the later of the
   noncurrent-version expiration (`E_v` after its replacement) and `R`. For
