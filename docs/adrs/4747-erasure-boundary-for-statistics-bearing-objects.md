@@ -15,18 +15,31 @@ ADR-4561 (the late-commit fence) and ADR-4628 (write-time column
 statistics). It does not reopen ADR-4628 question 6a (the guarantee covers
 numeric values) or question 5 (the fold keeps tallying `.cstat` sums).
 
-Migration classes touched (ADR-0066 decision 4): none in this draft, which
-changes no code and no format. Per option: withholding `.cstat` fields
-touches class B (`cstat`); changing `.kidx` slice cut points touches class
-B (`kidx`, and the `catalog-head` copy of the slice bounds); a change to
-`.csnap` entries touches class B (`csnap`); stopping the `BOOL` zero count
-on stamps, or any new field on a completion record, touches class C
-(`commit-record`, `compaction-record`, `rewrite-record`).
+This revision carries the conclusions of the delegated review on #4747
+(comment 7297723050). Where that review settled a question from the code
+and the accepted ADRs, the text below states the proposed decision and
+says "Settled by the delegated review on #4747 (comment 7297723050)". Every
+code and document line it cites was read again in this tree before a
+sentence rests on it; where a cite did not hold, the claim is qualified or
+left out. Three questions stay with the owner ("Open owner questions"),
+and the status stays Proposed until the owner approves.
+
+Migration classes touched (ADR-0066 decision 4): none by this ADR itself,
+which changes no code and no format. Of the decided items, stopping the
+`BOOL` zero count on stamps touches class C (`commit-record`,
+`compaction-record`), and `.csnap` entries in class B (`csnap`) only by
+copying what those records hold; cutting `.kidx` slices between keys
+touches class B (`kidx`, and the `catalog-head` copy of the slice bounds).
+Neither moves a version (Format rule answers). The completion check, the
+no-route counter and the erase status notice touch no class. No
+completion-record field and no fold-side `.cstat` switch is proposed.
 
 ## Context
 
-Line numbers below are approximate, at the dispatch ref (`d14905d`), and
-every one was read for this draft.
+Line numbers below are approximate, at `d14905d`, the basis of this ADR,
+and every one was read in that tree. Several documents changed after that
+basis (#4751, below); a document cite here names this tree's line and
+quotes its text.
 
 ### What `.done` claims, and what the pass checks
 
