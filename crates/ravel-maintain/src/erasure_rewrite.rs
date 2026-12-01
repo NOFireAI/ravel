@@ -3066,8 +3066,10 @@ pub struct BucketErasureCompletion {
     /// The ingest hours of the chains whose targets are in
     /// [`Self::held_for_newer_head`]. The condition names no hour to refold:
     /// a HEAD at another version, read by a later pass, meets it whichever
-    /// hours that HEAD covers. They are never added to
-    /// [`Self::refold_hours`]. Both older entry points leave it empty.
+    /// hours that HEAD covers. This hold adds nothing to
+    /// [`Self::refold_hours`], though the same hour can be there because HEAD
+    /// names another chain of the bucket. Both older entry points leave it
+    /// empty.
     pub held_for_newer_head_hours: BTreeSet<u32>,
 }
 
@@ -3644,7 +3646,10 @@ async fn gate_head_chains(
 
 /// The first sight of one rewrite record (ADR-4747): the HEAD of its tenant
 /// and signal as read by a GET issued after this process listed the record.
-/// Versions are compared for equality only, as opaque store versions.
+/// Versions are compared for equality only, as opaque store versions. The
+/// rule assumes a HEAD version that was replaced is never written again: on a
+/// store that derives the version from the bytes, a valid HEAD carries its
+/// folder id and creation time, so two folds do not write equal bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirstSight {
     /// HEAD answered NotFound.
@@ -3684,7 +3689,10 @@ pub enum FirstSight {
 /// its version is present, readable and different from each.
 ///
 /// The caller owns it, one per tenant and signal, kept across passes. There
-/// is no global or static copy.
+/// is no global or static copy. Stamps from two values do not compare: gather
+/// and judge a bucket with the same value, through a cache that only judges
+/// with that value loaded. Two values used for one tenant and signal can
+/// complete a request early.
 #[derive(Debug, Default)]
 pub struct ErasureFirstSights {
     entries: HashMap<String, (FirstSight, u64)>,
@@ -3817,8 +3825,8 @@ pub async fn gather_erasure_completion(
 /// Its only store requests are the cache's HEAD GET when the cache has
 /// none, the part GETs of the gates through the cache, and at most one fresh
 /// HEAD GET. It issues no LIST, PUT or DELETE. A pass that gathers every
-/// bucket and then judges every bucket through one cache issues at most one
-/// HEAD GET in total, however many first sights it takes.
+/// bucket and then judges every bucket through one fresh cache issues at most
+/// one HEAD GET in total, however many first sights it takes.
 pub async fn judge_erasure_completion(
     reach: &mut SnapshotReachability,
     sights: &mut ErasureFirstSights,
