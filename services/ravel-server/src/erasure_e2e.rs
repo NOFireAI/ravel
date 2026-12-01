@@ -4214,7 +4214,7 @@ mod fold_race {
     /// A tenant whose metrics shard 0 `owner_wanted` owns under `live`.
     fn tenant_owned_by(owner_wanted: Uuid, live: &[Uuid], skip: &str) -> TenantId {
         (0..1_000)
-            .map(|n| TenantId::new(&format!("move-{n}")))
+            .map(|n| TenantId::new(format!("move-{n}")))
             .find(|t| {
                 t.as_str() != skip
                     && ravel_maintain::owner(
