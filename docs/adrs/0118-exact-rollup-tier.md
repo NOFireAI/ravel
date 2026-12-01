@@ -500,10 +500,13 @@ which read the rows:
    `(kH, (k+1)H]` inside the window are candidates; the partial hours at
    each edge are read raw, as the matrix prescribes. A window shorter than
    one whole hour reads raw.
-6. **Coverage, per day.** A candidate hour of day `D` is served only when
-   the manifest lists `D` and its source coverage equals the coverage
-   recomputed from the statement's resolved snapshot (decision (a)).
-   Otherwise every hour of `D` in the window reads raw, for every series.
+6. **Coverage, per hour.** A candidate hour of day `D` is served only when
+   the manifest lists `D` and that hour's coverage digest equals the digest
+   recomputed from the statement's resolved snapshot (decision (a)), taken
+   after the event-time filter and before any selector routing or
+   dictionary pruning (ADR-3694 decisions 1 to 3), which drop entries for
+   reasons a rollup does not share. Otherwise that hour reads raw, for
+   every series.
 7. **Per series and hour.** For each matched series, a row stored as
    "mixed" makes that hour raw. For `increase`, `rate` and the three
    histogram rate rows, a row whose in-hour reset count is 2 or more fails
@@ -558,7 +561,7 @@ answered, per phase:
   the manifest and rollup-part reads. The raw hours' reads stay in the
   phases that issue them today, so the two tiers' costs are never pooled.
 - A `rollup` block: hours answered from rollups, hours read raw split by
-  cause (edge, stale day, witness, mixed kinds), days found stale, and,
+  cause (edge, stale coverage, witness, mixed kinds), and,
   when the whole statement read raw, the one refusal cause (shape, RAW
   ONLY row, `min_commit_token`, pending erasure, no manifest).
 
@@ -582,9 +585,9 @@ every other read cost is reported, and the MetricsBench read-back reads
 1. **Who builds.** The fold process, after it publishes a HEAD, builds
    rollups for settled days that lack a current one, under a per-fold
    budget of decoded bytes and days, and names them in its next HEAD
-   edition after recomputing each day's coverage from that edition's
-   snapshot. A day whose coverage changed in between is not named; its
-   parts stay unnamed and are swept. A build failure drops that day for
+   edition after recomputing each day's hourly coverage digests from that
+   edition's snapshot. A day any of whose hours' coverage changed in
+   between is not named; its parts stay unnamed and are swept. A build failure drops that day for
    that fold and never fails the fold, the ADR-0913 section 7 rule (near
    685 to 737). A runaway build pauses the builder for the tenant and is
    reported; the fold's own work never waits on it.
@@ -599,12 +602,13 @@ every other read cost is reported, and the MetricsBench read-back reads
 3. **Keys.** `.rday` and `.rroot` keys carry the first 16 hex digits of
    the blake3 of the object's bytes, in the `<hash16>` slot the catalog
    keys already have (`docs/catalog-and-mvcc.md` near 27 to 31; how
-   `.cstat` and `.kidx` derive their `hash16` was not read). The build is deterministic
-   (series sorted by id, fixed field order, fixed compression settings), so
+   `.cstat` and `.kidx` derive their `hash16` was not read). The build is
+   deterministic (series sorted by id, fixed field order, fixed compression
+   settings), so
    two builders of one coverage write the same bytes to the same key, and a
    create-if-absent `AlreadyExists` is success.
-4. **Supersession.** A fold whose snapshot changes a day's coverage drops
-   that day from the manifest in the same HEAD CAS. Old `.rday` and
+4. **Supersession.** A fold whose snapshot changes the coverage of any
+   hour of a day drops that day from the manifest in the same HEAD CAS. Old `.rday` and
    `.rroot` objects become unnamed; nothing is rewritten in place.
 5. **Sweep.** `sweep_unreferenced_catalog_objects` already lists `idx/`.
    Its reference set is extended to decode the HEAD-named manifest and add
@@ -652,24 +656,26 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
 3. **Invalidation.** An erasure rewrite supersedes the inputs it rewrote,
    and its rewrite part has a new content hash. The refold ADR-4747
    decision (a) asks for replaces those entries in the snapshot, so every
-   day whose coverage holds a superseded entry no longer matches, and the
-   fold drops it from the manifest in that same CAS (decision (d), rule 4).
+   hour whose coverage held a superseded entry no longer matches, and the
+   fold drops each such day from the manifest in that same CAS (decision
+   (d), rule 4).
    The day is rebuilt later from the rewritten entries, which hold no
    erased value, once rule 2 allows.
 4. **Completion.** ADR-4747's rule is that a request completes only when
    the HEAD the check read names no snapshot entry its rewrites superseded
    (ADR-4747 decision (a), rule 1). This ADR adds: and every rollup day
    that the manifest named by that HEAD lists, whose source ingest-hour
-   range holds a bucket the request rewrote, carries the coverage digest
-   recomputed from that HEAD's own snapshot entries. Those entries hold no
-   superseded entry once rule 1 passes, so a matching digest proves the
-   day holds none either. The check reads HEAD and the covering `.csnap`
+   range holds a bucket the request rewrote, carries for each of its hours
+   the coverage digest recomputed from that HEAD's own snapshot entries.
+   Those entries hold no superseded entry once rule 1 passes, so matching
+   digests prove the day holds none either. The check reads HEAD and the
+   covering `.csnap`
    parts once per pass already; it adds one GET of the manifest per tenant
    and signal per pass when HEAD names one, plus one GET of each further
    `.csnap` part a checked day's ingest-hour range reaches (up to 27 hours
    at the default lag), and withholds `.done` when any of those GETs fails,
-   as for HEAD. Rule 3 makes the
-   added check pass whenever the entry check passes; it exists so that a
+   as for HEAD. Rule 3 makes the added check pass whenever the entry check
+   passes; it exists so that a
    fold defect cannot let `.done` stand while a named rollup still holds
    an erased value.
 5. **Physical stage.** A dropped `.rday` or `.rroot` is unnamed, and the
@@ -705,17 +711,19 @@ ADR-4747 decision (a) already reads HEAD for the same reason.
    a retired hour on a part (`retired_hours`) does the same for its
    entries. A rollup is per event day, so the two units differ. The
    coverage rule settles it: once a bucket holding a source entry of day
-   `D` is excluded, `D`'s coverage no longer matches, the tier reads `D`
-   raw, and the next fold drops `D` from the manifest in the CAS that
-   stops naming the bucket's entries. A day any of whose source buckets is
+   `D` is excluded, the coverage of every hour of `D` its entries overlap
+   no longer matches, the tier reads those hours raw, and the next fold
+   drops `D` from the manifest in the CAS that stops naming the bucket's
+   entries. A day any of whose source buckets is
    retired is not rebuilt: it is at the end of its retention, and the raw
    path serves its remaining samples. The retired samples leave the rollup
    tier within one fold of the tombstone plus `protection_horizon` plus one
    catalog sweep (derived from rules (d) 4 and 5), the same bound as a
    stale `.cstat`.
 2. **Late data.** A late commit record whose event span overlaps a day
-   that has a rollup adds an entry to `D`'s coverage once a snapshot
-   includes it, so `D` reads raw from then on and the next fold drops it.
+   that has a rollup adds an entry to the coverage of each hour of `D` it
+   overlaps once a snapshot includes it, so those hours read raw from then
+   on and the next fold drops `D`.
    The builder rebuilds `D` with the late record as a source once `D` is
    settled again. A late record that no snapshot includes yet is read by
    neither path; the coverage rule makes the rollup and raw agree on what
@@ -732,8 +740,10 @@ ADR-4747 decision (a) already reads HEAD for the same reason.
    its source buckets are sealed and compacted. The override changes when
    a day is built, never what is served, because coverage is checked on
    every read.
-4. **A stale rollup at read time.** The day reads raw, per decision (b)
-   step 6. No partial use of a stale day.
+4. **A stale rollup at read time.** Each hour whose coverage no longer
+   matches reads raw, per decision (b) step 6; the day's other hours are
+   still exact, because their sources are unchanged, and are served until
+   the fold drops the day. No part of a stale hour is used.
 
 **Options weighed.** Binding retention to the rollup itself (an event-day
 tombstone) was rejected: ADR-0019's tombstone is per ingest hour and
