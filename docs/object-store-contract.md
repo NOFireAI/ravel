@@ -1880,11 +1880,17 @@ adapter contract:
    `trace_id`. A
    metrics tenant indexes `label_value`, the `key8` of every label name and
    value string of each object, when `metrics_label_index` is on, its
-   default (`crates/ravel-catalog/src/config.rs`). Only a part whose indexed
+   default (`crates/ravel-catalog/src/config.rs`). With
+   `metrics_series_index` also on, off by default, it indexes the three
+   ADR-4146 series-index fields too, and a `series_label` `key8` is the
+   first 8 bytes of an unkeyed blake3 of one label name and value pair.
+   Only a part whose indexed
    field was cut into more than one slice has an inner bound: one whose pairs
    for that field exceed the field's share of the pair budget (the budget
    split evenly over the fields the build indexes; 8,000,000 pairs by
-   default, set with `--fold-key-index-build-max-pairs`), or whose leaf body
+   default, set with `--fold-key-index-build-max-pairs` on `ravel-server`
+   and `--key-index-build-max-pairs` on `ravel-cli catalog fold`), or whose
+   leaf body
    for that field would exceed the leaf body ceiling (256 MiB,
    `DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES`, a constant with no flag), over
    more than one `key8`, since one `key8` is never split. A field kept in
@@ -1966,7 +1972,8 @@ adapter contract:
    catalog posture is both of these: lock HEAD alone among catalog keys,
    and keep the retain-until on HEAD inside the erasure deadline, as for
    commit records. A HEAD-only lock whose retain-until passes the deadline
-   keeps slice-bound keys past the deadline.
+   keeps slice-bound keys past the deadline. ADR-4747 decision (b) records
+   this rule and the comparison below.
 
    What stays after an erasure under each catalog posture, on the
    versioned bucket Object Lock needs. In every posture the current HEAD
