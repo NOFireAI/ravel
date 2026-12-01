@@ -555,7 +555,8 @@ stamp, because they describe snapshot entries as holding no value
 "Contradictions found", item 6). The stated catalog-family bound covers
 `.cstat` only. So today's min and max on a locked `.csnap` part already
 have no stated bound, and the documentation condition below has to state
-one.
+one. (The bound a replaced `.csnap` part's stamp now has is in the
+erasure bound amendment below.)
 
 Decided 2026-11-23 (question 6, with 6a and 6b): the sum and the zero
 count are emitted, and #1848 does not gate this ADR, on three conditions.
@@ -584,7 +585,9 @@ Not established here, and needed by a reader of the conditions:
   `docs/object-store-contract.md`, "A lock on the catalog family"). The
   sweep code for `.csnap` parts was not read for this; the task that
   writes the documents does (the sweep rule is now stated in the
-  stamp-path guards amendment below).
+  stamp-path guards amendment below; the bound ADR-4747 gives a replaced
+  `.csnap` part, in one row with its `.cstat`, is in the
+  erasure bound amendment below).
 
 **Measured 2026-11-23.** Q3 could not have been answered from the `int64`
 sum of `.cstat`: no folded object of the entry tenant carries a `UserID`
@@ -601,7 +604,11 @@ and are marked derived.
   bytes or field 7 costs 18, and field 8 costs 2 to 11. Per BOOL column:
   field 8 only. The upper bound is 29 bytes per I64 column and 11 per BOOL
   column per commit record, and the same again on the `SnapshotEntry` once
-  sealed. Of the entry tenant's 104 declared columns, 76 are I64, 28 are
+  sealed. (Since the BOOL zero count amendment and the compactor half
+  amendment below, no producer writes field 8 for a BOOL column, so the 11
+  bytes are paid only by a stamp a v0.37.0 process wrote and by the
+  `SnapshotEntry` folded from it; a BOOL stamp written since costs nothing
+  here.) Of the entry tenant's 104 declared columns, 76 are I64, 28 are
   STR and none is BOOL (`benchmarks/clickbench/hits.mapping.toml` on
   `origin/main` `476b3ad1b`, the mapping `typed-attr-column set
   --from-mapping` declares from), so the upper bound is 76 x 29 = 2,204
@@ -671,7 +678,9 @@ pre-registration comment, not here.
   emits carries an upgrade note naming the operator's levers: `R` on
   `t/*/*/c/*` inside the erasure SLA, and a catalog lock scoped to
   `catalog/<signal>/HEAD` (`docs/deletion-and-gc.md:1204-1213`,
-  `docs/object-store-contract.md:1859-1861`).
+  `docs/object-store-contract.md:1859-1861`). (What the setting reaches,
+  and the lever for `.cstat`, `.kidx` and HEAD, are in the
+  erasure bound amendment below.)
 - **Rollback.** An older binary reads the new records and ignores the
   fields. Nothing has to be undone.
 - **Existing data.** Class C records never gain the fields. A tenant
@@ -863,7 +872,8 @@ answers below.
    catalog family the locked version keeps the sum and zero count until
    its retain-until, as it keeps the min and max today. For a commit
    record that retain-until is inside the stated `R` bound; for a `.csnap`
-   part no bound is stated (decision 6). The conditions are in decision 6,
+   part no bound is stated (decision 6; for a replaced part, see the
+   erasure bound amendment below). The conditions are in decision 6,
    "On #1848". Its two sub-points were decided the same day:
    - **6a. Does the erasure guarantee cover an erased record's numeric
      values, or only its records and the matched identifier?** Decided
@@ -879,7 +889,8 @@ answers below.
      Question 6 stands, with wider conditions: a locked commit record's
      stamp sits inside the stated `R` bound, and a locked `.csnap` part's
      stamp has no stated bound, as its min and max have had none, so the
-     documentation condition must state one. The earlier decision on
+     documentation condition must state one (for a replaced part, see the
+     erasure bound amendment below). The earlier decision on
      question 6 is not reversed, since gating on #1848 shortens no
      lifetime. The narrower reading returns only on an owner statement
      that the guarantee covers the matched identifier alone.
@@ -889,8 +900,10 @@ answers below.
      promises no removal of a stamp field from a locked version before its
      retain-until. The release that first emits carries an upgrade note
      naming the operator's levers: `R` on `t/*/*/c/*` inside the erasure
-     SLA, and a catalog lock scoped to `catalog/<signal>/HEAD`. The
-     producers take one process setting, not a persisted record, that
+     SLA, and a catalog lock scoped to `catalog/<signal>/HEAD` (for HEAD's
+     own bound under that lock and the `R` rule on HEAD, see the
+     erasure bound amendment below). The producers take one process
+     setting, not a persisted record, that
      withholds fields 6 to 8 and emits by default (decision 8). It may be
      dropped once the owner confirms no deployment with erasure obligations
      holds such retention longer than its erasure SLA. Commit-record
@@ -953,7 +966,7 @@ answers below.
    covered too, while `docs/consistency-model.md:902-903` and the
    contract's "A lock on the catalog family" scope the `.cstat` exposure
    to a tenant with a `STR` or `BYTES` typed column. Outside this ADR's
-   scope.
+   scope. (Answered since: see the erasure bound amendment below.)
 8. **Advice attributed to the contract that the contract does not give.**
    `docs/deletion-and-gc.md:1200-1202` says the object store contract's
    "Required bucket configuration" advises operators with erasure
@@ -1378,3 +1391,63 @@ answers what the scan answers. Query answers, durability, retention and
 fencing do not change, so no version moves: the compaction record and the
 `.csnap` part keep their versions, and no row of the docs/compatibility.md
 inventory changes.
+
+## Amendment (2026-12-01, #4747): the erasure bound and the levers for a stamp
+
+<!-- amendment-applies: sections="6. Exactness: what forces the scan, and where|8. Rollout and compatibility|Questions decided|Contradictions found, reported and not fixed" pointer="erasure bound amendment" -->
+
+ADR-4747 (the erasure boundary for statistics-bearing objects), approved by
+the owner on 2026-12-01 (#4747, comments 7303013492 and 7303121381), orders
+this amendment after ADR-0064's amendment "completion waits for the catalog
+HEAD". It answers one point in each of the four sections below. It changes
+no format and no producer.
+
+**Decision 6, "On #1848".** A replaced `.csnap` part's stamp now has a
+stated bound: the one ADR-4747 decision (e) gives the pre-rewrite `.csnap`
+part, with its `.cstat` and its `.kidx` leaves. The catalog sweep deletes
+the part once HEAD no longer names it and it is older than
+`protection_horizon`, so the bound is
+`max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the
+outer `max` if locked (the terms as ADR-4747 defines them). It counts from
+`.done` only for a `.done` written under ADR-4747's completion rule, which
+holds after `.done` once tasks W1, W1b and W2 are in one release (ADR-4747,
+fold race amendment). For a `.done` written before that rule ships, the
+bound counts from the refold `T_f`, as before ADR-4747, and nothing on the
+record says which rule wrote it (ADR-4747, fold race amendment, Residuals
+item 15). This is the bound the sentence "the documentation condition below
+has to state one" asks for.
+
+**Decision 8, the opt-out bullet.** The setting, which ADR-4747 decision
+(d) reads as an ingest setting and a compactor setting, withholds stamp
+fields 6 to 8 only. The fold's `.cstat` sums and dictionaries and the
+`.kidx` leaves are not affected (ADR-4747 decision (d); with the switch set on ingest and the
+compactor, `the_opt_out_does_not_reach_cstat` in
+`crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` finds the `I64` sum
+and the `I64` and `BOOL` dictionaries in the folded `.cstat`). For them the
+operator's lever is the lock scope. A lock scoped to `catalog/<signal>/HEAD`
+still holds HEAD's copy of the `.kidx` slice bounds (ADR-4747 decision
+(f); for bounds written since #4779, its implementation correction states
+what a cut between keys still gives back), so `R` on HEAD stays inside the
+erasure deadline too.
+
+**"Questions decided", item 6b.** The two levers it names stand: `R` on
+`t/*/*/c/*` inside the erasure deadline, and a catalog lock scoped to HEAD
+alone. Under that lock HEAD has the bound ADR-4747 decision (f) states: a
+HEAD version, with its copy of the slice bounds, stays `E_v` after the fold
+that replaces it on a versioned bucket, or until `R` if locked. `R` on HEAD
+stays inside the erasure deadline as well (ADR-4747 decision (b)). A lock
+past the deadline is not called unsupported; it stays a modifier the
+operator budgets (ADR-4747, owner question 2, decided 2026-12-01). The
+opt-out stays until the retention facts of ADR-4747 owner question 3 are
+known. Items 6 and 6a, which state no bound for a locked `.csnap` part's
+stamp, point here for a replaced part; its bound is the one the paragraph
+on decision 6 above states.
+
+**"Contradictions found, reported and not fixed", item 7.** Answered. Pull
+request #4751 widened the documents' `.cstat` scope to `I64` and `BOOL`
+columns (ADR-4747 Context, "What `.done` claims, and what the pass
+checks"). In this tree the `.done` row of `docs/consistency-model.md` (near
+902) names the `.cstat` exposure for a tenant with an `I64` or `BOOL` typed
+attribute column beside the `STR` and `BYTES` case, and the contract's "A
+lock on the catalog family" states that the fold tallies a declared `I64`
+or `Bool` column's dictionary, min, max and, for `I64`, sum.
