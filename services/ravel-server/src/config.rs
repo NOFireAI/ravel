@@ -1103,7 +1103,13 @@ pub struct Cli {
     /// two modes refuse this flag at startup rather than ignore it.
     /// Folding is a pure optimization
     /// for query resolve cost; disabling it never changes query results, only
-    /// their cost (ADR-0020).
+    /// their cost (ADR-0020). It does stop this process's maintain loop from
+    /// completing an erasure request that has a rewrite: such a request
+    /// completes only once the catalog HEAD has a version other than the one
+    /// the maintain loop read after it first listed the rewrite record
+    /// (ADR-4747), and the fold is what writes a new HEAD, so the request
+    /// stays pending, with its `.dreq` kept, until a fold of its tenant and
+    /// signal runs.
     #[arg(long)]
     pub disable_fold: bool,
 
