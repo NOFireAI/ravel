@@ -1883,6 +1883,10 @@ enum EraseCommand {
     /// completed (a `.done`, with per-bucket dropped counts and any deferral
     /// cause), or unknown. Omit `--request-id` to list every request for the
     /// (tenant, signal).
+    ///
+    /// After the request lines, in both forms, one legal-hold notice prints
+    /// when an active hold keeps catalog objects of the tenant and signal that
+    /// the current catalog HEAD does not name, giving their count.
     Status {
         #[arg(long)]
         tenant: String,

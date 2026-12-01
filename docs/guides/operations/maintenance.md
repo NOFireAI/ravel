@@ -1035,7 +1035,9 @@ ravel-cli erase status --tenant <name> --signal <signal>
 `erase status` prints the matchers and window of a `PENDING` request only.
 For a `COMPLETED` request it prints the request id, the times and the
 per-bucket dropped counts, so take the matchers and window from your own
-record of the original `erase submit`. After the run, resubmit every
+record of the original `erase submit`. After the request lines it can print
+one legal-hold notice for the tenant and signal; see
+[Catalog objects under a hold](#catalog-objects-under-a-hold). After the run, resubmit every
 `COMPLETED` request with `ravel-cli erase submit` and those same matchers and
 window, so a new rewrite covers the L1 segments. If you have no record of a
 completed request's matchers, keep the fence on for that tenant: its late
@@ -2938,6 +2940,43 @@ its commit or `l1/` prefix also keeps its tombstone, and is counted in
 `ravel_maintain_retention_unaddressable_held_buckets_total` once per pass.
 Unlike the hold count, this one must not stay nonzero: inspect the keys under
 the bucket's prefixes, which the sweep's warning names.
+
+### Catalog objects under a hold
+
+A hold whose scope covers `t/<tenant_hex>/catalog/`, which a whole-tenant
+scope `t/<tenant_hex>/` also does, keeps the catalog objects that the current
+catalog HEAD no longer names (`.csnap`, `.cstat`, `.kidx`, `.npost`) out of the
+catalog sweep until it is cleared. A signal scope `t/<tenant_hex>/<signal>/`
+and the `--signal`/`--shard` scopes do not reach catalog keys. Such an object
+may hold statistics of rows an erasure request removed.
+
+`ravel-cli erase status --tenant <name> --signal <signal>` reports this after
+its request lines, in the list form and the `--request-id` form alike, with
+one line for the tenant and signal:
+
+```text
+A legal hold keeps N unnamed catalog objects of this tenant and signal. They may hold statistics of erased rows.
+```
+
+- N counts the keys under `t/<tenant_hex>/catalog/<signal>/snap/` and `idx/`
+  that the current HEAD does not name and that an active hold covers. It
+  applies no age gate, so it can include an object younger than the sweep's
+  protection horizon, which the sweep keeps for its age as well.
+- With N at 0 the line is absent. It is also absent when the signal has no
+  catalog HEAD, because the sweep then keeps every catalog object whether or
+  not a hold covers it.
+- The line says nothing about any one request.
+- When the count cannot be computed (the hold records, a catalog listing or
+  the HEAD cannot be read, or the HEAD does not decode), the command prints
+  the request lines, then exits with an error saying the request states are
+  complete and the legal-hold notice for that tenant and signal could not be
+  computed, with the cause. It does not print the line as if N were 0.
+- One run covers the one `--signal` given. Run it once per signal.
+- Requests: after the request lines, the command lists the tenant's audit
+  commit prefix and GETs the hold records' commit records and audit objects
+  (with no hold at all, that is one LIST and no GET). Only when an active hold
+  reaches a catalog prefix does it then list every page of `snap/` and `idx/`
+  and GET the HEAD once. It writes nothing.
 
 ## Reclaiming a pre-namespacing cache directory
 
