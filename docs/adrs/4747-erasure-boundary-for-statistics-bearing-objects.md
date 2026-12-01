@@ -436,18 +436,58 @@ kept anyway while HEAD names a superseded input (`sweep.rs` near 4421 to
 
 ### (b) Object Lock posture
 
-**Rule.** For a deployment with erasure obligations, the contract's point 4
-recommends per-object retention on `catalog/<signal>/HEAD` alone among
-catalog keys, not on the whole `t/*/catalog/*/*` family. Its argument is
-already in the contract: HEAD is the object the immutability argument rests
-on (`docs/object-store-contract.md` near 1880 to 1885). Retention on commit
-records (`t/*/*/c/*`) stays supported, with its stamps inside
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050).
+For a tenant with erasure obligations, a lock scoped to
+`catalog/<signal>/HEAD` is the recommended catalog scope. It is not the
+only supported one, and it is not enough alone: the operator keeps `R` on
+HEAD inside the erasure deadline, as for commit records. The contract
+already names HEAD as "the object the immutability argument above actually
+rests on" (`docs/object-store-contract.md` near 1880 to 1885). Retention on
+commit records (`t/*/*/c/*`) stays supported, with its stamps inside
 `max(bound + E_v, R)`, and the operator keeps `R` inside the erasure SLA
-(`docs/deletion-and-gc.md` near 1204 to 1213). A whole-family catalog lock
-stays a supported configuration for a deployment without erasure
-obligations; for one with them it is supported with the bound the
-contract states, which decision (a) shortens by making `T_f` no later than
-`.done`.
+(`docs/deletion-and-gc.md` near 1204 to 1213). The same rule now covers
+HEAD: a HEAD-only lock with `R` past the deadline keeps slice-bound keys
+past the deadline. A whole-family catalog lock stays supported, with the
+bound the contract states, which decision (a) shortens by making `T_f` no
+later than `.done`.
+
+A lock is a modifier the operator budgets, not a refusal. The documents
+already say so: "An operator with erasure obligations must budget them
+deliberately" (`docs/deletion-and-gc.md` near 1180 to 1183), and keep `D`
+"inside their erasure SLA" (near 1200 to 1202; ADR-0064 decision 6, the
+Object Lock bullet near 648 to 656); ADR-4628 question 6b states `R` on
+commit records inside the erasure SLA
+(`docs/adrs/4628-write-time-column-statistics.md` near 884 to 894). Among
+lock and versioning settings, the one configuration the documents call
+unsupported is versioning with no noncurrent-version expiry
+(`docs/deletion-and-gc.md` near 1290 to 1295); the other they name is a
+replica without delete-marker replication (near 1328 to 1334), which is
+outside this ADR.
+Whether a lock past the deadline should also be called unsupported for
+such a tenant is owner question 2.
+
+The three postures on one axis, with defaults:
+
+| Posture | What stays after an erasure | Until |
+|---|---|---|
+| No retention on catalog keys | replaced HEAD versions, stale `.csnap`, `.cstat`, `.kidx` | the catalog sweep plus `E_v`; `E_v` after replacement for a HEAD version |
+| Retention on HEAD only | each HEAD version's inner slice bounds; the rest as above | `R` for the bounds, or `E_v` after replacement if later |
+| Retention on the whole family | every carrier in the inventory | `R`, or the unlocked bound if later |
+
+Who is affected: only a part whose key-index field has more than one
+slice. That is every spans tenant with a large part (`trace_id` is always
+indexed), a logs tenant with a declared key-index column or
+`index_trace_id`, and metrics through a hash (Value inventory, `.kidx` row
+and class closure).
+
+Two levers exist today. `R` on HEAD inside the deadline is the general
+one. `--no-fold-key-index-leaves` removes the bounds from new HEADs, but it
+"re-partitions the tenant's history by entry count, drops the refs of every
+part it re-encodes", every process that folds the tenant "must therefore
+agree on the switch", and it takes the leaves away from the spans
+`trace_id` lookup, which "reads the leaves where they exist (tier 2)"
+(`services/ravel-server/src/config.rs` near 1116 to 1145). It is not
+general advice.
 
 A HEAD-only lock is not value-free. HEAD holds a copy of every `.kidx`
 slice bound (`SnapshotPartRef.key_index = 8`, `proto/ravel/catalog.proto`
@@ -456,21 +496,18 @@ near 173), and every inner bound is an indexed `key8` (Value inventory,
 each inner slice boundary of every part's every key-index field: a value
 verbatim for an `I64` field, the first 8 bytes of a trace id for `trace_id`
 (every spans tenant, and a logs tenant with `index_trace_id`), a hash
-prefix for a `STR` or `BYTES` field or a metrics label. The recommendation
-states that, and Residuals carries it.
+prefix for a `STR` or `BYTES` field or a metrics label. Those keys are
+covered: ADR-4628 question 6a covers "every label and attribute value of
+an erased record, numeric included, and any figure one can be recovered
+from" (near 866 to 883), and ADR-0064 already counts a `key8` as a subject
+value (kidx subject-values amendment, near 937 to 945). A fold writes a new
+HEAD version each time HEAD changes, and under a HEAD lock each one is
+locked. Decision (f) states this in the documents now; decision (g) narrows
+it for new HEADs; Residuals item 1 carries what stays.
 
-**Rests on** owner question 3 (#1848 item 2) and owner question 6 (whether
-any deployment with erasure obligations locks commit records or the
-catalog family past its erasure deadline).
-
-**Under the other answer.** If the whole-family lock stays the
-recommendation, every catalog carrier in the inventory is held to `R` for
-every tenant with a declared `I64` or `BOOL` column or a key-index field,
-not only for one with a `STR` or `BYTES` typed column, and decision (d) has
-to give `.cstat` a producer-side answer, because no lock scope would then
-keep it out. If owner question 6 finds no such deployment, the lock
-guidance is advice with no current reader, and ADR-4628 question 6b allows
-the stamp opt-out to be dropped.
+**Open with the owner.** Owner question 2 (whether a lock past the
+deadline is called unsupported) and owner question 3 (the retention facts
+per deployment) bear on how urgent this is. Neither changes the rule.
 
 ### (c) Legal hold over catalog objects
 
