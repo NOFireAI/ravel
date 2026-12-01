@@ -89,6 +89,265 @@ async fn get_flight_info_then_do_get_returns_the_http_rows() {
 }
 
 // ---------------------------------------------------------------------------
+// No-null columns through a client reader (#4695)
+// ---------------------------------------------------------------------------
+
+/// The IPC validity-buffer length written for a column with no nulls:
+/// arrow-ipc 59.3.0 writes the full bitmap, 59.3.2 and later write none.
+fn no_null_validity_len(rows: usize) -> usize {
+    rows.div_ceil(8)
+}
+
+/// One IPC record batch message header: its row count, each column's
+/// FieldNode as `(length, null_count)`, and each buffer's length.
+#[derive(Debug)]
+struct RecordBatchLayout {
+    length: usize,
+    nodes: Vec<(usize, usize)>,
+    buffer_lengths: Vec<usize>,
+}
+
+/// The layout of `message` when it is a record batch message.
+fn record_batch_layout(message: &datafusion::arrow::ipc::Message<'_>) -> Option<RecordBatchLayout> {
+    let header = message.header_as_record_batch()?;
+    let count = |n: i64| usize::try_from(n).expect("non-negative count");
+    Some(RecordBatchLayout {
+        length: count(header.length()),
+        nodes: header
+            .nodes()
+            .expect("field nodes")
+            .iter()
+            .map(|node| (count(node.length()), count(node.null_count())))
+            .collect(),
+        buffer_lengths: header
+            .buffers()
+            .expect("buffers")
+            .iter()
+            .map(|buffer| count(buffer.length()))
+            .collect(),
+    })
+}
+
+/// Walk the framing of an IPC stream (continuation marker, little-endian
+/// metadata length, metadata, body) and return every record batch message's
+/// layout, in stream order.
+fn stream_record_batch_layouts(bytes: &[u8]) -> Vec<RecordBatchLayout> {
+    use datafusion::arrow::ipc::root_as_message;
+
+    let mut layouts = Vec::new();
+    let mut offset = 0;
+    loop {
+        let prefix = bytes.get(offset..offset + 8).expect("message prefix");
+        assert_eq!(
+            &prefix[..4],
+            &[0xFF_u8; 4],
+            "continuation marker at {offset}"
+        );
+        let metadata_len = i32::from_le_bytes(prefix[4..].try_into().expect("four bytes"));
+        offset += 8;
+        if metadata_len == 0 {
+            break;
+        }
+        let metadata_len = usize::try_from(metadata_len).expect("non-negative length");
+        let metadata = bytes
+            .get(offset..offset + metadata_len)
+            .expect("message metadata");
+        let message = root_as_message(metadata).expect("message header");
+        offset += metadata_len + usize::try_from(message.bodyLength()).expect("body length");
+        layouts.extend(record_batch_layout(&message));
+    }
+    assert_eq!(
+        offset,
+        bytes.len(),
+        "the end-of-stream marker ends the bytes"
+    );
+    layouts
+}
+
+/// Assert the record batch messages of one answer: their rows sum to `rows`,
+/// each column's null counts sum to `nulls[column]`, every column is fixed
+/// width (one validity and one values buffer), every column a message carries
+/// no nulls for has validity length `no_null_validity_len` of that message's
+/// FieldNode length, and one message holds 9 rows or more, so that figure is 2
+/// or more somewhere.
+fn assert_validity_layout(form: &str, layouts: &[RecordBatchLayout], rows: usize, nulls: &[usize]) {
+    assert!(!layouts.is_empty(), "{form}: no record batch message");
+    assert_eq!(
+        layouts.iter().map(|layout| layout.length).sum::<usize>(),
+        rows,
+        "{form}: rows across messages: {layouts:?}"
+    );
+    for (column, expected) in nulls.iter().enumerate() {
+        assert_eq!(
+            layouts
+                .iter()
+                .map(|layout| layout.nodes[column].1)
+                .sum::<usize>(),
+            *expected,
+            "{form}: nulls of column {column}: {layouts:?}"
+        );
+    }
+    for layout in layouts {
+        assert_eq!(layout.nodes.len(), nulls.len(), "{form}: {layout:?}");
+        assert_eq!(
+            layout.buffer_lengths.len(),
+            2 * nulls.len(),
+            "{form}: a validity and a values buffer per column: {layout:?}"
+        );
+        for (column, &(length, null_count)) in layout.nodes.iter().enumerate() {
+            assert_eq!(length, layout.length, "{form}: {layout:?}");
+            if null_count == 0 {
+                assert_eq!(
+                    layout.buffer_lengths[2 * column],
+                    no_null_validity_len(length),
+                    "{form}: validity of no-null column {column}: {layout:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        layouts.iter().any(|layout| layout.length >= 9),
+        "{form}: no message holds 9 rows or more: {layouts:?}"
+    );
+}
+
+/// One series, ten samples, one segment. The value 1.0 occurs exactly three
+/// times.
+fn validity_specs() -> Vec<SegSpec> {
+    let values = [0.5, 1.0, 2.5, 4.0, 1.0, -3.0, 6.25, 1.0, 8.0, 9.5];
+    let samples = (1_i64..).zip(values).map(|(i, v)| (100 * i, v)).collect();
+    vec![SegSpec::new(
+        10,
+        1,
+        1,
+        vec![SeriesSpec::new("cpu", samples)],
+    )]
+}
+
+/// Read `sql`'s answer back through a client reader in both wire forms, the
+/// `/api/v1/sql` Arrow stream (`to_arrow_ipc`) and Flight SQL `DoGet`, and
+/// check each against the executor's batches and the validity layout pin.
+/// `nulls` is the expected null count of each column.
+async fn assert_no_null_answer_reads_back(
+    harness: &Harness,
+    tenant: &TenantId,
+    sql: &str,
+    nulls: &[usize],
+) {
+    use arrow_flight::FlightData;
+    use arrow_flight::decode::FlightRecordBatchStream;
+    use arrow_flight::error::FlightError;
+    use datafusion::arrow::ipc::reader::StreamReader;
+    use datafusion::arrow::ipc::root_as_message;
+    use futures::TryStreamExt;
+
+    let http = harness
+        .executor
+        .execute(tenant.hash(), &request(sql))
+        .await
+        .expect("http execute");
+    let expected = merged(http.output.batches());
+    assert_eq!(expected.num_rows(), 10, "{sql}: fixture rows");
+
+    let bytes = http.output.to_arrow_ipc().expect("arrow ipc");
+    let read: Vec<RecordBatch> = StreamReader::try_new(bytes.as_slice(), None)
+        .expect("stream reader")
+        .map(|batch| batch.expect("stream batch"))
+        .collect();
+    let read = merged(&read);
+    assert_eq!(read, expected, "{sql}: arrow stream read back");
+    for (column, expected_nulls) in nulls.iter().enumerate() {
+        assert_eq!(
+            read.column(column).null_count(),
+            *expected_nulls,
+            "{sql}: arrow stream nulls of column {column}"
+        );
+    }
+    assert_validity_layout(
+        "arrow stream",
+        &stream_record_batch_layouts(&bytes),
+        10,
+        nulls,
+    );
+
+    let ticket = harness
+        .get_flight_info("acme", sql)
+        .await
+        .expect("flight info");
+    let data: Vec<FlightData> = harness
+        .do_get_stream("acme", &ticket)
+        .await
+        .expect("do get")
+        .try_collect()
+        .await
+        .expect("flight data");
+    let layouts: Vec<RecordBatchLayout> = data
+        .iter()
+        .filter_map(|item| {
+            record_batch_layout(&root_as_message(&item.data_header).expect("data header"))
+        })
+        .collect();
+    let decoded: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+        futures::stream::iter(data.into_iter().map(Ok::<_, FlightError>)),
+    )
+    .try_collect()
+    .await
+    .expect("flight decode");
+    let decoded = merged(&decoded);
+    assert_eq!(decoded, expected, "{sql}: flight read back");
+    for (column, expected_nulls) in nulls.iter().enumerate() {
+        assert_eq!(
+            decoded.column(column).null_count(),
+            *expected_nulls,
+            "{sql}: flight nulls of column {column}"
+        );
+    }
+    assert_validity_layout("flight", &layouts, 10, nulls);
+}
+
+/// A client reads a SQL answer whose columns have no nulls back from both the
+/// `/api/v1/sql` Arrow stream bytes and the Flight SQL `DoGet` stream, and
+/// each equals the executor's answer. Both writers are the production ones,
+/// called unchanged: `QueryOutput::to_arrow_ipc` and the statement path's
+/// encoder.
+///
+/// The record batch headers of both forms pin the validity length written for
+/// each no-null column, so the arrow-ipc 59.3.3 upgrade (#4695) has to re-pin
+/// `no_null_validity_len` to 0, and these same reads then prove the client
+/// readers accept the empty validity buffer. The `NULLIF` statement is a
+/// control: its value column holds exactly 3 nulls.
+///
+/// Limit: the readers here are this build's arrow-rs. No non-Rust client runs
+/// in CI, and the claim that a 59.3.0 reader accepts the new layout rests on
+/// that reader ignoring the validity buffer when null_count is 0; no
+/// assertion here covers it.
+///
+/// FLIP: `no_null_validity_len` returning 0 fails the layout pin; changing
+/// one value of the expected batch fails the equality; a `NULLIF` operand the
+/// fixture does not hold fails the control's null count.
+#[tokio::test]
+async fn no_null_columns_read_back_through_client_readers_with_the_pinned_validity_length() {
+    let tenant = tenant_id("acme");
+    let seg_specs = validity_specs();
+    let harness = Harness::memory(&[(&tenant, &seg_specs)]).await;
+
+    assert_no_null_answer_reads_back(
+        &harness,
+        &tenant,
+        "SELECT ts, value FROM samples ORDER BY ts",
+        &[0, 0],
+    )
+    .await;
+    assert_no_null_answer_reads_back(
+        &harness,
+        &tenant,
+        "SELECT ts, NULLIF(value, 1.0) AS value FROM samples ORDER BY ts",
+        &[0, 3],
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
 // Evidential audit at stream completion (ADR-0062 §2a)
 // ---------------------------------------------------------------------------
 
