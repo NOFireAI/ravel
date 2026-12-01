@@ -487,7 +487,8 @@ subquery as the range argument reads raw: the matrix has no row for it
 
 **How the planner proves a statement eligible.** All of these, decided
 before any rollup byte is fetched, except the per-series checks of step 7,
-which read the rows:
+which read the rows and, for the kind rule and the reset count of a raw
+hour, that hour's raw samples:
 
 1. **Shape.** The range argument is a matrix selector under a served row.
    Outer aggregation and arithmetic are unchanged: they consume the same
@@ -905,8 +906,9 @@ baseline).
 
 Every rollup-phase GET row above assumes one `.rday` part per day. The
 part byte ceiling is not set here (task R2 sets it); with `P` parts in a
-day that a statement's selector reaches, a cold call reads 1 + 2 x `P`
-GETs per day touched instead of 1 + 2, and those rows are posted again
+day that a statement's selector reaches, a cold call reads one manifest
+GET plus 2 x `P` GETs per day touched (1 + 2 x `P` x 31 for the
+unaligned 30-day window) instead of 2 per day, and those rows are posted again
 with `P` known before R8 runs.
 
 No wire-byte figure for the rollup phase is predicted, because `M_day` is
