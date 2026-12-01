@@ -1494,23 +1494,6 @@ pub async fn compact_tenant_to(
     writeln!(out, "parts ({verb}): {}", report.parts_written)?;
     writeln!(out, "part_put_retries: {}", report.part_put_retries)?;
     writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
-    // Buckets that reported any non-error outcome (compacted, already,
-    // rewrite-present, not-sealed, below-min, tombstoned, claim-skipped,
-    // claim-cancelled, held-out-of-window, geometry-unsupported,
-    // held-reader-bound). `failed` is the count of buckets whose compaction
-    // returned an error that is neither a refusal hold nor a part-index
-    // refusal.
-    let succeeded = report.compacted
-        + report.already
-        + report.rewrite_present
-        + report.not_sealed
-        + report.below_min
-        + report.tombstoned
-        + report.claim_skipped
-        + report.claim_cancelled
-        + report.held_out_of_window
-        + report.geometry_unsupported
-        + report.held_reader_bound;
     writeln!(out, "failed: {failed}")?;
     writeln!(out, "bucket_concurrency: {bucket_concurrency}")?;
     // The counters above are printed first even on the refusal path: an
@@ -1522,17 +1505,42 @@ pub async fn compact_tenant_to(
         "present ingest-hour buckets",
         hours_present,
     )?;
-    if failed > 0 {
-        // Siblings already ran to completion and are reported above; the run
-        // exits non-zero so a failed bucket is never mistaken for a clean pass.
-        return Err(CompactTenantError::BucketsFailed {
-            failed,
-            succeeded,
-            details: failure_details.join("; "),
-        }
-        .into());
+    Ok(bucket_walk_exit(report, failed, &failure_details)?)
+}
+
+/// The exit decision of a `compact-tenant` walk: `BucketsFailed` when some
+/// bucket failed, carrying how many buckets succeeded, and `report` otherwise.
+///
+/// A bucket succeeded when it reported any outcome other than `Failed`:
+/// compacted, already, rewrite-present, not-sealed, below-min, tombstoned,
+/// claim-skipped, claim-cancelled, held-out-of-window, geometry-unsupported
+/// (a part-index refusal included) or held-reader-bound.
+fn bucket_walk_exit(
+    report: CompactTenantReport,
+    failed: usize,
+    failure_details: &[String],
+) -> Result<CompactTenantReport, CompactTenantError> {
+    if failed == 0 {
+        return Ok(report);
     }
-    Ok(report)
+    // Siblings already ran to completion and are reported above; the run
+    // exits non-zero so a failed bucket is never mistaken for a clean pass.
+    let succeeded = report.compacted
+        + report.already
+        + report.rewrite_present
+        + report.not_sealed
+        + report.below_min
+        + report.tombstoned
+        + report.claim_skipped
+        + report.claim_cancelled
+        + report.held_out_of_window
+        + report.geometry_unsupported
+        + report.held_reader_bound;
+    Err(CompactTenantError::BucketsFailed {
+        failed,
+        succeeded,
+        details: failure_details.join("; "),
+    })
 }
 
 /// The [`CompactorConfig`] one concurrent bucket runs with, derived from the
@@ -6146,5 +6154,33 @@ mod tests {
         assert_eq!(report.held_reader_bound, 1);
         assert_eq!(report.geometry_unsupported, 1);
         assert_eq!(report.part_put_retries, 5);
+    }
+
+    /// A reader-bound hold counts as succeeded beside a failure, and a walk
+    /// whose only uncompacted bucket is held exits zero.
+    #[test]
+    fn a_reader_bound_hold_is_succeeded_and_exits_zero() {
+        let report = CompactTenantReport {
+            compacted: 2,
+            held_reader_bound: 1,
+            ..CompactTenantReport::default()
+        };
+        let details = vec!["shard 0 hour 9: boom".to_string()];
+        match bucket_walk_exit(report, 1, &details) {
+            Err(CompactTenantError::BucketsFailed {
+                failed,
+                succeeded,
+                details,
+            }) => {
+                assert_eq!(failed, 1);
+                assert_eq!(succeeded, 3);
+                assert_eq!(details, "shard 0 hour 9: boom");
+            }
+            other => panic!("expected BucketsFailed, got {other:?}"),
+        }
+        assert_eq!(
+            bucket_walk_exit(report, 0, &[]).expect("a held bucket alone exits zero"),
+            report
+        );
     }
 }
