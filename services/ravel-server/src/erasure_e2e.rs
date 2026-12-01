@@ -1145,9 +1145,10 @@ async fn erasure_pass_at(
 }
 
 /// One catalog fold of `(tenant, signal)` at `now_ns` over `store`, with the
-/// server's catalog config. A request that has a rewrite completes only on a
-/// HEAD at a version different from the one the erasure pass first read after
-/// it listed the rewrite record (ADR-4747, the fold race amendment), so a test
+/// server's catalog config. A request that has a rewrite outside a bucket
+/// holding a retention tombstone completes only on a HEAD at a version
+/// different from the one the erasure pass first read after it listed the
+/// rewrite record (ADR-4747, the fold race amendment), so a test
 /// that expects a completion folds between the pass that first lists the
 /// record and the pass that completes. Asserts the fold published a HEAD.
 pub(crate) async fn fold_once(
@@ -4460,7 +4461,6 @@ mod fold_race {
     }
 
     // --- F: the state's bound ---------------------------------------------------
-
 
     /// F1. A pass over six live records holds exactly six first sights; once
     /// the request completes, a pass that gathers none of them (nothing is

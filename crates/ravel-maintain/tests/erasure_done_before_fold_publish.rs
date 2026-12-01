@@ -765,8 +765,7 @@ impl Rig {
         }
         let mut gathered: Vec<GatheredErasureCompletion> = Vec::new();
         for b in judge {
-            match gather_erasure_completion(sights, check, &clock, &cfg(), hold, b, &pending)
-                .await
+            match gather_erasure_completion(sights, check, &clock, &cfg(), hold, b, &pending).await
             {
                 Ok(g) => gathered.push(g),
                 Err(_) => deferred = true,

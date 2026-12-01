@@ -960,10 +960,9 @@ marker (ADR-2993, erasure amendment):
   fold that advances the watermark, at most about 1 h 11 min. The first
   sights are in memory only, so a restart of the maintain process, or a move
   of shard 0 of the pair to another process, starts the same wait again. A
-  failed listing or gather does not: a first sight is never replaced by a
-  later read, and a pass drops the first sights of records it did not gather
-  only when it deferred nothing and learned which rewrite records head the
-  chains of every bucket it gathered. With
+  failed listing or gather does not: a pass drops the first sights of records
+  it did not gather only when it deferred nothing and learned which rewrite
+  records head the chains of every bucket it gathered. With
   no fold of the pair (`--disable-fold`, or a tenant the fold's tenant
   restriction leaves out) such a request stays pending until an operator
   runs a fold. An operator sees, on every pass that holds a request only on

@@ -4276,10 +4276,9 @@ async fn write_erasure_completion(
 /// operator's fold writes one. A request with no gated chain is not held. The
 /// state is per `(tenant, signal)`, in memory only, and dropped by
 /// [`run_tick_with_refold`] on a tick where this process does not own shard 0
-/// of the pair, and here when nothing is pending. A first sight is never
-/// replaced by a later read: only a complete pass ([`erasure_rewrite_pass`])
-/// keeps just the first sights of records it gathered, and a failed listing
-/// or gather drops none.
+/// of the pair, and here when nothing is pending. A failed listing or gather
+/// drops no first sight: only a complete pass ([`erasure_rewrite_pass`])
+/// keeps just the first sights of records it gathered.
 ///
 /// A `.done` is written only for a request that is neither `deferred` nor
 /// `catalog_blocked`. If any bucket was held, errored, abandoned its publish,
