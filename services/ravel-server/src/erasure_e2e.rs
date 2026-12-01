@@ -3209,6 +3209,7 @@ mod fold_race {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use ravel_catalog::{Catalog, CatalogConfig, FoldReport};
+    use ravel_maintain::erasure_rewrite::FirstSight;
     use ravel_maintain::scan::MaintainMemo;
     use ravel_maintain::{FixedClock, NoLeases};
     use ravel_object_store::{
@@ -3243,10 +3244,6 @@ mod fold_race {
 
     fn head_key() -> String {
         crate::fold::head_key(&tenant(), Signal::Metrics)
-    }
-
-    fn done_key(id: Uuid) -> String {
-        keys::erasure_completion_key(&tenant(), Signal::Metrics, id).expect("done key")
     }
 
     // --- the logging store ------------------------------------------------
@@ -3525,8 +3522,19 @@ mod fold_race {
         hour: u32,
         bystander: bool,
     ) -> String {
-        let (_, commit) =
-            publish_subject_l0_on(store, &tenant_id(), shard, seq, hour, bystander).await;
+        seed_for(store, &tenant_id(), shard, seq, hour, bystander).await
+    }
+
+    /// [`seed`] for `tenant`.
+    async fn seed_for(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantId,
+        shard: u32,
+        seq: u64,
+        hour: u32,
+        bystander: bool,
+    ) -> String {
+        let (_, commit) = publish_subject_l0_on(store, tenant, shard, seq, hour, bystander).await;
         let got = store
             .get(&commit, GetRange::Full)
             .await
@@ -3538,9 +3546,20 @@ mod fold_race {
     /// A request erasing the subject over the event times of hours `first`
     /// through `last`, acknowledged inside `first`. Returns its `.done` key.
     async fn submit(store: &dyn ObjectStoreBackend, id: Uuid, first: u32, last: u32) -> String {
+        submit_for(store, &tenant(), id, first, last).await
+    }
+
+    /// [`submit`] for `tenant`.
+    async fn submit_for(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        id: Uuid,
+        first: u32,
+        last: u32,
+    ) -> String {
         let request = ravel_proto::commit::v1::ErasureRequest {
             format_version: ravel_commit::erasure::FORMAT_VERSION,
-            tenant_hash: tenant().0.to_vec(),
+            tenant_hash: tenant.0.to_vec(),
             signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
             request_id: id.to_string(),
             created_unix_ns: hour_ns(first) + 1,
@@ -3553,7 +3572,7 @@ mod fold_race {
             reason: "dsar".to_string(),
         };
         ravel_commit::erasure::validate_request(&request).expect("valid request");
-        let key = keys::erasure_request_key(&tenant(), Signal::Metrics, id).expect("dreq key");
+        let key = keys::erasure_request_key(tenant, Signal::Metrics, id).expect("dreq key");
         store
             .put(
                 &key,
@@ -3562,7 +3581,7 @@ mod fold_race {
             )
             .await
             .expect("submit .dreq");
-        done_key(id)
+        keys::erasure_completion_key(tenant, Signal::Metrics, id).expect("done key")
     }
 
     async fn exists(store: &dyn ObjectStoreBackend, key: &str) -> bool {
@@ -4040,5 +4059,442 @@ mod fold_race {
                 "{name}: data-prefix LISTs and GETs"
             );
         }
+    }
+
+    // --- shared by C to F -----------------------------------------------------
+
+    /// The number of first sights `memo` holds for the tenant's metrics, or
+    /// `None` when it holds no state for the pair.
+    fn sights(memo: &MaintainMemo) -> Option<usize> {
+        memo.erasure_first_sights(tenant(), Signal::Metrics)
+            .map(|s| s.len())
+    }
+
+    /// The first sight `memo` holds for the record at `key`.
+    fn sight_of(memo: &MaintainMemo, key: &str) -> Option<FirstSight> {
+        memo.erasure_first_sights(tenant(), Signal::Metrics)
+            .and_then(|s| s.get(key).cloned())
+    }
+
+    /// The `.done` objects of the tenant's metrics.
+    async fn dones(rig: &Rig) -> usize {
+        done_keys(rig.base.as_ref()).await.len()
+    }
+
+    /// A fold at `now_ns` that moves HEAD to a new version. Returns it.
+    async fn new_head(rig: &Rig, now_ns: i64, folder: u128) -> ravel_object_store::Version {
+        let before = rig
+            .base
+            .get(&head_key(), GetRange::Full)
+            .await
+            .ok()
+            .map(|got| got.version);
+        rig.fold(now_ns, folder).await;
+        let after = head_version(rig.base.as_ref()).await;
+        assert_ne!(before, Some(after.clone()), "the fold moved HEAD");
+        after
+    }
+
+    /// A store over the rig's base failing the first LIST under shard 1's
+    /// commit prefix: the pass's scan-hour listing of that shard.
+    fn failing_shard_one_listing(
+        rig: &Rig,
+    ) -> Arc<ravel_object_store::fault::FaultStore<Arc<dyn ObjectStoreBackend>>> {
+        use ravel_object_store::fault::{
+            FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        let shard_one = keys::commit_shard_prefix(&tenant(), Signal::Metrics, 1).expect("prefix");
+        Arc::new(FaultStore::new(
+            rig.base.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(
+                    Op::List,
+                    ScriptedFault::Transient("shard 1 listing unavailable".into()),
+                )
+                .with_key_contains(shard_one)
+                .with_occurrence(Occurrence::Nth(1)),
+            ),
+        ))
+    }
+
+    fn list_faults(
+        store: &ravel_object_store::fault::FaultStore<Arc<dyn ObjectStoreBackend>>,
+    ) -> u64 {
+        use ravel_object_store::fault::{FaultKind, Op};
+        store.fault_count(Op::List, FaultKind::Transient)
+    }
+
+    /// The rewrite record keys of `shard` over the three hours of
+    /// [`six_buckets`].
+    async fn shard_records(store: &dyn ObjectStoreBackend, shard: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for hour in H..H + 3 {
+            out.extend(rewrite_record_keys(store, shard, hour).await);
+        }
+        out
+    }
+
+    // --- C: a restart -----------------------------------------------------------
+
+    /// C. Pass 1 takes the first sight of the rewrite record (HEAD absent) and
+    /// holds the request. The process restarts: a fresh memo. A fold moves
+    /// HEAD; the new memo's first pass takes its own first sight at that
+    /// version and writes 0 `.done`; after the next HEAD version, its next
+    /// pass writes exactly one. The durable memo snapshot is the same bytes
+    /// with and without first sights, and a memo seeded from it holds none.
+    ///
+    /// Rules out a missing first sight read as different (the new process's
+    /// first pass completes) and first sights carried in the durable memo.
+    #[tokio::test]
+    async fn a_restart_takes_its_own_first_sight() {
+        use ravel_maintain::worker_set::MaintainRecordKeys;
+        let rig = Rig::new();
+        let base = rig.base.as_ref();
+        let now = sealed_after(H);
+        seed(base, 0, 1, H, true).await;
+        let done = submit(base, Uuid::from_u128(REQUEST), H, H).await;
+        let erasure = rig.erasure();
+
+        let mut old = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut old, now).await;
+        let (record, _) = the_rewrite(base, 0, H).await;
+        assert_eq!(sight_of(&old, &record), Some(FirstSight::Absent));
+        assert!(!exists(base, &done).await, "pass 1 holds the request");
+
+        // The durable snapshot carries no first sight.
+        let pid = Uuid::from_u128(0x5EED);
+        let keys = MaintainRecordKeys::from_file_keys(&[[0x4D; 32]]).expect("one key");
+        let with_sights = old.snapshot_body();
+        let framed = old.encode_snapshot(now, &pid, &keys);
+        old.drop_erasure_first_sights(tenant(), Signal::Metrics);
+        assert_eq!(sights(&old), None);
+        assert_eq!(
+            with_sights,
+            old.snapshot_body(),
+            "the snapshot body is byte-identical with and without first sights"
+        );
+        let mut seeded = MaintainMemo::with_default_interval();
+        seeded
+            .seed_from_snapshot(
+                &ravel_maintain::VerifiedSnapshot::verify(pid, framed, &keys).expect("verifies"),
+                ravel_maintain::MemoSnapshotLimits::DEFAULT,
+                now,
+                0,
+                |_, _, _| true,
+            )
+            .expect("seeds");
+        assert_eq!(sights(&seeded), None, "a seeded memo holds no first sight");
+
+        // The new process.
+        let mut fresh = MaintainMemo::with_default_interval();
+        let v1 = new_head(&rig, now, 1).await;
+        pass(&erasure, &mut fresh, now).await;
+        assert_eq!(sight_of(&fresh, &record), Some(FirstSight::Version(v1)));
+        assert_eq!(
+            dones(&rig).await,
+            0,
+            "the new process's first pass writes no .done"
+        );
+        new_head(&rig, now + NS_PER_HOUR, 2).await;
+        pass(&erasure, &mut fresh, now).await;
+        assert_eq!(
+            done_keys(base).await,
+            vec![done],
+            "the pass after the next HEAD version writes exactly one .done"
+        );
+    }
+
+    // --- D: an ownership move -------------------------------------------------
+
+    /// A tenant whose metrics shard 0 `owner_wanted` owns under `live`.
+    fn tenant_owned_by(owner_wanted: Uuid, live: &[Uuid], skip: &str) -> TenantId {
+        (0..1_000)
+            .map(|n| TenantId::new(&format!("move-{n}")))
+            .find(|t| {
+                t.as_str() != skip
+                    && ravel_maintain::owner(
+                        &ravel_maintain::unit_key(&t.hash(), Signal::Metrics, 0),
+                        live,
+                    ) == Some(owner_wanted)
+            })
+            .expect("a tenant with that owner")
+    }
+
+    /// One maintain tick of `tenant` by `worker` under `live`, as the
+    /// scheduled loop runs it.
+    async fn tick_as(
+        store: &dyn ObjectStoreBackend,
+        worker: &ravel_maintain::WorkerSet,
+        live: &[Uuid],
+        tenant: &TenantHash,
+        memo: &mut MaintainMemo,
+        now_ns: i64,
+    ) {
+        crate::maintain::run_tick_with_refold(
+            &FixedClock::new(now_ns),
+            store,
+            tenant,
+            &compactor(),
+            &ravel_maintain::RetentionConfig::default(),
+            SHARDS,
+            memo,
+            &MaintenanceSafetyMetrics::default(),
+            &MaintenanceOwnershipMetrics::new(STALLED_AFTER_INTERVALS),
+            worker,
+            live,
+            None,
+        )
+        .await;
+    }
+
+    /// D. Process A ticks two tenants and takes a first sight in each (HEAD
+    /// absent). Under a live set where process B owns shard 0 of the first
+    /// tenant's metrics, A's tick leaves A's state for that pair `None`, while
+    /// the second tenant, which A still owns, keeps its first sight. A fold
+    /// moves the first tenant's HEAD; ownership returns to A, whose first
+    /// pass back writes 0 `.done` and, after the next HEAD version, the next
+    /// writes exactly one.
+    ///
+    /// Rules out state kept across ownership loss (A's first pass back
+    /// compares the new HEAD with its old "absent" and completes) and state
+    /// dropped for every pair (the second tenant's state is gone).
+    #[tokio::test]
+    async fn a_move_of_shard_zero_drops_only_that_pairs_first_sights() {
+        let rig = Rig::new();
+        let base = rig.base.as_ref();
+        let now = sealed_after(H);
+        let a = Uuid::from_u128(0xA);
+        let b = Uuid::from_u128(0xB);
+        let both = [a, b];
+        let worker = ravel_maintain::WorkerSet::with_defaults(0).with_process_id(a);
+        let alone = worker.solo_live_set();
+        let moved = tenant_owned_by(b, &both, "");
+        let kept = tenant_owned_by(a, &both, moved.as_str());
+        let mut done = BTreeMap::new();
+        for (n, t) in [&moved, &kept].into_iter().enumerate() {
+            seed_for(base, t, 0, 1, H, true).await;
+            let id = Uuid::from_u128(REQUEST + n as u128);
+            done.insert(
+                t.as_str().to_string(),
+                submit_for(base, &t.hash(), id, H, H).await,
+            );
+        }
+        let erasure = rig.erasure();
+        let state = |memo: &MaintainMemo, t: &TenantId| {
+            memo.erasure_first_sights(t.hash(), Signal::Metrics)
+                .map(|s| s.len())
+        };
+
+        let mut memo = MaintainMemo::with_default_interval();
+        for t in [&moved, &kept] {
+            tick_as(&erasure, &worker, &alone, &t.hash(), &mut memo, now).await;
+            assert_eq!(
+                state(&memo, t),
+                Some(1),
+                "{}: A takes a first sight",
+                t.as_str()
+            );
+        }
+
+        // B owns shard 0 of `moved`; A still owns it of `kept`.
+        for t in [&moved, &kept] {
+            tick_as(&erasure, &worker, &both, &t.hash(), &mut memo, now).await;
+        }
+        assert_eq!(
+            state(&memo, &moved),
+            None,
+            "A drops the pair it no longer owns"
+        );
+        assert_eq!(
+            state(&memo, &kept),
+            Some(1),
+            "A keeps the pair it still owns"
+        );
+
+        // HEAD moves while B owns the pair; ownership returns to A.
+        fold_once(
+            rig.base.clone(),
+            &moved.hash(),
+            Signal::Metrics,
+            SHARDS,
+            now,
+        )
+        .await;
+        tick_as(&erasure, &worker, &alone, &moved.hash(), &mut memo, now).await;
+        assert_eq!(state(&memo, &moved), Some(1));
+        assert!(
+            !exists(base, &done[moved.as_str()]).await,
+            "A's first pass back takes a new first sight and writes no .done"
+        );
+        fold_once(
+            rig.base.clone(),
+            &moved.hash(),
+            Signal::Metrics,
+            SHARDS,
+            now + NS_PER_HOUR,
+        )
+        .await;
+        tick_as(&erasure, &worker, &alone, &moved.hash(), &mut memo, now).await;
+        assert!(
+            exists(base, &done[moved.as_str()]).await,
+            "the pass after the next HEAD version writes the .done"
+        );
+        assert!(!exists(base, &done[kept.as_str()]).await);
+    }
+
+    // --- E: deferral ------------------------------------------------------------
+
+    /// E1. The scan-hour LIST of shard 1 fails once: the pass defers and
+    /// writes 0 `.done`, but still judges the shard-0 buckets it gathered, so
+    /// each shard-0 rewrite record has its first sight.
+    ///
+    /// Rules out judging only on passes that did not defer (no first sight).
+    #[tokio::test]
+    async fn a_deferred_pass_takes_the_first_sights_it_gathered() {
+        let (rig, _done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let fault = failing_shard_one_listing(&rig);
+        let erasure = rig.erasure_over(fault.clone());
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(
+            list_faults(&fault),
+            1,
+            "the shard 1 listing fault fired once"
+        );
+        assert_eq!(dones(&rig).await, 0);
+        let shard_zero = shard_records(rig.base.as_ref(), 0).await;
+        assert_eq!(shard_zero.len(), 3);
+        assert!(shard_records(rig.base.as_ref(), 1).await.is_empty());
+        for key in &shard_zero {
+            assert_eq!(sight_of(&memo, key), Some(FirstSight::Absent), "{key}");
+        }
+        assert_eq!(sights(&memo), Some(3));
+    }
+
+    /// E2. The judge's HEAD GET fails once: the pass defers, writes 0 `.done`,
+    /// issues exactly one HEAD GET and takes no first sight; the next pass
+    /// takes them.
+    ///
+    /// Rules out judging on after a HEAD error (a second bucket's judge reads
+    /// HEAD again: two attempts).
+    #[tokio::test]
+    async fn a_failed_head_read_stops_the_judge_and_takes_no_first_sight() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        let (rig, _done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let fault = Arc::new(FaultStore::new(
+            rig.base.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Transient("HEAD unavailable".into()))
+                    .with_key_contains(head_key())
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        ));
+        let erasure = rig.erasure_over(fault.clone());
+        let mut memo = MaintainMemo::with_default_interval();
+        let one = rig.mark();
+        pass(&erasure, &mut memo, now).await;
+        let one = one..rig.mark();
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Transient), 1);
+        assert_eq!(rig.head_gets(&one), 1, "exactly one HEAD GET attempt");
+        assert_eq!(dones(&rig).await, 0);
+        assert_eq!(sights(&memo), Some(0), "no first sight after a HEAD error");
+
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(
+            sights(&memo),
+            Some(6),
+            "the next pass takes every first sight"
+        );
+        assert_eq!(dones(&rig).await, 0);
+    }
+
+    // --- F: the state's bound ---------------------------------------------------
+
+    /// F1. A pass over six live records holds exactly six first sights; once
+    /// the request completes, a pass that gathers none of them (nothing is
+    /// pending) leaves exactly 0.
+    ///
+    /// Rules out a state that never prunes (6 after the last pass).
+    #[tokio::test]
+    async fn first_sights_of_records_no_pass_gathers_are_dropped() {
+        let (rig, done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(sights(&memo), Some(6));
+        new_head(&rig, now, 1).await;
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(sights(&memo), Some(0), "nothing pending, nothing kept");
+    }
+
+    /// F2. Pass 1 takes six first sights (HEAD absent); a fold moves HEAD;
+    /// pass 2 cannot list shard 1 and keeps exactly the three shard-0 first
+    /// sights; pass 3 gathers shard 1's records again, takes their first
+    /// sights at the new version and holds the request; after the next HEAD
+    /// version, pass 4 writes exactly one `.done`.
+    ///
+    /// Rules out a state that never prunes (6 after pass 2, and pass 3
+    /// completes on the old "absent" first sights).
+    #[tokio::test]
+    async fn a_record_gathered_again_gets_a_new_first_sight() {
+        let (rig, done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(sights(&memo), Some(6));
+        let v1 = new_head(&rig, now, 1).await;
+
+        let fault = failing_shard_one_listing(&rig);
+        pass(&rig.erasure_over(fault.clone()), &mut memo, now).await;
+        assert_eq!(
+            list_faults(&fault),
+            1,
+            "the shard 1 listing fault fired once"
+        );
+        assert_eq!(dones(&rig).await, 0, "pass 2 defers");
+        assert_eq!(
+            sights(&memo),
+            Some(3),
+            "only shard 0's records were gathered"
+        );
+
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(dones(&rig).await, 0, "pass 3 holds shard 1's records again");
+        for key in shard_records(rig.base.as_ref(), 1).await {
+            assert_eq!(sight_of(&memo, &key), Some(FirstSight::Version(v1.clone())));
+        }
+        new_head(&rig, now + NS_PER_HOUR, 2).await;
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
+    }
+
+    /// F3. A request gathered on every pass, with a new HEAD version before
+    /// passes 2 and 3: exactly one `.done`, written by pass 2.
+    ///
+    /// Rules out a prune that drops the first sights of records still
+    /// gathered: every pass takes them again and holds, 0 `.done` across all
+    /// three passes.
+    #[tokio::test]
+    async fn first_sights_of_records_still_gathered_are_kept() {
+        let (rig, done) = six_buckets().await;
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let mut memo = MaintainMemo::with_default_interval();
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(dones(&rig).await, 0);
+        new_head(&rig, now, 1).await;
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(dones(&rig).await, 1, "pass 2 completes the request");
+        new_head(&rig, now + NS_PER_HOUR, 2).await;
+        pass(&erasure, &mut memo, now).await;
+        assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
     }
 }

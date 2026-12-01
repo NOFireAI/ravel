@@ -8719,6 +8719,28 @@ mod tests {
             )
         }
 
+        /// [`Self::install`] at INFO, for the completion lines.
+        fn install_info(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::INFO)
+                    .finish(),
+            )
+        }
+
+        /// Captured lines holding every one of `parts`.
+        fn lines_with(&self, parts: &[&str]) -> Vec<String> {
+            let bytes = self.0.lock().expect("log buffer lock").clone();
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|l| parts.iter().all(|p| l.contains(p)))
+                .map(str::to_string)
+                .collect()
+        }
+
         /// Captured warn lines saying an erasure rewrite is blocked, naming
         /// `key` escaped (in quotes).
         fn blocked_warnings_naming(&self, key: &str) -> Vec<String> {
@@ -8733,6 +8755,99 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         }
+    }
+
+    const HELD_LINE: &str = "erasure completion held for a newer catalog HEAD";
+    const SERVED_LINE: &str = "the catalog resolver still serves the subject";
+    const HEAD_LINE: &str = "the catalog HEAD still names an object";
+
+    /// G. Each pending request's completion line says what holds it. A
+    /// request held only on the first-sight condition (no HEAD yet) gets the
+    /// held line naming its id and hour, and neither the served-set nor the
+    /// HEAD line; one whose superseded input HEAD names (a fold before the
+    /// rewrite) gets the HEAD line naming its refold hour, and neither of the
+    /// others.
+    ///
+    /// Against the pass before this line split, the held request gets the
+    /// served-set line and no held line.
+    #[tokio::test]
+    async fn completion_lines_name_what_holds_each_request() {
+        let log = CapturedLog::default();
+        let _subscriber = log.install_info();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let pass = |store: Arc<MemoryStore>| async move {
+            run_erasure_pass(
+                &store,
+                &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
+                &CompactorConfig::default(),
+                &ravel_maintain::NoLeases,
+                &TenantId::new("acme").hash(),
+                Signal::Metrics,
+                1,
+                &mut MaintainMemo::with_default_interval(),
+                &MaintenanceSafetyMetrics::default(),
+            )
+            .await;
+        };
+
+        // Held: the tenant has no HEAD.
+        let held_store = Arc::new(MemoryStore::new());
+        publish_erasable_bucket(&held_store, &tenant_id).await;
+        let held = Uuid::from_u128(0x4747_0001).to_string();
+        submit_erasure_request(
+            &held_store,
+            &tenant,
+            Signal::Metrics,
+            Uuid::from_u128(0x4747_0001),
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        pass(held_store.clone()).await;
+
+        // Blocked by HEAD: a fold names the input before the rewrite.
+        let head_store = Arc::new(MemoryStore::new());
+        publish_erasable_bucket(&head_store, &tenant_id).await;
+        let by_head = Uuid::from_u128(0x4747_0002).to_string();
+        submit_erasure_request(
+            &head_store,
+            &tenant,
+            Signal::Metrics,
+            Uuid::from_u128(0x4747_0002),
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        crate::erasure_e2e::fold_once(
+            head_store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        pass(head_store.clone()).await;
+
+        let held_lines = log.lines_with(&[HELD_LINE, &held]);
+        assert_eq!(held_lines.len(), 1, "one held line: {held_lines:?}");
+        assert!(
+            held_lines[0].contains("hours={0}"),
+            "the held line names hour 0: {}",
+            held_lines[0]
+        );
+        assert!(log.lines_with(&[SERVED_LINE, &held]).is_empty());
+        assert!(log.lines_with(&[HEAD_LINE, &held]).is_empty());
+
+        let head_lines = log.lines_with(&[HEAD_LINE, &by_head]);
+        assert_eq!(head_lines.len(), 1, "one HEAD line: {head_lines:?}");
+        assert!(
+            head_lines[0].contains("refold_hours={0}"),
+            "the HEAD line names refold hour 0: {}",
+            head_lines[0]
+        );
+        assert!(log.lines_with(&[HELD_LINE, &by_head]).is_empty());
+        assert!(log.lines_with(&[SERVED_LINE, &by_head]).is_empty());
     }
 
     /// Issue #2580: one log object the writer refuses, in a bucket with no
