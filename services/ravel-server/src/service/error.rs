@@ -784,22 +784,32 @@ pub(crate) mod tests {
                 .map(|(_, err)| (err, ServiceErrorKind::BudgetExceeded)),
         );
 
+        let mut mismatches = Vec::new();
         for (err, kind) in cases {
             let label = format!("{err:?}");
             let error = ServiceError::from_query(err);
 
-            assert_eq!(error.kind, kind, "{label}");
+            if error.kind != kind {
+                mismatches.push(format!("{label}: kind {:?}, want {kind:?}", error.kind));
+            }
             if matches!(
                 kind,
                 ServiceErrorKind::Unsupported | ServiceErrorKind::BudgetExceeded
-            ) {
-                assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY, "{label}");
-                assert_eq!(error.error_type, "execution", "{label}");
+            ) && (error.status != StatusCode::UNPROCESSABLE_ENTITY
+                || error.error_type != "execution")
+            {
+                mismatches.push(format!(
+                    "{label}: rendered {} {}, want 422 execution",
+                    error.status, error.error_type
+                ));
             }
-            if error.status == StatusCode::INTERNAL_SERVER_ERROR {
-                assert_eq!(error.kind, ServiceErrorKind::Internal, "{label}");
+            if error.status == StatusCode::INTERNAL_SERVER_ERROR
+                && error.kind != ServiceErrorKind::Internal
+            {
+                mismatches.push(format!("{label}: a 500 classed {:?}", error.kind));
             }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// Every `ravel_query::http::ApiError` variant, through the `From` impl the

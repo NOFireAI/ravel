@@ -1044,6 +1044,7 @@ mod tests {
                 || QueryError::TooManySamples { count: 2, max: 1 },
             ),
         ];
+        let mut mismatches = Vec::new();
         for (name, sql, query) in cases {
             let paths = [
                 ("sql", ServiceError::from_sql(sql, TenantHash([0; 16]))),
@@ -1054,19 +1055,27 @@ mod tests {
                 ("analytics", ServiceError::from_query(query())),
             ];
             for (path, error) in paths {
-                let label = format!("{name} via {path}");
-                assert_eq!(error.kind, ServiceErrorKind::BudgetExceeded, "{label}");
-                assert_eq!(error.status.as_u16(), 422, "{label}");
-                assert_eq!(error.error_type, "execution", "{label}");
                 let failure = failure(&error);
-                assert_eq!(
+                let got = (
+                    error.kind,
+                    error.status.as_u16(),
+                    error.error_type,
                     serde_json::to_value(failure.class).expect("class serializes"),
-                    json!("budget_exceeded"),
-                    "{label}"
+                    failure.counter.is_none(),
                 );
-                assert!(failure.counter.is_none(), "{label}");
+                let want = (
+                    ServiceErrorKind::BudgetExceeded,
+                    422,
+                    "execution",
+                    json!("budget_exceeded"),
+                    true,
+                );
+                if got != want {
+                    mismatches.push(format!("{name} via {path}: got {got:?}, want {want:?}"));
+                }
             }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     /// The pooled figures and the per-phase split are both reported, and the
