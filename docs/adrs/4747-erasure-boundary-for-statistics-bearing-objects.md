@@ -1596,8 +1596,8 @@ not safety.
   one version has one spelling. A token spelled two ways (a quoted and an
   unquoted ETag, say) would read as a difference, which is the unsafe
   direction. The contract states the version is the same string on every
-  path for GCS only (near 1052 to 1054); a metadata request is not used
-  for the first sight for that reason.
+  path for GCS and Azure only (near 1052 to 1054 and 1160 to 1162); a
+  metadata request is not used for the first sight for that reason.
 - The pass takes its first sights before it sends blocked hours to the
   refold queue, so the refold it asks for is the change it then sees.
 
@@ -1695,6 +1695,13 @@ not safety.
   pair, the same wait again. A fold that changes nothing publishes no HEAD
   (`fold.rs` near 5192 to 5216 and 5717 to 5730), a targeted pass that
   finds nothing dirty included, so task W6 does not shorten these waits.
+  Task W6 (#4786) runs a queued refold on a fold that does not advance,
+  and the maintain loop queues an hour only when its sweep finds HEAD
+  naming an object superseded there (`services/ravel-server/src/maintain.rs`
+  near 3083), so W6 shortens only the wait where HEAD names an object of
+  the request's chain, which rule 1 already blocks on; these maxima, and
+  the row of "The cases" for folds that do not advance, apply to a request
+  whose chain HEAD names nothing of.
 - With no fold of the pair, a request that has a rewrite never completes.
   Before this amendment such a request completed when the tenant had no
   HEAD. That covers a deployment running `--disable-fold`, whose text task
@@ -1748,14 +1755,15 @@ which lands inverted; row 8 is in the test module of
 
 | Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
 |---|---|---|---|---|---|
-| W1 | unchanged | lands as it is. Its documents claim only the HEAD the check read | | | |
+| W1 | unchanged | landed as it was (#4783). Its documents claim only the HEAD the check read | | | |
 | W1b (new) | `crates/ravel-maintain` (`erasure_rewrite.rs`, `reachability.rs`, tests) | the first-sight state with its two operations (record a first sight, permit a completion); the completion outcome names the live record of each gated chain and the request ids it was gated for; the cache reports what it read (absent, unreadable or a version); a GET of HEAD's version for the first sight when the pass's GET came before the listing; the `.dreq` sweep's observation returns the hours of the chains it held because HEAD names them; test rows 1 to 7 and 9 to 11; the reproduction lands inverted | W1 | executor (`-p ravel-maintain`) | 60 |
 | W2 | as before | as before, and: keep the state per tenant and signal in the maintain memo; take first sights after the listings and before sending blocked hours; gate `.done` on it; the waiting gauge, the no-route count per pair and the log line; the `.dreq` sweep's held hours go to the refold queue; test row 8; the wording of decisions (a) and (e) with this condition, and the `--disable-fold` text | W1b, S6 | executor (`-p ravel-server`) | 60 |
 
-The catalog crate is not changed, and task W6 is not changed. The rule
-makes the ordering the completion check's cache asks for (HEAD read after
-the pass's rewrites) no longer the safety argument: a record first listed
-on a pass cannot complete on that pass. W1, W1b and W2 ship in one release.
+The catalog crate is not changed, and task W6, landed in #4786, is not
+changed. The rule makes the ordering the completion check's cache asks for
+(HEAD read after the pass's rewrites) no longer the safety argument: a
+record first listed on a pass cannot complete on that pass. W1, W1b and W2
+ship in one release.
 If W1 ships first, no document or release note states rule 1 of decision
 (a), or decision (e)'s "`T_f` no later than `T_done`", as holding after
 `.done` until W1b and W2 are in the same release. The reproduction branch
