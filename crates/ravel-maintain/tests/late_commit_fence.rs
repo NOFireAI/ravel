@@ -453,6 +453,77 @@ async fn a_commit_record_stamped_at_the_cutoff_is_left_out_of_every_plan() {
     );
 }
 
+/// The logs case of test 1: the fence's classification is signal-generic, so
+/// of three `.rlog` inputs on [`logs_bucket`] stamped `C(H) - 1 ms`, `C(H)` and
+/// `C(H) + 1 h`, the compaction publishes a record naming exactly the first,
+/// and the logs late-record counter moves by exactly the two it left out.
+///
+/// Flip-line proof: in `late_commit.rs`, call `listing.classify_late(...)` only
+/// when `bucket.signal` is `Signal::Metrics`. The logs plan then names all
+/// three identities and the counter delta is 0.
+#[tokio::test]
+async fn a_logs_commit_record_stamped_at_the_cutoff_is_left_out_of_the_compaction_plan() {
+    let _serial = SERIAL.lock().await;
+    let now_ns = sealed_now_ns();
+    let clock = FixedClock::new(now_ns);
+    let config = fenced(
+        FENCE,
+        CompactorConfig {
+            min_compaction_inputs: 1,
+            ..CompactorConfig::default()
+        },
+    );
+    let b = logs_bucket();
+    let cutoff = b.late_commit_cutoff_ns(&config);
+    let base = base_ns();
+    // (stamp, writer, seq, log stream) per input; only the first is on time.
+    let stamped = [
+        (ms(cutoff) - 1, 1u128, 1u64, 0u32),
+        (ms(cutoff), 2, 2, 1),
+        (ms(cutoff + NS_PER_HOUR), 3, 3, 0),
+    ];
+
+    let store = MemoryStore::new();
+    for (stamp, writer, seq, stream) in stamped {
+        store.set_clock_ms(stamp);
+        seed_rlog_input(
+            &store,
+            Uuid::from_u128(writer),
+            10,
+            seq,
+            &[log_record(
+                stream,
+                base + i64::try_from(seq).unwrap() * 1_000,
+                "line",
+            )],
+        )
+        .await;
+    }
+    let first = vec![(Uuid::from_u128(1).to_string(), 10, 1)];
+
+    let late_before = late_commit_records_total(Signal::Logs);
+    let outcome = compact_bucket(&store, &clock, &config, &b)
+        .await
+        .expect("compaction");
+    assert!(
+        matches!(
+            outcome,
+            CompactionOutcome::Compacted {
+                publish: PublishOutcome::Published,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let record = fetch_compaction_record(&store, &b).await;
+    assert_eq!(identities(&record.inputs), first, "compaction inputs");
+    assert_eq!(
+        late_commit_records_total(Signal::Logs) - late_before,
+        2,
+        "the plan counted both late records it left out"
+    );
+}
+
 /// The final state of [`late_l0_between_the_listings`].
 struct Race {
     compaction_key: String,
