@@ -1948,12 +1948,31 @@ adapter contract:
    running a copy of `maintain.json` shipped before this narrowing must
    re-apply it: until then the sweep still refuses its first catalog delete
    every pass, so catalog garbage, including any unreferenced `.cstat`
-   holding an erased subject's value, is never reclaimed. An operator who
-   wants the immutability guarantee without the retention half still scopes the
-   Object Lock mechanism to `catalog/<signal>/HEAD` alone, which is the
-   object the immutability argument above actually rests on; that scoping
-   was always independent of the IAM deny and remains sufficient now that
-   the deny is narrowed to match.
+   holding an erased subject's value, is never reclaimed.
+
+   Scoping the Object Lock mechanism to `catalog/<signal>/HEAD` alone is
+   the narrowest catalog lock. It covers the object the immutability
+   argument above rests on and keeps the snapshot and index objects under
+   `snap/` and `idx/` out of the lock, and it was always independent of the
+   IAM deny. It still has a retention half: HEAD holds the key-index slice
+   bounds above, and every HEAD version written under the lock keeps them
+   until the later of the noncurrent-version expiration and its
+   retain-until `R`. For a tenant with erasure obligations, the recommended
+   catalog posture is both of these: lock HEAD alone among catalog keys,
+   and keep the retain-until on HEAD inside the erasure deadline, as for
+   commit records. A HEAD-only lock whose retain-until passes the deadline
+   keeps slice-bound keys past the deadline.
+
+   What stays after an erasure under each catalog posture, on the
+   versioned bucket Object Lock needs. In every posture the current HEAD
+   keeps a part's slice bounds until a fold re-encodes that part, and each
+   replaced HEAD version counts from its replacement:
+
+   | Catalog posture | What stays after an erasure | Until |
+   |---|---|---|
+   | No retention on catalog keys | Replaced HEAD versions with their slice bounds; stale `.csnap`, `.cstat` and `.kidx` objects | For a HEAD version, `E_v` after its replacement; for a stale object, the sweep's delete plus `E_v`, `max(T_f, T_w + protection_horizon) + S + E_v` |
+   | Retention on HEAD only | Each locked HEAD version's inner slice bounds; the stale objects as above | For the bounds, the later of `E_v` after the replacement and `R`; the stale objects as above |
+   | Retention on the whole family | Every carrier this section lists | The later of `E_v` after the replacement or delete, and `R` |
 
    A lock on the whole catalog family rather than HEAD alone does not
    stall this sweep: Object Lock refuses none of its deletes, for the
