@@ -575,9 +575,13 @@ async fn out_of_window_case(signal: Signal) {
 
 /// An unreadable HEAD, then a HEAD-named part that is missing: each blocks the
 /// request fail-closed with `refold_hours` empty, since no refold clears
-/// either. An absent HEAD names nothing and blocks nothing.
+/// either. A timed-out GET of the HEAD-named part, with HEAD readable and the
+/// part present, is an `Err`, with exactly one fault fired. An absent HEAD
+/// names nothing and blocks nothing.
 ///
-/// Rules out treating an unreadable HEAD, or an unreadable part, as clear.
+/// Rules out treating an unreadable HEAD, or an unreadable part, as clear, and
+/// treating a failed part GET as an unreadable part (a fail-closed block) or
+/// as clear.
 #[tokio::test]
 async fn an_unreadable_head_or_part_blocks_fail_closed() {
     let signal = Signal::Metrics;
@@ -665,6 +669,24 @@ async fn an_unreadable_head_or_part_blocks_fail_closed() {
         .await,
         "the part restored",
     );
+
+    // A GET of the HEAD-named part that times out is an error for the bucket,
+    // never a block and never a clear.
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Get, ScriptedFault::Timeout).with_key_contains(part_key.clone()),
+    );
+    let faulted = FaultStore::new(mem.clone(), plan);
+    let err = bucket_erasure_completion(
+        &faulted,
+        &clock,
+        &cfg(),
+        &NoLeases,
+        &bucket,
+        std::slice::from_ref(&request),
+    )
+    .await;
+    assert!(err.is_err(), "a failed part GET is an Err, got {err:?}");
+    assert_eq!(faulted.fault_count(Op::Get, FaultKind::Timeout), 1);
 
     // No HEAD at all: nothing names a superseded object.
     mem.delete(&head_key).await.unwrap();
