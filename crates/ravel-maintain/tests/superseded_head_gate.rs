@@ -62,11 +62,21 @@ fn cfg() -> CompactorConfig {
 }
 
 fn old_bucket() -> Bucket {
-    bucket_at(OLD_HOUR)
+    old_bucket_for(Signal::Metrics)
 }
 
 fn recent_bucket() -> Bucket {
-    bucket_at(RECENT_HOUR)
+    recent_bucket_for(Signal::Metrics)
+}
+
+/// [`OLD_HOUR`]'s bucket of `signal` on the shared shard.
+fn old_bucket_for(signal: Signal) -> Bucket {
+    Bucket::new(tenant_hash(), signal, SHARD, OLD_HOUR)
+}
+
+/// [`RECENT_HOUR`]'s bucket of `signal` on the shared shard.
+fn recent_bucket_for(signal: Signal) -> Bucket {
+    Bucket::new(tenant_hash(), signal, SHARD, RECENT_HOUR)
 }
 
 fn request_id() -> Uuid {
@@ -80,10 +90,14 @@ fn request_id_n(n: u128) -> Uuid {
 }
 
 fn head_key() -> String {
+    head_key_for(Signal::Metrics)
+}
+
+fn head_key_for(signal: Signal) -> String {
     format!(
         "t/{}/catalog/{}/HEAD",
         tenant_hash().to_hex(),
-        Signal::Metrics.key_prefix()
+        signal.key_prefix()
     )
 }
 
@@ -148,23 +162,38 @@ fn pending_request() -> PendingErasureRequest {
 /// A windowless erasure request under `id` matching every series named
 /// `series`.
 fn pending_request_for(id: Uuid, series: &str) -> PendingErasureRequest {
-    PendingErasureRequest {
-        request_key: keys::erasure_request_key(&tenant_hash(), Signal::Metrics, id)
-            .expect("dreq key"),
-        request: erasure_request_for(id, series),
+    pending_request_in(Signal::Metrics, id, series)
+}
+
+/// The predicate key a fixture request of `signal` matches on: the metric
+/// name, or a log stream's `service.name` resource attribute (stream `n`
+/// carries `svcN`).
+fn predicate_key(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Logs => "service.name",
+        _ => "__name__",
     }
 }
 
-fn erasure_request_for(id: Uuid, series: &str) -> ErasureRequest {
+/// A windowless erasure request of `signal` under `id` whose single matcher is
+/// [`predicate_key`] equal to `value`.
+fn pending_request_in(signal: Signal, id: Uuid, value: &str) -> PendingErasureRequest {
+    PendingErasureRequest {
+        request_key: keys::erasure_request_key(&tenant_hash(), signal, id).expect("dreq key"),
+        request: erasure_request_in(signal, id, value),
+    }
+}
+
+fn erasure_request_in(signal: Signal, id: Uuid, value: &str) -> ErasureRequest {
     ErasureRequest {
         format_version: 1,
         tenant_hash: tenant_hash().0.to_vec(),
-        signal: signal::to_proto(Signal::Metrics) as i32,
+        signal: signal::to_proto(signal) as i32,
         request_id: id.to_string(),
         created_unix_ns: 0,
         predicate: vec![ErasurePredicateMatcher {
-            key: "__name__".to_string(),
-            value: series.to_string(),
+            key: predicate_key(signal).to_string(),
+            value: value.to_string(),
         }],
         window_start_ns: 0,
         window_end_ns: 0,
@@ -217,6 +246,24 @@ async fn fold_head(
     folder: u128,
     reconcile_window_hours: Option<u32>,
 ) {
+    fold_head_for(
+        store,
+        Signal::Metrics,
+        now_ns,
+        folder,
+        reconcile_window_hours,
+    )
+    .await
+}
+
+/// [`fold_head`] for `signal`.
+async fn fold_head_for(
+    store: &Arc<MemoryStore>,
+    signal: Signal,
+    now_ns: i64,
+    folder: u128,
+    reconcile_window_hours: Option<u32>,
+) {
     let dyn_store: Arc<dyn ObjectStoreBackend> = store.clone();
     let mut config = ravel_catalog::CatalogConfig {
         shard_count: SHARD + 1,
@@ -229,7 +276,7 @@ async fn fold_head(
     catalog
         .fold(
             &tenant_hash(),
-            Signal::Metrics,
+            signal,
             Uuid::from_u128(folder),
             now_ns,
             &[],
@@ -245,7 +292,16 @@ async fn fold_head(
 /// record's 32-byte `input_set_hash` there and the `part_index` in
 /// `writer_epoch`.
 async fn head_named_data_keys(store: &dyn ObjectStoreBackend, hour: u32) -> BTreeSet<String> {
-    let got = get_full(store, &head_key()).await;
+    head_named_data_keys_for(store, Signal::Metrics, hour).await
+}
+
+/// [`head_named_data_keys`] off `signal`'s HEAD.
+async fn head_named_data_keys_for(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+    hour: u32,
+) -> BTreeSet<String> {
+    let got = get_full(store, &head_key_for(signal)).await;
     let head = ravel_catalog::decode_head(got.as_ref()).expect("HEAD decodes");
     let limits = ravel_catalog::PartLimits {
         max_snapshot_part_bytes: ravel_catalog::DEFAULT_MAX_SNAPSHOT_PART_BYTES,
@@ -263,7 +319,7 @@ async fn head_named_data_keys(store: &dyn ObjectStoreBackend, hour: u32) -> BTre
                 let writer_id: [u8; 16] = entry.writer_id.as_slice().try_into().unwrap();
                 keys::data_key(
                     &tenant_hash(),
-                    Signal::Metrics,
+                    signal,
                     entry.shard,
                     Uuid::from_bytes(writer_id),
                     entry.writer_epoch,
@@ -275,7 +331,7 @@ async fn head_named_data_keys(store: &dyn ObjectStoreBackend, hour: u32) -> BTre
                 let input_set_hash: [u8; 32] = entry.writer_id.as_slice().try_into().unwrap();
                 keys::l1_part_key(
                     &tenant_hash(),
-                    Signal::Metrics,
+                    signal,
                     entry.shard,
                     entry.ingest_hour_bucket,
                     &hex::encode(&input_set_hash[..8]),
@@ -330,7 +386,16 @@ async fn sweep(
     store: &dyn ObjectStoreBackend,
     clock: &FixedClock,
 ) -> ravel_maintain::Result<SupersededSweepOutcome> {
-    let b = old_bucket();
+    sweep_for(store, clock, Signal::Metrics).await
+}
+
+/// [`sweep`] over `signal`'s shard.
+async fn sweep_for(
+    store: &dyn ObjectStoreBackend,
+    clock: &FixedClock,
+    signal: Signal,
+) -> ravel_maintain::Result<SupersededSweepOutcome> {
+    let b = old_bucket_for(signal);
     sweep_superseded(
         store,
         clock,
@@ -369,7 +434,12 @@ async fn rewrite_record_key_in(store: &dyn ObjectStoreBackend, b: &Bucket) -> St
 /// one before it. Reconstructed from the `superseded_record_key` pointers, so
 /// it never restates the sweep's own walk.
 async fn rewrite_chain(store: &dyn ObjectStoreBackend) -> Vec<String> {
-    let b = old_bucket();
+    rewrite_chain_for(store, Signal::Metrics).await
+}
+
+/// [`rewrite_chain`] over `signal`'s old bucket.
+async fn rewrite_chain_for(store: &dyn ObjectStoreBackend, signal: Signal) -> Vec<String> {
+    let b = old_bucket_for(signal);
     let prefix =
         keys::commit_shard_hour_prefix(&b.tenant_hash, b.signal, b.shard, b.ingest_hour_bucket)
             .unwrap();
@@ -439,9 +509,14 @@ enum Drops {
 
 impl Drops {
     fn bucket_drops(self) -> Vec<ErasureBucketDrop> {
+        self.bucket_drops_for(Signal::Metrics)
+    }
+
+    /// [`Drops::bucket_drops`] naming `signal`'s [`OLD_HOUR`] bucket.
+    fn bucket_drops_for(self, signal: Signal) -> Vec<ErasureBucketDrop> {
         match self {
             Drops::Present => vec![ErasureBucketDrop {
-                signal: signal::to_proto(Signal::Metrics) as i32,
+                signal: signal::to_proto(signal) as i32,
                 shard: SHARD,
                 ingest_hour_bucket: OLD_HOUR,
                 dropped_count: 2,
@@ -473,11 +548,24 @@ async fn seed_dreq_and_done_with_drops(
     completed: i64,
     bucket_drops: Vec<ErasureBucketDrop>,
 ) -> (String, String) {
-    let dreq_key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, id).unwrap();
+    seed_dreq_and_done_in(store, Signal::Metrics, id, series, completed, bucket_drops).await
+}
+
+/// [`seed_dreq_and_done_with_drops`] for a `signal` request whose matcher is
+/// [`predicate_key`] equal to `value`.
+async fn seed_dreq_and_done_in(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+    id: Uuid,
+    value: &str,
+    completed: i64,
+    bucket_drops: Vec<ErasureBucketDrop>,
+) -> (String, String) {
+    let dreq_key = keys::erasure_request_key(&tenant_hash(), signal, id).unwrap();
     store
         .put(
             &dreq_key,
-            erasure::encode_request(&erasure_request_for(id, series)),
+            erasure::encode_request(&erasure_request_in(signal, id, value)),
             PutOptions::default(),
         )
         .await
@@ -486,7 +574,7 @@ async fn seed_dreq_and_done_with_drops(
     let completion = ErasureCompletion {
         format_version: 1,
         tenant_hash: tenant_hash().0.to_vec(),
-        signal: signal::to_proto(Signal::Metrics) as i32,
+        signal: signal::to_proto(signal) as i32,
         request_id: id.to_string(),
         predicate_hash: vec![0x11; 32],
         bucket_drops,
@@ -494,7 +582,7 @@ async fn seed_dreq_and_done_with_drops(
         completed_unix_ns: completed,
         deferral_cause: 0,
     };
-    let done_key = keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, id).unwrap();
+    let done_key = keys::erasure_completion_key(&tenant_hash(), signal, id).unwrap();
     store
         .put(
             &done_key,
@@ -510,15 +598,16 @@ async fn sweep_dreq(
     store: &dyn ObjectStoreBackend,
     clock: &FixedClock,
 ) -> ravel_maintain::Result<ErasureRequestSweepOutcome> {
-    sweep_erasure_requests(
-        store,
-        clock,
-        &cfg(),
-        &NoLeases,
-        &tenant_hash(),
-        Signal::Metrics,
-    )
-    .await
+    sweep_dreq_for(store, clock, Signal::Metrics).await
+}
+
+/// [`sweep_dreq`] over `signal`'s requests.
+async fn sweep_dreq_for(
+    store: &dyn ObjectStoreBackend,
+    clock: &FixedClock,
+    signal: Signal,
+) -> ravel_maintain::Result<ErasureRequestSweepOutcome> {
+    sweep_erasure_requests(store, clock, &cfg(), &NoLeases, &tenant_hash(), signal).await
 }
 
 fn past_horizon(created: i64) -> i64 {
@@ -3244,4 +3333,496 @@ async fn snapshot_reachability_reads_run_through_the_read_gate() {
         };
         assert_eq!((site.jobs, site.inline), expected, "{:?}", site.site);
     }
+}
+
+// --- (g) logs: the held-input rule over RLOG inputs -------------------------
+//
+// The superseded sweep, its HEAD gate, the `.dreq` guard and the erasure
+// rewrite are signal-generic, and ravel-server's maintain tick runs them for
+// every signal. These are the logs twins of the metrics cases above: the same
+// steps and figures over L0 `.rlog` inputs on the logs shard, with a request
+// matching `service.name = svc1` (every record of log stream 1) in place of the
+// `victim` series.
+
+/// The value of the logs victim request: log stream 1's `service.name`.
+const LOGS_VICTIM: &str = "svc1";
+
+/// The logs twin of [`seed_two_hours`]. [`OLD_HOUR`] holds writer `0xA1` seq 1
+/// (a stream 0 and a stream 1 record) and writer `0xA2` seq 2 (a stream 1
+/// record), so both carry the erasure subject; [`RECENT_HOUR`] holds writer
+/// `0xB1` seq 1 (a stream 0 record), which keeps the fold watermark far ahead.
+/// Each record is timestamped inside its own hour. Returns the old hour's two
+/// commit keys, in seed order.
+async fn seed_two_logs_hours(store: &dyn ObjectStoreBackend) -> [String; 2] {
+    let version = u32::from(ravel_logseg::footer::VERSION);
+    let old_ns = i64::from(OLD_HOUR) * NS_PER_HOUR;
+    let first = seed_rlog_input_at_hour(
+        store,
+        Uuid::from_u128(0xA1),
+        1,
+        1,
+        OLD_HOUR,
+        &[
+            log_record(0, old_ns + 1_000, "keep"),
+            log_record(1, old_ns + 2_000, "victim"),
+        ],
+        false,
+        version,
+    )
+    .await;
+    let second = seed_rlog_input_at_hour(
+        store,
+        Uuid::from_u128(0xA2),
+        1,
+        2,
+        OLD_HOUR,
+        &[log_record(1, old_ns + 3_000, "victim")],
+        false,
+        version,
+    )
+    .await;
+    let recent_ns = i64::from(RECENT_HOUR) * NS_PER_HOUR;
+    seed_rlog_input_at_hour(
+        store,
+        Uuid::from_u128(0xB1),
+        1,
+        1,
+        RECENT_HOUR,
+        &[log_record(0, recent_ns + 1_000, "keep")],
+        false,
+        version,
+    )
+    .await;
+    [first, second]
+}
+
+/// The value the `n`th logs request matches: [`LOGS_VICTIM`] for the first,
+/// then `absentN`, which no seeded record carries.
+fn logs_value(n: u128) -> String {
+    if n == 0 {
+        LOGS_VICTIM.to_string()
+    } else {
+        format!("absent{n}")
+    }
+}
+
+/// The `n`th logs request, under [`request_id_n`].
+fn logs_pending(n: u128) -> PendingErasureRequest {
+    pending_request_in(Signal::Logs, request_id_n(n), &logs_value(n))
+}
+
+/// Publish one logs rewrite generation into [`OLD_HOUR`] applying the `n`th
+/// logs request.
+async fn run_logs_rewrite(store: &dyn ObjectStoreBackend, clock: &FixedClock, n: u128) {
+    run_rewrite_in(
+        store,
+        clock,
+        &old_bucket_for(Signal::Logs),
+        &[logs_pending(n)],
+    )
+    .await
+}
+
+/// The logs twin of [`seed_chain`]: `generations` rewrite generations over
+/// [`OLD_HOUR`]'s two raw `.rlog` inputs, the oldest applying the victim
+/// request, each later one a request matching no record.
+async fn seed_logs_chain(
+    mem: &Arc<MemoryStore>,
+    clock: &FixedClock,
+    created: i64,
+    generations: u128,
+    reconcile: Option<u32>,
+) -> ChainFixture {
+    let commit_keys = seed_two_logs_hours(mem.as_ref()).await;
+    let input_data_keys = seeded_input_data_keys(mem.as_ref(), &commit_keys).await;
+    fold_head_for(mem, Signal::Logs, created, 1, None).await;
+    for n in 0..generations {
+        run_logs_rewrite(mem.as_ref(), clock, n).await;
+    }
+    fold_head_for(mem, Signal::Logs, created + 3 * NS_PER_HOUR, 2, reconcile).await;
+    let chain = rewrite_chain_for(mem.as_ref(), Signal::Logs).await;
+    assert_eq!(
+        u128::try_from(chain.len()).unwrap(),
+        generations,
+        "one rewrite generation per applied request"
+    );
+    ChainFixture {
+        commit_keys,
+        input_data_keys,
+        chain,
+    }
+}
+
+/// If any superseded input is still in the store, the request that excludes it
+/// must still be there too.
+async fn assert_dreq_ordering(
+    store: &dyn ObjectStoreBackend,
+    dreq_key: &str,
+    inputs: &BTreeSet<String>,
+    step: &str,
+) {
+    let remaining = present_keys(store, inputs).await.len();
+    if remaining > 0 {
+        assert!(
+            store.head(dreq_key).await.is_ok(),
+            "{step}: {remaining} superseded input(s) still resolvable, so the .dreq must still \
+             be excluding them"
+        );
+    }
+}
+
+/// The logs twin of [`head_named_superseded_inputs_are_held_not_deleted`]: a
+/// logs rewrite in an hour the fold never reconciles leaves the logs HEAD
+/// naming the two pre-rewrite `.rlog` inputs, and past the protection horizon
+/// the sweep deletes none of them, with one HEAD GET and one part GET per pass.
+///
+/// Flip-line proof: at the `reach.object_gate(...)` call in
+/// `sweep_superseded_impl`, answer `SnapshotGate::Clear` whenever `signal` is
+/// not `Signal::Metrics`. The logs pass then deletes the four inputs, the
+/// `Op::Delete` fault rule fires and the `.expect` on the sweep panics, while
+/// the metrics twin still passes.
+#[tokio::test]
+async fn logs_head_named_superseded_inputs_are_held_not_deleted() {
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let commit_keys = seed_two_logs_hours(mem.as_ref()).await;
+    let input_data_keys = seeded_input_data_keys(mem.as_ref(), &commit_keys).await;
+
+    fold_head_for(&mem, Signal::Logs, created, 1, None).await;
+    run_logs_rewrite(mem.as_ref(), &clock, 0).await;
+    fold_head_for(&mem, Signal::Logs, created + 3 * NS_PER_HOUR, 2, None).await;
+
+    let named = head_named_data_keys_for(mem.as_ref(), Signal::Logs, OLD_HOUR).await;
+    assert_eq!(
+        named, input_data_keys,
+        "the stale logs snapshot still names exactly the two pre-rewrite inputs"
+    );
+    let head_bytes = get_full(mem.as_ref(), &head_key_for(Signal::Logs)).await;
+    let head = ravel_catalog::decode_head(head_bytes.as_ref()).expect("HEAD decodes");
+    assert_eq!(head.parts.len(), 1, "single-part HEAD on this fixture");
+
+    let plan = FaultPlan::empty()
+        .with_rule(Rule::new(Op::Delete, ScriptedFault::Timeout))
+        .with_rule(
+            Rule::new(Op::Get, ScriptedFault::Timeout)
+                .with_key_contains("/catalog/")
+                .with_occurrence(Occurrence::Nth(3)),
+        );
+    let store = FaultStore::new(mem.clone(), plan);
+
+    clock.set(past_horizon(created));
+    let outcome = sweep_for(&store, &clock, Signal::Logs)
+        .await
+        .expect("the gate holds every input, so no delete and no third catalog GET happen");
+
+    assert_eq!(outcome.records_deleted, 0, "no record deleted");
+    assert_eq!(outcome.data_deleted, 0, "no data object deleted");
+    assert_eq!(
+        outcome.held_by_snapshot, 4,
+        "two commit records and two data objects held, reported as Named"
+    );
+    assert_eq!(outcome.held_by_unreadable_head, 0);
+    assert_eq!(
+        store.fault_count(Op::Delete, FaultKind::Timeout),
+        0,
+        "the sweep issued exactly zero deletes"
+    );
+    assert_eq!(
+        store.fault_count(Op::Get, FaultKind::Timeout),
+        0,
+        "exactly two catalog GETs per pass: one HEAD, one covering part"
+    );
+
+    assert_eq!(
+        present_keys(mem.as_ref(), &input_data_keys).await,
+        named,
+        "the objects left in the store are exactly the ones HEAD names"
+    );
+    for key in &commit_keys {
+        assert!(
+            mem.head(key).await.is_ok(),
+            "the commit record resolving a held input survives with it"
+        );
+    }
+}
+
+/// The logs twin of
+/// [`reconciled_hour_lets_the_sweep_delete_exactly_the_superseded_inputs`]:
+/// once a fold with a 200-hour reconcile window republishes the hour, the logs
+/// HEAD names exactly the rewrite's one output part and the sweep deletes
+/// exactly the two input records and their two data objects.
+///
+/// Flip-line proof: make `SnapshotReachability::object_gate` return
+/// `SnapshotGate::Blocked(SnapshotBlock::Named)` for `Signal::Logs`: the inputs
+/// are held forever and the `records_deleted == 2` assertion fails.
+#[tokio::test]
+async fn logs_reconciled_hour_lets_the_sweep_delete_exactly_the_superseded_inputs() {
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let commit_keys = seed_two_logs_hours(mem.as_ref()).await;
+    let input_data_keys = seeded_input_data_keys(mem.as_ref(), &commit_keys).await;
+
+    fold_head_for(&mem, Signal::Logs, created, 1, None).await;
+    run_logs_rewrite(mem.as_ref(), &clock, 0).await;
+    fold_head_for(&mem, Signal::Logs, created + 3 * NS_PER_HOUR, 2, Some(200)).await;
+
+    let rw_key = rewrite_record_key_in(mem.as_ref(), &old_bucket_for(Signal::Logs)).await;
+    let rw_parts = rewrite_part_keys(mem.as_ref(), &rw_key).await;
+    let named = head_named_data_keys_for(mem.as_ref(), Signal::Logs, OLD_HOUR).await;
+    assert!(
+        named.is_disjoint(&input_data_keys),
+        "the reconciled snapshot names none of the pre-rewrite inputs"
+    );
+    assert_eq!(
+        named.len(),
+        1,
+        "it names exactly the rewrite's single output part"
+    );
+    assert_eq!(named, rw_parts, "and that part is the rewrite's own");
+
+    clock.set(past_horizon(created));
+    let outcome = sweep_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("sweep");
+    assert_eq!(outcome.records_deleted, 2, "both input commit records gone");
+    assert_eq!(outcome.data_deleted, 2, "both input data objects gone");
+    assert_eq!(outcome.held_by_snapshot, 0);
+    assert_eq!(outcome.held_by_unreadable_head, 0);
+
+    assert_eq!(
+        present_keys(mem.as_ref(), &input_data_keys).await,
+        BTreeSet::new(),
+        "exactly the superseded input data objects were deleted"
+    );
+    for key in &commit_keys {
+        assert!(
+            mem.head(key).await.is_err(),
+            "the superseded input's commit record is gone too"
+        );
+    }
+    for key in &named {
+        assert!(
+            mem.head(key).await.is_ok(),
+            "the live rewrite output part survives"
+        );
+    }
+}
+
+/// The logs twin of
+/// [`dreq_outlives_every_superseded_input_its_rewrite_left_resolvable`]: both
+/// sweeps in the maintenance tick's order across a clock advance, with the
+/// `.dreq`-outlives-its-inputs ordering asserted after every sweep call.
+///
+/// Flip-line proof: drop the `holds.request_ids.contains(...)` arm of the
+/// `held` decision in `sweep_erasure_requests`. The `.dreq` then goes at its
+/// horizon while the stale logs snapshot still names the inputs, and the
+/// at-the-horizon `dreq.deleted == 0` assertion fails.
+#[tokio::test]
+async fn logs_dreq_outlives_every_superseded_input_its_rewrite_left_resolvable() {
+    logs_dreq_outlives_every_superseded_input_case(Drops::Present).await;
+}
+
+/// The production-shape twin of
+/// [`logs_dreq_outlives_every_superseded_input_its_rewrite_left_resolvable`]:
+/// a completion naming no buckets holds the same way. The same flip fails it at
+/// the same assertion.
+#[tokio::test]
+async fn logs_dreq_outlives_every_superseded_input_its_rewrite_left_resolvable_in_production_shape()
+{
+    logs_dreq_outlives_every_superseded_input_case(Drops::Absent).await;
+}
+
+async fn logs_dreq_outlives_every_superseded_input_case(drops: Drops) {
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let commit_keys = seed_two_logs_hours(mem.as_ref()).await;
+    let input_data_keys = seeded_input_data_keys(mem.as_ref(), &commit_keys).await;
+
+    fold_head_for(&mem, Signal::Logs, created, 1, None).await;
+    run_logs_rewrite(mem.as_ref(), &clock, 0).await;
+    fold_head_for(&mem, Signal::Logs, created + 3 * NS_PER_HOUR, 2, None).await;
+    let rw_key = rewrite_record_key_in(mem.as_ref(), &old_bucket_for(Signal::Logs)).await;
+
+    let (dreq_key, done_key) = seed_dreq_and_done_in(
+        mem.as_ref(),
+        Signal::Logs,
+        request_id(),
+        LOGS_VICTIM,
+        created,
+        drops.bucket_drops_for(Signal::Logs),
+    )
+    .await;
+
+    let horizon = created + cfg().protection_horizon_ns;
+    for (step, now) in [("pre-horizon", created), ("one ns early", horizon - 1)] {
+        clock.set(now);
+        let out = sweep_for(mem.as_ref(), &clock, Signal::Logs)
+            .await
+            .expect("superseded sweep");
+        assert_eq!(
+            (out.records_deleted, out.data_deleted),
+            (0, 0),
+            "{step}: nothing collectable yet"
+        );
+        assert_dreq_ordering(mem.as_ref(), &dreq_key, &input_data_keys, step).await;
+
+        let dreq = sweep_dreq_for(mem.as_ref(), &clock, Signal::Logs)
+            .await
+            .expect("dreq sweep");
+        assert_eq!(dreq.deleted, 0, "{step}: the .dreq horizon has not elapsed");
+        assert_dreq_ordering(mem.as_ref(), &dreq_key, &input_data_keys, step).await;
+    }
+
+    clock.set(horizon);
+    let out = sweep_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("superseded sweep");
+    assert_eq!(out.held_by_snapshot, 4, "at the horizon: all four held");
+    assert_eq!((out.records_deleted, out.data_deleted), (0, 0));
+    assert_eq!(
+        present_keys(mem.as_ref(), &input_data_keys).await.len(),
+        2,
+        "the inputs the stale snapshot names are still present"
+    );
+    assert_dreq_ordering(mem.as_ref(), &dreq_key, &input_data_keys, "at the horizon").await;
+
+    let dreq = sweep_dreq_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("dreq sweep");
+    assert_eq!(dreq.deleted, 0, "the .dreq outlives the held inputs");
+    assert_eq!(dreq.kept, 1);
+    assert_eq!(
+        dreq.held_by_superseded_inputs, 1,
+        "held for the stated reason, not merely by the horizon"
+    );
+    assert_dreq_ordering(mem.as_ref(), &dreq_key, &input_data_keys, "at the horizon").await;
+    assert!(
+        mem.head(&rw_key).await.is_ok(),
+        "the rewrite record that supersedes them is untouched"
+    );
+
+    fold_head_for(&mem, Signal::Logs, horizon + 3 * NS_PER_HOUR, 3, Some(200)).await;
+    let out = sweep_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("superseded sweep");
+    assert_eq!((out.records_deleted, out.data_deleted), (2, 2));
+    assert_eq!(
+        present_keys(mem.as_ref(), &input_data_keys).await,
+        BTreeSet::new(),
+        "every superseded input is physically gone"
+    );
+    assert_dreq_ordering(mem.as_ref(), &dreq_key, &input_data_keys, "after reconcile").await;
+
+    let dreq = sweep_dreq_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("dreq sweep");
+    assert_eq!(dreq.deleted, 1, "the .dreq is removed once, and only now");
+    assert_eq!(dreq.held_by_superseded_inputs, 0);
+    assert!(mem.head(&dreq_key).await.is_err(), ".dreq physically gone");
+    assert!(
+        mem.head(&done_key).await.is_ok(),
+        ".done is permanent audit evidence, never swept"
+    );
+}
+
+/// The logs twin of [`three_deep_chain_holds_every_generation_and_every_request`]:
+/// R1 applies the victim request, R2 and R3 each apply a request matching no
+/// record and supersede the generation before them. Only R1's raw `.rlog`
+/// inputs are HEAD-named, and that holds every record and part in the chain and
+/// all three `.dreq` objects.
+///
+/// Flip-line proof: stop the walk in `gather_superseded_chain` after one
+/// generation (`break` where `walk_superseded_chain` follows
+/// `superseded_record_key`). R1 and its inputs then fall outside the group R3's
+/// entry gates, a generation's record and part are deleted, and the
+/// `(records_deleted, data_deleted) == (0, 0)` assertion fails with `(1, 1)`.
+#[tokio::test]
+async fn logs_three_deep_chain_holds_every_generation_and_every_request() {
+    logs_three_deep_chain_holds_case(Drops::Present).await;
+}
+
+/// The production-shape twin of
+/// [`logs_three_deep_chain_holds_every_generation_and_every_request`]: the same
+/// holds come out of completions naming no buckets. The same flip fails it.
+#[tokio::test]
+async fn logs_three_deep_chain_holds_every_generation_and_every_request_in_production_shape() {
+    logs_three_deep_chain_holds_case(Drops::Absent).await;
+}
+
+async fn logs_three_deep_chain_holds_case(drops: Drops) {
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let fixture = seed_logs_chain(&mem, &clock, created, 3, None).await;
+    let r1_parts = rewrite_part_keys(mem.as_ref(), &fixture.chain[0]).await;
+    let r2_parts = rewrite_part_keys(mem.as_ref(), &fixture.chain[1]).await;
+    assert_eq!(r1_parts.len(), 1);
+    assert_eq!(r2_parts.len(), 1);
+
+    assert_eq!(
+        head_named_data_keys_for(mem.as_ref(), Signal::Logs, OLD_HOUR).await,
+        fixture.input_data_keys,
+        "only R1's raw inputs are HEAD-named"
+    );
+
+    let mut dreqs = BTreeSet::new();
+    for n in 0..3u128 {
+        let (dreq, _) = seed_dreq_and_done_in(
+            mem.as_ref(),
+            Signal::Logs,
+            request_id_n(n),
+            &logs_value(n),
+            created,
+            drops.bucket_drops_for(Signal::Logs),
+        )
+        .await;
+        dreqs.insert(dreq);
+    }
+    assert_eq!(dreqs.len(), 3, "three distinct requests");
+
+    clock.set(past_horizon(created));
+    let out = sweep_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("superseded sweep");
+    assert_eq!(
+        (out.records_deleted, out.data_deleted),
+        (0, 0),
+        "no record in the chain is deleted while R1's inputs are present"
+    );
+    assert_eq!(
+        out.held_by_snapshot, 8,
+        "one group of eight: two input commit records, two input data objects, R1's and R2's \
+         one part each, and R1's and R2's own records"
+    );
+    assert_eq!(out.held_by_unreadable_head, 0);
+
+    let mut survivors: BTreeSet<String> = fixture.chain.iter().cloned().collect();
+    survivors.extend(fixture.commit_keys.iter().cloned());
+    survivors.extend(fixture.input_data_keys.iter().cloned());
+    survivors.extend(r1_parts.iter().cloned());
+    survivors.extend(r2_parts.iter().cloned());
+    assert_eq!(
+        present_keys(mem.as_ref(), &survivors).await,
+        survivors,
+        "every generation, its parts, and the raw inputs all survive"
+    );
+
+    let dreq = sweep_dreq_for(mem.as_ref(), &clock, Signal::Logs)
+        .await
+        .expect("dreq sweep");
+    assert_eq!(dreq.deleted, 0, "no filter retires");
+    assert_eq!(dreq.kept, 3);
+    assert_eq!(
+        dreq.held_by_superseded_inputs, 3,
+        "the victim request because R1's raw inputs are present, the other two because a \
+         generation each superseded is still present"
+    );
+    assert_eq!(
+        present_keys(mem.as_ref(), &dreqs).await,
+        dreqs,
+        "all three .dreq objects physically present"
+    );
 }
