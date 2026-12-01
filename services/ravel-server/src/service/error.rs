@@ -767,8 +767,9 @@ pub(crate) mod tests {
 
     /// The position of `err`'s variant in `SqlError`. The match names every
     /// variant with no wildcard, so a new variant does not compile here until
-    /// it has an index, and `from_sql_classes_every_variant` fails until that
-    /// index has a row.
+    /// it has an index. Give it the next index and raise `SQL_VARIANTS` with
+    /// it; `from_sql_classes_every_variant` then fails until that index has a
+    /// row. A reused index, or a count left unraised, hides the missing row.
     #[cfg(feature = "sql")]
     fn sql_variant_index(err: &ravel_sql::SqlError) -> usize {
         use ravel_sql::SqlError;
@@ -813,7 +814,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The number of indices `sql_variant_index` hands out.
+    /// The number of indices `sql_variant_index` hands out. Raise it with
+    /// every new arm there.
     #[cfg(feature = "sql")]
     const SQL_VARIANTS: usize = 37;
 
