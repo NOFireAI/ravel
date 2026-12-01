@@ -73,7 +73,7 @@ or lossy, is a later ADR that cites this matrix; a lossy resolution, when
 it comes, is a request-time opt-in with the resolution and coverage in the
 response, never a default. Requests with `min_commit_token` read raw
 whatever the matrix says." This is that later ADR, for the exact case
-only. Its rejected alternative "A downsampled tier now" (near 480 to 482)
+only. Its rejected alternative "A downsampled tier now" (near 484 to 486)
 stands: this ADR proposes no lossy tier.
 
 Decision 6 (near 402 to 415) schedules ADR-0593's L2 only when resolve plus
@@ -110,7 +110,7 @@ Four facts from that section bound everything below:
 1. It proves hour segments only. Nothing in it proves a day segment.
 2. "Their partial edge hours are summarised from the window's raw samples
    with the same statistic, so an accelerated read of such a window still
-   reads its edge hours raw" (near 5280 to 5284).
+   reads its edge hours raw" (near 5275 to 5278).
 3. Staleness markers are dropped before segmenting, and "The order of that
    drop relative to the cross-segment dedup (ADR-0103's amendment requires
    the marker to be filtered after `merge_soa_runs` picks the winner at a
@@ -167,6 +167,67 @@ Four facts from that section bound everything below:
   60).
 
 ## The baseline
+
+Measured 2026-12-01 on #3941: readout comment 7312711199, detail comment
+7312712575, pre-registration comment 7306697188, run
+mb-3941r-20261201T092735Z-c3ef576ff, outputs under
+`s3://ravel-clickbench-e28771/metricsbench/mb-3941r-20261201T092735Z-c3ef576ff/out-run/`
+(`stamps.json`, `readback-l1.json`). Run r resumed run
+mb-3941l1d-20261124T013820Z-6291f81c4 (run d) at its compaction step. Every
+row names what it counts. "Derived" rows give their arithmetic and were
+not measured.
+
+| Figure | Value | What it counts | Measured or derived | Source |
+|---|---|---|---|---|
+| Series | 10,000 | MetricsBench `history` profile series, 15 s interval | measured 2026-11-24 | run d ingest report, `s3://ravel-clickbench-e28771/metricsbench/mb-3941l1d-20261124T013820Z-6291f81c4/out-run/ingest.json` |
+| Event span | 30 days, 2,592,000 s, 172,800 points per series | event time written | measured 2026-11-24 | same |
+| Points generated | 1,724,541,945 (1,728,000,000 declared) | points the generator sent | measured 2026-11-24 | same |
+| Accepted float samples | 1,552,087,844 | float samples admitted, none rejected | measured 2026-11-24 | same |
+| Accepted native histograms | 172,454,101 | histogram samples admitted, none rejected | measured 2026-11-24 | same |
+| Accepted total | 1,724,541,945 | 1,552,087,844 + 172,454,101, equal to points generated | derived | arithmetic on the two rows above |
+| Histogram series-equivalents | about 998 | 172,454,101 / 172,800 = 997.998 | derived | arithmetic; so the read-back's 1,000 histogram series are among the 10,000 |
+| Float series-equivalents | about 8,982 | 1,552,087,844 / 172,800 = 8,981.99 | derived | arithmetic |
+| Shards | 4 | shard count of the tenant | measured 2026-12-01 | readout comment 7312711199 |
+| Ingest hours | 498745 to 498750, 6 hours | ingest hours holding the backfill | measured 2026-12-01 | readout comment 7312711199 |
+| Buckets | 24 | shard x ingest hour, 4 x 6; not the 2,880 (4 x 720) a live 30-day ingest would make | derived | arithmetic |
+| Event days per ingest hour | about 5 | 30 event days over 6 ingest hours | derived | arithmetic |
+| Ingest hours one event day spans, steady state, 2 h lag | at most 27 | one hour before the day (the 10 min future-skew bound), the day's 24, and 2 for the lag; the brief's own figure is 24 to 26; which boundary convention the admission hour uses was not read | derived | arithmetic on `docs/consistency-model.md` near 513 to 520 |
+| L0 data objects | 87,609 | data objects at L0, inherited from run d | measured 2026-11-24 | `stamps.json`, `ravel_only.l0.objects.data` |
+| L0 object bytes | 20,000,162,508 B | stored object bytes at L0, inherited from run d | measured 2026-11-24 | `stamps.json` |
+| L1 parts | 120 | parts after compaction: 8 published by run d on image 7a92b76, 112 written by run r (7 per bucket in 16 buckets), 32 of them on keys run d had PUT without publishing | measured 2026-12-01 | readout comment 7312711199 |
+| L1 object bytes | 11,986,560,171 B | sum of catalog `object_size` over the 120 parts | measured 2026-12-01 | readout comment 7312711199 |
+| L1 over L0 bytes | 0.599 | 11,986,560,171 / 20,000,162,508 | derived | arithmetic; not attributable to compaction alone (last row) |
+| Parts per bucket | 5 on average | 120 / 24 | derived | arithmetic |
+| Series listing, wall | 1,675 ms | `/api/v1/series` over L1, 10,000 of 10,000 series, first cold call | measured 2026-12-01 | `readback-l1.json` |
+| Series listing, requests | 240 GETs (230 fetch misses, 10 catalog), 235,386,986 B returned by successful GETs | process-wide store counters, because a listing carries no per-statement stats | measured 2026-12-01 | `readback-l1.json`; a control the rollup should leave unchanged, since a rollup answers range functions, not series discovery |
+| Windowed counts | 90 calls | 3 probes (two float, one histogram) x 30 one-day `count_over_time` windows, each selector matching 1 to 2 series (median 1) | measured 2026-12-01 | `readback-l1.json` |
+| Window alignment | each ends 5,265,000 ms (01:27:45) past a UTC midnight, 1,665,000 ms (27 min 45 s) past an hour | where each one-day window ends; successive windows step back one day | measured 2026-12-01 | `readback-l1.json` |
+| Windowed counts, wall | 9,634 to 23,684 ms, median 11,274 ms | wall per call over the 90 | measured 2026-12-01 | `readback-l1.json` |
+| Segments opened per call | 29 to 60, median 31 to 32 | `segmentsOpened` per statement | measured 2026-12-01 | `readback-l1.json`, each statement's `data.stats` |
+| Store GETs per call | 9 to 15, median 9 | store requests of the statement | measured 2026-12-01 | same |
+| Wire bytes per call | median 37 B, max 2,021,790 B (a histogram call) | bytes returned by the store to the statement | measured 2026-12-01 | same |
+| LISTs per call | 5 to 9 | store listings of the statement | measured 2026-12-01 | same |
+| Probe bytes from cache per call | 52,118,593 to 115,072,795 B | bytes the probe phase was served from the server's cache | measured 2026-12-01 | same |
+| Plan bytes from cache per call | 1.6 to 3.7 MB | bytes the plan phase was served from cache | measured 2026-12-01 | same |
+| Decompressed bytes per call | 0.66 to 1.33 MB per float call, 4.8 to 9.6 MB per histogram call | decompressed sample bytes | measured 2026-12-01 | same |
+| What bounds the windows | probing about 30 segment catalogs from cache, not store requests or wire bytes | the ratio of the probe-from-cache bytes to the wire bytes above | derived | the four rows above |
+| Slow windows | windows 8, 15 and 22 of each probe (0-based): 56 to 60 segments, 20.9 to 23.7 s | `segmentsOpened` of those calls; the detail comment says 56 to 59 | measured 2026-12-01 | `readback-l1.json`; detail comment 7312712575. The readout says why is not established. Hypothesis, derived and not tested: such a window crosses from one ingest hour's parts into the next (an even split of 30 days over 6 ingest hours would put a boundary about every 5 windows, and 8, 15 and 22 are 7 apart; the event span of each ingest hour was not read, so this neither confirms nor refutes it) |
+| Server memory | 5.82 GiB peak of an 8 GiB cap (6 GiB budget) | ravel-server resident memory during the windowed counts, 30 s samples | measured 2026-12-01 | readout comment 7312711199 |
+| Compaction wall | 43.8 min (2,628,038 ms) | compaction of 16 buckets | measured 2026-12-01 | readout comment 7312711199 |
+| L1 fold wall | 57.5 min (3,447,508 ms) | the fold over the L1 parts | measured 2026-12-01 | readout comment 7312711199 |
+| L0 read-back | a 504 at 120,005 ms after 48,199 GETs and 10,959,775,376 B | the same read-back on run d at L0 | measured on run d | readout comment 7312711199 |
+
+Limits the readout states, carried here: one cold call each, so no
+variance; run, image and machine all differ from the L0 run, so the
+L1-minus-L0 change is not attributable to compaction alone. No 30-day range
+query and no 30-day window was run on either level: every 30-day figure in
+this ADR "from L1" is derived, and is marked so.
+
+The geometry matters to every cost formula below. The baseline is a
+backfill: 24 buckets, each L1 part holding about five event days. A live
+tenant at the 2 h default lag would hold one event day in up to 27 ingest
+hours per shard (derived above), each part spanning a few event hours. The
+predictions in decision (g) state which geometry they assume.
 
 ## Decision
 
