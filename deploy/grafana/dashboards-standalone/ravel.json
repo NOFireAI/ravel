@@ -1675,6 +1675,69 @@
       ]
     },
     {
+      "id": 106,
+      "type": "timeseries",
+      "title": "Erasure requests pending past the deadline",
+      "description": "Selective erasure requests the maintenance pass left pending: the age of the oldest by signal, and the count older than the fixed 72 h erasure_rewrite_deadline (right axis). Both gauges are per process over the (tenant, signal) pairs whose erasure pass it ran, so the age takes the max and the count the sum across replicas. A count above 0 fires RavelMaintainErasureRequestPastDeadline. A failed pending-request listing contributes nothing that cycle, so both can read low while it fails.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 92
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^past deadline .*$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "past deadline"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "oldest pending age {{signal}}",
+          "expr": "max by (signal) (ravel_maintain_erasure_oldest_pending_request_age_seconds)"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "past deadline {{signal}}",
+          "expr": "sum by (signal) (ravel_maintain_erasure_requests_past_deadline)"
+        }
+      ]
+    },
+    {
       "id": 104,
       "type": "row",
       "title": "Object store and probe",
@@ -1683,7 +1746,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 92
+        "y": 100
       },
       "panels": []
     },
@@ -1696,7 +1759,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 93
+        "y": 101
       },
       "datasource": {
         "type": "prometheus",
@@ -1730,7 +1793,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 93
+        "y": 101
       },
       "datasource": {
         "type": "prometheus",
@@ -1863,7 +1926,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 93
+        "y": 101
       },
       "datasource": {
         "type": "prometheus",
@@ -1896,7 +1959,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 101
+        "y": 109
       },
       "datasource": {
         "type": "prometheus",
@@ -1956,7 +2019,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 101
+        "y": 109
       },
       "datasource": {
         "type": "prometheus",
@@ -2019,7 +2082,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 109
+        "y": 117
       },
       "datasource": {
         "type": "prometheus",
@@ -2136,7 +2199,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 109
+        "y": 117
       },
       "datasource": {
         "type": "prometheus",
@@ -2196,7 +2259,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 117
+        "y": 125
       },
       "panels": [
         {
@@ -2208,7 +2271,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 118
+            "y": 126
           },
           "datasource": {
             "type": "prometheus",
@@ -2241,7 +2304,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 118
+            "y": 126
           },
           "datasource": {
             "type": "prometheus",
@@ -2274,7 +2337,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 118
+            "y": 126
           },
           "datasource": {
             "type": "prometheus",
@@ -2316,7 +2379,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 126
+            "y": 134
           },
           "datasource": {
             "type": "prometheus",
@@ -2367,7 +2430,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 126
+            "y": 134
           },
           "datasource": {
             "type": "prometheus",

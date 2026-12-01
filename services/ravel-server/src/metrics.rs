@@ -6119,6 +6119,16 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// lag, so a nonzero value means `retention_lag_ns` did not cover every
     /// unit.
     pub units_scan_failed: u64,
+    /// Age in nanoseconds of the oldest erasure request of this signal the
+    /// most recent completed maintenance cycle left pending (issue #1375): a
+    /// gauge and a per-cycle maximum over the pairs whose erasure pass this
+    /// process ran, rendered in seconds as
+    /// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
+    pub erasure_oldest_pending_age_ns: i64,
+    /// Erasure requests of this signal that cycle left pending past the 72 h
+    /// `erasure_rewrite_deadline`, summed over those pairs. A gauge, rendered
+    /// as `ravel_maintain_erasure_requests_past_deadline`.
+    pub erasure_requests_past_deadline: u64,
     /// Claim acquisitions for this signal since process start, fresh or
     /// stolen (ADR-1029 decision 3, issue #1035). A counter, backing
     /// `ravel_maintain_claims_acquired_total`.
@@ -6314,6 +6324,8 @@ impl MaintenanceSafetySnapshot {
                     bytes_reclaimed: metrics.bytes_reclaimed(signal),
                     retention_lag_ns: metrics.retention_lag_ns(signal),
                     units_scan_failed: metrics.units_scan_failed(signal),
+                    erasure_oldest_pending_age_ns: metrics.erasure_oldest_pending_age_ns(signal),
+                    erasure_requests_past_deadline: metrics.erasure_requests_past_deadline(signal),
                     claims_acquired: metrics.claims_acquired(signal),
                     claims_stolen: metrics.claims_stolen(signal),
                     claims_lost: metrics.claims_lost(signal),
@@ -7006,6 +7018,57 @@ fn render_maintain_safety_family(
             "ravel_maintain_units_scan_failed",
             &labels(mode, signal.signal),
             signal.units_scan_failed,
+        );
+    }
+
+    // Erasure deadline gauges (issue #1375, ADR-0064 section 4): the alarm a
+    // blocked `.done` relies on as its safe failure.
+    write_header(
+        out,
+        "ravel_maintain_erasure_oldest_pending_request_age_seconds",
+        "Age of the oldest selective-erasure request this process left pending in its most \
+         recent completed maintenance cycle, by signal: the maintenance clock, read once after \
+         the completion step, less the request's acknowledgement time (created_unix_ns), floored \
+         at 0. A request whose .done that pass wrote or found present is not pending; one that \
+         is held, deferred, catalog-blocked, or whose .done write failed is. 0 when none is \
+         pending. A gauge and a per-cycle maximum over the (tenant, signal) pairs whose erasure \
+         pass this process ran, which is the process owning shard 0 of the pair: take the max \
+         across maintain replicas for the fleet. A failed pending-request listing contributes \
+         nothing that cycle, so this can read low while it fails; the WARN line \"pending \
+         erasure request listing failed\" is the signal then. The deadline is the fixed 72h \
+         erasure_rewrite_deadline; ravel_maintain_erasure_requests_past_deadline counts the \
+         requests older than it.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample_f64(
+            out,
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds",
+            &labels(mode, signal.signal),
+            signal.erasure_oldest_pending_age_ns as f64 / 1e9,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_erasure_requests_past_deadline",
+        "Selective-erasure requests this process left pending older than the fixed 72h \
+         erasure_rewrite_deadline in its most recent completed maintenance cycle, by signal, \
+         counted as for ravel_maintain_erasure_oldest_pending_request_age_seconds: held, \
+         deferred, catalog-blocked and failed-.done requests count, one whose .done that pass \
+         wrote or found present does not. A gauge, summed over the (tenant, signal) pairs whose \
+         erasure pass this process ran: sum across maintain replicas for the fleet. A failed \
+         pending-request listing contributes nothing that cycle, so this can read low while it \
+         fails. Above 0 means an erasure is overdue; see the troubleshooting guide, Erasure \
+         request past its deadline.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_requests_past_deadline",
+            &labels(mode, signal.signal),
+            signal.erasure_requests_past_deadline,
         );
     }
 
@@ -16331,6 +16394,8 @@ mod tests {
                     bytes_reclaimed: 4096,
                     retention_lag_ns: 90_000_000_000,
                     units_scan_failed: 2,
+                    erasure_oldest_pending_age_ns: 0,
+                    erasure_requests_past_deadline: 0,
                     claims_acquired: 15,
                     claims_stolen: 14,
                     claims_lost: 17,
@@ -16356,6 +16421,8 @@ mod tests {
                     bytes_reclaimed: 0,
                     retention_lag_ns: 0,
                     units_scan_failed: 0,
+                    erasure_oldest_pending_age_ns: 0,
+                    erasure_requests_past_deadline: 0,
                     claims_acquired: 0,
                     claims_stolen: 0,
                     claims_lost: 0,
@@ -18078,6 +18145,8 @@ mod tests {
                 bytes_reclaimed: 1,
                 retention_lag_ns: 1,
                 units_scan_failed: 1,
+                erasure_oldest_pending_age_ns: 1,
+                erasure_requests_past_deadline: 1,
                 claims_acquired: 1,
                 claims_stolen: 1,
                 claims_lost: 1,
@@ -18140,6 +18209,8 @@ mod tests {
                 || line.starts_with("ravel_maintain_bytes_reclaimed_total")
                 || line.starts_with("ravel_maintain_retention_lag_seconds")
                 || line.starts_with("ravel_maintain_units_scan_failed")
+                || line.starts_with("ravel_maintain_erasure_oldest_pending_request_age_seconds")
+                || line.starts_with("ravel_maintain_erasure_requests_past_deadline")
                 || line.starts_with("ravel_maintain_late_commit_records_total")
                 || line.starts_with("ravel_maintain_store_clock_unobserved_total")
             {
@@ -18166,6 +18237,69 @@ mod tests {
                 keys, expected_keys,
                 "maintain-safety sample carries an unexpected label set: {line}"
             );
+        }
+    }
+
+    /// A fresh maintain process renders both erasure deadline gauges at 0 for
+    /// every maintained signal before its first cycle (issue #1375), so a rule
+    /// reads 0 rather than nothing.
+    #[test]
+    fn erasure_deadline_gauges_render_zero_from_process_start() {
+        let safety = crate::maintain::MaintenanceSafetyMetrics::default();
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let body = render(
+            Mode::Maintain,
+            &StoreMetricsSnapshot::default(),
+            &[],
+            &CatalogCountersSnapshot::default(),
+            None,
+            Some(&snapshot),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &AdmissionCountersSnapshot::default(),
+            &[],
+            0,
+            IngestBufferBudgetSnapshot::default(),
+            PendingStrictAckSnapshot::default(),
+            None,
+            None,
+            &[],
+            None,
+            crate::mem_stats::AllocatorStats::Other { name: "test" },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MemoryBudgetSnapshot::default(),
+            false,
+        );
+        for name in [
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds",
+            "ravel_maintain_erasure_requests_past_deadline",
+        ] {
+            assert_eq!(
+                body.lines()
+                    .filter(|l| *l == format!("# TYPE {name} gauge"))
+                    .count(),
+                1,
+                "{name} TYPE line:\n{body}"
+            );
+            for signal in ["metrics", "logs", "spans"] {
+                let line = format!("{name}{{mode=\"maintain\",signal=\"{signal}\"}} 0");
+                assert_eq!(
+                    body.lines().filter(|l| *l == line).count(),
+                    1,
+                    "expected exactly one sample line {line}:\n{body}"
+                );
+            }
         }
     }
 

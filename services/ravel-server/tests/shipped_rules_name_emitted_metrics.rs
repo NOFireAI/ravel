@@ -93,19 +93,19 @@ const GUIDE_FILE: &str = concat!(
 /// no longer resolves) would otherwise leave every assertion below passing
 /// vacuously over an empty set. Adding a rule that names a new metric fails
 /// here until this number is updated.
-const EXPECTED_METRIC_NAMES: usize = 42;
+const EXPECTED_METRIC_NAMES: usize = 43;
 
 /// Groups and alert rules in the shipped file, counted off the parsed
 /// structure. Pinned for the same reason as the name count: a file that lost
 /// a group, or a group that lost a rule, must fail rather than shrink the
 /// scan. `deploy/README.md` states both figures.
 const EXPECTED_GROUPS: usize = 9;
-const EXPECTED_ALERTS: usize = 36;
+const EXPECTED_ALERTS: usize = 37;
 
 /// Rules transcribed from a troubleshooting-table row that states no
 /// duration, so they carry no `for:` and say so in an `as_documented`
 /// annotation. `deploy/README.md` states this figure too.
-const EXPECTED_ALERTS_WITHOUT_FOR: usize = 17;
+const EXPECTED_ALERTS_WITHOUT_FOR: usize = 18;
 
 /// Alerts whose `for:` value is checked against Prometheus's duration
 /// grammar: every alert that carries one at all. Pinned for the same reason
@@ -140,9 +140,9 @@ const DASHBOARD_FILE: &str = concat!(
 /// per-name assertion below iterating an empty set and passing while checking
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
-const EXPECTED_DASHBOARD_PANELS: usize = 36;
-const EXPECTED_DASHBOARD_TARGETS: usize = 114;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 117;
+const EXPECTED_DASHBOARD_PANELS: usize = 37;
+const EXPECTED_DASHBOARD_TARGETS: usize = 116;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 119;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -152,7 +152,7 @@ const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 117;
 /// threshold should page on. The complement is asserted in the other
 /// direction: every name the rule file alerts on is graphed somewhere here,
 /// so a page always has a panel to land on.
-const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 75;
+const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 76;
 
 /// Fenced `yaml` blocks in the guide, and the alert rules they hold between
 /// them. Pinned so that an extractor that matches no block, or a block that

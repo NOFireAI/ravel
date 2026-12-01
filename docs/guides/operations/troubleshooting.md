@@ -929,7 +929,7 @@ queries also pay listing cost for the whole unsealed span.
 **Confirm.** With no process in `--mode maintain`, no `ravel_maintain_*`
 series is present at all. Alert on `absent(ravel_maintain_workers_live)`.
 
-If a maintain process runs but falls behind, three series show which half is
+If a maintain process runs but falls behind, four series show which part is
 behind. Each has its own entry below.
 
 | Series | Behind |
@@ -937,6 +937,7 @@ behind. Each has its own entry below.
 | `ravel_maintain_l0_records_pending` climbing | Compaction |
 | `ravel_maintain_retention_lag_seconds` climbing past one protection horizon | Retention |
 | `increase(ravel_maintain_objects_deleted_total[6h]) == 0` with a flat `ravel_maintain_bytes_reclaimed_total` | The sweep |
+| `ravel_maintain_erasure_requests_past_deadline` above 0 | Selective erasure |
 
 `ravel-cli maintain status --tenant <t> --signal <s> --shard <n> --hour <n>`
 then narrows it to one bucket: a sealed, uncompacted bucket with a high L0
@@ -1369,6 +1370,58 @@ retention.
 
 **Action.** Investigate [retention lag](#retention-lag). This counter
 corroborates that entry and is not a primary alarm.
+
+### Erasure request past its deadline
+
+**Symptom.** `ravel_maintain_erasure_requests_past_deadline > 0`
+
+**Cause.** A selective erasure request is still pending more than 72 h
+(`erasure_rewrite_deadline`) after its acknowledgement. The deadline is a
+fixed constant, not a flag. The maintenance pass withholds the request's
+`.done` while any of these holds:
+
+- A legal hold covers a bucket of the tenant and signal. The rewrite skips the
+  bucket and no `.done` is written for any request of that tenant and signal
+  that tick.
+- The catalog resolver still serves the subject from a bucket in scope: a
+  live L0 input or part that no rewrite superseded, or a commit record the
+  store stamped after its bucket's late-commit cutoff, which stays raw while it
+  is stored.
+- A bucket in scope is unsealed, or holds an object the rewrite cannot write
+  (`ravel_maintain_erasure_unwritable_objects_total`), or its rewrite fails
+  with an error.
+- The `.done` write itself fails.
+
+Query-time exclusion keeps hiding the subject while the request is pending.
+What the deadline guards is physical erasure from storage.
+
+**Confirm.**
+
+- `ravel_maintain_erasure_oldest_pending_request_age_seconds`, labelled by
+  signal, gives the age of the oldest pending request. Both gauges are per
+  process and cover only the (tenant, signal) pairs whose erasure pass the
+  process ran: take the maximum of the age and the sum of the count across
+  maintain replicas.
+- The maintain log carries one `WARN` line per request past the deadline on
+  every tick, `erasure request pending past its 72h erasure_rewrite_deadline`,
+  with the tenant hash, signal, `request_id` and `age_seconds`. The pass log
+  around it names why the `.done` was withheld: a bucket under legal hold, a
+  completion withheld because the catalog resolver still serves the subject, a
+  failed bucket rewrite, or a failed `.done` write.
+- `ravel-cli erase status --tenant <name> --signal <signal>` lists the request
+  as `PENDING` with its `created_unix_ns`.
+- Both gauges count nothing for a (tenant, signal) pair whose pending-request
+  listing failed that cycle, so they can read low while it fails. The `WARN`
+  line `pending erasure request listing failed` is the signal then.
+
+**Action.**
+
+| Cause | Action |
+|---|---|
+| Legal hold | A hold wins over erasure, so the alert fires for as long as the hold stands. Accept the alert for that tenant while the hold stands. Do not release a hold to silence a page. |
+| Catalog resolver still serves the subject | Check for a late commit record in the bucket: see [late commit records](#late-commit-records). Otherwise inspect the bucket with `ravel-cli maintain status`. |
+| Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
+| Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |
 
 ## Data integrity and correctness alarms
 
