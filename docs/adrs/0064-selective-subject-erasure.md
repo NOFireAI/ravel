@@ -112,7 +112,9 @@ concrete failure rows:
   documented requirement (§7). (No longer true of every catalog object:
   `.cstat` and `.kidx` hold attribute values; see the kidx subject-values
   amendment below. A snapshot entry's declared-column stamp holds numeric
-  values; see the declared-column stamp amendment below.)
+  values; see the declared-column stamp amendment below. HEAD holds a copy
+  of each `.kidx` slice bound, and an inner bound is an indexed `key8`; see
+  the HEAD slice-bound amendment below.)
 
 ## Decision
 
@@ -509,7 +511,8 @@ identities, hashes, counts, and metric names -- never label/attribute values
 below, since `.kidx` leaves and `.cstat` objects do hold attribute values
 and are cleared by the fold and the catalog sweep instead; narrowed again
 by the declared-column stamp amendment below, since a `SnapshotEntry`'s
-stamp holds numeric values). ADR-0028
+stamp holds numeric values; narrowed again by the HEAD slice-bound
+amendment below, since HEAD copies each `.kidx` leaf's slice bounds). ADR-0028
 analytics is a pure query-time stage
 (`ravel-analytics` has no clock/IO/object-store/catalog) that runs *after*
 the query-time exclusion filter and persists nothing durable, so a derived
@@ -626,7 +629,9 @@ Stated explicitly, per ADR-0055's own consequence:
   (Context; §7 requirement; `catalog/*/idx/` `.cstat` and `.kidx` objects
   are the exception, see the kidx subject-values amendment below, and so
   are `.csnap` snapshot parts through their numeric stamps, see the
-  declared-column stamp amendment below), so the
+  declared-column stamp amendment below, and so is `catalog/*/HEAD` itself
+  through its copy of the `.kidx` slice bounds, see the HEAD slice-bound
+  amendment below), so the
   WORM boundary and subject erasure are
   disjoint by construction — except the audit keyspace, which ADR-0062
   fixes (Consequences).
@@ -1043,3 +1048,60 @@ What follows for erasure:
   `.csnap` part it is the catalog-keyspace bound
   docs/object-store-contract.md states for `.cstat`, and that modifier
   applies to a tenant with any declared `I64` or `BOOL` column.
+
+## Amendment (2026-12-01, #4754): the catalog HEAD holds `.kidx` slice bounds
+
+<!-- amendment-applies: sections="Constraints already landed that this ADR must compose with|Amendment: completion routes through the catalog resolver, and the `.done` scope is stated to match what the pass verifies|6. Interaction with ADR-0055 (WORM / credential scoping / legal hold) — the landed-second obligation" pointer="HEAD slice-bound amendment" -->
+
+Each part ref in the catalog HEAD (`SnapshotHead.parts`) lists that part's
+key-index leaves (`SnapshotPartRef.key_index`), one
+`SnapshotKeyIndexLeafRef` per field and key slice, and each ref copies its
+leaf header's inclusive slice, `key8_lo` and `key8_hi`
+(proto/ravel/catalog.proto). A fold that builds key-index leaves writes
+these refs for the parts it re-encodes, and `ravel-cli catalog fold --rebuild-key-index` attaches them
+to parts already in HEAD.
+
+A field's slices tile `[0, u64::MAX]`. The fold cuts between two distinct
+`key8` values of the part: within a pass when the next `key8`'s entries
+would take the leaf body over its ceiling, and between passes when the field
+gives up its highest `key8` run, which ends that pass and starts the next.
+At every cut the later slice's `key8_lo` is the `key8` of a value indexed in
+the part and the earlier slice's `key8_hi` is that `key8` less one
+(`split_sorted` in `crates/ravel-catalog/src/snapshot_format/kidx.rs`,
+`FieldBuild::cut` and `key_index_pass_slices` in
+`crates/ravel-catalog/src/fold.rs`). So each inner bound is an indexed
+`key8` or one less than one, and a field with a single slice holds only 0
+and `u64::MAX`. What a bound gives back follows the key type
+(`crates/ravel-codec/src/key_idx.rs`): for an `I64` field the value itself,
+since its `key8` is the reversible sign-flipped big-endian bit pattern; for
+`trace_id` the first 8 bytes of the trace id; for a string or bytes field 8
+bytes of the value's blake3, which confirms a guessed value.
+
+That makes HEAD a carrier of subject values on the same basis as the kidx
+subject-values amendment: a leaf's `key8` values are subject values, and HEAD
+holds some of them. The Context's catalog-contents bullet, the F3
+determination and §6's deny-delete bullet each say or imply that HEAD holds
+none; that stops being true. docs/object-store-contract.md, "A lock on the
+catalog family", states the same exposure.
+
+What follows for erasure:
+
+- HEAD is delete-denied: `DenyDeleteProtected` in deploy/iam/maintain.json
+  names `t/*/catalog/*/HEAD`. No erasure step and no sweep deletes it; the
+  catalog sweep lists only the `snap/` and `idx/` prefixes
+  (`sweep_unreferenced_catalog_objects` in
+  `crates/ravel-maintain/src/sweep.rs`).
+- The current HEAD keeps a part's bounds until a fold re-encodes that part.
+  A part the fold carries forward by reference keeps its refs unchanged; a
+  sealed part re-encodes when the fold reconciles its hour, as it does for
+  an erasure rewrite, or when HEAD is rebuilt (docs/catalog-and-mvcc.md,
+  "Per-part key-index leaves").
+- A HEAD write is a compare-and-swap PUT, so on a versioned bucket a
+  replaced HEAD version stays as a noncurrent version for the
+  noncurrent-version expiry `E_v` (§7). Under a per-object lock it stays
+  until the later of that and its retain-until `R`: the bound form the
+  Object Lock amendment (2026-09-30) gives as `max(bound + E_v, D)`, with
+  that version's `R` in place of `D`.
+
+This amendment records a fact and changes no rule of this ADR. A later
+amendment may follow.
