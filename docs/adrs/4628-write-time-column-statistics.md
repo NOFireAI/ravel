@@ -1235,8 +1235,9 @@ reader keeps it and the unfolded snapshot carries it onto the segment.
 
 - A commit record written by 0.37.0 keeps its BOOL zero count. A record
   under Object Lock keeps it until its retain-until.
-- A `.csnap` entry keeps the zero count it was folded with until its part
-  is re-encoded.
+- A `.csnap` entry folded from such a record carries the zero count too,
+  and keeps it when a fold re-encodes its part: the fold carries the
+  validated stamp forward with every field it holds.
 - A folded hour's `.cstat` still states the count of false rows through the
   BOOL column's value dictionary, where the dictionary is kept.
 - Until the compactor task lands, compaction, migrate and force-2 parts
