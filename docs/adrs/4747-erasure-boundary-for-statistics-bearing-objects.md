@@ -1423,7 +1423,10 @@ holds for the HEAD the check read and not for the HEAD a fold already in
 flight publishes afterwards. A test now reproduces it. This amendment adds
 one condition to rule 1, retires "An absent HEAD passes" for a request that
 has a rewrite, adds one task and changes one. It changes no persistent
-format. Approval: pending.
+format. Approved by the owner on 2026-12-01 with both decisions as
+recommended (issue #4747, comments 7307336244 and 7313262770): the wait is
+accepted and "An absent HEAD passes" is retired for a request that has a
+rewrite; the first-sight state is in memory and compares no clocks.
 
 Line numbers are approximate, at `9f7b4ec`, the completion-check change on
 `3ee37ab`, and every cited site was read in that tree. A statement marked
