@@ -424,3 +424,107 @@ async fn fold_put_requests_counts_an_issued_postings_put_that_failed() {
         "put_requests must count the part PUT, the failed-but-issued postings PUT, and the HEAD PUT:\n{printed}"
     );
 }
+
+const REFOLD_KEYS: [&str; 3] = [
+    "refold_hours_asked",
+    "refold_hours_relisted",
+    "refold_hours_left",
+];
+
+/// A first fold of one sealed segment, with `--refold-from-hour` and
+/// `--refold-to-hour` naming that segment's hour when `refold` is set.
+async fn fold_with_refold_range(tenant: &str, refold: bool, json: bool) -> String {
+    let store = Arc::new(MemoryStore::new());
+    let now = now_ns();
+    let created = now - SEALED_AGE_NS;
+    publish_segment(&store, tenant, 0, 1, created).await;
+    let hour = u32::try_from(created / 3_600_000_000_000).expect("fits u32");
+    let (_report, printed) = catalog::fold_with_refold_hours(
+        store as Arc<dyn ObjectStoreBackend>,
+        MEMORY,
+        tenant,
+        1,
+        SignalArg::Metrics,
+        None,
+        false,
+        false,
+        ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
+        false,
+        false,
+        None,
+        None,
+        refold.then_some(catalog::RefoldHours {
+            from_hour: hour,
+            to_hour: hour,
+        }),
+        now,
+        json,
+    )
+    .await
+    .expect("fold succeeds: the requested hour is sealed");
+    printed
+}
+
+/// Issue #1920: with the refold range, `--json` carries each of the three
+/// figures exactly once; without it, none of them.
+#[tokio::test]
+async fn fold_json_report_carries_the_refold_figures_only_with_the_range() {
+    let printed = fold_with_refold_range("cli-fold-report-refold-json", true, true).await;
+    let value: serde_json::Value = serde_json::from_str(&printed).expect("one JSON document");
+    for (key, expected) in REFOLD_KEYS.into_iter().zip([1u64, 1, 0]) {
+        assert_eq!(
+            printed.matches(&format!("\"{key}\":")).count(),
+            1,
+            "{key} appears exactly once:\n{printed}"
+        );
+        assert_eq!(value.get(key), Some(&serde_json::json!(expected)), "{key}");
+    }
+
+    let printed = fold_with_refold_range("cli-fold-report-refold-json-off", false, true).await;
+    let value: serde_json::Value = serde_json::from_str(&printed).expect("one JSON document");
+    for key in REFOLD_KEYS {
+        assert!(
+            value.get(key).is_none(),
+            "{key} without the range:\n{printed}"
+        );
+    }
+}
+
+/// Issue #1920: the human report prints the three figures, once each, right
+/// after `refold_hours_reconciled`; without the range it prints none.
+#[tokio::test]
+async fn fold_human_report_prints_the_refold_figures_only_with_the_range() {
+    let printed = fold_with_refold_range("cli-fold-report-refold-text", true, false).await;
+    let lines: Vec<&str> = printed.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("refold_hours_reconciled:"))
+        .expect("refold_hours_reconciled line");
+    assert_eq!(
+        lines[at + 1..at + 4],
+        [
+            "refold_hours_asked: 1",
+            "refold_hours_relisted: 1",
+            "refold_hours_left: 0"
+        ],
+        "{printed}"
+    );
+    for key in REFOLD_KEYS {
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with(&format!("{key}:")))
+                .count(),
+            1,
+            "{key}:\n{printed}"
+        );
+    }
+
+    let printed = fold_with_refold_range("cli-fold-report-refold-text-off", false, false).await;
+    for key in REFOLD_KEYS {
+        assert!(
+            !printed.contains(key),
+            "{key} without the range:\n{printed}"
+        );
+    }
+}

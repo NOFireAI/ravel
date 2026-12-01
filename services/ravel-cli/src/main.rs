@@ -3023,6 +3023,44 @@ enum CatalogCommand {
         #[arg(long, value_name = "N", conflicts_with = "rebuild_key_index",
               value_parser = clap::value_parser!(u64).range(1..))]
         snapshot_part_max_entries: Option<u64>,
+        /// With `--refold-to-hour`, the first of the ingest hours this fold
+        /// re-lists: an inclusive range of ingest-hour buckets (hours since
+        /// the Unix epoch, as `maintain compact-tenant --from-hour` takes).
+        /// Use it after a compaction or rewrite in an hour outside the fold's
+        /// reconcile window when no process runs the scheduled fold: until a
+        /// fold re-lists that hour, HEAD keeps naming the superseded inputs
+        /// and the superseded-input sweep keeps them. The fold re-lists, oldest
+        /// first, each requested hour that a snapshot entry names and that the
+        /// fold does not list anyway, at most 168 hours per fold (the frontier
+        /// reconcile cap). A fold that does not advance the watermark re-lists
+        /// none, unless an earlier `--writers-stopped` fold holds hours open:
+        /// then it re-lists the requested hours outside that range. The report
+        /// adds three lines after `refold_hours_reconciled`, and `--json` the
+        /// same three keys: `refold_hours_asked`, `refold_hours_relisted` and
+        /// `refold_hours_left`. Two kinds of re-listed hour count as left,
+        /// because the report does not say which hours those passes listed: a
+        /// requested hour the retention frontier pass listed, and one inside
+        /// the range an earlier `--writers-stopped` fold holds open on a fold
+        /// that does not advance the watermark. When `refold_hours_left` is
+        /// above 0 the command prints the report and exits 3; the fold itself
+        /// succeeded and HEAD is published. Refused when the range is
+        /// reversed or ends after the current hour.
+        #[arg(
+            long,
+            value_name = "HOUR",
+            requires = "refold_to_hour",
+            conflicts_with = "rebuild_key_index"
+        )]
+        refold_from_hour: Option<u32>,
+        /// With `--refold-from-hour`, the last ingest hour this fold re-lists,
+        /// inclusive. See `--refold-from-hour`.
+        #[arg(
+            long,
+            value_name = "HOUR",
+            requires = "refold_from_hour",
+            conflicts_with = "rebuild_key_index"
+        )]
+        refold_to_hour: Option<u32>,
         /// Seal through the hour this fold runs in, as well as every hour the
         /// seal margin seals. Asserts that no writer will publish into the
         /// current hour or any earlier one, so a load that has finished can
@@ -3326,6 +3364,13 @@ fn install_tenant_hash_scheme(scheme: ravel_types::TenantHashScheme) -> anyhow::
             }
         }
     }
+}
+
+/// The exit code `catalog fold` maps a typed outcome to: 3 for
+/// [`catalog::RefoldHoursLeft`], `None` for an error that exits 1.
+fn catalog_fold_exit_code(err: &anyhow::Error) -> Option<i32> {
+    err.downcast_ref::<catalog::RefoldHoursLeft>()
+        .map(|_| catalog::REFOLD_HOURS_LEFT_EXIT)
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -3739,23 +3784,26 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     metrics_series_index,
                     snapshot_part_max_entries,
                     retention_default,
+                    refold_from_hour,
+                    refold_to_hour,
                     json,
                     tenant_kms,
                     ..
                 },
         } => {
+            let now = now_ns()?;
+            let refold_hours = refold_from_hour
+                .zip(refold_to_hour)
+                .map(|(from_hour, to_hour)| catalog::RefoldHours { from_hour, to_hour });
+            // Refused before any store is built or read.
+            if let Some(hours) = refold_hours {
+                hours.request(now)?;
+            }
             refuse_series_index_before_tenant_kms(&cli.store, &tenant_kms, metrics_series_index)
                 .await?;
-            catalog::fold_with_metrics_series_index(
-                store::build_tenant_data_store(
-                    &cli.store,
-                    &tenant_kms,
-                    &tenant,
-                    false,
-                    now_ns()?,
-                    log,
-                )
-                .await?,
+            let result = catalog::fold_with_refold_hours(
+                store::build_tenant_data_store(&cli.store, &tenant_kms, &tenant, false, now, log)
+                    .await?,
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -3773,11 +3821,19 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                         anyhow::anyhow!("--snapshot-part-max-entries does not fit usize")
                     })?,
                 retention_default,
-                now_ns()?,
+                refold_hours,
+                now,
                 json,
             )
             .await
-            .map(|_report| ())
+            .map(|_report| ());
+            if let Err(err) = &result
+                && let Some(code) = catalog_fold_exit_code(err)
+            {
+                eprintln!("error: {err}");
+                std::process::exit(code);
+            }
+            result
         }
         Command::Inspect {
             command: InspectCommand::Cstat { key },
@@ -6494,6 +6550,117 @@ mod tests {
             };
             assert_eq!(err.kind(), kind, "{extra:?}: {err}");
         }
+    }
+
+    /// Issue #1920: `--refold-from-hour` and `--refold-to-hour` require each
+    /// other and conflict with `--rebuild-key-index`.
+    #[test]
+    fn catalog_fold_refold_hours_flags() {
+        let try_parse = |extra: &[&str]| {
+            let argv = ["ravel", "catalog", "fold", "--tenant", "acme"]
+                .iter()
+                .chain(extra)
+                .copied()
+                .collect::<Vec<_>>();
+            Cli::try_parse_from(argv)
+        };
+        let parse = |extra: &[&str]| {
+            let Command::Catalog {
+                command:
+                    super::CatalogCommand::Fold {
+                        refold_from_hour,
+                        refold_to_hour,
+                        ..
+                    },
+            } = try_parse(extra)
+                .expect("a catalog fold invocation parses")
+                .command
+            else {
+                panic!("expected the catalog fold subcommand");
+            };
+            (refold_from_hour, refold_to_hour)
+        };
+        assert_eq!(parse(&[]), (None, None));
+        assert_eq!(
+            parse(&["--refold-from-hour", "5", "--refold-to-hour", "7"]),
+            (Some(5), Some(7))
+        );
+        for (extra, kind) in [
+            (
+                &["--refold-from-hour", "5"][..],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                &["--refold-to-hour", "5"],
+                clap::error::ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                &[
+                    "--refold-from-hour",
+                    "5",
+                    "--refold-to-hour",
+                    "5",
+                    "--rebuild-key-index",
+                ],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["--refold-from-hour", "5", "--rebuild-key-index"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["--refold-to-hour", "5", "--rebuild-key-index"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let err = match try_parse(extra) {
+                Ok(_) => panic!("{extra:?} must be refused"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), kind, "{extra:?}: {err}");
+        }
+    }
+
+    /// `catalog fold` exits 3 on `RefoldHoursLeft` and leaves every other
+    /// error to the default exit 1.
+    #[tokio::test]
+    async fn catalog_fold_exit_code_maps_refold_hours_left_to_3() {
+        let report = ravel_catalog::Catalog::new(
+            std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new()),
+            ravel_catalog::CatalogConfig::default(),
+        )
+        .expect("catalog")
+        .fold(
+            &ravel_types::TenantId::new("cli-refold-exit").hash(),
+            ravel_types::Signal::Metrics,
+            uuid::Uuid::new_v4(),
+            0,
+            &[],
+            None,
+        )
+        .await
+        .expect("fold");
+        let left = anyhow::Error::new(ravel_cli::catalog::RefoldHoursLeft {
+            tenant: "cli-refold-exit".to_string(),
+            signal: ravel_types::Signal::Metrics,
+            figures: ravel_cli::catalog::RefoldFigures {
+                asked: 1,
+                relisted: 0,
+                left: 1,
+            },
+            cap_hours: ravel_catalog::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS,
+            report,
+        });
+        assert_eq!(super::catalog_fold_exit_code(&left), Some(3));
+        assert_eq!(ravel_cli::catalog::REFOLD_HOURS_LEFT_EXIT, 3);
+        assert_eq!(
+            super::catalog_fold_exit_code(&anyhow::anyhow!("fold failed: store outage")),
+            None
+        );
+        assert_ne!(
+            ravel_cli::catalog::REFOLD_HOURS_LEFT_EXIT,
+            ravel_cli::load::INGEST_HOUR_STRIDE_REFUSED_EXIT
+        );
     }
 
     /// Issue #4376: `--key-index-repair-hold-bytes` is unset by default (the
