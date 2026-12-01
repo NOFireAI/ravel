@@ -140,8 +140,8 @@ column:
 
 The four-step mechanism, the exact bound, the IAM ceiling, and the range
 bounds HEAD holds with the rule for a lock scoped to HEAD are in the object
-store contract's "Required bucket configuration" section, "A lock on the
-catalog family".
+store contract's "Required bucket configuration" section,
+"A lock on the catalog family".
 
 For the stamp's sum and zero count, a deployment with erasure obligations
 that keeps compliance retention on commit records or on the catalog keyspace
