@@ -1746,6 +1746,44 @@ fn typed_http_kind(
     None
 }
 
+/// Enrich a `Transient` message with the cause its top-level `Display` drops.
+///
+/// `object_store`'s `RetryError` and `reqwest`'s own `Display` lose the chain
+/// below the transport error: `reqwest`'s `Request` kind renders as the bare
+/// "error sending request", never naming the `hyper` or OS error underneath,
+/// so a connection reset reaches the operator as "HTTP error: error sending
+/// request" with no cause (#3829). This appends, to `base`:
+///
+/// 1. the typed [`object_store::client::HttpErrorKind`] when [`typed_http_kind`]
+///    finds one, as ` (transport kind {kind})`; and
+/// 2. every `source()` level below the top whose `Display` `base` does not
+///    already carry, joined by `": "`, so the `os error` at the bottom of the
+///    chain survives without repeating text the wrappers already printed.
+///
+/// Classification is decided by [`classify_generic`] from the same inputs
+/// before this runs, so the richer text never changes which [`StoreError`] is
+/// returned. Pinned by `classify::*` (synthetic chains) and
+/// `s3_put_connection_reset::create_put_reset_on_reused_connection_is_not_retried`
+/// (the real transport path against a socket).
+fn with_cause_chain(
+    mut base: String,
+    source: &(dyn std::error::Error + Send + Sync + 'static),
+) -> String {
+    if let Some(kind) = typed_http_kind(source) {
+        base.push_str(&format!(" (transport kind {kind:?})"));
+    }
+    let mut current = source.source();
+    while let Some(err) = current {
+        let level = err.to_string();
+        if !base.contains(&level) {
+            base.push_str(": ");
+            base.push_str(&level);
+        }
+        current = err.source();
+    }
+    base
+}
+
 /// The single classification path for `Error::Generic`, the catch-all
 /// `object_store` uses once its own retry loop gives up (or for errors with no
 /// dedicated typed variant). Every operation funnels its `Generic` errors here
@@ -1799,7 +1837,10 @@ fn classify_generic(
         match kind {
             Kind::Timeout => return StoreError::Timeout,
             Kind::Connect | Kind::Request | Kind::Interrupted => {
-                return StoreError::Transient(format!("{store}: {source}"));
+                return StoreError::Transient(with_cause_chain(
+                    format!("{store}: {source}"),
+                    source,
+                ));
             }
             // Decode/Unknown (and any future non_exhaustive kind) carry no
             // clear retry signal on their own; fall through to the heuristic.
@@ -1839,7 +1880,7 @@ fn classify_generic(
     {
         return StoreError::Timeout;
     }
-    StoreError::Transient(format!("{store}: {msg}"))
+    StoreError::Transient(with_cause_chain(format!("{store}: {msg}"), source))
 }
 
 /// S3 error codes that ask the client to slow down. Any code starting with
@@ -4139,6 +4180,27 @@ mod tests {
         }
     }
 
+    /// A wrapper whose own `Display` does NOT echo its source (as `reqwest`'s
+    /// `Request` kind renders a bare "error sending request" and drops its
+    /// cause), so a word buried in the chain is invisible to a classifier that
+    /// reads only the top-level text.
+    #[derive(Debug)]
+    struct OpaqueWrap {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    }
+
+    impl std::fmt::Display for OpaqueWrap {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("opaque transport failure")
+        }
+    }
+
+    impl std::error::Error for OpaqueWrap {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.source.as_ref())
+        }
+    }
+
     fn generic(source: impl std::error::Error + Send + Sync + 'static) -> object_store::Error {
         object_store::Error::Generic {
             store: "S3",
@@ -4186,6 +4248,43 @@ mod tests {
                 "{kind:?} -> {mapped:?}"
             );
             assert!(mapped.is_retryable(), "{kind:?} must be retryable");
+        }
+    }
+
+    /// #3829: a `Transient` message keeps the cause its wrappers drop, and the
+    /// enrichment never changes the class. The innermost `Display` carries
+    /// "timed out", hidden behind a non-echoing wrapper so the top-level text
+    /// does not. Classification is decided from the typed kind and the
+    /// top-level text alone, before any cause is appended, so each class is
+    /// exactly what `main` produced: `Interrupted` is `Transient` via the typed
+    /// tier; `Unknown` falls to the text heuristic, whose top-level text
+    /// ("opaque transport failure") has no timeout word, so `Transient` too.
+    /// The message then names the transport kind and recovers the buried
+    /// "timed out" cause.
+    ///
+    /// This is a distinguishing test: it fails against an implementation that
+    /// appends only the innermost error without the kind (the `transport kind`
+    /// assertion), and against one that feeds the chain into classification so
+    /// the buried "timed out" flips `Transient` to `Timeout` (the `Transient`
+    /// assertion, load-bearing for `Unknown`).
+    #[test]
+    fn transport_cause_is_appended_without_changing_classification() {
+        for kind in [HttpErrorKind::Interrupted, HttpErrorKind::Unknown] {
+            let http = HttpError::new(kind, std::io::Error::other("operation timed out"));
+            let mapped = map_error_common(generic(OpaqueWrap {
+                source: Box::new(http),
+            }));
+            let StoreError::Transient(text) = &mapped else {
+                panic!("{kind:?}: a buried 'timed out' must not flip the class, got {mapped:?}");
+            };
+            assert!(
+                text.contains(&format!("transport kind {kind:?}")),
+                "{kind:?}: the message must name the transport kind: {text}"
+            );
+            assert!(
+                text.contains("operation timed out"),
+                "{kind:?}: the message must recover the buried cause: {text}"
+            );
         }
     }
 

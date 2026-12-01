@@ -660,7 +660,10 @@ impl Failure {
             Failure::Credential(message) => StoreError::Transient(message),
             Failure::Transport(error) => match error.kind() {
                 HttpErrorKind::Timeout => StoreError::Timeout,
-                _ => StoreError::Transient(format!("listing {prefix:?}: {error}")),
+                _ => StoreError::Transient(super::with_cause_chain(
+                    format!("listing {prefix:?}: {error}"),
+                    &error,
+                )),
             },
             Failure::Status { status, code } => status_error(prefix, status, code.as_deref()),
         }
