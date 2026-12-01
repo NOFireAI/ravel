@@ -641,8 +641,8 @@ sixth column and its check (issue #4330).
 <!-- amendment-applies: sections="Context" pointer="deadline alarm correction" -->
 
 Context's Lifecycle row says `erasure_rewrite_deadline` and
-`deferral_cause` are specified and unimplemented. That changed for the
-deadline with #4780 (issue #1375). Each maintain process publishes, by
+`deferral_cause` are specified and unimplemented. For the deadline, #4780
+(issue #1375) added an alarm. Each maintain process publishes, by
 signal, the gauges `ravel_maintain_erasure_requests_past_deadline` and
 `ravel_maintain_erasure_oldest_pending_request_age_seconds` for the erasure
 requests its most recent completed maintenance cycle left pending
