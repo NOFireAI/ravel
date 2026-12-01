@@ -106,10 +106,11 @@ use crate::compact::{ClaimAcquisition, CompactionInputSkipReason};
 use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::error::{MaintainError, Result};
 use crate::publish::PublishOutcome;
+use crate::reachability::{SnapshotBlock, SnapshotGate, SnapshotReachability};
 use crate::read::{BucketListing, InputCatalog, RunPlan, SeriesPlan};
 use crate::rewrite::relist_changed;
 use crate::scan::MaintainMemo;
-use crate::sweep::LeaseCheck;
+use crate::sweep::{LeaseCheck, SweepMode, canonical_request_id, gather_superseded_groups};
 use crate::{rlog, rspan_codec};
 
 /// One pending selective-erasure request: its `.dreq` key and decoded body.
@@ -3012,19 +3013,38 @@ async fn output_erased_leak(
 /// generation and which never computes the raw L0 inputs a query serves. That
 /// is the whole point: completion cannot diverge from what a query serves,
 /// because it is computed by the same code the query runs.
+///
+/// The served set is the first of two conditions (ADR-4747 decision (a)). The
+/// second is the catalog: a request is also blocked while the current HEAD of
+/// the tenant and signal names a snapshot entry for an object one of its
+/// rewrites superseded ([`Self::blocked_by_head`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BucketErasureCompletion {
-    /// `request_id`s that overlap this bucket's live event range AND for which
-    /// the catalog resolver's live view still serves a record that could carry
-    /// the subject (a live raw L0 input, a live un-rewritten compaction part,
-    /// or a live sibling rewrite whose `drops` do not name the request). Their
-    /// `.done` must not be written.
+    /// `request_id`s whose `.done` must not be written. A request is here when
+    /// it overlaps this bucket's live event range AND the catalog resolver's
+    /// live view still serves a record that could carry the subject (a live
+    /// raw L0 input, a live un-rewritten compaction part, or a live sibling
+    /// rewrite whose `drops` do not name the request), or when the HEAD check
+    /// blocked it ([`Self::blocked_by_head`]).
     ///
     /// An unsealed bucket blocks every request whose scope covered it at
     /// acknowledgement ([`bucket_in_scope_at_ack`]) without reading its
     /// contents: the rewrite pass defers that bucket to a later pass, and
     /// completion honors the deferral instead of overtaking it.
     pub blocked: HashSet<String>,
+    /// The `request_id`s the HEAD check blocked, each also in
+    /// [`Self::blocked`]; a request the served set already blocked is not
+    /// repeated here. HEAD names a snapshot entry for an object superseded on
+    /// a chain one of the request's own rewrites applied, or HEAD or a part it
+    /// names could not be read, or a chain in this bucket could not be walked
+    /// to its end and HEAD still names an object on it (then every request
+    /// the served set left open is here, since no surviving record says which
+    /// requests the missing generation applied).
+    pub blocked_by_head: HashSet<String>,
+    /// The ingest hours of the chains the HEAD check found HEAD still naming.
+    /// A fold that re-lists such an hour drops those entries. An unreadable
+    /// HEAD or part adds no hour: no refold clears that.
+    pub refold_hours: BTreeSet<u32>,
     /// The catalog view could not be established for a reason that must block
     /// completion for every pending request, not just the overlapping ones: the
     /// bucket is under legal hold (ADR-0064 §6 -- the request stays pending
@@ -3161,9 +3181,29 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    compaction part, or a rewrite output part from a rewrite that does not
 ///    name the request. Each of those is a record a snapshot would resolve and
 ///    that could still carry the subject.
+/// 3. A request the served set left unblocked is then `blocked` while the
+///    current catalog HEAD of the tenant and signal still names a snapshot
+///    entry for an object one of its rewrites superseded (ADR-4747 decision
+///    (a)). The question is asked per supersession chain and per request id,
+///    as the superseded-input sweep's observing pass asks it, so a chain only
+///    another request's rewrite (or a compaction) superseded blocks nothing.
+///    A chain in this bucket that cannot be walked to its end blocks every
+///    request the served set left open while HEAD still names an object on
+///    it, and a chain whose walk was refused blocks every such request without
+///    a HEAD read. An unreadable HEAD or HEAD-named part
+///    blocks fail-closed; a HEAD or part GET that fails is an `Err`. An absent
+///    HEAD names nothing and blocks nothing. The check reads HEAD and the
+///    snapshot parts HEAD names, and no `.cstat`, `.kidx` or `maint/unn/`
+///    object; it writes nothing. It issues no request at all when every
+///    pending request is already blocked or the bucket holds no rewrite
+///    record. See [`BucketErasureCompletion::blocked_by_head`] and
+///    [`BucketErasureCompletion::refold_hours`].
 ///
-/// A request whose window overlaps nothing live here is not blocked. A `.done`
-/// is safe for a request only when NO in-scope bucket blocks it.
+/// A request whose window overlaps nothing live here, and none of whose
+/// rewrites' superseded objects HEAD still names, is not blocked. A `.done` is
+/// safe for a request only when NO in-scope bucket blocks it. So a request over
+/// an hour the fold's reconcile window no longer reaches completes only after
+/// a fold re-lists that hour; with no fold of that hour it stays pending.
 ///
 /// A bucket the gate may not judge yet ([`crate::may_judge_completion`]: not
 /// sealed, or under the late-commit fence not yet plannable) is handled before
@@ -3184,7 +3224,43 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 /// The remaining front gates (tombstone, legal hold) mirror
 /// [`erasure_rewrite_bucket`]: a tombstoned bucket serves nothing; a held
 /// bucket keeps every request pending.
+///
+/// This entry point builds a fresh [`SnapshotReachability`] per call, so each
+/// bucket that reaches the HEAD check reads HEAD once. A pass over many
+/// buckets of one tenant and signal reads it once in all through
+/// [`bucket_erasure_completion_with_reach`].
 pub async fn bucket_erasure_completion(
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    lease: &dyn LeaseCheck,
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+) -> Result<BucketErasureCompletion> {
+    let mut reach = SnapshotReachability::new().with_read_gate(config.read_gate.clone());
+    bucket_erasure_completion_with_reach(&mut reach, store, clock, config, lease, bucket, pending)
+        .await
+}
+
+/// [`bucket_erasure_completion`] with a caller-owned [`SnapshotReachability`],
+/// so a pass that judges many buckets of one tenant and signal reads HEAD at
+/// most once and each snapshot part HEAD names at most once, instead of once
+/// per bucket. Judging the same bucket twice through one cache adds no catalog
+/// request.
+///
+/// The contract: one cache per tenant and signal per pass, never shared across
+/// tenants or signals (it holds one HEAD and does not check which tenant and
+/// signal it was read for), and its HEAD read after every rewrite record of the
+/// buckets it judges was published. A fold may start naming an input up to
+/// the moment a rewrite record supersedes it and never after, so only a HEAD
+/// read after that record was published shows that no current HEAD names the
+/// input. A cache first used after the pass's rewrites meets this, as the
+/// fresh one [`bucket_erasure_completion`] builds per call does.
+///
+/// The cache is always present and the check always runs; there is no form of
+/// this function that skips it.
+pub async fn bucket_erasure_completion_with_reach(
+    reach: &mut SnapshotReachability,
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
     config: &CompactorConfig,
@@ -3366,7 +3442,107 @@ pub async fn bucket_erasure_completion(
             out.blocked.insert(request.request_id.clone());
         }
     }
+    if !listing.rewrite_record_keys.is_empty() {
+        withhold_while_head_names_superseded(
+            reach, store, clock, config, bucket, pending, &mut out,
+        )
+        .await?;
+    }
     Ok(out)
+}
+
+/// The catalog half of completion (ADR-4747 decision (a), rule 1): block each
+/// pending request the served set left open while the current HEAD still
+/// names a snapshot entry for an object one of its rewrites superseded in
+/// `bucket`.
+///
+/// The chains are gathered as the superseded-input sweep's observing pass
+/// gathers them, every chain whatever its age, and each is gated with
+/// [`SnapshotReachability::object_gate`] alone. The marker step is never asked:
+/// it lists `maint/unn/` and may write, and completion deletes nothing.
+/// Only a rewrite's chain carries a request id or can be cut, so the caller
+/// runs this only for a bucket that lists a rewrite record.
+async fn withhold_while_head_names_superseded(
+    reach: &mut SnapshotReachability,
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+    out: &mut BucketErasureCompletion,
+) -> Result<()> {
+    let open: Vec<(&str, String)> = pending
+        .iter()
+        .map(|p| p.request.request_id.as_str())
+        .filter(|id| !out.blocked.contains(*id))
+        .map(|id| (id, canonical_request_id(id)))
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let gathered = gather_superseded_groups(
+        store,
+        clock.now_ns(),
+        config,
+        &bucket.tenant_hash,
+        bucket.signal,
+        bucket.shard,
+        Some(&[bucket.ingest_hour_bucket]),
+        SweepMode::GateOnly,
+    )
+    .await?;
+    let block = |out: &mut BucketErasureCompletion, ids: &[&str]| {
+        for id in ids {
+            if out.blocked.insert((*id).to_string()) {
+                out.blocked_by_head.insert((*id).to_string());
+            }
+        }
+    };
+    let every_open: Vec<&str> = open.iter().map(|(id, _)| *id).collect();
+    // A refused walk gathered nothing of its chain, so no group can say which
+    // requests the generations below the refusing record applied.
+    if !gathered.refused_buckets.is_empty() {
+        block(out, &every_open);
+        return Ok(());
+    }
+    for group in &gathered.groups {
+        let applied: HashSet<String> = group
+            .request_ids
+            .iter()
+            .map(|id| canonical_request_id(id))
+            .collect();
+        let targets: Vec<&str> = if group.truncated {
+            every_open.clone()
+        } else {
+            open.iter()
+                .filter(|(_, canonical)| applied.contains(canonical))
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        let gate = reach
+            .object_gate(
+                store,
+                &bucket.tenant_hash,
+                bucket.signal,
+                group.ingest_hour_bucket,
+                &group.objects,
+            )
+            .await?;
+        match gate {
+            SnapshotGate::Clear => {}
+            SnapshotGate::Blocked(SnapshotBlock::Named) => {
+                block(out, &targets);
+                out.refold_hours.insert(group.ingest_hour_bucket);
+            }
+            SnapshotGate::Blocked(SnapshotBlock::Unreadable | SnapshotBlock::PinnedWindow) => {
+                block(out, &targets);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether the catalog-resolved live view still serves any record that could

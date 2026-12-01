@@ -3065,7 +3065,9 @@ already-sealed hours:
   request (below), or until an operator rebuilds HEAD. Subject erasure stays correct
   meanwhile (the query-time predicate outlives the inputs), and the sweeper
   does not delete an input the covering part still names: it holds it until
-  one of those two events, so a query over the hour keeps resolving normally.
+  one of those two events, so a query over the hour keeps resolving normally,
+  and the erasure completion pass withholds the request's `.done` until then
+  (docs/deletion-and-gc.md, "Selective subject erasure").
   What that hold costs, and what it guarantees, is stated in
   docs/deletion-and-gc.md, "Selective subject erasure".
 - **Skipped when redundant.** The pass does not run on the first fold for a

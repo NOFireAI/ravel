@@ -1198,12 +1198,14 @@ async fn completion_waits_for_the_served_set() {
         );
         assert_eq!(store.puts_of(&done_key), 1, "exactly one .done PUT");
         // The completion gate decodes the bucket's rewrite record as pass 1
-        // did, so pass 2 went past the tombstone check; the invariants build
-        // adds the served-set re-read's one GET.
+        // did, so pass 2 went past the tombstone check. With the served set
+        // clear, the HEAD check's chain gather reads it once more (pass 1's
+        // served set blocked the request, so its check read nothing). The
+        // invariants build's served-set re-read runs both reads again.
         assert_eq!(
             store.gets_of(&rewrite_key) - rewrite_gets,
-            pass_one_rewrite_gets + u64::from(ravel_invariant::EVALUATES),
-            "pass 2 reads hour 0's rewrite record as pass 1 did"
+            pass_one_rewrite_gets + 1 + 2 * u64::from(ravel_invariant::EVALUATES),
+            "pass 2 reads hour 0's rewrite record as pass 1 did, plus the HEAD check's gather"
         );
 
         if ravel_invariant::EVALUATES {
@@ -1928,7 +1930,9 @@ mod metrics_leaves {
     /// The shard-1 object holds one unrelated series. The order is the one the
     /// shipped chain forces: the `.dreq` is held while a live HEAD names the
     /// superseded inputs, so the refold that drops them runs while the request
-    /// is still pending, under the erasure gate, and writes no leaf. Every
+    /// is still pending, under the erasure gate, and writes no leaf. `.done`
+    /// waits for that refold too: it is withheld while HEAD names a
+    /// superseded input (ADR-4747 decision (a)). Every
     /// entry is in one UTC day, so its part is the tail, which the first fold
     /// after the `.dreq` sweep re-encodes with the new leaf.
     #[tokio::test]
@@ -2116,23 +2120,26 @@ mod metrics_leaves {
             vec![stale_leaf.clone()]
         );
 
-        // 3. Completion. The ack-open hour seals and `.done` lands.
+        // 3. Completion. The ack-open hour seals, and the served set is clear,
+        //    but HEAD (folded at t1, before the rewrite) still names both
+        //    superseded inputs, so `.done` is withheld (ADR-4747 decision (a)).
         let t3 = harness.ack_hour_sealed_ns(t1);
         set_clock(t3);
         harness
             .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
             .await;
-        assert!(object_exists(store.as_ref(), &done_key).await);
+        assert!(!object_exists(store.as_ref(), &done_key).await);
         assert!(object_exists(store.as_ref(), &dreq_key).await);
 
         // Past the horizon the superseded-input sweep is blocked by the HEAD
         // that still names the inputs: it queues the hour for refold, and the
-        // `.dreq` is held with them.
+        // `.dreq` is held with them. `.done` still waits for the refold.
         let t4 = t3 + harness.protection_horizon_ns() + 1;
         set_clock(t4);
         harness
             .tick_with_refold(store.as_ref(), &tenant, t4, SHARD_COUNT, &refold)
             .await;
+        assert!(!object_exists(store.as_ref(), &done_key).await);
         assert!(object_exists(store.as_ref(), &dreq_key).await);
         assert!(object_exists(store.as_ref(), &s0.data_key).await);
         assert!(object_exists(store.as_ref(), &s1.data_key).await);
@@ -2151,14 +2158,28 @@ mod metrics_leaves {
             vec![stale_leaf.clone()]
         );
 
-        // The catalog sweep deletes the unreferenced stale leaf, written more
-        // than a horizon ago; the inputs and the `.dreq` are still held, and
-        // go one horizon later.
+        // HEAD no longer names a superseded input, so this tick writes
+        // `.done`. The catalog sweep deletes the unreferenced stale leaf,
+        // written more than a horizon ago; the inputs and the `.dreq` are
+        // still held, and go one horizon later.
         let t6 = t5 + MINUTE_NS;
         set_clock(t6);
         harness
             .tick_with_refold(store.as_ref(), &tenant, t6, SHARD_COUNT, &refold)
             .await;
+        assert!(object_exists(store.as_ref(), &done_key).await);
+        let done = ravel_commit::erasure::decode_completion(
+            &store
+                .get(&done_key, GetRange::Full)
+                .await
+                .expect("get .done")
+                .data,
+        )
+        .expect("decode .done");
+        assert_eq!(
+            done.completed_unix_ns, t6,
+            ".done is written by the first tick after the refold"
+        );
         assert_eq!(
             kidx_objects(store.as_ref(), &tenant).await,
             Vec::<String>::new(),
