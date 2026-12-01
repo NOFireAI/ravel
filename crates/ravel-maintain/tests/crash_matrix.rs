@@ -132,10 +132,12 @@ async fn row2_3_crash_after_parts_before_record() {
 }
 
 /// Row 4: a partial upload (connection dropped mid-PUT). The store contract
-/// keeps the object invisible; a re-run writes it cleanly. The partial-write
-/// fault fires once, on a part PUT.
+/// keeps the object invisible and answers a retryable `Transient`, so the run
+/// retries that part PUT (issue #3829) and publishes on its first pass. The
+/// partial-write fault fires once, on the bucket's one part, which is PUT
+/// exactly twice.
 #[tokio::test]
-async fn row4_partial_part_upload() {
+async fn row4_partial_part_upload_is_retried_and_publishes() {
     let inner = MemoryStore::new();
     let specs = seed(&inner).await;
     let plan = FaultPlan::empty().with_rule(
@@ -143,22 +145,27 @@ async fn row4_partial_part_upload() {
             .with_key_contains(".rseg")
             .with_occurrence(Occurrence::Nth(1)),
     );
-    let store = FaultStore::new(inner, plan);
+    let store = CountingStore::new(FaultStore::new(inner, plan));
     let clock = FixedClock::new(sealed_now_ns());
     let bucket = bucket();
 
-    let first = compact_bucket(&store, &clock, &cfg(), &bucket).await;
-    assert!(first.is_err(), "partial part upload must fail the run");
+    let first = compact_bucket(&store, &clock, &cfg(), &bucket)
+        .await
+        .expect("a retried partial part upload publishes");
+    assert!(matches!(first, CompactionOutcome::Compacted { .. }));
     assert_eq!(
-        store.fault_count(Op::Put, FaultKind::PartialWriteThenError),
+        store
+            .inner
+            .fault_count(Op::Put, FaultKind::PartialWriteThenError),
         1
     );
-    assert!(!compaction_record_present(&store, &bucket).await);
-
-    let second = compact_bucket(&store, &clock, &cfg(), &bucket)
-        .await
-        .expect("re-run after partial upload");
-    assert!(matches!(second, CompactionOutcome::Compacted { .. }));
+    let part_puts = store.puts_matching("/l1/");
+    assert_eq!(part_puts.len(), 1, "one part: {part_puts:?}");
+    assert_eq!(
+        part_puts.values().copied().collect::<Vec<_>>(),
+        vec![2],
+        "the part key was PUT twice: {part_puts:?}"
+    );
     let record = fetch_compaction_record(&store, &bucket).await;
     assert_eq!(
         read_record_samples(&store, &record).await,

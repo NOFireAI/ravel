@@ -191,6 +191,10 @@ pub struct RunRequestReport {
     pub block_read: PhaseRequests,
     /// L1 part PUT attempts ([`RequestPhase::PartPut`]).
     pub part_put: PhaseRequests,
+    /// Part PUT retry attempts issued after a retryable failure
+    /// ([`crate::build::put_part_with_ledger`]): one per retry attempt, not
+    /// one per part. Each is also one of [`Self::part_put`]'s requests.
+    pub part_put_retries: u64,
     /// The publish protocol ([`RequestPhase::Publish`]).
     pub publish: PhaseRequests,
     /// The advisory claim protocol ([`RequestPhase::Coordinate`]).
@@ -299,6 +303,7 @@ struct PhaseCounters {
 #[derive(Debug, Default)]
 struct RequestLedgerInner {
     phases: [PhaseCounters; RequestPhase::ALL.len()],
+    part_put_retries: AtomicU64,
     merge_passes: AtomicU64,
     merge_resident_bytes: AtomicU64,
     level1_groups: AtomicU64,
@@ -325,9 +330,10 @@ struct RequestLedgerInner {
 /// and wire bytes, split by phase. See the [module docs](self): observation
 /// only, attributed at the call site, one ledger per concurrent run.
 ///
-/// `ravel-cli maintain` installs one when `--scratch-dir` is set, which
-/// surfaces [`Self::report`] to an operator through the `tracing::info!` event
-/// [`crate::rewrite::rewrite_and_publish`] emits; otherwise
+/// `ravel-cli maintain compact-tenant` installs one per bucket, and
+/// `compact-bucket` one when `--scratch-dir` is set, which surfaces
+/// [`Self::report`] to an operator through the `tracing::info!` request
+/// report the run's outermost driver emits; otherwise
 /// [`crate::config::CompactorConfig::request_ledger`] is `None` and every hook
 /// is a single `Option` check.
 #[derive(Clone, Debug, Default)]
@@ -392,6 +398,7 @@ impl RequestLedger {
             counters.wire_bytes_received.store(0, Ordering::Relaxed);
             counters.wire_bytes_sent.store(0, Ordering::Relaxed);
         }
+        self.inner.part_put_retries.store(0, Ordering::Relaxed);
         self.inner.merge_passes.store(0, Ordering::Relaxed);
         self.inner.merge_resident_bytes.store(0, Ordering::Relaxed);
         self.inner.level1_groups.store(0, Ordering::Relaxed);
@@ -409,6 +416,11 @@ impl RequestLedger {
             .store(0, Ordering::Relaxed);
         self.inner.level2_ranges.store(0, Ordering::Relaxed);
         self.inner.encode_builders.store(0, Ordering::Relaxed);
+    }
+
+    /// Account one part PUT retry attempt.
+    pub fn record_part_put_retry(&self) {
+        self.inner.part_put_retries.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Account one RLOG merge stream-range pass.
@@ -558,6 +570,7 @@ impl RequestLedger {
             catalog_read: read(RequestPhase::CatalogRead),
             block_read: read(RequestPhase::BlockRead),
             part_put: read(RequestPhase::PartPut),
+            part_put_retries: self.inner.part_put_retries.load(Ordering::Relaxed),
             publish: read(RequestPhase::Publish),
             coordinate: read(RequestPhase::Coordinate),
             floor_read: read(RequestPhase::FloorRead),
@@ -624,6 +637,13 @@ pub(crate) fn note_get(
 pub(crate) fn note_put(ledger: Option<&RequestLedger>, phase: RequestPhase, payload_len: u64) {
     if let Some(l) = ledger {
         l.record_put(phase, payload_len);
+    }
+}
+
+/// Record one part PUT retry attempt into `ledger` if one is installed.
+pub(crate) fn note_part_put_retry(ledger: Option<&RequestLedger>) {
+    if let Some(l) = ledger {
+        l.record_part_put_retry();
     }
 }
 

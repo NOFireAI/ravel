@@ -378,7 +378,7 @@ async fn publish_compaction_record(
                 input_set_hash,
                 parts,
                 ledger,
-                config.compat_run.as_ref(),
+                config,
             )
             .await
         }
@@ -521,7 +521,7 @@ async fn resolve_already_exists(
     our_hash: &[u8; 32],
     our_parts: &[BuiltPart],
     ledger: Option<&RequestLedger>,
-    compat: Option<&crate::compat_policy::CompatRun>,
+    config: &CompactorConfig,
 ) -> Result<PublishOutcome> {
     let existing = store.get(record_key, GetRange::Full).await;
     note_get(ledger, RequestPhase::Publish, &existing);
@@ -538,7 +538,7 @@ async fn resolve_already_exists(
         our_hash,
         our_parts,
         ledger,
-        compat,
+        config,
     )
     .await;
     // The mutant writes our payload, whose bytes differ from the winner's, so
@@ -630,7 +630,7 @@ async fn resolve_against_winner(
     our_hash: &[u8; 32],
     our_parts: &[BuiltPart],
     ledger: Option<&RequestLedger>,
-    compat: Option<&crate::compat_policy::CompatRun>,
+    config: &CompactorConfig,
 ) -> Result<PublishOutcome> {
     let winner = ravel_commit::record::decode_compaction(existing)
         .map_err(|e| MaintainError::Invariant(format!("winner record decode failed: {e}")))?;
@@ -673,8 +673,18 @@ async fn resolve_against_winner(
                         // A repair re-PUT is a part PUT: it is attributed to
                         // `PartPut` by what the request writes, beside every
                         // other L1 part write, not to the phase that noticed
-                        // the hole.
-                        crate::build::put_part_with_ledger(store, ours, ledger, compat).await?;
+                        // the hole. A claim lost between its retry attempts
+                        // unwinds to an abandoned run like any checkpoint's.
+                        let retry =
+                            crate::build::PartPutRetry::default().with_claim_checkpoint(config);
+                        crate::build::put_part_with_ledger(
+                            store,
+                            ours,
+                            ledger,
+                            config.compat_run.as_ref(),
+                            retry,
+                        )
+                        .await?;
                         absent.retain(|k| k != &part_key);
                         repaired += 1;
                     }

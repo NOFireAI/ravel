@@ -4256,6 +4256,35 @@ record bytes alone, so every replica and the index fold pick the same winner. Ei
 Durably refusing to publish a second overlapping record is a publish-time step
 in ravel-maintain; the resolve-time tie-break keeps reads correct until then.
 
+A part PUT that fails with a retryable store error (`StoreError::is_retryable`:
+`Throttled`, `Timeout` or `Transient`) is retried, up to
+`PART_PUT_MAX_ATTEMPTS` (3) attempts in all, after fixed waits of 100 ms and
+then 400 ms (`PART_PUT_RETRY_BACKOFF_MS`); any other error fails the bucket on
+the first attempt. This covers every L1 segment PUT: the metrics, logs and spans
+compactions, the format-migration re-encode, a converging loser's repair
+re-PUT and the erasure rewrite's part PUTs. It is safe for parts only because
+a part key is content-addressed: it carries the first 8 bytes of the blake3 of
+the exact bytes PUT, so an attempt whose outcome is unknown either stored those
+bytes or nothing. The compaction and rewrite record PUTs are not retried: their
+keys do not commit to their bytes, and `AlreadyExists` after a record PUT whose
+outcome was unknown cannot be told apart from a racing winner, which resolves
+differently. `AlreadyExists` on a part's retry is handled as the earlier
+attempt having landed. A retry cannot tell its own object from an abandoned
+run's, so the part is treated as one that answered `AlreadyExists` on its first
+attempt: the RSEG and RLOG compactions and the re-encode, which release a
+part's bytes at PUT, HEAD-verify it after the record PUT.
+Between attempts a claimed run passes its part-boundary claim checkpoint,
+which renews the claim once a third of the lease has elapsed and, if the claim
+is gone, ends the run publishing nothing as any other checkpoint does; the
+RLOG merge also starts no retry once a sibling worker has failed. A failure
+after a retry fails the bucket with `PartPutFailed`, which names the key and
+the attempts made. The bound is at most 3 attempts per part, each capped by
+the S3 adapter's own ceiling for one logical operation (one 20 s request for a
+timed-out create PUT, which `object_store` does not retry; about 200 s when the
+adapter retries a 5xx or 429 itself; see docs/object-store-contract.md), plus
+500 ms of waits, with the claim's lease kept by the checkpoint between
+attempts. A retried `Timeout` re-sends the whole part.
+
 ## Online resharding (ADR-0052)
 
 `shard_count` is changeable online, with ingest running. A reshard never moves,

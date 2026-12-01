@@ -955,3 +955,117 @@ pub async fn splice_input(
         .expect("repoint the commit record");
     data_key
 }
+
+/// A store that counts every PUT and HEAD per key, the faulted ones included,
+/// before passing it to `inner`. A `FaultStore` counts faults fired, not
+/// requests, so a test that pins how often one key was written wraps it in
+/// this.
+pub struct CountingStore<S> {
+    pub inner: S,
+    puts: std::sync::Mutex<BTreeMap<String, u64>>,
+    heads: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// Called with each PUT's key once `inner` has answered it.
+    after_put: Option<PutHook>,
+}
+
+/// A [`CountingStore`] callback, given each PUT's key.
+type PutHook = Box<dyn Fn(&str) + Send + Sync>;
+
+impl<S> CountingStore<S> {
+    pub fn new(inner: S) -> Self {
+        CountingStore {
+            inner,
+            puts: std::sync::Mutex::new(BTreeMap::new()),
+            heads: std::sync::Mutex::new(BTreeMap::new()),
+            after_put: None,
+        }
+    }
+
+    /// Call `hook` with each PUT's key once `inner` has answered it.
+    pub fn with_after_put(mut self, hook: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.after_put = Some(Box::new(hook));
+        self
+    }
+
+    /// PUTs issued to `key`.
+    pub fn puts(&self, key: &str) -> u64 {
+        self.puts.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    /// HEADs issued to `key`.
+    pub fn heads(&self, key: &str) -> u64 {
+        self.heads.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    /// Every key PUT at least once whose key contains `fragment`, with its
+    /// PUT count.
+    pub fn puts_matching(&self, fragment: &str) -> BTreeMap<String, u64> {
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains(fragment))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: ObjectStoreBackend> ObjectStoreBackend for CountingStore<S> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+        *self
+            .puts
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert(0) += 1;
+        let outcome = self.inner.put(key, data, opts).await;
+        if let Some(hook) = &self.after_put {
+            hook(key);
+        }
+        outcome
+    }
+    async fn get(
+        &self,
+        key: &str,
+        range: ravel_object_store::GetRange,
+    ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+        self.inner.get(key, range).await
+    }
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+        *self
+            .heads
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert(0) += 1;
+        self.inner.head(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<ravel_object_store::PageToken>,
+    ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(
+        &self,
+        prefix: &str,
+    ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> ravel_object_store::Capabilities {
+        self.inner.capabilities()
+    }
+}

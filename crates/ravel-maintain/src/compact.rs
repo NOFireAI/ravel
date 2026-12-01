@@ -367,7 +367,8 @@ struct MergeInFlight {
     /// The `outcome=` the end line logs; `dropped` until [`Self::end`] sets it.
     outcome: &'static str,
     /// The run's ledger, from which the end line reads the two-level merge's
-    /// level-2 worker and range counts (ADR-3853 D6), 0 for any other merge.
+    /// level-2 worker and range counts (ADR-3853 D6), 0 for any other merge,
+    /// and the run's part PUT retries.
     ledger: crate::request_ledger::RequestLedger,
 }
 
@@ -408,6 +409,7 @@ impl Drop for MergeInFlight {
             level2_workers = report.level2_workers,
             level2_workers_predicted = report.level2_workers_predicted,
             level2_ranges = report.level2_ranges,
+            part_put_retries = report.part_put_retries,
             "compaction merge ended"
         );
     }

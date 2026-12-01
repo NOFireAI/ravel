@@ -743,6 +743,7 @@ async fn explicit_memory_with_an_empty_store_still_reports_zero_counters() {
             held_out_of_window: 0,
             geometry_unsupported: 0,
             parts_written: 0,
+            part_put_retries: 0,
         },
         "the zero-count report is unchanged from before issue #1024"
     );
@@ -866,6 +867,7 @@ async fn bucket_concurrency_one_is_todays_sequential_report() {
             held_out_of_window: 0,
             geometry_unsupported: 0,
             parts_written: 2,
+            part_put_retries: 0,
         },
         "N=1 must report exactly today's sequential outcome"
     );
@@ -1052,6 +1054,119 @@ async fn one_bucket_failure_does_not_abort_its_siblings() {
             "sibling bucket shard {shard} hour {hour} published despite the failure"
         );
     }
+}
+
+/// Run compact-tenant over `store` at bucket concurrency 1, both shards' older
+/// hour sealed, and return the outcome beside the printed text.
+async fn compact_tenant_text(
+    store: Arc<dyn ObjectStoreBackend>,
+) -> (anyhow::Result<CompactTenantReport>, String) {
+    let mut out: Vec<u8> = Vec::new();
+    let result = compact_tenant_to(
+        &mut out,
+        store,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        Some(SHARDS),
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+        1,
+        None,
+        None,
+        now_ns(),
+        &ClaimOptions::fresh(),
+        &ScratchOptions::default(),
+    )
+    .await;
+    (result, String::from_utf8(out).expect("output is utf-8"))
+}
+
+/// One transient failure of an L1 part PUT (the reset keep-alive connection
+/// of issue #3829) is retried inside the bucket: the walk exits zero, the
+/// faulted bucket's line ends `part_put_retries=1`, its sibling's ends
+/// `part_put_retries=0`, the summary prints `part_put_retries: 1` exactly once
+/// and the report carries 1. A clean run prints `part_put_retries: 0`.
+///
+/// Shown failing: with `per_bucket_config` installing a ledger only when the
+/// base has one, the faulted line reads `part_put_retries=0` and the summary
+/// `part_put_retries: 0`; with the retry removed from `put_part_with_ledger`,
+/// the walk exits non-zero with the bucket Failed.
+#[tokio::test]
+async fn a_transient_part_put_failure_is_retried_and_reported() {
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Put,
+            ScriptedFault::Transient("connection reset by peer".into()),
+        )
+        .with_key_contains("/l1/")
+        .with_occurrence(Occurrence::Nth(1)),
+    );
+    let fault = Arc::new(FaultStore::new(seed_tenant_det().await, plan));
+    let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+
+    let (result, text) = compact_tenant_text(store.clone()).await;
+    let report = result.expect("a retried part PUT leaves the walk clean");
+    assert_eq!(
+        fault.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Transient),
+        1,
+        "the scripted part PUT fault fired exactly once"
+    );
+    assert_eq!(report.compacted, 2, "{text}");
+    assert_eq!(report.part_put_retries, 1, "{text}");
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("shard=")).collect();
+    let compacted: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains(" outcome=Compacted "))
+        .collect();
+    assert_eq!(
+        compacted,
+        vec![
+            format!(
+                "shard=0 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=1"
+            ),
+            format!(
+                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+            ),
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        text.lines().filter(|l| *l == "part_put_retries: 1").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("part_put_retries:"))
+            .count(),
+        1,
+        "{text}"
+    );
+    for shard in 0..SHARDS {
+        assert_eq!(
+            bucket_output(store.as_ref(), shard, HOUR_OLD).await,
+            (1, 1),
+            "shard {shard}'s sealed bucket published"
+        );
+    }
+
+    let (clean, clean_text) = compact_tenant_text(seed_tenant().await).await;
+    assert_eq!(clean.expect("clean run").part_put_retries, 0);
+    assert_eq!(
+        clean_text
+            .lines()
+            .filter(|l| *l == "part_put_retries: 0")
+            .count(),
+        1,
+        "{clean_text}"
+    );
 }
 
 /// `--bucket-concurrency 0` is refused with its typed error before any bucket
@@ -1301,22 +1416,29 @@ async fn streaming_preserves_walk_order_across_out_of_order_completion() {
         "the failed bucket's typed error rides its line: {}",
         lines[0]
     );
+    assert!(
+        lines[0].ends_with(" part_put_retries=0"),
+        "a Permanent part PUT fault is not retried: {}",
+        lines[0]
+    );
     // The three survivors each print a Compacted line, exact shape.
     assert_eq!(
         lines[1],
         format!(
-            "shard=0 hour={} outcome=Compacted parts=1 publish=Published",
+            "shard=0 hour={} outcome=Compacted parts=1 publish=Published part_put_retries=0",
             HOUR_OLD + 1
         )
     );
     assert_eq!(
         lines[2],
-        format!("shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published")
+        format!(
+            "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+        )
     );
     assert_eq!(
         lines[3],
         format!(
-            "shard=1 hour={} outcome=Compacted parts=1 publish=Published",
+            "shard=1 hour={} outcome=Compacted parts=1 publish=Published part_put_retries=0",
             HOUR_OLD + 1
         )
     );
@@ -1722,7 +1844,7 @@ async fn compact_tenant_skips_a_bucket_a_foreign_process_has_claimed() {
     );
     for line in [lines[0], lines[1], lines[3]] {
         assert!(
-            line.ends_with("outcome=Compacted parts=1 publish=Published"),
+            line.ends_with("outcome=Compacted parts=1 publish=Published part_put_retries=0"),
             "the other buckets compact: {line}"
         );
     }
@@ -1844,7 +1966,7 @@ async fn an_unreadable_claim_prints_its_recheck_point_beside_the_steal_threshold
     assert_eq!(others.len(), 3, "one line per other bucket: {text}");
     for line in others {
         assert!(
-            line.ends_with("outcome=Compacted parts=1 publish=Published"),
+            line.ends_with("outcome=Compacted parts=1 publish=Published part_put_retries=0"),
             "the other buckets compact: {line}"
         );
     }
@@ -2133,7 +2255,9 @@ async fn a_bucket_whose_claim_is_taken_over_mid_merge_is_reported_cancelled() {
         lines,
         vec![
             format!("shard=0 hour={HOUR_OLD} outcome=ClaimCancelled checkpoint=merge_loop"),
-            format!("shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published"),
+            format!(
+                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+            ),
         ],
         "{text}"
     );
@@ -3212,7 +3336,7 @@ async fn compact_tenant_with_scratch_dir_compacts_the_two_level_bucket() {
         .expect("the bucket's line");
     assert!(
         line.contains(" outcome=Compacted ")
-            && line.ends_with(" publish=Published level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1"),
+            && line.ends_with(" publish=Published level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1 part_put_retries=0"),
         "{text}"
     );
     assert_eq!(report.compacted, 1);
@@ -3336,13 +3460,13 @@ async fn compact_tenant_runs_level_2_on_range_workers_with_the_same_parts_at_any
     assert!(
         line.ends_with(&format!(
             " publish=Published level1_groups=5 level1_workers=1 level2_workers=2 \
-             level2_ranges={TWO_LEVEL_RANGES}"
+             level2_ranges={TWO_LEVEL_RANGES} part_put_retries=0"
         )),
         "{line}"
     );
     assert!(
         line.ends_with(&format!(
-            " level2_workers=2 level2_ranges={TWO_LEVEL_RANGES}"
+            " level2_workers=2 level2_ranges={TWO_LEVEL_RANGES} part_put_retries=0"
         )),
         "{line}"
     );
@@ -3375,7 +3499,7 @@ async fn compact_tenant_runs_level_2_on_range_workers_with_the_same_parts_at_any
     let (one, line_one, _, _scratch_one) = compact_tenant_on_range_workers(1).await;
     assert!(
         line_one.ends_with(&format!(
-            " level2_workers=1 level2_ranges={TWO_LEVEL_RANGES}"
+            " level2_workers=1 level2_ranges={TWO_LEVEL_RANGES} part_put_retries=0"
         )),
         "{line_one}"
     );
@@ -3395,7 +3519,7 @@ async fn compact_tenant_reports_the_capped_level2_worker_count() {
     let (_, line, _, _scratch) = compact_tenant_on_range_workers(8).await;
     assert!(
         line.ends_with(&format!(
-            " level2_workers={TWO_LEVEL_RANGES} level2_ranges={TWO_LEVEL_RANGES}"
+            " level2_workers={TWO_LEVEL_RANGES} level2_ranges={TWO_LEVEL_RANGES} part_put_retries=0"
         )),
         "{line}"
     );

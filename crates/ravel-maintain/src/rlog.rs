@@ -308,13 +308,12 @@ use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, Declared
 use tracing::instrument::WithSubscriber;
 
 use crate::bucket::Bucket;
-use crate::build::{BuiltPart, put_part_with_ledger};
+use crate::build::{BuiltPart, PartPutRetry, put_part_with_ledger};
 use crate::codec::SegmentCodec;
 use crate::compact::CompactionInputSkipReason;
 use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
-use crate::read_gate::MaintainReadGate;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
 use ravel_cpu_gate::ReadSite;
 
@@ -6029,7 +6028,7 @@ impl PartSink<'_> {
             let built = finalize_part(
                 self.store,
                 self.bucket,
-                &self.config.read_gate,
+                self.config,
                 object,
                 stats,
                 first_stream_id,
@@ -6039,8 +6038,6 @@ impl PartSink<'_> {
                 self.dry_run,
                 self.retain_bytes,
                 &declared_accum,
-                self.config.request_ledger.as_ref(),
-                self.config.compat_run.as_ref(),
                 self.stop,
             )
             .await?;
@@ -6207,7 +6204,7 @@ impl PartSink<'_> {
         finalize_part(
             self.store,
             self.bucket,
-            &self.config.read_gate,
+            self.config,
             object,
             stats,
             part.first_stream_id,
@@ -6217,8 +6214,6 @@ impl PartSink<'_> {
             self.dry_run,
             self.retain_bytes,
             &part.declared_accum,
-            self.config.request_ledger.as_ref(),
-            self.config.compat_run.as_ref(),
             self.stop,
         )
         .await
@@ -8296,7 +8291,7 @@ async fn open_cursor_in<'a>(
 async fn finalize_part(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
-    read_gate: &MaintainReadGate,
+    config: &CompactorConfig,
     object: Vec<u8>,
     stats: WriteStats,
     first_stream_id: Option<LogStreamId>,
@@ -8306,10 +8301,11 @@ async fn finalize_part(
     dry_run: bool,
     retain_bytes: bool,
     declared_accum: &DeclaredStatAccum,
-    ledger: Option<&RequestLedger>,
-    compat: Option<&crate::compat_policy::CompatRun>,
     stop: Option<&LevelStop>,
 ) -> Result<BuiltPart> {
+    let read_gate = &config.read_gate;
+    let ledger = config.request_ledger.as_ref();
+    let compat = config.compat_run.as_ref();
     if stats.postings_capped_fields > 0 {
         tracing::warn!(
             part_index,
@@ -8384,7 +8380,13 @@ async fn finalize_part(
         return Err(stop.halted());
     }
     if !dry_run {
-        match put_part_with_ledger(store, &built, ledger, compat).await? {
+        // A retry re-checks the stop token too: no retry attempt starts after
+        // a sibling worker failed.
+        let halted = || stop.filter(|s| s.is_stopped()).map(LevelStop::halted);
+        let retry = PartPutRetry::default()
+            .with_claim_checkpoint(config)
+            .with_stop(&halted);
+        match put_part_with_ledger(store, &built, ledger, compat, retry).await? {
             crate::build::PartPut::Created => {}
             crate::build::PartPut::AlreadyExisted => built.put_already_existed = true,
         }
