@@ -25018,5 +25018,6 @@ pub(crate) mod tests {
     mod erasure_refold_carriers;
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
+    mod refold_without_advance;
     mod series_index;
 }
