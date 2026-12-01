@@ -17,9 +17,10 @@ use ravel_maintain::{
     CompactionOutcome, CompactorConfig, FamilyMigrateReport, FixedClock, GcConfigValues,
     L1PartMemoryTargetSource, LateCommitFence, LegalHoldCheck, MaintainError, MergeMemoryTracker,
     MigrateBudget, MigrateHeldBucket, MigrateHoldReason, MigrationPath, NotMigratedBucket,
-    NotMigratedReason, PublishOutcome, ReencodeBlockedBucket, ReencodeBlockedReason, RequestLedger,
-    ResolvedL1PartMemoryTarget, SweepReport, UnwritableBucket, Verification, census_family,
-    compact_bucket_claimed, count_below_target, migrate_family, sweep_shard,
+    NotMigratedReason, PartIndexRefusalKind, PublishOutcome, ReencodeBlockedBucket,
+    ReencodeBlockedReason, RequestLedger, ResolvedL1PartMemoryTarget, SweepReport,
+    UnwritableBucket, Verification, census_family, compact_bucket_claimed, count_below_target,
+    migrate_family, sweep_shard,
 };
 use ravel_object_store::conformance::NoncurrentVersionSource;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
@@ -1039,8 +1040,15 @@ pub struct CompactTenantReport {
     pub held_out_of_window: usize,
     /// Buckets refused because their cursor merge would decode too many rows
     /// per record (ADR-3853 D0), or whose two-level merge was refused. Not
-    /// compacted; nothing was published.
+    /// compacted; nothing was published. A bucket whose RLOG merge was refused
+    /// for its part-index windows ([`MaintainError::is_part_index_refusal`],
+    /// ADR-3853) counts here too, as the scan pass counts it.
     pub geometry_unsupported: usize,
+    /// Buckets held because one series alone is over a part's reader bound
+    /// ([`MaintainError::is_reader_bound_refusal`]). Nothing was written and
+    /// the L0 inputs stay live; the same build refuses the bucket again, so it
+    /// is not a failure.
+    pub held_reader_bound: usize,
     /// L1 parts written across every compacted bucket (would-be writes under
     /// `--dry-run`).
     pub parts_written: usize,
@@ -1149,6 +1157,17 @@ async fn shard_hours(
 /// `outcome=Failed error=...` line carrying its typed error), and the run exits
 /// non-zero with a summary of how many buckets succeeded and failed. This holds
 /// at every `bucket_concurrency`, including the default 1.
+///
+/// A bucket ravel-maintain refused and held is not a failure. One whose series
+/// alone is over a part's reader bound
+/// ([`MaintainError::is_reader_bound_refusal`]) prints
+/// `outcome=HeldReaderBound` with the series, quantity, count and bound, and
+/// counts under `held_reader_bound`; one whose RLOG merge was refused for its
+/// part-index windows ([`MaintainError::is_part_index_refusal`]) prints
+/// `outcome=PartIndexRefused` with the refusal and its text, and counts under
+/// `geometry_unsupported`. Both count as succeeded, and neither makes the run
+/// exit non-zero: the same build refuses the bucket again, so a held bucket
+/// leaves the exit code to the buckets that failed.
 ///
 /// Every bucket asks for its claim before its
 /// merge, one independent claim per bucket, all under `claims`'s one process id
@@ -1471,23 +1490,10 @@ pub async fn compact_tenant_to(
     writeln!(out, "claim_cancelled: {}", report.claim_cancelled)?;
     writeln!(out, "held_out_of_window: {}", report.held_out_of_window)?;
     writeln!(out, "geometry_unsupported: {}", report.geometry_unsupported)?;
+    writeln!(out, "held_reader_bound: {}", report.held_reader_bound)?;
     writeln!(out, "parts ({verb}): {}", report.parts_written)?;
     writeln!(out, "part_put_retries: {}", report.part_put_retries)?;
     writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
-    // Buckets that reported any non-error outcome (compacted, already,
-    // rewrite-present, not-sealed, below-min, tombstoned, claim-skipped,
-    // claim-cancelled, held-out-of-window, geometry-unsupported). `failed` is
-    // the count of buckets whose compaction returned a typed error.
-    let succeeded = report.compacted
-        + report.already
-        + report.rewrite_present
-        + report.not_sealed
-        + report.below_min
-        + report.tombstoned
-        + report.claim_skipped
-        + report.claim_cancelled
-        + report.held_out_of_window
-        + report.geometry_unsupported;
     writeln!(out, "failed: {failed}")?;
     writeln!(out, "bucket_concurrency: {bucket_concurrency}")?;
     // The counters above are printed first even on the refusal path: an
@@ -1499,17 +1505,42 @@ pub async fn compact_tenant_to(
         "present ingest-hour buckets",
         hours_present,
     )?;
-    if failed > 0 {
-        // Siblings already ran to completion and are reported above; the run
-        // exits non-zero so a failed bucket is never mistaken for a clean pass.
-        return Err(CompactTenantError::BucketsFailed {
-            failed,
-            succeeded,
-            details: failure_details.join("; "),
-        }
-        .into());
+    Ok(bucket_walk_exit(report, failed, &failure_details)?)
+}
+
+/// The exit decision of a `compact-tenant` walk: `BucketsFailed` when some
+/// bucket failed, carrying how many buckets succeeded, and `report` otherwise.
+///
+/// A bucket succeeded when it reported any outcome other than `Failed`:
+/// compacted, already, rewrite-present, not-sealed, below-min, tombstoned,
+/// claim-skipped, claim-cancelled, held-out-of-window, geometry-unsupported
+/// (a part-index refusal included) or held-reader-bound.
+fn bucket_walk_exit(
+    report: CompactTenantReport,
+    failed: usize,
+    failure_details: &[String],
+) -> Result<CompactTenantReport, CompactTenantError> {
+    if failed == 0 {
+        return Ok(report);
     }
-    Ok(report)
+    // Siblings already ran to completion and are reported above; the run
+    // exits non-zero so a failed bucket is never mistaken for a clean pass.
+    let succeeded = report.compacted
+        + report.already
+        + report.rewrite_present
+        + report.not_sealed
+        + report.below_min
+        + report.tombstoned
+        + report.claim_skipped
+        + report.claim_cancelled
+        + report.held_out_of_window
+        + report.geometry_unsupported
+        + report.held_reader_bound;
+    Err(CompactTenantError::BucketsFailed {
+        failed,
+        succeeded,
+        details: failure_details.join("; "),
+    })
 }
 
 /// The [`CompactorConfig`] one concurrent bucket runs with, derived from the
@@ -1571,9 +1602,13 @@ pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usiz
 /// `outcome=Failed error=...` line carrying its typed error (which the aggregate
 /// [`CompactTenantError::BucketsFailed`] names too), so a
 /// `MergeCursorBudgetExceeded` (or any typed failure) is attributable to the
-/// bucket it hit, not only to the summary. `part_put_retries` is the bucket's
-/// part PUT retry count: summed into `report` for every bucket, and the last
-/// field of a `Compacted` or `Failed` line.
+/// bucket it hit, not only to the summary. A bucket ravel-maintain refused and
+/// held is not a failure: a series over a part's reader bound prints
+/// `outcome=HeldReaderBound` and counts under `held_reader_bound`, and a
+/// part-index refusal prints `outcome=PartIndexRefused` and counts under
+/// `geometry_unsupported`. `part_put_retries` is the bucket's part PUT retry
+/// count: summed into `report` for every bucket, and the last field of a
+/// `Compacted` or `Failed` line.
 #[allow(clippy::too_many_arguments)]
 fn emit_bucket_outcome(
     out: &mut dyn Write,
@@ -1716,7 +1751,28 @@ fn emit_bucket_outcome(
                  {two_level} part_put_retries={part_put_retries}"
             )?;
         }
-        Err(err) => {
+        Err(BucketError::HeldReaderBound {
+            series_id,
+            quantity,
+            count,
+            bound,
+        }) => {
+            report.held_reader_bound += 1;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=HeldReaderBound series_id={series_id} \
+                 quantity=\"{quantity}\" count={count} bound={bound}"
+            )?;
+        }
+        Err(BucketError::PartIndexRefused { refusal, error }) => {
+            report.geometry_unsupported += 1;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=PartIndexRefused refusal={} error={error}",
+                refusal.name()
+            )?;
+        }
+        Err(BucketError::Failed(err)) => {
             *failed += 1;
             writeln!(
                 out,
@@ -1732,9 +1788,59 @@ fn emit_bucket_outcome(
     Ok(())
 }
 
+/// Why one bucket returned no outcome, classified from its [`MaintainError`]
+/// before the error becomes text, so a refusal hold is reported as held and
+/// only the rest as failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BucketError {
+    /// One series alone is over a part's reader bound
+    /// ([`MaintainError::is_reader_bound_refusal`]).
+    HeldReaderBound {
+        series_id: String,
+        quantity: &'static str,
+        count: u64,
+        bound: u64,
+    },
+    /// The RLOG merge was refused for its part-index windows
+    /// ([`MaintainError::part_index_refusal_kind`]); `error` is the refusal's
+    /// text.
+    PartIndexRefused {
+        refusal: PartIndexRefusalKind,
+        error: String,
+    },
+    /// Any other error, or a panicked bucket task, as text.
+    Failed(String),
+}
+
+impl BucketError {
+    /// Classify `err` by its variant, never by its text.
+    fn classify(err: MaintainError) -> Self {
+        if let Some(refusal) = err.part_index_refusal_kind() {
+            return BucketError::PartIndexRefused {
+                refusal,
+                error: err.to_string(),
+            };
+        }
+        match err {
+            MaintainError::SeriesOverPartReaderBound {
+                series_id,
+                quantity,
+                count,
+                bound,
+            } => BucketError::HeldReaderBound {
+                series_id,
+                quantity,
+                count,
+                bound,
+            },
+            other => BucketError::Failed(other.to_string()),
+        }
+    }
+}
+
 /// One bucket's result: its outcome beside its two-level figures
-/// ([`two_level_figures`]), or its error.
-type BucketResult = Result<(ClaimedCompaction, Option<String>), String>;
+/// ([`two_level_figures`]), or its classified error.
+type BucketResult = Result<(ClaimedCompaction, Option<String>), BucketError>;
 /// One bucket's walk-order slot: `(shard, hour, outcome)`.
 type BucketSlot = (u32, u32, BucketResult);
 /// A spawned bucket task's return value: its dispatch index plus its slot.
@@ -1757,10 +1863,11 @@ type BucketTask = (usize, u32, u32, BucketResult);
 /// buckets never contend. Each bucket's claim guard lives on that call's own
 /// config clone, so N concurrent buckets hold N independent claims.
 ///
-/// A bucket whose compaction errors is delivered as the `Err` of its slot; it
-/// does not cancel or abort its siblings, which all run to completion. A bucket
-/// task that PANICS is treated identically: its slot becomes an `Err` naming the
-/// panic (via the join error), the remaining tasks are still joined, and the
+/// A bucket whose compaction errors is delivered as the `Err` of its slot,
+/// classified by [`BucketError::classify`]; it does not cancel or abort its
+/// siblings, which all run to completion. A bucket task that PANICS is treated
+/// identically: its slot becomes a [`BucketError::Failed`] naming the panic
+/// (via the join error), the remaining tasks are still joined, and the
 /// caller counts it among the failures rather than the whole walk aborting and
 /// dropping the [`JoinSet`] (which would cancel every in-flight sibling and
 /// discard the outcomes already collected).
@@ -1804,7 +1911,7 @@ where
                 let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
                     .await
                     .map(|outcome| (outcome, two_level_figures(&config)))
-                    .map_err(|err| err.to_string());
+                    .map_err(BucketError::classify);
                 (idx, shard, hour, result)
             });
             (handle.id(), ledger)
@@ -1837,7 +1944,9 @@ where
                 ready[idx] = Some((
                     shard,
                     hour,
-                    Err(format!("compaction task panicked: {join_err}")),
+                    Err(BucketError::Failed(format!(
+                        "compaction task panicked: {join_err}"
+                    ))),
                 ));
             }
         }
@@ -5916,6 +6025,162 @@ mod tests {
                 && msg.contains("format_version")
                 && msg.contains('2'),
             "the error names the record kind, the gate, and the version seen: {msg}"
+        );
+    }
+
+    /// A compact-tenant bucket's error is classified from its variant before
+    /// it becomes text: a series over a part's reader bound is held under
+    /// `held_reader_bound`, a part-index refusal counts under
+    /// `geometry_unsupported`, and only any other error is a failure.
+    #[test]
+    fn held_refusals_are_classified_before_stringifying() {
+        let reader_bound = || MaintainError::SeriesOverPartReaderBound {
+            series_id: "00ab".into(),
+            quantity: "runs",
+            count: 4_473_925,
+            bound: 4_473_924,
+        };
+        let held = BucketError::HeldReaderBound {
+            series_id: "00ab".into(),
+            quantity: "runs",
+            count: 4_473_925,
+            bound: 4_473_924,
+        };
+        assert_eq!(BucketError::classify(reader_bound()), held);
+
+        let window = MaintainError::PartRangeWindow {
+            range: 3,
+            first: 10,
+            limit: 12,
+            part_index: 12,
+        };
+        let window_text = window.to_string();
+        assert_eq!(
+            BucketError::classify(window),
+            BucketError::PartIndexRefused {
+                refusal: PartIndexRefusalKind::RangeWindow,
+                error: window_text,
+            }
+        );
+        let key_space = || MaintainError::PartKeySpace {
+            records: 10_001,
+            quantum: 1,
+            keys: 10_000,
+        };
+        let key_space_text = key_space().to_string();
+        assert_eq!(
+            BucketError::classify(key_space()),
+            BucketError::PartIndexRefused {
+                refusal: PartIndexRefusalKind::KeySpace,
+                error: key_space_text.clone(),
+            }
+        );
+        let invariant = MaintainError::Invariant("broken".into());
+        let invariant_text = invariant.to_string();
+        assert_eq!(
+            BucketError::classify(invariant),
+            BucketError::Failed(invariant_text.clone())
+        );
+
+        let mut out: Vec<u8> = Vec::new();
+        let mut report = CompactTenantReport::default();
+        let mut failed = 0usize;
+        let mut details: Vec<String> = Vec::new();
+        emit_bucket_outcome(
+            &mut out,
+            &mut report,
+            &mut failed,
+            &mut details,
+            1,
+            500_000,
+            Err(BucketError::classify(reader_bound())),
+            3,
+        )
+        .expect("emit the held bucket");
+        assert_eq!(
+            String::from_utf8(out.clone()).expect("utf-8"),
+            "shard=1 hour=500000 outcome=HeldReaderBound series_id=00ab quantity=\"runs\" \
+             count=4473925 bound=4473924\n"
+        );
+        assert_eq!(report.held_reader_bound, 1);
+        assert_eq!(report.geometry_unsupported, 0);
+        assert_eq!(report.part_put_retries, 3);
+        assert_eq!(failed, 0);
+        assert!(details.is_empty(), "{details:?}");
+
+        out.clear();
+        emit_bucket_outcome(
+            &mut out,
+            &mut report,
+            &mut failed,
+            &mut details,
+            0,
+            7,
+            Err(BucketError::classify(key_space())),
+            0,
+        )
+        .expect("emit the refused bucket");
+        assert_eq!(
+            String::from_utf8(out.clone()).expect("utf-8"),
+            format!(
+                "shard=0 hour=7 outcome=PartIndexRefused refusal=part_key_space error={key_space_text}\n"
+            )
+        );
+        assert_eq!(report.held_reader_bound, 1);
+        assert_eq!(report.geometry_unsupported, 1);
+        assert_eq!(failed, 0);
+        assert!(details.is_empty(), "{details:?}");
+
+        out.clear();
+        emit_bucket_outcome(
+            &mut out,
+            &mut report,
+            &mut failed,
+            &mut details,
+            0,
+            8,
+            Err(BucketError::classify(MaintainError::Invariant(
+                "broken".into(),
+            ))),
+            2,
+        )
+        .expect("emit the failed bucket");
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            format!("shard=0 hour=8 outcome=Failed error={invariant_text} part_put_retries=2\n")
+        );
+        assert_eq!(failed, 1);
+        assert_eq!(details, vec![format!("shard 0 hour 8: {invariant_text}")]);
+        assert_eq!(report.held_reader_bound, 1);
+        assert_eq!(report.geometry_unsupported, 1);
+        assert_eq!(report.part_put_retries, 5);
+    }
+
+    /// A reader-bound hold counts as succeeded beside a failure, and a walk
+    /// whose only uncompacted bucket is held exits zero.
+    #[test]
+    fn a_reader_bound_hold_is_succeeded_and_exits_zero() {
+        let report = CompactTenantReport {
+            compacted: 2,
+            held_reader_bound: 1,
+            ..CompactTenantReport::default()
+        };
+        let details = vec!["shard 0 hour 9: boom".to_string()];
+        match bucket_walk_exit(report, 1, &details) {
+            Err(CompactTenantError::BucketsFailed {
+                failed,
+                succeeded,
+                details,
+            }) => {
+                assert_eq!(failed, 1);
+                assert_eq!(succeeded, 3);
+                assert_eq!(details, "shard 0 hour 9: boom");
+            }
+            other => panic!("expected BucketsFailed, got {other:?}"),
+        }
+        assert_eq!(
+            bucket_walk_exit(report, 0, &[]).expect("a held bucket alone exits zero"),
+            report
         );
     }
 }

@@ -2440,7 +2440,7 @@ elif op == "stage1-compact":
     out_path, wall_ms, cmd = args
     keys = ["compacted", "already", "rewrite_present", "not_sealed", "below_min", "tombstoned",
             "claim_skipped", "claim_cancelled", "held_out_of_window", "geometry_unsupported",
-            "parts (wrote)", "wall_time_ms", "failed"]
+            "held_reader_bound", "parts (wrote)", "wall_time_ms", "failed"]
     try:
         with open(out_path) as f:
             lines = f.read().splitlines()

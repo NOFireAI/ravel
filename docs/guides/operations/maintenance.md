@@ -414,10 +414,11 @@ records, which only the Maintain policy grants (see
 - It walks each shard's ingest hours in ascending order and stops at the first
   unsealed one, because every later hour is unsealed too.
 - It streams one line per bucket as each completes. Then it prints a summary:
-  the compacted, already-compacted, not-sealed, below-minimum, tombstoned,
-  claim-skipped, claim-cancelled and held-out-of-window counts, segments
-  written, part PUT retries, wall time, the failure count and the concurrency
-  it used.
+  the compacted, already-compacted, rewrite-present, not-sealed,
+  below-minimum, tombstoned, claim-skipped, claim-cancelled,
+  held-out-of-window, geometry-unsupported and held-reader-bound counts,
+  segments written, part PUT retries, wall time, the failure count and the
+  concurrency it used.
 - An L1 segment PUT that fails with a retryable store error, such as a
   connection the store reset, is retried in place: at most three attempts per
   segment, 100 ms and then 400 ms apart, before the bucket fails. Each
@@ -437,6 +438,16 @@ records, which only the Maintain policy grants (see
   nonzero with an aggregate that names how many failed and how many succeeded.
 - A clean run exits zero. A not-sealed bucket is a reported outcome and not a
   failure.
+- A bucket the compactor refused and held is not a failure either. A bucket
+  with one series over a segment's reader bound
+  ([below](#l1-segment-size)) prints `outcome=HeldReaderBound
+  series_id=<id> quantity="<quantity>" count=<n> bound=<n>` and counts on the
+  `held_reader_bound` line. A log bucket whose merge was refused for its part
+  index prints `outcome=PartIndexRefused refusal=<kind> error=<text>`, where
+  the kind is `part_key_space` or `part_range_window`, and counts on the
+  `geometry_unsupported` line. Both count among the buckets that succeeded,
+  and neither makes the run exit nonzero: the same build refuses the bucket
+  again, so a nonzero exit would fail every rerun with nothing to fix.
 - With no `--shards` and no provisioning record, `compact-tenant` refuses and
   names the tenant. With both, the two must agree.
 
@@ -548,8 +559,11 @@ loop's in-memory memo then skips the bucket until the process restarts, and
 the next evaluation refuses it again. Each refusal logs a warning, `compaction refused a bucket:
 one series alone is over the reader bound of one part`, with the fields
 `series_id`, `quantity`, `count` and `bound`. `ravel-cli maintain
-compact-tenant` prints the bucket as `outcome=Failed` with the error text
-above and still runs the tenant's other buckets.
+compact-tenant` prints the bucket as `outcome=HeldReaderBound
+series_id=<series_id> quantity="<quantity>" count=<count> bound=<bound>`,
+counts it on the summary's `held_reader_bound` line and not as a failure, and
+still runs the tenant's other buckets. A held bucket does not make the run
+exit nonzero.
 
 - Log segment bytes also depend on the compaction zstd level.
 - When the memory target is derived, the RLOG stored-size cap is set to the

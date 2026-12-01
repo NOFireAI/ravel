@@ -111,9 +111,21 @@ async fn seed_l0_with(
     seq: u64,
     writer_id: Uuid,
 ) {
+    seed_l0_records(store, shard, hour, seq, writer_id, 4).await;
+}
+
+/// [`seed_l0_with`] holding `record_count` records instead of four.
+async fn seed_l0_records(
+    store: &dyn ObjectStoreBackend,
+    shard: u32,
+    hour: u32,
+    seq: u64,
+    writer_id: Uuid,
+    record_count: u32,
+) {
     let th = tenant_hash();
     let base_ns = i64::from(hour) * NS_PER_HOUR;
-    let records: Vec<LogRecord> = (0..4)
+    let records: Vec<LogRecord> = (0..record_count)
         .map(|i| {
             log_record(
                 u8::try_from(i % 2).unwrap(),
@@ -742,6 +754,7 @@ async fn explicit_memory_with_an_empty_store_still_reports_zero_counters() {
             claim_cancelled: 0,
             held_out_of_window: 0,
             geometry_unsupported: 0,
+            held_reader_bound: 0,
             parts_written: 0,
             part_put_retries: 0,
         },
@@ -866,6 +879,7 @@ async fn bucket_concurrency_one_is_todays_sequential_report() {
             claim_cancelled: 0,
             held_out_of_window: 0,
             geometry_unsupported: 0,
+            held_reader_bound: 0,
             parts_written: 2,
             part_put_retries: 0,
         },
@@ -1166,6 +1180,274 @@ async fn a_transient_part_put_failure_is_retried_and_reported() {
             .count(),
         1,
         "{clean_text}"
+    );
+}
+
+/// Records the part-index refused bucket holds between its two L0 objects: at
+/// a range quantum of one record, one past the part key's 10,000 indexes, so
+/// ravel-maintain's real build refuses it with `PartKeySpace`.
+const REFUSED_RECORDS: u32 = 10_001;
+
+/// Seed `(shard, hour)` with two L0 objects holding [`REFUSED_RECORDS`]
+/// records between them.
+async fn seed_refused_bucket(store: &dyn ObjectStoreBackend, shard: u32, hour: u32) {
+    let first = REFUSED_RECORDS / 2;
+    seed_l0_records(store, shard, hour, 1, det_writer_id(shard, hour, 1), first).await;
+    seed_l0_records(
+        store,
+        shard,
+        hour,
+        2,
+        det_writer_id(shard, hour, 2),
+        REFUSED_RECORDS - first,
+    )
+    .await;
+}
+
+/// Seed `(shard, hour)` with two four-record L0 objects.
+async fn seed_small_bucket(store: &dyn ObjectStoreBackend, shard: u32, hour: u32) {
+    for seq in 1..=2u64 {
+        seed_l0_with(store, shard, hour, seq, det_writer_id(shard, hour, seq)).await;
+    }
+}
+
+/// Shard 0's older hour is the refused bucket; shard 0's newer hour and shard
+/// 1's older hour are small buckets.
+async fn seed_refusal_tenant() -> MemoryStore {
+    let store = MemoryStore::new();
+    seed_refused_bucket(&store, 0, HOUR_OLD).await;
+    seed_small_bucket(&store, 0, HOUR_OLD + 1).await;
+    seed_small_bucket(&store, 1, HOUR_OLD).await;
+    store
+}
+
+/// Run compact-tenant over `store` at bucket concurrency 1 with every hour
+/// sealed and a range quantum of one record, and return the outcome beside
+/// the printed text.
+async fn refusal_walk_text(
+    store: Arc<dyn ObjectStoreBackend>,
+) -> (anyhow::Result<CompactTenantReport>, String) {
+    let mut out: Vec<u8> = Vec::new();
+    let result = compact_tenant_to(
+        &mut out,
+        store,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        Some(SHARDS),
+        None,
+        None,
+        false,
+        Some(0),
+        None,
+        None,
+        None,
+        1,
+        None,
+        None,
+        now_ns(),
+        &ClaimOptions::fresh(),
+        &ScratchOptions {
+            range_records: Some(1),
+            ..ScratchOptions::default()
+        },
+    )
+    .await;
+    (result, String::from_utf8(out).expect("output is utf-8"))
+}
+
+/// The printed value of the summary line `name: N`, asserting it is printed
+/// exactly once.
+fn summary_value(text: &str, name: &str) -> usize {
+    let prefix = format!("{name}: ");
+    let values: Vec<usize> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .map(|v| v.parse().expect("a numeric summary value"))
+        .collect();
+    assert_eq!(values.len(), 1, "{name} printed exactly once: {text}");
+    values[0]
+}
+
+/// The per-bucket counters of the summary, summed.
+fn bucket_counters_sum(text: &str) -> usize {
+    [
+        "compacted",
+        "already",
+        "rewrite_present",
+        "not_sealed",
+        "below_min",
+        "tombstoned",
+        "claim_skipped",
+        "claim_cancelled",
+        "held_out_of_window",
+        "geometry_unsupported",
+        "held_reader_bound",
+    ]
+    .iter()
+    .map(|name| summary_value(text, name))
+    .sum()
+}
+
+/// A bucket ravel-maintain's real RLOG build refuses for its part key space
+/// (10,001 records at a range quantum of one) is reported on its own
+/// `outcome=PartIndexRefused refusal=part_key_space` line and counted under
+/// `geometry_unsupported`, not as a failure: the walk returns `Ok`, the two
+/// small buckets compact, and `failed: 0` is printed. Every bucket line is
+/// accounted for by exactly one summary counter.
+#[tokio::test]
+async fn a_part_index_refusal_is_held_not_failed() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(seed_refusal_tenant().await);
+
+    let (result, text) = refusal_walk_text(store.clone()).await;
+    let report =
+        result.unwrap_or_else(|err| panic!("a held bucket is not a failure: {err}\n{text}"));
+    assert_eq!(report.compacted, 2, "{text}");
+    assert_eq!(report.geometry_unsupported, 1, "{text}");
+    assert_eq!(report.held_reader_bound, 0, "{text}");
+    assert_eq!(report.parts_written, 4, "{text}");
+
+    let refused_prefix =
+        format!("shard=0 hour={HOUR_OLD} outcome=PartIndexRefused refusal=part_key_space error=");
+    let refused: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with(&refused_prefix))
+        .collect();
+    assert_eq!(refused.len(), 1, "{text}");
+    assert!(
+        refused[0].contains("10001 records cut at a range quantum of 1"),
+        "{text}"
+    );
+    assert!(!text.contains("outcome=Failed"), "{text}");
+    assert_eq!(summary_value(&text, "failed"), 0, "{text}");
+    assert_eq!(summary_value(&text, "geometry_unsupported"), 1, "{text}");
+    assert_eq!(summary_value(&text, "held_reader_bound"), 0, "{text}");
+
+    let bucket_lines = text.lines().filter(|l| l.starts_with("shard=")).count();
+    assert_eq!(bucket_lines, 3, "{text}");
+    assert_eq!(
+        bucket_counters_sum(&text) + summary_value(&text, "failed"),
+        bucket_lines,
+        "{text}"
+    );
+
+    assert_eq!(
+        bucket_output(store.as_ref(), 0, HOUR_OLD).await,
+        (0, 0),
+        "the refused bucket published nothing"
+    );
+    for (shard, hour) in [(0, HOUR_OLD + 1), (1, HOUR_OLD)] {
+        assert_eq!(
+            bucket_output(store.as_ref(), shard, hour).await,
+            (1, 2),
+            "shard {shard} hour {hour} compacted, two parts at a range quantum of one"
+        );
+    }
+}
+
+/// A part-index refused bucket and a bucket whose part PUT fails every
+/// attempt, in one walk: the run exits through `BucketsFailed` with one
+/// failure, and the refused bucket counts as succeeded beside the compacted
+/// one.
+#[tokio::test]
+async fn a_held_and_a_failed_bucket_in_one_walk() {
+    let mem = seed_refusal_tenant().await;
+    let failing_path = format!("/{:04}/{}/", 1, keys::ingest_hour_string(HOUR_OLD));
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Put,
+            ScriptedFault::Permanent("injected compaction fault".into()),
+        )
+        .with_key_contains(failing_path),
+    );
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(FaultStore::new(mem, plan));
+
+    let (result, text) = refusal_walk_text(store.clone()).await;
+    let err = result.expect_err("the failed bucket makes the run exit non-zero");
+    match err.downcast_ref::<CompactTenantError>() {
+        Some(CompactTenantError::BucketsFailed {
+            failed,
+            succeeded,
+            details,
+        }) => {
+            assert_eq!(*failed, 1, "{text}");
+            assert_eq!(*succeeded, summary_value(&text, "compacted") + 1, "{text}");
+            assert_eq!(*succeeded, 2, "{text}");
+            assert!(
+                details.contains(&format!("shard 1 hour {HOUR_OLD}")),
+                "{details}"
+            );
+            assert!(
+                !details.contains(&format!("shard 0 hour {HOUR_OLD}")),
+                "{details}"
+            );
+        }
+        other => panic!("expected BucketsFailed, got {other:?}: {err}"),
+    }
+    assert_eq!(summary_value(&text, "compacted"), 1, "{text}");
+    assert_eq!(summary_value(&text, "geometry_unsupported"), 1, "{text}");
+    assert_eq!(summary_value(&text, "held_reader_bound"), 0, "{text}");
+    assert_eq!(summary_value(&text, "failed"), 1, "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with(&format!("shard=1 hour={HOUR_OLD} outcome=Failed ")))
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with(&format!(
+                "shard=0 hour={HOUR_OLD} outcome=PartIndexRefused refusal=part_key_space "
+            )))
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+/// A clean run's summary, exactly, in order: `held_reader_bound: 0` is printed
+/// once, between `geometry_unsupported` and `parts (wrote)`.
+#[tokio::test]
+async fn a_clean_run_prints_the_exact_summary() {
+    let (result, text) = compact_tenant_text(seed_tenant().await).await;
+    result.expect("a clean run");
+    let start = text
+        .lines()
+        .position(|l| l.starts_with("compacted: "))
+        .expect("the summary is printed");
+    let summary: Vec<String> = text
+        .lines()
+        .skip(start)
+        .map(|l| {
+            if l.starts_with("wall_time_ms: ") {
+                "wall_time_ms: _".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            "compacted: 2",
+            "already: 0",
+            "rewrite_present: 0",
+            "not_sealed: 2",
+            "below_min: 0",
+            "tombstoned: 0",
+            "claim_skipped: 0",
+            "claim_cancelled: 0",
+            "held_out_of_window: 0",
+            "geometry_unsupported: 0",
+            "held_reader_bound: 0",
+            "parts (wrote): 2",
+            "part_put_retries: 0",
+            "wall_time_ms: _",
+            "failed: 0",
+            "bucket_concurrency: 1",
+        ],
+        "{text}"
     );
 }
 
