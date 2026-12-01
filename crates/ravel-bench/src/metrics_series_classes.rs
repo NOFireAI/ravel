@@ -395,7 +395,9 @@ pub struct TodayLeaves {
 }
 
 /// Encodes today's three fields of `part` exactly as the fold's
-/// `series_index_entries` and `encode_series_index` do.
+/// `series_index_entries` and `encode_series_index` do when the fold read
+/// every entry: the leaves list no uncovered entry ordinals, where the fold
+/// lists the entries it could not read.
 pub fn today_fields(part: &PartSeries, classes: &Classes) -> Result<TodayLeaves, SeriesClassError> {
     let part_entry_count = part.objects.len() as u64;
     let mut pair_postings: BTreeMap<Key8, Vec<u64>> = BTreeMap::new();
@@ -1059,7 +1061,8 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
     let today_total =
         today.series_label.bytes + today.series_class.bytes + today.class_objects.bytes;
 
-    // The shards each series lives in, which a router derives from its id.
+    // The shards of each series' holders: one, since shard_for maps a series
+    // to one shard, as a router would derive it from the id.
     let series_shards: Vec<BTreeSet<u32>> = part
         .series
         .values()
@@ -1737,9 +1740,19 @@ pub struct SyntheticSummary {
 pub struct ObjectsInput {
     pub listed: u64,
     pub l0_loaded: u64,
-    /// Listed objects skipped because they are not L0 (an L1 object has no
-    /// writer order).
+    /// Listed L1 objects, skipped: an L1 object has no writer order. A level
+    /// other than L0 or L1 is refused.
     pub skipped_not_l0: u64,
+}
+
+impl SeriesClassRun {
+    /// Whether this is a synthetic run whose analysis does not match the
+    /// fold's own figures.
+    pub fn disagrees_with_fold(&self) -> bool {
+        self.synthetic
+            .as_ref()
+            .is_some_and(|summary| !summary.analysis_matches_fold)
+    }
 }
 
 /// The JSON document the bin writes.
@@ -1806,9 +1819,13 @@ pub fn load_listed_objects(
             key: key.clone(),
             detail,
         };
-        if listed_object.level != "L0" {
-            skipped_not_l0 += 1;
-            continue;
+        match listed_object.level.as_str() {
+            "L0" => {}
+            "L1" => {
+                skipped_not_l0 += 1;
+                continue;
+            }
+            other => return Err(fail(format!("unknown level `{other}`"))),
         }
         let parsed = parse_data_key(key).map_err(|e| fail(e.to_string()))?;
         let bytes = read(key).map_err(fail)?;
@@ -1861,7 +1878,10 @@ pub const TIMING_NOTE: &str = "synthetic: the ordinal-gap histogram and its entr
 pub const OBJECTS_ORDER_NOTE: &str = "objects mode: the ingest hour of a downloaded object is \
      unknown, so the part order is (shard, writer id, epoch, seq) with the hour taken as 0; the \
      fold orders by hour first, so ordinals (and the gap histogram, the class_objects and \
-     candidate bytes) can differ from the fold's where the part spans several hours";
+     candidate bytes) can differ from the fold's where the part spans several hours; listed L1 \
+     objects are skipped (objects_input.skipped_not_l0), so ordinals run over the L0 objects \
+     only, and where the part holds L1 entries the ordinal-derived figures can differ from the \
+     fold's, which numbers L1 and L0 entries together";
 
 /// The note a synthetic report carries on its part order.
 pub const SYNTHETIC_ORDER_NOTE: &str = "synthetic mode: the part order is (ingest hour, shard, \
