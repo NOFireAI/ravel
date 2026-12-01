@@ -119,7 +119,7 @@ already folded:
 
 So an hour outside the window, in a deployment whose maintain process runs
 no scheduled fold, is re-listed only by the frontier band or a rebuild.
-That case is issue #1920, open; its text was not available for this draft.
+That case is issue #1920, open; its text was not available for this revision.
 
 ### Three facts the draft stated wrongly
 
@@ -472,7 +472,7 @@ The three postures on one axis, with defaults:
 |---|---|---|
 | No retention on catalog keys | replaced HEAD versions, stale `.csnap`, `.cstat`, `.kidx` | the catalog sweep plus `E_v`; `E_v` after replacement for a HEAD version |
 | Retention on HEAD only | each HEAD version's inner slice bounds; the rest as above | `R` for the bounds, or `E_v` after replacement if later |
-| Retention on the whole family | every carrier in the inventory | `R`, or the unlocked bound if later |
+| Retention on the whole family | every catalog carrier in the inventory | `R`, or the unlocked bound if later |
 
 Who is affected: only a part whose key-index field has more than one
 slice. That is every spans tenant with a large part (`trace_id` is always
@@ -698,9 +698,11 @@ one bound for every carrier as a function of `.done`, instead of one
 function of `T_f` for catalog objects that no record observes, and HEAD
 has its own row with the `R` rule. The current HEAD loses a part's bounds
 when a fold re-encodes that part; after the refold the re-encoded part's
-bounds are keys of its kept rows, so no bound in the new HEAD is an erased
-row's key unless a kept row holds the same key (derived from the cut
-sites in decision (g), not run). No new sweep is needed:
+bounds are computed from the keys of its kept rows alone (an inner
+`key8_lo` is a kept key, and the `key8_hi` below it is that key less
+one), so no bound in the new HEAD is derived from an erased row's key
+(derived from the cut sites in decision (g), not run). No new sweep is
+needed:
 the existing catalog sweep already lists `snap/` and `idx/` and deletes
 what HEAD does not name (near 4134 to 4200).
 
@@ -863,7 +865,7 @@ considered, option 9).
    pass would
    be a second folder of the same pair; whether two concurrent folds of one
    pair always converge through the HEAD CAS without a failed or wasted
-   cycle was not established for this draft. Worth revisiting if the
+   cycle was not established for this revision. Worth revisiting if the
    no-fold maintain deployment proves common.
 4. **`.done` waits for the stale objects to be swept.** Under this answer
    `.done` also waits for the catalog sweep, which deletes an unnamed
@@ -1215,8 +1217,8 @@ a producer writes, decided or not.
 - Older writer rewriting without it: during a rolling upgrade an older
   compactor writes field 8 on the parts it outputs, which changes no answer
   and puts the figure back on those parts until they are recompacted.
-  A fold copies stamps verbatim and carries sealed parts by reference
-  (`existing_by_blake3`, `crates/ravel-catalog/src/fold.rs` near 5712), so a
+  A fold copies each valid stamp entry unchanged and carries sealed parts
+  by reference (`existing_by_blake3`, `crates/ravel-catalog/src/fold.rs` near 5712), so a
   stamp already written keeps field 8 in `.csnap` until the part is
   re-encoded or rebuilt; the change is not retroactive, as ADR-4628 decision
   8 says for an older fold. Upgrade order: maintain processes before ingest.
