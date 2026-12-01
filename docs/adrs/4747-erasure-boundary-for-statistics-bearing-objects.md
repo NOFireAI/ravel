@@ -1131,7 +1131,8 @@ and stays open.
 
    What depends on them: whether the stamp opt-out can be dropped (ADR-4628
    question 6b); whether a fold-side `.cstat` switch earns an issue
-   (decision (d)); how urgent the slice cut and the HEAD `R` advice are
+   (decision (d)); whether any posture is called unsupported (owner
+   question 2); how urgent the slice cut and the HEAD `R` advice are
    (decisions (f) and (g)); whether versions are already locked that
    nothing can remove before `R`; and, from fact 4, whether the no-route
    case of decision (a) is live anywhere. Nothing else in this ADR depends
