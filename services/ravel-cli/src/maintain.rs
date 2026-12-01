@@ -1044,6 +1044,9 @@ pub struct CompactTenantReport {
     /// L1 parts written across every compacted bucket (would-be writes under
     /// `--dry-run`).
     pub parts_written: usize,
+    /// Part PUT retry attempts summed over every bucket of the walk, failed
+    /// ones included: one per retry attempt, not one per part.
+    pub part_put_retries: u64,
 }
 
 /// Resolve how many shards `compact-tenant` walks for one (tenant, signal).
@@ -1442,7 +1445,7 @@ pub async fn compact_tenant_to(
         sig,
         &work,
         bucket_concurrency,
-        |shard, hour, outcome| {
+        |shard, hour, outcome, part_put_retries| {
             emit_bucket_outcome(
                 out,
                 &mut report,
@@ -1451,6 +1454,7 @@ pub async fn compact_tenant_to(
                 shard,
                 hour,
                 outcome,
+                part_put_retries,
             )
         },
     )
@@ -1468,6 +1472,7 @@ pub async fn compact_tenant_to(
     writeln!(out, "held_out_of_window: {}", report.held_out_of_window)?;
     writeln!(out, "geometry_unsupported: {}", report.geometry_unsupported)?;
     writeln!(out, "parts ({verb}): {}", report.parts_written)?;
+    writeln!(out, "part_put_retries: {}", report.part_put_retries)?;
     writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
     // Buckets that reported any non-error outcome (compacted, already,
     // rewrite-present, not-sealed, below-min, tombstoned, claim-skipped,
@@ -1527,13 +1532,16 @@ pub async fn compact_tenant_to(
 /// with no second division: the budget already is this bucket's share. Its
 /// [`CompactorConfig::unit_concurrency`] is `concurrency` (clamped to one), so
 /// a two-level merge's level-1 workers take the usable cores over the buckets
-/// running at once (ADR-3853 core share amendment). A `base` carrying a
-/// [`RequestLedger`] gives each bucket a fresh one, for the same reason as the
-/// tracker. Every other config field is `base`, copied verbatim.
+/// running at once (ADR-3853 core share amendment). Every bucket gets a fresh
+/// [`RequestLedger`], for the same reason as the tracker and whether or not
+/// `base` carries one: the walk reads the bucket's part PUT retries from it for
+/// the bucket line and the summary, and with a ledger installed
+/// `ravel_maintain` also logs each bucket's per-phase request line. Every other
+/// config field is `base`, copied verbatim.
 pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
     let mut config = base.clone();
     config.merge_memory_tracker = Some(MergeMemoryTracker::new());
-    config.request_ledger = base.request_ledger.as_ref().map(|_| RequestLedger::new());
+    config.request_ledger = Some(RequestLedger::new());
     if base.merge_cursor_budget_bytes == ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES {
         config.merge_cursor_budget_bytes =
             base.merge_cursor_budget_bytes / (concurrency.max(1) as u64);
@@ -1563,7 +1571,10 @@ pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usiz
 /// `outcome=Failed error=...` line carrying its typed error (which the aggregate
 /// [`CompactTenantError::BucketsFailed`] names too), so a
 /// `MergeCursorBudgetExceeded` (or any typed failure) is attributable to the
-/// bucket it hit, not only to the summary.
+/// bucket it hit, not only to the summary. `part_put_retries` is the bucket's
+/// part PUT retry count: summed into `report` for every bucket, and the last
+/// field of a `Compacted` or `Failed` line.
+#[allow(clippy::too_many_arguments)]
 fn emit_bucket_outcome(
     out: &mut dyn Write,
     report: &mut CompactTenantReport,
@@ -1572,7 +1583,9 @@ fn emit_bucket_outcome(
     shard: u32,
     hour: u32,
     outcome: BucketResult,
+    part_put_retries: u64,
 ) -> anyhow::Result<()> {
+    report.part_put_retries += part_put_retries;
     let (outcome, two_level) = match outcome {
         Ok((outcome, two_level)) => (Ok(outcome), two_level),
         Err(err) => (Err(err), None),
@@ -1699,12 +1712,17 @@ fn emit_bucket_outcome(
             let two_level = two_level.map_or_else(String::new, |figures| format!(" {figures}"));
             writeln!(
                 out,
-                "shard={shard} hour={hour} outcome=Compacted parts={parts} publish={publish}{two_level}"
+                "shard={shard} hour={hour} outcome=Compacted parts={parts} publish={publish}\
+                 {two_level} part_put_retries={part_put_retries}"
             )?;
         }
         Err(err) => {
             *failed += 1;
-            writeln!(out, "shard={shard} hour={hour} outcome=Failed error={err}")?;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=Failed error={err} \
+                 part_put_retries={part_put_retries}"
+            )?;
             failure_details.push(format!("shard {shard} hour {hour}: {err}"));
         }
     }
@@ -1724,7 +1742,9 @@ type BucketTask = (usize, u32, u32, BucketResult);
 
 /// Compact every bucket in `work` (already in deterministic walk order) with up
 /// to `concurrency` buckets in flight at once, invoking `on_ready` for each
-/// bucket in walk order as soon as its contiguous prefix has completed. A
+/// bucket, with its part PUT retry count read from that bucket's own
+/// [`RequestLedger`], in walk order as soon as its contiguous prefix has
+/// completed. A
 /// bucket that finishes out of order is buffered until every earlier bucket has
 /// also finished, so `on_ready` always sees shard-then-hour order regardless of
 /// completion order (contiguous-prefix streaming), while a slow bucket does not
@@ -1756,7 +1776,7 @@ async fn run_bucket_walk<F>(
     mut on_ready: F,
 ) -> anyhow::Result<()>
 where
-    F: FnMut(u32, u32, BucketResult) -> anyhow::Result<()>,
+    F: FnMut(u32, u32, BucketResult, u64) -> anyhow::Result<()>,
 {
     // `concurrency >= 1` is guaranteed by the caller's ZeroBucketConcurrency
     // check.
@@ -1765,29 +1785,35 @@ where
     // index, is lost) can still be mapped back to its (shard, hour) slot.
     let mut id_to_idx: HashMap<tokio::task::Id, usize> = HashMap::new();
     let mut next = 0usize;
+    // Each bucket's ledger, kept here so a bucket whose task panicked still
+    // reports the retries it made.
+    let mut ledgers: Vec<Option<RequestLedger>> = (0..work.len()).map(|_| None).collect();
 
-    let spawn_one = |set: &mut JoinSet<BucketTask>, idx: usize| -> tokio::task::Id {
-        let (shard, hour) = work[idx];
-        let store = Arc::clone(store);
-        let config = per_bucket_config(base, concurrency);
-        let handle = set.spawn(async move {
-            // The walk's frozen clock decides sealing; the claim participant
-            // on `config` reads its own clock, live for the binary (see
-            // `install_claims` and `ClaimOptions::clock`).
-            let clock = FixedClock::new(now_ns);
-            let bucket = Bucket::new(tenant_hash, signal, shard, hour);
-            let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
-                .await
-                .map(|outcome| (outcome, two_level_figures(&config)))
-                .map_err(|err| err.to_string());
-            (idx, shard, hour, result)
-        });
-        handle.id()
-    };
+    let spawn_one =
+        |set: &mut JoinSet<BucketTask>, idx: usize| -> (tokio::task::Id, Option<RequestLedger>) {
+            let (shard, hour) = work[idx];
+            let store = Arc::clone(store);
+            let config = per_bucket_config(base, concurrency);
+            let ledger = config.request_ledger.clone();
+            let handle = set.spawn(async move {
+                // The walk's frozen clock decides sealing; the claim participant
+                // on `config` reads its own clock, live for the binary (see
+                // `install_claims` and `ClaimOptions::clock`).
+                let clock = FixedClock::new(now_ns);
+                let bucket = Bucket::new(tenant_hash, signal, shard, hour);
+                let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
+                    .await
+                    .map(|outcome| (outcome, two_level_figures(&config)))
+                    .map_err(|err| err.to_string());
+                (idx, shard, hour, result)
+            });
+            (handle.id(), ledger)
+        };
 
     while next < work.len() && next < concurrency {
-        let id = spawn_one(&mut set, next);
+        let (id, ledger) = spawn_one(&mut set, next);
         id_to_idx.insert(id, next);
+        ledgers[next] = ledger;
         next += 1;
     }
 
@@ -1820,7 +1846,10 @@ where
         while emit_next < ready.len() {
             match ready[emit_next].take() {
                 Some((shard, hour, result)) => {
-                    on_ready(shard, hour, result)?;
+                    let retries = ledgers[emit_next]
+                        .take()
+                        .map_or(0, |ledger| ledger.report().part_put_retries);
+                    on_ready(shard, hour, result, retries)?;
                     emit_next += 1;
                 }
                 None => break,
@@ -1828,8 +1857,9 @@ where
         }
 
         if next < work.len() {
-            let id = spawn_one(&mut set, next);
+            let (id, ledger) = spawn_one(&mut set, next);
             id_to_idx.insert(id, next);
+            ledgers[next] = ledger;
             next += 1;
         }
     }

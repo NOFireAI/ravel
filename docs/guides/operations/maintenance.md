@@ -350,7 +350,22 @@ records, which only the Maintain policy grants (see
 - It streams one line per bucket as each completes. Then it prints a summary:
   the compacted, already-compacted, not-sealed, below-minimum, tombstoned,
   claim-skipped, claim-cancelled and held-out-of-window counts, segments
-  written, wall time, the failure count and the concurrency it used.
+  written, part PUT retries, wall time, the failure count and the concurrency
+  it used.
+- An L1 segment PUT that fails with a retryable store error, such as a
+  connection the store reset, is retried in place: at most three attempts per
+  segment, 100 ms and then 400 ms apart, before the bucket fails. Each
+  `outcome=Compacted` and `outcome=Failed` line ends with
+  `part_put_retries=<n>`, the bucket's retry attempts (one per retry, not one
+  per segment), and the summary prints their sum over every bucket as
+  `part_put_retries: <n>` after the segments line. Each retry also logs a
+  `part PUT failed retryably; retrying` warning with the key and the error,
+  and each bucket's per-phase request line (`part_put_requests` and the rest)
+  carries the same `part_put_retries`. A nonzero count on a clean run means the
+  store or the network failed transiently and the retry absorbed it. A bucket
+  whose segment PUT still fails after a retry fails with `part PUT of <key>
+  failed after <n> attempts: <error>`, and a rerun reuses the segments it
+  already wrote.
 - A bucket whose compaction errors does not abort its siblings. The walk
   completes and prints each failed bucket's own outcome line. Then it exits
   nonzero with an aggregate that names how many failed and how many succeeded.

@@ -211,6 +211,16 @@ impl std::fmt::Display for TwoLevelCheck {
 pub enum MaintainError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// A compaction part PUT that was retried and still failed
+    /// ([`crate::build::put_part_with_ledger`]): the retries ran out, or a
+    /// retry attempt failed with a non-retryable error. `attempts` counts every
+    /// attempt made, the first included; `source` is the last attempt's error.
+    #[error("part PUT of {key} failed after {attempts} attempts: {source}")]
+    PartPutFailed {
+        key: String,
+        attempts: u32,
+        source: StoreError,
+    },
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]

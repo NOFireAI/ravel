@@ -110,7 +110,7 @@ use crate::compat_policy::CompatRun;
 use crate::config::{CompactorConfig, MergeCharges};
 use crate::error::{MaintainError, Result};
 use crate::read::{InputCatalog, InputRecord, RunPlan, SeriesPlan};
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_put};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_part_put_retry, note_put};
 
 /// Maximum concurrent page GETs in flight across a whole `build_parts` call.
 /// A single global cap (one shared [`Semaphore`]) driving
@@ -556,14 +556,7 @@ async fn close_part(
     )
     .await?;
     note_encoded_part(charges, &part);
-    put_and_release_part(
-        store,
-        &mut part,
-        config.dry_run,
-        config.request_ledger.as_ref(),
-        config.compat_run.as_ref(),
-    )
-    .await?;
+    put_and_release_part(store, &mut part, config).await?;
     charges.set_writer(0);
     // Cancellation checkpoint 4: a part boundary, after the PUT returned.
     crate::claim_guard::checkpoint(config, store, crate::claim_guard::Checkpoint::PartBoundary)
@@ -1030,6 +1023,9 @@ fn part_reader_limits() -> ReaderLimits {
 
 #[cfg(test)]
 mod reader_bound_tests;
+
+#[cfg(test)]
+mod part_put_retry_tests;
 
 /// The estimated stored size of the in-progress part, the figure compared
 /// against [`CompactorConfig::max_l1_part_bytes`].
@@ -1549,16 +1545,24 @@ async fn flush_part(
 /// `AlreadyExists` for all of them and retaining those would recreate the
 /// whole-output memory term this decision removes, in exactly the recovery
 /// case. Under `dry_run` nothing is ever PUT, so the bytes are released
-/// immediately.
+/// immediately. A retried PUT passes the part-boundary claim checkpoint
+/// between attempts, as `close_part` does after it.
 async fn put_and_release_part(
     store: &dyn ObjectStoreBackend,
     part: &mut BuiltPart,
-    dry_run: bool,
-    ledger: Option<&RequestLedger>,
-    compat: Option<&CompatRun>,
+    config: &CompactorConfig,
 ) -> Result<()> {
-    if !dry_run {
-        match put_part_with_ledger(store, part, ledger, compat).await? {
+    if !config.dry_run {
+        let retry = PartPutRetry::default().with_claim_checkpoint(config);
+        match put_part_with_ledger(
+            store,
+            part,
+            config.request_ledger.as_ref(),
+            config.compat_run.as_ref(),
+            retry,
+        )
+        .await?
+        {
             PartPut::Created => {}
             PartPut::AlreadyExisted => part.put_already_existed = true,
         }
@@ -1567,11 +1571,65 @@ async fn put_and_release_part(
     Ok(())
 }
 
+/// Waits, in milliseconds, before part PUT retry attempts 2 and 3. No jitter:
+/// this path has no seeded random source to draw one from.
+///
+/// One retry clears the observed failure: a `CreateIfAbsent` PUT sent on a
+/// pooled keep-alive connection the server has reset fails with a transport
+/// error, which `object_store` does not retry for a non-idempotent PUT, and the
+/// next request opens a new connection. The second retry covers a second stale
+/// pooled connection when buckets run concurrently. The waits are short
+/// because overload answers (5xx, 429) are already retried inside the S3
+/// adapter, for up to its 180 s `retry_timeout`, before they surface here.
+pub const PART_PUT_RETRY_BACKOFF_MS: [u64; 2] = [100, 400];
+
+/// Attempts per part PUT: the first plus one retry per
+/// [`PART_PUT_RETRY_BACKOFF_MS`] entry, derived from its length so the two
+/// cannot drift apart. Only an error [`ravel_object_store::StoreError::is_retryable`]
+/// accepts is retried.
+pub const PART_PUT_MAX_ATTEMPTS: u32 = PART_PUT_RETRY_BACKOFF_MS.len() as u32 + 1;
+
+/// A hook a part PUT consults before each retry attempt: `Some(error)` ends the
+/// PUT with that error instead of starting the attempt.
+pub type PartPutStop<'a> = &'a (dyn Fn() -> Option<MaintainError> + Send + Sync);
+
+/// What a part PUT consults between its attempts ([`put_part_with_ledger`]),
+/// after the wait. The default consults nothing.
+#[derive(Clone, Copy, Default)]
+pub struct PartPutRetry<'a> {
+    claim: Option<&'a CompactorConfig>,
+    stop: Option<PartPutStop<'a>>,
+}
+
+impl<'a> PartPutRetry<'a> {
+    /// Pass `config`'s claim checkpoint at
+    /// [`crate::claim_guard::Checkpoint::PartBoundary`] before each retry
+    /// attempt, so a claim lost during the wait ends the PUT with
+    /// [`MaintainError::ClaimLost`] and the run abandons as it does at any
+    /// other checkpoint. For a site whose PUT is already followed by that
+    /// checkpoint, or whose `ClaimLost` still unwinds to an abandoned run.
+    pub fn with_claim_checkpoint(self, config: &'a CompactorConfig) -> Self {
+        PartPutRetry {
+            claim: Some(config),
+            ..self
+        }
+    }
+
+    /// Consult `stop` before each retry attempt, after the claim checkpoint.
+    pub fn with_stop(self, stop: PartPutStop<'a>) -> Self {
+        PartPutRetry {
+            stop: Some(stop),
+            ..self
+        }
+    }
+}
+
 /// PUT one part `CreateIfAbsent`; `AlreadyExists` is idempotent success (the
 /// key embeds the content hash, so the stored bytes are identical by
 /// construction). Returns [`PartPut`] naming which of the two happened, so the
 /// bounded compaction path can flag an `AlreadyExists` part for post-publish
-/// verification (ADR-0979 decision 3).
+/// verification (ADR-0979 decision 3). A retryable failure is retried as
+/// [`put_part_with_ledger`] describes.
 ///
 /// The part's bytes must still be present: this is only ever called at PUT
 /// time, before any release, so a `None` here is an internal invariant breach
@@ -1584,21 +1642,93 @@ pub async fn put_part(
     store: &dyn ObjectStoreBackend,
     part: &BuiltPart,
     compat: Option<&CompatRun>,
+    retry: PartPutRetry<'_>,
 ) -> Result<PartPut> {
-    put_part_with_ledger(store, part, None, compat).await
+    put_part_with_ledger(store, part, None, compat, retry).await
 }
 
-/// [`put_part`], counting the PUT attempt into `ledger`'s
+/// [`put_part`], counting each PUT attempt into `ledger`'s
 /// [`RequestPhase::PartPut`] with the encoded object bytes it offered (ADR-0996
 /// task 996-8). Recorded before the outcome is inspected, so a converging
 /// rerun's `AlreadyExists` still counts as the attempt it was: the request was
 /// issued and the body was sent either way.
+///
+/// A PUT that fails with a retryable store error is retried, up to
+/// [`PART_PUT_MAX_ATTEMPTS`] attempts in all, after the waits in
+/// [`PART_PUT_RETRY_BACKOFF_MS`]. That is safe for a part because its key
+/// commits to its bytes: an attempt whose outcome was unknown either landed
+/// those bytes or wrote nothing. So `AlreadyExists` on a retry is the earlier
+/// attempt having landed, and returns [`PartPut::AlreadyExisted`] exactly as on
+/// a first attempt: a retry cannot tell its own object from an abandoned run's,
+/// and the caller HEAD-verifies such a part after the record PUT. Between
+/// attempts `retry`'s checkpoint and stop hook run, and each retry attempt is
+/// counted into `ledger`'s part-PUT retries.
+///
+/// A non-retryable error on the first attempt is [`MaintainError::Store`]. Any
+/// failure after a retry is [`MaintainError::PartPutFailed`], naming the key and
+/// the attempts made.
 pub async fn put_part_with_ledger(
     store: &dyn ObjectStoreBackend,
     part: &BuiltPart,
     ledger: Option<&RequestLedger>,
     compat: Option<&CompatRun>,
+    retry: PartPutRetry<'_>,
 ) -> Result<PartPut> {
+    let mut attempt: u32 = 1;
+    loop {
+        let error = match put_part_once(store, part, ledger, compat).await? {
+            Ok(put) => return Ok(put),
+            Err(error) => error,
+        };
+        let wait_ms = usize::try_from(attempt - 1)
+            .ok()
+            .and_then(|i| PART_PUT_RETRY_BACKOFF_MS.get(i))
+            .copied()
+            .filter(|_| error.is_retryable());
+        let Some(wait_ms) = wait_ms else {
+            return Err(if attempt == 1 {
+                MaintainError::Store(error)
+            } else {
+                MaintainError::PartPutFailed {
+                    key: part.key.clone(),
+                    attempts: attempt,
+                    source: error,
+                }
+            });
+        };
+        tracing::warn!(
+            key = %part.key,
+            attempt,
+            wait_ms,
+            error = %error,
+            "part PUT failed retryably; retrying"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        if let Some(config) = retry.claim {
+            crate::claim_guard::checkpoint(
+                config,
+                store,
+                crate::claim_guard::Checkpoint::PartBoundary,
+            )
+            .await?;
+        }
+        if let Some(stopped) = retry.stop.and_then(|stop| stop()) {
+            return Err(stopped);
+        }
+        note_part_put_retry(ledger);
+        attempt += 1;
+    }
+}
+
+/// One `CreateIfAbsent` attempt of [`put_part_with_ledger`]. The outer error is
+/// a refusal before the PUT (released bytes, a compat refusal); the inner one
+/// is the store's answer to the PUT.
+async fn put_part_once(
+    store: &dyn ObjectStoreBackend,
+    part: &BuiltPart,
+    ledger: Option<&RequestLedger>,
+    compat: Option<&CompatRun>,
+) -> Result<std::result::Result<PartPut, ravel_object_store::StoreError>> {
     use ravel_object_store::{PutOptions, StoreError, UploadChecksum};
     let bytes = part.bytes.as_ref().ok_or_else(|| {
         MaintainError::Invariant(format!(
@@ -1616,9 +1746,9 @@ pub async fn put_part_with_ledger(
         )
         .await;
     note_put(ledger, RequestPhase::PartPut, bytes.len() as u64);
-    match result {
+    Ok(match result {
         Ok(_) => Ok(PartPut::Created),
         Err(StoreError::AlreadyExists) => Ok(PartPut::AlreadyExisted),
-        Err(e) => Err(MaintainError::Store(e)),
-    }
+        Err(e) => Err(e),
+    })
 }

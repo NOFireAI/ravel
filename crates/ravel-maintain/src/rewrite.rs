@@ -85,7 +85,7 @@ use ravel_types::declared_stats::DeclaredStatType;
 use ravel_types::{Sample, Signal};
 
 use crate::bucket::Bucket;
-use crate::build::{BuiltPart, PartPut, put_part_with_ledger};
+use crate::build::{BuiltPart, PartPut, PartPutRetry, put_part_with_ledger};
 use crate::claim_guard::{BucketClaim, Checkpoint, ClaimSkipReason, claim_bucket};
 use crate::clock::Clock;
 use crate::codec::{RsegCodec, SegmentCodec};
@@ -217,7 +217,8 @@ pub async fn rewrite_and_publish<C: SegmentCodec>(
 /// the S3 adapter's, ADR-0996 decision 3). Received and sent bytes are
 /// different kinds and are never summed with each other or with the
 /// decoded-heap peaks. Only fires when a ledger is installed, which
-/// `ravel-cli maintain` does when `--scratch-dir` is set.
+/// `ravel-cli maintain compact-tenant` does for every bucket and
+/// `compact-bucket` does when `--scratch-dir` is set.
 pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok: bool) {
     if let Some(l) = config.request_ledger.as_ref() {
         let r = l.report();
@@ -235,6 +236,7 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
             block_read_wire_bytes_received = r.block_read.wire_bytes_received,
             part_put_requests = r.part_put.requests,
             part_put_wire_bytes_sent = r.part_put.wire_bytes_sent,
+            part_put_retries = r.part_put_retries,
             publish_requests = r.publish.requests,
             publish_wire_bytes_received = r.publish.wire_bytes_received,
             publish_wire_bytes_sent = r.publish.wire_bytes_sent,
@@ -1777,8 +1779,10 @@ async fn reencode_rseg_parts(
             predecessor.level,
             input_set_hash,
         )?;
+        let retry = PartPutRetry::default().with_claim_checkpoint(config);
         if !config.dry_run
-            && put_part_with_ledger(store, &new_part, ledger, config.compat_run.as_ref()).await?
+            && put_part_with_ledger(store, &new_part, ledger, config.compat_run.as_ref(), retry)
+                .await?
                 == PartPut::AlreadyExisted
         {
             new_part.put_already_existed = true;

@@ -145,7 +145,7 @@ use ravel_rspan::{
 };
 
 use crate::bucket::Bucket;
-use crate::build::{BuiltPart, put_part_with_ledger};
+use crate::build::{BuiltPart, PartPutRetry, put_part_with_ledger};
 use crate::codec::SegmentCodec;
 use crate::config::{CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, Result};
@@ -793,7 +793,7 @@ impl PartBuilder {
         finalize_part(
             store,
             bucket,
-            &config.read_gate,
+            config,
             self.estimate,
             writer,
             input_set_hash,
@@ -979,7 +979,7 @@ impl<'a> BlockCursor<'a> {
 pub(crate) async fn finalize_part(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
-    read_gate: &MaintainReadGate,
+    config: &CompactorConfig,
     estimated_bytes: u64,
     writer: RspanWriter,
     input_set_hash: &[u8; 32],
@@ -994,7 +994,8 @@ pub(crate) async fn finalize_part(
     // footer's trace_id bounds are the part's inclusive id range; because
     // traces are merged in sorted order and a trace never straddles a part,
     // adjacent parts' ranges are disjoint and ascending.
-    let (object, ftr, content_hash) = read_gate
+    let (object, ftr, content_hash) = config
+        .read_gate
         .run(ReadSite::Compaction, estimated_bytes, move || {
             let object = writer.finish_compacted(1, input_set_hash_vec, part_index)?;
             let object = bytes::Bytes::from(object);
@@ -1053,7 +1054,8 @@ pub(crate) async fn finalize_part(
         put_already_existed: false,
     };
     if !dry_run {
-        put_part_with_ledger(store, &built, ledger, compat).await?;
+        let retry = PartPutRetry::default().with_claim_checkpoint(config);
+        put_part_with_ledger(store, &built, ledger, compat, retry).await?;
     }
     Ok(built)
 }

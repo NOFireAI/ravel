@@ -2155,7 +2155,8 @@ pub async fn publish_rewrite_record(
     // not exist. `put_part` is idempotent (`AlreadyExists` is success), so
     // re-running this on a retry is safe.
     for part in &build.parts {
-        crate::build::put_part(store, part, config.compat_run.as_ref()).await?;
+        let retry = crate::build::PartPutRetry::default().with_claim_checkpoint(config);
+        crate::build::put_part(store, part, config.compat_run.as_ref(), retry).await?;
     }
 
     crate::compat_policy::before_put(config.compat_run.as_ref(), store).await?;
@@ -2179,7 +2180,7 @@ pub async fn publish_rewrite_record(
                 &record_key,
                 &input_set_hash,
                 &build.parts,
-                config.compat_run.as_ref(),
+                config,
             )
             .await
         }
@@ -2200,7 +2201,7 @@ async fn resolve_already_exists_rewrite(
     record_key: &str,
     our_hash: &[u8; 32],
     our_parts: &[BuiltPart],
-    compat: Option<&crate::compat_policy::CompatRun>,
+    config: &CompactorConfig,
 ) -> Result<PublishOutcome> {
     let winner = get_rewrite_record(store, record_key).await?;
 
@@ -2219,7 +2220,8 @@ async fn resolve_already_exists_rewrite(
             Ok(_) => {}
             Err(StoreError::NotFound) => {
                 if let Some(ours) = our_parts.iter().find(|p| p.key == part_key) {
-                    crate::build::put_part(store, ours, compat).await?;
+                    let retry = crate::build::PartPutRetry::default().with_claim_checkpoint(config);
+                    crate::build::put_part(store, ours, config.compat_run.as_ref(), retry).await?;
                     repaired += 1;
                 } else {
                     tracing::warn!(
