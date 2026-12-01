@@ -112,7 +112,9 @@ concrete failure rows:
   documented requirement (§7). (No longer true of every catalog object:
   `.cstat` and `.kidx` hold attribute values; see the kidx subject-values
   amendment below. A snapshot entry's declared-column stamp holds numeric
-  values; see the declared-column stamp amendment below.)
+  values; see the declared-column stamp amendment below. HEAD holds a copy
+  of each `.kidx` slice bound, and an inner bound is an indexed `key8`; see
+  the HEAD slice-bound amendment below.)
 
 ## Decision
 
@@ -509,7 +511,8 @@ identities, hashes, counts, and metric names -- never label/attribute values
 below, since `.kidx` leaves and `.cstat` objects do hold attribute values
 and are cleared by the fold and the catalog sweep instead; narrowed again
 by the declared-column stamp amendment below, since a `SnapshotEntry`'s
-stamp holds numeric values). ADR-0028
+stamp holds numeric values; narrowed again by the HEAD slice-bound
+amendment below, since HEAD copies each `.kidx` leaf's slice bounds). ADR-0028
 analytics is a pure query-time stage
 (`ravel-analytics` has no clock/IO/object-store/catalog) that runs *after*
 the query-time exclusion filter and persists nothing durable, so a derived
@@ -626,7 +629,9 @@ Stated explicitly, per ADR-0055's own consequence:
   (Context; §7 requirement; `catalog/*/idx/` `.cstat` and `.kidx` objects
   are the exception, see the kidx subject-values amendment below, and so
   are `.csnap` snapshot parts through their numeric stamps, see the
-  declared-column stamp amendment below), so the
+  declared-column stamp amendment below, and so is `catalog/*/HEAD` itself
+  through its copy of the `.kidx` slice bounds, see the HEAD slice-bound
+  amendment below), so the
   WORM boundary and subject erasure are
   disjoint by construction — except the audit keyspace, which ADR-0062
   fixes (Consequences).
