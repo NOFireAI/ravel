@@ -205,6 +205,25 @@ pub struct SnapshotReachability {
     parts: HashMap<String, Option<Arc<DecodedPart>>>,
     markers: MarkerCache,
     read_gate: MaintainReadGate,
+    /// The first-sight stamp of this cache's HEAD read (ADR-4747): drawn from
+    /// the caller's [`crate::erasure_rewrite::ErasureFirstSights`] just before
+    /// the HEAD GET, and set only by
+    /// [`crate::erasure_rewrite::judge_erasure_completion`]. A cache whose HEAD
+    /// was loaded anywhere else stays `None`, and its read is then neither a
+    /// first sight nor a completing read.
+    pub(crate) head_stamp: Option<u64>,
+}
+
+/// One HEAD read as the erasure completion check's first-sight condition sees
+/// it (ADR-4747).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeadRead {
+    /// HEAD answered NotFound.
+    Absent,
+    /// HEAD is present but undecodable, or names another tenant or signal.
+    Unreadable,
+    /// HEAD is present and decoded, at this store version.
+    Version(ravel_object_store::Version),
 }
 
 /// Whether a pass may write and delete unnamed-since markers, or only read
@@ -296,7 +315,7 @@ enum MarkerLoad {
 }
 
 /// The catalog HEAD as read once for a sweep pass.
-enum HeadLoad {
+pub(crate) enum HeadLoad {
     /// HEAD is absent: no snapshot names anything, so nothing is blocked
     /// (ADR-0020: the index is a pure optimization; a missing HEAD degrades to
     /// listing).
@@ -329,6 +348,56 @@ impl SnapshotReachability {
     /// The unnamed-since marker requests and transitions of this pass so far.
     pub fn marker_stats(&self) -> &MarkerStats {
         &self.markers.stats
+    }
+
+    /// The HEAD this cache read, or `None` before it has read one. A HEAD
+    /// naming another tenant or signal is [`HeadRead::Unreadable`], as the
+    /// gates treat it.
+    pub(crate) fn head_read(&self) -> Option<HeadRead> {
+        Some(match self.head.as_ref()? {
+            HeadLoad::Absent => HeadRead::Absent,
+            HeadLoad::Unreadable => HeadRead::Unreadable,
+            HeadLoad::Present(_) => {
+                HeadRead::Version(ravel_object_store::Version(self.head_version.clone()))
+            }
+        })
+    }
+
+    /// Load HEAD into this cache with `stamp` as its first-sight stamp, set
+    /// before the GET is issued. A cache that already holds a HEAD keeps it
+    /// and its stamp. A failed load leaves the cache unloaded and unstamped.
+    pub(crate) async fn load_head_stamped(
+        &mut self,
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        signal: Signal,
+        stamp: u64,
+    ) -> Result<()> {
+        if self.head.is_some() {
+            return Ok(());
+        }
+        self.head_stamp = Some(stamp);
+        if let Err(err) = self.ensure_head(store, tenant, signal).await {
+            self.head_stamp = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// One HEAD GET and decode through [`fetch_head`], outside the cache: the
+    /// cache's own read, if any, is left as it was.
+    pub(crate) async fn fresh_head_read(
+        &self,
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        signal: Signal,
+    ) -> Result<HeadRead> {
+        let (load, version) = fetch_head(store, &self.read_gate, tenant, signal).await?;
+        Ok(match load {
+            HeadLoad::Absent => HeadRead::Absent,
+            HeadLoad::Unreadable => HeadRead::Unreadable,
+            HeadLoad::Present(_) => HeadRead::Version(ravel_object_store::Version(version)),
+        })
     }
 
     /// The pinned-query window gate (ADR-1133 decisions 2, 3, 5 and 6) over a
@@ -915,67 +984,10 @@ impl SnapshotReachability {
         signal: Signal,
     ) -> Result<HeadStatus> {
         if self.head.is_none() {
-            let head_key = catalog_head_key(tenant, signal);
-            let load = match store.get(&head_key, GetRange::Full).await {
-                Ok(got) => {
-                    let version = got.version.0;
-                    let data = got.data;
-                    let size = data.len() as u64;
-                    let decoded = self
-                        .read_gate
-                        .run(ReadSite::Reachability, size, move || {
-                            decode_head(data.as_ref())
-                        })
-                        .await?;
-                    match decoded {
-                        // A HEAD naming another tenant (ADR-0050 §2) cannot
-                        // prove anything about this tenant's objects.
-                        Ok(head) if head.tenant_hash.as_slice() != tenant.0.as_slice() => {
-                            tracing::error!(
-                                key = %head_key,
-                                expected_tenant = %tenant.to_hex(),
-                                actual_tenant = %hex::encode(&head.tenant_hash),
-                                "maintain sweep: snapshot HEAD names another tenant; blocking \
-                                 deletes fail-closed"
-                            );
-                            HeadLoad::Unreadable
-                        }
-                        // A HEAD at this signal's key naming another signal
-                        // describes some other catalog's objects, not these.
-                        Ok(head)
-                            if ravel_commit::signal::from_proto(head.signal as i32)
-                                != Ok(signal) =>
-                        {
-                            tracing::error!(
-                                key = %head_key,
-                                expected_signal = ?signal,
-                                actual_signal = head.signal,
-                                "maintain sweep: snapshot HEAD names another signal; blocking \
-                                 deletes fail-closed"
-                            );
-                            HeadLoad::Unreadable
-                        }
-                        Ok(head) => {
-                            self.head_version = version;
-                            HeadLoad::Present(Box::new(head))
-                        }
-                        Err(err) => {
-                            // Present but undecodable/newer: fail-closed. Cannot
-                            // prove non-reachability from a HEAD we cannot read.
-                            tracing::warn!(
-                                error = %err,
-                                key = %head_key,
-                                "maintain sweep: catalog HEAD failed to decode; blocking deletes \
-                                 fail-closed this pass rather than proving non-reachability from an \
-                                 unreadable HEAD"
-                            );
-                            HeadLoad::Unreadable
-                        }
-                    }
-                }
-                Err(StoreError::NotFound) => HeadLoad::Absent,
-                Err(err) => return Err(MaintainError::Store(err)),
-            };
+            let (load, version) = fetch_head(store, &self.read_gate, tenant, signal).await?;
+            if let HeadLoad::Present(_) = load {
+                self.head_version = version;
+            }
             self.head = Some(load);
         }
         Ok(match &self.head {
@@ -1091,6 +1103,78 @@ impl SnapshotReachability {
         self.parts.insert(part_ref.key.clone(), load.clone());
         Ok(load)
     }
+}
+
+/// GET and decode the HEAD of `(tenant, signal)`, returning the load and the
+/// store version of the GET (empty unless the load is
+/// [`HeadLoad::Present`]). A HEAD whose header names another tenant or signal
+/// is [`HeadLoad::Unreadable`]. A GET that fails other than NotFound is an
+/// `Err`.
+pub(crate) async fn fetch_head(
+    store: &dyn ObjectStoreBackend,
+    read_gate: &MaintainReadGate,
+    tenant: &TenantHash,
+    signal: Signal,
+) -> Result<(HeadLoad, String)> {
+    let head_key = catalog_head_key(tenant, signal);
+    let mut head_version = String::new();
+    let load = match store.get(&head_key, GetRange::Full).await {
+        Ok(got) => {
+            let version = got.version.0;
+            let data = got.data;
+            let size = data.len() as u64;
+            let decoded = read_gate
+                .run(ReadSite::Reachability, size, move || {
+                    decode_head(data.as_ref())
+                })
+                .await?;
+            match decoded {
+                // A HEAD naming another tenant (ADR-0050 §2) cannot
+                // prove anything about this tenant's objects.
+                Ok(head) if head.tenant_hash.as_slice() != tenant.0.as_slice() => {
+                    tracing::error!(
+                        key = %head_key,
+                        expected_tenant = %tenant.to_hex(),
+                        actual_tenant = %hex::encode(&head.tenant_hash),
+                        "maintain sweep: snapshot HEAD names another tenant; blocking \
+                         deletes fail-closed"
+                    );
+                    HeadLoad::Unreadable
+                }
+                // A HEAD at this signal's key naming another signal
+                // describes some other catalog's objects, not these.
+                Ok(head) if ravel_commit::signal::from_proto(head.signal as i32) != Ok(signal) => {
+                    tracing::error!(
+                        key = %head_key,
+                        expected_signal = ?signal,
+                        actual_signal = head.signal,
+                        "maintain sweep: snapshot HEAD names another signal; blocking \
+                         deletes fail-closed"
+                    );
+                    HeadLoad::Unreadable
+                }
+                Ok(head) => {
+                    head_version = version;
+                    HeadLoad::Present(Box::new(head))
+                }
+                Err(err) => {
+                    // Present but undecodable/newer: fail-closed. Cannot
+                    // prove non-reachability from a HEAD we cannot read.
+                    tracing::warn!(
+                        error = %err,
+                        key = %head_key,
+                        "maintain sweep: catalog HEAD failed to decode; blocking deletes \
+                         fail-closed this pass rather than proving non-reachability from an \
+                         unreadable HEAD"
+                    );
+                    HeadLoad::Unreadable
+                }
+            }
+        }
+        Err(StoreError::NotFound) => HeadLoad::Absent,
+        Err(err) => return Err(MaintainError::Store(err)),
+    };
+    Ok((load, head_version))
 }
 
 /// What [`SnapshotReachability::covering_parts`] resolved for one hour: either
