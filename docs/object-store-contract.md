@@ -1701,9 +1701,9 @@ adapter contract:
    would send a path `DELETE` instead. Subject identifiers that must remain erasable under ADR-0064 live in
    *values*, never in *object keys or names*, so naming a prefix in the lock
    never exposes a subject value through the pattern itself. What a locked
-   object *contains* is a separate question, and for one member of the
-   catalog family the answer is not "nothing erasable"; see "A lock on the
-   catalog family" below. `sys/*`, `t/*/*/prov`, and `t/*/catalog/*/*` are
+   object *contains* is a separate question, and for the catalog family,
+   the HEAD pointer included, the answer is not "nothing erasable"; see "A
+   lock on the catalog family" below. `sys/*`, `t/*/*/prov`, and `t/*/catalog/*/*` are
    never targets of supersession GC, ADR-0019 retention deletion, or
    ADR-0064 erasure, so a lock on those three costs nothing *against those
    three mechanisms*. That is the whole of the exemption, and it does not
@@ -1787,11 +1787,13 @@ adapter contract:
    retention on the family therefore has a cost, and for some tenants
    part of that cost is a genuine erasure bound.
 
-   Not every catalog object is alike here. The HEAD pointer, the snapshot
-   entries inside a snapshot part, and the name postings carry identities,
-   hashes, counts, timestamps, and metric names only, never a string label
-   or attribute value (a snapshot entry's numeric stamp is in the next
-   paragraph): that is what ADR-0064's Context establishes, and it
+   Not every catalog object is alike here. The snapshot entries and the
+   part header inside a snapshot part, and the name postings, carry
+   identities, hashes, counts, timestamps, and metric names only, never a
+   string label or attribute value (a snapshot entry's numeric stamp is in
+   the next paragraph; the HEAD pointer is not in this list, see "HEAD
+   holds key-index slice bounds" below): that is what ADR-0064's Context
+   establishes, and it
    enumerates exactly `SnapshotEntry`, `SnapshotPartHeader`, and name
    postings (ADR-0064 Context, plus its §7 requirement that subject
    identifiers never appear inside metric names). The per-part
