@@ -1361,7 +1361,7 @@ pub async fn sweep_superseded(
 /// way; a chain the gate blocks contributes the same request ids and buckets
 /// whatever its age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SweepMode {
+pub(crate) enum SweepMode {
     Delete,
     GateOnly,
 }
@@ -1401,272 +1401,28 @@ async fn sweep_superseded_impl(
     hours: Option<&[u32]>,
     mode: SweepMode,
 ) -> Result<(SupersededSweepOutcome, u64)> {
-    let now = clock.now_ns();
-    // Both skips below narrow what this pass may DELETE. An observing pass
-    // (`SweepMode::GateOnly`) applies neither: see [`SweepMode`].
     let deleting = mode.gathers_only_deletable();
-    let entries = list_commit_entries_scoped(store, tenant, signal, shard, hours).await?;
-    // Every rewrite record in scope, read once for the pass, plus the set of
-    // record keys those rewrites supersede. In a deleting pass a record another
-    // present rewrite supersedes is not processed from its own listing entry:
-    // it belongs to that rewrite's chain group, which is gated and deleted as
-    // one unit. Doing both would let the gate clear a predecessor from its own
-    // entry (where the group holds only that predecessor's outputs) while the
-    // same predecessor's raw inputs are held from another entry, which is
-    // exactly how a record could vanish ahead of the inputs it superseded.
-    let mut record_versions: HashMap<String, String> = HashMap::new();
-    let rewrites = load_rewrite_records(store, &entries, &mut record_versions).await?;
-    let superseded_by_present: HashSet<&str> = rewrites
-        .values()
-        .map(|r| r.superseded_record_key.as_str())
-        .filter(|k| !k.is_empty())
-        .collect();
-    // Every compaction record in scope, read once for the pass, and the input
-    // identities the AUTHORITATIVE records of each bucket name. A record whose
-    // inputs overlap another's may be the loser of its overlap component, and
-    // the resolver serves an input only the loser names as a raw L0 segment
-    // rather than from any part: see [`AuthoritativeInputs`].
-    let compactions = load_compaction_records(store, &entries, &mut record_versions).await?;
-    let authoritative = AuthoritativeInputs::from_records(&compactions);
-    // What version 2 records add: a chain group entered from each one at the
-    // head of its chain, and each erasure-dominated one joining its rewrite's
-    // group. A deleting pass skips a dominated record, and every
-    // record below it, from its own entry exactly as it skips a record a
-    // rewrite names: all of them are in that rewrite's group.
-    let version_2 = Version2Groups::from_records(&compactions, &rewrites, tenant, signal, shard);
-    let superseded_by_present: HashSet<&str> = superseded_by_present
-        .into_iter()
-        .chain(version_2.rewrite_members.iter().map(String::as_str))
-        .collect();
-
-    // Phase A: gather every group this pass could delete, deduplicated by
-    // chain identity across the whole pass. Two live rewrites naming the same
-    // `superseded_record_key` gather the identical chain, so without the
-    // dedup every key in it is gated twice and counted twice, and
-    // `records_deleted` / `data_deleted` exceed the number of distinct objects
-    // the pass removed.
-    let mut groups: Vec<SupersededGroup> = Vec::new();
-    // The record each group was first gathered from, by index into `groups`:
-    // the key of the group's unnamed-since marker (ADR-1133 decision 1).
-    let mut entered_from: Vec<String> = Vec::new();
-    let mut by_identity: HashMap<String, usize> = HashMap::new();
-    // Buckets holding a rewrite this deleting pass left for its horizon, and
-    // the buckets and applied requests of the chains a walk refused.
-    let mut young_rewrite_buckets: HashSet<u32> = HashSet::new();
-    let mut refused_buckets: BTreeSet<u32> = BTreeSet::new();
-    let mut refused_request_ids: BTreeSet<String> = BTreeSet::new();
-    let mut refuse = |bucket: u32, applied: Vec<String>, reason: ChainRefusal, entry_key: &str| {
-        refused_request_ids.extend(applied);
-        if refused_buckets.insert(bucket) {
-            tracing::warn!(
-                tenant_hash = %tenant.to_hex(),
-                signal = signal.key_prefix(),
-                shard,
-                ingest_hour_bucket = bucket,
-                record_key = %entry_key,
-                reason = reason.reason(),
-                "superseded-input sweep: a supersession chain walk was refused; nothing of the \
-                 chain is reclaimed, and it is held in a truncated bucket"
-            );
-        }
-    };
-    for (key, entry) in &entries {
-        // An observing pass gathers this entry too. The successor's own gather
-        // covers the same chain only when the successor superseded a whole
-        // record; a successor that superseded raw L0 inputs directly never
-        // walks back past them, so skipping the predecessor here would drop
-        // its chain from the holds entirely.
-        if deleting && superseded_by_present.contains(key.as_str()) {
-            continue;
-        }
-        // Both a compaction record and a selective-erasure rewrite record
-        // (ADR-0064 decision 3 point 6) render their superseded inputs
-        // collectable by this one rule; a raw commit record or tombstone names
-        // no superseded input. A compaction record is fetched NotFound-
-        // tolerantly, and a rewrite absent from `rewrites` is skipped the same
-        // way: a crash-interrupted prior pass can leave a listed key gone.
-        //
-        // `applied` is the live record's own drops. Everything in the groups it
-        // gathers predates them: a group's L1 parts are the pre-image this
-        // record erased a subject out of, and its raw L0 inputs are the
-        // pre-image below that. So a hold on the group is a hold on those
-        // requests' `.dreq`s, on top of whatever the generations inside the
-        // group applied themselves.
-        let (gathered, applied) = match entry {
-            BucketEntry::CompactionRecord(_) => {
-                let Some(record) = compactions.get(key) else {
-                    continue;
-                };
-                // Horizon gate anchored on the durable created_unix_ns. It
-                // bounds when the inputs may be DELETED; an observing pass
-                // gathers them whatever the record's age.
-                if deleting
-                    && now
-                        < record
-                            .created_unix_ns
-                            .saturating_add(config.protection_horizon_ns)
-                {
-                    continue;
-                }
-                let superseded = authoritative.superseded_view(record);
-                let mut gathered =
-                    gather_l0_inputs(store, tenant, signal, shard, &superseded).await?;
-                // A version 2 record also supersedes the record it names, and
-                // that record's own predecessors down a version 2 chain: one
-                // group, gated on this record's horizon. Only a deleting pass
-                // gathers it. The group applied no erasure request and a
-                // missing link in it hides none, so it can add nothing to an
-                // observing pass's holds. A refused walk reclaims nothing the
-                // entry gathered.
-                if deleting && version_2.heads.contains(key) {
-                    match gather_superseded_chain(
-                        store,
-                        tenant,
-                        signal,
-                        shard,
-                        &record.superseded_record_key,
-                        ChainEntry::Version2,
-                        Version2Links::Follow,
-                    )
-                    .await?
-                    {
-                        ChainWalk::Gathered(chain) => gathered.extend(chain),
-                        ChainWalk::Refused(reason) => {
-                            refuse(record.ingest_hour_bucket, Vec::new(), reason, key);
-                            continue;
-                        }
-                    }
-                }
-                (gathered, Vec::new())
-            }
-            BucketEntry::RewriteRecord(_) => {
-                let Some(record) = rewrites.get(key) else {
-                    continue;
-                };
-                // Horizon gate anchored on the rewrite's own durable
-                // created_unix_ns: that is the instant it superseded its
-                // inputs, so a query pinned before it is drained by the
-                // protection horizon exactly as for a compaction record. An
-                // observing pass skips the gate: a rewrite still inside its
-                // horizon is the case where a stale HEAD is MOST likely to
-                // resolve the chain's inputs, so the erasure filter's hold has
-                // to see it.
-                // A version 1 record this rewrite dominates is deleted with the
-                // rewrite's group, so the group also waits for that record's
-                // own horizon.
-                if deleting
-                    && now
-                        < version_2
-                            .newest_created(key, record, &compactions)
-                            .saturating_add(config.protection_horizon_ns)
-                {
-                    young_rewrite_buckets.insert(record.ingest_hour_bucket);
-                    continue;
-                }
-                let applied: Vec<String> = record
-                    .drops
-                    .iter()
-                    .map(|d| d.request_id.clone())
-                    .filter(|id| !id.is_empty())
-                    .collect();
-                if !record.inputs.is_empty() {
-                    // RawL0 rewrite: the same L0 commit records + data objects
-                    // a compaction over the same inputs would supersede. With a
-                    // dominated version 1 record they are one group with it.
-                    let inputs = gather_l0_inputs(store, tenant, signal, shard, record).await?;
-                    match version_2
-                        .version_1_by_rewrite
-                        .get(key)
-                        .and_then(|v| v.first())
-                    {
-                        Some(oldest) => {
-                            let mut group = SupersededGroup::over_raw_l0_inputs(
-                                record.ingest_hour_bucket,
-                                oldest,
-                                inputs,
-                            );
-                            version_2.join_version_1(key, &mut group, &compactions)?;
-                            version_2.join_dominated(&mut group, &compactions)?;
-                            let gathered = if group.object_count() > 0 {
-                                vec![group]
-                            } else {
-                                Vec::new()
-                            };
-                            (gathered, applied)
-                        }
-                        None => (inputs, applied),
-                    }
-                } else {
-                    // Predecessor rewrite: the whole supersession chain behind
-                    // it, down to the raw L0 inputs the oldest generation
-                    // superseded. Rule 3 cannot collect a superseded
-                    // generation's parts while its record still references
-                    // them, so this rule removes records and parts together.
-                    // An erasure-dominated version 2 record re-encodes a
-                    // record on this chain and may hold the erased subject, so
-                    // it joins the group, the group of a predecessor already
-                    // gone included.
-                    //
-                    // In a bucket whose version 2 supersession does not
-                    // resolve, no pass follows a version 2 link. A walk
-                    // refused for that, or for a chain past the depth bound
-                    // or a revisit, is held in a truncated bucket in every
-                    // pass kind, so a deleting pass and the observing pass
-                    // refuse the same chains when they walk them, though only
-                    // the observing pass walks every rewrite's chain, and the
-                    // shard's other buckets are still swept.
-                    let bucket = record.ingest_hour_bucket;
-                    let links = if version_2.unresolved.contains(&bucket) {
-                        Version2Links::Refuse
-                    } else {
-                        Version2Links::Follow
-                    };
-                    let mut gathered = match gather_superseded_chain(
-                        store,
-                        tenant,
-                        signal,
-                        shard,
-                        &record.superseded_record_key,
-                        ChainEntry::Rewrite,
-                        links,
-                    )
-                    .await?
-                    {
-                        ChainWalk::Gathered(gathered) => gathered,
-                        ChainWalk::Refused(reason) => {
-                            refuse(bucket, applied, reason, key);
-                            continue;
-                        }
-                    };
-                    if gathered.is_empty() {
-                        gathered.push(SupersededGroup::over_absent_predecessor(
-                            bucket,
-                            &record.superseded_record_key,
-                        ));
-                    }
-                    for group in &mut gathered {
-                        version_2.join_version_1(key, group, &compactions)?;
-                        version_2.join_dominated(group, &compactions)?;
-                    }
-                    gathered.retain(|group| group.object_count() > 0);
-                    (gathered, applied)
-                }
-            }
-            BucketEntry::CommitRecord(_) | BucketEntry::Tombstone(_) => continue,
-        };
-
-        for mut group in gathered {
-            group.request_ids.extend(applied.iter().cloned());
-            match by_identity.get(&group.identity) {
-                Some(&index) => groups[index].absorb_duplicate(group),
-                None => {
-                    by_identity.insert(group.identity.clone(), groups.len());
-                    groups.push(group);
-                    entered_from.push(key.clone());
-                }
-            }
-        }
-    }
+    let GatheredChains {
+        groups,
+        entered_from,
+        young_rewrite_buckets,
+        refused_buckets,
+        refused_request_ids,
+        version_2,
+        compactions,
+        rewrites,
+        record_versions,
+    } = gather_superseded_groups(
+        store,
+        clock.now_ns(),
+        config,
+        tenant,
+        signal,
+        shard,
+        hours,
+        mode,
+    )
+    .await?;
 
     // Phase B: gate every group, once. Nothing is deleted before every group
     // has an answer, so a held group never splits a delete phase.
@@ -2099,6 +1855,330 @@ async fn sweep_superseded_impl(
         .await;
     outcome.unnamed_markers = reach.marker_stats().clone();
     Ok((outcome, data_bytes))
+}
+
+/// What phase A of a superseded-input pass gathered: every chain group in
+/// scope, deduplicated by chain identity, and the records read to build them.
+pub(crate) struct GatheredChains {
+    /// The gathered groups, each once.
+    pub(crate) groups: Vec<SupersededGroup>,
+    /// The record each group was first gathered from, by index into `groups`:
+    /// the key of the group's unnamed-since marker (ADR-1133 decision 1).
+    entered_from: Vec<String>,
+    /// Buckets holding a rewrite a deleting pass left for its horizon.
+    young_rewrite_buckets: HashSet<u32>,
+    /// The buckets of the chains a walk refused. Nothing of a refused chain is
+    /// gathered, and the requests the generations below the refusing record
+    /// applied are named nowhere.
+    pub(crate) refused_buckets: BTreeSet<u32>,
+    /// The requests the records whose walk was refused applied themselves.
+    pub(crate) refused_request_ids: BTreeSet<String>,
+    version_2: Version2Groups,
+    compactions: HashMap<String, CompactionRecord>,
+    rewrites: HashMap<String, RewriteRecord>,
+    record_versions: HashMap<String, String>,
+}
+
+/// Phase A of a superseded-input pass over `shard`, or over the hours in
+/// `hours` of it: list the commit prefix, read every compaction and rewrite
+/// record once, and gather every chain group the pass could delete
+/// ([`SweepMode::Delete`]) or must observe ([`SweepMode::GateOnly`]),
+/// deduplicated by chain identity. `now` is the instant a deleting pass
+/// measures each record's protection horizon from; an observing pass does not
+/// read it.
+///
+/// [`sweep_superseded_impl`] gates and deletes what this returns. The erasure
+/// completion check ([`crate::erasure_rewrite::bucket_erasure_completion_with_reach`])
+/// gathers one bucket the observing way and gates only the groups its pending
+/// requests' rewrites applied, or whose chain is cut. Nothing here reads HEAD.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gather_superseded_groups(
+    store: &dyn ObjectStoreBackend,
+    now: i64,
+    config: &CompactorConfig,
+    tenant: &TenantHash,
+    signal: Signal,
+    shard: u32,
+    hours: Option<&[u32]>,
+    mode: SweepMode,
+) -> Result<GatheredChains> {
+    // Both skips below narrow what this pass may DELETE. An observing pass
+    // (`SweepMode::GateOnly`) applies neither: see [`SweepMode`].
+    let deleting = mode.gathers_only_deletable();
+    let entries = list_commit_entries_scoped(store, tenant, signal, shard, hours).await?;
+    // Every rewrite record in scope, read once for the pass, plus the set of
+    // record keys those rewrites supersede. In a deleting pass a record another
+    // present rewrite supersedes is not processed from its own listing entry:
+    // it belongs to that rewrite's chain group, which is gated and deleted as
+    // one unit. Doing both would let the gate clear a predecessor from its own
+    // entry (where the group holds only that predecessor's outputs) while the
+    // same predecessor's raw inputs are held from another entry, which is
+    // exactly how a record could vanish ahead of the inputs it superseded.
+    let mut record_versions: HashMap<String, String> = HashMap::new();
+    let rewrites = load_rewrite_records(store, &entries, &mut record_versions).await?;
+    let superseded_by_present: HashSet<&str> = rewrites
+        .values()
+        .map(|r| r.superseded_record_key.as_str())
+        .filter(|k| !k.is_empty())
+        .collect();
+    // Every compaction record in scope, read once for the pass, and the input
+    // identities the AUTHORITATIVE records of each bucket name. A record whose
+    // inputs overlap another's may be the loser of its overlap component, and
+    // the resolver serves an input only the loser names as a raw L0 segment
+    // rather than from any part: see [`AuthoritativeInputs`].
+    let compactions = load_compaction_records(store, &entries, &mut record_versions).await?;
+    let authoritative = AuthoritativeInputs::from_records(&compactions);
+    // What version 2 records add: a chain group entered from each one at the
+    // head of its chain, and each erasure-dominated one joining its rewrite's
+    // group. A deleting pass skips a dominated record, and every
+    // record below it, from its own entry exactly as it skips a record a
+    // rewrite names: all of them are in that rewrite's group.
+    let version_2 = Version2Groups::from_records(&compactions, &rewrites, tenant, signal, shard);
+    let superseded_by_present: HashSet<&str> = superseded_by_present
+        .into_iter()
+        .chain(version_2.rewrite_members.iter().map(String::as_str))
+        .collect();
+
+    // Phase A: gather every group this pass could delete, deduplicated by
+    // chain identity across the whole pass. Two live rewrites naming the same
+    // `superseded_record_key` gather the identical chain, so without the
+    // dedup every key in it is gated twice and counted twice, and
+    // `records_deleted` / `data_deleted` exceed the number of distinct objects
+    // the pass removed.
+    let mut groups: Vec<SupersededGroup> = Vec::new();
+    // The record each group was first gathered from, by index into `groups`:
+    // the key of the group's unnamed-since marker (ADR-1133 decision 1).
+    let mut entered_from: Vec<String> = Vec::new();
+    let mut by_identity: HashMap<String, usize> = HashMap::new();
+    // Buckets holding a rewrite this deleting pass left for its horizon, and
+    // the buckets and applied requests of the chains a walk refused.
+    let mut young_rewrite_buckets: HashSet<u32> = HashSet::new();
+    let mut refused_buckets: BTreeSet<u32> = BTreeSet::new();
+    let mut refused_request_ids: BTreeSet<String> = BTreeSet::new();
+    let mut refuse = |bucket: u32, applied: Vec<String>, reason: ChainRefusal, entry_key: &str| {
+        refused_request_ids.extend(applied);
+        if refused_buckets.insert(bucket) {
+            tracing::warn!(
+                tenant_hash = %tenant.to_hex(),
+                signal = signal.key_prefix(),
+                shard,
+                ingest_hour_bucket = bucket,
+                record_key = %entry_key,
+                reason = reason.reason(),
+                "superseded-input sweep: a supersession chain walk was refused; nothing of the \
+                 chain is reclaimed, and it is held in a truncated bucket"
+            );
+        }
+    };
+    for (key, entry) in &entries {
+        // An observing pass gathers this entry too. The successor's own gather
+        // covers the same chain only when the successor superseded a whole
+        // record; a successor that superseded raw L0 inputs directly never
+        // walks back past them, so skipping the predecessor here would drop
+        // its chain from the holds entirely.
+        if deleting && superseded_by_present.contains(key.as_str()) {
+            continue;
+        }
+        // Both a compaction record and a selective-erasure rewrite record
+        // (ADR-0064 decision 3 point 6) render their superseded inputs
+        // collectable by this one rule; a raw commit record or tombstone names
+        // no superseded input. A compaction record is fetched NotFound-
+        // tolerantly, and a rewrite absent from `rewrites` is skipped the same
+        // way: a crash-interrupted prior pass can leave a listed key gone.
+        //
+        // `applied` is the live record's own drops. Everything in the groups it
+        // gathers predates them: a group's L1 parts are the pre-image this
+        // record erased a subject out of, and its raw L0 inputs are the
+        // pre-image below that. So a hold on the group is a hold on those
+        // requests' `.dreq`s, on top of whatever the generations inside the
+        // group applied themselves.
+        let (gathered, applied) = match entry {
+            BucketEntry::CompactionRecord(_) => {
+                let Some(record) = compactions.get(key) else {
+                    continue;
+                };
+                // Horizon gate anchored on the durable created_unix_ns. It
+                // bounds when the inputs may be DELETED; an observing pass
+                // gathers them whatever the record's age.
+                if deleting
+                    && now
+                        < record
+                            .created_unix_ns
+                            .saturating_add(config.protection_horizon_ns)
+                {
+                    continue;
+                }
+                let superseded = authoritative.superseded_view(record);
+                let mut gathered =
+                    gather_l0_inputs(store, tenant, signal, shard, &superseded).await?;
+                // A version 2 record also supersedes the record it names, and
+                // that record's own predecessors down a version 2 chain: one
+                // group, gated on this record's horizon. Only a deleting pass
+                // gathers it. The group applied no erasure request and a
+                // missing link in it hides none, so it can add nothing to an
+                // observing pass's holds. A refused walk reclaims nothing the
+                // entry gathered.
+                if deleting && version_2.heads.contains(key) {
+                    match gather_superseded_chain(
+                        store,
+                        tenant,
+                        signal,
+                        shard,
+                        &record.superseded_record_key,
+                        ChainEntry::Version2,
+                        Version2Links::Follow,
+                    )
+                    .await?
+                    {
+                        ChainWalk::Gathered(chain) => gathered.extend(chain),
+                        ChainWalk::Refused(reason) => {
+                            refuse(record.ingest_hour_bucket, Vec::new(), reason, key);
+                            continue;
+                        }
+                    }
+                }
+                (gathered, Vec::new())
+            }
+            BucketEntry::RewriteRecord(_) => {
+                let Some(record) = rewrites.get(key) else {
+                    continue;
+                };
+                // Horizon gate anchored on the rewrite's own durable
+                // created_unix_ns: that is the instant it superseded its
+                // inputs, so a query pinned before it is drained by the
+                // protection horizon exactly as for a compaction record. An
+                // observing pass skips the gate: a rewrite still inside its
+                // horizon is the case where a stale HEAD is MOST likely to
+                // resolve the chain's inputs, so the erasure filter's hold has
+                // to see it.
+                // A version 1 record this rewrite dominates is deleted with the
+                // rewrite's group, so the group also waits for that record's
+                // own horizon.
+                if deleting
+                    && now
+                        < version_2
+                            .newest_created(key, record, &compactions)
+                            .saturating_add(config.protection_horizon_ns)
+                {
+                    young_rewrite_buckets.insert(record.ingest_hour_bucket);
+                    continue;
+                }
+                let applied: Vec<String> = record
+                    .drops
+                    .iter()
+                    .map(|d| d.request_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if !record.inputs.is_empty() {
+                    // RawL0 rewrite: the same L0 commit records + data objects
+                    // a compaction over the same inputs would supersede. With a
+                    // dominated version 1 record they are one group with it.
+                    let inputs = gather_l0_inputs(store, tenant, signal, shard, record).await?;
+                    match version_2
+                        .version_1_by_rewrite
+                        .get(key)
+                        .and_then(|v| v.first())
+                    {
+                        Some(oldest) => {
+                            let mut group = SupersededGroup::over_raw_l0_inputs(
+                                record.ingest_hour_bucket,
+                                oldest,
+                                inputs,
+                            );
+                            version_2.join_version_1(key, &mut group, &compactions)?;
+                            version_2.join_dominated(&mut group, &compactions)?;
+                            let gathered = if group.object_count() > 0 {
+                                vec![group]
+                            } else {
+                                Vec::new()
+                            };
+                            (gathered, applied)
+                        }
+                        None => (inputs, applied),
+                    }
+                } else {
+                    // Predecessor rewrite: the whole supersession chain behind
+                    // it, down to the raw L0 inputs the oldest generation
+                    // superseded. Rule 3 cannot collect a superseded
+                    // generation's parts while its record still references
+                    // them, so this rule removes records and parts together.
+                    // An erasure-dominated version 2 record re-encodes a
+                    // record on this chain and may hold the erased subject, so
+                    // it joins the group, the group of a predecessor already
+                    // gone included.
+                    //
+                    // In a bucket whose version 2 supersession does not
+                    // resolve, no pass follows a version 2 link. A walk
+                    // refused for that, or for a chain past the depth bound
+                    // or a revisit, is held in a truncated bucket in every
+                    // pass kind, so a deleting pass and the observing pass
+                    // refuse the same chains when they walk them, though only
+                    // the observing pass walks every rewrite's chain, and the
+                    // shard's other buckets are still swept.
+                    let bucket = record.ingest_hour_bucket;
+                    let links = if version_2.unresolved.contains(&bucket) {
+                        Version2Links::Refuse
+                    } else {
+                        Version2Links::Follow
+                    };
+                    let mut gathered = match gather_superseded_chain(
+                        store,
+                        tenant,
+                        signal,
+                        shard,
+                        &record.superseded_record_key,
+                        ChainEntry::Rewrite,
+                        links,
+                    )
+                    .await?
+                    {
+                        ChainWalk::Gathered(gathered) => gathered,
+                        ChainWalk::Refused(reason) => {
+                            refuse(bucket, applied, reason, key);
+                            continue;
+                        }
+                    };
+                    if gathered.is_empty() {
+                        gathered.push(SupersededGroup::over_absent_predecessor(
+                            bucket,
+                            &record.superseded_record_key,
+                        ));
+                    }
+                    for group in &mut gathered {
+                        version_2.join_version_1(key, group, &compactions)?;
+                        version_2.join_dominated(group, &compactions)?;
+                    }
+                    gathered.retain(|group| group.object_count() > 0);
+                    (gathered, applied)
+                }
+            }
+            BucketEntry::CommitRecord(_) | BucketEntry::Tombstone(_) => continue,
+        };
+
+        for mut group in gathered {
+            group.request_ids.extend(applied.iter().cloned());
+            match by_identity.get(&group.identity) {
+                Some(&index) => groups[index].absorb_duplicate(group),
+                None => {
+                    by_identity.insert(group.identity.clone(), groups.len());
+                    groups.push(group);
+                    entered_from.push(key.clone());
+                }
+            }
+        }
+    }
+
+    Ok(GatheredChains {
+        groups,
+        entered_from,
+        young_rewrite_buckets,
+        refused_buckets,
+        refused_request_ids,
+        version_2,
+        compactions,
+        rewrites,
+        record_versions,
+    })
 }
 
 /// The HEAD answer for a set of groups sharing one marker: unreadable if any
@@ -2725,11 +2805,11 @@ enum DeleteLoop {
 /// the oldest generation superseded, because deleting a record without the
 /// objects below it would expose them to rule 3 or leave them resolvable with
 /// nothing durable naming them as erased.
-struct SupersededGroup {
+pub(crate) struct SupersededGroup {
     /// The ingest hour every object in the group sits in: the parent record's
     /// own bucket, which is also the hour whose covering snapshot parts the
     /// gate must read.
-    ingest_hour_bucket: u32,
+    pub(crate) ingest_hour_bucket: u32,
     record_keys: Vec<String>,
     data_keys: Vec<String>,
     /// The size of each L0 data object in `data_keys`, as its commit record's
@@ -2742,17 +2822,17 @@ struct SupersededGroup {
     /// The supersession chain's own compaction/rewrite records, oldest
     /// generation first, deleted after every object they superseded.
     chain_record_keys: Vec<String>,
-    objects: Vec<SnapshotObject>,
+    pub(crate) objects: Vec<SnapshotObject>,
     /// Every erasure request id the objects in this group predate: the drops of
     /// the live record that superseded the group, plus the drops of every
     /// generation inside it. A hold on the group is a hold on each of these
     /// requests' `.dreq`s.
-    request_ids: BTreeSet<String>,
+    pub(crate) request_ids: BTreeSet<String>,
     /// The chain walk stopped at a generation whose record was already gone
     /// and was not a compaction record, so whatever requests that generation
     /// applied are named by no surviving record and cannot appear in
     /// `request_ids`.
-    truncated: bool,
+    pub(crate) truncated: bool,
     /// The absent record the chain walk ended at, if it ended at one. A
     /// dominated version 2 record naming it belongs to this group
     /// ([`Version2Groups::join_dominated`]).
@@ -5056,7 +5136,7 @@ fn format_shard(shard: u32) -> Result<String> {
 /// more than one accepted text form, so both sides are normalised through the
 /// parser before they are compared. A string that is not a UUID is kept as
 /// written: normalising it would only make an unrelated pair compare equal.
-fn canonical_request_id(id: &str) -> String {
+pub(crate) fn canonical_request_id(id: &str) -> String {
     match Uuid::parse_str(id) {
         Ok(uuid) => uuid.hyphenated().to_string(),
         Err(_) => id.to_string(),
