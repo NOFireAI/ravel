@@ -60,6 +60,10 @@ enum Mode {
         seed: Option<u64>,
         #[arg(long)]
         out: PathBuf,
+        /// For tests: marks the analysis as not matching the fold so the
+        /// exit-70 path can be driven.
+        #[arg(long, hide = true)]
+        force_fold_mismatch: bool,
     },
     /// Analyze a downloaded part.
     Objects {
@@ -102,6 +106,7 @@ fn main() -> ExitCode {
             shards,
             seed,
             out,
+            force_fold_mismatch,
         } => {
             let config = SyntheticConfig {
                 senders,
@@ -120,10 +125,13 @@ fn main() -> ExitCode {
                 Ok(runtime) => runtime,
                 Err(e) => return fail(70, format!("tokio runtime: {e}")),
             };
-            let run = match runtime.block_on(run_synthetic(&config)) {
+            let mut run = match runtime.block_on(run_synthetic(&config)) {
                 Ok(run) => run,
                 Err(e) => return fail(70, e.to_string()),
             };
+            if force_fold_mismatch && let Some(summary) = run.synthetic.as_mut() {
+                summary.analysis_matches_fold = false;
+            }
             if let Err(code) = write(&out, &run) {
                 return code;
             }

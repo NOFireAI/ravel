@@ -709,33 +709,55 @@ fn objects_mode_orders_l0_objects_by_writer_sequence_and_skips_l1() {
     assert!(err.to_string().contains("unknown level `L2`"), "{err}");
 }
 
-/// A report that cannot be written exits 74, ahead of any other verdict.
+/// With the analysis forced to disagree with the fold, a writable output
+/// path gives exit 70 with the report written and recording the mismatch, and
+/// an unwritable one gives exit 74 with no report: the write failure is
+/// reported ahead of the mismatch.
 #[test]
-fn the_bin_exits_74_when_the_report_cannot_be_written() {
+fn the_bin_exit_codes_on_a_forced_fold_mismatch() {
+    let run = |out: &std::path::Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
+            .args([
+                "synthetic",
+                "--senders",
+                "1",
+                "--series-per-sender",
+                "410",
+                "--batch-size",
+                "40",
+                "--steps",
+                "10",
+                "--missing-one-in",
+                "83",
+                "--max-flush-delay-ms",
+                "20",
+                "--seed",
+                "4146",
+                "--force-fold-mismatch",
+                "--out",
+            ])
+            .arg(out)
+            .output()
+            .expect("run the bin")
+    };
     let dir = tempfile::tempdir().expect("tempdir");
+
+    let out = dir.path().join("series_classes.json");
+    let output = run(&out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(70), "writable out: {stderr}");
+    assert!(out.exists(), "writable out: no report at {}", out.display());
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&out).expect("read")).expect("json");
+    assert_eq!(
+        json.pointer("/synthetic/analysis_matches_fold"),
+        Some(&serde_json::Value::Bool(false))
+    );
+    assert!(stderr.contains("does not match the fold"), "{stderr}");
+
     let out = dir.path().join("missing").join("series_classes.json");
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
-        .args([
-            "synthetic",
-            "--senders",
-            "1",
-            "--series-per-sender",
-            "410",
-            "--batch-size",
-            "40",
-            "--steps",
-            "10",
-            "--missing-one-in",
-            "83",
-            "--max-flush-delay-ms",
-            "20",
-            "--seed",
-            "4146",
-            "--out",
-        ])
-        .arg(&out)
-        .status()
-        .expect("run the bin");
-    assert_eq!(status.code(), Some(74), "{status}");
+    let output = run(&out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(74), "unwritable out: {stderr}");
     assert!(!out.exists());
 }
