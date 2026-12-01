@@ -630,8 +630,10 @@ Stated explicitly, per ADR-0055's own consequence:
   are the exception, see the kidx subject-values amendment below, and so
   are `.csnap` snapshot parts through their numeric stamps, see the
   declared-column stamp amendment below, and so is `catalog/*/HEAD` itself
-  through its copy of the `.kidx` slice bounds, see the HEAD slice-bound
-  amendment below), so the
+  through its copy of the `.kidx` slice bounds, which leave HEAD when a fold
+  re-encodes the part and not by a delete, and which a replaced HEAD version
+  keeps for `E_v`, or under a lock until the later of that and its
+  retain-until, see the HEAD slice-bound amendment below), so the
   WORM boundary and subject erasure are
   disjoint by construction — except the audit keyspace, which ADR-0062
   fixes (Consequences).
@@ -1081,8 +1083,8 @@ That makes HEAD a carrier of subject values on the same basis as the kidx
 subject-values amendment: a leaf's `key8` values are subject values, and HEAD
 holds some of them. The Context's catalog-contents bullet, the F3
 determination and §6's deny-delete bullet each say or imply that HEAD holds
-none; that stops being true. docs/object-store-contract.md, "A lock on the
-catalog family", states the same exposure.
+none; that stops being true. docs/object-store-contract.md, "HEAD holds
+key-index slice bounds", states the same exposure.
 
 What follows for erasure:
 
