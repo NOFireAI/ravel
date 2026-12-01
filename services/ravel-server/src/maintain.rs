@@ -9178,6 +9178,52 @@ mod tests {
         assert!(log.lines_with(&[NO_ROUTE_LINE]).is_empty());
     }
 
+    /// One pass queues the union of every judged bucket's refold hours. Two
+    /// buckets at hours 0 and 1, both named by a HEAD folded before any
+    /// rewrite, are each rewritten once, so HEAD names the superseded input
+    /// of both; one tick queues hours 0 and 1 for the pair in one entry and
+    /// writes no `.done`.
+    ///
+    /// Rules out keeping only the last judged bucket's hours: the pass judges
+    /// hour 0 then hour 1, so the queue would hold only hour 1.
+    #[tokio::test]
+    async fn erasure_pass_queues_the_hours_of_every_judged_bucket() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let worker = solo_worker();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        publish_erasable_bucket_at_hour(&store, &tenant_id, 1).await;
+        let request_id = Uuid::from_u128(0x4747_0D00);
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        crate::erasure_e2e::fold_once(
+            store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let refold = RefoldQueue::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        assert_eq!(rewrite_records_at_hour(&store, &tenant, 0).await.len(), 1);
+        assert_eq!(rewrite_records_at_hour(&store, &tenant, 1).await.len(), 1);
+        assert_eq!(queued(&refold, &tenant), vec![0, 1]);
+        assert_eq!(refold.pending_len(), 1);
+        assert!(store.get(&done_key, GetRange::Full).await.is_err());
+    }
+
     /// Issue #2580: one log object the writer refuses, in a bucket with no
     /// compaction record, blocks only its own bucket. After one tick, a fold
     /// and a second tick, the request whose window covers only the healthy
