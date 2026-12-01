@@ -1317,9 +1317,7 @@ async fn a_panicked_bucket_task_is_failed_once() {
             assert_eq!(*failed, 1, "{text}");
             assert_eq!(*succeeded, bucket_counters_sum(&text), "{text}");
             assert_eq!(
-                details
-                    .matches(&format!("shard 0 hour {HOUR_OLD}"))
-                    .count(),
+                details.matches(&format!("shard 0 hour {HOUR_OLD}")).count(),
                 1,
                 "{details}"
             );
