@@ -235,7 +235,14 @@ of these hold for every bucket in its scope:
    check compares the identities of the HEAD part entries for the bucket's
    hour with the served set and blocks on any entry the served set does not
    hold. An hour above HEAD's watermark has no HEAD entry and is judged by
-   check 1 alone.
+   check 1 alone. A HEAD read that fails, or a HEAD or part that does not
+   decode, is an error for the bucket, which defers every request that tick
+   as a failed served-set check does today
+   (`services/ravel-server/src/maintain.rs` near 3910 to 3916); it never
+   reads as an empty HEAD. An absent HEAD passes check 2: with no HEAD, no
+   snapshot names a catalog object, so no stale statistic can be resolved,
+   and the catalog sweep keeps every catalog object while HEAD is absent
+   (`crates/ravel-maintain/src/sweep.rs` near 4156 to 4176).
 
 When check 2 blocks, the stale `.csnap` part, its `.cstat` and its `.kidx`
 leaves are still named, so they are still unsweepable. The pass then
@@ -267,7 +274,8 @@ again and the queue stays a hint (`services/ravel-server/src/fold.rs` near
   `docs/consistency-model.md` near 902). The operator's levers are a
   maintain process that runs the scheduled fold, or a targeted refold flag
   on `ravel-cli catalog fold` that names the hours (a new flag; today the
-  command takes no hours, `services/ravel-cli/src/catalog.rs` near 678).
+  command takes no hours and passes an empty request,
+  `services/ravel-cli/src/catalog.rs` near 528).
   The pass does not run a fold of its own (Options considered, option 3).
 
 `.done` does not wait for the stale objects to be deleted. Their deletion
@@ -542,9 +550,15 @@ statistic or a key-index field.
   it the statistics gate, is released at `.done` + 25 h 5 min, which for an
   hour with a refold route is about when today's code releases it; for an
   hour with no route, neither rule releases it until the hour is refolded.
-- The completion pass reads HEAD and each part covering an in-scope hour,
-  once per tick per tenant and signal with a pending request. Predicted
-  cost: one HEAD GET and one `.csnap` GET per covering part. Not measured.
+- The completion pass reads HEAD and each part covering an in-scope hour.
+  With the check inside `bucket_erasure_completion`, as T1 places it, that
+  runs once per in-scope bucket per tick (the pass calls it per bucket,
+  `services/ravel-server/src/maintain.rs` near 3899). Predicted cost per
+  tick, for a request over H hours and S shards: H x S HEAD GETs and one
+  `.csnap` GET per part covering each bucket's hour; a miss is any other
+  HEAD GET count. Reading HEAD once per tenant and signal in
+  `run_erasure_pass` and passing it down would make that one HEAD GET a
+  tick, and would move part of T1 into T2's files. Not measured.
 - The physical-stage bound covers all five carriers and is a function of
   `.done`.
 - The only producer change proposed is the `BOOL` zero count (decision
@@ -812,7 +826,7 @@ implementations before it lands.
 
 | Decision | Test | File | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
 |---|---|---|---|---|
-| (a) | `an_out_of_window_rewrite_completes_only_after_head_is_reissued`: fold an hour, rewrite it with the watermark 30 h past it, run completion: the request is blocked and the hour is returned for refold; after `fold_with_refold_request` on that hour the next run completes it | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | Completion from the served set alone, today's code: `.done` while HEAD names the pre-rewrite part | A check that HEAD was replaced after the rewrite record was created, which a fold of a newer hour satisfies while the old part is still named for the rewritten hour |
+| (a) | `an_out_of_window_rewrite_completes_only_after_head_is_reissued`: fold an hour, rewrite it with the watermark 30 h past it, run completion: the request is blocked and the hour is returned for refold; after `fold_with_refold_request` on that hour the next run completes it; with a `FaultStore` failing the HEAD GET the request stays pending and the fault counter reads exactly 1 | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | Completion from the served set alone, today's code: `.done` while HEAD names the pre-rewrite part | A check that HEAD was replaced after the rewrite record was created, which a fold of a newer hour satisfies while the old part is still named for the rewritten hour |
 | (a) | `the_catalog_check_reads_entries_not_part_keys`: a part covering two hours, one rewritten; a fold re-encodes the part because the other hour changed, without re-listing the rewritten one, so the new part key still holds the superseded entry; completion stays blocked | same file | A check that the part key changed, which passes when a re-encoded part still holds the superseded entry | A check limited to hours inside `fold_reconcile_window_hours`, which never looks at a 30 h-old hour |
 | (a) | `erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route`: with a `RefoldQueue` the blocked hour is queued and no `.done` is written that tick; with `None` no `.done` is written and the no-route counter reads exactly 1 | test module of `services/ravel-server/src/maintain.rs` | With no queue, "nothing to send" read as "nothing to wait for", so `.done` is written | Sending an hour once and remembering it, so a queue entry lost to eviction or a restart is never sent again (the test evicts it and asserts the next tick re-sends) |
 | (b) | `head_key_index_bounds_hold_indexed_keys`: fold an `I64` key-index field under a pair budget small enough for two slices; the second slice's `key8_lo` in HEAD equals `key8_i64` of a stored value. Pins Residuals item 1 now; the follow-up, if approved, inverts it to "no HEAD bound equals an indexed key" | `crates/ravel-catalog/tests/kidx_head_bounds.rs` (new) | For the follow-up: a cut fixed in `split_sorted` only, while the pass end of `FieldBuild::cut` (`fold.rs` near 3611) still puts an indexed key in `key8_lo` | For the follow-up: a cut at the previous key plus one, so the earlier slice's `key8_hi` equals that key |
@@ -838,7 +852,7 @@ at least one lane in that dry run, so every executor task is 60 GB.
 | D2, ADR-4628 changes | `docs/adrs/4628-write-time-column-statistics.md` | the ADR-4628 lines, one section per change, serialized after any other pending ADR-4628 change | D1 and the other pending ADR-4628 work | script-only | 10 | none, no cargo |
 | T1, completion catalog check | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | check 2 of decision (a) in `bucket_erasure_completion`, returning the blocked hours; the held count in `CatalogSweepOutcome`; the (a) entry and part-key tests, (c) and (e) | approval, question 2 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
 | T2, refold route and documents | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/deletion-and-gc.md`, `docs/consistency-model.md`, `docs/object-store-contract.md` | send T1's hours to the `RefoldQueue`, the no-route counter, the (a) server test; the normative wording of decisions (a), (b), (c) and (e) | T1, and the separate #4716 documentation task merged | executor | 60 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
-| T3, operator surface | `services/ravel-cli` (`catalog.rs`, the `erase status` path) | a refold-hours flag on `catalog fold`; the paused physical-stage line in `erase status` | T1 | executor | 60 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
+| T3, operator surface | `services/ravel-cli` (`catalog.rs` for the flag, `erase.rs` for `erase status`) | a refold-hours flag on `catalog fold`; the paused physical-stage line in `erase status` | T1 | executor | 60 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
 | T4, `BOOL` zero count | `crates/ravel-ingest` (`log_declared_stats.rs`), `crates/ravel-maintain` (`rlog.rs`), `docs/ingest.md`, the stamp passage of `docs/catalog-and-mvcc.md`, a changelog fragment | stop writing field 8 for `BOOL`; the (d) producer test | approval, question 1 option 2 | executor (`-p ravel-ingest -p ravel-maintain`) | 60 | 5: `stage-timing` clippy, two invariants clippy runs, the standalone ravel-ingest clippy, and one nextest run with `stage-timing` and invariants |
 | T5, `.kidx` HEAD bounds | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, tests), the leaf passage of `docs/catalog-and-mvcc.md` | the (b) characterization test first; the between-keys cut only if the owner wants Residuals item 1 narrowed | approval; the cut under question 3 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
 | T6, fold-side switch | `crates/ravel-catalog` (`fold.rs`, `column_stats_build.rs`, `config.rs`, tests) | only under the other answer to question 5: the `CatalogConfig` switch, bypassing the content-hash baseline for affected columns, and the (d) test in its other form | approval, question 5 other answer | executor | 60 | 3, as T5 |
