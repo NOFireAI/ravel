@@ -410,6 +410,8 @@ current" check the same way the resolver and the fold do (through
 isolation), or must force a reconcile of every bucket in a request's scope
 (regardless of window) before writing `.done`. Either approach is
 acceptable; writing `.done` from a fresh-LIST check alone is not.
+(The catalog completion amendment at the end of this ADR adds a condition
+to either approach: completion also waits for the catalog HEAD.)
 
 **The sibling case makes the same requirement sharper.** Decision 3 point 5
 already says overlap harmlessness does not hold for rewrites. Two live
@@ -454,7 +456,8 @@ caller-supplied set of ingest hours and re-lists them in the same fold call
 that would otherwise only run the fixed reconcile window and the
 retention-frontier band, so a DSAR against an out-of-window hour can be
 re-folded without waiting for the horizon-gated sweep or a coincidental later
-write into that bucket.
+write into that bucket. (The catalog completion amendment at the end of this
+ADR makes the erasure completion pass a requester of this refold.)
 
 **The no-op carve-out (#1781 review item):** a request submitted to a fold
 call that turns out to be a no-op (nothing newly sealed beyond the previous
@@ -514,7 +517,9 @@ below, since `.kidx` leaves and `.cstat` objects do hold attribute values
 and are cleared by the fold and the catalog sweep instead; narrowed again
 by the declared-column stamp amendment below, since a `SnapshotEntry`'s
 stamp holds numeric values; narrowed again by the HEAD slice-bound
-amendment below, since HEAD copies each `.kidx` leaf's slice bounds). ADR-0028
+amendment below, since HEAD copies each `.kidx` leaf's slice bounds; and the
+catalog completion amendment below has the pass check what the HEAD it read
+names). ADR-0028
 analytics is a pure query-time stage
 (`ravel-analytics` has no clock/IO/object-store/catalog) that runs *after*
 the query-time exclusion filter and persists nothing durable, so a derived
@@ -638,7 +643,8 @@ Stated explicitly, per ADR-0055's own consequence:
   version keeps for `E_v`, or under a lock until the later of that and its
   retain-until, see the HEAD slice-bound amendment below), so the
   WORM boundary and subject erasure are
-  disjoint by construction — except the audit keyspace, which ADR-0062
+  disjoint by construction (replaced by the catalog completion amendment
+  below) — except the audit keyspace, which ADR-0062
   fixes (Consequences).
 - **Legal hold wins over erasure, and the precedence is visible.** The
   rewrite pass and the superseded-input sweep both consult
@@ -655,6 +661,8 @@ Stated explicitly, per ADR-0055's own consequence:
   guarantees doc says so — a deployment whose legal obligations can
   conflict (a litigation hold against an erasure demand) gets a truthful
   mechanical answer: the hold wins until an authorized human clears it.
+  (The catalog completion amendment below states what a hold over a
+  catalog key pauses.)
 - **Bucket-level Object Lock**: if the operator enabled compliance-mode
   default retention D (the out-of-band step ADR-0042 documents), S3 itself
   refuses the sweep's deletes until each object's retain-until passes
@@ -699,7 +707,9 @@ contract:
    the noncurrent-version expiration of point 1 when versioning is on.
 4. **Object Lock**: bucket-default retention is supported but extends the
    erasure bound per §6; scoped legal holds (ADR-0042) are the recommended
-   compliance mechanism when erasure obligations coexist.
+   compliance mechanism when erasure obligations coexist. (The
+   catalog completion amendment below states the recommended catalog lock
+   scope.)
 5. **Subject identifiers live in label/attribute values, not metric
    names.** Name postings under the `catalog/` prefix (whose HEAD is
    delete-denied; see ADR-0055's 2026-09-23 amendment) retain
