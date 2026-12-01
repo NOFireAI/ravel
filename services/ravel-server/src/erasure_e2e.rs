@@ -2012,13 +2012,13 @@ mod metrics_leaves {
     /// shard-0 object: one that differs from the survivor only in `instance`,
     /// and one carrying `job="job-erased-only"`, a value nothing else holds.
     /// The shard-1 object holds one unrelated series. The order is the one the
-    /// shipped chain forces: the `.dreq` is held while a live HEAD names the
-    /// superseded inputs, so the refold that drops them runs while the request
-    /// is still pending, under the erasure gate, and writes no leaf. `.done`
-    /// waits for that refold too: it is withheld while HEAD names a
-    /// superseded input (ADR-4747 decision (a)). Every
-    /// entry is in one UTC day, so its part is the tail, which the first fold
-    /// after the `.dreq` sweep re-encodes with the new leaf.
+    /// shipped chain forces: `.done` is withheld while a live HEAD names a
+    /// superseded input (ADR-4747 decision (a)), and the erasure pass that
+    /// finds HEAD naming them queues their hour for the fold of the pair, so
+    /// the refold that drops them runs while the request is still pending,
+    /// under the erasure gate, and writes no leaf. Every entry is in one UTC
+    /// day, so its part is the tail, which the first fold after the `.dreq`
+    /// sweep re-encodes with the new leaf.
     #[tokio::test]
     async fn metrics_erasure_rewrites_refolds_a_new_leaf_and_sweeps_the_stale_one() {
         let mem = Arc::new(MemoryStore::new());
@@ -2184,56 +2184,17 @@ mod metrics_leaves {
         );
         assert!(!object_exists(store.as_ref(), &done_key).await);
 
-        // A fold while the request is pending has nothing new to fold, so it
-        // is a no-op and HEAD keeps the pre-erasure leaf. This step shows only
-        // that the pending request leaves HEAD untouched; a no-op fold builds
-        // no leaf by construction, so the erasure gate itself is proven at t5,
-        // on a fold that re-encodes.
+        // The t1 tick's erasure pass read HEAD (folded at t1, before the
+        // rewrite) naming both superseded inputs of hour 0 and queued the
+        // hour for the fold of the pair. The fold a minute later re-lists it
+        // while the request is pending and drops the inputs from HEAD,
+        // re-encoding the part under the erasure gate: no leaf, and the stale
+        // one is unreferenced.
         let t2 = t1 + MINUTE_NS;
         set_clock(t2);
         let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t2).await;
-        assert_eq!(report.refold_hours_reconciled, 0, "{report:?}");
-        assert_eq!(report.no_op, vec![tenant], "{report:?}");
-        assert_eq!(
-            kidx_objects(store.as_ref(), &tenant).await,
-            vec![stale_leaf.clone()],
-            "a no-op fold while the request is pending leaves the pre-erasure leaf"
-        );
-        assert_eq!(
-            head_leaves(&read_head(store.as_ref(), &tenant).await),
-            vec![stale_leaf.clone()]
-        );
-
-        // 3. Completion. The ack-open hour seals, and the served set is clear,
-        //    but HEAD (folded at t1, before the rewrite) still names both
-        //    superseded inputs, so `.done` is withheld (ADR-4747 decision (a)).
-        let t3 = harness.ack_hour_sealed_ns(t1);
-        set_clock(t3);
-        harness
-            .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
-            .await;
-        assert!(!object_exists(store.as_ref(), &done_key).await);
-        assert!(object_exists(store.as_ref(), &dreq_key).await);
-
-        // Past the horizon the superseded-input sweep is blocked by the HEAD
-        // that still names the inputs: it queues the hour for refold, and the
-        // `.dreq` is held with them. `.done` still waits for the refold.
-        let t4 = t3 + harness.protection_horizon_ns() + 1;
-        set_clock(t4);
-        harness
-            .tick_with_refold(store.as_ref(), &tenant, t4, SHARD_COUNT, &refold)
-            .await;
-        assert!(!object_exists(store.as_ref(), &done_key).await);
-        assert!(object_exists(store.as_ref(), &dreq_key).await);
-        assert!(object_exists(store.as_ref(), &s0.data_key).await);
-        assert!(object_exists(store.as_ref(), &s1.data_key).await);
-
-        // The refold drops the inputs from HEAD, re-encoding the part under
-        // the erasure gate: no leaf, and the stale one is unreferenced.
-        let t5 = t4 + MINUTE_NS;
-        set_clock(t5);
-        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t5).await;
         assert_eq!(report.folded, vec![tenant], "{report:?}");
+        assert!(report.no_op.is_empty(), "{report:?}");
         assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
         let head = read_head(store.as_ref(), &tenant).await;
         assert_eq!(head_leaves(&head), Vec::<String>::new());
@@ -2242,14 +2203,14 @@ mod metrics_leaves {
             vec![stale_leaf.clone()]
         );
 
-        // HEAD no longer names a superseded input, so this tick writes
-        // `.done`. The catalog sweep deletes the unreferenced stale leaf,
-        // written more than a horizon ago; the inputs and the `.dreq` are
-        // still held, and go one horizon later.
-        let t6 = t5 + MINUTE_NS;
-        set_clock(t6);
+        // 3. Completion. The ack-open hour seals, the served set is clear and
+        //    HEAD no longer names a superseded input, so this tick writes
+        //    `.done`. The stale leaf, written less than a horizon ago, the
+        //    inputs and the `.dreq` are kept.
+        let t3 = harness.ack_hour_sealed_ns(t1);
+        set_clock(t3);
         harness
-            .tick_with_refold(store.as_ref(), &tenant, t6, SHARD_COUNT, &refold)
+            .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
             .await;
         assert!(object_exists(store.as_ref(), &done_key).await);
         let done = ravel_commit::erasure::decode_completion(
@@ -2261,32 +2222,39 @@ mod metrics_leaves {
         )
         .expect("decode .done");
         assert_eq!(
-            done.completed_unix_ns, t6,
-            ".done is written by the first tick after the refold"
+            done.completed_unix_ns, t3,
+            ".done is written by the tick at the ack hour's seal"
         );
         assert_eq!(
             kidx_objects(store.as_ref(), &tenant).await,
-            Vec::<String>::new(),
-            "the stale leaf is swept"
+            vec![stale_leaf.clone()]
         );
         assert!(object_exists(store.as_ref(), &dreq_key).await);
         assert!(object_exists(store.as_ref(), &s0.data_key).await);
+        assert!(object_exists(store.as_ref(), &s1.data_key).await);
 
-        let t7 = t6 + harness.protection_horizon_ns() + 1;
-        set_clock(t7);
+        // One horizon after `.done`, the `.dreq`, the inputs and the
+        // unreferenced stale leaf go.
+        let t4 = t3 + harness.protection_horizon_ns() + 1;
+        set_clock(t4);
         harness
-            .tick_with_refold(store.as_ref(), &tenant, t7, SHARD_COUNT, &refold)
+            .tick_with_refold(store.as_ref(), &tenant, t4, SHARD_COUNT, &refold)
             .await;
         assert!(!object_exists(store.as_ref(), &dreq_key).await);
         assert!(object_exists(store.as_ref(), &done_key).await);
         assert!(!object_exists(store.as_ref(), &s0.data_key).await);
         assert!(!object_exists(store.as_ref(), &s1.data_key).await);
+        assert_eq!(
+            kidx_objects(store.as_ref(), &tenant).await,
+            Vec::<String>::new(),
+            "the stale leaf is swept"
+        );
 
         // The fold after completion: HEAD names one new leaf with no key8 of
         // an erased value that still names each survivor's holder.
-        let t8 = t7 + MINUTE_NS;
-        set_clock(t8);
-        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t8).await;
+        let t5 = t4 + MINUTE_NS;
+        set_clock(t5);
+        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t5).await;
         assert_eq!(report.folded, vec![tenant], "{report:?}");
         assert_eq!(report.refold_hours_reconciled, 0, "{report:?}");
         let head = read_head(store.as_ref(), &tenant).await;
@@ -2329,10 +2297,10 @@ mod metrics_leaves {
 
         // 4. The catalog sweep past the current leaf's horizon keeps it and
         //    leaves the stale one gone.
-        let t9 = t8 + harness.protection_horizon_ns() + 1;
-        set_clock(t9);
+        let t6 = t5 + harness.protection_horizon_ns() + 1;
+        set_clock(t6);
         harness
-            .tick_with_refold(store.as_ref(), &tenant, t9, SHARD_COUNT, &refold)
+            .tick_with_refold(store.as_ref(), &tenant, t6, SHARD_COUNT, &refold)
             .await;
         assert_eq!(
             kidx_objects(store.as_ref(), &tenant).await,
