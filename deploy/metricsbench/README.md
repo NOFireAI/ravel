@@ -1486,9 +1486,13 @@ own step, as the run records it; a request the run does not count says so.
     are stopped and it runs no erasure, so the late-commit fence, which
     refuses a flush lifetime override, is off), with `--max-l1-part-bytes N` appended when
     `MB_L1_MAX_PART_BYTES=N` is set (case mp1), into
-    `stage1-l1-compact.txt`; `stage1.l1_compact` stamps the command, `wall_ms` and every counter it
-    prints (`compacted`, `already`, `not_sealed`, `parts_written`,
-    `failed` and the rest), each required exactly once.
+    `stage1-l1-compact.txt`; `stage1.l1_compact` stamps the command, `wall_ms` and the bucket
+    counters it prints (`compacted`, `already`, `not_sealed`, `held_reader_bound`,
+    `parts_written`, `failed` and the rest), each required exactly once.
+    A bucket held for one series over a segment's reader bound no longer
+    fails the step through the exit code: it is counted in
+    `held_reader_bound`. An image whose compact-tenant prints no
+    `held_reader_bound:` line fails the step with exit 3 from the parser.
     Cost: compact-tenant reports hours and parts, not requests or bytes; the
     L1 bytes it wrote are `stage1.l1_objects.l1_bytes` (step 16).
 15. `stage1-l1-fold`: `catalog fold --signal metrics --writers-stopped
