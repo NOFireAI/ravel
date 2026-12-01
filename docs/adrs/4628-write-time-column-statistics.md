@@ -586,8 +586,8 @@ Not established here, and needed by a reader of the conditions:
   sweep code for `.csnap` parts was not read for this; the task that
   writes the documents does (the sweep rule is now stated in the
   stamp-path guards amendment below; the bound ADR-4747 gives a replaced
-  `.csnap` part, in one row with its `.cstat`, is in the erasure bound
-  amendment below).
+  `.csnap` part, in one row with its `.cstat`, is in the
+  erasure bound amendment below).
 
 **Measured 2026-11-23.** Q3 could not have been answered from the `int64`
 sum of `.cstat`: no folded object of the entry tenant carries a `UserID`
@@ -679,8 +679,8 @@ pre-registration comment, not here.
   `t/*/*/c/*` inside the erasure SLA, and a catalog lock scoped to
   `catalog/<signal>/HEAD` (`docs/deletion-and-gc.md:1204-1213`,
   `docs/object-store-contract.md:1859-1861`). (What the setting reaches,
-  and the lever for `.cstat`, `.kidx` and HEAD, are in the erasure bound
-  amendment below.)
+  and the lever for `.cstat`, `.kidx` and HEAD, are in the
+  erasure bound amendment below.)
 - **Rollback.** An older binary reads the new records and ignores the
   fields. Nothing has to be undone.
 - **Existing data.** Class C records never gain the fields. A tenant
@@ -901,8 +901,9 @@ answers below.
      retain-until. The release that first emits carries an upgrade note
      naming the operator's levers: `R` on `t/*/*/c/*` inside the erasure
      SLA, and a catalog lock scoped to `catalog/<signal>/HEAD` (for HEAD's
-     own bound under that lock and the `R` rule on HEAD, see the erasure
-     bound amendment below). The producers take one process setting, not a persisted record, that
+     own bound under that lock and the `R` rule on HEAD, see the
+     erasure bound amendment below). The producers take one process
+     setting, not a persisted record, that
      withholds fields 6 to 8 and emits by default (decision 8). It may be
      dropped once the owner confirms no deployment with erasure obligations
      holds such retention longer than its erasure SLA. Commit-record
@@ -1416,15 +1417,18 @@ record says which rule wrote it (ADR-4747, fold race amendment, Residuals
 item 15). This is the bound the sentence "the documentation condition below
 has to state one" asks for.
 
-**Decision 8, the opt-out bullet.** The setting withholds stamp fields 6 to
-8 only. The fold's `.cstat` sums and dictionaries and the `.kidx` leaves are
+**Decision 8, the opt-out bullet.** The setting, which ADR-4747 decision
+(d) reads as an ingest setting and a compactor setting, withholds stamp
+fields 6 to 8 only. The fold's `.cstat` sums and dictionaries and the `.kidx` leaves are
 not affected (ADR-4747 decision (d); with the switch set on ingest and the
 compactor, `the_opt_out_does_not_reach_cstat` in
 `crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` finds the `I64` sum
 and the `I64` and `BOOL` dictionaries in the folded `.cstat`). For them the
 operator's lever is the lock scope. A lock scoped to `catalog/<signal>/HEAD`
 still holds HEAD's copy of the `.kidx` slice bounds (ADR-4747 decision
-(f)), so `R` on HEAD stays inside the erasure deadline too.
+(f); for bounds written since #4779, its implementation correction states
+what a cut between keys still gives back), so `R` on HEAD stays inside the
+erasure deadline too.
 
 **"Questions decided", item 6b.** The two levers it names stand: `R` on
 `t/*/*/c/*` inside the erasure deadline, and a catalog lock scoped to HEAD
