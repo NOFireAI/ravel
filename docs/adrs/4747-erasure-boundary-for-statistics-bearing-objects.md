@@ -15,25 +15,46 @@ ADR-4561 (the late-commit fence) and ADR-4628 (write-time column
 statistics). It does not reopen ADR-4628 question 6a (the guarantee covers
 numeric values) or question 5 (the fold keeps tallying `.cstat` sums).
 
-Migration classes touched (ADR-0066 decision 4): none in this draft, which
-changes no code and no format. Per option: withholding `.cstat` fields
-touches class B (`cstat`); changing `.kidx` slice cut points touches class
-B (`kidx`, and the `catalog-head` copy of the slice bounds); a change to
-`.csnap` entries touches class B (`csnap`); stopping the `BOOL` zero count
-on stamps, or any new field on a completion record, touches class C
-(`commit-record`, `compaction-record`, `rewrite-record`).
+This revision carries the conclusions of the delegated review on #4747
+(comment 7297723050). Where the delegated review settled a question from the code
+and the accepted ADRs, the text below states the proposed decision and
+says "Settled by the delegated review on #4747 (comment 7297723050)". Every
+code and document line it cites was read again in this tree before a
+sentence rests on it; where a cite did not hold, the claim is qualified or
+left out. Three questions stay with the owner ("Open owner questions"),
+and the status stays Proposed until the owner approves.
+
+Migration classes touched (ADR-0066 decision 4): none by this ADR itself,
+which changes no code and no format. Of the decided items, stopping the
+`BOOL` zero count on stamps touches class C (`commit-record`,
+`compaction-record`), and `.csnap` entries in class B (`csnap`) only by
+copying what those records hold; cutting `.kidx` slices between keys
+touches class B (`kidx`, and the `catalog-head` copy of the slice bounds).
+Neither moves a version (Format rule answers). The completion check, the
+no-route counter and the erase status notice touch no class. No
+completion-record field and no fold-side `.cstat` switch is proposed.
 
 ## Context
 
-Line numbers below are approximate, at the dispatch ref (`d14905d`), and
-every one was read for this draft.
+Line numbers below are approximate, at `d14905d`, the basis of this ADR,
+and every one was read in that tree. Several documents changed after that
+basis (#4751, below); a document cite here names this tree's line and
+quotes its text.
 
 ### What `.done` claims, and what the pass checks
 
 The guarantee's `.done` row says every record that existed at the
 acknowledgement is gone from every live segment a snapshot resolves, and
 names `.cstat` as the exception the pass does not cover
-(`docs/consistency-model.md` near 899 to 905). ADR-4628 question 6a reads
+(`docs/consistency-model.md` near 902: "Every record that existed when the
+request was acknowledged is gone from every live commit-record segment a
+snapshot resolves"). In this tree that row names the `.cstat` exposure for
+a tenant "with a `STR` or `BYTES` typed attribute column". The #4716
+documentation wording, which the draft of this ADR said a separate task was
+writing, has since landed in #4751, after this ADR's basis; it widens that
+scope to `I64` and `BOOL` columns. The same row publishes the
+`erasure_rewrite_deadline` as "default 72 h; a pending request older than
+this raises an alarm metric". ADR-4628 question 6a reads
 the guarantee as covering every value of an erased record, numeric
 included, and any figure one can be recovered from
 (`docs/adrs/4628-write-time-column-statistics.md` near 866 to 890).
@@ -99,6 +120,43 @@ already folded:
 So an hour outside the window, in a deployment whose maintain process runs
 no scheduled fold, is re-listed only by the frontier band or a rebuild.
 That case is issue #1920, open; its text was not available for this draft.
+
+### Three facts the draft stated wrongly
+
+- **The deadline alarm does not exist in code.** The `.done` row promises
+  an alarm for a request pending past 72 h (above). The constant's own
+  comment says "no knob or metric implements it yet"
+  (`ERASURE_REWRITE_DEADLINE_NS`, `crates/ravel-maintain/src/erasure_rewrite.rs`
+  near 3129 to 3135), and its only use in this tree is a test
+  (`crates/ravel-maintain/tests/erasure_sweep.rs` near 1537 to 1592). A
+  search of `deploy/prometheus/ravel.rules.yaml` finds no rule that names an
+  erasure deadline. The doc comment of `run_erasure_pass` says a blocked
+  request "alarms on `erasure_rewrite_deadline`"
+  (`services/ravel-server/src/maintain.rs` near 4064), which no code backs
+  ("Contradictions found, reported and not fixed", item 2). Issues #1375
+  and #1129 track the alarm; their texts were not read for this revision.
+  A request held past the deadline today raises nothing.
+- **The refold rate has a cap the draft did not count.** One fold
+  re-lists at most `frontier_reconcile_max_hours` requested hours, default
+  168 (`DEFAULT_FRONTIER_RECONCILE_MAX_HOURS`,
+  `crates/ravel-catalog/src/config.rs` near 467; the cap applied to a
+  refold request in `crates/ravel-catalog/src/fold.rs` near 7826, oldest
+  first, the remainder "carried to whichever later fold the requester asks
+  for it again"). A fold that does not advance its watermark runs no
+  targeted pass unless an hour is held open (`fold.rs` near 5101 to 5102,
+  the held-open path near 5125 to 5130, the no-op return near 5142 to
+  5151), and the watermark follows the clock, so the effective rate is one
+  targeted pass an hour. One `RefoldQueue` entry keeps at most 1,024 hours,
+  and "a merge past it keeps the smallest hours"
+  (`REFOLD_ENTRY_HOURS_MAX`, `services/ravel-server/src/fold.rs` near 255
+  to 257). Decision (a) states what that means for a wide request.
+- **`--disable-fold` says it changes no result.** Its help text reads
+  "Folding is a pure optimization for query resolve cost; disabling it
+  never changes query results, only their cost (ADR-0020)"
+  (`services/ravel-server/src/config.rs` near 1101 to 1108). That holds
+  for answers. Under decision (a) the flag also keeps erasure requests from
+  completing for a tenant that has a HEAD, so the text changes with the
+  code (decision (a), task W2).
 
 ### What closes the query side today, and what it costs
 
@@ -191,7 +249,7 @@ noncurrent-version expiry and `R` a locked version's retain-until, as in
 | Compaction record part stamp | `CompactionPart.declared_column_stats = 12` (`proto/ravel/commit.proto` near 125), same message and fields. `RewriteRecord.parts = 8` (near 325) carries `CompactionPart` too, built with an empty stamp at every construction site read (metrics in `crates/ravel-maintain/src/erasure_rewrite.rs` near 1583 to 1601; spans in `crates/ravel-maintain/src/rspan_codec.rs` near 1038 to 1044; logs through an empty declared set, `erasure_rewrite.rs` near 1746 and `crates/ravel-maintain/src/rlog.rs` near 8345 to 8374) and forced empty by the fold and the resolver (ADR-0873, as `docs/adrs/4628-write-time-column-statistics.md` near 113 to 117 states), so a rewrite record is not a carrier | As the commit record | As the commit record, over the part's rows | Compactor, migrate and force 2: `build_stamps` (`crates/ravel-maintain/src/rlog.rs` near 6694), which calls `with_aggregates` (near 6743) only when the schema emits them (near 6727); `CompactorConfig::emit_declared_stat_aggregates` (`crates/ravel-maintain/src/config.rs` near 2663) | Swept last in its chain, after its inputs (`docs/object-store-contract.md` near 1760 to 1764); same bound as the commit record | As the commit record |
 | Snapshot entry stamp in a `.csnap` part | `SnapshotEntry.declared_column_stats = 15` (`proto/ravel/catalog.proto` near 61), each the mirror `DeclaredColumnMinMax` (near 89) with the same fields 1 to 8 (near 95 to 109) | As the commit record | As the commit record; the fold copies each stamp entry that passes the validity check against the source record's row count, unchanged (`proto/ravel/catalog.proto` near 43 to 50 and 85) | The catalog fold, from field 20 or field 12 | Named by HEAD until `T_f`, then deleted by the catalog sweep at `max(T_f, T_w + 25 h 5 min) + S` (`sweep_unreferenced_catalog_objects`, `crates/ravel-maintain/src/sweep.rs` near 4134 to 4190), plus `E_v` | Locked on `t/*/catalog/*/*`: `max(max(T_f, T_w + protection_horizon) + S + E_v, R)` (`docs/object-store-contract.md` near 1861). A HEAD-only lock does not reach it |
 | `.cstat` `ColumnStat` | `.cstat` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.cstat` (`crates/ravel-catalog/src/fold.rs` near 682 to 695), named by `SnapshotPartRef.column_stats = 7` (`proto/ravel/catalog.proto` near 165). Body: `ColumnStatsSegment.columns = 6` (near 293), each a `ColumnStat` (near 260): `non_null_count = 3`, `null_count = 4`, `min = 5`, `max = 6` as `ColumnValue` (near 239: `i64 = 1`, `b = 2`, `str_utf8 = 3`, `bytes_val = 4`), `dictionary_present = 7`, `dictionary = 8` of `DictEntry` (near 248: `value = 1`, `count = 2`), `sum = 9` | min, max, every dictionary value with its count, sum (`I64`) | A dictionary less a scan of the kept rows names each erased value and how many rows held it, with no arithmetic (#4716 comment 7240584069). A `BOOL` dictionary holds at most two entries, so it states the `false` count. min, max and sum as for the stamp. For `STR` and `BYTES` the value is verbatim | The fold only. `fold_value` (`crates/ravel-catalog/src/column_stats_build.rs` near 117) keeps min, max and a dictionary for all four types (`TallyState`, near 141); `I64` also keeps an `i128` sum, emitted when it fits `i64` (near 280 to 295). The dictionary is dropped past `DEFAULT_MAX_COLUMN_DICTIONARY_ENTRIES = 10_000` (`crates/ravel-catalog/src/snapshot_format/mod.rs` near 178) or by the ADR-1413 byte-ceiling degradation, largest first (`fold.rs` near 6088 to 6110); min, max, counts and sum are never dropped. No setting reaches it: a grep of `crates/ravel-catalog` for `emit_declared_stat_aggregates` finds nothing | As the `.csnap` part | As the `.csnap` part |
-| `.kidx` leaf | `.kidx` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.kidx` (`crates/ravel-catalog/src/fold.rs` near 1836 to 1849), named by `SnapshotPartRef.key_index = 8` (`proto/ravel/catalog.proto` near 173). `KeyIndexLeafHeader` (near 321) `key8_lo = 7`, `key8_hi = 8`, and the body's `key8` entries. HEAD copies the bounds into `SnapshotKeyIndexLeafRef` `key8_lo = 6`, `key8_hi = 7` (near 309 to 310; `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 749 to 757) | Every indexed `key8`: an `I64` value as its sign-flipped big-endian bytes (`key8_i64`, `crates/ravel-codec/src/key_idx.rs` near 105), a `STR` or `BYTES` value as the first 8 bytes of its blake3 (`key8_str` near 110, `key8_bytes`), an `Id16` trace id as its own first 8 bytes, unhashed (`key8_id16` near 98). Each inner slice bound | A `key8` present before the rewrite and absent from the kept rows is an erased row's key: reversible for `I64`, the trace id's first half for `Id16`, a check of a guessed value for `STR`. An inner slice bound is an indexed `key8`: `split_sorted` cuts at the next slice's first key (`kidx.rs` near 842), and a pass ends at the highest held key (`fold.rs` near 3611), so the next slice's `key8_lo` is that key and the previous `key8_hi` is the key less one | The fold, for logs (declared key-index columns, and `trace_id` when `index_trace_id` is set, `fold.rs` near 1855 to 1915), spans (`trace_id`, always) and metrics (`label_value`, a hash, and the ADR-4146 series fields below); `ravel-cli catalog fold --rebuild-key-index` writes the same leaves through the fold's build (`crates/ravel-catalog/src/key_index_rebuild.rs`) | As the `.csnap` part. Inner bounds also sit in every HEAD version, which a versioned bucket keeps `E_v` after the next fold replaces it | As the `.csnap` part for the leaf. A HEAD-only lock keeps every HEAD version, and its inner bounds, until `R` |
+| `.kidx` leaf | `.kidx` at `t/<h>/catalog/<signal>/idx/<watermark>.<hash16>.kidx` (`crates/ravel-catalog/src/fold.rs` near 1836 to 1849), named by `SnapshotPartRef.key_index = 8` (`proto/ravel/catalog.proto` near 173). `KeyIndexLeafHeader` (near 321) `key8_lo = 7`, `key8_hi = 8`, and the body's `key8` entries. HEAD copies the bounds into `SnapshotKeyIndexLeafRef` `key8_lo = 6`, `key8_hi = 7` (near 309 to 310; `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 749 to 757) | Every indexed `key8`: an `I64` value as its sign-flipped big-endian bytes (`key8_i64`, `crates/ravel-codec/src/key_idx.rs` near 105), a `STR` or `BYTES` value as the first 8 bytes of its blake3 (`key8_str` near 110, `key8_bytes`), an `Id16` trace id as its own first 8 bytes, unhashed (`key8_id16` near 98). Each inner slice bound | A `key8` present before the rewrite and absent from the kept rows is an erased row's key: reversible for `I64`, the trace id's first half for `Id16`, a check of a guessed value for `STR`. An inner slice bound is an indexed `key8`: `split_sorted` cuts at the next slice's first key (`kidx.rs` near 842 to 849), and a pass ends at the key it gave up, which "becomes the exclusive end of the pass's range" (`FieldBuild::cut`, `fold.rs` near 3596 to 3612), so the next slice's `key8_lo` is that key and the previous `key8_hi` is the key less one | The fold, for logs (declared key-index columns, and `trace_id` when `index_trace_id` is set, `fold.rs` near 1855 to 1915), spans (`trace_id`, always) and metrics (`label_value`, a hash, and the ADR-4146 series fields below); `ravel-cli catalog fold --rebuild-key-index` writes the same leaves through the fold's build (`crates/ravel-catalog/src/key_index_rebuild.rs`) | As the `.csnap` part. Inner bounds also sit in every HEAD version, which a versioned bucket keeps `E_v` after the next fold replaces it | As the `.csnap` part for the leaf. A HEAD-only lock keeps every HEAD version, and its inner bounds, until `R` |
 
 Class closure. A grep of `proto/` for a field of type `ColumnValue` or
 `DeclaredColumnStatValue` finds `DictEntry.value` and `ColumnStat.min` and
@@ -220,103 +278,216 @@ Residuals.
 
 ## Decision
 
-Proposed. Each subsection gives the rule, the owner question it rests on
-("Open owner questions" below), and what changes under the other answer.
-Nothing here is decided until the owner answers those questions.
+Proposed. Each subsection gives the rule and its basis. A rule the
+delegated review on #4747 (comment 7297723050) settled says so; a rule
+that touches one of the three questions left to the owner names it ("Open
+owner questions" below). Nothing here is approved until the owner approves
+this ADR.
 
 ### (a) Completion rule
 
-**Rule.** A request is complete, and its `.done` is written, only when both
-of these hold for every bucket in its scope:
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050),
+as four rules:
 
-1. The served-set check of today: `bucket_erasure_completion` blocks
-   nothing for the request (`crates/ravel-maintain/src/erasure_rewrite.rs`
-   near 3185).
-2. A catalog check: the current HEAD of the tenant and signal names no
-   snapshot entry for an object that the bucket's live rewrite chain
-   superseded. The pass already reconstructs that chain to build the served
-   set (near 3284 to 3345, through `resolve_rewrite_supersession`); the
-   check compares the identities of the HEAD part entries for the bucket's
-   hour with the served set and blocks on any entry the served set does not
-   hold. An hour above HEAD's watermark has no HEAD entry and is judged by
-   check 1 alone. A HEAD read that fails, or a HEAD or part that does not
-   decode, is an error for the bucket, which defers every request that tick
-   as a failed served-set check does today
-   (`services/ravel-server/src/maintain.rs` near 3910 to 3916); it never
-   reads as an empty HEAD. An absent HEAD passes check 2: with no HEAD, no
-   snapshot names a catalog object, so no stale statistic can be resolved,
-   and the catalog sweep keeps every catalog object while HEAD is absent
-   (`crates/ravel-maintain/src/sweep.rs` near 4156 to 4176).
+1. A request is complete, and its `.done` is written, only when the
+   served-set check of today blocks nothing for it
+   (`bucket_erasure_completion`, `crates/ravel-maintain/src/erasure_rewrite.rs`
+   near 3185) and the current HEAD of the tenant and signal names no
+   snapshot entry for an object that the request's rewrites superseded. The
+   pass asks for the refold itself.
+2. Completion does not wait for the stale catalog objects to be swept.
+   Their deletion stays in the physical stage, with a bound counted from
+   `.done` (decision (e)).
+3. An hour outside the 26 h reconcile window
+   (`DEFAULT_FOLD_RECONCILE_WINDOW_HOURS = 26`,
+   `crates/ravel-catalog/src/config.rs` near 441) needs no special case.
+4. With no refold route, `.done` is withheld.
 
-When check 2 blocks, the stale `.csnap` part, its `.cstat` and its `.kidx`
-leaves are still named, so they are still unsweepable. The pass then
-requests a targeted refold of that hour itself, by sending the hour to the
-process's `RefoldQueue`, the same hand-off the superseded-input sweep uses
-(`services/ravel-server/src/maintain.rs` near 3010). The pass re-derives
-its blocked set on every tick, so a lost or evicted queue entry is sent
-again and the queue stays a hint (`services/ravel-server/src/fold.rs` near
-289 to 297).
+**Why rule 1 is a defect fix, not a new guarantee.** The `.done` row
+already claims the records are gone "from every live commit-record segment
+a snapshot resolves" (`docs/consistency-model.md` near 902). A HEAD that
+still names the pre-rewrite part makes that false. ADR-0064 decision 4
+already says the pass "must not write `.done`" while "a stale folded
+snapshot, outside the reconcile window, keeps resolving the pre-rewrite
+input" (`docs/adrs/0064-selective-subject-erasure.md` near 398 to 410),
+and states the out-of-window case as open (near 381 to 396); #1920 is that
+residual, open. The completion pass reads no HEAD today
+(`erasure_rewrite.rs` near 3185 to 3229).
 
-- **An hour outside the 26 h reconcile window.** No special case. The
-  targeted pass re-lists the hours it is given whatever the window
-  (ADR-0064, targeted refold amendment). A fold that does not advance its
-  watermark reconciles no requested hour unless an hour is held open
-  (same amendment, no-op carve-out, and the held-open amendment), but the
-  watermark follows the clock (`sealed_watermark_hour(now_ns, ...)`,
-  `crates/ravel-catalog/src/fold.rs` near 4911 to 4914, and the advance
-  near 5101), so a fold runs the pass within about one hour of the request
-  being queued, plus one fold interval, even for a tenant with no new
-  ingest. Derived from the code, not run. The fold takes at most
-  `frontier_reconcile_max_hours` queued hours a cycle
-  (`services/ravel-server/src/fold.rs` near 280), so a request over more
-  hours than that takes more cycles.
-- **A maintain process with no scheduled fold.** `refold_queue_for_maintain`
-  returns `None` there (`services/ravel-server/src/fold.rs` near 599 to
-  605). The pass withholds `.done`, counts the request on a new counter of
-  requests blocked with no refold route, and logs the hours. The request
-  ages into the `erasure_rewrite_deadline` alarm (72 h,
-  `docs/consistency-model.md` near 902). The operator's levers are a
-  maintain process that runs the scheduled fold, or a targeted refold flag
-  on `ravel-cli catalog fold` that names the hours (a new flag; today the
-  command takes no hours and passes an empty request,
-  `services/ravel-cli/src/catalog.rs` near 528).
-  The pass does not run a fold of its own (Options considered, option 3).
+**Why a refold removes the values.** `.cstat`: the fold builds one segment
+per entry of the new part and reuses an old segment only by that entry's
+content hash (`crates/ravel-catalog/src/fold.rs` near 6055 to 6058; the
+baseline near 5837 to 5849 leaves out any part covering a changed hour), so
+a superseded entry, which is not in the new part, has no segment. `.kidx`:
+the carry maps each previous entry onto the new part by data object key
+(near 3414 to 3421) and drops every pair whose entry has no new ordinal
+(near 3729 to 3746), so a superseded entry's pairs are not carried. Stamps:
+a rewrite part carries none (ADR-0064, declared-column stamp amendment,
+near 1034 to 1038). The stamp code sites were not reopened for this
+revision.
 
-`.done` does not wait for the stale objects to be deleted. Their deletion
-belongs to the physical stage of the guarantee, and decision (e) states its
-bound.
+**Mechanism: one HEAD read per pass.** `bucket_erasure_completion` gains a
+`_with_reach` form, as retention already has
+(`retention_sweep_bucket_with_reach` and `maintain_bucket_with_reach`,
+`crates/ravel-maintain/src/retention.rs` near 301 and 516), that takes the
+pass's `SnapshotReachability`. That cache reads HEAD at most once for a
+pass and each covering part at most once, and its own comment calls a HEAD
+GET per candidate "an S3-request-cost regression"
+(`crates/ravel-maintain/src/reachability.rs` near 175 to 199).
+`run_erasure_pass` builds one per tenant and signal and passes it down; the
+cache type lives in ravel-maintain, so the server only builds and passes
+it, and no part of task W1 moves into W2's files. The `_with_reach` form
+calls `object_gate` alone (`reachability.rs` near 772), which returns
+`Clear` without reading anything when it is given no object. It does not
+call `marker_gate` (near 353): that step lists `maint/unn/` and can write an
+unnamed-since marker, and completion deletes nothing, so it needs no
+marker.
 
-**Rests on** owner question 2 (#1848 item 1).
+**Mechanism: the narrow test, per chain and per request id.** The objects
+passed to `object_gate` are the inputs that the request's rewrites
+superseded, chain by chain, as the superseded-input sweep already asks: a
+chain HEAD still names is `Blocked(SnapshotBlock::Named)` and its hour is a
+blocked hour (`crates/ravel-maintain/src/sweep.rs` near 1852 to 1856), and
+the request ids applied on a held chain are its `held_request_ids` (near
+1185 to 1189). A request is blocked only by a chain that one of its own
+rewrites applied, so a late compaction that touched no row of the subject
+does not block it, and `.done` and the `.dreq` release ask the same
+question. The gate has the three answers this rule needs: `Clear`;
+`Blocked(Named)`, which blocks the request and queues the hour; and
+`Blocked(Unreadable)`, which blocks it fail-closed (`SnapshotBlock` near
+82 to 99, `SnapshotGate` near 108 to 114). An hour above HEAD's watermark
+has no HEAD entry and is judged by the served-set check alone. A HEAD
+read that fails is an error for the bucket, which defers every request
+that tick as a failed served-set check does today
+(`services/ravel-server/src/maintain.rs` near 3899 to 3916); it is not read
+as an empty HEAD. An absent HEAD passes: with no HEAD no snapshot names a
+catalog object, and the catalog sweep keeps every catalog object while
+HEAD is absent (`sweep.rs` near 4156 to 4176).
 
-**Under the other answer.** If a request is complete only once the stale
-objects are swept, `.done` also waits for the catalog sweep, which deletes
-an unnamed object only once it is older than `protection_horizon`
-(`crates/ravel-maintain/src/sweep.rs` near 4185 to 4193). The catalog sweep
-runs before the erasure pass in the same tick
-(`services/ravel-server/src/maintain.rs` near 3068 and 3115), so `.done`
-moves later by nothing when the stale object is already old enough, and by
-up to `protection_horizon` (25 h 5 min) plus one sweep interval when it is
-young. The `.dreq` release counts from
-`completed_unix_ns` (`crates/ravel-maintain/src/sweep.rs` near 4412), so
-the subject identifier is kept that much longer too. The pass would also
-have to remember the stale keys across ticks, with no durable state to hold
-them, and a legal hold or a deny policy on one of them would block `.done`
-with the cause decision (c) gives.
+**Request budget, predicted, not measured.** At most one HEAD GET per
+tenant and signal per tick, each covering `.csnap` part read at most once,
+no LIST of `maint/unn/` and no write, and zero requests when no bucket
+reaches the check. A build with the invariant evidence on calls the
+completion function a second time per bucket (`maintain.rs` near 4181 and
+4353); that call shares the pass's cache, or the figure for such a build
+is two HEAD GETs.
+
+**The refold request reaches the process that folds.** When the check
+blocks, the pass sends the blocked hours to the process's `RefoldQueue`,
+the hand-off the superseded-input sweep uses (`maintain.rs` near 2685 and
+3008 to 3011). The erasure pass runs in the process that owns shard 0 of
+the pair (`owns_unit(..., 0)`, near 3114), and the fold of a pair is owned
+by the owner of shard 0 (`FOLD_UNIT_SHARD = 0`,
+`services/ravel-server/src/fold.rs` near 240 to 250), so the hand-off stays
+in one process. The pass re-derives its blocked set on every tick, so a
+lost or evicted entry is sent again and the queue stays a hint (near 273
+to 301).
+
+**The refold rate.** Derived from the code, not run. One fold re-lists at
+most 168 requested hours (`DEFAULT_FRONTIER_RECONCILE_MAX_HOURS`,
+`crates/ravel-catalog/src/config.rs` near 467; the cap in
+`crates/ravel-catalog/src/fold.rs` near 7826). Only a fold that advances
+the watermark runs the targeted pass, unless an hour is held open
+(`fold.rs` near 5101 to 5102 and 5142 to 5151), and the watermark follows
+the clock, so that is one effective pass an hour. N out-of-window hours
+therefore take about the ceiling of N / 168 hours after the first pass,
+which itself comes up to one hour plus one fold interval (default 300 s,
+`services/ravel-server/src/config.rs` near 1113) after the hours are
+queued:
+
+- 30 days of hours is 720 hours; 720 / 168 = 4.29, so 5 h.
+- 365 days of hours is 8,760 hours; 8,760 / 168 = 52.1, so 53 h.
+- The refold alone passes the published 72 h at 72 x 168 = 12,096 hours,
+  504 days of hours, and sooner once the rewrite's own time is added.
+
+So the draft's "within about one hour" holds only up to 168 hours. One
+queue entry keeps at most 1,024 hours, and "a merge past it keeps the
+smallest hours" (`REFOLD_ENTRY_HOURS_MAX`, `services/ravel-server/src/fold.rs`
+near 255 to 257). A request over more than 1,024 hours keeps its oldest
+1,024 in the entry; the hours cut past that are not counted, and the pass
+sends them again on a later tick once the lower hours are refolded and
+leave its blocked set. The rate is unchanged and no hour is lost while the
+pass keeps re-sending. Whether `.done`'s published bound states the refold
+term for such a request is owner question 1.
+
+**No refold route.** `refold_queue_for_maintain` returns `None` in a
+process that runs no scheduled fold (`services/ravel-server/src/fold.rs`
+near 599 to 605), and the on-demand fold and `ravel-cli catalog fold` pass
+no hours (`services/ravel-server/src/fold_on_demand.rs` near 544;
+`services/ravel-cli/src/catalog.rs` near 520 to 530), so a deployment
+running `--disable-fold` has no route at all. There the pass withholds
+`.done`, counts the request on a new counter of requests blocked with no
+refold route, and logs the hours. No code raises the 72 h
+`erasure_rewrite_deadline` alarm today (Context, "Three facts the draft
+stated wrongly"), so without it a withheld `.done` is silent apart from
+that counter: the alarm (task S6, #1375) lands before or with task W2. W2
+also changes the `--disable-fold` help text
+(`services/ravel-server/src/config.rs` near 1101 to 1108), which today says
+disabling the fold "never changes query results"; it would then also keep
+erasure requests from completing. The operator's levers are a maintain
+process that runs the scheduled fold, or a refold-hours flag on `ravel-cli
+catalog fold` (task S9). The pass does not run a fold of its own (Options
+considered, option 3).
+
+This is no regression for a deployment with no route. Today the `.dreq` is
+kept anyway while HEAD names a superseded input (`sweep.rs` near 4421 to
+4430), and the stale objects stay. The rule changes one thing there:
+`.done` stops claiming completion.
 
 ### (b) Object Lock posture
 
-**Rule.** For a deployment with erasure obligations, the contract's point 4
-recommends per-object retention on `catalog/<signal>/HEAD` alone among
-catalog keys, not on the whole `t/*/catalog/*/*` family. Its argument is
-already in the contract: HEAD is the object the immutability argument rests
-on (`docs/object-store-contract.md` near 1880 to 1885). Retention on commit
-records (`t/*/*/c/*`) stays supported, with its stamps inside
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050).
+For a tenant with erasure obligations, a lock scoped to
+`catalog/<signal>/HEAD` is the recommended catalog scope. It is not the
+only supported one, and it is not enough alone: the operator keeps `R` on
+HEAD inside the erasure deadline, as for commit records. The contract
+already names HEAD as "the object the immutability argument above actually
+rests on" (`docs/object-store-contract.md` near 1880 to 1885). Retention on
+commit records (`t/*/*/c/*`) stays supported, with its stamps inside
 `max(bound + E_v, R)`, and the operator keeps `R` inside the erasure SLA
-(`docs/deletion-and-gc.md` near 1204 to 1213). A whole-family catalog lock
-stays a supported configuration for a deployment without erasure
-obligations; for one with them it is supported with the bound the
-contract states, which decision (a) shortens by making `T_f` no later than
-`.done`.
+(`docs/deletion-and-gc.md` near 1204 to 1213). The same rule now covers
+HEAD: a HEAD-only lock with `R` past the deadline keeps slice-bound keys
+past the deadline. A whole-family catalog lock stays supported, with the
+bound the contract states, which decision (a) shortens by making `T_f` no
+later than `.done`.
+
+A lock is a modifier the operator budgets, not a refusal. The documents
+already say so: "An operator with erasure obligations must budget them
+deliberately" (`docs/deletion-and-gc.md` near 1180 to 1183), and keep `D`
+"inside their erasure SLA" (near 1200 to 1202; ADR-0064 decision 6, the
+Object Lock bullet near 648 to 656); ADR-4628 question 6b states `R` on
+commit records inside the erasure SLA
+(`docs/adrs/4628-write-time-column-statistics.md` near 884 to 894). Among
+lock and versioning settings, the one configuration the documents call
+unsupported is versioning with no noncurrent-version expiry
+(`docs/deletion-and-gc.md` near 1290 to 1295); the other they name is a
+replica without delete-marker replication (near 1328 to 1334), which is
+outside this ADR.
+Whether a lock past the deadline should also be called unsupported for
+such a tenant is owner question 2.
+
+The three postures on one axis, with defaults:
+
+| Posture | What stays after an erasure | Until |
+|---|---|---|
+| No retention on catalog keys | replaced HEAD versions, stale `.csnap`, `.cstat`, `.kidx` | the catalog sweep plus `E_v`; `E_v` after replacement for a HEAD version |
+| Retention on HEAD only | each HEAD version's inner slice bounds; the rest as above | `R` for the bounds, or `E_v` after replacement if later |
+| Retention on the whole family | every carrier in the inventory | `R`, or the unlocked bound if later |
+
+Who is affected: only a part whose key-index field has more than one
+slice. That is every spans tenant with a large part (`trace_id` is always
+indexed), a logs tenant with a declared key-index column or
+`index_trace_id`, and metrics through a hash (Value inventory, `.kidx` row
+and class closure).
+
+Two levers exist today. `R` on HEAD inside the deadline is the general
+one. `--no-fold-key-index-leaves` removes the bounds from new HEADs, but it
+"re-partitions the tenant's history by entry count, drops the refs of every
+part it re-encodes", every process that folds the tenant "must therefore
+agree on the switch", and it takes the leaves away from the spans
+`trace_id` lookup, which "reads the leaves where they exist (tier 2)"
+(`services/ravel-server/src/config.rs` near 1116 to 1145). It is not
+general advice.
 
 A HEAD-only lock is not value-free. HEAD holds a copy of every `.kidx`
 slice bound (`SnapshotPartRef.key_index = 8`, `proto/ravel/catalog.proto`
@@ -325,21 +496,18 @@ near 173), and every inner bound is an indexed `key8` (Value inventory,
 each inner slice boundary of every part's every key-index field: a value
 verbatim for an `I64` field, the first 8 bytes of a trace id for `trace_id`
 (every spans tenant, and a logs tenant with `index_trace_id`), a hash
-prefix for a `STR` or `BYTES` field or a metrics label. The recommendation
-states that, and Residuals carries it.
+prefix for a `STR` or `BYTES` field or a metrics label. Those keys are
+covered: ADR-4628 question 6a covers "every label and attribute value of
+an erased record, numeric included, and any figure one can be recovered
+from" (near 866 to 883), and ADR-0064 already counts a `key8` as a subject
+value (kidx subject-values amendment, near 937 to 945). A fold writes a new
+HEAD version each time HEAD changes, and under a HEAD lock each one is
+locked. Decision (f) states this in the documents now; decision (g) narrows
+it for new HEADs; Residuals item 1 carries what stays.
 
-**Rests on** owner question 3 (#1848 item 2) and owner question 6 (whether
-any deployment with erasure obligations locks commit records or the
-catalog family past its erasure deadline).
-
-**Under the other answer.** If the whole-family lock stays the
-recommendation, every catalog carrier in the inventory is held to `R` for
-every tenant with a declared `I64` or `BOOL` column or a key-index field,
-not only for one with a `STR` or `BYTES` typed column, and decision (d) has
-to give `.cstat` a producer-side answer, because no lock scope would then
-keep it out. If owner question 6 finds no such deployment, the lock
-guidance is advice with no current reader, and ADR-4628 question 6b allows
-the stamp opt-out to be dropped.
+**Open with the owner.** Owner question 2 (whether a lock past the
+deadline is called unsupported) and owner question 3 (the retention facts
+per deployment) bear on how urgent this is. Neither changes the rule.
 
 ### (c) Legal hold over catalog objects
 
@@ -372,32 +540,53 @@ catalog keys does not pause the rewrite, the refold or `.done`, because
 under decision (a) none of them deletes a catalog object, and a stale
 object that HEAD no longer names is not resolved by any new snapshot. The
 catalog sweep counts the unnamed objects it kept because of a hold, per
-tenant and signal, as an operator metric; the count is a per-run figure in
-`CatalogSweepOutcome` (`crates/ravel-maintain/src/sweep.rs` near 4016 to
-4035) and is not stored anywhere. `ravel-cli erase status` does not read
-it: today the command builds its answer from a LIST of `del/` and each
-request's state only (`services/ravel-cli/src/erase.rs` near 673 to 700).
-For a completed request, the command re-derives the condition itself: it
-lists the tenant's `catalog/<signal>/snap/` and `idx/` keys, reads HEAD,
-and tests each unnamed key against the active holds with the CLI's own
-`LegalHoldCheck` (`services/ravel-cli/src/hold.rs`), and reports that the
-physical stage is paused under a hold when any unnamed key is held. The
-status names the tenant and signal, not the request: nothing records which
-request made an object stale.
+tenant and signal, as an operator metric (task W1); `CatalogSweepOutcome`
+has no such count today, only `deleted`, `kept` and the per-kind deletes
+(`crates/ravel-maintain/src/sweep.rs` near 4014 to 4036), and the count is
+a per-run figure that is not stored anywhere. This agrees with ADR-0064
+decision 6: a hold wins over destruction, and a refold destroys nothing.
+The rule describes what the code does today: the catalog sweep honours a
+hold (`sweep.rs` near 4195 to 4198), and the completion pass checks holds
+on bucket records only (`erasure_rewrite.rs` near 3222).
 
-**Rests on** owner question 2 (#1848 item 1).
+**The `erase status` notice.** Settled by the delegated review on #4747
+(comment 7297723050). `ravel-cli erase status` builds its answer today from
+a LIST of `del/` and each request's state only
+(`services/ravel-cli/src/erase.rs` near 673 to 700). It gains one notice
+for the tenant and signal, not per request, in this wording: "A legal hold
+keeps N unnamed catalog objects of this tenant and signal. They may hold
+statistics of erased rows." With a count of zero the notice is absent. The
+command derives N itself: it lists the tenant's `catalog/<signal>/snap/`
+and `idx/` keys, reads HEAD, and tests each unnamed key against the active
+holds with the CLI's own `LegalHoldCheck` (`services/ravel-cli/src/hold.rs`).
+The notice makes no claim about any one request.
 
-**Under the other answer.** If `.done` waits for the stale objects to be
-swept, the completion pass has to consult holds on catalog keys too, and a
-held stale object then defers `.done` as a held bucket does today: the
-bucket sets `unresolved` (`crates/ravel-maintain/src/erasure_rewrite.rs`
-near 3223 to 3227), and the pass then writes no `.done` for any pending
-request of that tenant and signal (`services/ravel-server/src/maintain.rs`
-near 4135), not only for the request the object concerns. No producer
-writes `ERASURE_DEFERRAL_CAUSE_LEGAL_HOLD` (`proto/ravel/commit.proto` near
-244 to 247) today: every `.done` carries an unspecified cause (`maintain.rs`
-near 4005). The `.dreq`, and with it the query-time filter and the
-statistics gate, then stay for as long as the hold.
+Neither narrowing to the request works:
+
+- **By hours.** A catalog key holds the part's watermark hour and a hash,
+  nothing else (`crates/ravel-catalog/src/fold.rs` near 682 to 695). The
+  hours a part covers are in its header, so matching by hours costs one GET
+  per held object. A request's window is event time and parts are keyed by
+  ingest hour, so the match also needs the entries.
+- **By time.** "Written after `.done`, so clean" holds only for a `.done`
+  written under the catalog check of decision (a). Every `.done` that
+  exists today was written without it, and so is one an older maintain
+  process writes during a rolling upgrade. For those, a later fold can
+  re-encode a part without re-listing the stale hour; the new `.cstat` then
+  reuses the old segment by content hash (`fold.rs` near 6055 to 6058) and
+  the new leaf carries the old pairs (near 3729 to 3746), in objects
+  written after `.done`. A time filter would hide them.
+
+A line per request would need the completion record to say that the
+catalog check ran. That is the new field Format rule answers lists as not
+proposed. The format rule allows it, but a field number is permanent, and a
+status line does not earn one. Safety does not need it either: the `.dreq`
+release still waits while HEAD names a superseded input (`sweep.rs` near
+4421 to 4430). No completion-record field is proposed.
+
+ADR-0064 decision 6 promises a cause for a held request that no producer
+writes; that is reported under "Contradictions found, reported and not
+fixed", item 1, and this ADR does not repeat the promise.
 
 ### (d) Opt-out scope
 
@@ -422,46 +611,74 @@ cells, where the stamp's is the merged view
 (`docs/adrs/4628-write-time-column-statistics.md` near 93), so the two
 counts agree when the column's values sit on the records.
 
-**Rule.**
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050),
+for #4729 (the draft's question 1) and #4716 item 4 (the draft's question
+5):
 
 - The switch stays a stamp switch. It withholds no `.cstat` field and no
   `.kidx` entry, and the documents say so in one sentence beside the
   switch. The supported answer to the `.cstat` exposure under a lock is the
-  lock scope of decision (b).
+  lock scope of decision (b), with its `R` rule.
 - For `BOOL`, every producer stops writing the stamp zero count (field 8)
-  whatever the switch says, until a reader for it exists (owner question
-  1, option 2). The `I64` zero count is unchanged: `COUNT(*) WHERE col <> 0`
-  reads it (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs`
-  near 1224). What this removes is limited: the `.cstat` `BOOL` dictionary
-  states a `false` count once the hour is folded, so the change shortens the
-  `false` count's life only in commit and compaction records (their locks
-  included) and in `.csnap` entries, not in `.cstat`.
+  whatever the switch says. It narrows what a locked record holds, it can
+  be undone (turning the write back on is one line per producer), and it
+  needs no format version. It lands as its own ADR-4628 amendment
+  (decisions 2 and 3, "Changes to ADR-0064 and ADR-4628"), not
+  as part of this ADR's approval: the ingest half now (task S7), the
+  compactor half after (task S8), in the same release. The `I64` zero
+  count is unchanged: `COUNT(*) WHERE col <> 0` reads it
+  (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs` near 1224
+  to 1263).
+- It is not retroactive. A record written by v0.37.0 keeps field 8, a
+  locked one until its retain-until, and a `.csnap` entry until its part is
+  re-encoded. A folded hour's `.cstat` still states the `false` count
+  through the `BOOL` dictionary (above). So the change narrows commit
+  records, compaction records and `.csnap` entries, which are what a
+  commit-record lock holds; it does not narrow `.cstat`. The release note
+  states these limits.
+- The `BOOL` arm of `stamp_equal_count`, the decode clauses and the
+  carriage stay: they serve the records v0.37.0 wrote.
 - No switch withholds `.cstat` sums, dictionaries or whole `I64` and `BOOL`
-  entries in this ADR. A fold-side switch would not be retroactive: the
-  fold reuses a previous `.cstat` segment by content hash without
-  re-tallying it (`v3_content_baseline`, `fold.rs` near 5837 and its use
-  near 6056), and a part it reproduces byte for byte keeps its `.cstat`
-  reference unchanged (`existing_by_blake3`, near 5712). A switch applied at
-  tally time would therefore reach only segments tallied after it, while a
-  reused segment keeps its dictionary. It would also leave the min and max,
-  and it would make `GROUP BY` counts scan (`declared_group_counts` reads
-  the dictionaries, `crates/ravel-sql/src/logs_scan/mod.rs` near 3044 to
-  3060).
+  entries in this ADR. ADR-4628 question 5 already decided the fold keeps
+  tallying: "Stopping the tally needs its own issue with the fold cost
+  measured" (`docs/adrs/4628-write-time-column-statistics.md` near
+  850 to 854); no such measurement exists. No switch exists to reuse: the
+  catalog's settings hold a `.cstat` cache size and nothing that stops the
+  build (`crates/ravel-catalog/src/config.rs` near 631 to 653), and the
+  fold builds a `.cstat` whenever the tenant has typed attribute columns
+  (`fold.rs` near 6051 to 6053).
 
-**Rests on** owner question 5 (#4716 item 4) and owner question 1 (#4729).
+**Why stopping the `BOOL` zero count costs no answer.** A `BOOL` stamp with
+no zero count is already a written, valid state: every stamp before
+v0.37.0 has none, and every stamp written under the opt-out has none,
+because `build_one` returns before the zero count when the switch is set
+(`crates/ravel-ingest/src/log_declared_stats.rs` near 907 to 932) and the
+compactor calls `with_aggregates` only when the schema emits them
+(`crates/ravel-maintain/src/rlog.rs` near 6727 to 6753). The stamp check
+tests a zero count only when one is present
+(`crates/ravel-commit/src/declared_stats.rs` near 536 to 562), and the
+fold's coverage figure counts carriers whose stamp list is non-empty, not
+fields (`crates/ravel-catalog/src/declared_stats.rs` near 186 to 205), so
+an absent field 8 raises no false alarm. "Absent means scan" is ADR-4628's
+own rule (near 327 to 334). The one reader, the `BOOL` arm of
+`stamp_equal_count`, is reached only from a physical not-equal of a column
+and a literal (`crates/ravel-sql/src/metadata_agg.rs` near 405 to 428),
+and the planner turns `f <> false` into `f` and `f <> true` into `NOT f`
+first (`crates/ravel-sql/tests/logs_stamp_guards.rs` near 361 to 366).
+Whether another statement route, such as a bound parameter, reaches the
+arm is not established; it does not change the rule, because with the
+count absent the arm falls to its min and max path (`logs_scan/mod.rs`
+near 1244 to 1263), so the answer is the same, from min and max or from a
+scan. ES|QL has no stamp reader of its own: `crates/ravel-esql/Cargo.toml`
+depends on ravel-promql and thiserror only. The ClickBench entry tenant has
+no `BOOL` column (ADR-4628 near 602 to 603).
 
-**Under the other answer.** If the owner wants a fold-side switch, it is a
-`CatalogConfig` setting that withholds `ColumnStat` fields 7 to 9 for
-declared `I64` and `BOOL` columns, and it has to bypass the content-hash
-baseline for those columns and re-encode or rebuild every part it should
-reach, or it reaches new segments only; its fold cost is predicted to fall
-(fewer bytes written), not measured, and question 5 is untouched because
-the default keeps tallying. If #4729 takes option 1 instead, the `BOOL`
-zero count stays, and a reader for `COUNT(*) WHERE f` and `WHERE NOT f`
-answers from it; both shapes are what the planner makes of `f <> false`
-and `f <> true` (`bool_not_equal_shapes_match_the_scan`,
-`crates/ravel-sql/tests/logs_stamp_guards.rs` near 365), and the switch
-then withholds it as it does the `I64` one.
+**When the `.cstat` question reopens.** A fold-side switch would help one
+deployment shape only: erasure obligations, a lock on the whole catalog
+family that must outlast the deadline, and no `STR` or `BYTES` typed
+column. It is reopened only by a fact from owner question 3 showing such a
+deployment exists, and then through its own issue with the fold cost
+measured, as ADR-4628 question 5 requires.
 
 ### (e) Stale objects after an erasure
 
@@ -472,23 +689,153 @@ each has one deletion path and one stated bound:
 |---|---|---|
 | Superseded commit records and compaction records, with their stamps | the superseded-input sweep, chain by chain (`docs/object-store-contract.md` near 1760) | `.done` + `protection_horizon` + up to two full sweeps (`docs/consistency-model.md` near 903), plus `E_v`; `max(bound + E_v, R)` if locked |
 | The pre-rewrite `.csnap` part, its `.cstat` and its `.kidx` leaves | the catalog sweep, once HEAD no longer names them and they are older than `protection_horizon` (`crates/ravel-maintain/src/sweep.rs` near 4180 to 4193) | `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked, because decision (a) makes `T_f` no later than `T_done` |
-| Earlier HEAD versions, with their `.kidx` slice bounds | no sweep read for this draft deletes HEAD (the catalog sweep lists only `snap/` and `idx/`, `sweep.rs` near 4148 to 4153); each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it; `R` if HEAD is locked |
-| Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches was not checked for this draft) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
+| Earlier HEAD versions, with their `.kidx` slice bounds | nothing: no erasure step and no sweep deletes HEAD. The catalog sweep lists only `snap/` and `idx/` (`sweep.rs` near 4148 to 4154), and the shipped Maintain policy denies delete on `catalog/<signal>/HEAD` only (`docs/object-store-contract.md` near 1872 to 1873). Each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it. Every version naming the pre-rewrite part is replaced no later than the refold decision (a) waits for, so `.done` + `E_v`; under a HEAD lock `max(.done + E_v, R)`, with the operator keeping `R` inside the erasure deadline (decision (b)) |
+| Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches is not established) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
 
-The physical-stage row of the guarantee then states one bound for all five
-carriers as a function of `.done`, instead of one function of `T_f` for
-catalog objects that no record observes. No new sweep is needed: the
-existing catalog sweep already lists `snap/` and `idx/` and deletes what
-HEAD does not name (near 4134 to 4200).
+Settled by the delegated review on #4747 (comment 7297723050), through
+decisions (a) and (b). The physical-stage row of the guarantee then states
+one bound for every carrier as a function of `.done`, instead of one
+function of `T_f` for catalog objects that no record observes, and HEAD
+has its own row with the `R` rule. The current HEAD loses a part's bounds
+when a fold re-encodes that part; after the refold the re-encoded part's
+bounds are keys of its kept rows, so no bound in the new HEAD is an erased
+row's key unless a kept row holds the same key (derived from the cut
+sites in decision (g), not run). No new sweep is needed:
+the existing catalog sweep already lists `snap/` and `idx/` and deletes
+what HEAD does not name (near 4134 to 4200).
 
-**Rests on** owner question 2 (#1848 item 1) and owner question 3 (#1848
-item 2).
+### (f) HEAD exposure stated in the documents now
 
-**Under the other answer.** If `.done` waits for the sweep (question 2),
-the second row moves into the `.done` row and its bound is the `.done`
-bound. If a whole-family lock stays recommended (question 3), the second
-and third rows are held to `R` for every tenant whose catalog holds a
-statistic or a key-index field.
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050).
+The documents state HEAD's exposure now, as a fact, in task S2. No open
+owner question bears on it, and a stale document is a defect. ADR-0064
+gets change A ("Changes to ADR-0064 and ADR-4628", below); the lever text
+of ADR-4628 question 6b is an accepted decision and waits for its own
+amendment.
+
+The sentences to correct, at this tree's lines:
+
+- `docs/object-store-contract.md` near 1790 to 1794 lists "The HEAD
+  pointer" among the objects that carry "identities, hashes, counts,
+  timestamps, and metric names only".
+- `docs/object-store-contract.md` near 1880 to 1885: an operator who wants
+  the immutability guarantee "without the retention half" scopes the lock
+  to `catalog/<signal>/HEAD` alone. HEAD has a retention half: its `.kidx`
+  slice bounds.
+- `docs/deletion-and-gc.md` near 1258 to 1288, the bullet on retention over
+  the catalog keyspace, which points to the contract's HEAD-scoping advice
+  (near 1286 to 1288).
+- `docs/consistency-model.md` near 902, the `.done` row.
+- The operator guides that repeat the HEAD-scoping advice:
+  `docs/guides/operations/deployment.md` near 249 to 256,
+  `docs/guides/disaster-recovery.md` near 140 to 148 and the "Every level"
+  row near 931, and `docs/guides/kubernetes.md` near 1476 to 1481.
+- The next release notes correct the v0.37.0 known issue (`CHANGELOG.md`
+  near 71 to 79: "A catalog lock scoped to `catalog/<signal>/HEAD`, the
+  second option above, keeps `.cstat` out of the lock"). The old entry
+  stays.
+
+What the new text states:
+
+- What a bound holds, per key type (`crates/ravel-codec/src/key_idx.rs`
+  near 69 to 115). For an `I64` field an inner bound is the `key8` of a
+  stored value, which is the value itself in order. For an `Id16` field
+  (`trace_id`) it is the first 8 bytes of a stored id. For a `Str` or
+  `Bytes` field it is the first 8 bytes of the unkeyed blake3 of a stored
+  value, which does not hold the value but lets anyone who can guess it
+  confirm the guess.
+- That only a field with more than one slice is affected. A field with one
+  slice has the bounds 0 and `u64::MAX`, which name no key (`kidx.rs` near
+  778 and 800).
+- The bound: `E_v` after the fold that replaces that HEAD version on a
+  versioned bucket, or `R` if locked.
+- The `R` rule of decision (b): a deployment with erasure obligations keeps
+  `R` on HEAD inside its erasure deadline.
+
+### (g) Slice cut between keys
+
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050)
+as safe for the format, with the corrected design below. The cut waits for
+the owner's approval of this corrected rule, because it changes normative
+text in `docs/catalog-and-mvcc.md`; it does not wait on an owner question.
+It replaces the draft's design (the draft's Residuals item 1, its Format
+rule answer and its test plan row).
+
+Why no format version moves:
+
+- The reader contract is tiling and containment. The normative text says
+  "the reader needs only that the slices tile the key space"
+  (`docs/catalog-and-mvcc.md` near 1528 to 1530) and defines the bounds as
+  "the inclusive key slice this leaf covers" (near 1204 to 1205); the proto
+  comment says the same (`proto/ravel/catalog.proto` near 296 to 311).
+- Every reader in this tree that the delegated review names compares a bound by
+  range only: tiling (`check_slice_tiling`,
+  `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 2701 to 2720),
+  slice choice (`select_key_index_slice`, near 2728 to 2756), the ref copy
+  against the header (near 1379 to 1380), an entry inside its slice (near
+  1659 to 1663 and 1796 to 1800), and the series route (`in_slice`,
+  `crates/ravel-query/src/key_index_route/series.rs` near 927 to 929). The
+  delegated review reports the same for every bound comparison at the tags v0.33.0,
+  v0.35.0 and v0.37.0 from a search of comparisons, not a full read; that
+  was not re-checked for this revision and is not established.
+- Readers already meet bounds that are not keys: 0 and `u64::MAX`
+  (`kidx.rs` near 778 and 800).
+- The carry compares ranges only (`crates/ravel-catalog/src/fold.rs` near
+  3691 to 3697) and maps entries by object key (near 3414 to 3421). It does
+  not need a bound to be a key.
+- No layout changes and HEAD gains no field, so neither the leaf version
+  nor the HEAD version moves.
+
+The corrected rule:
+
+1. **It cannot always be done.** Bounds are inclusive on both sides: for a
+   cut `c`, the lower slice ends at `c - 1` and the upper starts at `c`
+   (`split_sorted`, `kidx.rs` near 843 to 849). For neighbouring keys
+   `k_lo < k_hi`, neither bound is a key only when `k_hi - k_lo` is 3 or
+   more. The allowed range for a cut is `k_lo + 2` through `k_hi - 1`. An
+   `I64` key is the value in order (`key_idx.rs` near 104 to 107), and a
+   dense column has neighbours that differ by 1, where every cut is a key.
+   So "no HEAD bound is an indexed key" cannot be promised for `I64`
+   fields.
+2. **The cut function matters.** Inside the allowed range, take the value
+   with the most trailing zero bits. It depends on the keys only through
+   their common prefix; for hashed keys and trace ids it shows about
+   log2(N) leading bits of two neighbours among N keys, not a key (the
+   delegated review's figure, derived, not measured). A midpoint is wrong: twice the
+   cut less the kept key is the erased neighbour.
+3. **By key type.** For `Id16` and hashed fields a clean cut almost always
+   exists; two neighbours closer than 3 are possible but rare, and fall
+   back to a cut at the key. For `I64`, move the cut to the nearest gap of
+   3 or more inside the pair budget, and otherwise cut at the key and keep
+   the residual stated. The documents keep the `I64` residual either way
+   (Residuals item 1).
+4. **Four cut sites.** `split_sorted` (`kidx.rs` near 842), `FieldBuild::cut`
+   (`fold.rs` near 3611), the postings split (`split_key_index_postings`,
+   `kidx.rs` near 804 to 811) and the series leaves
+   (`crates/ravel-catalog/src/fold/series_index.rs` near 878 to 897). At
+   the pass site the end is known only when the pass closes: `cut` moves
+   the end down while pairs are still being fed (`fold.rs` near 3586 to
+   3612), so the cut value is chosen at pass close, from the highest held
+   key and the last key given up.
+
+What must be checked first:
+
+- The cut must be a pure function of the pair set. The documents promise
+  leaves that are the same carried, from scratch and after a restart
+  (`docs/catalog-and-mvcc.md` near 1950 to 1955), and describe the pass
+  end as the key given up (near 1935 to 1937). Those tests and that text
+  change with the cut.
+- A full read of each released reader from v0.33.0 on, the inspector and
+  the tier-2 lookups included.
+- Folders on different builds write different leaves for one part. Confirm
+  nothing compares leaf bytes across builds.
+- It is not retroactive. A sealed part keeps its leaves until it is
+  re-encoded or rebuilt, and a locked HEAD version keeps its old bounds
+  until `R`.
+
+Taking the bounds out of HEAD removes the `I64` residual fully, but it is a
+HEAD version change; it is the owner's, and not recommended now (Options
+considered, option 9).
 
 ## Options considered
 
@@ -518,17 +865,40 @@ statistic or a key-index field.
    pair always converge through the HEAD CAS without a failed or wasted
    cycle was not established for this draft. Worth revisiting if the
    no-fold maintain deployment proves common.
-4. **`.done` waits for the stale objects to be swept.** Kept as the other
-   answer to owner question 2. Not proposed because it lengthens the
-   `.dreq`'s life, and so the subject identifier's, by up to a protection
-   horizon; the pass has no durable place to keep the stale keys between
-   ticks; and a hold or a deny policy on one catalog key would block
-   `.done`.
+4. **`.done` waits for the stale objects to be swept.** Under this answer
+   `.done` also waits for the catalog sweep, which deletes an unnamed
+   object only once it is older than `protection_horizon`
+   (`crates/ravel-maintain/src/sweep.rs` near 4185 to 4193). The catalog
+   sweep runs before the erasure pass in the same tick
+   (`services/ravel-server/src/maintain.rs` near 3068 and 3115), so `.done`
+   would move later by nothing when the stale object is already old
+   enough, and by up to `protection_horizon` (25 h 5 min) plus one sweep
+   interval when it is young. Lost, settled by the delegated review on
+   #4747 (comment 7297723050). The stage table separates the logical stage
+   from the physical one and states the physical bound as a function of
+   `.done` (`docs/consistency-model.md` near 902 to 903). The superseded
+   data inputs hold the erased rows themselves and are swept after `.done`;
+   holding a statistic to a stricter rule than the rows it summarises has
+   no basis. It also costs more than it looks: a held catalog object would
+   keep every pending request of that tenant and signal from completing,
+   because a held bucket makes the bucket unresolved
+   (`crates/ravel-maintain/src/erasure_rewrite.rs` near 3222 to 3227) and
+   the pass then writes no `.done` for any pending request of the pair
+   (`maintain.rs` near 4140 to 4148); and the `.dreq`, which holds the
+   subject identifier, would live longer, because its release counts from
+   `completed_unix_ns` (`sweep.rs` near 4412). The pass would also have to
+   remember the stale keys across ticks, with no durable state to hold
+   them.
 5. **A fold-side opt-out that withholds `.cstat` sums and dictionaries.**
-   Kept as the other answer to owner question 5. Not proposed because it is
-   not retroactive (content-hash baseline and by-reference parts, decision
-   (d)), it leaves the min and max, it makes `GROUP BY` counts scan, and a
-   HEAD-only lock already keeps `.cstat` out of `R`.
+   Lost, settled by the delegated review on #4747 (comment 7297723050).
+   ADR-4628 question 5 already decided the fold keeps tallying, and that
+   "Stopping the tally needs its own issue with the fold cost measured."
+   (`docs/adrs/4628-write-time-column-statistics.md` near 850 to 854); no
+   such measurement exists. It is not retroactive (content-hash baseline
+   and by-reference parts, decision (d)), it leaves the min and max and the
+   `STR` and `BYTES` values the same object holds verbatim, and it makes
+   `GROUP BY` counts scan. It is reopened only by a fact from owner question
+   3, through its own issue (decision (d)).
 6. **Drop `.cstat` entries for `I64` and `BOOL` under the opt-out.** Lost
    for the same retroactivity reason, and because it would not remove the
    value from the catalog: the stamp still carries the extrema, and a
@@ -542,45 +912,60 @@ statistic or a key-index field.
    posture (contract point 4, `docs/object-store-contract.md` near 1680),
    and a locked stamp sits inside `max(bound + E_v, R)`, a bound the
    guarantee already states.
-9. **Move the `.kidx` slice bounds out of HEAD.** Lost for this draft
-   because it changes HEAD's content, which raises the HEAD version
-   (ADR-4233, H2): a reader compares HEAD's copies with the leaf header and
-   rejects the leaf on any disagreement (`proto/ravel/catalog.proto` near
-   297 to 302). That is a version change to remove a figure that a writer-only change of the cut
-   point can narrow (Residuals, item 1).
+9. **Move the `.kidx` slice bounds out of HEAD.** It removes the `I64`
+   residual that the cut of decision (g) cannot remove for a dense column.
+   Not recommended now, and the choice is the owner's: it changes HEAD's
+   content, which is a HEAD version change (ADR-4233, H2), and a reader
+   compares HEAD's copies with the leaf header and rejects the leaf on any
+   disagreement (`proto/ravel/catalog.proto` near 297 to 302). The
+   writer-only cut of decision (g) narrows the same figure with no version
+   change, and the documents state what stays (decision (f)).
+10. **A reader for the `BOOL` zero count (the draft's question 1, option
+    1).** Add a reader for `COUNT(*) WHERE f`, `WHERE NOT f` and the
+    rewritten not-equal shapes. Lost, settled by the delegated review on
+    #4747 (comment 7297723050): it keeps the exposure on commit records,
+    compaction records and `.csnap` entries to earn one answer shape. It
+    can come later under its own decision, and turning the write back on
+    is one line per producer (decision (d)).
 
 ## Consequences
 
 - An erasure over an hour HEAD still serves pre-rewrite completes after the
-  refold, not before. With a refold route that is about one hour plus one
-  fold interval after the pass queues it (decision (a), derived). With no
-  route, `.done` waits for the operator and the deadline alarm fires.
+  refold, not before. With a refold route and at most 168 out-of-window
+  hours, that is up to one hour plus one fold interval after the pass
+  queues them (decision (a), derived, not run). Wider requests take about
+  the ceiling of N / 168 further hours: 5 h for 30 days of hours, 53 h for
+  365 days, and past the published 72 h from 12,096 hours on (decision
+  (a)). Whether the published bound states that term is owner question 1.
+- With no refold route, `.done` waits for the operator. No code raises the
+  72 h deadline alarm today (Context, "Three facts the draft stated
+  wrongly"), so task S6 lands it before or with task W2; until then the
+  new no-route counter is the only signal.
 - The stale catalog objects stop being named when the pass's refold lands,
-  about one hour after it is queued, instead of when the superseded-input
-  sweep's hint lands 25 h 5 min or more after the rewrite (Context), so
+  instead of when the superseded-input sweep's hint lands 25 h 5 min or
+  more after the rewrite (Context), so for a request of up to 168 hours
   they become sweepable about a day sooner (derived). The `.dreq`, and with
   it the statistics gate, is released at `.done` + 25 h 5 min, which for an
   hour with a refold route is about when today's code releases it; for an
   hour with no route, neither rule releases it until the hour is refolded.
-- The completion pass reads HEAD and each part covering an in-scope hour.
-  With the check inside `bucket_erasure_completion`, as T1 places it, that
-  runs once per in-scope bucket per tick (the pass calls it per bucket,
-  `services/ravel-server/src/maintain.rs` near 3899). Predicted cost per
-  tick, for a request over H hours and S shards: H x S HEAD GETs and one
-  `.csnap` GET per part covering each bucket's hour; a miss is any other
-  HEAD GET count. The figure is for a build with the invariant evidence
-  off; a capture build calls `bucket_erasure_completion` again per bucket
-  for its evidence pass (`maintain.rs` near 4181 and 4353) and pays those
-  HEAD GETs too. Reading HEAD once per tenant and signal in
-  `run_erasure_pass` and passing it down would make that one HEAD GET a
-  tick, and would move part of T1 into T2's files. Not measured.
-- The physical-stage bound covers all five carriers and is a function of
-  `.done`.
-- The only producer change proposed is the `BOOL` zero count (decision
-  (d)), and it adds no field and bumps no version (Format rule answers).
+- The completion pass reads HEAD once per tenant and signal per tick
+  through the pass's reachability cache, and each covering `.csnap` part at
+  most once, with no LIST of `maint/unn/` and no write; zero requests when
+  no bucket reaches the check (decision (a), predicted, not measured). Any
+  HEAD GET count above one per tenant and signal per tick is a defect. A
+  build with the invariant evidence on shares the pass's cache, or its
+  figure is two.
+- The physical-stage bound covers every carrier and is a function of
+  `.done`, with HEAD's own row and the `R` rule (decisions (b) and (e)).
+- The only producer change is the `BOOL` zero count (decision (d)), and it
+  adds no field and bumps no version (Format rule answers). It lands as its
+  own ADR-4628 change, not as part of this ADR's approval.
+- The documents state HEAD's exposure now (decision (f)); the slice cut of
+  decision (g) narrows it after approval and leaves the `I64` residual.
 - New surface: a counter of requests blocked with no refold route, a held
-  count in the catalog sweep's outcome, and a refold flag on `ravel-cli
-  catalog fold`.
+  count in the catalog sweep's outcome, the tenant-and-signal hold notice
+  in `erase status`, the deadline alarm, and a refold-hours flag on
+  `ravel-cli catalog fold`.
 - A rolling upgrade has a window: an older maintain process writes `.done`
   with the served-set check alone. The rule holds for a store once every
   maintainer runs it, as ADR-4561's fence does.
@@ -595,30 +980,23 @@ statistic or a key-index field.
    fields the build indexes (`key_index_field_share`,
    `crates/ravel-catalog/src/fold.rs` near 3633), or more body bytes than
    the leaf ceiling. A HEAD-only lock keeps those keys until `R`, and a
-   versioned bucket keeps them `E_v` after each HEAD replacement. A cut at
-   a `key8` strictly between two adjacent indexed keys would turn each
-   bound from a key into an interval. Readers check that the slices tile
-   `[0, u64::MAX]` (`check_slice_tiling`, called from
-   `select_key_index_slice` and `check_key_index_leaf_set`,
-   `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 2701, 2749 and
-   2996) and that each entry lies inside its leaf's bounds (frame decode,
-   near 1659 and 1798);
-   whether any other path, such as the incremental build's carry, needs a
-   bound to be an indexed key was not established. This is the one value
-   carrier HEAD has. The contract (`docs/object-store-contract.md` near
-   1880 to 1885) and `CHANGELOG.md` near 76 to 78 present a HEAD-only lock
-   as the way to keep `.cstat` out of the lock, and none of the documents
-   read for this draft says HEAD itself holds a value.
+   versioned bucket keeps them `E_v` after each HEAD replacement. This is
+   the one value carrier HEAD has. The documents state it now (decision
+   (f)). After approval the slice cut of decision (g) makes Id16 and hashed
+   bounds almost always fall between keys; for an `I64` field whose
+   neighbouring keys differ by less than 3 inside the pair budget the cut
+   stays at a key, and that residual stays stated. Taking the bounds out of
+   HEAD is the only way to remove it fully (Options considered, option 9).
 2. **Locked commit and compaction records** keep their stamps until `R`;
    nothing in this ADR shortens that.
-3. **The `.kidx` carry path.** Whether a fold that reconciles an hour can
-   carry a superseded entry's pairs from a previous leaf into the new one
-   was not established for this draft. `derive_carry_keys_before_change`
-   runs before a reconcile changes entries (`fold.rs` near 1656), and
-   ADR-0064's kidx subject-values amendment states that the new leaf no
-   longer holds the subject's `key8`. Test plan item (e) pins it.
+3. **The `.kidx` carry path.** Closed by reading. The carry maps each
+   previous entry onto the new part by data object key (`fold.rs` near 3414
+   to 3421) and skips every pair whose entry has no new ordinal (near 3729
+   to 3746), so a fold that reconciles an hour carries no superseded
+   entry's pairs into the new leaf. Test plan item (e) still pins it.
 4. **No refold route.** Decision (a) withholds `.done` but does not refold;
-   until the operator acts, the stale objects stay as today (#1920).
+   until the operator acts, the stale objects stay as today (#1920). The
+   no-route counter signals it, and the deadline alarm once task S6 lands.
 5. **A hold on catalog keys** pauses their physical stage with no bound, by
    design (decision (c)).
 6. **Readers outside ravel-sql.** A grep of `crates` and `services` finds
@@ -628,9 +1006,10 @@ statistic or a key-index field.
    (`crates/ravel-query/src/distrib/service.rs` near 403 and 462), and
    `ravel-cli catalog inspect` prints stamp and `.cstat` figures
    (`services/ravel-cli/src/catalog.rs` near 1264 to 1374), so an operator
-   with read access can print a stale object's values. ES|QL was not
-   checked separately. A Flight `SegmentPin` carries no stamp (ADR-4628
-   decision 4).
+   with read access can print a stale object's values. ES|QL has no stamp
+   reader of its own: `crates/ravel-esql/Cargo.toml` depends on
+   `ravel-promql` and `thiserror` only. A Flight `SegmentPin` carries no
+   stamp (ADR-4628 decision 4).
 7. **In-memory copies.** Record and token caches can hold a stamp after
    the sweep; ADR-4628 test 6 covers what a statement may answer from them.
    They are not durable and are outside this inventory.
@@ -643,115 +1022,181 @@ statistic or a key-index field.
     (ADR-0077); unchanged.
 11. **Whether any deployment with erasure obligations locks commit records
     or the catalog family past its erasure deadline** is not established
-    (owner question 6).
+    (owner question 3).
+12. **The query-node disk cache.** Which catalog objects it holds (ADR-0046)
+    was not verified for this revision, so its row in decision (e) is not
+    established.
 
 ## Open owner questions
 
-None is decided here. Each has one recommendation.
+The delegated review on #4747 (comment 7297723050) settled the draft's
+questions on the `BOOL` zero count, the completion rule, the HEAD-only
+lock, the ADR-0064 change and the `.cstat` opt-out (decisions (a), (b) and
+(d), and "Changes to ADR-0064 and ADR-4628"). Three questions stay with the
+owner. None is decided here; each has one recommendation.
 
-1. **#4729: a reader for the `BOOL` zero count, or stop writing it?**
-   Option 1 adds a reader for `COUNT(*) WHERE f`, `WHERE NOT f` and the
-   rewritten not-equal shapes; option 2 stops every producer writing field
-   8 for `BOOL` until a reader exists. Recommendation: option 2. No
-   statement reads the figure today: `stamp_equal_count` has a `BOOL` arm
-   that would (`crates/ravel-sql/src/logs_scan/mod.rs` near 1229 to 1243),
-   but the planner rewrites both not-equal shapes before it is reached
-   (`crates/ravel-sql/tests/logs_stamp_guards.rs` near 365). Stopping it
-   costs no answer, and it removes a value from
-   commit and compaction records, which a commit-record lock can hold to
-   `R`. It does not remove the count from `.cstat` (decision (d)), and a
-   later reader can turn it back on under its own ADR.
-2. **#1848 item 1: does erasure trigger a fold for every part whose
-   statistics could carry the subject's value, and is a request complete
-   only once the stale `.cstat` is unreferenced and swept?**
-   Recommendation: the completion pass requests the refold itself and
-   withholds `.done` until HEAD no longer names a part built from a
-   superseded input (unreferenced); deletion stays in the physical stage
-   with the bound of decision (e), not in `.done` (decision (a)).
-3. **#1848 item 2: should the contract's Object Lock guidance for
-   `t/*/catalog/*/*` recommend locking only `catalog/<signal>/HEAD`?**
-   Recommendation: yes, for a deployment with erasure obligations, with
-   the HEAD slice-bound residual stated beside it (decision (b), Residuals
-   item 1), and a follow-up that cuts slices between indexed keys if the
-   owner wants that residual narrowed.
-4. **#1848 item 3: the ADR-0064 change.** Recommendation: the list under
-   "Changes to ADR-0064 and ADR-4628 on approval", landed one section at a
-   time, so that "disjoint by construction" is replaced by the rule this ADR
-   states for the catalog family.
-5. **#4716 item 4: should the opt-out also stop the fold writing `.cstat`
-   sums, or is the lock scope the only supported answer?** Recommendation:
-   the lock scope. A fold-side switch is not retroactive, leaves the
-   extrema, and costs `GROUP BY` counts (decision (d), Options considered
-   option 5).
-6. **Does any deployment with erasure obligations lock commit records or
-   the catalog family past its erasure deadline?** Not established in the
-   repository. Recommendation: the owner asks the operators of the
-   deployments that have erasure obligations, and records the answer on
-   #4747. Until then the stamp opt-out stays (ADR-4628 question 6b) and the
-   documents keep stating the locked bounds.
+1. **The `.done` bound for a very wide request.** The stage table
+   publishes 72 h as the worst-case default for `.done`
+   (`docs/consistency-model.md` near 902). With the refold rate of decision
+   (a), the refold alone passes 72 h at 12,096 out-of-window hours (504
+   days of hours), and sooner once the rewrite's own time is added; that
+   changes a published figure for one class of request. The choice is
+   between (i) stating the refold term beside the 72 h figure, and (ii)
+   asking the fold to run the targeted pass on a fold that does not advance
+   the watermark whenever hours are queued, as the held-open path already
+   does (`crates/ravel-catalog/src/fold.rs` near 5123 to 5130). At the
+   300 s default fold interval, (ii) is twelve times the rate, and the wait
+   for the first pass drops from up to one hour to one fold interval; its
+   cost is a full snapshot load on a fold that would have been a no-op
+   (derived, not measured). Recommendation: both, (ii) as its own
+   ravel-catalog task (W6) and (i) as the stated bound. Today's behaviour is
+   not better for such a request: the refold starts 25 h 5 min later and
+   runs at the same rate, so the physical bound is already missed with no
+   signal. No code changes until this ADR is approved; the alarm (task S6,
+   #1375) can be built now.
+2. **Is a catalog or commit-record lock past the erasure deadline called
+   unsupported for a tenant with erasure obligations?** It redefines what a
+   customer may configure and still rely on the guarantee, and it turns on
+   owner question 3. Recommendation: no. Keep the modifier treatment the
+   documents already use, and state each posture's bound and the `R` rule
+   (decision (b)). Meanwhile the documents state the HEAD exposure now
+   (decision (f)).
+3. **The retention facts, per deployment with erasure obligations.** The
+   shipped manifests enable Object Lock and versioning and set no
+   retention (`deploy/k8s/rustfs.yaml` near 125 to 128; a search of
+   `deploy/` finds only reads of the lock configuration), and no Ravel
+   process sets retention (`docs/object-store-contract.md` near 1907).
+   Whether any deployment added retention past its deadline is not
+   recorded in the repository. The four facts needed:
+   1. Is there retention on `t/*/*/c/*`, and for how long?
+   2. Is there retention on catalog keys, on HEAD only or on the whole
+      family, and for how long?
+   3. What is the deployment's erasure deadline?
+   4. Does every maintain process run the scheduled fold (no
+      `--disable-fold`)?
 
-## Changes to ADR-0064 and ADR-4628 on approval
+   What depends on them: whether the stamp opt-out can be dropped (ADR-4628
+   question 6b); whether a fold-side `.cstat` switch earns an issue
+   (decision (d)); whether any posture is called unsupported (owner
+   question 2); how urgent the slice cut and the HEAD `R` advice are
+   (decisions (f) and (g)); whether versions are already locked that
+   nothing can remove before `R`; and, from fact 4, whether the no-route
+   case of decision (a) is live anywhere. Nothing else in this ADR depends
+   on them. Recommendation: the owner asks the operators and records the
+   answer on #4747. Meanwhile the stamp opt-out stays and the documents
+   keep stating the locked bounds.
 
-Not applied here. Each line is one section to change and its new wording
-in one line; each lands as its own change, one at a time, after approval,
-because ADR-4628 is also changed by other pending work and serialized
-changes keep their markers from colliding. Items marked with a question
-number land only under the recommended answer to it.
+## Changes to ADR-0064 and ADR-4628
 
-ADR-0064:
+Settled by the delegated review on #4747 (comment 7297723050). Not applied
+here. An accepted decision is never edited in place, and the repository's
+form is one amendment section per decision: one section at the end of the
+amended ADR, whose single marker names every section it changes by its
+exact heading text, and an inline pointer sentence in each named section
+(`docs/adrs/README.md` near 238 to 300). ADR-0064's kidx and stamp
+amendments each name three sections that way. The draft's plan of one
+change per section was seven changes where that form gives one amendment
+per decision. Every ADR-0064 and ADR-4628 change below lands one at a
+time, because the marker guard reads one state of a file at a time and
+other pending work also changes ADR-4628.
+
+Where a named heading contains an em-dash or code marks, it is given here
+by section number and leading words; the marker copies the heading
+verbatim from the file.
+
+**ADR-0064 change A, now (task S3, under #4754).** A fact, tied to no open
+owner question. One amendment naming three sections:
 
 - "Constraints already landed that this ADR must compose with", the
-  catalog-contents bullet: HEAD also holds values, as copies of the `.kidx`
-  slice bounds, each an indexed `key8` (ADR-4747 Residuals item 1).
+  catalog-contents bullet (near 105 to 115).
+- The completion resolver amendment, the section whose heading begins
+  "Amendment: completion routes through the catalog resolver", at the F3
+  determination (near 501 to 512).
+- Decision 6, the section whose heading begins "6. Interaction with
+  ADR-0055", at the deny-delete bullet (near 622 to 632).
+
+Its text: HEAD holds a copy of each `.kidx` slice bound, and each inner
+bound is an indexed `key8`. HEAD is delete-denied. No erasure step and no
+sweep deletes it. The current HEAD loses a part's bounds when a fold
+re-encodes that part. A replaced HEAD version stays `E_v` on a versioned
+bucket, or until `R` if locked.
+
+**ADR-0064 change B, on approval of this ADR (task W4).** One amendment
+naming:
+
 - "4. Completion, verification, and the stated worst-case bound", the
-  `.done` row and the out-of-window paragraph (question 2): completion also
-  needs HEAD to name no entry the bucket's live rewrite chain superseded,
-  and the pass requests the refold of any hour that fails it, so the
-  out-of-window case is closed by the pass, not left open.
-- "Amendment: a targeted refold closes the out-of-window gap on demand"
-  (question 2): the completion pass is a caller of the refold route, beside
-  the superseded-input sweep.
-- "Amendment: completion routes through the catalog resolver, and the
-  `.done` scope is stated to match what the pass verifies", the F3
-  determination (question 2): index objects are not value-free, and the
-  pass now verifies that HEAD no longer names a stale one; their deletion is
-  bounded by the physical stage.
-- "6. Interaction with ADR-0055 (WORM / credential scoping / legal hold) —
-  the landed-second obligation", the deny-delete bullet (question 4): the
-  catalog family is not disjoint from erasure; the completion rule and the
-  catalog sweep bound the values it holds.
-- The same section, the legal-hold bullet: a hold covering a catalog key
-  pauses that object's physical stage and pauses neither the rewrite nor
-  `.done`.
-- "7. Required bucket configuration" (question 3): a deployment with
-  erasure obligations locks `catalog/<signal>/HEAD` alone among catalog
-  keys, and keeps `R` on commit records inside its erasure SLA.
+  `.done` row and the out-of-window paragraph (near 381 to 410):
+  completion also needs HEAD to name no entry the request's rewrites
+  superseded, and the pass requests the refold.
+- "Amendment: a targeted refold closes the out-of-window gap on demand":
+  the completion pass is a second caller.
+- The completion resolver amendment named in change A: the pass now
+  verifies that HEAD names no stale catalog object; deletion is the
+  physical stage.
+- Decision 6: at the deny-delete bullet, "disjoint by construction" is
+  replaced. Erasure deletes no catalog object itself. A catalog object
+  that holds a value is replaced by the refold that completion waits for,
+  and deleted by the catalog sweep. HEAD is the exception, with its own
+  bound (change A); the catalog sweep lists `snap/` and `idx/` only
+  (`crates/ravel-maintain/src/sweep.rs` near 4148 to 4154) and the
+  completion rule deletes nothing, so the draft's "the completion rule and
+  the catalog sweep bound the values it holds" is false for HEAD and is
+  not used. At the legal-hold bullet (near 633 to 647): a hold over a
+  catalog key pauses that object's physical stage only. Change B does not
+  repeat the "deferred: legal hold" promise as if it were kept
+  (Contradictions found, item 1).
+- "7. Required bucket configuration", point 4: HEAD alone among catalog
+  keys, with `R` inside the erasure deadline on HEAD and on commit
+  records.
 
-ADR-4628:
+**ADR-4628, the same form.**
 
-- "2. What is stored, and when absence means scan" (question 1): field 8 is
-  written for `I64` columns only; a `BOOL` stamp carries no zero count.
-- "6. Exactness: what forces the scan, and where", "On #1848" (question 2):
-  a replaced `.csnap` part's stamp is unnamed by `.done`, so its bound is
-  `max(T_done, T_w + protection_horizon) + S`, plus `E_v`, or `R` locked.
-- "8. Rollout and compatibility", the opt-out bullet (question 5): the
-  setting withholds stamp fields 6 to 8 only; `.cstat` and `.kidx` are not
-  affected, and the lock scope is the answer for them.
-- "Questions decided", item 6b (questions 3 and 5): the levers named in
-  the upgrade note are the commit-record `R` and a HEAD-only catalog lock,
-  and the HEAD lock keeps the `.kidx` slice bounds until `R`.
-- "Contradictions found, reported and not fixed", item 7: answered by
-  ADR-4747, which puts `.cstat` integer statistics in scope and bounds
-  them through decisions (a), (b) and (d).
+- Now (task S7): the `BOOL` zero count amendment, naming "2. What is
+  stored, and when absence means scan" (the "For an I64 or BOOL column"
+  line near 301) and "3. Producers": field 8 is written for `I64` columns
+  only, a `BOOL` stamp written from then on carries no zero count, and the
+  `BOOL` arm of `stamp_equal_count`, the decode clauses and the carriage
+  stay for the records v0.37.0 wrote.
+- On approval (task W4, after change B): one amendment naming "6.
+  Exactness: what forces the scan, and where" at "On #1848" (a replaced
+  `.csnap` part's stamp is bounded as decision (e) states); "8. Rollout
+  and compatibility" at the opt-out bullet (the setting withholds stamp
+  fields 6 to 8 only, `.cstat` and `.kidx` are not affected, and the lock
+  scope is the answer for them); "Questions decided" at item 6b (the
+  levers are `R` inside the deadline on commit records and a HEAD-only
+  catalog lock, with the HEAD bound of decision (f)); and "Contradictions
+  found, reported and not fixed" at item 7 (answered by this ADR).
+
+## Contradictions found, reported and not fixed
+
+1. **The legal-hold deferral cause.** ADR-0064 decision 6, the legal-hold
+   bullet (near 633 to 647), says a held request's status and its eventual
+   `.done` record read "deferred: legal hold". No producer writes that
+   cause: every `.done` carries `ErasureDeferralCause::Unspecified`
+   (`services/ravel-server/src/maintain.rs` near 4005). The other uses are
+   codec tests (`crates/ravel-commit/src/erasure.rs` near 1606 and 1624)
+   and the display in `ravel-cli erase` (`services/ravel-cli/src/erase.rs`
+   near 730). A held bucket instead defers every request of the tenant and
+   signal (`maintain.rs` near 4140 to 4148). Issue #1129 is open for it.
+   ADR-0064 change B must not repeat the promise as if it were kept.
+2. **The deadline alarm.** The doc comment of the pass's completion gate
+   (`services/ravel-server/src/maintain.rs` near 4062 to 4064) and ADR-0064's
+   completion resolver amendment (near 498) both say a blocked request
+   "alarms on `erasure_rewrite_deadline`", and `docs/consistency-model.md`
+   near 902 promises an alarm metric. No code raises it: the constant
+   (`crates/ravel-maintain/src/erasure_rewrite.rs` near 3129 to 3135) is
+   used by one test only (`crates/ravel-maintain/tests/erasure_sweep.rs`
+   near 1537 to 1592). Task S6 (#1375) builds the alarm.
 
 ## Format rule answers
 
-The proposed rules (a), (b), (c) and (e) change no persistent format: the
-completion pass reads HEAD and `.csnap` parts in their current formats, and
-the counter, the held count and the CLI flag are process surfaces. The
-answers below are for every option that changes what a producer writes.
+Decisions (a), (b), (c), (e) and (f) change no persistent format: the
+completion pass reads HEAD and `.csnap` parts in their current formats,
+and the counter, the held count, the hold notice, the alarm and the CLI
+flag are process surfaces. The answers below are for every change to what
+a producer writes, decided or not.
 
-**Stopping the `BOOL` zero count (decision (d), question 1 option 2).**
+**Stopping the `BOOL` zero count (decision (d), decided).**
 
 - Bullet: the stamp is a proto record. On a commit record (`commit-record`,
   immutable, version 1) and a compaction part (`compaction-record`, content
@@ -760,11 +1205,13 @@ answers below are for every option that changes what a producer writes.
   object", which points to the same bullet. Nothing is added: field 8 is
   `optional` (`proto/ravel/commit.proto` near 93, `proto/ravel/catalog.proto`
   near 109) and absent on every stamp written before v0.37.0.
-- Older reader ignoring it: no reachable statement reads a `BOOL` zero
-  count; the `BOOL` arm of `stamp_equal_count` is reached only through a
-  not-equal shape the planner rewrites away (#4729;
-  `bool_not_equal_shapes_match_the_scan`), so query answers, durability,
-  retention and fencing are unchanged.
+- Older reader ignoring it: the `BOOL` arm of `stamp_equal_count` is
+  reached only through a not-equal shape the planner rewrites away on the
+  routes checked (#4729; `bool_not_equal_shapes_match_the_scan`); a bound
+  parameter route is not established. Either way, with the count absent
+  the arm falls to its min and max path
+  (`crates/ravel-sql/src/logs_scan/mod.rs` near 1244 to 1263), so query
+  answers, durability, retention and fencing are unchanged.
 - Older writer rewriting without it: during a rolling upgrade an older
   compactor writes field 8 on the parts it outputs, which changes no answer
   and puts the figure back on those parts until they are recompacted.
@@ -780,8 +1227,8 @@ answers below are for every option that changes what a producer writes.
   No changelog format-bump fragment is due; the release note states the
   producer change.
 
-**Withholding `.cstat` sums and dictionaries (decision (d), the other
-answer to question 5).**
+**Withholding `.cstat` sums and dictionaries (not planned, decision (d);
+kept for the issue that would reopen it).**
 
 - Bullet: `.cstat` is a class B catalog object with a versioned envelope
   (`cstat` at 3, docs/compatibility.md near 83); `ColumnStat` is a proto
@@ -803,8 +1250,10 @@ answer to question 5).**
 - Dual-reader question: no `cstat` version change, no activation, no class
   B rebuild from a version drop; no docs/compatibility.md row changes.
 
-**A new field on the completion record (not proposed).** If the owner wants
-`.done` to record that the catalog check ran:
+**A new field on the completion record (not proposed, decision (c)).** A
+field number is permanent, and neither the hold notice nor safety needs
+one. For the record, if `.done` were ever to say that the catalog check
+ran:
 
 - Bullet: `ErasureCompletion` (`proto/ravel/commit.proto` near 269) is in
   the `rewrite-record` family, immutable, single version
@@ -820,18 +1269,22 @@ answer to question 5).**
   checked", which is true of those records. No version bump.
 - Dual-reader question: none; no constant, no inventory row.
 
-**Cutting `.kidx` slices between indexed keys (Residuals item 1).**
+**Cutting `.kidx` slices between keys (decision (g), waiting for approval
+of the corrected rule).**
 
 - Bullet: the `.kidx` leaf is a versioned binary layout and HEAD a
   content-versioned family. The layout and every field are unchanged, only
   the chosen bound values differ, so neither the leaf version nor the HEAD
   version moves (`head_format_version_for` depends on retired hours only,
   docs/compatibility.md near 80).
-- Older reader: checks that the slices tile (`check_slice_tiling`, `kidx.rs`
-  near 2701) and that each entry lies inside its leaf (frame decode, near
-  1659 and 1798), which a between-keys cut satisfies. Older writer: an older fold cuts at keys
-  again, with the same answers. Whether the carry path assumes a bound is
-  an indexed key is not established (Residuals item 1).
+- Older reader: the reader contract is tiling and containment, and the
+  readers of this tree compare bounds by range only (decision (g)), which a
+  between-keys cut satisfies. The released readers from v0.33.0 on are not
+  established until the full read decision (g) asks for.
+- Older writer: an older fold cuts at keys again, with the same answers;
+  folders on different builds write different leaves for one part, and
+  decision (g) asks to confirm nothing compares leaf bytes across builds.
+  The carry compares ranges only (`fold.rs` near 3691 to 3697).
 
 ## Test plan
 
@@ -846,35 +1299,61 @@ implementations before it lands.
 | (a) | `an_out_of_window_rewrite_completes_only_after_head_is_reissued`: fold an hour, rewrite it with the watermark 30 h past it, run completion: the request is blocked and the hour is returned for refold; after `fold_with_refold_request` on that hour the next run completes it; with a `FaultStore` failing the HEAD GET the call returns `Err` and the fault counter reads exactly 1 | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | Completion from the served set alone, today's code: `.done` while HEAD names the pre-rewrite part | A check that HEAD was replaced after the rewrite record was created, which a fold of a newer hour satisfies while the old part is still named for the rewritten hour |
 | (a) | `the_catalog_check_reads_entries_not_part_keys`: a part covering two hours, one rewritten; a fold re-encodes the part because the other hour changed, without re-listing the rewritten one, so the new part key still holds the superseded entry; completion stays blocked | same file | A check that the part key changed, which passes when a re-encoded part still holds the superseded entry | A check limited to hours inside `fold_reconcile_window_hours`, which never looks at a 30 h-old hour |
 | (a) | `erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route`: with a `RefoldQueue` the blocked hour is queued and no `.done` is written that tick; with `None` no `.done` is written and the no-route counter reads exactly 1; with a `FaultStore` failing the HEAD GET no `.done` is written that tick | test module of `services/ravel-server/src/maintain.rs` | With no queue, "nothing to send" read as "nothing to wait for", so `.done` is written | Sending an hour once and remembering it, so a queue entry lost to eviction or a restart is never sent again (the test evicts it and asserts the next tick re-sends) |
-| (b) | `head_key_index_bounds_hold_indexed_keys`: fold an `I64` key-index field under a pair budget small enough for two slices; the second slice's `key8_lo` in HEAD equals `key8_i64` of a stored value. Pins Residuals item 1 now; the follow-up, if approved, inverts it to "no HEAD bound equals an indexed key" | `crates/ravel-catalog/tests/kidx_head_bounds.rs` (new) | For the follow-up: a cut fixed in `split_sorted` only, while the pass end of `FieldBuild::cut` (`fold.rs` near 3611) still puts an indexed key in `key8_lo` | For the follow-up: a cut at the previous key plus one, so the earlier slice's `key8_hi` equals that key |
-| (c) | `a_catalog_hold_keeps_stale_objects_and_does_not_defer_done`: a hold on `t/<tenant>/catalog/`, a rewrite and its refold; `.done` is written; the catalog sweep past the horizon keeps the stale `.csnap`, `.cstat` and `.kidx` and reports exactly 3 held; after the hold clears the next sweep deletes all 3 | `crates/ravel-maintain/tests/legal_hold_catalog.rs` (new) | A status that checks HEAD but not a held superseded `.csnap`, so the request reads as physically erased while the held part still holds the stamp | `bucket_is_held` widened to catalog keys, so a catalog-only hold pauses the rewrite and keeps the `.dreq` and the scan penalty |
-| (d) | `no_producer_writes_a_bool_zero_count` (question 1, option 2): the row path, the columnar path and the compactor write no field 8 for a `BOOL` column with the switch unset, and still write it for `I64` | `crates/ravel-ingest/tests/declared_column_stamps.rs` and `crates/ravel-maintain/tests/rlog_declared_stamps.rs` | Clearing field 8 in `build_one` of ravel-ingest while `with_aggregates` in `rlog.rs` still writes it | Clearing the zero count for both types, which turns `COUNT(*) WHERE col <> 0` on `I64` into a scan (the test asserts the `I64` figure) |
-| (d) | `the_opt_out_does_not_reach_cstat` (question 5, recommended): with the switch set on ingest and the compactor, a folded `.cstat` still holds the `I64` sum and the `I64` and `BOOL` dictionaries, so the documents' sentence is pinned. Under the other answer it becomes `a_fold_switch_withholds_cstat_aggregates_on_every_segment` | `crates/ravel-catalog/tests/declared_stats_carriage.rs` | Under the other answer: clearing the dictionary on newly tallied segments while a reused baseline segment (`v3_content_baseline`) keeps one | Under the other answer: clearing on re-encoded parts while a part carried by reference keeps its old `.cstat` |
+| (a) | `the_completion_pass_reads_head_once_per_tenant_and_signal`: one request over 3 hours and 2 shards, over a counting store: exactly one HEAD GET for the tenant and signal in the tick, each covering `.csnap` part read at most once, no LIST of `maint/unn/` and no write by the check; a second tick on which no bucket reaches the check issues zero catalog requests; a capture build with the invariant evidence on also reads HEAD exactly once. More than one HEAD GET fails the test | `crates/ravel-maintain/tests/erasure_catalog_completion.rs` (new) | The check placed inside `bucket_erasure_completion` with its own HEAD read, so the pass reads HEAD once per in-scope bucket (6 GETs here) | The check built on `marker_gate`, which LISTs `maint/unn/` |
+| (a) | `a_late_compaction_that_touched_no_subject_row_does_not_block`: an hour with two chains; the request's rewrite supersedes an input on one chain, and a late compaction on the other chain, which touched no subject row, supersedes an input HEAD still names; completion is not blocked by the second chain and is blocked by the first until the refold | same file | A bucket-wide test that blocks on any superseded input HEAD still names, so routine compaction holds `.done` | A test that ignores the request id, so another request's rewrite in the same hour blocks this one |
+| (f) | `head_key_index_bounds_hold_indexed_keys` (task S4, characterization now): fold an `I64` and an `Id16` key-index field under a pair budget small enough for two slices; the second slice's `key8_lo` in HEAD equals the `key8` of a stored value for each | `crates/ravel-catalog/tests/kidx_head_bounds.rs` (new) | A document sentence saying HEAD holds no value, which this pin contradicts | A pin on `split_sorted` alone, which misses the pass end `FieldBuild::cut` writes (`fold.rs` near 3611) |
+| (g) | `head_key_index_bounds_fall_between_keys` (task W5, replaces the (f) pin's `Id16` case): with neighbouring keys 3 or more apart, every inner bound in HEAD is the value with the most trailing zero bits in `k_lo + 2` through `k_hi - 1`, asserted exactly; for a dense `I64` column with no gap of 3 or more inside the budget, the cut is at the key, as the residual states; the leaves are the same carried, from scratch and after a restart | same file | A cut fixed in `split_sorted` only, while the pass end of `FieldBuild::cut` still puts an indexed key in a bound | A midpoint cut, from which twice the cut less the kept key gives the erased neighbour back |
+| (c) | `a_catalog_hold_keeps_stale_objects_and_does_not_defer_done`: a hold on `t/<tenant>/catalog/`, a rewrite and its refold, then two more folds of routine ingest; `.done` is written; the catalog sweep past the horizon deletes nothing under the hold and reports a held count equal to the number of unnamed `snap/` and `idx/` objects the test LISTs, including those routine folding left; `erase status` shows the tenant-and-signal notice with that count; after the hold clears the next sweep deletes all of them and the notice is absent | `crates/ravel-maintain/tests/legal_hold_catalog.rs` (new) | A count of the erased part's three objects only, which misses what routine folding left under the hold | `bucket_is_held` widened to catalog keys, so a catalog-only hold pauses the rewrite and keeps the `.dreq` and the scan penalty |
+| (d) | `no_producer_writes_a_bool_zero_count` (tasks S7 and S8, one test per crate): the row path, the columnar path and the compactor write no field 8 for a `BOOL` column with the switch unset, and still write it for `I64` | `crates/ravel-ingest/tests/declared_column_stamps.rs` and `crates/ravel-maintain/tests/rlog_declared_stamps.rs` | Clearing field 8 in `build_one` of ravel-ingest while `with_aggregates` in `rlog.rs` still writes it | Clearing the zero count for both types, which turns `COUNT(*) WHERE col <> 0` on `I64` into a scan (the test asserts the `I64` figure) |
+| (d) | `the_opt_out_does_not_reach_cstat` (task S4): with the switch set on ingest and the compactor, a folded `.cstat` still holds the `I64` sum and the `I64` and `BOOL` dictionaries, so the documents' sentence is pinned | `crates/ravel-catalog/tests/declared_stats_carriage.rs` | A fold that reads the opt-out from an absent stamp sum and drops the `.cstat` sum too (the test asserts the sum) | A fold that takes the `BOOL` false count from the stamp's field 8 instead of tallying it (the test asserts the dictionary's false count with field 8 absent) |
 | (e) | `stale_catalog_objects_go_within_one_sweep_of_done`: after `.done`, with every stale object older than the horizon, the next catalog sweep deletes the pre-rewrite `.csnap`, `.cstat` and `.kidx` (exactly 3), and the new leaf holds no `key8` of the erased row | `crates/ravel-maintain/tests/erasure_sweep.rs` | A sweep that lists `snap/` only and leaves the stale `.cstat` and `.kidx` | A refold whose leaf carry (`derive_carry_keys_before_change`, `fold.rs` near 1656) carries the superseded entry's pairs into the new leaf |
 
 ## Task decomposition
 
-Every task starts only after the owner approves this ADR, and each task
-whose decision rests on an owner question starts only under the answer it
-names. Each is one crate or a small disjoint file set. Gate tiers and disk
-floors follow `.claude/skills/fleet-task-spec/SKILL.md` ("Every spec also
-declares its gate tier"): script-only is 10 GB; executor is 40 GB with no
-lane run and 60 GB with one or more, read from `scripts/gates.sh --tier
-executor -p <crate> --dry-run` at `d14905d`. Every crate named below runs
-at least one lane in that dry run, so every executor task is 60 GB.
+Settled by the delegated review on #4747 (comment 7297723050), given the
+decisions above; the order inside each crate follows the epic ledger on
+#4749. Each task is one crate or a small file set. Gate tiers and disk
+floors follow `.claude/skills/fleet-task-spec/SKILL.md` (near 778, "Every
+spec also declares its gate tier and disk floor"): script-only is 10 GB;
+executor is 40 GB with no lane run and 60 GB with one or more, read from
+`scripts/gates.sh --tier executor -p <crate> --dry-run` in this tree.
+Every crate named below runs at least one lane in that dry run, so every
+executor task is 60 GB. The dry runs, all exit 0:
 
-| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` | Dry-run lane commands |
-|---|---|---|---|---|---|---|
-| D1, ADR-0064 changes | `docs/adrs/0064-selective-subject-erasure.md` | the ADR-0064 lines of "Changes to ADR-0064 and ADR-4628 on approval", one section per change, each with its marker | approval | script-only | 10 | none, no cargo |
-| D2, ADR-4628 changes | `docs/adrs/4628-write-time-column-statistics.md` | the ADR-4628 lines, one section per change, serialized after any other pending ADR-4628 change | D1 and the other pending ADR-4628 work | script-only | 10 | none, no cargo |
-| T1, completion catalog check | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | check 2 of decision (a) in `bucket_erasure_completion`, returning the blocked hours; the held count in `CatalogSweepOutcome`; the (a) entry and part-key tests, (c) and (e) | approval, question 2 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
-| T2, refold route and documents | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/deletion-and-gc.md`, `docs/consistency-model.md`, `docs/object-store-contract.md` | send T1's hours to the `RefoldQueue`, the no-route counter, the (a) server test; the normative wording of decisions (a), (b), (c) and (e) | T1, and the separate #4716 documentation task merged | executor | 60 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
-| T3, operator surface | `services/ravel-cli` (`catalog.rs` for the flag, `erase.rs` for `erase status`, using `LegalHoldCheck` as `hold.rs` does) | a refold-hours flag on `catalog fold`; the paused physical-stage line in `erase status`, derived by the CLI from a LIST of the catalog keys, HEAD and the active holds (decision (c)) | T1 | executor | 60 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
-| T4, `BOOL` zero count | `crates/ravel-ingest` (`log_declared_stats.rs`), `crates/ravel-maintain` (`rlog.rs`), `docs/ingest.md`, the stamp passage of `docs/catalog-and-mvcc.md`, a changelog fragment | stop writing field 8 for `BOOL`; the (d) producer test. The `BOOL` arm of `stamp_equal_count` in ravel-sql is left unchanged: no statement reaches it, and an absent count falls through to its min and max path, as on a stamp written before v0.37.0 | approval, question 1 option 2 | executor (`-p ravel-ingest -p ravel-maintain`) | 60 | 5: `stage-timing` clippy, two invariants clippy runs, the standalone ravel-ingest clippy, and one nextest run with `stage-timing` and invariants |
-| T5, `.kidx` HEAD bounds | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, tests), the leaf passage of `docs/catalog-and-mvcc.md` | the (b) characterization test first; the between-keys cut only if the owner wants Residuals item 1 narrowed | approval; the cut under question 3 | executor | 60 | 3: the two invariants clippy runs and the invariants nextest run |
-| T6, fold-side switch | `crates/ravel-catalog` (`fold.rs`, `column_stats_build.rs`, `config.rs`, tests) | only under the other answer to question 5: the `CatalogConfig` switch, bypassing the content-hash baseline for affected columns, and the (d) test in its other form | approval, question 5 other answer | executor | 60 | 3, as T5 |
+| Crate | Cargo commands | Lane runs |
+|---|---|---|
+| ravel-ingest | 8 | 4: `stage-timing` clippy, two invariants clippy runs, one nextest run with `stage-timing` and invariants |
+| ravel-catalog | 7 | 3: two invariants clippy runs, the invariants nextest run |
+| ravel-maintain | 7 | 3: two invariants clippy runs, the invariants nextest run |
+| ravel-server | 12 | 8: clippy with `sql`, `agents`, `mcp`, `mcp,agents`, `flight-sql`, `esql` and the invariants features, and one nextest run with all of them |
+| ravel-cli | 6 | 3: invariants clippy, `sql-explain` clippy, one nextest run with both |
 
-The `.cstat` documentation wording of #4716 items 2 and 3 is not here: a
-separate task is editing it now, and T2 waits for it.
+Can start before approval. None of these prejudges an open owner question.
+
+| Task | Files | Work | Notes | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| S1 | `docs/guides/operations/configuration.md`, `docs/guides/ingest.md`, `docs/deletion-and-gc.md`, next release notes | the four #4716 leftovers | before S2; they share files | script-only | 10 |
+| S2 | `docs/object-store-contract.md`, `docs/deletion-and-gc.md`, `docs/consistency-model.md`, the three operator guides, next release notes | #4754 item 1: the HEAD exposure and the `R` rule for HEAD (decision (f)) | after S1 | script-only | 10 |
+| S3 | `docs/adrs/0064-selective-subject-erasure.md` | ADR-0064 change A | after S2 | script-only | 10 |
+| S4 | `crates/ravel-catalog` tests only | the (f) pin that an inner HEAD bound is an indexed key (`I64` and `Id16`); a pin that a refold of a rewritten hour leaves no pair, no `.cstat` segment and no stamp of the superseded entry; the pin that the opt-out does not reach `.cstat` | check it against the in-flight #4146 task first. ravel-catalog cannot depend on ravel-maintain, so the refold pin builds its rewrite record by hand. The metrics case is already pinned end to end (`services/ravel-server/src/erasure_e2e.rs` near 1921 to 1935) | executor (`-p ravel-catalog`) | 60 |
+| S5 | `crates/ravel-maintain` tests only | the logs held-input sweep test (E3 on the epic ledger) | after #3829, same crate | executor (`-p ravel-maintain`) | 60 |
+| S6 | `services/ravel-server` (`maintain.rs`, `metrics.rs`), `docs/consistency-model.md` | #1375: the pending-request deadline alarm the documents already promise | queue behind the ravel-server tasks on the ledger; lands before or with W2 | executor (`-p ravel-server`) | 60 |
+| S7 | `docs/adrs/4628-write-time-column-statistics.md`, `crates/ravel-ingest` (`log_declared_stats.rs`, tests), `docs/ingest.md`, a changelog fragment | decision (d): the ADR-4628 `BOOL` amendment and the ingest half | repeat the text search of the tests in ravel-catalog, ravel-sql, ravel-cli and ravel-server for a `BOOL` zero count; a test that reads one from the real writers makes the task cross-crate | executor (`-p ravel-ingest`) | 60 |
+| S8 | `crates/ravel-maintain` (`rlog.rs`, tests), the stamp passage of `docs/catalog-and-mvcc.md` | decision (d): the compactor half | after #3829 and S5; same release as S7 | executor (`-p ravel-maintain`) | 60 |
+| S9 | `services/ravel-cli` (`catalog.rs`) | a refold-hours flag on `catalog fold`, under #1920; it refuses or says so when it re-listed fewer hours than asked, and a fold that does not advance re-lists none | useful today for an out-of-window erasure with no route | executor (`-p ravel-cli`) | 60 |
+
+Must wait for the owner's approval of this ADR.
+
+| Task | Files | Work | After | `gate_tier` | `disk_floor_gb` |
+|---|---|---|---|---|---|
+| W1 | `crates/ravel-maintain` (`erasure_rewrite.rs`, `sweep.rs`, tests) | the completion check with the shared HEAD cache (decision (a)); the held count in the catalog sweep's outcome (decision (c)) | approval, S5, S8 | executor (`-p ravel-maintain`) | 60 |
+| W2 | `services/ravel-server` (`maintain.rs`, `metrics.rs`, the `config.rs` help text), the three normative documents | pass the cache down, send blocked hours to the refold queue, the no-route counter, the wording of decisions (a), (c) and (e), the `--disable-fold` text | W1, S6 | executor (`-p ravel-server`) | 60 |
+| W3 | `services/ravel-cli` (`erase.rs`) | the tenant-and-signal hold notice in `erase status` (decision (c)) | W1 | executor (`-p ravel-cli`) | 60 |
+| W4 | `docs/adrs/0064-selective-subject-erasure.md`, then `docs/adrs/4628-write-time-column-statistics.md` | ADR-0064 change B, then the ADR-4628 amendment on approval | approval; one at a time | script-only | 10 |
+| W5 | `crates/ravel-catalog` (`fold.rs`, `snapshot_format/kidx.rs`, `fold/series_index.rs`), the leaf passage of `docs/catalog-and-mvcc.md` | the slice cut of decision (g) | approval of the corrected rule, S4 | executor (`-p ravel-catalog`) | 60 |
+| W6 | `crates/ravel-catalog` (`fold.rs`) | the targeted pass on a fold that does not advance, when hours are queued | only if the owner takes it for owner question 1 | executor (`-p ravel-catalog`) | 60 |
+
+Not planned: the fold-side `.cstat` switch (the draft's T6). It needs the
+fact of owner question 3 and its own issue with the fold cost measured.
 
 Refs: #4747, #4749, #1848, #4716, #4729, #1920, #4561, #4628
