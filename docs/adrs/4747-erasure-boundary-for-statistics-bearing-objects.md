@@ -689,23 +689,20 @@ each has one deletion path and one stated bound:
 |---|---|---|
 | Superseded commit records and compaction records, with their stamps | the superseded-input sweep, chain by chain (`docs/object-store-contract.md` near 1760) | `.done` + `protection_horizon` + up to two full sweeps (`docs/consistency-model.md` near 903), plus `E_v`; `max(bound + E_v, R)` if locked |
 | The pre-rewrite `.csnap` part, its `.cstat` and its `.kidx` leaves | the catalog sweep, once HEAD no longer names them and they are older than `protection_horizon` (`crates/ravel-maintain/src/sweep.rs` near 4180 to 4193) | `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked, because decision (a) makes `T_f` no later than `T_done` |
-| Earlier HEAD versions, with their `.kidx` slice bounds | no sweep read for this draft deletes HEAD (the catalog sweep lists only `snap/` and `idx/`, `sweep.rs` near 4148 to 4153); each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it; `R` if HEAD is locked |
-| Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches was not checked for this draft) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
+| Earlier HEAD versions, with their `.kidx` slice bounds | nothing: no erasure step and no sweep deletes HEAD. The catalog sweep lists only `snap/` and `idx/` (`sweep.rs` near 4148 to 4154), and the shipped Maintain policy denies delete on `catalog/<signal>/HEAD` only (`docs/object-store-contract.md` near 1872 to 1873). Each fold replaces HEAD, and a versioned bucket keeps the replaced version as noncurrent | `E_v` after the fold that replaced it. Every version naming the pre-rewrite part is replaced no later than the refold decision (a) waits for, so `.done` + `E_v`; under a HEAD lock `max(.done + E_v, R)`, with the operator keeping `R` inside the erasure deadline (decision (b)) |
+| Any copy the query-node disk cache holds (ADR-0046; which catalog objects it caches is not established) | entry max-age | 24 h after the sweep (`docs/consistency-model.md` near 904) |
 
-The physical-stage row of the guarantee then states one bound for all five
-carriers as a function of `.done`, instead of one function of `T_f` for
-catalog objects that no record observes. No new sweep is needed: the
-existing catalog sweep already lists `snap/` and `idx/` and deletes what
-HEAD does not name (near 4134 to 4200).
-
-**Rests on** owner question 2 (#1848 item 1) and owner question 3 (#1848
-item 2).
-
-**Under the other answer.** If `.done` waits for the sweep (question 2),
-the second row moves into the `.done` row and its bound is the `.done`
-bound. If a whole-family lock stays recommended (question 3), the second
-and third rows are held to `R` for every tenant whose catalog holds a
-statistic or a key-index field.
+Settled by the delegated review on #4747 (comment 7297723050), through
+decisions (a) and (b). The physical-stage row of the guarantee then states
+one bound for every carrier as a function of `.done`, instead of one
+function of `T_f` for catalog objects that no record observes, and HEAD
+has its own row with the `R` rule. The current HEAD loses a part's bounds
+when a fold re-encodes that part; after the refold the re-encoded part's
+bounds are keys of its kept rows, so no bound in the new HEAD is an erased
+row's key unless a kept row holds the same key (derived from the cut
+sites in decision (g), not run). No new sweep is needed:
+the existing catalog sweep already lists `snap/` and `idx/` and deletes
+what HEAD does not name (near 4134 to 4200).
 
 ## Options considered
 
