@@ -504,6 +504,47 @@
 # comparability is non-comparable with comparability_reason "Ravel-only
 # diagnostic".
 #
+# --resume-l1-from DIR --resume-source-run RUN_ID (both or neither, with
+# --ravel-only, RUN_ID mb- then letters, digits, dots and hyphens; else 64)
+# resumes the Ravel-only shape at stage1-l1-compact on the real-S3 bucket an
+# earlier run RUN_ID left, DIR holding that run's stamps.json, ingest.json,
+# stage1-l0-fold.json and stage1-l0.inspect.txt. Refused (65, naming the
+# check) without the real-S3 flags or --ravel-objects-band, when a file is
+# missing, when the source's stamps are not this --profile, Ravel-only, on
+# lane real-s3 and bucket <PREFIX>-ravel, past stage1-l0 and not
+# stage1-l1-fold, with a whole ravel_only.l0.catalog.ingest_end_hour, when its
+# ingest.json is not the ravel row alone with a non-empty
+# commit_tokens_by_shard at the stamps' anchor_ms, or when --anchor-ms
+# differs from that anchor. Without --anchor-ms the anchor is the source's
+# (anchor_source says so). Steps: stage1-flags, qualify (ravel-qualify's
+# default command; createbuckets never runs, since the bucket holds
+# objects), objects-resume (the data count against the band, into
+# ravel_only.l0.objects), resume-verify (catalog inspect into
+# <out>/resume-l0.inspect.txt, equal to DIR/stage1-l0.inspect.txt on
+# watermark_hour, folder_id, created_unix_ns, parts and every part's range,
+# key, blake3 and size; DIR/stage1-l0-fold.json with postings_built true at
+# that watermark; the HEAD covering the source's ingest_end_hour), up
+# (ravel-server alone, --no-deps, with the routed flags and --disable-fold),
+# image, ready, then stage1-l1-compact, stage1-l1-fold, stage1-l1,
+# objects-l1 and readback-l1 as above, readback-l1 replaying DIR/ingest.json.
+# No ingest.json is written. A verify failure exits 70 naming
+# ravel_only.resume.verify.CHECK (objects, head_identity,
+# fold_postings_built, fold_watermark or head_covers_ingest) and stamps it
+# as failed_check. ravel_only.resume carries source_run, source_dir, bucket,
+# source_stamps_sha256, source_ingest_sha256, source_ravel_image,
+# source_ravel_source_commit, ravel_image, same_image (said when false),
+# anchor_ms, anchor_source, ingest_end_hour, source_l0 (the source's L0
+# readback, series_query_ms and verdict, which this run's ravel_only.l0 says
+# are inherited: not measured in this run) and verify, with
+# inherited_l1_objects, the m/l1 keys objects-resume counted. stage1.l0_fold
+# and stage1.l0_restart are the source's. objects-l1 stamps
+# ravel_only.l1.l1_parts: published (the catalog's L1 rows),
+# bucket_objects (the m/l1 keys), unpublished and inherited_bucket_objects,
+# and fails when unpublished is negative or above inherited_bucket_objects.
+# ravel_only.differences adds run (always differs) and image, so
+# attributable_to_compaction is false; comparability_reason is "Ravel-only
+# diagnostic, L0 state inherited from RUN_ID on <PREFIX>-ravel".
+#
 # With or without MB_STAGE1, the query step's ravel_cost records carry
 # pass_label unfolded while ravel-server has published no fold gauge, else
 # background-folded, and fold_state names the gauge stamped as
@@ -529,7 +570,9 @@
 # operator's <PREFIX>-ravel, <PREFIX>-mimir-blocks, <PREFIX>-mimir-ruler and
 # <PREFIX>-mimir-alertmanager buckets with the instance role's credentials.
 # fetch-s3s-fs does not run and s3s does not start; createbuckets instead fails
-# the qualify step when a bucket is missing or holds an object. stamps.json and
+# the qualify step when a bucket is missing or holds an object (a resumed
+# Ravel-only run, above, reads a bucket that holds objects and runs
+# ravel-qualify without createbuckets instead). stamps.json and
 # the provenance name real S3. It takes a published image only. With
 # --ravel-only the overlay is the same, but METRICSBENCH_S3_BUCKET_SUFFIXES=ravel
 # narrows createbuckets' check to <PREFIX>-ravel, Mimir never starts, and
@@ -549,7 +592,9 @@
 #       started
 #   70  a step failed; its name is in the message and in stamps.json
 #       (failed_step). After a failed ingest verification this is ingest,
-#       even when a later step failed or the memory bands were violated
+#       even when a later step failed or the memory bands were violated.
+#       In a resumed run a failed inherited-state check also names
+#       ravel_only.resume.verify.CHECK
 #   75  a --rss-band was violated or a container was OOM-killed, and no
 #       later step failed
 #

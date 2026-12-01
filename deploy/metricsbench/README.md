@@ -2269,6 +2269,139 @@ skipped or not applicable, with the reason (case ro1): `query`,
 `ravel_only.enabled` is true. `comparability` is `non-comparable`, and
 `comparability_reason` is `Ravel-only diagnostic` (case ro1).
 
+### Resuming the Ravel-only shape from a kept bucket
+
+`--resume-l1-from DIR --resume-source-run RUN_ID` (issue #4748) starts the
+Ravel-only shape at `stage1-l1-compact` on the real-S3 bucket an earlier
+Ravel-only run left behind, for a source run that ingested and folded the L0
+catalog and then stopped, failed or was killed before `stage1-l1-fold`. It
+skips the ingest and the L0 fold, which on `history` cost most of a run, and
+reads the inherited L0 state instead of rebuilding it. `DIR` holds four files
+from the source run's out-dir: `stamps.json`, `ingest.json`,
+`stage1-l0-fold.json` and `stage1-l0.inspect.txt`. `RUN_ID` is the source
+run's id.
+
+The two flags go together and need `--ravel-only`, and `RUN_ID` is `mb-`
+followed by letters, digits, dots and hyphens; otherwise the run exits 64
+(cases re-u1 to re-u4). It exits 65 before anything starts, naming the check
+that failed (`refused: check NAME failed: ...`), in these cases:
+
+- `real-s3`: without `--real-s3-bucket-prefix` and `--real-s3-region` (case
+  re-r1);
+- `objects-band`: without `--ravel-objects-band` (case re-r2);
+- `source-files`: `DIR` lacks one of the four files (cases re-r-stamps.json,
+  re-r-ingest.json, re-r-stage1-l0-fold.json, re-r-stage1-l0.inspect.txt);
+- `source-profile`: the source's `profile` is not this `--profile` (case
+  re-r3);
+- `source-ravel-only`: the source's `ravel_only.enabled` is not true (case
+  re-r4);
+- `source-store`: the source's `ravel_only.store` is not lane `real-s3` on
+  bucket `<PREFIX>-ravel` (cases re-r5, re-r6);
+- `source-steps`: the source's `steps_completed` lacks `stage1-l0` or holds
+  `stage1-l1-fold` (cases re-r7, re-r8);
+- `source-ingest-end-hour`: the source's
+  `ravel_only.l0.catalog.ingest_end_hour` is not a whole number (case re-r9);
+- `ingest-rows`: `ingest.json` is not the `ravel` row alone (case re-r10);
+- `ingest-commit-tokens`: that row's `commit_tokens_by_shard` is empty or
+  holds an empty token (case re-r11);
+- `ingest-anchor`: `ingest.json`'s `profile.run.anchor_ms` is not the source
+  stamps' `anchor_ms` (case re-r12);
+- `anchor`: `--anchor-ms` is given and differs from the source's anchor (case
+  re-r13). The same anchor runs (case re-r14). Without `--anchor-ms` the
+  anchor is the source's, and `anchor_source` says
+  `resumed: the anchor of RUN_ID's stamps.json`.
+
+The steps, in order (case re1): `stage1-flags`, `qualify`, `objects-resume`,
+`resume-verify`, `up`, `image`, `ready`, `stage1-l1-compact`,
+`stage1-l1-fold`, `stage1-l1`, `objects-l1` and `readback-l1`. `qualify`
+runs `ravel-qualify`'s default command; `createbuckets` never runs, since it
+refuses a bucket that holds an object. `up` starts `ravel-server` alone with
+`--no-deps`, the routed flags and `--disable-fold`, so the HEAD
+`stage1-l1-compact` reads is the one `resume-verify` checked, and
+`stage1.background_fold` says so. `readback-l1` replays `DIR/ingest.json` at
+the anchor; the run writes no `ingest.json` of its own and runs no ingest.
+The steps from `stage1-l1-compact` on are the Ravel-only shape's.
+
+`objects-resume` and `resume-verify` check what the run inherited. A failed
+check exits 70 with `step STEP failed: check ravel_only.resume.verify.CHECK
+failed: ...`, stamps `ravel_only.resume.verify.failed_check` as `CHECK`, and
+stamps `ravel_only.resume.verify.CHECK` as `failed: ...`. Each check that
+passes stamps `passed: ...`. The checks:
+
+- `objects`: the bucket's data objects, counted into `ravel_only.l0.objects`,
+  are inside `--ravel-objects-band` (case re-v1). The same count stamps
+  `ravel_only.resume.verify.inherited_l1_objects`, the `m/l1` keys the bucket
+  held before `stage1-l1-compact`;
+- `head_identity`: a catalog inspect of the inherited HEAD, written to
+  `<out>/resume-l0.inspect.txt`, carries the `watermark_hour`, `folder_id`,
+  `created_unix_ns` and `parts` of `DIR/stage1-l0.inspect.txt`, and every
+  part's range, key, blake3 and size (cases re-v2, re-v3);
+- `fold_postings_built`: `DIR/stage1-l0-fold.json` says `postings_built`
+  true (case re-v4);
+- `fold_watermark`: that fold's `watermark_hour` is the inherited HEAD's
+  (case re-v5);
+- `head_covers_ingest`: the HEAD's watermark covers the source's
+  `ingest_end_hour` (case re-v6). The inspect fills `ravel_only.l0.catalog`
+  and `stage1.l0_catalog`.
+
+The stamps (case re1). `ravel_only.resume` carries `source_run`,
+`source_dir`, `bucket`, `source_stamps_sha256`, `source_ingest_sha256`,
+`source_ravel_image`, `source_ravel_source_commit`, `ravel_image`,
+`same_image`, `anchor_ms`, `anchor_source`, `ingest_end_hour`, `source_l0`
+(the source's `readback`, `series_query_ms` and `verdict` under
+`ravel_only.l0`) and `verify`. `ravel_only.l0.readback`,
+`ravel_only.l0.series_query_ms`, `ravel_only.l0.verdict` and
+`ravel_only.ingest_readback` say `inherited: not measured in this run`.
+`stage1.l0_fold` and `stage1.l0_restart` are the source's. When
+`same_image` is false the run says both images on stderr (case re-i1).
+`comparability_reason` is `Ravel-only diagnostic, L0 state inherited from
+RUN_ID on <PREFIX>-ravel`.
+
+`objects-l1` also stamps `ravel_only.l1.l1_parts`: `published` (the L1 rows
+the folded catalog lists), `bucket_objects` (the bucket's `m/l1` keys),
+`unpublished` (their difference), `inherited_bucket_objects` (the `m/l1`
+keys before `stage1-l1-compact`) and `basis`. The source run's compaction
+may have written `m/l1` keys no HEAD references, so `bucket_objects` counts
+more than the catalog publishes; `objects-l1` fails with exit 70 when
+`unpublished` is negative or above `inherited_bucket_objects`, which would
+mean this run's compaction left unreferenced keys of its own (case re-p1).
+`published`, not the `m/l1` count, is the L1 part figure.
+
+`ravel_only.differences` adds `run` (always `differs`: `readback-l0` ran in
+the source run, on its host and at its time) and `image` (`same` when
+`same_image` is true), so `attributable_to_compaction` is false in a resumed
+run (cases re1, re-i1). A run without the flags stamps neither (case re-d).
+
+[stage1-bands.ravel-only.history.resume.json](stage1-bands.ravel-only.history.resume.json)
+is the band file for a resumed `history` run. It drops
+`ravel_only_l0_series_query_ms`, which a resumed run stamps as inherited and
+the shipped history file would fail as not a number; it bands
+`stage1.l1_compact.already` and `ravel_only.l1.l1_parts.published` instead
+(cases check resumed). Its bands are predicted and need pre-registering on
+#3941 before a box run.
+
+By hand, on an EC2 host, for a source box run whose bucket was kept and whose
+`out-run/` was uploaded (a box that died before the upload left only
+`live/stamps.json` and `live/ingest.json`, which a resume refuses as
+`source-files`):
+
+```sh
+mkdir -p /mb/resume-src
+for f in stamps.json ingest.json stage1-l0-fold.json stage1-l0.inspect.txt; do
+  aws s3 cp "s3://$MB_RESULTS_BUCKET/metricsbench/<source run id>/out-run/$f" /mb/resume-src/
+done
+MB_STAGE1=1 MB_STAGE1_ARMS=l1 MB_STAGE1_BANDS=deploy/metricsbench/stage1-bands.ravel-only.history.resume.json \
+  deploy/metricsbench/run.sh --profile history --ravel-only \
+  --real-s3-bucket-prefix <source prefix> --real-s3-region <region> \
+  --ravel-objects-band <MIN:MAX> \
+  --resume-l1-from /mb/resume-src --resume-source-run <source run id> \
+  --bin-dir target/release --out-dir /mb/out-resume
+```
+
+`aws/launch.sh` and `aws/box-run.sh` do not pass the two flags yet; wiring
+them is a follow-up. Note that `box-run.sh`'s ci smoke runs on
+`<PREFIX>-ci` buckets, which a resume does not need.
+
 ### The real-S3 lane
 
 ADR-0927 decision 10 says only real S3 produces publishable Ravel performance
@@ -2295,7 +2428,10 @@ Before the run, on an EC2 host:
 
 `createbuckets` then checks the buckets instead of creating them, and fails the
 `qualify` step when one is missing, unreadable or holds an object: a bucket
-keeps its data after `down -v`, so each run needs fresh ones. `s3s` does not
+keeps its data after `down -v`, so each run needs fresh ones. A resumed
+Ravel-only run is the exception: it reads the bucket a source run left and
+never runs `createbuckets` (see "Resuming the Ravel-only shape from a kept
+bucket"). `s3s` does not
 start and `fetch-s3s-fs` does not run (case s).
 
 `stamps.json` says `store_kind: "s3"` and lists the buckets under

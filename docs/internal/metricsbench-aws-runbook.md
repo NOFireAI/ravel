@@ -138,6 +138,21 @@ function of the anchor and the seed.
 
 `launch.sh` prints the instance id, the run id and the results prefix.
 
+**Resuming the #3941 run at L1.** When the #3941 series-listing run ingested
+and folded L0 but stopped before `stage1-l1-fold`, keep its `<prefix>-ravel`
+bucket: `run.sh --resume-l1-from DIR --resume-source-run <run-id>` (issue
+#4748) starts at `stage1-l1-compact` on that bucket, with `DIR` holding the
+run's `stamps.json`, `ingest.json`, `stage1-l0-fold.json` and
+`stage1-l0.inspect.txt` from `out-run/` under its results prefix. It checks
+the inherited bucket and HEAD against those files before ravel-server
+starts, refuses a source that does not match with exit 65, and uses
+`deploy/metricsbench/stage1-bands.ravel-only.history.resume.json`, whose
+bands must be pre-registered on #3941 first. `launch.sh` and `box-run.sh` do
+not pass the flags yet, so run it by hand on the host;
+[deploy/metricsbench/README.md](../../deploy/metricsbench/README.md),
+"Resuming the Ravel-only shape from a kept bucket", has the command and the
+checks.
+
 **Optional environment:**
 - `MB_PROFILE`, default `cardinality`;
 - `MB_RSS_BAND`, one `--rss-band` value, default `prometheus:2147483648:6442450944`: the 2 to 6 GiB Prometheus band pre-registered for `cardinality` (#2821 comment 6590940753);
