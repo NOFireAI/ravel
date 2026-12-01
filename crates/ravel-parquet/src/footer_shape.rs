@@ -2,11 +2,14 @@
 //! before the footer is handed to the `parquet` decoder.
 //!
 //! The decoder sizes a list from the count its header declares, before a
-//! single element is read. It refuses a count larger than the bytes that
-//! remain, but a decoded struct is many times the one byte that bound
-//! allows each element, so a footer can still ask for an allocation far
-//! larger than itself; an allocation the allocator refuses aborts the
-//! process, which no `catch_unwind` contains.
+//! single element is read. For a list it reads through `read_thrift_vec`
+//! it first refuses a count larger than the bytes that remain, but a
+//! decoded struct is many times the one byte that bound allows each
+//! element. The row-group list does not go through `read_thrift_vec`: the
+//! decoder reserves it from the declared count with no such check. Either
+//! way a footer can ask for an allocation far larger than itself; an
+//! allocation the allocator refuses aborts the process, which no
+//! `catch_unwind` contains.
 //!
 //! [`check_footer_shape`] walks the footer the way parquet 59.3.3's decoder
 //! reads it, without building anything. The decoder picks how to read a
