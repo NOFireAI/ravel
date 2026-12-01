@@ -281,12 +281,16 @@ struct RefoldPending {
 /// [`Self::peek`], passes them to [`Catalog::fold_with_refold_request`], and
 /// removes those hours with [`Self::remove_hours`] only after a fold that
 /// returned `Ok` and either was not a no-op or reported
-/// `refold_hours_reconciled > 0`. A fold over a HEAD whose watermark sits
-/// above its seal margin runs the targeted re-fold pass without advancing the
-/// watermark, and is a no-op when nothing changed, so a no-op fold can still
-/// have reconciled the request. A fresh skip, a failed fold, and a no-op fold
-/// that re-listed none of the hours leave the request queued, and the hours
-/// past the cap stay queued for a later fold.
+/// `refold_hours_reconciled > 0`. A fold that does not advance the watermark
+/// runs the targeted re-fold pass whenever the request names hours, leaving
+/// out the hours an operator-asserted seal holds open above its seal margin,
+/// and is a no-op when nothing changed, so a no-op fold can still have
+/// reconciled the request. Such a fold loads the whole snapshot to do so. A
+/// fresh skip, a failed fold, and a no-op fold that re-listed none of the
+/// hours leave the request queued, and the hours past the cap stay queued for
+/// a later fold. A request whose hours are all held open or named by no
+/// snapshot entry therefore stays queued, and costs that snapshot load on
+/// each fold, until a fold that advances the watermark.
 ///
 /// A queued hour is a hint, never a durability dependency. The queue lives in
 /// memory and is bounded at `capacity` pairs: a send for a new pair that finds
@@ -860,10 +864,11 @@ async fn run_loop(
 /// `Ok` and either was not a no-op or reported `refold_hours_reconciled > 0`.
 /// A first fold and a rebuild are not no-ops and reconcile none of the
 /// request's hours, yet the hours passed to them are removed too: both derive
-/// every hour from the commit layout. A fold that only re-lists the hours
-/// held open above its seal margin runs the targeted re-fold pass too and is
-/// a no-op when nothing changed, so a nonzero count is what says it acted on
-/// the request. A failed fold, a fresh skip, or a no-op fold with
+/// every hour from the commit layout. A fold that does not advance the
+/// watermark runs the targeted re-fold pass whenever the request names hours,
+/// outside any hours held open above its seal margin, and is a no-op when
+/// nothing changed, so a nonzero count is what says it acted on the request.
+/// A failed fold, a fresh skip, or a no-op fold with
 /// `refold_hours_reconciled == 0` leaves the request for the next tick, and
 /// the hours past the cap stay queued for a later fold.
 ///
@@ -952,7 +957,9 @@ pub async fn run_tick(
                 refold_hours_reconciled,
             } => {
                 // A no-op fold acted on the request only when its targeted
-                // re-fold pass re-listed one of the hours.
+                // re-fold pass, which a fold that does not advance the
+                // watermark runs for a non-empty request, re-listed one of
+                // the hours.
                 if no_op {
                     report.no_op.push(tenant);
                     if refold_hours_reconciled > 0 && !refold_request.is_empty() {
@@ -2201,13 +2208,16 @@ mod tests {
     /// 998..=1000, an hour the snapshot names, so only the held-range
     /// exclusion keeps it out) is excluded from the targeted pass, so a quiet
     /// held-open fold reconciles 0 requested hours and the request stays
-    /// queued. That ends: once the margin reaches the watermark no hour is
-    /// held open, and the first fold whose margin passes it advances the
-    /// watermark and dequeues the request. A tick that removes on every no-op
-    /// fold loses it at the first tick, and a held-open pass that does not
-    /// exclude the held range reconciles it (count 1) and dequeues it there.
+    /// queued. That ends once the margin reaches the watermark: no hour is
+    /// held open, so the fold that does not advance the watermark runs the
+    /// targeted pass over hour 1000, reconciles it (count 1, a no-op since
+    /// the hour is clean) and dequeues the request. A tick that removes on
+    /// every no-op fold loses it at the first tick, a held-open pass that
+    /// does not exclude the held range reconciles it (count 1) and dequeues
+    /// it there, and a fold that runs no pass without advancing keeps it
+    /// queued until the advancing fold.
     #[tokio::test]
-    async fn run_tick_keeps_a_held_range_request_until_an_advancing_fold() {
+    async fn run_tick_keeps_a_held_range_request_until_the_hour_is_no_longer_held() {
         let (store, catalog, tenant) = held_open_tick_fixture("run-tick-refold-held").await;
         let refold = RefoldQueue::default();
         refold.send(tenant, Signal::Metrics, BTreeSet::from([1000]));
@@ -2218,7 +2228,7 @@ mod tests {
         assert_eq!(pending_hours(&refold, tenant, Signal::Metrics), vec![1000]);
 
         // The margin hour equals the watermark: nothing is held open and
-        // nothing advances.
+        // nothing advances, so the targeted pass re-lists hour 1000.
         assert_eq!(
             catalog.margin_watermark_hour(margin_seals(1000)),
             Some(1000)
@@ -2232,7 +2242,11 @@ mod tests {
         )
         .await;
         assert_eq!(caught_up.no_op, vec![tenant], "{caught_up:?}");
-        assert_eq!(pending_hours(&refold, tenant, Signal::Metrics), vec![1000]);
+        assert_eq!(caught_up.refold_hours_reconciled, 1, "{caught_up:?}");
+        assert!(
+            pending_hours(&refold, tenant, Signal::Metrics).is_empty(),
+            "a reconciled request is dequeued without waiting for an advancing fold"
+        );
 
         let advanced = tick_at(
             &catalog,
@@ -2247,10 +2261,7 @@ mod tests {
             "the watermark advanced: {advanced:?}"
         );
         assert_eq!(advanced.folded, vec![tenant], "{advanced:?}");
-        assert!(
-            pending_hours(&refold, tenant, Signal::Metrics).is_empty(),
-            "the advancing fold dequeues it"
-        );
+        assert_eq!(advanced.refold_hours_reconciled, 0, "{advanced:?}");
     }
 
     /// The maintain loop gets the queue only in a process whose scheduled fold

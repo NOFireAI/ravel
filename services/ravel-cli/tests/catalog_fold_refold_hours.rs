@@ -283,11 +283,14 @@ async fn an_hour_outside_the_window_is_relisted() {
     assert_eq!(report.refold_hours_reconciled, 1);
 }
 
-/// A second fold at the same clock does not advance, so hour 5 is not
-/// advanced and the command fails; a run once the next hour seals advances
-/// the watermark and re-lists it.
+/// A second fold at the same clock does not advance the watermark and still
+/// re-lists hour 5: the fold runs its targeted pass whenever the request
+/// names hours. Hour 5 is clean, so the fold writes nothing. A requested
+/// sealed hour no entry names is not advanced on such a fold, and the
+/// command fails for it. A run once the next hour seals advances the
+/// watermark and re-lists hour 5 again.
 #[tokio::test]
-async fn a_fold_that_does_not_advance_leaves_the_hour_for_a_later_run() {
+async fn a_fold_that_does_not_advance_relists_the_hour_and_leaves_an_unnamed_one() {
     let tenant = "cli-refold-no-advance";
     let store = store_folded_through_200_with_201_pending(tenant).await;
     fold(&store, tenant, refold(5, 5), now_sealing(201))
@@ -295,11 +298,22 @@ async fn a_fold_that_does_not_advance_leaves_the_hour_for_a_later_run() {
         .expect_ok();
 
     let out = fold(&store, tenant, refold(5, 5), now_sealing(201)).await;
+    out.expect_ok();
+    let report = out.report();
+    assert!(report.no_op, "hour 5 is clean: {report:?}");
+    assert_eq!(report.previous_watermark_hour, Some(201));
+    assert_eq!(report.watermark_hour, Some(201));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
+    assert_eq!(report.refold_hours_reconciled, 1);
+
+    // No entry names hour 6. A fold that does not advance cannot tell it
+    // from a held-open hour, so it is not advanced.
+    let out = fold(&store, tenant, refold(5, 6), now_sealing(201)).await;
     let message = out.expect_left().to_string();
     let report = out.report();
     assert!(report.no_op, "{report:?}");
-    assert_eq!(out.figures(), (1, 0, 0, 0, 1));
-    assert_eq!(report.refold_hours_reconciled, 0);
+    assert_eq!(out.figures(), (2, 1, 0, 0, 1));
+    assert_eq!(report.refold_hours_reconciled, 1);
     assert!(
         message.contains(&format!(
             "refold_hours_not_advanced 1: {NOT_ADVANCED_ACTION}"
@@ -308,7 +322,7 @@ async fn a_fold_that_does_not_advance_leaves_the_hour_for_a_later_run() {
     );
     assert!(
         message.contains(
-            "1 of the 1 requested hours are not re-listed yet (refold_hours_relisted 0). The \
+            "1 of the 2 requested hours are not re-listed yet (refold_hours_relisted 1). The \
              fold itself succeeded and its HEAD is published."
         ),
         "{message}"
@@ -448,8 +462,10 @@ async fn an_hour_the_frontier_pass_listed_counts_as_not_named() {
 /// A `--writers-stopped` fold at 202:10 raises the watermark to 202 while the
 /// margin seals only 199, so hours 200 through 202 are held open. A later fold
 /// at the same clock does not advance; it re-lists the held hours and runs the
-/// targeted pass for the requested hours outside them. Only a fold after the
-/// margin passes 202 advances the watermark.
+/// targeted pass for the requested hours outside them. Once the margin seals
+/// 202 no hour is held open, and a fold that does not advance runs the
+/// targeted pass for every requested hour. Only a fold after the margin
+/// passes 202 advances the watermark.
 #[tokio::test]
 async fn a_fold_that_holds_hours_open_counts_them_as_not_advanced() {
     let tenant = "cli-refold-held-open";
@@ -504,11 +520,15 @@ async fn a_fold_that_holds_hours_open_counts_them_as_not_advanced() {
     );
 
     // An hour later the margin seals only 202, the raised watermark: still no
-    // advance.
+    // advance, but no hour is held open either, so the targeted pass
+    // re-lists 200. The hour is clean and the fold writes nothing.
     let out = fold(&store, tenant, refold(200, 200), now_sealing(202)).await;
-    out.expect_left();
+    out.expect_ok();
+    assert!(out.report().no_op, "{:?}", out.report());
+    assert_eq!(out.report().previous_watermark_hour, Some(202));
     assert_eq!(out.report().watermark_hour, Some(202));
-    assert_eq!(out.figures(), (1, 0, 0, 0, 1));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
+    assert_eq!(out.report().refold_hours_reconciled, 1);
 
     // Once the margin passes 202 the fold advances and lists 200 in its window.
     let out = fold(&store, tenant, refold(200, 200), now_sealing(203)).await;
