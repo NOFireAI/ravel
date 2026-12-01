@@ -1,0 +1,1868 @@
+//! What the ADR-4146 series index costs on one metrics part, and what
+//! cheaper object-routing forms would cost (issue #4146).
+//!
+//! [`analyze`] takes a part's data objects, each with its series as
+//! `(skey, sorted pair key8s)`, numbers them in the fold's part order and
+//! reports the series and class counts, the class shapes, and the bytes of
+//! today's three fields (`series_label`, `series_class`, `class_objects`),
+//! numbered and encoded as the fold's series-index build does. Beside them
+//! it encodes four candidate routing forms, decodes each one back, and
+//! reports the objects each routes every series to.
+//!
+//! [`predict_classes`] is the batching model: the classes the Remote Write
+//! lane's sender batching implies with one request in flight per sender and
+//! one flush per batch slice, with no ingest. [`drive_synthetic`] drives a
+//! scaled cardinality stream through the real ingest flush path into a
+//! [`MemoryStore`], folds it with the series index on, and returns the part's
+//! objects and the fold's own over-cap figures.
+//!
+//! Gap entropy and the bytes of candidates (b), (c) and (d) depend on how
+//! flushes cut the stream, so figures measured on a synthetic run do not
+//! carry over to a part ingested on S3.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ravel_catalog::{
+    Catalog, CatalogConfig, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEntry, KeyIndexLeafInput,
+    KeyIndexLeafLimits, KeyIndexPostingEntry, KeyIndexPostingLeafInput,
+    METRICS_CLASS_OBJECTS_FIELD, METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD,
+    RefoldRequest, SeriesIndexOverCapPart, encode_key_index_leaf, encode_key_index_posting_leaf,
+    restamp_key_index_leaf_version, series_label_pair_key8, split_key_index_entries,
+    split_key_index_postings, verify_key_index_leaf,
+};
+use ravel_codec::key_idx::{Key8, KeyType, key8_i64, key8_id16};
+use ravel_commit::keys::parse_data_key;
+use ravel_ingest::{Clock, IngestConfig, IngestPoint, IngestRouter, PendingAckBudget, WriteMode};
+use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_segment::{ReaderLimits, decode_catalog_v5, open_from_full};
+use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for};
+use serde::Serialize;
+
+use crate::metrics_gen::Generator;
+use crate::metrics_ingest::{
+    GeneratedStream, LaneError, LogicalPoint, Producer, Receiver, SampleBatches, ingest_point,
+    series_shard,
+};
+use crate::metrics_workload::{Profile, WorkloadFile};
+
+/// The tenant every synthetic run and [`predict_classes`] compute series ids
+/// under; a series' ingest shard depends on it.
+pub const SYNTHETIC_TENANT: &str = "metricsbench-series-classes";
+
+/// The ingest hour the synthetic run's clock starts in (2026-03-23T00:00Z),
+/// one second into it, so a run shorter than 59 minutes folds into one part.
+pub const SYNTHETIC_BASE_HOUR: u32 = 492_840;
+
+/// Classes per chunk of the candidate (d) model; each chunk starts with a
+/// keyframe.
+pub const DIFF_MODEL_KEYFRAME_EVERY: usize = 64;
+
+/// The zstd level candidate (d) compresses each chunk at.
+pub const DIFF_MODEL_ZSTD_LEVEL: i32 = 3;
+
+/// The manifest the synthetic stream scales.
+const WORKLOAD_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../benchmarks/metrics/workload.json"
+));
+
+const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+
+/// Everything this module can fail on.
+#[derive(Debug, thiserror::Error)]
+pub enum SeriesClassError {
+    #[error(transparent)]
+    Lane(#[from] LaneError),
+    #[error("synthetic configuration: {0}")]
+    Config(String),
+    #[error("ingest: {0}")]
+    Ingest(String),
+    #[error("object store: {0}")]
+    Store(String),
+    #[error("fold: {0}")]
+    Fold(String),
+    #[error("object {key}: {detail}")]
+    Object { key: String, detail: String },
+    #[error("leaf encode: {0}")]
+    Encode(String),
+}
+
+fn encode_error(e: impl std::fmt::Display) -> SeriesClassError {
+    SeriesClassError::Encode(e.to_string())
+}
+
+/// The part order of an L0 entry: the fold sorts a part's entries by
+/// `(ingest_hour_bucket, shard, writer_id, writer_epoch, writer_seq)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ObjectOrder {
+    pub ingest_hour_bucket: u32,
+    pub shard: u32,
+    pub writer_id: [u8; 16],
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+/// One data object of the part and its series.
+#[derive(Clone, Debug)]
+pub struct ObjectSeries {
+    pub key: String,
+    pub order: ObjectOrder,
+    /// `(skey, sorted deduped pair key8s)` per series of its SERIES_IDS.
+    pub series: Vec<(u64, Vec<Key8>)>,
+}
+
+/// The series of an RSEG object, as the fold's series build reads them: the
+/// skey (first 8 `SeriesId` bytes, big-endian) and the key8 of every pair of
+/// the stored label set, `__name__` included, sorted and deduped.
+pub fn object_series(bytes: &[u8]) -> Result<Vec<(u64, Vec<Key8>)>, String> {
+    let limits = ReaderLimits::default();
+    let location = open_from_full(bytes, limits).map_err(|e| e.to_string())?;
+    let catalog = decode_catalog_v5(&location.footer, bytes, limits).map_err(|e| e.to_string())?;
+    catalog
+        .iter()
+        .map(|decoded| {
+            let entry = &decoded.entry;
+            let mut pairs = entry
+                .labels
+                .iter()
+                .map(|label| series_label_pair_key8(&label.name, &label.value))
+                .collect::<Result<Vec<Key8>, _>>()
+                .map_err(|e| format!("label pair: {e}"))?;
+            pairs.sort_unstable();
+            pairs.dedup();
+            Ok((u64::from_be_bytes(key8_id16(&entry.series_id.0)), pairs))
+        })
+        .collect()
+}
+
+/// One object of a [`PartSeries`], at its part ordinal.
+#[derive(Clone, Debug)]
+pub struct PartObject {
+    pub key: String,
+    pub shard: u32,
+    /// The object's distinct skeys, ascending.
+    pub skeys: Vec<u64>,
+}
+
+/// One series of a [`PartSeries`].
+#[derive(Clone, Debug, Default)]
+pub struct SeriesHolders {
+    /// The part ordinals of the objects holding it, ascending.
+    pub ordinals: Vec<u64>,
+    /// Its pair key8s, ascending.
+    pub pairs: Vec<Key8>,
+}
+
+/// A part's objects in part order and its series keyed by skey.
+#[derive(Clone, Debug)]
+pub struct PartSeries {
+    pub objects: Vec<PartObject>,
+    pub series: BTreeMap<u64, SeriesHolders>,
+}
+
+/// Sorts `objects` into part order (by [`ObjectOrder`]) and gathers each
+/// series' holders and pairs, as the fold's series build accumulates them.
+pub fn part_series(mut objects: Vec<ObjectSeries>) -> PartSeries {
+    objects.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.key.cmp(&b.key)));
+    let mut series: BTreeMap<u64, (BTreeSet<u64>, BTreeSet<Key8>)> = BTreeMap::new();
+    let mut part_objects = Vec::with_capacity(objects.len());
+    for (ordinal, object) in objects.into_iter().enumerate() {
+        let mut skeys = Vec::with_capacity(object.series.len());
+        for (skey, pairs) in object.series {
+            let acc = series.entry(skey).or_default();
+            acc.0.insert(ordinal as u64);
+            acc.1.extend(pairs);
+            skeys.push(skey);
+        }
+        skeys.sort_unstable();
+        skeys.dedup();
+        part_objects.push(PartObject {
+            key: object.key,
+            shard: object.order.shard,
+            skeys,
+        });
+    }
+    PartSeries {
+        objects: part_objects,
+        series: series
+            .into_iter()
+            .map(|(skey, (ordinals, pairs))| {
+                (
+                    skey,
+                    SeriesHolders {
+                        ordinals: ordinals.into_iter().collect(),
+                        pairs: pairs.into_iter().collect(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The classes of a part: distinct holder sets, numbered in ascending order
+/// of their smallest member skey.
+#[derive(Clone, Debug)]
+pub struct Classes {
+    /// Each series' class, in skey order (the order of `PartSeries::series`).
+    pub class_of: Vec<u64>,
+    /// Each class's ordinal list, by class number.
+    pub lists: Vec<Vec<u64>>,
+    /// Each class's series count, by class number.
+    pub sizes: Vec<u64>,
+}
+
+/// Numbers the classes of `part` as the fold's `series_index_entries` does.
+pub fn classes(part: &PartSeries) -> Classes {
+    let mut class_of_set: HashMap<&[u64], u64> = HashMap::new();
+    let mut lists: Vec<Vec<u64>> = Vec::new();
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut class_of = Vec::with_capacity(part.series.len());
+    for holders in part.series.values() {
+        let class = match class_of_set.get(holders.ordinals.as_slice()) {
+            Some(&class) => class,
+            None => {
+                let class = lists.len() as u64;
+                class_of_set.insert(holders.ordinals.as_slice(), class);
+                lists.push(holders.ordinals.clone());
+                sizes.push(0);
+                class
+            }
+        };
+        sizes[class as usize] += 1;
+        class_of.push(class);
+    }
+    Classes {
+        class_of,
+        lists,
+        sizes,
+    }
+}
+
+/// One field's encoded leaves.
+#[derive(Clone, Debug, Default)]
+pub struct EncodedField {
+    pub leaves: Vec<Vec<u8>>,
+    /// The leaves' encoded bytes, summed.
+    pub bytes: u64,
+    /// The leaves' decompressed bodies, summed (each frame's declared
+    /// `uncompressed_len`, as `verify_key_index_leaf` reads it).
+    pub decompressed_bytes: u64,
+    /// Posting values for a posting field, entries for a kind-0 field.
+    pub pairs: u64,
+}
+
+/// One field's cost, as the report carries it.
+#[derive(Clone, Debug, Serialize)]
+pub struct FieldCost {
+    /// Encoded leaf bytes, summed over the field's leaves.
+    pub bytes: u64,
+    /// Decompressed body bytes, summed over the field's leaves.
+    pub decompressed_bytes: u64,
+    /// Posting values for `series_label` and `series_class`, entries for
+    /// `class_objects`: the fold's `field_pairs`.
+    pub pairs: u64,
+    pub leaves: u64,
+}
+
+impl From<&EncodedField> for FieldCost {
+    fn from(field: &EncodedField) -> Self {
+        FieldCost {
+            bytes: field.bytes,
+            decompressed_bytes: field.decompressed_bytes,
+            pairs: field.pairs,
+            leaves: field.leaves.len() as u64,
+        }
+    }
+}
+
+fn leaf_limits() -> KeyIndexLeafLimits {
+    KeyIndexLeafLimits::default()
+}
+
+/// The tenant hash and part BLAKE3 written into each leaf header. Both are
+/// fixed-width header fields, so their values do not change a leaf's size.
+const HEADER_TENANT: TenantHash = TenantHash([0u8; 16]);
+const HEADER_PART: [u8; 32] = [0u8; 32];
+
+fn summarize(leaves: Vec<Vec<u8>>, pairs: u64) -> Result<EncodedField, SeriesClassError> {
+    let mut decompressed_bytes = 0u64;
+    for leaf in &leaves {
+        decompressed_bytes += verify_key_index_leaf(leaf, &leaf_limits())
+            .map_err(encode_error)?
+            .body_uncompressed_len;
+    }
+    Ok(EncodedField {
+        bytes: leaves.iter().map(|l| l.len() as u64).sum(),
+        decompressed_bytes,
+        pairs,
+        leaves,
+    })
+}
+
+/// Slices and encodes `postings` (sorted ascending by key8, one per key) as
+/// version-3 posting leaves of `field`, as the fold encodes `series_label`
+/// and `series_class`. `field` must be a posting field.
+pub fn encode_posting_field(
+    field: &str,
+    key_type: KeyType,
+    postings: &[KeyIndexPostingEntry],
+    part_entry_count: u64,
+) -> Result<EncodedField, SeriesClassError> {
+    let limits = leaf_limits();
+    let mut leaves = Vec::new();
+    for slice in split_key_index_postings(postings, limits.max_body_bytes).map_err(encode_error)? {
+        let leaf = encode_key_index_posting_leaf(
+            &KeyIndexPostingLeafInput {
+                tenant_hash: HEADER_TENANT,
+                signal: Signal::Metrics,
+                part_blake3: HEADER_PART,
+                part_entry_count,
+                field,
+                key_type,
+                key8_lo: slice.key8_lo,
+                key8_hi: slice.key8_hi,
+                uncovered_entry_ordinals: &[],
+                postings: &postings[slice.entries],
+            },
+            &limits,
+        )
+        .map_err(encode_error)?;
+        leaves.push(leaf.bytes);
+    }
+    let pairs = postings.iter().map(|p| p.values.len() as u64).sum();
+    summarize(leaves, pairs)
+}
+
+/// Encodes `class_objects` (sorted by `(key8, entry_ordinal)`) as the fold
+/// does: kind-0 leaves, restamped to version 3.
+fn encode_class_objects(
+    entries: &[KeyIndexLeafEntry],
+    part_entry_count: u64,
+) -> Result<EncodedField, SeriesClassError> {
+    let limits = leaf_limits();
+    let mut leaves = Vec::new();
+    for slice in split_key_index_entries(entries, limits.max_body_bytes).map_err(encode_error)? {
+        let leaf = encode_key_index_leaf(
+            &KeyIndexLeafInput {
+                tenant_hash: HEADER_TENANT,
+                signal: Signal::Metrics,
+                part_blake3: HEADER_PART,
+                part_entry_count,
+                field: METRICS_CLASS_OBJECTS_FIELD,
+                key_type: KeyType::I64,
+                key8_lo: slice.key8_lo,
+                key8_hi: slice.key8_hi,
+                uncovered_entry_ordinals: &[],
+                entries: &entries[slice.entries],
+            },
+            &limits,
+        )
+        .map_err(encode_error)?;
+        let restamped =
+            restamp_key_index_leaf_version(&leaf.bytes, KEY_INDEX_LEAF_FORMAT_VERSION_3)
+                .map_err(encode_error)?;
+        leaves.push(restamped.bytes);
+    }
+    summarize(leaves, entries.len() as u64)
+}
+
+/// The `series_class` postings of `part`: each skey to its class, with the
+/// class numbers `class_number` gives.
+fn series_class_postings(
+    part: &PartSeries,
+    class_of: &[u64],
+    class_number: impl Fn(u64) -> u64,
+) -> Vec<KeyIndexPostingEntry> {
+    part.series
+        .keys()
+        .zip(class_of)
+        .map(|(skey, &class)| KeyIndexPostingEntry {
+            key8: skey.to_be_bytes(),
+            values: vec![class_number(class)],
+        })
+        .collect()
+}
+
+/// Today's three fields of a part, encoded as the fold encodes them.
+#[derive(Clone, Debug)]
+pub struct TodayLeaves {
+    pub series_label: EncodedField,
+    pub series_class: EncodedField,
+    pub class_objects: EncodedField,
+}
+
+/// Encodes today's three fields of `part` exactly as the fold's
+/// `series_index_entries` and `encode_series_index` do.
+pub fn today_fields(part: &PartSeries, classes: &Classes) -> Result<TodayLeaves, SeriesClassError> {
+    let part_entry_count = part.objects.len() as u64;
+    let mut pair_postings: BTreeMap<Key8, Vec<u64>> = BTreeMap::new();
+    for (skey, holders) in &part.series {
+        for pair in &holders.pairs {
+            pair_postings.entry(*pair).or_default().push(*skey);
+        }
+    }
+    let series_label: Vec<KeyIndexPostingEntry> = pair_postings
+        .into_iter()
+        .map(|(key8, values)| KeyIndexPostingEntry { key8, values })
+        .collect();
+    let series_class = series_class_postings(part, &classes.class_of, |c| c);
+    let mut class_objects: Vec<KeyIndexLeafEntry> = classes
+        .lists
+        .iter()
+        .enumerate()
+        .flat_map(|(class, list)| {
+            list.iter().map(move |&entry_ordinal| KeyIndexLeafEntry {
+                key8: key8_i64(class as i64),
+                entry_ordinal,
+                blocks: vec![0],
+            })
+        })
+        .collect();
+    class_objects.sort_by_key(|e| (e.key8, e.entry_ordinal));
+    Ok(TodayLeaves {
+        series_label: encode_posting_field(
+            METRICS_SERIES_LABEL_FIELD,
+            KeyType::Bytes,
+            &series_label,
+            part_entry_count,
+        )?,
+        series_class: encode_posting_field(
+            METRICS_SERIES_CLASS_FIELD,
+            KeyType::Id16,
+            &series_class,
+            part_entry_count,
+        )?,
+        class_objects: encode_class_objects(&class_objects, part_entry_count)?,
+    })
+}
+
+/// Candidate (b)'s postings: each class to its ascending ordinals, keyed by
+/// `key8_i64(class)`.
+pub fn class_postings(classes: &Classes) -> Vec<KeyIndexPostingEntry> {
+    let mut postings: Vec<KeyIndexPostingEntry> = classes
+        .lists
+        .iter()
+        .enumerate()
+        .map(|(class, list)| KeyIndexPostingEntry {
+            key8: key8_i64(class as i64),
+            values: list.clone(),
+        })
+        .collect();
+    postings.sort_by_key(|p| p.key8);
+    postings
+}
+
+/// Candidate (c)'s postings: each skey to its ascending ordinals.
+pub fn series_postings(part: &PartSeries) -> Vec<KeyIndexPostingEntry> {
+    part.series
+        .iter()
+        .map(|(skey, holders)| KeyIndexPostingEntry {
+            key8: skey.to_be_bytes(),
+            values: holders.ordinals.clone(),
+        })
+        .collect()
+}
+
+/// Decodes posting leaves back to key8 to values.
+pub fn decode_postings(leaves: &[Vec<u8>]) -> Result<HashMap<Key8, Vec<u64>>, SeriesClassError> {
+    let mut out = HashMap::new();
+    for leaf in leaves {
+        let summary = verify_key_index_leaf(leaf, &leaf_limits()).map_err(encode_error)?;
+        for posting in summary.postings {
+            out.insert(posting.key8, posting.values);
+        }
+    }
+    Ok(out)
+}
+
+fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes
+            .get(*pos)
+            .ok_or_else(|| "model stream truncated inside a uvarint".to_string())?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err("uvarint longer than 10 bytes".to_string())
+}
+
+/// Writes `values` (ascending) as a count and deltas from -1.
+fn write_list(out: &mut Vec<u8>, values: &[u64]) {
+    write_uvarint(out, values.len() as u64);
+    let mut prev = u64::MAX;
+    for &value in values {
+        write_uvarint(out, value.wrapping_sub(prev));
+        prev = value;
+    }
+}
+
+fn read_list(bytes: &[u8], pos: &mut usize) -> Result<Vec<u64>, String> {
+    let n = read_uvarint(bytes, pos)?;
+    let mut prev = u64::MAX;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        prev = prev.wrapping_add(read_uvarint(bytes, pos)?);
+        out.push(prev);
+    }
+    Ok(out)
+}
+
+/// What candidate (d)'s model writes for a class that has a predecessor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffEncoding {
+    /// Removed and added ordinals: the model.
+    Full,
+    /// Removed ordinals only: a defective model a test uses to show the
+    /// superset check failing.
+    OmitAdded,
+}
+
+/// Candidate (d), a model encoding, not a format: the classes sorted by
+/// ordinal list, each written as a diff from its lexicographic predecessor.
+#[derive(Clone, Debug)]
+pub struct DiffModel {
+    /// Each chunk of [`DIFF_MODEL_KEYFRAME_EVERY`] classes, zstd compressed.
+    pub chunks: Vec<Vec<u8>>,
+    /// The chunks' uncompressed bytes, summed.
+    pub decompressed_bytes: u64,
+    /// Each class's position in the sorted order, by class number.
+    pub rank_of_class: Vec<u64>,
+}
+
+impl DiffModel {
+    /// The model's bytes: the compressed chunks plus a 4-byte offset per
+    /// chunk.
+    pub fn bytes(&self) -> u64 {
+        self.chunks.iter().map(|c| c.len() as u64 + 4).sum()
+    }
+}
+
+/// Encodes `lists` (one ascending ordinal list per class) as candidate (d):
+/// classes in lexicographic order of their lists; per class `uvarint
+/// predecessor offset` (0 on a keyframe, else 1), then the removed and the
+/// added ordinals, each as a count and uvarint deltas from -1; a keyframe
+/// writes no removed ordinals and its whole list as added. Each chunk of
+/// [`DIFF_MODEL_KEYFRAME_EVERY`] classes starts with a keyframe and is
+/// compressed on its own at [`DIFF_MODEL_ZSTD_LEVEL`].
+pub fn encode_diff_model(
+    lists: &[Vec<u64>],
+    encoding: DiffEncoding,
+) -> Result<DiffModel, SeriesClassError> {
+    let mut order: Vec<usize> = (0..lists.len()).collect();
+    order.sort_by(|&a, &b| lists[a].cmp(&lists[b]));
+    let mut rank_of_class = vec![0u64; lists.len()];
+    for (rank, &class) in order.iter().enumerate() {
+        rank_of_class[class] = rank as u64;
+    }
+    let mut chunks = Vec::new();
+    let mut decompressed_bytes = 0u64;
+    for (chunk_index, chunk) in order.chunks(DIFF_MODEL_KEYFRAME_EVERY).enumerate() {
+        let mut raw = Vec::new();
+        for (i, &class) in chunk.iter().enumerate() {
+            let list = &lists[class];
+            if i == 0 {
+                write_uvarint(&mut raw, 0);
+                write_list(&mut raw, &[]);
+                write_list(&mut raw, list);
+                continue;
+            }
+            let prev: BTreeSet<u64> = lists[order[chunk_index * DIFF_MODEL_KEYFRAME_EVERY + i - 1]]
+                .iter()
+                .copied()
+                .collect();
+            let current: BTreeSet<u64> = list.iter().copied().collect();
+            let removed: Vec<u64> = prev.difference(&current).copied().collect();
+            let added: Vec<u64> = current.difference(&prev).copied().collect();
+            write_uvarint(&mut raw, 1);
+            write_list(&mut raw, &removed);
+            match encoding {
+                DiffEncoding::Full => write_list(&mut raw, &added),
+                DiffEncoding::OmitAdded => write_list(&mut raw, &[]),
+            }
+        }
+        decompressed_bytes += raw.len() as u64;
+        chunks.push(zstd::encode_all(raw.as_slice(), DIFF_MODEL_ZSTD_LEVEL).map_err(encode_error)?);
+    }
+    Ok(DiffModel {
+        chunks,
+        decompressed_bytes,
+        rank_of_class,
+    })
+}
+
+/// Decodes a [`DiffModel`] back to one ordinal list per rank.
+pub fn decode_diff_model(model: &DiffModel) -> Result<Vec<Vec<u64>>, SeriesClassError> {
+    let mut out: Vec<Vec<u64>> = Vec::new();
+    for chunk in &model.chunks {
+        let raw = zstd::decode_all(chunk.as_slice()).map_err(encode_error)?;
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let offset = read_uvarint(&raw, &mut pos).map_err(SeriesClassError::Encode)?;
+            let removed = read_list(&raw, &mut pos).map_err(SeriesClassError::Encode)?;
+            let added = read_list(&raw, &mut pos).map_err(SeriesClassError::Encode)?;
+            let mut list: BTreeSet<u64> = match offset {
+                0 => BTreeSet::new(),
+                n => {
+                    let at = out.len().checked_sub(n as usize).ok_or_else(|| {
+                        SeriesClassError::Encode("predecessor offset before the stream".into())
+                    })?;
+                    out[at].iter().copied().collect()
+                }
+            };
+            for r in &removed {
+                list.remove(r);
+            }
+            list.extend(added);
+            out.push(list.into_iter().collect());
+        }
+    }
+    Ok(out)
+}
+
+/// Each object's `(min skey, max skey)` as candidate (a)'s 16-byte record,
+/// big-endian, in part order. An object holding no series writes
+/// `(u64::MAX, 0)`, which routes nothing.
+pub fn encode_min_max(part: &PartSeries) -> Vec<u8> {
+    let mut out = Vec::with_capacity(part.objects.len() * 16);
+    for object in &part.objects {
+        let (lo, hi) = match (object.skeys.first(), object.skeys.last()) {
+            (Some(&lo), Some(&hi)) => (lo, hi),
+            _ => (u64::MAX, 0),
+        };
+        out.extend_from_slice(&lo.to_be_bytes());
+        out.extend_from_slice(&hi.to_be_bytes());
+    }
+    out
+}
+
+/// Decodes candidate (a)'s records.
+pub fn decode_min_max(bytes: &[u8]) -> Result<Vec<(u64, u64)>, SeriesClassError> {
+    if !bytes.len().is_multiple_of(16) {
+        return Err(SeriesClassError::Encode(format!(
+            "min/max table of {} bytes is not a whole number of 16-byte records",
+            bytes.len()
+        )));
+    }
+    let (records, _) = bytes.as_chunks::<16>();
+    Ok(records
+        .iter()
+        .map(|r| {
+            let (lo, hi) = r.split_at(8);
+            let mut lo8 = [0u8; 8];
+            let mut hi8 = [0u8; 8];
+            lo8.copy_from_slice(lo);
+            hi8.copy_from_slice(hi);
+            (u64::from_be_bytes(lo8), u64::from_be_bytes(hi8))
+        })
+        .collect())
+}
+
+/// Candidate (a)'s routing: the objects of the series' shards whose
+/// `[min, max]` covers its skey.
+pub struct MinMaxRouter {
+    ranges: Vec<(u64, u64)>,
+    by_shard: BTreeMap<u32, Vec<u64>>,
+}
+
+impl MinMaxRouter {
+    pub fn new(part: &PartSeries, ranges: Vec<(u64, u64)>) -> Self {
+        let mut by_shard: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for (ordinal, object) in part.objects.iter().enumerate() {
+            by_shard
+                .entry(object.shard)
+                .or_default()
+                .push(ordinal as u64);
+        }
+        MinMaxRouter { ranges, by_shard }
+    }
+
+    /// The ordinals routed for `skey` among the objects of `shards`,
+    /// ascending.
+    pub fn route(&self, skey: u64, shards: &BTreeSet<u32>) -> Vec<u64> {
+        let mut out: Vec<u64> = shards
+            .iter()
+            .filter_map(|s| self.by_shard.get(s))
+            .flatten()
+            .copied()
+            .filter(|&o| {
+                let (lo, hi) = self.ranges[o as usize];
+                lo <= skey && skey <= hi
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Objects of `shard`.
+    pub fn shard_objects(&self, shard: u32) -> u64 {
+        self.by_shard.get(&shard).map_or(0, |v| v.len() as u64)
+    }
+}
+
+/// Whether ascending `routed` contains every element of ascending `holders`.
+pub fn is_superset(routed: &[u64], holders: &[u64]) -> bool {
+    let mut it = routed.iter().peekable();
+    for h in holders {
+        loop {
+            match it.peek() {
+                Some(&&r) if r < *h => {
+                    it.next();
+                }
+                Some(&&r) if r == *h => break,
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Minimum, mean and maximum of a distribution.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct MinMeanMax {
+    pub min: u64,
+    pub mean: f64,
+    pub max: u64,
+}
+
+fn min_mean_max(values: impl Iterator<Item = u64>) -> MinMeanMax {
+    let (mut min, mut max, mut sum, mut n) = (u64::MAX, 0u64, 0u128, 0u64);
+    for v in values {
+        min = min.min(v);
+        max = max.max(v);
+        sum += u128::from(v);
+        n += 1;
+    }
+    if n == 0 {
+        return MinMeanMax {
+            min: 0,
+            mean: 0.0,
+            max: 0,
+        };
+    }
+    MinMeanMax {
+        min,
+        mean: sum as f64 / n as f64,
+        max,
+    }
+}
+
+/// Classes by series count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ClassSizeHistogram {
+    #[serde(rename = "1")]
+    pub s1: u64,
+    #[serde(rename = "2")]
+    pub s2: u64,
+    #[serde(rename = "3")]
+    pub s3: u64,
+    #[serde(rename = "4")]
+    pub s4: u64,
+    #[serde(rename = "5-8")]
+    pub s5_8: u64,
+    #[serde(rename = "9-16")]
+    pub s9_16: u64,
+    #[serde(rename = "17+")]
+    pub s17_plus: u64,
+}
+
+impl ClassSizeHistogram {
+    pub fn of(sizes: impl Iterator<Item = u64>) -> Self {
+        let mut h = ClassSizeHistogram::default();
+        for size in sizes {
+            match size {
+                0 => {}
+                1 => h.s1 += 1,
+                2 => h.s2 += 1,
+                3 => h.s3 += 1,
+                4 => h.s4 += 1,
+                5..=8 => h.s5_8 += 1,
+                9..=16 => h.s9_16 += 1,
+                _ => h.s17_plus += 1,
+            }
+        }
+        h
+    }
+}
+
+/// One bucket of the ordinal-gap histogram: gaps in `lo..=hi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct GapBucket {
+    pub lo: u64,
+    pub hi: u64,
+    pub count: u64,
+}
+
+/// The gaps between consecutive ordinals of every class's list (a list of
+/// `n` ordinals gives `n - 1` gaps; the first ordinal is not a gap).
+#[derive(Clone, Debug, Serialize)]
+pub struct GapReport {
+    pub gaps: u64,
+    /// Buckets 1, 2, 3-4, 5-8, ..., doubling, up to the largest gap.
+    pub histogram: Vec<GapBucket>,
+    /// `-sum p log2 p` over the distinct gap values: the empirical order-0
+    /// entropy of the gaps, in bits per gap.
+    pub entropy_bits_per_gap: f64,
+}
+
+fn gap_report(lists: &[Vec<u64>]) -> GapReport {
+    let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+    for list in lists {
+        for w in list.windows(2) {
+            *counts.entry(w[1] - w[0]).or_insert(0) += 1;
+        }
+    }
+    let gaps: u64 = counts.values().sum();
+    let mut entropy = 0.0;
+    for &c in counts.values() {
+        let p = c as f64 / gaps as f64;
+        entropy -= p * p.log2();
+    }
+    let mut histogram = Vec::new();
+    if let Some(&largest) = counts.keys().next_back() {
+        let (mut lo, mut hi) = (1u64, 1u64);
+        loop {
+            let count = counts.range(lo..=hi).map(|(_, c)| c).sum();
+            histogram.push(GapBucket { lo, hi, count });
+            if hi >= largest {
+                break;
+            }
+            lo = hi + 1;
+            hi = hi.saturating_mul(2);
+        }
+    }
+    GapReport {
+        gaps,
+        histogram,
+        entropy_bits_per_gap: entropy,
+    }
+}
+
+/// One object of the report.
+#[derive(Clone, Debug, Serialize)]
+pub struct ObjectReport {
+    pub ordinal: u64,
+    pub key: String,
+    pub shard: u32,
+    pub series: u64,
+    /// Whether its skeys are a contiguous run of the sorted skeys of its
+    /// shard's series in the part.
+    pub contiguous: bool,
+}
+
+/// Today's three fields.
+#[derive(Clone, Debug, Serialize)]
+pub struct TodayFields {
+    pub series_label: FieldCost,
+    pub series_class: FieldCost,
+    pub class_objects: FieldCost,
+    /// The three fields' encoded bytes, summed: the fold's `leaf_bytes`.
+    pub total_bytes: u64,
+}
+
+/// One candidate routing form.
+#[derive(Clone, Debug, Serialize)]
+pub struct CandidateCost {
+    pub description: String,
+    /// The fields of today's index it replaces.
+    pub replaces: Vec<String>,
+    /// Its own encoded bytes.
+    pub bytes: u64,
+    /// Its decompressed bytes, where it is compressed.
+    pub decompressed_bytes: Option<u64>,
+    /// Today's total less the replaced fields, plus `bytes` (and, for (d),
+    /// `series_class` renumbered by rank instead of today's `series_class`).
+    pub index_bytes: u64,
+    /// Objects the decoded candidate routes a series to, mean over series.
+    pub routed_objects_per_series_mean: f64,
+    /// Routed (series, object) pairs, summed over series.
+    pub routed_incidence: u64,
+    /// `routed_incidence` less the (series, holder) pairs: when
+    /// `superset_of_holders`, the routed (series, object) pairs whose object
+    /// does not hold the series.
+    pub extra_objects: u64,
+    /// Whether every series' routed set holds all its holders.
+    pub superset_of_holders: bool,
+    pub note: String,
+}
+
+/// Candidate (a)'s extras.
+#[derive(Clone, Debug, Serialize)]
+pub struct MinMaxCandidate {
+    #[serde(flatten)]
+    pub cost: CandidateCost,
+    /// Mean over series of routed objects over its shard's object count.
+    pub mean_fraction_of_shard_objects: f64,
+}
+
+/// Candidate (d)'s extras.
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffCandidate {
+    #[serde(flatten)]
+    pub cost: CandidateCost,
+    pub chunks: u64,
+    pub keyframe_every: u64,
+    pub zstd_level: i32,
+    /// `series_class` encoded with each series' class rank in place of its
+    /// class number, which (d)'s routing reads.
+    pub series_class_by_rank_bytes: u64,
+}
+
+/// The four candidates.
+#[derive(Clone, Debug, Serialize)]
+pub struct Candidates {
+    pub a_object_min_max_skey: MinMaxCandidate,
+    pub b_class_postings: CandidateCost,
+    pub c_series_postings: CandidateCost,
+    pub d_class_diff_model: DiffCandidate,
+}
+
+/// What [`analyze`] reports for one part.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeriesClassReport {
+    pub objects: u64,
+    pub shards: u64,
+    pub series: u64,
+    pub classes: u64,
+    pub classes_per_series: f64,
+    /// Holder objects per series.
+    pub objects_per_series: MinMeanMax,
+    /// (series, holder) pairs, summed over series.
+    pub holder_incidence: u64,
+    pub class_size_histogram: ClassSizeHistogram,
+    pub ordinal_gaps: GapReport,
+    pub per_object: Vec<ObjectReport>,
+    pub contiguous_objects: u64,
+    /// Contiguous objects among those holding 5 or more series.
+    pub contiguous_objects_with_5_or_more_series: u64,
+    pub today: TodayFields,
+    pub candidates: Candidates,
+}
+
+/// The routed sets of one candidate, summarized.
+struct RouteTally {
+    incidence: u64,
+    superset: bool,
+}
+
+impl RouteTally {
+    fn new() -> Self {
+        RouteTally {
+            incidence: 0,
+            superset: true,
+        }
+    }
+
+    fn add(&mut self, routed: &[u64], holders: &[u64]) {
+        self.incidence += routed.len() as u64;
+        self.superset &= is_superset(routed, holders);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate(
+    description: &str,
+    replaces: &[&str],
+    bytes: u64,
+    decompressed_bytes: Option<u64>,
+    index_bytes: u64,
+    tally: &RouteTally,
+    series: u64,
+    holder_incidence: u64,
+    note: &str,
+) -> CandidateCost {
+    CandidateCost {
+        description: description.to_string(),
+        replaces: replaces.iter().map(|s| s.to_string()).collect(),
+        bytes,
+        decompressed_bytes,
+        index_bytes,
+        routed_objects_per_series_mean: if series == 0 {
+            0.0
+        } else {
+            tally.incidence as f64 / series as f64
+        },
+        routed_incidence: tally.incidence,
+        extra_objects: tally.incidence.saturating_sub(holder_incidence),
+        superset_of_holders: tally.superset,
+        note: note.to_string(),
+    }
+}
+
+/// Analyzes one part's objects.
+pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesClassError> {
+    let part = part_series(objects);
+    let classes = classes(&part);
+    let series = part.series.len() as u64;
+    let part_entry_count = part.objects.len() as u64;
+    let holder_incidence: u64 = part.series.values().map(|h| h.ordinals.len() as u64).sum();
+
+    // Contiguity: each object's skeys against the sorted skeys of its shard.
+    let mut shard_keys: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    for object in &part.objects {
+        shard_keys
+            .entry(object.shard)
+            .or_default()
+            .extend(object.skeys.iter().copied());
+    }
+    let shard_rank: BTreeMap<u32, HashMap<u64, usize>> = shard_keys
+        .iter()
+        .map(|(&shard, keys)| {
+            (
+                shard,
+                keys.iter().enumerate().map(|(i, &k)| (k, i)).collect(),
+            )
+        })
+        .collect();
+    let mut per_object = Vec::with_capacity(part.objects.len());
+    for (ordinal, object) in part.objects.iter().enumerate() {
+        let contiguous = match (object.skeys.first(), object.skeys.last()) {
+            (Some(lo), Some(hi)) => {
+                let ranks = &shard_rank[&object.shard];
+                ranks[hi] - ranks[lo] + 1 == object.skeys.len()
+            }
+            _ => false,
+        };
+        per_object.push(ObjectReport {
+            ordinal: ordinal as u64,
+            key: object.key.clone(),
+            shard: object.shard,
+            series: object.skeys.len() as u64,
+            contiguous,
+        });
+    }
+    let contiguous_objects = per_object.iter().filter(|o| o.contiguous).count() as u64;
+    let contiguous_objects_with_5_or_more_series = per_object
+        .iter()
+        .filter(|o| o.contiguous && o.series >= 5)
+        .count() as u64;
+
+    let today = today_fields(&part, &classes)?;
+    let today_total =
+        today.series_label.bytes + today.series_class.bytes + today.class_objects.bytes;
+
+    // The shards each series lives in, which a router derives from its id.
+    let series_shards: Vec<BTreeSet<u32>> = part
+        .series
+        .values()
+        .map(|h| {
+            h.ordinals
+                .iter()
+                .map(|&o| part.objects[o as usize].shard)
+                .collect()
+        })
+        .collect();
+
+    // (a) per-object min/max skey.
+    let table = encode_min_max(&part);
+    let router = MinMaxRouter::new(&part, decode_min_max(&table)?);
+    let mut tally_a = RouteTally::new();
+    let mut fraction_sum = 0.0;
+    for ((skey, holders), shards) in part.series.iter().zip(&series_shards) {
+        let routed = router.route(*skey, shards);
+        let shard_objects: u64 = shards.iter().map(|&s| router.shard_objects(s)).sum();
+        if shard_objects > 0 {
+            fraction_sum += routed.len() as f64 / shard_objects as f64;
+        }
+        tally_a.add(&routed, &holders.ordinals);
+    }
+    let a = MinMaxCandidate {
+        cost: candidate(
+            "per-object min and max skey, 16 bytes per object; a series routes to every object \
+             of its shard whose range covers its skey",
+            &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+            table.len() as u64,
+            None,
+            today.series_label.bytes + table.len() as u64,
+            &tally_a,
+            series,
+            holder_incidence,
+            "uncompressed fixed-width records",
+        ),
+        mean_fraction_of_shard_objects: if series == 0 {
+            0.0
+        } else {
+            fraction_sum / series as f64
+        },
+    };
+
+    // (b) class to ordinals as kind-1 postings.
+    let b_postings = class_postings(&classes);
+    let b_field = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::I64,
+        &b_postings,
+        part_entry_count,
+    )?;
+    let b_decoded = decode_postings(&b_field.leaves)?;
+    let mut tally_b = RouteTally::new();
+    for (holders, &class) in part.series.values().zip(&classes.class_of) {
+        let routed = b_decoded
+            .get(&key8_i64(class as i64))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        tally_b.add(routed, &holders.ordinals);
+    }
+    let b = candidate(
+        "class_objects as kind-1 postings: each class to its ascending ordinals",
+        &[METRICS_CLASS_OBJECTS_FIELD],
+        b_field.bytes,
+        Some(b_field.decompressed_bytes),
+        today_total - today.class_objects.bytes + b_field.bytes,
+        &tally_b,
+        series,
+        holder_incidence,
+        "encoded with encode_key_index_posting_leaf under the field name series_class: the \
+         encoder refuses a field key_index_field_entry_kind does not list as a posting field, \
+         and class_objects is a kind-0 field",
+    );
+
+    // (c) skey to ordinals as kind-1 postings, no classes.
+    let c_postings = series_postings(&part);
+    let c_field = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &c_postings,
+        part_entry_count,
+    )?;
+    let c_decoded = decode_postings(&c_field.leaves)?;
+    let mut tally_c = RouteTally::new();
+    for (skey, holders) in &part.series {
+        let routed = c_decoded
+            .get(&skey.to_be_bytes())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        tally_c.add(routed, &holders.ordinals);
+    }
+    let c = candidate(
+        "no classes: each skey to its ascending ordinals as kind-1 postings",
+        &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+        c_field.bytes,
+        Some(c_field.decompressed_bytes),
+        today.series_label.bytes + c_field.bytes,
+        &tally_c,
+        series,
+        holder_incidence,
+        "encoded with encode_key_index_posting_leaf under the field name series_class, for the \
+         same reason as (b)",
+    );
+
+    // (d) each class as a diff from its lexicographic predecessor.
+    let model = encode_diff_model(&classes.lists, DiffEncoding::Full)?;
+    let by_rank = decode_diff_model(&model)?;
+    let mut tally_d = RouteTally::new();
+    for (holders, &class) in part.series.values().zip(&classes.class_of) {
+        let rank = model.rank_of_class[class as usize];
+        let routed = by_rank.get(rank as usize).map(Vec::as_slice).unwrap_or(&[]);
+        tally_d.add(routed, &holders.ordinals);
+    }
+    let rank_class = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &series_class_postings(&part, &classes.class_of, |c| {
+            model.rank_of_class[c as usize]
+        }),
+        part_entry_count,
+    )?;
+    let d = DiffCandidate {
+        cost: candidate(
+            "each class as a diff from its lexicographic predecessor (classes sorted by ordinal \
+             list): predecessor offset, removed ordinals, added ordinals, uvarint delta coded, \
+             zstd compressed per chunk with a keyframe every 64 classes",
+            &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+            model.bytes(),
+            Some(model.decompressed_bytes),
+            today.series_label.bytes + rank_class.bytes + model.bytes(),
+            &tally_d,
+            series,
+            holder_incidence,
+            "model encoding, not a format: bytes are the compressed chunks plus a 4-byte offset \
+             per chunk",
+        ),
+        chunks: model.chunks.len() as u64,
+        keyframe_every: DIFF_MODEL_KEYFRAME_EVERY as u64,
+        zstd_level: DIFF_MODEL_ZSTD_LEVEL,
+        series_class_by_rank_bytes: rank_class.bytes,
+    };
+
+    Ok(SeriesClassReport {
+        objects: part_entry_count,
+        shards: shard_keys.len() as u64,
+        series,
+        classes: classes.lists.len() as u64,
+        classes_per_series: if series == 0 {
+            0.0
+        } else {
+            classes.lists.len() as f64 / series as f64
+        },
+        objects_per_series: min_mean_max(part.series.values().map(|h| h.ordinals.len() as u64)),
+        holder_incidence,
+        class_size_histogram: ClassSizeHistogram::of(classes.sizes.iter().copied()),
+        ordinal_gaps: gap_report(&classes.lists),
+        per_object,
+        contiguous_objects,
+        contiguous_objects_with_5_or_more_series,
+        today: TodayFields {
+            series_label: FieldCost::from(&today.series_label),
+            series_class: FieldCost::from(&today.series_class),
+            class_objects: FieldCost::from(&today.class_objects),
+            total_bytes: today_total,
+        },
+        candidates: Candidates {
+            a_object_min_max_skey: a,
+            b_class_postings: b,
+            c_series_postings: c,
+            d_class_diff_model: d,
+        },
+    })
+}
+
+/// A point's skey and ingest shard under [`SYNTHETIC_TENANT`].
+pub fn point_route(point: &LogicalPoint, shard_count: u32) -> Result<(u64, u32), LaneError> {
+    let ingest = ingest_point(&TenantId::new(SYNTHETIC_TENANT), point)?;
+    Ok((
+        u64::from_be_bytes(key8_id16(&ingest.series_id.0)),
+        shard_for(&ingest.series_id, shard_count),
+    ))
+}
+
+/// One batch's share of one ingest shard, as the model predicts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictedSlice {
+    pub sender: usize,
+    /// The batch's position in its sender's sequence.
+    pub batch: u64,
+    pub shard: u32,
+    /// The slice's distinct skeys, ascending.
+    pub skeys: Vec<u64>,
+}
+
+/// What [`predict_classes`] returns.
+#[derive(Clone, Debug)]
+pub struct PredictedClasses {
+    pub series: u64,
+    pub classes: u64,
+    pub class_size_histogram: ClassSizeHistogram,
+    /// Every predicted slice, in the order the batches were cut.
+    pub slices: Vec<PredictedSlice>,
+}
+
+impl PredictedClasses {
+    pub fn classes_per_series(&self) -> f64 {
+        if self.series == 0 {
+            0.0
+        } else {
+            self.classes as f64 / self.series as f64
+        }
+    }
+}
+
+struct SliceRecorder {
+    shard_count: u32,
+    next_batch: Vec<u64>,
+    slices: Vec<PredictedSlice>,
+    holders: BTreeMap<u64, Vec<usize>>,
+}
+
+impl SliceRecorder {
+    fn record(&mut self, sender: usize, chunk: &[LogicalPoint]) -> Result<(), LaneError> {
+        let batch = self.next_batch[sender];
+        self.next_batch[sender] += 1;
+        let mut by_shard: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for point in chunk {
+            let (skey, shard) = point_route(point, self.shard_count)?;
+            by_shard.entry(shard).or_default().push(skey);
+        }
+        for (shard, mut skeys) in by_shard {
+            skeys.sort_unstable();
+            skeys.dedup();
+            let index = self.slices.len();
+            for skey in &skeys {
+                self.holders.entry(*skey).or_default().push(index);
+            }
+            self.slices.push(PredictedSlice {
+                sender,
+                batch,
+                shard,
+                skeys,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The classes the sender batching alone implies, with no ingest: the
+/// stream is routed to `senders` senders by `series_shard` and cut into
+/// batches of `batch_size` by the lane's `Producer` (buffers kept across
+/// steps; each sender's partial batch sent at the end); each batch's points
+/// go to ingest shard `shard_for(series_id, shard_count)`; and each (batch,
+/// shard) slice is taken to be one object, as a sender with one request in
+/// flight and a strict ack produces when no other sender shares the flush.
+/// A class is a distinct set of slices among the series.
+pub fn predict_classes<S: SampleBatches + ?Sized>(
+    stream: &mut S,
+    senders: usize,
+    batch_size: usize,
+    shard_count: u32,
+) -> Result<PredictedClasses, SeriesClassError> {
+    let senders = senders.max(1);
+    let mut producer = Producer::new(Receiver::Ravel, senders, batch_size.max(1));
+    let mut recorder = SliceRecorder {
+        shard_count: shard_count.max(1),
+        next_batch: vec![0; senders],
+        slices: Vec::new(),
+        holders: BTreeMap::new(),
+    };
+    while let Some(full) =
+        producer.round(stream, |p| series_shard(p, senders), || Duration::ZERO)?
+    {
+        for (sender, chunk) in full {
+            recorder.record(sender, &chunk)?;
+        }
+    }
+    for (sender, buffer) in producer.buffers.iter_mut().enumerate() {
+        let chunk = std::mem::take(buffer);
+        if !chunk.is_empty() {
+            recorder.record(sender, &chunk)?;
+        }
+    }
+    let mut class_sizes: HashMap<&[usize], u64> = HashMap::new();
+    for slices in recorder.holders.values() {
+        *class_sizes.entry(slices.as_slice()).or_insert(0) += 1;
+    }
+    let classes = class_sizes.len() as u64;
+    let class_size_histogram = ClassSizeHistogram::of(class_sizes.values().copied());
+    Ok(PredictedClasses {
+        series: recorder.holders.len() as u64,
+        classes,
+        class_size_histogram,
+        slices: recorder.slices,
+    })
+}
+
+/// A synthetic run's parameters.
+#[derive(Clone, Debug, Serialize)]
+pub struct SyntheticConfig {
+    pub senders: usize,
+    pub series_per_sender: u64,
+    pub batch_size: usize,
+    pub steps: u64,
+    /// One instance-step in N misses its scrape; 0 disables it.
+    pub missing_one_in: u64,
+    #[serde(serialize_with = "serialize_millis")]
+    pub max_flush_delay: Duration,
+    pub shard_count: u32,
+    /// Replaces the manifest's seed when set.
+    pub seed: Option<u64>,
+}
+
+fn serialize_millis<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u64(d.as_millis() as u64)
+}
+
+impl SyntheticConfig {
+    /// The manifest and the scaled cardinality profile: `senders x
+    /// series_per_sender` active series (split across the manifest's
+    /// families by their permille shares), `steps` scrapes, no churn, and
+    /// the missing-scrape rate replaced by `missing_one_in`. The other
+    /// anomalies keep the manifest's rates.
+    pub fn workload(&self) -> Result<(WorkloadFile, Profile), SeriesClassError> {
+        let mut workload: WorkloadFile = serde_json::from_str(WORKLOAD_JSON)
+            .map_err(|e| SeriesClassError::Config(format!("workload manifest: {e}")))?;
+        if let Some(seed) = self.seed {
+            workload.seed = seed;
+        }
+        workload.generator.anomalies.missing_sample_one_in = self.missing_one_in;
+        let mut profile = workload
+            .profile("cardinality")
+            .cloned()
+            .ok_or_else(|| SeriesClassError::Config("no cardinality profile".to_string()))?;
+        let active = self.senders as u64 * self.series_per_sender;
+        profile.active_series = active;
+        profile.samples_per_series = self.steps;
+        profile.duration_secs = self.steps * profile.scrape_interval_secs;
+        profile.total_samples = active * self.steps;
+        profile.churn_basis_points_per_hour = 0;
+        Ok((workload, profile))
+    }
+
+    /// The first scrape's timestamp: the start of [`SYNTHETIC_BASE_HOUR`].
+    pub fn base_ts_ms(&self) -> i64 {
+        i64::from(SYNTHETIC_BASE_HOUR) * 3_600_000
+    }
+
+    /// [`predict_classes`] over this run's stream.
+    pub fn predict(&self) -> Result<PredictedClasses, SeriesClassError> {
+        let (workload, profile) = self.workload()?;
+        let generator = Generator::for_profile(&workload, &profile, self.base_ts_ms());
+        let mut stream = GeneratedStream::new(generator, self.steps);
+        predict_classes(&mut stream, self.senders, self.batch_size, self.shard_count)
+    }
+}
+
+/// A wall clock started at a fixed hour: `base + elapsed`, so the age
+/// trigger runs on real time and the ingest hour is the same on every run.
+struct OffsetClock {
+    base_ns: i64,
+    origin: Instant,
+}
+
+impl Clock for OffsetClock {
+    fn now_ns(&self) -> i64 {
+        self.base_ns
+            .saturating_add(i64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(i64::MAX))
+    }
+}
+
+/// What [`drive_synthetic`] returns.
+#[derive(Clone, Debug)]
+pub struct SyntheticPart {
+    /// Every L0 object of the run with its series.
+    pub objects: Vec<ObjectSeries>,
+    /// The fold's own figures for the one part.
+    pub fold: SeriesIndexOverCapPart,
+    /// Strict writes acknowledged.
+    pub writes: u64,
+    /// Distinct commit tokens the acks returned.
+    pub commit_tokens: u64,
+    pub ingest_hours: Vec<u32>,
+    pub ingest_secs: f64,
+    pub fold_secs: f64,
+}
+
+async fn send_loop(
+    router: Arc<IngestRouter>,
+    tenant: TenantId,
+    mut batches: tokio::sync::mpsc::Receiver<Vec<IngestPoint>>,
+    results: tokio::sync::mpsc::UnboundedSender<Result<Vec<CommitToken>, String>>,
+) {
+    while let Some(points) = batches.recv().await {
+        let written = router
+            .write_values(
+                tenant.clone(),
+                points,
+                WriteMode::Strict,
+                Duration::from_secs(120),
+            )
+            .await;
+        let failed = written.is_err();
+        let sent = results.send(written.map(|r| r.tokens).map_err(|e| e.to_string()));
+        if sent.is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Drives `config`'s stream through the real ingest flush path and folds
+/// it: the lane's `Producer` cuts per-sender batches (routed by
+/// `series_shard`), each of `config.senders` tasks writes its batches with
+/// `IngestRouter::write_values` and `WriteMode::Strict` one at a time, the
+/// fold runs with `metrics_label_index`, `build_key_index_leaves` and
+/// `metrics_series_index` on and `metrics_series_index_max_ratio_ppm` 1 (a
+/// cap of a millionth of the part's object bytes, so the fold reports the
+/// part as over its cap with its own figures; a run whose fold reports other
+/// than exactly one over-cap part is an error), and every L0 object is read
+/// back with the ingest hour of the commit token that names it.
+pub async fn drive_synthetic(config: &SyntheticConfig) -> Result<SyntheticPart, SeriesClassError> {
+    let senders = config.senders.max(1);
+    let shard_count = config.shard_count.max(1);
+    let (workload, profile) = config.workload()?;
+    let generator = Generator::for_profile(&workload, &profile, config.base_ts_ms());
+    let mut stream = GeneratedStream::new(generator, config.steps);
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(OffsetClock {
+        base_ns: i64::from(SYNTHETIC_BASE_HOUR) * NS_PER_HOUR + 1_000_000_000,
+        origin: Instant::now(),
+    });
+    let ingest_config = IngestConfig {
+        shard_count,
+        max_flush_delay: config.max_flush_delay,
+        ..IngestConfig::default()
+    };
+    let router = Arc::new(IngestRouter::new(
+        ingest_config,
+        Arc::clone(&store),
+        Signal::Metrics,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(PendingAckBudget::new(0)),
+    ));
+    let tenant = TenantId::new(SYNTHETIC_TENANT);
+
+    let started = Instant::now();
+    let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut queues = Vec::with_capacity(senders);
+    for _ in 0..senders {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tasks.spawn(send_loop(
+            Arc::clone(&router),
+            tenant.clone(),
+            rx,
+            results_tx.clone(),
+        ));
+        queues.push(tx);
+    }
+    drop(results_tx);
+
+    let mut producer = Producer::new(Receiver::Ravel, senders, config.batch_size.max(1));
+    let mut queued: Result<(), SeriesClassError> = Ok(());
+    'produce: {
+        loop {
+            let full = match producer.round(
+                &mut stream,
+                |p| series_shard(p, senders),
+                || Duration::ZERO,
+            ) {
+                Ok(Some(full)) => full,
+                Ok(None) => break,
+                Err(e) => {
+                    queued = Err(e.into());
+                    break 'produce;
+                }
+            };
+            for (sender, chunk) in full {
+                if let Err(e) = queue(&tenant, &queues[sender], &chunk).await {
+                    queued = Err(e);
+                    break 'produce;
+                }
+            }
+        }
+        for sender in 0..senders {
+            let chunk = std::mem::take(&mut producer.buffers[sender]);
+            if !chunk.is_empty()
+                && let Err(e) = queue(&tenant, &queues[sender], &chunk).await
+            {
+                queued = Err(e);
+                break 'produce;
+            }
+        }
+    }
+    drop(queues);
+    let mut tokens: Vec<CommitToken> = Vec::new();
+    let mut writes = 0u64;
+    let mut write_error = None;
+    while let Some(result) = results_rx.recv().await {
+        match result {
+            Ok(t) => {
+                writes += 1;
+                tokens.extend(t);
+            }
+            Err(e) => write_error = Some(e),
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+    if let Some(e) = write_error {
+        return Err(SeriesClassError::Ingest(format!(
+            "a strict write failed: {e}"
+        )));
+    }
+    queued?;
+    router.flush_all().await;
+    let ingest_secs = started.elapsed().as_secs_f64();
+
+    let tenant_hash = tenant.hash();
+    let now_ns = clock.now_ns();
+    let hour = u32::try_from(now_ns.div_euclid(NS_PER_HOUR))
+        .map_err(|_| SeriesClassError::Fold("clock has no ingest hour".to_string()))?;
+    let catalog = Catalog::new(
+        Arc::clone(&store),
+        CatalogConfig {
+            shard_count,
+            build_key_index_leaves: true,
+            metrics_label_index: true,
+            metrics_series_index: true,
+            metrics_series_index_max_ratio_ppm: 1,
+            ..CatalogConfig::default()
+        },
+    )
+    .map_err(|e| SeriesClassError::Fold(e.to_string()))?;
+    let fold_started = Instant::now();
+    let report = catalog
+        .fold_with_seal_through(
+            &tenant_hash,
+            Signal::Metrics,
+            uuid::Uuid::new_v4(),
+            now_ns,
+            &[],
+            None,
+            &RefoldRequest::new(),
+            Some(hour),
+        )
+        .await
+        .map_err(|e| SeriesClassError::Fold(e.to_string()))?;
+    let fold_secs = fold_started.elapsed().as_secs_f64();
+    let mut parts = report.metrics_series_index_over_cap_parts;
+    if parts.len() != 1 {
+        return Err(SeriesClassError::Fold(format!(
+            "the fold reported {} over-cap metrics parts; the run expects exactly one",
+            parts.len()
+        )));
+    }
+    let fold = parts.remove(0);
+
+    let mut hour_of: HashMap<(u32, [u8; 16], u64, u64), u32> = HashMap::new();
+    for token in &tokens {
+        hour_of.insert(
+            (
+                token.shard,
+                *token.writer_id.as_bytes(),
+                token.epoch,
+                token.seq,
+            ),
+            token.ingest_hour_bucket,
+        );
+    }
+    let listed = list_all(store.as_ref(), &format!("t/{}/", tenant_hash.to_hex()))
+        .await
+        .map_err(|e| SeriesClassError::Store(e.to_string()))?;
+    let mut objects = Vec::new();
+    for meta in listed {
+        let Ok(parsed) = parse_data_key(&meta.key) else {
+            continue;
+        };
+        if parsed.signal != Signal::Metrics {
+            continue;
+        }
+        let writer_id = *parsed.writer_id.as_bytes();
+        let fail = |detail: String| SeriesClassError::Object {
+            key: meta.key.clone(),
+            detail,
+        };
+        let hour = *hour_of
+            .get(&(parsed.shard, writer_id, parsed.epoch, parsed.seq))
+            .ok_or_else(|| fail("no commit token names it".to_string()))?;
+        let bytes = store
+            .get(&meta.key, GetRange::Full)
+            .await
+            .map_err(|e| fail(e.to_string()))?
+            .data;
+        let series = object_series(&bytes).map_err(fail)?;
+        objects.push(ObjectSeries {
+            key: meta.key.clone(),
+            order: ObjectOrder {
+                ingest_hour_bucket: hour,
+                shard: parsed.shard,
+                writer_id,
+                epoch: parsed.epoch,
+                seq: parsed.seq,
+            },
+            series,
+        });
+    }
+    let ingest_hours: BTreeSet<u32> = objects.iter().map(|o| o.order.ingest_hour_bucket).collect();
+    Ok(SyntheticPart {
+        objects,
+        fold,
+        writes,
+        commit_tokens: hour_of.len() as u64,
+        ingest_hours: ingest_hours.into_iter().collect(),
+        ingest_secs,
+        fold_secs,
+    })
+}
+
+async fn queue(
+    tenant: &TenantId,
+    queue: &tokio::sync::mpsc::Sender<Vec<IngestPoint>>,
+    chunk: &[LogicalPoint],
+) -> Result<(), SeriesClassError> {
+    let points = chunk
+        .iter()
+        .map(|p| ingest_point(tenant, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    queue
+        .send(points)
+        .await
+        .map_err(|_| SeriesClassError::Ingest("a sender stopped before the stream ended".into()))
+}
+
+/// Whether `report` equals the fold's own figures for the part: classes,
+/// series, and each of the three fields' pairs and encoded bytes.
+pub fn matches_fold(report: &SeriesClassReport, fold: &SeriesIndexOverCapPart) -> bool {
+    let today = [
+        (METRICS_SERIES_LABEL_FIELD, &report.today.series_label),
+        (METRICS_SERIES_CLASS_FIELD, &report.today.series_class),
+        (METRICS_CLASS_OBJECTS_FIELD, &report.today.class_objects),
+    ];
+    report.classes == fold.classes
+        && report.series == fold.series
+        && today.iter().all(|(field, cost)| {
+            fold.field_pairs.get(*field) == Some(&cost.pairs)
+                && fold.field_bytes.as_ref().and_then(|b| b.get(*field)) == Some(&cost.bytes)
+        })
+}
+
+/// A synthetic run's figures beside the analysis.
+#[derive(Clone, Debug, Serialize)]
+pub struct SyntheticSummary {
+    pub config: SyntheticConfig,
+    pub predicted_series: u64,
+    pub predicted_classes: u64,
+    pub predicted_classes_per_series: f64,
+    pub predicted_class_size_histogram: ClassSizeHistogram,
+    /// The analysis' classes over the predicted classes.
+    pub measured_over_predicted_classes: f64,
+    /// The fold's own figures for the part (series-index cap ratio 1 ppm).
+    pub fold: SeriesIndexOverCapPart,
+    /// [`matches_fold`] of the analysis against `fold`.
+    pub analysis_matches_fold: bool,
+    pub writes: u64,
+    pub commit_tokens: u64,
+    pub ingest_hours: Vec<u32>,
+    pub ingest_secs: f64,
+    pub fold_secs: f64,
+}
+
+/// What an objects-mode run read.
+#[derive(Clone, Debug, Serialize)]
+pub struct ObjectsInput {
+    pub listed: u64,
+    pub l0_loaded: u64,
+    /// Listed objects skipped because they are not L0 (an L1 object has no
+    /// writer order).
+    pub skipped_not_l0: u64,
+}
+
+/// The JSON document the bin writes.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeriesClassRun {
+    pub tool: String,
+    /// `synthetic` or `objects`.
+    pub mode: String,
+    pub synthetic: Option<SyntheticSummary>,
+    pub objects_input: Option<ObjectsInput>,
+    pub order_basis: String,
+    pub timing_note: String,
+    pub report: SeriesClassReport,
+}
+
+/// Runs `config` end to end: the prediction, the synthetic ingest and fold,
+/// and the analysis of the part.
+pub async fn run_synthetic(config: &SyntheticConfig) -> Result<SeriesClassRun, SeriesClassError> {
+    let predicted = config.predict()?;
+    let part = drive_synthetic(config).await?;
+    let report = analyze(part.objects)?;
+    let analysis_matches_fold = matches_fold(&report, &part.fold);
+    Ok(SeriesClassRun {
+        tool: "metricsbench_series_classes".to_string(),
+        mode: "synthetic".to_string(),
+        synthetic: Some(SyntheticSummary {
+            config: config.clone(),
+            predicted_series: predicted.series,
+            predicted_classes: predicted.classes,
+            predicted_classes_per_series: predicted.classes_per_series(),
+            predicted_class_size_histogram: predicted.class_size_histogram,
+            measured_over_predicted_classes: if predicted.classes == 0 {
+                0.0
+            } else {
+                report.classes as f64 / predicted.classes as f64
+            },
+            fold: part.fold,
+            analysis_matches_fold,
+            writes: part.writes,
+            commit_tokens: part.commit_tokens,
+            ingest_hours: part.ingest_hours,
+            ingest_secs: part.ingest_secs,
+            fold_secs: part.fold_secs,
+        }),
+        objects_input: None,
+        order_basis: SYNTHETIC_ORDER_NOTE.to_string(),
+        timing_note: TIMING_NOTE.to_string(),
+        report,
+    })
+}
+
+/// Loads the L0 objects of a downloaded part: `listed` as `catalog list
+/// --json` prints them, `read(key)` their bytes. The ingest hour is unknown,
+/// so every object's order takes hour 0.
+pub fn load_listed_objects(
+    listed: &[crate::metrics_holders::ListedObject],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<ObjectSeries>, ObjectsInput), SeriesClassError> {
+    let mut objects = Vec::new();
+    let mut skipped_not_l0 = 0u64;
+    for listed_object in listed {
+        let key = &listed_object.key;
+        let fail = |detail: String| SeriesClassError::Object {
+            key: key.clone(),
+            detail,
+        };
+        if listed_object.level != "L0" {
+            skipped_not_l0 += 1;
+            continue;
+        }
+        let parsed = parse_data_key(key).map_err(|e| fail(e.to_string()))?;
+        let bytes = read(key).map_err(fail)?;
+        let series = object_series(&bytes).map_err(fail)?;
+        objects.push(ObjectSeries {
+            key: key.clone(),
+            order: ObjectOrder {
+                ingest_hour_bucket: 0,
+                shard: parsed.shard,
+                writer_id: *parsed.writer_id.as_bytes(),
+                epoch: parsed.epoch,
+                seq: parsed.seq,
+            },
+            series,
+        });
+    }
+    let input = ObjectsInput {
+        listed: listed.len() as u64,
+        l0_loaded: objects.len() as u64,
+        skipped_not_l0,
+    };
+    Ok((objects, input))
+}
+
+/// Analyzes a downloaded part.
+pub fn run_objects(
+    listed: &[crate::metrics_holders::ListedObject],
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<SeriesClassRun, SeriesClassError> {
+    let (objects, input) = load_listed_objects(listed, read)?;
+    let report = analyze(objects)?;
+    Ok(SeriesClassRun {
+        tool: "metricsbench_series_classes".to_string(),
+        mode: "objects".to_string(),
+        synthetic: None,
+        objects_input: Some(input),
+        order_basis: OBJECTS_ORDER_NOTE.to_string(),
+        timing_note: TIMING_NOTE.to_string(),
+        report,
+    })
+}
+
+/// The note every report carries on which figures depend on flush timing.
+pub const TIMING_NOTE: &str = "synthetic: the ordinal-gap histogram and its entropy, the class \
+     counts of a run with more than one sender, and the bytes of candidates (b), (c) and (d) \
+     depend on how flushes cut the stream (flush delay, sender count, request latency); values \
+     from a synthetic MemoryStore run do not carry over to a part ingested on S3";
+
+/// The note an objects-mode report carries on its part order.
+pub const OBJECTS_ORDER_NOTE: &str = "objects mode: the ingest hour of a downloaded object is \
+     unknown, so the part order is (shard, writer id, epoch, seq) with the hour taken as 0; the \
+     fold orders by hour first, so ordinals (and the gap histogram, the class_objects and \
+     candidate bytes) can differ from the fold's where the part spans several hours";
+
+/// The note a synthetic report carries on its part order.
+pub const SYNTHETIC_ORDER_NOTE: &str = "synthetic mode: the part order is (ingest hour, shard, \
+     writer id, epoch, seq), the hour taken from the commit token each strict write returned";

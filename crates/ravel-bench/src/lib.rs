@@ -48,6 +48,7 @@ pub mod metrics_gen;
 pub mod metrics_holders;
 pub mod metrics_ingest;
 pub mod metrics_query;
+pub mod metrics_series_classes;
 pub mod metrics_stream_sample;
 pub mod metrics_workload;
 // Compiled in the default test build too, where ravel-server is a

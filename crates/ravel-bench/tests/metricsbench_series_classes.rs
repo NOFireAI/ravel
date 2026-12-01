@@ -1,0 +1,579 @@
+//! The series-class analysis of issue #4146, validated on synthetic parts
+//! ingested through the real flush path and folded with the series index on.
+//!
+//! T1's corpus is built once, in the one test function that asserts T1, T4,
+//! T5 and T6 on it; nextest runs each test function in its own process.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use ravel_bench::metrics_gen::Generator;
+use ravel_bench::metrics_ingest::{GeneratedStream, SampleBatches};
+use ravel_bench::metrics_series_classes::{
+    DiffEncoding, MinMaxRouter, ObjectOrder, ObjectSeries, PartSeries, SyntheticConfig, analyze,
+    class_postings, classes, decode_diff_model, decode_min_max, decode_postings, drive_synthetic,
+    encode_diff_model, encode_min_max, encode_posting_field, is_superset, part_series, point_route,
+    series_postings, today_fields,
+};
+use ravel_catalog::{
+    METRICS_CLASS_OBJECTS_FIELD, METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD,
+    SeriesIndexOverCapPart, encoded_posting_len,
+};
+use ravel_codec::key_idx::{KeyType, key8_i64};
+
+const SEED: u64 = 4146;
+
+/// T1's parameters: about 410 series on one sender (not a multiple of the
+/// batch, so the cuts shift every step), batch 40, 60 steps, one
+/// instance-step in 83 missing (about 52 % of single-series instances miss
+/// at least one step, as at 360 steps and 1 in 500).
+fn t1_config(delay_ms: u64) -> SyntheticConfig {
+    SyntheticConfig {
+        senders: 1,
+        series_per_sender: 410,
+        batch_size: 40,
+        steps: 60,
+        missing_one_in: 83,
+        max_flush_delay: Duration::from_millis(delay_ms),
+        shard_count: 4,
+        seed: Some(SEED),
+    }
+}
+
+/// Every point of `config`'s stream, regenerated.
+fn for_each_point(
+    config: &SyntheticConfig,
+    mut each: impl FnMut(&ravel_bench::metrics_ingest::LogicalPoint),
+) {
+    let (workload, profile) = config.workload().expect("workload");
+    let generator = Generator::for_profile(&workload, &profile, config.base_ts_ms());
+    let mut stream = GeneratedStream::new(generator, config.steps);
+    while let Some(batch) = stream.next_batch(1_000).expect("stream") {
+        for point in &batch {
+            each(point);
+        }
+    }
+}
+
+fn holders_by_series(part: &PartSeries) -> BTreeMap<u64, Vec<u64>> {
+    part.series
+        .iter()
+        .map(|(skey, h)| (*skey, h.ordinals.clone()))
+        .collect()
+}
+
+fn field_bytes(fold: &SeriesIndexOverCapPart, field: &str) -> u64 {
+    fold.field_bytes.as_ref().expect("byte-cap branch")[field]
+}
+
+/// T1, T4, T5 and T6 on one corpus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t1_one_sender_classes_are_exactly_the_batching_model_and_t4_t5_t6_hold_on_it() {
+    let config = t1_config(20);
+    let predicted = config.predict().expect("predict");
+    let run = drive_synthetic(&config).await.expect("drive");
+    assert_eq!(run.ingest_hours.len(), 1, "one ingest hour, one part");
+    let part = part_series(run.objects.clone());
+    let cls = classes(&part);
+
+    // T4: the analysis equals the fold's own figures exactly.
+    let report = analyze(run.objects.clone()).expect("analyze");
+    let fold = &run.fold;
+    assert_eq!(report.classes, fold.classes);
+    assert_eq!(report.series, fold.series);
+    for (field, cost) in [
+        (METRICS_SERIES_LABEL_FIELD, &report.today.series_label),
+        (METRICS_SERIES_CLASS_FIELD, &report.today.series_class),
+        (METRICS_CLASS_OBJECTS_FIELD, &report.today.class_objects),
+    ] {
+        assert_eq!(cost.pairs, fold.field_pairs[field], "{field} pairs");
+        assert_eq!(cost.bytes, field_bytes(fold, field), "{field} bytes");
+    }
+    assert_eq!(Some(report.today.total_bytes), fold.leaf_bytes);
+
+    // T1: the ingest's classes are exactly the model's.
+    assert!(
+        (400..=420).contains(&predicted.series),
+        "about 410 series: {}",
+        predicted.series
+    );
+    assert_eq!(part.series.len() as u64, predicted.series);
+    assert_eq!(cls.lists.len() as u64, predicted.classes, "T1 classes");
+
+    // T1: every series is in exactly as many objects as steps it is present.
+    let mut present: BTreeMap<u64, u64> = BTreeMap::new();
+    for_each_point(&config, |point| {
+        *present
+            .entry(point_route(point, 4).expect("route").0)
+            .or_insert(0) += 1;
+    });
+    let holders = holders_by_series(&part);
+    assert_eq!(
+        present.keys().collect::<Vec<_>>(),
+        holders.keys().collect::<Vec<_>>()
+    );
+    for (skey, steps) in &present {
+        assert_eq!(holders[skey].len() as u64, *steps, "series {skey:#018x}");
+    }
+    let missed = present.values().filter(|&&s| s < config.steps).count();
+    assert!(missed > 0, "the missing anomaly removed some series-steps");
+
+    // T1: each object is exactly one batch's slice of its shard, and every
+    // slice is one object.
+    let mut objects: Vec<(u32, Vec<u64>)> = part
+        .objects
+        .iter()
+        .map(|o| (o.shard, o.skeys.clone()))
+        .collect();
+    let mut slices: Vec<(u32, Vec<u64>)> = predicted
+        .slices
+        .iter()
+        .map(|s| (s.shard, s.skeys.clone()))
+        .collect();
+    objects.sort();
+    slices.sort();
+    assert_eq!(objects.len(), slices.len(), "one object per batch slice");
+    assert_eq!(objects, slices, "objects are whole batch slices");
+
+    // T4 negative control: classes keyed by (object count, first ordinal)
+    // instead of the exact object set do not match the fold.
+    let loose: BTreeSet<(usize, u64)> = part
+        .series
+        .values()
+        .map(|h| (h.ordinals.len(), h.ordinals[0]))
+        .collect();
+    assert_ne!(loose.len() as u64, fold.classes, "a loose class key");
+
+    // T4 negative control: ordinals numbered per shard (restarting at 0 for
+    // each shard) instead of across the part do not match the fold.
+    let mut per_shard = Vec::with_capacity(part.objects.len());
+    let mut next: BTreeMap<u32, u64> = BTreeMap::new();
+    for object in &part.objects {
+        let n = next.entry(object.shard).or_insert(0);
+        per_shard.push(*n);
+        *n += 1;
+    }
+    let mut renumbered = part.clone();
+    for holders in renumbered.series.values_mut() {
+        for o in &mut holders.ordinals {
+            *o = per_shard[*o as usize];
+        }
+        holders.ordinals.sort_unstable();
+    }
+    let renumbered_classes = classes(&renumbered);
+    let renumbered_fields = today_fields(&renumbered, &renumbered_classes).expect("fields");
+    assert_ne!(
+        renumbered_classes.lists.len() as u64,
+        fold.classes,
+        "per-shard ordinals merge classes of different shards"
+    );
+    assert_ne!(
+        renumbered_fields.class_objects.bytes,
+        field_bytes(fold, METRICS_CLASS_OBJECTS_FIELD),
+        "per-shard ordinals"
+    );
+
+    // T5: hashed keys make no L0 object of 5 or more series a contiguous run,
+    // so candidate (a) routes a series to most of its shard.
+    assert_eq!(report.contiguous_objects_with_5_or_more_series, 0);
+    let a = &report.candidates.a_object_min_max_skey;
+    eprintln!(
+        "T5: (a) routes {:.2} objects per series, {:.3} of its shard; holders {:.2}",
+        a.cost.routed_objects_per_series_mean,
+        a.mean_fraction_of_shard_objects,
+        report.objects_per_series.mean
+    );
+    assert!(
+        (0.6..=1.0).contains(&a.mean_fraction_of_shard_objects),
+        "(a) fraction of shard {}",
+        a.mean_fraction_of_shard_objects
+    );
+    assert!(a.cost.routed_objects_per_series_mean >= report.objects_per_series.mean);
+
+    // T6: every candidate, decoded or routed here, covers every holder.
+    let router = MinMaxRouter::new(&part, decode_min_max(&encode_min_max(&part)).expect("a"));
+    let shard_of = |ordinals: &[u64]| -> BTreeSet<u32> {
+        ordinals
+            .iter()
+            .map(|&o| part.objects[o as usize].shard)
+            .collect()
+    };
+    for (skey, h) in &part.series {
+        assert!(is_superset(
+            &router.route(*skey, &shard_of(&h.ordinals)),
+            &h.ordinals
+        ));
+    }
+    let b_field = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::I64,
+        &class_postings(&cls),
+        part.objects.len() as u64,
+    )
+    .expect("b");
+    let b = decode_postings(&b_field.leaves).expect("b decode");
+    for (h, &class) in part.series.values().zip(&cls.class_of) {
+        assert_eq!(b[&key8_i64(class as i64)], h.ordinals, "(b) is exact");
+    }
+    let c_field = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &series_postings(&part),
+        part.objects.len() as u64,
+    )
+    .expect("c");
+    let c = decode_postings(&c_field.leaves).expect("c decode");
+    for (skey, h) in &part.series {
+        assert_eq!(c[&skey.to_be_bytes()], h.ordinals, "(c) is exact");
+    }
+    let model = encode_diff_model(&cls.lists, DiffEncoding::Full).expect("d");
+    let by_rank = decode_diff_model(&model).expect("d decode");
+    for (h, &class) in part.series.values().zip(&cls.class_of) {
+        let routed = &by_rank[model.rank_of_class[class as usize] as usize];
+        assert_eq!(routed, &h.ordinals, "(d) is exact");
+    }
+    assert!(
+        report
+            .candidates
+            .a_object_min_max_skey
+            .cost
+            .superset_of_holders
+    );
+    assert!(report.candidates.b_class_postings.superset_of_holders);
+    assert!(report.candidates.c_series_postings.superset_of_holders);
+    assert!(
+        report
+            .candidates
+            .d_class_diff_model
+            .cost
+            .superset_of_holders
+    );
+
+    // T6 negative control: a (d) whose diffs omit the added ordinals loses
+    // holders.
+    let broken = encode_diff_model(&cls.lists, DiffEncoding::OmitAdded).expect("d broken");
+    let broken_rank = decode_diff_model(&broken).expect("d broken decode");
+    let lost = part
+        .series
+        .values()
+        .zip(&cls.class_of)
+        .filter(|(h, class)| {
+            let routed = &broken_rank[broken.rank_of_class[**class as usize] as usize];
+            !is_superset(routed, &h.ordinals)
+        })
+        .count();
+    assert!(lost > 0, "omitting added ordinals must drop holders");
+
+    // Bytes: (b) and (c) decompress to exactly the summed posting lengths of
+    // their input.
+    let b_postings = class_postings(&cls);
+    let b_sum: u64 = b_postings.iter().map(encoded_posting_len).sum();
+    assert_eq!(b_field.decompressed_bytes, b_sum, "(b) body");
+    let c_sum: u64 = series_postings(&part).iter().map(encoded_posting_len).sum();
+    assert_eq!(c_field.decompressed_bytes, c_sum, "(c) body");
+    // Negative control: an encode of half the classes does not.
+    let half = encode_posting_field(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::I64,
+        &b_postings[..b_postings.len() / 2],
+        part.objects.len() as u64,
+    )
+    .expect("half");
+    assert_ne!(half.decompressed_bytes, b_sum, "half the classes");
+}
+
+/// T2: with every step identical (no missing scrapes) and the series count
+/// an exact multiple of the batch, each batch slot of a step holds the same
+/// series every step, so the classes are the distinct (slot, shard) pairs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t2_aligned_batches_collapse_to_one_class_per_slot_and_shard() {
+    let config = SyntheticConfig {
+        series_per_sender: 400,
+        steps: 20,
+        missing_one_in: 0,
+        ..t1_config(20)
+    };
+    let mut points: Vec<(u64, u32)> = Vec::new();
+    for_each_point(&config, |point| {
+        points.push(point_route(point, 4).expect("route"))
+    });
+    let distinct: BTreeSet<u64> = points.iter().map(|p| p.0).collect();
+    assert_eq!(distinct.len(), 400, "400 series");
+    assert_eq!(points.len(), 400 * 20, "every series every step");
+    let slots: BTreeSet<(usize, u32)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, shard))| ((i % 400) / config.batch_size, shard))
+        .collect();
+    assert!(
+        (30..=40).contains(&slots.len()),
+        "about 40: {}",
+        slots.len()
+    );
+
+    let run = drive_synthetic(&config).await.expect("drive");
+    let part = part_series(run.objects);
+    let ingest = classes(&part).lists.len();
+    assert_eq!(ingest, slots.len(), "one class per (slot, shard)");
+    assert_eq!(run.fold.classes, slots.len() as u64);
+
+    let t1 = t1_config(20).predict().expect("predict T1");
+    eprintln!("T2: {} aligned classes, T1 {}", slots.len(), t1.classes);
+    assert!(
+        t1.classes >= 5 * slots.len() as u64,
+        "T1 ({}) has at least 5 x the aligned classes ({})",
+        t1.classes,
+        slots.len()
+    );
+}
+
+/// T3: on one sender the classes do not depend on the flush delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t3_one_sender_classes_do_not_depend_on_the_flush_delay() {
+    let fast = analyze(
+        drive_synthetic(&t1_config(20))
+            .await
+            .expect("20 ms")
+            .objects,
+    )
+    .expect("analyze 20");
+    let slow = analyze(
+        drive_synthetic(&t1_config(40))
+            .await
+            .expect("40 ms")
+            .objects,
+    )
+    .expect("analyze 40");
+    assert_eq!(fast.classes, slow.classes);
+    assert_eq!(fast.class_size_histogram, slow.class_size_histogram);
+}
+
+/// T7: series of different senders can only share a class, never split
+/// one, so three senders give at most the model's classes, and in practice
+/// close to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t7_three_senders_stay_within_the_predicted_band() {
+    let config = SyntheticConfig {
+        senders: 3,
+        ..t1_config(20)
+    };
+    let predicted = config.predict().expect("predict");
+    let run = drive_synthetic(&config).await.expect("drive");
+    let measured = classes(&part_series(run.objects)).lists.len() as u64;
+    let ratio = measured as f64 / predicted.classes as f64;
+    eprintln!(
+        "T7: {measured} classes measured, {} predicted, ratio {ratio:.4}",
+        predicted.classes
+    );
+    assert!(measured <= predicted.classes);
+    assert!(ratio >= 0.85, "ratio {ratio}");
+}
+
+/// T5 on an L1-shaped part: each shard's series split into disjoint
+/// ascending runs, two compaction runs with different cuts. Every object is
+/// contiguous, and (a) routes each series to exactly its holders.
+#[test]
+fn t5_l1_shaped_objects_are_contiguous_and_min_max_routes_exactly() {
+    let mut objects = Vec::new();
+    let mut seq = 0u64;
+    for (shard, base) in [(0u32, 1_000u64), (1, 900_000)] {
+        for (run, cut) in [(0u32, 10usize), (1, 7)] {
+            let keys: Vec<u64> = (0..60).map(|i| base + i * 3).collect();
+            for chunk in keys.chunks(cut) {
+                seq += 1;
+                objects.push(ObjectSeries {
+                    key: format!("shard{shard}-run{run}-{seq}"),
+                    order: ObjectOrder {
+                        ingest_hour_bucket: run,
+                        shard,
+                        writer_id: [0; 16],
+                        epoch: 1,
+                        seq,
+                    },
+                    series: chunk.iter().map(|&k| (k, vec![[1u8; 8]])).collect(),
+                });
+            }
+        }
+    }
+    let report = analyze(objects).expect("analyze");
+    assert_eq!(report.contiguous_objects, report.objects);
+    let a = &report.candidates.a_object_min_max_skey;
+    assert_eq!(a.cost.routed_incidence, report.holder_incidence);
+    assert_eq!(a.cost.extra_objects, 0);
+    assert!(a.cost.superset_of_holders);
+}
+
+/// The bin's JSON, synthetic mode at T1's parameters, carries every field
+/// deliverable 1 names.
+#[test]
+fn the_bin_reports_every_field() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("series_classes.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
+        .args([
+            "synthetic",
+            "--senders",
+            "1",
+            "--series-per-sender",
+            "410",
+            "--batch-size",
+            "40",
+            "--steps",
+            "60",
+            "--missing-one-in",
+            "83",
+            "--max-flush-delay-ms",
+            "20",
+            "--seed",
+            "4146",
+            "--out",
+        ])
+        .arg(&out)
+        .status()
+        .expect("run the bin");
+    assert!(status.success(), "{status}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&out).expect("read")).expect("json");
+    let paths = [
+        "/mode",
+        "/order_basis",
+        "/timing_note",
+        "/synthetic/predicted_classes",
+        "/synthetic/predicted_classes_per_series",
+        "/synthetic/fold/classes",
+        "/synthetic/analysis_matches_fold",
+        "/report/series",
+        "/report/classes",
+        "/report/classes_per_series",
+        "/report/objects_per_series/min",
+        "/report/objects_per_series/mean",
+        "/report/objects_per_series/max",
+        "/report/class_size_histogram/1",
+        "/report/class_size_histogram/2",
+        "/report/class_size_histogram/3",
+        "/report/class_size_histogram/4",
+        "/report/class_size_histogram/5-8",
+        "/report/class_size_histogram/9-16",
+        "/report/class_size_histogram/17+",
+        "/report/ordinal_gaps/histogram",
+        "/report/ordinal_gaps/entropy_bits_per_gap",
+        "/report/per_object/0/series",
+        "/report/per_object/0/contiguous",
+        "/report/contiguous_objects",
+        "/report/today/series_label/bytes",
+        "/report/today/series_label/pairs",
+        "/report/today/series_class/bytes",
+        "/report/today/series_class/pairs",
+        "/report/today/class_objects/bytes",
+        "/report/today/class_objects/pairs",
+        "/report/candidates/a_object_min_max_skey/bytes",
+        "/report/candidates/a_object_min_max_skey/routed_objects_per_series_mean",
+        "/report/candidates/a_object_min_max_skey/routed_incidence",
+        "/report/candidates/b_class_postings/bytes",
+        "/report/candidates/b_class_postings/routed_objects_per_series_mean",
+        "/report/candidates/b_class_postings/routed_incidence",
+        "/report/candidates/b_class_postings/note",
+        "/report/candidates/c_series_postings/bytes",
+        "/report/candidates/c_series_postings/routed_objects_per_series_mean",
+        "/report/candidates/c_series_postings/routed_incidence",
+        "/report/candidates/d_class_diff_model/bytes",
+        "/report/candidates/d_class_diff_model/routed_objects_per_series_mean",
+        "/report/candidates/d_class_diff_model/routed_incidence",
+        "/report/candidates/d_class_diff_model/note",
+    ];
+    let missing: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|p| json.pointer(p).is_none())
+        .collect();
+    assert!(missing.is_empty(), "missing fields: {missing:?}");
+    assert_eq!(
+        json.pointer("/synthetic/analysis_matches_fold"),
+        Some(&serde_json::Value::Bool(true))
+    );
+}
+
+/// Objects mode reads the listed L0 objects, orders them by shard, writer,
+/// epoch and seq with the hour unknown, and skips an L1 object.
+#[test]
+fn objects_mode_orders_l0_objects_by_writer_sequence_and_skips_l1() {
+    use ravel_bench::metrics_holders::ListedObject;
+    use ravel_bench::metrics_series_classes::{OBJECTS_ORDER_NOTE, run_objects};
+    use ravel_bench::segment_support::build_segment_v5;
+    use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
+
+    let tenant = TenantId::new("series-classes-objects");
+    let object = |values: &[&str]| -> Vec<u8> {
+        let raw = values
+            .iter()
+            .map(|v| {
+                let labels = LabelSet::new(vec![
+                    Label {
+                        name: "__name__".into(),
+                        value: "m".into(),
+                    },
+                    Label {
+                        name: "k".into(),
+                        value: (*v).into(),
+                    },
+                ])
+                .expect("labels");
+                let id = SeriesId::compute(&tenant, "m", &labels).expect("id");
+                (
+                    id,
+                    labels,
+                    vec![Sample {
+                        ts_ns: 1,
+                        value: 1.0,
+                    }],
+                )
+            })
+            .collect();
+        build_segment_v5(raw).bytes.to_vec()
+    };
+    let writer = uuid::Uuid::from_bytes([7; 16]);
+    let key = |seq: u64| {
+        ravel_commit::keys::data_key(
+            &tenant.hash(),
+            Signal::Metrics,
+            0,
+            writer,
+            1,
+            seq,
+            &[seq as u8; 32],
+        )
+        .expect("key")
+    };
+    let files: BTreeMap<String, Vec<u8>> =
+        [(key(2), object(&["a", "b"])), (key(1), object(&["a"]))]
+            .into_iter()
+            .collect();
+    let listed = |k: String, level: &str| ListedObject {
+        key: k,
+        level: level.to_string(),
+        min_event_ts_ns: 0,
+        max_event_ts_ns: 0,
+    };
+    let list = vec![
+        listed(key(2), "L0"),
+        listed(key(1), "L0"),
+        listed("t/elsewhere/l1-object".to_string(), "L1"),
+    ];
+    let run = run_objects(&list, |k| {
+        files.get(k).cloned().ok_or_else(|| k.to_string())
+    })
+    .expect("objects mode");
+    let input = run.objects_input.expect("input");
+    assert_eq!(
+        (input.listed, input.l0_loaded, input.skipped_not_l0),
+        (3, 2, 1)
+    );
+    assert_eq!(run.order_basis, OBJECTS_ORDER_NOTE);
+    let report = run.report;
+    assert_eq!(report.per_object[0].key, key(1), "seq 1 is ordinal 0");
+    assert_eq!(report.per_object[0].series, 1);
+    assert_eq!(report.per_object[1].series, 2);
+    assert_eq!(report.series, 2);
+    assert_eq!(report.classes, 2, "{{0, 1}} and {{1}}");
+}
