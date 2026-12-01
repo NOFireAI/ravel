@@ -1178,7 +1178,8 @@ max and null count, and carries neither a sum nor a zero count.
   `write_columnar`, fill one accumulator and reach `build_one` through the
   one `build_stamps` call of the logs flush.
 - Logs compaction, migrate and the force-2 re-encode stop in a second
-  task, in `crates/ravel-maintain`. Until it lands they still write a BOOL
+  task, in `crates/ravel-maintain`, which has landed (see the
+  compactor half amendment below). Until it lands they still write a BOOL
   zero count on the parts they build, through the compactor's
   accumulator (decision 3), unless the compactor's opt-out is set.
 
@@ -1242,7 +1243,7 @@ reader keeps it and the unfolded snapshot carries it onto the segment.
 - A folded hour's `.cstat` still states the count of false rows through the
   BOOL column's value dictionary, where the dictionary is kept.
 - Until the compactor task lands, compaction, migrate and force-2 parts
-  still carry it.
+  still carry it (it has landed; see the compactor half amendment below).
 
 So this narrows commit records, and after the compactor task compaction
 parts and new `.csnap` entries; it does not narrow `.cstat`.
@@ -1251,7 +1252,7 @@ parts and new `.csnap` entries; it does not narrow `.cstat`.
 decision 2 for a BOOL zero count, and the carriage of field 8 through the
 fold onto `SnapshotEntry` and `SegmentRef` stay unchanged. They serve the
 records 0.37.0 wrote and the parts the compactor writes until its task
-lands.
+lands (it has landed; see the compactor half amendment below).
 
 **Format rule.** No field is added and none is renumbered: field 8 stays
 `optional uint64 zero_count = 8` in `proto/ravel/commit.proto` and
@@ -1270,7 +1271,8 @@ conditions:
   fencing do not change; the cost of a BOOL not-equal statement can, as
   the evidence above says.
 - An older writer, here a 0.37.0 compactor, or this build's compactor
-  before its task lands, that writes field 8 back on the parts it outputs
+  before its task lands (it has landed; see the compactor half amendment
+  below), that writes field 8 back on the parts it outputs
   during a rolling upgrade. The count it writes is computed from the part's
   own rows and passes decode, so a reader that uses it answers what the
   scan answers. Query answers, durability, retention and fencing do not
@@ -1284,3 +1286,93 @@ inventory changes.
 count "I64 and BOOL" and says the flush writes it. After this change the
 flush and the loader write it for I64 only. That passage is left for a
 later ADR-0064 amendment to point here; this amendment does not edit it.
+
+## Amendment (2026-12-01): compaction parts carry no BOOL zero count
+
+<!-- amendment-applies: sections="Amendment (2026-12-01): no producer writes a BOOL zero count" pointer="compactor half amendment" -->
+<!-- amendment-supersedes: phrase="Until it lands they still write a BOOL" pointer="compactor half amendment" -->
+<!-- amendment-supersedes: phrase="Until the compactor task lands, compaction, migrate and force-2 parts" pointer="compactor half amendment" -->
+<!-- amendment-supersedes: phrase="the parts the compactor writes until its task" pointer="compactor half amendment" -->
+<!-- amendment-supersedes: phrase="before its task lands" pointer="compactor half amendment" -->
+
+This is the compactor half amendment of issue #4729: it records the second
+of the two tasks the BOOL zero count amendment above names. It is a section
+of its own rather than an edit of that amendment, because docs/adrs/README.md
+says Accepted text is never edited in place and gives no exception for a
+recent amendment, and ADR-0022, ADR-0032 and ADR-0037 amend an earlier
+amendment the same way, by naming its heading. It changes no format.
+
+**What changed.** Logs compaction, migrate and the force-2 re-encode write
+no field 8 on the stamp of a BOOL column. All three build their parts'
+stamps through `build_stamps` in `crates/ravel-maintain/src/rlog.rs`
+(decision 3). Its BOOL arm now passes no zero count, and `with_aggregates`
+attaches a zero count only when one is passed, which the I64 arm does. A
+BOOL stamp keeps its min, max and null count and carries neither a sum nor
+a zero count, with emission on or off. An I64 stamp keeps its sum and zero
+count exactly as decision 2 states them, and the opt-out of decision 8 is
+unchanged. `build_stamps` recomputes from the rows of the part it stamps
+and reads no figure from an input stamp, so an input that carries a BOOL
+zero count, such as a 0.37.0 commit record or compaction part, does not
+pass it on. An erasure rewrite's parts still carry no stamp.
+
+The tests that pin it, all in `crates/ravel-maintain`:
+
+- `duplicate_key_stamp_follows_the_readers_rule` (unit test in `rlog.rs`):
+  the BOOL stamp has no sum and no zero count beside an I64 stamp with both.
+- `tests/rlog_declared_stamps.rs`: each compaction test that asserted a
+  BOOL zero count now asserts none, while each I64 assertion keeps its
+  figure, and
+  `bool_zero_count_from_0_37_inputs_is_not_carried` compacts two inputs
+  stamped with a BOOL zero count into four parts, each with an exact BOOL
+  triple and no BOOL zero count, validated and raw, and an I64 zero count
+  that is the part's own.
+- `tests/declared_stat_aggregates.rs`: compaction, migrate and force 2 each
+  match `expected_aggregates`, which holds no BOOL zero count;
+  `bool_entry_carries_no_aggregate_on_every_path` shows on each path that
+  the raw BOOL entry equals the opt-out run's field for field and the raw
+  I64 entry differs from its opt-out twin only by the sum and zero count;
+  `force2_from_a_0_37_predecessor_drops_the_bool_zero_count` re-encodes a
+  predecessor whose BOOL entry carries the rows' false count, and the
+  successor's BOOL entry carries none. `opt_out_withholds_the_fields_on_every_path`
+  passes with its assertions unchanged.
+
+**Cost.** The cost effect the earlier amendment's evidence names now also
+holds on a new compaction, migrate or force-2 part. `stamps_answer_every_figure`
+in `crates/ravel-sql/src/executor.rs` uses the BOOL arm of
+`stamp_equal_count` to decide whether the `.cstat` load is skipped, so a
+BOOL not-equal statement over a segment whose BOOL stamp has no zero count
+and whose min and max do not settle the count can pay a `.cstat` load it
+skipped before, and still scans. Answers do not change. As before, this
+was found by reading the code, not by a test.
+
+**Limits. The change is not retroactive.**
+
+- A compaction part written before this change keeps field 8 on its BOOL
+  stamp: its compaction record is immutable.
+- A `.csnap` entry folded from such a part, or from a 0.37.0 commit record,
+  keeps it until its part is re-encoded, because the fold carries the
+  validated stamp forward with every field it holds.
+- A record under Object Lock keeps it until its retain-until.
+- A folded hour's `.cstat` still states the count of false rows through the
+  BOOL column's value dictionary, where the dictionary is kept.
+- An older compactor (0.37.0, or a build before this change) that runs
+  beside this build during a rolling upgrade writes field 8 back on the
+  parts it outputs.
+
+**What stays.** The BOOL arm of `stamp_equal_count`, the decode clauses of
+decision 2 for a BOOL zero count, and the carriage of field 8 through the
+fold onto `SnapshotEntry` and `SegmentRef` stay unchanged. They now serve
+the records and parts 0.37.0 wrote, the parts written before this change,
+and the parts an older compactor writes during a rolling upgrade.
+
+**Format rule, older writer.** The earlier amendment's format answer
+stands: field 8 keeps its definition and number, and a producer leaves it
+unset. The older-writer case is a 0.37.0 compactor, or a build before this
+change, writing field 8 back on the parts it outputs during a rolling
+upgrade. That build's `build_stamps` also computes the count from the
+part's own rows, so the count passes decode (`aggregate_defect` in
+`crates/ravel-commit/src/declared_stats.rs`), and a reader that uses it
+answers what the scan answers. Query answers, durability, retention and
+fencing do not change, so no version moves: the compaction record and the
+`.csnap` part keep their versions, and no row of the docs/compatibility.md
+inventory changes.

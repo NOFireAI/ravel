@@ -2878,8 +2878,8 @@ yields a wrong answer, which is the same reasoning ADR-0063 applied to
 `SnapshotPartHeader.min_hour`. Entries grow by roughly `name_len + 25` bytes
 per stamped column for the min, max and null count, and ADR-4628 adds up to 29
 more for an I64 column (field 6 or the 18-byte field 7 for the sum, plus up to
-11 for field 8's zero count) and up to 11 for a BOOL column (field 8 alone), so
-a part's `entries_uncompressed_len` and the resolve path's per-record cache
+11 for field 8's zero count) and, only for a BOOL entry whose source stamp was
+written by 0.37.0, up to 11 for a BOOL column (field 8 alone), so a part's `entries_uncompressed_len` and the resolve path's per-record cache
 sizing note below grow by that order for a tenant with typed attribute
 columns. `verify_seal_divergence`
 (`crates/ravel-catalog/src/seal_divergence.rs`) therefore compares only the
@@ -3362,7 +3362,8 @@ unless the ingest process sets `IngestConfig::emit_declared_stat_aggregates`
 to false (docs/ingest.md). It writes no zero count on a BOOL entry (ADR-4628,
 BOOL zero count amendment); a commit record written by 0.37.0 keeps the BOOL
 zero count it was written with. The logs compaction recompute writes them on
-the parts it builds, a BOOL zero count included
+the parts it builds, again for an I64 entry only (ADR-4628, compactor half
+amendment); a part written by 0.37.0 can still carry a BOOL zero count
 (`CompactionPart.declared_column_stats`, below). A decoder drops and counts
 an entry whose aggregates break ADR-4628 decision 2: both sum fields
 present, a `sum_wide` of any length other than 16 or holding a value that
@@ -3376,10 +3377,11 @@ ignores them and keeps the min, max, and null count it read before.
 the same merged view, per logs compaction output part. The producer is the
 compaction recompute (`crates/ravel-maintain/src/rlog.rs`), again not the
 segment writer: it recomputes over the rows that part holds and never copies
-an input's stamp. That recompute also writes the sum (I64 only) and the zero
-count on every entry of a compaction, migrate or force 2 output part, over
-that part's rows only; an I64 column with no non-null row carries sum 0 and
-zero count 0. An erasure-rewrite output part carries no stamp, because the
+an input's stamp. That recompute also writes the sum and the zero count on
+every I64 entry of a compaction, migrate or force 2 output part, over that
+part's rows only, and neither on a BOOL entry; an I64 column with no non-null
+row carries sum 0 and zero count 0. A part written by 0.37.0 can still carry a
+BOOL zero count, and the recompute does not copy it onto a part it builds. An erasure-rewrite output part carries no stamp, because the
 rewrite drops rows. `CompactorConfig::emit_declared_stat_aggregates`
 (default `true`) withholds both fields when `false` and leaves the min, max
 and null count unchanged; `--no-declared-stat-aggregates` sets it on

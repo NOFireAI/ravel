@@ -1303,8 +1303,10 @@ Startup refuses `--maintain-scratch-max-bytes`, `--maintain-level1-workers`,
 ## Withholding stamp sums
 
 Every logs commit record and every logs compaction part carries a stamp
-per `I64` or `BOOL` typed attribute column: min, max, null count, and by default also the sum
-(`I64` columns) and the count of zero values. `--no-declared-stat-aggregates` makes a
+per `I64` or `BOOL` typed attribute column: min, max, null count, and by
+default, for an `I64` column, also the sum and the count of zero values. A
+`BOOL` column's stamp carries neither; a record or part written by 0.37.0
+can still carry its zero count. `--no-declared-stat-aggregates` makes a
 process write the stamps it produces without the sum and the zero count.
 The min, max and null count are still written.
 

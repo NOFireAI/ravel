@@ -16,7 +16,13 @@
 //!   ts 30  status i64::MAX  cache true
 //!   ts 40  status -4        cache false
 //! status: min -4, max i64::MAX, null 0, sum 2 * i64::MAX - 4, zero count 1.
-//! cache: min false, max true, null 1, no sum, zero count 2.
+//! cache: min false, max true, null 1, no sum and no zero count (two rows
+//! are false, and a BOOL stamp carries no zero count: ADR-4628, BOOL zero
+//! count amendment, issue #4729).
+//!
+//! The force 2 re-encode is also run from a predecessor shaped as a 0.37.0
+//! compactor left it, its BOOL entry carrying the false count, to show the
+//! successor recomputes rather than carries that figure.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -236,7 +242,7 @@ fn aggregates(p: &CompactionPart) -> [(Option<i128>, Option<u64>); 2] {
 
 /// The figures computed by hand from the four rows (module doc).
 fn expected_aggregates() -> [(Option<i128>, Option<u64>); 2] {
-    [(Some(status_sum()), Some(1)), (None, Some(2))]
+    [(Some(status_sum()), Some(1)), (None, None)]
 }
 
 fn expected_triples() -> Triples {
@@ -280,19 +286,38 @@ async fn fresh_compaction_part(config: &CompactorConfig) -> CompactionPart {
     only_part(&served_one(&store).await).clone()
 }
 
+/// Which older build a force 2 predecessor is shaped as.
+#[derive(Clone, Copy)]
+enum Predecessor {
+    /// A build before ADR-4628: every stamp without fields 6 to 8.
+    BeforeAggregates,
+    /// A 0.37.0 compactor: fields 6 to 8 kept, and the BOOL entry carrying
+    /// the false count of the four rows (2).
+    WithBoolZeroCount,
+}
+
 /// Rewrite the bucket's one compaction record as an older build would have
 /// left it for a force 2 re-encode: every part one RLOG version below the
-/// current one, and every stamp without fields 6 to 8.
-async fn age_the_compaction_record(store: &dyn ObjectStoreBackend) -> String {
+/// current one, and every stamp shaped as `shape` says.
+async fn age_the_compaction_record(store: &dyn ObjectStoreBackend, shape: Predecessor) -> String {
     let mut records = compaction_records(store).await;
     assert_eq!(records.len(), 1);
     let (key, mut rec) = records.remove(0);
     for part in &mut rec.parts {
         part.segment_format_version = ravel_maintain::rlog::OUTPUT_FORMAT_VERSION - 1;
         for e in &mut part.declared_column_stats {
-            e.sum = None;
-            e.sum_wide.clear();
-            e.zero_count = None;
+            match shape {
+                Predecessor::BeforeAggregates => {
+                    e.sum = None;
+                    e.sum_wide.clear();
+                    e.zero_count = None;
+                }
+                Predecessor::WithBoolZeroCount => {
+                    if e.name == CACHE {
+                        e.zero_count = Some(2);
+                    }
+                }
+            }
         }
     }
     store
@@ -305,10 +330,24 @@ async fn age_the_compaction_record(store: &dyn ObjectStoreBackend) -> String {
 /// Compact the four rows under the default config, age the record, and
 /// re-encode it under `config`. Returns the served successor's one part.
 async fn force2_part(config: &CompactorConfig) -> CompactionPart {
+    force2_part_from(config, Predecessor::BeforeAggregates)
+        .await
+        .1
+}
+
+/// [`force2_part`] from a predecessor shaped as `shape`. Returns the aged
+/// predecessor's one part beside the served successor's.
+async fn force2_part_from(
+    config: &CompactorConfig,
+    shape: Predecessor,
+) -> (CompactionPart, CompactionPart) {
     let store = MemoryStore::new();
     seed_both(&store).await;
     compact(&store, &CompactorConfig::default()).await;
-    let predecessor_key = age_the_compaction_record(&store).await;
+    let predecessor_key = age_the_compaction_record(&store, shape).await;
+    let predecessor = record::decode_compaction(&get_full(&store, &predecessor_key).await)
+        .expect("decode predecessor");
+    let predecessor_part = only_part(&predecessor).clone();
     let config = CompactorConfig {
         reencode_writer_enabled: true,
         ..config.clone()
@@ -337,7 +376,7 @@ async fn force2_part(config: &CompactorConfig) -> CompactionPart {
         served.format_version, 2,
         "the successor is a force 2 record"
     );
-    only_part(&served).clone()
+    (predecessor_part, only_part(&served).clone())
 }
 
 /// Seed both inputs one version below the target and migrate them under
@@ -446,5 +485,117 @@ async fn opt_out_withholds_the_fields_on_every_path() {
         declared_stat_drops_observed(StatCarrier::CompactionPart),
         drops_before,
         "no compaction stamp is dropped on read"
+    );
+}
+
+/// The raw entry of `p` for `name`.
+fn raw_entry<'a>(
+    p: &'a CompactionPart,
+    name: &str,
+) -> &'a ravel_proto::commit::v1::DeclaredColumnMinMax {
+    p.declared_column_stats
+        .iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("no raw entry for {name}"))
+}
+
+/// With emission on, compaction, migrate and force 2 each write a raw BOOL
+/// entry with no field 6, 7 or 8, equal field for field to the opt-out run's,
+/// while the raw I64 entry differs from its opt-out twin exactly by the sum and
+/// the zero count (ADR-4628, BOOL zero count amendment).
+#[tokio::test]
+async fn bool_entry_carries_no_aggregate_on_every_path() {
+    let drops_before = declared_stat_drops_observed(StatCarrier::CompactionPart);
+    let pairs = [
+        (
+            "compaction",
+            fresh_compaction_part(&CompactorConfig::default()).await,
+            fresh_compaction_part(&opted_out()).await,
+        ),
+        (
+            "migrate",
+            migrate_part(&CompactorConfig::default()).await,
+            migrate_part(&opted_out()).await,
+        ),
+        (
+            "force 2",
+            force2_part(&CompactorConfig::default()).await,
+            force2_part(&opted_out()).await,
+        ),
+    ];
+    for (path, emitting, withheld) in &pairs {
+        assert_eq!(
+            emitting.declared_column_stats.len(),
+            2,
+            "{path}: both columns stamped"
+        );
+        let bool_entry = raw_entry(emitting, CACHE);
+        assert_eq!(bool_entry.sum, None, "{path}: BOOL carries no field 6");
+        assert!(
+            bool_entry.sum_wide.is_empty(),
+            "{path}: BOOL carries no field 7"
+        );
+        assert_eq!(
+            bool_entry.zero_count, None,
+            "{path}: BOOL carries no field 8 with emission on"
+        );
+        assert_eq!(
+            bool_entry,
+            raw_entry(withheld, CACHE),
+            "{path}: the emitting BOOL entry equals the opt-out run's"
+        );
+
+        let i64_entry = raw_entry(emitting, STATUS);
+        assert_eq!(
+            (
+                i64_entry.sum,
+                i64_entry.sum_wide.len(),
+                i64_entry.zero_count
+            ),
+            (None, 16, Some(1)),
+            "{path}: I64 carries the wide sum and the zero count"
+        );
+        let mut stripped = i64_entry.clone();
+        stripped.sum = None;
+        stripped.sum_wide.clear();
+        stripped.zero_count = None;
+        assert_eq!(
+            &stripped,
+            raw_entry(withheld, STATUS),
+            "{path}: the I64 entry differs from its opt-out twin only by the sum and zero count"
+        );
+    }
+    assert_eq!(
+        declared_stat_drops_observed(StatCarrier::CompactionPart),
+        drops_before,
+        "no compaction stamp is dropped on read"
+    );
+}
+
+/// Force 2 from a predecessor shaped as a 0.37.0 compactor left it, the BOOL
+/// entry carrying the rows' false count (2) and the I64 entry its sum and zero
+/// count: the successor's BOOL stamp carries no zero count, its I64 stamp the
+/// figures recomputed from the rows, and no entry of either part is dropped.
+#[tokio::test]
+async fn force2_from_a_0_37_predecessor_drops_the_bool_zero_count() {
+    let drops_before = declared_stat_drops_observed(StatCarrier::CompactionPart);
+    let (predecessor, successor) =
+        force2_part_from(&CompactorConfig::default(), Predecessor::WithBoolZeroCount).await;
+    assert_eq!(
+        aggregates(&predecessor),
+        [(Some(status_sum()), Some(1)), (None, Some(2))],
+        "the predecessor is 0.37.0-shaped and its BOOL zero count passes decode"
+    );
+    assert_eq!(triples(&successor), expected_triples());
+    assert_eq!(aggregates(&successor), expected_aggregates());
+    assert_eq!(
+        raw_entry(&successor, CACHE).zero_count,
+        None,
+        "the successor's raw BOOL entry has no field 8"
+    );
+    assert_eq!(
+        declared_stat_drops_observed(StatCarrier::CompactionPart),
+        drops_before,
+        "no part entry is dropped on read"
     );
 }

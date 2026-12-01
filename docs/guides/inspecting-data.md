@@ -552,6 +552,9 @@ stamp: entries=3 kept=3
   both, so an entry that does is printed with both and is dropped by the
   reader.
 - `zero_count` counts the non-null rows equal to 0 (or `false`).
+- A `BOOL` entry carries no sum, and no zero count unless 0.37.0 wrote it,
+  so it prints `sum=ABSENT sum_wide=ABSENT zero_count=ABSENT` even when its
+  writer emitted the sum and zero count of the `I64` entries beside it.
 - An entry written by a release that predates the sum and zero count, or
   by a load run with `--no-declared-stat-aggregates`, has `sum=ABSENT
   sum_wide=ABSENT zero_count=ABSENT`. On an unfolded catalog a query over
