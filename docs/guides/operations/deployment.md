@@ -272,7 +272,9 @@ Which fields are indexed is in
 tenant's key-index columns, and `trace_id` when the tenant turns it on;
 `trace_id` for every spans tenant; every label name and value of a metrics
 tenant while the metrics label index is on, its default. A logs tenant that
-indexes neither has no leaves. A field's index for a part is cut into ranges
+indexes neither has no leaves. A logs tenant that indexes either also gets
+leaves for every other field its log objects still carry an exact-key index
+for, such as a column it has since removed from the index list. A field's index for a part is cut into ranges
 only when the part holds more pairs for that field than the field's share of
 the [leaf build budget](configuration.md#key-index-leaf-build-budget)
 (8,000,000 pairs by default, split evenly over the indexed fields), or more

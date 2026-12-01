@@ -1488,7 +1488,7 @@ flag does not change the column-statistics objects a fold writes. Their
 min, max, `I64` sum and per-value counts stay in place, and the lock keeps a
 replaced one past the deadline. Only a catalog lock scoped to
 `catalog/<signal>/HEAD` keeps those objects out of the lock. HEAD itself
-holds key-index range bounds, which are index keys of values in the
+holds key-index range bounds, which can be index keys of values in the
 tenant's data, so keep the retain-until on HEAD inside the erasure deadline
 too. See [The catalog HEAD holds indexed
 keys](operations/deployment.md#the-catalog-head-holds-indexed-keys).

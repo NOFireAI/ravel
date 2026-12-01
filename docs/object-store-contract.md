@@ -1884,7 +1884,11 @@ adapter contract:
    the leaf build on, its default in both binaries that fold. A logs tenant
    indexes the key-index columns it declares (`I64`, `STR` or `BYTES`, never
    `BOOL`) and `trace_id` when `index_trace_id` is set; a logs tenant with
-   neither gets no leaves. A spans tenant always indexes `trace_id`. A
+   neither gets no leaves. A logs tenant with either also gets leaves for
+   every other field a KEY_IDX section of its log objects names, such as a
+   column it indexed earlier, because the fold indexes those fields too
+   (docs/catalog-and-mvcc.md, "Pair budget"). A spans tenant always indexes
+   `trace_id`. A
    metrics tenant indexes `label_value`, the `key8` of every label name and
    value string of each object, when `metrics_label_index` is on, its
    default (`crates/ravel-catalog/src/config.rs`). Only a part whose indexed
