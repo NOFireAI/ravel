@@ -44,9 +44,9 @@ through OIDC or mTLS needs no flag. Once any of them names a tenant, a tenant
 with no durable config record is maintained only if one of them names it, and
 a tenant that carries a config record is maintained whatever the flags say.
 A tenant the restriction leaves out gets no maintenance, erasure included;
-`ravel_maintain_tenants_maintained`
-then reads below `ravel_maintain_tenants_discovered` and
-`RavelMaintainTenantsUnmaintained` fires.
+`ravel_maintain_tenants_maintained` then reads below
+`ravel_maintain_tenants_discovered` and `RavelMaintainTenantsUnmaintained`
+fires.
 
 These flags size how much work one tick does, where the two-level log merge
 writes its level-1 runs, and how quickly a stuck unit is visible:
