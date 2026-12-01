@@ -849,11 +849,24 @@ enum WritePath {
 /// the commit record the flush published.
 async fn flush_aggregate_records(config: IngestConfig, path: WritePath) -> CommitRecord {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let token = flush_aggregate_records_into(&store, config, path).await;
+    let commit = commit_record_for(store.as_ref(), &token).await;
+    assert_eq!(commit.sample_count, 5, "{path:?}");
+    commit
+}
+
+/// Flush [`aggregate_records`] once through `path` under `config` into
+/// `store` and return the flush's commit token.
+async fn flush_aggregate_records_into(
+    store: &Arc<dyn ObjectStoreBackend>,
+    config: IngestConfig,
+    path: WritePath,
+) -> CommitToken {
     let clock = TestClock::new(BASE_NS);
     declare_columns(store.as_ref(), aggregate_decl()).await;
     let router = LogIngestRouter::new(
         config,
-        Arc::clone(&store),
+        Arc::clone(store),
         clock.clone(),
         Arc::new(PendingAckBudget::new(0)),
     );
@@ -899,9 +912,7 @@ async fn flush_aggregate_records(config: IngestConfig, path: WritePath) -> Commi
     .expect("strict write flushes");
     router.shutdown().await;
     assert_eq!(receipt.tokens.len(), 1, "{path:?}: one flush");
-    let commit = commit_record_for(store.as_ref(), &receipt.tokens[0]).await;
-    assert_eq!(commit.sample_count, 5, "{path:?}");
-    commit
+    receipt.tokens[0].clone()
 }
 
 fn raw_entry<'a>(
@@ -918,12 +929,16 @@ fn raw_entry<'a>(
 }
 
 /// ADR-4628 test 8, producer half, through the real flush on both write
-/// paths: the raw commit-record entries carry field 6 or 7 and field 8 with
-/// the figures [`aggregate_records`] states, the reader keeps every entry,
-/// and the drop metric does not move.
+/// paths: the raw I64 commit-record entries carry field 6 or 7 and field 8
+/// with the figures [`aggregate_records`] states, the BOOL entry carries its
+/// min, max and null count and neither a sum nor a zero count (ADR-4628, BOOL
+/// zero count amendment), the reader keeps every entry, and the drop metric
+/// does not move. Against the opt-out run on the same rows, the BOOL entry is
+/// identical and each I64 entry differs only by its sum and zero count.
 #[tokio::test]
 async fn flush_stamps_sum_and_zero_count_on_both_write_paths() {
     use ravel_commit::declared_stats::{StatCarrier, declared_stat_drops_observed};
+    use ravel_types::declared_stats::DeclaredStatValue;
     let drops_before = declared_stat_drops_observed(StatCarrier::CommitRecord);
     // Three fallback rows of i64::MAX and the record's -2: past i64::MAX.
     let total_sum: i128 = 3 * i128::from(i64::MAX) - 2;
@@ -950,24 +965,57 @@ async fn flush_stamps_sum_and_zero_count_on_both_write_paths() {
         let refresh = raw_entry(&commit, BOOL_COL);
         assert_eq!(refresh.sum, None, "{path:?}: BOOL carries no sum");
         assert!(refresh.sum_wide.is_empty(), "{path:?}");
+        // Four rows read false; the stamp states none of them.
         assert_eq!(
-            refresh.zero_count,
-            Some(4),
-            "{path:?}: four false rows, row 4's true excluded"
+            refresh.zero_count, None,
+            "{path:?}: BOOL carries no zero count"
         );
         assert_eq!(refresh.null_count, 0, "{path:?}");
 
         let read = read_commit_record(&commit);
         assert!(read.dropped().is_empty(), "{path:?}: reader drops nothing");
         assert_eq!(read.column(COL).expect("EventDate").sum(), Some(7));
+        assert_eq!(read.column(COL).expect("EventDate").zero_count(), Some(1));
         assert_eq!(
             read.column(TOTAL_COL).expect("Total").sum(),
             Some(total_sum)
         );
+        assert_eq!(read.column(TOTAL_COL).expect("Total").zero_count(), Some(0));
+        let flag = read.column(BOOL_COL).expect("IsRefresh stamped");
+        assert_eq!(flag.min(), Some(DeclaredStatValue::Bool(false)), "{path:?}");
+        assert_eq!(flag.max(), Some(DeclaredStatValue::Bool(true)), "{path:?}");
+        assert_eq!(flag.null_count(), 0, "{path:?}");
+        assert_eq!(flag.sum(), None, "{path:?}");
+        assert_eq!(flag.zero_count(), None, "{path:?}: IsRefresh zero count");
+
+        let withheld = flush_aggregate_records(
+            IngestConfig {
+                emit_declared_stat_aggregates: false,
+                ..flush_on_first()
+            },
+            path,
+        )
+        .await;
         assert_eq!(
-            read.column(BOOL_COL).expect("IsRefresh").zero_count(),
-            Some(4)
+            refresh,
+            raw_entry(&withheld, BOOL_COL),
+            "{path:?}: the BOOL entry equals its opt-out twin"
         );
+        for name in [COL, TOTAL_COL] {
+            let mut stripped = raw_entry(&commit, name).clone();
+            assert!(
+                stripped.zero_count.is_some(),
+                "{path:?}: {name} has a zero count to strip"
+            );
+            stripped.sum = None;
+            stripped.sum_wide.clear();
+            stripped.zero_count = None;
+            assert_eq!(
+                &stripped,
+                raw_entry(&withheld, name),
+                "{path:?}: {name} differs from its opt-out twin only by sum and zero count"
+            );
+        }
     }
     assert_eq!(
         declared_stat_drops_observed(StatCarrier::CommitRecord),
@@ -1009,5 +1057,85 @@ async fn opt_out_flush_writes_no_sum_or_zero_count() {
     assert_eq!(
         declared_stat_drops_observed(StatCarrier::CommitRecord),
         drops_before
+    );
+}
+
+/// The zero count the 0.37.0 flush wrote on [`aggregate_records`]'s BOOL
+/// column: four of its five non-null rows read false.
+const V0_37_BOOL_ZERO_COUNT: u64 = 4;
+
+/// ADR-4628, BOOL zero count amendment: the flush no longer writes field 8 on
+/// a BOOL entry, but a record 0.37.0 wrote keeps it, so the reader and the
+/// carriage still serve it. A real flush's commit record is rewritten in place
+/// with the BOOL zero count 0.37.0 stated; the reader keeps the entry with
+/// that count and drops nothing, and the unfolded snapshot resolves a
+/// segment whose BOOL stamp still carries it.
+#[tokio::test]
+async fn bool_zero_count_written_by_0_37_still_decodes_and_carries() {
+    use ravel_commit::declared_stats::{StatCarrier, declared_stat_drops_observed};
+    use ravel_object_store::PutOptions;
+    use ravel_types::declared_stats::DeclaredStatValue;
+
+    let drops_before = declared_stat_drops_observed(StatCarrier::CommitRecord);
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let token = flush_aggregate_records_into(&store, flush_on_first(), WritePath::Columnar).await;
+    let commit_key =
+        keys::commit_key_for_token(&tenant_hash(), Signal::Logs, &token).expect("commit key");
+
+    let mut commit = commit_record_for(store.as_ref(), &token).await;
+    let entry = commit
+        .declared_column_stats
+        .iter_mut()
+        .find(|e| e.name == BOOL_COL)
+        .expect("IsRefresh entry");
+    assert_eq!(entry.zero_count, None, "this build writes no BOOL field 8");
+    entry.zero_count = Some(V0_37_BOOL_ZERO_COUNT);
+    store
+        .put(&commit_key, record::encode(&commit), PutOptions::default())
+        .await
+        .expect("replace the commit record with its 0.37.0 shape");
+
+    let stored = commit_record_for(store.as_ref(), &token).await;
+    assert_eq!(
+        raw_entry(&stored, BOOL_COL).zero_count,
+        Some(V0_37_BOOL_ZERO_COUNT),
+        "the stored record carries field 8 on its BOOL entry"
+    );
+    let read = read_commit_record(&stored);
+    assert!(read.dropped().is_empty(), "the reader drops nothing");
+    assert_eq!(read.covered().len(), 3, "every entry kept");
+    let flag = read.column(BOOL_COL).expect("IsRefresh kept");
+    assert_eq!(flag.min(), Some(DeclaredStatValue::Bool(false)));
+    assert_eq!(flag.max(), Some(DeclaredStatValue::Bool(true)));
+    assert_eq!(flag.null_count(), 0);
+    assert_eq!(flag.zero_count(), Some(V0_37_BOOL_ZERO_COUNT));
+
+    let catalog =
+        Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
+    let snapshot = catalog
+        .resolve(
+            &tenant_hash(),
+            Signal::Logs,
+            TimeRange {
+                start_ns: 0,
+                end_ns: i64::MAX,
+            },
+            &[],
+            BASE_NS + 1_000,
+        )
+        .await
+        .expect("resolve logs snapshot");
+    assert_eq!(snapshot.segments.len(), 1, "one flushed segment");
+    let carried = snapshot.segments[0]
+        .declared_column_stats
+        .column(BOOL_COL)
+        .expect("IsRefresh carried onto the segment");
+    assert_eq!(carried, flag, "the resolved stamp equals the decoded one");
+    assert_eq!(carried.zero_count(), Some(V0_37_BOOL_ZERO_COUNT));
+
+    assert_eq!(
+        declared_stat_drops_observed(StatCarrier::CommitRecord),
+        drops_before,
+        "no BOOL zero count written by 0.37.0 is dropped"
     );
 }
