@@ -119,10 +119,9 @@ pub use discover::discover_tenants;
 pub use erasure_rewrite::{
     ApplicableRequest, BucketErasureCompletion, ERASURE_UNWRITABLE_SIGNALS, ErasureAbandon,
     ErasureMatcher, ErasureRewriteOutcome, PendingErasureRequest, RewriteBuild,
-    RewriteSupersession, RunProvenance, bucket_erasure_completion,
-    bucket_erasure_completion_with_reach, bucket_may_overlap, build_rewrite,
-    erasure_rewrite_bucket, erasure_unwritable_objects_total, pending_erasure_requests,
-    publish_rewrite_record,
+    RewriteSupersession, RunProvenance, bucket_erasure_completion, bucket_may_overlap,
+    build_rewrite, erasure_rewrite_bucket, erasure_unwritable_objects_total,
+    pending_erasure_requests, publish_rewrite_record,
 };
 pub use error::{
     MaintainError, MergeCursorBudgetSite, PartIndexRefusalKind, Result, TwoLevelCheck,

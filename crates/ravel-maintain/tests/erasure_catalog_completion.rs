@@ -20,11 +20,11 @@ use std::sync::Arc;
 use common::*;
 use ravel_commit::keys::{self, BucketEntry};
 use ravel_commit::{erasure, signal};
+use ravel_maintain::erasure_rewrite::bucket_erasure_completion_with_reach;
 use ravel_maintain::{
     Bucket, BucketErasureCompletion, CompactionOutcome, CompactorConfig, ErasureRewriteOutcome,
     FixedClock, LeaseCheck, MaintainMemo, NoLeases, PendingErasureRequest, SnapshotReachability,
-    bucket_erasure_completion, bucket_erasure_completion_with_reach, compact_bucket,
-    erasure_rewrite_bucket, sweep_superseded,
+    bucket_erasure_completion, compact_bucket, erasure_rewrite_bucket, sweep_superseded,
 };
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
@@ -1313,12 +1313,11 @@ async fn erasure_tick(store: &dyn ObjectStoreBackend, now_ns: i64) -> usize {
             .await
             .expect("rewrite bucket")
         {
-            ErasureRewriteOutcome::Held => deferred = true,
-            ErasureRewriteOutcome::Rewritten { publish, .. }
-                if matches!(publish, ravel_maintain::PublishOutcome::Abandoned) =>
-            {
-                deferred = true
-            }
+            ErasureRewriteOutcome::Held
+            | ErasureRewriteOutcome::Rewritten {
+                publish: ravel_maintain::PublishOutcome::Abandoned,
+                ..
+            } => deferred = true,
             _ => {}
         }
         let completion = bucket_erasure_completion(store, &clock, &config, &NoLeases, &b, &pending)
