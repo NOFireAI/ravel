@@ -1145,8 +1145,11 @@ first writes a rollup is inside it.
   closed on an unreadable manifest; the erasure completion check reads the
   manifest (tasks R2, R3); (ii) an operator activates `catalog-head` at 3;
   (iii) the fold builds and names rollups (task R4). An older sweeper meeting
-  a version-3 HEAD fails closed, as for any HEAD it cannot decode (`sweep.rs`
-  near 4200 to 4202), so it never deletes a named part.
+  a version-3 HEAD fails closed, as for any HEAD it cannot decode: its
+  `read_head_reference` calls `decode_head`, which rejects an unknown
+  version, and on that error the pass deletes nothing (`sweep.rs` near
+  4379 to 4396, and the doc comment near 4200 to 4202), so it never
+  deletes a named part.
 - Migration class B, derived catalog objects. The class B rule "the release
   that drops a catalog version rebuilds parts below its window from commit
   records on its first fold" does not fit as written: a rollup is rebuilt
