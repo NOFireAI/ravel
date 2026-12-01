@@ -1086,59 +1086,107 @@ owner. None is decided here; each has one recommendation.
    answer on #4747. Meanwhile the stamp opt-out stays and the documents
    keep stating the locked bounds.
 
-## Changes to ADR-0064 and ADR-4628 on approval
+## Changes to ADR-0064 and ADR-4628
 
-Not applied here. Each line is one section to change and its new wording
-in one line; each lands as its own change, one at a time, after approval,
-because ADR-4628 is also changed by other pending work and serialized
-changes keep their markers from colliding. Items marked with a question
-number land only under the recommended answer to it.
+Settled by the delegated review on #4747 (comment 7297723050). Not applied
+here. An accepted decision is never edited in place, and the repository's
+form is one amendment section per decision: one section at the end of the
+amended ADR, whose single marker names every section it changes by its
+exact heading text, and an inline pointer sentence in each named section
+(`docs/adrs/README.md` near 238 to 300). ADR-0064's kidx and stamp
+amendments each name three sections that way. The draft's plan of one
+change per section was seven changes where that form gives one amendment
+per decision. Every ADR-0064 and ADR-4628 change below lands one at a
+time, because the marker guard reads one state of a file at a time and
+other pending work also changes ADR-4628.
 
-ADR-0064:
+Where a named heading contains an em-dash or code marks, it is given here
+by section number and leading words; the marker copies the heading
+verbatim from the file.
+
+**ADR-0064 change A, now (task S3, under #4754).** A fact, tied to no open
+owner question. One amendment naming three sections:
 
 - "Constraints already landed that this ADR must compose with", the
-  catalog-contents bullet: HEAD also holds values, as copies of the `.kidx`
-  slice bounds, each an indexed `key8` (ADR-4747 Residuals item 1).
+  catalog-contents bullet (near 105 to 115).
+- The completion resolver amendment, the section whose heading begins
+  "Amendment: completion routes through the catalog resolver", at the F3
+  determination (near 501 to 512).
+- Decision 6, the section whose heading begins "6. Interaction with
+  ADR-0055", at the deny-delete bullet (near 622 to 632).
+
+Its text: HEAD holds a copy of each `.kidx` slice bound, and each inner
+bound is an indexed `key8`. HEAD is delete-denied. No erasure step and no
+sweep deletes it. The current HEAD loses a part's bounds when a fold
+re-encodes that part. A replaced HEAD version stays `E_v` on a versioned
+bucket, or until `R` if locked.
+
+**ADR-0064 change B, on approval of this ADR (task W4).** One amendment
+naming:
+
 - "4. Completion, verification, and the stated worst-case bound", the
-  `.done` row and the out-of-window paragraph (question 2): completion also
-  needs HEAD to name no entry the bucket's live rewrite chain superseded,
-  and the pass requests the refold of any hour that fails it, so the
-  out-of-window case is closed by the pass, not left open.
-- "Amendment: a targeted refold closes the out-of-window gap on demand"
-  (question 2): the completion pass is a caller of the refold route, beside
-  the superseded-input sweep.
-- "Amendment: completion routes through the catalog resolver, and the
-  `.done` scope is stated to match what the pass verifies", the F3
-  determination (question 2): index objects are not value-free, and the
-  pass now verifies that HEAD no longer names a stale one; their deletion is
-  bounded by the physical stage.
-- "6. Interaction with ADR-0055 (WORM / credential scoping / legal hold) —
-  the landed-second obligation", the deny-delete bullet (question 4): the
-  catalog family is not disjoint from erasure; the completion rule and the
-  catalog sweep bound the values it holds.
-- The same section, the legal-hold bullet: a hold covering a catalog key
-  pauses that object's physical stage and pauses neither the rewrite nor
-  `.done`.
-- "7. Required bucket configuration" (question 3): a deployment with
-  erasure obligations locks `catalog/<signal>/HEAD` alone among catalog
-  keys, and keeps `R` on commit records inside its erasure SLA.
+  `.done` row and the out-of-window paragraph (near 381 to 410):
+  completion also needs HEAD to name no entry the request's rewrites
+  superseded, and the pass requests the refold.
+- "Amendment: a targeted refold closes the out-of-window gap on demand":
+  the completion pass is a second caller.
+- The completion resolver amendment named in change A: the pass now
+  verifies that HEAD names no stale catalog object; deletion is the
+  physical stage.
+- Decision 6: at the deny-delete bullet, "disjoint by construction" is
+  replaced. Erasure deletes no catalog object itself. A catalog object
+  that holds a value is replaced by the refold that completion waits for,
+  and deleted by the catalog sweep. HEAD is the exception, with its own
+  bound (change A); the catalog sweep lists `snap/` and `idx/` only
+  (`crates/ravel-maintain/src/sweep.rs` near 4148 to 4154) and the
+  completion rule deletes nothing, so the draft's "the completion rule and
+  the catalog sweep bound the values it holds" is false for HEAD and is
+  not used. At the legal-hold bullet (near 633 to 647): a hold over a
+  catalog key pauses that object's physical stage only. Change B does not
+  repeat the "deferred: legal hold" promise as if it were kept
+  (Contradictions found, item 1).
+- "7. Required bucket configuration", point 4: HEAD alone among catalog
+  keys, with `R` inside the erasure deadline on HEAD and on commit
+  records.
 
-ADR-4628:
+**ADR-4628, the same form.**
 
-- "2. What is stored, and when absence means scan" (question 1): field 8 is
-  written for `I64` columns only; a `BOOL` stamp carries no zero count.
-- "6. Exactness: what forces the scan, and where", "On #1848" (question 2):
-  a replaced `.csnap` part's stamp is unnamed by `.done`, so its bound is
-  `max(T_done, T_w + protection_horizon) + S`, plus `E_v`, or `R` locked.
-- "8. Rollout and compatibility", the opt-out bullet (question 5): the
-  setting withholds stamp fields 6 to 8 only; `.cstat` and `.kidx` are not
-  affected, and the lock scope is the answer for them.
-- "Questions decided", item 6b (questions 3 and 5): the levers named in
-  the upgrade note are the commit-record `R` and a HEAD-only catalog lock,
-  and the HEAD lock keeps the `.kidx` slice bounds until `R`.
-- "Contradictions found, reported and not fixed", item 7: answered by
-  ADR-4747, which puts `.cstat` integer statistics in scope and bounds
-  them through decisions (a), (b) and (d).
+- Now (task S7): the `BOOL` zero count amendment, naming "2. What is
+  stored, and when absence means scan" (the "For an I64 or BOOL column"
+  line near 301) and "3. Producers": field 8 is written for `I64` columns
+  only, a `BOOL` stamp written from then on carries no zero count, and the
+  `BOOL` arm of `stamp_equal_count`, the decode clauses and the carriage
+  stay for the records v0.37.0 wrote.
+- On approval (task W4, after change B): one amendment naming "6.
+  Exactness: what forces the scan, and where" at "On #1848" (a replaced
+  `.csnap` part's stamp is bounded as decision (e) states); "8. Rollout
+  and compatibility" at the opt-out bullet (the setting withholds stamp
+  fields 6 to 8 only, `.cstat` and `.kidx` are not affected, and the lock
+  scope is the answer for them); "Questions decided" at item 6b (the
+  levers are `R` inside the deadline on commit records and a HEAD-only
+  catalog lock, with the HEAD bound of decision (f)); and "Contradictions
+  found, reported and not fixed" at item 7 (answered by this ADR).
+
+## Contradictions found, reported and not fixed
+
+1. **The legal-hold deferral cause.** ADR-0064 decision 6, the legal-hold
+   bullet (near 633 to 647), says a held request's status and its eventual
+   `.done` record read "deferred: legal hold". No producer writes that
+   cause: every `.done` carries `ErasureDeferralCause::Unspecified`
+   (`services/ravel-server/src/maintain.rs` near 4005). The other uses are
+   codec tests (`crates/ravel-commit/src/erasure.rs` near 1606 and 1624)
+   and the display in `ravel-cli erase` (`services/ravel-cli/src/erase.rs`
+   near 730). A held bucket instead defers every request of the tenant and
+   signal (`maintain.rs` near 4140 to 4148). Issue #1129 is open for it.
+   ADR-0064 change B must not repeat the promise as if it were kept.
+2. **The deadline alarm.** The doc comment of the pass's completion gate
+   (`services/ravel-server/src/maintain.rs` near 4062 to 4064) and ADR-0064's
+   completion resolver amendment (near 498) both say a blocked request
+   "alarms on `erasure_rewrite_deadline`", and `docs/consistency-model.md`
+   near 902 promises an alarm metric. No code raises it: the constant
+   (`crates/ravel-maintain/src/erasure_rewrite.rs` near 3129 to 3135) is
+   used by one test only (`crates/ravel-maintain/tests/erasure_sweep.rs`
+   near 1537 to 1592). Task S6 (#1375) builds the alarm.
 
 ## Format rule answers
 
