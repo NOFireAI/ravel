@@ -987,10 +987,10 @@ pub struct MaintainMemo {
     /// The erasure pass's first-sight state, one per `(tenant, signal)` pair
     /// whose pass this process runs (ADR-4747, the fold race amendment).
     ///
-    /// In memory only, never in the durable snapshot: a first sight taken by
-    /// another process, or by an earlier run of this one, must not be read as
-    /// this process's. Not split or merged with a unit: it stays on the memo
-    /// the erasure pass gets.
+    /// In memory only, never in the durable snapshot: nothing is written for
+    /// first sights (ADR-4747), so a restarted process or a new owner of the
+    /// pair takes its own. Not split or merged with a unit: it stays on the
+    /// memo the erasure pass gets.
     erasure_first_sights: HashMap<(TenantHash, Signal), ErasureFirstSights>,
 }
 

@@ -959,8 +959,9 @@ marker (ADR-2993, erasure amendment):
   the pair to another process, starts the same wait again. With no fold of
   the pair (`--disable-fold`, or a tenant the fold's tenant restriction
   leaves out) such a request never completes. An operator sees, on every
-  pass, the INFO line `maintenance: erasure completion held for a newer
-  catalog HEAD` naming the held request ids and hours, then, as the request
+  pass that holds such a request, the INFO line `maintenance: erasure
+  completion held for a newer catalog HEAD` naming the ids of the requests
+  held only on this condition and their hours, then, as the request
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
   WARN line. The question whether HEAD names such an object is
