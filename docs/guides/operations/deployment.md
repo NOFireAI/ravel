@@ -249,8 +249,49 @@ deny is scoped to `catalog/<signal>/HEAD`. A copy of the template from before
 that scope was narrowed denies the delete. The bound is then open-ended until
 you apply the current template. The contract page's "Required bucket
 configuration" section, under "A lock on the catalog family", has the
-four-step mechanism, the exact bound, the IAM ceiling and the HEAD-scoping
-advice.
+four-step mechanism, the exact bound, the IAM ceiling, and the range bounds
+HEAD holds with the rule for a lock scoped to HEAD.
+
+<a id="the-catalog-head-holds-indexed-keys"></a>
+**The catalog HEAD holds indexed keys.** A lock scoped to
+`catalog/<signal>/HEAD` keeps the column statistics and the snapshot parts
+out of the lock, but HEAD itself holds key-index range bounds. For each
+part, HEAD copies the key range of every key-index leaf the fold built for
+that part. When a field's index for one part is too big for one leaf, the
+fold cuts it into key ranges, and each inner range bound is the 8-byte index
+key of a value in that part, or that key less one:
+
+- For an `I64` column the key is the value itself, in a reversible encoding.
+- For `trace_id` it is the first 8 bytes of the trace id.
+- For a string or bytes column it is the first 8 bytes of a hash of the
+  value, which confirms a guessed value.
+
+Which fields are indexed is in
+[Exact-key index fields](configuration.md#exact-key-index-fields): a logs
+tenant's key-index columns, and `trace_id` when the tenant turns it on;
+`trace_id` for every spans tenant; every label name and value of a metrics
+tenant while the metrics label index is on, its default. A logs tenant that
+indexes neither has no leaves. A field's index for a part is cut into ranges
+only when the part holds more pairs for that field than the field's share of
+the [leaf build budget](configuration.md#key-index-leaf-build-budget)
+(8,000,000 pairs by default, split evenly over the indexed fields), or more
+than one leaf body holds (256 MiB).
+
+The current HEAD keeps a part's range bounds until a fold re-encodes that
+part. Each fold that swaps HEAD writes a new version of it, and the
+versioned bucket keeps each replaced version until the noncurrent-version
+expiration removes it, or under a lock until the later of that and its
+retain-until. No erasure step and no maintenance sweep deletes HEAD. For a
+tenant with erasure obligations, lock HEAD alone among catalog keys, and
+keep the retain-until on HEAD inside the erasure deadline, as for commit
+records. A HEAD lock whose retain-until passes the deadline keeps those keys
+past the deadline.
+
+| Catalog lock | What stays after an erasure | Until |
+|---|---|---|
+| No retention on catalog keys | Replaced HEAD versions with their range bounds; stale snapshot parts, column statistics and key-index leaves | For a HEAD version, the noncurrent-version expiration after its replacement; for a stale object, the catalog sweep's delete plus that expiration |
+| Retention on HEAD only | Each locked HEAD version's inner range bounds; the stale objects as above | For the bounds, the later of the noncurrent-version expiration and the retain-until; the stale objects as above |
+| Retention on the whole catalog keyspace | Every carrier the contract page lists | The later of the noncurrent-version expiration after the replacement or delete, and the retain-until |
 
 **Stamp sums under a lock.** A deployment with erasure obligations that keeps
 compliance retention on commit records or on the catalog keyspace longer than
@@ -261,14 +302,18 @@ its erasure deadline has two options:
   Kubernetes operator sets the flag with `spec.noDeclaredStatAggregates:
   true` ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
 - First shorten that retention to inside the deadline, and scope the catalog
-  lock to `catalog/<signal>/HEAD`.
+  lock to `catalog/<signal>/HEAD`, with its retention inside the deadline as
+  well.
 
 The flag alone is not enough under a lock on the whole catalog keyspace
 (`t/*/catalog/*/*`) for a folded tenant with a typed attribute column. The
 flag does not change the column-statistics objects a fold writes. Their min,
 max, `I64` sum and per-value counts stay in place, and the lock keeps a
 replaced one past the deadline. Only a catalog lock scoped to
-`catalog/<signal>/HEAD` keeps those objects out of the lock.
+`catalog/<signal>/HEAD` keeps those objects out of the lock. HEAD itself
+holds key-index range bounds, so keep its retention inside the erasure
+deadline too ([The catalog HEAD holds indexed
+keys](#the-catalog-head-holds-indexed-keys)).
 
 A sum or a zero count written to a locked record stays until its
 retain-until. The flag does not withhold the min and max.
