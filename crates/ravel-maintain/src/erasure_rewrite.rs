@@ -3043,7 +3043,8 @@ pub struct BucketErasureCompletion {
     pub blocked_by_head: HashSet<String>,
     /// The ingest hours of the chains the HEAD check found HEAD still naming.
     /// A fold that re-lists such an hour drops those entries. An unreadable
-    /// HEAD or part adds no hour: no refold clears that.
+    /// HEAD or part adds no hour: no refold clears that. This function only
+    /// reports the hours; it sends them to no refold queue.
     pub refold_hours: BTreeSet<u32>,
     /// The catalog view could not be established for a reason that must block
     /// completion for every pending request, not just the overlapping ones: the
@@ -3227,9 +3228,16 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 /// [`erasure_rewrite_bucket`]: a tombstoned bucket serves nothing; a held
 /// bucket keeps every request pending.
 ///
-/// This entry point builds a fresh [`SnapshotReachability`] per call, so each
-/// bucket that reaches the HEAD check reads HEAD once. A pass over many
-/// buckets of one tenant and signal reads it once in all through
+/// This entry point builds a fresh [`SnapshotReachability`] per call. So each
+/// call that reaches the HEAD check issues one HEAD GET and up to one GET of
+/// every snapshot part HEAD names (every one on a clear answer), and a pass
+/// over N such buckets of one tenant and signal reads HEAD N times. The chain
+/// gather adds, per call, one LIST of the bucket's commit prefix, one GET of
+/// each compaction and rewrite record listed, one of each record a chain walk
+/// reaches, and one of the commit record of each raw input those records
+/// superseded, on top of the served set's own reads. tests/erasure_catalog_completion.rs
+/// pins these figures. A pass over many buckets of one tenant and signal reads
+/// HEAD and each part once in all through
 /// [`bucket_erasure_completion_with_reach`].
 pub async fn bucket_erasure_completion(
     store: &dyn ObjectStoreBackend,
