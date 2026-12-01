@@ -776,7 +776,7 @@ pub fn hold_notice_line(held: u64) -> String {
 /// catalog sweep keeps because of a hold. No age gate applies here, so an
 /// object younger than that horizon counts too.
 ///
-/// Reads, in order: the hold refresh (a LIST and GETs under the tenant's audit
+/// Reads, in order: the hold refresh (LISTs and GETs under the tenant's audit
 /// shard); then, only when an active hold prefix overlaps one of the two
 /// catalog prefixes, every LIST page of `snap/`, every LIST page of `idx/`, and
 /// one GET of HEAD, the order the catalog sweep reads them in. Writes nothing.

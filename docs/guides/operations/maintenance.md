@@ -2948,9 +2948,7 @@ scope `t/<tenant_hex>/` also does, keeps the catalog objects that the current
 catalog HEAD no longer names (`.csnap`, `.cstat`, `.kidx`, `.npost`) out of the
 catalog sweep until it is cleared. A signal scope `t/<tenant_hex>/<signal>/`
 and the `--signal`/`--shard` scopes do not reach catalog keys. Such an object
-can still carry statistics of rows an erasure request removed
-([ADR-4747](../../adrs/4747-erasure-boundary-for-statistics-bearing-objects.md),
-decision (c)).
+may hold statistics of rows an erasure request removed.
 
 `ravel-cli erase status --tenant <name> --signal <signal>` reports this after
 its request lines, in the list form and the `--request-id` form alike, with
@@ -2974,11 +2972,11 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   complete and the legal-hold notice for that tenant and signal could not be
   computed, with the cause. It does not print the line as if N were 0.
 - One run covers the one `--signal` given. Run it once per signal.
-- Requests: every run reads the hold records, which is one LIST of the
-  tenant's audit commit prefix and GETs of the commit records and audit
-  objects it lists. Only
-  when an active hold reaches a catalog prefix does it then list every page of
-  `snap/` and `idx/` and GET the HEAD once. It writes nothing.
+- Requests: after the request lines, the command lists the tenant's audit
+  commit prefix and GETs the hold records' commit records and audit objects
+  (with no hold at all, that is one LIST and no GET). Only when an active hold
+  reaches a catalog prefix does it then list every page of `snap/` and `idx/`
+  and GET the HEAD once. It writes nothing.
 
 ## Reclaiming a pre-namespacing cache directory
 
