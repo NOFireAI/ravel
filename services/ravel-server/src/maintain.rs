@@ -80,7 +80,7 @@
 //! ([`crate::maintain::seed_memo_from_snapshots`],
 //! [`crate::maintain::persist_memo_snapshot`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -93,6 +93,7 @@ use ravel_fleet::query_workers::{
     QUERY_WORKERS_PREFIX, ReapPass, default_liveness_window_ns, reap_dead_query_workers,
 };
 use ravel_ingest::{Clock as _, SystemClock};
+use ravel_maintain::erasure_rewrite::ERASURE_REWRITE_DEADLINE_NS;
 use ravel_maintain::memo_snapshot::MemoReseedBudget;
 use ravel_maintain::scan::{
     MaintainMemo, MaintainReport, Zone, classify_zone, scan_and_maintain_with_memo,
@@ -275,6 +276,22 @@ pub struct MaintenanceSafetyMetrics {
     units_scan_failed: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// The in-progress cycle's failed-scan count.
     units_scan_failed_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published age of the oldest erasure request this process judged
+    /// still pending in its most recent completed cycle (issue #1375), paired
+    /// with `erasure_oldest_pending_age_ns_accum` as `retention_lag_ns` is
+    /// paired with its accumulator. Backs
+    /// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
+    erasure_oldest_pending_age_ns: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's oldest-pending-age accumulator: the MAXIMUM over
+    /// the `(tenant, signal)` pairs whose erasure pass ran this cycle.
+    erasure_oldest_pending_age_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The published count of erasure requests still pending past
+    /// [`ERASURE_REWRITE_DEADLINE_NS`] in the most recent completed cycle.
+    /// Backs `ravel_maintain_erasure_requests_past_deadline`.
+    erasure_requests_past_deadline: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's past-deadline accumulator: the SUM over the
+    /// `(tenant, signal)` pairs whose erasure pass ran this cycle.
+    erasure_requests_past_deadline_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// Claim acquisitions per signal since process start, from every unit's
     /// `MaintainReport::claims_acquired` and the erasure rewrite's claim
     /// (ADR-1029 decision 3, issue #1035, and its compaction-fence
@@ -801,6 +818,41 @@ impl MaintenanceSafetyMetrics {
         self.retention_lag_ns[signal_index(signal)].load(Ordering::Relaxed)
     }
 
+    /// The age, in nanoseconds, of the oldest erasure request of `signal` that
+    /// this process's most recent completed maintenance cycle left pending:
+    /// the clock read once after the completion step, less the request's
+    /// `created_unix_ns`, floored at 0. A request whose `.done` that pass wrote
+    /// or found present is not pending. `0` when no request was left pending,
+    /// and when every pending listing for the signal failed.
+    ///
+    /// The per-cycle MAXIMUM over the `(tenant, signal)` pairs whose erasure
+    /// pass this process ran (it runs on the owner of shard 0). Backs
+    /// `ravel_maintain_erasure_oldest_pending_request_age_seconds` (issue
+    /// #1375), rendered in seconds.
+    pub fn erasure_oldest_pending_age_ns(&self, signal: Signal) -> i64 {
+        self.erasure_oldest_pending_age_ns[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// Erasure requests of `signal` this process's most recent completed
+    /// maintenance cycle left pending with an age strictly greater than
+    /// [`ERASURE_REWRITE_DEADLINE_NS`], summed over the `(tenant, signal)`
+    /// pairs whose erasure pass it ran. Backs
+    /// `ravel_maintain_erasure_requests_past_deadline` (issue #1375).
+    pub fn erasure_requests_past_deadline(&self, signal: Signal) -> u64 {
+        self.erasure_requests_past_deadline[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// One `(tenant, signal)` erasure pass's pending figures, folded into the
+    /// current cycle: `oldest_age_ns` raises the age accumulator to the
+    /// maximum and `past_deadline` adds to the past-deadline count. Published
+    /// by [`publish_scan_cycle`](Self::publish_scan_cycle).
+    pub fn record_erasure_pending(&self, signal: Signal, oldest_age_ns: i64, past_deadline: u64) {
+        let index = signal_index(signal);
+        self.erasure_oldest_pending_age_ns_accum[index].fetch_max(oldest_age_ns, Ordering::Relaxed);
+        self.erasure_requests_past_deadline_accum[index]
+            .fetch_add(past_deadline, Ordering::Relaxed);
+    }
+
     /// Claim acquisitions for `signal` since process start, fresh or stolen
     /// (ADR-1029 decision 3). Backs `ravel_maintain_claims_acquired_total`.
     pub fn claims_acquired(&self, signal: Signal) -> u64 {
@@ -993,6 +1045,12 @@ impl MaintenanceSafetyMetrics {
         for accum in &self.units_scan_failed_accum {
             accum.store(0, Ordering::Relaxed);
         }
+        for accum in &self.erasure_oldest_pending_age_ns_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
+        for accum in &self.erasure_requests_past_deadline_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Publish the finished cycle's per-signal L0-pending totals, replacing the
@@ -1024,6 +1082,20 @@ impl MaintenanceSafetyMetrics {
             .units_scan_failed
             .iter()
             .zip(self.units_scan_failed_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .erasure_oldest_pending_age_ns
+            .iter()
+            .zip(self.erasure_oldest_pending_age_ns_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .erasure_requests_past_deadline
+            .iter()
+            .zip(self.erasure_requests_past_deadline_accum.iter())
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -4061,7 +4133,11 @@ async fn write_erasure_completion(
 /// inconsistent bucket where the two resolvers disagree (an L0 input live per
 /// the catalog resolver but invisible to the one-hop view) is not re-rewritten
 /// this tick; the completion gate here blocks its `.done` and the pending
-/// request alarms on `erasure_rewrite_deadline` rather than falsely completing.
+/// request alarms on `erasure_rewrite_deadline` rather than falsely completing:
+/// once older than [`ERASURE_REWRITE_DEADLINE_NS`] it is counted in
+/// `ravel_maintain_erasure_requests_past_deadline` and logged at WARN
+/// ([`record_erasure_deadline`]), and its age feeds
+/// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
 /// Blocking is the safe failure: a stuck-pending request retains its `.dreq`
 /// and query-time exclusion, where a false `.done` would resurrect the subject.
 ///
@@ -4137,6 +4213,9 @@ pub(crate) async fn run_erasure_pass(
                 "maintenance: erasure rewrite pass complete"
             );
 
+            // Request ids whose `.done` this tick wrote or found present; every
+            // other listed request is still pending for the deadline gauges.
+            let mut completed: HashSet<&str> = HashSet::new();
             if pass.deferred {
                 tracing::info!(
                     tenant = %tenant.to_hex(),
@@ -4251,14 +4330,18 @@ pub(crate) async fn run_erasure_pass(
                                 signal = ?signal,
                                 request_id = %entry.request.request_id,
                                 "maintenance: erasure request complete; .done written"
-                            )
+                            );
+                            completed.insert(entry.request.request_id.as_str());
                         }
-                        Ok(false) => tracing::debug!(
-                            tenant = %tenant.to_hex(),
-                            signal = ?signal,
-                            request_id = %entry.request.request_id,
-                            "maintenance: erasure .done already present; left untouched"
-                        ),
+                        Ok(false) => {
+                            tracing::debug!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                "maintenance: erasure .done already present; left untouched"
+                            );
+                            completed.insert(entry.request.request_id.as_str());
+                        }
                         Err(err) => tracing::warn!(
                             tenant = %tenant.to_hex(),
                             signal = ?signal,
@@ -4270,6 +4353,7 @@ pub(crate) async fn run_erasure_pass(
                     }
                 }
             }
+            record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(
@@ -4309,6 +4393,44 @@ pub(crate) async fn run_erasure_pass(
             0
         }
     }
+}
+
+/// The erasure deadline figures of one `(tenant, signal)` pass (issue #1375):
+/// every request in `pending` whose id is not in `completed` is still pending,
+/// aged from its own `created_unix_ns` to `now_ns` (floored at 0). Records the
+/// oldest age and the count older than [`ERASURE_REWRITE_DEADLINE_NS`] into
+/// the current cycle, and logs one WARN line per request past the deadline.
+/// The line names the tenant, signal, request id and age only: the request's
+/// predicate holds the subject, so it stays out of the line.
+fn record_erasure_deadline(
+    now_ns: i64,
+    tenant: &TenantHash,
+    signal: Signal,
+    pending: &[PendingErasureRequest],
+    completed: &HashSet<&str>,
+    safety: &MaintenanceSafetyMetrics,
+) {
+    let mut oldest_age_ns = 0i64;
+    let mut past_deadline = 0u64;
+    for entry in pending {
+        if completed.contains(entry.request.request_id.as_str()) {
+            continue;
+        }
+        let age_ns = now_ns.saturating_sub(entry.request.created_unix_ns).max(0);
+        oldest_age_ns = oldest_age_ns.max(age_ns);
+        if age_ns > ERASURE_REWRITE_DEADLINE_NS {
+            past_deadline += 1;
+            tracing::warn!(
+                tenant = %tenant.to_hex(),
+                signal = ?signal,
+                request_id = %entry.request.request_id,
+                age_seconds = age_ns / 1_000_000_000,
+                "maintenance: erasure request pending past its 72h erasure_rewrite_deadline; \
+                 see the troubleshooting guide, Erasure request past its deadline"
+            );
+        }
+    }
+    safety.record_erasure_pending(signal, oldest_age_ns, past_deadline);
 }
 
 /// The evidence for CompletionImpliesNoPreRewriteExposure (ADR-4326
@@ -7345,6 +7467,463 @@ mod tests {
             "once the ack hour is plannable and serves nothing, the request completes"
         );
         assert!(plain.get(&dreq_key, GetRange::Full).await.is_ok());
+    }
+
+    // --- Issue #1375: the erasure_rewrite_deadline gauges ---
+
+    const D: i64 = ERASURE_REWRITE_DEADLINE_NS;
+
+    /// Protects every key, so `erasure_rewrite_bucket` returns `Held` for any
+    /// listed bucket and the pass defers: every pending request stays pending.
+    struct HoldEverything;
+
+    impl LeaseCheck for HoldEverything {
+        fn is_protected(&self, _key: &str) -> bool {
+            true
+        }
+    }
+
+    /// One maintenance cycle's erasure passes at `now_ns`, bracketed as
+    /// `run_discovery_cycle` brackets them: `begin_scan_cycle`, the Metrics
+    /// pass of every tenant in order, `publish_scan_cycle`.
+    #[allow(clippy::too_many_arguments)]
+    async fn erasure_deadline_cycle(
+        store: &dyn ObjectStoreBackend,
+        now_ns: i64,
+        hold: &dyn LeaseCheck,
+        tenants: &[TenantHash],
+        memo: &mut MaintainMemo,
+        safety: &MaintenanceSafetyMetrics,
+    ) {
+        safety.begin_scan_cycle();
+        for tenant in tenants {
+            run_erasure_pass(
+                store,
+                &FixedClock::new(now_ns),
+                &CompactorConfig::default(),
+                hold,
+                tenant,
+                Signal::Metrics,
+                1,
+                memo,
+                safety,
+            )
+            .await;
+        }
+        safety.publish_scan_cycle();
+    }
+
+    /// The `done_follows_the_catalog_resolver_not_the_one_hop_live_record`
+    /// fixture: a request acknowledged at `ack_ns` whose `.done` the catalog
+    /// resolver withholds on every tick, because a forged partial rewrite
+    /// leaves a second L0 input serving the subject.
+    async fn catalog_blocked_request(
+        store: &dyn ObjectStoreBackend,
+        tenant_id: &TenantId,
+        ack_ns: i64,
+    ) -> Uuid {
+        let tenant = tenant_id.hash();
+        let l0_one = publish_subject_l0(store, tenant_id, 1).await;
+        let _l0_two = publish_subject_l0(store, tenant_id, 2).await;
+        let request_id = Uuid::from_u128(0x1375);
+        forge_partial_rewrite(store, &tenant, &l0_one, request_id).await;
+        submit_erasure_request(
+            store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            ack_ns,
+        )
+        .await;
+        request_id
+    }
+
+    /// #1375's "moved by exactly one": a request the pass cannot complete,
+    /// acknowledged at T, judged one cycle each at T + D - 1, T + D and
+    /// T + D + 1. The age is the request's own acknowledgement time subtracted
+    /// from the clock, and "past the deadline" is strictly older than D. The
+    /// last case again on a fresh process (new metrics, new memo, first tick)
+    /// reads D + 1 at once: the age does not start when a process first sees
+    /// the request.
+    #[tokio::test]
+    async fn erasure_past_deadline_moves_by_exactly_one_past_the_deadline() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let store = MemoryStore::new();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        catalog_blocked_request(&store, &tenant_id, T).await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, Uuid::from_u128(0x1375))
+                .expect("done key");
+
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        for (now_ns, past, age) in [(T + D - 1, 0, D - 1), (T + D, 0, D), (T + D + 1, 1, D + 1)] {
+            erasure_deadline_cycle(
+                &store,
+                now_ns,
+                &ravel_maintain::NoLeases,
+                &[tenant],
+                &mut memo,
+                &safety,
+            )
+            .await;
+            assert_eq!(
+                (
+                    safety.erasure_requests_past_deadline(Signal::Metrics),
+                    safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+                ),
+                (past, age),
+                "at T + {} ns: past-deadline count and age of the one blocked request",
+                now_ns - T
+            );
+            assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        }
+
+        let fresh = MaintenanceSafetyMetrics::default();
+        erasure_deadline_cycle(
+            &store,
+            T + D + 1,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut MaintainMemo::with_default_interval(),
+            &fresh,
+        )
+        .await;
+        assert_eq!(
+            (
+                fresh.erasure_requests_past_deadline(Signal::Metrics),
+                fresh.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (1, D + 1),
+            "a fresh process's first tick ages the request from its acknowledgement"
+        );
+    }
+
+    /// The test b fixture: tenant "acme" holds one request of age D + 5 h and
+    /// tenant "globex" two of ages 1 h and D + 1 h, all held by a legal hold,
+    /// judged in one cycle with acme first. Returns the metrics after it.
+    async fn two_tenant_erasure_deadline_cycle() -> MaintenanceSafetyMetrics {
+        const H: i64 = TEST_NS_PER_HOUR;
+        let now_ns = TEST_ERASURE_NOW_NS + D + 5 * H;
+        let store = MemoryStore::new();
+        let acme = TenantId::new("acme");
+        let globex = TenantId::new("globex");
+        publish_erasable_bucket(&store, &acme).await;
+        publish_erasable_bucket(&store, &globex).await;
+        for (tenant, id, age_ns) in [
+            (&acme, 0xA1, D + 5 * H),
+            (&globex, 0xB1, H),
+            (&globex, 0xB2, D + H),
+        ] {
+            submit_erasure_request(
+                &store,
+                &tenant.hash(),
+                Signal::Metrics,
+                Uuid::from_u128(id),
+                TEST_ERASED_SUBJECT,
+                now_ns - age_ns,
+            )
+            .await;
+        }
+        let safety = MaintenanceSafetyMetrics::default();
+        erasure_deadline_cycle(
+            &store,
+            now_ns,
+            &HoldEverything,
+            &[acme.hash(), globex.hash()],
+            &mut MaintainMemo::with_default_interval(),
+            &safety,
+        )
+        .await;
+        safety
+    }
+
+    /// Two tenants in one cycle: the age is the maximum and the past-deadline
+    /// figure the sum over every pair the process judged, so the tenant judged
+    /// last does not overwrite the one before it.
+    #[tokio::test]
+    async fn erasure_deadline_gauges_take_max_and_sum_over_tenants() {
+        let safety = two_tenant_erasure_deadline_cycle().await;
+        assert_eq!(
+            (
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+            ),
+            (D + 5 * TEST_NS_PER_HOUR, 2),
+            "age is acme's D + 5 h (max), past-deadline is acme's one plus globex's one (sum)"
+        );
+    }
+
+    /// The surface: the test b cycle, read through `from_metrics` and the real
+    /// `/metrics` render, gives these exact sample lines, and 0 for the signals
+    /// with no pending request.
+    #[tokio::test]
+    async fn erasure_deadline_gauges_render_the_cycle_as_exact_samples() {
+        let safety = two_tenant_erasure_deadline_cycle().await;
+        let body = rendered_metrics(&safety);
+        for line in [
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds{mode=\"maintain\",signal=\"metrics\"} 277200",
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds{mode=\"maintain\",signal=\"logs\"} 0",
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds{mode=\"maintain\",signal=\"spans\"} 0",
+            "ravel_maintain_erasure_requests_past_deadline{mode=\"maintain\",signal=\"metrics\"} 2",
+            "ravel_maintain_erasure_requests_past_deadline{mode=\"maintain\",signal=\"logs\"} 0",
+            "ravel_maintain_erasure_requests_past_deadline{mode=\"maintain\",signal=\"spans\"} 0",
+        ] {
+            assert_eq!(
+                body.lines().filter(|l| *l == line).count(),
+                1,
+                "expected exactly one sample line {line}:\n{body}"
+            );
+        }
+    }
+
+    /// Back to zero. A request past its deadline whose bucket the pass can
+    /// rewrite (`publish_erasable_bucket`: one sealed L0 input holding the
+    /// subject) gets its `.done` written in the tick and reads 0 in that same
+    /// cycle. A request whose `.done` write fails in one cycle is counted
+    /// there, and once the next cycle writes the `.done` it reads 0 again.
+    #[tokio::test]
+    async fn erasure_deadline_gauges_return_to_zero_once_done_is_written() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+
+        // Completed in the same tick.
+        let store = MemoryStore::new();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        let request_id = Uuid::from_u128(0xC1);
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            T,
+        )
+        .await;
+        let safety = MaintenanceSafetyMetrics::default();
+        erasure_deadline_cycle(
+            &store,
+            T + D + 1,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut MaintainMemo::with_default_interval(),
+            &safety,
+        )
+        .await;
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        assert!(store.get(&done_key, GetRange::Full).await.is_ok());
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (0, 0),
+            "a request whose .done this tick wrote is not pending, though it was listed \
+             pending past its deadline at the pass start"
+        );
+
+        // Counted in one cycle, complete before the next.
+        let faulted = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Permanent(".done refused".into()))
+                    .with_key_contains(".done"),
+            ),
+        );
+        publish_erasable_bucket(faulted.inner(), &tenant_id).await;
+        let request_id = Uuid::from_u128(0xC2);
+        submit_erasure_request(
+            faulted.inner(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            T,
+        )
+        .await;
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_deadline_cycle(
+            &faulted,
+            T + D + 1,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
+        assert_eq!(
+            faulted.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Permanent),
+            1,
+            "the one .done write failed"
+        );
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (1, D + 1),
+            "a request whose .done write failed stays pending and is counted"
+        );
+        erasure_deadline_cycle(
+            faulted.inner(),
+            T + D + 2,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        assert!(faulted.inner().get(&done_key, GetRange::Full).await.is_ok());
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (0, 0),
+            "the next cycle completed the request, so it reads 0"
+        );
+    }
+
+    /// A failed pending listing contributes nothing that cycle: both gauges
+    /// read 0 for a request already past its deadline, and the next cycle,
+    /// whose listing succeeds, counts it.
+    #[tokio::test]
+    async fn erasure_deadline_gauges_skip_a_pair_whose_pending_listing_failed() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::List, ScriptedFault::Permanent("del listed".into()))
+                    .with_key_contains(keys::del_prefix(&tenant, Signal::Metrics))
+                    .with_occurrence(ravel_object_store::fault::Occurrence::Nth(1)),
+            ),
+        );
+        catalog_blocked_request(store.inner(), &tenant_id, T).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+
+        erasure_deadline_cycle(
+            &store,
+            T + D + 1,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
+        assert_eq!(
+            store.fault_count(Op::List, ravel_object_store::fault::FaultKind::Permanent),
+            1,
+            "the pending listing failed exactly once"
+        );
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (0, 0),
+            "a pair whose pending listing failed contributes nothing"
+        );
+
+        erasure_deadline_cycle(
+            &store,
+            T + D + 1,
+            &ravel_maintain::NoLeases,
+            &[tenant],
+            &mut memo,
+            &safety,
+        )
+        .await;
+        assert_eq!(
+            (
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ),
+            (1, D + 1),
+            "with the listing back the same request is counted"
+        );
+    }
+
+    /// One WARN line per request past its deadline per tick, naming the
+    /// request id and age, and no subject value.
+    #[tokio::test]
+    async fn erasure_past_deadline_logs_one_warn_line_per_request() {
+        const H: i64 = TEST_NS_PER_HOUR;
+        let now_ns = TEST_ERASURE_NOW_NS + D + 5 * H;
+        let store = MemoryStore::new();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        let past = Uuid::from_u128(0xD1);
+        let within = Uuid::from_u128(0xD2);
+        for (id, age_ns) in [(past, D + H), (within, H)] {
+            submit_erasure_request(
+                &store,
+                &tenant,
+                Signal::Metrics,
+                id,
+                TEST_ERASED_SUBJECT,
+                now_ns - age_ns,
+            )
+            .await;
+        }
+
+        let log = CapturedLog::default();
+        let safety = MaintenanceSafetyMetrics::default();
+        {
+            let _guard = log.install();
+            erasure_deadline_cycle(
+                &store,
+                now_ns,
+                &HoldEverything,
+                &[tenant],
+                &mut MaintainMemo::with_default_interval(),
+                &safety,
+            )
+            .await;
+        }
+        assert_eq!(safety.erasure_requests_past_deadline(Signal::Metrics), 1);
+
+        let logged = String::from_utf8(log.0.lock().expect("log buffer lock").clone())
+            .expect("log bytes are utf-8");
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("pending past its 72h erasure_rewrite_deadline"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one line per past-deadline request:\n{logged}"
+        );
+        let line = lines[0];
+        for field in [
+            "WARN".to_string(),
+            format!("tenant={}", tenant.to_hex()),
+            "signal=Metrics".to_string(),
+            format!("request_id={past}"),
+            format!("age_seconds={}", (D + H) / 1_000_000_000),
+        ] {
+            assert_eq!(line.matches(&field).count(), 1, "{field} in {line}");
+        }
+        assert!(!line.contains(&within.to_string()), "{line}");
+        assert!(
+            !line.contains(TEST_ERASED_SUBJECT),
+            "no subject value: {line}"
+        );
+        assert!(
+            !line.contains(TEST_SUBJECT_LABEL),
+            "no predicate key: {line}"
+        );
     }
 
     // --- Issue #2580: a log object whose stream_attrs blob the writer refuses ---
