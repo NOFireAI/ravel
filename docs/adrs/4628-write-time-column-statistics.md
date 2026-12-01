@@ -1419,8 +1419,8 @@ has to state one" asks for.
 
 **Decision 8, the opt-out bullet.** The setting, which ADR-4747 decision
 (d) reads as an ingest setting and a compactor setting, withholds stamp
-fields 6 to 8 only. The fold's `.cstat` sums and dictionaries and the `.kidx` leaves are
-not affected (ADR-4747 decision (d); with the switch set on ingest and the
+fields 6 to 8 only. The fold's `.cstat` sums and dictionaries and the
+`.kidx` leaves are not affected (ADR-4747 decision (d); with the switch set on ingest and the
 compactor, `the_opt_out_does_not_reach_cstat` in
 `crates/ravel-catalog/src/fold/tests/cstat_opt_out.rs` finds the `I64` sum
 and the `I64` and `BOOL` dictionaries in the folded `.cstat`). For them the
