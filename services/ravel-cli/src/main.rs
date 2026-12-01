@@ -3062,7 +3062,10 @@ enum CatalogCommand {
         /// other requested hour, loading the whole snapshot to do so, and
         /// writes a HEAD at the same watermark only when that changes the
         /// snapshot. A requested sealed hour no entry names therefore exits 3
-        /// on such a fold, until a fold that advances the watermark. When
+        /// on such a fold. A later run whose fold advances the watermark
+        /// counts that hour in `refold_hours_relisted` when it is at most 26
+        /// hours below the previous watermark and in `refold_hours_not_named`
+        /// otherwise, and neither exits 3. When
         /// `refold_hours_unsealed` or
         /// `refold_hours_not_advanced` is above 0 the command prints the
         /// report and exits 3: the fold itself succeeded and HEAD is

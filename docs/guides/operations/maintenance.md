@@ -306,7 +306,10 @@ same five keys. Every requested hour counts in exactly one of the last four:
   other requested hour. It loads the whole snapshot to do so, lists one
   bucket per shard of each hour it re-lists, and writes a HEAD at the same
   watermark only when that changes the snapshot. A requested sealed hour no
-  entry names therefore exits 3 on such a fold. Run the same command again
+  entry names therefore exits 3 on such a fold. A later run whose fold
+  advances the watermark counts that hour in `refold_hours_relisted` when it
+  lies in that fold's reconcile window and in `refold_hours_not_named` below
+  it, and neither exits 3. Run the same command again
   once its fold can advance the watermark: normally within the hour, when
   the next hour seals; after a `--writers-stopped` fold, once the seal margin
   passes the watermark that fold raised.
