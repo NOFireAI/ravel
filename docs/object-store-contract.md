@@ -251,7 +251,19 @@ timeout is retried only for a request `object_store` treats as idempotent:
 GET, HEAD, an `Overwrite` PUT and each multipart part PUT are; a conditional
 PUT (`CreateIfAbsent` or `CasVersion`) is not, so a hung conditional PUT
 surfaces `Timeout` after one 20 s request, and the caller's own retry loop
-decides what happens next. Where the loop does retry, the final in-flight
+decides what happens next. A connection reset or broken pipe mid-request
+(`object_store`'s `Interrupted` transport kind) follows the same rule as a
+timeout: it is retried only for an idempotent request, so a create
+(`CreateIfAbsent`) PUT whose reused keep-alive connection the server resets
+surfaces `Transient` after one request, while an `Overwrite` PUT or a GET is
+retried on a fresh connection. That `Transient` message now names the transport
+kind and the OS-level cause (for example `Connection reset by peer (os error
+104)`) rather than the bare "error sending request" `object_store` and
+`reqwest` print. The tests
+`create_put_reset_on_reused_connection_is_not_retried`,
+`overwrite_put_reset_is_retried_on_a_new_connection` and
+`get_reset_is_retried_and_returns_the_bytes` in
+`crates/ravel-object-store/tests/s3_put_connection_reset.rs` pin this. Where the loop does retry, the final in-flight
 attempt still runs its full 20 s, so one logical operation can spend about
 `retry_timeout + request_timeout` = 180 s + 20 s ≈ 200 s inside the adapter
 before surfacing an error. The tests
