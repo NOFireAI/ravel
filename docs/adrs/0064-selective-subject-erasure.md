@@ -1020,7 +1020,8 @@ ADR-0873 stamps the min, max and null count of each declared `I64` and
 `BOOL` column on logs commit records, compaction records and snapshot
 entries, and ADR-4628 adds the exact sum (`I64` only) and the zero count
 (`I64` and `BOOL`). (No producer writes it for `BOOL` any more: see the
-BOOL zero count correction below.) The logs flush, `ravel-cli load` included, writes the
+BOOL zero count correction below.) The logs flush, `ravel-cli load`
+included, writes the
 sum and zero count from issue #4670 on. A producer process setting
 withholds them (`IngestConfig::emit_declared_stat_aggregates`, ADR-4628
 decision 8); docs/ingest.md names the server and loader flags that set it.
