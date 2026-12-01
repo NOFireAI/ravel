@@ -451,6 +451,16 @@ async fn create_put_reset_on_reused_connection_is_not_retried() {
         !text.contains("after"),
         "one attempt only, so no \", after N retries\" suffix: {text}"
     );
+    // After the #3829 fix the dropped cause is recovered: the message names
+    // object_store's typed transport kind and the OS-level cause.
+    assert!(
+        text.contains("transport kind Interrupted"),
+        "the enriched text must name the transport kind: {text}"
+    );
+    assert!(
+        text.contains("os error"),
+        "the enriched text must carry the OS-level cause: {text}"
+    );
 }
 
 /// Case b, control. A single-shot `Overwrite` PUT (16 MiB, at the multipart
