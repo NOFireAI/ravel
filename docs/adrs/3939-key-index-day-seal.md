@@ -758,6 +758,8 @@ crates/ravel-catalog/src/fold.rs.
 
 **Retention lag.** A retention tombstone is observed by the next fold that
 advances its watermark. A fold that does not advance does not observe it.
+(True of a fold with an empty refold request: see the retention lag
+correction below.)
 In production a fold advances at least once an hour, so decision 6's
 "first fold that observes the tombstone" can come up to an hour after the
 tombstone. The harness waits for the next ingest hour before its retention
@@ -884,3 +886,19 @@ measured 0.66 GB plus the 1.15 GB held, under the 2 GB band. The 25
 passes stay.
 
 Refs: #4376, #4347
+
+## Correction (2026-12-01, #4747): a fold given a refold request observes a tombstone
+
+<!-- amendment-applies: sections="Amendment (issue #3939, D3' results): Stage 2 figures as measured" pointer="retention lag correction" -->
+
+The "Retention lag" paragraph of the D3' results amendment says a fold that
+does not advance its watermark does not observe a retention tombstone. That
+is true only of a fold with an empty refold request, which every fold of
+those runs was. Since #4786 (ADR-0063's refold without advance amendment), a
+fold that does not advance and is handed a request naming the tombstoned
+hour runs the targeted re-fold pass, which collects retirements, so it
+observes the tombstone when a snapshot entry names that hour and the pass's
+cap of `frontier_reconcile_max_hours` reaches it. In production the
+scheduled fold's request holds only hours the superseded-input sweep held
+because HEAD names their superseded inputs, and `ravel-cli catalog fold`
+takes hours with `--refold-from-hour` (#4773).
