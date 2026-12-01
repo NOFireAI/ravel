@@ -80,7 +80,7 @@
 //! ([`crate::maintain::seed_memo_from_snapshots`],
 //! [`crate::maintain::persist_memo_snapshot`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -93,6 +93,7 @@ use ravel_fleet::query_workers::{
     QUERY_WORKERS_PREFIX, ReapPass, default_liveness_window_ns, reap_dead_query_workers,
 };
 use ravel_ingest::{Clock as _, SystemClock};
+use ravel_maintain::erasure_rewrite::ERASURE_REWRITE_DEADLINE_NS;
 use ravel_maintain::memo_snapshot::MemoReseedBudget;
 use ravel_maintain::scan::{
     MaintainMemo, MaintainReport, Zone, classify_zone, scan_and_maintain_with_memo,
@@ -275,6 +276,22 @@ pub struct MaintenanceSafetyMetrics {
     units_scan_failed: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// The in-progress cycle's failed-scan count.
     units_scan_failed_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published age of the oldest erasure request this process judged
+    /// still pending in its most recent completed cycle (issue #1375), paired
+    /// with `erasure_oldest_pending_age_ns_accum` as `retention_lag_ns` is
+    /// paired with its accumulator. Backs
+    /// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
+    erasure_oldest_pending_age_ns: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's oldest-pending-age accumulator: the MAXIMUM over
+    /// the `(tenant, signal)` pairs whose erasure pass ran this cycle.
+    erasure_oldest_pending_age_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The published count of erasure requests still pending past
+    /// [`ERASURE_REWRITE_DEADLINE_NS`] in the most recent completed cycle.
+    /// Backs `ravel_maintain_erasure_requests_past_deadline`.
+    erasure_requests_past_deadline: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's past-deadline accumulator: the SUM over the
+    /// `(tenant, signal)` pairs whose erasure pass ran this cycle.
+    erasure_requests_past_deadline_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// Claim acquisitions per signal since process start, from every unit's
     /// `MaintainReport::claims_acquired` and the erasure rewrite's claim
     /// (ADR-1029 decision 3, issue #1035, and its compaction-fence
@@ -801,6 +818,41 @@ impl MaintenanceSafetyMetrics {
         self.retention_lag_ns[signal_index(signal)].load(Ordering::Relaxed)
     }
 
+    /// The age, in nanoseconds, of the oldest erasure request of `signal` that
+    /// this process's most recent completed maintenance cycle left pending:
+    /// the clock read once after the completion step, less the request's
+    /// `created_unix_ns`, floored at 0. A request whose `.done` that pass wrote
+    /// or found present is not pending. `0` when no request was left pending,
+    /// and when every pending listing for the signal failed.
+    ///
+    /// The per-cycle MAXIMUM over the `(tenant, signal)` pairs whose erasure
+    /// pass this process ran (it runs on the owner of shard 0). Backs
+    /// `ravel_maintain_erasure_oldest_pending_request_age_seconds` (issue
+    /// #1375), rendered in seconds.
+    pub fn erasure_oldest_pending_age_ns(&self, signal: Signal) -> i64 {
+        self.erasure_oldest_pending_age_ns[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// Erasure requests of `signal` this process's most recent completed
+    /// maintenance cycle left pending with an age strictly greater than
+    /// [`ERASURE_REWRITE_DEADLINE_NS`], summed over the `(tenant, signal)`
+    /// pairs whose erasure pass it ran. Backs
+    /// `ravel_maintain_erasure_requests_past_deadline` (issue #1375).
+    pub fn erasure_requests_past_deadline(&self, signal: Signal) -> u64 {
+        self.erasure_requests_past_deadline[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// One `(tenant, signal)` erasure pass's pending figures, folded into the
+    /// current cycle: `oldest_age_ns` raises the age accumulator to the
+    /// maximum and `past_deadline` adds to the past-deadline count. Published
+    /// by [`publish_scan_cycle`](Self::publish_scan_cycle).
+    pub fn record_erasure_pending(&self, signal: Signal, oldest_age_ns: i64, past_deadline: u64) {
+        let index = signal_index(signal);
+        self.erasure_oldest_pending_age_ns_accum[index].fetch_max(oldest_age_ns, Ordering::Relaxed);
+        self.erasure_requests_past_deadline_accum[index]
+            .fetch_add(past_deadline, Ordering::Relaxed);
+    }
+
     /// Claim acquisitions for `signal` since process start, fresh or stolen
     /// (ADR-1029 decision 3). Backs `ravel_maintain_claims_acquired_total`.
     pub fn claims_acquired(&self, signal: Signal) -> u64 {
@@ -993,6 +1045,12 @@ impl MaintenanceSafetyMetrics {
         for accum in &self.units_scan_failed_accum {
             accum.store(0, Ordering::Relaxed);
         }
+        for accum in &self.erasure_oldest_pending_age_ns_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
+        for accum in &self.erasure_requests_past_deadline_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Publish the finished cycle's per-signal L0-pending totals, replacing the
@@ -1024,6 +1082,20 @@ impl MaintenanceSafetyMetrics {
             .units_scan_failed
             .iter()
             .zip(self.units_scan_failed_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .erasure_oldest_pending_age_ns
+            .iter()
+            .zip(self.erasure_oldest_pending_age_ns_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .erasure_requests_past_deadline
+            .iter()
+            .zip(self.erasure_requests_past_deadline_accum.iter())
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -4061,7 +4133,11 @@ async fn write_erasure_completion(
 /// inconsistent bucket where the two resolvers disagree (an L0 input live per
 /// the catalog resolver but invisible to the one-hop view) is not re-rewritten
 /// this tick; the completion gate here blocks its `.done` and the pending
-/// request alarms on `erasure_rewrite_deadline` rather than falsely completing.
+/// request alarms on `erasure_rewrite_deadline` rather than falsely completing:
+/// once older than [`ERASURE_REWRITE_DEADLINE_NS`] it is counted in
+/// `ravel_maintain_erasure_requests_past_deadline` and logged at WARN
+/// ([`record_erasure_deadline`]), and its age feeds
+/// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
 /// Blocking is the safe failure: a stuck-pending request retains its `.dreq`
 /// and query-time exclusion, where a false `.done` would resurrect the subject.
 ///
@@ -4137,6 +4213,9 @@ pub(crate) async fn run_erasure_pass(
                 "maintenance: erasure rewrite pass complete"
             );
 
+            // Request ids whose `.done` this tick wrote or found present; every
+            // other listed request is still pending for the deadline gauges.
+            let mut completed: HashSet<&str> = HashSet::new();
             if pass.deferred {
                 tracing::info!(
                     tenant = %tenant.to_hex(),
@@ -4251,14 +4330,18 @@ pub(crate) async fn run_erasure_pass(
                                 signal = ?signal,
                                 request_id = %entry.request.request_id,
                                 "maintenance: erasure request complete; .done written"
-                            )
+                            );
+                            completed.insert(entry.request.request_id.as_str());
                         }
-                        Ok(false) => tracing::debug!(
-                            tenant = %tenant.to_hex(),
-                            signal = ?signal,
-                            request_id = %entry.request.request_id,
-                            "maintenance: erasure .done already present; left untouched"
-                        ),
+                        Ok(false) => {
+                            tracing::debug!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                "maintenance: erasure .done already present; left untouched"
+                            );
+                            completed.insert(entry.request.request_id.as_str());
+                        }
                         Err(err) => tracing::warn!(
                             tenant = %tenant.to_hex(),
                             signal = ?signal,
@@ -4270,6 +4353,7 @@ pub(crate) async fn run_erasure_pass(
                     }
                 }
             }
+            record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(
@@ -4309,6 +4393,44 @@ pub(crate) async fn run_erasure_pass(
             0
         }
     }
+}
+
+/// The erasure deadline figures of one `(tenant, signal)` pass (issue #1375):
+/// every request in `pending` whose id is not in `completed` is still pending,
+/// aged from its own `created_unix_ns` to `now_ns` (floored at 0). Records the
+/// oldest age and the count older than [`ERASURE_REWRITE_DEADLINE_NS`] into
+/// the current cycle, and logs one WARN line per request past the deadline.
+/// The line names the tenant, signal, request id and age only: the request's
+/// predicate holds the subject and is never logged.
+fn record_erasure_deadline(
+    now_ns: i64,
+    tenant: &TenantHash,
+    signal: Signal,
+    pending: &[PendingErasureRequest],
+    completed: &HashSet<&str>,
+    safety: &MaintenanceSafetyMetrics,
+) {
+    let mut oldest_age_ns = 0i64;
+    let mut past_deadline = 0u64;
+    for entry in pending {
+        if completed.contains(entry.request.request_id.as_str()) {
+            continue;
+        }
+        let age_ns = now_ns.saturating_sub(entry.request.created_unix_ns).max(0);
+        oldest_age_ns = oldest_age_ns.max(age_ns);
+        if age_ns > ERASURE_REWRITE_DEADLINE_NS {
+            past_deadline += 1;
+            tracing::warn!(
+                tenant = %tenant.to_hex(),
+                signal = ?signal,
+                request_id = %entry.request.request_id,
+                age_seconds = age_ns / 1_000_000_000,
+                "maintenance: erasure request pending past its 72h erasure_rewrite_deadline; \
+                 see the troubleshooting guide, Erasure request past its deadline"
+            );
+        }
+    }
+    safety.record_erasure_pending(signal, oldest_age_ns, past_deadline);
 }
 
 /// The evidence for CompletionImpliesNoPreRewriteExposure (ADR-4326
