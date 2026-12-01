@@ -1514,7 +1514,7 @@ fn compactor_config_from_gc(
 /// pending erasure request ([`run_tick_with_refold`]). `None` when this
 /// process runs no scheduled fold to take them
 /// ([`crate::fold::refold_queue_for_maintain`]); the tick then sends nothing,
-/// and the erasure pass logs the hours it would have sent.
+/// and logs the erasure pass's hours it would have sent.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     store: Arc<dyn ObjectStoreBackend>,
@@ -4352,10 +4352,10 @@ async fn write_erasure_completion(
 /// [`ravel_maintain::erasure_rewrite::erasure_seal_wait_bound_ns`].
 ///
 /// **The refold the pass asks for (ADR-4747 decision (a) rule 1).** A request
-/// the HEAD check blocks completes only once a fold re-lists the blocked hours and
-/// publishes a HEAD that names none of the superseded inputs. The pass does
-/// not send them itself: it returns them in [`ErasurePassOutcome::refold_hours`],
-/// the union of every judged bucket's
+/// the HEAD check blocks completes only once a fold re-lists the blocked
+/// hours and publishes a HEAD that names none of the superseded inputs. The
+/// pass does not send them itself: it returns them in
+/// [`ErasurePassOutcome::refold_hours`], the union of every judged bucket's
 /// [`BucketErasureCompletion::refold_hours`], taken after the last judge, so
 /// the first sights the pass took precede the refold it asks for. A deferred
 /// pass returns the hours of the buckets it judged too. The hours of the

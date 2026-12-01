@@ -3352,8 +3352,9 @@ HEAD. Only a process that runs the scheduled fold feeds the queue: in
 `--mode all` no maintain loop runs, and a maintain process whose scheduled
 fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
 queue, so neither queues anything and every fold request in `--mode all` is
-empty. There the erasure pass logs the hours it would have sent in one WARN
-line per pair per pass whose message contains `no refold route`.
+empty. There the maintain tick logs the hours the erasure pass would have
+sent in one WARN line per pair per pass whose message contains `no refold
+route`.
 
 ## Commit sequence (strict mode)
 
