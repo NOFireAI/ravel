@@ -1981,8 +1981,10 @@ Contradictions item 2 are out of date. The gauges
 each request past the deadline (`record_erasure_deadline`, `maintain.rs`
 near 4421 to 4430) and the alert `RavelMaintainErasureRequestPastDeadline`
 (`deploy/prometheus/ravel.rules.yaml` near 537) raise it. The deadline
-stays the fixed 72 h of `ERASURE_REWRITE_DEADLINE_NS`, with no flag. That
-constant's doc comment (`erasure_rewrite.rs` near 3152 to 3157) still says
+stays the fixed 72 h of `ERASURE_REWRITE_DEADLINE_NS`, with no flag, and
+a test is no longer its only use: `record_erasure_deadline` compares each
+pending request's age with it (`maintain.rs` near 4421). That constant's
+doc comment (`erasure_rewrite.rs` near 3152 to 3157) still says
 "no knob or metric implements it yet"; reported here, not fixed.
 
 **A fold that does not advance the watermark (Three facts, decision (a),
