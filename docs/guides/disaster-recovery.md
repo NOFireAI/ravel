@@ -138,9 +138,10 @@ column:
   narrowing, the bound is open-ended until you re-apply the template. The
   sweep is refused at its first catalog delete on every pass.
 
-The four-step mechanism, the exact bound, the IAM ceiling and the
-HEAD-scoping advice are in the object store contract's "Required bucket
-configuration" section, "A lock on the catalog family".
+The four-step mechanism, the exact bound, the IAM ceiling, and the range
+bounds HEAD holds with the rule for a lock scoped to HEAD are in the object
+store contract's "Required bucket configuration" section, "A lock on the
+catalog family".
 
 For the stamp's sum and zero count, a deployment with erasure obligations
 that keeps compliance retention on commit records or on the catalog keyspace
@@ -151,14 +152,21 @@ longer than its erasure deadline has two options:
   Kubernetes operator sets the flag with `spec.noDeclaredStatAggregates:
   true` ([Kubernetes guide](kubernetes.md#withholding-stamp-sums)).
 - First shorten that retention to inside the deadline, and scope the catalog
-  lock to `catalog/<signal>/HEAD`.
+  lock to `catalog/<signal>/HEAD`, with its retention inside the deadline as
+  well.
 
 The flag alone is not enough under a lock on the whole catalog keyspace
 (`t/*/catalog/*/*`) for a folded tenant with a typed attribute column. The
 flag does not change the column-statistics objects a fold writes. Their min,
 max, `I64` sum and per-value counts stay in place, and the lock keeps a
 replaced one past the deadline. Only a catalog lock scoped to
-`catalog/<signal>/HEAD` keeps those objects out of the lock.
+`catalog/<signal>/HEAD` keeps those objects out of the lock. HEAD itself
+holds key-index range bounds, which are index keys of values in the
+tenant's data, and a lock keeps them on every locked HEAD version at least
+until its retain-until, so keep that
+retain-until inside the erasure deadline too. See [The catalog HEAD holds
+indexed
+keys](operations/deployment.md#the-catalog-head-holds-indexed-keys).
 
 A sum or a zero count written to a locked record stays until its
 retain-until. The flag does not withhold the min and max. See
@@ -941,7 +949,7 @@ produce the `--check` result, which is not a rehearsal record.
 
 | Level | Controls | Erasure-bound consequence | RPO/RTO |
 |---|---|---|---|
-| **Every level** | Object Lock enabled on the bucket and versioning ON; at levels 0 and 1, no bucket default retention and an operator-run mechanism applying per-object retention in compliance mode to `sys/`, provisioning records, commit records and the catalog keyspace `t/*/catalog/*/*` (level 2 replaces the mechanism with its bucket default retention); `--require-bucket-protection` gates startup on the bucket half (Object Lock, versioning and the lifecycle rules), and the mechanism or the default retention is verified out of band | None for `sys/` and the provisioning records (no erasable subject value, and no sweep deletes them). For the commit records, `max(bound + E_v, R)` where `R` is the locked version's retain-until: the sweep's delete succeeds as a delete marker, and the locked version is removed once `R` and noncurrent-version expiry have both passed. For the catalog keyspace, the unreferenced-catalog sweep does delete its snapshot and index objects, and for any tenant with a typed string or bytes attribute column a stale per-part column-statistics object stores an erased value verbatim, and for any tenant with a typed `I64` or `BOOL` attribute column it holds the column's exact min and max and, for an `I64` column, its exact sum, and can hold per-value counts, from which an erased value can be read or recovered; for any tenant with a declared `I64` or `BOOL` column a replaced snapshot part holds stamps (min, max and by default the zero count, and for an `I64` column the sum; a sum can give back an erased value and a zero count can tell whether it was 0 or `false`), as a locked logs commit record does. The catalog-keyspace bound is not `max(bound + E_v, R)`: the object stays referenced until the fold reconciles that hour or HEAD is rebuilt, and the sweep deletes it only once it is also older than `protection_horizon`, so it is `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the stale object's `last_modified`, `S` is one sweep interval (default 5 min), and `R` is the locked version's retain-until. The maintenance IAM policy Ravel ships permits that delete (its catalog deny is scoped to `catalog/<signal>/HEAD`); a copy of that template predating the narrowing denies it outright and leaves the bound open-ended until it is re-applied. Scope the mechanism to `catalog/<signal>/HEAD` alone to drop the retention half of it | Not a recovery control |
+| **Every level** | Object Lock enabled on the bucket and versioning ON; at levels 0 and 1, no bucket default retention and an operator-run mechanism applying per-object retention in compliance mode to `sys/`, provisioning records, commit records and the catalog keyspace `t/*/catalog/*/*` (level 2 replaces the mechanism with its bucket default retention); `--require-bucket-protection` gates startup on the bucket half (Object Lock, versioning and the lifecycle rules), and the mechanism or the default retention is verified out of band | None for `sys/` and the provisioning records (no erasable subject value, and no sweep deletes them). For the commit records, `max(bound + E_v, R)` where `R` is the locked version's retain-until: the sweep's delete succeeds as a delete marker, and the locked version is removed once `R` and noncurrent-version expiry have both passed. For the catalog keyspace, the unreferenced-catalog sweep does delete its snapshot and index objects, and for any tenant with a typed string or bytes attribute column a stale per-part column-statistics object stores an erased value verbatim, and for any tenant with a typed `I64` or `BOOL` attribute column it holds the column's exact min and max and, for an `I64` column, its exact sum, and can hold per-value counts, from which an erased value can be read or recovered; for any tenant with a declared `I64` or `BOOL` column a replaced snapshot part holds stamps (min, max and by default the zero count, and for an `I64` column the sum; a sum can give back an erased value and a zero count can tell whether it was 0 or `false`), as a locked logs commit record does. The catalog-keyspace bound is not `max(bound + E_v, R)`: the object stays referenced until the fold reconciles that hour or HEAD is rebuilt, and the sweep deletes it only once it is also older than `protection_horizon`, so it is `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the stale object's `last_modified`, `S` is one sweep interval (default 5 min), and `R` is the locked version's retain-until. The maintenance IAM policy Ravel ships permits that delete (its catalog deny is scoped to `catalog/<signal>/HEAD`); a copy of that template predating the narrowing denies it outright and leaves the bound open-ended until it is re-applied. Scoping the mechanism to `catalog/<signal>/HEAD` alone keeps the snapshot and index objects out of it, but HEAD holds key-index range bounds, which are index keys of values, so keep the retain-until on HEAD inside the erasure deadline as well ([The catalog HEAD holds indexed keys](operations/deployment.md#the-catalog-head-holds-indexed-keys)) | Not a recovery control |
 | **level 0** (default) | Versioning + `NoncurrentDays = E_v` + expired-delete-marker cleanup; no replica | Primary `+E_v` | None; bucket loss is total loss |
 | **level 1** (recommended) | Level 0 plus a replica: different region/account/KMS key, replication v2 with `DeleteMarkerReplication`, RTC recommended; the replica versioned with `NoncurrentDays = E_v_r` and expired-delete-marker cleanup | Primary `+E_v`; replica residue is replication lag + `E_v_r` (requires `DeleteMarkerReplication`) | Defined here; **unmeasured**. A harness rehearsal record publishes a restore-completeness RPO, not this replication-lag RPO, so the field stays unmeasured until a rehearsal with bucket replication and a live writer measures it. RTC gives RPO a 15-minute ceiling; without RTC, unbounded |
 | **level 2** (optional) | level 1 plus a bucket default retention `D`, which S3 applies to every object including the data objects | `max(bound + E_v, D)`; query-time exclusion still immediate | As level 1 |
