@@ -2,9 +2,10 @@
 //! whole-object min/max and null count of each stamp-eligible declared column
 //! (I64 and BOOL only, decision 2) as records land in a tenant's flush buffer,
 //! then stamps them onto that flush's `CommitRecord` beside `sample_count`.
-//! ADR-4628 adds the exact sum (I64 only, in `i128`) and the zero count (I64
-//! and BOOL) to the same running figures, over the same merged view, unless
-//! `IngestConfig::emit_declared_stat_aggregates` opts out.
+//! ADR-4628 adds the exact sum and the zero count of an I64 column (the sum in
+//! `i128`) to the same running figures, over the same merged view, unless
+//! `IngestConfig::emit_declared_stat_aggregates` opts out. A BOOL stamp
+//! carries neither (ADR-4628, BOOL zero count amendment).
 //!
 //! The extrema are captured in-stream, O(1) per record per attribute, never by
 //! a second pass over the buffered records at flush time: each buffered write
@@ -87,8 +88,9 @@ enum Winner {
 }
 
 /// A stamp-eligible value kind as the accumulator folds it: its zero, and the
-/// sum it carries (ADR-4628 decision 2). Only I64 carries a sum, so BOOL's
-/// `Sum` is `()` and its path does no sum arithmetic at all.
+/// aggregates its stamp carries (ADR-4628 decision 2). Only I64 carries a sum
+/// and a zero count (ADR-4628, BOOL zero count amendment), so BOOL's `Sum` is
+/// `()`, its path does no sum arithmetic, and it attaches neither figure.
 trait Figure: Ord + Copy {
     type Sum: Copy + Default + std::fmt::Debug;
 
@@ -105,6 +107,13 @@ trait Figure: Ord + Copy {
     fn attach_sum(
         stat: DeclaredColumnStat,
         sum: Self::Sum,
+    ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError>;
+
+    /// Attach the zero count `zeros` to `stat`; a no-op for a kind that
+    /// carries none.
+    fn attach_zero_count(
+        stat: DeclaredColumnStat,
+        zeros: u64,
     ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError>;
 }
 
@@ -135,6 +144,13 @@ impl Figure for i64 {
     ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError> {
         stat.with_sum(sum)
     }
+
+    fn attach_zero_count(
+        stat: DeclaredColumnStat,
+        zeros: u64,
+    ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError> {
+        stat.with_zero_count(zeros)
+    }
 }
 
 impl Figure for bool {
@@ -158,10 +174,18 @@ impl Figure for bool {
     ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError> {
         Ok(stat)
     }
+
+    fn attach_zero_count(
+        stat: DeclaredColumnStat,
+        _: u64,
+    ) -> Result<DeclaredColumnStat, ravel_types::declared_stats::DeclaredStatError> {
+        Ok(stat)
+    }
 }
 
 /// Running min/max, non-null row count, zero count and (I64 only) sum for one
-/// `(column, kind)` over the non-null values seen so far. `min <= max` holds by
+/// `(column, kind)` over the non-null values seen so far. A BOOL run counts its
+/// zeros too, but only an I64 stamp carries them ([`Figure::attach_zero_count`]). `min <= max` holds by
 /// construction (both start at the first value and only widen), so a stamp
 /// built from it never trips the reader's `min <= max` clause.
 #[derive(Clone, Copy, Debug)]
@@ -805,11 +829,12 @@ impl DeclaredStatAccum {
     /// agreeing with the null count, so the flush's own reader drops none of
     /// them.
     ///
-    /// With `emit_aggregates` (ADR-4628 decision 2), every stamp also carries
-    /// its zero count and, for I64, its sum; a column with no non-null row
-    /// carries sum 0 and zero count 0. Without it (the producer opt-out of
-    /// decision 8) every stamp carries neither, and min, max and null count are
-    /// unchanged.
+    /// With `emit_aggregates` (ADR-4628 decision 2), every I64 stamp also
+    /// carries its sum and zero count; an I64 column with no non-null row
+    /// carries sum 0 and zero count 0. A BOOL stamp carries neither (ADR-4628,
+    /// BOOL zero count amendment). Without `emit_aggregates` (the producer
+    /// opt-out of decision 8) no stamp carries either, and min, max and null
+    /// count are unchanged.
     pub(crate) fn build_stamps(
         &self,
         declared: &[(String, u32)],
@@ -903,7 +928,8 @@ impl DeclaredStatAccum {
 /// count exceeds `sample_count` (impossible under [`DeclaredStatAccum`]'s
 /// per-record dedup, but a `None` rather than a stamp its own reader would drop
 /// keeps decision 3's invariant true even if that ever changes) or the typed
-/// form refuses the triple, the sum or the zero count.
+/// form refuses the triple, the sum or the zero count. Only a kind whose
+/// [`Figure`] attaches them gets a sum or a zero count.
 fn build_one<T: Figure>(
     name: &str,
     ty: DeclaredStatType,
@@ -928,7 +954,7 @@ fn build_one<T: Figure>(
     }
     let (zeros, sum) = observed.map_or((0, T::Sum::default()), |run| (run.zeros, run.sum));
     let stat = T::attach_sum(stat, sum).ok()?;
-    stat.with_zero_count(zeros).ok()
+    T::attach_zero_count(stat, zeros).ok()
 }
 
 #[cfg(test)]
@@ -1437,16 +1463,14 @@ mod tests {
             assert_eq!(b.max(), Some(DeclaredStatValue::Bool(true)), "{what}");
             assert_eq!(b.null_count(), 1, "{what}: row 9's I64 reads NULL");
             assert_eq!(b.sum(), None, "{what}: BOOL carries no sum");
-            assert_eq!(
-                b.zero_count(),
-                Some(7),
-                "{what}: seven fallback falses, row 6's true and row 9's NULL excluded"
-            );
+            // ADR-4628, BOOL zero count amendment: b has seven false rows, and
+            // its stamp states none of them.
+            assert_eq!(b.zero_count(), None, "{what}: BOOL carries no zero count");
 
             let c = stat(&stamps, "c").expect("c stamped");
             assert_eq!(c.null_count(), 6, "{what}");
             assert_eq!(c.sum(), None, "{what}");
-            assert_eq!(c.zero_count(), Some(2), "{what}: c zero count");
+            assert_eq!(c.zero_count(), None, "{what}: c carries no zero count");
 
             let u = stat(&stamps, "u").expect("u stamped");
             assert_eq!(u.min(), Some(DeclaredStatValue::I64(-4)), "{what}");
@@ -1454,6 +1478,32 @@ mod tests {
             assert_eq!(u.null_count(), 6, "{what}");
             assert_eq!(u.sum(), Some(6), "{what}: u sum");
             assert_eq!(u.zero_count(), Some(1), "{what}: u zero count");
+
+            // Emission changes a BOOL stamp not at all and an I64 stamp by
+            // exactly its sum and zero count.
+            let withheld = acc.build_stamps(&mixed_declared(), 9, false);
+            assert_eq!(withheld.len(), 4, "{what}: opt-out stamps every column");
+            for name in ["b", "c"] {
+                assert_eq!(
+                    stat(&stamps, name),
+                    stat(&withheld, name),
+                    "{what}: {name} equals its opt-out twin"
+                );
+            }
+            for (name, sum, zeros) in [("k", 3 * i128::from(i64::MAX) + 9, 1), ("u", 6, 1)] {
+                let twin = stat(&withheld, name)
+                    .cloned()
+                    .expect("opt-out twin stamped")
+                    .with_sum(sum)
+                    .expect("sum")
+                    .with_zero_count(zeros)
+                    .expect("zero count");
+                assert_eq!(
+                    stat(&stamps, name),
+                    Some(&twin),
+                    "{what}: {name} is its opt-out twin plus sum and zero count"
+                );
+            }
         }
         assert_eq!(
             row.build_stamps(&mixed_declared(), 9, true),
@@ -1488,7 +1538,8 @@ mod tests {
     }
 
     /// Decision 2: an I64 column with no non-null row states sum 0 and zero
-    /// count 0, not an absent sum, and a BOOL one states zero count 0.
+    /// count 0, not an absent sum. A BOOL one states neither (ADR-4628, BOOL
+    /// zero count amendment) and keeps its all-NULL null count.
     #[test]
     fn all_null_columns_stamp_a_zero_sum_and_zero_count() {
         let mut acc = DeclaredStatAccum::default();
@@ -1503,8 +1554,11 @@ mod tests {
         assert_eq!(s.sum(), Some(0), "all-null I64 sum");
         assert_eq!(s.zero_count(), Some(0), "all-null I64 zero count");
         let f = stat(&stamps, "flag").expect("all-null BOOL stamped");
+        assert_eq!(f.min(), None);
+        assert_eq!(f.max(), None);
+        assert_eq!(f.null_count(), 2, "all-null BOOL null count");
         assert_eq!(f.sum(), None);
-        assert_eq!(f.zero_count(), Some(0), "all-null BOOL zero count");
+        assert_eq!(f.zero_count(), None, "all-null BOOL zero count");
     }
 
     /// Issue #1182, consumer 3: this fold must resolve a record that carries one
