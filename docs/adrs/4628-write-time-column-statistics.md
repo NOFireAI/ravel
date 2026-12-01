@@ -299,7 +299,7 @@ another type is null.
   (gap 2, measured 2026-11-23, #3231 comment 7105787527), so field 7 is
   what makes Q3 answerable at all.
 - **Zero count.** For an I64 or BOOL column, the count of non-null rows
-  whose value is 0 or false. This is the one value-to-count entry
+  whose value is 0 or false (see the BOOL zero count amendment below). This is the one value-to-count entry
   ClickHouse's default-value count corresponds to. No dictionary is
   written; see "Rejected alternatives" and question 1.
 - **Non-null count.** Not stored. It stays `sample_count - null_count`, as
@@ -336,7 +336,8 @@ decode, a rewrite part), and an ineligible type.
 ### 3. Producers
 
 - **Flush and bulk load** (`ravel-ingest`). `Running` gains an `i128` sum
-  and a zero count beside `min`, `max` and `non_null`. The row path adds one
+  and a zero count beside `min`, `max` and `non_null`
+  (see the BOOL zero count amendment below). The row path adds one
   add and one compare per observed value. The columnar path adds them to
   the loop that already walks every cell for min and max. `fold_fallbacks`
   adds `value * count` and, for a zero value, `count`, per stream. The
@@ -1146,3 +1147,138 @@ protects the answer is the producers' correctness and the decode-time
 clauses of ADR-0873 and decision 2. No reader compares a stamp with the
 rows of its object. No `SUM` or `AVG` answer changes on an existing store:
 no producer writes fields 6 to 8 before tasks T3 and T4.
+
+## Amendment (2026-12-01): no producer writes a BOOL zero count
+
+<!-- amendment-applies: sections="2. What is stored, and when absence means scan|3. Producers" pointer="BOOL zero count amendment" -->
+<!-- amendment-supersedes: phrase="For an I64 or BOOL column, the count of non-null rows" pointer="BOOL zero count amendment" -->
+
+Issue #4729 asked whether a BOOL column should keep its zero count (field
+8). The delegated review on #4747 (comment 7297723050, question 1) settled
+it: stop writing it, as an amendment of its own, split into an ingest task
+and a compactor task. This amendment records that decision. It changes no
+format.
+
+**Decision.** No producer writes field 8 on the stamp of a BOOL column. An
+I64 column keeps its sum and zero count exactly as decision 2 states them,
+and the opt-out of decision 8 is unchanged. Decision 2's zero count now
+reads "for an I64 column" where it says "for an I64 or BOOL column", and
+decision 3's flush and bulk-load producer accumulates the figure for both
+kinds but attaches it to an I64 stamp only. A BOOL stamp keeps its min,
+max and null count, and carries neither a sum nor a zero count.
+
+**Who stops, and when.**
+
+- The logs flush and `ravel-cli load` stop with this change.
+  `build_one` in `crates/ravel-ingest/src/log_declared_stats.rs` attaches
+  the zero count through `Figure::attach_zero_count`, which the I64 figure
+  implements and the BOOL figure leaves a no-op. Both write paths, the row
+  path and the columnar path `ravel-cli load` drives through
+  `write_columnar`, fill one accumulator and reach `build_one` through the
+  one `build_stamps` call of the logs flush.
+- Logs compaction, migrate and the force-2 re-encode stop in a second
+  task, in `crates/ravel-maintain`. Until it lands they still write a BOOL
+  zero count on every part they build, through the compactor's
+  accumulator (decision 3).
+
+**Evidence, re-verified against the code on this date.**
+
+- A BOOL stamp with no zero count is already a valid written state. Every
+  stamp written before 0.37.0 has none, and so has every stamp written
+  under the opt-out (`opt_out_flush_writes_no_sum_or_zero_count` in
+  `crates/ravel-ingest/tests/declared_column_stamps.rs`). Decode checks a
+  zero count only when one is present (`aggregate_defect`,
+  `crates/ravel-commit/src/declared_stats.rs`).
+- The fold's coverage figure counts carriers that hold a stamp, not the
+  fields a stamp carries (`StampCoverage` in
+  `crates/ravel-catalog/src/declared_stats.rs`), so it does not move.
+- "Absent means scan" is decision 2: an entry with no zero count cannot
+  answer a count against the zero, and no reader treats it as zero.
+  `stamp_equal_count` (`crates/ravel-sql/src/logs_scan/mod.rs`) answers
+  from the zero count only when one is present, and otherwise falls to its
+  min and max cases.
+- The BOOL arm of `stamp_equal_count` is reached through `stamp_figure`
+  for a not-equal request, from two callers. The rewrite's reader
+  `declared_not_equal_count` gets the request only from a physical
+  not-equal of a column and a literal (`not_equal_literal` in
+  `crates/ravel-sql/src/metadata_agg.rs`), and the planner turns
+  `f <> false` and `f <> true` into the filters `f` and `NOT f` first
+  (`bool_not_equal_shapes_match_the_scan` in
+  `crates/ravel-sql/tests/logs_stamp_guards.rs`), so no answer is read
+  from it. The second caller is the pre-plan check
+  `stamps_answer_every_figure` in `crates/ravel-sql/src/executor.rs`, fed
+  by the analyzed logical plan's not-equal (`StampFigure::NotEqual`). It
+  decides only whether the `.cstat` load is skipped, so on a segment whose
+  BOOL stamp has no zero count and whose min and max do not settle the
+  count, a BOOL not-equal statement can pay a `.cstat` load it skipped
+  before, and still scans. That route was found by reading the code, not
+  by a test. No other SQL statement shape that reaches the BOOL arm was
+  found, but none was ruled out either: a bound parameter (`f <> $1`) was
+  not checked.
+- ES|QL has no stamp reader: `crates/ravel-esql/Cargo.toml` depends on no
+  Ravel crate but `ravel-promql`.
+- The ClickBench entry tenant declares no BOOL column (decision 7, "Bytes
+  per object"), so no measured figure of this ADR rests on field 8 of a
+  BOOL column.
+
+The ingest change is pinned in `crates/ravel-ingest`: the unit tests
+`row_and_columnar_paths_stamp_the_same_sum_and_zero_count` and
+`all_null_columns_stamp_a_zero_sum_and_zero_count`, and the flush test
+`flush_stamps_sum_and_zero_count_on_both_write_paths` on both write paths,
+assert a BOOL stamp with no zero count beside I64 stamps that keep theirs,
+and a BOOL stamp equal field for field to the opt-out run's.
+`bool_zero_count_written_by_0_37_still_decodes_and_carries` rewrites a real
+flush's commit record with the BOOL zero count 0.37.0 wrote and shows the
+reader keeps it and the unfolded snapshot carries it onto the segment.
+
+**Limits. The change is not retroactive.**
+
+- A commit record written by 0.37.0 keeps its BOOL zero count. A record
+  under Object Lock keeps it until its retain-until.
+- A `.csnap` entry keeps the zero count it was folded with until its part
+  is re-encoded.
+- A folded hour's `.cstat` still states the count of false rows through the
+  BOOL column's value dictionary, where the dictionary is kept.
+- Until the compactor task lands, compaction, migrate and force-2 parts
+  still carry it.
+
+So this narrows commit records, and after the compactor task compaction
+parts and new `.csnap` entries; it does not narrow `.cstat`.
+
+**What stays.** The BOOL arm of `stamp_equal_count`, the decode clauses of
+decision 2 for a BOOL zero count, and the carriage of field 8 through the
+fold onto `SnapshotEntry` and `SegmentRef` stay unchanged. They serve the
+records 0.37.0 wrote and the parts the compactor writes until its task
+lands.
+
+**Format rule.** No field is added and none is renumbered: field 8 stays
+`optional uint64 zero_count = 8` in `proto/ravel/commit.proto` and
+`proto/ravel/catalog.proto`, and a producer leaves it unset. The rule that
+applies is the CLAUDE.md bullet for any other proto record; for a
+`.csnap` entry the versioned-binary-layout bullet points to it. Its two
+conditions:
+
+- An older reader that meets a BOOL stamp with no field 8. A reader
+  before 0.37.0 ignores field 8 on every stamp. The 0.37.0 release notes
+  state that no statement in that release reads the BOOL zero count. A
+  reader that does read it, this build's included, reads the absence as
+  it reads an opt-out stamp: that stamp gives no zero-case answer, and the
+  segment falls to the min and max cases, the `.cstat` entry, or the
+  scan, each of which is exact. Query answers, durability, retention and
+  fencing do not change; the cost of a BOOL not-equal statement can, as
+  the evidence above says.
+- An older writer, here a 0.37.0 compactor, or this build's compactor
+  before its task lands, that writes field 8 back on the parts it outputs
+  during a rolling upgrade. The count it writes is computed from the part's
+  own rows and passes decode, so a reader that uses it answers what the
+  scan answers. Query answers, durability, retention and fencing do not
+  change.
+
+So no version moves: the commit record stays at `format_version` 1 and the
+`.csnap` part at version 1, and no row of the docs/compatibility.md
+inventory changes.
+
+**Erasure.** ADR-0064's declared-column stamp amendment names the zero
+count "I64 and BOOL" and says the flush writes it. After this change the
+flush and the loader write it for I64 only. That passage is left for a
+later ADR-0064 amendment to point here; this amendment does not edit it.
