@@ -1067,6 +1067,116 @@ Each was re-read at the place cited. None is fixed by this ADR.
 
 ## Format rule answers
 
+This draft changes no format. The answers below are for each placement
+option of decision (a), the chosen one first, against CLAUDE.md
+"Invariants" and `.claude/skills/format-change/SKILL.md`. The tier is
+pre-v1.0 work under ADR-4233's two-version window from the baseline
+release v0.34.0 on (`docs/compatibility.md` near 20 to 23).
+
+**A1, chosen: `.rday` and `.rroot` under `idx/`, named through
+`SnapshotHead` field 14.**
+
+- Bullets that apply. (1) "A change to a versioned binary layout bumps that
+  layout's version: ... the envelopes of the catalog's binary objects": a
+  new catalog object kind is a new layout, so each of `.rday` and `.rroot`
+  gets its own envelope with a magic and a version, starting at 1, and
+  every later change bumps it. (2) "A catalog HEAD change raises the HEAD
+  version for a HEAD that carries the new field (ADR-4233, H2)": field 14
+  is new, so `head_format_version_for` (`head.rs` near 25 to 31) returns 3
+  exactly when field 14 is present, whatever the part refs carry, and
+  otherwise what it returns today (2 with a retired hour, else 1);
+  `HEAD_FORMAT_VERSIONS` becomes `[1, 2, 3]`. A version-3 reader knows
+  retired hours too, so version 3 implies version 2's semantics. Field 14
+  is free: 1 to 10 are used, 11 and 13 reserved, 12 claimed by ADR-0913
+  (`proto/ravel/catalog.proto` near 112 to 147). (3) "The object key layout
+  gets a new prefix": not triggered; the objects take new suffixes under
+  the existing `idx/` prefix, the shape ADR-0849 decision 1 and ADR-0913
+  section 2a used, and `docs/catalog-and-mvcc.md`'s key layout (near 27 to
+  31) gains two rows. (4) The new proto messages (`SnapshotRollupRef`, the
+  manifest's day entry, the part header) are new records, so no field
+  number is reused or renumbered.
+- The two-condition test, for the record, on field 14 if it were an
+  ordinary record field: an older reader that ignores it reads raw, so
+  answers are unchanged; an older fold that rewrites HEAD without it
+  unnames every rollup, which the sweep then deletes, and answers are
+  still unchanged (raw). Both conditions hold, but the HEAD bullet governs
+  HEAD regardless, and the version raise is what stops an older fold from
+  silently unnaming rollups or an older completion check from writing
+  `.done` without reading the manifest: an older build refuses a version-3
+  HEAD (`validate_head`, `head.rs` near 56 to 60).
+- Dual-reader question. The release that introduces the tier reads HEAD
+  {1, 2, 3} and `.rday`/`.rroot` {1}, and its writers emit HEAD by content
+  at or below the active `catalog-head` version, which is a
+  content-versioned ceiling (`docs/compatibility.md` near 113 to 135): the
+  fold names a rollup only when `catalog-head` is active at 3, and
+  otherwise builds nothing. Whether `.rday` and `.rroot` become new
+  `sys/compat` families beside `csnap`, `npost`, `cstat` and `kidx`, and
+  whether a build that does not know a family name tolerates it in
+  `sys/compat`, was not read; task R2 answers both before any writer.
+  Every new exported version constant gets a row in
+  `docs/compatibility.md`'s inventory in the same change.
+- Readers before writers, in this order: (i) every HEAD reader (query
+  nodes, maintenance, `ravel-cli`) accepts version 3 and decodes both
+  objects; the catalog sweep protects manifest-named parts and fails
+  closed on an unreadable manifest; the erasure completion check reads the
+  manifest (tasks R2, R3); (ii) an operator activates `catalog-head` at 3;
+  (iii) the fold builds and names rollups (task R4). An older sweeper meeting
+  a version-3 HEAD fails closed, as for any HEAD it cannot decode (`sweep.rs`
+  near 4200 to 4202), so it never deletes a named part.
+- Migration class B, derived catalog objects. The class B rule "the release
+  that drops a catalog version rebuilds parts below its window from commit
+  records on its first fold" does not fit as written: a rollup is rebuilt
+  from data objects, not commit records. A release that drops a `.rday`
+  version treats those objects as absent (raw), and the fold rebuilds the
+  days in the new version, at the first-build cost of decision (g).
+- Checksums: every section of `.rday` and `.rroot` that a reader
+  interprets is under a checksum it verifies on its access path, including
+  the row index and each ranged read (format-change step 4).
+
+**A2: a rollup bound to one part, referenced from `SnapshotPartRef`.** The
+same HEAD bullet: field 10 is free (`retired_hours` is 9, near 177 to
+185), and a HEAD carrying it is version 3 by `head_format_version_for`.
+The object needs its own envelope and version as in A1. Class B.
+
+**A3: data-side objects under a new key prefix.** "The object key layout
+gets a new prefix": for example `t/<tenant>/m/r/<day>/`, with a new row in
+`docs/catalog-and-mvcc.md`. "A change to a versioned binary layout bumps
+that layout's version": a new layout with its own trailer version, which
+as a data object is a class A family under ADR-4233 and so would need the
+certification regime (`docs/compatibility.md` near 116). Any record that
+publishes the objects is class C, and if it is a new proto message it adds
+no field to an existing one.
+
+**A4: a record reusing `CompactionRecord`.** "Any other proto record may
+add a field ... only when both" conditions hold. An older reader that
+ignores a new flag field (number 12 is the next free one; the last is
+`superseded_record_key = 11`, `proto/ravel/commit.proto` near 151) would
+read the rollup record as an L1 compaction record, exclude its inputs and
+serve its objects as data, which changes query answers. So the record
+must stamp a higher version exactly when it carries the field, the
+`ProvisioningRecord` format_version 4 pattern, and that version is 3,
+because 2 already means `superseded_record_key` is set (near 132 and 145
+to 151; ADR-3694 Context, near 133 to 139). `compaction-record` is a
+content-versioned ceiling (`docs/compatibility.md` near 77 and 130 to
+133), so version 3 is written only once activated. Class C for the record,
+class A for its objects.
+
+**A tenant opt-in field (owner question 3, not recommended).** Tenant
+config is a CAS-mutable record outside `sys/compat` (`docs/compatibility.md`
+near 87). An older reader ignoring the field builds nothing, so the tier
+reads raw; an older writer rewriting the config without it stops building,
+and existing rollups decay by coverage to raw. Query answers, durability,
+retention and fencing are unchanged, so it would be an additive field with
+no bump. The recommendation is a process flag, which touches no format.
+
+**`data.stats` and the `rollup` phase** are a response shape, not a
+persistent format.
+
+**Format-change procedure, steps 5 to 7.** Property tests over both
+objects, with corrupt and truncated inputs giving typed errors (test plan);
+`ravel-cli catalog inspect` prints both (task R7); no class A family's
+version changes, so no format-bump changelog fragment is due under step 7.
+
 ## Test plan
 
 ## Task decomposition
