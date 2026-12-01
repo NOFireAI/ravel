@@ -1954,11 +1954,14 @@ adapter contract:
    (`crates/ravel-maintain/src/rewrite.rs`, whose catalog calls are the
    segment-internal catalog a rewrite decodes). The catalog picks the
    rewrite up only when the fold reconciles that hour, through the fixed
-   reconcile window or the retention-frontier band, or when a HEAD rebuild
-   re-derives every hour (`crates/ravel-catalog/src/fold.rs`,
-   docs/catalog-and-mvcc.md "Fold reconcile pass"). Until one of those
-   runs, the live HEAD still names the pre-rewrite part, the sweep keeps
-   that part's `.cstat` precisely because HEAD names it
+   reconcile window or the retention-frontier band, through a targeted
+   re-fold request, which a fold that does not advance the watermark runs
+   too, or because an operator-asserted seal holds the hour open, which
+   every fold then re-lists, or when a HEAD rebuild re-derives every hour
+   (`crates/ravel-catalog/src/fold.rs`, docs/catalog-and-mvcc.md "Fold
+   reconcile pass", "Targeted re-fold requests" and "Operator-asserted
+   seal"). Until one of those runs, the live HEAD still names the pre-rewrite
+   part, the sweep keeps that part's `.cstat` precisely because HEAD names it
    (`crates/ravel-maintain/src/sweep.rs`), and the erased value persists
    with no retention involved at all. Only after the reconcile or the
    rebuild is the stale `.cstat` unreferenced, and only then does a
