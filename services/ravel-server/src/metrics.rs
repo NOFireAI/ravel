@@ -18240,6 +18240,69 @@ mod tests {
         }
     }
 
+    /// A fresh maintain process renders both erasure deadline gauges at 0 for
+    /// every maintained signal before its first cycle (issue #1375), so a rule
+    /// reads 0 rather than nothing.
+    #[test]
+    fn erasure_deadline_gauges_render_zero_from_process_start() {
+        let safety = crate::maintain::MaintenanceSafetyMetrics::default();
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let body = render(
+            Mode::Maintain,
+            &StoreMetricsSnapshot::default(),
+            &[],
+            &CatalogCountersSnapshot::default(),
+            None,
+            Some(&snapshot),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &AdmissionCountersSnapshot::default(),
+            &[],
+            0,
+            IngestBufferBudgetSnapshot::default(),
+            PendingStrictAckSnapshot::default(),
+            None,
+            None,
+            &[],
+            None,
+            crate::mem_stats::AllocatorStats::Other { name: "test" },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MemoryBudgetSnapshot::default(),
+            false,
+        );
+        for name in [
+            "ravel_maintain_erasure_oldest_pending_request_age_seconds",
+            "ravel_maintain_erasure_requests_past_deadline",
+        ] {
+            assert_eq!(
+                body.lines()
+                    .filter(|l| *l == format!("# TYPE {name} gauge"))
+                    .count(),
+                1,
+                "{name} TYPE line:\n{body}"
+            );
+            for signal in ["metrics", "logs", "spans"] {
+                let line = format!("{name}{{mode=\"maintain\",signal=\"{signal}\"}} 0");
+                assert_eq!(
+                    body.lines().filter(|l| *l == line).count(),
+                    1,
+                    "expected exactly one sample line {line}:\n{body}"
+                );
+            }
+        }
+    }
+
     /// `ravel_alert_retention_skipped_total` renders one sample per member of
     /// its closed reason set, each carrying the count recorded under that
     /// reason and no other label than `mode` and `reason` (ADR-1688 decision 3).
