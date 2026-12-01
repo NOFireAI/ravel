@@ -75,6 +75,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -3683,20 +3684,44 @@ pub enum FirstSight {
 /// The order of reads is kept by stamps from this value's counter: each
 /// [`gather_erasure_completion`] draws one after its last LIST returns, and
 /// [`judge_erasure_completion`] draws one just before the cache's HEAD GET
-/// and just before a fresh HEAD GET. A cache read serves as a record's first
-/// sight only when its stamp is above that bucket's gather stamp, and permits
-/// a request only when its stamp is above every head's first-sight stamp and
-/// its version is present, readable and different from each.
+/// and just before a fresh HEAD GET. Each value takes its own id at
+/// construction, and every stamp is tied to the id of the value that drew it;
+/// a stamp counts only for that value. A cache read serves as a record's
+/// first sight only when the cache's stamp and the bucket's gather stamp are
+/// both this value's and the cache's is above the gather's, and permits a
+/// request only when its stamp is this value's, above every head's
+/// first-sight stamp, and its version is present, readable and different
+/// from each.
 ///
-/// The caller owns it, one per tenant and signal, kept across passes. There
-/// is no global or static copy. Stamps from two values do not compare: gather
-/// and judge a bucket with the same value, through a cache that only judges
-/// with that value loaded. Two values used for one tenant and signal can
-/// complete a request early.
-#[derive(Debug, Default)]
+/// The caller owns it, one per tenant and signal, kept across passes; gathers
+/// and judges each bucket with it, and judges a pass's buckets through one
+/// fresh cache that only this value judges with. A judge through a cache
+/// another value loaded, or of a bucket another value gathered, takes one
+/// fresh HEAD GET for such a bucket with a head that has no first sight yet,
+/// and holds what the HEAD check left open on that judge; a cache another
+/// value loaded completes nothing for this one. Misuse costs requests and
+/// passes, never safety. The id counter is the only process-wide value, and
+/// it holds no first sight. It is not `Clone`: a copy would share the id and
+/// diverge.
+#[derive(Debug)]
 pub struct ErasureFirstSights {
+    id: u64,
     entries: HashMap<String, (FirstSight, u64)>,
     stamps: u64,
+}
+
+/// The next [`ErasureFirstSights`] id. Ids start at 1 and are never reused
+/// in a process.
+static NEXT_FIRST_SIGHTS_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for ErasureFirstSights {
+    fn default() -> Self {
+        ErasureFirstSights {
+            id: NEXT_FIRST_SIGHTS_ID.fetch_add(1, Ordering::Relaxed),
+            entries: HashMap::new(),
+            stamps: 0,
+        }
+    }
 }
 
 impl ErasureFirstSights {
@@ -3715,8 +3740,8 @@ impl ErasureFirstSights {
         self.entries.is_empty()
     }
 
-    /// Drop every first sight. The stamp counter is kept, so a later stamp is
-    /// still above every earlier one.
+    /// Drop every first sight. The id and the stamp counter are kept, so a
+    /// later stamp is still above every earlier one.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -3739,6 +3764,7 @@ pub struct GatheredErasureCompletion {
     commit_prefix: String,
     chains: Vec<HeadChain>,
     heads: Vec<String>,
+    owner: u64,
     stamp: u64,
 }
 
@@ -3760,15 +3786,18 @@ impl GatheredErasureCompletion {
 /// [`bucket_erasure_completion_with_reach`] before its HEAD check, with the
 /// same requests. It reads the served set and, when the bucket lists a
 /// rewrite record and a request is still open, gathers the chains. It reads
-/// no HEAD, and draws its stamp from `sights` after its last LIST returns.
+/// no HEAD, and draws its stamp from `sights` after its last LIST returns;
+/// the result records `sights`' id with the stamp.
 ///
 /// The contract, per pass and per tenant and signal: rewrite every bucket,
 /// gather every bucket, then judge every bucket through one fresh
-/// [`SnapshotReachability`], with one [`ErasureFirstSights`] kept across
-/// passes. A caller that judges a bucket through a cache whose HEAD read
-/// predates that bucket's gather pays one fresh HEAD GET for it, and the
-/// stale read is never taken as a first sight or as a completing read for
-/// that bucket's new records: misordering costs a request, not safety.
+/// [`SnapshotReachability`] judged with no other state, with one
+/// [`ErasureFirstSights`] kept across passes that gathers and judges every
+/// bucket. A caller that judges a bucket through a cache whose HEAD read
+/// predates that bucket's gather, or judges it with a state other than the
+/// one that gathered it, pays one fresh HEAD GET for it when a head has no
+/// first sight yet, and the cache's read is never taken as a first sight
+/// for that bucket's new records: misordering costs a request, not safety.
 pub async fn gather_erasure_completion(
     sights: &mut ErasureFirstSights,
     store: &dyn ObjectStoreBackend,
@@ -3797,6 +3826,7 @@ pub async fn gather_erasure_completion(
         commit_prefix,
         chains,
         heads,
+        owner: sights.id,
         stamp: sights.next_stamp(),
     })
 }
@@ -3804,29 +3834,43 @@ pub async fn gather_erasure_completion(
 /// The second step of completion with the first-sight condition (ADR-4747;
 /// R1 to R5 and the stamp rule are on [`ErasureFirstSights`]).
 ///
-/// 1. Each chain is gated as [`bucket_erasure_completion_with_reach`] gates
+/// 1. The entries of `sights` for rewrite records of this bucket that are
+///    not among the gathered heads are dropped, before anything else. A
+///    bucket with no heads drops all its entries; its heads are empty when it
+///    lists no rewrite record, is not yet judgeable, is tombstoned or legally
+///    held, its chain walk was refused, or no request is open on it.
+/// 2. Each chain is gated as [`bucket_erasure_completion_with_reach`] gates
 ///    it, through `reach`, so every answer that check blocks stays blocked.
 ///    When no chain is gated with a non-empty object list, the answer is
-///    exactly that check's and nothing below runs.
-/// 2. The entries of `sights` for rewrite records of this bucket that are no
-///    longer heads are dropped. Each head without an entry gets one: from the
-///    cache's HEAD read when its stamp is above the gather's, otherwise from
-///    one fresh HEAD GET, stamped just before it is issued, which leaves the
-///    cache's read as it was. An absent HEAD records [`FirstSight::Absent`],
-///    a readable one [`FirstSight::Version`], and an unreadable one nothing.
-/// 3. Each request id the HEAD check left open is held, in
+///    exactly that check's and nothing below runs; the drop in step 1 runs
+///    all the same.
+/// 3. Each head without an entry gets one: from the cache's HEAD read when
+///    `sights` drew both the cache's stamp and the gather's and the cache's
+///    is above the gather's, otherwise from one fresh HEAD GET, stamped just
+///    before it is issued, which leaves the cache's read as it was. An absent
+///    HEAD records [`FirstSight::Absent`], a readable one
+///    [`FirstSight::Version`], and an unreadable one nothing.
+/// 4. Each request id the HEAD check left open is held, in
 ///    [`BucketErasureCompletion::blocked`] and
 ///    [`BucketErasureCompletion::held_for_newer_head`], with its chain's hour
 ///    in [`BucketErasureCompletion::held_for_newer_head_hours`], unless the
-///    cache's HEAD read is stamped, present and readable at a version V,
-///    every head has an entry stamped strictly lower, and no entry is V. A
-///    gated chain with no head holds its targets.
+///    cache's HEAD read carries a stamp `sights` drew, is present and
+///    readable at a version V, every head has an entry stamped strictly
+///    lower, and no entry is V. A gated chain with no head holds its targets.
+///
+/// Judge a bucket with the state that gathered it, through a cache only that
+/// state judges with. A judge through a cache another state loaded (which is
+/// never reloaded), or of a bucket another state gathered, takes one fresh
+/// HEAD GET when a head has no entry, and that judge holds what the HEAD
+/// check left open; a cache another state loaded completes nothing for this
+/// one. Misuse costs requests and passes, never safety.
 ///
 /// Its only store requests are the cache's HEAD GET when the cache has
 /// none, the part GETs of the gates through the cache, and at most one fresh
 /// HEAD GET. It issues no LIST, PUT or DELETE. A pass that gathers every
-/// bucket and then judges every bucket through one fresh cache issues at most
-/// one HEAD GET in total, however many first sights it takes.
+/// bucket and then judges every bucket through one fresh cache with one
+/// state issues at most one HEAD GET in total, however many first sights it
+/// takes.
 pub async fn judge_erasure_completion(
     reach: &mut SnapshotReachability,
     sights: &mut ErasureFirstSights,
@@ -3840,28 +3884,36 @@ pub async fn judge_erasure_completion(
         .iter()
         .filter(|chain| !chain.objects.is_empty())
         .collect();
+    sights
+        .entries
+        .retain(|key, _| !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key));
     if gated.is_empty() {
         return Ok(out);
     }
     if reach.head_read().is_none() {
         let stamp = sights.next_stamp();
         reach
-            .load_head_stamped(store, &bucket.tenant_hash, bucket.signal, stamp)
+            .load_head_stamped(store, &bucket.tenant_hash, bucket.signal, sights.id, stamp)
             .await?;
     }
     gate_head_chains(reach, store, bucket, &gathered.chains, &mut out).await?;
 
-    sights
-        .entries
-        .retain(|key, _| !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key));
+    // The cache's stamp, when this state drew it; any other cache read is
+    // unstamped for this state.
+    let cache_stamp = match reach.head_stamp {
+        Some((owner, stamp)) if owner == sights.id => Some(stamp),
+        _ => None,
+    };
     let unseen: Vec<&String> = gathered
         .heads
         .iter()
         .filter(|key| !sights.entries.contains_key(key.as_str()))
         .collect();
     if !unseen.is_empty() {
-        let cached = match (reach.head_stamp, reach.head_read()) {
-            (Some(stamp), Some(read)) if stamp > gathered.stamp => Some((read, stamp)),
+        let cached = match (cache_stamp, reach.head_read()) {
+            (Some(stamp), Some(read)) if gathered.owner == sights.id && stamp > gathered.stamp => {
+                Some((read, stamp))
+            }
             _ => None,
         };
         let (read, stamp) = match cached {
@@ -3886,7 +3938,7 @@ pub async fn judge_erasure_completion(
         }
     }
 
-    let permitted = match (reach.head_stamp, reach.head_read()) {
+    let permitted = match (cache_stamp, reach.head_read()) {
         (Some(read_stamp), Some(HeadRead::Version(version))) => {
             let newer = FirstSight::Version(version);
             !gathered.heads.is_empty()
