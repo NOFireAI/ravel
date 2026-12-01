@@ -2284,7 +2284,8 @@ run's id.
 The two flags go together and need `--ravel-only`, and `RUN_ID` is `mb-`
 followed by letters, digits, dots and hyphens; otherwise the run exits 64
 (cases re-u1 to re-u4). It exits 65 before anything starts, naming the check
-that failed (`refused: check NAME failed: ...`), in these cases:
+that failed (`check NAME failed: ...`; the checks on `DIR`'s files print
+`refused: --resume-l1-from DIR: check NAME failed: ...`), in these cases:
 
 - `real-s3`: without `--real-s3-bucket-prefix` and `--real-s3-region` (case
   re-r1);
@@ -2364,7 +2365,8 @@ keys before `stage1-l1-compact`) and `basis`. The source run's compaction
 may have written `m/l1` keys no HEAD references, so `bucket_objects` counts
 more than the catalog publishes; `objects-l1` fails with exit 70 when
 `unpublished` is negative or above `inherited_bucket_objects`, which would
-mean this run's compaction left unreferenced keys of its own (case re-p1).
+mean this run's compaction left unreferenced keys of its own (cases re-p1,
+re-p2).
 `published`, not the `m/l1` count, is the L1 part figure.
 
 `ravel_only.differences` adds `run` (always `differs`: `readback-l0` ran in
@@ -2391,6 +2393,7 @@ for f in stamps.json ingest.json stage1-l0-fold.json stage1-l0.inspect.txt; do
   aws s3 cp "s3://$MB_RESULTS_BUCKET/metricsbench/<source run id>/out-run/$f" /mb/resume-src/
 done
 MB_STAGE1=1 MB_STAGE1_ARMS=l1 deploy/metricsbench/run.sh --profile history --ravel-only \
+  --ravel-image <REF@sha256:DIGEST> --ravel-source-commit <SHA> \
   --real-s3-bucket-prefix <source prefix> --real-s3-region <region> \
   --ravel-objects-band <MIN:MAX> \
   --resume-l1-from /mb/resume-src --resume-source-run <source run id> \
@@ -2398,6 +2401,9 @@ MB_STAGE1=1 MB_STAGE1_ARMS=l1 deploy/metricsbench/run.sh --profile history --rav
 deploy/metricsbench/stage1-check.sh \
   deploy/metricsbench/stage1-bands.ravel-only.history.resume.json /mb/out-resume
 ```
+
+The real-S3 lane takes a published image only. Passing the source run's
+`ravel_image.reference` and `ravel_source_commit` keeps `same_image` true.
 
 `aws/launch.sh` and `aws/box-run.sh` do not pass the two flags yet; wiring
 them is a follow-up. Note that `box-run.sh`'s ci smoke runs on

@@ -503,7 +503,9 @@
 #                                       verify check failing alone, 70, no
 #                                       compact-tenant; re-p1 more
 #                                       unpublished m/l1 keys than inherited
-#                                       70; re-d ro7 unchanged.
+#                                       70; re-p2 more published L1 parts
+#                                       than m/l1 keys 70; re-d ro7
+#                                       unchanged.
 #                                       stage1-check.sh: the ci band file
 #                                       clean on z1 (arm figures n/a), za
 #                                       (the reference prune band n/a),
@@ -4528,6 +4530,13 @@ expect_rc re-p1 70
 expect_err "re-p1: objects-l1 fails on the unpublished keys" "step objects-l1 failed: the bucket's m/l1 keys do not account for the published L1 parts: "
 check "re-p1: the parts stamped, 4 unpublished against 3 inherited" '{k: v for k, v in j("stamps.json")["ravel_only"]["l1"]["l1_parts"].items() if k != "basis"} == {"published": 5, "bucket_objects": 9, "unpublished": 4, "inherited_bucket_objects": 3} and j("stamps.json")["failed_step"] == "objects-l1" and j("stamps.json")["steps_completed"][-1] == "stage1-l1"'
 expect_no_log "re-p1: no read-back of L1" "metricsbench_ingest --readback-only "
+# re-p2: a bucket listing with no m/l1 keys (STUB_LISTING) under a catalog
+# that publishes 5 L1 parts: unpublished is negative and fails objects-l1.
+python3 -I -c 'import json; print(json.dumps({"Contents": [{"Key": f"t/h1/m/l0/{i:06d}.rseg", "Size": 100} for i in range(300)] + [{"Key": "t/h1/m/c/a", "Size": 10}, {"Key": "sys/qualify/p", "Size": 1}, {"Key": "t/h1/catalog/x", "Size": 5}]}))' >"${TMP}/re-p2-listing.json"
+STUB_LISTING="${TMP}/re-p2-listing.json" run_resume re-p2 "${RE_SRC}"
+expect_rc re-p2 70
+expect_err "re-p2: objects-l1 fails on more published parts than m/l1 keys" "step objects-l1 failed: the bucket's m/l1 keys do not account for the published L1 parts: "
+check "re-p2: the parts stamped, 5 published against 0 m/l1 keys" '{k: v for k, v in j("stamps.json")["ravel_only"]["l1"]["l1_parts"].items() if k != "basis"} == {"published": 5, "bucket_objects": 0, "unpublished": -5, "inherited_bucket_objects": 0} and j("stamps.json")["failed_step"] == "objects-l1"'
 
 # re-d: without the switch nothing changes: ro7's full real-S3 up carries no
 # --no-deps, and its stamps carry no resume and no run or image difference.
