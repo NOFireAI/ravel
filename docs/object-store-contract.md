@@ -1929,7 +1929,11 @@ adapter contract:
    reference, with exactly the refs the previous HEAD gave it, and an
    erasure rewrite reaches the part through the same reconcile or HEAD
    rebuild the next paragraph names for a `.cstat`. The re-encode cuts the
-   slices again over the part's new entries. Each fold that swaps HEAD in
+   slices again over the part's new entries. A new cut between two surviving
+   neighbours can still put a bound at the erased value's `key8` or beside
+   it: for an `I64` field whose erased value `e` sat between surviving values
+   `e - 1` and `e + 1`, the two keys differ by 2, so the cut falls at
+   `e + 1` and the slice below ends at `e`, the erased value. Each fold that swaps HEAD in
    the meantime writes a new HEAD version carrying the same bounds. On a
    versioned bucket each replaced HEAD version stays as a noncurrent version
    until the noncurrent-version expiration removes it, `E_v` after its

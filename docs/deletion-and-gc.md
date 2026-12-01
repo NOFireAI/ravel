@@ -1430,9 +1430,16 @@ into them. An operator with erasure obligations must budget them deliberately.
     configuration" point 5). A snapshot entry whose object a rewrite
     superseded is refreshed only when the fold reconciles that hour, through
     the fixed window or the retention-frontier band (docs/catalog-and-mvcc.md,
-    "Fold reconcile pass"), or when a HEAD rebuild re-derives every hour.
+    "Fold reconcile pass"), through a targeted re-fold request, which a fold
+    that does not advance the watermark runs too (same document, "Targeted
+    re-fold requests"), or because an operator-asserted seal holds the hour
+    open, which every fold then re-lists (same document, "Operator-asserted
+    seal"), or when a HEAD rebuild re-derives every hour.
     The request's `.done` waits for that refresh too: the completion pass
-    withholds it while HEAD still names such an entry.
+    withholds it while HEAD still names such an entry, except for a bucket
+    holding a retention tombstone, which the pass passes before it reads HEAD
+    and whose entries a HEAD that already folded it keeps naming until a fold
+    observes the tombstone.
     Until then the superseded-input sweep holds those inputs rather than
     deleting them, because the live HEAD still names them. A query over that
     hour keeps resolving the pre-rewrite inputs from the stale part and the
@@ -1462,10 +1469,14 @@ into them. An operator with erasure obligations must budget them deliberately.
   a stale column-statistics object the live HEAD still names sits outside
   everything the pass verifies. At a `.done` written under the HEAD check
   above, the HEAD the check read names no entry for an object the request's
-  rewrites superseded, and the refold that drops such an entry leaves no
-  `.cstat` segment of it (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`),
-  so that HEAD names no stale column-statistics segment of the request's
-  pre-rewrite objects. What covers that gap is not the pass and
+  rewrites superseded outside a bucket holding a retention tombstone, and the
+  refold that drops such an entry leaves no `.cstat` segment of it
+  (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`), so
+  outside such a bucket that HEAD names no stale column-statistics segment of
+  the request's pre-rewrite objects. The check passes a bucket holding a
+  retention tombstone before it reads HEAD, and a HEAD that already folded
+  that bucket keeps naming its entries until a fold observes the tombstone.
+  What covers that gap is not the pass and
   not the row-level exclusion filter (no row is ever sourced from a
   `.cstat`) but the statistics gate named below, which declines every
   metadata-only answer while an erasure predicate is pending; the filter
