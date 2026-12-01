@@ -13,6 +13,7 @@
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use ravel_cpu_gate::CpuGateError;
 use ravel_query::QueryError;
 use ravel_query::http::{QueryErrorResponse, UsageStatus};
 use serde_json::json;
@@ -381,15 +382,26 @@ impl ServiceError {
             QueryError::Fetch(ravel_query::FetchError::FetchMemoryExhausted { .. })
             | QueryError::Catalog(ravel_catalog::CatalogError::MemoryExhausted(_))
             | QueryError::AllocationRefused { .. } => ServiceErrorKind::BudgetExceeded,
+            // A window too wide to resolve is refused by a budget before any
+            // LIST, the 422 HTTP answers.
+            QueryError::Catalog(ravel_catalog::CatalogError::WindowTooWide { .. }) => {
+                ServiceErrorKind::BudgetExceeded
+            }
+            // An object outside this build's reader window is the 422 HTTP
+            // answers, not a retryable outage.
+            QueryError::Fetch(ravel_query::FetchError::UnsupportedVersion { .. }) => {
+                ServiceErrorKind::Unsupported
+            }
             QueryError::DeadlineExceeded { .. } => ServiceErrorKind::Deadline,
             QueryError::SnapshotInvalidated => ServiceErrorKind::SnapshotInvalidated,
             QueryError::Eval(_) => ServiceErrorKind::Validation,
+            QueryError::NonMonotonicSamples { .. }
+            | QueryError::CpuGate(CpuGateError::Panicked) => ServiceErrorKind::Internal,
             QueryError::Catalog(_)
             | QueryError::Fetch(_)
-            | QueryError::CpuGate(_)
+            | QueryError::CpuGate(CpuGateError::Cancelled | CpuGateError::Closed)
             | QueryError::Distrib { .. }
             | QueryError::Federation { .. }
-            | QueryError::NonMonotonicSamples { .. }
             | QueryError::PrioritySampleCountMismatch { .. }
             | QueryError::DuplicatePushdownSeries { .. } => ServiceErrorKind::Unavailable,
             // `QueryError` is `#[non_exhaustive]`, so this crate cannot match
@@ -531,6 +543,7 @@ impl From<ravel_query::http::ApiError> for ServiceError {
         let kind = match &err {
             ravel_query::http::ApiError::BadData(_) => ServiceErrorKind::InvalidArgument,
             ravel_query::http::ApiError::Unsupported(_) => ServiceErrorKind::Unsupported,
+            ravel_query::http::ApiError::BudgetExceeded(_) => ServiceErrorKind::BudgetExceeded,
             ravel_query::http::ApiError::Corrupt(_) => ServiceErrorKind::Internal,
             ravel_query::http::ApiError::Unavailable(_) => ServiceErrorKind::Unavailable,
             ravel_query::http::ApiError::Timeout(_) => ServiceErrorKind::Deadline,
@@ -565,7 +578,6 @@ impl IntoResponse for ServiceError {
 #[cfg(test)]
 pub(crate) mod tests {
     use ravel_catalog::CatalogError;
-    use ravel_cpu_gate::CpuGateError;
     use ravel_memory::{ExhaustionCause, MemoryExhausted};
     use ravel_object_store::StoreError;
     use ravel_query::{FetchError, FoldLag};
@@ -624,12 +636,30 @@ pub(crate) mod tests {
     /// One case per `QueryError` variant, each pinned to its class. The
     /// enum is `#[non_exhaustive]`, so `from_query` keeps a wildcard; a new
     /// variant belongs both in an explicit arm there and in this list.
-    /// `Fetch` and `Catalog` are pinned through a transient store fault and
-    /// the memory refusals; a fault that redacts to a 500 is `Internal`.
+    /// `Fetch` and `Catalog` are pinned through a transient store fault, the
+    /// memory refusals, an object outside the reader window and a window too
+    /// wide to resolve; a fault that redacts to a 500 is `Internal`.
+    ///
+    /// FLIP: leaving `Fetch(UnsupportedVersion)` and `Catalog(WindowTooWide)`
+    /// in the `Unavailable` arm fails both of their rows, on the kind.
     #[test]
     fn from_query_classes_every_variant() {
         let store = || StoreError::Transient("down".to_string());
         let mut cases = vec![
+            (
+                QueryError::Fetch(FetchError::UnsupportedVersion {
+                    key: "k".to_string(),
+                    version: 9,
+                }),
+                ServiceErrorKind::Unsupported,
+            ),
+            (
+                QueryError::Catalog(CatalogError::WindowTooWide {
+                    estimate: 9,
+                    limit: 8,
+                }),
+                ServiceErrorKind::BudgetExceeded,
+            ),
             (
                 QueryError::Parse("x".to_string()),
                 ServiceErrorKind::InvalidArgument,
@@ -754,14 +784,99 @@ pub(crate) mod tests {
                 .map(|(_, err)| (err, ServiceErrorKind::BudgetExceeded)),
         );
 
+        let mut mismatches = Vec::new();
         for (err, kind) in cases {
             let label = format!("{err:?}");
             let error = ServiceError::from_query(err);
 
-            assert_eq!(error.kind, kind, "{label}");
-            if error.status == StatusCode::INTERNAL_SERVER_ERROR {
-                assert_eq!(error.kind, ServiceErrorKind::Internal, "{label}");
+            if error.kind != kind {
+                mismatches.push(format!("{label}: kind {:?}, want {kind:?}", error.kind));
             }
+            if matches!(
+                kind,
+                ServiceErrorKind::Unsupported | ServiceErrorKind::BudgetExceeded
+            ) && (error.status != StatusCode::UNPROCESSABLE_ENTITY
+                || error.error_type != "execution")
+            {
+                mismatches.push(format!(
+                    "{label}: rendered {} {}, want 422 execution",
+                    error.status, error.error_type
+                ));
+            }
+            if error.status == StatusCode::INTERNAL_SERVER_ERROR
+                && error.kind != ServiceErrorKind::Internal
+            {
+                mismatches.push(format!("{label}: a 500 classed {:?}", error.kind));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// Every `ravel_query::http::ApiError` variant, through the `From` impl the
+    /// PromQL and label operations take, keeps its HTTP status and `errorType`
+    /// and gets its own kind. The match names every variant with no wildcard,
+    /// so a new one does not compile here until it has a row.
+    ///
+    /// FLIP: mapping `ApiError::BudgetExceeded` to `ServiceErrorKind::Unsupported`
+    /// fails the `BudgetExceeded` row on the kind.
+    #[test]
+    fn query_api_errors_class_every_variant() {
+        use ravel_query::http::ApiError as QueryApiError;
+
+        let rows = [
+            QueryApiError::BadData("m".to_string()),
+            QueryApiError::Unsupported("m".to_string()),
+            QueryApiError::BudgetExceeded("m".to_string()),
+            QueryApiError::Corrupt("m".to_string()),
+            QueryApiError::Unavailable("m".to_string()),
+            QueryApiError::Timeout("m".to_string()),
+            QueryApiError::Unauthenticated,
+        ];
+        for err in rows {
+            let label = format!("{err:?}");
+            let expected = match &err {
+                QueryApiError::BadData(_) => (
+                    ServiceErrorKind::InvalidArgument,
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                ),
+                QueryApiError::Unsupported(_) => (
+                    ServiceErrorKind::Unsupported,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "execution",
+                ),
+                QueryApiError::BudgetExceeded(_) => (
+                    ServiceErrorKind::BudgetExceeded,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "execution",
+                ),
+                QueryApiError::Corrupt(_) => (
+                    ServiceErrorKind::Internal,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                ),
+                QueryApiError::Unavailable(_) => (
+                    ServiceErrorKind::Unavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                ),
+                QueryApiError::Timeout(_) => (
+                    ServiceErrorKind::Deadline,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout",
+                ),
+                QueryApiError::Unauthenticated => (
+                    ServiceErrorKind::Unauthorized,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                ),
+            };
+            let error = ServiceError::from(err);
+            assert_eq!(
+                (error.kind, error.status, error.error_type),
+                expected,
+                "{label}"
+            );
         }
     }
 
