@@ -843,9 +843,106 @@ none of which has been measured at L1. That is owner question 1.
 
 **Owner question.** Question 1 (build now) and question 5 (storage).
 
+## Options considered
+
+The per-decision options are in each subsection. These are the options for
+the tier as a whole.
+
+1. **No rollup tier: ADR-3694 decisions 1 to 5 and L1 only.** Costs
+   nothing to build. Kept as the default for every statement the tier
+   cannot prove, and as the recommendation for now (owner question 1),
+   because the baseline that exists does not show the tier paying for
+   itself. Not chosen as the final answer, because #118's acceptance asks
+   for a design that moves "measurably less S3 data" on long ranges, and on
+   a live geometry a 30-day window spans on the order of 720 ingest hours
+   per shard at L1 (derived: 30 x 24 plus the lag hours).
+2. **ADR-0593's L2 instead.** Exact by construction and already designed.
+   It lowers objects per covering hour, by a factor of at most N for N
+   merged hours (ADR-0593 decision 5, near 109 to 116), and leaves every
+   sample to be decoded, so a 30-day `rate` still decodes 30 days of
+   samples. Complementary, not a substitute; owner question 2 orders them.
+3. **The lower-resolution tier #118's body asks for.** Rejected by ADR-3694
+   decision 8 and its rejected alternative "A downsampled tier now" (near
+   484 to 486), and out of scope here. A lossy tier would also have no
+   bitwise oracle, which is what makes this design checkable.
+4. **ADR-0913's declared materialisation, extended to metrics.** Declared
+   per tenant, per-part monoid states. Rejected: the state is bound to one
+   snapshot part, and order-dependent hour statistics of one series do not
+   combine across parts (decision (a)); and a declaration model adds a
+   tenant-facing contract the matrix does not need, since the served rows
+   are fixed by the matrix, not by tenants.
+5. **Statistics written as synthetic series into RSEG.** Reuses the
+   segment reader. Rejected: a synthetic series needs an identity (a class
+   D domain change or a label convention a user could collide with), a
+   histogram reset correction is not a sample, and an RSEG object is a
+   class A family whose versions are certified, which a derived and
+   rebuildable object does not need.
+6. **A query-result cache per hour.** Rejected: it lives in process memory
+   or on local disk, which no durability may depend on, it is lost on
+   restart, and it needs the same invalidation rules (erasure, retention,
+   late data) without the immutable-object discipline that makes them
+   checkable.
+7. **The design above.** Chosen: per-hour statistics of the matrix's
+   proven rows, in immutable catalog objects per event day, bound to the
+   exact source entries, protected by HEAD and swept by the existing
+   catalog sweep, served only on proof.
+
 ## Consequences
 
+- An aligned long window over settled days is answered from one manifest
+  GET and two ranged GETs per day touched, with no segment opened for its
+  whole hours (predicted, decision (g)). A window not aligned to an hour
+  still reads its two edge hours raw.
+- Every answer is the raw answer bit for bit, and `data.stats` says per
+  phase which tier answered and why any hour read raw.
+- HEAD gains a version 3, which a build that reads only versions 1 and 2
+  refuses (`validate_head`, `head.rs` near 56 to 60). Readers ship before
+  any writer, and the fold writes version 3 only after `catalog-head` is
+  activated at 3 ("Format rule answers").
+- Storage grows: predicted 4.5 % of L1 bytes for float rows on the
+  baseline, and up to 15 % with histograms and metadata (decision (g)).
+- The fold process does more work: a first build decodes every settled
+  day once, predicted 22 to 88 min on the baseline (decision (g)), and
+  every later compaction, erasure rewrite, late record or L2 rewrite of a
+  day's sources makes that day rebuild.
+- Erasure gains a sixth carrier. Completion reads the rollup manifest, and
+  the stale objects follow ADR-4747's physical stage. Retention reaches the
+  tier through coverage, within one fold plus `protection_horizon` plus one
+  catalog sweep.
+- The catalog sweep decodes one more object per pass, the manifest, and
+  fails closed when it cannot.
+- The series listing is unchanged: the tier serves range functions, not
+  series discovery.
+
 ## Residuals
+
+1. **`M_day` is unknown.** The dictionary and series-metadata bytes per day
+   decide the rollup phase's wire bytes; no figure exists (decision (g)).
+2. **Unaligned windows on a backfilled tenant gain about nothing.** The raw
+   edges open the window's own parts (decision (g)). ADR-0815's clustered
+   compaction, which narrows per-part event bounds, would change that; it
+   is Proposed and not scheduled here.
+3. **Rollups are not routed.** A statement reads each touched day's
+   dictionary section; the `.kidx` label-value leaves of ADR-3694 decision
+   2 do not index rollup parts. Adding that is a later change.
+4. **The staleness and dedup order** is unproven until task P1 lands, and
+   no row is served before it.
+5. **Hour granularity.** A window never avoids its partial edge hours; a
+   sub-hour statistic is out of scope.
+6. **Coverage recomputation** runs per statement over the resolved entries
+   of each touched day; its CPU cost is not measured.
+7. **The read cache.** Whether the query-node read cache (ADR-0046) holds
+   `idx/` objects was not verified, so the warm-call figures of decision
+   (g) assume it does; a cold-only figure holds either way.
+8. **Rollback.** A build that reads HEAD versions 1 and 2 only refuses a
+   version 3 HEAD. How a deployment steps back after activation (stopping
+   the fold from naming rollups so the next HEAD is version 1 or 2 again)
+   follows ADR-4233 and ADR-0531's rollback stance, which this draft did
+   not read; task R2 states it.
+9. **A day spanning a reshard.** A rollup covers all shards of a day, so a
+   series that moves shard generation inside the day (ADR-0052) is still
+   one merged stream; its coverage spans both generations' entries. Only
+   test plan item 1's fixtures cover it, and they hold no reshard.
 
 ## Open owner questions
 
