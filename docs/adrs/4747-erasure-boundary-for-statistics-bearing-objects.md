@@ -980,30 +980,23 @@ considered, option 9).
    fields the build indexes (`key_index_field_share`,
    `crates/ravel-catalog/src/fold.rs` near 3633), or more body bytes than
    the leaf ceiling. A HEAD-only lock keeps those keys until `R`, and a
-   versioned bucket keeps them `E_v` after each HEAD replacement. A cut at
-   a `key8` strictly between two adjacent indexed keys would turn each
-   bound from a key into an interval. Readers check that the slices tile
-   `[0, u64::MAX]` (`check_slice_tiling`, called from
-   `select_key_index_slice` and `check_key_index_leaf_set`,
-   `crates/ravel-catalog/src/snapshot_format/kidx.rs` near 2701, 2749 and
-   2996) and that each entry lies inside its leaf's bounds (frame decode,
-   near 1659 and 1798);
-   whether any other path, such as the incremental build's carry, needs a
-   bound to be an indexed key was not established. This is the one value
-   carrier HEAD has. The contract (`docs/object-store-contract.md` near
-   1880 to 1885) and `CHANGELOG.md` near 76 to 78 present a HEAD-only lock
-   as the way to keep `.cstat` out of the lock, and none of the documents
-   read for this draft says HEAD itself holds a value.
+   versioned bucket keeps them `E_v` after each HEAD replacement. This is
+   the one value carrier HEAD has. The documents state it now (decision
+   (f)). After approval the slice cut of decision (g) makes Id16 and hashed
+   bounds almost always fall between keys; for an `I64` field whose
+   neighbouring keys differ by less than 3 inside the pair budget the cut
+   stays at a key, and that residual stays stated. Taking the bounds out of
+   HEAD is the only way to remove it fully (Options considered, option 9).
 2. **Locked commit and compaction records** keep their stamps until `R`;
    nothing in this ADR shortens that.
-3. **The `.kidx` carry path.** Whether a fold that reconciles an hour can
-   carry a superseded entry's pairs from a previous leaf into the new one
-   was not established for this draft. `derive_carry_keys_before_change`
-   runs before a reconcile changes entries (`fold.rs` near 1656), and
-   ADR-0064's kidx subject-values amendment states that the new leaf no
-   longer holds the subject's `key8`. Test plan item (e) pins it.
+3. **The `.kidx` carry path.** Closed by reading. The carry maps each
+   previous entry onto the new part by data object key (`fold.rs` near 3414
+   to 3421) and skips every pair whose entry has no new ordinal (near 3729
+   to 3746), so a fold that reconciles an hour carries no superseded
+   entry's pairs into the new leaf. Test plan item (e) still pins it.
 4. **No refold route.** Decision (a) withholds `.done` but does not refold;
-   until the operator acts, the stale objects stay as today (#1920).
+   until the operator acts, the stale objects stay as today (#1920). The
+   no-route counter signals it, and the deadline alarm once task S6 lands.
 5. **A hold on catalog keys** pauses their physical stage with no bound, by
    design (decision (c)).
 6. **Readers outside ravel-sql.** A grep of `crates` and `services` finds
@@ -1013,9 +1006,10 @@ considered, option 9).
    (`crates/ravel-query/src/distrib/service.rs` near 403 and 462), and
    `ravel-cli catalog inspect` prints stamp and `.cstat` figures
    (`services/ravel-cli/src/catalog.rs` near 1264 to 1374), so an operator
-   with read access can print a stale object's values. ES|QL was not
-   checked separately. A Flight `SegmentPin` carries no stamp (ADR-4628
-   decision 4).
+   with read access can print a stale object's values. ES|QL has no stamp
+   reader of its own: `crates/ravel-esql/Cargo.toml` depends on
+   `ravel-promql` and `thiserror` only. A Flight `SegmentPin` carries no
+   stamp (ADR-4628 decision 4).
 7. **In-memory copies.** Record and token caches can hold a stamp after
    the sweep; ADR-4628 test 6 covers what a statement may answer from them.
    They are not durable and are outside this inventory.
@@ -1028,7 +1022,10 @@ considered, option 9).
     (ADR-0077); unchanged.
 11. **Whether any deployment with erasure obligations locks commit records
     or the catalog family past its erasure deadline** is not established
-    (owner question 6).
+    (owner question 3).
+12. **The query-node disk cache.** Which catalog objects it holds (ADR-0046)
+    was not verified for this revision, so its row in decision (e) is not
+    established.
 
 ## Open owner questions
 
