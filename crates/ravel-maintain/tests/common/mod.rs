@@ -136,9 +136,19 @@ pub fn build_v5_l0(
     hour: u32,
     provenance: (i64, u64, u64),
 ) -> ravel_segment::WrittenSegment {
+    build_v5_l0_on(raw, SHARD, hour, provenance)
+}
+
+/// [`build_v5_l0`] for `shard` instead of [`SHARD`].
+pub fn build_v5_l0_on(
+    raw: &[RawSeries],
+    shard: u32,
+    hour: u32,
+    provenance: (i64, u64, u64),
+) -> ravel_segment::WrittenSegment {
     let identity = SegmentIdentity {
         tenant_hash: tenant_hash().0,
-        shard: SHARD,
+        shard,
         writer_id: Uuid::nil().to_string(),
         writer_epoch: provenance.1,
         writer_seq: provenance.2,
@@ -162,7 +172,7 @@ pub fn build_v5_l0(
         raw_series,
         SegmentIdentity {
             tenant_hash: tenant_hash().0,
-            shard: SHARD,
+            shard,
             writer_id: Uuid::nil().to_string(),
             writer_epoch: provenance.1,
             writer_seq: provenance.2,
@@ -223,9 +233,15 @@ pub fn build_v5_l0(
 /// Seed one L0 input (data object + commit record) into `store`. Returns the
 /// commit key.
 pub async fn seed_input(store: &dyn ObjectStoreBackend, spec: &InputSpec) -> String {
+    seed_input_on(store, SHARD, spec).await
+}
+
+/// [`seed_input`] on `shard` instead of [`SHARD`].
+pub async fn seed_input_on(store: &dyn ObjectStoreBackend, shard: u32, spec: &InputSpec) -> String {
     let th = tenant_hash();
-    let written = build_v5_l0(
+    let written = build_v5_l0_on(
         &spec.series,
+        shard,
         spec.hour,
         (spec.created_unix_ns, spec.epoch, spec.seq),
     );
@@ -233,7 +249,7 @@ pub async fn seed_input(store: &dyn ObjectStoreBackend, spec: &InputSpec) -> Str
     let data_key = keys::data_key(
         &th,
         Signal::Metrics,
-        SHARD,
+        shard,
         spec.writer_id,
         spec.epoch,
         spec.seq,
@@ -248,7 +264,7 @@ pub async fn seed_input(store: &dyn ObjectStoreBackend, spec: &InputSpec) -> Str
     let rec = record::build(NewCommitRecord {
         tenant_hash: th,
         signal: Signal::Metrics,
-        shard: SHARD,
+        shard,
         writer_id: spec.writer_id,
         writer_epoch: spec.epoch,
         writer_seq: spec.seq,
@@ -956,14 +972,17 @@ pub async fn splice_input(
     data_key
 }
 
-/// A store that counts every PUT and HEAD per key, the faulted ones included,
-/// before passing it to `inner`. A `FaultStore` counts faults fired, not
-/// requests, so a test that pins how often one key was written wraps it in
-/// this.
+/// A store that counts every PUT, HEAD, GET and DELETE per key and every LIST
+/// per prefix (a delimited LIST included), the faulted ones included, before
+/// passing it to `inner`. A `FaultStore` counts faults fired, not requests, so
+/// a test that pins how often one key was read or written wraps it in this.
 pub struct CountingStore<S> {
     pub inner: S,
     puts: std::sync::Mutex<BTreeMap<String, u64>>,
     heads: std::sync::Mutex<BTreeMap<String, u64>>,
+    gets: std::sync::Mutex<BTreeMap<String, u64>>,
+    lists: std::sync::Mutex<BTreeMap<String, u64>>,
+    deletes: std::sync::Mutex<BTreeMap<String, u64>>,
     /// Called with each PUT's key once `inner` has answered it.
     after_put: Option<PutHook>,
 }
@@ -977,6 +996,9 @@ impl<S> CountingStore<S> {
             inner,
             puts: std::sync::Mutex::new(BTreeMap::new()),
             heads: std::sync::Mutex::new(BTreeMap::new()),
+            gets: std::sync::Mutex::new(BTreeMap::new()),
+            lists: std::sync::Mutex::new(BTreeMap::new()),
+            deletes: std::sync::Mutex::new(BTreeMap::new()),
             after_put: None,
         }
     }
@@ -995,6 +1017,50 @@ impl<S> CountingStore<S> {
     /// HEADs issued to `key`.
     pub fn heads(&self, key: &str) -> u64 {
         self.heads.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    /// GETs issued to `key`.
+    pub fn gets(&self, key: &str) -> u64 {
+        self.gets.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    /// Every key read at least once whose key contains `fragment`, with its
+    /// GET count.
+    pub fn gets_matching(&self, fragment: &str) -> BTreeMap<String, u64> {
+        Self::matching(&self.gets, fragment)
+    }
+
+    /// Every prefix listed at least once that contains `fragment`, with its
+    /// LIST count.
+    pub fn lists_matching(&self, fragment: &str) -> BTreeMap<String, u64> {
+        Self::matching(&self.lists, fragment)
+    }
+
+    /// Every key deleted at least once whose key contains `fragment`, with its
+    /// DELETE count.
+    pub fn deletes_matching(&self, fragment: &str) -> BTreeMap<String, u64> {
+        Self::matching(&self.deletes, fragment)
+    }
+
+    /// The sum of the counts in `counts`.
+    pub fn total(counts: &BTreeMap<String, u64>) -> u64 {
+        counts.values().sum()
+    }
+
+    fn matching(
+        map: &std::sync::Mutex<BTreeMap<String, u64>>,
+        fragment: &str,
+    ) -> BTreeMap<String, u64> {
+        map.lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains(fragment))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect()
+    }
+
+    fn bump(map: &std::sync::Mutex<BTreeMap<String, u64>>, key: &str) {
+        *map.lock().unwrap().entry(key.to_string()).or_insert(0) += 1;
     }
 
     /// Every key PUT at least once whose key contains `fragment`, with its
@@ -1035,6 +1101,7 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for CountingStore<S> {
         key: &str,
         range: ravel_object_store::GetRange,
     ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+        Self::bump(&self.gets, key);
         self.inner.get(key, range).await
     }
     async fn head(
@@ -1054,15 +1121,18 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for CountingStore<S> {
         prefix: &str,
         page: Option<ravel_object_store::PageToken>,
     ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+        Self::bump(&self.lists, prefix);
         self.inner.list(prefix, page).await
     }
     async fn list_delimited(
         &self,
         prefix: &str,
     ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+        Self::bump(&self.lists, prefix);
         self.inner.list_delimited(prefix).await
     }
     async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+        Self::bump(&self.deletes, key);
         self.inner.delete(key).await
     }
     fn capabilities(&self) -> ravel_object_store::Capabilities {
