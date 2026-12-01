@@ -61,6 +61,10 @@ pub const MSG_UNSATISFIABLE: &str = "requested commit token is not yet visible; 
 pub enum ApiError {
     BadData(String),
     Unsupported(String),
+    /// A well-formed query refused by a count, byte, request, window or memory
+    /// budget. Renders exactly like `Unsupported` (HTTP 422 `execution`); only
+    /// a transport that reports a failure class tells the two apart.
+    BudgetExceeded(String),
     /// A permanent server-side data-integrity fault: stored data decoded but
     /// failed validation (corrupt segment, unreconstructable or mismatched
     /// commit record, non-monotonic run). Maps to HTTP 500 `internal`, a
@@ -131,7 +135,7 @@ impl From<QueryError> for ApiError {
             // rather than redacted to the retryable 503 a `Distrib` outage takes.
             | QueryError::TooManySliceFrames { .. }
             | QueryError::TooManySliceBytes { .. }
-            | QueryError::RequestBudgetExceeded { .. } => ApiError::Unsupported(e.to_string()),
+            | QueryError::RequestBudgetExceeded { .. } => ApiError::BudgetExceeded(e.to_string()),
             // An over-wide window refused before any LIST is a
             // resource-budget rejection, grouped with the budget classes above
             // under the same 422 "execution" mapping. Its text carries only the
@@ -140,7 +144,7 @@ impl From<QueryError> for ApiError {
             // budget errors are. `redacted_storage_message` returns `None` for
             // it, so it reaches this arm rather than the storage-fault path.
             QueryError::Catalog(CatalogError::WindowTooWide { .. }) => {
-                ApiError::Unsupported(e.to_string())
+                ApiError::BudgetExceeded(e.to_string())
             }
             // A memory-budget refusal on the fetch path or the catalog decode
             // path is a budget refusal of a well-formed query, not a storage
@@ -156,7 +160,7 @@ impl From<QueryError> for ApiError {
             // figure, so it is echoed.
             QueryError::Fetch(FetchError::FetchMemoryExhausted { .. })
             | QueryError::Catalog(CatalogError::MemoryExhausted(_))
-            | QueryError::AllocationRefused { .. } => ApiError::Unsupported(e.to_string()),
+            | QueryError::AllocationRefused { .. } => ApiError::BudgetExceeded(e.to_string()),
             QueryError::DeadlineExceeded { .. } => ApiError::Timeout(e.to_string()),
             QueryError::Eval(inner) => from_eval_error(inner, &e),
             // Handled above by `redacted_storage_message`.
@@ -376,8 +380,10 @@ fn from_eval_error(inner: &ravel_promql::Error, outer: &QueryError) -> ApiError 
         | ravel_promql::Error::NonPositiveStep { .. }
         | ravel_promql::Error::InvalidRange { .. }
         | ravel_promql::Error::WrongType { .. } => ApiError::BadData(outer.to_string()),
+        // A range or subquery resolution over its point limit is a budget
+        // refusal: the caller asks for less with a larger step. 422 "execution".
+        ravel_promql::Error::TooManyPoints { .. } => ApiError::BudgetExceeded(outer.to_string()),
         ravel_promql::Error::Unsupported { .. }
-        | ravel_promql::Error::TooManyPoints { .. }
         | ravel_promql::Error::AmbiguousMatch { .. }
         | ravel_promql::Error::InvalidRegex { .. }
         | ravel_promql::Error::InvalidLabelName { .. } => ApiError::Unsupported(outer.to_string()),
@@ -440,7 +446,9 @@ impl ApiError {
     pub fn into_parts(self) -> QueryErrorResponse {
         let (status, error_type, message) = match self {
             ApiError::BadData(msg) => (StatusCode::BAD_REQUEST, "bad_data", msg),
-            ApiError::Unsupported(msg) => (StatusCode::UNPROCESSABLE_ENTITY, "execution", msg),
+            ApiError::Unsupported(msg) | ApiError::BudgetExceeded(msg) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "execution", msg)
+            }
             ApiError::Corrupt(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
             ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg),
             ApiError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "timeout", msg),
@@ -510,7 +518,10 @@ mod tests {
     fn client_message(err: QueryError) -> String {
         match ApiError::from(err) {
             ApiError::Unavailable(msg) | ApiError::Corrupt(msg) => msg,
-            ApiError::BadData(msg) | ApiError::Unsupported(msg) | ApiError::Timeout(msg) => msg,
+            ApiError::BadData(msg)
+            | ApiError::Unsupported(msg)
+            | ApiError::BudgetExceeded(msg)
+            | ApiError::Timeout(msg) => msg,
             ApiError::Unauthenticated => "authentication required".to_string(),
         }
     }
@@ -1122,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_too_many_points_maps_to_unsupported_not_bad_data() {
+    fn eval_too_many_points_maps_to_budget_exceeded_not_bad_data() {
         // TooManyPoints is a resolution-budget rejection, grouped with the
         // other budget classes (TooManySegments/Series/Samples) under the
         // same 422 "execution" mapping, not the 400 "bad_data" mapping.
@@ -1131,8 +1142,10 @@ mod tests {
             max: 11_000,
         });
         match ApiError::from(err) {
-            ApiError::Unsupported(_) => {}
-            other => panic!("expected Unsupported, got a different ApiError variant: {other:?}"),
+            ApiError::BudgetExceeded(_) => {}
+            other => {
+                panic!("expected BudgetExceeded, got a different ApiError variant: {other:?}")
+            }
         }
     }
 
@@ -1308,8 +1321,10 @@ mod tests {
             estimate: 1,
             limit: 0,
         })) {
-            ApiError::Unsupported(_) => {}
-            other => panic!("expected Unsupported, got a different ApiError variant: {other:?}"),
+            ApiError::BudgetExceeded(_) => {}
+            other => {
+                panic!("expected BudgetExceeded, got a different ApiError variant: {other:?}")
+            }
         }
     }
 
@@ -1362,6 +1377,41 @@ mod tests {
                 scanned: 9_000,
                 max: 3_000,
             },
+            || QueryError::TooManySliceFrames { frames: 9, max: 3 },
+            || QueryError::TooManySliceBytes { bytes: 9, max: 3 },
+            || QueryError::RequestBudgetExceeded {
+                requests: 9,
+                max: 3,
+                fold_lag: crate::FoldLag::Healthy,
+            },
+            || QueryError::AllocationRefused { requested: 4096 },
+            || {
+                QueryError::Fetch(FetchError::FetchMemoryExhausted {
+                    requested: 4096,
+                    reserved: 1024,
+                    limit: 2048,
+                    cause: ravel_memory::ExhaustionCause::Accounted,
+                })
+            },
+            || {
+                QueryError::Fetch(FetchError::UnsupportedVersion {
+                    key: LEAKY_KEY.to_string(),
+                    version: 9,
+                })
+            },
+            || {
+                QueryError::Catalog(CatalogError::MemoryExhausted(
+                    ravel_memory::MemoryExhausted {
+                        requested: 4096,
+                        reserved: 1024,
+                        limit: 2048,
+                        cause: ravel_memory::ExhaustionCause::Accounted,
+                    },
+                ))
+            },
+            || QueryError::CpuGate(CpuGateError::Cancelled),
+            || QueryError::CpuGate(CpuGateError::Closed),
+            || QueryError::CpuGate(CpuGateError::Panicked),
             || QueryError::DeadlineExceeded {
                 deadline: Duration::from_secs(1),
             },
@@ -1633,5 +1683,142 @@ mod tests {
              allocation"
         );
         assert_redacted(&response.message);
+    }
+
+    /// The status, `errorType`, `error` and `status` fields of the body the
+    /// real `IntoResponse` path renders for `err`.
+    fn rendered(err: ApiError) -> (u16, serde_json::Value) {
+        let response = err.into_response();
+        let status = response.status().as_u16();
+        let bytes =
+            futures::executor::block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .expect("read response body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("response body is JSON");
+        (status, json)
+    }
+
+    /// Every budget or memory refusal of a well-formed query is
+    /// `ApiError::BudgetExceeded`, and its body is the 422 `execution` the
+    /// HTTP surface answered before, with the error's own `Display` echoed
+    /// unredacted (issue #4655). Every mismatched row is reported.
+    ///
+    /// FLIP: the old arms, which gave every one of these
+    /// `ApiError::Unsupported`, fail all twelve rows on the variant; giving
+    /// `BudgetExceeded` another status or `errorType` in `into_parts` fails
+    /// all twelve on the body.
+    #[test]
+    fn budget_and_memory_refusals_are_budget_exceeded_with_the_422_body() {
+        use ravel_memory::{ExhaustionCause, MemoryExhausted};
+
+        let exhausted = MemoryExhausted {
+            requested: 4096,
+            reserved: 1024,
+            limit: 2048,
+            cause: ExhaustionCause::Accounted,
+        };
+        let cases: Vec<QueryError> = vec![
+            QueryError::TooManySegments { count: 9, max: 3 },
+            QueryError::TooManySeries { count: 9, max: 3 },
+            QueryError::TooManySamples { count: 9, max: 3 },
+            QueryError::TooManyBytesScanned { scanned: 9, max: 3 },
+            QueryError::TooManySliceFrames { frames: 9, max: 3 },
+            QueryError::TooManySliceBytes { bytes: 9, max: 3 },
+            QueryError::RequestBudgetExceeded {
+                requests: 9,
+                max: 3,
+                fold_lag: crate::FoldLag::Healthy,
+            },
+            QueryError::Catalog(CatalogError::WindowTooWide {
+                estimate: 9,
+                limit: 3,
+            }),
+            QueryError::Fetch(FetchError::FetchMemoryExhausted {
+                requested: 4096,
+                reserved: 1024,
+                limit: 2048,
+                cause: ExhaustionCause::HostMemory {
+                    available: 100,
+                    floor: 200,
+                },
+            }),
+            QueryError::Catalog(CatalogError::MemoryExhausted(exhausted)),
+            QueryError::AllocationRefused { requested: 4096 },
+            QueryError::Eval(ravel_promql::Error::TooManyPoints { points: 9, max: 3 }),
+        ];
+        assert_eq!(cases.len(), 12);
+
+        let mut mismatches = Vec::new();
+        for err in cases {
+            let label = format!("{err:?}");
+            let display = err.to_string();
+            let api = ApiError::from(err);
+            let ApiError::BudgetExceeded(message) = &api else {
+                mismatches.push(format!("{label}: got {api:?}, want BudgetExceeded"));
+                continue;
+            };
+            if message != &display {
+                mismatches.push(format!("{label}: message {message:?} is not {display:?}"));
+            }
+            let (status, json) = rendered(api);
+            if status != 422
+                || json["status"] != "error"
+                || json["errorType"] != "execution"
+                || json["error"] != display.as_str()
+            {
+                mismatches.push(format!("{label}: rendered {status} {json}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// The query-shape refusals stay `ApiError::Unsupported`, the same 422
+    /// `execution`: a construct the engine does not run, an object outside
+    /// this build's reader window, and the PromQL evaluator's 422 refusals
+    /// other than the point limit.
+    ///
+    /// FLIP: moving `QueryError::Unsupported` into the budget arm fails its
+    /// row; moving the whole `from_eval_error` 422 group with `TooManyPoints`
+    /// fails the four `Eval` rows.
+    #[test]
+    fn query_shape_refusals_stay_unsupported_with_the_422_body() {
+        let cases: Vec<QueryError> = vec![
+            QueryError::Unsupported {
+                construct: "x".to_string(),
+            },
+            QueryError::Fetch(FetchError::UnsupportedVersion {
+                key: LEAKY_KEY.to_string(),
+                version: 9,
+            }),
+            QueryError::Eval(ravel_promql::Error::Unsupported {
+                construct: "x".to_string(),
+            }),
+            QueryError::Eval(ravel_promql::Error::AmbiguousMatch {
+                detail: "many-to-many".to_string(),
+            }),
+            QueryError::Eval(ravel_promql::Error::InvalidRegex {
+                pattern: "(".to_string(),
+                reason: "unclosed group".to_string(),
+            }),
+            QueryError::Eval(ravel_promql::Error::InvalidLabelName {
+                label: "1bad".to_string(),
+            }),
+        ];
+        assert_eq!(cases.len(), 6);
+
+        let mut mismatches = Vec::new();
+        for err in cases {
+            let label = format!("{err:?}");
+            let api = ApiError::from(err);
+            if !matches!(api, ApiError::Unsupported(_)) {
+                mismatches.push(format!("{label}: got {api:?}, want Unsupported"));
+                continue;
+            }
+            let (status, json) = rendered(api);
+            if status != 422 || json["status"] != "error" || json["errorType"] != "execution" {
+                mismatches.push(format!("{label}: rendered {status} {json}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }
