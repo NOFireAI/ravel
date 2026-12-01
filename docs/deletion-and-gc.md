@@ -926,7 +926,10 @@ marker (ADR-2993, erasure amendment):
   terminal state through ADR-0065's `invalidate` hook. So every in-scope
   bucket is revisited on a cadence far tighter than the 72 h
   `erasure_rewrite_deadline`; the deadline is the outer alarm, not the
-  expected latency. Completion is *verified, not assumed*, and verified
+  expected latency. That cadence bounds the rewrite, not `.done`: while the
+  HEAD the completion check read still names an object the request's
+  rewrites superseded, `.done` also waits until a fold re-lists that hour
+  (below). Completion is *verified, not assumed*, and verified
   through the SAME resolver a query runs: the pass writes the `.done` record
   only when, for every bucket in the request's scope, the catalog resolver
   (`resolve_rewrite_supersession`, the exact supersession chase a snapshot
