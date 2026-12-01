@@ -26,7 +26,7 @@ no code enforces. These are the interleavings a model checker is for.
 |---|---|
 | Commit | `docs/ingest.md` says the data PUT is `Overwrite`; the code uses `CreateIfAbsent`. Multi-shard partial commit is reported only for logs (`LogWriteError::PartialWrite`); metrics and spans drop sibling tokens. An acknowledgement timeout drops the join while the flush keeps running, so a commit can land after the client received an error; no crash-matrix row covers it. A commit-token query over a tombstoned bucket returns success with zero segments, which docs/consistency-model.md does not list among the outcomes. |
 | Catalog | Two seal predicates exist: the fold adds `fold_safety_margin`, compaction and retention do not, so maintenance acts 15 minutes before the fold's watermark reaches an hour. Both reconcile passes run only on a watermark-advancing fold, about one tick in twelve. The ADR-0020 delete blocker is enforced on the retention path (`SnapshotReachability`) and on no other sweep; the compaction-input sweep relies on a reconcile-window argument that compares 26 hour buckets with 25 hours 5 minutes of nanoseconds measured from the compactor's publish time, which holds only when compaction publishes promptly after its hour seals. Record multiset preservation is not a runtime invariant: the publish gate compares sample counts only. |
-| Lifecycle | The retention sweep's HEAD gate and its horizon are evaluated at unrelated times: nothing requires that HEAD stopped naming a bucket at least `max_query_duration` before the delete, so a reader pinned on the previous HEAD can lose an object the moment a late fold drops the bucket. Legal-hold scopes cover `l0/`, `c/`, and `l1/` but not `del/`, so a hold placed after an erasure completion keeps the pre-rewrite inputs alive while the plaintext request that filters them is deleted on schedule; a stale folded snapshot then serves the erased subject with no alarm. The fold reads the durable per-tenant retention window; the sweep reads only the CLI flags. `erasure_rewrite_deadline` and `deferral_cause` are specified and unimplemented. `LeaseCheck` documentation says nothing depends on it; `LegalHoldCheck` is the production implementation. |
+| Lifecycle | The retention sweep's HEAD gate and its horizon are evaluated at unrelated times: nothing requires that HEAD stopped naming a bucket at least `max_query_duration` before the delete, so a reader pinned on the previous HEAD can lose an object the moment a late fold drops the bucket. Legal-hold scopes cover `l0/`, `c/`, and `l1/` but not `del/`, so a hold placed after an erasure completion keeps the pre-rewrite inputs alive while the plaintext request that filters them is deleted on schedule; a stale folded snapshot then serves the erased subject with no alarm. The fold reads the durable per-tenant retention window; the sweep reads only the CLI flags. `erasure_rewrite_deadline` and `deferral_cause` are specified and unimplemented. (For the deadline, see the deadline alarm correction below.) `LeaseCheck` documentation says nothing depends on it; `LegalHoldCheck` is the production implementation. |
 | Resharding | ADR-0052 is fully implemented, including the in-file amendment. The "background refresher on interval C" the docs describe does not exist; refresh is lazy at write time, which keeps the fence sound but changes what the model must say. The lead inequality is enforced at both callers and not at `append_generation`. The clock-skew bound between the reshard appender and the routers has no runtime check. ADR-0082 is Accepted and not implemented. |
 | Maintenance | ADR-0065 is implemented. The live set is a per-cycle frozen snapshot, so the double-ownership window is `3H + H + cycle_duration`, wider than the ADR states. Zero-ownership under asymmetric views is possible and undetected. ADR-1029's claim primitive is landed in `ravel_fleet::claim` and called by nothing, while docs/catalog-and-mvcc.md and docs/object-store-contract.md already describe claims as live. ADR-0979 is Proposed and its fail-closed convergence path ships, so a compaction loser can fail closed rather than converge. |
 
@@ -635,3 +635,26 @@ sixth column and its check (issue #4330).
   unknown stem fails.
 - No area is enrolled by this amendment. Each ADR-4326 child epic's last
   task enrolls its area.
+
+## Correction (2026-12-01, #1375): the erasure deadline has gauges and an alert
+
+<!-- amendment-applies: sections="Context" pointer="deadline alarm correction" -->
+
+Context's Lifecycle row says `erasure_rewrite_deadline` and
+`deferral_cause` are specified and unimplemented. That changed for the
+deadline with #4780 (issue #1375). Each maintain process publishes, by
+signal, the gauges `ravel_maintain_erasure_requests_past_deadline` and
+`ravel_maintain_erasure_oldest_pending_request_age_seconds` for the erasure
+requests its most recent completed maintenance cycle left pending
+(services/ravel-server/src/metrics.rs), and logs a WARN line for each
+pending request older than the deadline (services/ravel-server/src/maintain.rs).
+deploy/prometheus/ravel.rules.yaml carries the alert
+`RavelMaintainErasureRequestPastDeadline`, which fires when
+`ravel_maintain_erasure_requests_past_deadline` is above 0. The deadline is
+the fixed 72 h of `ERASURE_REWRITE_DEADLINE_NS`
+(crates/ravel-maintain/src/erasure_rewrite.rs), with no flag.
+
+`deferral_cause` still has no producer: every `.done` the maintenance pass
+writes carries `ErasureDeferralCause::Unspecified`
+(services/ravel-server/src/maintain.rs). D11's list of the implementation
+gaps records what the reconnaissance found and stays as written.
