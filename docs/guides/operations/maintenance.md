@@ -2973,8 +2973,9 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   computed, with the cause. It does not print the line as if N were 0.
 - One run covers the one `--signal` given. Run it once per signal.
 - Requests: after the request lines, the command lists the tenant's audit
-  commit prefix and GETs the hold records' commit records and audit objects
-  (with no hold at all, that is one LIST and no GET). Only when an active hold
+  commit prefix and GETs the hold records' commit records and audit objects,
+  two GETs for each hold set or clear ever written (when no hold was ever
+  set, that is one LIST and no GET). Only when an active hold
   reaches a catalog prefix does it then list every page of `snap/` and `idx/`
   and GET the HEAD once. It writes nothing.
 
