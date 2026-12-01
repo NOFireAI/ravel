@@ -1251,3 +1251,32 @@ Not planned: per-day statistics, a coarser tier, routing rollup parts
 through `.kidx` leaves, and anything lossy.
 
 ## What this draft did not read
+
+- GitHub: issue #118 and its comments 5396007275 and 5433209737, the #3941
+  readout, detail and pre-registration comments (7312711199, 7312712575,
+  7306697188), #3694 comment 6704570952, epic #4749 and the closing date of
+  #3694. All are quoted from the dispatch brief of this task.
+- Object storage: `stamps.json`, `readback-l1.json` and run d's
+  `ingest.json` under the `s3://` paths of the baseline table. Every
+  baseline figure is quoted from the brief, and which output file holds
+  each figure is as the brief says, or the readout comment where it did
+  not say.
+- The per-part event bounds of the baseline's L1 parts, which decide
+  whether its edge hours can be pruned; decision (g) derives them from the
+  geometry.
+- The MetricsBench label set, so `M_day`; the read-back code of
+  `deploy/metricsbench/run.sh`.
+- ADR-4233 and ADR-0531 (the rollback stance for an activated version),
+  ADR-0052 (whether a series changes shard after a reshard), ADR-0815,
+  ADR-0046 (which objects the read cache holds), ADR-0005, ADR-0063,
+  ADR-0066, ADR-0092 and ADR-1413, beyond the lines cited.
+- `ravel_catalog::compat` (`KNOWN_FAMILIES`) and how a build treats an
+  unknown family name in `sys/compat`.
+- How the fold reads metrics objects today, and so what a rollup build
+  adds to the fold beyond the decode of decision (d).
+- The PromQL read path in `crates/ravel-query` (the engine's resolve,
+  plan, probe and scan calls), which task R5 changes.
+- How `.cstat` and `.kidx` derive the `hash16` in their keys.
+- Which ingest hour a sample is filed under at the exact boundary
+  `event_ts = ingest_ts - max_ingest_lag`, which moves the "at most 27
+  ingest hours" bound by one.
