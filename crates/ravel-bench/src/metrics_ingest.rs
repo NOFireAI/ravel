@@ -2103,7 +2103,10 @@ pub fn encode_rw1_points(points: &[LogicalPoint]) -> Result<Vec<u8>, LaneError> 
 /// stored label set carries `__name__` so a PromQL selector matches by name;
 /// `SeriesId::compute` hashes the name separately and skips the `__name__`
 /// label, so the id is unchanged by its presence (ADR-0005).
-fn ingest_point(tenant: &TenantId, point: &LogicalPoint) -> Result<IngestPoint, LaneError> {
+pub(crate) fn ingest_point(
+    tenant: &TenantId,
+    point: &LogicalPoint,
+) -> Result<IngestPoint, LaneError> {
     let (metric, point_labels) = match point {
         LogicalPoint::Sample(s) => (&s.metric, &s.labels),
         LogicalPoint::Histogram(h) => (&h.metric, &h.labels),
@@ -3864,7 +3867,7 @@ pub async fn replay_over_http<S: SampleBatches + ?Sized>(
 /// [`OfferedDigest`] encodes a series, its first eight bytes read as a
 /// little-endian integer, modulo `shards`. A fixed function of the series,
 /// so every point of one series goes to one shard on every run.
-fn series_shard(point: &LogicalPoint, shards: usize) -> usize {
+pub(crate) fn series_shard(point: &LogicalPoint, shards: usize) -> usize {
     let (metric, labels) = match point {
         LogicalPoint::Sample(s) => (&s.metric, &s.labels),
         LogicalPoint::Histogram(h) => (&h.metric, &h.labels),
@@ -4126,22 +4129,22 @@ fn check_stall(
 }
 
 /// A full batch and the shard it goes to.
-type ShardBatch = (usize, Vec<LogicalPoint>);
+pub(crate) type ShardBatch = (usize, Vec<LogicalPoint>);
 
 /// The producer's state across rounds: the points pulled but not yet routed,
 /// each shard's filling batch, the offer tally, the read-back plan, and the
 /// time spent generating and routing.
-struct Producer {
+pub(crate) struct Producer {
     batch_size: usize,
     pending: Vec<LogicalPoint>,
-    buffers: Vec<Vec<LogicalPoint>>,
+    pub(crate) buffers: Vec<Vec<LogicalPoint>>,
     offer: OfferTally,
     plan: ReadbackPlan,
     generation: Duration,
 }
 
 impl Producer {
-    fn new(receiver: Receiver, shards: usize, batch_size: usize) -> Self {
+    pub(crate) fn new(receiver: Receiver, shards: usize, batch_size: usize) -> Self {
         Self {
             batch_size,
             pending: Vec::new(),
@@ -4158,7 +4161,7 @@ impl Producer {
     /// ended. The whole round, pulling and routing, is added to `generation`
     /// as read on `now`; sending the returned batches is not. A round routes
     /// at most `batch_size` points, so it fills at most one batch per shard.
-    fn round<S, R, N>(
+    pub(crate) fn round<S, R, N>(
         &mut self,
         source: &mut S,
         mut shard_of: R,

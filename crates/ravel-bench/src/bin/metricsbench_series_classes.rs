@@ -1,0 +1,167 @@
+//! What the ADR-4146 series index costs on one metrics part, and what
+//! cheaper object-routing forms would cost (issue #4146).
+//!
+//! `synthetic` drives a scaled cardinality stream through the real ingest
+//! flush path into an in-memory store, folds it with the series index on,
+//! and analyzes the part beside the batching model's prediction and the
+//! fold's own figures. `objects` analyzes a downloaded part: `--objects-list`
+//! holds the JSON lines `ravel-cli catalog list --json` prints and
+//! `--objects-dir/<key>` each object, the `metricsbench_holders` download
+//! format. Both write one JSON report to `--out`; the analysis and its
+//! fields are [`ravel_bench::metrics_series_classes`].
+//!
+//! Exit codes: 0 the report was written; 65 the list names no L0 object;
+//! 66 an input is unreadable, a list line does not parse, or an object is
+//! missing or does not decode; 70 the synthetic ingest or fold failed; 74
+//! the report could not be written.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use ravel_bench::metrics_holders::ListedObject;
+use ravel_bench::metrics_series_classes::{
+    SeriesClassRun, SyntheticConfig, run_objects, run_synthetic,
+};
+
+#[derive(Parser, Debug)]
+#[command(about = "Measure the ADR-4146 series index and cheaper routing forms on one part")]
+struct Args {
+    #[command(subcommand)]
+    mode: Mode,
+}
+
+#[derive(Subcommand, Debug)]
+enum Mode {
+    /// Ingest a scaled cardinality stream in memory, fold it, analyze it.
+    Synthetic {
+        #[arg(long, default_value_t = 1)]
+        senders: usize,
+        #[arg(long, default_value_t = 2_000)]
+        series_per_sender: u64,
+        #[arg(long, default_value_t = 200)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 360)]
+        steps: u64,
+        /// One instance-step in N misses its scrape; 0 disables it.
+        #[arg(long, default_value_t = 500)]
+        missing_one_in: u64,
+        #[arg(long, default_value_t = 50)]
+        max_flush_delay_ms: u64,
+        /// Ingest shards.
+        #[arg(long, default_value_t = 4)]
+        shards: u32,
+        /// Replaces the manifest's seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Analyze a downloaded part.
+    Objects {
+        #[arg(long)]
+        objects_list: PathBuf,
+        #[arg(long)]
+        objects_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn fail(code: u8, message: String) -> ExitCode {
+    eprintln!("metricsbench_series_classes: {message}");
+    ExitCode::from(code)
+}
+
+fn write(out: &PathBuf, run: &SeriesClassRun) -> ExitCode {
+    let text = match serde_json::to_string_pretty(run) {
+        Ok(text) => text,
+        Err(e) => return fail(74, e.to_string()),
+    };
+    if let Err(e) = fs::write(out, text + "\n") {
+        return fail(74, format!("{}: {e}", out.display()));
+    }
+    let r = &run.report;
+    println!(
+        "metricsbench_series_classes: {} mode, {} objects, {} series, {} classes ({:.4} per \
+         series), today's index {} B",
+        run.mode, r.objects, r.series, r.classes, r.classes_per_series, r.today.total_bytes
+    );
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    match Args::parse().mode {
+        Mode::Synthetic {
+            senders,
+            series_per_sender,
+            batch_size,
+            steps,
+            missing_one_in,
+            max_flush_delay_ms,
+            shards,
+            seed,
+            out,
+        } => {
+            let config = SyntheticConfig {
+                senders,
+                series_per_sender,
+                batch_size,
+                steps,
+                missing_one_in,
+                max_flush_delay: Duration::from_millis(max_flush_delay_ms),
+                shard_count: shards,
+                seed,
+            };
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => return fail(70, format!("tokio runtime: {e}")),
+            };
+            match runtime.block_on(run_synthetic(&config)) {
+                Ok(run) => write(&out, &run),
+                Err(e) => fail(70, e.to_string()),
+            }
+        }
+        Mode::Objects {
+            objects_list,
+            objects_dir,
+            out,
+        } => {
+            let text = match fs::read_to_string(&objects_list) {
+                Ok(text) => text,
+                Err(e) => return fail(66, format!("{}: {e}", objects_list.display())),
+            };
+            let mut listed = Vec::new();
+            for (n, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<ListedObject>(line) {
+                    Ok(object) => listed.push(object),
+                    Err(e) => {
+                        return fail(
+                            66,
+                            format!("{} line {}: {e}", objects_list.display(), n + 1),
+                        );
+                    }
+                }
+            }
+            if !listed.iter().any(|object| object.level == "L0") {
+                return fail(65, format!("{} names no L0 object", objects_list.display()));
+            }
+            let read = |key: &str| {
+                let file = objects_dir.join(key);
+                fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))
+            };
+            match run_objects(&listed, read) {
+                Ok(run) => write(&out, &run),
+                Err(e) => fail(66, e.to_string()),
+            }
+        }
+    }
+}

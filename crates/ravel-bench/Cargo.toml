@@ -401,6 +401,13 @@ name = "metricsbench_holders"
 path = "src/bin/metricsbench_holders.rs"
 bench = false
 
+# ADR-4146 series-index cost on one part, and cheaper object-routing forms
+# (issue #4146): a synthetic ingest-and-fold run, or a downloaded part.
+[[bin]]
+name = "metricsbench_series_classes"
+path = "src/bin/metricsbench_series_classes.rs"
+bench = false
+
 [[bin]]
 name = "segment_alloc_profile"
 path = "src/bin/segment_alloc_profile.rs"
