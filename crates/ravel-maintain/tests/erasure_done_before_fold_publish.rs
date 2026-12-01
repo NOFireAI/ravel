@@ -39,7 +39,8 @@ use ravel_maintain::erasure_rewrite::{
 };
 use ravel_maintain::{
     Bucket, BucketErasureCompletion, CompactorConfig, ErasureRewriteOutcome, FixedClock,
-    MaintainMemo, NoLeases, PendingErasureRequest, SnapshotReachability, erasure_rewrite_bucket,
+    LeaseCheck, MaintainMemo, NoLeases, PendingErasureRequest, SnapshotReachability,
+    erasure_rewrite_bucket,
 };
 use ravel_object_store::fault::{
     FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
@@ -700,6 +701,45 @@ impl Rig {
         rewrite: &[Bucket],
         judge: &[Bucket],
     ) -> PassOut {
+        self.pass_through_hold(check, reach, sights, &NoLeases, now_ns, rewrite, judge)
+            .await
+    }
+
+    /// [`Rig::pass`] with `hold` passed to every gather as its legal-hold
+    /// check.
+    async fn pass_under_hold(
+        &self,
+        sights: &mut ErasureFirstSights,
+        hold: &dyn LeaseCheck,
+        now_ns: i64,
+        rewrite: &[Bucket],
+        judge: &[Bucket],
+    ) -> PassOut {
+        let mut reach = SnapshotReachability::new();
+        self.pass_through_hold(
+            self.erasure.as_ref(),
+            &mut reach,
+            sights,
+            hold,
+            now_ns,
+            rewrite,
+            judge,
+        )
+        .await
+    }
+
+    /// [`Rig::pass_through`] with `hold` passed to every gather.
+    #[allow(clippy::too_many_arguments)]
+    async fn pass_through_hold(
+        &self,
+        check: &dyn ObjectStoreBackend,
+        reach: &mut SnapshotReachability,
+        sights: &mut ErasureFirstSights,
+        hold: &dyn LeaseCheck,
+        now_ns: i64,
+        rewrite: &[Bucket],
+        judge: &[Bucket],
+    ) -> PassOut {
         let start = self.mark();
         let store: &dyn ObjectStoreBackend = self.erasure.as_ref();
         let clock = FixedClock::new(now_ns);
@@ -725,7 +765,7 @@ impl Rig {
         }
         let mut gathered: Vec<GatheredErasureCompletion> = Vec::new();
         for b in judge {
-            match gather_erasure_completion(sights, check, &clock, &cfg(), &NoLeases, b, &pending)
+            match gather_erasure_completion(sights, check, &clock, &cfg(), hold, b, &pending)
                 .await
             {
                 Ok(g) => gathered.push(g),
@@ -2788,4 +2828,76 @@ async fn a_bucket_that_stops_gating_releases_its_first_sights() {
     assert_eq!(rig.head_gets(&p4.span), 0);
     assert!(p4.done.is_empty(), "{p4:?}");
     assert_eq!(sights.len(), 0);
+}
+
+// --- Row 16 ------------------------------------------------------------------
+
+/// A legal hold on every key under one prefix.
+struct HoldPrefix(String);
+
+impl LeaseCheck for HoldPrefix {
+    fn is_protected(&self, key: &str) -> bool {
+        key.starts_with(&self.0)
+    }
+}
+
+/// Row 16, row 7's shape with a legal hold as the deferral: pass 1 takes v1,
+/// which names both inputs; a refold publishes v2 naming the part; pass 2
+/// gathers the bucket under a legal hold on its commit prefix and leaves it
+/// out of the rewrite: deferred, unresolved, 0 `.done`, 0 HEAD GETs, and the
+/// one first sight still v1. The hold clears, and pass 3, with no HEAD write
+/// since v2, writes exactly one `.done`.
+///
+/// Rules out: the judge dropping a held bucket's entries because its heads
+/// are empty (0 entries after pass 2, and pass 3 takes v2 as the first sight
+/// and writes 0 `.done`).
+#[tokio::test]
+async fn a_held_bucket_keeps_its_first_sights() {
+    let now = sealed_now_ns();
+    let Seeded {
+        rig,
+        input_data_keys,
+    } = seed().await;
+    earlier_fold(&rig).await;
+    rig.fold(now, 2).await;
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        input_data_keys
+    );
+    let v1 = head_version(rig.base.as_ref()).await;
+    let mut sights = ErasureFirstSights::default();
+    let p1 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(p1.blocked_by_head(), ids(request_id()));
+    assert!(p1.done.is_empty());
+    let (record_key, part_keys) = the_rewrite(rig.base.as_ref()).await;
+    assert_eq!(sights.len(), 1);
+    assert_eq!(
+        sights.get(&record_key),
+        Some(&FirstSight::Version(v1.clone()))
+    );
+
+    rig.fold(now + NS_PER_HOUR, 3).await;
+    assert_eq!(
+        head_named_data_keys(rig.base.as_ref(), SHARD, HOUR).await,
+        part_keys
+    );
+    let v2 = head_version(rig.base.as_ref()).await;
+    assert_ne!(v2, v1);
+
+    let hold = HoldPrefix(hour_prefix());
+    let p2 = rig
+        .pass_under_hold(&mut sights, &hold, now, &[], &[bucket()])
+        .await;
+    assert!(p2.deferred, "{p2:?}");
+    assert_eq!(p2.judged.len(), 1, "{p2:?}");
+    assert!(p2.judged[0].unresolved, "{p2:?}");
+    assert!(p2.done.is_empty(), "{p2:?}");
+    assert_eq!(rig.head_gets(&p2.span), 0);
+    assert_eq!(sights.len(), 1, "the held bucket keeps its first sight");
+    assert_eq!(sights.get(&record_key), Some(&FirstSight::Version(v1)));
+
+    let p3 = rig.pass(&mut sights, now, &[bucket()], &[bucket()]).await;
+    assert_eq!(head_version(rig.base.as_ref()).await, v2, "no HEAD write");
+    assert_eq!(p3.done, id_set(&[request_id()]));
+    assert_eq!(done_keys(rig.base.as_ref()).await, vec![done_key()]);
 }
