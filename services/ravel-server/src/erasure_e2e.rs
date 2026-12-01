@@ -4158,7 +4158,7 @@ mod fold_race {
         let mut old = MaintainMemo::with_default_interval();
         pass(&erasure, &mut old, now).await;
         let (record, _) = the_rewrite(base, 0, H).await;
-        assert_eq!(sight_of(&old, &record), Some(FirstSight::Absent));
+        let old_sight = sight_of(&old, &record);
         assert!(!exists(base, &done).await, "pass 1 holds the request");
 
         // The durable snapshot carries no first sight.
@@ -4189,11 +4189,16 @@ mod fold_race {
         let mut fresh = MaintainMemo::with_default_interval();
         let v1 = new_head(&rig, now, 1).await;
         pass(&erasure, &mut fresh, now).await;
-        assert_eq!(sight_of(&fresh, &record), Some(FirstSight::Version(v1)));
         assert_eq!(
             dones(&rig).await,
             0,
             "the new process's first pass writes no .done"
+        );
+        assert_eq!(sight_of(&fresh, &record), Some(FirstSight::Version(v1)));
+        assert_eq!(
+            old_sight,
+            Some(FirstSight::Absent),
+            "the old process's first sight"
         );
         new_head(&rig, now + NS_PER_HOUR, 2).await;
         pass(&erasure, &mut fresh, now).await;
@@ -4488,13 +4493,20 @@ mod fold_race {
         let now = sealed_after(H + 2);
         let erasure = rig.erasure();
         let mut memo = MaintainMemo::with_default_interval();
+        let mut after_each = Vec::new();
         pass(&erasure, &mut memo, now).await;
-        assert_eq!(dones(&rig).await, 0);
+        after_each.push(dones(&rig).await);
         new_head(&rig, now, 1).await;
         pass(&erasure, &mut memo, now).await;
-        assert_eq!(dones(&rig).await, 1, "pass 2 completes the request");
+        after_each.push(dones(&rig).await);
         new_head(&rig, now + NS_PER_HOUR, 2).await;
         pass(&erasure, &mut memo, now).await;
+        after_each.push(dones(&rig).await);
+        assert_eq!(
+            after_each,
+            vec![0, 1, 1],
+            ".done objects after passes 1, 2 and 3"
+        );
         assert_eq!(done_keys(rig.base.as_ref()).await, vec![done]);
     }
 }
