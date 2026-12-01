@@ -3296,8 +3296,9 @@ advances the watermark, and on its own on one that does not:
   until the frontier band reaches it), and the sweep's HEAD-reachability
   gate remains the delete blocker in every case.
 
-The requester is the maintain-role sweep of the process that folds the pair.
-Each maintain tick unions, per `(tenant, signal)`, the hours its zoned or
+Two requesters send, both in the process that folds the pair: the
+maintain-role sweep, and the erasure pass (ADR-4747 decision (a) rule 1,
+below). Each maintain tick unions, per `(tenant, signal)`, the hours its zoned or
 full superseded-input sweeps held on `SnapshotBlock::Named`, and sends them
 to an in-process queue shared with the same process's fold loop. The queue
 keeps one entry per pair and merges a later send's hours into it. Each fold
@@ -3338,11 +3339,21 @@ under the live set sweeps the pair, and it sweeps every shard of it,
 including the shards other processes own for retention and compaction
 (ADR-1693, the 2026-10-07 sweep ownership amendment). That is the process
 that folds the pair, so a hold found on any shard of the pair is queued in
-the process whose fold takes it. Only a process that runs the
-scheduled fold feeds the queue: in `--mode all` no maintain loop runs, and a
-maintain process whose scheduled fold is disabled (`--disable-fold`) hands
-its sweeps no queue, so neither queues anything and every fold request in
-`--mode all` is empty.
+the process whose fold takes it. The erasure pass of a pair runs on the same
+owner of shard 0 and walks every shard of the pair. After it has judged
+every bucket of a pass, it sends the hour of each chain whose superseded
+inputs the HEAD it read still names, the hours that hold back a pending
+request's `.done`; the queue merges them into the pair's one entry with the
+sweep's. It sends them again on every pass that finds them, so an entry lost
+or evicted is sent again by its next pass. It does not send the hours in
+which the first-sight condition alone holds a request: that hold ends on any
+later HEAD version, and a re-fold of an hour HEAD names nothing in writes no
+HEAD. Only a process that runs the scheduled fold feeds the queue: in
+`--mode all` no maintain loop runs, and a maintain process whose scheduled
+fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
+queue, so neither queues anything and every fold request in `--mode all` is
+empty. There the erasure pass logs the hours it would have sent in one WARN
+line per pair per pass whose message contains `no refold route`.
 
 ## Commit sequence (strict mode)
 

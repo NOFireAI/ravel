@@ -2499,13 +2499,14 @@ mod metrics_leaves {
         )
         .expect("decode .done");
         assert_eq!(done.completed_unix_ns, t3);
-        let dones: Vec<String> = list_all(store.as_ref(), &keys::del_prefix(&tenant, Signal::Metrics))
-            .await
-            .expect("list del/")
-            .into_iter()
-            .map(|meta| meta.key)
-            .filter(|key| key.ends_with(".done"))
-            .collect();
+        let dones: Vec<String> =
+            list_all(store.as_ref(), &keys::del_prefix(&tenant, Signal::Metrics))
+                .await
+                .expect("list del/")
+                .into_iter()
+                .map(|meta| meta.key)
+                .filter(|key| key.ends_with(".done"))
+                .collect();
         assert_eq!(dones, vec![done_key], "exactly one .done");
     }
 }

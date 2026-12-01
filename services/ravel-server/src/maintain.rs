@@ -1510,9 +1510,11 @@ fn compactor_config_from_gc(
 ///
 /// `refold` is the process's one [`RefoldQueue`], shared with
 /// [`crate::fold::spawn`]: each tenant tick sends the hours its sweeps found
-/// held by a named snapshot ([`run_tick_with_refold`]). `None` when this
+/// held by a named snapshot and the hours whose snapshot entries block a
+/// pending erasure request ([`run_tick_with_refold`]). `None` when this
 /// process runs no scheduled fold to take them
-/// ([`crate::fold::refold_queue_for_maintain`]); the sweeps then send nothing.
+/// ([`crate::fold::refold_queue_for_maintain`]); the tick then sends nothing,
+/// and the erasure pass logs the hours it would have sent.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     store: Arc<dyn ObjectStoreBackend>,
@@ -1698,8 +1700,9 @@ struct LoopContext {
     /// subscribes to the same channel so both loops partition against one
     /// membership view (ADR-1693 decision 1).
     live_tx: Arc<watch::Sender<Vec<Uuid>>>,
-    /// Where each tenant tick sends its sweeps' Named-blocked hours for the
-    /// scheduled fold; `None` when this process runs no scheduled fold.
+    /// Where each tenant tick sends its sweeps' and its erasure pass's
+    /// Named-blocked hours for the scheduled fold; `None` when this process
+    /// runs no scheduled fold.
     refold: Option<Arc<RefoldQueue>>,
     /// Called once at the top of every cycle body, inside the `catch_unwind`
     /// boundary. A no-op in production; a test seam for driving a panic through
@@ -2571,8 +2574,8 @@ pub(crate) fn claiming(
 ///   ([`ravel_maintain::SweepReport::blocked_named_hours`], ADR-0063 section
 ///   4). Both sweep paths feed it, the zoned per-tick pass and the full pass;
 /// - the erasure pass, the hours whose HEAD entries block a pending request's
-///   `.done` ([`ErasurePassOutcome::refold_hours`], ADR-4747 decision (a)
-///   rule 1), sent after the pass has judged every bucket.
+///   `.done` (the refold hours `run_erasure_pass` returns, ADR-4747
+///   decision (a) rule 1), sent after the pass has judged every bucket.
 ///
 /// The sweep pass of a `(tenant, signal)` pair runs only in the process that
 /// owns [`FOLD_UNIT_SHARD`] of it under `live_set`, which is the process whose
@@ -2585,8 +2588,8 @@ pub(crate) fn claiming(
 /// and sent to `refold` once per pair. The erasure pass runs on the same owner
 /// of shard 0 and walks every shard, so its hours are sent once per pair too.
 /// A queue entry merges both senders' hours. `None` sends nothing at all;
-/// the erasure pass then logs one WARN line per pair per pass naming the
-/// hours it would have sent.
+/// for a pair whose erasure pass found such hours, the tick then logs one
+/// WARN line per pass naming them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     clock: &C,
@@ -9047,6 +9050,14 @@ mod tests {
         assert_eq!(queued(&refold, &tenant), vec![0]);
         assert_eq!(refold.pending_len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        // A sweep's hours for the same pair merge into the one entry.
+        refold.send(
+            tenant,
+            Signal::Metrics,
+            std::collections::BTreeSet::from([7]),
+        );
+        assert_eq!(queued(&refold, &tenant), vec![0, 7]);
+        assert_eq!(refold.pending_len(), 1);
 
         // With no queue.
         let log = CapturedLog::default();
@@ -9081,9 +9092,7 @@ mod tests {
             FaultPlan::empty().with_rule(
                 Rule::new(Op::Get, ScriptedFault::Transient("HEAD unavailable".into()))
                     .with_key_contains(crate::fold::head_key(&tenant, Signal::Metrics))
-                    .with_occurrence(ravel_object_store::fault::Occurrence::Nth(
-                        JUDGE_HEAD_GET,
-                    )),
+                    .with_occurrence(ravel_object_store::fault::Occurrence::Nth(JUDGE_HEAD_GET)),
             ),
         );
         let refold = RefoldQueue::default();
@@ -9112,7 +9121,11 @@ mod tests {
         refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
         assert_eq!(queued(&refold, &tenant), vec![0]);
         let other = TenantId::new("other").hash();
-        refold.send(other, Signal::Metrics, std::collections::BTreeSet::from([5]));
+        refold.send(
+            other,
+            Signal::Metrics,
+            std::collections::BTreeSet::from([5]),
+        );
         assert_eq!(refold.dropped_requests(), 1);
         assert!(queued(&refold, &tenant).is_empty());
         refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;

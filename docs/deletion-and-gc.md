@@ -934,7 +934,14 @@ marker (ADR-2993, erasure amendment):
   expected latency. That cadence bounds the rewrite, not `.done`: while the
   HEAD the completion check read still names an object the request's
   rewrites superseded, `.done` also waits until a fold re-lists that hour
-  (below). Completion is *verified, not assumed*, and verified
+  (below). The pass queues that hour for the scheduled fold of the pair,
+  which runs in the same process, the owner of shard 0 of the pair, after it
+  has judged every bucket, and queues it again on every pass that finds it;
+  one fold re-lists at most 168 queued hours. In a process with no scheduled
+  fold (`--disable-fold`) the pass instead logs the hours in a WARN line
+  containing `no refold route`, and the request waits for an operator fold
+  (`ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour`).
+  Completion is *verified, not assumed*, and verified
   through the SAME resolver a query runs: the pass writes the `.done` record
   only when, for every bucket in the request's scope, the catalog resolver
   (`resolve_rewrite_supersession`, the exact supersession chase a snapshot
