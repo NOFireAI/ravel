@@ -777,6 +777,11 @@ pub struct KeyIndexSlice {
 /// fall only between distinct `key8` values, and the slices' bounds tile
 /// `[0, u64::MAX]`: the first starts at 0, the last ends at `u64::MAX`, and
 /// each starts one past its predecessor's end. An empty list is one slice.
+/// Between a slice's last key `k_lo` and the next slice's first key `k_hi`,
+/// the next slice starts at the value with the most trailing zero bits in
+/// `k_lo + 2..=k_hi - 1` when the keys differ by 3 or more, so neither bound
+/// is a key; when they differ by less it starts at `k_hi` (ADR-4747
+/// decision (g)).
 /// One `key8` whose entries alone exceed the ceiling is
 /// [`KeyIndexLeafEncodeError::BodyOverCeiling`]; an unsorted list is
 /// [`KeyIndexLeafEncodeError::InvalidInput`].
@@ -797,8 +802,8 @@ pub fn split_key_index_entries(
 
 /// [`split_key_index_entries`] for postings (entry kind 1): `postings` must
 /// be strictly ascending by `key8`, one posting per key, and each posting is
-/// sized by [`encoded_posting_len`]. The slices tile `[0, u64::MAX]` the
-/// same way. One posting over the ceiling is
+/// sized by [`encoded_posting_len`]. The slices tile `[0, u64::MAX]` and
+/// are cut between keys the same way. One posting over the ceiling is
 /// [`KeyIndexLeafEncodeError::BodyOverCeiling`]; an unsorted or repeated
 /// `key8` is [`KeyIndexLeafEncodeError::InvalidInput`].
 pub fn split_key_index_postings(
@@ -863,7 +868,10 @@ fn split_sorted<T>(
             });
         }
         if run_start > slice_start && slice_body.saturating_add(run_body) > max_body_bytes {
-            let cut = u64::from_be_bytes(key8);
+            let cut = choose_slice_cut(
+                u64::from_be_bytes(key8_of(&items[run_start - 1])),
+                u64::from_be_bytes(key8),
+            );
             slices.push(KeyIndexSlice {
                 key8_lo: slice_lo,
                 key8_hi: cut - 1,
