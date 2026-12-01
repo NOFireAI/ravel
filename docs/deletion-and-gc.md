@@ -942,7 +942,9 @@ marker (ADR-2993, erasure amendment):
   no live raw L0 input, no un-rewritten compaction part, and no live
   sibling rewrite whose drops omit this request; and the catalog HEAD of the
   tenant and signal that the pass read names no snapshot entry for an object
-  one of the request's rewrites superseded (ADR-4747 decision (a)). That HEAD question is
+  one of the request's rewrites superseded (ADR-4747 decision (a)), except in
+  a bucket holding a retention tombstone, which the pass passes before it
+  reads HEAD. That HEAD question is
   asked per supersession chain and per request id, as the superseded-input
   sweep's observing pass asks it, so a chain only another request's rewrite or
   a compaction superseded holds nothing. A chain the pass cannot walk to its
@@ -1472,9 +1474,8 @@ into them. An operator with erasure obligations must budget them deliberately.
   (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`), so
   outside such a bucket that HEAD names no stale column-statistics segment of
   the request's pre-rewrite objects. The check passes a bucket holding a
-  retention tombstone before it reads HEAD.
-  What covers that gap is not the pass and
-  not the row-level exclusion filter (no row is ever sourced from a
+  retention tombstone before it reads HEAD. What covers that gap is not the
+  pass and not the row-level exclusion filter (no row is ever sourced from a
   `.cstat`) but the statistics gate named below, which declines every
   metadata-only answer while an erasure predicate is pending; the filter
   covers the held inputs. The filter cannot retire while the

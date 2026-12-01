@@ -1933,11 +1933,11 @@ adapter contract:
    neighbours can still put a bound at the erased value's `key8` or beside
    it: for an `I64` field whose erased value `e` sat between surviving values
    `e - 1` and `e + 1`, the two keys differ by 2, so the cut falls at
-   `e + 1` and the slice below ends at `e`, the erased value. Each fold that swaps HEAD in
-   the meantime writes a new HEAD version carrying the same bounds. On a
-   versioned bucket each replaced HEAD version stays as a noncurrent version
-   until the noncurrent-version expiration removes it, `E_v` after its
-   replacement, and under a lock until the later of that and its
+   `e + 1` and the slice below ends at `e`, the erased value. Each fold that
+   swaps HEAD in the meantime writes a new HEAD version carrying the same
+   bounds. On a versioned bucket each replaced HEAD version stays as a
+   noncurrent version until the noncurrent-version expiration removes it,
+   `E_v` after its replacement, and under a lock until the later of that and its
    retain-until `R`. No erasure step and no maintenance sweep deletes HEAD:
    the unreferenced-catalog sweep lists only `snap/` and `idx/`
    (`sweep_unreferenced_catalog_objects`), and the shipped Maintain template
