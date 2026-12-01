@@ -713,7 +713,9 @@ pub struct RefoldFigures {
     /// passed yet.
     pub unsealed: u64,
     /// Sealed requested hours a fold that did not advance the watermark did
-    /// not show re-listed.
+    /// not show re-listed: hours an earlier `--writers-stopped` fold holds
+    /// open, and hours no snapshot entry names, which the report does not
+    /// tell apart.
     pub not_advanced: u64,
 }
 
@@ -776,9 +778,10 @@ impl RefoldFoldOutcome {
 /// its targeted pass re-lists `refold_hours_reconciled` requested hours below
 /// `lo`; the rest below `lo` are not named. Any other fold re-lists only what
 /// its targeted pass reports, and every other sealed requested hour is not
-/// advanced: such a fold runs no targeted pass, or runs it with the hours an
-/// earlier `--writers-stopped` fold holds open excluded, and the report does
-/// not say which.
+/// advanced: such a fold runs the targeted pass with the hours an earlier
+/// `--writers-stopped` fold holds open excluded and the hours no snapshot
+/// entry names dropped, and the report does not say which of the two an
+/// unlisted hour is.
 ///
 /// Refuses, rather than clamps, a `refold_hours_reconciled` the requested
 /// hours cannot account for, and any result whose causes do not sum to

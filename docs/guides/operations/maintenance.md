@@ -300,11 +300,16 @@ same five keys. Every requested hour counts in exactly one of the last four:
   margin passes them.
 - `refold_hours_not_advanced`: on a fold that does not advance the watermark,
   every requested hour at or below `watermark_hour` its re-fold pass did not
-  re-list. Such a fold runs that pass only when an earlier `--writers-stopped`
-  fold holds hours open, and then not over the held hours. Run the same
-  command again once its fold can advance the watermark: normally within the
-  hour, when the next hour seals; after a `--writers-stopped` fold, once the
-  seal margin passes the watermark that fold raised.
+  re-list: the hours an earlier `--writers-stopped` fold holds open, which
+  that pass leaves out, and the hours no snapshot entry names, which such a
+  fold cannot tell apart from held ones. Such a fold runs the pass over every
+  other requested hour. It loads the whole snapshot to do so, lists one
+  bucket per shard of each hour it re-lists, and writes a HEAD at the same
+  watermark only when that changes the snapshot. A requested sealed hour no
+  entry names therefore exits 3 on such a fold. Run the same command again
+  once its fold can advance the watermark: normally within the hour, when
+  the next hour seals; after a `--writers-stopped` fold, once the seal margin
+  passes the watermark that fold raised.
 
 When `refold_hours_unsealed` or `refold_hours_not_advanced` is above 0 the
 command prints the report, then an error naming the tenant, the signal and

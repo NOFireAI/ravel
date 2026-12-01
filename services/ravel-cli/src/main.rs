@@ -3055,9 +3055,15 @@ enum CatalogCommand {
         /// `watermark_hour`, which the seal margin has not passed.
         /// `refold_hours_not_advanced`: on a fold that does not advance the
         /// watermark, every requested hour at or below `watermark_hour` its
-        /// re-fold pass did not re-list; such a fold runs that pass only when
-        /// an earlier `--writers-stopped` fold holds hours open, and then not
-        /// over the held hours. When `refold_hours_unsealed` or
+        /// re-fold pass did not re-list: the hours an earlier
+        /// `--writers-stopped` fold holds open, which that pass leaves out,
+        /// and the hours no snapshot entry names, which such a fold cannot
+        /// tell apart from held ones. Such a fold runs that pass over every
+        /// other requested hour, loading the whole snapshot to do so, and
+        /// writes a HEAD at the same watermark only when that changes the
+        /// snapshot. A requested sealed hour no entry names therefore exits 3
+        /// on such a fold, until a fold that advances the watermark. When
+        /// `refold_hours_unsealed` or
         /// `refold_hours_not_advanced` is above 0 the command prints the
         /// report and exits 3: the fold itself succeeded and HEAD is
         /// published, and the same command run again later re-lists those

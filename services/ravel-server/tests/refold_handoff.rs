@@ -426,20 +426,21 @@ async fn hourly_fold(process: &Process, live_set: &[Uuid], queue: &RefoldQueue) 
     hourly
 }
 
-/// A tenant that stopped ingesting is not stranded by the no-op carve-out, and
-/// the hand-off needs no second sweep. One maintain tick, under the default
-/// full-sweep cadence, queues the held hour. The fold ticks that follow inside
-/// the same watermark hour find HEAD stale but nothing newly sealed, so each is
-/// a no-op, reconciles nothing, and leaves the request queued. The first fold
-/// tick past the next seal reconciles exactly that hour.
+/// A tenant that stopped ingesting is not stranded until its next hourly
+/// fold, and the hand-off needs no second sweep. One maintain tick, under the
+/// default full-sweep cadence, queues the held hour. The first fold tick after
+/// it finds HEAD stale but nothing newly sealed, so it does not advance the
+/// watermark; it still runs the targeted pass over the queued hour, publishes
+/// one HEAD at the same watermark naming the compaction's parts, and empties
+/// the queue. The ticks after it, up to and past the next seal, reconcile
+/// nothing.
 ///
-/// Flip to watch it fail: in `fold::run_tick`, call
-/// `refold.remove_hours(&tenant, signal, &refold_request);` right after
-/// `refold.peek` (remove before the fold, as the old drain did). The first
-/// no-op tick then leaves `pending_len` 0, not 1, and without that assertion
-/// the last fold's `refold_hours_reconciled` is 0, not 1.
+/// Flip to watch it fail: in `ravel_catalog`'s `fold_inner`, set
+/// `refold_only` to `false`, so a fold that does not advance runs no pass. The
+/// tick 10 minutes after the sweep is then a no-op that reconciles 0, not 1,
+/// and leaves the request queued.
 #[tokio::test]
-async fn a_quiet_tenants_blocked_hour_is_refolded_on_the_next_hourly_fold() {
+async fn a_quiet_tenants_blocked_hour_is_refolded_on_the_next_fold_tick() {
     let store = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("refold-quiet-tenant");
     let mut process = Process::new(&store, &tenant, PROCESS_A, 1);
@@ -453,29 +454,35 @@ async fn a_quiet_tenants_blocked_hour_is_refolded_on_the_next_hourly_fold() {
     process.maintain_tick(sweep_at, &solo, &queue).await;
     assert_eq!(queue.pending_len(), 1, "the sweep queued one pair");
     assert_eq!(pending_hours(&queue, &tenant), vec![OLD_HOUR]);
-
-    for minutes in [10, 30] {
-        let report = process
-            .fold_tick(hourly + minutes * NS_PER_MINUTE, &solo, &queue)
-            .await;
-        assert_eq!(report.folded, vec![tenant.hash()], "HEAD was not fresh");
-        assert_eq!(report.no_op, vec![tenant.hash()], "nothing newly sealed");
-        assert_eq!(
-            report.refold_hours_reconciled, 0,
-            "a no-op fold reconciles nothing"
-        );
-        assert_eq!(queue.pending_len(), 1, "a no-op fold leaves the request");
-        assert_eq!(pending_hours(&queue, &tenant), vec![OLD_HOUR]);
-    }
     assert_eq!(head_levels(&store, &tenant, OLD_HOUR).await, (2, 0));
+
+    let report = process
+        .fold_tick(hourly + 10 * NS_PER_MINUTE, &solo, &queue)
+        .await;
+    assert_eq!(report.folded, vec![tenant.hash()], "HEAD was not fresh");
+    assert_eq!(
+        report.no_op,
+        Vec::new(),
+        "the refold changed hour {OLD_HOUR}"
+    );
+    assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+    assert_eq!(queue.pending_len(), 0, "the fold took the request");
+    assert_eq!(queue.dropped_requests(), 0);
+    assert_eq!(head_levels(&store, &tenant, OLD_HOUR).await, (0, parts));
+
+    let report = process
+        .fold_tick(hourly + 30 * NS_PER_MINUTE, &solo, &queue)
+        .await;
+    assert_eq!(report.folded, vec![tenant.hash()], "HEAD was not fresh");
+    assert_eq!(report.no_op, vec![tenant.hash()], "nothing newly sealed");
+    assert_eq!(report.refold_hours_reconciled, 0, "{report:?}");
 
     // Past the next seal, with no sweep in between.
     let next_seal = seal_now(FIRST_WATERMARK_HOUR + 31);
     let report = process.fold_tick(next_seal, &solo, &queue).await;
     assert_eq!(report.no_op, Vec::new());
-    assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+    assert_eq!(report.refold_hours_reconciled, 0, "{report:?}");
     assert_eq!(queue.pending_len(), 0);
-    assert_eq!(queue.dropped_requests(), 0);
     assert_eq!(head_levels(&store, &tenant, OLD_HOUR).await, (0, parts));
 }
 
