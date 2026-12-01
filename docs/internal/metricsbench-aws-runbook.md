@@ -143,9 +143,10 @@ and folded L0 but stopped before `stage1-l1-fold`, keep its `<prefix>-ravel`
 bucket: `run.sh --resume-l1-from DIR --resume-source-run <run-id>` (issue
 #4748) starts at `stage1-l1-compact` on that bucket, with `DIR` holding the
 run's `stamps.json`, `ingest.json`, `stage1-l0-fold.json` and
-`stage1-l0.inspect.txt` from `out-run/` under its results prefix. It checks
-the inherited bucket and HEAD against those files before ravel-server
-starts and refuses a source that does not match with exit 65. Check its
+`stage1-l0.inspect.txt` from `out-run/` under its results prefix. It refuses
+files that do not describe such a run with exit 65, then checks the inherited
+bucket and HEAD against those files before ravel-server starts and fails with
+exit 70 when they do not match. Check its
 out-dir with `stage1-check.sh` against
 `deploy/metricsbench/stage1-bands.ravel-only.history.resume.json`, whose
 bands must be pre-registered on #3941 first. `launch.sh` and `box-run.sh` do
