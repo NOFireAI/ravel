@@ -185,9 +185,10 @@ impl Figure for bool {
 
 /// Running min/max, non-null row count, zero count and (I64 only) sum for one
 /// `(column, kind)` over the non-null values seen so far. A BOOL run counts its
-/// zeros too, but only an I64 stamp carries them ([`Figure::attach_zero_count`]). `min <= max` holds by
-/// construction (both start at the first value and only widen), so a stamp
-/// built from it never trips the reader's `min <= max` clause.
+/// zeros too, but only an I64 stamp carries them
+/// ([`Figure::attach_zero_count`]). `min <= max` holds by construction (both
+/// start at the first value and only widen), so a stamp built from it never
+/// trips the reader's `min <= max` clause.
 #[derive(Clone, Copy, Debug)]
 struct Running<T: Figure> {
     min: T,
