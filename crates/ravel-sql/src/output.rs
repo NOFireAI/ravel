@@ -938,6 +938,164 @@ mod tests {
         assert_eq!(vals.value(col.keys().value(2) as usize), "api");
     }
 
+    /// The IPC validity-buffer length written for a column with no nulls:
+    /// arrow-ipc 59.3.0 writes the full bitmap, 59.3.2 and later write none.
+    fn no_null_validity_len(rows: usize) -> usize {
+        rows.div_ceil(8)
+    }
+
+    /// One IPC record batch message header: its row count, each column's
+    /// FieldNode as `(length, null_count)`, and each buffer's length.
+    #[derive(Debug)]
+    struct RecordBatchLayout {
+        length: usize,
+        nodes: Vec<(usize, usize)>,
+        buffer_lengths: Vec<usize>,
+    }
+
+    /// The layout of `message` when it is a record batch message.
+    fn record_batch_layout(
+        message: &datafusion::arrow::ipc::Message<'_>,
+    ) -> Option<RecordBatchLayout> {
+        let header = message.header_as_record_batch()?;
+        let count = |n: i64| usize::try_from(n).expect("non-negative count");
+        Some(RecordBatchLayout {
+            length: count(header.length()),
+            nodes: header
+                .nodes()
+                .expect("field nodes")
+                .iter()
+                .map(|node| (count(node.length()), count(node.null_count())))
+                .collect(),
+            buffer_lengths: header
+                .buffers()
+                .expect("buffers")
+                .iter()
+                .map(|buffer| count(buffer.length()))
+                .collect(),
+        })
+    }
+
+    /// Walk the framing of an IPC stream (continuation marker, little-endian
+    /// metadata length, metadata, body) and return every record batch
+    /// message's layout, in stream order.
+    fn stream_record_batch_layouts(bytes: &[u8]) -> Vec<RecordBatchLayout> {
+        use datafusion::arrow::ipc::root_as_message;
+
+        let mut layouts = Vec::new();
+        let mut offset = 0;
+        loop {
+            let prefix = bytes.get(offset..offset + 8).expect("message prefix");
+            assert_eq!(&prefix[..4], &[0xFF_u8; 4], "continuation marker at {offset}");
+            let metadata_len = i32::from_le_bytes(prefix[4..].try_into().expect("four bytes"));
+            offset += 8;
+            if metadata_len == 0 {
+                break;
+            }
+            let metadata_len = usize::try_from(metadata_len).expect("non-negative length");
+            let metadata = bytes
+                .get(offset..offset + metadata_len)
+                .expect("message metadata");
+            let message = root_as_message(metadata).expect("message header");
+            offset += metadata_len + usize::try_from(message.bodyLength()).expect("body length");
+            layouts.extend(record_batch_layout(&message));
+        }
+        assert_eq!(offset, bytes.len(), "the end-of-stream marker ends the bytes");
+        layouts
+    }
+
+    /// A client reads an Arrow stream answer with two no-null columns back
+    /// into the exact batch that was written, and the stream's own record
+    /// batch header pins which validity layout the writer chose for them.
+    ///
+    /// Batch equality is the proof that the reader accepted the bytes. The
+    /// validity lengths pin today's layout, so the arrow-ipc 59.3.3 upgrade
+    /// (#4695) has to re-pin `no_null_validity_len` to 0, and this same read
+    /// then proves the reader accepts the empty validity buffer. The third
+    /// column holds 3 nulls; it is a control whose full bitmap every version
+    /// writes.
+    ///
+    /// Limit: the reader here is this build's arrow-rs. No non-Rust client
+    /// runs in CI, and the claim that a 59.3.0 reader accepts the new layout
+    /// rests on that reader ignoring the validity buffer when null_count is 0;
+    /// no assertion here covers it.
+    ///
+    /// FLIP: `no_null_validity_len` returning 0 fails the buffer 0 pin;
+    /// changing one value of the expected batch fails the equality; removing
+    /// the control's nulls fails its null_count assertion.
+    #[test]
+    fn arrow_ipc_reads_back_no_null_columns_with_the_pinned_validity_length() {
+        use datafusion::arrow::ipc::reader::StreamReader;
+
+        const ROWS: usize = 10;
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+            Field::new("control", DataType::Float64, true),
+        ]));
+        let ts: Vec<i64> = vec![100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
+        let value: Vec<f64> = vec![0.5, 1.0, 2.5, 4.0, 1.0, -3.0, 6.25, 1.0, 8.0, 9.5];
+        let control: Vec<Option<f64>> = vec![
+            Some(0.25),
+            None,
+            Some(1.5),
+            Some(2.0),
+            None,
+            Some(-0.0),
+            Some(4.0),
+            None,
+            Some(8.5),
+            Some(9.0),
+        ];
+        let columns = |ts: Vec<i64>, value: Vec<f64>, control: Vec<Option<f64>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)) as ArrayRef,
+                    Arc::new(Float64Array::from(value)) as ArrayRef,
+                    Arc::new(Float64Array::from(control)) as ArrayRef,
+                ],
+            )
+            .expect("batch")
+        };
+        let written = columns(ts.clone(), value.clone(), control.clone());
+        let expected = columns(ts, value, control);
+        let bytes = QueryOutput::new(Arc::clone(&schema), vec![written])
+            .to_arrow_ipc()
+            .expect("ipc");
+
+        let reader = StreamReader::try_new(bytes.as_slice(), None).expect("reader");
+        let read: Vec<RecordBatch> = reader.map(|b| b.expect("batch")).collect();
+        assert_eq!(read.len(), 1, "one batch written, one batch read");
+        assert_eq!(read[0], expected, "the read batch equals the written one");
+        assert_eq!(read[0].num_rows(), ROWS);
+        assert_eq!(read[0].column(0).null_count(), 0);
+        assert_eq!(read[0].column(1).null_count(), 0);
+        assert_eq!(read[0].column(2).null_count(), 3, "control column nulls");
+
+        let layouts = stream_record_batch_layouts(&bytes);
+        assert_eq!(layouts.len(), 1, "one record batch message: {layouts:?}");
+        let layout = &layouts[0];
+        assert_eq!(layout.length, ROWS);
+        assert_eq!(layout.nodes, vec![(ROWS, 0), (ROWS, 0), (ROWS, 3)]);
+        assert_eq!(
+            layout.buffer_lengths.len(),
+            6,
+            "a validity and a values buffer per column: {layout:?}"
+        );
+        assert_eq!(
+            layout.buffer_lengths[0],
+            no_null_validity_len(ROWS),
+            "ts validity: {layout:?}"
+        );
+        assert_eq!(
+            layout.buffer_lengths[2],
+            no_null_validity_len(ROWS),
+            "value validity: {layout:?}"
+        );
+        assert_eq!(layout.buffer_lengths[4], 2, "control validity: {layout:?}");
+    }
+
     /// The JSON encoding of every row of a one-column batch holding `array`.
     fn column_json(array: ArrayRef) -> Result<Vec<Json>, SqlError> {
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
