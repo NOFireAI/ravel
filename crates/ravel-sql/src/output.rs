@@ -986,7 +986,11 @@ mod tests {
         let mut offset = 0;
         loop {
             let prefix = bytes.get(offset..offset + 8).expect("message prefix");
-            assert_eq!(&prefix[..4], &[0xFF_u8; 4], "continuation marker at {offset}");
+            assert_eq!(
+                &prefix[..4],
+                &[0xFF_u8; 4],
+                "continuation marker at {offset}"
+            );
             let metadata_len = i32::from_le_bytes(prefix[4..].try_into().expect("four bytes"));
             offset += 8;
             if metadata_len == 0 {
@@ -1000,7 +1004,11 @@ mod tests {
             offset += metadata_len + usize::try_from(message.bodyLength()).expect("body length");
             layouts.extend(record_batch_layout(&message));
         }
-        assert_eq!(offset, bytes.len(), "the end-of-stream marker ends the bytes");
+        assert_eq!(
+            offset,
+            bytes.len(),
+            "the end-of-stream marker ends the bytes"
+        );
         layouts
     }
 
