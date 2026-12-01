@@ -820,10 +820,11 @@ pub fn split_key_index_postings(
 /// the lower slice ends at the cut less one and the upper starts at the cut.
 /// When `k_hi - k_lo` is 3 or more it is the value with the most trailing
 /// zero bits in `k_lo + 2..=k_hi - 1`, so neither bound is a key; that value
-/// is unique in the range and depends on the two keys only through their
-/// common prefix. A midpoint is not used: twice it less one key gives the
-/// other back. When the keys differ by less than 3 (or `k_hi <= k_lo`) the
-/// cut is `k_hi`, and the bounds are a key and a key less one.
+/// is unique in the range. With `t` its trailing zero bits it still confines
+/// `k_hi` to `c + 1..=c + 2^t` and `k_lo` to `c - 2^t - 1..=c - 2`. A
+/// midpoint is not used: twice it less one key gives the other back. When
+/// the keys differ by less than 3 (or `k_hi <= k_lo`) the cut is `k_hi`, and
+/// the bounds are a key and a key less one.
 pub(crate) fn choose_slice_cut(k_lo: u64, k_hi: u64) -> u64 {
     if k_hi.saturating_sub(k_lo) < 3 {
         return k_hi;
