@@ -368,6 +368,9 @@ async fn the_opt_out_does_not_reach_cstat() {
                 .find(|e| kind_of(e.value.as_ref()) == Some(Kind::B(b)))
                 .map(|e| e.count)
         };
+        // A false count that disagrees with `non_null_count` fails the fold
+        // at the `.cstat` encode check (ColumnStatsDictCountMismatch) before
+        // this point; these assertions catch a wrong count that agrees.
         assert_eq!(count_of(false), Some(expected.flag_false), "{flag:?}");
         assert_eq!(count_of(true), Some(expected.flag_true), "{flag:?}");
         assert_eq!(flag.dictionary.len(), 2, "{flag:?}");

@@ -153,9 +153,9 @@ async fn fold_and_assert_bounds(config: CatalogConfig) -> (FoldReport, FoldRepor
 
 /// ADR-4747 decision (f), #4754: under a pair budget of [`KEYS_PER_SLICE`]
 /// and the default leaf body ceiling, only [`FieldBuild::cut`] cuts: each
-/// pass but the last ends at the key8 of the first key it gave up, and
-/// HEAD's next slice starts there. For both an I64 and an Id16 field, every inner `key8_lo`
-/// in HEAD is an indexed key. This pins today's exposure; task W5's cut
+/// pass but the last ends at the key8 of the lowest key it gave up, and
+/// HEAD's next slice starts there. For both an I64 and an Id16 field, every
+/// inner `key8_lo` in HEAD is an indexed key. This pins today's exposure; task W5's cut
 /// between keys re-pins it on purpose.
 #[tokio::test]
 async fn head_key_index_bounds_hold_indexed_keys_at_the_pass_end() {
