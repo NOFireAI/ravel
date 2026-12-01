@@ -932,18 +932,18 @@ marker (ADR-2993, erasure amendment):
   (`resolve_rewrite_supersession`, the exact supersession chase a snapshot
   resolve and the index fold use) serves nothing that could carry the subject:
   no live raw L0 input, no un-rewritten compaction part, and no live
-  sibling rewrite whose drops omit this request; and the current catalog HEAD
-  of the tenant and signal names no snapshot entry for an object one of the
-  request's rewrites superseded (ADR-4747 decision (a)). That HEAD question is
+  sibling rewrite whose drops omit this request; and the catalog HEAD of the
+  tenant and signal that the pass read names no snapshot entry for an object
+  one of the request's rewrites superseded (ADR-4747 decision (a)). That HEAD question is
   asked per supersession chain and per request id, as the superseded-input
   sweep's observing pass asks it, so a chain only another request's rewrite or
   a compaction superseded holds nothing. A chain the pass cannot walk to its
   end, because a generation's record is gone, names no request id, so while
   HEAD still names an object on it every pending request of the tenant and
-  signal stays pending; once HEAD names none, the cut chain holds nothing. A
-  HEAD or HEAD-named part that cannot be read withholds `.done`, and an absent
-  HEAD names nothing. Deriving completion from the
-  rewrite pass's own one-hop live-record view instead would let a `.done` land
+  signal stays pending; once HEAD names none, the cut chain holds nothing.
+  When the check has to read HEAD or a HEAD-named snapshot part and cannot,
+  `.done` is withheld, and an absent HEAD names nothing. Deriving completion
+  from the rewrite pass's own one-hop live-record view instead would let a `.done` land
   while a snapshot still resolves an L0 input the one hop never excluded
   (ADR-0064 §4); the completion gate blocks exactly
   that. Overlapping compaction records are read here under the same
@@ -1370,9 +1370,9 @@ into them. An operator with erasure obligations must budget them deliberately.
 
 - **What the `.done` pass verifies, and the one object it does not.** The
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
-  segment data a snapshot resolves is subject-free, and it reads the current
-  HEAD and the `.csnap` parts HEAD names to check that no snapshot entry
-  names an object the request's rewrites superseded. It reads no `.cstat` or
+  segment data a snapshot resolves is subject-free, and it reads HEAD and the
+  `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
+  entry for an object the request's rewrites superseded. It reads no `.cstat` or
   `.kidx` object and does NOT walk analytics. For analytics that is sound (below); for
   the catalog family it is sound for the string values of three of its four
   object kinds, and not for the fourth or for the numeric stamps on
@@ -1451,11 +1451,11 @@ into them. An operator with erasure obligations must budget them deliberately.
   resolves and the three value-free index kinds, and it covers no `.cstat`:
   a stale column-statistics object the live HEAD still names sits outside
   everything the pass verifies. At a `.done` written under the HEAD check
-  above, HEAD names no entry for an object the request's rewrites
-  superseded, and the refold that drops such an entry leaves no `.cstat`
-  segment of it (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`),
-  so HEAD names no stale column-statistics segment of the request's
-  pre-rewrite objects then. What covers that gap is not the pass and
+  above, the HEAD the check read names no entry for an object the request's
+  rewrites superseded, and the refold that drops such an entry leaves no
+  `.cstat` segment of it (`crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs`),
+  so that HEAD names no stale column-statistics segment of the request's
+  pre-rewrite objects. What covers that gap is not the pass and
   not the row-level exclusion filter (no row is ever sourced from a
   `.cstat`) but the statistics gate named below, which declines every
   metadata-only answer while an erasure predicate is pending; the filter
