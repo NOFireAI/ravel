@@ -254,13 +254,23 @@ four-step mechanism, the exact bound, the IAM ceiling, and the range bounds
 HEAD holds with the rule for a lock scoped to HEAD.
 
 <a id="the-catalog-head-holds-indexed-keys"></a>
-**The catalog HEAD holds indexed keys.** A lock scoped to
-`catalog/<signal>/HEAD` keeps the column statistics and the snapshot parts
-out of the lock, but HEAD itself holds key-index range bounds. For each
-part, HEAD copies the key range of every key-index leaf the fold built for
-that part. When a field's index for one part is too big for one leaf, the
-fold cuts it into key ranges, and each inner range bound is the 8-byte index
-key of a value in that part, or that key less one:
+**The catalog HEAD holds indexed keys, or values that narrow them.** A
+lock scoped to `catalog/<signal>/HEAD` keeps the column statistics and the
+snapshot parts out of the lock, but HEAD itself holds key-index range
+bounds. For each part, HEAD copies the key range of every key-index leaf
+the fold built for that part. When a field's index for one part is too big
+for one leaf, the fold cuts it into key ranges between the 8-byte index
+keys of two neighbouring values in that part. In a HEAD this version
+writes, wherever those two keys differ by 3 or more, each inner range bound
+falls strictly between them. Such a bound still narrows each neighbouring
+key to an interval: a wide one for hashed keys and trace ids, but only a few
+values, and sometimes one, for an integer column whose values sit close
+together. Where the two keys differ by less than 3, as in a dense integer
+column, the bound is still the key, or that key less one. A bound can also
+equal the key of a value in an object the leaf does not cover. HEAD versions and
+leaves written by earlier versions keep bounds that are keys until the part
+is re-encoded or rebuilt or the version replaced, and a locked HEAD version
+keeps them until its retain-until. The key is:
 
 - For an `I64` column the key is the value itself, in a reversible encoding.
 - For `trace_id` it is the first 8 bytes of the trace id.

@@ -2298,3 +2298,90 @@ proptest! {
         let _ = verify_key_index_leaf(&headed, &limits);
     }
 }
+
+/// The value with the most trailing zero bits in `k_lo + 2..=k_hi - 1`,
+/// found by scanning every value of the range (the first wins a tie, and a
+/// second value with the same count fails the scan), or `k_hi` when the
+/// keys differ by less than 3: the brute-force oracle of
+/// [`choose_slice_cut`].
+fn scanned_slice_cut(k_lo: u64, k_hi: u64) -> u64 {
+    if k_hi - k_lo < 3 {
+        return k_hi;
+    }
+    let mut best: Option<(u32, u64, bool)> = None;
+    for c in k_lo + 2..=k_hi - 1 {
+        let t = c.trailing_zeros();
+        best = match best {
+            Some((bt, bc, _)) if t < bt => Some((bt, bc, false)),
+            Some((bt, bc, _)) if t == bt => Some((bt, bc, true)),
+            _ => Some((t, c, false)),
+        };
+    }
+    let (_, c, tied) = best.expect("a non-empty range");
+    assert!(
+        !tied,
+        "two values share the most trailing zeros in the range"
+    );
+    c
+}
+
+/// ADR-4747 decision (g): the cut between neighbouring keys, exactly. Gaps
+/// of 1 and 2 cut at `k_hi` (the stated residual); a gap of 3 has the one
+/// allowed value `k_lo + 2`; the worked example of the I64 fixture values
+/// -30 and -20 cuts at `...e8`, not at the midpoint `...e7` or at
+/// `k_lo + 1` (`...e3`); trace-id keys `...0a` and `...14` cut at `...10`;
+/// neighbours at the top of the key space stay in range.
+#[test]
+fn choose_slice_cut_takes_the_most_trailing_zeros_value_of_the_allowed_range() {
+    assert_eq!(choose_slice_cut(10, 11), 11);
+    assert_eq!(choose_slice_cut(10, 12), 12);
+    assert_eq!(choose_slice_cut(10, 13), 12);
+    assert_eq!(
+        choose_slice_cut(11, 14),
+        13,
+        "a gap of 3 allows k_lo + 2 alone"
+    );
+    assert_eq!(choose_slice_cut(0, 3), 2);
+    assert_eq!(
+        choose_slice_cut(0x7fff_ffff_ffff_ffe2, 0x7fff_ffff_ffff_ffec),
+        0x7fff_ffff_ffff_ffe8
+    );
+    assert_eq!(
+        choose_slice_cut(0x1111_0000_0000_000a, 0x1111_0000_0000_0014),
+        0x1111_0000_0000_0010
+    );
+    assert_eq!(choose_slice_cut(u64::MAX - 1, u64::MAX), u64::MAX);
+    assert_eq!(choose_slice_cut(u64::MAX - 2, u64::MAX), u64::MAX);
+    assert_eq!(choose_slice_cut(u64::MAX - 3, u64::MAX), u64::MAX - 1);
+    assert_eq!(choose_slice_cut(u64::MAX - 9, u64::MAX), u64::MAX - 7);
+    assert_eq!(choose_slice_cut(0, u64::MAX), 1 << 63);
+    assert_eq!(choose_slice_cut(1, 1 << 63), 1 << 62);
+    assert_eq!(choose_slice_cut(6, 9), 8, "k_lo + 2 = 8 has the most zeros");
+    assert_eq!(choose_slice_cut(5, 10), 8);
+}
+
+proptest! {
+    /// [`choose_slice_cut`] equals the scanning oracle for gaps up to 4096,
+    /// at keys anywhere in the key space and next to `u64::MAX`, and its
+    /// bounds are no key when the gap is 3 or more.
+    #[test]
+    fn choose_slice_cut_matches_a_scan_of_the_allowed_range(
+        base in prop_oneof![any::<u64>(), (u64::MAX - 10_000)..=u64::MAX, 0u64..10_000],
+        gap in 1u64..=4096,
+    ) {
+        let k_lo = base.min(u64::MAX - gap);
+        let k_hi = k_lo + gap;
+        let c = choose_slice_cut(k_lo, k_hi);
+        prop_assert_eq!(c, scanned_slice_cut(k_lo, k_hi));
+        prop_assert!(k_lo < c && c <= k_hi);
+        if gap >= 3 {
+            prop_assert!(c - 1 != k_lo && c != k_hi, "{c:#x} between {k_lo:#x} and {k_hi:#x}");
+            // What the cut gives back: with t its trailing zero bits, k_hi
+            // lies in c + 1..=c + 2^t and k_lo in c - 2^t - 1..=c - 2.
+            let (c, lo, hi) = (u128::from(c), u128::from(k_lo), u128::from(k_hi));
+            let span = 1u128 << c.trailing_zeros();
+            prop_assert!(c < hi && hi <= c + span, "k_hi within 2^t above the cut");
+            prop_assert!(c <= lo + span + 1 && lo + 2 <= c, "k_lo within 2^t below the cut");
+        }
+    }
+}
