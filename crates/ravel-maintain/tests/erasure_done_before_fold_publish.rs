@@ -2538,6 +2538,7 @@ async fn two_states_never_share_a_cache_read() {
             .pass_through(store, &mut c, &mut b, now, &[h1, h2], &[h1, h2])
             .await;
         assert_eq!(rig.head_gets(&pass.span), 1, "H1's fresh first sight");
+        assert!(pass.done.is_empty(), "no .done while S is held: {pass:?}");
         assert_eq!(
             b.get(&p.h1_record),
             Some(&FirstSight::Version(p.v2.clone()))
@@ -2546,7 +2547,6 @@ async fn two_states_never_share_a_cache_read() {
         assert!(!pass.deferred, "{pass:?}");
         assert_eq!(pass.blocked_by_head(), q(Q1), "{pass:?}");
         assert_eq!(pass.held(), q(Q2), "{pass:?}");
-        assert!(pass.done.is_empty(), "{pass:?}");
         assert!(done_keys(rig.base.as_ref()).await.is_empty());
         hold.release.notify_one();
     };
@@ -2614,6 +2614,7 @@ async fn a_cache_stamped_by_another_state_is_not_a_first_sight() {
 
         let pass = rig.pass(&mut t, now, &[h1, h2], &[h1, h2]).await;
         assert_eq!(rig.head_gets(&pass.span), 1);
+        assert!(pass.done.is_empty(), "no .done while S is held: {pass:?}");
         assert_eq!(head_version(rig.base.as_ref()).await, p.v2);
         assert_eq!(
             t.get(&p.h1_record),
@@ -2630,7 +2631,6 @@ async fn a_cache_stamped_by_another_state_is_not_a_first_sight() {
             q(Q1).union(&q(Q2)).cloned().collect::<HashSet<_>>(),
             "{pass:?}"
         );
-        assert!(pass.done.is_empty(), "{pass:?}");
         assert!(done_keys(rig.base.as_ref()).await.is_empty());
         hold.release.notify_one();
     };
@@ -2692,6 +2692,11 @@ async fn a_bucket_gathered_by_another_state_is_not_first_sighted_from_the_cache(
 
         let pass = rig.pass(&mut b, now, &[h1, h2], &[h1, h2]).await;
         assert_eq!(rig.head_gets(&pass.span), 1);
+        assert_eq!(
+            pass.done,
+            id_set(&[Uuid::from_u128(Q1)]),
+            ".done for Q1 only while S is held: {pass:?}"
+        );
         assert_eq!(head_version(rig.base.as_ref()).await, p.v2);
         assert_eq!(
             b.get(&p.h1_record),
@@ -2700,7 +2705,6 @@ async fn a_bucket_gathered_by_another_state_is_not_first_sighted_from_the_cache(
         assert!(!pass.deferred, "{pass:?}");
         assert!(pass.blocked_by_head().is_empty(), "{pass:?}");
         assert_eq!(pass.held(), q(Q2), "{pass:?}");
-        assert_eq!(pass.done, id_set(&[Uuid::from_u128(Q1)]), "{pass:?}");
         assert_eq!(
             done_keys(rig.base.as_ref()).await,
             vec![done_key_of(Uuid::from_u128(Q1))]
