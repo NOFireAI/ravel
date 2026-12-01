@@ -1841,6 +1841,65 @@ adapter contract:
    locked commit or compaction record's stamp goes with the record, inside its
    `max(bound + E_v, R)` bound.
 
+   **HEAD holds key-index slice bounds.** Each part ref in HEAD
+   (`SnapshotHead.parts`, field 6) carries one `SnapshotKeyIndexLeafRef` per
+   (field, key slice) of that part's key-index leaves
+   (`SnapshotPartRef.key_index`, field 8), and each ref copies its leaf's
+   slice bounds, `key8_lo` and `key8_hi` (fields 6 and 7, an inclusive
+   slice; proto/ravel/catalog.proto). A field's slices tile `[0,
+   u64::MAX]`, so the outer slice bounds are 0 and `u64::MAX`. The fold cuts
+   between two distinct `key8` values of the part: within a pass when the
+   next `key8`'s entries would take the leaf body over its ceiling, and
+   between passes when the field holds more than its share of the build's
+   pair budget and gives up its highest `key8` run, which ends that pass and
+   starts the next (docs/catalog-and-mvcc.md, "Per-part key-index leaves";
+   `split_sorted` in `crates/ravel-catalog/src/snapshot_format/kidx.rs`,
+   `FieldBuild::cut` and `key_index_pass_slices` in
+   `crates/ravel-catalog/src/fold.rs`). At every cut the later slice's
+   `key8_lo` is the `key8` of a value indexed in the part and the earlier
+   slice's `key8_hi` is that `key8` less one, so every inner bound is an
+   indexed key. What a bound gives back depends on the key type
+   (`crates/ravel-codec/src/key_idx.rs`): an `I64` `key8` is the value's
+   sign-flipped big-endian bit pattern, which is reversible, so the bound
+   gives back the value; an `Id16` (`trace_id`) `key8` is the first 8 bytes
+   of the trace id verbatim; a `Str` or `Bytes` `key8` is the first 8 bytes
+   of an unkeyed blake3 of the value, which confirms a guessed value. A
+   leaf's `key8` values are subject values (ADR-0064, kidx subject-values
+   amendment), and the erasure guarantee covers numeric values (ADR-4628,
+   question 6a), so an `I64` bound is one as well.
+
+   Which tenants this reaches follows from which fields the fold indexes
+   (`declared_key_index_fields` in `crates/ravel-catalog/src/fold.rs`), with
+   the leaf build on, its default in both binaries that fold. A logs tenant
+   indexes the key-index columns it declares (`I64`, `STR` or `BYTES`, never
+   `BOOL`) and `trace_id` when `index_trace_id` is set; a logs tenant with
+   neither gets no leaves. A spans tenant always indexes `trace_id`. A
+   metrics tenant indexes `label_value`, the `key8` of every label name and
+   value string of each object, when `metrics_label_index` is on, its
+   default (`crates/ravel-catalog/src/config.rs`). Only a part whose indexed
+   field was cut into more than one slice has an inner bound: one whose pairs
+   for that field exceed the field's share of the pair budget (the budget
+   split evenly over the fields the build indexes; 8,000,000 pairs by
+   default, set with `--fold-key-index-build-max-pairs`), or whose leaf body
+   for that field would exceed the leaf body ceiling (256 MiB,
+   `DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES`, a constant with no flag). A
+   field kept in one slice has the outer bounds only.
+
+   The current HEAD keeps a part's refs, bounds included, until a fold
+   re-encodes that part: a fold carries a part it does not re-encode by
+   reference, with exactly the refs the previous HEAD gave it, and an
+   erasure rewrite reaches the part through the same reconcile or HEAD
+   rebuild the next paragraph names for a `.cstat`. The re-encode cuts the
+   slices again over the part's new entries. Each fold that swaps HEAD in
+   the meantime writes a new HEAD version carrying the same bounds. On a
+   versioned bucket each replaced HEAD version stays as a noncurrent version
+   until the noncurrent-version expiration removes it, `E_v` after its
+   replacement, and under a lock until the later of that and its
+   retain-until `R`. No erasure step and no maintenance sweep deletes HEAD:
+   the unreferenced-catalog sweep lists only `snap/` and `idx/`
+   (`sweep_unreferenced_catalog_objects`), and the shipped Maintain template
+   denies the delete of `catalog/<signal>/HEAD`.
+
    So for any tenant with a `STR` or `BYTES` typed attribute column, an
    erased subject's own value can sit verbatim in a `.cstat`, and so can it
    for any tenant with an `I64` or `BOOL` typed attribute column: there it
