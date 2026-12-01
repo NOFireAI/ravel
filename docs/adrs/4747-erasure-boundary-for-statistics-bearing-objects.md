@@ -1575,7 +1575,8 @@ stand.
    and logged with its hours on every pass. It also counts on the no-route
    counter of decision (a) when this process does not fold the pair: the
    scheduled fold is off, or the fold's tenant restriction leaves the
-   tenant out. The test is per tenant and signal, not per process.
+   tenant out. The test is per tenant and signal, not per process. (See
+   the 2026-12-02 correction below.)
 
 The entry check of rule 1 stays. A changed version alone proves nothing
 about the entries (the first row of the test plan already rules that out).
@@ -1645,7 +1646,7 @@ not safety.
 | An hour HEAD covers, an input HEAD does not name, a re-listing fold in flight | Same argument: the rule does not ask whether HEAD covers the hour. Reachable through a held-open hour, where a fold adds a commit HEAD does not hold (`fold.rs` near 7784 to 7794), and through any re-listed bucket that holds a compaction or rewrite record, whose whole contribution is taken again (near 7819 to 7871) |
 | Two folders, one loses its write | One write per base version lands. The loser reads HEAD and lists again (near 6711 to 6729) |
 | A rebuild after a corrupt HEAD | The corrupt HEAD blocks and gives no first sight. The first readable HEAD is the first sight, and the next version can complete |
-| Folds disabled or not advancing, or a tenant the fold's restriction leaves out | `.done` is withheld. The gauge, the no-route counter (counted per pair) and the 72 h gauges (`ravel_maintain_erasure_requests_past_deadline`, `ravel_maintain_erasure_oldest_pending_request_age_seconds`) show it |
+| Folds disabled or not advancing, or a tenant the fold's restriction leaves out | `.done` is withheld. The gauge, the no-route counter (counted per pair) and the 72 h gauges (`ravel_maintain_erasure_requests_past_deadline`, `ravel_maintain_erasure_oldest_pending_request_age_seconds`) show it (see the 2026-12-02 correction below) |
 | A restart between rewrite and completion | The first sight is gone. The new process takes one on its first pass and completes on a later version |
 | Rewrite and completion by different replicas | As a restart |
 | A second rewrite of the hour for another request | The chain has a new live record with its own first sight. Chains in other buckets keep theirs |
@@ -1744,7 +1745,8 @@ not safety.
   while the maintain loop still runs its erasure pass. Both loops narrow
   tenants through `services/ravel-server/src/tenant_discovery.rs`
   (`fold.rs` of the server near 905, `maintain.rs` near 2222); that they
-  are always given the same allow-list was not read.
+  are always given the same allow-list was not read. (See the 2026-12-02
+  correction below.)
 
 **A `.done` already written.** The record is immutable and is not
 re-certified. The completion pass does not look at a completed request, and
@@ -1770,7 +1772,8 @@ H2), or field 10 of `ErasureCompletion` as "Format rule answers" describes.
 **Tests.** Added to "Test plan", under the same terms. Rows 1 to 7 and 9 to
 11 are in `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`,
 which lands inverted; row 8 is in the test module of
-`services/ravel-server/src/maintain.rs`. "Pass" is one erasure pass.
+`services/ravel-server/src/maintain.rs`. "Pass" is one erasure pass. (See
+the 2026-12-02 correction below.)
 
 | Decision | Test | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
 |---|---|---|---|
@@ -1809,7 +1812,8 @@ is kept until W1b lands.
 13. **No fold of the pair.** A request that has a rewrite never completes:
     under `--disable-fold`, and for a tenant the fold's restriction leaves
     out. The gauge, the no-route counter and the 72 h gauges show it; a
-    fold run by an operator ends it.
+    fold run by an operator ends it. (See the 2026-12-02 correction
+    below.)
 14. **A HEAD version that comes back.** The argument assumes it does not. A
     corrupt body written twice with the same bytes on a store whose version
     is a content ETag, or a deleted and re-created HEAD, would let a held
@@ -1874,7 +1878,8 @@ once, and the per-call `bucket_erasure_completion` reads it six times. The
 server calls the per-call form, in its erasure pass
 (`services/ravel-server/src/maintain.rs` near 3971) and in the invariant
 evidence (near 4475), so each bucket call that reaches the check reads HEAD
-once, until the server half passes a cache down.
+once, until the server half passes a cache down. (See the 2026-12-02
+correction below.)
 
 **The cache's contract (decision (a)).** `bucket_erasure_completion_with_reach`
 (`crates/ravel-maintain/src/erasure_rewrite.rs` near 3261 to 3266) states
@@ -1985,7 +1990,8 @@ stays the fixed 72 h of `ERASURE_REWRITE_DEADLINE_NS`, with no flag, and
 a test is no longer its only use: `record_erasure_deadline` compares each
 pending request's age with it (`maintain.rs` near 4421). That constant's
 doc comment (`erasure_rewrite.rs` near 3152 to 3157) still says
-"no knob or metric implements it yet"; reported here, not fixed.
+"no knob or metric implements it yet"; reported here, not fixed. (See the
+2026-12-02 correction below.)
 
 **A fold that does not advance the watermark (Three facts, decision (a),
 Consequences).** Task W6 landed as #4786. A fold over a valid HEAD that
@@ -2017,12 +2023,14 @@ imports it, and `erase.rs` calls `LegalHoldCheck::refresh` (near 793).
 "Now (task S7)" landed as #4762, with the compactor half's amendment in
 #4775. Change B and the ADR-4628 amendment on approval are still task W4:
 ADR-0064 has no amendment that adds the HEAD condition to completion, and
-ADR-4628 none after its two `BOOL` zero count amendments.
+ADR-4628 none after its two `BOOL` zero count amendments. (See the
+2026-12-02 correction below.)
 
 **Task status (Task decomposition, Test plan).** Landed: S1 #4758, S2
 #4771, S3 #4776, S4 #4769, S5 #4767, S6 #4780, S7 #4762, S8 #4775, S9
 #4773, W3 #4784 and W5 #4779; W1 and W6 as the fold race amendment
-records. Not landed in this tree: W1b, W2 and W4. Task W3 needed nothing
+records. Not landed in this tree: W1b, W2 and W4. (See the 2026-12-02
+correction below.) Task W3 needed nothing
 from W1, because the CLI counts the held objects itself. Task W6 changed
 ravel-catalog, ravel-cli and ravel-server (#4786), not `fold.rs` alone.
 #4779 renamed the S4 tests the (f) row names to
@@ -2039,3 +2047,54 @@ and after a restart" is pinned by
 every value times 100 so that every pass end falls strictly between keys.
 
 Refs: #4747, #4749, #4754
+
+## Correction (2026-12-02, #4747): what landed after the implementation correction, and a tenant the restriction leaves out
+
+<!-- amendment-applies: sections="Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Correction (2026-12-01, #4747): what the implementation tasks found" pointer="2026-12-02 correction" -->
+
+This section records what `main` shows after the implementation correction
+above, read at 68e822822. It changes no decision and no persistent format.
+Line numbers are approximate.
+
+**Task status.** W1b landed in #4792 (the first-sight state,
+`crates/ravel-maintain/src/erasure_rewrite.rs`). W4 landed as ADR-0064's
+amendment "completion waits for the catalog HEAD" (#4797) and ADR-4628's
+amendment "the erasure bound and the levers for a stamp" (#4800). The first
+part of W2 landed in #4801: first sights kept per tenant and signal in the
+maintain memo, the `.done` gate on them, and the held log line. Not landed
+at 68e822822: the rest of W2 (the blocked hours sent to the refold queue,
+the waiting gauge, the no-route counter, the catalog sweep's held count, the
+`.dreq` sweep's held hours, test row 8).
+
+**The pass's HEAD cache.** The erasure pass now builds one
+`SnapshotReachability` per pass, after its gathers, and judges every
+gathered bucket through it (`judge_erasure_completion`,
+`services/ravel-server/src/maintain.rs` near 4099 to 4103). The invariant
+evidence (`served_after_completion`, near 4645 to 4680) builds one per call.
+
+**The deadline constant's doc.** `ERASURE_REWRITE_DEADLINE_NS`'s doc
+(`erasure_rewrite.rs` near 3171 to 3178) now names the gauge and the alert.
+
+**Test names.** Row `a_first_sight_follows_the_listing_within_one_pass`
+landed as `a_misordered_judge_takes_a_fresh_first_sight`
+(`crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs` near
+1206), where one cache serves all of pass 1 instead of pass 1 deferring on
+another actor's claim. `a_pass_reads_head_once_for_every_bucket` (near 1160)
+pins one HEAD GET for a pass over six buckets and has no row. Whether the
+deferred-pass case is pinned elsewhere was not established.
+
+**A tenant the restriction leaves out (fold race amendment: decision point
+6, "The cases", Cost, residual 13, test row 8).** Both loops are given
+`config.fold_tenants` (`services/ravel-server/src/lib.rs` near 4512 and
+4547) and narrow through `restrict_by_lifecycle`, and `run_discovery_cycle`
+ticks only the maintained set (`maintain.rs` near 2259). So such a tenant
+gets no erasure pass: no rewrite, no first sight, and no count on the
+waiting gauge, the no-route counter or the 72 h gauges, and a fold run by an
+operator does not end it. `ravel_maintain_tenants_maintained` below
+`ravel_maintain_tenants_discovered` (alert
+`RavelMaintainTenantsUnmaintained`) shows it; naming the tenant with
+`--maintain-tenant`, or a config record, puts it back under the pass and the
+fold. The second leg of test row 8 cannot be built through `start`'s wiring.
+Decision point 6 is unchanged where a pass runs.
+
+Refs: #4747, #4749
