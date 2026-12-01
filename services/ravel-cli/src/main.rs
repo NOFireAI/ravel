@@ -3029,22 +3029,39 @@ enum CatalogCommand {
         /// Use it after a compaction or rewrite in an hour outside the fold's
         /// reconcile window when no process runs the scheduled fold: until a
         /// fold re-lists that hour, HEAD keeps naming the superseded inputs
-        /// and the superseded-input sweep keeps them. The fold re-lists, oldest
-        /// first, each requested hour that a snapshot entry names and that the
-        /// fold does not list anyway, at most 168 hours per fold (the frontier
-        /// reconcile cap). A fold that does not advance the watermark re-lists
-        /// none, unless an earlier `--writers-stopped` fold holds hours open:
-        /// then it re-lists the requested hours outside that range. The report
-        /// adds three lines after `refold_hours_reconciled`, and `--json` the
-        /// same three keys: `refold_hours_asked`, `refold_hours_relisted` and
-        /// `refold_hours_left`. Two kinds of re-listed hour count as left,
-        /// because the report does not say which hours those passes listed: a
-        /// requested hour the retention frontier pass listed, and one inside
-        /// the range an earlier `--writers-stopped` fold holds open on a fold
-        /// that does not advance the watermark. When `refold_hours_left` is
-        /// above 0 the command prints the report and exits 3; the fold itself
-        /// succeeded and HEAD is published. Refused when the range is
-        /// reversed or ends after the current hour.
+        /// and the superseded-input sweep keeps them. A range of more than 168
+        /// hours, the per-fold cap of the re-fold pass, is refused before the
+        /// store is read: split it into runs of at most 168 hours. A reversed
+        /// range, or one ending after the current hour, is refused the same
+        /// way. The report adds five lines after `refold_hours_reconciled`,
+        /// and `--json` the same five keys. `refold_hours_asked`: the hours in
+        /// the range. `refold_hours_relisted`: the requested hours this fold
+        /// re-listed; on a first fold or a rebuild, every one at or below
+        /// `watermark_hour`; on a fold that advances the watermark, those its
+        /// re-fold pass re-listed plus every one from 26 hours below the
+        /// previous watermark through the new one, which that fold lists
+        /// anyway, even an hour no snapshot entry names; on any other fold,
+        /// those its re-fold pass re-listed. `refold_hours_not_named`: on a
+        /// fold that advances the watermark, the requested hours below that
+        /// window its re-fold pass did not re-list because no snapshot entry
+        /// names them, so there is nothing to re-list; when
+        /// `frontier_hours_reconciled` is above 0 it also counts requested
+        /// hours the retention frontier pass listed, which are re-listed
+        /// already. `refold_hours_unsealed`: the requested hours above
+        /// `watermark_hour`, which the seal margin has not passed.
+        /// `refold_hours_not_advanced`: on a fold that does not advance the
+        /// watermark, every requested hour at or below `watermark_hour` its
+        /// re-fold pass did not re-list; such a fold runs that pass only when
+        /// an earlier `--writers-stopped` fold holds hours open, and then not
+        /// over the held hours. When `refold_hours_unsealed` or
+        /// `refold_hours_not_advanced` is above 0 the command prints the
+        /// report and exits 3: the fold itself succeeded and HEAD is
+        /// published, and the same command run again later re-lists those
+        /// hours (unsealed ones once the seal margin passes them; not-advanced
+        /// ones once its fold can advance the watermark, normally within the
+        /// hour, and after a `--writers-stopped` fold once the seal margin
+        /// passes the watermark that fold raised). When every requested hour
+        /// is re-listed or not named it exits 0.
         #[arg(
             long,
             value_name = "HOUR",
@@ -3053,7 +3070,8 @@ enum CatalogCommand {
         )]
         refold_from_hour: Option<u32>,
         /// With `--refold-from-hour`, the last ingest hour this fold re-lists,
-        /// inclusive. See `--refold-from-hour`.
+        /// inclusive; a range of more than 168 hours is refused. See
+        /// `--refold-from-hour` for the five report lines, exit 3 and exit 0.
         #[arg(
             long,
             value_name = "HOUR",
@@ -3791,19 +3809,25 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     ..
                 },
         } => {
-            let now = now_ns()?;
             let refold_hours = refold_from_hour
                 .zip(refold_to_hour)
                 .map(|(from_hour, to_hour)| catalog::RefoldHours { from_hour, to_hour });
             // Refused before any store is built or read.
             if let Some(hours) = refold_hours {
-                hours.request(now)?;
+                hours.request(now_ns()?)?;
             }
             refuse_series_index_before_tenant_kms(&cli.store, &tenant_kms, metrics_series_index)
                 .await?;
             let result = catalog::fold_with_refold_hours(
-                store::build_tenant_data_store(&cli.store, &tenant_kms, &tenant, false, now, log)
-                    .await?,
+                store::build_tenant_data_store(
+                    &cli.store,
+                    &tenant_kms,
+                    &tenant,
+                    false,
+                    now_ns()?,
+                    log,
+                )
+                .await?,
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -3822,7 +3846,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     })?,
                 retention_default,
                 refold_hours,
-                now,
+                now_ns()?,
                 json,
             )
             .await
@@ -6646,9 +6670,10 @@ mod tests {
             figures: ravel_cli::catalog::RefoldFigures {
                 asked: 1,
                 relisted: 0,
-                left: 1,
+                not_named: 0,
+                unsealed: 1,
+                not_advanced: 0,
             },
-            cap_hours: ravel_catalog::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS,
             report,
         });
         assert_eq!(super::catalog_fold_exit_code(&left), Some(3));
@@ -6660,6 +6685,46 @@ mod tests {
         assert_ne!(
             ravel_cli::catalog::REFOLD_HOURS_LEFT_EXIT,
             ravel_cli::load::INGEST_HOUR_STRIDE_REFUSED_EXIT
+        );
+    }
+
+    /// The help `--help` prints for `--refold-from-hour` and
+    /// `--refold-to-hour` names the range cap `RefoldHours::request`
+    /// enforces, and the reconcile window it says counts as re-listed.
+    #[test]
+    fn catalog_fold_refold_help_names_the_cap() {
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let fold = cmd
+            .find_subcommand("catalog")
+            .and_then(|catalog| catalog.find_subcommand("fold"))
+            .expect("catalog fold");
+        let help = |id: &str| {
+            let arg = fold
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} is a catalog fold flag"));
+            arg.get_long_help()
+                .or(arg.get_help())
+                .unwrap_or_else(|| panic!("{id} has help"))
+                .to_string()
+        };
+        let cap = ravel_cli::catalog::refold_hours_cap();
+        let from = help("refold_from_hour");
+        for phrase in [
+            format!("A range of more than {cap} hours"),
+            format!("split it into runs of at most {cap} hours"),
+        ] {
+            assert!(from.contains(&phrase), "{phrase:?} missing:\n{from}");
+        }
+        let window = ravel_catalog::CatalogConfig::default().fold_reconcile_window_hours;
+        assert!(
+            from.contains(&format!("every one from {window} hours below the")),
+            "{from}"
+        );
+        let to = help("refold_to_hour");
+        assert!(
+            to.contains(&format!("a range of more than {cap} hours is refused")),
+            "{to}"
         );
     }
 

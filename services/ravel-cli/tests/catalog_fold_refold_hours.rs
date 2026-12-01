@@ -1,8 +1,9 @@
 //! `ravel-cli catalog fold --refold-from-hour/--refold-to-hour` (issue
 //! #1920): the fold re-lists the named ingest hours even outside its
-//! reconcile window, reports `refold_hours_asked`, `refold_hours_relisted`
-//! and `refold_hours_left`, and fails with `RefoldHoursLeft` (exit 3) when it
-//! re-listed fewer hours than asked.
+//! reconcile window, reports `refold_hours_asked`, `refold_hours_relisted`,
+//! `refold_hours_not_named`, `refold_hours_unsealed` and
+//! `refold_hours_not_advanced`, and fails with `RefoldHoursLeft` (exit 3) only
+//! when an unsealed or not-advanced hour is left for a later run.
 //!
 //! Driven in-process through `catalog::fold_with_refold_hours`, the entry the
 //! binary's fold arm calls, against a `MemoryStore` at a fixed injected `now`,
@@ -36,6 +37,12 @@ const MEMORY: StoreSelection = StoreSelection::explicit(StoreKind::Memory);
 const SHARD_COUNT: u32 = 1;
 const OLD_HOUR: u32 = 5;
 const RECENT_HOUR: u32 = 200;
+
+/// The message a not-advanced hour adds, with its action.
+const NOT_ADVANCED_ACTION: &str = "this fold did not advance the watermark, and the report \
+     does not show those hours re-listed; run the same command again once its fold can \
+     advance the watermark: normally within the hour, when the next hour seals, and after a \
+     --writers-stopped fold, once the seal margin passes the watermark that fold raised.";
 
 /// A clock reading that seals `hour` under the default seal margin
 /// (max_flush_lifetime 1h + clock skew 5m + fold safety 15m = 80m past the
@@ -157,13 +164,19 @@ impl Outcome {
         }
     }
 
-    /// `(asked, relisted, left)`.
-    fn figures(&self) -> (u64, u64, u64) {
-        let figures = match self {
+    /// `(asked, relisted, not_named, unsealed, not_advanced)`, after
+    /// asserting the last four sum to `asked`.
+    fn figures(&self) -> (u64, u64, u64, u64, u64) {
+        let f = match self {
             Outcome::Ok { figures, .. } => figures.expect("the range was given"),
             Outcome::Left { figures, .. } => *figures,
         };
-        (figures.asked, figures.relisted, figures.left)
+        assert_eq!(
+            f.relisted + f.not_named + f.unsealed + f.not_advanced,
+            f.asked,
+            "every requested hour has exactly one cause: {f:?}"
+        );
+        (f.asked, f.relisted, f.not_named, f.unsealed, f.not_advanced)
     }
 
     fn expect_ok(&self) {
@@ -180,7 +193,7 @@ impl Outcome {
     }
 }
 
-/// Reads the three figures off the printed JSON on success (the real surface),
+/// Reads the five figures off the printed JSON on success (the real surface),
 /// and off the downcast `RefoldHoursLeft` on the error path.
 async fn fold(store: &Arc<MemoryStore>, tenant: &str, opts: Opts, now: i64) -> Outcome {
     match run_fold(
@@ -198,15 +211,25 @@ async fn fold(store: &Arc<MemoryStore>, tenant: &str, opts: Opts, now: i64) -> O
             let figures = match (
                 figure("refold_hours_asked"),
                 figure("refold_hours_relisted"),
-                figure("refold_hours_left"),
+                figure("refold_hours_not_named"),
+                figure("refold_hours_unsealed"),
+                figure("refold_hours_not_advanced"),
             ) {
-                (Some(asked), Some(relisted), Some(left)) => Some(RefoldFigures {
+                (
+                    Some(asked),
+                    Some(relisted),
+                    Some(not_named),
+                    Some(unsealed),
+                    Some(not_advanced),
+                ) => Some(RefoldFigures {
                     asked,
                     relisted,
-                    left,
+                    not_named,
+                    unsealed,
+                    not_advanced,
                 }),
-                (None, None, None) => None,
-                other => panic!("the three keys appear together or not at all: {other:?}"),
+                (None, None, None, None, None) => None,
+                other => panic!("the five keys appear together or not at all: {other:?}"),
             };
             Outcome::Ok { report, figures }
         }
@@ -233,7 +256,7 @@ fn refold(from: u32, to: u32) -> Opts {
 }
 
 /// Hours 5 and 200 folded at a watermark of 200, then a segment at 201: the
-/// next fold at `now_sealing(201)` advances to 201, and hour 5 sits about 195
+/// next fold at `now_sealing(201)` advances to 201, and hour 5 sits about 170
 /// hours below its reconcile window (lo = 200 - 26 = 174).
 async fn store_folded_through_200_with_201_pending(tenant: &str) -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::new());
@@ -256,12 +279,15 @@ async fn an_hour_outside_the_window_is_relisted() {
     let report = out.report();
     assert_eq!(report.previous_watermark_hour, Some(200));
     assert_eq!(report.watermark_hour, Some(201));
-    assert_eq!(out.figures(), (1, 1, 0));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
     assert_eq!(report.refold_hours_reconciled, 1);
 }
 
+/// A second fold at the same clock does not advance, so hour 5 is not
+/// advanced and the command fails; a run once the next hour seals advances
+/// the watermark and re-lists it.
 #[tokio::test]
-async fn a_fold_that_does_not_advance_relists_none_and_fails() {
+async fn a_fold_that_does_not_advance_leaves_the_hour_for_a_later_run() {
     let tenant = "cli-refold-no-advance";
     let store = store_folded_through_200_with_201_pending(tenant).await;
     fold(&store, tenant, refold(5, 5), now_sealing(201))
@@ -272,20 +298,24 @@ async fn a_fold_that_does_not_advance_relists_none_and_fails() {
     let message = out.expect_left().to_string();
     let report = out.report();
     assert!(report.no_op, "{report:?}");
-    assert_eq!(out.figures(), (1, 0, 1));
+    assert_eq!(out.figures(), (1, 0, 0, 0, 1));
     assert_eq!(report.refold_hours_reconciled, 0);
     assert!(
-        message.contains("did not advance the watermark, so it re-listed no requested hour"),
+        message.contains(&format!(
+            "refold_hours_not_advanced 1: {NOT_ADVANCED_ACTION}"
+        )),
         "{message}"
     );
     assert!(
-        message.contains("The next fold that advances the watermark (about one an hour)"),
+        message.contains(
+            "1 of the 1 requested hours are not re-listed yet (refold_hours_relisted 0). The \
+             fold itself succeeded and its HEAD is published."
+        ),
         "{message}"
     );
-    assert!(
-        message.contains("The fold itself succeeded and its HEAD is published"),
-        "{message}"
-    );
+    for absent in ["refold_hours_unsealed", "refold_hours_not_named"] {
+        assert!(!message.contains(absent), "{absent} is 0: {message}");
+    }
     let Outcome::Left {
         tenant: t, signal, ..
     } = &out
@@ -297,39 +327,71 @@ async fn a_fold_that_does_not_advance_relists_none_and_fails() {
         message.contains(&format!("tenant {tenant} signal metrics")),
         "{message}"
     );
-    assert!(
-        message.contains("refold_hours_asked 1, refold_hours_relisted 0, refold_hours_left 1"),
-        "{message}"
-    );
+
+    let out = fold(&store, tenant, refold(5, 5), now_sealing(202)).await;
+    out.expect_ok();
+    assert_eq!(out.report().previous_watermark_hour, Some(201));
+    assert_eq!(out.report().watermark_hour, Some(202));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
+    assert_eq!(out.report().refold_hours_reconciled, 1);
 }
 
 #[tokio::test]
-async fn an_unnamed_hour_is_left_and_window_hours_count_as_relisted() {
+async fn an_unnamed_hour_needs_nothing_and_window_hours_count_as_relisted() {
     let tenant = "cli-refold-window-unnamed";
     let store = store_folded_through_200_with_201_pending(tenant).await;
 
     // Only hour 5 of 4..=6 has a snapshot entry.
     let out = fold(&store, tenant, refold(4, 6), now_sealing(201)).await;
-    let message = out.expect_left().to_string();
-    assert_eq!(out.figures(), (3, 1, 2));
+    out.expect_ok();
+    assert_eq!(out.figures(), (3, 1, 2, 0, 0));
     assert_eq!(out.report().refold_hours_reconciled, 1);
-    assert!(message.contains("no snapshot entry names it"), "{message}");
+    assert_eq!(out.report().frontier_hours_reconciled, 0);
 
     // 199 and 200 sit inside the window (lo = 201 - 26 = 175): the fold lists
-    // them anyway, so the targeted pass re-lists neither.
+    // them anyway, 199 with no segment in it, so the targeted pass re-lists
+    // neither.
     publish_segment(&store, tenant, 4, 202).await;
     let out = fold(&store, tenant, refold(199, 200), now_sealing(202)).await;
     out.expect_ok();
     assert_eq!(out.report().previous_watermark_hour, Some(201));
-    assert_eq!(out.figures(), (2, 2, 0));
+    assert_eq!(out.figures(), (2, 2, 0, 0, 0));
     assert_eq!(out.report().refold_hours_reconciled, 0);
 }
 
+/// 40..=202 on the fold that advances from 200 to 201 at 202:30: 40..=173
+/// are below the window (lo = 200 - 26 = 174) and unnamed, 174..=201 are in
+/// it, and 202 is the current hour. The unsealed hour fails the command; the
+/// message names both causes.
 #[tokio::test]
-async fn a_request_past_the_per_fold_cap_leaves_the_rest() {
+async fn an_unsealed_hour_fails_and_the_message_names_each_cause() {
+    let tenant = "cli-refold-unsealed";
+    let store = store_folded_through_200_with_201_pending(tenant).await;
+    let out = fold(&store, tenant, refold(40, 202), now_sealing(201)).await;
+    let message = out.expect_left().to_string();
+    assert_eq!(out.report().watermark_hour, Some(201));
+    assert_eq!(out.figures(), (163, 28, 134, 1, 0));
+    assert_eq!(out.report().refold_hours_reconciled, 0);
+    for expected in [
+        "1 of the 163 requested hours are not re-listed yet (refold_hours_relisted 28).",
+        " refold_hours_unsealed 1: those hours are above watermark_hour 201, so the seal \
+         margin has not passed them; run the same command again once the seal margin passes \
+         them.",
+        " refold_hours_not_named 134: no snapshot entry names those hours, or the retention \
+         frontier pass listed them; they need nothing.",
+    ] {
+        assert!(message.contains(expected), "{expected:?}:\n{message}");
+    }
+    assert!(!message.contains("refold_hours_not_advanced"), "{message}");
+}
+
+/// Exactly the cap re-lists every requested hour in one fold.
+#[tokio::test]
+async fn a_range_of_exactly_the_cap_is_relisted_in_one_fold() {
     let tenant = "cli-refold-cap";
+    let cap = catalog::refold_hours_cap();
     let store = Arc::new(MemoryStore::new());
-    for hour in 1..=170u32 {
+    for hour in 1..=cap {
         publish_segment(&store, tenant, u64::from(hour), hour).await;
     }
     publish_segment(&store, tenant, 1_000, 400).await;
@@ -338,16 +400,11 @@ async fn a_request_past_the_per_fold_cap_leaves_the_rest() {
         .expect_ok();
     publish_segment(&store, tenant, 1_001, 401).await;
 
-    let cap = ravel_catalog::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS;
-    assert_eq!(cap, 168);
-    let out = fold(&store, tenant, refold(1, 170), now_sealing(401)).await;
-    let message = out.expect_left().to_string();
-    assert_eq!(out.figures(), (170, u64::from(cap), 170 - u64::from(cap)));
-    assert_eq!(out.report().refold_hours_reconciled, cap as usize);
-    assert!(
-        message.contains(&format!("past the per-fold cap of {cap} hours")),
-        "{message}"
-    );
+    let out = fold(&store, tenant, refold(1, cap), now_sealing(401)).await;
+    out.expect_ok();
+    let cap = u64::from(cap);
+    assert_eq!(out.figures(), (cap, cap, 0, 0, 0));
+    assert_eq!(out.report().refold_hours_reconciled as u64, cap);
 }
 
 #[tokio::test]
@@ -359,15 +416,14 @@ async fn a_first_fold_counts_every_sealed_requested_hour() {
     let out = fold(&store, tenant, refold(5, 5), now_sealing(RECENT_HOUR)).await;
     out.expect_ok();
     assert_eq!(out.report().previous_watermark_hour, None);
-    assert_eq!(out.figures(), (1, 1, 0));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
     assert_eq!(out.report().refold_hours_reconciled, 0);
 }
 
 /// The retention frontier pass lists hour 5 and the targeted pass skips it,
-/// so the hour is re-listed but counted as left: the report does not say
-/// which hours the frontier pass listed.
+/// so the hour counts as not named: re-listed already, nothing to do.
 #[tokio::test]
-async fn an_hour_the_frontier_pass_listed_counts_as_left() {
+async fn an_hour_the_frontier_pass_listed_counts_as_not_named() {
     let tenant = "cli-refold-frontier";
     let store = Arc::new(MemoryStore::new());
     publish_segment(&store, tenant, 1, OLD_HOUR).await;
@@ -383,26 +439,24 @@ async fn an_hour_the_frontier_pass_listed_counts_as_left() {
         ..Opts::default()
     };
     let out = fold(&store, tenant, opts, now_sealing(RECENT_HOUR + 2)).await;
-    let message = out.expect_left().to_string();
+    out.expect_ok();
     assert_eq!(out.report().frontier_hours_reconciled, 1);
-    assert_eq!(out.figures(), (1, 0, 1));
+    assert_eq!(out.figures(), (1, 0, 1, 0, 0));
     assert_eq!(out.report().refold_hours_reconciled, 0);
-    assert!(
-        message.contains("the retention frontier pass listed it"),
-        "{message}"
-    );
 }
 
 /// A `--writers-stopped` fold at 202:10 raises the watermark to 202 while the
 /// margin seals only 199, so hours 200 through 202 are held open. A later fold
 /// at the same clock does not advance; it re-lists the held hours and runs the
-/// targeted pass for the requested hours outside them.
+/// targeted pass for the requested hours outside them. Only a fold after the
+/// margin passes 202 advances the watermark.
 #[tokio::test]
-async fn a_held_open_hour_counts_as_left_on_a_fold_that_does_not_advance() {
+async fn a_fold_that_holds_hours_open_counts_them_as_not_advanced() {
     let tenant = "cli-refold-held-open";
     let store = Arc::new(MemoryStore::new());
     publish_segment(&store, tenant, 1, OLD_HOUR).await;
-    publish_segment(&store, tenant, 2, RECENT_HOUR).await;
+    publish_segment(&store, tenant, 2, 190).await;
+    publish_segment(&store, tenant, 3, RECENT_HOUR).await;
     let now = 202 * NS_PER_HOUR + 10 * NS_PER_MINUTE;
     let sealed = fold(
         &store,
@@ -417,15 +471,17 @@ async fn a_held_open_hour_counts_as_left_on_a_fold_that_does_not_advance() {
     sealed.expect_ok();
     assert_eq!(sealed.report().watermark_hour, Some(202));
 
-    // Hour 200 is inside the held range: listed, but counted as left.
+    // Hour 200 is inside the held range: listed, but the report cannot show it.
     let out = fold(&store, tenant, refold(200, 200), now).await;
     let message = out.expect_left().to_string();
     assert_eq!(out.report().previous_watermark_hour, Some(202));
     assert_eq!(out.report().watermark_hour, Some(202));
-    assert_eq!(out.figures(), (1, 0, 1));
+    assert_eq!(out.figures(), (1, 0, 0, 0, 1));
     assert_eq!(out.report().refold_hours_reconciled, 0);
     assert!(
-        message.contains("did not advance the watermark, so it re-listed no requested hour"),
+        message.contains(&format!(
+            "refold_hours_not_advanced 1: {NOT_ADVANCED_ACTION}"
+        )),
         "{message}"
     );
 
@@ -433,18 +489,33 @@ async fn a_held_open_hour_counts_as_left_on_a_fold_that_does_not_advance() {
     let out = fold(&store, tenant, refold(5, 5), now).await;
     out.expect_ok();
     assert_eq!(out.report().watermark_hour, Some(202));
-    assert_eq!(out.figures(), (1, 1, 0));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
     assert_eq!(out.report().refold_hours_reconciled, 1);
 
-    // Both: 5 is re-listed, 200 is held and every other hour is unnamed.
-    let out = fold(&store, tenant, refold(5, 200), now).await;
+    // Of 30..=197, only hour 190 is named, and it sits below the held floor
+    // (200), so the targeted pass re-lists it; the rest are not advanced.
+    let out = fold(&store, tenant, refold(30, 197), now).await;
     let message = out.expect_left().to_string();
-    assert_eq!(out.figures(), (196, 1, 195));
+    assert_eq!(out.figures(), (168, 1, 0, 0, 167));
     assert_eq!(out.report().refold_hours_reconciled, 1);
     assert!(
-        message.contains("outside the range an earlier --writers-stopped fold holds open"),
+        message.contains("refold_hours_not_advanced 167: "),
         "{message}"
     );
+
+    // An hour later the margin seals only 202, the raised watermark: still no
+    // advance.
+    let out = fold(&store, tenant, refold(200, 200), now_sealing(202)).await;
+    out.expect_left();
+    assert_eq!(out.report().watermark_hour, Some(202));
+    assert_eq!(out.figures(), (1, 0, 0, 0, 1));
+
+    // Once the margin passes 202 the fold advances and lists 200 in its window.
+    let out = fold(&store, tenant, refold(200, 200), now_sealing(203)).await;
+    out.expect_ok();
+    assert_eq!(out.report().previous_watermark_hour, Some(202));
+    assert_eq!(out.report().watermark_hour, Some(203));
+    assert_eq!(out.figures(), (1, 1, 0, 0, 0));
 }
 
 #[tokio::test]
@@ -460,6 +531,7 @@ async fn a_bad_range_is_refused_before_any_store_read() {
     let tenant = "cli-refold-refusals";
     let now = now_sealing(RECENT_HOUR);
     let now_hour = u32::try_from(now / NS_PER_HOUR).expect("fits");
+    let cap = catalog::refold_hours_cap();
     let faults = |store: &FaultStore<MemoryStore>| -> u64 {
         [Op::Put, Op::Get, Op::Head, Op::List, Op::Delete]
             .into_iter()
@@ -470,9 +542,27 @@ async fn a_bad_range_is_refused_before_any_store_read() {
     for (range, expected) in [
         (
             (6, 5),
-            "--refold-from-hour 6 is later than --refold-to-hour 5",
+            "--refold-from-hour 6 is later than --refold-to-hour 5".to_string(),
         ),
-        ((5, now_hour + 1), "is later than the current ingest hour"),
+        (
+            (now_hour, now_hour + 1),
+            "is later than the current ingest hour".to_string(),
+        ),
+        (
+            (1, cap + 1),
+            format!(
+                "names {} hours, more than the {cap} one fold re-lists; split the range into \
+                 runs of at most {cap} hours",
+                cap + 1
+            ),
+        ),
+        (
+            (1, cap + 2),
+            format!(
+                "names {} hours, more than the {cap} one fold re-lists",
+                cap + 2
+            ),
+        ),
     ] {
         let err = run_fold(
             Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
@@ -485,9 +575,13 @@ async fn a_bad_range_is_refused_before_any_store_read() {
         )
         .await
         .expect_err("refused");
-        assert!(err.to_string().contains(expected), "{range:?}: {err:#}");
+        assert_eq!(
+            faults(&store),
+            0,
+            "{range:?}: refused before any store op: {err:#}"
+        );
+        assert!(err.to_string().contains(&expected), "{range:?}: {err:#}");
         assert!(err.downcast_ref::<RefoldHoursLeft>().is_none());
-        assert_eq!(faults(&store), 0, "{range:?}: refused before any store op");
     }
 
     // The same store with a valid range does reach it, so the zero above is a
@@ -495,7 +589,7 @@ async fn a_bad_range_is_refused_before_any_store_read() {
     let err = run_fold(
         Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
         tenant,
-        refold(5, now_hour),
+        refold(now_hour + 1 - cap, now_hour),
         now,
     )
     .await
@@ -508,7 +602,7 @@ async fn a_bad_range_is_refused_before_any_store_read() {
 /// so a fold over an empty explicit memory store re-lists none of it. The
 /// report is printed first.
 #[test]
-fn the_binary_exits_3_when_an_hour_is_left() {
+fn the_binary_exits_3_on_an_unsealed_hour() {
     let now_hour = ravel_cli::now_ns().expect("clock") / NS_PER_HOUR;
     let hour = now_hour.to_string();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ravel-cli"))
@@ -540,13 +634,29 @@ fn the_binary_exits_3_when_an_hour_is_left() {
     for line in [
         "refold_hours_asked: 1\n",
         "refold_hours_relisted: 0\n",
-        "refold_hours_left: 1\n",
+        "refold_hours_not_named: 0\n",
+        "refold_hours_unsealed: 1\n",
+        "refold_hours_not_advanced: 0\n",
     ] {
-        assert!(stdout.contains(line), "{line:?} missing:\n{stdout}");
+        assert_eq!(
+            stdout.matches(line).count(),
+            1,
+            "{line:?} exactly once:\n{stdout}"
+        );
     }
     assert!(
         stderr.contains("error: catalog fold of tenant acme signal metrics"),
         "{stderr}"
     );
-    assert!(stderr.contains("it is not yet sealed"), "{stderr}");
+    assert!(
+        stderr.contains("refold_hours_unsealed 1: those hours are above watermark_hour"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "so the seal margin has not passed them; run the same command again once the seal \
+             margin passes them."
+        ),
+        "{stderr}"
+    );
 }

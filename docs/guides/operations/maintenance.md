@@ -256,11 +256,14 @@ The flag takes a humantime duration and refuses `0`.
 
 ### Refold named hours
 
-A fold re-lists only the hours in its reconcile window (26 hours below the
-previous watermark) and, with a retention window, the hours near the retention
-frontier. A compaction or rewrite published into an older hour is never seen
-by a later fold: HEAD keeps naming the superseded inputs, and the
-superseded-input sweep keeps them. When no process runs the
+A fold that advances the watermark lists the hours from 26 hours below the
+previous watermark (its reconcile window) through the new one. Three things
+reach an older hour: a rebuild derives every hour; ravel-server's scheduled
+fold re-lists the hours its maintain-loop sweeps queue for it; and, with a
+retention window, the retention frontier pass lists the snapshot-named hours
+near the retention frontier. A compaction or rewrite published into an older
+hour none of those reach stays unseen: HEAD keeps naming the superseded
+inputs, and the superseded-input sweep keeps them. When no process runs the
 scheduled fold for the tenant, name those hours on a fold by hand, as an
 inclusive range of ingest-hour buckets (hours since the Unix epoch, the unit
 `maintain compact-tenant --from-hour` takes):
@@ -270,35 +273,44 @@ ravel-cli catalog fold --tenant <name> --shards <n> --signal <signal> \
   --refold-from-hour 491000 --refold-to-hour 491023
 ```
 
-The fold re-lists, oldest first, each requested hour that a snapshot entry
-names and that it does not list anyway, at most 168 hours per fold (the
-frontier reconcile cap). The report adds three lines after
-`refold_hours_reconciled`, and `--json` the same three keys:
+The fold's re-fold pass re-lists each requested hour that a snapshot entry
+names and that the fold does not list anyway. It takes at most 168 hours per
+fold and remembers nothing between folds, so a range of more than 168 hours
+is refused before the store is read: split it into runs of at most 168
+hours. A reversed range, or one ending after the current hour, is refused the
+same way.
+
+The report adds five lines after `refold_hours_reconciled`, and `--json` the
+same five keys. Every requested hour counts in exactly one of the last four:
 
 - `refold_hours_asked`: the hours in the range.
-- `refold_hours_relisted`: the requested hours this fold re-listed: those its
-  targeted pass reported, plus those it lists anyway (its reconcile window and
-  new hours on a fold that advances the watermark, and every sealed hour on a
-  first fold or a rebuild).
-- `refold_hours_left`: asked minus relisted.
+- `refold_hours_relisted`: the requested hours this fold re-listed. On a
+  first fold or a rebuild, every one at or below `watermark_hour`. On a fold
+  that advances the watermark, those its re-fold pass re-listed plus every one
+  in its reconcile window or above it through the new watermark, which that
+  fold lists anyway, even an hour no snapshot entry names. On any other fold,
+  those its re-fold pass re-listed. Nothing more to do.
+- `refold_hours_not_named`: on a fold that advances the watermark, the
+  requested hours below its reconcile window that no snapshot entry names.
+  When `frontier_hours_reconciled` is above 0 it also counts requested hours
+  the retention frontier pass listed, which are re-listed already. Nothing to
+  do.
+- `refold_hours_unsealed`: the requested hours above `watermark_hour`, which
+  the seal margin has not passed. Run the same command again once the seal
+  margin passes them.
+- `refold_hours_not_advanced`: on a fold that does not advance the watermark,
+  every requested hour at or below `watermark_hour` its re-fold pass did not
+  re-list. Such a fold runs that pass only when an earlier `--writers-stopped`
+  fold holds hours open, and then not over the held hours. Run the same
+  command again once its fold can advance the watermark: normally within the
+  hour, when the next hour seals; after a `--writers-stopped` fold, once the
+  seal margin passes the watermark that fold raised.
 
-A fold that does not advance the watermark re-lists no requested hour, unless
-an earlier `--writers-stopped` fold holds hours open, in which case it
-re-lists the requested hours outside that range; the next fold that advances
-the watermark (about one an hour, once the seal margin passes the next hour)
-runs the pass. Two kinds of re-listed hour are counted as left, because the
-report does not say which hours those passes listed: a requested
-hour the retention frontier pass listed, and one inside the range an earlier
-`--writers-stopped` fold holds open, on a fold that does not advance the
-watermark. A requested hour is also left when it is past the 168-hour cap, no
-snapshot entry names it, or it is not sealed yet.
-
-When `refold_hours_left` is above 0 the command prints the report, then an
-error naming the tenant, the signal and the three figures, and exits 3. The
-fold itself succeeded and HEAD is published; a later fold that advances the
-watermark can be asked for the same range again. Any other failure exits 1,
-and a usage error 2. A reversed range, or one ending after the
-current hour, is refused before the store is read.
+When `refold_hours_unsealed` or `refold_hours_not_advanced` is above 0 the
+command prints the report, then an error naming the tenant, the signal and
+each of the last three figures that is above 0, with its action, and exits 3. The fold itself succeeded
+and HEAD is published. When every requested hour is re-listed or not named it
+exits 0. Any other failure exits 1, and a usage error 2.
 
 ### The fold under the format write policy
 
