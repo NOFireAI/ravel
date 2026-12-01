@@ -611,46 +611,74 @@ cells, where the stamp's is the merged view
 (`docs/adrs/4628-write-time-column-statistics.md` near 93), so the two
 counts agree when the column's values sit on the records.
 
-**Rule.**
+**Rule.** Settled by the delegated review on #4747 (comment 7297723050),
+for #4729 (the draft's question 1) and #4716 item 4 (the draft's question
+5):
 
 - The switch stays a stamp switch. It withholds no `.cstat` field and no
   `.kidx` entry, and the documents say so in one sentence beside the
   switch. The supported answer to the `.cstat` exposure under a lock is the
-  lock scope of decision (b).
+  lock scope of decision (b), with its `R` rule.
 - For `BOOL`, every producer stops writing the stamp zero count (field 8)
-  whatever the switch says, until a reader for it exists (owner question
-  1, option 2). The `I64` zero count is unchanged: `COUNT(*) WHERE col <> 0`
-  reads it (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs`
-  near 1224). What this removes is limited: the `.cstat` `BOOL` dictionary
-  states a `false` count once the hour is folded, so the change shortens the
-  `false` count's life only in commit and compaction records (their locks
-  included) and in `.csnap` entries, not in `.cstat`.
+  whatever the switch says. It narrows what a locked record holds, it can
+  be undone (turning the write back on is one line per producer), and it
+  needs no format version. It lands as its own ADR-4628 amendment
+  (decisions 2 and 3, "Changes to ADR-0064 and ADR-4628 on approval"), not
+  as part of this ADR's approval: the ingest half now (task S7), the
+  compactor half after (task S8), in the same release. The `I64` zero
+  count is unchanged: `COUNT(*) WHERE col <> 0` reads it
+  (`stamp_equal_count`, `crates/ravel-sql/src/logs_scan/mod.rs` near 1224
+  to 1263).
+- It is not retroactive. A record written by v0.37.0 keeps field 8, a
+  locked one until its retain-until, and a `.csnap` entry until its part is
+  re-encoded. A folded hour's `.cstat` still states the `false` count
+  through the `BOOL` dictionary (above). So the change narrows commit
+  records, compaction records and `.csnap` entries, which are what a
+  commit-record lock holds; it does not narrow `.cstat`. The release note
+  states these limits.
+- The `BOOL` arm of `stamp_equal_count`, the decode clauses and the
+  carriage stay: they serve the records v0.37.0 wrote.
 - No switch withholds `.cstat` sums, dictionaries or whole `I64` and `BOOL`
-  entries in this ADR. A fold-side switch would not be retroactive: the
-  fold reuses a previous `.cstat` segment by content hash without
-  re-tallying it (`v3_content_baseline`, `fold.rs` near 5837 and its use
-  near 6056), and a part it reproduces byte for byte keeps its `.cstat`
-  reference unchanged (`existing_by_blake3`, near 5712). A switch applied at
-  tally time would therefore reach only segments tallied after it, while a
-  reused segment keeps its dictionary. It would also leave the min and max,
-  and it would make `GROUP BY` counts scan (`declared_group_counts` reads
-  the dictionaries, `crates/ravel-sql/src/logs_scan/mod.rs` near 3044 to
-  3060).
+  entries in this ADR. ADR-4628 question 5 already decided the fold keeps
+  tallying: "Stopping the tally needs its own issue with the fold cost
+  measured" (`docs/adrs/4628-write-time-column-statistics.md` near
+  850 to 854); no such measurement exists. No switch exists to reuse: the
+  catalog's settings hold a `.cstat` cache size and nothing that stops the
+  build (`crates/ravel-catalog/src/config.rs` near 631 to 653), and the
+  fold builds a `.cstat` whenever the tenant has typed attribute columns
+  (`fold.rs` near 6051 to 6053).
 
-**Rests on** owner question 5 (#4716 item 4) and owner question 1 (#4729).
+**Why stopping the `BOOL` zero count costs no answer.** A `BOOL` stamp with
+no zero count is already a written, valid state: every stamp before
+v0.37.0 has none, and every stamp written under the opt-out has none,
+because `build_one` returns before the zero count when the switch is set
+(`crates/ravel-ingest/src/log_declared_stats.rs` near 907 to 932) and the
+compactor calls `with_aggregates` only when the schema emits them
+(`crates/ravel-maintain/src/rlog.rs` near 6727 to 6753). The stamp check
+tests a zero count only when one is present
+(`crates/ravel-commit/src/declared_stats.rs` near 536 to 562), and the
+fold's coverage figure counts carriers whose stamp list is non-empty, not
+fields (`crates/ravel-catalog/src/declared_stats.rs` near 186 to 205), so
+an absent field 8 raises no false alarm. "Absent means scan" is ADR-4628's
+own rule (near 327 to 334). The one reader, the `BOOL` arm of
+`stamp_equal_count`, is reached only from a physical not-equal of a column
+and a literal (`crates/ravel-sql/src/metadata_agg.rs` near 405 to 428),
+and the planner turns `f <> false` into `f` and `f <> true` into `NOT f`
+first (`crates/ravel-sql/tests/logs_stamp_guards.rs` near 361 to 366).
+Whether another statement route, such as a bound parameter, reaches the
+arm is not established; it does not change the rule, because with the
+count absent the arm falls to its min and max path (`logs_scan/mod.rs`
+near 1244 to 1263), so the answer is the same, from min and max or from a
+scan. ES|QL has no stamp reader of its own: `crates/ravel-esql/Cargo.toml`
+depends on ravel-promql and thiserror only. The ClickBench entry tenant has
+no `BOOL` column (ADR-4628 near 602 to 603).
 
-**Under the other answer.** If the owner wants a fold-side switch, it is a
-`CatalogConfig` setting that withholds `ColumnStat` fields 7 to 9 for
-declared `I64` and `BOOL` columns, and it has to bypass the content-hash
-baseline for those columns and re-encode or rebuild every part it should
-reach, or it reaches new segments only; its fold cost is predicted to fall
-(fewer bytes written), not measured, and question 5 is untouched because
-the default keeps tallying. If #4729 takes option 1 instead, the `BOOL`
-zero count stays, and a reader for `COUNT(*) WHERE f` and `WHERE NOT f`
-answers from it; both shapes are what the planner makes of `f <> false`
-and `f <> true` (`bool_not_equal_shapes_match_the_scan`,
-`crates/ravel-sql/tests/logs_stamp_guards.rs` near 365), and the switch
-then withholds it as it does the `I64` one.
+**When the `.cstat` question reopens.** A fold-side switch would help one
+deployment shape only: erasure obligations, a lock on the whole catalog
+family that must outlast the deadline, and no `STR` or `BYTES` typed
+column. It is reopened only by a fact from owner question 3 showing such a
+deployment exists, and then through its own issue with the fold cost
+measured, as ADR-4628 question 5 requires.
 
 ### (e) Stale objects after an erasure
 
