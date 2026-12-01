@@ -890,10 +890,15 @@ considered, option 9).
    remember the stale keys across ticks, with no durable state to hold
    them.
 5. **A fold-side opt-out that withholds `.cstat` sums and dictionaries.**
-   Kept as the other answer to owner question 5. Not proposed because it is
-   not retroactive (content-hash baseline and by-reference parts, decision
-   (d)), it leaves the min and max, it makes `GROUP BY` counts scan, and a
-   HEAD-only lock already keeps `.cstat` out of `R`.
+   Lost, settled by the delegated review on #4747 (comment 7297723050).
+   ADR-4628 question 5 already decided the fold keeps tallying, and that
+   "Stopping the tally needs its own issue with the fold cost measured."
+   (`docs/adrs/4628-write-time-column-statistics.md` near 850 to 854); no
+   such measurement exists. It is not retroactive (content-hash baseline
+   and by-reference parts, decision (d)), it leaves the min and max and the
+   `STR` and `BYTES` values the same object holds verbatim, and it makes
+   `GROUP BY` counts scan. It is reopened only by a fact from owner question
+   3, through its own issue (decision (d)).
 6. **Drop `.cstat` entries for `I64` and `BOOL` under the opt-out.** Lost
    for the same retroactivity reason, and because it would not remove the
    value from the catalog: the stamp still carries the extrema, and a
@@ -907,45 +912,60 @@ considered, option 9).
    posture (contract point 4, `docs/object-store-contract.md` near 1680),
    and a locked stamp sits inside `max(bound + E_v, R)`, a bound the
    guarantee already states.
-9. **Move the `.kidx` slice bounds out of HEAD.** Lost for this draft
-   because it changes HEAD's content, which raises the HEAD version
-   (ADR-4233, H2): a reader compares HEAD's copies with the leaf header and
-   rejects the leaf on any disagreement (`proto/ravel/catalog.proto` near
-   297 to 302). That is a version change to remove a figure that a writer-only change of the cut
-   point can narrow (Residuals, item 1).
+9. **Move the `.kidx` slice bounds out of HEAD.** It removes the `I64`
+   residual that the cut of decision (g) cannot remove for a dense column.
+   Not recommended now, and the choice is the owner's: it changes HEAD's
+   content, which is a HEAD version change (ADR-4233, H2), and a reader
+   compares HEAD's copies with the leaf header and rejects the leaf on any
+   disagreement (`proto/ravel/catalog.proto` near 297 to 302). The
+   writer-only cut of decision (g) narrows the same figure with no version
+   change, and the documents state what stays (decision (f)).
+10. **A reader for the `BOOL` zero count (the draft's question 1, option
+    1).** Add a reader for `COUNT(*) WHERE f`, `WHERE NOT f` and the
+    rewritten not-equal shapes. Lost, settled by the delegated review on
+    #4747 (comment 7297723050): it keeps the exposure on commit records,
+    compaction records and `.csnap` entries to earn one answer shape. It
+    can come later under its own decision, and turning the write back on
+    is one line per producer (decision (d)).
 
 ## Consequences
 
 - An erasure over an hour HEAD still serves pre-rewrite completes after the
-  refold, not before. With a refold route that is about one hour plus one
-  fold interval after the pass queues it (decision (a), derived). With no
-  route, `.done` waits for the operator and the deadline alarm fires.
+  refold, not before. With a refold route and at most 168 out-of-window
+  hours, that is up to one hour plus one fold interval after the pass
+  queues them (decision (a), derived, not run). Wider requests take about
+  the ceiling of N / 168 further hours: 5 h for 30 days of hours, 53 h for
+  365 days, and past the published 72 h from 12,096 hours on (decision
+  (a)). Whether the published bound states that term is owner question 1.
+- With no refold route, `.done` waits for the operator. No code raises the
+  72 h deadline alarm today (Context, "Three facts the draft stated
+  wrongly"), so task S6 lands it before or with task W2; until then the
+  new no-route counter is the only signal.
 - The stale catalog objects stop being named when the pass's refold lands,
-  about one hour after it is queued, instead of when the superseded-input
-  sweep's hint lands 25 h 5 min or more after the rewrite (Context), so
+  instead of when the superseded-input sweep's hint lands 25 h 5 min or
+  more after the rewrite (Context), so for a request of up to 168 hours
   they become sweepable about a day sooner (derived). The `.dreq`, and with
   it the statistics gate, is released at `.done` + 25 h 5 min, which for an
   hour with a refold route is about when today's code releases it; for an
   hour with no route, neither rule releases it until the hour is refolded.
-- The completion pass reads HEAD and each part covering an in-scope hour.
-  With the check inside `bucket_erasure_completion`, as T1 places it, that
-  runs once per in-scope bucket per tick (the pass calls it per bucket,
-  `services/ravel-server/src/maintain.rs` near 3899). Predicted cost per
-  tick, for a request over H hours and S shards: H x S HEAD GETs and one
-  `.csnap` GET per part covering each bucket's hour; a miss is any other
-  HEAD GET count. The figure is for a build with the invariant evidence
-  off; a capture build calls `bucket_erasure_completion` again per bucket
-  for its evidence pass (`maintain.rs` near 4181 and 4353) and pays those
-  HEAD GETs too. Reading HEAD once per tenant and signal in
-  `run_erasure_pass` and passing it down would make that one HEAD GET a
-  tick, and would move part of T1 into T2's files. Not measured.
-- The physical-stage bound covers all five carriers and is a function of
-  `.done`.
-- The only producer change proposed is the `BOOL` zero count (decision
-  (d)), and it adds no field and bumps no version (Format rule answers).
+- The completion pass reads HEAD once per tenant and signal per tick
+  through the pass's reachability cache, and each covering `.csnap` part at
+  most once, with no LIST of `maint/unn/` and no write; zero requests when
+  no bucket reaches the check (decision (a), predicted, not measured). Any
+  HEAD GET count above one per tenant and signal per tick is a defect. A
+  build with the invariant evidence on shares the pass's cache, or its
+  figure is two.
+- The physical-stage bound covers every carrier and is a function of
+  `.done`, with HEAD's own row and the `R` rule (decisions (b) and (e)).
+- The only producer change is the `BOOL` zero count (decision (d)), and it
+  adds no field and bumps no version (Format rule answers). It lands as its
+  own ADR-4628 change, not as part of this ADR's approval.
+- The documents state HEAD's exposure now (decision (f)); the slice cut of
+  decision (g) narrows it after approval and leaves the `I64` residual.
 - New surface: a counter of requests blocked with no refold route, a held
-  count in the catalog sweep's outcome, and a refold flag on `ravel-cli
-  catalog fold`.
+  count in the catalog sweep's outcome, the tenant-and-signal hold notice
+  in `erase status`, the deadline alarm, and a refold-hours flag on
+  `ravel-cli catalog fold`.
 - A rolling upgrade has a window: an older maintain process writes `.done`
   with the served-set check alone. The rule holds for a store once every
   maintainer runs it, as ADR-4561's fence does.
