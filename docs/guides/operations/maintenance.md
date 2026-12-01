@@ -2972,12 +2972,13 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   complete and the legal-hold notice for that tenant and signal could not be
   computed, with the cause. It does not print the line as if N were 0.
 - One run covers the one `--signal` given. Run it once per signal.
-- Requests: after the request lines, the command lists the tenant's audit
-  commit prefix and GETs the hold records' commit records and audit objects,
-  two GETs for each hold set or clear ever written (when no hold was ever
-  set, that is one LIST and no GET). Only when an active hold
-  reaches a catalog prefix does it then list every page of `snap/` and `idx/`
-  and GET the HEAD once. It writes nothing.
+- Requests: after the request lines, the command lists the commit records of
+  the tenant's legal-hold audit shard and GETs each one and its audit object,
+  two GETs per record. That shard holds every hold set and clear ever written
+  and the tenant's reshard audit records; with no record there, it is one
+  LIST and no GET. Only when an active hold reaches a catalog prefix does it
+  then list every page of `snap/` and `idx/` and GET the HEAD once. It writes
+  nothing.
 
 ## Reclaiming a pre-namespacing cache directory
 
