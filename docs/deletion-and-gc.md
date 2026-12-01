@@ -1286,8 +1286,17 @@ into them. An operator with erasure obligations must budget them deliberately.
   scoped to `catalog/<signal>/HEAD`; a copy of that template predating the
   narrowing denies it outright, which fails the whole `(tenant, signal)`
   pass of that sweep every tick and leaves the bound open-ended until it is
-  re-applied. The four-step mechanism,
-  the exact bound, the IAM ceiling, and the HEAD-scoping advice are in
+  re-applied. HEAD is part of that keyspace and holds the key-index slice
+  bounds: each part ref copies its leaves' `key8_lo` and `key8_hi`, and an
+  inner bound is an indexed `key8` or one less. A lock on HEAD alone keeps
+  the snapshot and index objects out of the lock, but it still keeps the
+  slice bounds on every locked HEAD version until the later of the
+  noncurrent-version expiration (`E_v` after its replacement) and `R`. For
+  a tenant with erasure obligations, lock HEAD alone among catalog keys and
+  keep the retain-until on HEAD inside the erasure deadline, as for commit
+  records. The four-step mechanism,
+  the exact bound, the IAM ceiling, the slice bounds HEAD holds, and that
+  rule for a HEAD-only lock are in
   docs/object-store-contract.md's "Required bucket configuration" section,
   "A lock on the catalog family".
 
