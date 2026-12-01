@@ -1029,48 +1029,62 @@ considered, option 9).
 
 ## Open owner questions
 
-None is decided here. Each has one recommendation.
+The delegated review on #4747 (comment 7297723050) settled the draft's
+questions on the `BOOL` zero count, the completion rule, the HEAD-only
+lock, the ADR-0064 change and the `.cstat` opt-out (decisions (a), (b) and
+(d), and "Changes to ADR-0064 and ADR-4628"). Three questions stay with the
+owner. None is decided here; each has one recommendation.
 
-1. **#4729: a reader for the `BOOL` zero count, or stop writing it?**
-   Option 1 adds a reader for `COUNT(*) WHERE f`, `WHERE NOT f` and the
-   rewritten not-equal shapes; option 2 stops every producer writing field
-   8 for `BOOL` until a reader exists. Recommendation: option 2. No
-   statement reads the figure today: `stamp_equal_count` has a `BOOL` arm
-   that would (`crates/ravel-sql/src/logs_scan/mod.rs` near 1229 to 1243),
-   but the planner rewrites both not-equal shapes before it is reached
-   (`crates/ravel-sql/tests/logs_stamp_guards.rs` near 365). Stopping it
-   costs no answer, and it removes a value from
-   commit and compaction records, which a commit-record lock can hold to
-   `R`. It does not remove the count from `.cstat` (decision (d)), and a
-   later reader can turn it back on under its own ADR.
-2. **#1848 item 1: does erasure trigger a fold for every part whose
-   statistics could carry the subject's value, and is a request complete
-   only once the stale `.cstat` is unreferenced and swept?**
-   Recommendation: the completion pass requests the refold itself and
-   withholds `.done` until HEAD no longer names a part built from a
-   superseded input (unreferenced); deletion stays in the physical stage
-   with the bound of decision (e), not in `.done` (decision (a)).
-3. **#1848 item 2: should the contract's Object Lock guidance for
-   `t/*/catalog/*/*` recommend locking only `catalog/<signal>/HEAD`?**
-   Recommendation: yes, for a deployment with erasure obligations, with
-   the HEAD slice-bound residual stated beside it (decision (b), Residuals
-   item 1), and a follow-up that cuts slices between indexed keys if the
-   owner wants that residual narrowed.
-4. **#1848 item 3: the ADR-0064 change.** Recommendation: the list under
-   "Changes to ADR-0064 and ADR-4628 on approval", landed one section at a
-   time, so that "disjoint by construction" is replaced by the rule this ADR
-   states for the catalog family.
-5. **#4716 item 4: should the opt-out also stop the fold writing `.cstat`
-   sums, or is the lock scope the only supported answer?** Recommendation:
-   the lock scope. A fold-side switch is not retroactive, leaves the
-   extrema, and costs `GROUP BY` counts (decision (d), Options considered
-   option 5).
-6. **Does any deployment with erasure obligations lock commit records or
-   the catalog family past its erasure deadline?** Not established in the
-   repository. Recommendation: the owner asks the operators of the
-   deployments that have erasure obligations, and records the answer on
-   #4747. Until then the stamp opt-out stays (ADR-4628 question 6b) and the
-   documents keep stating the locked bounds.
+1. **The `.done` bound for a very wide request.** The stage table
+   publishes 72 h as the worst-case default for `.done`
+   (`docs/consistency-model.md` near 902). With the refold rate of decision
+   (a), the refold alone passes 72 h at 12,096 out-of-window hours (504
+   days of hours), and sooner once the rewrite's own time is added; that
+   changes a published figure for one class of request. The choice is
+   between (i) stating the refold term beside the 72 h figure, and (ii)
+   asking the fold to run the targeted pass on a fold that does not advance
+   the watermark whenever hours are queued, as the held-open path already
+   does (`crates/ravel-catalog/src/fold.rs` near 5123 to 5130). At the
+   300 s default fold interval, (ii) is twelve times the rate, and the wait
+   for the first pass drops from up to one hour to one fold interval; its
+   cost is a full snapshot load on a fold that would have been a no-op
+   (derived, not measured). Recommendation: both, (ii) as its own
+   ravel-catalog task (W6) and (i) as the stated bound. Today's behaviour is
+   not better for such a request: the refold starts 25 h 5 min later and
+   runs at the same rate, so the physical bound is already missed with no
+   signal. No code changes until this ADR is approved; the alarm (task S6,
+   #1375) can be built now.
+2. **Is a catalog or commit-record lock past the erasure deadline called
+   unsupported for a tenant with erasure obligations?** It redefines what a
+   customer may configure and still rely on the guarantee, and it turns on
+   owner question 3. Recommendation: no. Keep the modifier treatment the
+   documents already use, and state each posture's bound and the `R` rule
+   (decision (b)). Meanwhile the documents state the HEAD exposure now
+   (decision (f)).
+3. **The retention facts, per deployment with erasure obligations.** The
+   shipped manifests enable Object Lock and versioning and set no
+   retention (`deploy/k8s/rustfs.yaml` near 125 to 128; a search of
+   `deploy/` finds only reads of the lock configuration), and no Ravel
+   process sets retention (`docs/object-store-contract.md` near 1907).
+   Whether any deployment added retention past its deadline is not
+   recorded in the repository. The four facts needed:
+   1. Is there retention on `t/*/*/c/*`, and for how long?
+   2. Is there retention on catalog keys, on HEAD only or on the whole
+      family, and for how long?
+   3. What is the deployment's erasure deadline?
+   4. Does every maintain process run the scheduled fold (no
+      `--disable-fold`)?
+
+   What depends on them: whether the stamp opt-out can be dropped (ADR-4628
+   question 6b); whether a fold-side `.cstat` switch earns an issue
+   (decision (d)); whether any posture is called unsupported (owner
+   question 2); how urgent the slice cut and the HEAD `R` advice are
+   (decisions (f) and (g)); whether versions are already locked that
+   nothing can remove before `R`; and, from fact 4, whether the no-route
+   case of decision (a) is live anywhere. Nothing else in this ADR depends
+   on them. Recommendation: the owner asks the operators and records the
+   answer on #4747. Meanwhile the stamp opt-out stays and the documents
+   keep stating the locked bounds.
 
 ## Changes to ADR-0064 and ADR-4628 on approval
 
