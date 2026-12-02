@@ -657,7 +657,8 @@ mod tests {
     /// the one new member removed from its raw text, is byte-identical to
     /// the body the router served before the member existed (apart from
     /// `estimatedRequests`, which moves with the wall clock, masked on both
-    /// sides), and the member carries the route and all seven stages.
+    /// sides), and the member carries the route, all seven stages, the four
+    /// resolve parts and one `phases` member per query phase.
     #[tokio::test]
     async fn timings_block_is_additive_on_both_endpoints() {
         let now = 1_700_000_000 * NS_PER_SEC;
@@ -687,12 +688,27 @@ mod tests {
             let mut want = crate::QueryStage::ALL
                 .iter()
                 .map(|stage| format!("{}Ms", stage.name()))
+                .chain(
+                    [
+                        "resolveGenerationsMs",
+                        "resolveListWaveMs",
+                        "resolveRecordsMs",
+                        "resolveOtherMs",
+                    ]
+                    .map(String::from),
+                )
                 .collect::<Vec<_>>();
             want.sort_unstable();
             assert_eq!(keys, want, "{uri}: {body}");
             assert!(
                 stages.values().all(JsonValue::is_f64),
                 "every stage a number: {body}"
+            );
+            let phases = timings["phases"].as_object().expect("phases object");
+            assert_eq!(
+                phases.len(),
+                crate::phase_accounting::QueryPhase::ALL.len(),
+                "{uri}: {body}"
             );
             assert_eq!(
                 with_estimated_requests_masked(&without_timings_member(&body)),
@@ -707,14 +723,36 @@ mod tests {
     const AUDIT_SUBMIT_NS: u64 = 11_000_000;
     const COST_RECORD_NS: u64 = 13_000_000;
     const READ_NS: u64 = TestClock::READ_STEP_NS;
+    /// The catalog GETs inside a resolve's LIST wave on these fixtures (its
+    /// HEAD lookup); the resolve's other catalog GETs are in its records part,
+    /// and its generations part issues none.
+    const RESOLVE_LIST_WAVE_GETS: u64 = 1;
 
-    /// A [`MemoryStore`] that moves the test clock 7 ms on every GET and
-    /// 3 ms on every listing, then yields once so concurrent fetches
-    /// interleave, and counts both by key: a key ending in `.rseg` is a data
-    /// object, every other key a catalog object.
+    /// A clock only the store moves: a reading returns the current value and
+    /// leaves it, so readings add no time and the order in which concurrent
+    /// fetches read it cannot change a figure.
+    #[derive(Debug, Default)]
+    struct StoreClock {
+        now: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    impl MonotonicClock for StoreClock {
+        fn now_nanos(&self) -> u64 {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.now.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A [`MemoryStore`] that, on every GET and listing, yields once, moves
+    /// the test clock and the store clock 7 ms for a GET or 3 ms for a
+    /// listing, and yields again, so concurrent fetches interleave on both
+    /// sides of the store time. It counts both by key: a key ending in
+    /// `.rseg` is a data object, every other key a catalog object.
     struct ClockedStore {
         inner: Arc<MemoryStore>,
         clock: Arc<TestClock>,
+        store_clock: Arc<StoreClock>,
         catalog_gets: AtomicU64,
         data_gets: AtomicU64,
         lists: AtomicU64,
@@ -722,7 +760,9 @@ mod tests {
 
     impl ClockedStore {
         async fn tick(&self, ns: u64) {
+            tokio::task::yield_now().await;
             self.clock.advance(ns);
+            self.store_clock.now.fetch_add(ns, Ordering::SeqCst);
             tokio::task::yield_now().await;
         }
     }
@@ -819,17 +859,66 @@ mod tests {
 
     struct ClockedFixture {
         app: Router,
+        engine: Arc<QueryEngine>,
+        tenant_hash: TenantHash,
         clock: Arc<TestClock>,
+        store_clock: Arc<StoreClock>,
         store: Arc<ClockedStore>,
         audit: Arc<ClockedAudit>,
         cost: Arc<ClockedCostRecorder>,
+        gate: Option<Arc<ravel_cpu_gate::ReadGate>>,
+    }
+
+    /// The shape of a [`clocked_fixture_with`] fixture.
+    #[derive(Debug, Clone, Copy)]
+    struct FixtureOptions {
+        segments: usize,
+        /// Series in each segment.
+        series: usize,
+        /// Samples in each series.
+        samples: usize,
+        fanout: usize,
+        /// A GET limiter of this many permits instead of the engine's own.
+        get_permits: Option<usize>,
+        /// A read gate whose floors are 0, so every catalog decode is a job.
+        gate: bool,
+        /// Timings read the [`StoreClock`] instead of the [`TestClock`].
+        store_clocked_query: bool,
+        /// No whole-object open and a 64-byte footer read, so plan, probe and
+        /// scan each issue their own GETs.
+        ranged: bool,
+    }
+
+    impl FixtureOptions {
+        fn new(segments: usize, samples: usize) -> Self {
+            FixtureOptions {
+                segments,
+                series: 1,
+                samples,
+                fanout: 4,
+                get_permits: None,
+                gate: false,
+                store_clocked_query: false,
+                ranged: false,
+            }
+        }
     }
 
     /// `segments` L0 segments, each holding one `bench_gauge{seg="<i>"}`
     /// series of `samples` samples 100 ms apart from `now - 4min`, served by
     /// an engine on a [`TestClock`] over a [`ClockedStore`], with
-    /// `promql_fetch_fanout` 4 and no read gate.
+    /// `promql_fetch_fanout` 4 and no read gate. The catalog reads the
+    /// [`StoreClock`].
     async fn clocked_fixture(segments: usize, samples: usize, now: i64) -> ClockedFixture {
+        clocked_fixture_with(FixtureOptions::new(segments, samples), now).await
+    }
+
+    async fn clocked_fixture_with(opts: FixtureOptions, now: i64) -> ClockedFixture {
+        let FixtureOptions {
+            segments,
+            samples,
+            ..
+        } = opts;
         let inner = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("tenant-tiling".to_string());
         let tenant_hash = tenant_id.hash();
@@ -837,25 +926,41 @@ mod tests {
         let writer_id = Uuid::from_u128(0x4818);
         let backend: Arc<dyn ObjectStoreBackend> = inner.clone();
         for seg in 0..segments {
-            let labels = LabelSet::new(vec![
-                Label {
-                    name: "__name__".to_string(),
-                    value: "bench_gauge".to_string(),
-                },
-                Label {
-                    name: "seg".to_string(),
-                    value: seg.to_string(),
-                },
-            ])
-            .expect("valid labels");
-            let series_id =
-                SeriesId::compute(&tenant_id, "bench_gauge", &labels).expect("series id");
-            let samples = (0..samples)
-                .map(|j| Sample {
-                    ts_ns: now - 4 * NS_PER_MIN + i64::try_from(j).expect("index") * 100_000_000,
-                    value: j as f64,
+            let series = (0..opts.series)
+                .map(|ser| {
+                    let mut labels = vec![
+                        Label {
+                            name: "__name__".to_string(),
+                            value: "bench_gauge".to_string(),
+                        },
+                        Label {
+                            name: "seg".to_string(),
+                            value: seg.to_string(),
+                        },
+                    ];
+                    if opts.series > 1 {
+                        labels.push(Label {
+                            name: "ser".to_string(),
+                            value: ser.to_string(),
+                        });
+                    }
+                    let labels = LabelSet::new(labels).expect("valid labels");
+                    let series_id =
+                        SeriesId::compute(&tenant_id, "bench_gauge", &labels).expect("series id");
+                    let samples = (0..samples)
+                        .map(|j| Sample {
+                            ts_ns: now - 4 * NS_PER_MIN
+                                + i64::try_from(j).expect("index") * 100_000_000,
+                            value: j as f64,
+                        })
+                        .collect();
+                    SeriesInput {
+                        series_id,
+                        labels,
+                        samples,
+                    }
                 })
-                .collect();
+                .collect::<Vec<_>>();
             let writer_seq = u64::try_from(seg + 1).expect("seq");
             let identity = SegmentIdentity {
                 tenant_hash: tenant_hash.0,
@@ -868,16 +973,7 @@ mod tests {
                 min_ingest_ts_ns: 0,
                 max_ingest_ts_ns: 0,
             };
-            let written = SegmentWriter::write(
-                vec![SeriesInput {
-                    series_id,
-                    labels,
-                    samples,
-                }],
-                identity,
-                bounds,
-            )
-            .expect("write segment");
+            let written = SegmentWriter::write(series, identity, bounds).expect("write segment");
             let rec = record::build(NewCommitRecord {
                 tenant_hash,
                 signal: Signal::Metrics,
@@ -908,9 +1004,11 @@ mod tests {
         }
 
         let clock = Arc::new(TestClock::default());
+        let store_clock = Arc::new(StoreClock::default());
         let store = Arc::new(ClockedStore {
             inner,
             clock: Arc::clone(&clock),
+            store_clock: Arc::clone(&store_clock),
             catalog_gets: AtomicU64::new(0),
             data_gets: AtomicU64::new(0),
             lists: AtomicU64::new(0),
@@ -924,28 +1022,57 @@ mod tests {
             records: AtomicU64::new(0),
         });
         let clocked: Arc<dyn ObjectStoreBackend> = store.clone();
-        let catalog =
-            Arc::new(Catalog::new(clocked.clone(), CatalogConfig::default()).expect("catalog"));
+        let catalog = Arc::new(
+            Catalog::new(clocked.clone(), CatalogConfig::default())
+                .expect("catalog")
+                .with_monotonic_clock(Arc::clone(&store_clock) as Arc<dyn MonotonicClock>),
+        );
         let config = EngineConfig {
-            promql_fetch_fanout: Some(4),
+            promql_fetch_fanout: Some(opts.fanout),
             ..EngineConfig::default()
         };
-        let engine = QueryEngine::new(catalog, clocked, config)
-            .with_monotonic_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        let query_clock: Arc<dyn MonotonicClock> = if opts.store_clocked_query {
+            Arc::clone(&store_clock) as Arc<dyn MonotonicClock>
+        } else {
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>
+        };
+        let mut engine =
+            QueryEngine::new(catalog, clocked, config).with_monotonic_clock(query_clock);
+        if let Some(permits) = opts.get_permits {
+            engine = engine.with_get_limiter(Arc::new(
+                crate::GetLimiter::new(permits).expect("limiter"),
+            ));
+        }
+        let gate = opts
+            .gate
+            .then(crate::read_gate_test_support::floor_zero_gate);
+        if let Some(gate) = &gate {
+            engine = engine.with_read_gate(Arc::clone(gate));
+        }
+        if opts.ranged {
+            engine = engine.with_fetcher_tuning(|fetcher| {
+                fetcher.with_whole_object_threshold(0).with_suffix_len(64)
+            });
+        }
+        let engine = Arc::new(engine);
         let mut tokens = HashMap::new();
         tokens.insert("secret-phases".to_string(), tenant_id);
         let state = AppState::new(
-            Arc::new(engine),
+            Arc::clone(&engine),
             Arc::new(StaticBearerTokenResolver::new(tokens)),
         )
         .with_audit_sink(audit.clone())
         .with_cost_recorder(cost.clone());
         ClockedFixture {
             app: router(state),
+            engine,
+            tenant_hash,
             clock,
+            store_clock,
             store,
             audit,
             cost,
+            gate,
         }
     }
 
@@ -965,13 +1092,31 @@ mod tests {
         ns
     }
 
+    /// The clock readings a metrics query makes inside its fetch stage on a
+    /// [`clocked_fixture`] (whole-object opens, one series per segment, no
+    /// read gate): two for the key-index route call, and per segment two for
+    /// the plan interval, two for the probe interval, two for the catalog
+    /// decode, two for the one scan page batch and two for its one decode
+    /// group, plus two per GET (all `timed_gets` of them are plan GETs here).
+    fn fetch_stage_reads(segments: u64, timed_gets: u64) -> u64 {
+        2 + segments * 10 + 2 * timed_gets
+    }
+
+    /// The readings outside the fetch stage: the start, one per stage
+    /// transition (admission, resolve, fetch, fold, evaluate, audit, encode,
+    /// and the reading that closes audit) and the seal.
+    const NON_FETCH_READS: u64 = 10;
+
     /// Issue #4818 (ADR-4802 decision 1): the seven stages tile the request.
     /// On a clock that moves 1 microsecond per reading and by a fixed step per
     /// store call, audit submission and cost record, every stage is exactly
     /// its readings plus the store and audit time inside it, `other` is the
     /// readings and the cost record outside them, `other` plus the stage sum is
-    /// exactly the wall, the block's `timerReads` is the clock's own count,
-    /// and that count does not grow with segments or samples.
+    /// exactly the wall, and the block's `timerReads` is the clock's own count.
+    /// That count is 10 plus [`fetch_stage_reads`]: linear in segments and
+    /// timed GETs, the same for 10 and 1,000 samples per series. The resolve
+    /// split, on a catalog clock only the store moves, sums to at most
+    /// `resolveMs`, and each phase's `unionMs` is at most `fetchMs`.
     #[tokio::test]
     async fn timings_tile_the_request() {
         let now = 1_700_000_000 * NS_PER_SEC;
@@ -999,15 +1144,20 @@ mod tests {
                 assert_eq!(submits, 1, "{case}");
                 assert_eq!(cost_records, 1, "{case}");
 
-                // Each stage holds exactly one reading, its opening one; the
-                // closing reading belongs to the next stage.
+                // Each stage holds its opening reading (the closing reading
+                // belongs to the next stage); fetch also holds the phase
+                // timers' readings.
+                let fetch_reads = fetch_stage_reads(segments as u64, data_gets);
                 let want = [
                     ("admission", READ_NS),
                     (
                         "resolve",
                         READ_NS + catalog_gets * STORE_GET_NS + lists * STORE_LIST_NS,
                     ),
-                    ("fetch", READ_NS + data_gets * STORE_GET_NS),
+                    (
+                        "fetch",
+                        READ_NS * (1 + fetch_reads) + data_gets * STORE_GET_NS,
+                    ),
                     ("fold", READ_NS),
                     ("evaluate", READ_NS),
                     ("audit", READ_NS + submits * AUDIT_SUBMIT_NS),
@@ -1032,7 +1182,48 @@ mod tests {
 
                 let reads = timings["timerReads"].as_u64().expect("timerReads");
                 assert_eq!(reads, fixture.clock.reads(), "{case}: {timings}");
-                timer_reads.push((case.clone(), reads));
+                assert_eq!(reads, NON_FETCH_READS + fetch_reads, "{case}: {timings}");
+                timer_reads.push((segments, samples, reads));
+
+                // The resolve split reads the catalog's clock, which only the
+                // store moves: every catalog GET and listing of the resolve
+                // falls inside it, and the query clock's own readings do not.
+                let resolve_ms = rendered_ns(timings, "/stages/resolveMs");
+                let parts = [
+                    rendered_ns(timings, "/stages/resolveGenerationsMs"),
+                    rendered_ns(timings, "/stages/resolveListWaveMs"),
+                    rendered_ns(timings, "/stages/resolveRecordsMs"),
+                    rendered_ns(timings, "/stages/resolveOtherMs"),
+                ];
+                let parts_total: u64 = parts.iter().sum();
+                assert_eq!(
+                    parts_total,
+                    catalog_gets * STORE_GET_NS + lists * STORE_LIST_NS,
+                    "{case}: resolve split {parts:?} in {timings}"
+                );
+                assert!(parts_total <= resolve_ms, "{case}: {timings}");
+                assert_eq!(
+                    parts,
+                    [
+                        0,
+                        lists * STORE_LIST_NS + RESOLVE_LIST_WAVE_GETS * STORE_GET_NS,
+                        (catalog_gets - RESOLVE_LIST_WAVE_GETS) * STORE_GET_NS,
+                        0,
+                    ],
+                    "{case}: resolve split in {timings}"
+                );
+
+                // Every plan, probe, scan and keyIndex interval opens and
+                // closes inside the fetch stage.
+                let fetch_ms = rendered_ns(timings, "/stages/fetchMs");
+                for phase in ["plan", "probe", "scan", "keyIndex"] {
+                    let union = rendered_ns(timings, &format!("/phases/{phase}/unionMs"));
+                    assert!(union <= fetch_ms, "{case}: {phase} in {timings}");
+                }
+                assert!(
+                    rendered_ns(timings, "/phases/plan/busyMs") >= data_gets * STORE_GET_NS,
+                    "{case}: every data GET is inside a plan interval: {timings}"
+                );
 
                 assert_eq!(timings["route"], "local", "{case}");
                 assert_eq!(timings["snapshot"]["l0Segments"], segments, "{case}");
@@ -1043,11 +1234,15 @@ mod tests {
                 assert_eq!(timings["samplesFolded"], segments * samples, "{case}");
             }
         }
-        let first = timer_reads[0].1;
-        assert!(
-            timer_reads.iter().all(|(_, reads)| *reads == first),
-            "timerReads independent of segments and samples: {timer_reads:?}"
-        );
+        // One GET per segment on these fixtures, so the reads are
+        // 12 + 12 x segments on both endpoints, and samples do not move them.
+        for (segments, samples, reads) in &timer_reads {
+            assert_eq!(
+                *reads,
+                NON_FETCH_READS + 2 + 12 * *segments as u64,
+                "{segments} segments x {samples} samples: {timer_reads:?}"
+            );
+        }
     }
 
     #[tokio::test]
