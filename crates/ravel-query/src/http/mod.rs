@@ -218,6 +218,7 @@ mod tests {
     //! endpoints that render a stats block.
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use axum::Router;
@@ -227,8 +228,13 @@ mod tests {
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
-    use ravel_object_store::ObjectStoreBackend;
+    use ravel_cpu_gate::MonotonicClock;
+    use ravel_maintain::QueryAuditSink;
     use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{
+        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta,
+        ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
+    };
     use ravel_segment::{
         HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds, ResetHint,
         SegmentIdentity, SegmentWriter, SeriesInput, SeriesInputV3, SeriesValues, WrittenSegment,
@@ -239,6 +245,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{AppState, StaticBearerTokenResolver, router};
+    use crate::timings::TestClock;
     use crate::{EngineConfig, QueryEngine};
 
     const NS_PER_SEC: i64 = 1_000_000_000;
@@ -669,6 +676,319 @@ mod tests {
             );
             assert_eq!(without_timings_member(&body), before, "{uri}");
         }
+    }
+
+    const STORE_GET_NS: u64 = 7_000_000;
+    const STORE_LIST_NS: u64 = 3_000_000;
+    const AUDIT_SUBMIT_NS: u64 = 11_000_000;
+    const READ_NS: u64 = TestClock::READ_STEP_NS;
+
+    /// A [`MemoryStore`] that moves the test clock 7 ms on every GET and
+    /// 3 ms on every listing, then yields once so concurrent fetches
+    /// interleave, and counts both by key: a key ending in `.rseg` is a data
+    /// object, every other key a catalog object.
+    struct ClockedStore {
+        inner: Arc<MemoryStore>,
+        clock: Arc<TestClock>,
+        catalog_gets: AtomicU64,
+        data_gets: AtomicU64,
+        lists: AtomicU64,
+    }
+
+    impl ClockedStore {
+        async fn tick(&self, ns: u64) {
+            self.clock.advance(ns);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreBackend for ClockedStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            opts: PutOptions,
+        ) -> Result<PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+        async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+            let counter = if key.ends_with(".rseg") {
+                &self.data_gets
+            } else {
+                &self.catalog_gets
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            self.tick(STORE_GET_NS).await;
+            self.inner.get(key, range).await
+        }
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.tick(STORE_LIST_NS).await;
+            self.inner.list(prefix, page).await
+        }
+        async fn list_after(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.tick(STORE_LIST_NS).await;
+            self.inner.list_after(prefix, start_after, page).await
+        }
+        async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.tick(STORE_LIST_NS).await;
+            self.inner.list_delimited(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// An audit sink whose every submission moves the test clock 11 ms.
+    struct ClockedAudit {
+        clock: Arc<TestClock>,
+        submits: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl QueryAuditSink for ClockedAudit {
+        async fn submit(&self, _event: ravel_maintain::AuditEvent) -> ravel_maintain::Result<()> {
+            self.submits.fetch_add(1, Ordering::SeqCst);
+            self.clock.advance(AUDIT_SUBMIT_NS);
+            Ok(())
+        }
+    }
+
+    struct ClockedFixture {
+        app: Router,
+        clock: Arc<TestClock>,
+        store: Arc<ClockedStore>,
+        audit: Arc<ClockedAudit>,
+    }
+
+    /// `segments` L0 segments, each holding one `bench_gauge{seg="<i>"}`
+    /// series of `samples` samples 100 ms apart from `now - 4min`, served by
+    /// an engine on a [`TestClock`] over a [`ClockedStore`], with
+    /// `promql_fetch_fanout` 4 and no read gate.
+    async fn clocked_fixture(segments: usize, samples: usize, now: i64) -> ClockedFixture {
+        let inner = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("tenant-tiling".to_string());
+        let tenant_hash = tenant_id.hash();
+        let hour_bucket = u32::try_from(now / NS_PER_HOUR).expect("hour bucket");
+        let writer_id = Uuid::from_u128(0x4818);
+        let backend: Arc<dyn ObjectStoreBackend> = inner.clone();
+        for seg in 0..segments {
+            let labels = LabelSet::new(vec![
+                Label {
+                    name: "__name__".to_string(),
+                    value: "bench_gauge".to_string(),
+                },
+                Label {
+                    name: "seg".to_string(),
+                    value: seg.to_string(),
+                },
+            ])
+            .expect("valid labels");
+            let series_id =
+                SeriesId::compute(&tenant_id, "bench_gauge", &labels).expect("series id");
+            let samples = (0..samples)
+                .map(|j| Sample {
+                    ts_ns: now - 4 * NS_PER_MIN + i64::try_from(j).expect("index") * 100_000_000,
+                    value: j as f64,
+                })
+                .collect();
+            let writer_seq = u64::try_from(seg + 1).expect("seq");
+            let identity = SegmentIdentity {
+                tenant_hash: tenant_hash.0,
+                shard: 0,
+                writer_id: writer_id.to_string(),
+                writer_epoch: 1,
+                writer_seq,
+            };
+            let bounds = IngestBounds {
+                min_ingest_ts_ns: 0,
+                max_ingest_ts_ns: 0,
+            };
+            let written = SegmentWriter::write(
+                vec![SeriesInput {
+                    series_id,
+                    labels,
+                    samples,
+                }],
+                identity,
+                bounds,
+            )
+            .expect("write segment");
+            let rec = record::build(NewCommitRecord {
+                tenant_hash,
+                signal: Signal::Metrics,
+                shard: 0,
+                writer_id,
+                writer_epoch: 1,
+                writer_seq,
+                object_size: written.bytes.len() as u64,
+                content_hash: written.summary.blake3,
+                sample_count: written.summary.sample_count,
+                series_count: written.summary.series_count,
+                min_event_ts_ns: written.summary.min_event_ts_ns,
+                max_event_ts_ns: written.summary.max_event_ts_ns,
+                min_ingest_ts_ns: written.summary.min_event_ts_ns,
+                max_ingest_ts_ns: written.summary.max_event_ts_ns,
+                segment_format_version: 1,
+                created_unix_ns: now,
+                ingest_hour_bucket: hour_bucket,
+            })
+            .expect("valid commit record");
+            let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+            publish::put_data_object(backend.as_ref(), &data_key, written.bytes)
+                .await
+                .expect("put data object");
+            publish::publish(backend.as_ref(), &rec, &RetryPolicy::default())
+                .await
+                .expect("publish");
+        }
+
+        let clock = Arc::new(TestClock::default());
+        let store = Arc::new(ClockedStore {
+            inner,
+            clock: Arc::clone(&clock),
+            catalog_gets: AtomicU64::new(0),
+            data_gets: AtomicU64::new(0),
+            lists: AtomicU64::new(0),
+        });
+        let audit = Arc::new(ClockedAudit {
+            clock: Arc::clone(&clock),
+            submits: AtomicU64::new(0),
+        });
+        let clocked: Arc<dyn ObjectStoreBackend> = store.clone();
+        let catalog =
+            Arc::new(Catalog::new(clocked.clone(), CatalogConfig::default()).expect("catalog"));
+        let config = EngineConfig {
+            promql_fetch_fanout: Some(4),
+            ..EngineConfig::default()
+        };
+        let engine = QueryEngine::new(catalog, clocked, config)
+            .with_monotonic_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        let mut tokens = HashMap::new();
+        tokens.insert("secret-phases".to_string(), tenant_id);
+        let state = AppState::new(
+            Arc::new(engine),
+            Arc::new(StaticBearerTokenResolver::new(tokens)),
+        )
+        .with_audit_sink(audit.clone());
+        ClockedFixture {
+            app: router(state),
+            clock,
+            store,
+            audit,
+        }
+    }
+
+    /// A rendered duration back in integer nanoseconds, after checking it is
+    /// exactly the rendering of those nanoseconds.
+    fn rendered_ns(timings: &JsonValue, pointer: &str) -> u64 {
+        let ms = timings
+            .pointer(pointer)
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| panic!("{pointer} is a number: {timings}"));
+        let ns = (ms * 1_000_000.0).round() as u64;
+        assert_eq!(
+            ms.to_bits(),
+            (ns as f64 / 1_000_000.0).to_bits(),
+            "{pointer} renders whole nanoseconds"
+        );
+        ns
+    }
+
+    /// Issue #4818 (ADR-4802 decision 1): the seven stages tile the request.
+    /// On a clock that moves 1 microsecond per reading and by a fixed step per
+    /// store call and audit submission, every stage is exactly its readings
+    /// plus the store and audit time inside it, `other` plus the stage sum is
+    /// exactly the wall, the block's `timerReads` is the clock's own count,
+    /// and that count does not grow with segments or samples.
+    #[tokio::test]
+    async fn timings_tile_the_request() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let uris = [
+            format!("/api/v1/query?query=bench_gauge&time={time}"),
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s"),
+        ];
+        let mut timer_reads = Vec::new();
+        for (segments, samples) in [(2usize, 10usize), (1, 10), (4, 10), (2, 1_000)] {
+            for uri in &uris {
+                let fixture = clocked_fixture(segments, samples, now).await;
+                let (status, json) = get_json(fixture.app, uri).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+                let timings = &json["data"]["stats"]["timings"];
+                let case = format!("{segments} segments x {samples} samples, {uri}");
+
+                let catalog_gets = fixture.store.catalog_gets.load(Ordering::SeqCst);
+                let data_gets = fixture.store.data_gets.load(Ordering::SeqCst);
+                let lists = fixture.store.lists.load(Ordering::SeqCst);
+                let submits = fixture.audit.submits.load(Ordering::SeqCst);
+                assert_eq!(data_gets, segments as u64, "{case}: one GET per segment");
+                assert_eq!(submits, 1, "{case}");
+
+                // Each stage holds exactly one reading, its opening one; the
+                // closing reading belongs to the next stage.
+                let want = [
+                    ("admission", READ_NS),
+                    (
+                        "resolve",
+                        READ_NS + catalog_gets * STORE_GET_NS + lists * STORE_LIST_NS,
+                    ),
+                    ("fetch", READ_NS + data_gets * STORE_GET_NS),
+                    ("fold", READ_NS),
+                    ("evaluate", READ_NS),
+                    ("audit", READ_NS + submits * AUDIT_SUBMIT_NS),
+                    ("encode", READ_NS),
+                ];
+                let mut stage_sum = 0;
+                for (stage, want_ns) in want {
+                    let got = rendered_ns(timings, &format!("/stages/{stage}Ms"));
+                    assert_eq!(got, want_ns, "{case}: {stage}Ms in {timings}");
+                    stage_sum += got;
+                }
+                let wall = rendered_ns(timings, "/wallMs");
+                let other = rendered_ns(timings, "/otherMs");
+                assert_eq!(other + stage_sum, wall, "{case}: identity in {timings}");
+                // Outside every stage: the handler's first reading, and the
+                // reading that closes audit.
+                assert_eq!(other, 2 * READ_NS, "{case}: otherMs in {timings}");
+
+                let reads = timings["timerReads"].as_u64().expect("timerReads");
+                assert_eq!(reads, fixture.clock.reads(), "{case}: {timings}");
+                timer_reads.push((case.clone(), reads));
+
+                assert_eq!(timings["route"], "local", "{case}");
+                assert_eq!(timings["snapshot"]["l0Segments"], segments, "{case}");
+                assert_eq!(timings["snapshot"]["l1Parts"], 0, "{case}");
+                assert_eq!(timings["segmentsPredicted"], segments, "{case}");
+                assert_eq!(timings["segmentsOpened"], segments, "{case}");
+                assert_eq!(timings["seriesFolded"], segments, "{case}");
+                assert_eq!(timings["samplesFolded"], segments * samples, "{case}");
+            }
+        }
+        let first = timer_reads[0].1;
+        assert!(
+            timer_reads.iter().all(|(_, reads)| *reads == first),
+            "timerReads independent of segments and samples: {timer_reads:?}"
+        );
     }
 
     #[tokio::test]
