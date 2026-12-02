@@ -5136,6 +5136,108 @@ mod fold_race {
         );
     }
 
+    /// One request over hours H and H + 1. A pass rewrites `(0, H)` before
+    /// `(1, H + 1)` exists; a fold after `(1, H + 1)` is seeded covers the
+    /// first rewrite's output and names the second bucket's input. The
+    /// request is then held for a newer HEAD in `(0, H)` and blocked by HEAD
+    /// in `(1, H + 1)`. Two passes: blocked is exactly the request, waiting
+    /// is empty, the gauges read (1, 0) and no `.done` is written. Two
+    /// ticks with no refold queue: the no-route counter reads 1 then 2.
+    ///
+    /// Rules out a waiting set that keeps a request some bucket blocked by
+    /// HEAD (waiting 1, and the counter 2 then 4).
+    #[tokio::test]
+    async fn a_request_held_in_one_bucket_and_blocked_by_head_in_another_is_counted_once() {
+        let now = sealed_after(H + 1);
+        let id = Uuid::from_u128(REQUEST).to_string();
+        let two_buckets = || async {
+            let rig = Rig::new();
+            let base = rig.base.as_ref();
+            seed(base, 0, 1, H, true).await;
+            submit(base, Uuid::from_u128(REQUEST), H, H + 1).await;
+            pass(
+                &rig.erasure(),
+                &mut MaintainMemo::with_default_interval(),
+                now,
+            )
+            .await;
+            assert_eq!(
+                rewrite_record_keys(base, 0, H).await.len(),
+                1,
+                "(0, H) rewritten before (1, H + 1) exists"
+            );
+            seed(base, 1, 2, H + 1, true).await;
+            new_head(&rig, now, 1).await;
+            assert_eq!(
+                rewrite_record_keys(base, 1, H + 1).await,
+                Vec::<String>::new(),
+                "(1, H + 1) not rewritten before the fold"
+            );
+            rig
+        };
+
+        // The pass half.
+        let rig = two_buckets().await;
+        let erasure = rig.erasure();
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        for n in 0..2 {
+            let outcome = counted(&erasure, &mut memo, now, &safety).await;
+            if n == 0 {
+                assert_eq!(
+                    rewrite_record_keys(rig.base.as_ref(), 1, H + 1).await.len(),
+                    1,
+                    "the first pass rewrites (1, H + 1)"
+                );
+            }
+            assert_eq!(
+                outcome.blocked_by_head,
+                BTreeSet::from([id.clone()]),
+                "blocked by HEAD after pass {}",
+                n + 1
+            );
+            assert_eq!(
+                outcome.waiting_for_newer_head,
+                BTreeSet::new(),
+                "waiting for a newer HEAD after pass {}",
+                n + 1
+            );
+            let (blocked, waiting, _) = waits(&safety);
+            assert_eq!(
+                (blocked, waiting),
+                (1, 0),
+                "(blocked, waiting) after pass {}",
+                n + 1
+            );
+            assert_eq!(dones(&rig).await, 0, ".done objects after pass {}", n + 1);
+        }
+
+        // The tick half, with no refold queue.
+        let rig = two_buckets().await;
+        let mut harness = TickHarness::new();
+        let mut figures = Vec::new();
+        for _ in 0..2 {
+            harness.safety.begin_scan_cycle();
+            harness
+                .tick(rig.base.as_ref(), &tenant(), now, SHARDS)
+                .await;
+            harness.safety.publish_scan_cycle();
+            let (blocked, waiting, _) = waits(&harness.safety);
+            figures.push((
+                harness
+                    .safety
+                    .erasure_requests_without_refold_route(Signal::Metrics),
+                (blocked, waiting),
+                dones(&rig).await,
+            ));
+        }
+        assert_eq!(
+            figures,
+            vec![(1, (1, 0), 0), (2, (1, 0), 0)],
+            "(no-route counter, (blocked, waiting), .done objects) after ticks 1 and 2"
+        );
+    }
+
     /// Two tenants with one request each held for a newer HEAD (HEAD absent),
     /// both passes in one cycle: waiting 2, first sights 2.
     ///
@@ -5225,11 +5327,15 @@ mod fold_race {
     /// after a complete pass once `(1, H)` and `(1, H + 2)` are deleted; 4
     /// after pass 4, whose pending-request listing fails once; after a fold
     /// the next pass writes the `.done`, and the pass after it, with nothing
-    /// pending, reads 0. Each figure equals the memo's state.
+    /// pending, reads 0. Each figure equals the memo's state. The request
+    /// gauges read blocked 0, waiting 1 after pass 3 (no HEAD yet), and
+    /// blocked 0, waiting 0 after pass 4.
     ///
     /// Rules out counting only what a pass gathered (3 after pass 2), a
-    /// gauge not cleared per cycle (12 after pass 2), and a gauge recorded
-    /// only while requests are listed pending (0 after pass 4).
+    /// gauge not cleared per cycle (12 after pass 2), a gauge recorded
+    /// only while requests are listed pending (0 after pass 4), and a
+    /// request gauge that keeps its last figure through a pass that lists
+    /// nothing (waiting 1 after pass 4).
     #[tokio::test]
     async fn erasure_first_sights_gauge_follows_the_state() {
         let (rig, done) = six_buckets().await;
@@ -5257,6 +5363,12 @@ mod fold_race {
         let outcome = counted(&erasure, &mut memo, now, &safety).await;
         figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
         assert_eq!(dones(&rig).await, 0, "the request is still held");
+        let (blocked, waiting, _) = waits(&safety);
+        assert_eq!(
+            (blocked, waiting),
+            (0, 1),
+            "(blocked, waiting) after pass 3"
+        );
         let pending_fault = failing_pending_listing(&rig);
         let outcome = counted(
             &rig.erasure_over(pending_fault.clone()),
@@ -5270,6 +5382,12 @@ mod fold_race {
             list_faults(&pending_fault),
             1,
             "the pending listing fault fired once"
+        );
+        let (blocked, waiting, _) = waits(&safety);
+        assert_eq!(
+            (blocked, waiting),
+            (0, 0),
+            "(blocked, waiting) after pass 4"
         );
         new_head(&rig, now, 1).await;
         counted(&erasure, &mut memo, now, &safety).await;
