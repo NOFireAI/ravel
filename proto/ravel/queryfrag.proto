@@ -101,13 +101,13 @@ message PartialAggregateRequest {
   // must never reduce over it directly.
   //
   // A caller MUST send BOTH or NEITHER; these two fields are one window, not two
-  // independent knobs. Both absent is the only shape any caller sends today
-  // (T1-T3, and this task adds no caller): the worker then reduces over every
-  // merged sample with no window restriction, byte-identical to the
-  // pre-amendment behavior. Both present: the worker filters to the range above
-  // before the count/min/max fold. Exactly one present is a caller bug -- a lone
-  // bound cannot define a window -- which the worker rejects with
-  // `Status.Code.INTERNAL`, never a silent one-sided filter.
+  // independent knobs. The engine's count pushdown sends both. Both absent:
+  // the worker reduces over every merged sample with no window restriction,
+  // byte-identical to the pre-amendment behavior. Both present: the worker
+  // filters to the range above before the count/min/max fold. Exactly one
+  // present is a caller bug -- a lone bound cannot define a window -- which
+  // the worker rejects with `Status.Code.INTERNAL`, never a silent one-sided
+  // filter.
   optional sint64 reduce_start_ns = 4;  // exclusive lower bound of the reduction window
   optional sint64 reduce_end_ns = 5;    // inclusive upper bound of the reduction window
 }

@@ -72,6 +72,20 @@ pub type FetchedTriple = (
     Vec<Vec<FetchedHistogramSeries>>,
 );
 
+/// The worker partials a fetch collected for an aggregation pushdown request
+/// (ADR-0103), and the sum of those slices' `samples_returned`: the merged
+/// sample count the local fold would have charged for the same matcher set.
+/// Both are zero-sized for a fetch that carried no pushdown request. The
+/// engine adds `partials.len()` and `samples` to its own fold totals before it
+/// checks `max_series` and `max_samples`.
+#[derive(Debug, Default)]
+pub struct PushedPartials {
+    /// One partial per series, as the workers returned them.
+    pub partials: Vec<codec::PartialAggregate>,
+    /// The summed `samples_returned` of the slices that answered the pushdown.
+    pub samples: u64,
+}
+
 /// One query's deadline as the distributed and federated fetches carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WallDeadline {
@@ -173,7 +187,7 @@ impl Distributed {
                 partial_aggregate,
             )
             .await?
-            .map(|(triple, partials, _carried)| (triple, partials)))
+            .map(|(triple, pushed, _carried)| (triple, pushed.partials)))
     }
 
     /// Partitions the snapshot, dispatches one request per slice, and folds the
@@ -183,14 +197,17 @@ impl Distributed {
     /// `partial_aggregate` (ADR-0103) is `Some` only for an eligible instant
     /// `count_over_time` query: the coordinator asks every slice for a
     /// per-series precomputed partial over the request's reduction window
-    /// instead of raw runs, and the returned `Vec<codec::PartialAggregate>` is
-    /// the collected result (empty when the field is `None`, today's every real
-    /// query). `None` is byte-identical to the pre-ADR-0103 behavior.
+    /// instead of raw runs, and the returned [`PushedPartials`] is the
+    /// collected result (empty when the field is `None`). `None` is
+    /// byte-identical to the pre-ADR-0103 behavior. As each slice lands, its
+    /// partials count against `max_series` and its `samples_returned`, summed
+    /// over the pushed slices, against `max_samples`.
     ///
     /// Returns:
-    /// - `Ok(Some((triple, partials, carried)))` when every slice succeeded:
+    /// - `Ok(Some((triple, pushed, carried)))` when every slice succeeded:
     ///   the coordinator merges `triple` exactly as the local path merges its
-    ///   own fetch, and `partials` carries any collected worker partials.
+    ///   own fetch, and `pushed` carries any collected worker partials and
+    ///   their summed sample count.
     ///   `carried` is true when any folded slice set
     ///   [`SliceResponse::carried_abandoned_spend`]: `accounting` then holds
     ///   more than one fetch of that slice's segments (issue #3789).
@@ -218,14 +235,14 @@ impl Distributed {
         config: &EngineConfig,
         deadline: WallDeadline,
         partial_aggregate: Option<pb::PartialAggregateRequest>,
-    ) -> Result<Option<(FetchedTriple, Vec<codec::PartialAggregate>, bool)>, QueryError> {
+    ) -> Result<Option<(FetchedTriple, PushedPartials, bool)>, QueryError> {
         let slices = partition_snapshot(snapshot, self.thresholds.max_parallel_slices);
         if slices.is_empty() {
             // Nothing to fetch: an empty snapshot merges to an empty result
             // identically whether local or distributed.
             return Ok(Some((
                 (Vec::new(), FetchStats::default(), Vec::new()),
-                Vec::new(),
+                PushedPartials::default(),
                 false,
             )));
         }
@@ -329,6 +346,7 @@ impl Distributed {
         // query must fail closed (below), never silently keep one of two values.
         let mut collected_partials: Vec<codec::PartialAggregate> = Vec::new();
         let mut partial_series: HashSet<SeriesId> = HashSet::new();
+        let mut pushed_samples: u64 = 0;
         // Running fold of the per-slice accounting snapshots (ADR-0071),
         // combined via the saturating merge so a worker near `u64::MAX` clamps
         // rather than wrapping past the bytes-scanned budget. This is the
@@ -410,7 +428,28 @@ impl Distributed {
                                 series_id: pa.series_id.to_hex(),
                             });
                         }
+                        // Each partial is one series the local fold would
+                        // have absorbed, so it counts against `max_series`.
+                        if partial_series.len() > config.max_series {
+                            return Err(QueryError::TooManySeries {
+                                count: config.max_series.saturating_add(1),
+                                max: config.max_series,
+                            });
+                        }
                         collected_partials.push(pa);
+                    }
+                    // A pushed slice's `samples_returned` is the merged sample
+                    // count the local fold would charge for its segments
+                    // (issue #4804), so the running sum counts against
+                    // `max_samples` as slices land.
+                    if partial_aggregate.is_some() {
+                        pushed_samples = pushed_samples.saturating_add(response.samples_returned);
+                        if pushed_samples > config.max_samples as u64 {
+                            return Err(QueryError::TooManySamples {
+                                count: config.max_samples.saturating_add(1),
+                                max: config.max_samples,
+                            });
+                        }
                     }
                     per_slice.push(response.scalar);
                     per_slice_hist.push(response.histogram);
@@ -521,7 +560,10 @@ impl Distributed {
 
         Ok(Some((
             (per_slice, stats, per_slice_hist),
-            collected_partials,
+            PushedPartials {
+                partials: collected_partials,
+                samples: pushed_samples,
+            },
             carried_abandoned_spend,
         )))
     }

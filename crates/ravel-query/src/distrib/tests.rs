@@ -3627,8 +3627,9 @@ fn worker_partial_aggregate_merges_before_reducing() {
         assert_eq!(m1.min.map(f64::to_bits), Some((-0.0f64).to_bits()));
         assert_eq!(m1.max.map(f64::to_bits), Some(0.0f64.to_bits()));
 
-        // The summary still reports this slice's real yield, so the coordinator's
-        // own sample-budget re-check works even though no sample crossed the wire.
+        // The summary reports the slice's merged sample count, which the
+        // coordinator sums against `max_samples` though no sample crossed the
+        // wire.
         assert_eq!(response.series_returned, local_merged.len() as u64);
         assert_eq!(response.samples_returned, merged_samples as u64);
     });
@@ -3874,9 +3875,10 @@ fn worker_partial_aggregate_reduction_window_is_load_bearing() {
             "max folds only in-window values (7.0 at 3*NS), never the \
              out-of-window 100.0 at 1*NS"
         );
-        // The summary's reduced-sample count also reflects the window, not the
-        // fetched total.
-        assert_eq!(response.samples_returned, 2);
+        // The summary's sample count is every merged sample of the series, the
+        // two outside the window included: what the local fold charges for it
+        // (issue #4804).
+        assert_eq!(response.samples_returned, 4);
     });
 }
 
@@ -4045,8 +4047,324 @@ fn worker_partial_aggregate_filters_staleness_before_counting() {
             Some(0),
             "a staleness marker must not inflate the pushed-down count"
         );
-        // The reduced-sample tally the summary reports also excludes the marker.
-        assert_eq!(response.samples_returned, 0);
+        // The summary's sample count still includes the marker: the local fold
+        // charges it as a merged sample (issue #4804).
+        assert_eq!(response.samples_returned, 1);
+    });
+}
+
+/// A [`SliceFetcher`] double that answers every pushed slice `Ok` with
+/// `partials_per_slice` partials of fresh series ids, `samples_per_slice` as its
+/// `samples_returned`, and `spend_bytes` of accounting: a worker that enforces
+/// no cap of its own.
+struct CapIgnoringWorker {
+    partials_per_slice: u8,
+    samples_per_slice: u64,
+    spend_bytes: u64,
+    next_series: std::sync::atomic::AtomicU8,
+}
+
+impl CapIgnoringWorker {
+    fn new(partials_per_slice: u8, samples_per_slice: u64, spend_bytes: u64) -> Self {
+        CapIgnoringWorker {
+            partials_per_slice,
+            samples_per_slice,
+            spend_bytes,
+            next_series: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SliceFetcher for CapIgnoringWorker {
+    async fn fetch(&self, _request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        let acct = QueryAccounting::new();
+        acct.add_s3_bytes(AccountedOp::Get, self.spend_bytes);
+        let partials = (0..self.partials_per_slice)
+            .map(|_| {
+                let id = self
+                    .next_series
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::distrib::codec::PartialAggregate {
+                    series_id: SeriesId([id; 16]),
+                    labels: labels(&format!("m{id}")),
+                    count: Some(1),
+                    min: None,
+                    max: None,
+                }
+            })
+            .collect();
+        Ok(SliceResponse {
+            scalar: Vec::new(),
+            histogram: Vec::new(),
+            partials,
+            accounting: acct.snapshot(),
+            stats: crate::fetcher::FetchStats::default(),
+            series_returned: u64::from(self.partials_per_slice),
+            samples_returned: self.samples_per_slice,
+            status: pb::status::Code::Ok,
+            status_message: String::new(),
+            carried_abandoned_spend: false,
+        })
+    }
+}
+
+/// Issue #4804: the coordinator counts a pushed fetch's partials against
+/// `max_series` and the summed `samples_returned` against `max_samples` as
+/// slices land, so a worker that enforces neither is still refused, typed,
+/// with every landed slice's spend folded. Two slices of two partials and 3
+/// samples each: 4 series and 6 samples in all.
+#[test]
+fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
+    const SPEND: u64 = 1_000;
+    let rt = Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for shard in 0..2u32 {
+            segments.push(
+                write_segment(
+                    &store,
+                    u64::from(shard),
+                    shard,
+                    100,
+                    &[SeriesDesc {
+                        metric: format!("m{shard}"),
+                        samples: vec![(NS, 1.0f64.to_bits())],
+                    }],
+                )
+                .await,
+            );
+        }
+        let snapshot = Snapshot {
+            segments,
+            segments_pruned: 0,
+            pending_erasure: Vec::new(),
+        };
+        let want = pb::PartialAggregateRequest {
+            want_count: true,
+            want_min: false,
+            want_max: false,
+            reduce_start_ns: Some(0),
+            reduce_end_ns: Some(2 * NS),
+        };
+        let run = |max_series: usize, max_samples: usize| {
+            let snapshot = &snapshot;
+            async move {
+                let distributed = Distributed::new(
+                    Arc::new(CapIgnoringWorker::new(2, 3, SPEND)),
+                    DistribThresholds {
+                        min_store_bytes: 0,
+                        min_segments: 0,
+                        max_parallel_slices: 2,
+                    },
+                );
+                let config = EngineConfig {
+                    max_series,
+                    max_samples,
+                    ..EngineConfig::default()
+                };
+                let accounting = QueryAccounting::new();
+                let got = distributed
+                    .fetch_reporting_carried_spend(
+                        TENANT,
+                        Signal::Metrics,
+                        snapshot,
+                        &[],
+                        &[],
+                        &accounting,
+                        &config,
+                        test_deadline(),
+                        Some(want),
+                    )
+                    .await;
+                (got, accounting.snapshot().total_s3_bytes())
+            }
+        };
+
+        // Series: the fourth partial is over a cap of 3, so both slices landed.
+        let (got, spent) = run(3, 100).await;
+        let err = got.err().expect("four partials over a series cap of 3");
+        assert!(
+            matches!(err, QueryError::TooManySeries { count: 4, max: 3 }),
+            "expected TooManySeries {{ count: 4, max: 3 }}, got {err:?}"
+        );
+        assert_eq!(spent, 2 * SPEND, "both slices' spend is folded");
+
+        // Samples: the running sum reaches 6 on the second slice, over a cap of 5.
+        let (got, spent) = run(100, 5).await;
+        let err = got.err().expect("six samples over a sample cap of 5");
+        assert!(
+            matches!(err, QueryError::TooManySamples { count: 6, max: 5 }),
+            "expected TooManySamples {{ count: 6, max: 5 }}, got {err:?}"
+        );
+        assert_eq!(spent, 2 * SPEND, "both slices' spend is folded");
+
+        // At the caps the fetch answers and carries the exact totals.
+        let (got, spent) = run(4, 6).await;
+        let (_triple, pushed, _carried) = got
+            .expect("at the caps the fetch answers")
+            .expect("no fallback");
+        assert_eq!(pushed.partials.len(), 4);
+        assert_eq!(pushed.samples, 6);
+        assert_eq!(spent, 2 * SPEND);
+    });
+}
+
+/// Issue #4804: a slice answering a pushdown enforces `max_series` and
+/// `max_samples` at the tighter of the wire value and the worker's own, a wire
+/// `0` meaning the worker's own, and refuses with `BudgetExceeded`, the typed
+/// error's text, and exactly the accounting of the fetch it made. The corpus is
+/// 3 series and 5 merged samples, one a staleness marker and one outside the
+/// reduction window, so the in-window count is 3.
+#[test]
+fn a_pushed_slice_refuses_over_min_of_wire_and_own_caps() {
+    const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
+    let rt = Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let store = Arc::new(MemoryStore::new());
+        let segments = vec![
+            write_segment(
+                &store,
+                0,
+                0,
+                100,
+                &[
+                    SeriesDesc {
+                        metric: "m0".to_string(),
+                        samples: vec![(2 * NS, STALE_NAN_BITS), (3 * NS, 1.0f64.to_bits())],
+                    },
+                    SeriesDesc {
+                        metric: "m1".to_string(),
+                        samples: vec![(NS, 2.0f64.to_bits()), (3 * NS, 3.0f64.to_bits())],
+                    },
+                    SeriesDesc {
+                        metric: "m2".to_string(),
+                        samples: vec![(3 * NS, 4.0f64.to_bits())],
+                    },
+                ],
+            )
+            .await,
+        ];
+        let serve = |own: (usize, usize), wire: (u64, u64)| {
+            let store = Arc::clone(&store);
+            let segments = segments.clone();
+            async move {
+                let metrics_store: Arc<dyn ObjectStoreBackend> = store;
+                let service = SeriesFetchService::new(
+                    SegmentFetcher::new(metrics_store),
+                    Arc::new(SnapshotSegmentResolver::new(segments.clone())),
+                )
+                .with_engine_config(EngineConfig {
+                    max_series: own.0,
+                    max_samples: own.1,
+                    ..EngineConfig::default()
+                });
+                let mut request = pushdown_request(
+                    &segments,
+                    Some(pb::PartialAggregateRequest {
+                        want_count: true,
+                        want_min: false,
+                        want_max: false,
+                        reduce_start_ns: Some(NS),
+                        reduce_end_ns: Some(3 * NS),
+                    }),
+                );
+                request.budgets = Some(pb::Budgets {
+                    max_series: wire.0,
+                    max_samples: wire.1,
+                    max_bytes_scanned: 0,
+                    max_segments: 0,
+                });
+                let response = SeriesFetch::fetch(&service, tonic::Request::new(request))
+                    .await
+                    .expect("worker serves the pushed request");
+                let frames: Vec<pb::FetchResponse> =
+                    futures::StreamExt::collect::<Vec<_>>(response.into_inner())
+                        .await
+                        .into_iter()
+                        .map(|f| f.expect("frame"))
+                        .collect();
+                let partials = frames
+                    .iter()
+                    .filter(|f| {
+                        matches!(
+                            f.frame,
+                            Some(pb::fetch_response::Frame::PartialAggregate(_))
+                        )
+                    })
+                    .count();
+                let Some(pb::FetchResponse {
+                    frame: Some(pb::fetch_response::Frame::Summary(summary)),
+                }) = frames.last().cloned()
+                else {
+                    panic!("the last frame is the terminal summary");
+                };
+                (summary, partials)
+            }
+        };
+        let code = |summary: &pb::Summary| {
+            pb::status::Code::try_from(summary.status.as_ref().expect("status").code)
+                .expect("known code")
+        };
+        let message =
+            |summary: &pb::Summary| summary.status.as_ref().expect("status").message.clone();
+
+        // At the caps the slice answers: 3 partials, 5 merged samples reported.
+        let (accepted, partials) = serve((3, 5), (3, 5)).await;
+        assert_eq!(code(&accepted), pb::status::Code::Ok);
+        assert_eq!(partials, 3);
+        assert_eq!(accepted.series_returned, 3);
+        assert_eq!(accepted.samples_returned, 5);
+        assert!(
+            accepted
+                .accounting
+                .as_ref()
+                .expect("accounting")
+                .s3_get_bytes
+                > 0,
+            "the fetch spent real bytes"
+        );
+
+        let series_refusal = QueryError::TooManySeries { count: 3, max: 2 }.to_string();
+        let samples_refusal = QueryError::TooManySamples { count: 5, max: 4 }.to_string();
+        for (leg, own, wire, expected) in [
+            (
+                "series, own below wire",
+                (2, 100),
+                (10, 100),
+                &series_refusal,
+            ),
+            (
+                "series, wire below own",
+                (10, 100),
+                (2, 100),
+                &series_refusal,
+            ),
+            ("series, wire 0", (2, 100), (0, 100), &series_refusal),
+            (
+                "samples, own below wire",
+                (10, 4),
+                (10, 100),
+                &samples_refusal,
+            ),
+            (
+                "samples, wire below own",
+                (10, 100),
+                (10, 4),
+                &samples_refusal,
+            ),
+            ("samples, wire 0", (10, 4), (10, 0), &samples_refusal),
+        ] {
+            let (summary, partials) = serve(own, wire).await;
+            assert_eq!(code(&summary), pb::status::Code::BudgetExceeded, "{leg}");
+            assert_eq!(&message(&summary), expected, "{leg}");
+            assert_eq!(partials, 0, "{leg}: a refused slice sends no partial");
+            assert_eq!(
+                summary.accounting, accepted.accounting,
+                "{leg}: the refusal carries exactly the fetch's accounting"
+            );
+        }
     });
 }
 

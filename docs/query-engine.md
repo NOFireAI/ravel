@@ -3172,9 +3172,10 @@ Each slice is dispatched to a worker over the internal `SeriesFetch` gRPC
 service. The worker executes the existing fetch path over only its listed
 segments (reconstructing each `SegmentRef` from the shipped durable identity,
 never trusting a wire key), applies the request's erasure predicates exactly
-as the local path would, pre-merges its slice, and streams series runs back
-(f64 values as raw bit patterns, so NaN payloads, -0.0, and the staleness
-marker survive) ending with one terminal summary frame. A slice contributes
+as the local path would, and streams the decoded series runs back unmerged,
+one frame per series and segment run (f64 values as raw bit patterns, so NaN
+payloads, -0.0, and the staleness marker survive), ending with one terminal
+summary frame. The coordinator merges the runs. A slice contributes
 to the merge only after its summary arrives; partial frames from a failed
 attempt are discarded whole, which is what makes re-dispatch safe with no
 dedup bookkeeping. Worker membership is a heartbeat key per process with
@@ -3254,10 +3255,29 @@ is left for the coordinator's cross-worker dedup belt to reconcile. `min`/`max`
 fold under `f64::total_cmp`, the ADR-0023 total order, never `PartialOrd`, but
 per the Amendment, no caller combines min/max yet: `total_cmp` disagrees with
 PromQL's own `min_over_time`/`max_over_time` (plain IEEE, NaN-overwrite) on NaN
-and `-0.0` windows, so only `count` pushdown is wired to a caller. The terminal
-summary reports the slice's real, POST-staleness-filter merged sample count,
-so the coordinator's sample-budget re-check works even though no sample crosses
-the wire. Pushdown is metrics-only: an aggregate request on a log or span
+and `-0.0` windows, so only `count` pushdown is wired to a caller.
+
+A pushed slice returns no samples, so the series and sample caps are enforced
+on its counts. The worker refuses with `BudgetExceeded` and the slice's spend
+when the distinct series it fetched exceed `max_series`, or the samples its
+merge produced exceed `max_samples`, each at the lower of the wire value and
+its own configured cap (a wire `0` means its own). The terminal summary's
+`samples_returned` is that merged count, staleness markers and samples outside
+the reduction window included: what the local fold charges for the same
+segments. As each slice lands, the coordinator counts its partials against
+`max_series` and the running sum of `samples_returned` against `max_samples`,
+and once the fetch completes it adds both to the scalar fold's own totals for
+the query's other selectors and checks the caps again. A query therefore
+refuses with the same typed error and cap on either route when no other
+selector reads a series of the pushed matcher set and no worker's own cap is
+below the query's (a lower worker cap refuses first, naming that cap); when
+another selector does read one, the pushed
+route counts that series and its samples twice and can refuse a query the
+local route answers, never the reverse. A worker built before this check
+reports only the in-window samples it counted and refuses nothing, so while
+one serves a pushed slice during a rolling upgrade the pushed route can answer
+a query over the sample cap that the local route refuses. Pushdown is
+metrics-only: an aggregate request on a log or span
 slice, or on a slice holding native-histogram series (which have no scalar
 count/min/max shape), is refused with `Unsupported` (with the real accounting
 already spent, never dropped) and falls back to raw fetch.

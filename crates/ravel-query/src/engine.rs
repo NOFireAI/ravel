@@ -2132,7 +2132,7 @@ impl QueryEngine {
                 Vec<HistogramSeriesData>,
                 Vec<ravel_memory::Reservation>,
                 FetchStats,
-                Option<Vec<crate::distrib::codec::PartialAggregate>>,
+                Option<crate::distrib::PushedPartials>,
                 bool,
             );
             // Two plans with equal `matchers` fetch byte-identical results
@@ -2253,13 +2253,12 @@ impl QueryEngine {
                             // the one eligible matcher set, `None` for every other
                             // plan. A worker that receives `Some(..)` returns ONLY
                             // the partial, no raw runs (`service.rs`'s
-                            // `run_slice_metrics` pushdown branch); this is safe to
-                            // set live now because the consumer
-                            // (`MergedSource::query_precomputed_count`, deliverable
-                            // 1) reads the partial back out and the
-                            // `PROTOCOL_VERSION` bump to 4 (deliverable 4) lands in
-                            // this same commit, so a version-3 worker degrades to a
-                            // silent local fallback instead of a corrupt answer.
+                            // `run_slice_metrics` pushdown branch).
+                            // `MergedSource::query_precomputed_count` reads the
+                            // partials back out, and a worker on another
+                            // `PROTOCOL_VERSION` answers `Unsupported`, which
+                            // degrades to a silent local fallback instead of a
+                            // corrupt answer.
                             let partial_req: Option<pb::PartialAggregateRequest> =
                                 pushdown_target.as_ref().and_then(|t| {
                                     (t.matchers == plan.matchers).then_some(
@@ -2344,7 +2343,7 @@ impl QueryEngine {
             let mut page_stats = FetchStats::default();
             // At most one plan (the eligible pushdown target) yields honored
             // partials; every other yields `None`. Collect the one that did.
-            let mut collected_pushdown: Option<Vec<crate::distrib::codec::PartialAggregate>> = None;
+            let mut collected_pushdown: Option<crate::distrib::PushedPartials> = None;
             // Whether `accounting` now holds spend the snapshot's estimate does
             // not cover: the label-value route's leaf GETs, a distributed fetch
             // that fell back to a local re-fetch or folded a retried slice, or
@@ -2451,6 +2450,24 @@ impl QueryEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             held.extend(scalar_fold.take_reservations());
             let mut series = scalar_fold.into_series(max_samples, &mut held)?;
+            // The pushed matcher set's series and samples never entered the
+            // fold, which the local route charges them to, so they are added to
+            // its totals here before the caps are checked again (issue #4804).
+            if let Some(pushed) = &collected_pushdown {
+                if series.len().saturating_add(pushed.partials.len()) > max_series {
+                    return Err(QueryError::TooManySeries {
+                        count: max_series.saturating_add(1),
+                        max: max_series,
+                    });
+                }
+                let folded = series.iter().map(|s| s.samples.len() as u64).sum::<u64>();
+                if folded.saturating_add(pushed.samples) > max_samples as u64 {
+                    return Err(QueryError::TooManySamples {
+                        count: max_samples.saturating_add(1),
+                        max: max_samples,
+                    });
+                }
+            }
             series.sort_by(|a, b| a.labels.iter().cmp(b.labels.iter()));
             let mut histogram_series: Vec<HistogramSeriesData> =
                 combined_histograms.into_values().collect();
@@ -2471,11 +2488,11 @@ impl QueryEngine {
             // `MergedSource::query_precomputed_count` reads this field, so the
             // T4b fast path in `eval_call` fires for an eligible query.
             let precomputed_count = match (&pushdown_target, collected_pushdown) {
-                (Some(target), Some(partials)) => Some(PrecomputedCount {
+                (Some(target), Some(pushed)) => Some(PrecomputedCount {
                     matchers: target.matchers.clone(),
                     start_ns: target.reduce_start_ns,
                     end_ns: target.reduce_end_ns,
-                    counts: sorted_pushdown_counts(partials),
+                    counts: sorted_pushdown_counts(pushed.partials),
                 }),
                 _ => None,
             };
@@ -3183,13 +3200,13 @@ impl QueryEngine {
         (
             FetchStats,
             // `Some` only when a pushdown request was both sent AND honored by
-            // the distributed workers (an empty inner `Vec` then means a
-            // legitimate zero-series answer, not a fallback). `None` whenever
+            // the distributed workers (empty partials then mean a legitimate
+            // zero-series answer, not a fallback). `None` whenever
             // the raw path ran -- no request, the cost gate declined to
             // distribute, or a worker forced a local fallback -- so the caller
             // never mistakes an eligible-but-fell-back query for a pushdown
             // result and must use the raw samples it also returned.
-            Option<Vec<crate::distrib::codec::PartialAggregate>>,
+            Option<crate::distrib::PushedPartials>,
             // True when a distributed fetch folded worker spend and then fell
             // back to the local path, which fetches the same segments again,
             // or when a slice that answered carried the spend of its retried
@@ -3218,7 +3235,7 @@ impl QueryEngine {
                 // of this ticket's scope. Charged to `scan` rather than left
                 // unaccounted (issue #796 finding, same treatment as
                 // federation above).
-                if let Some((triple, partials, carried_abandoned_spend)) = distributed
+                if let Some((triple, pushed, carried_abandoned_spend)) = distributed
                     .fetch_reporting_carried_spend(
                         tenant_hash,
                         Signal::Metrics,
@@ -3266,11 +3283,11 @@ impl QueryEngine {
                         histograms.absorb(runs)?;
                     }
                     // Distinguish "pushdown honored" (workers ran the partial
-                    // request; `scalar` is empty and `partials` is the answer,
+                    // request; `scalar` is empty and `pushed` is the answer,
                     // possibly zero series) from "no pushdown asked" (raw runs
-                    // in `scalar`, `partials` empty): only the former yields a
+                    // in `scalar`, `pushed` empty): only the former yields a
                     // pushdown result the caller may stash.
-                    let pushdown = want_pushdown.then_some(partials);
+                    let pushdown = want_pushdown.then_some(pushed);
                     return Ok((stats, pushdown, carried_abandoned_spend));
                 }
                 // `None`: a worker asked for local fallback (version skew, a
@@ -10168,6 +10185,178 @@ mod prefetch_tests {
         let got_b = vector(value_b);
         assert!(!got_b.is_empty(), "the local engine answers a point");
         assert_eq!(got_a, got_b, "distributed and local answers agree");
+    }
+
+    /// Issue #4804: the count pushdown refuses at the same series and sample
+    /// caps as the local fold. Metric `a` has 3 series and 7 merged slots: one
+    /// staleness marker inside the 5m window and two samples older than it, so
+    /// only 4 slots are counted, while the local fold charges all 7. Metric `b`
+    /// has 2 series of one sample each.
+    #[tokio::test]
+    async fn pushed_and_local_refuse_at_the_same_series_and_sample_caps() {
+        const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
+        const N: usize = 3;
+        const M: usize = 7;
+        const K: usize = 2;
+        const MB: usize = 2;
+        const COUNT: &str = "count_over_time(a[5m])";
+        const JOINED: &str = "count_over_time(a[5m]) + on() group_left() count(b)";
+        let sample = |minutes_before: i64, value: f64| Sample {
+            ts_ns: BASE_NS - minutes_before * NS_PER_MIN,
+            value,
+        };
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        let hour = u32::try_from(BASE_NS / (3_600 * NS_PER_SEC)).expect("hour bucket");
+        publish_metric_segment_multi(
+            &store,
+            tenant_hash,
+            1,
+            "a",
+            vec![
+                (
+                    "s1",
+                    vec![
+                        sample(3, f64::from_bits(STALE_NAN_BITS)),
+                        sample(2, 1.0),
+                        sample(1, 2.0),
+                    ],
+                ),
+                ("s2", vec![sample(10, 3.0), sample(1, 4.0)]),
+                ("s3", vec![sample(20, 5.0), sample(1, 6.0)]),
+            ],
+            hour,
+            BASE_NS,
+        )
+        .await;
+        publish_metric_segment_multi(
+            &store,
+            tenant_hash,
+            2,
+            "b",
+            vec![("b1", vec![sample(1, 1.0)]), ("b2", vec![sample(1, 1.0)])],
+            hour,
+            BASE_NS,
+        )
+        .await;
+        let segments = resolve_metric_segments(Arc::clone(&store), tenant_hash, BASE_NS).await;
+        assert_eq!(segments.len(), 2, "both published segments resolve");
+        let (worker, handle) = spawn_metric_worker(Arc::clone(&store), segments).await;
+        let worker = Arc::new(worker);
+
+        let config = |max_series: usize, max_samples: usize| EngineConfig {
+            max_series,
+            max_samples,
+            ..EngineConfig::default()
+        };
+        let pushed = |config: EngineConfig| {
+            engine_with_config(Arc::clone(&store), config).with_distributed(Arc::new(
+                crate::distrib::Distributed::new(
+                    Arc::clone(&worker) as Arc<dyn crate::distrib::client::SliceFetcher>,
+                    zero_thresholds(),
+                ),
+            ))
+        };
+        let local = |config: EngineConfig| engine_with_config(Arc::clone(&store), config);
+        type Answer = Result<Vec<(LabelSet, i64, u64)>, (&'static str, usize, usize)>;
+        async fn run(eng: QueryEngine, tenant_hash: TenantHash, query: &str) -> Answer {
+            match eng
+                .instant_with_stats(
+                    tenant_hash,
+                    query,
+                    BASE_MS,
+                    &[],
+                    BASE_NS,
+                    Duration::from_secs(60),
+                )
+                .await
+            {
+                Ok((Value::Vector(v), _stats)) => Ok(v
+                    .into_iter()
+                    .map(|s| (s.labels, s.ts_ns, s.value.to_bits()))
+                    .collect()),
+                Ok((other, _stats)) => panic!("expected an instant vector, got {other:?}"),
+                Err(QueryError::TooManySeries { count, max }) => Err(("series", count, max)),
+                Err(QueryError::TooManySamples { count, max }) => Err(("samples", count, max)),
+                Err(other) => panic!("expected a series or sample cap refusal, got {other:?}"),
+            }
+        }
+
+        // The pushed engine really takes the pushdown for both queries at the
+        // caps that answer: the count table is set and `a` has no raw series.
+        for (query, max_series, max_samples) in [(COUNT, N, M), (JOINED, N + K, M + MB)] {
+            let plans = plan_selectors(query, BASE_MS, BASE_MS).expect("plans");
+            let (source, _stats) = pushed(config(max_series, max_samples))
+                .prefetch(
+                    tenant_hash,
+                    &plans,
+                    &EvalWindow::Instant { t_ns: BASE_NS },
+                    &[],
+                    BASE_NS,
+                    far_deadline(),
+                )
+                .await
+                .expect("prefetch succeeds");
+            assert!(source.precomputed_count.is_some(), "{query}: pushed");
+            assert!(
+                source
+                    .series
+                    .iter()
+                    .all(|s| !name_matcher("a").is_match(&s.labels)),
+                "{query}: no raw series of a"
+            );
+        }
+
+        let legs: [(&str, &str, usize, usize, Option<(&str, usize)>); 6] = [
+            ("(i)", COUNT, N - 1, M, Some(("series", N - 1))),
+            ("(ii)", COUNT, N, M - 1, Some(("samples", M - 1))),
+            ("(iii)", COUNT, N, M, None),
+            (
+                "(iv) series",
+                JOINED,
+                N + K - 1,
+                M + MB,
+                Some(("series", N + K - 1)),
+            ),
+            (
+                "(iv) samples",
+                JOINED,
+                N + K,
+                M + MB - 1,
+                Some(("samples", M + MB - 1)),
+            ),
+            ("(iv) answers", JOINED, N + K, M + MB, None),
+        ];
+        // Every leg runs before the verdict, so a failure names each leg whose
+        // pushed answer differs from the local one.
+        let mut mismatches = Vec::new();
+        for (leg, query, max_series, max_samples, refusal) in legs {
+            let got_pushed = run(pushed(config(max_series, max_samples)), tenant_hash, query).await;
+            let got_local = run(local(config(max_series, max_samples)), tenant_hash, query).await;
+            match refusal {
+                Some((kind, max)) => {
+                    let Err((local_kind, _, local_max)) = got_local else {
+                        panic!("{leg}: the local route refuses, got {got_local:?}");
+                    };
+                    assert_eq!((local_kind, local_max), (kind, max), "{leg}: local refusal");
+                }
+                None => {
+                    let Ok(answer) = &got_local else {
+                        panic!("{leg}: the local route answers, got {got_local:?}");
+                    };
+                    assert!(!answer.is_empty(), "{leg}: the local route answers a point");
+                }
+            }
+            if got_pushed != got_local {
+                mismatches.push(format!("{leg}: pushed {got_pushed:?}, local {got_local:?}"));
+            }
+        }
+        handle.abort();
+        assert!(
+            mismatches.is_empty(),
+            "the pushed route must answer or refuse exactly as the local one:\n{}",
+            mismatches.join("\n")
+        );
     }
 
     /// ADR-0103 (epic #64) regression: a worker's `count: Some(0)` for a

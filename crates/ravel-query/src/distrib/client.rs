@@ -472,10 +472,9 @@ impl SliceFetcher for RemoteSliceFetcher {
 /// unknown status code.
 ///
 /// `PartialAggregate` frames (ADR-0103 decision 2) decode into
-/// [`SliceResponse::partials`]. This is the decode side only: no caller acts on
-/// them yet, so a slice that returns partials contributes nothing to a query
-/// result today. The coordinator-side combine and the planner integration that
-/// make a pushdown-computed answer reachable from a real query are the next task.
+/// [`SliceResponse::partials`]. The coordinator's distributed fetch collects
+/// them, counting each against `max_series`, and the engine serves the
+/// collected counts to the PromQL `count_over_time` fast path.
 pub fn decode_slice_frames(frames: Vec<pb::FetchResponse>) -> Result<SliceResponse, DistribError> {
     let mut scalar = Vec::new();
     let mut histogram = Vec::new();
