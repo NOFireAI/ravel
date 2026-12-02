@@ -3270,13 +3270,11 @@ the reduction window included: what the local fold charges for the same
 segments. As each slice lands, the coordinator counts its partials against
 `max_series` and the running sum of `samples_returned` against `max_samples`,
 and once the fetch completes it adds both to the scalar fold's own totals for
-the query's other selectors and checks the caps again. A query therefore
-refuses with the same typed error and cap on either route when no other
-selector reads a series of the pushed matcher set and no worker's own cap is
-below the query's (a lower worker cap refuses first, naming that cap); when
-another selector does read one, the pushed
-route counts that series and its samples twice and can refuse a query the
-local route answers, never the reverse. A worker built before this check
+the query's other selectors and checks the caps again. Because the pushdown is
+taken only when no other selector can read a series of the pushed matcher set
+(the eligibility rule below), a query refuses with the same typed error and cap
+on either route, unless a worker's own cap is below the query's: that worker
+then refuses first, naming its own cap. A worker built before this check
 reports only the in-window samples it counted and refuses nothing, so while
 one serves a pushed slice during a rolling upgrade the pushed route can answer
 a query over the sample cap that the local route refuses. Pushdown is
@@ -3292,8 +3290,10 @@ wire for the one eligible plan; `MergedSource` overrides
 to the PromQL fast path, and `PROTOCOL_VERSION` 4 and later carry the wire opt-in.
 The one eligible plan is a `count_over_time` over a literal matrix selector,
 not under a subquery, in an instant query that holds exactly one such call and
-reads that matcher set from no other selector (`count_over_time_pushdown_target`
-in `engine.rs`). Under a subquery the call is evaluated once per subquery step,
+reads that matcher set from no other selector, and whose every other selector
+names a different metric by an equality `__name__` matcher, so that no other
+selector can read a series of it (`count_over_time_pushdown_target` in
+`engine.rs`). Under a subquery the call is evaluated once per subquery step,
 each with its own window, which one pushed count for the instant's window
 cannot answer, so the planner tags no `count_over_time` nested in a
 subquery. A raw read of a matcher set whose fetch the pushdown answered fails
