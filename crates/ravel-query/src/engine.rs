@@ -10131,6 +10131,167 @@ mod prefetch_tests {
         );
     }
 
+    /// A worker that honors a partial-aggregate request with an empty answer
+    /// and answers every raw request `Unsupported`.
+    struct PushdownOnly;
+
+    #[async_trait::async_trait]
+    impl crate::distrib::client::SliceFetcher for PushdownOnly {
+        async fn fetch(
+            &self,
+            request: ravel_proto::queryfrag::v1::FetchRequest,
+        ) -> Result<crate::distrib::client::SliceResponse, crate::distrib::client::DistribError>
+        {
+            let status = if request.partial_aggregate.is_some() {
+                ravel_proto::queryfrag::v1::status::Code::Ok
+            } else {
+                ravel_proto::queryfrag::v1::status::Code::Unsupported
+            };
+            Ok(crate::distrib::client::SliceResponse {
+                scalar: Vec::new(),
+                histogram: Vec::new(),
+                partials: Vec::new(),
+                accounting: ravel_types::accounting::QueryAccountingSnapshot::default(),
+                stats: crate::fetcher::FetchStats::default(),
+                series_returned: 0,
+                samples_returned: 0,
+                status,
+                status_message: String::new(),
+                carried_abandoned_spend: false,
+            })
+        }
+    }
+
+    /// The route an instant `query` at `BASE_MS` reports on the timings
+    /// handed to `engine` with `with_timings`.
+    async fn route_of(engine: &QueryEngine, tenant_hash: TenantHash, query: &str) -> QueryRoute {
+        let timings = QueryTimings::start(
+            Arc::new(InstantClock::new()),
+            Arc::new(ravel_memory::MemoryBudget::unlimited()),
+        );
+        engine
+            .with_timings(&timings)
+            .instant_with_stats(
+                tenant_hash,
+                query,
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("instant");
+        timings.seal().route
+    }
+
+    /// Issue #4818: the route the metrics fetch took, read from the request's
+    /// timings. No distributed context is `Local`; zero thresholds and a raw
+    /// selector are `Fanout`; an eligible instant `count_over_time` is
+    /// `Pushdown`; a worker answering `Unsupported` is `Fallback`. A request
+    /// whose one matcher set was pushed down and whose other fell back reports
+    /// `Fallback`, which outranks `Pushdown`.
+    #[tokio::test]
+    async fn route_names_local_fanout_pushdown_and_fallback() {
+        let base_hour = u32::try_from(BASE_NS / (3_600 * NS_PER_SEC)).expect("hour bucket");
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        publish_metric_segment(
+            &store,
+            tenant_hash,
+            1,
+            "m",
+            vec![
+                Sample {
+                    ts_ns: BASE_NS - NS_PER_MIN,
+                    value: 1.0,
+                },
+                Sample {
+                    ts_ns: BASE_NS - 2 * NS_PER_MIN,
+                    value: 2.0,
+                },
+            ],
+            base_hour,
+            BASE_NS,
+        )
+        .await;
+
+        let local = engine(Arc::clone(&store));
+        assert_eq!(route_of(&local, tenant_hash, "m").await, QueryRoute::Local);
+
+        let segments = resolve_metric_segments(Arc::clone(&store), tenant_hash, BASE_NS).await;
+        let (worker, handle) = spawn_metric_worker(Arc::clone(&store), segments).await;
+        let distributed = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(Arc::new(worker), zero_thresholds()),
+        ));
+        assert_eq!(
+            route_of(&distributed, tenant_hash, "m").await,
+            QueryRoute::Fanout
+        );
+        assert_eq!(
+            route_of(&distributed, tenant_hash, "count_over_time(m[5m])").await,
+            QueryRoute::Pushdown
+        );
+        handle.abort();
+
+        let unsupported = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(
+                Arc::new(FixedStatus(
+                    ravel_proto::queryfrag::v1::status::Code::Unsupported,
+                )),
+                zero_thresholds(),
+            ),
+        ));
+        assert_eq!(
+            route_of(&unsupported, tenant_hash, "m").await,
+            QueryRoute::Fallback(FallbackReason::Unsupported)
+        );
+
+        let mixed = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(Arc::new(PushdownOnly), zero_thresholds()),
+        ));
+        assert_eq!(
+            route_of(&mixed, tenant_hash, "count_over_time(m[5m]) + n").await,
+            QueryRoute::Fallback(FallbackReason::Unsupported)
+        );
+    }
+
+    /// Issue #4818: a request's timings survive the budget scoping every HTTP
+    /// request goes through, so the scoped engine records resolve, fetch and
+    /// evaluate on the handle the caller passed to `with_timings`.
+    #[tokio::test]
+    async fn scoped_engine_keeps_the_request_timings() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        publish_metric(
+            &store,
+            tenant_hash,
+            1,
+            "metric_a",
+            BASE_NS - NS_PER_MIN,
+            1.0,
+        )
+        .await;
+        let clock = Arc::new(crate::timings::TestClock::default());
+        let eng = engine(Arc::clone(&store));
+        let timings = QueryTimings::start(clock, eng.memory_budget());
+        eng.with_timings(&timings)
+            .instant_with_budgets(
+                tenant_hash,
+                "metric_a",
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(30),
+                Some(&RequestBudgets::default()),
+            )
+            .await
+            .expect("instant");
+        let sealed = timings.seal();
+        for stage in [QueryStage::Resolve, QueryStage::Fetch, QueryStage::Evaluate] {
+            assert!(sealed.stage_ns(stage) > 0, "{stage:?}: {sealed:?}");
+        }
+    }
+
     /// ADR-0103 (epic #64) differential: the pushed-down result is identical to
     /// the non-pushdown result for the same samples. The eligible arm (single
     /// stable generation) takes the pushdown path; the ineligible arm (segments
