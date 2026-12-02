@@ -7483,7 +7483,7 @@ mod tests {
         let acme_unnamed = seed(&store, &acme, 5).await;
         let globex_unnamed = seed(&store, &globex, 2).await;
         let scope = |tenant: &TenantHash| format!("t/{}/catalog/", tenant.to_hex());
-        for (id, tenant) in [(0x4747_a, &acme), (0x4747_b, &globex)] {
+        for (id, tenant) in [(0x4747_000a, &acme), (0x4747_000b, &globex)] {
             write_hold_set(
                 &*store,
                 tenant,
@@ -7602,9 +7602,15 @@ mod tests {
         assert_eq!(gauge(&safety), (2, 0, 0), "C4");
 
         // C5: acme's hold clears; its five objects go.
-        write_hold_clear(&*store, &acme, Uuid::from_u128(0x4747_c), 2, &scope(&acme))
-            .await
-            .expect("clear acme's hold");
+        write_hold_clear(
+            &*store,
+            &acme,
+            Uuid::from_u128(0x4747_000c),
+            2,
+            &scope(&acme),
+        )
+        .await
+        .expect("clear acme's hold");
         let deleted_before = deleted(&safety);
         cycle(&*store).await;
         assert_eq!(gauge(&safety), (2, 0, 0), "C5");
@@ -7620,7 +7626,7 @@ mod tests {
         write_hold_clear(
             &*store,
             &globex,
-            Uuid::from_u128(0x4747_d),
+            Uuid::from_u128(0x4747_000d),
             2,
             &scope(&globex),
         )
