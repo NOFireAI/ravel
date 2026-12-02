@@ -767,7 +767,9 @@ fi
 
 EXIT_USAGE=64
 EXIT_REFUSED=65
+EXIT_STARTUP_RECORDS=67
 EXIT_STEP=70
+EXIT_NOT_CHECKED=71
 EXIT_MEMORY=75
 
 say() {
@@ -3065,6 +3067,11 @@ EXPANSIONS = {
 FRAGMENT_DIR = "/etc/ravel/fragment"
 QUERY_RUST_LOG = "info,ravel_query=debug,ravel_catalog=debug"
 COLLECTOR_ENDPOINT = "http://otel-collector:4317"
+LIST_PAGE_KEYS = 1000
+WORKERS_PREFIX = "sys/query/workers/"
+# A query server creates these at start-up when they are absent (tenancy.rs,
+# gc_config.rs through startup_retry.rs).
+STARTUP_RECORDS = ("sys/tenancy", "sys/gc")
 
 
 class Bad(Exception):
@@ -3503,15 +3510,39 @@ def replace_value(cmd, flag, old, new):
     cmd[at[0] + 1] = new
 
 
+def extra_pairs(words):
+    # Checked by run.sh's rk_allow_extra_flags: `flag value` or `flag=value`.
+    out, ws, i = [], words.split(), 0
+    while i < len(ws):
+        if "=" in ws[i]:
+            out.append(tuple(ws[i].split("=", 1)))
+            i += 1
+        else:
+            out.append((ws[i], ws[i + 1]))
+            i += 2
+    return out
+
+
+def set_flag(cmd, flag, value):
+    # Replaced where the command carries the flag, so the server never sees
+    # it twice; appended otherwise.
+    at = [i for i, v in enumerate(cmd) if v == flag]
+    if len(at) > 1 or (at and at[0] + 1 >= len(cmd)):
+        raise Bad(3, f"ravel.yml's ravel-server command carries {flag} more than once or with no value")
+    if at:
+        cmd[at[0] + 1] = value
+    else:
+        cmd += [flag, value]
+
+
 def overlay(args):
-    out_path, ravel_yml, plan_path, label, tls_dir, here, bucket, region, collector, image_b = args
+    (out_path, ravel_yml, plan_path, label, tls_dir, here, bucket, region, collector, image_a, image_b,
+     extra, extra_b) = args
     lst = find_list(load(plan_path), label)
     with open(ravel_yml) as f:
         text = f.read()
     base = server_command(text)
     replace_value(base, "--mode", "all", "query")
-    if lst["server_deadline_s"] is not None:
-        replace_value(base, "--gc-max-query-duration", None, f"{lst['server_deadline_s']}s")
     _, _, block = service_block(text, "ravel-server")
     body = "\n".join(l for l in block if not l.strip().startswith("#"))
     def one(pattern, what):
@@ -3527,16 +3558,20 @@ def overlay(args):
     volumes = [os.path.join(here, volume[2:])]
     env = {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": bucket, "RAVEL_S3_REGION": region}
     use_collector = collector == "1" and lst["collector"]
-    if use_collector:
-        env["RUST_LOG"] = QUERY_RUST_LOG
     fanout = lst["shape"] == "fanout"
     if fanout:
         volumes.append(f"{tls_dir}:{FRAGMENT_DIR}:ro")
     services = {}
     for name in lst["services"]:
         cmd = list(base)
+        # The caller's flags first, so the list's deadline and the collector
+        # endpoint win over them.
+        for flag, value in extra_pairs(extra_b if name == "ravel-server-b" else extra):
+            set_flag(cmd, flag, value)
+        if lst["server_deadline_s"] is not None:
+            set_flag(cmd, "--gc-max-query-duration", f"{lst['server_deadline_s']}s")
         if name == "ravel-server" and use_collector:
-            cmd += ["--otlp-trace-endpoint", COLLECTOR_ENDPOINT]
+            set_flag(cmd, "--otlp-trace-endpoint", COLLECTOR_ENDPOINT)
         if fanout:
             cmd += ["--distributed-query",
                     "--fragment-key-file", f"{FRAGMENT_DIR}/fragment.keys",
@@ -3547,10 +3582,13 @@ def overlay(args):
                     "--fragment-tls-key", f"{FRAGMENT_DIR}/fragment.key",
                     "--fragment-tls-ca", f"{FRAGMENT_DIR}/ca.crt"]
         svc = {"command": cmd, "environment": dict(env), "volumes": list(volumes)}
+        if name == "ravel-server" and use_collector:
+            # Only the server whose spans are exported logs at debug.
+            svc["environment"]["RUST_LOG"] = QUERY_RUST_LOG
         if name != "ravel-server":
-            extra = "RAVEL_SERVER_B_EXTRA_FLAGS" if name == "ravel-server-b" else "RAVEL_SERVER_EXTRA_FLAGS"
-            svc.update({"image": image_b if name == "ravel-server-b" else "${RAVEL_IMAGE}",
-                        "entrypoint": f"/usr/local/bin/ravel-server ${{{extra}:-}}",
+            on_b = lst.get("image_b", "b") == "b"
+            svc.update({"image": (image_b if on_b else image_a) if name == "ravel-server-b" else "${RAVEL_IMAGE}",
+                        "entrypoint": "/usr/local/bin/ravel-server",
                         "ulimits": {"nofile": {"soft": soft, "hard": hard}},
                         "deploy": {"resources": {"limits": {"cpus": cpus, "memory": memory}}}})
             if name == "ravel-server-b":
@@ -3678,44 +3716,63 @@ def probe_check(args):
 
 
 def listing(args):
-    raw_path, prefix, out_path = args
-    with open(raw_path) as f:
-        text = f.read()
-    doc = json.loads(text) if text.strip() else {}
+    # The whole bucket, as one document the AWS CLI assembled from every page.
+    raw_path, out_path = args
+    try:
+        with open(raw_path) as f:
+            text = f.read()
+        doc = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError) as e:
+        print(f"the listing does not parse ({type(e).__name__})")
+        sys.exit(3)
     if not isinstance(doc, dict):
         print("the listing is not a JSON object")
         sys.exit(3)
     if any(doc.get(k) for k in ("NextToken", "NextContinuationToken", "IsTruncated")):
-        print(f"the listing of {prefix} carries a continuation token: a page was not fetched")
+        print("the listing carries a continuation token: a page was not fetched")
         sys.exit(4)
-    objects = sorted(({"key": o["Key"], "size": o.get("Size"), "etag": o.get("ETag")}
-                      for o in doc.get("Contents") or []), key=lambda o: o["key"])
-    stray = [o["key"] for o in objects if not o["key"].startswith(prefix)]
-    if stray:
-        print(f"the listing of {prefix} holds keys outside it: {stray[:3]}")
+    contents = doc.get("Contents") or []
+    if not isinstance(contents, list) or not all(
+            isinstance(o, dict) and isinstance(o.get("Key"), str) and is_int(o.get("Size"))
+            and isinstance(o.get("ETag"), str) for o in contents):
+        print("the listing holds an entry without a Key, Size and ETag")
         sys.exit(3)
-    summary = {"prefix": prefix, "count": len(objects), "bytes": sum(o["size"] or 0 for o in objects)}
+    objects = sorted(({"key": o["Key"], "size": o["Size"], "etag": o["ETag"]} for o in contents),
+                     key=lambda o: o["key"])
+    keys = {o["key"] for o in objects}
+    if len(keys) != len(objects):
+        print("the listing names a key twice")
+        sys.exit(3)
+    summary = {"scope": "whole bucket", "keys": len(objects), "bytes": sum(o["size"] for o in objects),
+               "pages": max(1, -(-len(objects) // LIST_PAGE_KEYS)),
+               "page_basis": f"--page-size {LIST_PAGE_KEYS}: the CLI asks for {LIST_PAGE_KEYS} keys a page, "
+                             "so the pages are the keys over that, rounded up, and at least one",
+               "t_keys": sum(1 for k in keys if k.startswith("t/")),
+               "startup_records": {k: k in keys for k in STARTUP_RECORDS}}
     dump(out_path, dict(summary, objects=objects))
     print(json.dumps(summary))
 
 
 def compare(args):
-    # The optional third argument is a prefix left out on both sides.
-    before_path, after_path = args[:2]
-    skip = args[2] if len(args) > 2 else None
-    before = {o["key"]: o for o in load(before_path)["objects"] if not (skip and o["key"].startswith(skip))}
-    after = {o["key"]: o for o in load(after_path)["objects"] if not (skip and o["key"].startswith(skip))}
+    # Keys added under sys/query/workers/ are the one tolerated difference.
+    before_path, after_path, exceptions_path = args
+    before = {o["key"]: o for o in load(before_path)["objects"]}
+    after = {o["key"]: o for o in load(after_path)["objects"]}
     added = sorted(set(after) - set(before))
+    tolerated = [k for k in added if k.startswith(WORKERS_PREFIX)]
+    added = [k for k in added if not k.startswith(WORKERS_PREFIX)]
     removed = sorted(set(before) - set(after))
     changed = sorted(k for k in set(before) & set(after)
                      if (before[k]["size"], before[k]["etag"]) != (after[k]["size"], after[k]["etag"]))
+    dump(exceptions_path, {"added_keys": tolerated, "count": len(tolerated)})
     if added or removed or changed:
         first = [f"added {k}" for k in added[:3]] + [f"removed {k}" for k in removed[:3]] + \
                 [f"changed {k}" for k in changed[:3]]
-        print(f"readonly: {len(added)} added, {len(removed)} removed, {len(changed)} changed under "
-              f"{load(before_path)['prefix']}; first keys: {', '.join(first)}")
+        print(f"readonly: {len(added)} added, {len(removed)} removed, {len(changed)} changed in the bucket "
+              f"(keys added under {WORKERS_PREFIX} left out); first keys: {', '.join(first)}")
         sys.exit(3)
-    print(json.dumps({"objects": len(before), "added": 0, "removed": 0, "changed": 0}))
+    print(json.dumps({"keys_before": len(before), "keys_after": len(after), "added": 0, "removed": 0,
+                      "changed": 0, "tolerated_added": len(tolerated)}))
 
 
 def inspect(args):
@@ -3857,6 +3914,32 @@ caller_b_extra_flags="${RAVEL_SERVER_B_EXTRA_FLAGS:-}"
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
+# rk_allow_extra_flags VAR VALUE: --readback-kept lets a query process take
+# --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, each with
+# one value as `flag value` or `flag=value`, and refuses every other word.
+rk_allow_extra_flags() {
+  local var="$1" words=() i=0 w v
+  read -r -a words <<<"$2"
+  while [ "$i" -lt "${#words[@]}" ]; do
+    w="${words[$i]}"
+    case "$w" in
+      --otlp-trace-endpoint=* | --gc-max-query-duration=*)
+        v="${w#*=}"
+        i=$((i + 1))
+        ;;
+      --otlp-trace-endpoint | --gc-max-query-duration)
+        v="${words[$((i + 1))]:-}"
+        i=$((i + 2))
+        ;;
+      *) refuse "--readback-kept with ${w} in ${var}: a query process there takes only --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, so nothing else can make it write to, or point it away from, the kept bucket" ;;
+    esac
+    case "$v" in
+      "" | -*) refuse "--readback-kept with ${w%%=*} in ${var} and no value: it takes exactly one" ;;
+      *[\"\'\\\$]*) refuse "--readback-kept with ${w%%=*} ${v} in ${var}: a quote, backslash or dollar sign would let compose split or substitute the value" ;;
+    esac
+  done
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep)
@@ -3954,15 +4037,8 @@ else
   [ -z "$objects_band" ] || refuse "--readback-kept with --ravel-objects-band: ${rk_why}"
   [ -z "$anchor_ms" ] && [ -z "$profile" ] ||
     refuse "--readback-kept with --anchor-ms or --profile: both come from --readback-source's stamps.json, so the statements replay the windows the kept run wrote"
-  for word in $caller_extra_flags $caller_b_extra_flags; do
-    case "$word" in
-      --mode | --mode=* | --fold* | --no-fold* | --background-migrate* | --maintain* | --audit* | \
-        --retention* | --scrub* | --agents* | --alert* | --write-below-format-floor* | --compact* | \
-        --eras* | --distributed-query* | --store | --store=* | --s3-* | --max-concurrent-queries*)
-        refuse "--readback-kept with ${word} in RAVEL_SERVER_EXTRA_FLAGS or RAVEL_SERVER_B_EXTRA_FLAGS: a query process may not write to, or be pointed away from, the kept bucket"
-        ;;
-    esac
-  done
+  rk_allow_extra_flags RAVEL_SERVER_EXTRA_FLAGS "$caller_extra_flags"
+  rk_allow_extra_flags RAVEL_SERVER_B_EXTRA_FLAGS "$caller_b_extra_flags"
   [ -n "$real_s3_prefix" ] && [ -n "$real_s3_region" ] ||
     usage_error "--readback-kept reads a kept real-S3 bucket and needs --real-s3-bucket-prefix and --real-s3-region"
   [ -n "$readback_source" ] || usage_error "--readback-kept needs --readback-source DIR, the kept run's output"
@@ -4325,8 +4401,10 @@ export S3S_FS_BIN="/nonexistent/s3s-fs-not-fetched"
 # replace it with STAGE1_UNROUTED_FLAGS, then STAGE1_ROUTED_FLAGS.
 export RAVEL_SERVER_EXTRA_FLAGS=""
 if [ "$readback_kept" -eq 1 ]; then
-  # Checked above for writer flags; the query processes take them as given.
-  export RAVEL_SERVER_EXTRA_FLAGS="$caller_extra_flags" RAVEL_SERVER_B_EXTRA_FLAGS="$caller_b_extra_flags"
+  # The overlay writes the caller's allowed flags into each query process's
+  # command, replacing the value where ravel.yml already carries the flag, so
+  # the entrypoint appends nothing.
+  export RAVEL_SERVER_B_EXTRA_FLAGS=""
   if [ "$collector" -eq 1 ]; then
     compose_files+=(-f "${here}/collector.yml")
     export MB_COLLECTOR_IMAGE="${COLLECTOR_IMAGE_TAG}@${COLLECTOR_IMAGE_DIGEST}"
@@ -4518,7 +4596,8 @@ print(json.dumps({
     "image_b": image_b, "server_extra_flags": extra, "server_b_extra_flags": extra_b,
     "collector": {"enabled": collector == "1", "image_tag": image_tag,
                   "image_digest": digest if collector == "1" else None, "digest_source": digest_source},
-    "readonly": {"before": None, "after": None, "head_before": None, "head_after": None, "verdict": None,
+    "readonly": {"before": None, "after": None, "listing": {"before": None, "after": None},
+                 "head_before": None, "head_after": None, "verdict": None, "failures": None,
                  "exceptions": {"sys_query_workers": None,
                                 "query_audit": "none written: ravel.yml passes --audit-mode off to every query process"}},
     "lists": {l["label"]: {"shape": l["shape"], "services": l["services"], "server_deadline_s": l["server_deadline_s"],
@@ -4546,6 +4625,11 @@ RK_TLS_DIR=""
 RK_SERVICES=""
 RK_LIST_LABEL=""
 RK_LIST_SINCE=""
+# Set once readonly-before completed and once readonly-after started: from
+# the first on, on_exit runs readonly-after if the run has not.
+RK_BEFORE_DONE=0
+RK_AFTER_RAN=0
+RK_FINAL_CODE=0
 # Set while a resumed run checks what it inherited: the
 # ravel_only.resume.verify check a failed step stamps as failed_check.
 RESUME_VERIFY_CHECK=""
@@ -4555,6 +4639,7 @@ FOLDED_RAN=0
 SAMPLER_PID=""
 MEMORY_DONE=0
 FAILED_STEP=""
+FAILED_MESSAGE=""
 # Set by run_ingest in a full run whose ingest verification failed (a row's
 # read-back failed or a row stalled): the run goes on to query as a
 # diagnostic and exits 70 naming ingest at the end.
@@ -4646,6 +4731,14 @@ memory_summary() {
 on_exit() {
   local code=$? down_code=0
   trap - EXIT
+  if [ "$readback_kept" -eq 1 ]; then
+    # The after-check and the teardown finish once started.
+    trap '' INT TERM
+    if [ "$RK_BEFORE_DONE" -eq 1 ] && [ "$RK_AFTER_RAN" -eq 0 ]; then
+      rk_final_check "$code"
+      code="$RK_FINAL_CODE"
+    fi
+  fi
   if [ "$STACK_UP" -eq 1 ]; then
     if [ "$MEMORY_DONE" -eq 0 ] && [ -n "$SAMPLER_PID" ]; then
       # Best effort on a failed run: the summary is evidence, the exit code
@@ -4691,6 +4784,11 @@ on_exit() {
   exit "$code"
 }
 trap on_exit EXIT
+if [ "$readback_kept" -eq 1 ]; then
+  # An interrupted read-only run still reaches on_exit's readonly-after.
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
 
 fail_step() {
   local also=""
@@ -4702,6 +4800,7 @@ fail_step() {
   fi
   FAILED_STEP="$1"
   shift
+  FAILED_MESSAGE="$*"
   if [ -n "$RESUME_VERIFY_CHECK" ]; then
     stamp_str ravel_only.resume.verify.failed_check "$RESUME_VERIFY_CHECK"
     stamp_str "ravel_only.resume.verify.${RESUME_VERIFY_CHECK}" "failed: $*"
@@ -6882,85 +6981,169 @@ run_full() {
 RK_B_BASE="http://127.0.0.1:4319"
 RK_LINE=""
 
-# rk_list_prefix STEP PREFIX NAME: every object under PREFIX in the kept
-# bucket, through createbuckets with its entrypoint replaced (its default
+# rk_list_bucket NAME: every key, size and ETag in the kept bucket, no
+# prefix, through createbuckets with its entrypoint replaced (its default
 # command checks that buckets are empty and never runs here). The AWS CLI
 # follows every continuation token and prints one document; <out>/NAME.json
-# holds each key, size and ETag. Its summary is left in RK_LINE.
-rk_list_prefix() {
-  local step="$1" prefix="$2" name="$3" code=0
+# holds the objects. Returns 1 when the listing exited non-zero, did not
+# parse or was cut short; the summary or the reason is left in RK_LINE.
+rk_list_bucket() {
+  local name="$1" code=0
   compose run --rm --no-deps -T --entrypoint aws createbuckets \
-    s3api list-objects-v2 --output json --bucket "$rk_bucket" --prefix "$prefix" \
+    s3api list-objects-v2 --output json --page-size 1000 --bucket "$rk_bucket" \
     >"${out_dir}/${name}.listing.json" 2>"${out_dir}/${name}.log" || code=$?
   if [ "$code" -ne 0 ]; then
     show_log "${out_dir}/${name}.log"
-    fail_step "$step" "readonly: listing s3://${rk_bucket}/${prefix} exited ${code}; see ${out_dir}/${name}.log"
+    RK_LINE="readonly: listing s3://${rk_bucket} exited ${code}; see ${out_dir}/${name}.log"
+    return 1
   fi
-  code=0
-  RK_LINE="$(rkpy listing "${out_dir}/${name}.listing.json" "$prefix" "${out_dir}/${name}.json")" || code=$?
-  [ "$code" -eq 0 ] || fail_step "$step" "readonly: ${RK_LINE}"
+  RK_LINE="$(rkpy listing "${out_dir}/${name}.listing.json" "${out_dir}/${name}.json")" || {
+    RK_LINE="readonly: listing s3://${rk_bucket}: ${RK_LINE}"
+    return 1
+  }
 }
 
-# rk_inspect STEP NAME: ravel-cli catalog inspect --signal metrics through
+# rk_inspect NAME: ravel-cli catalog inspect --signal metrics through
 # ravel-qualify with its entrypoint named (its default command, store
 # qualify, writes under sys/ and never runs here); the HEAD fields and parts
-# into <out>/NAME.head.json, the summary in RK_LINE.
+# into <out>/NAME.head.json. Returns 1 when the read failed; the summary or
+# the reason is left in RK_LINE.
 rk_inspect() {
-  local step="$1" name="$2" code=0
+  local name="$1" code=0
   compose run --rm --no-deps -T --entrypoint /usr/local/bin/ravel-cli ravel-qualify \
     --store s3 --tenant-hash-unkeyed catalog inspect --tenant "$RAVEL_TENANT" --signal metrics \
     >"${out_dir}/${name}.inspect.txt" 2>"${out_dir}/${name}.inspect.log" || code=$?
   if [ "$code" -ne 0 ]; then
     show_log "${out_dir}/${name}.inspect.log"
-    fail_step "$step" "readonly: ravel-cli catalog inspect --tenant ${RAVEL_TENANT} --signal metrics exited ${code}; see ${out_dir}/${name}.inspect.log"
+    RK_LINE="readonly: ravel-cli catalog inspect --tenant ${RAVEL_TENANT} --signal metrics exited ${code}; see ${out_dir}/${name}.inspect.log"
+    return 1
   fi
-  code=0
-  RK_LINE="$(rkpy inspect "${out_dir}/${name}.inspect.txt" "${out_dir}/${name}.head.json")" || code=$?
-  [ "$code" -eq 0 ] || fail_step "$step" "readonly: ${RK_LINE}"
+  RK_LINE="$(rkpy inspect "${out_dir}/${name}.inspect.txt" "${out_dir}/${name}.head.json")" || {
+    RK_LINE="readonly: ${RK_LINE}"
+    return 1
+  }
 }
 
-# rk_readonly before|after: step readonly-before or readonly-after. After,
-# any key added, removed or changed under t/, or a HEAD field or part that
-# differs, fails the step. sys/query/workers/ (the fanout workers'
-# heartbeats) is listed apart and counted as the named exception.
-rk_readonly() {
-  local when="$1" step="readonly-$1" code=0 line n root name
-  rk_list_prefix "$step" t/ "readonly-${when}"
-  stamp_set "readback_kept.readonly.${when}" "$RK_LINE"
-  # An empty listing would compare equal to an empty one after the lists.
-  if [ "$when" = before ]; then
-    n="$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["count"])' "$RK_LINE")" || n=""
-    if ! is_uint "$n" || [ "$n" -eq 0 ]; then
-      fail_step "$step" "readonly: s3://${rk_bucket}/t/ lists no object, so the check would compare nothing; the kept bucket's tenant data is not there"
-    fi
+# rk_stamp_listing WHEN: the listing summary in RK_LINE as readonly.WHEN, and
+# its pages, keys and bytes as readonly.listing.WHEN.
+rk_stamp_listing() {
+  stamp_set "readback_kept.readonly.$1" "$RK_LINE"
+  stamp_set "readback_kept.readonly.listing.$1" \
+    "$(python3 -I -c 'import json, sys; s = json.loads(sys.argv[1]); print(json.dumps({k: s[k] for k in ("pages", "keys", "bytes", "page_basis")}))' "$RK_LINE")"
+}
+
+# rk_readonly_before: step readonly-before. The bucket must hold a key under
+# t/ (an empty listing would compare equal to an empty one after the lists)
+# and both start-up records, which a query server would otherwise create.
+rk_readonly_before() {
+  local step=readonly-before key missing
+  rk_list_bucket readonly-before || fail_step "$step" "$RK_LINE"
+  rk_stamp_listing before
+  if ! python3 -I -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1])["t_keys"] > 0 else 1)' "$RK_LINE"; then
+    fail_step "$step" "readonly: s3://${rk_bucket} lists no key under t/, so the check would compare nothing; the kept bucket's tenant data is not there"
   fi
-  # The bucket's other top-level prefixes (docs/catalog-and-mvcc.md, "Key
-  # layout"): a query process writes nothing there but the heartbeats.
-  for root in sys admission quarantine; do
-    rk_list_prefix "$step" "${root}/" "readonly-${when}.${root}"
-    stamp_set "readback_kept.readonly.roots.${root}.${when}" "$RK_LINE"
+  missing="$(python3 -I -c 'import json, sys; print(" ".join(k for k, v in json.loads(sys.argv[1])["startup_records"].items() if not v))' "$RK_LINE")" ||
+    fail_step "$step" "readonly: the listing summary names no start-up records"
+  for key in $missing; do
+    FAILED_STEP="$step"
+    FAILED_MESSAGE="s3://${rk_bucket}/${key} is absent: a query server creates it at start-up when it is missing, a write this mode may not make"
+    say "step ${step} failed: ${FAILED_MESSAGE}"
+    exit "$EXIT_STARTUP_RECORDS"
   done
-  rk_list_prefix "$step" sys/query/workers/ "readonly-${when}.workers"
-  stamp_set "readback_kept.readonly.exceptions.sys_query_workers.${when}" "$RK_LINE"
-  rk_inspect "$step" "readonly-${when}"
-  stamp_set "readback_kept.readonly.head_${when}" "$RK_LINE"
-  if [ "$when" = after ]; then
-    for name in "" .sys .admission .quarantine; do
-      code=0
-      line="$(rkpy compare "${out_dir}/readonly-before${name}.json" "${out_dir}/readonly-after${name}.json" sys/query/workers/)" || code=$?
-      if [ "$code" -ne 0 ]; then
-        stamp_str readback_kept.readonly.verdict "failed: ${line}"
-        fail_step "$step" "$line"
-      fi
-    done
-    line="$(rkpy head-compare "${out_dir}/readonly-before.head.json" "${out_dir}/readonly-after.head.json")" || code=$?
-    if [ "$code" -ne 0 ]; then
-      stamp_str readback_kept.readonly.verdict "failed: ${line}"
-      fail_step "$step" "$line"
-    fi
-    stamp_str readback_kept.readonly.verdict "unchanged: every key, size and ETag under t/, sys/ (less sys/query/workers/), admission/ and quarantine/, and the metrics HEAD"
-  fi
+  rk_inspect readonly-before || fail_step "$step" "$RK_LINE"
+  stamp_set readback_kept.readonly.head_before "$RK_LINE"
+  RK_BEFORE_DONE=1
   step_done "$step"
+}
+
+# rk_after_check: readonly-after's listing, HEAD read and comparison, once
+# per run, from the run's end or from on_exit. Every difference from
+# readonly-before fails it but a key added under sys/query/workers/ (with
+# whatever happened to that key), which is stamped as the exception. Returns
+# 0 when the bucket is as found, EXIT_STEP when it differs and
+# EXIT_NOT_CHECKED when the check could not run or complete; the verdict is
+# stamped and the message left in RK_LINE.
+rk_after_check() {
+  local line code=0
+  RK_AFTER_RAN=1
+  if ! rk_list_bucket readonly-after; then
+    stamp_str readback_kept.readonly.verdict "not checked: ${RK_LINE}"
+    return "$EXIT_NOT_CHECKED"
+  fi
+  rk_stamp_listing after
+  if ! rk_inspect readonly-after; then
+    stamp_str readback_kept.readonly.verdict "not checked: ${RK_LINE}"
+    return "$EXIT_NOT_CHECKED"
+  fi
+  stamp_set readback_kept.readonly.head_after "$RK_LINE"
+  line="$(rkpy compare "${out_dir}/readonly-before.json" "${out_dir}/readonly-after.json" \
+    "${out_dir}/readonly-exceptions.json")" || code=$?
+  [ ! -f "${out_dir}/readonly-exceptions.json" ] ||
+    stamp_set readback_kept.readonly.exceptions.sys_query_workers "$(cat "${out_dir}/readonly-exceptions.json")"
+  if [ "$code" -eq 0 ]; then
+    line="$(rkpy head-compare "${out_dir}/readonly-before.head.json" "${out_dir}/readonly-after.head.json")" || code=$?
+  fi
+  case "$code" in
+    0)
+      stamp_str readback_kept.readonly.verdict "unchanged: every key, size and ETag in the bucket but the keys added under sys/query/workers/, and the metrics HEAD"
+      return 0
+      ;;
+    3)
+      RK_LINE="$line"
+      stamp_str readback_kept.readonly.verdict "failed: ${line}"
+      return "$EXIT_STEP"
+      ;;
+  esac
+  RK_LINE="readonly: the comparison did not complete (exit ${code}): ${line}"
+  stamp_str readback_kept.readonly.verdict "not checked: ${RK_LINE}"
+  return "$EXIT_NOT_CHECKED"
+}
+
+# rk_readonly_after: step readonly-after at the run's end. Once started it
+# finishes: INT and TERM are ignored from here on, as in on_exit.
+rk_readonly_after() {
+  local code=0
+  trap '' INT TERM
+  rk_after_check || code=$?
+  [ "$code" -ne 0 ] || {
+    step_done readonly-after
+    return 0
+  }
+  [ "$code" -ne "$EXIT_STEP" ] || fail_step readonly-after "$RK_LINE"
+  FAILED_STEP=readonly-after
+  FAILED_MESSAGE="$RK_LINE"
+  say "step readonly-after failed: ${RK_LINE}"
+  exit "$EXIT_NOT_CHECKED"
+}
+
+# rk_final_check CODE: on_exit's readonly-after for a run that ended with
+# CODE before its own (a failed list, statement, probe or results check, INT
+# or TERM), after stopping the query services. RK_FINAL_CODE is CODE when
+# the bucket is as found; otherwise the check's code, with failed_step
+# readonly-after and both failures stamped.
+rk_final_check() {
+  local code=0
+  RK_FINAL_CODE="$1"
+  if [ -n "$RK_SERVICES" ]; then
+    # shellcheck disable=SC2086 # one service per word
+    compose stop $RK_SERVICES >>"${out_dir}/compose-stop.log" 2>&1 ||
+      say "readonly-after: compose stop of ${RK_SERVICES} failed; the check runs on"
+  fi
+  rk_after_check || code=$?
+  if [ "$code" -eq 0 ]; then
+    step_done readonly-after
+    return 0
+  fi
+  say "step readonly-after failed: ${RK_LINE}"
+  stamp_set readback_kept.readonly.failures "$(python3 -I -c '
+import json, sys
+step, rc, msg, rc2, msg2 = sys.argv[1:6]
+print(json.dumps([{"step": step or None, "exit_code": int(rc), "message": msg or None},
+                  {"step": "readonly-after", "exit_code": int(rc2), "message": msg2}]))' \
+    "$FAILED_STEP" "$1" "$FAILED_MESSAGE" "$code" "$RK_LINE")"
+  FAILED_STEP=readonly-after
+  FAILED_MESSAGE="$RK_LINE"
+  RK_FINAL_CODE="$code"
 }
 
 # rk_service_logs WHY: each query service's log since the current list
@@ -7032,14 +7215,14 @@ rk_wait_running() {
   return 1
 }
 
-# rk_not_ready SERVICE: fail step ready, naming store qualify when the
-# service's log says it refused the bucket's qualification record.
+# rk_not_ready SERVICE: fail step ready, naming store qualify only when the
+# service's log holds startup_retry.rs's refusal line.
 rk_not_ready() {
   local svc="$1" log="${out_dir}/logs/$1.ready.log"
   mkdir -p "${out_dir}/logs"
   compose logs --timestamps --no-color "$svc" >"$log" 2>&1
-  if grep -qi 'qualif' "$log"; then
-    fail_step ready "${svc} refused to start on the bucket's sys/qualification record (see ${log}). Store qualify would be a write outside the two named exceptions (sys/query/workers/ and query audit records), so this mode never runs it; it runs only as an operator's explicit step"
+  if grep -qF 'store backend is not qualified (sys/qualification); refusing to start' "$log"; then
+    fail_step ready "${svc} refused to start on the bucket's sys/qualification record (see ${log}). Store qualify writes sys/qualification, a write outside the one tolerated difference (keys added under sys/query/workers/), so this mode never runs it; it runs only as an operator's explicit step"
   fi
   fail_step ready "${svc} did not become ready after ${READY_TRIES} tries ${READY_INTERVAL}s apart (last: '${RK_LINE}'); see ${log}"
 }
@@ -7127,7 +7310,8 @@ rk_list() {
     RK_SERVICES=""
     [ "$shape" != fanout ] || rk_make_tls
     line="$(rkpy overlay "$overlay" "${here}/ravel.yml" "$rk_plan" "$label" "${RK_TLS_DIR:--}" "$here" \
-      "$rk_bucket" "$real_s3_region" "$collector" "$ravel_image_b")" || code=$?
+      "$rk_bucket" "$real_s3_region" "$collector" "$ravel_image" "$ravel_image_b" \
+      "$caller_extra_flags" "$caller_b_extra_flags")" || code=$?
     [ "$code" -eq 0 ] || fail_step "overlay-${label}" "${line:-the overlay could not be written (exit ${code})}"
     compose_files=("${RK_BASE_FILES[@]}" -f "$overlay")
     if [ "$list_collector" -eq 1 ] && [ "$RK_COLLECTOR_UP" -eq 0 ]; then
@@ -7209,7 +7393,7 @@ run_readback_kept() {
   RK_AUTH_FILE="${PYLIB_DIR}/authorization.header"
   (umask 077 && printf 'Authorization: Bearer %s\n' "$RAVEL_TOKEN_VALUE" >"$RK_AUTH_FILE") ||
     fail_step setup "cannot write the Authorization header file"
-  rk_readonly before
+  rk_readonly_before
   lists="$(rkpy lists "$rk_plan")" || fail_step setup "the plan's lists could not be read"
   while IFS=$'\t' read -r -u 3 label shape deadline list_collector recreate probe_check count services; do
     rk_list "$label" "$shape" "$deadline" "$list_collector" "$recreate" "$probe_check" "$count" "$services"
@@ -7226,7 +7410,7 @@ run_readback_kept() {
     exit "$EXIT_MEMORY"
   fi
   step_done memory
-  rk_readonly after
+  rk_readonly_after
 }
 
 if [ "$readback_kept" -eq 1 ]; then
