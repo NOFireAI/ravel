@@ -402,6 +402,43 @@ passes to two servers of the Run B image for the A/A band.
 **Regimes.** `fresh-process` and `primed` are Ravel-only names. They are
 not ADR-0927's cold and warm, which #3794 has yet to define.
 
+**Passes per statement.** A statement a track reads runs five passes, the
+minimum of ADR-0927's band 3, and its track figure is the median of the
+five per-pass values. Every other statement runs once.
+
+- Leg H: the 90 unaligned one-day windows, primed (T1), five passes. One
+  pass each, read by no track: the same windows fresh-process, the 90
+  aligned one-day windows, the three multi-step range queries (one per
+  probe) and the six 30-day windows (three probes, aligned and
+  unaligned). The primed passes run first, so a leg that runs long loses
+  one-pass statements, recorded as not run, never a pass a track reads.
+- Leg C: each of the nine statements above (the rate query local and
+  under fan-out; the range count at 15 s and at 60 s; the instant count;
+  the presence count; the distinct-pair statement over HTTP and over
+  Flight with and without fan-out), five passes. The overhead step keeps
+  its own five.
+
+Both legs fit the limits of owner question 6 (derived, each call at its
+bound, and three probes for each window kind, as the 90 unaligned windows
+have). Leg H: at 13.5 s a window, the top of its pre-registered band, a
+pass of 90 windows is about 20 min; five primed passes are 101 min, the
+fresh-process and aligned passes 20 min each, the nine 30-day and
+multi-step calls at 120 s each 18 min, and a 600 s pass for each of those
+nine if all time out 90 min: 250 min, about 4.2 h of 6 h. At the slowest
+call the baseline saw, 23.7 s, every window included, the same plan needs
+357 min, which is why the order above holds. Leg C: 9 statements times 5
+passes at 120 s is 90 min, a 600 s pass for each that times out at most
+90 min (the rate query's local 600 s pass is one of them), and the
+overhead step's 20 calls at most 40 min and in practice seconds: at most
+220 min, about 3.7 h of 5 h.
+
+Judged on a single value: T6, whose figure comes from the one 600 s pass
+owner question 2 allows, and any statement rule 2 judges on its 600 s
+pass. Such a start figure counts only if it clears its start threshold by
+a fifth of the threshold (T6's 30 % needs 36 %). Otherwise the statement is
+measured again, as the one more measurement of rule 6, before any task of
+the track is dispatched. This qualifies rule 3 and adds no verdict.
+
 **State preconditions**, verified before the first statement and after any
 restart, and stamped into the report: image digest and a release binary at
 a path naming its commit; HEAD level, fold state, part count and object
@@ -416,7 +453,7 @@ file and field that holds each and the script that asserts it
 | Figure | Leg | Expected | Miss if | Source |
 |---|---|---|---|---|
 | Wall per one-day window, primed, median | H | 9,019 to 13,529 ms | outside it | comment 7313468170 (11,274 ms), 0.8 to 1.2 times, predicted |
-| Probe bytes from cache per call | H | 52,118,593 to 115,072,795 B | outside it by more than 5 % | s3://ravel-clickbench-e28771/metricsbench/mb-3941r-20261201T092735Z-c3ef576ff/out-run/readback-l1.json |
+| Probe bytes from cache per call | H | 49,512,664 to 120,826,434 B, the baseline's 52,118,593 to 115,072,795 B widened by 5 % | outside it | s3://ravel-clickbench-e28771/metricsbench/mb-3941r-20261201T092735Z-c3ef576ff/out-run/readback-l1.json |
 | Stage coverage: `otherMs` over `wallMs` | H, C | at most 0.10 | above 0.10 on any statement | predicted |
 | Timed-out repetitions with a record | H, C | all | any `missing` | predicted |
 | Instrument overhead on `mb_single_gauge_instant`: Run B image against Run A image | C | inside that statement's own A/A band (ADR-0927, band 3) | outside it | predicted |
