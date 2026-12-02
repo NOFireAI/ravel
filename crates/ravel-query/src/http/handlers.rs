@@ -23,7 +23,8 @@ use ravel_types::{METRIC_NAME_LABEL, TimeRange};
 use crate::engine::parse_match_selector;
 use crate::http::error::ApiError;
 use crate::http::json::{
-    ApiResponse, instant_value_to_json, range_value_to_json, series_to_json, with_stats,
+    ApiResponse, TimingsJson, instant_value_to_json, range_value_to_json, series_to_json,
+    with_stats,
 };
 use crate::http::params::{
     Params, decode_commit_tokens, parse_allow_partial, parse_deadline, parse_timestamp_ms,
@@ -31,6 +32,7 @@ use crate::http::params::{
 use crate::http::service::{self, InstantRequest, MetadataRequest, RangeRequest};
 use crate::http::{AppState, ONE_HOUR_NS};
 use crate::log_series;
+use crate::{QueryStage, QueryTrace};
 
 /// Caps the size of a request body read into memory. There is no
 /// Prometheus-mandated limit; this is a defensive bound for a JSON-free,
@@ -101,6 +103,7 @@ pub async fn query(State(state): State<AppState>, req: Request<Body>) -> Respons
 }
 
 async fn handle_query(state: &AppState, req: Request<Body>) -> Result<Response, ApiError> {
+    let trace = QueryTrace::start(&state.engine);
     let headers = req.headers().clone();
     let principal = authenticate_principal(state, &headers)?;
     let tenant_hash = principal.tenant.hash();
@@ -119,18 +122,20 @@ async fn handle_query(state: &AppState, req: Request<Body>) -> Result<Response, 
         now_ns: now,
         budgets: None,
     };
-    let outcome = service::promql_instant(
+    let outcome = service::promql_instant_traced(
         &state.controls(),
         &state.engine,
         tenant_hash,
         subject.as_ref(),
         &request,
+        &trace,
     )
     .await?;
-    let data = with_stats(
-        instant_value_to_json(outcome.value, request.time_ms)?,
-        outcome.stats,
-    );
+    trace.timings.enter(QueryStage::Encode);
+    let result = instant_value_to_json(outcome.value, request.time_ms)?;
+    let sealed = trace.timings.seal();
+    let mut data = with_stats(result, outcome.stats);
+    data.stats.timings = Some(TimingsJson::from(&sealed));
     Ok(success_annotated(
         data,
         outcome.partial,
@@ -147,6 +152,7 @@ pub async fn query_range(State(state): State<AppState>, req: Request<Body>) -> R
 }
 
 async fn handle_query_range(state: &AppState, req: Request<Body>) -> Result<Response, ApiError> {
+    let trace = QueryTrace::start(&state.engine);
     let headers = req.headers().clone();
     let principal = authenticate_principal(state, &headers)?;
     let tenant_hash = principal.tenant.hash();
@@ -163,23 +169,25 @@ async fn handle_query_range(state: &AppState, req: Request<Body>) -> Result<Resp
         now_ns: now_ns(),
         budgets: None,
     };
-    let outcome = service::promql_range(
+    let outcome = service::promql_range_traced(
         &state.controls(),
         &state.engine,
         tenant_hash,
         subject.as_ref(),
         &request,
+        &trace,
     )
     .await?;
-    let data = with_stats(
-        range_value_to_json(
-            outcome.value,
-            request.start_ms,
-            request.end_ms,
-            request.step_ms,
-        )?,
-        outcome.stats,
-    );
+    trace.timings.enter(QueryStage::Encode);
+    let result = range_value_to_json(
+        outcome.value,
+        request.start_ms,
+        request.end_ms,
+        request.step_ms,
+    )?;
+    let sealed = trace.timings.seal();
+    let mut data = with_stats(result, outcome.stats);
+    data.stats.timings = Some(TimingsJson::from(&sealed));
     Ok(success_annotated(
         data,
         outcome.partial,

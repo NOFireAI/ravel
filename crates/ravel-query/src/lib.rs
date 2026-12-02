@@ -26,6 +26,7 @@ mod segment_admission;
 pub mod span_fetcher;
 #[cfg(test)]
 pub(crate) mod test_tracing;
+mod timings;
 
 pub use config::{
     ALERT_DELIVERY_SLACK, BUDGETED_REQUESTS_PER_UNSEALED_FLUSH, ByteLimit,
@@ -82,4 +83,7 @@ pub use segment_admission::{
 };
 pub use span_fetcher::{
     KeyIndexPruning, SpanFetchError, SpanFetchOutput, SpanRow, SpanSegmentFetcher,
+};
+pub use timings::{
+    FallbackReason, QueryRoute, QueryStage, QueryTimings, QueryTrace, TimingsSnapshot,
 };

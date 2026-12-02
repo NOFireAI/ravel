@@ -49,7 +49,7 @@ use crate::log_series;
 use crate::request_budgets::RequestBudgets;
 use crate::{
     Coverage, EngineConfig, LiveQueryAccounting, QueryAdmissionController, QueryEngine,
-    QueryPermit, QueryStats,
+    QueryPermit, QueryStage, QueryStats, QueryTrace,
 };
 
 /// Resolve the caller's credentials to a tenant, the one authentication step
@@ -472,7 +472,8 @@ pub struct LabelValuesOutcome {
     pub warnings: Vec<String>,
 }
 
-/// `/api/v1/query`: one instant PromQL evaluation under the shared controls.
+/// `/api/v1/query`: one instant PromQL evaluation under the shared controls,
+/// under a trace of its own that no caller reads.
 pub async fn promql_instant(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -480,12 +481,30 @@ pub async fn promql_instant(
     subject: Option<&AuditSubject>,
     request: &InstantRequest,
 ) -> Result<InstantOutcome, ApiError> {
+    let trace = QueryTrace::start(engine);
+    promql_instant_traced(controls, engine, tenant_hash, subject, request, &trace).await
+}
+
+/// [`promql_instant`], recording its stages, route and counts on `trace`
+/// (ADR-4802 decision 1): admission from the admission check, the engine's
+/// own stages, and audit from the submission until it returns.
+pub async fn promql_instant_traced(
+    controls: &QueryControls,
+    engine: &QueryEngine,
+    tenant_hash: TenantHash,
+    subject: Option<&AuditSubject>,
+    request: &InstantRequest,
+    trace: &QueryTrace,
+) -> Result<InstantOutcome, ApiError> {
+    trace.timings.enter(QueryStage::Admission);
     let _permit = controls.admit()?;
     let deadline = controls.clamp_deadline(request.deadline, engine.config().deadline);
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine.with_live_usage(&live);
+    let engine = engine
+        .with_live_usage(&live)
+        .with_timings(&trace.timings);
 
     let exec = engine
         .instant_with_budgets(
@@ -507,7 +526,8 @@ pub async fn promql_instant(
     );
 
     let time_ns = ms_to_ns(request.time_ms);
-    controls
+    trace.timings.enter(QueryStage::Audit);
+    let audited = controls
         .audit(
             tenant_hash,
             request.now_ns,
@@ -517,7 +537,9 @@ pub async fn promql_instant(
             status,
             subject,
         )
-        .await?;
+        .await;
+    trace.timings.leave();
+    audited?;
     let (value, annotations, stats) = exec?;
 
     let coverage = Coverage::from_stats(&stats);
@@ -534,7 +556,7 @@ pub async fn promql_instant(
 }
 
 /// `/api/v1/query_range`: one range PromQL evaluation under the shared
-/// controls.
+/// controls, under a trace of its own that no caller reads.
 pub async fn promql_range(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -542,12 +564,29 @@ pub async fn promql_range(
     subject: Option<&AuditSubject>,
     request: &RangeRequest,
 ) -> Result<RangeOutcome, ApiError> {
+    let trace = QueryTrace::start(engine);
+    promql_range_traced(controls, engine, tenant_hash, subject, request, &trace).await
+}
+
+/// [`promql_range`], recording its stages, route and counts on `trace`, as
+/// [`promql_instant_traced`] does.
+pub async fn promql_range_traced(
+    controls: &QueryControls,
+    engine: &QueryEngine,
+    tenant_hash: TenantHash,
+    subject: Option<&AuditSubject>,
+    request: &RangeRequest,
+    trace: &QueryTrace,
+) -> Result<RangeOutcome, ApiError> {
+    trace.timings.enter(QueryStage::Admission);
     let _permit = controls.admit()?;
     let deadline = controls.clamp_deadline(request.deadline, engine.config().deadline);
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine.with_live_usage(&live);
+    let engine = engine
+        .with_live_usage(&live)
+        .with_timings(&trace.timings);
 
     let exec = engine
         .range_hist_with_budgets(
@@ -570,7 +609,8 @@ pub async fn promql_range(
         |(_, _, stats): &(RangeValue, Annotations, QueryStats)| (stats.accounting, stats.estimate),
     );
 
-    controls
+    trace.timings.enter(QueryStage::Audit);
+    let audited = controls
         .audit(
             tenant_hash,
             request.now_ns,
@@ -580,7 +620,9 @@ pub async fn promql_range(
             status,
             subject,
         )
-        .await?;
+        .await;
+    trace.timings.leave();
+    audited?;
     let (value, annotations, stats) = exec?;
 
     let coverage = Coverage::from_stats(&stats);

@@ -545,6 +545,132 @@ mod tests {
         assert_eq!(stats["segmentsFetched"], 1);
     }
 
+    async fn get_raw(app: Router, uri: &str) -> (StatusCode, String) {
+        let request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", "Bearer secret-phases")
+            .body(Body::empty())
+            .expect("build request");
+        let response = match app.oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, String::from_utf8(body.to_vec()).expect("utf-8 body"))
+    }
+
+    /// The `stats` members after `dictionaryProbeSwitchedOff` in both bodies
+    /// below, as the router rendered them before `stats.timings` existed.
+    macro_rules! stats_before_timings {
+        () => {
+            concat!(
+                r#","stats":{"segmentsFetched":1,"segmentsPruned":0,"segmentsPrunedByLabelIndex":0,"segmentsPrunedBySeriesIndex":0,"segmentsPrunedByDictionary":0,"segmentsProbedTwoStep":0,"dictionaryProbeSwitchedOff":false"#,
+                r#","accounting":{"s3GetRequests":3,"s3GetBytes":629,"s3ListRequests":2,"s3ListBytes":0,"s3HeadRequests":0,"s3HeadBytes":0,"cacheHits":0,"cacheMisses":2,"cacheBytes":0,"lateServedBytes":0,"decompressedBytes":32,"segmentsOpened":1,"seriesMatched":1,"bytesReused":127,"peakIntermediateBytes":0,"rawF64Pages":0,"rawF64Bytes":0}"#,
+                r#","phases":["#,
+                r#"{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":288,"s3ListRequests":2,"cacheHits":0,"cacheMisses":2,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0},"#,
+                r#"{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":341,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":1,"seriesMatched":0},"#,
+                r#"{"phase":"probe","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":102,"segmentsOpened":0,"seriesMatched":1},"#,
+                r#"{"phase":"scan","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":32,"reusedRegionBytes":25,"segmentsOpened":0,"seriesMatched":0},"#,
+                r#"{"phase":"keyIndex","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0},"#,
+                r#"{"phase":"fetch","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0}]"#,
+                r#","io":{"dependencyDepth":1,"listPageDepth":2,"serviceBatches":1,"unfoldedSegmentsResolved":1,"unfoldedRecordsServedFromCache":0,"planClass":"exhaustive_scan"}"#,
+                r#","estimate":{"estimatedRequests":26747,"estimatedStoreBytes":682,"estimatedDecompressedBytes":134217728,"segments":1,"series":1},"partial":false}},"partial":false}"#,
+            )
+        };
+    }
+
+    /// `/api/v1/query` over [`scalar_fixture_router`] at a fixed time, as the
+    /// router served it at the dispatch base of issue #4818.
+    const INSTANT_BODY_BEFORE_TIMINGS: &str = concat!(
+        r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"bench_gauge"},"value":[1699999880,"2"]}]"#,
+        stats_before_timings!(),
+    );
+
+    /// `/api/v1/query_range` over the same fixture, captured the same way.
+    const RANGE_BODY_BEFORE_TIMINGS: &str = concat!(
+        r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"bench_gauge"},"values":[[1699999760,"1"],[1699999820,"1"],[1699999880,"2"]]}]"#,
+        stats_before_timings!(),
+    );
+
+    /// `body` with its one `,"timings":{...}` member removed, by brace
+    /// matching on the raw text. Panics when the member is absent or present
+    /// twice.
+    fn without_timings_member(body: &str) -> String {
+        const MEMBER: &str = r#","timings":{"#;
+        let start = body.find(MEMBER).expect("timings member present");
+        assert_eq!(
+            body.matches(MEMBER).count(),
+            1,
+            "timings exactly once: {body}"
+        );
+        let open = start + MEMBER.len() - 1;
+        let mut depth = 0usize;
+        let mut end = None;
+        for (offset, byte) in body.as_bytes()[open..].iter().enumerate() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("timings member closes");
+        format!("{}{}", &body[..start], &body[end..])
+    }
+
+    /// Issue #4818: `stats.timings` is additive. Each endpoint's body, with
+    /// the one new member removed from its raw text, is byte-identical to
+    /// the body the router served before the member existed, and the member
+    /// carries the route and all seven stages.
+    #[tokio::test]
+    async fn timings_block_is_additive_on_both_endpoints() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let cases = [
+            (
+                format!("/api/v1/query?query=bench_gauge&time={time}"),
+                INSTANT_BODY_BEFORE_TIMINGS,
+            ),
+            (
+                format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s"),
+                RANGE_BODY_BEFORE_TIMINGS,
+            ),
+        ];
+        for (uri, before) in cases {
+            let app = scalar_fixture_router("tenant-timings", "bench_gauge", now).await;
+            let (status, body) = get_raw(app, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            let json: JsonValue = serde_json::from_str(&body).expect("parse json");
+            let timings = &json["data"]["stats"]["timings"];
+            assert_eq!(timings["route"], "local", "{uri}: {body}");
+            assert!(timings.get("fallbackReason").is_none(), "{uri}: {body}");
+            let stages = timings["stages"].as_object().expect("stages object");
+            let mut keys: Vec<&str> = stages.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut want = crate::QueryStage::ALL
+                .iter()
+                .map(|stage| format!("{}Ms", stage.name()))
+                .collect::<Vec<_>>();
+            want.sort_unstable();
+            assert_eq!(keys, want, "{uri}: {body}");
+            assert!(
+                stages.values().all(JsonValue::is_f64),
+                "every stage a number: {body}"
+            );
+            assert_eq!(without_timings_member(&body), before, "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn range_query_endpoint_also_serves_the_per_phase_cost_split() {
         // The split rides on `QueryStatsJson`, so it reaches both endpoints

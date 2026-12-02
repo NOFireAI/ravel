@@ -171,6 +171,90 @@ pub struct QueryStatsJson {
     /// endpoint or transport error detail (redacted at the federation seam).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The request's stage wall time, route and fold counts (ADR-4802
+    /// decision 1). Set by the `/api/v1/query` and `/api/v1/query_range`
+    /// handlers; absent everywhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<TimingsJson>,
+}
+
+/// Nanoseconds as fractional milliseconds, as `stats.timings` renders every
+/// duration.
+fn ms(ns: u64) -> f64 {
+    ns as f64 / 1_000_000.0
+}
+
+/// `stats.timings`: one sealed [`crate::TimingsSnapshot`]. The stages tile the
+/// request, so `otherMs` plus every stage equals `wallMs` (exactly in the
+/// integer nanoseconds the figures are rendered from).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimingsJson {
+    pub route: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<&'static str>,
+    pub wall_ms: f64,
+    pub other_ms: f64,
+    pub stages: StageTimingsJson,
+    pub snapshot: SnapshotLevelsJson,
+    pub segments_predicted: u64,
+    pub segments_opened: u64,
+    pub series_folded: u64,
+    pub samples_folded: u64,
+    pub peak_reserved_bytes: u64,
+    pub timer_reads: u64,
+}
+
+/// `stats.timings.stages`: one figure per [`crate::QueryStage`].
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTimingsJson {
+    pub admission_ms: f64,
+    pub resolve_ms: f64,
+    pub fetch_ms: f64,
+    pub fold_ms: f64,
+    pub evaluate_ms: f64,
+    pub audit_ms: f64,
+    pub encode_ms: f64,
+}
+
+/// `stats.timings.snapshot`: the resolved metrics segments by level.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotLevelsJson {
+    pub l0_segments: u64,
+    pub l1_parts: u64,
+}
+
+impl From<&crate::TimingsSnapshot> for TimingsJson {
+    fn from(t: &crate::TimingsSnapshot) -> Self {
+        use crate::QueryStage;
+        TimingsJson {
+            route: t.route.name(),
+            fallback_reason: t.route.fallback_reason().map(|reason| reason.name()),
+            wall_ms: ms(t.wall_ns),
+            other_ms: ms(t.other_ns),
+            stages: StageTimingsJson {
+                admission_ms: ms(t.stage_ns(QueryStage::Admission)),
+                resolve_ms: ms(t.stage_ns(QueryStage::Resolve)),
+                fetch_ms: ms(t.stage_ns(QueryStage::Fetch)),
+                fold_ms: ms(t.stage_ns(QueryStage::Fold)),
+                evaluate_ms: ms(t.stage_ns(QueryStage::Evaluate)),
+                audit_ms: ms(t.stage_ns(QueryStage::Audit)),
+                encode_ms: ms(t.stage_ns(QueryStage::Encode)),
+            },
+            snapshot: SnapshotLevelsJson {
+                l0_segments: t.l0_segments,
+                l1_parts: t.l1_parts,
+            },
+            segments_predicted: t.segments_predicted,
+            segments_opened: t.segments_opened,
+            series_folded: t.series_folded,
+            samples_folded: t.samples_folded,
+            peak_reserved_bytes: t.peak_reserved_bytes,
+            timer_reads: t.timer_reads,
+        }
+    }
 }
 
 impl From<crate::QueryStats> for QueryStatsJson {
@@ -205,6 +289,7 @@ impl From<crate::QueryStats> for QueryStatsJson {
             estimate: stats.estimate.into(),
             partial: stats.partial,
             warnings: stats.warnings.clone(),
+            timings: None,
         }
     }
 }
