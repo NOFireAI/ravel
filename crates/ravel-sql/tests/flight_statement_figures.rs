@@ -464,7 +464,8 @@ fn operator<'a>(operators: &'a [Value], name: &str) -> &'a Value {
 
 /// Every operator but the scan named `scan` reports its compute time as an
 /// unsigned integer (ADR-4802 T8 sums it over the operators), and the dedup's
-/// is above 0.
+/// shows timed work. DataFusion's `MetricsSet` sum counts an elapsed-compute
+/// timer that never ran as 1 ns, so timed work is above 1, not above 0.
 fn assert_compute_ns(operators: &[Value], scan: &str, line: &str) {
     for (position, op) in operators.iter().enumerate() {
         let name = op["name"].as_str().expect("a name");
@@ -476,8 +477,8 @@ fn assert_compute_ns(operators: &[Value], scan: &str, line: &str) {
         });
         if name == "RsegDedupExec" {
             assert!(
-                compute_ns > 0,
-                "RsegDedupExec at position {position} reports compute time: {line}"
+                compute_ns > 1,
+                "RsegDedupExec at position {position} reports timed work: {line}"
             );
         }
     }
