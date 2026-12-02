@@ -1618,7 +1618,8 @@ the federation path where the caller is another cluster.
    behalf. Intra-cluster pinned slices are deliberately excluded, because a
    pinned slice is one shard-major piece of a query whose counts the coordinator
    folds and re-checks; enforcing them per slice would reintroduce exactly the
-   failure this amendment removes.
+   failure this amendment removes. (Narrowed for a slice that answers an
+   aggregation pushdown by the pushed-slice caps amendment below.)
 
 5. **A worker's CAP refusal is never a transport error.** (Its fetch-memory
    refusal is: that is backpressure, not a verdict on the query, and it stays a
@@ -1894,3 +1895,41 @@ precedence) stayed in the tree with nothing exercising them end to end.
 - The test decoders are not a contract. A production decoder is written and
   reviewed against `SliceStreamDecoder`'s caps on its own terms; it does not
   inherit these by being promoted out of `cfg(test)`.
+
+## Amendment (2026-12-02, #4804): a pushed slice enforces the series and sample caps on the worker too
+
+<!-- amendment-applies: sections="Amendment: the whole budget goes to every slice, and workers clamp to their own" pointer="pushed-slice caps amendment" -->
+
+Decision 4 of the budget amendment leaves a pinned slice's series and sample
+counts to the coordinator, which folds and re-checks them as slices land. That
+holds for a slice that returns raw runs. A slice that answers an aggregation
+pushdown request (ADR-0103) returns one count per series and no samples, so
+until this amendment no process counted that matcher set's series or samples
+against the query's caps (#4804).
+
+A pinned slice that carries a partial-aggregate request now enforces
+`max_series` and `max_samples` at `min(wire, own)`, as decision 3 does for
+bytes, and refuses with `BudgetExceeded` and its spend, which the coordinator
+renders as decision 5's typed refusal. The coordinator also counts the pushed
+partials against `max_series` and their summed `samples_returned` against
+`max_samples` as slices land, and adds both to the query's own fold totals, so
+a query refuses at the same thresholds on the pushed and the local route.
+`samples_returned` is the number of deduplicated samples the worker merged for
+the matcher set, staleness markers and samples outside the reduction window
+included: what the local fold charges for the same matcher set. A worker built
+before this amendment reports only the in-window samples it counted and does
+not refuse, and the protocol version does not tell the two apart, so while
+such a worker serves a pushed slice during a rolling upgrade the sample
+threshold on the pushed route can sit above the local one; the series
+threshold does not move, since the coordinator counts the partials themselves.
+Two further cases move the thresholds apart. When another selector of the
+query reads a series of the pushed matcher set, the pushed route counts that
+series and its samples twice and can refuse a query the local route answers,
+never the reverse. And a worker whose own cap is below the query's refuses
+first, naming its own cap, as decision 3's clamp does for bytes.
+
+Every slice still carries the whole budget, so a slice that alone exceeds a
+cap means the query does, and no per-slice share returns. A raw pinned slice
+is unchanged.
+
+Refs: #4804, #4802
