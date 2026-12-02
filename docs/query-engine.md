@@ -4848,8 +4848,8 @@ Per phase:
   end of its last decode group. `waitMs` is the page GETs' limiter wait;
   `computeMs` is, per decode group, the scalar and histogram page decodes
   and the per-batch fold the fetch hands them to.
-- **keyIndex**: one interval around each metrics attempt's key-index route
-  call, which issues the leaf reads. `waitMs` is the leaf GETs' limiter
+- **keyIndex**: one interval around each key-index route call of the
+  metrics fetch, which issues the leaf reads. `waitMs` is the leaf GETs' limiter
   wait; `computeMs` is 0.
 - **fetch**: TopK late materialization's row fetch, which PromQL never
   runs, so all four figures are 0.
