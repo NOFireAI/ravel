@@ -1496,8 +1496,8 @@ mod tests {
         };
         // (query, series returned, catalog decode jobs on the gated leg)
         let cases = [
-            (r#"bench_gauge{ser="2000"}"#, 1usize, 2u64),
-            (r#"bench_gauge{ser="absent"}"#, 0, 1),
+            (r#"bench_gauge{ser="absent"}"#, 0usize, 1u64),
+            (r#"bench_gauge{ser="2000"}"#, 1, 2),
         ];
         for (query, want_series, want_jobs) in cases {
             for gated in [true, false] {
