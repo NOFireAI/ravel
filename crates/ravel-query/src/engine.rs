@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures::stream::{self, StreamExt};
 use promql_parser::parser::{Expr, Offset};
 use ravel_catalog::{Catalog, SegmentOrigin, SegmentRef, ShardGeneration, Snapshot, SnapshotParts};
-use ravel_cpu_gate::{JobSize, ReadGate, ReadSite};
+use ravel_cpu_gate::{InstantClock, JobSize, MonotonicClock, ReadGate, ReadSite};
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 use ravel_promql::{
     Annotations, Evaluator, FloatHistogram, HistogramSeriesData, LabelMatcher, MatchOp, PlanAnchor,
@@ -42,6 +42,7 @@ use crate::log_series;
 use crate::phase_accounting::{PhaseAccounting, PhaseAccountingSnapshot, QueryPhase};
 use crate::request_budgets::RequestBudgets;
 use crate::segment_admission::{self, RequestBudget};
+use crate::timings::{FallbackReason, QueryRoute, QueryStage, QueryTimings};
 
 mod sample_fold;
 
@@ -367,6 +368,18 @@ fn segment_decompressed_bytes_upper_bound(seg: &SegmentRef, limits: &ReaderLimit
     per_sample_scaled.min(section_capped)
 }
 
+/// The resolved snapshot's L0 segments and L1 parts, before key-index
+/// pruning, for the request's timings.
+fn snapshot_levels(snapshot: &Snapshot) -> (u64, u64) {
+    snapshot
+        .segments
+        .iter()
+        .fold((0u64, 0u64), |(l0, l1), seg| match seg.level {
+            ravel_catalog::SegmentLevel::L0 => (l0 + 1, l1),
+            ravel_catalog::SegmentLevel::L1 { .. } => (l0, l1 + 1),
+        })
+}
+
 /// Computes the upper-envelope [`CostEstimate`] for a resolved snapshot
 /// (ADR-0044 decision 3), before any page fetch. `catalog_requests` is the
 /// separately-computed catalog term (`Catalog::estimated_catalog_requests`),
@@ -540,6 +553,13 @@ pub struct QueryEngine {
     /// The metrics series route's bounds: the ADR's unless
     /// [`QueryEngine::with_series_route_s_max`] overrode `S_max`.
     series_route: crate::key_index_route::SeriesRouteOptions,
+    /// The clock a request's [`QueryTimings`] reads (ADR-4802 decision 1).
+    /// [`ravel_cpu_gate::InstantClock`] unless
+    /// [`QueryEngine::with_monotonic_clock`] replaced it.
+    clock: Arc<dyn MonotonicClock>,
+    /// The stage timings of the one request this engine runs, set by
+    /// [`QueryEngine::with_timings`]. `None` records nothing.
+    timings: Option<Arc<QueryTimings>>,
 }
 
 impl QueryEngine {
@@ -616,6 +636,62 @@ impl QueryEngine {
             live_usage: None,
             read_gate: None,
             series_route: crate::key_index_route::SeriesRouteOptions::default(),
+            clock: Arc::new(InstantClock::new()),
+            timings: None,
+        }
+    }
+
+    /// Replaces the monotonic clock request timings read (ADR-4802 decision
+    /// 1). [`QueryEngine::new`] installs [`ravel_cpu_gate::InstantClock`].
+    #[must_use]
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The monotonic clock request timings read.
+    pub fn monotonic_clock(&self) -> Arc<dyn MonotonicClock> {
+        Arc::clone(&self.clock)
+    }
+
+    /// The fetch memory budget this engine's fetchers share, whose reserved
+    /// bytes a request's timings sample.
+    pub(crate) fn memory_budget(&self) -> Arc<ravel_memory::MemoryBudget> {
+        Arc::clone(&self.memory_budget)
+    }
+
+    /// This engine, recording one request's stage transitions, route and
+    /// counts into `timings`. Built per request, as
+    /// [`Self::with_live_usage`] is, and carried through [`Self::scoped_to`].
+    pub fn with_timings(&self, timings: &Arc<QueryTimings>) -> QueryEngine {
+        QueryEngine {
+            catalog: Arc::clone(&self.catalog),
+            fetcher: self.fetcher.clone(),
+            log_fetcher: self.log_fetcher.clone(),
+            get_limiter: Arc::clone(&self.get_limiter),
+            memory_budget: Arc::clone(&self.memory_budget),
+            config: self.config,
+            distributed: self.distributed.clone(),
+            federation: self.federation.clone(),
+            live_usage: self.live_usage.clone(),
+            read_gate: self.read_gate.clone(),
+            series_route: self.series_route,
+            clock: Arc::clone(&self.clock),
+            timings: Some(Arc::clone(timings)),
+        }
+    }
+
+    /// Opens `stage` on this request's timings, closing the open one.
+    fn enter_stage(&self, stage: QueryStage) {
+        if let Some(timings) = &self.timings {
+            timings.enter(stage);
+        }
+    }
+
+    /// Records the route one matcher set's metrics fetch took.
+    fn note_route(&self, route: QueryRoute) {
+        if let Some(timings) = &self.timings {
+            timings.note_route(route);
         }
     }
 
@@ -786,6 +862,8 @@ impl QueryEngine {
             live_usage: self.live_usage.clone(),
             read_gate: self.read_gate.clone(),
             series_route: self.series_route,
+            clock: Arc::clone(&self.clock),
+            timings: self.timings.clone(),
         }
     }
 
@@ -817,6 +895,8 @@ impl QueryEngine {
             live_usage: Some(live.clone()),
             read_gate: self.read_gate.clone(),
             series_route: self.series_route,
+            clock: Arc::clone(&self.clock),
+            timings: self.timings.clone(),
         }
     }
 
@@ -973,6 +1053,7 @@ impl QueryEngine {
                 query_deadline,
             )
             .await?;
+        self.enter_stage(QueryStage::Evaluate);
         let evaluator = self.evaluator(query_deadline)?;
         let span = tracing::debug_span!("evaluate", eval_kind = "instant");
         let (value, annotations) = self
@@ -1197,6 +1278,7 @@ impl QueryEngine {
                 query_deadline,
             )
             .await?;
+        self.enter_stage(QueryStage::Evaluate);
         let evaluator = self.evaluator(query_deadline)?;
         let span = tracing::debug_span!("evaluate", eval_kind = "range");
         let (value, annotations) = self
@@ -1732,6 +1814,7 @@ impl QueryEngine {
         // view. Without it a query naming only `ravel_log_lines` (ADR-1103)
         // never registers a handle at all and a cancellation records zero.
         self.install_live_usage(&log_accounting);
+        self.enter_stage(QueryStage::Resolve);
         let ResolvedBounded {
             snapshot: log_snapshot,
             unfolded_segments_resolved: log_unfolded,
@@ -1753,6 +1836,7 @@ impl QueryEngine {
                 log_accounting.resolve(),
             )
             .await?;
+        self.enter_stage(QueryStage::Fetch);
 
         // Checked here, right after the log lane's own resolve returns, for
         // the same reason the metrics lane checks in `resolve_snapshot_with_retry`
@@ -2447,6 +2531,7 @@ impl QueryEngine {
                 .raw_f64_bytes
                 .saturating_add(fed_stats.raw_f64_bytes);
 
+            self.enter_stage(QueryStage::Fold);
             let mut scalar_fold = scalar_fold
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2476,6 +2561,25 @@ impl QueryEngine {
             let mut histogram_series: Vec<HistogramSeriesData> =
                 combined_histograms.into_values().collect();
             histogram_series.sort_by(|a, b| a.labels.iter().cmp(b.labels.iter()));
+            if let Some(timings) = &self.timings {
+                let (pushed_series, pushed_samples) =
+                    collected_pushdown.as_ref().map_or((0, 0), |pushed| {
+                        (pushed.partials.len() as u64, pushed.samples)
+                    });
+                let scalar_samples = series.iter().map(|s| s.samples.len() as u64).sum::<u64>();
+                let histogram_samples = histogram_series
+                    .iter()
+                    .map(|s| s.samples.len() as u64)
+                    .sum::<u64>();
+                timings.record_folded(
+                    (series.len() as u64)
+                        .saturating_add(pushed_series)
+                        .saturating_add(histogram_series.len() as u64),
+                    scalar_samples
+                        .saturating_add(pushed_samples)
+                        .saturating_add(histogram_samples),
+                );
+            }
             // Stash the collected pushdown count table iff a matcher set was
             // eligible AND its workers honored the request (`collected_pushdown`
             // is `Some`). An eligible query that fell back to raw fetch leaves
@@ -2731,6 +2835,7 @@ impl QueryEngine {
         // the first catalog LIST must still find this attempt's counters
         // through the live view.
         self.install_live_usage(&first_accounting);
+        self.enter_stage(QueryStage::Resolve);
         let ResolvedBounded {
             snapshot: first,
             generations: first_generations,
@@ -2779,6 +2884,8 @@ impl QueryEngine {
         first_accounting
             .dictionary_probe()
             .record_postings_filtered(first_postings_filtered);
+        let first_levels = self.timings.as_ref().map(|_| snapshot_levels(&first));
+        self.enter_stage(QueryStage::Fetch);
         match attempt(
             first,
             first_generations,
@@ -2794,6 +2901,7 @@ impl QueryEngine {
             })) => {
                 let second_accounting = Self::promql_accounting();
                 self.install_live_usage(&second_accounting);
+                self.enter_stage(QueryStage::Resolve);
                 let ResolvedBounded {
                     snapshot: second,
                     generations: second_generations,
@@ -2836,6 +2944,8 @@ impl QueryEngine {
                 second_accounting
                     .dictionary_probe()
                     .record_postings_filtered(second_postings_filtered);
+                let second_levels = self.timings.as_ref().map(|_| snapshot_levels(&second));
+                self.enter_stage(QueryStage::Fetch);
                 match attempt(
                     second,
                     second_generations,
@@ -2849,34 +2959,61 @@ impl QueryEngine {
                         source: StoreError::NotFound,
                         ..
                     })) => Err(QueryError::SnapshotInvalidated),
-                    Ok((t, page_stats)) => Ok((
-                        t,
-                        QueryStats::new(
-                            second_segments,
-                            second_pruned,
-                            page_stats,
-                            second_accounting.snapshot(),
-                            second_estimate,
-                            second_io_shape,
-                            second_accounting.dictionary_probe().stats(),
-                        ),
-                    )),
+                    Ok((t, page_stats)) => {
+                        self.record_attempt_counts(
+                            second_levels,
+                            &second_estimate,
+                            &second_accounting,
+                        );
+                        Ok((
+                            t,
+                            QueryStats::new(
+                                second_segments,
+                                second_pruned,
+                                page_stats,
+                                second_accounting.snapshot(),
+                                second_estimate,
+                                second_io_shape,
+                                second_accounting.dictionary_probe().stats(),
+                            ),
+                        ))
+                    }
                     Err(other) => Err(other),
                 }
             }
-            Ok((t, page_stats)) => Ok((
-                t,
-                QueryStats::new(
-                    first_segments,
-                    first_pruned,
-                    page_stats,
-                    first_accounting.snapshot(),
-                    first_estimate,
-                    first_io_shape,
-                    first_accounting.dictionary_probe().stats(),
-                ),
-            )),
+            Ok((t, page_stats)) => {
+                self.record_attempt_counts(first_levels, &first_estimate, &first_accounting);
+                Ok((
+                    t,
+                    QueryStats::new(
+                        first_segments,
+                        first_pruned,
+                        page_stats,
+                        first_accounting.snapshot(),
+                        first_estimate,
+                        first_io_shape,
+                        first_accounting.dictionary_probe().stats(),
+                    ),
+                ))
+            }
             Err(other) => Err(other),
+        }
+    }
+
+    /// The winning attempt's snapshot levels, estimated segments and opened
+    /// segments, on this request's timings.
+    fn record_attempt_counts(
+        &self,
+        levels: Option<(u64, u64)>,
+        estimate: &CostEstimate,
+        accounting: &PhaseAccounting,
+    ) {
+        if let (Some(timings), Some((l0_segments, l1_parts))) = (&self.timings, levels) {
+            timings.record_snapshot_levels(l0_segments, l1_parts);
+            timings.record_segments(
+                estimate.segments,
+                accounting.snapshot().pooled().segments_opened,
+            );
         }
     }
 
@@ -3292,6 +3429,11 @@ impl QueryEngine {
                     // in `scalar`, `pushed` empty): only the former yields a
                     // pushdown result the caller may stash.
                     let pushdown = want_pushdown.then_some(pushed);
+                    self.note_route(if want_pushdown {
+                        QueryRoute::Pushdown
+                    } else {
+                        QueryRoute::Fanout
+                    });
                     return Ok((stats, pushdown, carried_abandoned_spend));
                 }
                 // `None`: a worker asked for local fallback (version skew, a
@@ -3306,6 +3448,11 @@ impl QueryEngine {
                 fell_back = true;
             }
         }
+        self.note_route(if fell_back {
+            QueryRoute::Fallback(FallbackReason::Unsupported)
+        } else {
+            QueryRoute::Local
+        });
         let stats = self
             .fetch_all_samples_and_histograms(
                 tenant_hash,
@@ -9982,6 +10129,167 @@ mod prefetch_tests {
             !mapped_pushdown,
             "beta reaches the remote, so decision 1(a) still excludes it"
         );
+    }
+
+    /// A worker that honors a partial-aggregate request with an empty answer
+    /// and answers every raw request `Unsupported`.
+    struct PushdownOnly;
+
+    #[async_trait::async_trait]
+    impl crate::distrib::client::SliceFetcher for PushdownOnly {
+        async fn fetch(
+            &self,
+            request: ravel_proto::queryfrag::v1::FetchRequest,
+        ) -> Result<crate::distrib::client::SliceResponse, crate::distrib::client::DistribError>
+        {
+            let status = if request.partial_aggregate.is_some() {
+                ravel_proto::queryfrag::v1::status::Code::Ok
+            } else {
+                ravel_proto::queryfrag::v1::status::Code::Unsupported
+            };
+            Ok(crate::distrib::client::SliceResponse {
+                scalar: Vec::new(),
+                histogram: Vec::new(),
+                partials: Vec::new(),
+                accounting: ravel_types::accounting::QueryAccountingSnapshot::default(),
+                stats: crate::fetcher::FetchStats::default(),
+                series_returned: 0,
+                samples_returned: 0,
+                status,
+                status_message: String::new(),
+                carried_abandoned_spend: false,
+            })
+        }
+    }
+
+    /// The route an instant `query` at `BASE_MS` reports on the timings
+    /// handed to `engine` with `with_timings`.
+    async fn route_of(engine: &QueryEngine, tenant_hash: TenantHash, query: &str) -> QueryRoute {
+        let timings = QueryTimings::start(
+            Arc::new(InstantClock::new()),
+            Arc::new(ravel_memory::MemoryBudget::unlimited()),
+        );
+        engine
+            .with_timings(&timings)
+            .instant_with_stats(
+                tenant_hash,
+                query,
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("instant");
+        timings.seal().route
+    }
+
+    /// Issue #4818: the route the metrics fetch took, read from the request's
+    /// timings. No distributed context is `Local`; zero thresholds and a raw
+    /// selector are `Fanout`; an eligible instant `count_over_time` is
+    /// `Pushdown`; a worker answering `Unsupported` is `Fallback`. A request
+    /// whose one matcher set was pushed down and whose other fell back reports
+    /// `Fallback`, which outranks `Pushdown`.
+    #[tokio::test]
+    async fn route_names_local_fanout_pushdown_and_fallback() {
+        let base_hour = u32::try_from(BASE_NS / (3_600 * NS_PER_SEC)).expect("hour bucket");
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        publish_metric_segment(
+            &store,
+            tenant_hash,
+            1,
+            "m",
+            vec![
+                Sample {
+                    ts_ns: BASE_NS - NS_PER_MIN,
+                    value: 1.0,
+                },
+                Sample {
+                    ts_ns: BASE_NS - 2 * NS_PER_MIN,
+                    value: 2.0,
+                },
+            ],
+            base_hour,
+            BASE_NS,
+        )
+        .await;
+
+        let local = engine(Arc::clone(&store));
+        assert_eq!(route_of(&local, tenant_hash, "m").await, QueryRoute::Local);
+
+        let segments = resolve_metric_segments(Arc::clone(&store), tenant_hash, BASE_NS).await;
+        let (worker, handle) = spawn_metric_worker(Arc::clone(&store), segments).await;
+        let distributed = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(Arc::new(worker), zero_thresholds()),
+        ));
+        assert_eq!(
+            route_of(&distributed, tenant_hash, "m").await,
+            QueryRoute::Fanout
+        );
+        assert_eq!(
+            route_of(&distributed, tenant_hash, "count_over_time(m[5m])").await,
+            QueryRoute::Pushdown
+        );
+        handle.abort();
+
+        let unsupported = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(
+                Arc::new(FixedStatus(
+                    ravel_proto::queryfrag::v1::status::Code::Unsupported,
+                )),
+                zero_thresholds(),
+            ),
+        ));
+        assert_eq!(
+            route_of(&unsupported, tenant_hash, "m").await,
+            QueryRoute::Fallback(FallbackReason::Unsupported)
+        );
+
+        let mixed = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(Arc::new(PushdownOnly), zero_thresholds()),
+        ));
+        assert_eq!(
+            route_of(&mixed, tenant_hash, "count_over_time(m[5m]) + n").await,
+            QueryRoute::Fallback(FallbackReason::Unsupported)
+        );
+    }
+
+    /// Issue #4818: a request's timings survive the budget scoping every HTTP
+    /// request goes through, so the scoped engine records resolve, fetch and
+    /// evaluate on the handle the caller passed to `with_timings`.
+    #[tokio::test]
+    async fn scoped_engine_keeps_the_request_timings() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        publish_metric(
+            &store,
+            tenant_hash,
+            1,
+            "metric_a",
+            BASE_NS - NS_PER_MIN,
+            1.0,
+        )
+        .await;
+        let clock = Arc::new(crate::timings::TestClock::default());
+        let eng = engine(Arc::clone(&store));
+        let timings = QueryTimings::start(clock, eng.memory_budget());
+        eng.with_timings(&timings)
+            .instant_with_budgets(
+                tenant_hash,
+                "metric_a",
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(30),
+                Some(&RequestBudgets::default()),
+            )
+            .await
+            .expect("instant");
+        let sealed = timings.seal();
+        for stage in [QueryStage::Resolve, QueryStage::Fetch, QueryStage::Evaluate] {
+            assert!(sealed.stage_ns(stage) > 0, "{stage:?}: {sealed:?}");
+        }
     }
 
     /// ADR-0103 (epic #64) differential: the pushed-down result is identical to

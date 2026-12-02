@@ -414,7 +414,10 @@ async fn distributed_query_http_equals_local_http() {
     // The core ADR-0071 guarantee: fanned-out results are byte-identical to
     // local. This equality is what flips if the distributed path diverges.
     //
-    // `stats.phases` is excluded, and only that field. The per-phase cost split
+    // `stats.phases` and `stats.timings` are excluded, and only those fields.
+    // `stats.timings` is per-run diagnostics, not part of the result: its wall
+    // times differ between any two runs and its route differs between a
+    // fanned-out query and a local one (issue #4818). The per-phase cost split
     // (issue #935) is a diagnostic attribution, not part of the result: a
     // distributed query's segment reads happen inside a remote worker, which
     // returns one pooled `QueryAccountingSnapshot` with no phase breakdown, so
@@ -431,18 +434,20 @@ async fn distributed_query_http_equals_local_http() {
     // accounting nor the query's budgets (ADR-0071 pinned-record amendment), so
     // the distributed query's pooled accounting equals the local query's, that
     // one extra GET not included.
-    let strip_phases = |body: &serde_json::Value| -> serde_json::Value {
+    let strip_diagnostics = |body: &serde_json::Value| -> serde_json::Value {
         let mut data = body["data"].clone();
-        data["stats"]
-            .as_object_mut()
-            .expect("stats is an object")
+        let stats = data["stats"].as_object_mut().expect("stats is an object");
+        stats
             .remove("phases")
             .expect("stats carries the per-phase cost split");
+        stats
+            .remove("timings")
+            .expect("stats carries the stage timings");
         data
     };
     assert_eq!(
-        strip_phases(&distributed_body),
-        strip_phases(&local_body),
+        strip_diagnostics(&distributed_body),
+        strip_diagnostics(&local_body),
         "distributed `data` must be byte-identical to local outside the per-phase cost attribution:\n  distributed={distributed_body}\n  local={local_body}"
     );
     // Sanity: the query actually returned the published series, so the equality
