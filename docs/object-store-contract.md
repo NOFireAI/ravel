@@ -1974,12 +1974,25 @@ adapter contract:
    record above, so Ravel stops reading it, but the locked version holding
    the value stays in storage until its retain-until `R` has passed and
    the noncurrent-version expiration, `E_v` after the delete, has removed
-   it. The erasure bound for such a tenant is therefore
+   it. Counted from the reconcile, the erasure bound for such a tenant is
    `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is
    when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the
    stale object's `last_modified`, `S` is one sweep interval (default
    5 min), and `R` is the locked version's retain-until; it is not
-   `max(bound + E_v, R)`.
+   `max(bound + E_v, R)`. For a `.done` written under the completion
+   check's HEAD conditions (docs/deletion-and-gc.md, "The stages in
+   detail"), the HEAD that stops naming the objects the request's rewrites
+   superseded is written before the `.done`, so the bound counts from the
+   `.done`: `max(max(T_done, T_w + protection_horizon) + S + E_v, R)`,
+   where `T_done` is the `.done`'s `completed_unix_ns`. No bound counted
+   from `.done` is stated for an hour whose bucket holds a retention
+   tombstone, which the completion check passes before it reads HEAD
+   (ADR-4747, fold race amendment, Residuals item 18), or for a `.done`
+   written without the HEAD conditions (docs/consistency-model.md,
+   "Selective subject erasure"); for those the bound counted from the
+   reconcile stands. While a legal hold covers catalog keys the sweep does
+   not delete the objects it covers, and they have no bound (ADR-4747
+   decision (c)).
 
    An older shipped template made this worse than that bound.
    `deploy/iam/maintain.json`'s `DenyDeleteProtected` statement used to deny
@@ -2017,7 +2030,7 @@ adapter contract:
 
    | Catalog posture | What stays after an erasure | Until |
    |---|---|---|
-   | No retention on catalog keys | Replaced HEAD versions with their slice bounds; stale `.csnap`, `.cstat` and `.kidx` objects | For a HEAD version, `E_v` after its replacement; for a stale object, the sweep's delete plus `E_v`, `max(T_f, T_w + protection_horizon) + S + E_v` |
+   | No retention on catalog keys | Replaced HEAD versions with their slice bounds; stale `.csnap`, `.cstat` and `.kidx` objects | For a HEAD version, `E_v` after its replacement; for a stale object, the sweep's delete plus `E_v`: `max(T_done, T_w + protection_horizon) + S + E_v`, or with `T_f` in place of `T_done` where the bound paragraph above says so, and none while a legal hold covers catalog keys |
    | Retention on HEAD only | Each locked HEAD version's inner slice bounds; the stale objects as above | For the bounds, the later of `E_v` after the replacement and `R`; the stale objects as above |
    | Retention on the whole family | Every carrier this section lists | The later of `E_v` after the replacement or delete, and `R` |
 
