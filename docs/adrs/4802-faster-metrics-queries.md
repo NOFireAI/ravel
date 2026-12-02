@@ -479,7 +479,8 @@ verdict, so the orchestrator applies it with no further owner question.
 4. A phase or stage that holds 30 % or more of a priced statement's wall
    and belongs to no track gets its own issue and one single-variable
    experiment. No track is built for that statement until it reads out,
-   and this ADR gains a section that records it.
+   and this ADR gains an amendment that records it, with its marker
+   (`docs/adrs/README.md`, "Amending an ADR").
 5. A closed or parked track is closed on #4802 with its numbers by the
    orchestrator. Approval of this ADR approves that rule.
 6. If a track's start figure is still absent after one instrument fix and
@@ -499,7 +500,7 @@ produces it before Run B.
 | T4 streaming frames | rate query, fan-out arm | first frame at 90 % or more of slice wall, and 256 MiB or more of frames in a slice | under 64 MiB of frames | first-frame time, worker peak resident memory | predicted |
 | T5 grid operation | range count and presence statements, fan-out arm | the wire union, fold and evaluate are 30 % or more of wall, and steps times series folded is less than samples folded | below 15 %, or points at or above samples | wall against the best eligible route at equal total resources | predicted |
 | T6 rate at the owner | rate query, 600 s pass | #3788 resolved, fold and evaluate 30 % or more of wall, steps times series folded less than samples folded | below 15 %, or points at or above samples | acceptance test 4 of Decision 6 | predicted |
-| T7 SQL worker-side filter | distinct-pair statement over Flight, fan-out | workers ship 4 or more rows per row that passes the coordinator's filter, or the Flight arm fails where HTTP answers | under 1.5 rows | rows and bytes shipped per slice | predicted |
+| T7 SQL worker-side filter | distinct-pair statement over Flight, fan-out | workers ship 4 or more rows per row that passes the coordinator's filter, or the Flight arm fails where HTTP answers | under 1.5 rows, and the Flight arm answers wherever HTTP answers | rows and bytes shipped per slice | predicted |
 | T8 dictionary projection | distinct-pair statement over Flight, no fan-out | the projection that evaluates `label()` and the aggregates over its keys are 20 % or more of the plan's summed compute time | below 10 % | that compute time; the drain stage wall over HTTP | predicted |
 | T9 worker-side tuple dedup | distinct-pair statement over Flight, fan-out | T7 has started, and 100 or more rows pass the coordinator's filter per distinct tuple | T7 closed, or under 10 rows | rows shipped; merge, dedup and aggregate compute time | predicted |
 
