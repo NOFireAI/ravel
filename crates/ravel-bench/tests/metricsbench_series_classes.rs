@@ -955,14 +955,14 @@ fn assert_paths_agree(
         limits,
         ObjectsPath::Streaming,
     )
-    .expect("streaming run");
+    .unwrap_or_else(|e| panic!("{name}: streaming run: {e}"));
     let whole = run_objects_at(
         &fixture.list,
         fixture.read(),
         limits,
         ObjectsPath::WholeLoad,
     )
-    .expect("whole-load run");
+    .unwrap_or_else(|e| panic!("{name}: whole-load run: {e}"));
     let streaming = serde_json::to_string_pretty(&streaming).expect("json");
     let whole = serde_json::to_string_pretty(&whole).expect("json");
     if let Some((line, (s, w))) = streaming
