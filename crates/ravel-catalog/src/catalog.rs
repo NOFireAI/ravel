@@ -2693,6 +2693,44 @@ impl Catalog {
         .await
     }
 
+    /// [`Catalog::resolve_pruned_with_parts_and_generations`], also returning
+    /// where the resolve's wall time went ([`ResolveTimings`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_pruned_with_parts_and_generations_timed(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        range: TimeRange,
+        min_tokens: &[CommitToken],
+        now_ns: i64,
+        name_filter: Option<&str>,
+        accounting: &QueryAccounting,
+    ) -> Result<
+        (
+            Snapshot,
+            SegmentOrigins,
+            Vec<ShardGeneration>,
+            SnapshotParts,
+            ResolveTimings,
+        ),
+        CatalogError,
+    > {
+        let mut timings = ResolveTimings::default();
+        let (snapshot, origins, generations, parts) = self
+            .resolve_with_charged_parts(
+                tenant,
+                signal,
+                range,
+                min_tokens,
+                now_ns,
+                name_filter,
+                accounting,
+                &mut timings,
+            )
+            .await?;
+        Ok((snapshot, origins, generations, parts, timings))
+    }
+
     /// The resolve behind the `*_with_parts*` entry points: the part handles
     /// are charged to the memory budget once the resolve returns.
     #[allow(clippy::too_many_arguments)]
@@ -2781,6 +2819,45 @@ impl Catalog {
             accounting,
         )
         .await
+    }
+
+    /// [`Catalog::resolve_pruned_with_generations`], also returning where the
+    /// resolve's wall time went ([`ResolveTimings`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_pruned_with_generations_timed(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        range: TimeRange,
+        min_tokens: &[CommitToken],
+        now_ns: i64,
+        name_filter: Option<&str>,
+        accounting: &QueryAccounting,
+    ) -> Result<
+        (
+            Snapshot,
+            SegmentOrigins,
+            Vec<ShardGeneration>,
+            ResolveTimings,
+        ),
+        CatalogError,
+    > {
+        let mut timings = ResolveTimings::default();
+        let (snapshot, origins, generations, _parts) = self
+            .resolve_traced(
+                tenant,
+                signal,
+                range,
+                min_tokens,
+                now_ns,
+                name_filter,
+                accounting,
+                false,
+                self.window_hour_bounds(range, now_ns),
+                &mut timings,
+            )
+            .await?;
+        Ok((snapshot, origins, generations, timings))
     }
 
     /// Instruments the whole LIST/GET fan-out with the `catalog_resolve` span

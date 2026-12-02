@@ -52,6 +52,7 @@ use ravel_object_store::get_latency::GetPhase;
 use ravel_types::accounting::{AccessIntent, QueryAccounting, QueryAccountingSnapshot};
 
 use crate::fetcher::DictionaryProbeGates;
+use crate::timings::QueryTimings;
 
 /// The phases a query's object-store cost is split across (issue #796). See
 /// the [module docs](self) for what each phase covers.
@@ -318,6 +319,10 @@ pub struct PhaseAccounting {
     /// selector plan, shared by every sparse catalog probe the attempt runs.
     /// Unarmed unless the PromQL engine arms them.
     dictionary_probe: Arc<DictionaryProbeGates>,
+    /// The PromQL request's timings the fetch pipeline charges per-phase
+    /// time to (ADR-4802 decision 1). `None` runs no phase timer and reads no
+    /// clock.
+    timings: Option<Arc<QueryTimings>>,
 }
 
 impl PhaseAccounting {
@@ -359,7 +364,20 @@ impl PhaseAccounting {
             shared: true,
             decoded_cache: Arc::default(),
             dictionary_probe: Arc::default(),
+            timings: None,
         }
+    }
+
+    /// This handle, charging per-phase time to `timings`. Clones share it.
+    #[must_use]
+    pub(crate) fn with_timings(mut self, timings: Option<Arc<QueryTimings>>) -> Self {
+        self.timings = timings;
+        self
+    }
+
+    /// The request timings per-phase time is charged to, if any.
+    pub(crate) fn timings(&self) -> Option<&Arc<QueryTimings>> {
+        self.timings.as_ref()
     }
 
     /// This attempt's decoded-column cache counters.

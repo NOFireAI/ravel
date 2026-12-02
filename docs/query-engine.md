@@ -3895,6 +3895,10 @@ doc's own vocabulary:
   land on `probe` or `scan`. The pages it decodes are charged here too:
   its `page_bytes_decoded` is phase 2's alone.
 
+The time each of these phases spent on a PromQL request (busy, union, wait
+and compute) is in `stats.timings.phases`; see "Per-phase sums" under
+"Stage timings (ADR-4802)" below.
+
 Decode (turning fetched bytes into typed samples/rows) is deliberately
 not a seventh phase: it issues no store request, so it has nothing to
 attribute a request or wire-byte counter to. Its own byte figures
@@ -4715,10 +4719,16 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   and the coordinator fetched that matcher set locally.
 - `wallMs`, `otherMs`.
 - `stages`: `admissionMs`, `resolveMs`, `fetchMs`, `foldMs`, `evaluateMs`,
-  `auditMs`, `encodeMs`.
+  `auditMs`, `encodeMs`, and the catalog's split of the resolve stage,
+  `resolveGenerationsMs`, `resolveListWaveMs`, `resolveRecordsMs` and
+  `resolveOtherMs` (below).
 - `snapshot`: `l0Segments`, `l1Parts`.
 - `segmentsPredicted`, `segmentsOpened`, `seriesFolded`, `samplesFolded`,
   `peakReservedBytes`, `timerReads`.
+- `phases`: one member per query phase, keyed `resolve`, `plan`, `probe`,
+  `scan`, `keyIndex`, `fetch` in that order (the names and order of
+  `QueryPhase::ALL`, the same phases as `stats.phases`), each
+  `{ busyMs, unionMs, waitMs, computeMs }` (below).
 
 **The identity.** The stages run one after another. Opening a stage closes
 the open one at the same clock reading, so the stages leave no gap between
@@ -4794,16 +4804,94 @@ budget seen at any of this request's clock readings. The budget is shared by
 every query in the process, so the figure includes other queries'
 reservations, and it is sampled, so a peak between two readings is missed.
 
-**`timerReads`** counts this request's clock readings: one at the start, one
-per stage transition and one at the seal. Timers sit at stage granularity
-and never per sample, series, page row or segment; a metrics-only query with
-one resolve attempt reads the clock 10 times whatever its segment and sample
-counts (`timings_tile_the_request` pins this over 1, 2 and 4 segments and 10
-and 1,000 samples per series).
+**The resolve split.** `resolveGenerationsMs`, `resolveListWaveMs`,
+`resolveRecordsMs` and `resolveOtherMs` are the catalog's `ResolveTimings`
+(`crates/ravel-catalog/src/resolve_timings.rs`): the provisioning and
+generation history reads, the joined LIST wave with its HEAD lookups, the
+record pass up to the sorted segment set, and the rest of the resolve. They
+are summed over every resolve the request ran that returned: the log lane's
+and each metrics attempt's. They read the catalog's own clock, so their sum
+is at most `resolveMs` when both clocks keep the same time (the default
+`InstantClock` on both sides does); the rest of `resolveMs` is the engine's
+own work around the catalog call, such as segment admission and, on the
+metrics lane, the request-budget check.
+
+**Per-phase sums.** `phases` sums each query phase's work over the
+segments a metrics fetch runs concurrently (ADR-4802 decision 1). Four
+figures per phase:
+
+- `busyMs`: the summed duration of the phase's intervals. Under
+  concurrency it can exceed the wall time they span.
+- `unionMs`: the wall time covered by at least one of the phase's
+  intervals, so overlapping intervals count once; at most `busyMs`.
+- `waitMs`: for each GET issued in the phase, the wait for the GET
+  limiter's permit; for each catalog decode job sent through the read gate,
+  the gate call's time outside the job itself (the permit wait, the handoff
+  to the blocking pool and the return, or only the call overhead for a job
+  the gate runs inline). Without a read gate no gate wait is counted.
+- `computeMs`: sections that run without awaiting. It is the busy time of
+  those sections, not operating-system CPU time.
+
+Per phase:
+
+- **resolve**: `busyMs` and `unionMs` are `resolveMs`, since resolves run
+  one at a time. `waitMs` and `computeMs` are `null`: the resolve's waits
+  and decodes run inside ravel-catalog, whose split is the four resolve
+  fields above.
+- **plan**: one interval per segment, around its open (the footer read and
+  any footer chase). `waitMs` is its GETs' limiter wait; `computeMs` is 0.
+- **probe**: one interval per segment, around its catalog fetch and
+  decode. `waitMs` is its GETs' limiter wait plus the gate wait of its
+  catalog decode jobs (the catalog decode and the sparse probe's dictionary
+  check); `computeMs` is those decodes, inside the job when gated.
+- **scan**: one interval per page batch, from the batch's page fetch to the
+  end of its last decode group. `waitMs` is the page GETs' limiter wait;
+  `computeMs` is, per decode group, the scalar and histogram page decodes
+  and the per-batch fold the fetch hands them to.
+- **keyIndex**: one interval around each key-index route call of the
+  metrics fetch, which issues the leaf reads. `waitMs` is the leaf GETs' limiter
+  wait; `computeMs` is 0.
+- **fetch**: TopK late materialization's row fetch, which PromQL never
+  runs, so all four figures are 0.
+
+**Phases against stages.** Every plan, probe, scan and keyIndex interval
+opens and closes inside the fetch stage, so each of their `unionMs` is at
+most `fetchMs`. The phases sit inside `fetchMs` without tiling it: the
+fetch stage also holds the dictionary probe's arming, the distributed slice
+fetches, federation, the budget checks, and each matcher set's
+native-histogram fold and their union, which are in no phase, and a
+phase's `busyMs` can exceed `fetchMs` under concurrency. The phases do not
+sum to `fetchMs`.
+
+**Not timed.** The phase timers run on the PromQL metrics lane's segment
+fetch only (`SegmentFetcher::fetch_decoded`) and its key-index route. The
+log lane (`LogSegmentFetcher`, its GETs and its read gate jobs), the span
+fetcher, the series listing paths' segment opens
+(`fetch_series_phase_accounted`, `list_series_phase_accounted`), and every
+pooled fetch entry point (`PhaseAccounting::pooled_over`, which `ravel-sql`
+reaches) carry no timings and read no clock. Slices fetched by workers are
+not in these figures.
+
+**`timerReads`** counts this request's clock readings: one at the start,
+one per stage transition and one at the seal, and the phase timers'
+readings in the metrics fetch: two per plan and per probe interval of each
+segment, two per scan page batch and two per decode group in it, four per
+catalog decode job sent through the read gate and two per catalog decode run
+without one, two per key-index route call, and two per GET issued inside a
+phase. Nothing reads the clock per sample, series or page row, so the count
+is linear in segments, page batches, decode groups, gate jobs and GETs. A
+metrics-only query with one resolve attempt over L0 segments of one series
+each, each opened by one whole-object GET, with no read gate, reads the
+clock 12 + 12 x segments times (`timings_tile_the_request` pins this over
+1, 2 and 4 segments and 10 and 1,000 samples per series;
+`timer_reads_are_linear_in_segments_and_gate_jobs` pins the gate-job term
+and that 1 and 50 series in one L0 segment differ only by the GET term).
 
 The timings read time only through the `ravel_cpu_gate::MonotonicClock` the
 engine holds (`QueryEngine::with_monotonic_clock`, `InstantClock` by
-default); the engine's deadlines keep their own clock. The
+default); the engine's deadlines keep their own clock. The resolve split is
+the exception: the catalog measures it on its own clock
+(`Catalog::with_monotonic_clock`). The
 figures live in a request-scoped `QueryTimings` handle, not in
 `QueryStats`, which exists only when the query succeeds, so a holder of
 the handle can still read them after an error, a timeout or a dropped
