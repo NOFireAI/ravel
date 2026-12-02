@@ -2140,3 +2140,18 @@ alert:
 - `ravel_maintain_erasure_first_sights`, a gauge of the size of the
   first-sight state;
 - `ravel_maintain_erasure_requests_without_refold_route_total`.
+
+The three gauges are per cycle, summed over the pairs a process ran, and
+carry nothing from an earlier cycle. The pass records all three on every
+exit: the two request gauges from the buckets it judged, deferred or not,
+and empty when nothing is pending or the pending listing failed; the
+first-sight gauge as the size of the pair's first-sight state after the
+pass. The counter adds one per request per pass, for each request on either
+request gauge, in a tick with no refold queue. "Counted per pair" in "The
+cases" and "the no-route count per pair" in the W2 row give the scope of
+the route test, which is per tenant and signal; the unit counted is the
+request, as decision (a) says ("counts the request").
+`a_request_blocked_by_head_is_counted` pins it: two requests in one pair
+add 2 a tick. A request held for a newer HEAD in one bucket and blocked by
+HEAD in another is on the blocked gauge only and is counted once
+(`a_request_held_in_one_bucket_and_blocked_by_head_in_another_is_counted_once`).
