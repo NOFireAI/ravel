@@ -945,7 +945,10 @@ marker (ADR-2993, erasure amendment):
   fold (`--disable-fold`) the maintain tick instead logs the hours in a WARN
   line containing `no refold route`, and the request waits for an operator
   fold (`ravel-cli catalog fold` with `--refold-from-hour` and
-  `--refold-to-hour`).
+  `--refold-to-hour`). Such a request is counted on the gauge
+  `ravel_maintain_erasure_requests_blocked_by_head`; in a process with no
+  scheduled fold each pass also adds one for it to the counter
+  `ravel_maintain_erasure_requests_without_refold_route_total`.
   Completion is *verified, not assumed*, and verified
   through the SAME resolver a query runs: the pass writes the `.done` record
   only when, for every bucket in the request's scope, the catalog resolver
@@ -971,17 +974,25 @@ marker (ADR-2993, erasure amendment):
   hour above HEAD's watermark, at most about 25 min after the earliest
   possible rewrite; for a covered hour HEAD names nothing of, until the next
   fold that advances the watermark, at most about 1 h 11 min. The first
-  sights are in memory only, so a restart of the maintain process, or a move
+  sights are in memory only (their count, summed over the pairs a process's
+  last cycle ran, is the gauge `ravel_maintain_erasure_first_sights`), so a
+  restart of the maintain process, or a move
   of shard 0 of the pair to another process, starts the same wait again. A
   failed listing or gather does not: a pass drops the first sights of records
   it did not gather only when it deferred nothing and learned which rewrite
   records head the chains of every bucket it gathered. With
-  no fold of the pair (`--disable-fold`, or a tenant the fold's tenant
-  restriction leaves out) such a request stays pending until an operator
-  runs a fold. An operator sees, on every pass that holds a request only on
-  this condition, the INFO line `maintenance: erasure completion held for a
-  newer catalog HEAD` naming the ids of those requests and the hours this
-  condition held any request in on that pass, then, as the request
+  no fold of the pair (`--disable-fold`) such a request stays pending until
+  an operator runs a fold. A tenant the `--maintain-tenant` or
+  `--tenant-token` restriction leaves out gets no maintain tick at all, so no
+  pass judges its request and no operator fold completes it: naming the
+  tenant with `--maintain-tenant` does. An operator sees, on every pass that
+  holds a request only on this condition, the INFO line `maintenance: erasure
+  completion held for a newer catalog HEAD` naming the ids of those requests
+  and the hours this condition held any request in on that pass, and the
+  gauge `ravel_maintain_erasure_requests_waiting_for_newer_head` counting
+  them (with, in a process with no scheduled fold, the counter
+  `ravel_maintain_erasure_requests_without_refold_route_total` rising by one
+  a pass for each), then, as the request
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
   WARN line. The question whether HEAD names such an object is
