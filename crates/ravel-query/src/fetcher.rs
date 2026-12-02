@@ -1808,12 +1808,29 @@ impl SegmentFetcher {
         range: GetRange,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, StoreError> {
+        // Inside a phase scope (a timed PromQL fetch) the limiter wait is
+        // charged to that phase's wait time and the GET mirrored on its
+        // timer, at the lines the accounting counts it.
+        let scope = crate::timings::current_phase_scope();
+        let wait_started = scope.as_ref().map(|s| s.timings.phase_reading());
         let _permit = self.get_limiter.acquire().await.map_err(|_| {
             StoreError::Transient("GetLimiter semaphore closed unexpectedly".into())
         })?;
+        if let (Some(scope), Some(started)) = (&scope, wait_started) {
+            let waited = scope.timings.phase_reading().saturating_sub(started);
+            scope.timings.add_phase_wait(scope.phase, waited);
+        }
         accounting.record_s3_request(AccountedOp::Get);
+        if let Some(scope) = &scope {
+            scope.timings.record_phase_get(scope.phase);
+        }
         let got = self.store.get(key, range).await?;
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
+        if let Some(scope) = &scope {
+            scope
+                .timings
+                .add_phase_get_bytes(scope.phase, got.data.len() as u64);
+        }
         Ok(got)
     }
 
@@ -2521,22 +2538,24 @@ impl SegmentFetcher {
                 let mut charge = BudgetCatalogCharge::new(&self.memory_budget, catalog_use);
                 let (decoded, reservation, charge) = match &self.read_gate {
                     None => {
-                        let decoded = decode_series_meta_catalog(
-                            footer,
-                            &dict,
-                            &ids,
-                            &meta,
-                            matchers,
-                            limits,
-                            &mut charge,
-                        );
+                        let decoded = run_decode_inline(|| {
+                            decode_series_meta_catalog(
+                                footer,
+                                &dict,
+                                &ids,
+                                &meta,
+                                matchers,
+                                limits,
+                                &mut charge,
+                            )
+                        });
                         (decoded, reservation, charge)
                     }
                     Some(gate) => {
                         let size = JobSize::Bytes(reservation.size());
                         let footer = footer.clone();
                         let matchers = matchers.to_vec();
-                        gate.run(ReadSite::SegmentSection, size, move || {
+                        run_gate_job(gate, ReadSite::SegmentSection, size, move || {
                             let decoded = decode_series_meta_catalog(
                                 &footer,
                                 &dict,
@@ -2601,20 +2620,22 @@ impl SegmentFetcher {
                 let mut charge = BudgetCatalogCharge::new(&self.memory_budget, catalog_use);
                 let (decoded, reservation, charge) = match &self.read_gate {
                     None => {
-                        let decoded = decode_whole_object_catalog(
-                            footer,
-                            &object,
-                            matchers,
-                            limits,
-                            &mut charge,
-                        );
+                        let decoded = run_decode_inline(|| {
+                            decode_whole_object_catalog(
+                                footer,
+                                &object,
+                                matchers,
+                                limits,
+                                &mut charge,
+                            )
+                        });
                         (decoded, reservation, charge)
                     }
                     Some(gate) => {
                         let size = JobSize::Bytes(reservation.size());
                         let footer = footer.clone();
                         let matchers = matchers.to_vec();
-                        gate.run(ReadSite::SegmentSection, size, move || {
+                        run_gate_job(gate, ReadSite::SegmentSection, size, move || {
                             let decoded = decode_whole_object_catalog(
                                 &footer,
                                 &object,
@@ -2842,23 +2863,25 @@ impl SegmentFetcher {
         let mut charge = BudgetCatalogCharge::new(&self.memory_budget, catalog_use);
         let (decoded, reservation, charge) = match &self.read_gate {
             None => {
-                let decoded = decode_chunked_catalog(
-                    footer,
-                    &dict,
-                    &ids,
-                    &idx,
-                    &chunks,
-                    matchers,
-                    limits,
-                    &mut charge,
-                );
+                let decoded = run_decode_inline(|| {
+                    decode_chunked_catalog(
+                        footer,
+                        &dict,
+                        &ids,
+                        &idx,
+                        &chunks,
+                        matchers,
+                        limits,
+                        &mut charge,
+                    )
+                });
                 (decoded, reservation, charge)
             }
             Some(gate) => {
                 let size = JobSize::Bytes(reservation.size());
                 let footer = footer.clone();
                 let matchers = matchers.to_vec();
-                gate.run(ReadSite::SegmentSparseCatalog, size, move || {
+                run_gate_job(gate, ReadSite::SegmentSparseCatalog, size, move || {
                     let decoded = decode_chunked_catalog(
                         &footer,
                         &dict,
@@ -2906,7 +2929,7 @@ impl SegmentFetcher {
         let reservation = self.reserve_fetch(inflated)?;
         let limits = self.limits;
         let holds = match &self.read_gate {
-            None => label_dict_holds_all(footer, &dict, equals, limits),
+            None => run_decode_inline(|| label_dict_holds_all(footer, &dict, equals, limits)),
             Some(gate) => {
                 let size = JobSize::Bytes(reservation.size());
                 let footer = footer.clone();
@@ -2914,7 +2937,7 @@ impl SegmentFetcher {
                     .iter()
                     .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
                     .collect();
-                gate.run(ReadSite::SegmentSparseCatalog, size, move || {
+                run_gate_job(gate, ReadSite::SegmentSparseCatalog, size, move || {
                     let equals: Vec<(&str, &str)> = equals
                         .iter()
                         .map(|(n, v)| (n.as_str(), v.as_str()))
@@ -3103,11 +3126,17 @@ impl SegmentFetcher {
         S: FnMut(Vec<RunDecode>, Vec<RunHistogramDecode>) -> Result<(), E>,
     {
         let key = seg_ref.data_object_key.as_str();
-        let (footer, total_size, suffix_etag, mut regions) = self
-            .open_segment(tenant_hash, seg_ref, accounting.plan())
-            .await?;
-        let selected = self
-            .decode_selected(
+        let timings = accounting.timings();
+        let (footer, total_size, suffix_etag, mut regions) = crate::timings::in_phase(
+            timings,
+            QueryPhase::Plan,
+            self.open_segment(tenant_hash, seg_ref, accounting.plan()),
+        )
+        .await?;
+        let selected = crate::timings::in_phase(
+            timings,
+            QueryPhase::Probe,
+            self.decode_selected(
                 seg_ref,
                 tenant_hash,
                 &footer,
@@ -3117,8 +3146,9 @@ impl SegmentFetcher {
                 matchers,
                 accounting.probe(),
                 accounting.dictionary_probe(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let wanted: Vec<&SeriesEntryV4> = selected
             .iter()
             .filter(|e| kinds.wants(e.entry.value_kind))
@@ -3186,16 +3216,23 @@ impl SegmentFetcher {
                 _ => "mixed",
             };
             let mut batch_regions = FetchedRegions::borrowing(&regions, &ranges);
-            self.fetch_pages(
-                seg_ref,
-                tenant_hash,
-                &ranges,
-                page_kind,
-                scalar_entries.len() + histogram_entries.len(),
-                max_runs,
-                &suffix_etag,
-                &mut batch_regions,
-                accounting.scan(),
+            // One scan interval per page batch, from its page fetch to the end
+            // of its last sink call.
+            let scan_interval = timings.map(|t| t.phase_interval(QueryPhase::Scan));
+            crate::timings::with_phase_scope(
+                timings,
+                QueryPhase::Scan,
+                self.fetch_pages(
+                    seg_ref,
+                    tenant_hash,
+                    &ranges,
+                    page_kind,
+                    scalar_entries.len() + histogram_entries.len(),
+                    max_runs,
+                    &suffix_etag,
+                    &mut batch_regions,
+                    accounting.scan(),
+                ),
             )
             .await?;
             // The decoded runs are charged before they are built and held
@@ -3223,6 +3260,9 @@ impl SegmentFetcher {
             self.observe_batch(&regions, &batch_regions, scalar_entries.len(), &groups);
             for group in groups {
                 let decoded_reservation = self.reserve_fetch(group.charge)?;
+                // The group's decodes and its sink call (the engine's
+                // per-batch fold) are scan compute.
+                let compute = timings.map(|t| t.phase_compute(QueryPhase::Scan));
                 let scalar_out = if group.with_scalar {
                     let (out, batch_stats) = self.build_scalar_decodes(
                         key,
@@ -3258,8 +3298,10 @@ impl SegmentFetcher {
                     )?
                 };
                 sink(scalar_out, histogram_out)?;
+                drop(compute);
                 drop(decoded_reservation);
             }
+            drop(scan_interval);
             drop(batch_regions);
         }
         Ok(stats)
@@ -4760,6 +4802,57 @@ fn decode_whole_object_catalog(
 /// at shutdown, or the gate was closed. Either is transient.
 pub(crate) fn gate_not_run(err: CpuGateError) -> StoreError {
     StoreError::Transient(format!("read CPU gate: {err}"))
+}
+
+/// Runs a catalog decode `job` on `gate`. Inside a phase scope the job's own
+/// run is that phase's compute time and the rest of the call (the permit
+/// wait, the handoff to the blocking pool and the return, or only the call
+/// overhead for an inline job) its wait time: four clock readings.
+async fn run_gate_job<F, R>(
+    gate: &ReadGate,
+    site: ReadSite,
+    size: JobSize,
+    job: F,
+) -> Result<R, CpuGateError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let Some(scope) = crate::timings::current_phase_scope() else {
+        return gate.run(site, size, job).await;
+    };
+    let outer_started = scope.timings.phase_reading();
+    let timings = std::sync::Arc::clone(&scope.timings);
+    let ran = gate
+        .run(site, size, move || {
+            let started = timings.phase_reading();
+            let out = job();
+            (out, timings.phase_reading().saturating_sub(started))
+        })
+        .await;
+    let outer = scope.timings.phase_reading().saturating_sub(outer_started);
+    match ran {
+        Ok((out, inner)) => {
+            scope.timings.add_phase_compute(scope.phase, inner);
+            scope
+                .timings
+                .add_phase_wait(scope.phase, outer.saturating_sub(inner));
+            Ok(out)
+        }
+        Err(err) => {
+            scope.timings.add_phase_wait(scope.phase, outer);
+            Err(err)
+        }
+    }
+}
+
+/// Runs a catalog decode `job` in place, as a fetcher without a read gate
+/// does. Inside a phase scope it is that phase's compute time (two clock
+/// readings), with no wait.
+fn run_decode_inline<R>(job: impl FnOnce() -> R) -> R {
+    let scope = crate::timings::current_phase_scope();
+    let _compute = scope.as_ref().map(|s| s.timings.phase_compute(s.phase));
+    job()
 }
 
 /// A failed catalog decode job (ADR-1702 decision 2). A panic is the decode's

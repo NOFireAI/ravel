@@ -12,38 +12,51 @@
 //! `QueryStats` exists only on success, so a reader after a timeout or a
 //! dropped future needs a handle it already holds.
 //!
-//! Timers sit at stage granularity: a request reads the clock once at its
-//! start, once per transition, once per unsealed [`QueryTimings::snapshot`]
-//! and once at its seal, never per sample, series, page row or segment.
-//! `timerReads` counts them.
+//! Beside the stages, each [`QueryPhase`] keeps sums over its concurrent
+//! work (ADR-4802 decision 1): busy (summed interval time), union (the wall
+//! its intervals cover), wait (GET limiter and read gate waits) and compute
+//! (synchronous decode and fold sections). Intervals are
+//! [`QueryTimings::phase_interval`] guards; the fetcher finds the handle and
+//! the phase through the task-local [`with_phase_scope`] sets.
+//!
+//! A request reads the clock once at its start, once per stage transition,
+//! once per unsealed [`QueryTimings::snapshot`] and once at its seal. The
+//! metrics fetch adds two readings per plan and per probe interval of each
+//! segment, two per scan page batch and two per decode group in it, four per
+//! catalog decode job sent through the read gate and two per catalog decode
+//! run without one, two per key-index route call, and two per GET issued
+//! inside a phase scope. Nothing reads it per sample, series or page row.
+//! `timerReads` counts every reading.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use ravel_catalog::ResolveTimings;
 use ravel_cpu_gate::MonotonicClock;
 use ravel_memory::MemoryBudget;
 
 use crate::QueryEngine;
+use crate::phase_accounting::QueryPhase;
 
-/// One stage of a PromQL request, in execution order.
+/// One stage of a PromQL request, in execution order. Where each stage
+/// starts and ends is written once, in docs/query-engine.md, "What each
+/// stage covers".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryStage {
-    /// The fleet-global admission check and the request setup that follows
-    /// it, up to the first resolve.
+    /// The admission check and request setup.
     Admission,
-    /// Catalog snapshot resolve and segment admission, and on the metrics
-    /// lane the request-budget check after it.
+    /// The catalog snapshot resolve.
     Resolve,
-    /// Key-index routing, every segment and slice fetch, federation, and the
-    /// per-batch fold that runs inside the fetch.
+    /// The segment and slice fetch.
     Fetch,
-    /// The coordinator's post-fetch merge of the metrics lane.
+    /// The coordinator's post-fetch merge.
     Fold,
-    /// PromQL evaluation, including any wait for the read gate.
+    /// PromQL evaluation.
     Evaluate,
-    /// The audit submission and its durability wait.
+    /// The audit submission.
     Audit,
-    /// Conversion of the result to its JSON form.
+    /// The result's conversion to JSON.
     Encode,
 }
 
@@ -193,12 +206,42 @@ pub struct TimingsSnapshot {
     pub peak_reserved_bytes: u64,
     /// Clock readings this request made.
     pub timer_reads: u64,
+    /// The catalog's split of every resolve this request ran, summed, on the
+    /// catalog's own clock.
+    pub resolve_parts: ResolveTimings,
+    /// Each phase's sums, indexed by [`QueryPhase::index`]. Read with
+    /// [`Self::phase`].
+    pub(crate) phases: [PhaseTimes; QueryPhase::ALL.len()],
+}
+
+/// One [`QueryPhase`]'s sums over its concurrent work, in integer
+/// nanoseconds. Intervals still open at the reading are counted up to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PhaseTimes {
+    /// The summed duration of the phase's intervals.
+    pub(crate) busy_ns: u64,
+    /// The wall time covered by at least one of its intervals.
+    pub(crate) union_ns: u64,
+    /// GET limiter and read gate waits; `None` for resolve, whose waits are
+    /// inside the catalog.
+    pub(crate) wait_ns: Option<u64>,
+    /// Synchronous decode and fold sections; `None` for resolve.
+    pub(crate) compute_ns: Option<u64>,
+    /// GETs issued inside the phase's scope.
+    pub(crate) gets: u64,
+    /// Wire bytes those GETs transferred.
+    pub(crate) get_wire_bytes: u64,
 }
 
 impl TimingsSnapshot {
     /// The closed total of `stage`.
     pub fn stage_ns(&self, stage: QueryStage) -> u64 {
         self.stages_ns[stage.index()]
+    }
+
+    /// `phase`'s sums.
+    pub(crate) fn phase(&self, phase: QueryPhase) -> PhaseTimes {
+        self.phases[phase.index()]
     }
 
     /// The sum of every closed stage's total, saturating.
@@ -214,6 +257,39 @@ struct StageState {
     open: Option<(QueryStage, u64)>,
     totals: [u64; 7],
     sealed_at: Option<u64>,
+    resolve_parts: ResolveTimings,
+}
+
+/// One phase's open intervals and closed sums. The union is kept in O(1)
+/// memory: it opens when the active count goes from 0 to 1 and adds its
+/// length when the count returns to 0.
+#[derive(Debug, Default)]
+struct PhaseIntervals {
+    active: u64,
+    /// The sum of the open intervals' start readings.
+    start_sum: u128,
+    /// The reading at which the current union opened, while `active > 0`.
+    union_open_at: u64,
+    busy_ns: u64,
+    union_ns: u64,
+}
+
+#[derive(Debug, Default)]
+struct PhaseTimer {
+    intervals: Mutex<PhaseIntervals>,
+    wait_ns: AtomicU64,
+    compute_ns: AtomicU64,
+    gets: AtomicU64,
+    get_wire_bytes: AtomicU64,
+}
+
+impl PhaseTimer {
+    fn lock(&self) -> MutexGuard<'_, PhaseIntervals> {
+        match self.intervals.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 }
 
 /// One request's stage clock and counts. Create with [`QueryTimings::start`];
@@ -232,6 +308,7 @@ pub struct QueryTimings {
     segments_opened: AtomicU64,
     series_folded: AtomicU64,
     samples_folded: AtomicU64,
+    phases: [PhaseTimer; QueryPhase::ALL.len()],
 }
 
 impl std::fmt::Debug for QueryTimings {
@@ -256,6 +333,7 @@ impl QueryTimings {
                 open: None,
                 totals: [0; 7],
                 sealed_at: None,
+                resolve_parts: ResolveTimings::default(),
             }),
             route: AtomicU8::new(QueryRoute::Local.rank()),
             l0_segments: AtomicU64::new(0),
@@ -264,6 +342,7 @@ impl QueryTimings {
             segments_opened: AtomicU64::new(0),
             series_folded: AtomicU64::new(0),
             samples_folded: AtomicU64::new(0),
+            phases: std::array::from_fn(|_| PhaseTimer::default()),
         };
         let wall_start = timings.read_clock();
         Arc::new(QueryTimings {
@@ -354,6 +433,126 @@ impl QueryTimings {
         self.samples_folded.store(samples, Ordering::Relaxed);
     }
 
+    /// Adds one resolve's split, measured on the catalog's clock.
+    pub(crate) fn record_resolve_parts(&self, parts: ResolveTimings) {
+        let mut state = self.lock();
+        state.resolve_parts = state.resolve_parts.saturating_add(parts);
+    }
+
+    /// Opens an interval of `phase` at one reading; the guard closes it at
+    /// another when dropped, so a dropped future closes its interval at the
+    /// drop. Both readings are taken under the phase's lock, so the union
+    /// sees opens and closes in reading order.
+    pub(crate) fn phase_interval(&self, phase: QueryPhase) -> PhaseInterval<'_> {
+        let mut intervals = self.phases[phase.index()].lock();
+        let now = self.read_clock();
+        if intervals.active == 0 {
+            intervals.union_open_at = now;
+        }
+        intervals.active = intervals.active.saturating_add(1);
+        intervals.start_sum = intervals.start_sum.saturating_add(u128::from(now));
+        PhaseInterval {
+            timings: self,
+            phase,
+            started_at: now,
+        }
+    }
+
+    fn close_interval(&self, phase: QueryPhase, started_at: u64) {
+        let mut intervals = self.phases[phase.index()].lock();
+        let now = self.read_clock();
+        intervals.active = intervals.active.saturating_sub(1);
+        intervals.start_sum = intervals.start_sum.saturating_sub(u128::from(started_at));
+        intervals.busy_ns = intervals
+            .busy_ns
+            .saturating_add(now.saturating_sub(started_at));
+        if intervals.active == 0 {
+            let open_at = intervals.union_open_at;
+            intervals.union_ns = intervals.union_ns.saturating_add(now.saturating_sub(open_at));
+        }
+    }
+
+    /// Starts a compute section of `phase` at one reading; the guard adds
+    /// the section to the phase's compute time at another when dropped.
+    pub(crate) fn phase_compute(&self, phase: QueryPhase) -> PhaseCompute<'_> {
+        PhaseCompute {
+            timings: self,
+            phase,
+            started_at: self.read_clock(),
+        }
+    }
+
+    /// One clock reading, for a caller that times a section by hand (a read
+    /// gate job, whose compute and wait come from four readings).
+    pub(crate) fn phase_reading(&self) -> u64 {
+        self.read_clock()
+    }
+
+    /// Adds `ns` to `phase`'s wait time.
+    pub(crate) fn add_phase_wait(&self, phase: QueryPhase, ns: u64) {
+        self.phases[phase.index()]
+            .wait_ns
+            .fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Adds `ns` to `phase`'s compute time.
+    pub(crate) fn add_phase_compute(&self, phase: QueryPhase, ns: u64) {
+        self.phases[phase.index()]
+            .compute_ns
+            .fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Counts one GET issued in `phase`, where the accounting counts it.
+    pub(crate) fn record_phase_get(&self, phase: QueryPhase) {
+        self.phases[phase.index()]
+            .gets
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the wire bytes a GET in `phase` transferred, where the accounting
+    /// adds them.
+    pub(crate) fn add_phase_get_bytes(&self, phase: QueryPhase, bytes: u64) {
+        self.phases[phase.index()]
+            .get_wire_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn phase_figures(&self, state: &StageState, end: u64) -> [PhaseTimes; QueryPhase::ALL.len()] {
+        let mut out = [PhaseTimes::default(); QueryPhase::ALL.len()];
+        for phase in QueryPhase::ALL {
+            let timer = &self.phases[phase.index()];
+            let times = &mut out[phase.index()];
+            times.gets = timer.gets.load(Ordering::Relaxed);
+            times.get_wire_bytes = timer.get_wire_bytes.load(Ordering::Relaxed);
+            if phase == QueryPhase::Resolve {
+                // Resolves run one at a time inside the resolve stage, so the
+                // phase's busy and union time are that stage's.
+                let open = match state.open {
+                    Some((QueryStage::Resolve, opened_at)) => end.saturating_sub(opened_at),
+                    _ => 0,
+                };
+                let total = state.totals[QueryStage::Resolve.index()].saturating_add(open);
+                times.busy_ns = total;
+                times.union_ns = total;
+                continue;
+            }
+            let intervals = timer.lock();
+            let mut busy = intervals.busy_ns;
+            let mut union = intervals.union_ns;
+            if intervals.active > 0 {
+                let open_busy = (u128::from(intervals.active) * u128::from(end))
+                    .saturating_sub(intervals.start_sum);
+                busy = busy.saturating_add(u64::try_from(open_busy).unwrap_or(u64::MAX));
+                union = union.saturating_add(end.saturating_sub(intervals.union_open_at));
+            }
+            times.busy_ns = busy;
+            times.union_ns = union;
+            times.wait_ns = Some(timer.wait_ns.load(Ordering::Relaxed));
+            times.compute_ns = Some(timer.compute_ns.load(Ordering::Relaxed));
+        }
+        out
+    }
+
     /// The only clock reading: counts it and samples the reserved bytes.
     fn read_clock(&self) -> u64 {
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +574,8 @@ impl QueryTimings {
             stages_ns: state.totals,
             open_stage,
             open_stage_elapsed_ns,
+            resolve_parts: state.resolve_parts,
+            phases: self.phase_figures(state, end),
             ..self.counts_only()
         };
         snapshot.other_ns = wall_ns
@@ -399,6 +600,8 @@ impl QueryTimings {
             samples_folded: self.samples_folded.load(Ordering::Relaxed),
             peak_reserved_bytes: self.peak_reserved.load(Ordering::Relaxed),
             timer_reads: self.reads.load(Ordering::Relaxed),
+            resolve_parts: ResolveTimings::default(),
+            phases: [PhaseTimes::default(); QueryPhase::ALL.len()],
         }
     }
 
@@ -417,6 +620,83 @@ fn close_open(state: &mut StageState, now: u64) {
         let slot = &mut state.totals[stage.index()];
         *slot = slot.saturating_add(now.saturating_sub(opened_at));
     }
+}
+
+/// An open interval of one phase; dropping it closes the interval.
+#[must_use = "dropping the guard closes the interval at once"]
+pub(crate) struct PhaseInterval<'a> {
+    timings: &'a QueryTimings,
+    phase: QueryPhase,
+    started_at: u64,
+}
+
+impl Drop for PhaseInterval<'_> {
+    fn drop(&mut self) {
+        self.timings.close_interval(self.phase, self.started_at);
+    }
+}
+
+/// A running compute section of one phase; dropping it adds the section.
+#[must_use = "dropping the guard ends the section at once"]
+pub(crate) struct PhaseCompute<'a> {
+    timings: &'a QueryTimings,
+    phase: QueryPhase,
+    started_at: u64,
+}
+
+impl Drop for PhaseCompute<'_> {
+    fn drop(&mut self) {
+        let now = self.timings.read_clock();
+        self.timings
+            .add_phase_compute(self.phase, now.saturating_sub(self.started_at));
+    }
+}
+
+/// The phase timer a scoped future's GETs and read gate jobs charge.
+#[derive(Debug, Clone)]
+pub(crate) struct PhaseScope {
+    pub(crate) timings: Arc<QueryTimings>,
+    pub(crate) phase: QueryPhase,
+}
+
+tokio::task_local! {
+    static PHASE_SCOPE: PhaseScope;
+}
+
+/// Runs `fut` with `phase` of `timings` as the current [`PhaseScope`], so the
+/// fetcher's GET funnel and read gate jobs inside it charge that phase. With
+/// `None` it runs `fut` as it is and nothing reads the clock.
+pub(crate) async fn with_phase_scope<F: Future>(
+    timings: Option<&Arc<QueryTimings>>,
+    phase: QueryPhase,
+    fut: F,
+) -> F::Output {
+    match timings {
+        Some(timings) => {
+            let scope = PhaseScope {
+                timings: Arc::clone(timings),
+                phase,
+            };
+            PHASE_SCOPE.scope(scope, fut).await
+        }
+        None => fut.await,
+    }
+}
+
+/// [`with_phase_scope`] inside one [`QueryTimings::phase_interval`] of
+/// `phase`, opened when the returned future is first polled.
+pub(crate) async fn in_phase<F: Future>(
+    timings: Option<&Arc<QueryTimings>>,
+    phase: QueryPhase,
+    fut: F,
+) -> F::Output {
+    let _interval = timings.map(|timings| timings.phase_interval(phase));
+    with_phase_scope(timings, phase, fut).await
+}
+
+/// The current task's [`PhaseScope`], if [`with_phase_scope`] set one.
+pub(crate) fn current_phase_scope() -> Option<PhaseScope> {
+    PHASE_SCOPE.try_with(PhaseScope::clone).ok()
 }
 
 /// What one PromQL request carries through the handler, the service layer

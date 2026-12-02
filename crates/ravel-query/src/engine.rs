@@ -681,6 +681,17 @@ impl QueryEngine {
         }
     }
 
+    /// This engine with `tune` applied to its segment fetcher, for tests that
+    /// need a fetcher knob the engine does not expose.
+    #[cfg(test)]
+    pub(crate) fn with_fetcher_tuning(
+        mut self,
+        tune: impl FnOnce(SegmentFetcher) -> SegmentFetcher,
+    ) -> Self {
+        self.fetcher = tune(self.fetcher);
+        self
+    }
+
     /// Opens `stage` on this request's timings, closing the open one.
     fn enter_stage(&self, stage: QueryStage) {
         if let Some(timings) = &self.timings {
@@ -1806,7 +1817,7 @@ impl QueryEngine {
         // `SnapshotInvalidated` class of rare failure the metrics lane's own
         // second attempt exists to paper over, not a case worth duplicating
         // that machinery for.
-        let log_accounting = Self::promql_accounting();
+        let log_accounting = self.promql_accounting();
         // Before the log lane's own resolve, for the reason the metrics lane
         // installs before its own: this lane spends through a handle of its
         // own, and a caller's future dropped inside the log resolve or the
@@ -2283,15 +2294,18 @@ impl QueryEngine {
                 .snapshot()
                 .phase(QueryPhase::KeyIndex)
                 .total_s3_requests();
-            let mut routing = self
-                .route_metric_plans(
+            let mut routing = crate::timings::in_phase(
+                accounting.timings(),
+                QueryPhase::KeyIndex,
+                self.route_metric_plans(
                     tenant_hash,
                     &snapshot,
                     parts.as_ref(),
                     &distinct_plans,
                     &accounting,
-                )
-                .await?;
+                ),
+            )
+            .await?;
             let plan_keeps = std::mem::take(&mut routing.plan_keeps);
             drop(parts);
             // The route's leaf GETs are charged before any segment fetch
@@ -2732,9 +2746,11 @@ impl QueryEngine {
     /// A fresh accounting handle for one PromQL lane or attempt. Every PromQL
     /// read is [`AccessIntent::Interactive`]: a range query is a dashboard
     /// panel that will be asked for again, so its bytes belong in the
-    /// protected region even when it reads a whole tenant.
-    fn promql_accounting() -> PhaseAccounting {
-        let accounting = PhaseAccounting::new();
+    /// protected region even when it reads a whole tenant. The handle carries
+    /// this request's timings, so the fetches it is passed to charge their
+    /// per-phase time there.
+    fn promql_accounting(&self) -> PhaseAccounting {
+        let accounting = PhaseAccounting::new().with_timings(self.timings.clone());
         accounting.set_access_intent(AccessIntent::Interactive);
         accounting
     }
@@ -2830,7 +2846,7 @@ impl QueryEngine {
         // `QueryStats` the successful attempt reports. The live view is the
         // other side of that: it sums both attempts, because a caller that
         // cancelled after a retry started owes what both of them issued.
-        let first_accounting = Self::promql_accounting();
+        let first_accounting = self.promql_accounting();
         // Before the resolve, not after it: a caller's future dropped during
         // the first catalog LIST must still find this attempt's counters
         // through the live view.
@@ -2899,7 +2915,7 @@ impl QueryEngine {
                 source: StoreError::NotFound,
                 ..
             })) => {
-                let second_accounting = Self::promql_accounting();
+                let second_accounting = self.promql_accounting();
                 self.install_live_usage(&second_accounting);
                 self.enter_stage(QueryStage::Resolve);
                 let ResolvedBounded {
@@ -3043,10 +3059,10 @@ impl QueryEngine {
         // visible in the resolved segments while invisible to the gate.
         // With `with_parts`, the parts come from the same resolve as the
         // generations, so both read one scan set.
-        let (snapshot, origins, generations, parts) = if with_parts {
-            let (snapshot, origins, generations, parts) = self
+        let (snapshot, origins, generations, parts, resolve_parts) = if with_parts {
+            let (snapshot, origins, generations, parts, resolve_parts) = self
                 .catalog
-                .resolve_pruned_with_parts_and_generations(
+                .resolve_pruned_with_parts_and_generations_timed(
                     &tenant_hash,
                     signal,
                     window,
@@ -3056,11 +3072,11 @@ impl QueryEngine {
                     accounting,
                 )
                 .await?;
-            (snapshot, origins, generations, Some(parts))
+            (snapshot, origins, generations, Some(parts), resolve_parts)
         } else {
-            let (snapshot, origins, generations) = self
+            let (snapshot, origins, generations, resolve_parts) = self
                 .catalog
-                .resolve_pruned_with_generations(
+                .resolve_pruned_with_generations_timed(
                     &tenant_hash,
                     signal,
                     window,
@@ -3070,8 +3086,11 @@ impl QueryEngine {
                     accounting,
                 )
                 .await?;
-            (snapshot, origins, generations, None)
+            (snapshot, origins, generations, None, resolve_parts)
         };
+        if let Some(timings) = &self.timings {
+            timings.record_resolve_parts(resolve_parts);
+        }
         // Sealed, below-watermark segments count against `max_segments`;
         // recent and token-resolved segments are exempt (ADR-0073 decision
         // 2). Their cost is bounded separately by the request budget
