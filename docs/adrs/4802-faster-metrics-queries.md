@@ -1356,8 +1356,8 @@ amendment).
 - An older worker sends the in-window figure, which is lower or equal, and
   refuses on no series or sample cap itself; the protocol version does not
   tell it apart. While it serves a pushed slice, the sample threshold of the
-  pushed route sits above the local one: a weaker limit, never a wrong
-  answer. Before #4829 the pushed route checked no sample cap at all. The
+  pushed route sits at or above the local one: a weaker limit, never a
+  wrong answer. Before #4829 the pushed route checked no sample cap at all. The
   series threshold does not move, since the coordinator counts the partials
   themselves.
 - An older coordinator read the field in no production code, so the new
@@ -1369,8 +1369,8 @@ amendment).
 The repository's proto-record rule is written for an added field; read for
 this changed meaning, the answers returned do not change in either mixed
 pair. What moves is where the pushed route refuses, and only toward the
-release before #4829, which applied no sample cap there. So no version
-changes.
+release before #4829, which applied no sample cap there, unless a
+worker's own cap is below the query's. So no version changes.
 
 **The count pushdown's eligibility (task Q1, #4829).** The #4804 bullet of
 "3. PromQL worker track" asks that local and pushed execution refuse at the
