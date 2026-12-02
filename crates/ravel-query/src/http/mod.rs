@@ -239,7 +239,10 @@ mod tests {
         HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds, ResetHint,
         SegmentIdentity, SegmentWriter, SeriesInput, SeriesInputV3, SeriesValues, WrittenSegment,
     };
-    use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
+    use ravel_types::accounting::{
+        CostEstimate, QueryAccountingSnapshot, QueryCostRecorder, QueryWorkloadClass,
+    };
+    use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId};
     use serde_json::Value as JsonValue;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -681,6 +684,7 @@ mod tests {
     const STORE_GET_NS: u64 = 7_000_000;
     const STORE_LIST_NS: u64 = 3_000_000;
     const AUDIT_SUBMIT_NS: u64 = 11_000_000;
+    const COST_RECORD_NS: u64 = 13_000_000;
     const READ_NS: u64 = TestClock::READ_STEP_NS;
 
     /// A [`MemoryStore`] that moves the test clock 7 ms on every GET and
@@ -772,11 +776,32 @@ mod tests {
         }
     }
 
+    /// A cost recorder whose every record moves the test clock 13 ms. It runs
+    /// between the audit stage and the encode stage, outside every stage.
+    struct ClockedCostRecorder {
+        clock: Arc<TestClock>,
+        records: AtomicU64,
+    }
+
+    impl QueryCostRecorder for ClockedCostRecorder {
+        fn record(
+            &self,
+            _accounting: &QueryAccountingSnapshot,
+            _estimate: &CostEstimate,
+            _tenant_hash: TenantHash,
+            _workload_class: QueryWorkloadClass,
+        ) {
+            self.records.fetch_add(1, Ordering::SeqCst);
+            self.clock.advance(COST_RECORD_NS);
+        }
+    }
+
     struct ClockedFixture {
         app: Router,
         clock: Arc<TestClock>,
         store: Arc<ClockedStore>,
         audit: Arc<ClockedAudit>,
+        cost: Arc<ClockedCostRecorder>,
     }
 
     /// `segments` L0 segments, each holding one `bench_gauge{seg="<i>"}`
@@ -873,6 +898,10 @@ mod tests {
             clock: Arc::clone(&clock),
             submits: AtomicU64::new(0),
         });
+        let cost = Arc::new(ClockedCostRecorder {
+            clock: Arc::clone(&clock),
+            records: AtomicU64::new(0),
+        });
         let clocked: Arc<dyn ObjectStoreBackend> = store.clone();
         let catalog =
             Arc::new(Catalog::new(clocked.clone(), CatalogConfig::default()).expect("catalog"));
@@ -888,12 +917,14 @@ mod tests {
             Arc::new(engine),
             Arc::new(StaticBearerTokenResolver::new(tokens)),
         )
-        .with_audit_sink(audit.clone());
+        .with_audit_sink(audit.clone())
+        .with_cost_recorder(cost.clone());
         ClockedFixture {
             app: router(state),
             clock,
             store,
             audit,
+            cost,
         }
     }
 
@@ -915,8 +946,9 @@ mod tests {
 
     /// Issue #4818 (ADR-4802 decision 1): the seven stages tile the request.
     /// On a clock that moves 1 microsecond per reading and by a fixed step per
-    /// store call and audit submission, every stage is exactly its readings
-    /// plus the store and audit time inside it, `other` plus the stage sum is
+    /// store call, audit submission and cost record, every stage is exactly
+    /// its readings plus the store and audit time inside it, `other` is the
+    /// readings and the cost record outside them, `other` plus the stage sum is
     /// exactly the wall, the block's `timerReads` is the clock's own count,
     /// and that count does not grow with segments or samples.
     #[tokio::test]
@@ -941,8 +973,10 @@ mod tests {
                 let data_gets = fixture.store.data_gets.load(Ordering::SeqCst);
                 let lists = fixture.store.lists.load(Ordering::SeqCst);
                 let submits = fixture.audit.submits.load(Ordering::SeqCst);
+                let cost_records = fixture.cost.records.load(Ordering::SeqCst);
                 assert_eq!(data_gets, segments as u64, "{case}: one GET per segment");
                 assert_eq!(submits, 1, "{case}");
+                assert_eq!(cost_records, 1, "{case}");
 
                 // Each stage holds exactly one reading, its opening one; the
                 // closing reading belongs to the next stage.
@@ -967,9 +1001,13 @@ mod tests {
                 let wall = rendered_ns(timings, "/wallMs");
                 let other = rendered_ns(timings, "/otherMs");
                 assert_eq!(other + stage_sum, wall, "{case}: identity in {timings}");
-                // Outside every stage: the handler's first reading, and the
-                // reading that closes audit.
-                assert_eq!(other, 2 * READ_NS, "{case}: otherMs in {timings}");
+                // Outside every stage: the handler's first reading, the
+                // reading that closes audit, and the cost record after it.
+                assert_eq!(
+                    other,
+                    2 * READ_NS + cost_records * COST_RECORD_NS,
+                    "{case}: otherMs in {timings}"
+                );
 
                 let reads = timings["timerReads"].as_u64().expect("timerReads");
                 assert_eq!(reads, fixture.clock.reads(), "{case}: {timings}");
