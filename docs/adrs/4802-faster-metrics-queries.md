@@ -363,7 +363,7 @@ one kept bucket each.
   after a fresh process start, and again primed by one series listing, as
   the baseline ran. A multi-step variant: each probe's
   `count_over_time(...[1d])` as one range query of 30 daily steps, to see
-  whether cost repeats per step. Last, as a pre-registered superset that
+  whether cost repeats per step. As a pre-registered superset that
   costs a few minutes, the statements of the draft ADR-0118's task M1
   (pull request #4791): aligned and unaligned one-day and 30-day windows
   at L1. The unaligned one-day windows are the 90 above; the others are
@@ -406,12 +406,17 @@ not ADR-0927's cold and warm, which #3794 has yet to define.
 minimum of ADR-0927's band 3, and its track figure is the median of the
 five per-pass values. Every other statement runs once.
 
-- Leg H: the 90 unaligned one-day windows, primed (T1), five passes. One
-  pass each, read by no track: the same windows fresh-process, the 90
-  aligned one-day windows, the three multi-step range queries (one per
-  probe) and the six 30-day windows (three probes, aligned and
-  unaligned). The primed passes run first, so a leg that runs long loses
-  one-pass statements, recorded as not run, never a pass a track reads.
+- Leg H runs in this order. First the statements that carry a
+  pre-registered row: the 90 unaligned one-day windows, primed, five
+  passes (T1, and the wall and probe-bytes rows), then the three
+  unaligned 30-day windows, one pass each (the three 30-day rows). Then,
+  one pass each and read by no track and no row: the 90 windows
+  fresh-process, the 90 aligned one-day windows, the three aligned 30-day
+  windows and the three multi-step range queries (one per probe). Only
+  these last four may be dropped, when the leg would otherwise pass its
+  time limit, from the end of that list backwards. Each dropped statement
+  is recorded in the readout as "not run, time limit", so every
+  pre-registered figure is still present exactly once.
 - Leg C: each of the nine statements above (the rate query local and
   under fan-out; the range count at 15 s and at 60 s; the instant count;
   the presence count; the distinct-pair statement over HTTP and over
@@ -421,23 +426,55 @@ five per-pass values. Every other statement runs once.
 Both legs fit the limits of owner question 6 (derived, each call at its
 bound, and three probes for each window kind, as the 90 unaligned windows
 have). Leg H: at 13.5 s a window, the top of its pre-registered band, a
-pass of 90 windows is about 20 min; five primed passes are 101 min, the
-fresh-process and aligned passes 20 min each, the nine 30-day and
-multi-step calls at 120 s each 18 min, and a 600 s pass for each of those
-nine if all time out 90 min: 250 min, about 4.2 h of 6 h. At the slowest
-call the baseline saw, 23.7 s, every window included, the same plan needs
-357 min, which is why the order above holds. Leg C: 9 statements times 5
-passes at 120 s is 90 min, a 600 s pass for each that times out at most
-90 min (the rate query's local 600 s pass is one of them), and the
-overhead step's 20 calls at most 40 min and in practice seconds: at most
-220 min, about 3.7 h of 5 h.
+pass of 90 windows is about 20 min. The part with pre-registered rows is
+about 137 min: five primed passes 101 min, the three unaligned 30-day
+windows at 120 s each 6 min, and a 600 s pass for each if all three time
+out 30 min. The part that may be dropped is about 113 min: the
+fresh-process and aligned one-day passes 20 min each, the six aligned
+30-day and multi-step calls at 120 s each 12 min, and their 600 s passes
+60 min. In all 250 min, about 4.2 h of 6 h. At the slowest call the
+baseline saw, 23.7 s, every window included, the part with pre-registered
+rows needs 214 min and the whole leg 357 min, which is why only the
+second part may be dropped. Leg C: 9 statements times 5 passes at 120 s
+is 90 min, a 600 s pass for each that times out at most 90 min (the rate
+query's local 600 s pass is one of them), and the overhead step's 20 calls
+at most 40 min and in practice seconds: at most 220 min, about 3.7 h of
+5 h.
 
 Judged on a single value: T6, whose figure comes from the one 600 s pass
 owner question 2 allows, and any statement rule 2 judges on its 600 s
-pass. Such a start figure counts only if it clears its start threshold by
-a fifth of the threshold (T6's 30 % needs 36 %). Otherwise the statement is
-measured again, as the one more measurement of rule 6, before any task of
-the track is dispatched. This qualifies rule 3 and adds no verdict.
+pass. Such a figure is judged with a margin m, one fifth of the gap
+between the condition's start figure S and close figure C. It gives a
+start verdict only at or beyond S by m on the far side from C, and a close
+verdict only at or beyond C by m on the far side from S. Where a fifth of
+the gap would reach or pass the bound of the quantity (0 or 100 % for a
+share; 1 for the two row ratios, since a filter or a dedup only removes
+rows), m on that side is a fifth of the distance from the figure to the
+bound instead. A condition with a start figure and no close figure (T4's
+first-frame share) takes a fifth of the distance from S to the bound as
+its m. A single-pass figure inside either margin gets the one more
+measurement of rule 6, and is then judged on the median of the two with
+no margin. A figure from a five-pass statement is judged on its median
+with no margin. This qualifies rule 3 and adds no verdict. The
+single-pass values (derived):
+
+| Track | Condition | S | C | m | Single-pass start | Single-pass close |
+|---|---|---|---|---|---|---|
+| T1 | probe `unionMs` share of wall | 50 % | 25 % | 5 points | 55 % or more | 20 % or less |
+| T2 | reduce share of slice wall | 10 % | 5 % | 1 point | 11 % or more | 4 % or less |
+| T3 | resident growth beyond peak reserved | 1 GiB | 256 MiB | 153.6 MiB | 1,177.6 MiB or more | 102.4 MiB or less |
+| T4 | first-frame share of slice wall | 90 % | none | 2 points, a fifth of the 10 points to 100 % | 92 % or more | none |
+| T4 | frame bytes in a slice | 256 MiB | 64 MiB | 38.4 MiB | 294.4 MiB or more | 25.6 MiB or less |
+| T5, T6 | the condition's share of wall | 30 % | 15 % | 3 points | 33 % or more | 12 % or less |
+| T7 | rows shipped per row that passes the filter | 4 | 1.5 | 0.5 to start; 0.1 to close, a fifth of the 0.5 to 1 | 4.5 or more | 1.4 or less |
+| T8 | projection and aggregate share of compute | 20 % | 10 % | 2 points | 22 % or more | 8 % or less |
+| T9 | rows that pass the filter per distinct tuple | 100 | 10 | 18 to start; 1.8 to close, a fifth of the 9 to 1 | 118 or more | 8.2 or less |
+
+The other conditions are judged with no margin, single pass or not:
+points against samples (T5, T6) is a count fixed by the plan and the
+stamped catalog state, not a timing, so it does not vary between passes;
+#3788 resolved (T6), whether the Flight arm answers where HTTP answers
+(T7), and T7's verdict (T9) are facts, not figures with a spread.
 
 **State preconditions**, verified before the first statement and after any
 restart, and stamped into the report: image digest and a release binary at
