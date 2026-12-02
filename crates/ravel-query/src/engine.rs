@@ -10190,19 +10190,23 @@ mod prefetch_tests {
     }
 
     /// Issue #4804: the count pushdown refuses at the same series and sample
-    /// caps as the local fold. Metric `a` has 3 series and 7 merged slots: one
-    /// staleness marker inside the 5m window and two samples older than it, so
-    /// only 4 slots are counted, while the local fold charges all 7. Metric `b`
-    /// has 2 series of one sample each.
+    /// caps as the local fold. Metric `a` has 4 series and 9 merged slots: one
+    /// staleness marker inside the 5m window and four samples older than it,
+    /// so only 4 slots are counted, while the local fold charges all 9. Series
+    /// `s4` has no sample inside the window, so its worker count is zero and
+    /// it still counts as a series on both routes. Metric `b` has 2 series of
+    /// one sample each. `OVERLAP` reads series `s1` of `a` from a second
+    /// selector, so it is not a pushdown target and both routes fold `s1` once.
     #[tokio::test]
     async fn pushed_and_local_refuse_at_the_same_series_and_sample_caps() {
         const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
-        const N: usize = 3;
-        const M: usize = 7;
+        const N: usize = 4;
+        const M: usize = 9;
         const K: usize = 2;
         const MB: usize = 2;
         const COUNT: &str = "count_over_time(a[5m])";
         const JOINED: &str = "count_over_time(a[5m]) + on() group_left() count(b)";
+        const OVERLAP: &str = "count_over_time(a[5m]) + on() group_left() count(a{id=\"s1\"})";
         let sample = |minutes_before: i64, value: f64| Sample {
             ts_ns: BASE_NS - minutes_before * NS_PER_MIN,
             value,
@@ -10226,6 +10230,7 @@ mod prefetch_tests {
                 ),
                 ("s2", vec![sample(10, 3.0), sample(1, 4.0)]),
                 ("s3", vec![sample(20, 5.0), sample(1, 6.0)]),
+                ("s4", vec![sample(15, 7.0), sample(20, 8.0)]),
             ],
             hour,
             BASE_NS,
@@ -10308,6 +10313,24 @@ mod prefetch_tests {
                 "{query}: no raw series of a"
             );
         }
+        // A second selector reads a series of `a`, so the pushed engine does
+        // not take the pushdown for `OVERLAP` even at the caps that answer.
+        let plans = plan_selectors(OVERLAP, BASE_MS, BASE_MS).expect("plans");
+        let (source, _stats) = pushed(config(N, M))
+            .prefetch(
+                tenant_hash,
+                &plans,
+                &EvalWindow::Instant { t_ns: BASE_NS },
+                &[],
+                BASE_NS,
+                far_deadline(),
+            )
+            .await
+            .expect("prefetch succeeds");
+        assert!(
+            source.precomputed_count.is_none(),
+            "{OVERLAP}: not pushed, a second selector reads series s1 of a"
+        );
 
         /// (leg, query, max_series, max_samples, the local refusal's kind and max)
         type Leg = (
@@ -10317,7 +10340,7 @@ mod prefetch_tests {
             usize,
             Option<(&'static str, usize)>,
         );
-        let legs: [Leg; 6] = [
+        let legs: [Leg; 9] = [
             ("(i)", COUNT, N - 1, M, Some(("series", N - 1))),
             ("(ii)", COUNT, N, M - 1, Some(("samples", M - 1))),
             ("(iii)", COUNT, N, M, None),
@@ -10336,6 +10359,9 @@ mod prefetch_tests {
                 Some(("samples", M + MB - 1)),
             ),
             ("(iv) answers", JOINED, N + K, M + MB, None),
+            ("(v) answers", OVERLAP, N, M, None),
+            ("(v) series", OVERLAP, N - 1, M, Some(("series", N - 1))),
+            ("(v) samples", OVERLAP, N, M - 1, Some(("samples", M - 1))),
         ];
         // Every leg runs before the verdict, so a failure names each leg whose
         // pushed answer differs from the local one.
