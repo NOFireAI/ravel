@@ -2155,3 +2155,19 @@ request, as decision (a) says ("counts the request").
 add 2 a tick. A request held for a newer HEAD in one bucket and blocked by
 HEAD in another is on the blocked gauge only and is counted once
 (`a_request_held_in_one_bucket_and_blocked_by_head_in_another_is_counted_once`).
+
+**Test row 8 (fold race amendment, Tests).** The Tests paragraph puts row 8
+in the test module of `maintain.rs`. It landed in #4810 as
+`a_request_waiting_for_a_newer_head_is_counted` in the `fold_race` module of
+`services/ravel-server/src/erasure_e2e.rs`, with the row's figures: three
+passes write 0 `.done` and leave waiting 1 and blocked 0; pass 1 issues at
+most two HEAD GETs and passes 2 and 3 one each, and the erasure side neither
+writes nor lists `maint/unn/`; one fold that moves HEAD and one pass write
+exactly one `.done` and leave waiting 0; through the maintain tick the
+no-route counter reads 1, 2, 3 over three ticks with no refold queue. In
+place of the row's second leg, the same three ticks with a refold queue
+leave the counter at 0. The tenant the restriction leaves out is pinned by
+`a_tenant_outside_the_restriction_is_counted_by_no_erasure_series` (test
+module of `maintain.rs`): discovered 2, maintained 1, no rewrite record, and
+the counter and the five erasure gauges read 0, where the same store with
+no restriction counts the request (waiting 1, first sights 1, counter 1).
