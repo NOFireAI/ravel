@@ -1912,8 +1912,12 @@ A pinned slice that carries a partial-aggregate request now enforces
 bytes, and refuses with `BudgetExceeded` and its spend, which the coordinator
 renders as decision 5's typed refusal. The coordinator also counts the pushed
 partials against `max_series` and their summed `samples_returned` against
-`max_samples` as slices land, and adds both to the query's own fold totals, so
-a query refuses at the same thresholds on the pushed and the local route.
+`max_samples` as slices land, and adds both to the query's own fold totals.
+The pushdown is taken only when every other selector of the query names a
+different metric by an equality `__name__` matcher, so no other selector reads
+a series of the pushed matcher set, and a query then refuses at the same
+thresholds on the pushed and the local route unless a worker's own cap is
+below the query's.
 `samples_returned` is the number of deduplicated samples the worker merged for
 the matcher set, staleness markers and samples outside the reduction window
 included: what the local fold charges for the same matcher set. A worker built
@@ -1922,11 +1926,8 @@ not refuse, and the protocol version does not tell the two apart, so while
 such a worker serves a pushed slice during a rolling upgrade the sample
 threshold on the pushed route can sit above the local one; the series
 threshold does not move, since the coordinator counts the partials themselves.
-Two further cases move the thresholds apart. When another selector of the
-query reads a series of the pushed matcher set, the pushed route counts that
-series and its samples twice and can refuse a query the local route answers,
-never the reverse. And a worker whose own cap is below the query's refuses
-first, naming its own cap, as decision 3's clamp does for bytes.
+A worker whose own cap is below the query's refuses first, naming its own cap,
+as decision 3's clamp does for bytes.
 
 Every slice still carries the whole budget, so a slice that alone exceeds a
 cap means the query does, and no per-slice share returns. A raw pinned slice
