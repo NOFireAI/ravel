@@ -915,9 +915,7 @@ mod tests {
 
     async fn clocked_fixture_with(opts: FixtureOptions, now: i64) -> ClockedFixture {
         let FixtureOptions {
-            segments,
-            samples,
-            ..
+            segments, samples, ..
         } = opts;
         let inner = Arc::new(MemoryStore::new());
         let tenant_id = TenantId::new("tenant-tiling".to_string());
@@ -1039,9 +1037,8 @@ mod tests {
         let mut engine =
             QueryEngine::new(catalog, clocked, config).with_monotonic_clock(query_clock);
         if let Some(permits) = opts.get_permits {
-            engine = engine.with_get_limiter(Arc::new(
-                crate::GetLimiter::new(permits).expect("limiter"),
-            ));
+            engine = engine
+                .with_get_limiter(Arc::new(crate::GetLimiter::new(permits).expect("limiter")));
         }
         let gate = opts
             .gate
@@ -1523,8 +1520,11 @@ mod tests {
         let now = 1_700_000_000 * NS_PER_SEC;
         let fixture = clocked_fixture(1, 10, now).await;
         let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
-        let (status, body) =
-            get_raw(fixture.app, &format!("/api/v1/query?query=bench_gauge&time={time}")).await;
+        let (status, body) = get_raw(
+            fixture.app,
+            &format!("/api/v1/query?query=bench_gauge&time={time}"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         const MEMBER: &str = r#""phases":{"#;
@@ -1555,8 +1555,7 @@ mod tests {
             assert!(phases[phase]["computeMs"].is_f64(), "{phase}: {phases}");
         }
         assert_eq!(
-            phases["resolve"]["busyMs"],
-            json["data"]["stats"]["timings"]["stages"]["resolveMs"],
+            phases["resolve"]["busyMs"], json["data"]["stats"]["timings"]["stages"]["resolveMs"],
             "{phases}"
         );
     }

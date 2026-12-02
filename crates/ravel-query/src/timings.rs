@@ -468,7 +468,9 @@ impl QueryTimings {
             .saturating_add(now.saturating_sub(started_at));
         if intervals.active == 0 {
             let open_at = intervals.union_open_at;
-            intervals.union_ns = intervals.union_ns.saturating_add(now.saturating_sub(open_at));
+            intervals.union_ns = intervals
+                .union_ns
+                .saturating_add(now.saturating_sub(open_at));
         }
     }
 
