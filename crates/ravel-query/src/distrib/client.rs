@@ -172,9 +172,12 @@ pub struct SliceResponse {
     /// the coordinator so a distributed query reports the same raw-page cost in
     /// its stats JSON the local path would (ADR-0071).
     pub stats: FetchStats,
-    /// Series the worker reported returning (for coordinator budget re-checks).
+    /// Series the worker reported returning. The coordinator counts series
+    /// from the frames and partials themselves, not from this figure.
     pub series_returned: u64,
-    /// Samples the worker reported returning.
+    /// Samples the worker reported returning. For a slice that answered an
+    /// aggregation pushdown it is the merged sample count, which the
+    /// coordinator sums over the slices against `max_samples`.
     pub samples_returned: u64,
     /// The worker's terminal typed status.
     pub status: pb::status::Code,

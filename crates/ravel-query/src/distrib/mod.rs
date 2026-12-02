@@ -1436,9 +1436,12 @@ pub(crate) fn span_order_key(row: &SpanRow) -> SpanOrderKey {
 /// routing can place several of one query's slices on the same worker, and
 /// each of them is authorized for the full clamped budget independently.
 ///
-/// `max_series`/`max_samples`/`max_segments` are likewise sent whole: those
-/// are count-based caps re-checked per slice as results return
-/// (`QueryError::TooManySeries` etc.) and folded by the coordinator.
+/// `max_series`/`max_samples`/`max_segments` are likewise sent whole. For a
+/// raw slice the coordinator counts distinct series as results return and
+/// its sample fold charges the samples. A slice answering an aggregation
+/// pushdown enforces `max_series` and `max_samples` itself at
+/// `min(wire, own)`, and the coordinator counts its partials and summed
+/// `samples_returned` as slices land.
 fn encode_budgets(config: &EngineConfig) -> pb::Budgets {
     pb::Budgets {
         max_series: config.max_series as u64,

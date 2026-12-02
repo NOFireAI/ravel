@@ -2337,8 +2337,10 @@ impl QueryEngine {
             // as a whole rather than by cap-times-selectors. This is
             // intentional -- the caps exist to bound this process's memory for
             // the whole query -- and it is why the fold must be the one
-            // reachable place the scalar caps are checked (histograms, folded
-            // per selector, check them per selector).
+            // reachable place the scalar caps are checked over raw runs
+            // (histograms, folded per selector, check them per selector). A
+            // pushed matcher set never enters the fold; its counts are added
+            // to the fold's totals after `into_series`, below.
             let mut combined_histograms: HashMap<LabelSet, HistogramSeriesData> = HashMap::new();
             let mut page_stats = FetchStats::default();
             // At most one plan (the eligible pushdown target) yields honored

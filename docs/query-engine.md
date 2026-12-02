@@ -2090,8 +2090,11 @@ bounded by the coordinator on the folded figures; size a worker from the
 product rather than from the configured value alone. On the resolve scope (cross-cluster federation, where the
 remote resolves its own snapshot and nothing downstream re-checks on its
 behalf) the worker additionally enforces its own `max_series` and
-`max_samples` over the slice result. Intra-cluster pinned slices are exempt
-from those two, because their counts fold at the coordinator.
+`max_samples` over the slice result. An intra-cluster pinned slice that
+returns raw runs is exempt from those two, because its counts fold at the
+coordinator. One that answers an aggregation pushdown returns no samples to
+fold, so it enforces both at `min(wire, own)` (see "Worker-side aggregation
+pushdown").
 
 A worker's budget refusal keeps its type end to end: the coordinator turns it
 back into `TooManyBytesScanned`, `TooManySeries`, `TooManySamples`, or
