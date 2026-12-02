@@ -258,6 +258,9 @@ struct StageState {
     open: Option<(QueryStage, u64)>,
     totals: [u64; 7],
     sealed_at: Option<u64>,
+    /// The phase figures computed at the seal's reading, returned by every
+    /// later seal or snapshot.
+    sealed_phases: Option<[PhaseTimes; QueryPhase::ALL.len()]>,
     resolve_parts: ResolveTimings,
 }
 
@@ -273,13 +276,15 @@ struct PhaseIntervals {
     union_open_at: u64,
     busy_ns: u64,
     union_ns: u64,
+    wait_ns: u64,
+    compute_ns: u64,
 }
 
+/// Lock order: the stage lock, then phase locks in [`QueryPhase::index`]
+/// order. No path takes a phase lock and then the stage lock.
 #[derive(Debug, Default)]
 struct PhaseTimer {
     intervals: Mutex<PhaseIntervals>,
-    wait_ns: AtomicU64,
-    compute_ns: AtomicU64,
     gets: AtomicU64,
     get_wire_bytes: AtomicU64,
 }
@@ -334,6 +339,7 @@ impl QueryTimings {
                 open: None,
                 totals: [0; 7],
                 sealed_at: None,
+                sealed_phases: None,
                 resolve_parts: ResolveTimings::default(),
             }),
             route: AtomicU8::new(QueryRoute::Local.rank()),
@@ -380,28 +386,38 @@ impl QueryTimings {
     /// no further reading.
     pub fn seal(&self) -> TimingsSnapshot {
         let mut state = self.lock();
-        let end = match state.sealed_at {
-            Some(end) => end,
-            None => {
-                let now = self.read_clock();
-                close_open(&mut state, now);
-                state.sealed_at = Some(now);
-                now
-            }
-        };
-        self.figures(&state, end)
+        if let Some((end, phases)) = sealed(&state) {
+            return self.figures(&state, end, phases);
+        }
+        let intervals = self.lock_phases();
+        let now = self.read_clock();
+        close_open(&mut state, now);
+        state.sealed_at = Some(now);
+        let phases = self.phase_figures(&state, &intervals, now);
+        drop(intervals);
+        state.sealed_phases = Some(phases);
+        self.figures(&state, now, phases)
     }
 
     /// The figures so far, without sealing: one clock reading unless already
-    /// sealed. The open stage's elapsed time is reported apart from the
-    /// closed totals.
+    /// sealed, when it returns the sealed figures. The open stage's elapsed
+    /// time is reported apart from the closed totals.
     pub fn snapshot(&self) -> TimingsSnapshot {
         let state = self.lock();
-        let end = match state.sealed_at {
-            Some(end) => end,
-            None => self.read_clock(),
-        };
-        self.figures(&state, end)
+        if let Some((end, phases)) = sealed(&state) {
+            return self.figures(&state, end, phases);
+        }
+        let intervals = self.lock_phases();
+        let now = self.read_clock();
+        let phases = self.phase_figures(&state, &intervals, now);
+        drop(intervals);
+        self.figures(&state, now, phases)
+    }
+
+    /// Every phase's lock, in index order, so a reading taken while they are
+    /// held sees no interval open or close between it and the figures.
+    fn lock_phases(&self) -> [MutexGuard<'_, PhaseIntervals>; QueryPhase::ALL.len()] {
+        std::array::from_fn(|index| self.phases[index].lock())
     }
 
     /// Records the route one matcher set's fetch took. The request keeps the
@@ -493,16 +509,14 @@ impl QueryTimings {
 
     /// Adds `ns` to `phase`'s wait time.
     pub(crate) fn add_phase_wait(&self, phase: QueryPhase, ns: u64) {
-        self.phases[phase.index()]
-            .wait_ns
-            .fetch_add(ns, Ordering::Relaxed);
+        let mut intervals = self.phases[phase.index()].lock();
+        intervals.wait_ns = intervals.wait_ns.saturating_add(ns);
     }
 
     /// Adds `ns` to `phase`'s compute time.
     pub(crate) fn add_phase_compute(&self, phase: QueryPhase, ns: u64) {
-        self.phases[phase.index()]
-            .compute_ns
-            .fetch_add(ns, Ordering::Relaxed);
+        let mut intervals = self.phases[phase.index()].lock();
+        intervals.compute_ns = intervals.compute_ns.saturating_add(ns);
     }
 
     /// Counts one GET issued in `phase`, where the accounting counts it.
@@ -520,7 +534,14 @@ impl QueryTimings {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn phase_figures(&self, state: &StageState, end: u64) -> [PhaseTimes; QueryPhase::ALL.len()] {
+    /// Each phase's figures at `end`, read from `held`, the phase locks
+    /// [`Self::lock_phases`] took before `end` was read.
+    fn phase_figures(
+        &self,
+        state: &StageState,
+        held: &[MutexGuard<'_, PhaseIntervals>; QueryPhase::ALL.len()],
+        end: u64,
+    ) -> [PhaseTimes; QueryPhase::ALL.len()] {
         let mut out = [PhaseTimes::default(); QueryPhase::ALL.len()];
         for phase in QueryPhase::ALL {
             let timer = &self.phases[phase.index()];
@@ -539,7 +560,7 @@ impl QueryTimings {
                 times.union_ns = total;
                 continue;
             }
-            let intervals = timer.lock();
+            let intervals = &held[phase.index()];
             let mut busy = intervals.busy_ns;
             let mut union = intervals.union_ns;
             if intervals.active > 0 {
@@ -550,9 +571,8 @@ impl QueryTimings {
             }
             times.busy_ns = busy;
             times.union_ns = union;
-            times.wait_ns = Some(timer.wait_ns.load(Ordering::Relaxed));
-            times.compute_ns =
-                times_compute(phase).then(|| timer.compute_ns.load(Ordering::Relaxed));
+            times.wait_ns = Some(intervals.wait_ns);
+            times.compute_ns = times_compute(phase).then_some(intervals.compute_ns);
         }
         out
     }
@@ -566,7 +586,12 @@ impl QueryTimings {
         now
     }
 
-    fn figures(&self, state: &StageState, end: u64) -> TimingsSnapshot {
+    fn figures(
+        &self,
+        state: &StageState,
+        end: u64,
+        phases: [PhaseTimes; QueryPhase::ALL.len()],
+    ) -> TimingsSnapshot {
         let wall_ns = end.saturating_sub(self.wall_start);
         let (open_stage, open_stage_elapsed_ns) = match state.open {
             Some((stage, opened_at)) => (Some(stage), end.saturating_sub(opened_at)),
@@ -579,7 +604,7 @@ impl QueryTimings {
             open_stage,
             open_stage_elapsed_ns,
             resolve_parts: state.resolve_parts,
-            phases: self.phase_figures(state, end),
+            phases,
             ..self.counts_only()
         };
         snapshot.other_ns = wall_ns
@@ -617,6 +642,11 @@ impl QueryTimings {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
+
+/// The seal's reading and phase figures, once sealed.
+fn sealed(state: &StageState) -> Option<(u64, [PhaseTimes; QueryPhase::ALL.len()])> {
+    state.sealed_at.zip(state.sealed_phases)
 }
 
 fn close_open(state: &mut StageState, now: u64) {
