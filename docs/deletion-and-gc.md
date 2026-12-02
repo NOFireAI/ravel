@@ -1075,9 +1075,10 @@ marker (ADR-2993, erasure amendment):
   nothing, and that pass already knows, per chain group, which requests the
   chain applied and whether the group was held. It reports two things: the request ids whose superseded inputs it held this
   pass, for any of the reasons it holds a chain group (the live HEAD names
-  an object in it, HEAD or a snapshot part cannot be read, its
-  unnamed-since marker is missing or younger than the pinned-query window,
-  a legal hold covers one of its keys, or its chain walk was refused), and
+  an object in it; HEAD, a snapshot part or its unnamed-since marker cannot
+  be read; its unnamed-since marker is missing, was written for another
+  anchor or is younger than the pinned-query window; a legal hold covers
+  one of its keys; or its chain walk was refused), and
   the buckets in which it held the inputs of a chain it could not walk back
   to a raw input. The
   erasure rule holds a `.dreq` past its horizon when its request id is in the
@@ -1396,7 +1397,8 @@ into them. An operator with erasure obligations must budget them deliberately.
   `T_done` is the `.done`'s `completed_unix_ns`, the bound the object
   store contract states. No bound counted from `.done` is stated for an
   hour whose bucket holds a retention tombstone, which the check passes
-  before it reads HEAD, or for a `.done` written without the HEAD
+  before it reads HEAD (ADR-4747, fold race amendment, Residuals item 18),
+  or for a `.done` written without the HEAD
   conditions (docs/consistency-model.md, "Selective subject erasure"); for
   those the bound counted from the reconcile stands. While a legal hold
   covers catalog keys the sweep does not delete the objects it covers, and
