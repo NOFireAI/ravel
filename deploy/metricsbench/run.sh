@@ -600,12 +600,14 @@
 # once; the list's services recreated with --no-deps and waited for unless it
 # says recreate false; sampler once; list-LABEL), stop, memory,
 # readonly-after. A server that does not become ready fails step ready.
-# readonly-before and readonly-after list every key, size and ETag under t/
-# and read the metrics HEAD with ravel-cli catalog inspect, through compose run
+# readonly-before and readonly-after list every key, size and ETag under t/,
+# sys/, admission/ and quarantine/ (the bucket's four top-level prefixes) and
+# read the metrics HEAD with ravel-cli catalog inspect, through compose run
 # --rm --no-deps with the entrypoint replaced, so createbuckets' and
 # ravel-qualify's own commands never run; any difference fails
-# readonly-after. sys/query/workers/ is listed apart and its count stamped as
-# the named exception. The harness issues no put, copy, sync, rm or delete
+# readonly-after, and readonly-before fails when t/ holds no object.
+# sys/query/workers/ is left out of the sys/ comparison, listed apart and its
+# count stamped as the named exception. The harness issues no put, copy, sync, rm or delete
 # toward the bucket in this mode. A list's shape is single (ravel-server),
 # pair (adds ravel-server-b on RAVEL_IMAGE_B, host port 4319) or fanout
 # (ravel-server, ravel-worker-1 and ravel-worker-2 with --distributed-query;
@@ -3698,9 +3700,11 @@ def listing(args):
 
 
 def compare(args):
-    before_path, after_path = args
-    before = {o["key"]: o for o in load(before_path)["objects"]}
-    after = {o["key"]: o for o in load(after_path)["objects"]}
+    # The optional third argument is a prefix left out on both sides.
+    before_path, after_path = args[:2]
+    skip = args[2] if len(args) > 2 else None
+    before = {o["key"]: o for o in load(before_path)["objects"] if not (skip and o["key"].startswith(skip))}
+    after = {o["key"]: o for o in load(after_path)["objects"] if not (skip and o["key"].startswith(skip))}
     added = sorted(set(after) - set(before))
     removed = sorted(set(before) - set(after))
     changed = sorted(k for k in set(before) & set(after)
@@ -3954,7 +3958,7 @@ else
     case "$word" in
       --mode | --mode=* | --fold* | --no-fold* | --background-migrate* | --maintain* | --audit* | \
         --retention* | --scrub* | --agents* | --alert* | --write-below-format-floor* | --compact* | \
-        --eras* | --distributed-query* | --store | --store=* | --s3-*)
+        --eras* | --distributed-query* | --store | --store=* | --s3-* | --max-concurrent-queries*)
         refuse "--readback-kept with ${word} in RAVEL_SERVER_EXTRA_FLAGS or RAVEL_SERVER_B_EXTRA_FLAGS: a query process may not write to, or be pointed away from, the kept bucket"
         ;;
     esac
@@ -6920,25 +6924,41 @@ rk_inspect() {
 # differs, fails the step. sys/query/workers/ (the fanout workers'
 # heartbeats) is listed apart and counted as the named exception.
 rk_readonly() {
-  local when="$1" step="readonly-$1" code=0 line
+  local when="$1" step="readonly-$1" code=0 line n root name
   rk_list_prefix "$step" t/ "readonly-${when}"
   stamp_set "readback_kept.readonly.${when}" "$RK_LINE"
+  # An empty listing would compare equal to an empty one after the lists.
+  if [ "$when" = before ]; then
+    n="$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["count"])' "$RK_LINE")" || n=""
+    if ! is_uint "$n" || [ "$n" -eq 0 ]; then
+      fail_step "$step" "readonly: s3://${rk_bucket}/t/ lists no object, so the check would compare nothing; the kept bucket's tenant data is not there"
+    fi
+  fi
+  # The bucket's other top-level prefixes (docs/catalog-and-mvcc.md, "Key
+  # layout"): a query process writes nothing there but the heartbeats.
+  for root in sys admission quarantine; do
+    rk_list_prefix "$step" "${root}/" "readonly-${when}.${root}"
+    stamp_set "readback_kept.readonly.roots.${root}.${when}" "$RK_LINE"
+  done
   rk_list_prefix "$step" sys/query/workers/ "readonly-${when}.workers"
   stamp_set "readback_kept.readonly.exceptions.sys_query_workers.${when}" "$RK_LINE"
   rk_inspect "$step" "readonly-${when}"
   stamp_set "readback_kept.readonly.head_${when}" "$RK_LINE"
   if [ "$when" = after ]; then
-    line="$(rkpy compare "${out_dir}/readonly-before.json" "${out_dir}/readonly-after.json")" || code=$?
-    if [ "$code" -ne 0 ]; then
-      stamp_str readback_kept.readonly.verdict "failed: ${line}"
-      fail_step "$step" "$line"
-    fi
+    for name in "" .sys .admission .quarantine; do
+      code=0
+      line="$(rkpy compare "${out_dir}/readonly-before${name}.json" "${out_dir}/readonly-after${name}.json" sys/query/workers/)" || code=$?
+      if [ "$code" -ne 0 ]; then
+        stamp_str readback_kept.readonly.verdict "failed: ${line}"
+        fail_step "$step" "$line"
+      fi
+    done
     line="$(rkpy head-compare "${out_dir}/readonly-before.head.json" "${out_dir}/readonly-after.head.json")" || code=$?
     if [ "$code" -ne 0 ]; then
       stamp_str readback_kept.readonly.verdict "failed: ${line}"
       fail_step "$step" "$line"
     fi
-    stamp_str readback_kept.readonly.verdict "unchanged: every key, size and ETag under t/ and the metrics HEAD"
+    stamp_str readback_kept.readonly.verdict "unchanged: every key, size and ETag under t/, sys/ (less sys/query/workers/), admission/ and quarantine/, and the metrics HEAD"
   fi
   step_done "$step"
 }
@@ -7063,6 +7083,7 @@ rk_send() {
   : >"$results"
   rkpy requests "$rk_plan" "$label" "$reqdir" >"${reqdir}/index.tsv" || code=$?
   [ "$code" -eq 0 ] || fail_step "statements-${label}" "the list's requests could not be written (exit ${code})"
+  # shellcheck disable=SC2034 # kind is a column of the index, read to reach the ones after it
   while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path skip; do
     if [ "$skip" != "-" ]; then
       rkpy record "$rk_plan" "$label" "$idx" 0 0 0 0 "" "$out_dir" "$results" ||
