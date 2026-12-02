@@ -47,7 +47,7 @@
   <rect class="b" x="380" y="346" width="180" height="88"/>
   <text class="h" x="392" y="364">worker (slice 2)</text>
   <text class="t" x="392" y="380">erasure applied</text>
-  <text class="t" x="392" y="396">pre-merge slice</text>
+  <text class="t" x="392" y="396">no slice merge</text>
   <text class="t" x="392" y="412">stream series runs</text>
   <text class="t" x="392" y="428">+ summary frame</text>
   <rect class="b" x="570" y="346" width="180" height="88"/>

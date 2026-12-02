@@ -47,8 +47,9 @@ of the same query on one process, over any corpus and any slice partition.
   does, and ships explicit segment identities to workers. Workers never
   resolve their own snapshot for an intra-cluster slice, so a distributed
   query reads one consistent view of the data.
-- Workers fetch, decode, matcher-prune, apply erasure predicates, and
-  pre-merge their slice. They do not aggregate and they do not evaluate.
+- Workers fetch, decode, matcher-prune and apply erasure predicates, and
+  send each series of each segment back as its own frame, unmerged.
+  They do not aggregate and they do not evaluate.
 - The coordinator k-way merges every slice under the existing total order.
   Then it runs the unchanged PromQL evaluator, or the unchanged
   single-partition SQL aggregation.
