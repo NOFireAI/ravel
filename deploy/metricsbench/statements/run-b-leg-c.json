@@ -1,0 +1,45 @@
+{
+  "description": "Run B of #4802, leg C: the 121-point grid 1,800 s back at a 15 s step on the kept concurrency bucket. Times are relative to the newest sample (time_base newest): stamps.json's anchor_ms is the first sample, so a grid ending there would hold no data.",
+  "bucket": "mbr-4146-876e36-ravel",
+  "lists": [
+    {
+      "label": "single",
+      "description": "Rate, the two count ranges, the count instant, presence and the distinct-pair statement over SQL and Flight SQL.",
+      "shape": "single",
+      "time_base": "newest",
+      "statements": [
+        {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000},
+        {"id": "count-15s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 15000},
+        {"id": "count-60s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 60000},
+        {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])"},
+        {"id": "presence", "kind": "promql-range", "query": "count(group by (method, status) (present_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[1m])))", "range_ms": 1800000, "step_ms": 60000},
+        {"id": "pairs-sql", "kind": "sql-http", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000},
+        {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000}
+      ]
+    },
+    {
+      "label": "diagnostic-deadline",
+      "description": "The rate query alone with a 600 s server deadline and a 600 s client timeout.",
+      "shape": "single",
+      "server_deadline_s": 600,
+      "time_base": "newest",
+      "statements": [
+        {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000, "client_timeout_s": 600}
+      ]
+    },
+    {
+      "label": "fanout",
+      "description": "The coordinator and two workers: rate, the two count ranges, the count instant, presence and the distinct-pair Flight SQL statement.",
+      "shape": "fanout",
+      "time_base": "newest",
+      "statements": [
+        {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000},
+        {"id": "count-15s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 15000},
+        {"id": "count-60s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 60000},
+        {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])"},
+        {"id": "presence", "kind": "promql-range", "query": "count(group by (method, status) (present_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[1m])))", "range_ms": 1800000, "step_ms": 60000},
+        {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000}
+      ]
+    }
+  ]
+}

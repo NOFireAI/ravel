@@ -1,0 +1,29 @@
+# The read-only kept-bucket mode's trace collector (#4802): run.sh
+# --readback-kept --collector layers this file after ravel.yml and
+# real-s3.yml, starts otel-collector with --no-deps, and points the exporting
+# ravel-server at it with --otlp-trace-endpoint http://otel-collector:4317.
+#
+# IMAGE. MB_COLLECTOR_IMAGE has no default: run.sh sets it to
+# COLLECTOR_IMAGE_TAG@COLLECTOR_IMAGE_DIGEST and refuses --collector while the
+# digest is empty or not sha256 and 64 hex digits. The operator fills the
+# digest (README.md, "Read-only kept-bucket runs").
+#
+# OUTPUT. The file exporter writes one JSON line per export batch to
+# spans.jsonl in MB_COLLECTOR_OUT_DIR, run.sh's <out-dir>/collector, as the
+# invoking user (MB_COLLECTOR_USER) so the out-dir stays that user's. No port
+# is published: only the compose network reaches the receiver.
+
+services:
+  otel-collector:
+    image: ${MB_COLLECTOR_IMAGE:?set MB_COLLECTOR_IMAGE to the collector image, digest-pinned}
+    user: ${MB_COLLECTOR_USER:?set MB_COLLECTOR_USER to uid:gid}
+    command:
+      - "--config=/etc/otelcol-contrib/config.yaml"
+    volumes:
+      - ./config/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ${MB_COLLECTOR_OUT_DIR:?set MB_COLLECTOR_OUT_DIR to the run's collector directory}:/out
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g

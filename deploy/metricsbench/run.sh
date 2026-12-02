@@ -3216,9 +3216,11 @@ def expand(e, ctx, where):
             ends = sorted(end for end, _ in src.windows(key))
             if any(b - a != DAY_MS for a, b in zip(ends, ends[1:])):
                 refused(f"{where}: query_stats[{key!r}]'s window ends are not one day apart")
+            # One range query whose 30 daily steps land on the newest 30 window ends.
+            steps = min(30, len(ends))
             out.append(dict(common, id=f"{prefix}-{slug(key)}", kind="promql-range", target="a",
                             query=f"count_over_time({sel}[{DAY_MS}ms])",
-                            end_offset_ms=ends[-1] - base, range_ms=ends[-1] - ends[0], step_ms=DAY_MS))
+                            end_offset_ms=ends[-1] - base, range_ms=(steps - 1) * DAY_MS, step_ms=DAY_MS))
         elif kind == "readback-utc-days":
             m = -(-lo // DAY_MS) * DAY_MS
             while m <= hi:
