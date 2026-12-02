@@ -2521,9 +2521,11 @@ after the last list's servers stop.
 
 The one tolerated difference is a key added under `sys/query/workers/`,
 with whatever happened to it after it appeared. Every `--distributed-query`
-process writes a heartbeat there under a new key each time it starts, and
-only the maintain role deletes them, so each fanout list leaves its three
-keys in the bucket for good. The added keys and their count are stamped
+process writes a heartbeat there under a new key each time it starts
+(`crates/ravel-fleet/src/query_workers.rs`), and only the maintain role
+deletes them, so each fanout list that starts its processes (one recreated,
+not a later pass or a `recreate: false` list) leaves three keys in the kept
+bucket for good: this mode never deletes. The added keys and their count are stamped
 under `readback_kept.readonly.exceptions.sys_query_workers` (cases
 readback_kept_fanout, readback_kept_worker_added,
 readback_kept_worker_added_changed). Any other difference fails
@@ -2577,9 +2579,13 @@ bucket is an operator's explicit step.
 A list's `shape` picks the query processes:
 
 - `single`: `ravel-server`.
-- `pair`: adds `ravel-server-b` on `RAVEL_IMAGE_B` (default the
-  `--ravel-image`), with the same command and environment, on host port 4319
-  (case readback_kept_pair). A statement's `target` `b` sends it there. On a
+- `pair`: adds `ravel-server-b`, with the same command and environment, on
+  host port 4319 (case readback_kept_pair). The list's `image_b` picks its
+  image: `b`, the default, runs it on `RAVEL_IMAGE_B` (itself defaulting to
+  the `--ravel-image`), and `same` on the `--ravel-image` whatever
+  `RAVEL_IMAGE_B` says (case readback_kept_image_b); `image_b` on another
+  shape exits 64 (case readback_kept_image_b_single). A statement's `target`
+  `b` sends it there. On a
   collector list server a alone carries `--otlp-trace-endpoint` and
   `RUST_LOG=info,ravel_query=debug,ravel_catalog=debug`, and the two differ
   by exactly those (case readback_kept_collector_ok).
@@ -2594,64 +2600,106 @@ A list's `shape` picks the query processes:
 
 Each list's services are recreated with `--no-deps` and waited for, unless
 the list says `recreate: false`, which keeps the previous list's processes and
-needs the same shape, deadline and collector setting; the first list, or one
-that differs in any of the three, exits 64 before anything starts (cases
-readback_kept_recreate_*).
+needs the same shape, deadline, collector setting and `image_b`. The first
+list, one that differs in any of the four, one after a retry list, and one
+that is not droppable after a droppable one (which may not have run) exit 64
+before anything starts (cases readback_kept_recreate_*).
 
 #### Statement lists
 
 A `--statements` file is an object with `bucket`, an optional `description`,
-an optional `probes` file name (default `history-probes.json` beside it) and
-`lists`. A list has `label`, `description`, `shape`, `server_deadline_s` (null
-for `ravel.yml`'s 120 s), `collector`, `recreate`, `time_base` (`anchor`, the
-source's first sample, or `newest`, its newest), `probe_check` and
-`statements`. A statement has a stable `id`, `kind` (`promql-instant`,
-`promql-range`, `promql-series`, `sql-http` or `flight-sql`), `target`,
-`query`, `end_offset_ms` from the time base, `range_ms`, `step_ms`,
-`client_timeout_s` (default 120) and `scrape_metrics`. An `expand` entry
-writes statements from the source's read-back: `readback-windows` (every
-recorded window per probe), `readback-series-listing`, `readback-multistep`
-(one range query of 30 daily steps on the newest 30 window ends),
-`readback-utc-days` and `readback-30d` (`aligned` true or false).
-`flight-sql` statements are recorded as `skipped`: they need the Flight SQL
-step of task B1.
+an optional `probes` file name (default `history-probes.json` beside it),
+`lists`, and the optional `time_limit_s` and `retry_timeout_s` below. A list
+has `label`, `description`, `shape`, `server_deadline_s` (null for
+`ravel.yml`'s 120 s), `collector`, `recreate`, `time_base` (`anchor`, the
+source's first sample, or `newest`, its newest), `probe_check`, `passes`,
+`image_b`, `droppable` and `statements`. A statement has a stable `id`,
+`kind` (`promql-instant`, `promql-range`, `promql-series`, `sql-http` or
+`flight-sql`), `target`, `query`, `end_offset_ms` from the time base,
+`range_ms`, `step_ms`, `client_timeout_s` (default 120) and
+`scrape_metrics`. An `expand` entry writes statements from the source's
+read-back: `readback-windows` (every recorded window per probe),
+`readback-series-listing`, `readback-multistep` (one range query of 30 daily
+steps on the newest 30 window ends), `readback-utc-days` and `readback-30d`
+(`aligned` true or false). Its `scrape_metrics` may be `"first"`, which
+scrapes around the first statement it writes alone, and its
+`expected_count` refuses, with exit 65 before anything starts, a source
+that expands to another number of statements (case
+readback_kept_utc_days_not_90). `flight-sql` statements are recorded as
+`skipped`: they need the Flight SQL step of task B1.
+
+- `passes` (1 to 5, default 1): a list with `passes` N above 1 becomes the
+  lists `LABEL-p1` to `LABEL-pN`. The later passes keep the first's
+  processes, and only the first is probe-checked (cases
+  readback_kept_passes, readback_kept_passes_six).
+- `droppable`, with the file's `time_limit_s`: a droppable list that would
+  start more than `time_limit_s` seconds after `readonly-before` started is
+  recorded with one record per statement, class `not-run`, reason
+  `not run, time limit`, and nothing is started or sent for it, so every id
+  is present exactly once (cases readback_kept_droppable_late,
+  readback_kept_droppable_in_time, readback_kept_droppable_no_limit).
+- `retry_timeout_s` (the Run B files: 600): after the file's lists, each
+  list group (a list, or the passes of one) whose server deadline is below
+  it gets a list `GROUP-<retry_timeout_s>s` (`GROUP-600s` in the shipped
+  files) at that server deadline and client timeout. It sends the statements that timed out in any of the group's
+  passes, each once, and is stamped not needed and sends nothing when none
+  did. A statement the file already sends at 600 s on the same shape, as leg
+  C's `diagnostic-deadline` does the local rate query, is not retried; the
+  retry list's `retry_covered` names the list that covers it (cases
+  readback_kept_retry, readback_kept_retry_none,
+  readback_kept_retry_covered). The selection is stamped at
+  `readback_kept.lists.GROUP-600s.retry`.
 
 Each answer is one record in `<out>/LABEL.results.jsonl`, summarised at
 `readback_kept.lists.LABEL.results.records.ID` in `stamps.json` with its class
-(`ok`, `timeout` by client or server, `refused`, `error` or `skipped`). A list
-whose records miss a statement, repeat one or name one it does not hold fails
-`results-LABEL` (case readback_kept_dropped_record). Each query service's log
-is in `<out>/logs/SERVICE.log`.
+(`ok`, `timeout` by client or server, `refused`, `error`, `skipped` or
+`not-run`). A list whose records miss a statement, repeat one or name one it
+does not hold fails `results-LABEL` (case readback_kept_dropped_record). Each
+query service's log is in `<out>/logs/SERVICE.log`.
 
 The shipped lists, under [statements/](statements/):
 
-- `run-a-history.json`, Run A on the kept history bucket, every list with the
-  collector: `probe-deadline` (one window under a 2 s server deadline),
-  `probe-disconnect` (the same window, the client giving up after 2 s),
-  `aa-pair` (10 windows alternating between two servers), `windows-fresh`
-  (every window, with the probe check), `prime` (the read-back's series
-  listing) and `windows-primed` (every window again on the same processes)
-  (case readback_kept_shipped_run_a).
-- `run-b-leg-h.json`, Run B's leg H on the same bucket: `windows-fresh`,
-  `windows-primed`, `multistep`, `utc-days`, `30d-unaligned` and
-  `30d-aligned` (case readback_kept_shipped_leg_h).
-- `run-b-leg-c.json`, Run B's leg C on the kept concurrency bucket, on the
-  newest-sample time base, over the 1,800 s before the newest sample: rate
-  and the 15 s count range on the 121-point grid at a 15 s step, the 60 s
-  count range, presence, the count instant and the distinct-pair statement
-  over SQL and Flight SQL, on `single`; then the rate query under a 600 s
-  server deadline and a 600 s client timeout; then the same set on `fanout`,
-  less the SQL statement (case readback_kept_shipped_leg_c).
+The shipped lists are the pre-registered runs of ADR-4802 Decision 2, in its
+order and with its passes. Their labels are fixed: each figure is read at
+`readback_kept.lists.LABEL.results.records.ID`. The record counts below are
+for the real history read-back's 90 windows, 30 one-day windows on each of
+3 probes; the cases pin every label and every record id in order.
 
-The shipped lists run every statement once, in the order above. #4802's
-Decision 2 asks Run B for more than they hold: five passes of every
-statement a track reads; leg H with the five primed passes of the 90 windows
-and the three unaligned 30-day windows first and the droppable statements
-after them; leg H's primed windows primed by one series listing; and leg C's
-overhead step, the instrument's image against Run A's on the `pair` shape;
-and one 600 s pass for each statement that times out at 120 s. It also asks Run A for two `/metrics` scrapes around one statement, which no
-shipped statement sets. Until the lists carry those, they are not the
-pre-registered run.
+- `run-a-history.json`, Run A on the kept history bucket
+  `mbr-3941d-7a92b7-ravel`, every list with the collector, 203 records:
+  `probe-deadline` (1: the first window under a 2 s server deadline),
+  `probe-disconnect` (1: the same window, the client giving up after 2 s),
+  `aa-pair` (20: 10 windows on servers a and b, alternating which answers
+  first, both on the `--ravel-image`), `windows-fresh` (90, with the probe
+  check), `prime` (1: the read-back's series listing) and `windows-primed`
+  (90 on the same processes, with two `/metrics` scrapes around the first)
+  (case readback_kept_shipped_run_a).
+- `run-b-leg-h.json`, Run B's leg H on the same bucket, 640 records plus one
+  per timed-out statement: `prime` (1: the series listing on fresh
+  processes, as the baseline ran), `windows-primed-p1` to `-p5` (90 each, on
+  the processes `prime` primed, the probe check on `-p1`), `30d-unaligned`
+  (3), then the droppable `windows-fresh` (90, recreated), `utc-days` (90,
+  `expected_count` 90), `30d-aligned` (3) and `multistep` (3), with
+  `time_limit_s` 21,600 and `retry_timeout_s` 600 (case
+  readback_kept_shipped_leg_h).
+- `run-b-leg-c.json`, Run B's leg C on the kept cardinality bucket
+  `mbr-4146-876e36-ravel`, on the newest-sample time base over the 1,800 s
+  before the newest sample, 66 records plus retries, 10 of them `flight-sql`
+  skipped: `local-p1` to `-p5` (3 each: `rate`, `pairs-sql`,
+  `pairs-flight`), `fanout-p1` to `-p5` (6 each: `rate`, `count-15s`,
+  `count-60s`, `count-instant`, `presence`, `pairs-flight`; the tracks read
+  the counts and presence on the fan-out arm), `diagnostic-deadline` (1: the
+  local rate query's fixed 600 s pass, so `local-600s` never retries it),
+  `overhead-p1` to `-p5` (2 each: `mb_single_gauge_instant` at the newest
+  sample on server a, then server b, `image_b` `b`) and `overhead-aa-p1` to
+  `-p5` (the same, `image_b` `same`), with `retry_timeout_s` 600 (case
+  readback_kept_shipped_leg_c). The Run B image is the `--ravel-image` and
+  the Run A image is `RAVEL_IMAGE_B`, so `overhead` sets the instrument's
+  image against Run A's and `overhead-aa` gives the A/A band on the Run B
+  image.
+
+A source with another window count is refused before anything starts where
+a list names an `expected_count` (case readback_kept_utc_days_not_90).
 
 #### The probe check
 
@@ -2690,6 +2738,37 @@ series with the same counts would pass it.
    them against `ReadbackPlan::observe` in
    `crates/ravel-bench/src/metrics_ingest.rs` when the workload, seed or
    read-back changes.
+
+#### Before a box run: what only the box shows
+
+`run.test.sh` replaces docker, curl, openssl and the AWS CLI with stubs, so
+it proves the harness's logic and none of the following. The Run A operator
+checks each on the box, in this order, and records the answer on #4802:
+
+1. Compose merges the generated overlay: `docker compose -f
+   docker-compose.yml -f ravel.yml -f real-s3.yml -f <out>/LABEL.overlay.yml
+   config` names the overlay's command, environment and volumes for each
+   query service.
+2. The collector. Its tag, `otel/opentelemetry-collector-contrib:0.130.0`,
+   is not verified; fill `COLLECTOR_IMAGE_DIGEST` from `docker buildx
+   imagetools inspect` first, then check that `collector.yml` and
+   `config/otel-collector.yaml` start it and that it writes
+   `<out>/collector/spans.jsonl`.
+3. `ravel-server --mode query` accepts every flag of `ravel.yml`'s command.
+4. The fan-out servers accept the TLS material and the key files the mode
+   makes. `openssl req -x509 -CA` needs OpenSSL 3; an older `openssl` fails
+   step `tls`.
+5. The instance role's credentials reach the listing container, and the
+   role may list the whole bucket, not only `t/`.
+6. What the AWS CLI prints for a listing that finds no key: the listing
+   parser assumes empty output or a document with no `Contents`, and reads
+   either as no keys.
+7. The kept bucket holds `sys/tenancy` and `sys/gc`; without them the run
+   exits 67.
+8. Run A's two probes: whether a client disconnect drops the handler, and
+   whether spans survive a cut.
+9. The real answers, the probe counts against the real bucket, and a
+   `readonly-after` verdict that says the bucket is unchanged.
 
 ### The falsification run
 

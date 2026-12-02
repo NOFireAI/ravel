@@ -619,10 +619,17 @@
 # teardown); it exits 71 when it could not run or complete. The harness
 # issues no put, copy, sync, rm or delete
 # toward the bucket in this mode. A list's shape is single (ravel-server),
-# pair (adds ravel-server-b on RAVEL_IMAGE_B, host port 4319) or fanout
-# (ravel-server, ravel-worker-1 and ravel-worker-2 with --distributed-query;
-# the key files and fragment TLS material are made with openssl in a mktemp
-# directory outside the out-dir and removed on exit). Each list's results go
+# pair (adds ravel-server-b on host port 4319, on RAVEL_IMAGE_B or, with
+# image_b same, on --ravel-image) or fanout (ravel-server, ravel-worker-1 and
+# ravel-worker-2 with --distributed-query; the key files and fragment TLS
+# material are made with openssl in a mktemp directory outside the out-dir
+# and removed on exit). A list with passes N above 1 runs as LABEL-p1 to
+# LABEL-pN on the first pass's processes. A droppable list that would start
+# after its file's time_limit_s since readonly-before started is recorded
+# not-run, one record per statement, and starts nothing. A file with
+# retry_timeout_s ends with GROUP-<retry_timeout_s>s lists, each sending once,
+# at that deadline, the statements of a list group that timed out in any of
+# its passes. Each list's results go
 # to <out>/LABEL.results.jsonl and readback_kept.lists.LABEL.results.records.ID
 # in stamps.json; each query service's log to <out>/logs/SERVICE.log.
 # README.md, "Read-only kept-bucket runs", has the list format.
