@@ -9216,7 +9216,16 @@ mod tests {
         let _subscriber = log.install_info();
         for tick in 1..=2 {
             safety.begin_scan_cycle();
-            refold_tick(&store, &tenant, &mut memo, &worker, None, &safety).await;
+            refold_tick(
+                &store,
+                &tenant,
+                &mut memo,
+                &worker,
+                None,
+                &safety,
+                &erasure_now(),
+            )
+            .await;
             safety.publish_scan_cycle();
             assert_eq!(
                 (
@@ -9278,9 +9287,13 @@ mod tests {
         keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key")
     }
 
-    /// One maintain tick of `tenant` at [`TEST_ERASURE_NOW_NS`] over one
-    /// shard, handing `refold` to [`run_tick_with_refold`] and recording into
-    /// `safety`.
+    /// A clock at [`TEST_ERASURE_NOW_NS`].
+    fn erasure_now() -> ravel_maintain::FixedClock {
+        ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS)
+    }
+
+    /// One maintain tick of `tenant` at `clock` over one shard, handing
+    /// `refold` to [`run_tick_with_refold`] and recording into `safety`.
     async fn refold_tick(
         store: &dyn ObjectStoreBackend,
         tenant: &TenantHash,
@@ -9288,9 +9301,10 @@ mod tests {
         worker: &WorkerSet,
         refold: Option<&RefoldQueue>,
         safety: &MaintenanceSafetyMetrics,
+        clock: &ravel_maintain::FixedClock,
     ) {
         run_tick_with_refold(
-            &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
+            clock,
             store,
             tenant,
             &CompactorConfig {
@@ -9348,7 +9362,16 @@ mod tests {
         let refold = RefoldQueue::default();
         let mut memo = MaintainMemo::with_default_interval();
         let safety = MaintenanceSafetyMetrics::default();
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&refold),
+            &safety,
+            &erasure_now(),
+        )
+        .await;
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert_eq!(queued(&refold, &tenant), vec![0]);
         assert_eq!(refold.pending_len(), 1);
@@ -9375,7 +9398,16 @@ mod tests {
         let safety = MaintenanceSafetyMetrics::default();
         {
             let _subscriber = log.install();
-            refold_tick(&store, &tenant, &mut memo, &worker, None, &safety).await;
+            refold_tick(
+                &store,
+                &tenant,
+                &mut memo,
+                &worker,
+                None,
+                &safety,
+                &erasure_now(),
+            )
+            .await;
         }
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
@@ -9414,7 +9446,16 @@ mod tests {
         let safety = MaintenanceSafetyMetrics::default();
         {
             let _subscriber = log.install();
-            refold_tick(&fault, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
+            refold_tick(
+                &fault,
+                &tenant,
+                &mut memo,
+                &worker,
+                Some(&refold),
+                &safety,
+                &erasure_now(),
+            )
+            .await;
         }
         assert_eq!(
             fault.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
@@ -9438,7 +9479,16 @@ mod tests {
         let refold = RefoldQueue::new(1);
         let mut memo = MaintainMemo::with_default_interval();
         let safety = MaintenanceSafetyMetrics::default();
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&refold),
+            &safety,
+            &erasure_now(),
+        )
+        .await;
         assert_eq!(queued(&refold, &tenant), vec![0]);
         let other = TenantId::new("other").hash();
         refold.send(
@@ -9448,7 +9498,16 @@ mod tests {
         );
         assert_eq!(refold.dropped_requests(), 1);
         assert!(queued(&refold, &tenant).is_empty());
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&refold),
+            &safety,
+            &erasure_now(),
+        )
+        .await;
         assert_eq!(queued(&refold, &tenant), vec![0], "sent again");
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
@@ -9462,6 +9521,241 @@ mod tests {
     /// [`refold_tick`] over [`head_named_bucket`]: the unreferenced catalog
     /// object sweep's read comes first.
     const JUDGE_HEAD_GET: u64 = 2;
+
+    /// Submit a request over `subject` whose event-time window is ingest hour
+    /// `hour` of the erasable buckets, acknowledged at `created_ns`. Returns
+    /// the request.
+    async fn submit_windowed_request(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        request_id: Uuid,
+        subject: &str,
+        created_ns: i64,
+        hour: u32,
+    ) -> ErasureRequest {
+        let request = ErasureRequest {
+            format_version: ravel_commit::erasure::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: request_id.to_string(),
+            created_unix_ns: created_ns,
+            predicate: vec![ravel_proto::commit::v1::ErasurePredicateMatcher {
+                key: TEST_SUBJECT_LABEL.to_string(),
+                value: subject.to_string(),
+            }],
+            window_start_ns: i64::from(hour) * TEST_NS_PER_HOUR,
+            window_end_ns: i64::from(hour + 1) * TEST_NS_PER_HOUR,
+            reason: "dsar".to_string(),
+        };
+        ravel_commit::erasure::validate_request(&request).expect("valid request");
+        let key = keys::erasure_request_key(tenant, Signal::Metrics, request_id).expect("dreq key");
+        store
+            .put(
+                &key,
+                ravel_commit::erasure::encode_request(&request),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("submit .dreq");
+        request
+    }
+
+    /// ADR-4747, "A `.done` already written": the hours whose HEAD entries
+    /// keep a completed request's `.dreq` ride the erasure pass's one send.
+    ///
+    /// Hours 0 and 1, a HEAD naming both inputs. R1 (hour 0) is rewritten at
+    /// t1 and its `.done` put at t1, as a release without the first-sight
+    /// rule writes it. R2 (hour 0, the bystander) is rewritten at t2 past
+    /// R1's horizon, superseding R1's record, and its `.done` put at t2. R3
+    /// (hour 1) stays pending. At t3, with no route: one no-route line names
+    /// hour 0 in the `.dreq` wording, one names hour 1 in the `.done`
+    /// wording, and the no-route counter reads 1 (R3 only). At t3 + 1 min, a
+    /// fresh queue holds exactly [0, 1] in one entry.
+    ///
+    /// Isolation: hour 0 has no pending request, and the deleting sweep
+    /// walks no rewrite inside its horizon nor a record below one, so it
+    /// holds nothing Named over both ticks; hour 1's only sender is the
+    /// completion pass.
+    ///
+    /// Rules out: the tick sending only the completion hours ([1]) or only
+    /// the `.dreq` hours ([0]); the kept `.dreq` counted on the no-route
+    /// counter (2); the `.dreq` hours put in the existing line (one line
+    /// naming 0 and 1).
+    #[tokio::test]
+    async fn dreq_hours_join_the_erasure_pass_send() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let worker = solo_worker();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        publish_erasable_bucket_at_hour(&store, &tenant_id, 1).await;
+        crate::erasure_e2e::fold_once(
+            store.clone(),
+            &tenant,
+            Signal::Metrics,
+            1,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let minute = TEST_NS_PER_HOUR / 60;
+        let t1 = TEST_ERASURE_NOW_NS;
+        let t2 = t1 + CompactorConfig::default().protection_horizon_ns + minute;
+        let t3 = t2 + minute;
+        let mut memo = MaintainMemo::with_default_interval();
+        let earlier = MaintenanceSafetyMetrics::default();
+
+        let r1 = submit_windowed_request(
+            store.as_ref(),
+            &tenant,
+            Uuid::from_u128(0x4747_0D01),
+            TEST_ERASED_SUBJECT,
+            1_000,
+            0,
+        )
+        .await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&RefoldQueue::default()),
+            &earlier,
+            &ravel_maintain::FixedClock::new(t1),
+        )
+        .await;
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+        assert!(
+            write_erasure_completion(store.as_ref(), t1, &tenant, Signal::Metrics, &r1)
+                .await
+                .expect("put R1's .done"),
+            "the t1 tick wrote no .done of its own"
+        );
+
+        let r2 = submit_windowed_request(
+            store.as_ref(),
+            &tenant,
+            Uuid::from_u128(0x4747_0D02),
+            TEST_SURVIVING_SUBJECT,
+            2_000,
+            0,
+        )
+        .await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&RefoldQueue::default()),
+            &earlier,
+            &ravel_maintain::FixedClock::new(t2),
+        )
+        .await;
+        let records = rewrite_records(&store, &tenant).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| !r.superseded_record_key.is_empty())
+                .count(),
+            1,
+            "R2's record supersedes R1's"
+        );
+        assert!(
+            write_erasure_completion(store.as_ref(), t2, &tenant, Signal::Metrics, &r2)
+                .await
+                .expect("put R2's .done")
+        );
+
+        let r3 = submit_windowed_request(
+            store.as_ref(),
+            &tenant,
+            Uuid::from_u128(0x4747_0D03),
+            TEST_ERASED_SUBJECT,
+            2 * TEST_NS_PER_HOUR - 1,
+            1,
+        )
+        .await;
+        let pending = ravel_maintain::erasure_rewrite::pending_erasure_requests(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+        )
+        .await
+        .expect("pending listing");
+        assert_eq!(
+            pending
+                .iter()
+                .map(|p| p.request.request_id.clone())
+                .collect::<Vec<_>>(),
+            vec![r3.request_id.clone()],
+            "hour 0 has no pending request"
+        );
+
+        let named = |safety: &MaintenanceSafetyMetrics| {
+            safety.superseded_inputs_held(Signal::Metrics, SupersededHeldReason::Named)
+        };
+        let log = CapturedLog::default();
+        let safety = MaintenanceSafetyMetrics::default();
+        {
+            let _subscriber = log.install();
+            refold_tick(
+                &store,
+                &tenant,
+                &mut memo,
+                &worker,
+                None,
+                &safety,
+                &ravel_maintain::FixedClock::new(t3),
+            )
+            .await;
+        }
+        assert_eq!(rewrite_records_at_hour(&store, &tenant, 1).await.len(), 1);
+        let no_route = log.lines_with(&[NO_ROUTE_LINE]);
+        assert_eq!(no_route.len(), 2, "{no_route:?}");
+        let kept = log.lines_with(&[NO_ROUTE_LINE, "completed erasure request's .dreq is kept"]);
+        assert_eq!(kept.len(), 1, "{no_route:?}");
+        assert!(
+            kept[0].contains("WARN")
+                && kept[0].contains("hours={0}")
+                && kept[0].contains(&tenant.to_hex())
+                && kept[0].contains("Metrics"),
+            "the .dreq line names the tenant, signal and hour 0: {}",
+            kept[0]
+        );
+        let blocked =
+            log.lines_with(&[NO_ROUTE_LINE, "no .done is written until an operator fold"]);
+        assert_eq!(blocked.len(), 1, "{no_route:?}");
+        assert!(
+            blocked[0].contains("hours={1}"),
+            "the completion line names hour 1 alone: {}",
+            blocked[0]
+        );
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            1,
+            "R3 alone is counted without a route"
+        );
+        assert_eq!(named(&safety), 0, "the deleting sweep held nothing Named");
+
+        let refold = RefoldQueue::default();
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&refold),
+            &safety,
+            &ravel_maintain::FixedClock::new(t3 + minute),
+        )
+        .await;
+        assert_eq!(queued(&refold, &tenant), vec![0, 1]);
+        assert_eq!(refold.pending_len(), 1);
+        assert_eq!(named(&safety), 0, "the deleting sweep held nothing Named");
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            1
+        );
+    }
 
     /// The first-sight hold queues nothing. The tenant has no HEAD, so the
     /// pass holds the request for a newer HEAD over hour 0 (the held line
@@ -9498,6 +9792,7 @@ mod tests {
                 &worker,
                 Some(&refold),
                 &MaintenanceSafetyMetrics::default(),
+                &erasure_now(),
             )
             .await;
         }
@@ -9555,6 +9850,7 @@ mod tests {
             &worker,
             Some(&refold),
             &MaintenanceSafetyMetrics::default(),
+            &erasure_now(),
         )
         .await;
         assert_eq!(rewrite_records_at_hour(&store, &tenant, 0).await.len(), 1);
