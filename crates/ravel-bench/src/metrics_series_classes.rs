@@ -655,8 +655,8 @@ pub fn today_fields_at(
 
 /// [`today_fields_at`] with `class_objects` encoded one leaf at a time: its
 /// entries are generated in `(key8, entry_ordinal)` order from `classes`'
-/// lists one window at a time (see [`windowed_entry_slices`]), so they never
-/// all exist at once. `series_label` and `series_class` are built and
+/// lists one window at a time (see [`windowed_entry_slices`]), so at most one
+/// window of them exists at once. `series_label` and `series_class` are built and
 /// encoded as [`today_fields_at`] builds them. The leaves are the same
 /// bytes.
 pub fn today_fields_windowed(
