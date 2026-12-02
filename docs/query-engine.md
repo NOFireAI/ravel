@@ -3272,7 +3272,7 @@ not under a subquery, in an instant query that holds exactly one such call and
 reads that matcher set from no other selector (`count_over_time_pushdown_target`
 in `engine.rs`). Under a subquery the call is evaluated once per subquery step,
 each with its own window, which one pushed count for the instant's window
-cannot answer (#4803), so the planner tags no `count_over_time` nested in a
+cannot answer, so the planner tags no `count_over_time` nested in a
 subquery. A raw read of a matcher set whose fetch the pushdown answered fails
 with `SourceError::PushedSelectorHasNoRawSource`, which the HTTP layer renders
 as the non-retryable 500 `internal`, never as an empty series; with the
