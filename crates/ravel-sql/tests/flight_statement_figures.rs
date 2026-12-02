@@ -576,7 +576,12 @@ async fn legs(log: &CapturedLog) {
     let (line, leg) = one_line(&log.figures_lines(), &leg5);
     assert_eq!(leg["outcome"], "ok", "{line}");
     assert!(json(&leg, "slices").is_empty(), "{line}");
-    assert!(!json(&leg, "operators").is_empty(), "{line}");
+    let operators = json(&leg, "operators");
+    let scan = operator(&operators, "RsegScanExec");
+    assert!(
+        scan["output_rows"].is_null() && scan["compute_ns"].is_null(),
+        "the local scan reports neither figure: {line}"
+    );
 
     // Leg 6: past the ticket's deadline before the DoGet.
     let clock = TestClock::at(NOW_NS);
@@ -607,6 +612,16 @@ async fn legs(log: &CapturedLog) {
     let (line, leg) = one_line(&log.figures_lines(), &leg7);
     assert_eq!(leg["outcome"], "error", "{line}");
     assert!(!json(&leg, "operators").is_empty(), "{line}");
+
+    // Leg 6's line is written inside the request span, which carries the
+    // tenant hash; no line may carry it.
+    let tenant_hex = tenant.hash().to_hex();
+    let lines = log.figures_lines();
+    assert_eq!(lines.len(), 5, "legs 1, 3, 5, 6 and 7: {lines:?}");
+    for line in &lines {
+        assert!(!line.contains(&tenant_hex), "{line}");
+        assert!(!line.contains(TENANT), "{line}");
+    }
 
     first.stop().await;
     second.stop().await;

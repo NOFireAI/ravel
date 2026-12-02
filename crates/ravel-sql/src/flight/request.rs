@@ -62,8 +62,8 @@ pub const END_KEY: &str = "x-ravel-end";
 /// Per-request wall deadline in seconds. Clamped to the server maximum.
 pub const TIMEOUT_KEY: &str = "x-ravel-timeout";
 /// A client's id for one statement `DoGet`: exactly 32 lowercase hex
-/// characters (16 bytes). With it, the stream's end logs the statement's
-/// figures under this id (crate::flight::stream).
+/// characters (16 bytes). With it, the statement's figures are logged under
+/// this id (crate::flight::stream).
 pub const QUERY_ID_KEY: &str = "x-ravel-query-id";
 
 /// The refusal for a malformed [`QUERY_ID_KEY`]. Fixed, so no client text
