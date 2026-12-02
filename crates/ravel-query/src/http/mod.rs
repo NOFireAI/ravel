@@ -1322,11 +1322,12 @@ mod tests {
         assert_eq!(union, 14 * MS, "plan unionMs in {timings}");
         assert!(union < busy, "{timings}");
         assert_eq!(wait, Some(7 * MS), "plan waitMs in {timings}");
-        assert_eq!(compute, Some(0), "plan computeMs in {timings}");
+        assert_eq!(compute, None, "plan computeMs in {timings}");
         for phase in ["probe", "scan", "keyIndex", "fetch"] {
+            let compute = (phase != "keyIndex").then_some(0);
             assert_eq!(
                 phase_ns(&timings, phase),
-                (0, 0, Some(0), Some(0)),
+                (0, 0, Some(0), compute),
                 "{phase} in {timings}"
             );
         }
@@ -1366,7 +1367,7 @@ mod tests {
                 STORE_GET_NS + 3 * READ_NS,
                 STORE_GET_NS + 3 * READ_NS,
                 Some(READ_NS),
-                Some(0),
+                None,
             ),
             "plan in {timings}"
         );
@@ -1378,7 +1379,7 @@ mod tests {
         );
         assert_eq!(
             phase_ns(&timings, "keyIndex"),
-            (READ_NS, READ_NS, Some(0), Some(0)),
+            (READ_NS, READ_NS, Some(0), None),
             "keyIndex in {timings}"
         );
     }
@@ -1511,8 +1512,9 @@ mod tests {
 
     /// Issue #4818: `timings.phases` has one member per `QueryPhase`, keyed by
     /// its name in `QueryPhase::ALL` order, read on the raw response text (a
-    /// parsed `serde_json::Value` sorts its keys here), and resolve's `waitMs`
-    /// and `computeMs` are `null`.
+    /// parsed `serde_json::Value` sorts its keys here). `waitMs` is `null` for
+    /// resolve and a number for every other phase; `computeMs` is `null` for
+    /// resolve, plan and keyIndex and a number for probe, scan and fetch.
     #[tokio::test]
     async fn phases_object_has_every_query_phase() {
         use crate::phase_accounting::QueryPhase;
@@ -1549,9 +1551,13 @@ mod tests {
         let json: JsonValue = serde_json::from_str(&body).expect("parse json");
         let phases = &json["data"]["stats"]["timings"]["phases"];
         assert!(phases["resolve"]["waitMs"].is_null(), "{phases}");
-        assert!(phases["resolve"]["computeMs"].is_null(), "{phases}");
         for phase in &want[1..] {
             assert!(phases[phase]["waitMs"].is_f64(), "{phase}: {phases}");
+        }
+        for phase in ["resolve", "plan", "keyIndex"] {
+            assert!(phases[phase]["computeMs"].is_null(), "{phase}: {phases}");
+        }
+        for phase in ["probe", "scan", "fetch"] {
             assert!(phases[phase]["computeMs"].is_f64(), "{phase}: {phases}");
         }
         assert_eq!(

@@ -225,7 +225,8 @@ pub(crate) struct PhaseTimes {
     /// GET limiter and read gate waits; `None` for resolve, whose waits are
     /// inside the catalog.
     pub(crate) wait_ns: Option<u64>,
-    /// Synchronous decode and fold sections; `None` for resolve.
+    /// Synchronous decode and fold sections; `None` for resolve, plan and
+    /// keyIndex, whose synchronous work is not timed.
     pub(crate) compute_ns: Option<u64>,
     /// GETs issued inside the phase's scope.
     pub(crate) gets: u64,
@@ -550,7 +551,8 @@ impl QueryTimings {
             times.busy_ns = busy;
             times.union_ns = union;
             times.wait_ns = Some(timer.wait_ns.load(Ordering::Relaxed));
-            times.compute_ns = Some(timer.compute_ns.load(Ordering::Relaxed));
+            times.compute_ns =
+                times_compute(phase).then(|| timer.compute_ns.load(Ordering::Relaxed));
         }
         out
     }
@@ -621,6 +623,16 @@ fn close_open(state: &mut StageState, now: u64) {
     if let Some((stage, opened_at)) = state.open.take() {
         let slot = &mut state.totals[stage.index()];
         *slot = slot.saturating_add(now.saturating_sub(opened_at));
+    }
+}
+
+/// Whether `phase` times its synchronous work as compute. Resolve's runs in
+/// the catalog, and plan's footer decode and keyIndex's leaf decode are not
+/// timed, so their compute is `None` rather than a 0 nothing measured.
+fn times_compute(phase: QueryPhase) -> bool {
+    match phase {
+        QueryPhase::Probe | QueryPhase::Scan | QueryPhase::Fetch => true,
+        QueryPhase::Resolve | QueryPhase::Plan | QueryPhase::KeyIndex => false,
     }
 }
 
@@ -867,7 +879,7 @@ mod tests {
         assert_eq!(plan.busy_ns, 20_000 + 19_000 + 1_000);
         assert_eq!(plan.union_ns, 29_000 + 1_000);
         assert_eq!(plan.wait_ns, Some(4_000));
-        assert_eq!(plan.compute_ns, Some(0));
+        assert_eq!(plan.compute_ns, None);
         assert_eq!(sealed.phase(QueryPhase::Scan).compute_ns, Some(6_000));
         assert_eq!(sealed.timer_reads, clock.reads());
     }
