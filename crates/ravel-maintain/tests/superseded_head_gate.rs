@@ -1057,16 +1057,14 @@ async fn seed_victim_input(store: &dyn ObjectStoreBackend, hour: u32, writer: u1
     .await
 }
 
-/// Each candidate reports the hours of its own HEAD-named chain groups and
-/// nothing else. P and Q are completed past their horizon over two distinct
-/// hours; X is completed over a third hour but is still inside its horizon, so
-/// it is no candidate although HEAD names its rewrite's inputs too.
-///
-/// Flipped lines: sending the observation's whole `blocked_named_hours` adds
-/// X's hour; letting each candidate's hours replace the last leaves one hour.
-#[tokio::test]
-async fn a_held_dreq_reports_only_its_own_named_hours() {
-    let mem = Arc::new(MemoryStore::new());
+/// C2's fixture: requests P, Q and X each rewrote `victim` out of its own
+/// hour, and HEAD still names every hour's pre-rewrite input. P and Q are
+/// completed past their horizon; X is completed at the returned clock, inside
+/// its horizon. Returns the clock, the hours and the `.dreq` keys, both in
+/// P, Q, X order.
+async fn three_requests_over_head_named_hours(
+    mem: &Arc<MemoryStore>,
+) -> (FixedClock, [u32; 3], [String; 3]) {
     let created = sealed_now_ns();
     let clock = FixedClock::new(created);
     let (hour_p, hour_q, hour_x) = (OLD_HOUR, OLD_HOUR - 1, OLD_HOUR - 2);
@@ -1113,10 +1111,27 @@ async fn a_held_dreq_reports_only_its_own_named_hours() {
 
     let now = past_horizon(created);
     clock.set(now);
-    seed_dreq_and_done_for(mem.as_ref(), id_p, "victim", created, Drops::Absent).await;
-    seed_dreq_and_done_for(mem.as_ref(), id_q, "victim", created, Drops::Absent).await;
+    let (dreq_p, _) =
+        seed_dreq_and_done_for(mem.as_ref(), id_p, "victim", created, Drops::Absent).await;
+    let (dreq_q, _) =
+        seed_dreq_and_done_for(mem.as_ref(), id_q, "victim", created, Drops::Absent).await;
     let (dreq_x, _) =
         seed_dreq_and_done_for(mem.as_ref(), id_x, "victim", now, Drops::Absent).await;
+    (clock, [hour_p, hour_q, hour_x], [dreq_p, dreq_q, dreq_x])
+}
+
+/// Each candidate reports the hours of its own HEAD-named chain groups and
+/// nothing else. P and Q are completed past their horizon over two distinct
+/// hours; X is completed over a third hour but is still inside its horizon, so
+/// it is no candidate although HEAD names its rewrite's inputs too.
+///
+/// Flipped lines: sending the observation's whole `blocked_named_hours` adds
+/// X's hour; letting each candidate's hours replace the last leaves one hour.
+#[tokio::test]
+async fn a_held_dreq_reports_only_its_own_named_hours() {
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, [hour_p, hour_q, _], [_, _, dreq_x]) =
+        three_requests_over_head_named_hours(&mem).await;
 
     let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
     assert_eq!(
@@ -1129,6 +1144,38 @@ async fn a_held_dreq_reports_only_its_own_named_hours() {
         }
     );
     assert!(mem.head(&dreq_x).await.is_ok());
+}
+
+/// A `.dreq` a lease protects is kept before any hold is observed, so it
+/// reports no hour although HEAD names its rewrite's input. C2's fixture with
+/// Q's `.dreq` protected: P alone is a candidate.
+///
+/// Flipped line: dropping the lease check on a candidate adds Q's hour.
+#[tokio::test]
+async fn a_lease_protected_dreq_reports_no_hours() {
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, [hour_p, _, _], [_, dreq_q, _]) = three_requests_over_head_named_hours(&mem).await;
+
+    let dreq = sweep_erasure_requests(
+        mem.as_ref(),
+        &clock,
+        &cfg(),
+        &HoldKeys(BTreeSet::from([dreq_q.clone()])),
+        &tenant_hash(),
+        Signal::Metrics,
+    )
+    .await
+    .expect("dreq sweep");
+    assert_eq!(
+        dreq,
+        ErasureRequestSweepOutcome {
+            deleted: 0,
+            kept: 3,
+            held_by_superseded_inputs: 1,
+            refold_hours: BTreeSet::from([hour_p]),
+        }
+    );
+    assert!(mem.head(&dreq_q).await.is_ok());
 }
 
 /// C1's fixture at its step-3 clock: a `.done` past its horizon while HEAD
@@ -1778,6 +1825,11 @@ async fn cut_chain_holds_the_bucket_case(drops: Drops) {
     assert_eq!(dreq.kept, 3);
     assert_eq!(dreq.held_by_superseded_inputs, 3);
     assert_eq!(
+        dreq.refold_hours,
+        BTreeSet::new(),
+        "a cut chain held for an unreadable HEAD queues no hour"
+    );
+    assert_eq!(
         present_keys(mem.as_ref(), &dreqs).await,
         dreqs,
         "all three .dreq objects physically present"
@@ -1813,6 +1865,118 @@ async fn cut_chain_holds_the_bucket_case(drops: Drops) {
         present_keys(mem.as_ref(), &dreqs).await,
         BTreeSet::new(),
         "all three .dreq objects physically gone"
+    );
+}
+
+/// A chain cut at R1's missing record whose surviving generation the live HEAD
+/// names. R1 applies X over `victim` and R2 applies Y over `absent1`; a
+/// reconciled fold names R2's part, and a deleting sweep past the horizon
+/// collects R1's record and the raw inputs. R3 then supersedes R2 under the
+/// same HEAD, so the walk from R3 reaches R2, ends at R1's missing record, and
+/// its group (R2's record and part) is held because HEAD names R2's part.
+/// Returns the clock, past the horizon of a `.done` completed at the returned
+/// instant.
+async fn named_chain_cut_at_its_oldest_record(mem: &Arc<MemoryStore>) -> (FixedClock, i64) {
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let fixture = seed_chain(mem, &clock, created, 2, Some(200)).await;
+    let (r1, r2) = (fixture.chain[0].clone(), fixture.chain[1].clone());
+    let r2_parts = rewrite_part_keys(mem.as_ref(), &r2).await;
+    assert_eq!(
+        head_named_data_keys(mem.as_ref(), OLD_HOUR).await,
+        r2_parts,
+        "HEAD names R2's part and nothing R2 superseded"
+    );
+
+    clock.set(past_horizon(created));
+    sweep(mem.as_ref(), &clock).await.expect("superseded sweep");
+    assert!(
+        mem.head(&r1).await.is_err(),
+        "the sweep deleted R1's record"
+    );
+    assert!(mem.head(&r2).await.is_ok(), "R2's record survives");
+
+    run_rewrite_with(
+        mem.as_ref(),
+        &clock,
+        &[pending_request_for(request_id_n(2), "absent2")],
+    )
+    .await;
+    let b = old_bucket();
+    let prefix =
+        keys::commit_shard_hour_prefix(&b.tenant_hash, b.signal, b.shard, b.ingest_hour_bucket)
+            .unwrap();
+    let mut successors = Vec::new();
+    for meta in list_all(mem.as_ref(), &prefix).await.unwrap() {
+        if matches!(
+            keys::partition_bucket_entry(&meta.key),
+            Ok(BucketEntry::RewriteRecord(_))
+        ) {
+            let record = erasure::decode_rewrite(&get_full(mem.as_ref(), &meta.key).await)
+                .expect("rewrite record decodes");
+            if record.superseded_record_key == r2 {
+                successors.push(meta.key);
+            }
+        }
+    }
+    assert_eq!(successors.len(), 1, "a third rewrite record supersedes R2");
+    assert_eq!(
+        head_named_data_keys(mem.as_ref(), OLD_HOUR).await,
+        r2_parts,
+        "no fold ran since: HEAD still names R2's part"
+    );
+    (clock, created)
+}
+
+/// A cut chain adds its hour under the requests its surviving records name
+/// and under no other. Leg A: only X, the request of R1's missing record, is
+/// past its horizon; it is held by the cut chain's bucket and reports no hour.
+/// Leg B: Y, which R2 names, is a candidate too, and reports the hour. Each
+/// leg starts from its own store.
+///
+/// Flipped lines: giving every candidate the truncated buckets' hours fails
+/// leg A; skipping the Named arm's per-request hours for a truncated group
+/// fails leg B.
+#[tokio::test]
+async fn a_cut_chain_hour_is_reported_only_for_a_surviving_candidate() {
+    // Leg A: X alone.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, created) = named_chain_cut_at_its_oldest_record(&mem).await;
+    seed_dreq_and_done_for(mem.as_ref(), request_id(), "victim", created, Drops::Absent).await;
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    assert_eq!(
+        dreq,
+        ErasureRequestSweepOutcome {
+            deleted: 0,
+            kept: 1,
+            held_by_superseded_inputs: 1,
+            refold_hours: BTreeSet::new(),
+        },
+        "leg A: X is held by the cut chain's bucket and queues no hour"
+    );
+
+    // Leg B: X and Y.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, created) = named_chain_cut_at_its_oldest_record(&mem).await;
+    seed_dreq_and_done_for(mem.as_ref(), request_id(), "victim", created, Drops::Absent).await;
+    seed_dreq_and_done_for(
+        mem.as_ref(),
+        request_id_n(1),
+        "absent1",
+        created,
+        Drops::Absent,
+    )
+    .await;
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    assert_eq!(
+        dreq,
+        ErasureRequestSweepOutcome {
+            deleted: 0,
+            kept: 2,
+            held_by_superseded_inputs: 2,
+            refold_hours: BTreeSet::from([OLD_HOUR]),
+        },
+        "leg B: Y, named by R2's record, queues the cut chain's hour"
     );
 }
 
