@@ -836,7 +836,11 @@ pub enum AffinityKeySource {
 #[serde(rename_all = "camelCase")]
 pub struct FoldSpec {
     /// Disable the background fold task entirely (`--disable-fold`). Never
-    /// changes query results, only their cost.
+    /// changes query results, only their cost. With the fold disabled the
+    /// maintain pods complete no erasure request while the catalog HEAD still
+    /// names an input its rewrites superseded in an hour; such a request
+    /// waits for an operator fold of the hours the maintain pods' WARN log
+    /// line names.
     #[serde(default)]
     pub disabled: bool,
 
