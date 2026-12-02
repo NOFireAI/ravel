@@ -988,3 +988,18 @@ routing.
      pre-registration fixes before the run.
 2. A second part shape is measured before any format decision. Every
    figure of this section comes from one part of one profile.
+
+**In play.** All four candidates. None is chosen, ranked or dropped here.
+Two of them are forms that "Rejected alternatives" above rejects, (c) as
+the series index without classes and (a) as a per-object filter over
+`skey`; keeping them in play reverses neither rejection.
+
+**Not decided here.** No format change: no new field, no entry kind and no
+leaf version. No change to the cap, to `Q_A`, `Q_BC` or `S_max`, or to any
+default. The cap and its default stand; the owner separately approved one
+pre-registered paired run on a copy of the part, with today's index
+published there at a raised cap, and the kept part itself is never written
+(comment 7349729986). A change to what the fold writes into a `.kidx` leaf
+is a persistent-format change. It gets its own amendment under the format
+procedure, and the owner approves it. The measurements that come first are
+tracked on issue #4146.
