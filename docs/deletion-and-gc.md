@@ -1094,8 +1094,10 @@ marker (ADR-2993, erasure amendment):
   one send. Nothing else asks for them while the chain is young: the
   completion pass does not look at a completed request, and the deleting
   sweep walks a chain only once its live record is past the horizon. A group
-  held for an unreadable HEAD or snapshot part, for the pinned-query window
-  or for a legal hold adds no hour. A `.dreq` held only because the second
+  held for any other reason adds no hour: HEAD, a snapshot part or its
+  unnamed-since marker cannot be read; its unnamed-since marker is missing,
+  was written for another anchor or is younger than the pinned-query window;
+  or a legal hold covers one of its keys. A `.dreq` held only because the second
   set is non-empty adds no hour of its own. A chain cut at a missing rewrite
   record adds its hour only when the live HEAD names an object in it, and
   then under the requests its surviving records name, so the hour is queued
