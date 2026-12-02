@@ -990,8 +990,11 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
     /// resolve-scope (federation) slice is about to return, as a terminal
     /// `BudgetExceeded` summary frame when either is exceeded (issue #1687
     /// part A). `None` on every other request: an intra-cluster slice is one
-    /// of several the coordinator folds itself, and it already re-checks both
-    /// caps over the folded totals as each slice lands.
+    /// of several the coordinator folds itself. For a raw slice the coordinator
+    /// counts distinct series as each slice lands and its sample fold charges
+    /// the samples; a slice answering an aggregation pushdown enforces both
+    /// caps in its own reduction, and the coordinator also counts its partials
+    /// and summed `samples_returned` as slices land (issue #4804).
     ///
     /// A federated slice has no such coordinator-side belt within this
     /// cluster: the requesting cluster resolved nothing here, folds this
@@ -1271,15 +1274,24 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     .with_spend(&accounting, &stats));
                 }
             };
-            // The merge runs after the whole fetch loop, so a merge failure is
-            // a slice that already paid for every one of its segments
-            // (issue #1723). No object a worker can decode reaches this arm
-            // today: the caps passed here are `usize::MAX`, a non-monotonic run
-            // is refused by the fetch path above as `Corrupt`, and the writer
-            // refuses a priority column that is not parallel to its run. The
-            // spend rides along anyway, so the arm cannot become a free slice
-            // if a future decode path lets one of those through.
-            let (partials, samples_merged) = reduce_partial_aggregates(scalar, &want, window)
+            // This slice returns no samples, so no other process counts the
+            // matcher set's series or samples against the query's caps from
+            // what crosses the wire: the worker enforces both here, at the
+            // tighter of the wire budget and its own (issue #4804).
+            let caps = PushedSliceCaps {
+                max_series: slice_count_limit(
+                    budgets.as_ref().map(|b| b.max_series),
+                    self.engine.max_series,
+                ),
+                max_samples: slice_count_limit(
+                    budgets.as_ref().map(|b| b.max_samples),
+                    self.engine.max_samples,
+                ),
+            };
+            // The merge runs after the whole fetch loop, so a merge failure or a
+            // cap refusal is a slice that already paid for every one of its
+            // segments (issue #1723), and its summary carries that spend.
+            let (partials, samples_merged) = reduce_partial_aggregates(scalar, &want, window, caps)
                 .map_err(|e| {
                     SliceFailure::from(map_merge_error(e)).with_spend(&accounting, &stats)
                 })?;
@@ -1292,10 +1304,10 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     )),
                 });
             }
-            // `samples_returned` stays the count of samples this slice actually
-            // reduced, not the number of frames, so the coordinator's own
-            // sample-budget re-check still sees a slice's real yield even though
-            // the samples themselves never cross the wire.
+            // `samples_returned` is the number of deduplicated samples this
+            // slice merged for the matcher set, before the staleness and window
+            // filters: what the local fold charges for the same segments. The
+            // coordinator sums it over the slices against `max_samples`.
             frames.push(summary_frame(
                 &accounting.snapshot(),
                 series_returned,
@@ -1676,6 +1688,25 @@ pub(super) fn slice_byte_limit(budgets: Option<&pb::Budgets>, worker: ByteLimit)
     }
 }
 
+/// A count cap (`max_series`, `max_samples`) one slice runs under: the tighter
+/// of the coordinator's wire value and this worker's own, by the rule
+/// [`slice_byte_limit`] applies to bytes. `0` and an absent `Budgets` mean no
+/// cap from the coordinator and resolve to the worker's own.
+pub(super) fn slice_count_limit(wire: Option<u64>, own: usize) -> usize {
+    match wire {
+        Some(0) | None => own,
+        Some(max) => usize::try_from(max).map_or(own, |max| max.min(own)),
+    }
+}
+
+/// The series and sample caps a slice answering an aggregation pushdown
+/// enforces over its own merge ([`slice_count_limit`] of each).
+#[derive(Debug, Clone, Copy)]
+struct PushedSliceCaps {
+    max_series: usize,
+    max_samples: usize,
+}
+
 /// The terminal summary of a slice the worker stopped at the query's deadline:
 /// status `TIMEOUT`, no results, and the accounting `spent` before the stop
 /// (issue #1723). A slice refused before it started passes a zero snapshot.
@@ -1723,8 +1754,13 @@ fn summary_frame(
 
 /// Reduces this worker's fetched scalar runs into one exact partial aggregate
 /// per series (ADR-0103 decisions 1 and 3), plus the total number of deduped
-/// samples the reduction consumed (for the terminal summary's
-/// `samples_returned`).
+/// samples the merge produced, staleness markers and samples outside `window`
+/// included (for the terminal summary's `samples_returned`).
+///
+/// `caps` bound the distinct series ids fetched, zero-count series included,
+/// and that merged-sample total, refusing with `TooManySeries` or
+/// `TooManySamples` whose `count` is the cap plus one, as the local fold
+/// reports it.
 ///
 /// The merge comes first and is not optional. `fetched` is per-segment, so two
 /// segments of this slice can both carry the same `(series_id, ts)` -- a
@@ -1742,10 +1778,9 @@ fn summary_frame(
 /// worker cannot recompute it (`SeriesId::compute` hashes the `TenantId`, and a
 /// worker holds only a [`TenantHash`]). One call per series id is otherwise
 /// identical to one call over everything: `merge_soa_runs` already merges each
-/// series id's runs independently of every other series, and the caps are
-/// unbounded here because the worker's own budget is bytes-scanned only (the
-/// coordinator enforces the series and sample caps, over the summary this
-/// returns).
+/// series id's runs independently of every other series. Its own caps are
+/// unbounded because they would apply per series; `caps` is checked over the
+/// slice's totals instead.
 ///
 /// `min`/`max` fold under [`f64::total_cmp`], the same total order ADR-0023's
 /// min/max UDAF uses (`crates/ravel-sql/src/minmax.rs`): a candidate replaces
@@ -1780,6 +1815,7 @@ fn reduce_partial_aggregates(
     fetched: Vec<Vec<FetchedSeriesSoa>>,
     want: &pb::PartialAggregateRequest,
     window: Option<(i64, i64)>,
+    caps: PushedSliceCaps,
 ) -> Result<(Vec<codec::PartialAggregate>, u64), QueryError> {
     // Insertion-ordered grouping (a positions map beside the runs), so the frame
     // order a worker emits is a deterministic function of its fetch order rather
@@ -1798,6 +1834,12 @@ fn reduce_partial_aggregates(
         }
     }
 
+    if grouped.len() > caps.max_series {
+        return Err(QueryError::TooManySeries {
+            count: caps.max_series.saturating_add(1),
+            max: caps.max_series,
+        });
+    }
     let mut partials = Vec::with_capacity(grouped.len());
     let mut samples_merged = 0u64;
     for (series_id, runs) in grouped {
@@ -1806,6 +1848,13 @@ fn reduce_partial_aggregates(
         let Some(series) = merged.into_iter().next() else {
             continue;
         };
+        samples_merged = samples_merged.saturating_add(series.samples.len() as u64);
+        if samples_merged > caps.max_samples as u64 {
+            return Err(QueryError::TooManySamples {
+                count: caps.max_samples.saturating_add(1),
+                max: caps.max_samples,
+            });
+        }
         // Staleness filter (unconditional) and the optional reduction window,
         // both applied here -- after the merge resolved each shared timestamp,
         // before the fold. See this function's doc comment for why the order
@@ -1821,7 +1870,6 @@ fn reduce_partial_aggregates(
             .map(|s| s.value)
             .collect();
         let count = values.len() as u64;
-        samples_merged += count;
         let min = values
             .iter()
             .copied()
@@ -1867,10 +1915,10 @@ fn replaces(candidate: f64, current: f64, want: Ordering) -> f64 {
 
 /// Maps a worker-side merge failure to the slice's typed status. A run that is
 /// not ascending, or a per-sample dedup column that is not parallel to its run,
-/// is corruption in a decoded segment, not a budget or capability problem. The
-/// caps are unbounded on this path, so the two budget variants cannot fire; they
-/// map to `BudgetExceeded` rather than being collapsed into a catch-all, so a
-/// future capped call site gets the right status instead of `Internal`.
+/// is corruption in a decoded segment, not a budget or capability problem. A
+/// series or sample cap refusal from [`reduce_partial_aggregates`] maps to
+/// `BudgetExceeded` with the error's own text, which the coordinator parses back
+/// into the typed refusal.
 fn map_merge_error(err: QueryError) -> (pb::status::Code, String) {
     match err {
         QueryError::TooManySeries { .. } | QueryError::TooManySamples { .. } => {
