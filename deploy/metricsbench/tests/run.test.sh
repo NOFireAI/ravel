@@ -585,6 +585,10 @@
 #                                       the key
 #   readback_kept_etag_changed       one key's ETag changed -> 70
 #   readback_kept_head_changed       HEAD created_unix_ns changed -> 70
+#   readback_kept_sys_key_added,     a key added under sys/ (not under
+#   readback_kept_admission_key_added   sys/query/workers/) or under
+#                                       admission/ -> 70 naming the prefix
+#                                       and the key
 #   readback_kept_writer_*           each writer switch (MB_STAGE1,
 #                                       MB_STAGE1_ARMS, MB_SERIES_INDEX,
 #                                       MB_CONTROL_IMAGE, --ravel-only,
@@ -617,6 +621,17 @@
 #   readback_kept_not_ready          a server refusing the bucket's
 #                                       qualification -> 70 naming store
 #                                       qualify
+#   readback_kept_bucket_*           a statements file written for another
+#                                       bucket, and a bucket the source does
+#                                       not name -> 65, nothing started
+#   readback_kept_recreate_*         recreate false on the first list, or
+#                                       after a list of another shape,
+#                                       deadline or collector setting -> 64,
+#                                       nothing started
+#   readback_kept_fill_*             a probe selector or a query holding
+#                                       FILL -> 65, nothing started
+#   readback_kept_empty_bucket       no object under t/ before the lists
+#                                       -> 70 at readonly-before, no list run
 #   readback_kept_shipped_*          statements/run-a-history.json,
 #                                       run-b-leg-h.json and run-b-leg-c.json
 #                                       each run against a source naming its
@@ -6179,7 +6194,8 @@ RK_TH="t/2f7a"
 # listing (aws s3api list-objects-v2, from $STUB_RK_T_LISTING filtered by
 # --prefix; after compose stop, STUB_RK_AFTER_ADD adds a key and
 # STUB_RK_AFTER_ETAG changes one key's ETag; sys/query/workers/ holds
-# STUB_RK_WORKER_KEYS keys) and ravel-cli catalog inspect (created_unix_ns
+# STUB_RK_WORKER_KEYS keys, STUB_RK_WORKER_KEYS_AFTER after compose stop,
+# each with a new ETag) and ravel-cli catalog inspect (created_unix_ns
 # STUB_RK_AFTER_CREATED after compose stop). With STUB_RK_NOT_READY set,
 # compose logs prints a qualification refusal.
 cat >"${RK_BIN}/docker" <<'STUB'
@@ -6258,9 +6274,12 @@ case "$1" in
             python3 -I - "$prefix" "$phase" <<'PY'
 import json, os, sys
 prefix, phase = sys.argv[1], sys.argv[2]
+n = int(os.environ.get("STUB_RK_WORKER_KEYS", "0"))
+if phase == "after":
+    n = int(os.environ.get("STUB_RK_WORKER_KEYS_AFTER", n))
+workers = [{"Key": f"sys/query/workers/w{i}", "Size": 5, "ETag": f'"w{phase}"'} for i in range(n)]
 if prefix == "sys/query/workers/":
-    n = int(os.environ.get("STUB_RK_WORKER_KEYS", "0"))
-    doc = {"Contents": [{"Key": f"{prefix}w{i}", "Size": 5, "ETag": '"w"'} for i in range(n)]} if n else {}
+    doc = {"Contents": workers} if n else {}
 else:
     with open(os.environ["STUB_RK_T_LISTING"]) as f:
         doc = json.load(f)
@@ -6271,7 +6290,7 @@ else:
         for o in doc["Contents"]:
             if o["Key"] == etag:
                 o["ETag"] = '"changed"'
-    doc["Contents"] = [o for o in doc["Contents"] if o["Key"].startswith(prefix)]
+    doc["Contents"] = [o for o in doc["Contents"] + workers if o["Key"].startswith(prefix)]
 print(json.dumps(doc))
 PY
             ;;
@@ -6520,6 +6539,16 @@ STUB_RK_AFTER_CREATED=1760000000999999999 rk_case readback_kept_head_changed --s
 expect_rc readback_kept_head_changed 70
 expect_err "readback_kept_head_changed: stderr names created_unix_ns" "readonly: the metrics catalog HEAD changed: created_unix_ns 1760000000123456789 -> 1760000000999999999"
 
+# Outside t/: a key that appears under sys/ (not a heartbeat) or admission/.
+STUB_RK_AFTER_ADD=sys/gc rk_case readback_kept_sys_key_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_sys_key_added 70
+expect_err "readback_kept_sys_key_added: stderr names sys/ and the key" "readonly: 1 added, 0 removed, 0 changed under sys/; first keys: added sys/gc"
+STUB_RK_AFTER_ADD=admission/query/p1.snapshot rk_case readback_kept_admission_key_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_admission_key_added 70
+expect_err "readback_kept_admission_key_added: stderr names admission/ and the key" "readonly: 1 added, 0 removed, 0 changed under admission/; first keys: added admission/query/p1.snapshot"
+check "readback_kept_admission_key_added: readonly-after failed, the four prefixes stamped" \
+  'j("stamps.json")["failed_step"] == "readonly-after" and sorted(j("stamps.json")["readback_kept"]["readonly"]["roots"]) == ["admission", "quarantine", "sys"]'
+
 # rk_expect_refused NAME RC: refused with RC before any compose command or
 # HTTP request.
 rk_expect_refused() {
@@ -6556,6 +6585,10 @@ rk_expect_refused readback_kept_writer_extra_fold 65
 expect_err "readback_kept_writer_extra_fold: stderr names the flag" "--readback-kept with --fold-interval in RAVEL_SERVER_EXTRA_FLAGS"
 RAVEL_SERVER_B_EXTRA_FLAGS="--mode all" rk_case readback_kept_writer_extra_b_mode --statements "${RK_ONE}"
 rk_expect_refused readback_kept_writer_extra_b_mode 65
+# A query process with a concurrency ceiling writes admission/query/ snapshots.
+RAVEL_SERVER_EXTRA_FLAGS="--max-concurrent-queries 4" rk_case readback_kept_writer_extra_max_concurrent_queries --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_extra_max_concurrent_queries 65
+expect_err "readback_kept_writer_extra_max_concurrent_queries: stderr names the flag" "--readback-kept with --max-concurrent-queries in RAVEL_SERVER_EXTRA_FLAGS"
 
 printf '{"bucket": "mbt-ravel", "lists": [\n' >"${TMP}/rk-statements/broken.json"
 rk_case readback_kept_list_unparsable --statements "${TMP}/rk-statements/broken.json"
@@ -6590,7 +6623,7 @@ check "readback_kept_collector_ok: steps include collector before the list" \
 rk_list_file fan '[{"label": "fan", "shape": "fanout", "statements": [
   {"id": "rate", "kind": "promql-range", "query": "sum(rate(m[5m]))", "range_ms": 1800000, "step_ms": 15000},
   {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT 1"}]}]'
-STUB_RK_WORKER_KEYS=2 rk_case readback_kept_fanout --statements "${TMP}/rk-statements/fan.json"
+STUB_RK_WORKER_KEYS=2 STUB_RK_WORKER_KEYS_AFTER=5 rk_case readback_kept_fanout --statements "${TMP}/rk-statements/fan.json"
 expect_rc readback_kept_fanout 0
 expect_log "readback_kept_fanout: up names the three query services, with --no-deps" "docker-compose-up -d --no-deps --force-recreate ravel-server ravel-worker-1 ravel-worker-2"
 if python3 -I - "${OUT}/fan.overlay.yml" "${RK_TMPDIR}" <<'PY'; then
@@ -6636,8 +6669,8 @@ check "readback_kept_fanout: the TLS stamp says made and removed, holds no conte
   'j("stamps.json")["readback_kept"]["tls"]["made"] is True and j("stamps.json")["readback_kept"]["tls"]["removed"] is not None'
 check "readback_kept_fanout: memory.jsonl names both workers" \
   'all(any(w in l for l in open(os.path.join(out, "memory.jsonl"))) for w in ("ravel-worker-1", "ravel-worker-2"))'
-check "readback_kept_fanout: sys/query/workers/ counted apart, before and after" \
-  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["after"]["count"] == 2 and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
+check "readback_kept_fanout: sys/query/workers/ counted apart, 2 before and 5 after, left out of the sys/ comparison" \
+  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["before"]["count"] == 2 and j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["after"]["count"] == 5 and j("stamps.json")["readback_kept"]["readonly"]["roots"]["sys"]["after"]["count"] == 5 and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
 
 # Pair: server b on its own image and host port 4319.
 rk_list_file ab '[{"label": "ab", "shape": "pair", "statements": [
@@ -6692,6 +6725,66 @@ expect_log "readback_kept_deadline: the first list's server removed before the s
 STUB_RK_NOT_READY=1 rk_case readback_kept_not_ready --statements "${RK_ONE}"
 expect_rc readback_kept_not_ready 70
 expect_err "readback_kept_not_ready: stderr names store qualify as a write outside the exceptions" "Store qualify would be a write outside the two named exceptions"
+
+# The bucket: the source has to name it and every statements file has to be
+# written for it. rk_case passes --real-s3-bucket-prefix mbt first; a later
+# one wins.
+RK_Q='{"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}'
+printf '{"bucket": "mbx-ravel", "lists": [{"label": "one", "shape": "single", "statements": [%s]}]}\n' "${RK_Q}" \
+  >"${TMP}/rk-statements/other-bucket.json"
+rk_case readback_kept_bucket_file_mismatch --statements "${TMP}/rk-statements/other-bucket.json"
+rk_expect_refused readback_kept_bucket_file_mismatch 65
+expect_err "readback_kept_bucket_file_mismatch: stderr names both buckets" "is written for bucket 'mbx-ravel', not mbt-ravel"
+rk_case readback_kept_bucket_source_mismatch --statements "${TMP}/rk-statements/other-bucket.json" --real-s3-bucket-prefix mbx
+rk_expect_refused readback_kept_bucket_source_mismatch 65
+expect_err "readback_kept_bucket_source_mismatch: stderr names the source's buckets" "--readback-source names buckets ['mbt-ravel'], not mbx-ravel"
+
+# recreate false keeps the processes, so the list before it must match.
+rk_list_file recreate_first "[{\"label\": \"one\", \"shape\": \"single\", \"recreate\": false, \"statements\": [${RK_Q}]}]"
+rk_list_file recreate_shape "[{\"label\": \"one\", \"shape\": \"single\", \"statements\": [${RK_Q}]},
+  {\"label\": \"two\", \"shape\": \"pair\", \"recreate\": false, \"statements\": [${RK_Q}]}]"
+rk_list_file recreate_deadline "[{\"label\": \"one\", \"shape\": \"single\", \"statements\": [${RK_Q}]},
+  {\"label\": \"two\", \"shape\": \"single\", \"server_deadline_s\": 7, \"recreate\": false, \"statements\": [${RK_Q}]}]"
+rk_list_file recreate_collector "[{\"label\": \"one\", \"shape\": \"single\", \"collector\": true, \"statements\": [${RK_Q}]},
+  {\"label\": \"two\", \"shape\": \"single\", \"recreate\": false, \"statements\": [${RK_Q}]}]"
+for rk_what in first shape deadline collector; do
+  METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case "readback_kept_recreate_${rk_what}" \
+    --statements "${TMP}/rk-statements/recreate_${rk_what}.json" --collector
+  rk_expect_refused "readback_kept_recreate_${rk_what}" 64
+  expect_err "readback_kept_recreate_${rk_what}: stderr names the rule" "recreate false keeps the previous list's processes, so it needs the same shape, server_deadline_s and collector as the list before it"
+done
+
+# FILL: a probe selector, and a query written by hand.
+mkdir -p "${TMP}/rk-fill"
+sed 's/instance=\\"i40\\"/instance=\\"FILL\\"/' "${TMP}/rk-statements/history-probes.json" >"${TMP}/rk-fill/history-probes.json"
+printf '{"bucket": "mbt-ravel", "lists": [{"label": "w", "shape": "single", "statements": [{"expand": "readback-windows"}]}]}\n' \
+  >"${TMP}/rk-fill/windows.json"
+if grep -qF 'instance=\"FILL\"' "${TMP}/rk-fill/history-probes.json"; then
+  pass "readback_kept_fill_selector: the fixture's samples.1 selector holds FILL"
+else
+  fail "readback_kept_fill_selector: the fixture holds no FILL: $(cat "${TMP}/rk-fill/history-probes.json")"
+fi
+rk_case readback_kept_fill_selector --statements "${TMP}/rk-fill/windows.json"
+rk_expect_refused readback_kept_fill_selector 65
+expect_err "readback_kept_fill_selector: stderr names the finding and the probe" "still holds FILL for 'samples.1'"
+rk_list_file fill_query '[{"label": "one", "shape": "single", "statements": [
+  {"id": "q", "kind": "promql-instant", "query": "count_over_time({__name__=\"FILL\"}[1d])"}]}]'
+rk_case readback_kept_fill_query --statements "${TMP}/rk-statements/fill_query.json"
+rk_expect_refused readback_kept_fill_query 65
+expect_err "readback_kept_fill_query: stderr names the statement" "list one (q) still holds FILL"
+
+# A kept bucket with nothing under t/ would compare an empty listing with an
+# empty one; readonly-before refuses it before any list runs.
+RK_T_LISTING_SAVED="${RK_T_LISTING}"
+RK_T_LISTING="${TMP}/rk-t-listing-empty.json"
+printf '{"Contents": []}\n' >"${RK_T_LISTING}"
+rk_case readback_kept_empty_bucket --statements "${RK_ONE}"
+RK_T_LISTING="${RK_T_LISTING_SAVED}"
+expect_rc readback_kept_empty_bucket 70
+expect_err "readback_kept_empty_bucket: stderr names the empty prefix" "readonly: s3://mbt-ravel/t/ lists no object"
+check "readback_kept_empty_bucket: readonly-before failed, no list ran" \
+  'j("stamps.json")["failed_step"] == "readonly-before" and not os.path.exists(os.path.join(out, "one.results.jsonl"))'
+expect_no_log "readback_kept_empty_bucket: no query service started" "docker-compose-up"
 
 # The shipped lists, each against a source naming its bucket: the history
 # source has RK_SRC's windows and counts, the leg C source no read-back.

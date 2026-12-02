@@ -288,7 +288,7 @@ scrape grid.
 | Ravel | `series_creation_rate_per_sec` (config/ravel-limits.toml) | `"unlimited"` | `10000` (100,000 burst) | Raised: the cardinality profile's first timestamp creates 1,000,000 series, ten times the burst | `docs/guides/admission-limits.md`: `Series-creation rate / burst \| 10,000/s / 100,000` |
 | Ravel | `max_active_streams` (config/ravel-limits.toml) | `200000` | `200000` (unchanged) | Kept: the lane writes no logs | `docs/guides/admission-limits.md`: `Active-stream cap (logs) \| 200,000` |
 | Ravel | `max_bytes_scanned` (config/ravel-limits.toml) | `"unlimited"` | `"unlimited"` (unchanged) | Kept: no comparator has a scanned-byte budget | `docs/guides/admission-limits.md`: `Query bytes-scanned budget \| unlimited` |
-| Ravel | `--gc-max-query-duration` (query deadline) | `120s` | `11m` (derived) | Lowered to Prometheus' `--query.timeout`; a hit is `timeout`: every recorded deadline hit on the rate query is a 504 `timeout`, not `refused(budget)` (#4615) | `--gc-max-query-duration <DURATION>  This process's query-engine deadline ... Default when unset: derived (host-independent): 11m` |
+| Ravel | `--gc-max-query-duration` (query deadline) | `120s` | `11m` (derived) | Lowered to Prometheus' `--query.timeout`. A server deadline hit answers 504 `timeout` (`services/ravel-server/src/service/error.rs`), which `crates/ravel-bench/src/metrics_correctness.rs` grades refused(budget). At equal 120 s deadlines the harness's own client timer encloses the request and fires first, so every recorded hit on the rate query is graded `timeout`, with no server answer (#4615, #4806) | `--gc-max-query-duration <DURATION>  This process's query-engine deadline ... Default when unset: derived (host-independent): 11m` |
 | Ravel | `--max-segments` | `1000000` | `1000000` (derived, unchanged) | Kept: 4 shards at this row's 500 ms flush age write at most 8 objects per second of ingest, so 1,000,000 needs 125,000 s (34.7 h) of replay before compaction; a hit is refused(budget) | `--max-segments <N> ... Default when unset: derived (host-independent): 1,000,000` |
 | Ravel | `--max-s3-requests` | `1527800` | `1527800` (derived at this row's 500 ms flush delay, unchanged; `385700` at the shipped 2 s) | Kept: at one GET per object and 8 objects per second, a read over the whole uncompacted replay needs 190,975 s (53.0 h) of ingest to reach it, and `--max-segments` refuses first, at 125,000 s. Above about 1.53 requests per object (1,527,800 / 1,000,000), as range reads give, this cap refuses first instead; a hit is refused(budget). `services/ravel-server/tests/metricsbench_request_budget.rs` fails if this value, `ravel.yml`'s and the server's derivation from `ravel.yml`'s command disagree | `--max-s3-requests <COUNT> ... Omitted (the default): the cap is DERIVED from` the shard count, `the ingest flush cadence, and the seal margin`; 1,527,800 at 4 shards and 500 ms is pinned in `crates/ravel-query/src/segment_admission.rs`, `derived_budget_covers_healthy_tail_plus_stall_alert_window` |
 | Ravel | `--max-series` | `1000000` | `10000` | Raised (#3306): the cardinality profile's 1,000,000 active series, equal to VictoriaMetrics' `-search.maxUniqueTimeseries`; the widest corpus union is 700,000 series. At the default, 15 of the 21 cardinality entries and 12 of the 22 churn entries would be refused | `--max-series <N>  Cap on the distinct series a single PromQL query may materialize ... Default when unset: ravel_query::DEFAULT_MAX_SERIES (10,000)` |
@@ -2478,7 +2478,8 @@ deploy/metricsbench/run.sh --readback-kept \
 profile and buckets, and `readback-l1.json` the read-back's per-call windows
 and its `sample_count` and `histogram_sample_count`. `<PREFIX>-ravel` has to
 be one of the source's buckets and the `bucket` every `--statements` file
-names, or the run exits 65.
+names, or the run exits 65 (cases readback_kept_bucket_source_mismatch,
+readback_kept_bucket_file_mismatch).
 
 It exits 65 before anything starts on any writer or Stage 1 input:
 `MB_STAGE1`, `MB_STAGE1_ARMS`, `MB_SERIES_INDEX`, `MB_CONTROL_IMAGE`,
@@ -2488,29 +2489,43 @@ It exits 65 before anything starts on any writer or Stage 1 input:
 `--profile`, and a flag in `RAVEL_SERVER_EXTRA_FLAGS` or
 `RAVEL_SERVER_B_EXTRA_FLAGS` that would let a query process write or point it
 at another store: `--mode` and the fold, migrate, maintain, audit, retention,
-scrub, agents, alert, compaction, erasure, distributed-query, `--store` and
-`--s3-*` flags (cases
-readback_kept_writer_*). A statement file that does not parse exits 64 (case
-readback_kept_list_unparsable).
+scrub, agents, alert, compaction, erasure, distributed-query, `--store`,
+`--s3-*` and `--max-concurrent-queries` flags (cases readback_kept_writer_*;
+a query process with a concurrency ceiling writes
+`admission/query/<process_id>.snapshot`). A statement file that does not
+parse exits 64 (case readback_kept_list_unparsable).
 
 #### What read-only means here
 
 `readonly-before` and `readonly-after` list every key, size and ETag under
-`t/` and read the metrics catalog HEAD with `ravel-cli catalog inspect`, both
-through `compose run --rm --no-deps` with the entrypoint replaced. Any key
-added, removed or changed, or any HEAD field or part that differs, fails
+the bucket's four top-level prefixes, `t/`, `sys/`, `admission/` and
+`quarantine/` (`docs/catalog-and-mvcc.md`, "Key layout"), and read the
+metrics catalog HEAD with `ravel-cli catalog inspect`, all through
+`compose run --rm --no-deps` with the entrypoint replaced. Any key added,
+removed or changed, or any HEAD field or part that differs, fails
 `readonly-after` with exit 70 (cases readback_kept_key_added,
-readback_kept_etag_changed, readback_kept_head_changed). The harness issues
-no put, copy, sync, rm or delete toward the bucket in this mode.
+readback_kept_etag_changed, readback_kept_head_changed,
+readback_kept_sys_key_added, readback_kept_admission_key_added).
+`readonly-before` fails with exit 70 when `t/` holds no object, since an
+empty listing would compare equal to an empty one (case
+readback_kept_empty_bucket). The harness issues no put, copy, sync, rm or
+delete toward the bucket in this mode.
 
 Two writes are outside that check, by name:
 
-- `sys/query/workers/`: the fanout shape's workers write heartbeats there.
-  It is listed apart, before and after, and its count is stamped under
+- `sys/query/workers/`: on the fanout shape the coordinator and both
+  workers write a heartbeat there, under a new key each time a process
+  starts, and only the maintain role deletes them, so each fanout list
+  leaves three keys behind. The prefix is left out of the `sys/`
+  comparison, listed apart before and after, and its count is stamped under
   `readback_kept.readonly.exceptions.sys_query_workers` (case
   readback_kept_fanout).
 - Query audit records. `ravel.yml` passes `--audit-mode off`, and the query
   command keeps it, so this mode writes none.
+
+A query process also creates `sys/tenancy` and `sys/gc` at startup when they
+are absent. A bucket an earlier run wrote holds both, and the `sys/`
+comparison fails if either appears.
 
 `ravel-qualify`'s store qualify would also write under `sys/`, so the mode
 never runs it. A server that refuses to start on the bucket's qualification
@@ -2536,7 +2551,9 @@ A list's `shape` picks the query processes:
 
 Each list's services are recreated with `--no-deps` and waited for, unless
 the list says `recreate: false`, which keeps the previous list's processes and
-needs the same shape, deadline and collector setting.
+needs the same shape, deadline and collector setting; the first list, or one
+that differs in any of the three, exits 64 before anything starts (cases
+readback_kept_recreate_*).
 
 #### Statement lists
 
@@ -2583,6 +2600,16 @@ The shipped lists, under [statements/](statements/):
   server deadline and a 600 s client timeout; then the same set on `fanout`,
   less the SQL statement (case readback_kept_shipped_leg_c).
 
+The shipped lists run every statement once, in the order above. #4802's
+Decision 2 asks Run B for more than they hold: five passes of every
+statement a track reads; leg H with the five primed passes of the 90 windows
+and the three unaligned 30-day windows first and the droppable statements
+after them; leg H's primed windows primed by one series listing; and leg C's
+overhead step, the instrument's image against Run A's on the `pair` shape;
+and one 600 s pass for each statement that times out at 120 s. It also asks Run A for two `/metrics` scrapes around one statement, which no
+shipped statement sets. Until the lists carry those, they are not the
+pre-registered run.
+
 #### The probe check
 
 A list with `probe_check: true` sums each `readback-windows` answer per probe
@@ -2614,7 +2641,9 @@ series with the same counts would pass it.
    [statements/history-probes.json](statements/history-probes.json) holds the
    three count probes' selectors and the series listing's metric names for
    profile `history`, each with its basis in the read-back's code. A selector
-   still holding `FILL` is refused with exit 65 before anything starts. Check
+   holding `FILL`, or a statement query holding it, is refused with exit 65
+   before anything starts (cases readback_kept_fill_selector,
+   readback_kept_fill_query). Check
    them against `ReadbackPlan::observe` in
    `crates/ravel-bench/src/metrics_ingest.rs` when the workload, seed or
    read-back changes.
