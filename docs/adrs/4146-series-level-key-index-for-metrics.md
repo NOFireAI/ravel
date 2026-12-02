@@ -953,8 +953,8 @@ so the run was four runs, one per shard (comment 7343711867).
 
 Index bytes are a form's own bytes plus the fields it keeps, also as four
 shard encodings: `series_label` (31,100,946 B) for all four,
-`series_class` (11,670,225 B) for (b), and a `series_class` keyed by
-position (11,706,470 B) for (d) (comment 7345015221). All four are under
+`series_class` (11,670,225 B) for (b), and a `series_class` holding each
+series' position (11,706,470 B) for (d) (comment 7345015221). All four are under
 the pre-registered line of 152,200,324 B, 0.95 % of the part's data bytes
 (comments 7343711867 and 7345013129).
 
