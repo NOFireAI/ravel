@@ -7107,8 +7107,9 @@ fn render_maintain_safety_family(
          this process's most recent completed maintenance cycle, by signal: the HEAD the check \
          read still names an object the request's rewrites superseded, or HEAD or a part it \
          names could not be read, in at least one bucket the pass judged. The pass queues the \
-         hours for the scheduled fold of the pair, or, in a process with no scheduled fold, \
-         logs them in a WARN line containing \"no refold route\". A gauge, summed over the \
+         hours whose HEAD entries name such an object for the scheduled fold of the pair, or, \
+         in a process with no scheduled fold, logs them in a WARN line containing \
+         \"no refold route\". A gauge, summed over the \
          (tenant, signal) pairs whose erasure pass this process ran: sum across maintain \
          replicas for the fleet. Recorded on every pass that listed pending requests, deferred \
          or not, from the buckets it judged, so a deferred pass can miss a request held in a \
