@@ -2235,3 +2235,24 @@ cleared the next sweep deletes all of them and the gauge reads 0. So a hold
 over catalog keys pauses neither the rewrite, the refold nor `.done`, as
 decision (c) states, and `docs/deletion-and-gc.md` ("paused, overlapping
 legal hold") now states it too.
+
+**What the row does not get.**
+
+- The second leg of test row 8, and a no-route count for a tenant the
+  restriction leaves out. Such a tenant gets no maintain tick, so no pass
+  runs for it and the leg cannot be built through the server's wiring (the
+  2026-12-02 correction above).
+- A prune of the first sights of a tenant that leaves the maintained set.
+  The drop of decision point 4 runs in a tick of the tenant, for a pair
+  whose shard 0 this process does not own (`run_tick_with_refold`;
+  `a_move_of_shard_zero_drops_only_that_pairs_first_sights`). A tenant that
+  gets no tick keeps its pairs' entries in the memo until it is ticked again
+  or the process restarts: at most one for each rewrite record its passes
+  gathered heading a chain on or since its last complete pass.
+  `ravel_maintain_erasure_first_sights` does not count them. A kept first
+  sight is still valid when the tenant returns: it was read after this
+  process listed the record, which is all the argument above needs ("any
+  later read by any process serves"), so it lets no `.done` through early.
+  That rests on the record staying listed. A tenant whose objects are
+  deleted and written back at the same keys under a running maintain
+  process is outside it, as residual 14 is for HEAD.
