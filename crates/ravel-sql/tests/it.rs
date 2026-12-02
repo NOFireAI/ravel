@@ -40,6 +40,8 @@ mod deadline;
 mod declared_str_function_results;
 #[path = "distinct_on.rs"]
 mod distinct_on;
+#[path = "distinct_pairs_plan.rs"]
+mod distinct_pairs_plan;
 #[path = "erasure_dedup_positions.rs"]
 mod erasure_dedup_positions;
 #[path = "exact_typed_classification_q29.rs"]
