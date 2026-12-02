@@ -1092,8 +1092,9 @@ marker (ADR-2993, erasure amendment):
   held for an unreadable HEAD or snapshot part, for the pinned-query window
   or for a legal hold adds no hour. A `.dreq` held only because the second
   set is non-empty adds no hour of its own: the truncated chain's hour is
-  queued when that group names another such request, and otherwise the
-  deleting sweep remains its only route to a refold. The hours are derived
+  queued when that group names another request whose `.dreq` meets those
+  three conditions, and otherwise the deleting sweep remains its only route
+  to a refold. The hours are derived
   again on every pass that keeps the `.dreq` for that reason and are never
   remembered. A fold that re-lists such an hour writes a HEAD naming none of
   the chain's inputs, which ends only that reason: the observation then holds
