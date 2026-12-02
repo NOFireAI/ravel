@@ -203,14 +203,62 @@ pub struct TimingsJson {
     pub samples_folded: u64,
     pub peak_reserved_bytes: u64,
     pub timer_reads: u64,
+    pub(crate) phases: PhasesJson,
 }
 
-/// `stats.timings.stages`: one figure per [`crate::QueryStage`].
+/// `stats.timings.phases`: one member per [`QueryPhase`], keyed by
+/// [`QueryPhase::name`] in [`QueryPhase::ALL`] order. Written by iterating
+/// `ALL`, so a new phase cannot be left out.
+#[derive(Debug)]
+pub(crate) struct PhasesJson([crate::timings::PhaseTimes; QueryPhase::ALL.len()]);
+
+impl Serialize for PhasesJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(QueryPhase::ALL.len()))?;
+        for phase in QueryPhase::ALL {
+            let times = self.0[phase.index()];
+            map.serialize_entry(
+                phase.name(),
+                &PhaseTimesJson {
+                    busy_ms: ms(times.busy_ns),
+                    union_ms: ms(times.union_ns),
+                    wait_ms: times.wait_ns.map(ms),
+                    compute_ms: times.compute_ns.map(ms),
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+/// One phase's sums. `waitMs` and `computeMs` are `null` for resolve, whose
+/// waits and decodes run inside the catalog.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhaseTimesJson {
+    busy_ms: f64,
+    union_ms: f64,
+    wait_ms: Option<f64>,
+    compute_ms: Option<f64>,
+}
+
+/// A [`std::time::Duration`] as fractional milliseconds.
+fn duration_ms(duration: std::time::Duration) -> f64 {
+    ms(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// `stats.timings.stages`: one figure per [`crate::QueryStage`], and the
+/// catalog's split of the resolve stage.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StageTimingsJson {
     pub admission_ms: f64,
     pub resolve_ms: f64,
+    pub resolve_generations_ms: f64,
+    pub resolve_list_wave_ms: f64,
+    pub resolve_records_ms: f64,
+    pub resolve_other_ms: f64,
     pub fetch_ms: f64,
     pub fold_ms: f64,
     pub evaluate_ms: f64,
@@ -237,6 +285,10 @@ impl From<&crate::TimingsSnapshot> for TimingsJson {
             stages: StageTimingsJson {
                 admission_ms: ms(t.stage_ns(QueryStage::Admission)),
                 resolve_ms: ms(t.stage_ns(QueryStage::Resolve)),
+                resolve_generations_ms: duration_ms(t.resolve_parts.generations),
+                resolve_list_wave_ms: duration_ms(t.resolve_parts.list_wave),
+                resolve_records_ms: duration_ms(t.resolve_parts.records),
+                resolve_other_ms: duration_ms(t.resolve_parts.other),
                 fetch_ms: ms(t.stage_ns(QueryStage::Fetch)),
                 fold_ms: ms(t.stage_ns(QueryStage::Fold)),
                 evaluate_ms: ms(t.stage_ns(QueryStage::Evaluate)),
@@ -253,6 +305,7 @@ impl From<&crate::TimingsSnapshot> for TimingsJson {
             samples_folded: t.samples_folded,
             peak_reserved_bytes: t.peak_reserved_bytes,
             timer_reads: t.timer_reads,
+            phases: PhasesJson(QueryPhase::ALL.map(|phase| t.phase(phase))),
         }
     }
 }
