@@ -2220,3 +2220,18 @@ tenant and signal. Unit tests: `catalog_sweep_counts_what_a_legal_hold_keeps`
 `catalog_hold_gauge_sums_tenants_per_cycle` (`maintain.rs`) and
 `catalog_objects_held_by_legal_hold_renders_per_signal`
 (`services/ravel-server/src/metrics.rs`).
+
+Test row (c) landed under its name in
+`services/ravel-server/src/erasure_e2e.rs`, not in the
+`crates/ravel-maintain/tests/legal_hold_catalog.rs` the row names; its
+`erase status` half is `services/ravel-cli/tests/erase_status_hold_notice.rs`
+(the implementation correction above). With a hold on the tenant's
+`catalog/` prefix written before the rewrite, the rewrite record is
+published, the refold writes a HEAD that names neither input, and exactly
+one `.done` is written, as with no hold; past the horizon of two routine
+folds the sweep deletes no catalog object and the gauge equals the number
+of unnamed `snap/` and `idx/` keys the test lists (7); after the hold is
+cleared the next sweep deletes all of them and the gauge reads 0. So a hold
+over catalog keys pauses neither the rewrite, the refold nor `.done`, as
+decision (c) states, and `docs/deletion-and-gc.md` ("paused, overlapping
+legal hold") now states it too.
