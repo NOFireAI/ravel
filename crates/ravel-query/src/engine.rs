@@ -10309,7 +10309,15 @@ mod prefetch_tests {
             );
         }
 
-        let legs: [(&str, &str, usize, usize, Option<(&str, usize)>); 6] = [
+        /// (leg, query, max_series, max_samples, the local refusal's kind and max)
+        type Leg = (
+            &'static str,
+            &'static str,
+            usize,
+            usize,
+            Option<(&'static str, usize)>,
+        );
+        let legs: [Leg; 6] = [
             ("(i)", COUNT, N - 1, M, Some(("series", N - 1))),
             ("(ii)", COUNT, N, M - 1, Some(("samples", M - 1))),
             ("(iii)", COUNT, N, M, None),

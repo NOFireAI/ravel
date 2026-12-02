@@ -4184,7 +4184,7 @@ fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
 
         // Series: the fourth partial is over a cap of 3, so both slices landed.
         let (got, spent) = run(3, 100).await;
-        let err = got.err().expect("four partials over a series cap of 3");
+        let err = got.expect_err("four partials over a series cap of 3");
         assert!(
             matches!(err, QueryError::TooManySeries { count: 4, max: 3 }),
             "expected TooManySeries {{ count: 4, max: 3 }}, got {err:?}"
@@ -4193,7 +4193,7 @@ fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
 
         // Samples: the running sum reaches 6 on the second slice, over a cap of 5.
         let (got, spent) = run(100, 5).await;
-        let err = got.err().expect("six samples over a sample cap of 5");
+        let err = got.expect_err("six samples over a sample cap of 5");
         assert!(
             matches!(err, QueryError::TooManySamples { count: 6, max: 5 }),
             "expected TooManySamples {{ count: 6, max: 5 }}, got {err:?}"
