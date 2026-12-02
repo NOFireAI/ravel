@@ -484,8 +484,10 @@ message SpanAttr {
   string value = 2;
 }
 
-// The terminal frame of a slice: the worker's accounting snapshot, the counts
-// it returned, and its typed status.
+// The terminal frame of a slice: the worker's accounting snapshot, its series
+// and sample counts, and its typed status. For a slice that answered a
+// partial-aggregate request, samples_returned is the number of samples its
+// merge produced, not a number of samples sent.
 message Summary {
   QueryAccountingSnapshot accounting = 1;
   uint64 series_returned = 2;
