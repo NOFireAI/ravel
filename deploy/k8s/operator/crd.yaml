@@ -191,7 +191,7 @@
                         "properties": {
                           "disabled": {
                             "default": false,
-                            "description": "Disable the background fold task entirely (`--disable-fold`). Never\nchanges query results, only their cost.",
+                            "description": "Disable the background fold task entirely (`--disable-fold`). Never\nchanges query results, only their cost. With the fold disabled the\nmaintain pods complete no erasure request while the catalog HEAD still\nnames an input its rewrites superseded in an hour; such a request\nwaits for an operator fold of the hours the maintain pods' WARN log\nline names.",
                             "type": "boolean"
                           },
                           "intervalSecs": {
@@ -481,7 +481,7 @@
                         "properties": {
                           "disabled": {
                             "default": false,
-                            "description": "Disable the background fold task entirely (`--disable-fold`). Never\nchanges query results, only their cost.",
+                            "description": "Disable the background fold task entirely (`--disable-fold`). Never\nchanges query results, only their cost. With the fold disabled the\nmaintain pods complete no erasure request while the catalog HEAD still\nnames an input its rewrites superseded in an hour; such a request\nwaits for an operator fold of the hours the maintain pods' WARN log\nline names.",
                             "type": "boolean"
                           },
                           "intervalSecs": {
