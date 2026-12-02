@@ -206,6 +206,14 @@ fn signal_index(signal: Signal) -> usize {
 /// (ADR-0051 section 6), not to this maintenance-safety family. Adding a
 /// raw `tenant_hash` label here would violate ADR-0044's safety
 /// precondition, the contradiction described above.
+///
+/// The same rule holds for the four ADR-4747 series of an erasure request
+/// whose `.done` waits on the catalog:
+/// `ravel_maintain_erasure_requests_blocked_by_head`,
+/// `ravel_maintain_erasure_requests_waiting_for_newer_head`,
+/// `ravel_maintain_erasure_requests_without_refold_route_total` and
+/// `ravel_maintain_erasure_first_sights`. They carry `mode` and `signal`
+/// only: no tenant, request or object label.
 #[derive(Debug, Default)]
 pub struct MaintenanceSafetyMetrics {
     legal_hold_refresh_failures: AtomicU64,
@@ -295,6 +303,33 @@ pub struct MaintenanceSafetyMetrics {
     /// The in-progress cycle's past-deadline accumulator: the SUM over the
     /// `(tenant, signal)` pairs whose erasure pass ran this cycle.
     erasure_requests_past_deadline_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published count of pending erasure requests the HEAD check held in
+    /// at least one judged bucket (ADR-4747 decision (a)), in the most recent
+    /// completed cycle, paired with its accumulator as
+    /// `erasure_requests_past_deadline` is. Backs
+    /// `ravel_maintain_erasure_requests_blocked_by_head`.
+    erasure_requests_blocked_by_head: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's blocked-by-HEAD accumulator: the SUM over the
+    /// `(tenant, signal)` pairs whose erasure pass ran this cycle.
+    erasure_requests_blocked_by_head_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published count of pending erasure requests held only on the
+    /// first-sight condition (ADR-4747, the fold race amendment, decision
+    /// point 6), in the most recent completed cycle. Backs
+    /// `ravel_maintain_erasure_requests_waiting_for_newer_head`.
+    erasure_requests_waiting_for_newer_head: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's waiting accumulator, summed like the one above.
+    erasure_requests_waiting_for_newer_head_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published size of the erasure first-sight state after each pair's
+    /// pass in the most recent completed cycle, summed over the pairs. Backs
+    /// `ravel_maintain_erasure_first_sights`.
+    erasure_first_sights: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's first-sight accumulator.
+    erasure_first_sights_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// Requests counted on either request gauge above by a pass whose tick had
+    /// no refold route, one per request per pass, since process start (ADR-4747
+    /// decision (a), "No refold route"). Backs
+    /// `ravel_maintain_erasure_requests_without_refold_route_total`.
+    erasure_requests_without_refold_route: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// Claim acquisitions per signal since process start, from every unit's
     /// `MaintainReport::claims_acquired` and the erasure rewrite's claim
     /// (ADR-1029 decision 3, issue #1035, and its compaction-fence
@@ -856,6 +891,75 @@ impl MaintenanceSafetyMetrics {
             .fetch_add(past_deadline, Ordering::Relaxed);
     }
 
+    /// Pending erasure requests of `signal` that the HEAD check held in at
+    /// least one bucket judged by the most recent completed cycle (ADR-4747
+    /// decision (a)), summed over the `(tenant, signal)` pairs whose erasure
+    /// pass this process ran. A deferred pass counts what it judged. Backs
+    /// `ravel_maintain_erasure_requests_blocked_by_head`.
+    pub fn erasure_requests_blocked_by_head(&self, signal: Signal) -> u64 {
+        self.erasure_requests_blocked_by_head[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// Pending erasure requests of `signal` that the most recent completed
+    /// cycle held only on the first-sight condition (ADR-4747, the fold race
+    /// amendment, decision point 6): the ids the held INFO line names, summed
+    /// like [`erasure_requests_blocked_by_head`](Self::erasure_requests_blocked_by_head).
+    /// Backs `ravel_maintain_erasure_requests_waiting_for_newer_head`.
+    pub fn erasure_requests_waiting_for_newer_head(&self, signal: Signal) -> u64 {
+        self.erasure_requests_waiting_for_newer_head[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// First sights of `signal` held in memory after each pair's erasure pass
+    /// in the most recent completed cycle, summed over the pairs whose pass ran.
+    /// Backs `ravel_maintain_erasure_first_sights`.
+    pub fn erasure_first_sights(&self, signal: Signal) -> u64 {
+        self.erasure_first_sights[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// Requests of `signal` counted on either request gauge by a pass whose
+    /// tick had no refold route, one per request per pass, since process
+    /// start. Backs `ravel_maintain_erasure_requests_without_refold_route_total`.
+    pub fn erasure_requests_without_refold_route(&self, signal: Signal) -> u64 {
+        self.erasure_requests_without_refold_route[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// One `(tenant, signal)` erasure pass's catalog waits, folded into the
+    /// current cycle: the requests the HEAD check held, the requests held only
+    /// for a newer HEAD, and the size of the pair's first-sight state after
+    /// the pass. Each adds to its accumulator; published by
+    /// [`publish_scan_cycle`](Self::publish_scan_cycle).
+    pub fn record_erasure_catalog_waits(
+        &self,
+        signal: Signal,
+        blocked_by_head: u64,
+        waiting_for_newer_head: u64,
+        first_sights: u64,
+    ) {
+        let index = signal_index(signal);
+        self.erasure_requests_blocked_by_head_accum[index]
+            .fetch_add(blocked_by_head, Ordering::Relaxed);
+        self.erasure_requests_waiting_for_newer_head_accum[index]
+            .fetch_add(waiting_for_newer_head, Ordering::Relaxed);
+        self.erasure_first_sights_accum[index].fetch_add(first_sights, Ordering::Relaxed);
+    }
+
+    /// Count `requests` erasure requests of `signal` that one pass held on the
+    /// catalog in a tick with no refold route (ADR-4747 decision (a)). A
+    /// counter, not part of the begin/publish pairing.
+    ///
+    /// The tick's `refold` being `None` is the route test for every pair
+    /// whose pass runs here: the scheduled fold loops and the erasure pass
+    /// share the signals, the tenant allow-list, `restrict_by_lifecycle` and
+    /// the owner of shard 0, so in a process that runs the scheduled fold the
+    /// pair's fold is in this process. A tenant the `--maintain-tenant` or
+    /// `--tenant-token` restriction leaves out gets no maintain tick at all,
+    /// so no pass counts its requests here; `ravel_maintain_tenants_maintained`
+    /// below `ravel_maintain_tenants_discovered` shows it.
+    pub fn record_erasure_without_refold_route(&self, signal: Signal, requests: u64) {
+        self.erasure_requests_without_refold_route[signal_index(signal)]
+            .fetch_add(requests, Ordering::Relaxed);
+    }
+
     /// Claim acquisitions for `signal` since process start, fresh or stolen
     /// (ADR-1029 decision 3). Backs `ravel_maintain_claims_acquired_total`.
     pub fn claims_acquired(&self, signal: Signal) -> u64 {
@@ -1054,6 +1158,14 @@ impl MaintenanceSafetyMetrics {
         for accum in &self.erasure_requests_past_deadline_accum {
             accum.store(0, Ordering::Relaxed);
         }
+        for accum in self
+            .erasure_requests_blocked_by_head_accum
+            .iter()
+            .chain(&self.erasure_requests_waiting_for_newer_head_accum)
+            .chain(&self.erasure_first_sights_accum)
+        {
+            accum.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Publish the finished cycle's per-signal L0-pending totals, replacing the
@@ -1099,6 +1211,22 @@ impl MaintenanceSafetyMetrics {
             .erasure_requests_past_deadline
             .iter()
             .zip(self.erasure_requests_past_deadline_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in [
+            (
+                &self.erasure_requests_blocked_by_head,
+                &self.erasure_requests_blocked_by_head_accum,
+            ),
+            (
+                &self.erasure_requests_waiting_for_newer_head,
+                &self.erasure_requests_waiting_for_newer_head_accum,
+            ),
+            (&self.erasure_first_sights, &self.erasure_first_sights_accum),
+        ]
+        .into_iter()
+        .flat_map(|(published, accum)| published.iter().zip(accum.iter()))
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -2589,7 +2717,10 @@ pub(crate) fn claiming(
 /// of shard 0 and walks every shard, so its hours are sent once per pair too.
 /// A queue entry merges both senders' hours. `None` sends nothing at all;
 /// for a pair whose erasure pass found such hours, the tick then logs one
-/// WARN line per pass naming them.
+/// WARN line per pass naming them, and on every pass it adds the requests the
+/// pass held on the catalog (blocked by HEAD, or waiting for a newer HEAD) to
+/// `ravel_maintain_erasure_requests_without_refold_route_total`
+/// ([`MaintenanceSafetyMetrics::record_erasure_without_refold_route`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     clock: &C,
@@ -3213,7 +3344,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // The hours whose HEAD entries block a pending request are then sent
         // to `refold`, the queue of the fold loop that folds this pair in this
         // same process (ADR-4747 decision (a) rule 1).
-        if worker.owns_unit(live_set, tenant, signal, 0) {
+        if worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD) {
             let erasure = run_erasure_pass(
                 store,
                 clock,
@@ -3229,16 +3360,28 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
             deleted += erasure.deleted;
             match refold {
                 Some(queue) => queue.send(*tenant, signal, erasure.refold_hours),
-                None if !erasure.refold_hours.is_empty() => tracing::warn!(
-                    tenant = %tenant.to_hex(),
-                    signal = ?signal,
-                    hours = ?erasure.refold_hours,
-                    "maintenance: erasure completion blocked by catalog HEAD entries with no \
-                     refold route; no process here folds the pair, so no .done is written \
-                     until an operator fold re-lists these hours (ravel-cli catalog fold \
-                     --refold-from-hour and --refold-to-hour)"
-                ),
-                None => {}
+                None => {
+                    // No refold route: every request held on the catalog,
+                    // blocked by HEAD or waiting for a newer one, is counted
+                    // (see `record_erasure_without_refold_route` for why
+                    // `None` is the route test for this pair).
+                    safety.record_erasure_without_refold_route(
+                        signal,
+                        (erasure.blocked_by_head.len() + erasure.waiting_for_newer_head.len())
+                            as u64,
+                    );
+                    if !erasure.refold_hours.is_empty() {
+                        tracing::warn!(
+                            tenant = %tenant.to_hex(),
+                            signal = ?signal,
+                            hours = ?erasure.refold_hours,
+                            "maintenance: erasure completion blocked by catalog HEAD entries \
+                             with no refold route; no process here folds the pair, so no .done \
+                             is written until an operator fold re-lists these hours (ravel-cli \
+                             catalog fold --refold-from-hour and --refold-to-hour)"
+                        );
+                    }
+                }
             }
         }
     }
@@ -3867,9 +4010,9 @@ struct ErasureRewritePass {
     /// The union of every judged bucket's
     /// [`BucketErasureCompletion::refold_hours`]: the hour of each chain whose
     /// superseded inputs HEAD still names. [`run_tick_with_refold`] queues
-    /// these for the fold of the pair (ADR-4747 decision (a) rule 1). Unlike
-    /// the values of `blocked_by_head`, it keeps the hours of chains whose
-    /// targets the served set already blocked.
+    /// these for the fold of the pair (ADR-4747 decision (a) rule 1). It
+    /// equals the union of the values of `blocked_by_head`, and is kept as
+    /// the pass-level set the tick sends.
     refold_hours: std::collections::BTreeSet<u32>,
 }
 
@@ -4363,9 +4506,19 @@ async fn write_erasure_completion(
 /// version, and a refold of an hour in which HEAD names nothing writes no
 /// HEAD. The hours are derived afresh on every pass and never remembered.
 ///
-/// Returns the `.dreq` objects the request sweep reported deleting and those
+/// **The catalog waits it counts (ADR-4747 decision point 6).** On every exit
+/// the pass records, through
+/// [`MaintenanceSafetyMetrics::record_erasure_catalog_waits`], the requests
+/// the HEAD check held in a bucket it judged, the requests held only for a
+/// newer HEAD (the ids of the held INFO line), and the size of the pair's
+/// first-sight state after the pass. A deferred pass counts what it judged,
+/// so it can miss a request held in a bucket it did not judge, and can count
+/// as waiting a request such a bucket would block. Both request sets are
+/// empty when nothing is pending or the pending listing failed.
+///
+/// Returns the `.dreq` objects the request sweep reported deleting, those
 /// refold hours, which are empty when nothing is pending or the pending
-/// listing failed.
+/// listing failed, the two request sets and the first-sight count.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_erasure_pass(
     store: &dyn ObjectStoreBackend,
@@ -4378,7 +4531,11 @@ pub(crate) async fn run_erasure_pass(
     memo: &mut MaintainMemo,
     safety: &MaintenanceSafetyMetrics,
 ) -> ErasurePassOutcome {
-    let refold_hours = match pending_erasure_requests(store, tenant, signal).await {
+    let (refold_hours, blocked_by_head, waiting_for_newer_head) = match pending_erasure_requests(
+        store, tenant, signal,
+    )
+    .await
+    {
         Ok(pending) if !pending.is_empty() => {
             // Discovery unions the per-shard commit-prefix listing (inside
             // `erasure_rewrite_pass`) with the ingest hours open at each
@@ -4437,6 +4594,9 @@ pub(crate) async fn run_erasure_pass(
                      pair publishes one"
                 );
             }
+            // The waiting gauge counts exactly the ids the line above names.
+            let waiting_for_newer_head: std::collections::BTreeSet<String> =
+                held_only.iter().map(|id| (*id).to_string()).collect();
 
             // Request ids whose `.done` this tick wrote or found present; every
             // other listed request is still pending for the deadline gauges.
@@ -4594,7 +4754,11 @@ pub(crate) async fn run_erasure_pass(
                 }
             }
             record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
-            pass.refold_hours
+            // Recorded on every pass that listed pending requests, deferred or
+            // not, from the buckets it judged.
+            let blocked_by_head: std::collections::BTreeSet<String> =
+                pass.blocked_by_head.keys().cloned().collect();
+            (pass.refold_hours, blocked_by_head, waiting_for_newer_head)
         }
         Ok(_) => {
             // Nothing pending gathers nothing, so no first sight is kept.
@@ -4602,7 +4766,7 @@ pub(crate) async fn run_erasure_pass(
                 memo.erasure_first_sights_mut(*tenant, signal)
                     .retain_gathered(&HashSet::new());
             }
-            std::collections::BTreeSet::new()
+            Default::default()
         }
         Err(err) => {
             tracing::warn!(
@@ -4612,9 +4776,18 @@ pub(crate) async fn run_erasure_pass(
                 "maintenance: pending erasure request listing failed; no rewrite or completion \
                  this tick, retried next tick"
             );
-            std::collections::BTreeSet::new()
+            Default::default()
         }
     };
+    let first_sights = memo
+        .erasure_first_sights(*tenant, signal)
+        .map_or(0, |sights| sights.len());
+    safety.record_erasure_catalog_waits(
+        signal,
+        blocked_by_head.len() as u64,
+        waiting_for_newer_head.len() as u64,
+        first_sights as u64,
+    );
 
     // Rule 6 (ADR-0064 decision 5), last: a `.dreq` is deleted only once its
     // `.done` exists, the protection horizon has passed, and the legal-hold
@@ -4648,6 +4821,9 @@ pub(crate) async fn run_erasure_pass(
     ErasurePassOutcome {
         deleted,
         refold_hours,
+        blocked_by_head,
+        waiting_for_newer_head,
+        first_sights,
     }
 }
 
@@ -4659,6 +4835,15 @@ pub(crate) struct ErasurePassOutcome {
     /// The hours whose HEAD entries block a pending request
     /// ([`ErasureRewritePass::refold_hours`]), for the fold of the pair.
     pub(crate) refold_hours: std::collections::BTreeSet<u32>,
+    /// The ids of the requests the HEAD check held in at least one judged
+    /// bucket (the keys of [`ErasureRewritePass::blocked_by_head`]).
+    pub(crate) blocked_by_head: std::collections::BTreeSet<String>,
+    /// The ids of the requests held only on the first-sight condition
+    /// ([`ErasureRewritePass::held_only_for_newer_head`]). Disjoint from
+    /// `blocked_by_head`.
+    pub(crate) waiting_for_newer_head: std::collections::BTreeSet<String>,
+    /// The size of the pair's first-sight state after the pass.
+    pub(crate) first_sights: usize,
 }
 
 /// The erasure deadline figures of one `(tenant, signal)` pass (issue #1375):
