@@ -4776,9 +4776,9 @@ sets took different routes reports the highest of `fallback`, `pushdown`,
 leaves the route as it is.
 
 **Counts.** All from the metrics lane; a query with no metrics selector
-reports 0 for each. `l0Segments` and `l1Parts` are the resolved segments by
-level, L0 segments and L1 parts, before key-index pruning, from the winning
-resolve attempt. `segmentsPredicted` is that attempt's estimate
+reports 0 for each. `l0Segments` and `l1Parts` count the resolved segments
+by level (`SegmentLevel::L0` and `SegmentLevel::L1`, the compacted
+segments), before key-index pruning, from the winning resolve attempt. `segmentsPredicted` is that attempt's estimate
 (`stats.estimate.segments`); `segmentsOpened` is its
 pooled `segmentsOpened`, so on a query with log selectors it leaves out the
 log lane's opens that `stats.accounting.segmentsOpened` includes.
