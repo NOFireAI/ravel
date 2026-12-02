@@ -276,7 +276,8 @@ When no process runs the scheduled fold for the tenant, the maintain process
 logs the erasure pass's hours in up to two WARN lines containing
 `no refold route`, one for a pending request's `.done`
 (`erasure completion blocked by catalog HEAD entries`) and one for a completed
-request's `.dreq` (`a completed erasure request's .dreq is kept`); those, and any hours a compaction left unseen, are the hours to name on a
+request's `.dreq` (`a completed erasure request's .dreq is kept`); those,
+and any hours a compaction left unseen, are the hours to name on a
 fold by hand, as an inclusive range of ingest-hour buckets (hours since the
 Unix epoch, the unit `maintain compact-tenant --from-hour` takes):
 
