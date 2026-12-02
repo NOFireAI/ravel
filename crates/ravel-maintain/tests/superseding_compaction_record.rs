@@ -21,7 +21,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use common::*;
@@ -1812,6 +1812,10 @@ async fn a_held_group_over_an_absent_compaction_record_holds_no_unrelated_reques
         SupersededSweepOutcome {
             held_by_snapshot: 2,
             blocked_named_hours: BTreeSet::from([b.ingest_hour_bucket]),
+            named_hours_by_request: BTreeMap::from([(
+                request.to_string(),
+                BTreeSet::from([b.ingest_hour_bucket])
+            )]),
             held_request_ids: BTreeSet::from([request.to_string()]),
             ..SupersededSweepOutcome::default()
         }

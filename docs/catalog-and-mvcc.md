@@ -3343,8 +3343,14 @@ the process whose fold takes it. The erasure pass of a pair runs on the same
 owner of shard 0 and walks every shard of the pair. Once a pass has finished
 judging, it sends the hour of each chain whose superseded
 inputs the HEAD it read still names, the hours that hold back a pending
-request's `.done`; the queue merges them into the pair's one entry with the
-sweep's. It sends them again on every pass that finds them, so an entry lost
+request's `.done`, united in the same send with the hours that keep a
+completed request's `.dreq` past its horizon: the erasure-request sweep at
+the end of the pass reports the hours of the chain groups its observation
+held because HEAD names them, for each `.dreq` that has its `.done`, is past
+its horizon and is not lease-protected (docs/deletion-and-gc.md, "The hold
+is read off the superseded-input sweep"). The queue merges them into the
+pair's one entry with the sweep's. It sends them again on every pass that
+finds them, so an entry lost
 or evicted is sent again by its next pass. It does not send the hours in
 which the first-sight condition alone holds a request: that hold ends on any
 later HEAD version, and a re-fold of an hour in which HEAD names nothing
@@ -3353,8 +3359,11 @@ writes no HEAD. Only a process that runs the scheduled fold feeds the queue: in
 fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
 queue, so neither queues anything and every fold request in `--mode all` is
 empty. A maintain process started with `--disable-fold` instead logs the
-hours its erasure pass would have sent, in one WARN line per pair per pass
-whose message contains `no refold route`.
+hours its erasure pass would have sent, in up to two WARN lines per pair per
+pass whose messages contain `no refold route`: one for the hours that hold
+back a pending request's `.done`, and one for the hours that keep a
+completed request's `.dreq`, which says the `.dreq` and its query filter are
+kept at least until a fold re-lists those hours.
 
 ## Commit sequence (strict mode)
 
