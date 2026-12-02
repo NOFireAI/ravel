@@ -363,12 +363,14 @@ async fn plan_shape_is_pinned() {
 
     // Leg 1: the Flight DoGet plan.
     let scratch = tempfile::tempdir().expect("spill root");
-    let mut config = SqlConfig::default();
-    config.spill = Some(SpillConfig {
-        dir: scratch.path().to_path_buf(),
-        max_bytes: 512 * 1024 * 1024,
-        merge_fan_in: ravel_sql::DEFAULT_SPILL_MERGE_FAN_IN,
-    });
+    let config = SqlConfig {
+        spill: Some(SpillConfig {
+            dir: scratch.path().to_path_buf(),
+            max_bytes: 512 * 1024 * 1024,
+            merge_fan_in: ravel_sql::DEFAULT_SPILL_MERGE_FAN_IN,
+        }),
+        ..SqlConfig::default()
+    };
     assert_eq!(config.engine.sql_partition_count(), 8, "the default count");
     let flight = executor(&store, config.clone());
     let (snapshot, _) = flight
