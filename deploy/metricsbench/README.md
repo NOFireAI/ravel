@@ -2485,52 +2485,92 @@ It exits 65 before anything starts on any writer or Stage 1 input:
 `MB_STAGE1`, `MB_STAGE1_ARMS`, `MB_SERIES_INDEX`, `MB_CONTROL_IMAGE`,
 `MB_CONTROL_SOURCE_COMMIT`, `MB_L1_MAX_PART_BYTES`, `--ravel-only`,
 `--resume-l1-from`, `--diagnostic-prometheus-max-samples`, `--passes`,
-`--reps`, `--rss-band`, the folded-catalog and objects bands, `--anchor-ms`,
-`--profile`, and a flag in `RAVEL_SERVER_EXTRA_FLAGS` or
-`RAVEL_SERVER_B_EXTRA_FLAGS` that would let a query process write or point it
-at another store: `--mode` and the fold, migrate, maintain, audit, retention,
-scrub, agents, alert, compaction, erasure, distributed-query, `--store`,
-`--s3-*` and `--max-concurrent-queries` flags (cases readback_kept_writer_*;
-a query process with a concurrency ceiling writes
-`admission/query/<process_id>.snapshot`). A statement file that does not
-parse exits 64 (case readback_kept_list_unparsable).
+`--reps`, `--rss-band`, the folded-catalog and objects bands, `--anchor-ms`
+and `--profile` (cases readback_kept_writer_*). A statement file that does
+not parse exits 64 (case readback_kept_list_unparsable).
+
+`RAVEL_SERVER_EXTRA_FLAGS` (server a and the fanout workers) and
+`RAVEL_SERVER_B_EXTRA_FLAGS` (server b) are an allow-list here: they take
+only `--otlp-trace-endpoint URL` and `--gc-max-query-duration DURATION`, as
+`flag value` or `flag=value`. Any other word is refused with exit 65 before
+anything starts, naming the word, whether or not it would write: a flag
+nobody listed is refused like `--max-concurrent-queries`, which writes
+`admission/query/<process_id>.snapshot` (cases
+readback_kept_writer_extra_max_concurrent_queries,
+readback_kept_extra_unknown, readback_kept_extra_no_value). Neither allowed
+flag writes to the store (`services/ravel-server/src/config.rs`). The overlay
+writes them into each query process's command, replacing the value
+`ravel.yml` already carries for `--gc-max-query-duration`, so no flag
+reaches the server twice; a list's `server_deadline_s` and `--collector`'s
+endpoint win over them (case readback_kept_extra_allowed).
 
 #### What read-only means here
 
-`readonly-before` and `readonly-after` list every key, size and ETag under
-the bucket's four top-level prefixes, `t/`, `sys/`, `admission/` and
-`quarantine/` (`docs/catalog-and-mvcc.md`, "Key layout"), and read the
-metrics catalog HEAD with `ravel-cli catalog inspect`, all through
-`compose run --rm --no-deps` with the entrypoint replaced. Any key added,
-removed or changed, or any HEAD field or part that differs, fails
-`readonly-after` with exit 70 (cases readback_kept_key_added,
+`readonly-before` and `readonly-after` list the whole bucket, with no prefix
+and every page, recording each key's size and ETag, and read the metrics
+catalog HEAD with `ravel-cli catalog inspect`, all through
+`compose run --rm --no-deps` with the entrypoint replaced (case
+readback_kept_changes_no_object). Each listing's pages, keys and bytes are
+stamped under `readback_kept.readonly.listing.before` and `.after`; the AWS
+CLI asks for 1,000 keys a page, so the pages are the keys over 1,000,
+rounded up. That is about 16 LIST pages per listing on the kept history
+bucket (about 15,249 objects) and about 6 on the kept cardinality bucket
+(about 6,000, a derived figure not yet listed). A run makes two listings,
+both outside every timed region: before the first list's servers start and
+after the last list's servers stop.
+
+The one tolerated difference is a key added under `sys/query/workers/`,
+with whatever happened to it after it appeared. Every `--distributed-query`
+process writes a heartbeat there under a new key each time it starts, and
+only the maintain role deletes them, so each fanout list leaves its three
+keys in the bucket for good. The added keys and their count are stamped
+under `readback_kept.readonly.exceptions.sys_query_workers` (cases
+readback_kept_fanout, readback_kept_worker_added,
+readback_kept_worker_added_changed). Any other difference fails
+`readonly-after` with exit 70, naming the first keys: a key added, removed
+or changed anywhere else, a worker key that was there before and changed or
+went, and a HEAD field or part that differs (cases readback_kept_key_added,
 readback_kept_etag_changed, readback_kept_head_changed,
-readback_kept_sys_key_added, readback_kept_admission_key_added).
-`readonly-before` fails with exit 70 when `t/` holds no object, since an
-empty listing would compare equal to an empty one (case
-readback_kept_empty_bucket). The harness issues no put, copy, sync, rm or
-delete toward the bucket in this mode.
+readback_kept_sys_key_added, readback_kept_admission_key_added,
+readback_kept_tenancy_changed, readback_kept_worker_changed,
+readback_kept_worker_removed). The harness issues no put, copy, sync, rm or
+delete toward the bucket in this mode, and `ravel.yml`'s `--audit-mode off`
+is kept, so no query audit record is written.
 
-Two writes are outside that check, by name:
+A check that could not run is a failure, never a pass:
 
-- `sys/query/workers/`: on the fanout shape the coordinator and both
-  workers write a heartbeat there, under a new key each time a process
-  starts, and only the maintain role deletes them, so each fanout list
-  leaves three keys behind. The prefix is left out of the `sys/`
-  comparison, listed apart before and after, and its count is stamped under
-  `readback_kept.readonly.exceptions.sys_query_workers` (case
-  readback_kept_fanout).
-- Query audit records. `ravel.yml` passes `--audit-mode off`, and the query
-  command keeps it, so this mode writes none.
+- A listing that exits non-zero, does not parse, or carries a continuation
+  token fails. At `readonly-before` that is exit 70 before any server
+  starts; at `readonly-after` it is exit 71 with the verdict stamped
+  `not checked: REASON`, as is a HEAD read that fails (cases
+  readback_kept_list_*_before, readback_kept_list_*_after,
+  readback_kept_inspect_fail_after).
+- `readonly-before` fails with exit 70 when no key is under `t/`, since an
+  empty listing would compare equal to an empty one (case
+  readback_kept_empty_bucket).
+- Once `readonly-before` completed, `readonly-after` always runs once: at the
+  end of a passing run, after a failed list, statement, probe or results
+  check, and on INT or TERM, from the exit handler before teardown, with
+  both signals ignored while it runs. A difference then replaces the
+  earlier failure as `failed_step` with exit 70, and both failures are
+  stamped in `readback_kept.readonly.failures`; a check that could not
+  complete exits 71 (cases readback_kept_failed_list_key_added,
+  readback_kept_failed_list_not_checked, readback_kept_int_key_added,
+  readback_kept_term_during_check). An interrupted run whose bucket is as
+  found keeps its own exit code, 130 or 143 (case readback_kept_term).
 
-A query process also creates `sys/tenancy` and `sys/gc` at startup when they
-are absent. A bucket an earlier run wrote holds both, and the `sys/`
-comparison fails if either appears.
+A query process creates `sys/tenancy` and `sys/gc` at start-up when they are
+absent. If either is missing from the before-listing the run exits 67
+before any server starts, naming the key and saying a query server would
+create it (cases readback_kept_absent_tenancy, readback_kept_absent_gc).
 
-`ravel-qualify`'s store qualify would also write under `sys/`, so the mode
-never runs it. A server that refuses to start on the bucket's qualification
-record fails step `ready` and says so (case readback_kept_not_ready);
-qualifying the bucket is an operator's explicit step.
+`ravel-qualify`'s store qualify would write `sys/qualification`, so the mode
+never runs it. A server whose log carries the exact line
+`store backend is not qualified (sys/qualification); refusing to start`
+fails step `ready` and says so; any other start-up failure, a warning that
+mentions qualification among them, fails `ready` as not ready (cases
+readback_kept_not_ready, readback_kept_not_ready_other). Qualifying the
+bucket is an operator's explicit step.
 
 #### Shapes
 
@@ -2539,7 +2579,10 @@ A list's `shape` picks the query processes:
 - `single`: `ravel-server`.
 - `pair`: adds `ravel-server-b` on `RAVEL_IMAGE_B` (default the
   `--ravel-image`), with the same command and environment, on host port 4319
-  (case readback_kept_pair). A statement's `target` `b` sends it there.
+  (case readback_kept_pair). A statement's `target` `b` sends it there. On a
+  collector list server a alone carries `--otlp-trace-endpoint` and
+  `RUST_LOG=info,ravel_query=debug,ravel_catalog=debug`, and the two differ
+  by exactly those (case readback_kept_collector_ok).
 - `fanout`: `ravel-server`, `ravel-worker-1` and `ravel-worker-2`, each with
   `--distributed-query`, the fragment and SQL ticket key files and fragment
   TLS material under `/etc/ravel/fragment`, and the workers under the same
@@ -2675,8 +2718,11 @@ deploy/metricsbench/run.sh --profile history --bin-dir target/release \
 | 0 | Every step passed (cases a, f, g). |
 | 64 | Usage error (cases h, p, s2 to s7, u17 to u19, u24 to u27, v3, v4). |
 | 65 | A refused input, or an s3s-fs binary whose sha256 is not the pin; nothing was started (cases c, h, p, n2, n3, n4). |
+| 67 | `--readback-kept` only: `sys/tenancy` or `sys/gc` is absent from the kept bucket, and a query server would create it; nothing was started (cases readback_kept_absent_tenancy, readback_kept_absent_gc). |
 | 70 | A step failed; its name is in the message and in `stamps.json` as `failed_step` (cases b, e2, i, k, n6, r, u1, u2, u2a, u2b, u3, u4, u12, u14, u15a, u15b, u22, v2, v6, v7). A step among 15 to 18 that fails after a failed `memory` step exits 70 naming that step rather than 75, with `memory` in `deferred_failures` (case e2). After a failed ingest verification (a row's read-back failed or a row stalled) the run queries as a diagnostic, records the failure, and exits 70 naming step ingest, even when a later step failed too; the first later step to fail ends the run, except `memory`, after which steps 15 to 18 still run, so an `--rss-band` breach reaches `failed_after_ingest` only when every step before `memory` passed and no step after it failed, while `memory-summary.json` records it either way (cases q, q2, q3, q4); such a run whose Ravel row has a `row_failure` lists `memory` in `failed_after_ingest` after the four are skipped (case e4); steps 15 to 18 still run when the Ravel row replayed, and a failure there is listed in `failed_after_ingest` (cases u5, u6, u13), and are skipped when it did not (cases u7, u8); a failed `objects` band check after a failed ingest is listed the same way (case v5). |
+| 71 | `--readback-kept` only: `readonly-after` could not run or complete, so the bucket was not checked; the verdict is stamped `not checked: REASON` (cases readback_kept_list_*_after, readback_kept_inspect_fail_after, readback_kept_failed_list_not_checked). A bucket that differs is 70 naming `readonly-after`, replacing an earlier failure (case readback_kept_failed_list_key_added). |
 | 75 | An `--rss-band` was violated or a container was OOM-killed, and no later step failed. In a full run steps 15 to 18 run first and `stamps.json` lists `memory` in `deferred_failures` (cases d, e); the diagnostic mode exits at once (case e3). |
+| 130, 143 | `--readback-kept` only: interrupted by INT or TERM, and `readonly-after` then found the bucket as it was (case readback_kept_term). |
 
 ## Verify the pins
 
