@@ -2920,6 +2920,43 @@ or why the gate is off).
 | `ravel_memory_budget_refusals_total{site}` | Counter. Memory reservations refused because the process memory budget's ledger was full, by check site: `reserve` or `grow`. `grow` reads 0. A rise here with a flat `ravel_memory_gate_refusals_total` means the budget, not the host, is the limit. |
 | `ravel_memory_gate_samples_below_floor_total` | Counter. Samples whose available reading was below the close floor, whether or not the sample closed the gate. Rising while the gate stays open (`ravel_memory_gate_available_floor_bytes` above `ravel_memory_gate_available_bytes` only briefly, no `ravel_memory_gate_refusals_total` movement) means dips too short to close the gate; raise `--memory-gate-close-after-samples` only if the refusals that do come are from dips you would rather ride out. |
 
+## Flight SQL statement figures
+
+A client Flight SQL `DoGet` that carries the metadata key `x-ravel-query-id`
+logs one `INFO` line on the `tracing` target `ravel_sql::flight::figures`,
+with the message `flight sql statement figures`. The value must be exactly 32
+lowercase hex characters (16 bytes). Any other value, or the key given twice,
+refuses the `DoGet` with `INVALID_ARGUMENT` and a fixed message, and no line
+is logged. A `DoGet` without the key logs no line, and a worker's slice
+`DoGet` never logs one.
+
+The line is written once: when the statement's result stream ends, when it
+yields an error, or when the client drops it, and also when the statement
+fails after the server started executing it but before its first batch (an
+expired ticket, a planning error). A `DoGet` refused before execution starts
+(a ticket that does not decode, a ticket for another tenant, the concurrency
+ceiling) logs no line.
+
+| Field | Meaning |
+|---|---|
+| `query_id` | The client's id. |
+| `outcome` | `ok`: the stream reached its end. `error`: the stream yielded an error, or the statement failed before its first batch. `dropped`: the client dropped the stream before its end. |
+| `wall_ms` | Milliseconds on the server's clock from the start of the statement's execution to the line. |
+| `slices` | A compact JSON array, one entry per distributed slice: `{slice, rows, decoded_bytes, attempts, outcome}`. `rows` is the slice's rows before the coordinator's dedup. `decoded_bytes` is the in-memory size of the slice's batches, the figure the coordinator folds into its byte accounting for a worker's batches. `attempts` is 1 to 3. `outcome` is `served_assigned`, `served_redispatched`, `served_coordinator` or `failed`. Empty when the statement did not fan out. |
+| `operators` | A compact JSON array of the executed plan's operators in pre-order: `{position, name, output_rows, compute_ns}`. `name` is the operator's type name, such as `RsegDedupExec`. A figure the operator does not report is `null`, never 0: the distributed scan reports no `compute_ns`, and the local samples scan (`RsegScanExec`) reports neither. Empty when the statement failed before its first batch. |
+
+The line never carries the statement text, the plan's display text (which
+holds the statement's literals), a label value or the tenant.
+
+The same two nodes report into `EXPLAIN ANALYZE`. `RsegDedupExec` reports
+`output_rows`, `elapsed_compute` (its own work, not the wait on its input) and
+`input_rows`, the merged rows before the dedup. `DistributedScanExec` reports,
+per slice, `output_rows`, `decoded_bytes`, `attempts` and the four outcome
+counters, which the rendered plan sums over the slices.
+`ravel-cli sql explain --analyze` runs the statement in process and never
+distributes it, so it shows the dedup's figures and never the distributed
+scan's; those reach a reader through the line above.
+
 ## Reading estimate against actual
 
 The estimate is an upper envelope, not a prediction. The planner takes the
@@ -2998,3 +3035,4 @@ ADR-1692. The retiring-generation shard set that family also renders:
 ADR-0052. The sub-floor hold counter and the flag that turns it on:
 ADR-1737. The CPU gates and the tokio runtime families: ADR-1702. The
 flush-backlog hold at the ingest head and its hold families: ADR-3718.
+The Flight SQL statement figures line: ADR-4802.
