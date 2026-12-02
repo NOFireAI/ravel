@@ -1166,11 +1166,7 @@ async fn a_dreq_kept_for_another_reason_reports_no_hours() {
     .await
     .expect("overwrite HEAD");
     let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
-    assert_eq!(
-        (dreq.held_by_superseded_inputs, dreq.refold_hours),
-        (1, BTreeSet::new()),
-        "(a) unreadable HEAD"
-    );
+    let unreadable = (dreq.held_by_superseded_inputs, dreq.refold_hours);
     assert!(mem.head(&dreq_key).await.is_ok());
 
     // (b) The hour is reconciled and no deleting sweep has written the
@@ -1185,11 +1181,7 @@ async fn a_dreq_kept_for_another_reason_reports_no_hours() {
         "(b) the reconcile fold names the rewrite's part, not its inputs"
     );
     let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
-    assert_eq!(
-        (dreq.held_by_superseded_inputs, dreq.refold_hours),
-        (1, BTreeSet::new()),
-        "(b) no marker yet"
-    );
+    let pinned = (dreq.held_by_superseded_inputs, dreq.refold_hours);
     assert!(mem.head(&dreq_key).await.is_ok());
 
     // (c) A legal hold over one key of a group skips the group before its HEAD
@@ -1208,12 +1200,16 @@ async fn a_dreq_kept_for_another_reason_reports_no_hours() {
     )
     .await
     .expect("dreq sweep");
-    assert_eq!(
-        (dreq.held_by_superseded_inputs, dreq.refold_hours),
-        (1, BTreeSet::new()),
-        "(c) legal hold"
-    );
+    let legal_hold = (dreq.held_by_superseded_inputs, dreq.refold_hours);
     assert!(mem.head(&dreq_key).await.is_ok());
+
+    // Each of (a), (b) and (c) keeps the `.dreq`, counted, with no hour.
+    assert_eq!(
+        vec![unreadable, pinned, legal_hold],
+        vec![(1, BTreeSet::new()); 3],
+        "(held, refold_hours) for the unreadable HEAD, the pinned-query window and the legal \
+         hold"
+    );
 
     // (d) The HEAD GET fails with a store error: the pass fails, deleting,
     // counting and reporting nothing. The next pass reports the hour.
