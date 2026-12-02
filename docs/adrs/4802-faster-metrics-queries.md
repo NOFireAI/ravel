@@ -315,9 +315,11 @@ only the read-only mode and a collector in the harness's compose file
    `page_fetch`) that was in flight at the cut, with its end time at the
    cut. A span that had already closed proves nothing. The second probe
    also settles whether a disconnect drops the handler future: it did if
-   those spans end at the disconnect and the process's `canceled` outcome
-   counter rises by one (`services/ravel-server/src/metrics.rs` near 9087),
-   and it did not if they end when the query completes. If the first probe
+   those spans end at the disconnect, and it did not if they end when the
+   query completes. The process's `canceled` outcome split is no second
+   signal here: it is kept in process and not rendered on `/metrics`
+   (`services/ravel-server/src/metrics.rs` near 9227), so Run B checks the
+   answer against the `canceled` log line of Decision 1. If the first probe
    fails, the pass covers completed statements only. Both answers are
    recorded on #4802.
 2. An A/A pair, spans off and on, interleaved over the same 10 windows,
