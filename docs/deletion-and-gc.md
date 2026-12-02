@@ -303,7 +303,11 @@ every shard of it, so a hold on any shard reaches the fold
 (docs/catalog-and-mvcc.md, "Targeted re-fold requests"). The second is the
 erasure pass, which runs in the same process and sends through the same
 queue the hours whose HEAD entries hold back a pending erasure request's
-`.done` (ADR-4747 decision (a) rule 1; "The stages in detail" below). A
+`.done` (ADR-4747 decision (a) rule 1; "The stages in detail" below). The
+same send also carries the hours whose HEAD entries keep a completed
+request's `.dreq` past its horizon, which the erasure-request sweep at the
+end of the pass reports (ADR-4747, "A `.done` already written"; "The hold
+is read off the superseded-input sweep" below). A
 fold that does not advance the watermark (nothing newly sealed beyond the
 previous watermark) still runs the targeted pass whenever the request names hours,
 leaving out only the hours an operator-asserted seal holds open
@@ -1076,6 +1080,30 @@ marker (ADR-2993, erasure amendment):
   first set, or when the second set is non-empty at all, and counts each one
   it holds, summed on `/metrics` as
   `ravel_maintain_dreq_held_by_superseded_inputs_total`.
+
+  The observation also reports, per request, the ingest hours of the chain
+  groups it held because the live HEAD names an object in them. For each
+  `.dreq` that has its `.done`, is past its horizon and is not
+  lease-protected, the erasure rule returns those hours, and the maintain
+  tick queues them for the scheduled fold of the pair in the erasure pass's
+  one send. Nothing else asks for them while the chain is young: the
+  completion pass does not look at a completed request, and the deleting
+  sweep walks a chain only once its live record is past the horizon. A group
+  held for an unreadable HEAD or snapshot part, for the pinned-query window
+  or for a legal hold adds no hour. A `.dreq` held only because the second
+  set is non-empty adds no hour of its own: the truncated chain's hour is
+  queued when that group names another such request, and otherwise the
+  deleting sweep remains its only route to a refold. The hours are derived
+  again on every pass that keeps the `.dreq` for that reason and are never
+  remembered. A fold that re-lists such an hour writes a HEAD naming none of
+  the chain's inputs, which ends only that reason: the observation then holds
+  the chain for the pinned-query window until a deleting sweep has walked it
+  and written its unnamed-since marker and the marker has aged, so the
+  `.dreq` stays at least that long after the refold. With no refold route in
+  the process the tick logs a WARN naming the tenant, signal and hours, and
+  does not count the request on
+  `ravel_maintain_erasure_requests_without_refold_route_total`, which counts
+  only requests still waiting on the catalog.
 
   **The hold is computed over every supersession chain a HEAD-named part
   still resolves, whether or not the chain is old enough to delete.** Two
