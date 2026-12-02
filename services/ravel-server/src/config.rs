@@ -1105,11 +1105,17 @@ pub struct Cli {
     /// for query resolve cost; disabling it never changes query results, only
     /// their cost (ADR-0020). It does stop this process's maintain loop from
     /// completing an erasure request that has a rewrite outside a bucket
-    /// holding a retention tombstone: such a request completes only once the
-    /// catalog HEAD has a version other than the one the maintain loop read
-    /// after it first listed the rewrite record (ADR-4747), so the request
-    /// stays pending, with its `.dreq` kept, until a fold of its tenant and
-    /// signal, or an operator's catalog command, writes a new HEAD.
+    /// holding a retention tombstone, because its `.done` needs a catalog HEAD
+    /// that both names no input the request's rewrites superseded and is a
+    /// version other than the one the maintain loop read after it first
+    /// listed the rewrite record (ADR-4747); the request stays pending, with
+    /// its `.dreq` kept, until both hold. While HEAD still names such an
+    /// input, the erasure pass has no fold to queue those hours for, so it
+    /// logs them in a WARN line saying there is no refold route, and the
+    /// route is a fold of those hours (`ravel-cli catalog fold` with
+    /// `--refold-from-hour` and `--refold-to-hour`). While HEAD names none
+    /// but is still that first-read version, the request waits for any later
+    /// HEAD version, such as one an operator fold writes.
     #[arg(long)]
     pub disable_fold: bool,
 
@@ -1422,12 +1428,17 @@ pub struct TenancyArgs {
     )]
     pub tenant_token_file: Option<PathBuf>,
 
-    /// Repeatable tenant name this process runs background maintenance for
-    /// (catalog fold, compaction, retention, the GC sweeper), in addition to
-    /// every tenant named by `--tenant-token` or `--tenant-token-file`.
-    /// Required for a deployment that authenticates through OIDC or mTLS:
-    /// those tenants are only known once a request arrives, so maintenance
-    /// has no other way to learn about them.
+    /// Repeatable tenant name that restricts, and never enables, the tenants
+    /// this process runs background maintenance for (catalog fold, compaction,
+    /// retention, the GC sweeper and erasure), together with every tenant
+    /// named by `--tenant-token` or `--tenant-token-file`. With no tenant
+    /// named by any of them, every tenant storage holds data for is
+    /// maintained, so a deployment that authenticates through OIDC or mTLS
+    /// needs no flag. Once any of them names a tenant, a tenant with no
+    /// durable config record is maintained only when one of them names it,
+    /// and a tenant that carries a config record is maintained whatever they
+    /// name. A tenant the restriction leaves out gets no maintenance, erasure
+    /// included.
     #[arg(long = "maintain-tenant", value_name = "TENANT")]
     pub maintain_tenants: Vec<String>,
 
@@ -10775,16 +10786,18 @@ impl Cli {
     }
 }
 
-/// The tenant set background fold and maintenance run for: every tenant named
-/// by `--tenant-token` plus every tenant named by `--maintain-tenant`, hashed
-/// and deduplicated. A tenant listed by both flags appears once. Order is
-/// first-seen, so a caller that passes a deterministic iterator gets a
+/// The tenant restriction background fold and maintenance apply: every tenant
+/// named by `--tenant-token` plus every tenant named by `--maintain-tenant`,
+/// hashed and deduplicated. A tenant listed by both flags appears once. Order
+/// is first-seen, so a caller that passes a deterministic iterator gets a
 /// deterministic list.
 ///
-/// Kept separate from the two parse methods because it is what a deployment
-/// authenticating only through OIDC or mTLS depends on: those tenants have no
-/// `--tenant-token` entry, and before this merge existed the fold and
-/// maintenance tenant list was silently empty for them.
+/// Both tasks discover their tenants from storage each cycle, so an empty
+/// list means no restriction: every discovered tenant is maintained, which is
+/// what a deployment authenticating only through OIDC or mTLS relies on. A
+/// non-empty list narrows the discovered tenants with no durable config
+/// record to the ones it names; a tenant that carries a config record is
+/// maintained whatever the list holds.
 pub fn merge_fold_tenants<'a>(
     token_tenants: impl IntoIterator<Item = &'a TenantId>,
     maintain_tenants: impl IntoIterator<Item = &'a TenantId>,

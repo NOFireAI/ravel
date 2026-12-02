@@ -264,14 +264,18 @@ The flag takes a humantime duration and refuses `0`.
 A fold that advances the watermark lists the hours from 26 hours below the
 previous watermark (its reconcile window) through the new one. Three things
 reach an older hour: a rebuild derives every hour; ravel-server's scheduled
-fold re-lists the hours its maintain-loop sweeps queue for it; and, with a
-retention window, the retention frontier pass lists the snapshot-named hours
-near the retention frontier. A compaction or rewrite published into an older
-hour none of those reach stays unseen: HEAD keeps naming the superseded
-inputs, and the superseded-input sweep keeps them. When no process runs the
-scheduled fold for the tenant, name those hours on a fold by hand, as an
-inclusive range of ingest-hour buckets (hours since the Unix epoch, the unit
-`maintain compact-tenant --from-hour` takes):
+fold re-lists the hours its maintain loop queues for it, from two senders,
+the superseded-input sweep and the erasure pass (the hours whose HEAD entries
+hold back an erasure request); and, with a retention window, the retention
+frontier pass lists the snapshot-named hours near the retention frontier. A
+compaction or rewrite published into an older hour none of those reach stays
+unseen: HEAD keeps naming the superseded inputs, the superseded-input sweep
+keeps them, and an erasure request with a rewrite there does not complete.
+When no process runs the scheduled fold for the tenant, the maintain process
+logs the erasure pass's hours in a WARN line containing `no refold route`;
+those, and any hours a compaction left unseen, are the hours to name on a
+fold by hand, as an inclusive range of ingest-hour buckets (hours since the
+Unix epoch, the unit `maintain compact-tenant --from-hour` takes):
 
 ```sh
 ravel-cli catalog fold --tenant <name> --shards <n> --signal <signal> \
