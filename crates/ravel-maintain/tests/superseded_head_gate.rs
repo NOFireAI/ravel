@@ -1089,7 +1089,7 @@ async fn three_requests_over_head_named_hours(
     )
     .await;
 
-    fold_head(&mem, created, 1, None).await;
+    fold_head(mem, created, 1, None).await;
     let bucket = |hour| Bucket::new(tenant_hash(), Signal::Metrics, SHARD, hour);
     for (hour, id) in [(hour_p, id_p), (hour_q, id_q), (hour_x, id_x)] {
         run_rewrite_in(
@@ -1100,7 +1100,7 @@ async fn three_requests_over_head_named_hours(
         )
         .await;
     }
-    fold_head(&mem, created + 3 * NS_PER_HOUR, 2, None).await;
+    fold_head(mem, created + 3 * NS_PER_HOUR, 2, None).await;
     for hour in [hour_p, hour_q, hour_x] {
         assert_eq!(
             head_named_data_keys(mem.as_ref(), hour).await.len(),
