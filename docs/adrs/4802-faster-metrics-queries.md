@@ -548,7 +548,7 @@ produces it before Run B.
 | T2 | `slices[].reduceMs` over `slices[].wallMs` | Q2 (the worker split), rendered by V1 |
 | T3 | per worker container, resident memory at its peak during the statement less the sample before it, from the harness sampler, less that worker's largest `slices[].workerPeakReservedBytes` | D1 (sampler on worker containers); Q2 and V1 |
 | T4 | `slices[].firstFrameMs` over `slices[].wallMs`; frame bytes per slice from the existing `wire_bytes_consumed` of the fragment entry, the response frame bytes the coordinator accepted for that slice (`FragmentStatEntry`, `services/ravel-server/src/distrib.rs` near 1464 to 1480); worker resident memory from the sampler of the T3 row | Q2 and V1; D1 for the sampler |
-| T5 | `timings.fanout.wireUnionMs` plus `stages.foldMs` plus `stages.evaluateMs`, over `wallMs`; the grid's steps times `seriesFolded`, against `samplesFolded` | Q2 |
+| T5 | `timings.fanout.wireUnionMs` plus `stages.foldMs` plus `stages.evaluateMs`, over `wallMs`; the grid's steps times `seriesFolded`, against `samplesFolded` | Q2 (the wire union time comes with V1: see the as-landed amendment below) |
 | T6 | `stages.foldMs` plus `stages.evaluateMs`, over `wallMs`, on the 600 s pass; 121 times `seriesFolded`, against `samplesFolded` | Q2 |
 | T7 | in the Flight log line: summed slice rows of `DistributedScanExec` over the output rows of the filter the coordinator applies above the dedup; and the status of each arm | SQ0; read by B1 |
 | T8 | in the log line of the Flight run without fan-out: compute time of the projection that evaluates `label()` and of the aggregates, over the compute time summed over all operators | SQ0; read by B1 |
@@ -1333,7 +1333,7 @@ Refs: #4802, #4803, #4804, #4805, #3788, #4615, #3941, #4146, #3818,
 
 ## Amendment (2026-12-02, #4802): what landed differently from the text above
 
-<!-- amendment-applies: sections="1. The instrument|3. PromQL worker track|Format rule answers|Task decomposition" pointer="as-landed amendment" -->
+<!-- amendment-applies: sections="1. The instrument|2. The measurement that completes Stage 0|3. PromQL worker track|Format rule answers|Task decomposition" pointer="as-landed amendment" -->
 
 This section records four facts: the first two read in the code on `main`
 at 4a3a5779b, the last two from the cut of task Q2 recorded on issue #4818. It
@@ -1389,12 +1389,14 @@ naming its own cap.
 row holds Q2 as one task with three stacked pull requests. It is cut into
 five tasks, run one after another, one pull request each: stage timing and
 route; per-phase time; the query id and the record on every exit; the
-fragment summary (`Summary` field 7); per-slice entries. Three per-slice
-figures, the time to first frame, the worker's name and the wire union
-time, stay "not reported" until task V1 (#4819), because only the transport
-in `ravel-server` sees them. Run B runs after V1, so the track rules that
-read them (T4 and T5) are not affected. The design of Decision 1 is
-unchanged.
+fragment summary (`Summary` field 7); per-slice entries. Three fan-out
+figures, each slice's time to first frame and worker name and the query's
+wire union time, stay "not reported" until task V1 (#4819), because only
+the transport in `ravel-server` sees them. Run B runs after V1, so the
+track rules that read them (T4 and T5) are not affected. The T5 row of the
+start-figure table in "2. The measurement that completes Stage 0" names Q2
+alone as the producer; its wire union time comes with V1. The design of
+Decision 1 is unchanged.
 
 **Admission is a check, not a wait (issue #4818).** Decision 1 lists
 "admission wait" as the first stage. The admission call takes a permit when
