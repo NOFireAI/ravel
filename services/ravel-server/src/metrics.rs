@@ -7157,10 +7157,11 @@ fn render_maintain_safety_family(
         "One per request per pass, deferred or not, for each selective-erasure request counted \
          on ravel_maintain_erasure_requests_blocked_by_head or \
          ravel_maintain_erasure_requests_waiting_for_newer_head by a pass in a process with no \
-         scheduled fold (--disable-fold), by signal, since process start. Such a request waits \
-         for an \
-         operator fold (ravel-cli catalog fold, with --refold-from-hour and --refold-to-hour \
-         for a HEAD-blocked hour). Moves only in a process with no scheduled fold. Per \
+         scheduled fold (--disable-fold), by signal, since process start. Most such requests \
+         wait for a fold run elsewhere (for a HEAD-blocked hour, ravel-cli catalog fold with \
+         --refold-from-hour and --refold-to-hour); one blocked because HEAD or a snapshot part \
+         could not be read, or because a chain walk was refused, waits for that cause to \
+         clear. Moves only in a process with no scheduled fold. Per \
          process: sum across maintain replicas for the fleet. A tenant the --maintain-tenant \
          or --tenant-token restriction leaves out gets no maintenance pass, so no erasure \
          series counts its requests; ravel_maintain_tenants_maintained below \
@@ -18047,6 +18048,7 @@ mod tests {
                 deleted: 1,
                 kept: 12,
                 held_by_superseded_inputs: 11,
+                refold_hours: std::collections::BTreeSet::new(),
             },
         );
         safety.record_unmaintained_superseded(

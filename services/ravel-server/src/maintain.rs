@@ -2703,7 +2703,10 @@ pub(crate) fn claiming(
 ///   4). Both sweep paths feed it, the zoned per-tick pass and the full pass;
 /// - the erasure pass, the hours whose HEAD entries block a pending request's
 ///   `.done` (the refold hours `run_erasure_pass` returns, ADR-4747
-///   decision (a) rule 1), sent once the pass has finished judging.
+///   decision (a) rule 1), united with the hours whose HEAD entries keep a
+///   completed request's `.dreq` past its horizon (the request sweep's
+///   hours, ADR-4747 "A `.done` already written"), in one send after the
+///   pass has finished judging and sweeping.
 ///
 /// The sweep pass of a `(tenant, signal)` pair runs only in the process that
 /// owns [`FOLD_UNIT_SHARD`] of it under `live_set`, which is the process whose
@@ -2716,11 +2719,15 @@ pub(crate) fn claiming(
 /// and sent to `refold` once per pair. The erasure pass runs on the same owner
 /// of shard 0 and walks every shard, so its hours are sent once per pair too.
 /// A queue entry merges both senders' hours. `None` sends nothing at all;
-/// for a pair whose erasure pass found such hours, the tick then logs one
-/// WARN line per pass naming them, and on every pass it adds the requests the
-/// pass held on the catalog (blocked by HEAD, or waiting for a newer HEAD) to
+/// for a pair whose erasure pass found hours blocking a pending request, the
+/// tick then logs one WARN line per pass naming them, and one more naming the
+/// request sweep's hours when there are any. On every pass it adds the
+/// requests the pass held on the catalog (blocked by HEAD, or waiting for a
+/// newer HEAD) to
 /// `ravel_maintain_erasure_requests_without_refold_route_total`
-/// ([`MaintenanceSafetyMetrics::record_erasure_without_refold_route`]).
+/// ([`MaintenanceSafetyMetrics::record_erasure_without_refold_route`]); a
+/// completed request whose `.dreq` is kept is on neither of those sets, so it
+/// is not counted there.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     clock: &C,
@@ -3341,9 +3348,11 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // amendment); `CreateIfAbsent` alone does not fence them, since the
         // two records have different keys.
         //
-        // The hours whose HEAD entries block a pending request are then sent
+        // The hours whose HEAD entries block a pending request, with those
+        // whose HEAD entries keep a completed request's `.dreq`, are then sent
         // to `refold`, the queue of the fold loop that folds this pair in this
-        // same process (ADR-4747 decision (a) rule 1).
+        // same process (ADR-4747 decision (a) rule 1, and "A `.done` already
+        // written").
         if worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD) {
             let erasure = run_erasure_pass(
                 store,
@@ -3359,7 +3368,11 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
             .await;
             deleted += erasure.deleted;
             match refold {
-                Some(queue) => queue.send(*tenant, signal, erasure.refold_hours),
+                Some(queue) => {
+                    let mut hours = erasure.refold_hours;
+                    hours.extend(erasure.dreq_refold_hours);
+                    queue.send(*tenant, signal, hours);
+                }
                 None => {
                     // No refold route: every request held on the catalog,
                     // blocked by HEAD or waiting for a newer one, is counted
@@ -3379,6 +3392,21 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
                              with no refold route; no process here folds the pair, so no .done \
                              is written until an operator fold re-lists these hours (ravel-cli \
                              catalog fold --refold-from-hour and --refold-to-hour)"
+                        );
+                    }
+                    // A completed request is on neither count above, so its
+                    // kept `.dreq` is logged and not counted.
+                    if !erasure.dreq_refold_hours.is_empty() {
+                        tracing::warn!(
+                            tenant = %tenant.to_hex(),
+                            signal = ?signal,
+                            hours = ?erasure.dreq_refold_hours,
+                            "maintenance: a completed erasure request's .dreq is kept because \
+                             catalog HEAD entries name objects its rewrites superseded, with no \
+                             refold route; no process here folds the pair, so the .dreq and its \
+                             query filter are kept at least until a fold re-lists these hours \
+                             (an operator fold: ravel-cli catalog fold --refold-from-hour and \
+                             --refold-to-hour)"
                         );
                     }
                 }
@@ -4516,9 +4544,18 @@ async fn write_erasure_completion(
 /// as waiting a request such a bucket would block. Both request sets are
 /// empty when nothing is pending or the pending listing failed.
 ///
+/// **The hours a completed request's `.dreq` waits on (ADR-4747, "A `.done`
+/// already written").** The request sweep, the pass's last step, keeps a
+/// `.dreq` past its horizon while the catalog HEAD names an object the
+/// request's rewrites superseded, and reports the hours of those chains
+/// ([`ravel_maintain::ErasureRequestSweepOutcome::refold_hours`]). The pass
+/// returns them apart, in [`ErasurePassOutcome::dreq_refold_hours`]: such a
+/// request is completed, so it is on neither waiting count above.
+///
 /// Returns the `.dreq` objects the request sweep reported deleting, those
 /// refold hours, which are empty when nothing is pending or the pending
-/// listing failed, the two request sets and the first-sight count.
+/// listing failed, the request sweep's hours, which are empty when the sweep
+/// fails, the two request sets and the first-sight count.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_erasure_pass(
     store: &dyn ObjectStoreBackend,
@@ -4794,33 +4831,34 @@ pub(crate) async fn run_erasure_pass(
     // check allows it. Runs unconditionally, including when nothing is
     // pending: a request completed by an earlier tick no longer appears in
     // `pending_erasure_requests`, and its `.dreq` still needs sweeping.
-    let deleted = match sweep_erasure_requests(store, clock, compactor, hold, tenant, signal).await
-    {
-        Ok(outcome) => {
-            tracing::info!(
-                tenant = %tenant.to_hex(),
-                signal = ?signal,
-                deleted = outcome.deleted,
-                kept = outcome.kept,
-                held_by_superseded_inputs = outcome.held_by_superseded_inputs,
-                "maintenance: erasure request sweep pass complete"
-            );
-            safety.record_erasure_sweep(signal, &outcome);
-            outcome.deleted
-        }
-        Err(err) => {
-            tracing::warn!(
-                tenant = %tenant.to_hex(),
-                signal = ?signal,
-                error = %err,
-                "maintenance: erasure request sweep pass failed; retried next tick"
-            );
-            0
-        }
-    };
+    let (deleted, dreq_refold_hours) =
+        match sweep_erasure_requests(store, clock, compactor, hold, tenant, signal).await {
+            Ok(outcome) => {
+                tracing::info!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    deleted = outcome.deleted,
+                    kept = outcome.kept,
+                    held_by_superseded_inputs = outcome.held_by_superseded_inputs,
+                    "maintenance: erasure request sweep pass complete"
+                );
+                safety.record_erasure_sweep(signal, &outcome);
+                (outcome.deleted, outcome.refold_hours)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    error = %err,
+                    "maintenance: erasure request sweep pass failed; retried next tick"
+                );
+                (0, std::collections::BTreeSet::new())
+            }
+        };
     ErasurePassOutcome {
         deleted,
         refold_hours,
+        dreq_refold_hours,
         blocked_by_head,
         waiting_for_newer_head,
         first_sights,
@@ -4835,6 +4873,11 @@ pub(crate) struct ErasurePassOutcome {
     /// The hours whose HEAD entries block a pending request
     /// ([`ErasureRewritePass::refold_hours`]), for the fold of the pair.
     pub(crate) refold_hours: std::collections::BTreeSet<u32>,
+    /// The hours of the chains whose HEAD-named objects keep a completed
+    /// request's `.dreq` past its horizon
+    /// ([`ravel_maintain::ErasureRequestSweepOutcome::refold_hours`]), for
+    /// the fold of the pair. Empty when the request sweep fails.
+    pub(crate) dreq_refold_hours: std::collections::BTreeSet<u32>,
     /// The ids of the requests the HEAD check held in at least one judged
     /// bucket (the keys of [`ErasureRewritePass::blocked_by_head`]).
     pub(crate) blocked_by_head: std::collections::BTreeSet<String>,
