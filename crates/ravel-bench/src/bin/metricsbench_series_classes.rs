@@ -7,8 +7,11 @@
 //! fold's own figures. `objects` analyzes a downloaded part: `--objects-list`
 //! holds the JSON lines `ravel-cli catalog list --json` prints and
 //! `--objects-dir/<key>` each object, the `metricsbench_holders` download
-//! format. Both write one JSON report to `--out`; the analysis and its
-//! fields are [`ravel_bench::metrics_series_classes`].
+//! format; it reads one object at a time and encodes `class_objects` one
+//! leaf at a time, and `--old-path` runs the earlier analysis, which holds
+//! every object's series and every `class_objects` entry at once, for
+//! comparison. Both modes write one JSON report to `--out`; the analysis
+//! and its fields are [`ravel_bench::metrics_series_classes`].
 //!
 //! Exit codes: 0 the report was written; 65 the list names no L0 object;
 //! 66 an input is unreadable, a list line does not parse or names a level
@@ -25,8 +28,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ravel_bench::metrics_holders::ListedObject;
 use ravel_bench::metrics_series_classes::{
-    SeriesClassRun, SyntheticConfig, run_objects, run_synthetic,
+    ObjectsPath, SeriesClassRun, SyntheticConfig, run_objects, run_objects_at, run_synthetic,
 };
+use ravel_catalog::KeyIndexLeafLimits;
 
 #[derive(Parser, Debug)]
 #[command(about = "Measure the ADR-4146 series index and cheaper routing forms on one part")]
@@ -73,6 +77,12 @@ enum Mode {
         objects_dir: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Run the earlier analysis, which holds every object's series and
+        /// every class_objects entry at once; kept only for comparison with
+        /// the default, which reads one object at a time and writes the same
+        /// report.
+        #[arg(long)]
+        old_path: bool,
     },
 }
 
@@ -151,6 +161,7 @@ fn main() -> ExitCode {
             objects_list,
             objects_dir,
             out,
+            old_path,
         } => {
             let text = match fs::read_to_string(&objects_list) {
                 Ok(text) => text,
@@ -178,7 +189,17 @@ fn main() -> ExitCode {
                 let file = objects_dir.join(key);
                 fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))
             };
-            let run = match run_objects(&listed, read) {
+            let ran = if old_path {
+                run_objects_at(
+                    &listed,
+                    read,
+                    &KeyIndexLeafLimits::default(),
+                    ObjectsPath::WholeLoad,
+                )
+            } else {
+                run_objects(&listed, read)
+            };
+            let run = match ran {
                 Ok(run) => run,
                 Err(e) => return fail(66, e.to_string()),
             };
