@@ -387,6 +387,17 @@ fn from_eval_error(inner: &ravel_promql::Error, outer: &QueryError) -> ApiError 
         | ravel_promql::Error::AmbiguousMatch { .. }
         | ravel_promql::Error::InvalidRegex { .. }
         | ravel_promql::Error::InvalidLabelName { .. } => ApiError::Unsupported(outer.to_string()),
+        // A raw read of a matcher set the pushdown answered fails the same way
+        // on every retry, so it takes the non-retryable 500 with a fixed
+        // message, as a read gate panic does.
+        ravel_promql::Error::Source(ravel_promql::SourceError::PushedSelectorHasNoRawSource) => {
+            tracing::warn!(
+                error = %outer,
+                client_message = MSG_INTERNAL,
+                "pushed selector read redacted from client response",
+            );
+            ApiError::Corrupt(MSG_INTERNAL.to_string())
+        }
         // The series-source error can wrap raw backend text; redact it and
         // log the full detail rather than echo it to the client.
         ravel_promql::Error::Source(_) => {
@@ -1101,6 +1112,32 @@ mod tests {
         assert_eq!(message, MSG_UNSATISFIABLE);
         assert_ne!(MSG_UNSATISFIABLE, MSG_UNAVAILABLE);
         assert_ne!(MSG_UNSATISFIABLE, MSG_CORRUPT);
+    }
+
+    /// Issue #4803: a raw read of a pushed matcher set is the non-retryable
+    /// 500 with the fixed internal message; any other source error stays the
+    /// retryable 503.
+    #[test]
+    fn pushed_selector_read_is_a_500_and_other_source_errors_a_503() {
+        let pushed = QueryError::Eval(ravel_promql::Error::Source(
+            ravel_promql::SourceError::PushedSelectorHasNoRawSource,
+        ));
+        match ApiError::from(pushed) {
+            ApiError::Corrupt(msg) => assert_eq!(msg, MSG_INTERNAL),
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+        assert_eq!(
+            status_code(QueryError::Eval(ravel_promql::Error::Source(
+                ravel_promql::SourceError::PushedSelectorHasNoRawSource,
+            ))),
+            500
+        );
+        assert_eq!(
+            status_code(QueryError::Eval(ravel_promql::Error::Source(
+                ravel_promql::SourceError::Backend(RAW_STORE_TEXT.to_string()),
+            ))),
+            503
+        );
     }
 
     #[test]
