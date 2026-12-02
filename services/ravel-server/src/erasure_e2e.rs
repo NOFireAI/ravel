@@ -1587,6 +1587,19 @@ mod metrics_leaves {
         shard: u32,
         series: &[(&str, &str)],
     ) -> Published {
+        publish_object_at(store, tenant, shard, 0, series).await
+    }
+
+    /// [`publish_object`] into ingest hour `hour`, its samples and ingest
+    /// bounds `hour` hours later.
+    async fn publish_object_at(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantId,
+        shard: u32,
+        hour: u32,
+        series: &[(&str, &str)],
+    ) -> Published {
+        let base_ts = BASE_TS_NS + i64::from(hour) * NS_PER_HOUR;
         let mut state = (u64::from(shard) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut inputs: Vec<SeriesInput> = series
             .iter()
@@ -1598,7 +1611,7 @@ mod metrics_leaves {
                         state ^= state >> 7;
                         state ^= state << 17;
                         Sample {
-                            ts_ns: BASE_TS_NS + i as i64 * 1_000_000,
+                            ts_ns: base_ts + i as i64 * 1_000_000,
                             value: (state >> 11) as f64 / (1u64 << 53) as f64,
                         }
                     })
@@ -1612,8 +1625,8 @@ mod metrics_leaves {
             .collect();
         inputs.sort_by_key(|s| s.series_id);
         let tenant_hash = tenant.hash();
-        let writer_id = Uuid::from_u128(0x4147_0000 + u128::from(shard));
-        let max_ts = BASE_TS_NS + SAMPLES as i64 * 1_000_000;
+        let writer_id = Uuid::from_u128(0x4147_0000 + u128::from(shard) + (u128::from(hour) << 32));
+        let max_ts = base_ts + SAMPLES as i64 * 1_000_000;
         let written = SegmentWriter::write(
             inputs,
             SegmentIdentity {
@@ -1624,7 +1637,7 @@ mod metrics_leaves {
                 writer_seq: 1,
             },
             IngestBounds {
-                min_ingest_ts_ns: BASE_TS_NS,
+                min_ingest_ts_ns: base_ts,
                 max_ingest_ts_ns: max_ts,
             },
         )
@@ -1642,11 +1655,11 @@ mod metrics_leaves {
             series_count: written.summary.series_count,
             min_event_ts_ns: written.summary.min_event_ts_ns,
             max_event_ts_ns: written.summary.max_event_ts_ns,
-            min_ingest_ts_ns: BASE_TS_NS,
+            min_ingest_ts_ns: base_ts,
             max_ingest_ts_ns: max_ts,
             segment_format_version: 1,
-            created_unix_ns: BASE_TS_NS,
-            ingest_hour_bucket: 0,
+            created_unix_ns: base_ts,
+            ingest_hour_bucket: hour,
         })
         .expect("valid commit record");
         let data_key = keys::reconstruct_data_key(&rec).expect("data key");
@@ -2508,6 +2521,282 @@ mod metrics_leaves {
                 .filter(|key| key.ends_with(".done"))
                 .collect();
         assert_eq!(dones, vec![done_key], "exactly one .done");
+    }
+
+    /// The tenant's metrics catalog keys under `snap/` and `idx/` that HEAD
+    /// does not name, by the catalog sweep's reference set: each part's key,
+    /// its column-statistics key and its key-index leaf keys, and the
+    /// postings key.
+    async fn unnamed_catalog_keys(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+    ) -> std::collections::BTreeSet<String> {
+        let head = read_head(store, tenant).await;
+        let mut named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for part in &head.parts {
+            named.insert(part.key.clone());
+            named.extend(part.column_stats.iter().map(|stats| stats.key.clone()));
+            named.extend(part.key_index.iter().map(|leaf| leaf.key.clone()));
+        }
+        named.extend(head.postings.iter().map(|postings| postings.key.clone()));
+        let mut unnamed = std::collections::BTreeSet::new();
+        for dir in ["snap", "idx"] {
+            let prefix = format!(
+                "t/{}/catalog/{}/{dir}/",
+                tenant.to_hex(),
+                Signal::Metrics.key_prefix()
+            );
+            for meta in list_all(store, &prefix).await.expect("list catalog") {
+                if !named.contains(&meta.key) {
+                    unnamed.insert(meta.key);
+                }
+            }
+        }
+        unnamed
+    }
+
+    /// ADR-4747 decision (c), test row (c): a legal hold on the tenant's
+    /// catalog prefix pauses neither the rewrite, the refold nor `.done`,
+    /// and keeps every catalog object HEAD stops naming, the erased part's
+    /// and those two routine folds leave, out of the catalog sweep until it
+    /// clears; the sweep's held count is their number.
+    ///
+    /// The steps through `.done` are those of
+    /// [`a_blocked_request_completes_after_the_refold_without_the_horizon`],
+    /// with the hold written before the t1 fold. Two routine folds then each
+    /// fold one new object outside bucket (shard 0, hour 0). Past the
+    /// horizon of the last of them the sweep deletes nothing and the gauge
+    /// reads every unnamed key; once the hold clears the sweep deletes them
+    /// all and the gauge reads 0.
+    ///
+    /// Against `bucket_is_held` widened to catalog keys, the t1 tick
+    /// publishes no rewrite record.
+    #[tokio::test]
+    async fn a_catalog_hold_keeps_stale_objects_and_does_not_defer_done() {
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStoreBackend> = mem.clone();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let set_clock = |now_ns: i64| mem.set_clock_ms(u64::try_from(now_ns / 1_000_000).unwrap());
+        const MINUTE_NS: i64 = NS_PER_HOUR / 60;
+        let catalog_deletes = |safety: &MaintenanceSafetyMetrics| -> u64 {
+            ravel_maintain::sweep::CatalogObjectKind::ALL
+                .iter()
+                .map(|kind| safety.catalog_objects_deleted(*kind))
+                .sum()
+        };
+
+        let s0 = publish_object(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            &[
+                (ERASED_INSTANCE, SHARED_JOB),
+                (ERASED_INSTANCE, ERASED_ONLY_JOB),
+                (SURVIVING_INSTANCE, SHARED_JOB),
+            ],
+        )
+        .await;
+        let s1 = publish_object(
+            store.as_ref(),
+            &tenant_id,
+            1,
+            &[(OTHER_INSTANCE, SHARED_JOB)],
+        )
+        .await;
+        let catalog = leaf_catalog(Arc::clone(&store));
+        let refold = RefoldQueue::default();
+        let mut harness = TickHarness::new();
+        let horizon = harness.protection_horizon_ns();
+        let head_version = |store: Arc<dyn ObjectStoreBackend>| async move {
+            store
+                .get(
+                    &crate::fold::head_key(&tenant, Signal::Metrics),
+                    GetRange::Full,
+                )
+                .await
+                .expect("HEAD")
+                .version
+        };
+
+        let t1 = TEST_NOW_NS;
+        set_clock(t1);
+        let scope = format!("t/{}/catalog/", tenant.to_hex());
+        ravel_maintain::write_hold_set(
+            store.as_ref(),
+            &tenant,
+            Uuid::from_u128(0x4747_0C01),
+            t1,
+            &scope,
+            "catalog hold",
+        )
+        .await
+        .expect("place the catalog hold");
+        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t1).await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        let v1 = head_version(Arc::clone(&store)).await;
+        let request_id = Uuid::from_u128(0x4747_00C0);
+        submit_erasure_request_on(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            "instance",
+            ERASED_INSTANCE,
+            t1,
+        )
+        .await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t1, SHARD_COUNT, &refold)
+            .await;
+        assert_eq!(
+            rewrite_records(store.as_ref(), &tenant, Signal::Metrics, 0, 0)
+                .await
+                .len(),
+            1,
+            "the catalog hold does not pause the rewrite"
+        );
+        assert!(!object_exists(store.as_ref(), &done_key).await);
+        assert_eq!(
+            refold
+                .peek(&tenant, Signal::Metrics, usize::MAX)
+                .hours()
+                .collect::<Vec<_>>(),
+            vec![0],
+            "the t1 tick queues the hour whose HEAD entries block the request"
+        );
+
+        let t2 = t1 + MINUTE_NS;
+        set_clock(t2);
+        let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, t2).await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        assert!(report.no_op.is_empty(), "an entry changed: {report:?}");
+        assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+        assert_ne!(head_version(Arc::clone(&store)).await, v1);
+        let entries = head_entries(store.as_ref(), &read_head(store.as_ref(), &tenant).await).await;
+        assert!(
+            entries
+                .iter()
+                .all(|(_, _, hash)| hash[..] != s0.content_hash[..]
+                    && hash[..] != s1.content_hash[..]),
+            "HEAD names neither input: {entries:?}"
+        );
+        assert_eq!(refold.pending_len(), 0);
+
+        let t3 = harness.ack_hour_sealed_ns(t1);
+        assert!(t3 < t1 + horizon);
+        set_clock(t3);
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
+            .await;
+        let done = ravel_commit::erasure::decode_completion(
+            &store
+                .get(&done_key, GetRange::Full)
+                .await
+                .expect("the catalog hold does not defer .done")
+                .data,
+        )
+        .expect("decode .done");
+        assert_eq!(done.completed_unix_ns, t3);
+        let dones: Vec<String> =
+            list_all(store.as_ref(), &keys::del_prefix(&tenant, Signal::Metrics))
+                .await
+                .expect("list del/")
+                .into_iter()
+                .map(|meta| meta.key)
+                .filter(|key| key.ends_with(".done"))
+                .collect();
+        assert_eq!(dones, vec![done_key], "exactly one .done");
+        let n0 = unnamed_catalog_keys(store.as_ref(), &tenant).await;
+
+        // Two routine folds, each of one new object in shard 0 at an hour
+        // the scheduled fold folds then.
+        let t4 = t3 + MINUTE_NS;
+        let t5 = harness.ack_hour_sealed_ns(t3) + MINUTE_NS;
+        for (now, hour) in [(t4, t1 / NS_PER_HOUR), (t5, t3 / NS_PER_HOUR)] {
+            set_clock(now - MINUTE_NS);
+            publish_object_at(
+                store.as_ref(),
+                &tenant_id,
+                0,
+                u32::try_from(hour).unwrap(),
+                &[(OTHER_INSTANCE, SHARED_JOB)],
+            )
+            .await;
+            set_clock(now);
+            let before = head_version(Arc::clone(&store)).await;
+            let report = fold_at(&catalog, store.as_ref(), &tenant, &harness, &refold, now).await;
+            assert_eq!(report.folded, vec![tenant], "{report:?}");
+            assert!(report.no_op.is_empty(), "an entry changed: {report:?}");
+            assert_ne!(head_version(Arc::clone(&store)).await, before);
+        }
+        let unnamed = unnamed_catalog_keys(store.as_ref(), &tenant).await;
+        assert!(
+            n0.is_subset(&unnamed) && unnamed.len() > n0.len(),
+            "routine folds left more unnamed objects: {n0:?} then {unnamed:?}"
+        );
+        assert_eq!(unnamed.len(), 7, "{n0:?} then {unnamed:?}");
+
+        // Past the last fold's horizon every unnamed object is old enough to
+        // sweep, and the hold keeps them all.
+        let t6 = t5 + horizon + MINUTE_NS;
+        set_clock(t6);
+        let deletes = catalog_deletes(&harness.safety);
+        harness.safety.begin_scan_cycle();
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t6, SHARD_COUNT, &refold)
+            .await;
+        harness.safety.publish_scan_cycle();
+        assert_eq!(catalog_deletes(&harness.safety), deletes);
+        for key in &unnamed {
+            assert!(object_exists(store.as_ref(), key).await, "{key} is held");
+        }
+        assert_eq!(
+            harness
+                .safety
+                .catalog_objects_held_by_legal_hold(Signal::Metrics),
+            unnamed.len() as u64
+        );
+        assert_eq!(
+            harness
+                .safety
+                .catalog_objects_held_by_legal_hold(Signal::Metrics),
+            7
+        );
+
+        // The hold clears: the next sweep deletes every one of them.
+        ravel_maintain::write_hold_clear(
+            store.as_ref(),
+            &tenant,
+            Uuid::from_u128(0x4747_0C02),
+            t6,
+            &scope,
+        )
+        .await
+        .expect("clear the catalog hold");
+        let t7 = t6 + MINUTE_NS;
+        set_clock(t7);
+        harness.safety.begin_scan_cycle();
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t7, SHARD_COUNT, &refold)
+            .await;
+        harness.safety.publish_scan_cycle();
+        assert_eq!(
+            catalog_deletes(&harness.safety),
+            deletes + unnamed.len() as u64
+        );
+        assert_eq!(
+            unnamed_catalog_keys(store.as_ref(), &tenant).await,
+            std::collections::BTreeSet::new()
+        );
+        assert_eq!(
+            harness
+                .safety
+                .catalog_objects_held_by_legal_hold(Signal::Metrics),
+            0
+        );
     }
 
     /// Put a `.done` for the metrics request `request_id`, completed at
