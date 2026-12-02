@@ -4800,4 +4800,476 @@ mod fold_race {
         pass(&erasure, &mut memo, now).await;
         assert_eq!(done_keys(base).await, vec![done]);
     }
+
+    // --- G: the catalog-wait series (ADR-4747 decision point 6) -------------------
+
+    /// One production erasure pass of `tenant` at `now_ns` over [`SHARDS`]
+    /// shards, recording into `safety`. The caller brackets the cycle.
+    async fn pass_of(
+        store: &dyn ObjectStoreBackend,
+        memo: &mut MaintainMemo,
+        now_ns: i64,
+        tenant: &TenantHash,
+        safety: &MaintenanceSafetyMetrics,
+    ) -> crate::maintain::ErasurePassOutcome {
+        crate::maintain::run_erasure_pass(
+            store,
+            &FixedClock::new(now_ns),
+            &compactor(),
+            &NoLeases,
+            tenant,
+            Signal::Metrics,
+            SHARDS,
+            memo,
+            safety,
+        )
+        .await
+    }
+
+    /// One maintenance cycle holding one pass of the tenant: `safety`'s
+    /// cycle opened, the pass, and the cycle published.
+    async fn counted(
+        store: &dyn ObjectStoreBackend,
+        memo: &mut MaintainMemo,
+        now_ns: i64,
+        safety: &MaintenanceSafetyMetrics,
+    ) -> crate::maintain::ErasurePassOutcome {
+        safety.begin_scan_cycle();
+        let outcome = pass_of(store, memo, now_ns, &tenant(), safety).await;
+        safety.publish_scan_cycle();
+        outcome
+    }
+
+    /// The published metrics gauges: (blocked by HEAD, waiting for a newer
+    /// HEAD, first sights).
+    fn waits(safety: &MaintenanceSafetyMetrics) -> (u64, u64, u64) {
+        (
+            safety.erasure_requests_blocked_by_head(Signal::Metrics),
+            safety.erasure_requests_waiting_for_newer_head(Signal::Metrics),
+            safety.erasure_first_sights(Signal::Metrics),
+        )
+    }
+
+    /// The erasure side's PUTs and DELETEs, and its LISTs under `maint/unn/`,
+    /// inside `span`.
+    fn erasure_writes_and_unn_lists(rig: &Rig, span: &Range<usize>) -> Vec<String> {
+        rig.log()[span.clone()]
+            .iter()
+            .filter(|e| e.actor == Actor::Erasure)
+            .filter(|e| {
+                e.op == "put"
+                    || e.op == "delete"
+                    || (e.op.starts_with("list") && e.key.contains("/maint/unn/"))
+            })
+            .map(|e| format!("{} {}", e.op, e.key))
+            .collect()
+    }
+
+    /// One request per entry of `requests`, each over the hour of its
+    /// `(shard, hour)`, and one L0 input in each distinct bucket named there,
+    /// holding the subject beside a bystander, so each rewrite keeps a part.
+    /// With `fold_first` a fold publishes HEAD before any rewrite, so
+    /// the first pass's rewrites leave HEAD naming the inputs they supersede.
+    /// Without it a pass of a process that then restarts rewrites every
+    /// bucket and a fold then covers the hours, so HEAD names nothing the
+    /// rewrites superseded. Returns the `.done` keys.
+    async fn catalog_wait_fixture(
+        rig: &Rig,
+        now_ns: i64,
+        requests: &[(u32, u32)],
+        fold_first: bool,
+    ) -> Vec<String> {
+        let base = rig.base.as_ref();
+        let mut done = Vec::new();
+        let mut seeded = BTreeSet::new();
+        for (n, &(shard, hour)) in requests.iter().enumerate() {
+            if seeded.insert((shard, hour)) {
+                seed(base, shard, n as u64 + 1, hour, true).await;
+            }
+            done.push(submit(base, Uuid::from_u128(REQUEST + n as u128), hour, hour).await);
+        }
+        let buckets = seeded;
+        if fold_first {
+            new_head(rig, now_ns, 1).await;
+        } else {
+            pass(
+                &rig.erasure(),
+                &mut MaintainMemo::with_default_interval(),
+                now_ns,
+            )
+            .await;
+            new_head(rig, now_ns, 1).await;
+        }
+        for (shard, hour) in buckets {
+            assert_eq!(
+                rewrite_record_keys(base, shard, hour).await.len(),
+                usize::from(!fold_first),
+                "({shard}, {hour}) rewritten before the measured passes"
+            );
+        }
+        done
+    }
+
+    /// The four catalog-wait samples of each maintained signal, as `/metrics`
+    /// renders them for `safety`.
+    fn rendered_catalog_waits(safety: &MaintenanceSafetyMetrics) -> Vec<String> {
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety);
+        let body = crate::metrics::render(
+            crate::config::Mode::Maintain,
+            &ravel_object_store::instrument::StoreMetricsSnapshot::default(),
+            &[],
+            &crate::metrics::CatalogCountersSnapshot::default(),
+            None,
+            Some(&snapshot),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &crate::metrics::AdmissionCountersSnapshot::default(),
+            &[],
+            0,
+            crate::metrics::IngestBufferBudgetSnapshot::default(),
+            crate::metrics::PendingStrictAckSnapshot::default(),
+            None,
+            None,
+            &[],
+            None,
+            crate::mem_stats::AllocatorStats::Other { name: "test" },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            crate::metrics::MemoryBudgetSnapshot::default(),
+            false,
+        );
+        body.lines()
+            .filter(|l| {
+                [
+                    "ravel_maintain_erasure_requests_blocked_by_head{",
+                    "ravel_maintain_erasure_requests_waiting_for_newer_head{",
+                    "ravel_maintain_erasure_requests_without_refold_route_total{",
+                    "ravel_maintain_erasure_first_sights{",
+                ]
+                .iter()
+                .any(|name| l.starts_with(name))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// ADR-4747 test row 8. HEAD covers the hour and names nothing the
+    /// rewrite superseded, and the first sight is taken at that HEAD (a
+    /// restart after the rewrite and the fold). Three passes write 0 `.done`
+    /// and the waiting gauge reads exactly 1 after each, blocked 0; pass 1
+    /// issues at most two HEAD GETs, passes 2 and 3 exactly one each, and no
+    /// pass writes or lists `maint/unn/`. One fold that moves HEAD and one
+    /// pass: exactly one `.done`, waiting 0. Through the maintain tick, the
+    /// same shape counts the request on the no-route counter once a tick
+    /// with no refold queue (1, 2, 3) and never with one, and `/metrics`
+    /// renders exactly the cycle's figures.
+    ///
+    /// Rules out a wait that counts nothing (waiting 0), an escape that
+    /// completes after unchanged passes (a `.done` by pass 3), and a counter
+    /// that ignores the route (3 with a queue).
+    #[tokio::test]
+    async fn a_request_waiting_for_a_newer_head_is_counted() {
+        let now = sealed_after(H);
+
+        // The pass half.
+        let rig = Rig::new();
+        let done = catalog_wait_fixture(&rig, now, &[(0, H)], false).await;
+        let erasure = rig.erasure();
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        let mut figures = Vec::new();
+        let mut head_gets = Vec::new();
+        for _ in 0..3 {
+            let span = rig.mark();
+            counted(&erasure, &mut memo, now, &safety).await;
+            let span = span..rig.mark();
+            figures.push((dones(&rig).await, waits(&safety)));
+            head_gets.push(rig.head_gets(&span));
+            assert_eq!(
+                erasure_writes_and_unn_lists(&rig, &span),
+                Vec::<String>::new()
+            );
+        }
+        assert_eq!(
+            figures,
+            vec![(0, (0, 1, 1)), (0, (0, 1, 1)), (0, (0, 1, 1))],
+            ".done objects and (blocked, waiting, first sights) after passes 1 to 3"
+        );
+        assert!(head_gets[0] <= 2, "pass 1 HEAD GETs: {head_gets:?}");
+        assert_eq!(head_gets[1..], [1, 1], "HEAD GETs of passes 2 and 3");
+        new_head(&rig, now + NS_PER_HOUR, 2).await;
+        counted(&erasure, &mut memo, now, &safety).await;
+        assert_eq!(done_keys(rig.base.as_ref()).await, done);
+        assert_eq!(waits(&safety).1, 0, "nothing waits after the .done");
+
+        // The tick half: the no-route counter by route.
+        let mut by_route = Vec::new();
+        for queue in [None, Some(crate::fold::RefoldQueue::default())] {
+            let rig = Rig::new();
+            catalog_wait_fixture(&rig, now, &[(0, H)], false).await;
+            let mut harness = TickHarness::new();
+            let mut counts = Vec::new();
+            for _ in 0..3 {
+                harness.safety.begin_scan_cycle();
+                match &queue {
+                    None => {
+                        harness
+                            .tick(rig.base.as_ref(), &tenant(), now, SHARDS)
+                            .await
+                    }
+                    Some(queue) => {
+                        harness
+                            .tick_with_refold(rig.base.as_ref(), &tenant(), now, SHARDS, queue)
+                            .await
+                    }
+                }
+                harness.safety.publish_scan_cycle();
+                counts.push((
+                    harness
+                        .safety
+                        .erasure_requests_without_refold_route(Signal::Metrics),
+                    waits(&harness.safety),
+                    dones(&rig).await,
+                ));
+            }
+            if queue.is_none() {
+                let mut expected = Vec::new();
+                for (name, metrics) in [
+                    ("ravel_maintain_erasure_requests_blocked_by_head", 0),
+                    ("ravel_maintain_erasure_requests_waiting_for_newer_head", 1),
+                    (
+                        "ravel_maintain_erasure_requests_without_refold_route_total",
+                        3,
+                    ),
+                    ("ravel_maintain_erasure_first_sights", 1),
+                ] {
+                    for (signal, value) in [("metrics", metrics), ("logs", 0), ("spans", 0)] {
+                        expected.push(format!(
+                            "{name}{{mode=\"maintain\",signal=\"{signal}\"}} {value}"
+                        ));
+                    }
+                }
+                assert_eq!(rendered_catalog_waits(&harness.safety), expected);
+            }
+            by_route.push(counts);
+        }
+        assert_eq!(
+            by_route,
+            vec![
+                vec![(1, (0, 1, 1), 0), (2, (0, 1, 1), 0), (3, (0, 1, 1), 0)],
+                vec![(0, (0, 1, 1), 0), (0, (0, 1, 1), 0), (0, (0, 1, 1), 0)],
+            ],
+            "(no-route counter, (blocked, waiting, first sights), .done objects) after \
+             ticks 1 to 3, with no refold queue and with one"
+        );
+    }
+
+    /// HEAD folded before the rewrite names the input it supersedes: blocked
+    /// 1, waiting 0, and the no-route counter rises by 1 a tick with no
+    /// refold queue and stays 0 with one. Two requests over the same hour:
+    /// blocked 2, and the counter rises by 2 a tick.
+    ///
+    /// Rules out a blocked gauge that counts nothing, a counter that ignores
+    /// the route, and a counter or gauge of pairs (1 for two requests).
+    #[tokio::test]
+    async fn a_request_blocked_by_head_is_counted() {
+        let now = sealed_after(H);
+        let mut figures = Vec::new();
+        for requests in [vec![(0, H)], vec![(0, H), (0, H)]] {
+            for queue in [None, Some(crate::fold::RefoldQueue::default())] {
+                let rig = Rig::new();
+                catalog_wait_fixture(&rig, now, &requests, true).await;
+                let mut harness = TickHarness::new();
+                for _ in 0..2 {
+                    harness.safety.begin_scan_cycle();
+                    match &queue {
+                        None => {
+                            harness
+                                .tick(rig.base.as_ref(), &tenant(), now, SHARDS)
+                                .await
+                        }
+                        Some(queue) => {
+                            harness
+                                .tick_with_refold(rig.base.as_ref(), &tenant(), now, SHARDS, queue)
+                                .await
+                        }
+                    }
+                    harness.safety.publish_scan_cycle();
+                    let (blocked, waiting, _) = waits(&harness.safety);
+                    figures.push((
+                        requests.len(),
+                        queue.is_some(),
+                        blocked,
+                        waiting,
+                        harness
+                            .safety
+                            .erasure_requests_without_refold_route(Signal::Metrics),
+                        dones(&rig).await,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            figures,
+            vec![
+                (1, false, 1, 0, 1, 0),
+                (1, false, 1, 0, 2, 0),
+                (1, true, 1, 0, 0, 0),
+                (1, true, 1, 0, 0, 0),
+                (2, false, 2, 0, 2, 0),
+                (2, false, 2, 0, 4, 0),
+                (2, true, 2, 0, 0, 0),
+                (2, true, 2, 0, 0, 0),
+            ],
+            "(requests, queue, blocked, waiting, no-route counter, .done objects) after \
+             each of two ticks"
+        );
+    }
+
+    /// Two tenants with one request each held for a newer HEAD (HEAD absent),
+    /// both passes in one cycle: waiting 2, first sights 2.
+    ///
+    /// Rules out a per-pair store where the last tenant's pass wins (1).
+    #[tokio::test]
+    async fn waiting_requests_of_two_tenants_sum_in_one_cycle() {
+        let rig = Rig::new();
+        let base = rig.base.as_ref();
+        let now = sealed_after(H);
+        let tenants = [tenant_id(), TenantId::new("globex")];
+        for (n, t) in tenants.iter().enumerate() {
+            seed_for(base, t, 0, 1, H, true).await;
+            submit_for(base, &t.hash(), Uuid::from_u128(REQUEST + n as u128), H, H).await;
+        }
+        let erasure = rig.erasure();
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        safety.begin_scan_cycle();
+        let mut per_pass = Vec::new();
+        for t in &tenants {
+            let outcome = pass_of(&erasure, &mut memo, now, &t.hash(), &safety).await;
+            per_pass.push(outcome.waiting_for_newer_head.len());
+        }
+        safety.publish_scan_cycle();
+        assert_eq!(per_pass, vec![1, 1]);
+        assert_eq!(waits(&safety), (0, 2, 2));
+        assert_eq!(dones(&rig).await, 0);
+    }
+
+    /// Two requests of one pair, P rewritten on shard 0 and Q on shard 1.
+    /// Three cycles, the second failing the scan-hour LIST of shard 1 once.
+    /// With HEAD naming nothing the rewrites superseded: waiting 2, 1, 2; with
+    /// HEAD folded before the rewrites: blocked 2, 1, 2. Each faulted pass
+    /// returns exactly one request id across its two sets, and no cycle
+    /// writes a `.done`.
+    ///
+    /// Rules out a gauge zeroed on a deferred pass, a blocked gauge recorded
+    /// only where the HEAD-blocked INFO line is logged (0 in the middle), and
+    /// a value kept from the last complete pass (2 in the middle).
+    #[tokio::test]
+    async fn a_deferred_pass_counts_the_requests_it_judged() {
+        let now = sealed_after(H + 1);
+        let mut figures = Vec::new();
+        for fold_first in [false, true] {
+            let rig = Rig::new();
+            catalog_wait_fixture(&rig, now, &[(0, H), (1, H + 1)], fold_first).await;
+            let erasure = rig.erasure();
+            let safety = MaintenanceSafetyMetrics::default();
+            let mut memo = MaintainMemo::with_default_interval();
+            for cycle in 0..3 {
+                let (outcome, faults) = if cycle == 1 {
+                    let fault = failing_shard_one_listing(&rig);
+                    let outcome =
+                        counted(&rig.erasure_over(fault.clone()), &mut memo, now, &safety).await;
+                    (outcome, Some(list_faults(&fault)))
+                } else {
+                    (counted(&erasure, &mut memo, now, &safety).await, None)
+                };
+                let (blocked, waiting, _) = waits(&safety);
+                figures.push((
+                    fold_first,
+                    blocked,
+                    waiting,
+                    outcome.blocked_by_head.len() + outcome.waiting_for_newer_head.len(),
+                    faults,
+                    dones(&rig).await,
+                ));
+            }
+        }
+        assert_eq!(
+            figures,
+            vec![
+                (false, 0, 2, 2, None, 0),
+                (false, 0, 1, 1, Some(1), 0),
+                (false, 0, 2, 2, None, 0),
+                (true, 2, 0, 2, None, 0),
+                (true, 1, 0, 1, Some(1), 0),
+                (true, 2, 0, 2, None, 0),
+            ],
+            "(fold first, blocked, waiting, ids the pass returned, shard 1 listing \
+             faults, .done objects) after cycles 1 to 3"
+        );
+    }
+
+    /// The first-sight gauge follows the state, on [`six_buckets`]: 6 after
+    /// pass 1; 6 after pass 2, which defers on a failed shard 1 listing; 4
+    /// after a complete pass once `(1, H)` and `(1, H + 2)` are deleted; after
+    /// a fold the next pass writes the `.done`, and the pass after it, with
+    /// nothing pending, reads 0. Each figure equals the memo's state.
+    ///
+    /// Rules out counting only what a pass gathered (3 after pass 2), a
+    /// gauge not cleared per cycle (12 after pass 2), and a gauge recorded
+    /// only while requests are pending (not 0 at the end).
+    #[tokio::test]
+    async fn erasure_first_sights_gauge_follows_the_state() {
+        let (rig, done) = six_buckets().await;
+        let base = rig.base.as_ref();
+        let now = sealed_after(H + 2);
+        let erasure = rig.erasure();
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        let mut figures = Vec::new();
+        let gauge =
+            |safety: &MaintenanceSafetyMetrics| safety.erasure_first_sights(Signal::Metrics);
+
+        let outcome = counted(&erasure, &mut memo, now, &safety).await;
+        figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
+        let fault = failing_shard_one_listing(&rig);
+        let outcome = counted(&rig.erasure_over(fault.clone()), &mut memo, now, &safety).await;
+        figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
+        assert_eq!(
+            list_faults(&fault),
+            1,
+            "the shard 1 listing fault fired once"
+        );
+        delete_bucket(base, 1, H).await;
+        delete_bucket(base, 1, H + 2).await;
+        let outcome = counted(&erasure, &mut memo, now, &safety).await;
+        figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
+        assert_eq!(dones(&rig).await, 0, "the request is still held");
+        new_head(&rig, now, 1).await;
+        counted(&erasure, &mut memo, now, &safety).await;
+        assert_eq!(done_keys(base).await, vec![done], "the pass after the fold");
+        let outcome = counted(&erasure, &mut memo, now, &safety).await;
+        figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
+        assert_eq!(
+            figures,
+            vec![
+                (6, Some(6), 6),
+                (6, Some(6), 6),
+                (4, Some(4), 4),
+                (0, Some(0), 0),
+            ],
+            "(gauge, state, pass outcome) after passes 1, 2, 3 and 5"
+        );
+    }
 }
