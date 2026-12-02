@@ -1074,8 +1074,12 @@ marker (ADR-2993, erasure amendment):
   erasure rule runs that sweep itself, as an observing pass that deletes
   nothing, and that pass already knows, per chain group, which requests the
   chain applied and whether the group was held. It reports two things: the request ids whose superseded inputs it held this
-  pass, for either reason the gate holds them, and the buckets in which it
-  held the inputs of a chain it could not walk back to a raw input. The
+  pass, for any of the reasons it holds a chain group (the live HEAD names
+  an object in it, HEAD or a snapshot part cannot be read, its
+  unnamed-since marker is missing or younger than the pinned-query window,
+  a legal hold covers one of its keys, or its chain walk was refused), and
+  the buckets in which it held the inputs of a chain it could not walk back
+  to a raw input. The
   erasure rule holds a `.dreq` past its horizon when its request id is in the
   first set, or when the second set is non-empty at all, and counts each one
   it holds, summed on `/metrics` as
@@ -1379,11 +1383,24 @@ into them. An operator with erasure obligations must budget them deliberately.
   object's `last_modified` age exceeds `protection_horizon` (25 h 5 min
   with defaults), and the locked version then stays until its retain-until
   `R` has passed and noncurrent-version expiry has fired `E_v` after the
-  delete: the erased value persists until
+  delete: counted from the reconcile, the erased value persists until
   `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is
   when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the
   stale object's `last_modified`, `S` is one sweep interval (default
-  5 min), and `R` is the locked version's retain-until. The
+  5 min), and `R` is the locked version's retain-until. For a `.done`
+  written under the HEAD conditions of the completion check in "The stages
+  in detail", the HEAD that stops naming the objects the request's
+  rewrites superseded is written before the `.done`, so the bound counts
+  from the `.done`:
+  `max(max(T_done, T_w + protection_horizon) + S + E_v, R)`, where
+  `T_done` is the `.done`'s `completed_unix_ns`, the bound the object
+  store contract states. No bound counted from `.done` is stated for an
+  hour whose bucket holds a retention tombstone, which the check passes
+  before it reads HEAD, or for a `.done` written without the HEAD
+  conditions (docs/consistency-model.md, "Selective subject erasure"); for
+  those the bound counted from the reconcile stands. While a legal hold
+  covers catalog keys the sweep does not delete the objects it covers, and
+  they have no bound (ADR-4747 decisions (c) and (e)). The
   shipped Maintain IAM policy permits that delete, with its catalog deny
   scoped to `catalog/<signal>/HEAD`; a copy of that template predating the
   narrowing denies it outright, which fails the whole `(tenant, signal)`
