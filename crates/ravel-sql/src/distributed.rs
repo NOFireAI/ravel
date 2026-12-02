@@ -120,6 +120,9 @@ use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -719,6 +722,105 @@ pub struct DistributedScanExec {
     /// The internal scan schema and `(series_id, ts)` ordering; the schema is
     /// reached through `ExecutionPlan::schema()` off these properties.
     properties: Arc<PlanProperties>,
+    /// Per-slice figures, one partition per slice: see [`SliceMetrics`].
+    metrics: ExecutionPlanMetricsSet,
+}
+
+/// The outcome counters of one slice, in fallback-sequence order. Exactly one
+/// reaches 1 once the slice's sequence has finished.
+const SLICE_OUTCOMES: [&str; 4] = [
+    "served_assigned",
+    "served_redispatched",
+    "served_coordinator",
+    "failed",
+];
+
+/// What [`DistributedScanExec`] records for one slice (one partition), shown
+/// by `EXPLAIN ANALYZE` and read back by [`DistributedScanExec::slice_figures`].
+#[derive(Clone)]
+struct SliceMetrics {
+    /// Rows the slice emitted into the merge, before the coordinator's dedup.
+    output_rows: Count,
+    /// `RecordBatch::get_array_memory_size` summed over the slice's batches:
+    /// the figure [`fold_wire_bytes`] folds for a worker's batches, and the
+    /// same measure of a coordinator-local read's batches.
+    decoded_bytes: Count,
+    /// Fetches the sequence started for this slice, 1 to 3.
+    attempts: Count,
+    /// One counter per entry of [`SLICE_OUTCOMES`], in that order.
+    outcomes: [Count; 4],
+}
+
+impl SliceMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        SliceMetrics {
+            output_rows: MetricBuilder::new(metrics).output_rows(partition),
+            decoded_bytes: MetricBuilder::new(metrics).counter("decoded_bytes", partition),
+            attempts: MetricBuilder::new(metrics).counter("attempts", partition),
+            outcomes: SLICE_OUTCOMES
+                .map(|name| MetricBuilder::new(metrics).counter(name, partition)),
+        }
+    }
+
+    fn served_assigned(&self) {
+        self.outcomes[0].add(1);
+    }
+
+    fn served_redispatched(&self) {
+        self.outcomes[1].add(1);
+    }
+
+    fn served_coordinator(&self) {
+        self.outcomes[2].add(1);
+    }
+
+    fn failed(&self) {
+        self.outcomes[3].add(1);
+    }
+}
+
+/// One slice's figures as [`DistributedScanExec`] recorded them. A figure is
+/// `None` when the slice never recorded it: its partition was never executed,
+/// or, for `outcome`, its fallback sequence never finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceFigures {
+    /// The slice's index, which is its partition.
+    pub slice: usize,
+    /// Rows the slice emitted, before the coordinator's dedup.
+    pub rows: Option<usize>,
+    /// The `get_array_memory_size` sum of the slice's batches.
+    pub decoded_bytes: Option<usize>,
+    /// Fetches started for the slice, 1 to 3.
+    pub attempts: Option<usize>,
+    /// `served_assigned`, `served_redispatched`, `served_coordinator` or
+    /// `failed`.
+    pub outcome: Option<&'static str>,
+}
+
+impl DistributedScanExec {
+    /// Each slice's figures so far, in slice order. Meaningful once the
+    /// partitions have stopped producing.
+    pub fn slice_figures(&self) -> Vec<SliceFigures> {
+        let set = self.metrics.clone_inner();
+        let named = |slice: usize, name: &str| {
+            set.iter()
+                .filter(|metric| metric.partition() == Some(slice) && metric.value().name() == name)
+                .map(|metric| metric.value().as_usize())
+                .reduce(|a, b| a + b)
+        };
+        (0..self.endpoints.len())
+            .map(|slice| SliceFigures {
+                slice,
+                rows: named(slice, "output_rows"),
+                decoded_bytes: named(slice, "decoded_bytes"),
+                attempts: named(slice, "attempts"),
+                outcome: SLICE_OUTCOMES
+                    .iter()
+                    .copied()
+                    .find(|outcome| named(slice, outcome) == Some(1)),
+            })
+            .collect()
+    }
 }
 
 impl DistributedScanExec {
@@ -750,6 +852,7 @@ impl DistributedScanExec {
             max_bytes_scanned,
             fallback,
             properties,
+            metrics: ExecutionPlanMetricsSet::new(),
         })
     }
 
@@ -827,6 +930,10 @@ impl ExecutionPlan for DistributedScanExec {
         Ok(self)
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -858,6 +965,7 @@ impl ExecutionPlan for DistributedScanExec {
         let accounting = self.accounting.clone();
         let max_bytes_scanned = self.max_bytes_scanned;
         let schema = self.schema();
+        let figures = SliceMetrics::new(&self.metrics, partition);
 
         // The whole sequence runs inside the partition's stream, so it is paid
         // lazily, on the first poll, exactly where a single fetch used to be.
@@ -868,12 +976,20 @@ impl ExecutionPlan for DistributedScanExec {
             } = endpoint;
 
             // Step 1: the assigned worker.
-            let mut cause = match probe_slice(client.as_ref(), &primary, &ticket, limit, &context)
-                .await
-            {
-                Ok(stream) => return Ok(fold_wire_bytes(stream, accounting, max_bytes_scanned)),
-                Err(err) => err,
-            };
+            figures.attempts.add(1);
+            let mut cause =
+                match probe_slice(client.as_ref(), &primary, &ticket, limit, &context).await {
+                    Ok(stream) => {
+                        figures.served_assigned();
+                        return Ok(fold_wire_bytes(
+                            stream,
+                            accounting,
+                            max_bytes_scanned,
+                            figures,
+                        ));
+                    }
+                    Err(err) => err,
+                };
 
             // Step 2: EXACTLY ONE re-dispatch, to another worker. The counter
             // moves here, where a second remote fetch is actually sent, not on
@@ -886,9 +1002,16 @@ impl ExecutionPlan for DistributedScanExec {
                     error = %cause,
                     "distributed slice fetch failed; re-dispatching to another worker"
                 );
+                figures.attempts.add(1);
                 match probe_slice(client.as_ref(), &next, &ticket, limit, &context).await {
                     Ok(stream) => {
-                        return Ok(fold_wire_bytes(stream, accounting, max_bytes_scanned));
+                        figures.served_redispatched();
+                        return Ok(fold_wire_bytes(
+                            stream,
+                            accounting,
+                            max_bytes_scanned,
+                            figures,
+                        ));
                     }
                     Err(err) => cause = err,
                 }
@@ -907,6 +1030,7 @@ impl ExecutionPlan for DistributedScanExec {
                     error = %cause,
                     "distributed slice fetch failed on every worker; reading it on the coordinator"
                 );
+                figures.attempts.add(1);
                 match probe_slice(
                     local.as_ref(),
                     COORDINATOR_LOCAL_LOCATION,
@@ -916,7 +1040,10 @@ impl ExecutionPlan for DistributedScanExec {
                 )
                 .await
                 {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => {
+                        figures.served_coordinator();
+                        return Ok(count_local_slice(stream, figures));
+                    }
                     Err(err) => cause = err,
                 }
             }
@@ -925,6 +1052,7 @@ impl ExecutionPlan for DistributedScanExec {
             // a partial result: nothing has been emitted at this point, because
             // each attempt is probed before the partition emits anything.
             counters.record_failure();
+            figures.failed();
             Err(DataFusionError::from(SqlError::Execution(format!(
                 "distributed slice {} of {} could not be read on any worker \
                  or on the coordinator: {cause}",
@@ -980,14 +1108,20 @@ async fn probe_slice(
 /// `SqlError::TooManyBytesScanned` rather than truncating. `Unlimited` never
 /// trips, so a caller that does not opt in behaves exactly as before this check
 /// existed.
+///
+/// The same per-batch figure goes to the slice's `decoded_bytes`, and each
+/// batch let through counts toward its `output_rows`.
 fn fold_wire_bytes(
     stream: SliceStream,
     accounting: QueryAccounting,
     max_bytes_scanned: ByteLimit,
+    figures: SliceMetrics,
 ) -> SliceStream {
     Box::pin(stream.map(move |item| {
         let batch = item?;
-        let bytes = batch.get_array_memory_size() as u64;
+        let size = batch.get_array_memory_size();
+        figures.decoded_bytes.add(size);
+        let bytes = size as u64;
         accounting.add_s3_bytes(AccountedOp::Get, bytes);
         let scanned = accounting.snapshot().total_s3_bytes();
         if max_bytes_scanned.is_exceeded_by(scanned) {
@@ -1000,6 +1134,19 @@ fn fold_wire_bytes(
                 max,
             }));
         }
+        figures.output_rows.add(batch.num_rows());
+        Ok(batch)
+    }))
+}
+
+/// Count a coordinator-local read's batches into the slice's figures, with the
+/// measure [`fold_wire_bytes`] uses. Nothing is folded into the accounting:
+/// the local scan accounts its own store spend.
+fn count_local_slice(stream: SliceStream, figures: SliceMetrics) -> SliceStream {
+    Box::pin(stream.map(move |item| {
+        let batch = item?;
+        figures.decoded_bytes.add(batch.get_array_memory_size());
+        figures.output_rows.add(batch.num_rows());
         Ok(batch)
     }))
 }

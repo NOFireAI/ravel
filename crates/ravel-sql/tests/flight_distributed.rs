@@ -116,10 +116,10 @@ use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_sql::distributed::{CoordinatorSliceReader, SliceFallback, SliceFallbackCounters};
 use ravel_sql::{
     DistributedFlightConfig, FlightAuth, FlightClock, FlightListenerRole, FlightSqlConfig,
-    FlightTicket, FlightTicketError, FlightWorkerSliceClient, RavelFlightSqlService,
-    RavelTableProvider, SegmentPin, SliceReject, SqlConfig, SqlExecutor, SqlTicketKeys,
-    StaticWorkerEndpoints, TicketSurface, WorkerSlice, WorkerSliceClient, distributed_samples_plan,
-    internal_schema, plan_distributed_slices,
+    FlightTicket, FlightTicketError, FlightWorkerSliceClient, ParquetPlan, PinnedPlanInputs,
+    RavelFlightSqlService, RavelTableProvider, SegmentPin, SliceReject, SqlConfig, SqlExecutor,
+    SqlTicketKeys, StaticWorkerEndpoints, TicketSurface, WorkerSlice, WorkerSliceClient,
+    distributed_samples_plan, internal_schema, plan_distributed_slices,
 };
 use ravel_types::accounting::{
     CostEstimate, NoopQueryCostRecorder, QueryAccounting, QueryAccountingSnapshot,
@@ -1324,6 +1324,75 @@ async fn distributed_aggregate_equals_local() {
         "deduped sum, not the inflated 124.5"
     );
     assert_eq!(dist_count, 4, "deduped row count, not the inflated 5");
+}
+
+/// The `name=value` metrics of the first line of `plan` naming `node`.
+fn analyzed_metrics(plan: &str, node: &str) -> HashMap<String, String> {
+    let line = plan
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{node}:")))
+        .unwrap_or_else(|| panic!("{node} in:\n{plan}"));
+    let (_, metrics) = line
+        .split_once("metrics=[")
+        .unwrap_or_else(|| panic!("{node} reports metrics: {line}"));
+    let metrics = metrics.rsplit_once(']').map_or(metrics, |(inner, _)| inner);
+    metrics
+        .split(", ")
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+/// `EXPLAIN ANALYZE` of a distributed statement over the two-shard fixture
+/// shows the slices' five rows on the scan and the dedup taking those five
+/// in and putting four out.
+#[tokio::test]
+async fn analyzed_plan_reports_slice_and_dedup_rows() {
+    let (store, snapshot) = two_shard_snapshot().await;
+    let backend: Arc<dyn ObjectStoreBackend> = store;
+    let fetcher = SegmentFetcher::new(Arc::clone(&backend));
+    let catalog =
+        Arc::new(Catalog::new(Arc::clone(&backend), CatalogConfig::default()).expect("catalog"));
+    let executor = SqlExecutor::new(
+        catalog,
+        fetcher.clone(),
+        LogSegmentFetcher::new(Arc::clone(&backend)),
+        ravel_sql::SpanSegmentFetcher::new(Arc::clone(&backend)),
+        SqlConfig::default(),
+        1 << 30,
+    );
+    let client: Arc<dyn WorkerSliceClient> = Arc::new(InProcessWorker::new(fetcher));
+    let endpoints = endpoints_for(&snapshot);
+    assert_eq!(endpoints.len(), 2, "two slices");
+    let analyzed = executor
+        .plan_pinned_distributed(
+            TENANT,
+            snapshot,
+            "SELECT sum(value), count(*) FROM samples",
+            &QueryAccounting::new(),
+            Some((endpoints, client)),
+            PinnedPlanInputs {
+                declared: Vec::new(),
+                parquet: ParquetPlan::Pinned(Vec::new()),
+                budgets: None,
+            },
+        )
+        .await
+        .expect("plan")
+        .execute_analyzed()
+        .await
+        .expect("analyzed run");
+    let plan = &analyzed.plan_with_metrics;
+    assert_eq!(analyzed.rows, 1, "{plan}");
+
+    let scan = analyzed_metrics(plan, "DistributedScanExec");
+    assert_eq!(scan["output_rows"], "5", "{plan}");
+    assert_eq!(scan["attempts"], "2", "one attempt per slice: {plan}");
+    assert_eq!(scan["served_assigned"], "2", "{plan}");
+    let dedup = analyzed_metrics(plan, "RsegDedupExec");
+    assert_eq!(dedup["input_rows"], "5", "{plan}");
+    assert_eq!(dedup["output_rows"], "4", "{plan}");
+    assert!(dedup.contains_key("elapsed_compute"), "{plan}");
 }
 
 // ---------------------------------------------------------------------------

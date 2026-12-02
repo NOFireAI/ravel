@@ -54,7 +54,7 @@ use crate::distributed::{
     DistributedFlightConfig, FlightWorkerSliceClient, SliceTlsDialCounter, WorkerSliceClient,
 };
 use crate::executor::{ParquetPlan, PinnedLanes, PinnedPlanInputs, SqlExecutor};
-use crate::flight::request::{sql_request, status_from_sql};
+use crate::flight::request::{self, sql_request, status_from_sql};
 use crate::flight::slice::{
     FlightListenerRole, SliceReject, SliceRejectCounters, check_slice_claims, verify_slice,
 };
@@ -643,6 +643,9 @@ impl FlightSqlService for RavelFlightSqlService {
         }
 
         let tenant = self.tenant(request.metadata())?;
+        // The client's statement id, read on this client path only: a slice
+        // `DoGet` returned above and never logs figures of its own.
+        let query_id = request::query_id(request.metadata())?;
 
         let decoded = self
             .ticket_keys
@@ -808,6 +811,7 @@ impl FlightSqlService for RavelFlightSqlService {
             span.clone(),
             permit,
             distributed,
+            query_id,
         )
         .instrument(span.clone())
         .await;
