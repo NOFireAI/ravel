@@ -839,6 +839,52 @@ mod tests {
     }
 
     #[test]
+    fn phase_union_counts_overlap_once_and_a_snapshot_counts_open_intervals() {
+        let (clock, t) = timings();
+        // start at 0.
+        let a = t.phase_interval(QueryPhase::Plan); // 1_000
+        clock.advance(9_000);
+        let b = t.phase_interval(QueryPhase::Plan); // 11_000
+        clock.advance(9_000);
+        drop(a); // 21_000: a is 20_000
+        let open = t.snapshot(); // 22_000: b has run 11_000
+        let plan = open.phase(QueryPhase::Plan);
+        assert_eq!(plan.busy_ns, 20_000 + 11_000);
+        assert_eq!(plan.union_ns, 21_000);
+        clock.advance(7_000);
+        drop(b); // 30_000: b is 19_000
+        let c = t.phase_interval(QueryPhase::Plan); // 31_000
+        drop(c); // 32_000
+        {
+            let _compute = t.phase_compute(QueryPhase::Scan); // 33_000
+            clock.advance(5_000);
+        } // 39_000
+        t.add_phase_wait(QueryPhase::Plan, 4_000);
+        let sealed = t.seal();
+        let plan = sealed.phase(QueryPhase::Plan);
+        assert_eq!(plan.busy_ns, 20_000 + 19_000 + 1_000);
+        assert_eq!(plan.union_ns, 29_000 + 1_000);
+        assert_eq!(plan.wait_ns, Some(4_000));
+        assert_eq!(plan.compute_ns, Some(0));
+        assert_eq!(sealed.phase(QueryPhase::Scan).compute_ns, Some(6_000));
+        assert_eq!(sealed.timer_reads, clock.reads());
+    }
+
+    #[test]
+    fn resolve_phase_is_the_resolve_stage_with_no_wait_or_compute() {
+        let (clock, t) = timings();
+        t.enter(QueryStage::Resolve);
+        clock.advance(4_000);
+        t.enter(QueryStage::Fetch);
+        let sealed = t.seal();
+        let resolve = sealed.phase(QueryPhase::Resolve);
+        assert_eq!(resolve.busy_ns, sealed.stage_ns(QueryStage::Resolve));
+        assert_eq!(resolve.union_ns, 5_000);
+        assert_eq!(resolve.wait_ns, None);
+        assert_eq!(resolve.compute_ns, None);
+    }
+
+    #[test]
     fn peak_reserved_is_sampled_at_each_reading() {
         let clock = Arc::new(TestClock::default());
         let budget = Arc::new(MemoryBudget::new(1 << 20));
