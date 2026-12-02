@@ -39,12 +39,15 @@ pub struct SelectorPlan {
     /// ADR-0103 aggregation-pushdown tag: `true` only for the single
     /// `SelectorPlan` produced by a `count_over_time` call whose matrix
     /// argument, after unwrapping parentheses, is a literal matrix selector
-    /// (never a subquery). This is a purely structural, AST-shape-only marker
-    /// set by [`plan_walk`]'s `Expr::Call` arm; it records nothing about the
-    /// concrete reduction window (a `PlanAnchor::Window` selector has no
-    /// concrete timestamp until a query's evaluation window is known at fetch
-    /// time). Every other selector -- a different range function, a subquery
-    /// argument, or a bare selector with no wrapping call -- leaves it `false`.
+    /// (never a subquery), and which has no subquery among its ancestors. This
+    /// is a purely structural, AST-shape-only marker set by [`plan_walk`]'s
+    /// `Expr::Call` arm and cleared by its `Expr::Subquery` arm for every plan
+    /// nested in a subquery; it records nothing about the concrete reduction
+    /// window (a `PlanAnchor::Window` selector has no concrete timestamp until
+    /// a query's evaluation window is known at fetch time). Every other
+    /// selector -- a different range function, a subquery argument, a
+    /// `count_over_time` anywhere under a subquery, or a bare selector with no
+    /// wrapping call -- leaves it `false`.
     pub count_over_time_pushdown_candidate: bool,
 }
 
@@ -158,6 +161,7 @@ fn plan_walk(
             // innermost-wins rule a selector applies to its own @ vs. its
             // ancestors'.
             let anchor_for_children = own_at_ns.or(ancestor_anchor);
+            let before = out.len();
             plan_walk(
                 &sq.expr,
                 total_range_ns,
@@ -166,7 +170,15 @@ fn plan_walk(
                 query_start_ns,
                 query_end_ns,
                 out,
-            )
+            )?;
+            // A `count_over_time` under a subquery is evaluated at every
+            // subquery step with that step's window, not the one window a
+            // pushed count carries (issue #4803), so nothing nested in a
+            // subquery stays a pushdown candidate.
+            for plan in &mut out[before..] {
+                plan.count_over_time_pushdown_candidate = false;
+            }
+            Ok(())
         }
         Expr::Aggregate(a) => {
             plan_walk(
@@ -216,7 +228,9 @@ fn plan_walk(
             // so it reflects this call's own shape, not a nested one. A
             // `count_over_time` over a literal matrix selector (never a
             // subquery) is the only shape a coordinator may later push a
-            // precomputed count down for. `matrix_arg` is reused verbatim from
+            // precomputed count down for; an enclosing `Expr::Subquery` arm
+            // clears the tag again, since a call under a subquery is evaluated
+            // at every subquery step. `matrix_arg` is reused verbatim from
             // `crate::functions` so the Paren-unwrap and the selector-vs-
             // subquery distinction stay identical to the evaluator's own. A
             // zero-arg call (`time()`, `pi()`) never reaches the index because
@@ -493,6 +507,32 @@ mod tests {
         assert!(
             plans.iter().all(|p| !p.count_over_time_pushdown_candidate),
             "a subquery argument is structurally excluded"
+        );
+    }
+
+    #[test]
+    fn count_over_time_under_a_subquery_is_not_a_candidate() {
+        // Issue #4803: under a subquery the call runs once per subquery step,
+        // so no plan nested in one is tagged, however deep the call sits.
+        for query in [
+            "max_over_time(count_over_time(m[5m])[1h:1m])",
+            "max_over_time((count_over_time(m[5m]) * 2)[1h:1m])",
+            "max_over_time(max_over_time(count_over_time(m[5m])[10m:1m])[1h:5m])",
+        ] {
+            let plans = plan_selectors(query, 0, 0).expect("parses");
+            assert_eq!(plans.len(), 1, "{query}: one selector");
+            assert!(
+                !plans[0].count_over_time_pushdown_candidate,
+                "{query}: a count_over_time under a subquery is not a candidate"
+            );
+        }
+
+        // Outside any subquery the same call stays tagged.
+        let plans = plan_selectors("count_over_time(m[5m]) * 2", 0, 0).expect("parses");
+        assert_eq!(plans.len(), 1);
+        assert!(
+            plans[0].count_over_time_pushdown_candidate,
+            "count_over_time outside a subquery is still a candidate"
         );
     }
 }
