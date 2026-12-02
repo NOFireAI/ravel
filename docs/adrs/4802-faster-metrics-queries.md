@@ -186,7 +186,8 @@ mixed:
 - **Stage wall time.** Stages run one after another and tile the request:
   admission wait, resolve (with the split `ResolveTimings` already holds),
   fetch, fold, evaluate, encode, audit. Their sum plus `otherMs` equals
-  `wallMs`.
+  `wallMs`. (Admission is a check, not a wait: see the as-landed amendment
+  below.)
 - **Per-phase sums over concurrent work**, for every phase of
   `QueryPhase::ALL` (resolve, plan, probe, scan, keyIndex, fetch), so a new
   phase cannot be dropped:
@@ -590,7 +591,8 @@ at 15 s), so moving the count to a worker removes almost nothing there.
   against `max_samples`, with the typed errors the local path gives.
   `samples_returned` becomes the figure the local fold charges for the same
   matcher set. Every slice still carries the whole budget, so a slice that
-  alone exceeds it means the query does.
+  alone exceeds it means the query does. (Equal thresholds hold because the
+  pushdown's eligibility was narrowed: see the as-landed amendment below.)
 
 **The three worker costs**, each its own change, each reporting allocated
 bytes, peak resident memory and first-frame time before and after:
@@ -1144,7 +1146,8 @@ search states and the spans paragraph.
 ## Format rule answers
 
 No RSEG, catalog, commit record, identity or key-layout byte changes. No
-`sys/compat` family is touched and nothing is activated.
+`sys/compat` family is touched and nothing is activated. (Summary field 3
+changed meaning in task Q1: see the as-landed amendment below.)
 
 **`proto/ravel/queryfrag.proto`, request field 16 and response frame 7
 (task Q5, flipped by Q6).**
@@ -1251,7 +1254,8 @@ when each spec is written: the draft ADR-0118's dry runs give 40 GB for
 `ravel-promql` and `ravel-query` and 60 GB for `ravel-server`; `ravel-sql`
 and `ravel-bench` were not read. Capacity: Q1 and every task that names
 `ravel-query` or `ravel-server` needs an amd64 executor with at least
-14 GB of memory. Machine tasks need a measurement box.
+14 GB of memory. Machine tasks need a measurement box. (Task Q2 is cut into
+five tasks: see the as-landed amendment below.)
 
 | ID | Title | Crates | Predicted files | Deps | Acceptance test | Risk | Wave |
 |---|---|---|---|---|---|---|---|
@@ -1326,3 +1330,78 @@ Stated above where used; gathered here for the approval decision.
 
 Refs: #4802, #4803, #4804, #4805, #3788, #4615, #3941, #4146, #3818,
 #3794, #591, #65
+
+## Amendment (2026-12-02, #4802): what landed differently from the text above
+
+<!-- amendment-applies: sections="1. The instrument|3. PromQL worker track|Format rule answers|Task decomposition" pointer="as-landed amendment" -->
+
+This section records four facts: the first two read in the code on `main`
+at 4a3a5779b, the last two from the cut of task Q2 recorded on issue #4818. It
+changes no decision and no persistent format.
+
+**`Summary.samples_returned` on a pushed count slice (task Q1, pull request
+#4829, which fixed #4804).** For a slice that answers the `count_over_time`
+pushdown (a partial-aggregate request), field 3 of `Summary` in
+`proto/ravel/queryfrag.proto` now holds the number of deduplicated samples
+the worker merged for the matcher set, staleness markers and samples outside
+the reduction window included: the figure the local fold charges for the
+same segments. Before, it held the count of samples inside the window that
+are not staleness markers. A raw slice's figure is unchanged. No field
+number, name or type changed, and `PROTOCOL_VERSION` stays 5. The
+coordinator reads the field only for the sample cap: it sums it over the
+pushed slices against `max_samples` as each slice lands, then adds the sum
+to the query's own fold total and checks again (ADR-0071, pushed-slice caps
+amendment).
+
+- An older worker sends the in-window figure, which is lower or equal, and
+  refuses on no series or sample cap itself; the protocol version does not
+  tell it apart. While it serves a pushed slice, the sample threshold of the
+  pushed route sits above the local one: a weaker limit, never a wrong
+  answer. Before #4829 the pushed route checked no sample cap at all. The
+  series threshold does not move, since the coordinator counts the partials
+  themselves.
+- An older coordinator read the field in no production code, so the new
+  meaning reaches nothing there. A new worker's refusal on a series or
+  sample cap reaches it as `BudgetExceeded` with the cap's text, which it
+  already rendered as the typed refusal (`parse_worker_cap_refusal` in
+  `crates/ravel-query/src/distrib/mod.rs`, unchanged by #4829).
+
+The repository's proto-record rule is written for an added field; read for
+this changed meaning, the answers returned do not change in either mixed
+pair. What moves is where the pushed route refuses, and only toward the
+release before #4829, which applied no sample cap there. So no version
+changes.
+
+**The count pushdown's eligibility (task Q1, #4829).** The #4804 bullet of
+"3. PromQL worker track" asks that local and pushed execution refuse at the
+same series and sample thresholds. That holds because the pushdown is now
+taken in fewer queries: when the query has another selector, the candidate
+must name its metric by an equality `__name__` matcher, and every other
+selector must name a different metric the same way. A series has one metric
+name, so no other selector then reads a series of the pushed matcher set,
+whose series and samples the pushed totals would otherwise count a second
+time. A query whose only selector is the candidate stays eligible;
+`count_over_time(a[5m]) + on() group_left() count(a{id="s1"})` is not
+pushed. A worker whose own cap is below the query's still refuses first,
+naming its own cap.
+
+**Task Q2 is cut into five tasks (issue #4818).** The Task decomposition
+row holds Q2 as one task with three stacked pull requests. It is cut into
+five tasks, run one after another, one pull request each: stage timing and
+route; per-phase time; the query id and the record on every exit; the
+fragment summary (`Summary` field 7); per-slice entries. Three per-slice
+figures, the time to first frame, the worker's name and the wire union
+time, stay "not reported" until task V1 (#4819), because only the transport
+in `ravel-server` sees them. Run B runs after V1, so the track rules that
+read them (T4 and T5) are not affected. The design of Decision 1 is
+unchanged.
+
+**Admission is a check, not a wait (issue #4818).** Decision 1 lists
+"admission wait" as the first stage. The admission call takes a permit when
+one is free and otherwise refuses the query at once; it never queues
+(`QueryControls::admit` in `crates/ravel-query/src/http/service.rs`,
+`QueryAdmissionController::try_admit` in
+`crates/ravel-query/src/query_admission.rs`). So the admission figure that
+task Q2 adds to the timing block is the duration of that check.
+
+Refs: #4802, #4804, #4818, #4819
