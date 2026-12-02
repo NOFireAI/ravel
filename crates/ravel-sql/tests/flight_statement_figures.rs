@@ -551,10 +551,9 @@ async fn legs(log: &CapturedLog) {
 
     // Leg 4: a malformed id is refused, with no line.
     let before = log.figures_lines().len();
-    let status = do_get(&service, &ticket(&service).await, Some("4802-not-hex"))
-        .await
-        .err()
-        .expect("a malformed id is refused");
+    let Err(status) = do_get(&service, &ticket(&service).await, Some("4802-not-hex")).await else {
+        panic!("a malformed id is refused");
+    };
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(!status.message().contains("4802-not-hex"), "{status:?}");
     assert_eq!(
@@ -589,10 +588,9 @@ async fn legs(log: &CapturedLog) {
     let expired = ticket(&service).await;
     clock.advance(PAST_DEADLINE_NS);
     let leg6 = id(6);
-    do_get(&service, &expired, Some(&leg6))
-        .await
-        .err()
-        .expect("an expired ticket is refused");
+    let Err(_) = do_get(&service, &expired, Some(&leg6)).await else {
+        panic!("an expired ticket is refused");
+    };
     let (line, leg) = one_line(&log.figures_lines(), &leg6);
     assert_eq!(leg["outcome"], "error", "{line}");
     assert!(json(&leg, "operators").is_empty(), "{line}");
