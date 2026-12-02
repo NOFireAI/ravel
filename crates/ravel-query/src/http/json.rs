@@ -233,7 +233,8 @@ impl Serialize for PhasesJson {
 }
 
 /// One phase's sums. `waitMs` and `computeMs` are `null` for resolve, whose
-/// waits and decodes run inside the catalog.
+/// waits and decodes run inside the catalog. `computeMs` is also `null` for
+/// plan and keyIndex.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PhaseTimesJson {

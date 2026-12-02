@@ -867,6 +867,8 @@ mod tests {
         audit: Arc<ClockedAudit>,
         cost: Arc<ClockedCostRecorder>,
         gate: Option<Arc<ravel_cpu_gate::ReadGate>>,
+        /// Each segment's written object size in bytes, in segment order.
+        object_sizes: Vec<u64>,
     }
 
     /// The shape of a [`clocked_fixture_with`] fixture.
@@ -887,6 +889,9 @@ mod tests {
         /// No whole-object open and a 64-byte footer read, so plan, probe and
         /// scan each issue their own GETs.
         ranged: bool,
+        /// Bit-mixed sample values, so every value page stays raw f64 and
+        /// the object stays large.
+        incompressible: bool,
     }
 
     impl FixtureOptions {
@@ -900,6 +905,7 @@ mod tests {
                 gate: false,
                 store_clocked_query: false,
                 ranged: false,
+                incompressible: false,
             }
         }
     }
@@ -923,6 +929,7 @@ mod tests {
         let hour_bucket = u32::try_from(now / NS_PER_HOUR).expect("hour bucket");
         let writer_id = Uuid::from_u128(0x4818);
         let backend: Arc<dyn ObjectStoreBackend> = inner.clone();
+        let mut object_sizes = Vec::with_capacity(segments);
         for seg in 0..segments {
             let series = (0..opts.series)
                 .map(|ser| {
@@ -949,7 +956,17 @@ mod tests {
                         .map(|j| Sample {
                             ts_ns: now - 4 * NS_PER_MIN
                                 + i64::try_from(j).expect("index") * 100_000_000,
-                            value: j as f64,
+                            value: if opts.incompressible {
+                                f64::from_bits(
+                                    (ser as u64)
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                        .wrapping_add(
+                                            (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F),
+                                        ),
+                                )
+                            } else {
+                                j as f64
+                            },
                         })
                         .collect();
                     SeriesInput {
@@ -992,6 +1009,7 @@ mod tests {
                 ingest_hour_bucket: hour_bucket,
             })
             .expect("valid commit record");
+            object_sizes.push(written.bytes.len() as u64);
             let data_key = keys::reconstruct_data_key(&rec).expect("data key");
             publish::put_data_object(backend.as_ref(), &data_key, written.bytes)
                 .await
@@ -1070,6 +1088,7 @@ mod tests {
             audit,
             cost,
             gate,
+            object_sizes,
         }
     }
 
@@ -1322,11 +1341,12 @@ mod tests {
         assert_eq!(union, 14 * MS, "plan unionMs in {timings}");
         assert!(union < busy, "{timings}");
         assert_eq!(wait, Some(7 * MS), "plan waitMs in {timings}");
-        assert_eq!(compute, Some(0), "plan computeMs in {timings}");
+        assert_eq!(compute, None, "plan computeMs in {timings}");
         for phase in ["probe", "scan", "keyIndex", "fetch"] {
+            let compute = (phase != "keyIndex").then_some(0);
             assert_eq!(
                 phase_ns(&timings, phase),
-                (0, 0, Some(0), Some(0)),
+                (0, 0, Some(0), compute),
                 "{phase} in {timings}"
             );
         }
@@ -1366,7 +1386,7 @@ mod tests {
                 STORE_GET_NS + 3 * READ_NS,
                 STORE_GET_NS + 3 * READ_NS,
                 Some(READ_NS),
-                Some(0),
+                None,
             ),
             "plan in {timings}"
         );
@@ -1378,7 +1398,7 @@ mod tests {
         );
         assert_eq!(
             phase_ns(&timings, "keyIndex"),
-            (READ_NS, READ_NS, Some(0), Some(0)),
+            (READ_NS, READ_NS, Some(0), None),
             "keyIndex in {timings}"
         );
     }
@@ -1441,6 +1461,130 @@ mod tests {
         }
         for phase in [QueryPhase::KeyIndex, QueryPhase::Fetch] {
             assert_eq!(sealed.phase(phase).gets, 0, "{}", phase.name());
+        }
+    }
+
+    /// Issue #4818 (ADR-4802 decision 1): the probe phase's sums are exact on
+    /// the sparse catalog probe. One segment of 4,096 series (the sparse
+    /// threshold) with raw f64 pages is above the sparse probe's size floor,
+    /// so a value equality takes the dictionary two-step: a present value
+    /// runs the dictionary check and the catalog decode, an absent one only
+    /// the check, which drops the object.
+    ///
+    /// On the 1-microsecond-per-reading test clock, with `g` probe GETs and
+    /// `j` catalog decode jobs, the probe interval holds two readings per GET
+    /// (its limiter wait, 1 microsecond uncontended) and, with a read gate,
+    /// four per job (compute 1 microsecond, wait 3 - 1); without one each
+    /// decode runs inline as two readings and no wait. Busy time that is
+    /// neither wait nor compute is the GETs' store time plus reading steps.
+    #[tokio::test]
+    async fn probe_sums_on_the_sparse_catalog_probe_are_exact() {
+        use crate::fetcher::SPARSE_PROBE_MIN_OBJECT_SIZE;
+        use crate::phase_accounting::QueryPhase;
+        use crate::read_gate_test_support::site_counts;
+        use ravel_cpu_gate::ReadSite;
+        use ravel_types::accounting::AccountedOp;
+
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let options = |gate: bool| FixtureOptions {
+            series: usize::try_from(ravel_segment::V5_SPARSE_THRESHOLD).expect("threshold"),
+            fanout: 1,
+            ranged: true,
+            incompressible: true,
+            gate,
+            ..FixtureOptions::new(1, 32)
+        };
+        // (query, series returned, catalog decode jobs on the gated leg)
+        let cases = [
+            (r#"bench_gauge{ser="absent"}"#, 0usize, 1u64),
+            (r#"bench_gauge{ser="2000"}"#, 1, 2),
+        ];
+        for (query, want_series, want_jobs) in cases {
+            for gated in [true, false] {
+                let case = format!("{query}, gated {gated}");
+                let fixture = clocked_fixture_with(options(gated), now).await;
+                let object_size = fixture.object_sizes[0];
+                assert!(
+                    object_size > SPARSE_PROBE_MIN_OBJECT_SIZE,
+                    "{case}: object of {object_size} bytes"
+                );
+                let trace = crate::QueryTrace::start(&fixture.engine);
+                let (value, stats) = fixture
+                    .engine
+                    .with_timings(&trace.timings)
+                    .instant_with_stats(
+                        fixture.tenant_hash,
+                        query,
+                        (now - 2 * NS_PER_MIN) / 1_000_000,
+                        &[],
+                        now,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .await
+                    .expect("query");
+                let sealed = trace.timings.seal();
+                let ravel_promql::Value::Vector(vector) = value else {
+                    panic!("{case}: an instant vector");
+                };
+                assert_eq!(vector.len(), want_series, "{case}");
+
+                if let Some(gate) = &fixture.gate {
+                    assert_eq!(
+                        site_counts(gate, ReadSite::SegmentSection),
+                        (0, 0),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        site_counts(gate, ReadSite::SegmentSparseCatalog),
+                        (want_jobs, 0),
+                        "{case}"
+                    );
+                }
+                let j = want_jobs;
+                let probe = sealed.phase(QueryPhase::Probe);
+                let g = probe.gets;
+                assert_eq!(
+                    g,
+                    stats
+                        .phase_accounting
+                        .phase(QueryPhase::Probe)
+                        .s3_requests(AccountedOp::Get),
+                    "{case}: probe GETs"
+                );
+                assert!(g >= 1, "{case}: probe GETs");
+                println!(
+                    "{case}: object {object_size} bytes, g {g}, j {j}, probe {probe:?}, \
+                     busy - wait - compute {}",
+                    probe
+                        .busy_ns
+                        .saturating_sub(probe.wait_ns.unwrap_or(0))
+                        .saturating_sub(probe.compute_ns.unwrap_or(0))
+                );
+                let (busy, wait) = if gated {
+                    (
+                        READ_NS * (1 + 4 * j + 2 * g) + g * STORE_GET_NS,
+                        READ_NS * (2 * j + g),
+                    )
+                } else {
+                    (
+                        READ_NS * (1 + 2 * j + 2 * g) + g * STORE_GET_NS,
+                        READ_NS * g,
+                    )
+                };
+                assert_eq!(probe.busy_ns, busy, "{case}: busy in {probe:?}");
+                assert_eq!(probe.union_ns, busy, "{case}: union in {probe:?}");
+                assert_eq!(probe.wait_ns, Some(wait), "{case}: wait in {probe:?}");
+                assert_eq!(
+                    probe.compute_ns,
+                    Some(READ_NS * j),
+                    "{case}: compute in {probe:?}"
+                );
+                assert_eq!(
+                    probe.busy_ns - wait - READ_NS * j,
+                    g * STORE_GET_NS + READ_NS * (1 + j + g),
+                    "{case}: neither wait nor compute in {probe:?}"
+                );
+            }
         }
     }
 
@@ -1511,8 +1655,9 @@ mod tests {
 
     /// Issue #4818: `timings.phases` has one member per `QueryPhase`, keyed by
     /// its name in `QueryPhase::ALL` order, read on the raw response text (a
-    /// parsed `serde_json::Value` sorts its keys here), and resolve's `waitMs`
-    /// and `computeMs` are `null`.
+    /// parsed `serde_json::Value` sorts its keys here). `waitMs` is `null` for
+    /// resolve and a number for every other phase; `computeMs` is `null` for
+    /// resolve, plan and keyIndex and a number for probe, scan and fetch.
     #[tokio::test]
     async fn phases_object_has_every_query_phase() {
         use crate::phase_accounting::QueryPhase;
@@ -1549,9 +1694,13 @@ mod tests {
         let json: JsonValue = serde_json::from_str(&body).expect("parse json");
         let phases = &json["data"]["stats"]["timings"]["phases"];
         assert!(phases["resolve"]["waitMs"].is_null(), "{phases}");
-        assert!(phases["resolve"]["computeMs"].is_null(), "{phases}");
         for phase in &want[1..] {
             assert!(phases[phase]["waitMs"].is_f64(), "{phase}: {phases}");
+        }
+        for phase in ["resolve", "plan", "keyIndex"] {
+            assert!(phases[phase]["computeMs"].is_null(), "{phase}: {phases}");
+        }
+        for phase in ["probe", "scan", "fetch"] {
             assert!(phases[phase]["computeMs"].is_f64(), "{phase}: {phases}");
         }
         assert_eq!(
