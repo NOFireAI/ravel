@@ -3076,14 +3076,18 @@ FLIGHT_SKIP = "needs the Flight SQL step of task B1"
 STATEMENT_FIELDS = {"id", "kind", "target", "query", "end_offset_ms", "range_ms", "step_ms",
                     "client_timeout_s", "scrape_metrics"}
 LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector", "recreate",
-               "time_base", "probe_check", "statements"}
+               "time_base", "probe_check", "statements", "passes", "image_b", "droppable"}
+FILE_FIELDS = {"description", "bucket", "probes", "lists", "time_limit_s", "retry_timeout_s"}
+EXPAND_COMMON = {"client_timeout_s", "scrape_metrics", "expected_count"}
 EXPANSIONS = {
-    "readback-windows": {"keys", "first", "targets", "alternate", "id_prefix", "client_timeout_s", "scrape_metrics"},
-    "readback-series-listing": {"id", "client_timeout_s", "scrape_metrics"},
-    "readback-multistep": {"id_prefix", "client_timeout_s", "scrape_metrics"},
-    "readback-utc-days": {"id_prefix", "client_timeout_s", "scrape_metrics"},
-    "readback-30d": {"id_prefix", "aligned", "client_timeout_s", "scrape_metrics"},
+    "readback-windows": {"keys", "first", "targets", "alternate", "id_prefix"} | EXPAND_COMMON,
+    "readback-series-listing": {"id"} | EXPAND_COMMON,
+    "readback-multistep": {"id_prefix"} | EXPAND_COMMON,
+    "readback-utc-days": {"id_prefix"} | EXPAND_COMMON,
+    "readback-30d": {"id_prefix", "aligned"} | EXPAND_COMMON,
 }
+MAX_PASSES = 5
+NOT_RUN = "not run, time limit"
 FRAGMENT_DIR = "/etc/ravel/fragment"
 QUERY_RUST_LOG = "info,ravel_query=debug,ravel_catalog=debug"
 COLLECTOR_ENDPOINT = "http://otel-collector:4317"
@@ -3237,10 +3241,27 @@ def expand(e, ctx, where):
     extra = set(e) - allowed - {"expand"}
     if extra:
         usage(f"{where}: expand {kind} takes no {sorted(extra)}")
+    want = e.get("expected_count")
+    if want is not None and (not is_int(want) or want < 1):
+        usage(f"{where}: expected_count is a positive integer")
+    scrape = e.get("scrape_metrics", False)
+    if scrape not in (True, False, "first"):
+        usage(f"{where}: an expand's scrape_metrics is true, false or \"first\"")
+    out = expand_kind(e, kind, ctx, where)
+    if want is not None and len(out) != want:
+        refused(f"{where}: expand {kind} gives {len(out)} statements against this source, not its expected_count {want}")
+    if scrape == "first" and out:
+        out[0]["scrape_metrics"] = True
+    return out
+
+
+def expand_kind(e, kind, ctx, where):
     probes, names = ctx["probes"]()
     src, base = ctx["source"], ctx["base"]
     keys = list(probes)
-    common = {k: e[k] for k in ("client_timeout_s", "scrape_metrics") if k in e}
+    common = {"client_timeout_s": e["client_timeout_s"]} if "client_timeout_s" in e else {}
+    if e.get("scrape_metrics") is True:
+        common["scrape_metrics"] = True
     out = []
     if kind == "readback-windows":
         keys = e.get("keys", keys)
@@ -3405,7 +3426,17 @@ def plan(args):
                     doc["probes"][k] = {"selector": p["selector"], "sums_into": p["sums_into"]}
             return cache["p"]
 
-        doc["files"].append({"path": path, "sha256": hashlib.sha256(raw).hexdigest(), "description": top.get("description")})
+        extra = set(top) - FILE_FIELDS
+        if extra:
+            usage(f"--statements {path}: unknown top-level fields {sorted(extra)}")
+        limits = {}
+        for f in ("time_limit_s", "retry_timeout_s"):
+            limits[f] = top.get(f)
+            if limits[f] is not None and (not is_int(limits[f]) or limits[f] < 1):
+                usage(f"--statements {path}: {f} is a positive integer of seconds")
+        doc["files"].append({"path": path, "sha256": hashlib.sha256(raw).hexdigest(), "description": top.get("description"),
+                             **limits})
+        file_lists = []
         for n, lst in enumerate(top["lists"]):
             where = f"--statements {path} list {n}"
             if not isinstance(lst, dict):
@@ -3416,9 +3447,6 @@ def plan(args):
             label = lst.get("label")
             if not isinstance(label, str) or not ID_RE.match(label):
                 usage(f"{where}: label {label!r} is not [a-z0-9][a-z0-9_-]*")
-            if label in labels:
-                usage(f"{where}: label {label} is used twice")
-            labels.add(label)
             where = f"--statements {path} list {label}"
             shape = lst.get("shape")
             if shape not in SHAPES:
@@ -3427,21 +3455,27 @@ def plan(args):
             if deadline is not None and (not is_int(deadline) or deadline < 1):
                 usage(f"{where}: server_deadline_s is null or a positive integer of seconds")
             flags = {}
-            for f, default in (("collector", False), ("recreate", True), ("probe_check", False)):
+            for f, default in (("collector", False), ("recreate", True), ("probe_check", False), ("droppable", False)):
                 flags[f] = lst.get(f, default)
                 if not isinstance(flags[f], bool):
                     usage(f"{where}: {f} is true or false")
             if flags["collector"] and collector_flag != "1":
                 refused(f"{where} asks for the collector; pass --collector")
+            if flags["droppable"] and limits["time_limit_s"] is None:
+                usage(f"{where}: droppable needs the file's time_limit_s")
+            passes = lst.get("passes", 1)
+            if not is_int(passes) or not 1 <= passes <= MAX_PASSES:
+                usage(f"{where}: passes is an integer from 1 to {MAX_PASSES}")
+            image_b = lst.get("image_b")
+            if image_b is not None and shape != "pair":
+                usage(f"{where}: image_b belongs to the pair shape")
+            if shape == "pair":
+                image_b = "b" if image_b is None else image_b
+                if image_b not in ("same", "b"):
+                    usage(f"{where}: image_b is same (server b on --ravel-image) or b (on RAVEL_IMAGE_B)")
             time_base = lst.get("time_base", "anchor")
             if time_base not in ("anchor", "newest"):
                 usage(f"{where}: time_base is anchor or newest")
-            if not flags["recreate"]:
-                same = prev is not None and all(prev[k] == v for k, v in
-                                                (("shape", shape), ("server_deadline_s", deadline), ("collector", flags["collector"])))
-                if not same:
-                    usage(f"{where}: recreate false keeps the previous list's processes, so it needs the same shape, "
-                          "server_deadline_s and collector as the list before it")
             base = src.anchor_ms if time_base == "anchor" else src.newest_ms
             ctx = {"probes": probes, "source": src, "base": base}
             raw_statements = lst.get("statements")
@@ -3465,12 +3499,68 @@ def plan(args):
                     usage(f"{where}: probe_check needs readback-windows statements")
                 rb = src.readback()
                 doc["source"]["readback_expected"] = {k: rb.get(k) for k in ("sample_count", "histogram_sample_count")}
-            entry = {"label": label, "file": path, "description": lst.get("description"), "shape": shape,
-                     "services": SHAPES[shape], "server_deadline_s": deadline, "time_base": time_base,
-                     "base_ms": base, **flags, "statements": statements}
-            doc["lists"].append(entry)
-            prev = entry
+            # Pass 2 onwards keeps pass 1's processes; only pass 1 is probe-checked.
+            for p in range(1, passes + 1):
+                entry = {"label": label if passes == 1 else f"{label}-p{p}", "group": label,
+                         "pass": p if passes > 1 else None, "file": path, "description": lst.get("description"),
+                         "shape": shape, "services": SHAPES[shape], "server_deadline_s": deadline,
+                         "time_base": time_base, "base_ms": base, "image_b": image_b,
+                         **dict(flags, recreate=flags["recreate"] if p == 1 else False,
+                                probe_check=flags["probe_check"] and p == 1),
+                         "time_limit_s": limits["time_limit_s"] if flags["droppable"] else None,
+                         "retry_of": None, "statements": [dict(st) for st in statements]}
+                add_list(doc, labels, entry, prev, where)
+                file_lists.append(entry)
+                prev = entry
+        retry = limits["retry_timeout_s"]
+        if retry is not None:
+            for entry in retry_lists(file_lists, retry):
+                add_list(doc, labels, entry, prev, f"--statements {path} retry list {entry['label']}")
+                prev = entry
     dump(out_path, doc)
+
+
+def add_list(doc, labels, entry, prev, where):
+    if entry["label"] in labels:
+        usage(f"{where}: label {entry['label']} is used twice")
+    labels.add(entry["label"])
+    if not entry["recreate"]:
+        same = prev is not None and prev["retry_of"] is None and (entry["droppable"] or not prev["droppable"]) and \
+            all(prev[k] == entry[k] for k in ("shape", "server_deadline_s", "collector", "image_b"))
+        if not same:
+            usage(f"{where}: recreate false keeps the previous list's processes, so it needs the same shape, "
+                  "server_deadline_s, collector and image_b as the list before it, and that list may be neither "
+                  "a retry pass nor droppable unless this one is too")
+    doc["lists"].append(entry)
+
+
+def retry_lists(file_lists, retry):
+    # Decision 2, rule 2: a statement that times out at 120 s gets one pass at
+    # RETRY s, after the file's lists. A statement the file already sends at
+    # RETRY s on the same shape (leg C's diagnostic-deadline) has that pass.
+    long = [e for e in file_lists if (e["server_deadline_s"] or 0) >= retry]
+    out, seen = [], set()
+    for first in file_lists:
+        group = first["group"]
+        if group in seen or (first["server_deadline_s"] or 0) >= retry:
+            seen.add(group)
+            continue
+        seen.add(group)
+        candidates, covered = [], {}
+        for st in first["statements"]:
+            by = next((e["label"] for e in long if e["shape"] == first["shape"] for s in e["statements"]
+                       if s["client_timeout_s"] >= retry and all(s[k] == st[k] for k in ("target", "kind", "request"))),
+                      None)
+            if by is not None:
+                covered[st["id"]] = by
+            else:
+                candidates.append(dict(st, client_timeout_s=retry, scrape_metrics=False))
+        out.append({**first, "label": f"{group}-{retry}s", "pass": None,
+                    "description": f"One {retry} s pass of each statement of {group} that timed out at 120 s",
+                    "server_deadline_s": retry, "recreate": True, "probe_check": False,
+                    "retry_of": [e["label"] for e in file_lists if e["group"] == group],
+                    "retry_covered": covered, "candidates": candidates, "statements": candidates})
+    return out
 
 
 def find_list(doc, label):
@@ -3606,7 +3696,7 @@ def overlay(args):
             # Only the server whose spans are exported logs at debug.
             svc["environment"]["RUST_LOG"] = QUERY_RUST_LOG
         if name != "ravel-server":
-            on_b = lst.get("image_b", "b") == "b"
+            on_b = lst["image_b"] != "same"
             svc.update({"image": (image_b if on_b else image_a) if name == "ravel-server-b" else "${RAVEL_IMAGE}",
                         "entrypoint": "/usr/local/bin/ravel-server",
                         "ulimits": {"nofile": {"soft": soft, "hard": hard}},
@@ -3842,7 +3932,34 @@ def lists(args):
         print("\t".join([lst["label"], lst["shape"], str(lst["server_deadline_s"] or "-"),
                          "1" if lst["collector"] else "0", "1" if lst["recreate"] else "0",
                          "1" if lst["probe_check"] else "0", str(len(lst["statements"])),
+                         str(lst["time_limit_s"] or "-"), "1" if lst["retry_of"] else "0",
                          " ".join(lst["services"])]))
+
+
+def retry_select(args):
+    # Keeps the candidates of a retry list that timed out in any list it
+    # retries, in list order, and rewrites the plan with them.
+    plan_path, label, out_dir = args
+    doc = load(plan_path)
+    lst = find_list(doc, label)
+    timed_out = set()
+    for of in lst["retry_of"]:
+        for r in read_records(os.path.join(out_dir, f"{of}.results.jsonl")):
+            if r.get("class") == "timeout":
+                timed_out.add(r["id"])
+    lst["statements"] = [st for st in lst["candidates"] if st["id"] in timed_out]
+    dump(plan_path, doc)
+    print(json.dumps({"of": lst["retry_of"], "timed_out": sorted(timed_out),
+                      "selected": [st["id"] for st in lst["statements"]], "covered": lst["retry_covered"]}))
+
+
+def not_run(args):
+    plan_path, label, results = args
+    with open(results, "w") as f:
+        for st in find_list(load(plan_path), label)["statements"]:
+            f.write(json.dumps({"id": st["id"], "kind": st["kind"], "target": st["target"], "class": "not-run",
+                                "reason": NOT_RUN, "send_ns": None, "recv_ns": None, "http_status": None,
+                                "body": None}, sort_keys=True) + "\n")
 
 
 def requests(args):
@@ -3875,7 +3992,8 @@ def void(args):
 
 OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "results-check": results_check,
        "probe-check": probe_check, "listing": listing, "compare": compare, "inspect": inspect,
-       "head-compare": head_compare, "overlay": overlay, "void": void}
+       "head-compare": head_compare, "overlay": overlay, "void": void, "retry-select": retry_select,
+       "not-run": not_run}
 
 op, args = sys.argv[1], sys.argv[2:]
 if op not in OPS:
@@ -4650,6 +4768,9 @@ RK_LIST_SINCE=""
 RK_BEFORE_DONE=0
 RK_AFTER_RAN=0
 RK_FINAL_CODE=0
+# When readonly-before started, in epoch seconds: a droppable list's time
+# limit counts from here.
+RK_BEFORE_AT=0
 # Set while a resumed run checks what it inherited: the
 # ravel_only.resume.verify check a failed step stamps as failed_check.
 RESUME_VERIFY_CHECK=""
@@ -7057,6 +7178,7 @@ rk_stamp_listing() {
 # and both start-up records, which a query server would otherwise create.
 rk_readonly_before() {
   local step=readonly-before key missing
+  RK_BEFORE_AT="$(date -u +%s)"
   rk_list_bucket readonly-before || fail_step "$step" "$RK_LINE"
   rk_stamp_listing before
   if ! python3 -I -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1])["t_keys"] > 0 else 1)' "$RK_LINE"; then
@@ -7400,8 +7522,39 @@ rk_list() {
   say "list ${label}: ${count} statements, $(py get "$STAMPS" "readback_kept.lists.${label}.results.classes")"
 }
 
+# rk_retry_select LABEL: a retry list narrowed to the statements that timed
+# out in the lists it retries, their count in RK_COUNT. Returns 1, the list
+# stamped as not needed, when none did.
+rk_retry_select() {
+  local label="$1" line code=0
+  line="$(rkpy retry-select "$rk_plan" "$label" "$out_dir")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "retry-${label}" "the retry list could not be selected (exit ${code}): ${line}"
+  stamp_set "readback_kept.lists.${label}.retry" "$line"
+  RK_COUNT="$(python3 -I -c 'import json, sys; print(len(json.loads(sys.argv[1])["selected"]))' "$line")" ||
+    fail_step "retry-${label}" "the retry selection did not parse: ${line}"
+  stamp_set "readback_kept.lists.${label}.statements" "$RK_COUNT"
+  [ "$RK_COUNT" -eq 0 ] || return 0
+  stamp_set "readback_kept.lists.${label}.results" \
+    '{"statements": 0, "record_count": 0, "classes": {}, "records": {}, "not_needed": "no statement of the lists it retries timed out"}'
+  say "list ${label}: no statement of the lists it retries timed out; not run"
+  return 1
+}
+
+# rk_not_run LABEL LIMIT: a droppable list once LIMIT seconds since
+# readonly-before have passed. One not-run record per statement, and no
+# process is started, stopped or sent anything.
+rk_not_run() {
+  local label="$1" results="${out_dir}/$1.results.jsonl" line code=0
+  rkpy not-run "$rk_plan" "$label" "$results" || fail_step "results-${label}" "the not-run records could not be written"
+  line="$(rkpy results-check "$rk_plan" "$label" "$results")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "results-${label}" "$line"
+  stamp_set "readback_kept.lists.${label}.results" "$line"
+  stamp_str "readback_kept.lists.${label}.recreated" "no: not run, time limit (${2} s since readonly-before started had passed)"
+  say "list ${label}: not run, time limit: ${2} s since readonly-before started had passed"
+}
+
 run_readback_kept() {
-  local lists label shape deadline list_collector recreate probe_check count services code=0 resolved
+  local lists label shape deadline list_collector recreate probe_check count time_limit retry services code=0 resolved
   RK_BASE_FILES=("${compose_files[@]}")
   RK_COLLECTOR_UP=0
   image_step
@@ -7415,7 +7568,15 @@ run_readback_kept() {
     fail_step setup "cannot write the Authorization header file"
   rk_readonly_before
   lists="$(rkpy lists "$rk_plan")" || fail_step setup "the plan's lists could not be read"
-  while IFS=$'\t' read -r -u 3 label shape deadline list_collector recreate probe_check count services; do
+  while IFS=$'\t' read -r -u 3 label shape deadline list_collector recreate probe_check count time_limit retry services; do
+    if [ "$retry" -eq 1 ]; then
+      rk_retry_select "$label" || continue
+      count="$RK_COUNT"
+    fi
+    if [ "$time_limit" != "-" ] && [ "$(($(date -u +%s) - RK_BEFORE_AT))" -gt "$time_limit" ]; then
+      rk_not_run "$label" "$time_limit"
+      continue
+    fi
     rk_list "$label" "$shape" "$deadline" "$list_collector" "$recreate" "$probe_check" "$count" "$services"
   done 3<<<"$lists"
   code=0

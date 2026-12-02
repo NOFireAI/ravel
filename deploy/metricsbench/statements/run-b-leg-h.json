@@ -1,56 +1,72 @@
 {
-  "description": "Run B of #4802, leg H: the history read-back's windows fresh and primed, one multi-step range query per probe, and the one-day aligned, 30-day unaligned and 30-day aligned statements the draft ADR-0118 table names (#4791).",
+  "description": "Run B of #4802, leg H, in ADR-4802 Decision 2's order: the series listing that primes the processes, then the statements with pre-registered rows (the 90 one-day windows primed, five passes, and the three unaligned 30-day windows), then the droppable ones (the 90 windows fresh-process, the 90 aligned one-day windows, the three aligned 30-day windows and the three multi-step range queries). A droppable list that starts after time_limit_s is recorded not run, time limit. Every statement that times out at 120 s gets one 600 s pass after the lists. Run B runs on --ravel-image.",
   "bucket": "mbr-3941d-7a92b7-ravel",
   "probes": "history-probes.json",
+  "time_limit_s": 21600,
+  "retry_timeout_s": 600,
   "lists": [
     {
-      "label": "windows-fresh",
-      "description": "Every recorded window of every probe on freshly recreated processes, checked against the source read-back's counts.",
+      "label": "prime",
+      "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on fresh processes, priming them as the baseline ran.",
       "shape": "single",
-      "probe_check": true,
       "statements": [
-        {"expand": "readback-windows"}
+        {"expand": "readback-series-listing", "id": "series"}
       ]
     },
     {
       "label": "windows-primed",
-      "description": "Every recorded window again on the same processes.",
+      "description": "The 90 unaligned one-day windows on the primed processes, five passes (T1, and the wall and probe-bytes rows); the first pass is checked against the source read-back's counts.",
       "shape": "single",
       "recreate": false,
+      "passes": 5,
+      "probe_check": true,
       "statements": [
-        {"expand": "readback-windows"}
-      ]
-    },
-    {
-      "label": "multistep",
-      "description": "Per probe, count_over_time over one day as one range query of 30 daily steps on the newest 30 window ends.",
-      "shape": "single",
-      "statements": [
-        {"expand": "readback-multistep"}
-      ]
-    },
-    {
-      "label": "utc-days",
-      "description": "Per probe, one-day windows ending at each UTC midnight inside the replayed span.",
-      "shape": "single",
-      "statements": [
-        {"expand": "readback-utc-days"}
+        {"expand": "readback-windows", "expected_count": 90}
       ]
     },
     {
       "label": "30d-unaligned",
-      "description": "Per probe, count_over_time over 30 days ending at the newest window end.",
+      "description": "Per probe, count_over_time over 30 days ending at the newest window end (the three 30-day rows), on the same processes.",
       "shape": "single",
+      "recreate": false,
       "statements": [
-        {"expand": "readback-30d", "aligned": false, "id_prefix": "30d-unaligned"}
+        {"expand": "readback-30d", "aligned": false, "id_prefix": "30d-unaligned", "expected_count": 3}
+      ]
+    },
+    {
+      "label": "windows-fresh",
+      "description": "Droppable: the 90 windows on freshly recreated processes.",
+      "shape": "single",
+      "droppable": true,
+      "statements": [
+        {"expand": "readback-windows", "expected_count": 90}
+      ]
+    },
+    {
+      "label": "utc-days",
+      "description": "Droppable: per probe, the aligned one-day windows, one ending at each UTC midnight inside the replayed span.",
+      "shape": "single",
+      "droppable": true,
+      "statements": [
+        {"expand": "readback-utc-days", "expected_count": 90}
       ]
     },
     {
       "label": "30d-aligned",
-      "description": "Per probe, count_over_time over 30 days ending at the last UTC midnight at or before the newest window end.",
+      "description": "Droppable: per probe, count_over_time over 30 days ending at the last UTC midnight at or before the newest window end.",
       "shape": "single",
+      "droppable": true,
       "statements": [
-        {"expand": "readback-30d", "aligned": true, "id_prefix": "30d-aligned"}
+        {"expand": "readback-30d", "aligned": true, "id_prefix": "30d-aligned", "expected_count": 3}
+      ]
+    },
+    {
+      "label": "multistep",
+      "description": "Droppable: per probe, count_over_time over one day as one range query of 30 daily steps on the newest 30 window ends.",
+      "shape": "single",
+      "droppable": true,
+      "statements": [
+        {"expand": "readback-multistep", "expected_count": 3}
       ]
     }
   ]
