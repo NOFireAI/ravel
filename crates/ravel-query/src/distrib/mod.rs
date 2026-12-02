@@ -75,7 +75,7 @@ pub type FetchedTriple = (
 /// The worker partials a fetch collected for an aggregation pushdown request
 /// (ADR-0103), and the sum of those slices' `samples_returned`: the merged
 /// sample count the local fold would have charged for the same matcher set.
-/// Both are zero-sized for a fetch that carried no pushdown request. The
+/// Both are empty for a fetch that carried no pushdown request. The
 /// engine adds `partials.len()` and `samples` to its own fold totals before it
 /// checks `max_series` and `max_samples`.
 #[derive(Debug, Default)]
