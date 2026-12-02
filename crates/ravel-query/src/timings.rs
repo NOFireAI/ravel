@@ -3,9 +3,9 @@
 //!
 //! A request runs its stages one after another. [`QueryTimings::enter`] closes
 //! the open stage and opens the next with one clock reading shared by both, so
-//! the stages tile the time between the first and the last transition with no
-//! gap and no overlap. Time outside every stage is `other`, and
-//! `other + sum(stages) == wall` exactly, in integer nanoseconds.
+//! consecutive stages share their boundary and never overlap. Time while no
+//! stage is open (before the first, after [`QueryTimings::leave`]) is `other`,
+//! and `other + sum(stages) == wall` exactly, in integer nanoseconds.
 //!
 //! The handle is request-scoped and shared, not part of [`crate::QueryStats`]:
 //! the engine runs a query under a timeout that drops the inner future, and
@@ -13,8 +13,9 @@
 //! dropped future needs a handle it already holds.
 //!
 //! Timers sit at stage granularity: a request reads the clock once at its
-//! start, once per transition and once at its seal, never per sample, series,
-//! page row or segment. `timerReads` counts them.
+//! start, once per transition, once per unsealed [`QueryTimings::snapshot`]
+//! and once at its seal, never per sample, series, page row or segment.
+//! `timerReads` counts them.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

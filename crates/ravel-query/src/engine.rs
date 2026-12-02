@@ -642,8 +642,7 @@ impl QueryEngine {
     }
 
     /// Replaces the monotonic clock request timings read (ADR-4802 decision
-    /// 1). Tests inject their own; every other caller keeps the default
-    /// [`ravel_cpu_gate::InstantClock`].
+    /// 1). [`QueryEngine::new`] installs [`ravel_cpu_gate::InstantClock`].
     #[must_use]
     pub fn with_monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.clock = clock;
