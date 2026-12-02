@@ -2132,3 +2132,11 @@ row of `docs/consistency-model.md` and in `docs/deletion-and-gc.md`.
 changes).** Decision point 6 asks for one gauge and the no-route counter.
 Four series landed in #4810, each by `mode` and `signal`, none with an
 alert:
+
+- `ravel_maintain_erasure_requests_waiting_for_newer_head`, the gauge of
+  decision point 6: the requests of the held log line;
+- `ravel_maintain_erasure_requests_blocked_by_head`, a gauge of the requests
+  the HEAD check held in a bucket the pass judged;
+- `ravel_maintain_erasure_first_sights`, a gauge of the size of the
+  first-sight state;
+- `ravel_maintain_erasure_requests_without_refold_route_total`.
