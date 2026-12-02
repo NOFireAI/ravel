@@ -5222,13 +5222,14 @@ mod fold_race {
 
     /// The first-sight gauge follows the state, on [`six_buckets`]: 6 after
     /// pass 1; 6 after pass 2, which defers on a failed shard 1 listing; 4
-    /// after a complete pass once `(1, H)` and `(1, H + 2)` are deleted; after
-    /// a fold the next pass writes the `.done`, and the pass after it, with
-    /// nothing pending, reads 0. Each figure equals the memo's state.
+    /// after a complete pass once `(1, H)` and `(1, H + 2)` are deleted; 4
+    /// after pass 4, whose pending-request listing fails once; after a fold
+    /// the next pass writes the `.done`, and the pass after it, with nothing
+    /// pending, reads 0. Each figure equals the memo's state.
     ///
     /// Rules out counting only what a pass gathered (3 after pass 2), a
     /// gauge not cleared per cycle (12 after pass 2), and a gauge recorded
-    /// only while requests are pending (not 0 at the end).
+    /// only while requests are listed pending (0 after pass 4).
     #[tokio::test]
     async fn erasure_first_sights_gauge_follows_the_state() {
         let (rig, done) = six_buckets().await;
@@ -5256,6 +5257,20 @@ mod fold_race {
         let outcome = counted(&erasure, &mut memo, now, &safety).await;
         figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
         assert_eq!(dones(&rig).await, 0, "the request is still held");
+        let pending_fault = failing_pending_listing(&rig);
+        let outcome = counted(
+            &rig.erasure_over(pending_fault.clone()),
+            &mut memo,
+            now,
+            &safety,
+        )
+        .await;
+        figures.push((gauge(&safety), sights(&memo), outcome.first_sights));
+        assert_eq!(
+            list_faults(&pending_fault),
+            1,
+            "the pending listing fault fired once"
+        );
         new_head(&rig, now, 1).await;
         counted(&erasure, &mut memo, now, &safety).await;
         assert_eq!(done_keys(base).await, vec![done], "the pass after the fold");
@@ -5267,9 +5282,31 @@ mod fold_race {
                 (6, Some(6), 6),
                 (6, Some(6), 6),
                 (4, Some(4), 4),
+                (4, Some(4), 4),
                 (0, Some(0), 0),
             ],
-            "(gauge, state, pass outcome) after passes 1, 2, 3 and 5"
+            "(gauge, state, pass outcome) after passes 1, 2, 3, 4 and 6"
         );
+    }
+
+    /// A store over the rig's base failing the first LIST under the
+    /// tenant's metrics `del/` prefix: the pass's pending-request listing.
+    fn failing_pending_listing(
+        rig: &Rig,
+    ) -> Arc<ravel_object_store::fault::FaultStore<Arc<dyn ObjectStoreBackend>>> {
+        use ravel_object_store::fault::{
+            FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        Arc::new(FaultStore::new(
+            rig.base.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(
+                    Op::List,
+                    ScriptedFault::Transient("pending listing unavailable".into()),
+                )
+                .with_key_contains(keys::del_prefix(&tenant(), Signal::Metrics))
+                .with_occurrence(Occurrence::Nth(1)),
+            ),
+        ))
     }
 }
