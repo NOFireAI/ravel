@@ -276,7 +276,8 @@ When no process runs the scheduled fold for the tenant, the maintain process
 logs the erasure pass's hours in up to two WARN lines containing
 `no refold route`, one for a pending request's `.done`
 (`erasure completion blocked by catalog HEAD entries`) and one for a completed
-request's `.dreq` (`a completed erasure request's .dreq is kept`); those, and any hours a compaction left unseen, are the hours to name on a
+request's `.dreq` (`a completed erasure request's .dreq is kept`); those,
+and any hours a compaction left unseen, are the hours to name on a
 fold by hand, as an inclusive range of ingest-hour buckets (hours since the
 Unix epoch, the unit `maintain compact-tenant --from-hour` takes):
 
@@ -3015,6 +3016,24 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   LIST and no GET. Only when an active hold reaches a catalog prefix does it
   then list every page of `snap/` and `idx/` and GET the HEAD once. It writes
   nothing.
+
+A hold that covers catalog keys does not hold up an erasure: the rewrite,
+the refold and the request's `.done` go ahead, and only the catalog sweep
+keeps the objects. On `/metrics`, the gauge
+`ravel_maintain_catalog_objects_held_by_legal_hold`, by `mode` and `signal`,
+counts the catalog objects the HEAD does not name, older than the sweep's
+protection horizon, that the sweep kept because a hold covers them. It is
+set once per maintenance cycle to the sum over the tenants the process swept
+in its last completed cycle; sum it across maintain replicas. A tenant whose
+sweep failed, or whose tick did not reach the sweep, adds nothing that cycle.
+It does not count an object younger than the horizon, an object the HEAD
+named when the sweep first read it, an object kept because the re-read of
+the holds before a delete failed, or any object of a signal with no catalog
+HEAD, so it can read below the `erase status` count above. It returns to 0
+once the hold is cleared and the next sweep deletes the objects. It has no
+tenant label: the sweep's INFO line, whose message contains
+`unreferenced catalog object sweep pass complete`, carries the tenant and its
+figure in the `held_by_legal_hold` field.
 
 ## Reclaiming a pre-namespacing cache directory
 

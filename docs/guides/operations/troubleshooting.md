@@ -971,9 +971,13 @@ counter exists here.
 **Confirm.** The two gauges on `/metrics`. Ten minutes is two cycles at the
 default interval, so a restart or a tenant mid-onboarding does not page.
 
-**Action.** For a dynamically resolved tenant, add it with
-`--maintain-tenant`. For any other tenant, investigate why ownership does not
-cover it.
+**Action.** The gap means that `--maintain-tenant`, `--tenant-token` or
+`--tenant-token-file` names tenants, and that a tenant none of them names has
+no config record. These flags restrict the maintained set and never enable
+maintenance: with no tenant named by any of them, every tenant that storage
+holds data for is maintained. Name the tenant with one more
+`--maintain-tenant`, or give it a config record, to put it back under
+maintenance, erasure included.
 
 ### Tenant discovery fails
 
