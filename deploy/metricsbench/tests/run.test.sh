@@ -580,15 +580,40 @@
 #                                       entrypoint replaced; the
 #                                       Authorization header from a 0600 file;
 #                                       flight-sql recorded skipped
+#                                       the whole bucket listed twice, no
+#                                       prefix, pages, keys and bytes stamped
 #   readback_kept_key_added          a key added under a catalog path after
-#                                       the lists -> 70 naming readonly and
-#                                       the key
+#                                       the lists -> 70 naming readonly-after
+#                                       and the key
 #   readback_kept_etag_changed       one key's ETag changed -> 70
 #   readback_kept_head_changed       HEAD created_unix_ns changed -> 70
 #   readback_kept_sys_key_added,     a key added under sys/ (not under
-#   readback_kept_admission_key_added   sys/query/workers/) or under
-#                                       admission/ -> 70 naming the prefix
-#                                       and the key
+#   readback_kept_admission_key_added,  sys/query/workers/) or under
+#   readback_kept_tenancy_changed       admission/, sys/tenancy's ETag
+#                                       changed -> 70 naming the key
+#   readback_kept_worker_*           keys added under sys/query/workers/
+#                                       (changed or not) -> 0, stamped with
+#                                       their count; a pre-existing one
+#                                       changed or removed -> 70
+#   readback_kept_list_*_before,     a listing that exits non-zero, does not
+#   readback_kept_list_*_after          parse or carries a NextToken -> 70 at
+#                                       readonly-before, nothing up; 71 "not
+#                                       checked" at readonly-after
+#   readback_kept_inspect_fail_after the after HEAD read fails -> 71
+#   readback_kept_failed_list_*      a failed list plus an added key -> 70
+#                                       readonly-after, both stamped; plus a
+#                                       failed after-listing -> 71
+#   readback_kept_term, _int_key_added, _term_during_check
+#                                       TERM during a list -> 143, checked
+#                                       before compose down; INT plus an
+#                                       added key -> 70; TERM during the
+#                                       after-check is ignored -> 0
+#   readback_kept_absent_tenancy,    sys/tenancy or sys/gc absent -> 67,
+#   readback_kept_absent_gc             nothing up
+#   readback_kept_extra_*            --frobnicate and a flag with no value
+#                                       -> 65; both allowed flags in both
+#                                       forms reach each server's command
+#                                       once, the entrypoints append nothing
 #   readback_kept_writer_*           each writer switch (MB_STAGE1,
 #                                       MB_STAGE1_ARMS, MB_SERIES_INDEX,
 #                                       MB_CONTROL_IMAGE, --ravel-only,
@@ -601,15 +626,17 @@
 #   readback_kept_collector_*        --collector with an empty and with a
 #                                       malformed digest -> 65; with a
 #                                       well-formed one the collector is up,
-#                                       server a alone exports, spans stamped
+#                                       server a alone exports and has
+#                                       RUST_LOG (the A/A pair differs by
+#                                       exactly those), spans stamped
 #   readback_kept_fanout             three query services with
 #                                       --distributed-query and the key and
 #                                       TLS mount, the real-S3 environment on
 #                                       each, openssl with the SAN and both
 #                                       EKUs, the TLS directory gone and
 #                                       never stamped, memory.jsonl naming
-#                                       both workers, sys/query/workers/
-#                                       counted apart
+#                                       both workers, the added
+#                                       sys/query/workers/ keys stamped
 #   readback_kept_pair               server b on RAVEL_IMAGE_B, port 4319,
 #                                       the same environment
 #   readback_kept_dropped_record     one id recorded twice, one never -> 70
@@ -620,7 +647,9 @@
 #                                       list's --gc-max-query-duration
 #   readback_kept_not_ready          a server refusing the bucket's
 #                                       qualification -> 70 naming store
-#                                       qualify
+#                                       qualify; a warning naming
+#                                       qualification beside another failure
+#                                       -> 70 not ready, not that refusal
 #   readback_kept_bucket_*           a statements file written for another
 #                                       bucket, and a bucket the source does
 #                                       not name -> 65, nothing started
@@ -630,7 +659,7 @@
 #                                       nothing started
 #   readback_kept_fill_*             a probe selector or a query holding
 #                                       FILL -> 65, nothing started
-#   readback_kept_empty_bucket       no object under t/ before the lists
+#   readback_kept_empty_bucket       no key under t/ before the lists
 #                                       -> 70 at readonly-before, no list run
 #   readback_kept_shipped_*          statements/run-a-history.json,
 #                                       run-b-leg-h.json and run-b-leg-c.json
@@ -6190,14 +6219,21 @@ mkdir -p "${RK_BIN}" "${RK_DROP_DIR}"
 RK_TH="t/2f7a"
 
 # docker: the compose project's running services in $STUB_STATE.services and
-# its stopped state in $STUB_STATE.stopped. compose run answers the bucket
-# listing (aws s3api list-objects-v2, from $STUB_RK_T_LISTING filtered by
-# --prefix; after compose stop, STUB_RK_AFTER_ADD adds a key and
-# STUB_RK_AFTER_ETAG changes one key's ETag; sys/query/workers/ holds
-# STUB_RK_WORKER_KEYS keys, STUB_RK_WORKER_KEYS_AFTER after compose stop,
-# each with a new ETag) and ravel-cli catalog inspect (created_unix_ns
-# STUB_RK_AFTER_CREATED after compose stop). With STUB_RK_NOT_READY set,
-# compose logs prints a qualification refusal.
+# its stopped state in $STUB_STATE.stopped; the phase is before until compose
+# stop, after from then on. compose run answers the whole-bucket listing (aws
+# s3api list-objects-v2: $STUB_RK_T_LISTING less STUB_RK_DROP_KEY, plus
+# STUB_RK_WORKER_KEYS keys under sys/query/workers/, STUB_RK_WORKER_KEYS_AFTER
+# in the after phase, each with the same ETag; in the after phase
+# STUB_RK_AFTER_ADD adds a key and STUB_RK_AFTER_ETAG changes one key's ETag).
+# STUB_RK_LIST_FAIL=PHASE makes that phase's listing exit 254,
+# STUB_RK_LIST_GARBLED=PHASE print half a document, STUB_RK_LIST_TOKEN=PHASE
+# carry a NextToken. It answers ravel-cli catalog inspect too
+# (created_unix_ns STUB_RK_AFTER_CREATED in the after phase;
+# STUB_RK_INSPECT_FAIL=PHASE exits 1). STUB_RK_SIGNAL_AT=up or list-PHASE
+# sends run.sh signal STUB_RK_SIGNAL (default TERM) from that call. compose
+# logs prints the exact qualification refusal line with STUB_RK_NOT_READY
+# set, and with STUB_RK_NOT_READY=warning an identity warning naming
+# sys/qualification beside another start-up failure instead.
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6243,6 +6279,8 @@ case "$1" in
         ;;
       up)
         printf 'docker-compose-up %s\n' "$*" >>"${STUB_LOG}"
+        printf 'docker-compose-up-env extra=[%s] extra_b=[%s]\n' "${RAVEL_SERVER_EXTRA_FLAGS-unset}" "${RAVEL_SERVER_B_EXTRA_FLAGS-unset}" >>"${STUB_LOG}"
+        [ "${STUB_RK_SIGNAL_AT:-}" != up ] || kill -"${STUB_RK_SIGNAL:-TERM}" "$PPID"
         for a in "$@"; do
           case "$a" in -*) ;; *) services | grep -qxF -- "$a" || echo "$a" >>"${STUB_STATE}.services" ;; esac
         done
@@ -6260,41 +6298,49 @@ case "$1" in
       down) rm -f "${STUB_STATE}.services" ;;
       logs)
         echo "stub log $*"
-        [ -z "${STUB_RK_NOT_READY:-}" ] || echo "Error: the bucket's sys/qualification record names a newer image; run store qualify"
+        case "${STUB_RK_NOT_READY:-}" in
+          "") ;;
+          warning)
+            echo "WARN store identity check: sys/qualification names another image digest; continuing"
+            echo "Error: binding 0.0.0.0:4318: address in use"
+            ;;
+          *) echo "Error: store backend is not qualified (sys/qualification); refusing to start" ;;
+        esac
         ;;
       run)
         printf 'docker-compose-run %s\n' "$*" >>"${STUB_LOG}"
         case " $* " in
           *" list-objects-v2 "*)
-            prefix=""
-            while [ $# -gt 0 ]; do
-              [ "$1" != --prefix ] || prefix="$2"
-              shift
-            done
-            python3 -I - "$prefix" "$phase" <<'PY'
+            [ "${STUB_RK_SIGNAL_AT:-}" != "list-${phase}" ] || kill -"${STUB_RK_SIGNAL:-TERM}" "$PPID"
+            [ "${STUB_RK_LIST_FAIL:-}" != "$phase" ] || { echo "An error occurred (AccessDenied) when calling the ListObjectsV2 operation" >&2; exit 254; }
+            [ "${STUB_RK_LIST_GARBLED:-}" != "$phase" ] || { echo '{"Contents": ['; exit 0; }
+            python3 -I - "$phase" <<'PY'
 import json, os, sys
-prefix, phase = sys.argv[1], sys.argv[2]
+phase = sys.argv[1]
 n = int(os.environ.get("STUB_RK_WORKER_KEYS", "0"))
 if phase == "after":
     n = int(os.environ.get("STUB_RK_WORKER_KEYS_AFTER", n))
-workers = [{"Key": f"sys/query/workers/w{i}", "Size": 5, "ETag": f'"w{phase}"'} for i in range(n)]
-if prefix == "sys/query/workers/":
-    doc = {"Contents": workers} if n else {}
-else:
-    with open(os.environ["STUB_RK_T_LISTING"]) as f:
-        doc = json.load(f)
-    if phase == "after":
-        add, etag = os.environ.get("STUB_RK_AFTER_ADD"), os.environ.get("STUB_RK_AFTER_ETAG")
-        if add:
-            doc["Contents"].append({"Key": add, "Size": 7, "ETag": '"added"'})
-        for o in doc["Contents"]:
-            if o["Key"] == etag:
-                o["ETag"] = '"changed"'
-    doc["Contents"] = [o for o in doc["Contents"] + workers if o["Key"].startswith(prefix)]
+workers = [{"Key": f"sys/query/workers/w{i}", "Size": 5, "ETag": '"w"'} for i in range(n)]
+with open(os.environ["STUB_RK_T_LISTING"]) as f:
+    doc = json.load(f)
+drop = os.environ.get("STUB_RK_DROP_KEY")
+doc["Contents"] = [o for o in doc["Contents"] + workers if o["Key"] != drop]
+if phase == "after":
+    add, etag = os.environ.get("STUB_RK_AFTER_ADD"), os.environ.get("STUB_RK_AFTER_ETAG")
+    if add:
+        doc["Contents"].append({"Key": add, "Size": 7, "ETag": '"added"'})
+    for o in doc["Contents"]:
+        if o["Key"] == etag:
+            o["ETag"] = '"changed"'
+if os.environ.get("STUB_RK_LIST_TOKEN") == phase:
+    doc["NextToken"] = "eyJDb250aW51YXRpb25Ub2tlbiI6IG51bGx9"
+if not doc["Contents"]:
+    del doc["Contents"]
 print(json.dumps(doc))
 PY
             ;;
           *" catalog inspect "*)
+            [ "${STUB_RK_INSPECT_FAIL:-}" != "$phase" ] || { echo "Error: GetObject t/2f7a/catalog/metrics/HEAD: timed out" >&2; exit 1; }
             created=1760000000123456789
             [ "$phase" = before ] || created="${STUB_RK_AFTER_CREATED:-$created}"
             printf 'HEAD at t/2f7a/catalog/metrics/HEAD:\n'
@@ -6339,7 +6385,8 @@ case "$url" in
   */buildinfo) if [ -n "${STUB_RK_NOT_READY:-}" ]; then printf '503'; exit 0; fi ;;
 esac
 if [ -n "$hdr" ]; then
-  mode="$(stat -c %a "$hdr")"
+  # GNU stat takes -c %a and BSD stat -f %Lp; python3 reads the mode on both.
+  mode="$(python3 -I -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$hdr")"
   if grep -qx 'Authorization: Bearer metricsbench-token' "$hdr"; then
     printf 'curl-auth %s bearer\n' "$mode" >>"${STUB_LOG}"
   else
@@ -6414,6 +6461,9 @@ JSON
 RK_T_LISTING="${TMP}/rk-t-listing.json"
 cat >"${RK_T_LISTING}" <<JSON
 {"Contents": [
+  {"Key": "sys/tenancy", "Size": 40, "ETag": "\"st\""},
+  {"Key": "sys/gc", "Size": 30, "ETag": "\"sg\""},
+  {"Key": "sys/qualification", "Size": 60, "ETag": "\"sq\""},
   {"Key": "${RK_TH}/catalog/metrics/HEAD", "Size": 300, "ETag": "\"h1\""},
   {"Key": "${RK_TH}/catalog/metrics/snap/488890.aaaa.csnap", "Size": 900, "ETag": "\"s1\""},
   {"Key": "${RK_TH}/m/c/0/488890/w.1.1.cmt", "Size": 80, "ETag": "\"c1\""},
@@ -6468,7 +6518,23 @@ check "readback_kept_changes_no_object: the stamped results name every statement
 check "readback_kept_changes_no_object: classes ok 4, skipped 1" \
   'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["classes"] == {"ok": 4, "skipped": 1}'
 check "readback_kept_changes_no_object: readonly verdict unchanged, before equals after" \
-  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and j("readonly-before.json") == j("readonly-after.json") and j("readonly-before.json")["count"] == 5'
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and j("readonly-before.json") == j("readonly-after.json") and j("readonly-before.json")["keys"] == 8'
+check "readback_kept_changes_no_object: the listing is the whole bucket, no prefix, sys/ keys included" \
+  'j("readonly-before.json")["scope"] == "whole bucket" and [o["key"] for o in j("readonly-before.json")["objects"]][:3] == ["sys/gc", "sys/qualification", "sys/tenancy"]'
+check "readback_kept_changes_no_object: the listing stamped with pages, keys and bytes, before and after" \
+  'all({k: j("stamps.json")["readback_kept"]["readonly"]["listing"][w][k] for k in ("pages", "keys", "bytes")} == {"pages": 1, "keys": 8, "bytes": 14410} for w in ("before", "after"))'
+check "readback_kept_changes_no_object: no worker key added, the exception stamped empty" \
+  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"] == {"added_keys": [], "count": 0}'
+if grep 'list-objects-v2' "${LOG}" | grep -qE -- '--prefix|--max-items|--no-paginate|--starting-token'; then
+  fail "readback_kept_changes_no_object: a listing narrowed: $(grep 'list-objects-v2' "${LOG}")"
+else
+  pass "readback_kept_changes_no_object: both listings name no --prefix, --max-items, --no-paginate or --starting-token"
+fi
+if [ "$(grep -c '^docker-compose-run .*list-objects-v2' "${LOG}")" -eq 2 ]; then
+  pass "readback_kept_changes_no_object: two listings"
+else
+  fail "readback_kept_changes_no_object: $(grep -c '^docker-compose-run .*list-objects-v2' "${LOG}") listings, want 2"
+fi
 check "readback_kept_changes_no_object: steps in order" \
   'j("stamps.json")["steps_completed"] == ["image", "readonly-before", "sampler", "list-one", "stop", "memory", "readonly-after"]'
 if grep -E '^docker .*( s3 (cp|mv|rm|sync)| s3api (put|copy|delete)|put-object|delete-object|copy-object)' "${LOG}" >/dev/null; then
@@ -6525,29 +6591,121 @@ check "readback_kept_changes_no_object: the flight-sql record skipped with its r
 # The three readonly legs: the stubs change the bucket once compose stop ran.
 RK_ADDED="${RK_TH}/catalog/metrics/snap/488891.eeee.csnap"
 STUB_RK_AFTER_ADD="${RK_ADDED}" rk_case readback_kept_key_added --statements "${TMP}/rk-statements/single.json"
+RK_DIFF="in the bucket (keys added under sys/query/workers/ left out); first keys:"
 expect_rc readback_kept_key_added 70
-expect_err "readback_kept_key_added: stderr names readonly and the added key" "readonly: 1 added, 0 removed, 0 changed under t/; first keys: added ${RK_ADDED}"
+expect_err "readback_kept_key_added: stderr names readonly-after and the added key" "step readonly-after failed: readonly: 1 added, 0 removed, 0 changed ${RK_DIFF} added ${RK_ADDED}"
 check "readback_kept_key_added: the verdict stamped failed, readonly-after failed" \
   'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("failed: readonly: 1 added") and j("stamps.json")["failed_step"] == "readonly-after"'
 
 RK_ETAG_KEY="${RK_TH}/m/l1/0/488890/cccc.0000.dddd.rseg"
 STUB_RK_AFTER_ETAG="${RK_ETAG_KEY}" rk_case readback_kept_etag_changed --statements "${TMP}/rk-statements/single.json"
 expect_rc readback_kept_etag_changed 70
-expect_err "readback_kept_etag_changed: stderr names the changed key" "readonly: 0 added, 0 removed, 1 changed under t/; first keys: changed ${RK_ETAG_KEY}"
+expect_err "readback_kept_etag_changed: stderr names the changed key" "readonly: 0 added, 0 removed, 1 changed ${RK_DIFF} changed ${RK_ETAG_KEY}"
 
 STUB_RK_AFTER_CREATED=1760000000999999999 rk_case readback_kept_head_changed --statements "${TMP}/rk-statements/single.json"
 expect_rc readback_kept_head_changed 70
 expect_err "readback_kept_head_changed: stderr names created_unix_ns" "readonly: the metrics catalog HEAD changed: created_unix_ns 1760000000123456789 -> 1760000000999999999"
 
-# Outside t/: a key that appears under sys/ (not a heartbeat) or admission/.
-STUB_RK_AFTER_ADD=sys/gc rk_case readback_kept_sys_key_added --statements "${TMP}/rk-statements/single.json"
+# Outside t/: a key that appears under sys/ (not a heartbeat) or admission/,
+# and a start-up record whose ETag changed.
+STUB_RK_AFTER_ADD=sys/compat rk_case readback_kept_sys_key_added --statements "${TMP}/rk-statements/single.json"
 expect_rc readback_kept_sys_key_added 70
-expect_err "readback_kept_sys_key_added: stderr names sys/ and the key" "readonly: 1 added, 0 removed, 0 changed under sys/; first keys: added sys/gc"
+expect_err "readback_kept_sys_key_added: stderr names the key" "readonly: 1 added, 0 removed, 0 changed ${RK_DIFF} added sys/compat"
 STUB_RK_AFTER_ADD=admission/query/p1.snapshot rk_case readback_kept_admission_key_added --statements "${TMP}/rk-statements/single.json"
 expect_rc readback_kept_admission_key_added 70
-expect_err "readback_kept_admission_key_added: stderr names admission/ and the key" "readonly: 1 added, 0 removed, 0 changed under admission/; first keys: added admission/query/p1.snapshot"
-check "readback_kept_admission_key_added: readonly-after failed, the four prefixes stamped" \
-  'j("stamps.json")["failed_step"] == "readonly-after" and sorted(j("stamps.json")["readback_kept"]["readonly"]["roots"]) == ["admission", "quarantine", "sys"]'
+expect_err "readback_kept_admission_key_added: stderr names the key" "readonly: 1 added, 0 removed, 0 changed ${RK_DIFF} added admission/query/p1.snapshot"
+check "readback_kept_admission_key_added: readonly-after failed" \
+  'j("stamps.json")["failed_step"] == "readonly-after"'
+STUB_RK_AFTER_ETAG=sys/tenancy rk_case readback_kept_tenancy_changed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_tenancy_changed 70
+expect_err "readback_kept_tenancy_changed: stderr names sys/tenancy" "readonly: 0 added, 0 removed, 1 changed ${RK_DIFF} changed sys/tenancy"
+
+# sys/query/workers/: keys added there are the one tolerated difference; a
+# key that was there before and changed or went is not.
+STUB_RK_WORKER_KEYS=1 STUB_RK_WORKER_KEYS_AFTER=3 rk_case readback_kept_worker_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_worker_added 0
+check "readback_kept_worker_added: the two added keys stamped with their count, the verdict unchanged" \
+  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"] == {"added_keys": ["sys/query/workers/w1", "sys/query/workers/w2"], "count": 2} and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
+STUB_RK_WORKER_KEYS_AFTER=1 STUB_RK_AFTER_ETAG=sys/query/workers/w0 rk_case readback_kept_worker_added_changed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_worker_added_changed 0
+STUB_RK_WORKER_KEYS=2 STUB_RK_AFTER_ETAG=sys/query/workers/w0 rk_case readback_kept_worker_changed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_worker_changed 70
+expect_err "readback_kept_worker_changed: stderr names the pre-existing heartbeat" "readonly: 0 added, 0 removed, 1 changed ${RK_DIFF} changed sys/query/workers/w0"
+STUB_RK_WORKER_KEYS=2 STUB_RK_WORKER_KEYS_AFTER=1 rk_case readback_kept_worker_removed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_worker_removed 70
+expect_err "readback_kept_worker_removed: stderr names the removed heartbeat" "readonly: 0 added, 1 removed, 0 changed ${RK_DIFF} removed sys/query/workers/w1"
+
+# Could not check: a listing that fails, does not parse or was cut short
+# fails readonly-before before anything starts, and exits 71 afterwards.
+for rk_how in FAIL GARBLED TOKEN; do
+  rk_name="readback_kept_list_$(printf '%s' "${rk_how}" | tr '[:upper:]' '[:lower:]')_before"
+  case "${rk_how}" in
+    FAIL) STUB_RK_LIST_FAIL=before rk_case "${rk_name}" --statements "${TMP}/rk-statements/single.json"; rk_why="readonly: listing s3://mbt-ravel exited 254" ;;
+    GARBLED) STUB_RK_LIST_GARBLED=before rk_case "${rk_name}" --statements "${TMP}/rk-statements/single.json"; rk_why="readonly: listing s3://mbt-ravel: the listing does not parse" ;;
+    TOKEN) STUB_RK_LIST_TOKEN=before rk_case "${rk_name}" --statements "${TMP}/rk-statements/single.json"; rk_why="readonly: listing s3://mbt-ravel: the listing carries a continuation token" ;;
+  esac
+  expect_rc "${rk_name}" 70
+  expect_err "${rk_name}: stderr names readonly-before and the reason" "step readonly-before failed: ${rk_why}"
+  expect_no_log "${rk_name}: no query service started" "docker-compose-up"
+  case "${rk_how}" in
+    FAIL) STUB_RK_LIST_FAIL=after rk_case "${rk_name%_before}_after" --statements "${TMP}/rk-statements/single.json" ;;
+    GARBLED) STUB_RK_LIST_GARBLED=after rk_case "${rk_name%_before}_after" --statements "${TMP}/rk-statements/single.json" ;;
+    TOKEN) STUB_RK_LIST_TOKEN=after rk_case "${rk_name%_before}_after" --statements "${TMP}/rk-statements/single.json" ;;
+  esac
+  expect_rc "${rk_name%_before}_after" 71
+  check "${rk_name%_before}_after: the verdict not checked, readonly-after failed" \
+    'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("not checked: readonly: listing s3://mbt-ravel") and j("stamps.json")["failed_step"] == "readonly-after"'
+done
+STUB_RK_INSPECT_FAIL=after rk_case readback_kept_inspect_fail_after --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_inspect_fail_after 71
+expect_err "readback_kept_inspect_fail_after: stderr names the HEAD read" "step readonly-after failed: readonly: ravel-cli catalog inspect --tenant"
+check "readback_kept_inspect_fail_after: the verdict not checked" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("not checked: readonly: ravel-cli catalog inspect")'
+
+# The after-check runs on a failed list too: a stub python3 records a
+# statement twice, so results-one fails 70.
+STUB_RK_DROP_IDX=2 STUB_RK_AFTER_ADD=admission/query/p1.snapshot rk_case readback_kept_failed_list_key_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_failed_list_key_added 70
+expect_err "readback_kept_failed_list_key_added: stderr names readonly-after and the key" "step readonly-after failed: readonly: 1 added, 0 removed, 0 changed ${RK_DIFF} added admission/query/p1.snapshot"
+check "readback_kept_failed_list_key_added: failed_step readonly-after, both failures stamped" \
+  '(lambda f: j("stamps.json")["failed_step"] == "readonly-after" and [x["step"] for x in f] == ["results-one", "readonly-after"] and [x["exit_code"] for x in f] == [70, 70] and "missing" in f[0]["message"] and "admission/query/p1.snapshot" in f[1]["message"])(j("stamps.json")["readback_kept"]["readonly"]["failures"])'
+STUB_RK_DROP_IDX=2 STUB_RK_LIST_FAIL=after rk_case readback_kept_failed_list_not_checked --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_failed_list_not_checked 71
+check "readback_kept_failed_list_not_checked: not checked stamped beside the list's failure" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("not checked: ") and [x["exit_code"] for x in j("stamps.json")["readback_kept"]["readonly"]["failures"]] == [70, 71]'
+
+# INT and TERM: the after-check runs from on_exit, before teardown; a run
+# whose bucket is as found keeps the signal's exit code.
+STUB_RK_SIGNAL_AT=up rk_case readback_kept_term --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_term 143
+check "readback_kept_term: the after-check ran, the verdict unchanged" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and "readonly-after" in j("stamps.json")["steps_completed"]'
+rk_last_list="$(grep -n '^docker-compose-run .*list-objects-v2' "${LOG}" | tail -n 1 | cut -d: -f1)"
+rk_down="$(grep -n '^docker compose .* down -v' "${LOG}" | head -n 1 | cut -d: -f1)"
+if [ "$(grep -c '^docker-compose-run .*list-objects-v2' "${LOG}")" -eq 2 ] && [ -n "${rk_down}" ] &&
+  [ "${rk_last_list:-0}" -gt 0 ] && [ "${rk_last_list}" -lt "${rk_down}" ]; then
+  pass "readback_kept_term: the second listing before compose down"
+else
+  fail "readback_kept_term: listings and down: $(grep -E 'list-objects-v2|compose .* down' "${LOG}")"
+fi
+STUB_RK_SIGNAL_AT=up STUB_RK_SIGNAL=INT STUB_RK_AFTER_ADD=admission/query/p1.snapshot rk_case readback_kept_int_key_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_int_key_added 70
+check "readback_kept_int_key_added: readonly-after replaces the interrupt, both stamped" \
+  'j("stamps.json")["failed_step"] == "readonly-after" and [x["exit_code"] for x in j("stamps.json")["readback_kept"]["readonly"]["failures"]] == [130, 70]'
+STUB_RK_SIGNAL_AT=list-after rk_case readback_kept_term_during_check --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_term_during_check 0
+check "readback_kept_term_during_check: the check finished, unchanged" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
+
+# The start-up records: absent, a query server would create them.
+for rk_key in sys/tenancy sys/gc; do
+  rk_name="readback_kept_absent_${rk_key#sys/}"
+  STUB_RK_DROP_KEY="${rk_key}" rk_case "${rk_name}" --statements "${TMP}/rk-statements/single.json"
+  expect_rc "${rk_name}" 67
+  expect_err "${rk_name}: stderr names the key and the start-up write" "s3://mbt-ravel/${rk_key} is absent: a query server creates it at start-up"
+  expect_no_log "${rk_name}: no query service started" "docker-compose-up"
+  check "${rk_name}: readonly-before failed" 'j("stamps.json")["failed_step"] == "readonly-before"'
+done
 
 # rk_expect_refused NAME RC: refused with RC before any compose command or
 # HTTP request.
@@ -6589,6 +6747,13 @@ rk_expect_refused readback_kept_writer_extra_b_mode 65
 RAVEL_SERVER_EXTRA_FLAGS="--max-concurrent-queries 4" rk_case readback_kept_writer_extra_max_concurrent_queries --statements "${RK_ONE}"
 rk_expect_refused readback_kept_writer_extra_max_concurrent_queries 65
 expect_err "readback_kept_writer_extra_max_concurrent_queries: stderr names the flag" "--readback-kept with --max-concurrent-queries in RAVEL_SERVER_EXTRA_FLAGS"
+# An allow-list, not a deny-list: a flag nobody listed is refused too.
+RAVEL_SERVER_EXTRA_FLAGS="--frobnicate" rk_case readback_kept_extra_unknown --statements "${RK_ONE}"
+rk_expect_refused readback_kept_extra_unknown 65
+expect_err "readback_kept_extra_unknown: stderr names the word" "--readback-kept with --frobnicate in RAVEL_SERVER_EXTRA_FLAGS"
+RAVEL_SERVER_B_EXTRA_FLAGS="--gc-max-query-duration" rk_case readback_kept_extra_no_value --statements "${RK_ONE}"
+rk_expect_refused readback_kept_extra_no_value 65
+expect_err "readback_kept_extra_no_value: stderr names the flag" "--readback-kept with --gc-max-query-duration in RAVEL_SERVER_B_EXTRA_FLAGS and no value"
 
 printf '{"bucket": "mbt-ravel", "lists": [\n' >"${TMP}/rk-statements/broken.json"
 rk_case readback_kept_list_unparsable --statements "${TMP}/rk-statements/broken.json"
@@ -6612,8 +6777,10 @@ METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case readback_kept_collecto
 expect_rc readback_kept_collector_ok 0
 expect_log "readback_kept_collector_ok: the collector up with --no-deps" "docker-compose-up -d --no-deps otel-collector"
 expect_log "readback_kept_collector_ok: then both servers" "docker-compose-up -d --no-deps --force-recreate ravel-server ravel-server-b"
-check "readback_kept_collector_ok: the export flag on server a only, RUST_LOG on both" \
-  'j("spans.overlay.yml")["services"]["ravel-server"]["command"][-2:] == ["--otlp-trace-endpoint", "http://otel-collector:4317"] and "--otlp-trace-endpoint" not in j("spans.overlay.yml")["services"]["ravel-server-b"]["command"] and all(s["environment"]["RUST_LOG"] == "info,ravel_query=debug,ravel_catalog=debug" for s in j("spans.overlay.yml")["services"].values())'
+check "readback_kept_collector_ok: the environments differ by exactly RUST_LOG, set on server a" \
+  '(lambda a, b: set(a) ^ set(b) == {"RUST_LOG"} and a["RUST_LOG"] == "info,ravel_query=debug,ravel_catalog=debug" and all(a[k] == b[k] for k in b))(j("spans.overlay.yml")["services"]["ravel-server"]["environment"], j("spans.overlay.yml")["services"]["ravel-server-b"]["environment"])'
+check "readback_kept_collector_ok: the commands differ by exactly the --otlp-trace-endpoint pair, on server a" \
+  '(lambda a, b: a[:-2] == b and a[-2:] == ["--otlp-trace-endpoint", "http://otel-collector:4317"])(j("spans.overlay.yml")["services"]["ravel-server"]["command"], j("spans.overlay.yml")["services"]["ravel-server-b"]["command"])'
 check "readback_kept_collector_ok: spans.jsonl lines and bytes stamped, grown by the list" \
   'j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["lines_before"] == 0 and j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["lines_after"] == 2 and j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["bytes_after"] > 0'
 check "readback_kept_collector_ok: steps include collector before the list" \
@@ -6669,8 +6836,8 @@ check "readback_kept_fanout: the TLS stamp says made and removed, holds no conte
   'j("stamps.json")["readback_kept"]["tls"]["made"] is True and j("stamps.json")["readback_kept"]["tls"]["removed"] is not None'
 check "readback_kept_fanout: memory.jsonl names both workers" \
   'all(any(w in l for l in open(os.path.join(out, "memory.jsonl"))) for w in ("ravel-worker-1", "ravel-worker-2"))'
-check "readback_kept_fanout: sys/query/workers/ counted apart, 2 before and 5 after, left out of the sys/ comparison" \
-  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["before"]["count"] == 2 and j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["after"]["count"] == 5 and j("stamps.json")["readback_kept"]["readonly"]["roots"]["sys"]["after"]["count"] == 5 and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
+check "readback_kept_fanout: the three worker keys added stamped as the exception, the verdict unchanged" \
+  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"] == {"added_keys": ["sys/query/workers/w2", "sys/query/workers/w3", "sys/query/workers/w4"], "count": 3} and j("stamps.json")["readback_kept"]["readonly"]["listing"]["after"]["keys"] == 13 and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
 
 # Pair: server b on its own image and host port 4319.
 rk_list_file ab '[{"label": "ab", "shape": "pair", "statements": [
@@ -6683,13 +6850,25 @@ check "readback_kept_pair: server b on RAVEL_IMAGE_B, 127.0.0.1:4319, the same e
   'j("ab.overlay.yml")["services"]["ravel-server-b"]["image"] == "ghcr.io/nofireai/ravel-server:other@sha256:" + "0" * 63 + "1" and j("ab.overlay.yml")["services"]["ravel-server-b"]["ports"] == ["127.0.0.1:4319:4318"] and j("ab.overlay.yml")["services"]["ravel-server-b"]["environment"] == j("ab.overlay.yml")["services"]["ravel-server"]["environment"] and j("ab.overlay.yml")["services"]["ravel-server-b"]["command"] == j("ab.overlay.yml")["services"]["ravel-server"]["command"]'
 expect_log "readback_kept_pair: statement on-b sent to server b" "curl http://127.0.0.1:4319/api/v1/query "
 expect_log "readback_kept_pair: image b inspected" "docker image inspect ${RK_IMAGE_B}"
+check "readback_kept_pair: server b's entrypoint the binary alone" \
+  'j("ab.overlay.yml")["services"]["ravel-server-b"]["entrypoint"] == "/usr/local/bin/ravel-server"'
+
+# The two allowed flags, in both forms, reach the overlay command once each.
+RAVEL_SERVER_EXTRA_FLAGS="--gc-max-query-duration 45s --otlp-trace-endpoint=http://collector.example:4317" \
+  RAVEL_SERVER_B_EXTRA_FLAGS="--gc-max-query-duration=50s --otlp-trace-endpoint http://collector-b.example:4317" \
+  rk_case readback_kept_extra_allowed --statements "${TMP}/rk-statements/ab.json"
+expect_rc readback_kept_extra_allowed 0
+check "readback_kept_extra_allowed: each server's command carries its own values, each flag once" \
+  '(lambda a, b: a.count("--gc-max-query-duration") == 1 and a[a.index("--gc-max-query-duration") + 1] == "45s" and a.count("--otlp-trace-endpoint") == 1 and a[a.index("--otlp-trace-endpoint") + 1] == "http://collector.example:4317" and b.count("--gc-max-query-duration") == 1 and b[b.index("--gc-max-query-duration") + 1] == "50s" and b.count("--otlp-trace-endpoint") == 1 and b[b.index("--otlp-trace-endpoint") + 1] == "http://collector-b.example:4317")(j("ab.overlay.yml")["services"]["ravel-server"]["command"], j("ab.overlay.yml")["services"]["ravel-server-b"]["command"])'
+expect_log "readback_kept_extra_allowed: the entrypoints append nothing more" "docker-compose-up-env extra=[] extra_b=[]"
 
 # A stub python3 records statement 2 as statement 1: as many records as
 # statements, one id twice and one never.
 STUB_RK_DROP_IDX=2 rk_case readback_kept_dropped_record --statements "${RK_ONE}"
 expect_rc readback_kept_dropped_record 70
 expect_err "readback_kept_dropped_record: stderr names the missing and the doubled id" "5 records for 5 statements; missing ['series'], more than once ['count-instant']"
-check "readback_kept_dropped_record: results-one failed" 'j("stamps.json")["failed_step"] == "results-one"'
+check "readback_kept_dropped_record: results-one failed, the after-check ran and found the bucket unchanged" \
+  'j("stamps.json")["failed_step"] == "results-one" and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and "readonly-after" in j("stamps.json")["steps_completed"]'
 
 # The probe check: two windows per key, five per window match the source.
 rk_list_file windows '[{"label": "windows", "shape": "single", "probe_check": true, "statements": [
@@ -6724,7 +6903,17 @@ expect_log "readback_kept_deadline: the first list's server removed before the s
 
 STUB_RK_NOT_READY=1 rk_case readback_kept_not_ready --statements "${RK_ONE}"
 expect_rc readback_kept_not_ready 70
-expect_err "readback_kept_not_ready: stderr names store qualify as a write outside the exceptions" "Store qualify would be a write outside the two named exceptions"
+expect_err "readback_kept_not_ready: stderr names store qualify as a write outside the exception" "ravel-server refused to start on the bucket's sys/qualification record"
+# A warning that mentions qualification beside another failure is not the
+# refusal.
+STUB_RK_NOT_READY=warning rk_case readback_kept_not_ready_other --statements "${RK_ONE}"
+expect_rc readback_kept_not_ready_other 70
+expect_err "readback_kept_not_ready_other: stderr says not ready" "ravel-server did not become ready after 3 tries"
+if grep -qF "refused to start on the bucket's sys/qualification record" "${ERR}"; then
+  fail "readback_kept_not_ready_other: the warning read as the refusal: $(cat "${ERR}")"
+else
+  pass "readback_kept_not_ready_other: the qualification warning not named as the refusal"
+fi
 
 # The bucket: the source has to name it and every statements file has to be
 # written for it. rk_case passes --real-s3-bucket-prefix mbt first; a later
@@ -6781,7 +6970,7 @@ printf '{"Contents": []}\n' >"${RK_T_LISTING}"
 rk_case readback_kept_empty_bucket --statements "${RK_ONE}"
 RK_T_LISTING="${RK_T_LISTING_SAVED}"
 expect_rc readback_kept_empty_bucket 70
-expect_err "readback_kept_empty_bucket: stderr names the empty prefix" "readonly: s3://mbt-ravel/t/ lists no object"
+expect_err "readback_kept_empty_bucket: stderr names t/" "readonly: s3://mbt-ravel lists no key under t/"
 check "readback_kept_empty_bucket: readonly-before failed, no list ran" \
   'j("stamps.json")["failed_step"] == "readonly-before" and not os.path.exists(os.path.join(out, "one.results.jsonl"))'
 expect_no_log "readback_kept_empty_bucket: no query service started" "docker-compose-up"
