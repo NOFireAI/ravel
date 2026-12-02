@@ -570,7 +570,10 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
-        (status, String::from_utf8(body.to_vec()).expect("utf-8 body"))
+        (
+            status,
+            String::from_utf8(body.to_vec()).expect("utf-8 body"),
+        )
     }
 
     /// The `stats` members after `dictionaryProbeSwitchedOff` in both bodies

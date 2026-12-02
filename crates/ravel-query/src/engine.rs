@@ -2563,9 +2563,10 @@ impl QueryEngine {
                 combined_histograms.into_values().collect();
             histogram_series.sort_by(|a, b| a.labels.iter().cmp(b.labels.iter()));
             if let Some(timings) = &self.timings {
-                let (pushed_series, pushed_samples) = collected_pushdown
-                    .as_ref()
-                    .map_or((0, 0), |pushed| (pushed.partials.len() as u64, pushed.samples));
+                let (pushed_series, pushed_samples) =
+                    collected_pushdown.as_ref().map_or((0, 0), |pushed| {
+                        (pushed.partials.len() as u64, pushed.samples)
+                    });
                 let scalar_samples = series.iter().map(|s| s.samples.len() as u64).sum::<u64>();
                 let histogram_samples = histogram_series
                     .iter()
@@ -2966,16 +2967,16 @@ impl QueryEngine {
                             &second_accounting,
                         );
                         Ok((
-                        t,
-                        QueryStats::new(
-                            second_segments,
-                            second_pruned,
-                            page_stats,
-                            second_accounting.snapshot(),
-                            second_estimate,
-                            second_io_shape,
-                            second_accounting.dictionary_probe().stats(),
-                        ),
+                            t,
+                            QueryStats::new(
+                                second_segments,
+                                second_pruned,
+                                page_stats,
+                                second_accounting.snapshot(),
+                                second_estimate,
+                                second_io_shape,
+                                second_accounting.dictionary_probe().stats(),
+                            ),
                         ))
                     }
                     Err(other) => Err(other),

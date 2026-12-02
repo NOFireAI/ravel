@@ -502,9 +502,7 @@ pub async fn promql_instant_traced(
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine
-        .with_live_usage(&live)
-        .with_timings(&trace.timings);
+    let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
 
     let exec = engine
         .instant_with_budgets(
@@ -584,9 +582,7 @@ pub async fn promql_range_traced(
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine
-        .with_live_usage(&live)
-        .with_timings(&trace.timings);
+    let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
 
     let exec = engine
         .range_hist_with_budgets(

@@ -553,10 +553,7 @@ mod tests {
         assert_eq!(t.route(), QueryRoute::Pushdown);
         t.note_route(QueryRoute::Fallback(FallbackReason::Unsupported));
         t.note_route(QueryRoute::Pushdown);
-        assert_eq!(
-            t.route(),
-            QueryRoute::Fallback(FallbackReason::Unsupported)
-        );
+        assert_eq!(t.route(), QueryRoute::Fallback(FallbackReason::Unsupported));
     }
 
     #[test]
