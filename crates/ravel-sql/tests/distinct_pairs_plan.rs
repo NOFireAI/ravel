@@ -2,8 +2,11 @@
 //! statement (Decision 4), pinned before anything is tuned.
 //!
 //! `plan_shape_is_pinned` plans the statement three ways over one two-shard
-//! fixture and asserts, for each, the executed plan's operators in pre-order
-//! with each operator's output partition count, and the statement's answer:
+//! fixture and asserts, for each, the planned physical plan's operators in
+//! pre-order with each operator's output partition count, and the statement's
+//! answer. The plan comes from `PinnedQuery::create_physical_plan`, which plans
+//! the same logical plan on the same session as `execute`; it is not the handle
+//! the stream runs. The three legs:
 //!
 //! - leg 1, the Flight `DoGet` plan: `plan_pinned_lanes_distributed` with a
 //!   distributed scan over two slices (minted by `plan_distributed_slices_for`,
@@ -17,9 +20,11 @@
 //!   same, and assert that `SqlExecutor::explain` (which renders the first
 //!   attempt's physical plan) prints the identical plan.
 //!
-//! Each leg reads `subset_repartition_threshold` from the session options
-//! `session_config` builds for it (the session itself is private to
-//! `PinnedQuery`) and asserts DataFusion's default of 4.
+//! Each leg rebuilds the session options with `session_config` for its own
+//! configuration and spill decision (the query's session is private to
+//! `PinnedQuery`) and asserts `subset_repartition_threshold` is DataFusion's
+//! default of 4. Nothing in this repository sets it today, so that check fails
+//! only if `session_config` starts to set it.
 
 #![cfg(feature = "flight-sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -171,8 +176,9 @@ async fn publish(
 }
 
 /// Shard 0 holds the GET series and the other job's series; shard 1 holds the
-/// POST series and a second copy of GET/200's sample at 00:10 (the cross-shard
-/// duplicate). GET/200 and POST/200 also have a sample at 03:30, outside the
+/// POST series and a second copy of GET/200's sample at 00:10 (a cross-shard
+/// duplicate; it adds no distinct pair, so the asserted answer cannot see
+/// whether the dedup ran). GET/200 and POST/200 also have a sample at 03:30, outside the
 /// window.
 async fn fixture_store() -> Arc<dyn ObjectStoreBackend> {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
@@ -244,7 +250,7 @@ fn inputs() -> PinnedPlanInputs {
     }
 }
 
-/// The executed plan's operators in pre-order, each with its output partition
+/// The planned physical plan's operators in pre-order, each with its output partition
 /// count. Names only: an operator's expressions hold the statement's literals.
 fn operators(plan: &Arc<dyn ExecutionPlan>) -> Vec<(String, usize)> {
     fn walk(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<(String, usize)>) {
@@ -312,9 +318,11 @@ fn assert_subset_repartition_threshold(config: &SqlConfig, spill: SpillDecision<
 
 /// Leg 1's plan. It holds no exchange, as a spill-enabled session plans
 /// (ADR-0954): both aggregates run in one partition, and the only operator
-/// with more than one partition is the distributed scan, one per slice. The `FilterExec` above the dedup is
-/// the filter T7 and T9 read; the `ProjectionExec` under the inner
-/// `AggregateExec` evaluates `label()` for the DISTINCT keys (T8).
+/// with more than one partition is the distributed scan, one per slice. The
+/// `FilterExec` above the dedup is the filter T7 and T9 read. Read off the plan
+/// display and not asserted here: both aggregates run in mode `Single`, and the
+/// `ProjectionExec` under the inner `AggregateExec` evaluates `label()` for the
+/// DISTINCT keys (T8).
 const FLIGHT_PLAN: [(&str, usize); 12] = [
     ("ProjectionExec", 1),
     ("SortExec", 1),
