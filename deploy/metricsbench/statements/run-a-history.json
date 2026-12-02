@@ -1,0 +1,66 @@
+{
+  "description": "Run A of #4802: the span pass on the kept history bucket, every list with the collector. Window times come from the source run's readback-l1.json per-call windows, selectors from history-probes.json.",
+  "bucket": "mbr-3941d-7a92b7-ravel",
+  "probes": "history-probes.json",
+  "lists": [
+    {
+      "label": "probe-deadline",
+      "description": "The first recorded one-day window of samples.0 under a 2 s server deadline.",
+      "shape": "single",
+      "server_deadline_s": 2,
+      "collector": true,
+      "statements": [
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "deadline"}
+      ]
+    },
+    {
+      "label": "probe-disconnect",
+      "description": "The same window with the client giving up after 2 s while the server deadline is 120 s.",
+      "shape": "single",
+      "server_deadline_s": 120,
+      "collector": true,
+      "statements": [
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "disconnect", "client_timeout_s": 2}
+      ]
+    },
+    {
+      "label": "aa-pair",
+      "description": "An A/A pair: the first 10 windows of samples.0, alternating which server answers first; only server a exports spans.",
+      "shape": "pair",
+      "collector": true,
+      "statements": [
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 10, "targets": ["a", "b"], "alternate": true, "id_prefix": "aa"}
+      ]
+    },
+    {
+      "label": "windows-fresh",
+      "description": "Every recorded window of every probe on freshly recreated processes, checked against the source read-back's counts.",
+      "shape": "single",
+      "collector": true,
+      "probe_check": true,
+      "statements": [
+        {"expand": "readback-windows"}
+      ]
+    },
+    {
+      "label": "prime",
+      "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on the same processes.",
+      "shape": "single",
+      "collector": true,
+      "recreate": false,
+      "statements": [
+        {"expand": "readback-series-listing", "id": "series"}
+      ]
+    },
+    {
+      "label": "windows-primed",
+      "description": "Every recorded window again, on the processes the two lists before it warmed.",
+      "shape": "single",
+      "collector": true,
+      "recreate": false,
+      "statements": [
+        {"expand": "readback-windows"}
+      ]
+    }
+  ]
+}

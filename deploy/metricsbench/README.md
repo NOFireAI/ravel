@@ -288,7 +288,7 @@ scrape grid.
 | Ravel | `series_creation_rate_per_sec` (config/ravel-limits.toml) | `"unlimited"` | `10000` (100,000 burst) | Raised: the cardinality profile's first timestamp creates 1,000,000 series, ten times the burst | `docs/guides/admission-limits.md`: `Series-creation rate / burst \| 10,000/s / 100,000` |
 | Ravel | `max_active_streams` (config/ravel-limits.toml) | `200000` | `200000` (unchanged) | Kept: the lane writes no logs | `docs/guides/admission-limits.md`: `Active-stream cap (logs) \| 200,000` |
 | Ravel | `max_bytes_scanned` (config/ravel-limits.toml) | `"unlimited"` | `"unlimited"` (unchanged) | Kept: no comparator has a scanned-byte budget | `docs/guides/admission-limits.md`: `Query bytes-scanned budget \| unlimited` |
-| Ravel | `--gc-max-query-duration` (query deadline) | `120s` | `11m` (derived) | Lowered to Prometheus' `--query.timeout`; a hit is refused(budget) | `--gc-max-query-duration <DURATION>  This process's query-engine deadline ... Default when unset: derived (host-independent): 11m` |
+| Ravel | `--gc-max-query-duration` (query deadline) | `120s` | `11m` (derived) | Lowered to Prometheus' `--query.timeout`; a hit is `timeout`: every recorded deadline hit on the rate query is a 504 `timeout`, not `refused(budget)` (#4615) | `--gc-max-query-duration <DURATION>  This process's query-engine deadline ... Default when unset: derived (host-independent): 11m` |
 | Ravel | `--max-segments` | `1000000` | `1000000` (derived, unchanged) | Kept: 4 shards at this row's 500 ms flush age write at most 8 objects per second of ingest, so 1,000,000 needs 125,000 s (34.7 h) of replay before compaction; a hit is refused(budget) | `--max-segments <N> ... Default when unset: derived (host-independent): 1,000,000` |
 | Ravel | `--max-s3-requests` | `1527800` | `1527800` (derived at this row's 500 ms flush delay, unchanged; `385700` at the shipped 2 s) | Kept: at one GET per object and 8 objects per second, a read over the whole uncompacted replay needs 190,975 s (53.0 h) of ingest to reach it, and `--max-segments` refuses first, at 125,000 s. Above about 1.53 requests per object (1,527,800 / 1,000,000), as range reads give, this cap refuses first instead; a hit is refused(budget). `services/ravel-server/tests/metricsbench_request_budget.rs` fails if this value, `ravel.yml`'s and the server's derivation from `ravel.yml`'s command disagree | `--max-s3-requests <COUNT> ... Omitted (the default): the cap is DERIVED from` the shard count, `the ingest flush cadence, and the seal margin`; 1,527,800 at 4 shards and 500 ms is pinned in `crates/ravel-query/src/segment_admission.rs`, `derived_budget_covers_healthy_tail_plus_stall_alert_window` |
 | Ravel | `--max-series` | `1000000` | `10000` | Raised (#3306): the cardinality profile's 1,000,000 active series, equal to VictoriaMetrics' `-search.maxUniqueTimeseries`; the widest corpus union is 700,000 series. At the default, 15 of the 21 cardinality entries and 12 of the 22 churn entries would be refused | `--max-series <N>  Cap on the distinct series a single PromQL query may materialize ... Default when unset: ravel_query::DEFAULT_MAX_SERIES (10,000)` |
@@ -2454,6 +2454,170 @@ ro7). The provenance says `--store-backend s3`, endpoint `n/a` and
 `backend_bills_requests: true` (case s). Without the flags none of this happens
 (case s1). The lane has no credentials to record: neither engine is given a
 key.
+
+### Read-only kept-bucket runs
+
+`--readback-kept` (#4802) replays statement lists against a real-S3 bucket an
+earlier run kept, without writing to it. It starts only query processes:
+`ravel-server` runs `ravel.yml`'s command item for item with `--mode all`
+replaced by `--mode query`, and `--gc-max-query-duration` replaced only when a
+list sets `server_deadline_s` (cases readback_kept_changes_no_object,
+readback_kept_deadline). No ingest, fold, compaction or erasure runs, and
+`createbuckets` and `ravel-qualify` never run their own commands.
+
+```sh
+deploy/metricsbench/run.sh --readback-kept \
+  --ravel-image <REF@sha256:DIGEST> --ravel-source-commit <SHA> \
+  --real-s3-bucket-prefix <kept prefix> --real-s3-region <region> \
+  --readback-source /mb/source-out \
+  --statements deploy/metricsbench/statements/run-a-history.json \
+  --collector --out-dir /mb/out-run-a
+```
+
+`--readback-source` is the kept run's out-dir: `stamps.json` gives the anchor,
+profile and buckets, and `readback-l1.json` the read-back's per-call windows
+and its `sample_count` and `histogram_sample_count`. `<PREFIX>-ravel` has to
+be one of the source's buckets and the `bucket` every `--statements` file
+names, or the run exits 65.
+
+It exits 65 before anything starts on any writer or Stage 1 input:
+`MB_STAGE1`, `MB_STAGE1_ARMS`, `MB_SERIES_INDEX`, `MB_CONTROL_IMAGE`,
+`MB_CONTROL_SOURCE_COMMIT`, `MB_L1_MAX_PART_BYTES`, `--ravel-only`,
+`--resume-l1-from`, `--diagnostic-prometheus-max-samples`, `--passes`,
+`--reps`, `--rss-band`, the folded-catalog and objects bands, `--anchor-ms`,
+`--profile`, and a flag in `RAVEL_SERVER_EXTRA_FLAGS` or
+`RAVEL_SERVER_B_EXTRA_FLAGS` that would let a query process write or point it
+at another store: `--mode` and the fold, migrate, maintain, audit, retention,
+scrub, agents, alert, compaction, erasure, distributed-query, `--store` and
+`--s3-*` flags (cases
+readback_kept_writer_*). A statement file that does not parse exits 64 (case
+readback_kept_list_unparsable).
+
+#### What read-only means here
+
+`readonly-before` and `readonly-after` list every key, size and ETag under
+`t/` and read the metrics catalog HEAD with `ravel-cli catalog inspect`, both
+through `compose run --rm --no-deps` with the entrypoint replaced. Any key
+added, removed or changed, or any HEAD field or part that differs, fails
+`readonly-after` with exit 70 (cases readback_kept_key_added,
+readback_kept_etag_changed, readback_kept_head_changed). The harness issues
+no put, copy, sync, rm or delete toward the bucket in this mode.
+
+Two writes are outside that check, by name:
+
+- `sys/query/workers/`: the fanout shape's workers write heartbeats there.
+  It is listed apart, before and after, and its count is stamped under
+  `readback_kept.readonly.exceptions.sys_query_workers` (case
+  readback_kept_fanout).
+- Query audit records. `ravel.yml` passes `--audit-mode off`, and the query
+  command keeps it, so this mode writes none.
+
+`ravel-qualify`'s store qualify would also write under `sys/`, so the mode
+never runs it. A server that refuses to start on the bucket's qualification
+record fails step `ready` and says so (case readback_kept_not_ready);
+qualifying the bucket is an operator's explicit step.
+
+#### Shapes
+
+A list's `shape` picks the query processes:
+
+- `single`: `ravel-server`.
+- `pair`: adds `ravel-server-b` on `RAVEL_IMAGE_B` (default the
+  `--ravel-image`), with the same command and environment, on host port 4319
+  (case readback_kept_pair). A statement's `target` `b` sends it there.
+- `fanout`: `ravel-server`, `ravel-worker-1` and `ravel-worker-2`, each with
+  `--distributed-query`, the fragment and SQL ticket key files and fragment
+  TLS material under `/etc/ravel/fragment`, and the workers under the same
+  limits as `ravel-server` (case readback_kept_fanout). `openssl` makes the
+  key files, a CA and one fragment certificate (SAN `DNS:ravel-fragment`,
+  the server name the fragment client checks) in a `mktemp` directory
+  outside the out-dir. That directory is removed on exit, and
+  `readback_kept.tls` stamps how it was made, never its content.
+
+Each list's services are recreated with `--no-deps` and waited for, unless
+the list says `recreate: false`, which keeps the previous list's processes and
+needs the same shape, deadline and collector setting.
+
+#### Statement lists
+
+A `--statements` file is an object with `bucket`, an optional `description`,
+an optional `probes` file name (default `history-probes.json` beside it) and
+`lists`. A list has `label`, `description`, `shape`, `server_deadline_s` (null
+for `ravel.yml`'s 120 s), `collector`, `recreate`, `time_base` (`anchor`, the
+source's first sample, or `newest`, its newest), `probe_check` and
+`statements`. A statement has a stable `id`, `kind` (`promql-instant`,
+`promql-range`, `promql-series`, `sql-http` or `flight-sql`), `target`,
+`query`, `end_offset_ms` from the time base, `range_ms`, `step_ms`,
+`client_timeout_s` (default 120) and `scrape_metrics`. An `expand` entry
+writes statements from the source's read-back: `readback-windows` (every
+recorded window per probe), `readback-series-listing`, `readback-multistep`
+(one range query of 30 daily steps on the newest 30 window ends),
+`readback-utc-days` and `readback-30d` (`aligned` true or false).
+`flight-sql` statements are recorded as `skipped`: they need the Flight SQL
+step of task B1.
+
+Each answer is one record in `<out>/LABEL.results.jsonl`, summarised at
+`readback_kept.lists.LABEL.results.records.ID` in `stamps.json` with its class
+(`ok`, `timeout` by client or server, `refused`, `error` or `skipped`). A list
+whose records miss a statement, repeat one or name one it does not hold fails
+`results-LABEL` (case readback_kept_dropped_record). Each query service's log
+is in `<out>/logs/SERVICE.log`.
+
+The shipped lists, under [statements/](statements/):
+
+- `run-a-history.json`, Run A on the kept history bucket, every list with the
+  collector: `probe-deadline` (one window under a 2 s server deadline),
+  `probe-disconnect` (the same window, the client giving up after 2 s),
+  `aa-pair` (10 windows alternating between two servers), `windows-fresh`
+  (every window, with the probe check), `prime` (the read-back's series
+  listing) and `windows-primed` (every window again on the same processes)
+  (case readback_kept_shipped_run_a).
+- `run-b-leg-h.json`, Run B's leg H on the same bucket: `windows-fresh`,
+  `windows-primed`, `multistep`, `utc-days`, `30d-unaligned` and
+  `30d-aligned` (case readback_kept_shipped_leg_h).
+- `run-b-leg-c.json`, Run B's leg C on the kept concurrency bucket, on the
+  newest-sample time base, over the 1,800 s before the newest sample: rate
+  and the 15 s count range on the 121-point grid at a 15 s step, the 60 s
+  count range, presence, the count instant and the distinct-pair statement
+  over SQL and Flight SQL, on `single`; then the rate query under a 600 s
+  server deadline and a 600 s client timeout; then the same set on `fanout`,
+  less the SQL statement (case readback_kept_shipped_leg_c).
+
+#### The probe check
+
+A list with `probe_check: true` sums each `readback-windows` answer per probe
+and compares the sums with the source's `sample_count` (the `samples.*`
+probes) and `histogram_sample_count` (`histogram_samples`). A difference fails
+step `probe-check` with `probe-mismatch`, and every list of that statements
+file is listed in `readback_kept.void_lists` (cases readback_kept_probe_check,
+readback_kept_probe_mismatch). The check is necessary, not proof: another
+series with the same counts would pass it.
+
+#### Operator steps before a box run
+
+1. The collector digest. `run.sh`'s `COLLECTOR_IMAGE_DIGEST` ships empty, and
+   `--collector` refuses an empty or malformed one with exit 65 (cases
+   readback_kept_collector_empty, readback_kept_collector_malformed). Fill it
+   with the sha256 manifest digest of `COLLECTOR_IMAGE_TAG`, read and checked
+   with:
+
+   ```sh
+   docker buildx imagetools inspect otel/opentelemetry-collector-contrib:0.130.0
+   ```
+
+   `METRICSBENCH_COLLECTOR_DIGEST` replaces it for one run, and `stamps.json`
+   says which was used. The collector ([collector.yml](collector.yml),
+   [config/otel-collector.yaml](config/otel-collector.yaml)) writes spans to
+   `<out>/collector/spans.jsonl`; only `ravel-server` exports them (case
+   readback_kept_collector_ok).
+2. The probe selectors.
+   [statements/history-probes.json](statements/history-probes.json) holds the
+   three count probes' selectors and the series listing's metric names for
+   profile `history`, each with its basis in the read-back's code. A selector
+   still holding `FILL` is refused with exit 65 before anything starts. Check
+   them against `ReadbackPlan::observe` in
+   `crates/ravel-bench/src/metrics_ingest.rs` when the workload, seed or
+   read-back changes.
 
 ### The falsification run
 
