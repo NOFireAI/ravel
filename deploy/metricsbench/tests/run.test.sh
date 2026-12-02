@@ -568,6 +568,18 @@
 #                                       four buckets per prefix, --ravel-only
 #                                       PREFIX-ravel alone, no prefix 64;
 #                                       box-run.sh's measured_bucket_suffixes
+#   readback_kept_changes_no_object  --readback-kept, single shape, equal
+#                                       listings -> exit 0; one record per
+#                                       statement, each id once; no put, cp,
+#                                       sync, rm or delete toward the bucket;
+#                                       up names ravel-server alone with
+#                                       --no-deps; the overlay command is
+#                                       ravel.yml's item for item but
+#                                       --mode query; createbuckets and
+#                                       ravel-qualify only with their
+#                                       entrypoint replaced; the
+#                                       Authorization header from a 0600 file;
+#                                       flight-sql recorded skipped
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
@@ -6110,6 +6122,339 @@ expect_err "zf2: the empty pass said with where the capture is" "stage1 unrouted
 check "zf2: ravel-server.inspect.json beside the empty pass's query.log" 'j("stage1-unrouted/ravel-server.inspect.json")[0]["Name"] == "/metricsbench-ravel-server-1"'
 expect_file zf2 stage1-unrouted/ravel-server.log
 expect_no_file zf2 stage1-routed/ravel-server.inspect.json
+
+# --- readback_kept: the read-only kept-bucket mode ---------------------------
+#
+# Its own docker, curl and openssl stubs in RK_BIN, ahead of BIN on PATH.
+
+RK_BIN="${TMP}/rk-bin"
+RK_DROP_DIR="${TMP}/rk-drop"
+mkdir -p "${RK_BIN}" "${RK_DROP_DIR}"
+RK_TH="t/2f7a"
+
+# docker: the compose project's running services in $STUB_STATE.services and
+# its stopped state in $STUB_STATE.stopped. compose run answers the bucket
+# listing (aws s3api list-objects-v2, from $STUB_RK_T_LISTING filtered by
+# --prefix; after compose stop, STUB_RK_AFTER_ADD adds a key and
+# STUB_RK_AFTER_ETAG changes one key's ETag; sys/query/workers/ holds
+# STUB_RK_WORKER_KEYS keys) and ravel-cli catalog inspect (created_unix_ns
+# STUB_RK_AFTER_CREATED after compose stop).
+cat >"${RK_BIN}/docker" <<'STUB'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"${STUB_LOG}"
+services() { [ ! -f "${STUB_STATE}.services" ] || cat "${STUB_STATE}.services"; }
+phase=before
+[ ! -f "${STUB_STATE}.stopped" ] || phase=after
+case "$1" in
+  version) echo amd64 ;;
+  image)
+    ref="$3"
+    printf '[{"Id":"sha256:imageid","RepoDigests":["%s@%s"]}]\n' "${ref%%[:@]*}" "${ref#*@}"
+    ;;
+  volume) ;;
+  ps) services | sed 's/^/id-/' ;;
+  stats)
+    shift 4
+    for id in "$@"; do
+      printf '{"Name":"metricsbench-%s-1","MemUsage":"100MiB / 7.6GiB"}\n' "${id#id-}"
+    done
+    ;;
+  inspect)
+    shift
+    if [ "$1" = --format ]; then echo "${STUB_RK_WORKER_STATE:-running}"; exit 0; fi
+    printf '['
+    sep=""
+    for id in "$@"; do
+      s="${id#id-}"
+      printf '%s{"Name":"/metricsbench-%s-1","Image":"sha256:%s","State":{"Status":"running","ExitCode":0,"OOMKilled":false},"Config":{"Image":"stub/%s","Labels":{"com.docker.compose.service":"%s"}}}' \
+        "$sep" "$s" "$s" "$s" "$s"
+      sep=","
+    done
+    printf ']\n'
+    ;;
+  compose)
+    shift
+    while [ "$1" = "-f" ]; do shift 2; done
+    sub="$1"
+    shift
+    case "$sub" in
+      ps)
+        [ "$1" != -a ] || exit 0
+        [ "$1" != -q ] || ! services | grep -qxF -- "$2" || echo "id-$2"
+        ;;
+      up)
+        printf 'docker-compose-up %s\n' "$*" >>"${STUB_LOG}"
+        for a in "$@"; do
+          case "$a" in -*) ;; *) services | grep -qxF -- "$a" || echo "$a" >>"${STUB_STATE}.services" ;; esac
+        done
+        ;;
+      rm)
+        printf 'docker-compose-rm %s\n' "$*" >>"${STUB_LOG}"
+        for a in "$@"; do
+          case "$a" in -*) ;; *) services | grep -vxF -- "$a" >"${STUB_STATE}.tmp"; mv "${STUB_STATE}.tmp" "${STUB_STATE}.services" ;; esac
+        done
+        ;;
+      stop)
+        printf 'docker-compose-stop %s\n' "$*" >>"${STUB_LOG}"
+        : >"${STUB_STATE}.stopped"
+        ;;
+      down) rm -f "${STUB_STATE}.services" ;;
+      logs) echo "stub log $*" ;;
+      run)
+        printf 'docker-compose-run %s\n' "$*" >>"${STUB_LOG}"
+        case " $* " in
+          *" list-objects-v2 "*)
+            prefix=""
+            while [ $# -gt 0 ]; do
+              [ "$1" != --prefix ] || prefix="$2"
+              shift
+            done
+            python3 -I - "$prefix" "$phase" <<'PY'
+import json, os, sys
+prefix, phase = sys.argv[1], sys.argv[2]
+if prefix == "sys/query/workers/":
+    n = int(os.environ.get("STUB_RK_WORKER_KEYS", "0"))
+    doc = {"Contents": [{"Key": f"{prefix}w{i}", "Size": 5, "ETag": '"w"'} for i in range(n)]} if n else {}
+else:
+    with open(os.environ["STUB_RK_T_LISTING"]) as f:
+        doc = json.load(f)
+    if phase == "after":
+        add, etag = os.environ.get("STUB_RK_AFTER_ADD"), os.environ.get("STUB_RK_AFTER_ETAG")
+        if add:
+            doc["Contents"].append({"Key": add, "Size": 7, "ETag": '"added"'})
+        for o in doc["Contents"]:
+            if o["Key"] == etag:
+                o["ETag"] = '"changed"'
+    doc["Contents"] = [o for o in doc["Contents"] if o["Key"].startswith(prefix)]
+print(json.dumps(doc))
+PY
+            ;;
+          *" catalog inspect "*)
+            created=1760000000123456789
+            [ "$phase" = before ] || created="${STUB_RK_AFTER_CREATED:-$created}"
+            printf 'HEAD at t/2f7a/catalog/metrics/HEAD:\n'
+            printf 'watermark_hour: 488890\nfolder_id: 6f1c2d3e-0000-4000-8000-000000000001\ncreated_unix_ns: %s\n' "$created"
+            printf 'parts: 1\n  part[0] range=488880..=488890 key=t/2f7a/catalog/metrics/snap/488890.aaaa.csnap blake3=00ff size=10 entry_count=3\n'
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+exit 0
+STUB
+
+# curl: logs the URL and the request data. The IMDS fails; buildinfo and
+# /metrics answer 200; an instant query answers one series of value
+# STUB_RK_COUNT (default 5), the others an empty success. A query appends a
+# line to $MB_COLLECTOR_OUT_DIR/spans.jsonl when that directory exists. The
+# -H @FILE header file's mode and content are logged as curl-auth.
+cat >"${RK_BIN}/curl" <<'STUB'
+#!/usr/bin/env bash
+out=""
+url=""
+hdr=""
+data=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w | --max-time | -X) shift 2 ;;
+    -H)
+      case "$2" in @*) hdr="${2#@}" ;; esac
+      shift 2
+      ;;
+    --data-urlencode | --data-binary) data+=("$2"); shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf 'curl %s %s\n' "$url" "${data[*]}" >>"${STUB_LOG}"
+case "$url" in
+  *imds.invalid*) exit 6 ;;
+esac
+if [ -n "$hdr" ]; then
+  mode="$(stat -c %a "$hdr")"
+  if grep -qx 'Authorization: Bearer metricsbench-token' "$hdr"; then
+    printf 'curl-auth %s bearer\n' "$mode" >>"${STUB_LOG}"
+  else
+    printf 'curl-auth %s other\n' "$mode" >>"${STUB_LOG}"
+  fi
+fi
+case "$url" in
+  */api/v1/query) body="{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1,\"${STUB_RK_COUNT:-5}\"]}]}}" ;;
+  */api/v1/query_range) body='{"status":"success","data":{"resultType":"matrix","result":[]}}' ;;
+  */api/v1/series) body='{"status":"success","data":[]}' ;;
+  */api/v1/sql) body='{"status":"success","data":{"result":[]}}' ;;
+  *) body="stub ${url##*/}" ;;
+esac
+case "$url" in
+  */api/v1/*/buildinfo | */metrics) ;;
+  *) [ ! -d "${MB_COLLECTOR_OUT_DIR:-/nonexistent}" ] || echo '{"resourceSpans":[]}' >>"${MB_COLLECTOR_OUT_DIR}/spans.jsonl" ;;
+esac
+[ -z "$out" ] || printf '%s\n' "$body" >"$out"
+printf '200'
+STUB
+
+# openssl: logs every call; rand prints 64 hex digits, req writes its
+# -keyout and -out files.
+cat >"${RK_BIN}/openssl" <<'STUB'
+#!/usr/bin/env bash
+printf 'openssl %s\n' "$*" >>"${STUB_LOG}"
+if [ "$1" = rand ]; then
+  printf '%064d\n' 0
+  exit 0
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in -keyout | -out) echo stub >"$2" ;; esac
+  shift
+done
+STUB
+
+# python3 in RK_DROP_DIR: rkpy record for statement STUB_RK_DROP_IDX records
+# the statement before it instead, so the results hold one id twice, one id
+# never, and as many records as statements.
+cat >"${RK_DROP_DIR}/python3" <<STUB
+#!/usr/bin/env bash
+if [ "\${4:-}" = record ] && [ "\${7:-}" = "\${STUB_RK_DROP_IDX:-}" ]; then
+  set -- "\${@:1:6}" "\$((\$7 - 1))" "\${@:8}"
+fi
+exec "$(command -v python3)" "\$@"
+STUB
+chmod +x "${RK_BIN}/docker" "${RK_BIN}/curl" "${RK_BIN}/openssl" "${RK_DROP_DIR}/python3"
+
+# The kept run's output: stamps.json (profile ci, ANCHOR, bucket
+# mbt-ravel) and readback-l1.json with two one-day windows per probe key,
+# sample_count 20 and histogram_sample_count 10, so five per window match.
+RK_SRC="${TMP}/rk-source"
+mkdir -p "${RK_SRC}" "${TMP}/rk-statements"
+python3 -I - "${RK_SRC}" "${ANCHOR}" <<'PY'
+import json, os, sys
+d, anchor = sys.argv[1], int(sys.argv[2])
+with open(os.path.join(d, "stamps.json"), "w") as f:
+    json.dump({"profile": "ci", "anchor_ms": anchor, "ravel_only": {"store": {"bucket": "mbt-ravel"}}}, f)
+day = 86_400_000
+calls = [{"window": {"end_ms": anchor + 3 * day, "range_ms": day}}, {"window": {"end_ms": anchor + 4 * day, "range_ms": day}}]
+stats = {k: {"stats": "per_call", "calls": calls} for k in ("samples.0", "samples.1", "histogram_samples")}
+with open(os.path.join(d, "readback-l1.json"), "w") as f:
+    json.dump({"readback": {"sample_count": 20, "histogram_sample_count": 10, "query_stats": stats}}, f)
+PY
+cat >"${TMP}/rk-statements/history-probes.json" <<'JSON'
+{"probes": {
+  "samples.0": {"selector": "{__name__=\"g\",instance=\"i0\"}", "sums_into": "sample_count"},
+  "samples.1": {"selector": "{__name__=\"g\",instance=\"i40\"}", "sums_into": "sample_count"},
+  "histogram_samples": {"selector": "{__name__=\"h\",instance=\"i0\"}", "sums_into": "histogram_sample_count"}},
+ "series_listing_metrics": ["g", "h"]}
+JSON
+RK_T_LISTING="${TMP}/rk-t-listing.json"
+cat >"${RK_T_LISTING}" <<JSON
+{"Contents": [
+  {"Key": "${RK_TH}/catalog/metrics/HEAD", "Size": 300, "ETag": "\"h1\""},
+  {"Key": "${RK_TH}/catalog/metrics/snap/488890.aaaa.csnap", "Size": 900, "ETag": "\"s1\""},
+  {"Key": "${RK_TH}/m/c/0/488890/w.1.1.cmt", "Size": 80, "ETag": "\"c1\""},
+  {"Key": "${RK_TH}/m/l0/0/w.1.1.bbbb.rseg", "Size": 4000, "ETag": "\"l0\""},
+  {"Key": "${RK_TH}/m/l1/0/488890/cccc.0000.dddd.rseg", "Size": 9000, "ETag": "\"l1\""}]}
+JSON
+
+# rk_list_file NAME JSON-LISTS: a statement file for bucket mbt-ravel.
+rk_list_file() {
+  printf '{"bucket": "mbt-ravel", "description": "test %s", "lists": %s}\n' "$1" "$2" \
+    >"${TMP}/rk-statements/$1.json"
+}
+rk_list_file single '[{"label": "one", "shape": "single", "statements": [
+  {"id": "rate", "kind": "promql-range", "query": "sum(rate(m[5m]))", "range_ms": 1800000, "step_ms": 15000},
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"},
+  {"id": "series", "kind": "promql-series", "query": "{__name__=\"m\"}", "range_ms": 3600000, "scrape_metrics": true},
+  {"id": "pairs-sql", "kind": "sql-http", "query": "SELECT 1 FROM samples WHERE ts >= TIMESTAMP '\''{{START}}'\'' AND ts < TIMESTAMP '\''{{END}}'\''", "range_ms": 1800000},
+  {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT 1"}]}]'
+
+# rk_case NAME [ARGS...]: run.sh --readback-kept against the stubs, with
+# TMPDIR a per-case directory so the fanout TLS directory can be looked for.
+rk_case() {
+  local name="$1"
+  shift
+  OUT="${TMP}/${name}/out"
+  LOG="${TMP}/${name}/calls.log"
+  ERR="${TMP}/${name}/stderr.log"
+  RK_TMPDIR="${TMP}/${name}/tmpdir"
+  mkdir -p "${TMP}/${name}" "${RK_TMPDIR}"
+  : >"${LOG}"
+  rc=0
+  local run_path="${RK_BIN}:${BIN}:${PATH}"
+  [ -z "${STUB_RK_DROP_IDX:-}" ] || run_path="${RK_DROP_DIR}:${run_path}"
+  PATH="${run_path}" TMPDIR="${RK_TMPDIR}" \
+    STUB_LOG="${LOG}" STUB_STATE="${TMP}/${name}/state" STUB_REAL_UNAME="${REAL_UNAME}" STUB_REAL_DATE="${REAL_DATE}" \
+    STUB_RK_T_LISTING="${RK_T_LISTING}" \
+    METRICSBENCH_SAMPLE_INTERVAL=0.1 \
+    METRICSBENCH_READY_TRIES=3 METRICSBENCH_READY_INTERVAL=0 \
+    METRICSBENCH_IMDS="http://imds.invalid" METRICSBENCH_SLEEP="${BIN}/stubsleep" \
+    bash "${SCRIPT}" --readback-kept --ravel-image "${IMAGE}" --ravel-source-commit "${COMMIT}" \
+    --out-dir "${OUT}" --real-s3-bucket-prefix mbt --real-s3-region eu-west-1 \
+    --readback-source "${RK_SRC}" "$@" 2>"${ERR}" >/dev/null || rc=$?
+}
+
+# readback_kept_changes_no_object: the single shape, equal listings.
+rk_case readback_kept_changes_no_object --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_changes_no_object 0
+check "readback_kept_changes_no_object: one record per statement, each id once, in order" \
+  '[json.loads(l)["id"] for l in open(os.path.join(out, "one.results.jsonl"))] == ["rate", "count-instant", "series", "pairs-sql", "pairs-flight"]'
+check "readback_kept_changes_no_object: the stamped results name every statement" \
+  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["record_count"] == 5 and sorted(j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]) == sorted(["rate", "count-instant", "series", "pairs-sql", "pairs-flight"])'
+check "readback_kept_changes_no_object: classes ok 4, skipped 1" \
+  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["classes"] == {"ok": 4, "skipped": 1}'
+check "readback_kept_changes_no_object: readonly verdict unchanged, before equals after" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and j("readonly-before.json") == j("readonly-after.json") and j("readonly-before.json")["count"] == 5'
+check "readback_kept_changes_no_object: steps in order" \
+  'j("stamps.json")["steps_completed"] == ["image", "readonly-before", "sampler", "list-one", "stop", "memory", "readonly-after"]'
+if grep -E '^docker .*( s3 (cp|mv|rm|sync)| s3api (put|copy|delete)|put-object|delete-object|copy-object)' "${LOG}" >/dev/null; then
+  fail "readback_kept_changes_no_object: a write toward the bucket: $(grep -E 'put|delete|copy| rm | sync' "${LOG}")"
+else
+  pass "readback_kept_changes_no_object: no put, cp, sync, rm or delete toward the bucket"
+fi
+rk_ups="$(grep '^docker-compose-up ' "${LOG}")"
+if [ "${rk_ups}" = "docker-compose-up -d --no-deps --force-recreate ravel-server" ]; then
+  pass "readback_kept_changes_no_object: up names only ravel-server, with --no-deps"
+else
+  fail "readback_kept_changes_no_object: compose up lines: ${rk_ups}"
+fi
+rk_runs="$(grep '^docker-compose-run ' "${LOG}")"
+if [ -n "${rk_runs}" ] && ! grep '^docker-compose-run ' "${LOG}" | grep -v -- '--rm --no-deps -T --entrypoint ' >/dev/null &&
+  ! grep -E '^docker-compose-(up|start) .*(createbuckets|ravel-qualify)' "${LOG}" >/dev/null; then
+  pass "readback_kept_changes_no_object: createbuckets and ravel-qualify only run with their entrypoint replaced"
+else
+  fail "readback_kept_changes_no_object: compose run lines: ${rk_runs}"
+fi
+if python3 -I - "${HERE}/../ravel.yml" "${OUT}/one.overlay.yml" <<'PY'; then
+import json, sys
+# services/ravel-server/tests/metricsbench_request_budget.rs server_command:
+# the quoted items under ravel-server's `    command:`.
+lines = open(sys.argv[1]).read().splitlines()
+at = lines.index("  ravel-server:")
+at = next(i for i in range(at + 1, len(lines)) if lines[i].rstrip() == "    command:")
+items = []
+for line in lines[at + 1:]:
+    if not line.strip() or line.strip().startswith("#"):
+        continue
+    if not line.startswith("      - "):
+        break
+    items.append(line[len("      - "):].strip('"'))
+want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)]
+got = json.load(open(sys.argv[2]))["services"]["ravel-server"]["command"]
+sys.exit(0 if got == want and "all" in items and len(items) > 40 else 1)
+PY
+  pass "readback_kept_changes_no_object: the overlay command is ravel.yml's item for item, --mode query"
+else
+  fail "readback_kept_changes_no_object: overlay command differs: $(cat "${OUT}/one.overlay.yml")"
+fi
+check "readback_kept_changes_no_object: the overlay environment is the real-S3 one, no endpoint or keys" \
+  'j("one.overlay.yml")["services"]["ravel-server"]["environment"] == {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": "mbt-ravel", "RAVEL_S3_REGION": "eu-west-1"}'
+expect_log "readback_kept_changes_no_object: the Authorization header read from a 0600 file" "curl-auth 600 bearer"
+expect_no_log "readback_kept_changes_no_object: the token on no command line" "metricsbench-token"
+expect_no_log "readback_kept_changes_no_object: the flight-sql statement not sent" "SELECT 1\""
+expect_file readback_kept_changes_no_object bodies/one/series.metrics-before.txt
+expect_file readback_kept_changes_no_object bodies/one/series.metrics-after.txt
+expect_file readback_kept_changes_no_object logs/ravel-server.log
+check "readback_kept_changes_no_object: the flight-sql record skipped with its reason" \
+  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["class"] == "skipped" and j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["reason"] == "needs the Flight SQL step of task B1"'
 
 echo
 echo "${passes} passed, ${fails} failed"
