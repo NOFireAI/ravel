@@ -881,3 +881,58 @@ holds 359.1 objects on average and 1.23 series (comment 7116411876).
 Decision 1's "Why classes" paragraph assumes that the series of one shard
 share one object set. On this part they do not. What decides a series'
 object set on this profile is not measured.
+
+**Four routing forms (measured 2026-12-02).** The ravel-bench tool
+`metricsbench_series_classes` (pull request #4760, commit `1072ec6b1`)
+read a downloaded copy of the part's objects, encoded today's three fields
+and four candidate forms, decoded each candidate back and routed every
+series with it. Pre-registration: comment 7343711867. Readout: comments
+7345013129 and 7345015221. The run ended "answered": every exact figure
+the pre-registration fixed matched, and two predicted byte ranges did not
+(see "The unexplained difference").
+
+The candidates:
+
+- (a) a 16-byte record per object: the smallest and the largest `skey` it
+  holds. A series routes to every object of its shard whose range covers
+  its `skey`. It replaces `series_class` and `class_objects`.
+- (b) `class_objects` as postings of entry kind 1: each class to its
+  ascending entry ordinals. It replaces `class_objects`.
+- (c) no classes: each `skey` to its ascending entry ordinals, as postings
+  of entry kind 1. It replaces `series_class` and `class_objects`.
+- (d) the classes sorted by their ordinal lists, each written as the
+  ordinals removed from and added to the list before it, in chunks of 64
+  classes compressed on their own, with `series_class` holding each
+  series' position in that order. It replaces both fields. It is a model
+  encoding, not a format: it has no leaf envelope, no checksum, no decode
+  bound and no carry rule.
+
+Exact for the whole part, because these figures sum exactly over the four
+runs:
+
+| figure | value | source |
+|---|---|---|
+| objects, series, classes | 15,249; 1,000,000; 810,285 | comment 7345015221 |
+| (series, object) holder pairs | 359,281,333 | comment 7345015221 |
+| (b), (c), (d) routing | every holder kept, no object added | comment 7345015221 |
+| (a) routing | every holder kept; 3,452,027,756 (series, object) pairs added; 3,811.3 objects per series against 359.3 holders, 10.608 times the holders; 0.99975 of the shard's objects | comment 7345015221 |
+| objects whose `skey`s are a contiguous run of their shard's | 0 | comment 7345015221 |
+| gaps between consecutive entry ordinals of a class | 99.75 % fall in 9 to 16; 1.29 bits per gap (order-0 entropy) in each shard | comment 7345015221 |
+
+Bytes, as four per-shard encodings summed. The tool's load of the whole
+part was estimated at 31 to 35 GB and the machine had 29.6 GiB available,
+so the run was four runs, one per shard (comment 7343711867).
+
+| form | own bytes | index bytes | share of part data bytes | source |
+|---|---|---|---|---|
+| (a) | 243,984 (a raw table, 16 B per object, not compressed) | 31,344,930 | 0.196 % | comment 7345015221 |
+| (b) | 65,436,622 | 108,207,793 | 0.675 % | comment 7345015221 |
+| (c) | 85,709,492 | 116,810,438 | 0.729 % | comment 7345015221 |
+| (d) | 20,701,274 (compressed chunks plus 4 B per chunk) | 63,508,690 | 0.396 % | comment 7345015221 |
+
+Index bytes are a form's own bytes plus the fields it keeps, also as four
+shard encodings: `series_label` (31,100,946 B) for all four,
+`series_class` (11,670,225 B) for (b), and a `series_class` keyed by
+position (11,706,470 B) for (d) (comment 7345015221). All four are under
+the pre-registered line of 152,200,324 B, 0.95 % of the part's data bytes
+(comments 7343711867 and 7345013129).
