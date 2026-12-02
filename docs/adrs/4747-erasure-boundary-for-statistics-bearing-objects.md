@@ -2127,3 +2127,8 @@ leg.
 
 The wording of decision (a), with both HEAD conditions, is in the `.done`
 row of `docs/consistency-model.md` and in `docs/deletion-and-gc.md`.
+
+**The series (fold race amendment: decision point 6, "The cases", Task
+changes).** Decision point 6 asks for one gauge and the no-route counter.
+Four series landed in #4810, each by `mode` and `signal`, none with an
+alert:
