@@ -962,3 +962,29 @@ explained.
   about 1.4 % and 1.6 % (comment 7343711867).
 - That (d) is a format, the cause of the class count, and the cause of the
   `class_objects` difference.
+
+**Two rules** (owner decision of 2026-12-02, comment 7349729986).
+They bind any amendment that changes what the fold writes for series
+routing.
+
+1. A candidate is promoted only if it keeps every true holder, fits the
+   1 % cap and beats value-level routing end to end.
+   - *Keeps every true holder:* it drops no object that holds a matching
+     series. All four candidates met this on the measured part: (b), (c)
+     and (d) route to exactly the holders, and (a) routes to a superset of
+     them (comment 7345015221). Row A1 asks for more than this rule: the
+     holders, the token-only objects and no other object. Over the whole
+     part (a) routed a series to 3,811.3 objects on average against 359.3
+     holders (comment 7345015221). The run routed series, not statements,
+     so it gives no figure for (a) on row A1. Whether a form that opens
+     more objects than the holders is acceptable is decided on the
+     end-to-end figures, and row A1 stands until an amendment restates
+     it.
+   - *Fits the 1 % cap:* as one whole-part encoding, it is at or under
+     `metrics_series_index_max_ratio_ppm` at its default. That is row A6's
+     miss line, not its 0.5 % target.
+   - *Beats value-level routing end to end:* against the label-value route
+     of ADR-3694, on the same part and the same machine, on figures that a
+     pre-registration fixes before the run.
+2. A second part shape is measured before any format decision. Every
+   figure of this section comes from one part of one profile.
