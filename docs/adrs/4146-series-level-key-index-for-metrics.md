@@ -828,3 +828,12 @@ judged on object count, not on a different per-object probe.
 | R2 series route in the resolve: passes A to C shared over the statement's routed plans, the `Q_A` and `Q_BC` byte budgets over each pass's union with their unbridged-case checks, the cheapest-first admission of plans to each pass, the budgets summed over a pass's slices and the `S_max` skip (decision 3), `S_max` over the union and the `S_max` override A9 uses, the per-plan and per-part declines, the new counters and pass rows, the ordering against `label_value`, docs/query-engine.md | 3, 4 | ravel-query, ravel-server | R1 | medium |
 | W1 the fold build and carry behind `metrics_series_index`, off, writing the posting fields through R1's kind-1 splitter and encoder; the cap and its report | 1, 2 | ravel-catalog, ravel-server, ravel-cli | R1 released to every process | medium |
 | M1 harness `series_holders` stamp and the acceptance run | acceptance | ravel-bench | R2, W1 | low |
+
+## Amendment (2026-12-02, #4146): M1 missed A6, four routing forms are measured, and two rules bind what replaces `class_objects`
+
+<!-- amendment-applies: sections="1. The index: a series key, label-pair postings, and object-set classes|Worked example: the cardinality tenant and `mb_single_counter_rate`|Rejected alternatives|Consequences|Acceptance (pre-registered; a figure outside its band is a miss)" pointer="2026-12-02 amendment" -->
+
+This section records three measurements on one part, says what they do
+not establish, and adds two rules. It changes no decision of this ADR. The
+three fields, the cap, the reader constants and decision 5's format stand
+as written, and `metrics_series_index` stays off by default.
