@@ -6966,6 +6966,15 @@ for rk_what in first shape deadline collector image_b droppable; do
   rk_expect_refused "readback_kept_recreate_${rk_what}" 64
   expect_err "readback_kept_recreate_${rk_what}: stderr names the rule" "recreate false keeps the previous list's processes, so it needs the same shape, server_deadline_s, collector and image_b as the list before it"
 done
+# A retry list may send nothing, so a later recreate false has no processes
+# it can rely on: here the first list of a second file follows one.
+printf '{"bucket": "mbt-ravel", "retry_timeout_s": 600, "lists": [{"label": "one", "shape": "single", "statements": [%s]}]}\n' "${RK_Q}" \
+  >"${TMP}/rk-statements/recreate_retry_a.json"
+rk_list_file recreate_retry_b "[{\"label\": \"two\", \"shape\": \"single\", \"server_deadline_s\": 600, \"recreate\": false, \"statements\": [${RK_Q}]}]"
+rk_case readback_kept_recreate_retry --statements "${TMP}/rk-statements/recreate_retry_a.json" \
+  --statements "${TMP}/rk-statements/recreate_retry_b.json"
+rk_expect_refused readback_kept_recreate_retry 64
+expect_err "readback_kept_recreate_retry: stderr names the rule" "list two: recreate false keeps the previous list's processes"
 
 # FILL: a probe selector, and a query written by hand.
 mkdir -p "${TMP}/rk-fill"
