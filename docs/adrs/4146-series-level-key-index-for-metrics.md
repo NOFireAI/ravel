@@ -182,7 +182,9 @@ classes collapse it to one entry per (class, object), which is the part's
 entry count when shards are disjoint. When classes do not collapse
 (churn, or objects that split one shard's series), the leaf byte cap of
 decision 2 leaves the part uncovered and the label-value route answers
-for it as today.
+for it as today. On the part M1 measured, 1,000,000 series fall into 810,285
+classes and the classes do not collapse the list (see the 2026-12-02
+amendment below).
 
 ### 2. The fold builds the three fields under a new switch, beside `label_value`
 
@@ -558,6 +560,10 @@ series count.
 | plan phase | 1,067 GETs and 69.9 MB scaled by 145 / 1,601: about 97 GETs and 6.3 MB | predicted, assuming plan cost per opened object stays as measured in comment 6790288400 |
 | dollars, plan plus probe plus leaf | about 220 GETs ($0.0001) and 68 MB = 0.064 GiB ($0.0006), about $0.0007, against $0.0074 | predicted, at the $0.40 per million GETs and $0.01 per GiB of docs/adrs/3694-long-range-metrics-exact-economics.md:789-794 |
 
+The classes row, and the `class_objects` and index-bytes rows that follow
+from it, did not hold on the part M1 measured (see the 2026-12-02
+amendment below).
+
 Decode memory, from decompressed bytes as the decode bounds take them: the
 largest frame pass A reads is the `__name__` posting's bucket, about 2.1
 MB decompressed (1.94 MB on-object), which reserves the kind-1 bound of
@@ -695,7 +701,9 @@ Fold, per tenant (predicted):
   directly.** About 13.6 GB decompressed on the worked example, half the
   part's data bytes, against 39.3 to 40.5 MB on-object with classes
   (section "Expected cost"); it would
-  not pass the cap on a shard-flush L0 part.
+  not pass the cap on a shard-flush L0 part. The 2026-12-02 amendment below
+  records a measured size for this form, as postings, on one part, and
+  keeps it in play as a candidate. It does not reverse this rejection.
 - **Part-local dense series ordinals instead of `skey`.** Smaller
   postings (a dense ordinal delta is 1 to 3 bytes, against 7), but an
   ordinal is meaningless outside the build that assigned it, so the
@@ -724,7 +732,10 @@ Fold, per tenant (predicted):
   has the value-combination index's size. Where approximation could be
   opt-in is a later, visible knob that shrinks `series_label` by dropping
   postings over a size, which the intersection already tolerates exactly
-  (decision 3); it is not needed at the predicted 0.15 %.
+  (decision 3); it is not needed at the predicted 0.15 %. The 2026-12-02
+  amendment below keeps one per-object form in play as a candidate, a
+  `skey` range per object that was measured to add objects and drop none.
+  It does not reverse this rejection.
 - **Bigger label dictionaries per object (a per-object series table in
   the snapshot entry, or SERIES_META in the leaf).** The data already
   sits in each object's catalog, and reading it is the 394 KB per object
@@ -758,7 +769,9 @@ Fold, per tenant (predicted):
   because of the plans beside it.
 - The fold writes three more fields per metrics part, predicted at 0.15 %
   of data bytes on the cardinality tenant, decodes label sets of new
-  series, and reads catalog ranges on a rebuild.
+  series, and reads catalog ranges on a rebuild. Measured at 3.878 % on the
+  M1 part, where the fold did not publish the index (see the 2026-12-02
+  amendment below).
 - The leaf format moves to version 3 for the new fields; the
   readers-before-writers order of decision 5 governs the rollout, and an
   older process degrades to today's route, not to a wrong answer.
@@ -790,6 +803,10 @@ objects, not from the index.
 | A8. older reader | a query node at the step-1-less build over a HEAD carrying version 3 refs routes on `label_value` alone with equal results | any refusal or difference | predicted |
 | A9. large intersection, `mb_selective_job_rate_sum` (benchmarks/metrics/metrics.corpus.json:69; `k` = 2, `M` about 75,000: 300,000 `metricsbench_requests_total` series over 4 `job` values), series leaf bytes per covering part, on-object | `k` and `M` recorded. Run 1, default `S_max`: the part declines after pass A, no pass B or C GET; series leaf bytes are pass A's, 1.94 + 1.66 = 3.61 MB past its prefix. Run 2, the same statement with `S_max` lifted above `M` (a resolve override R2 exposes for this check only): pass B records `distinct_buckets` equal to the `series_class` leaf's `2^bucket_bits` (1,024 at 21 classes, predicted) and `bridged_bytes` equal to its whole on-object body, which the router knows exactly as the leaf ref's `size` minus `prefix_len` (proto/ravel/catalog.proto:295 and :300; 9.55 MB at 21 classes, predicted); both are the set plan's figures, `KeyIndexSetPlan::distinct_buckets` and `bridged_bytes` (kidx.rs:1524-1533), which the probe copies into its record before it compares (kidx.rs:1467-1468). It declines on `Q_BC` after its prefix, so passes B and C read only that prefix, 4 KB of directory at `bucket_bits` 10 | run 1: any pass B or C GET, or pass A over 5.8 MB per covering part (A3's ratio of miss to target, 1.6, applied to 3.61 MB); run 2: any pass B or C bucket read, passes B and C over 4 MiB past their prefixes per covering part, a recorded `distinct_buckets` other than `2^bucket_bits`, or a recorded `bridged_bytes` under 99 % or over 100 % of the leaf's `size` minus `prefix_len` (a band on the leaf's own recorded length, so no predicted compression ratio enters it; under 100 % only when a frame is untouched, which 75,000 keys over 1,024 or 2,048 buckets leave with probability under 10^-12) | predicted; `M` from the `series_permille` and `job` values in benchmarks/metrics/workload.json:1, the bytes from docs/adrs/assets/4146-leaf-bytes-sim.py |
 | A10. several plans whose union is over budget, the two constructed statements of section "Expected cost" (each an `or` of its selectors), series leaf bytes per covering part, on-object | `K`, `M`, each plan's own pass A bytes and each pass's admitted plans recorded. Run 1, twelve `metricsbench_gauge_cpu_percent{job, region}` plans: `K` = 8; pass A admits 2 to 4 plans (3 predicted: taking the simulated frames of the `__name__` posting, 2,568,612 B, and of value 0's `job` and `region` postings, 1,662,584 B and 934,525 B, for every value, a union fits `Q_A` (8,388,608 B) with one job and up to three regions or two jobs and two regions, 7,034,771 or 7,762,830 B, and not with three jobs or two jobs and three regions, 8,490,889 or 8,697,355 B; any two plans fit), reads at most `Q_A` past its prefix (7.0 MB predicted for 3), and no pass B or C GET follows, since each admitted `|S|` is about 33,333. Run 2, sixty-four `metricsbench_requests_total{instance}` plans: `K` = 65, pass A about 2.93 MB past its prefix with `distinct_buckets` recorded (63 predicted; at 64 or fewer, `bridged_bytes` is 0 and the route's own frame count is the figure compared with `Q_A`, the case this run exists to exercise); 3 plans pass `S_max`, `M` = 192, and the other 61 decline; all 3 fit pass B's share (3.48 to 3.56 MB of pass B at `M` = 192 in the table of section "Expected cost"), so pass B reads for 3 plans; passes B and C at most `Q_BC` past their prefixes. Both runs: series leaf bytes at most `Q_A + Q_BC` = 12 MiB past the prefixes; `segmentsPrunedBySeriesIndex` 0, since each part has plans the label-value route answered; result hash equal to the unrouted run and to the label-value-only run | run 1: `K` other than 8, an admitted count outside 2 to 4, pass A over 8 MiB, or any pass B or C GET; run 2: `K` other than 65, pass A over 4.69 MB (A3's ratio, 1.6, applied to 2.93 MB), more than 3 plans or more than 192 keys admitted to pass B, or passes B and C over 4 MiB; either run: series leaf bytes over 12 MiB past the prefixes, a nonzero `segmentsPrunedBySeriesIndex`, or any result difference | predicted; the plans' series counts from crates/ravel-bench/src/metrics_gen.rs:755-770 and benchmarks/metrics/workload.json:1, the bytes from docs/adrs/assets/4146-leaf-bytes-sim.py |
+
+M1's outcome for each row is in the 2026-12-02 amendment below: A6 missed
+and A1 to A3 were not answered. That amendment also adds two rules for a
+form that replaces `class_objects`.
 
 The miss line on A1 is exactness, not a tolerance: the route has no
 approximate step, so any object above `series_holders` plus token objects
@@ -828,3 +845,178 @@ judged on object count, not on a different per-object probe.
 | R2 series route in the resolve: passes A to C shared over the statement's routed plans, the `Q_A` and `Q_BC` byte budgets over each pass's union with their unbridged-case checks, the cheapest-first admission of plans to each pass, the budgets summed over a pass's slices and the `S_max` skip (decision 3), `S_max` over the union and the `S_max` override A9 uses, the per-plan and per-part declines, the new counters and pass rows, the ordering against `label_value`, docs/query-engine.md | 3, 4 | ravel-query, ravel-server | R1 | medium |
 | W1 the fold build and carry behind `metrics_series_index`, off, writing the posting fields through R1's kind-1 splitter and encoder; the cap and its report | 1, 2 | ravel-catalog, ravel-server, ravel-cli | R1 released to every process | medium |
 | M1 harness `series_holders` stamp and the acceptance run | acceptance | ravel-bench | R2, W1 | low |
+
+## Amendment (2026-12-02, #4146): M1 missed A6, four routing forms are measured, and two rules bind what replaces `class_objects`
+
+<!-- amendment-applies: sections="1. The index: a series key, label-pair postings, and object-set classes|Worked example: the cardinality tenant and `mb_single_counter_rate`|Rejected alternatives|Consequences|Acceptance (pre-registered; a figure outside its band is a miss)" pointer="2026-12-02 amendment" -->
+
+This section records three measurements on one part, says what they do
+not establish, and adds two rules. It changes no decision of this ADR. The
+three fields, the cap, the reader constants and decision 5's format stand
+as written, and `metrics_series_index` stays off by default.
+
+All three measurements ran on the one metrics part of the `cardinality`
+tenant that M1 built: 15,249 L0 objects and 16,021,086,848 B of data
+(comment 7074837666). M1 read it in bucket `mbr-4146-876e36-ravel`; the
+other two read its copy, `mbr-4146r-7a92b7-ravel` (comment 7116411876). A
+byte figure of a field below is an on-object byte of its encoded leaves,
+this ADR's byte basis. Two candidates are not leaves, and their rows say
+what their bytes count (comment 7343711867). MB is 10^6 bytes.
+
+**M1, the acceptance run (measured 2026-11-22).** The fold built the three
+fields and did not publish them, because together they were over the cap.
+The routed HEAD carried `label_value` refs only, and the series route did
+not run (comment 7074837666).
+
+| row | outcome | source |
+|---|---|---|
+| A1 objects opened | not answered: all 75 routed records with a series stamp show the series route absent. `series_holders` for `mb_single_counter_rate` is 141, inside 139 to 143 | comment 7074837666 |
+| A2 probe wire, A3 leaf reads | not answered: both need the series route | comment 7074837666 |
+| A4 result agreement | routed and unrouted result hashes are equal on 18 of 18 entries compared, for the label-value route only. There is no hash comparison with the label-value-only build | comment 7074837666 |
+| A5 nonselective control | a partial answer: the series route was absent in both arms. Latency: 0 of 18 statements slower, ratio median 0.995, largest 1.041. The GET and byte clause was not judged | comment 7074837666 |
+| A6 fold | missed. The three fields need 621,259,358 B, 3.878 % of the part's data bytes, against the cap of 160,210,868 B (1 %) and a predicted 39.3 to 40.5 MB. One part has no series index. The advancing-fold clause was not measured | comment 7074837666 |
+| A7 to A10 | not measured | comment 7074837666 |
+
+**The split by field (a rebuild on the copy, measured 2026-11-23).** Every
+pre-registered figure of this run was inside its range, and its total is
+M1's byte count (comment 7116411876).
+
+| figure | value | this ADR predicted | source |
+|---|---|---|---|
+| series | 1,000,000 | 1,000,000 | comment 7116411876 |
+| classes | 810,285 | about 21 | comment 7116411876 |
+| `series_label` | 29,750,168 B, 4,170,000 posting values | 29.8 MB | comment 7116411876 |
+| `series_class` | 11,678,488 B, 1,000,000 posting values | 9.55 to 10.65 MB | comment 7116411876 |
+| `class_objects` | 579,830,702 B, 290,987,356 entries, 1.99 B per entry | 34 to 95 KB | comment 7116411876 |
+| the three fields | 621,259,358 B, of which `class_objects` is 93.3 % | 39.3 to 40.5 MB | comment 7116411876 |
+
+So the whole excess is one field, `class_objects`, which holds one entry
+per class and object of the class (comment 7116411876). A series of this
+profile sits in about 359 of the part's 15,249 objects: 359,281,333
+(series, object) pairs over 1,000,000 series (comment 7086481859). A class
+holds 359.1 objects on average and 1.23 series (comment 7116411876).
+Decision 1's "Why classes" paragraph assumes that the series of one shard
+share one object set. On this part they do not. What decides a series'
+object set on this profile is not measured.
+
+**Four routing forms (measured 2026-12-02).** The ravel-bench tool
+`metricsbench_series_classes` (pull request #4760, commit `1072ec6b1`)
+read a downloaded copy of the part's objects, encoded today's three fields
+and four candidate forms, decoded each candidate back and routed every
+series with it. Pre-registration: comment 7343711867. Readout: comments
+7345013129 and 7345015221. The run ended "answered": every exact figure
+the pre-registration fixed matched, and two predicted byte ranges did not
+(see "The unexplained difference").
+
+The candidates:
+
+- (a) a 16-byte record per object: the smallest and the largest `skey` it
+  holds. A series routes to every object of its shard whose range covers
+  its `skey`. It replaces `series_class` and `class_objects`.
+- (b) `class_objects` as postings of entry kind 1: each class to its
+  ascending entry ordinals. It replaces `class_objects`.
+- (c) no classes: each `skey` to its ascending entry ordinals, as postings
+  of entry kind 1. It replaces `series_class` and `class_objects`.
+- (d) the classes sorted by their ordinal lists, each written as the
+  ordinals removed from and added to the list before it, in chunks of 64
+  classes compressed on their own, with `series_class` holding each
+  series' position in that order. It replaces both fields. It is a model
+  encoding, not a format: it has no leaf envelope, no checksum, no decode
+  bound and no carry rule.
+
+Exact for the whole part, because these figures sum exactly over the four
+runs:
+
+| figure | value | source |
+|---|---|---|
+| objects, series, classes | 15,249; 1,000,000; 810,285 | comment 7345015221 |
+| (series, object) holder pairs | 359,281,333 | comment 7345015221 |
+| (b), (c), (d) routing | every holder kept, no object added | comment 7345015221 |
+| (a) routing | every holder kept; 3,452,027,756 (series, object) pairs added; 3,811.3 objects per series against 359.3 holders, 10.608 times the holders; 0.99975 of the shard's objects | comment 7345015221 |
+| objects whose `skey`s are a contiguous run of their shard's | 0 | comment 7345015221 |
+| gaps between consecutive entry ordinals of a class | 99.75 % fall in 9 to 16; 1.29 bits per gap (order-0 entropy) in each shard | comment 7345015221 |
+
+Bytes, as four per-shard encodings summed. The tool's load of the whole
+part was estimated at 31 to 35 GB and the machine had 29.6 GiB available,
+so the run was four runs, one per shard (comment 7343711867).
+
+| form | own bytes | index bytes | share of part data bytes | source |
+|---|---|---|---|---|
+| (a) | 243,984 (a raw table, 16 B per object, not compressed) | 31,344,930 | 0.196 % | comment 7345015221 |
+| (b) | 65,436,622 | 108,207,793 | 0.675 % | comment 7345015221 |
+| (c) | 85,709,492 | 116,810,438 | 0.729 % | comment 7345015221 |
+| (d) | 20,701,274 (compressed chunks plus 4 B per chunk) | 63,508,690 | 0.396 % | comment 7345015221 |
+
+Index bytes are a form's own bytes plus the fields it keeps, also as four
+shard encodings: `series_label` (31,100,946 B) for all four,
+`series_class` (11,670,225 B) for (b), and a `series_class` keyed by
+position (11,706,470 B) for (d) (comment 7345015221). All four are under
+the pre-registered line of 152,200,324 B, 0.95 % of the part's data bytes
+(comments 7343711867 and 7345013129).
+
+**The unexplained difference.** In the same four runs the tool encoded
+today's `class_objects` at 701,896,222 B, against a predicted 550,839,166
+to 608,822,237 B. That is 15.3 % above the top of the range and
+122,065,520 B above the rebuild's whole-part 579,830,702 B: 2.41 B per
+entry in every shard against 1.99 (comment 7345015221). The sum of today's
+three fields missed with it. The tool and the fold call the same encoder
+with the same leaf limits (comment 7345015221). The difference is not
+explained.
+
+**Not established.**
+
+- A whole-part byte figure for any candidate. The pre-registration had put
+  the difference between four shard encodings and one whole-part encoding
+  at about 5 MB (comment 7343711867). For the one field that has both
+  figures it is 122 MB. So the run shows that each candidate fits as four
+  shard encodings, and it shows no margin to a whole-part encoding.
+- Anything end to end: leaf GETs per query, objects opened, bytes decoded
+  per lookup, the fold's build time and memory for a candidate, query wall
+  time. No reader and no writer exists for a candidate.
+- Any other part shape: another profile, tenant, part or level. (b) and
+  (c) fit here because this profile's gaps are regular. The
+  pre-registration, pricing irregular gaps, expected both over the cap, at
+  about 1.4 % and 1.6 % (comment 7343711867).
+- That (d) is a format, the cause of the class count, and the cause of the
+  `class_objects` difference.
+
+**Two rules** (owner decision of 2026-12-02, comment 7349729986).
+They bind any amendment that changes what the fold writes for series
+routing.
+
+1. A candidate is promoted only if it keeps every true holder, fits the
+   1 % cap and beats value-level routing end to end.
+   - *Keeps every true holder:* it drops no object that holds a matching
+     series. All four candidates met this on the measured part: (b), (c)
+     and (d) route to exactly the holders, and (a) routes to a superset of
+     them (comment 7345015221). Row A1 asks for more than this rule: the
+     holders, the token-only objects and no other object. Over the whole
+     part (a) routed a series to 3,811.3 objects on average against 359.3
+     holders (comment 7345015221). The run routed series, not statements,
+     so it gives no figure for (a) on row A1. Whether a form that opens
+     more objects than the holders is acceptable is decided on the
+     end-to-end figures, and row A1 stands until an amendment restates
+     it.
+   - *Fits the 1 % cap:* as one whole-part encoding, it is at or under
+     `metrics_series_index_max_ratio_ppm` at its default. That is row A6's
+     miss line, not its 0.5 % target.
+   - *Beats value-level routing end to end:* against the label-value route
+     of ADR-3694, on the same part and the same machine, on figures that a
+     pre-registration fixes before the run.
+2. A second part shape is measured before any format decision. Every
+   figure of this section comes from one part of one profile.
+
+**In play.** All four candidates. None is chosen, ranked or dropped here.
+Two of them are forms that "Rejected alternatives" above rejects, (c) as
+the series index without classes and (a) as a per-object filter over
+`skey`; keeping them in play reverses neither rejection.
+
+**Not decided here.** No format change: no new field, no entry kind and no
+leaf version. No change to the cap, to `Q_A`, `Q_BC` or `S_max`, or to any
+default. The cap and its default stand; the owner separately approved one
+pre-registered paired run on a copy of the part, with today's index
+published there at a raised cap, and the kept part itself is never written
+(comment 7349729986). A change to what the fold writes into a `.kidx` leaf
+is a persistent-format change. It gets its own amendment under the format
+procedure, and the owner approves it. The measurements that come first are
+tracked on issue #4146.
