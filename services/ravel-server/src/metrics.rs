@@ -6129,6 +6129,24 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// `erasure_rewrite_deadline`, summed over those pairs. A gauge, rendered
     /// as `ravel_maintain_erasure_requests_past_deadline`.
     pub erasure_requests_past_deadline: u64,
+    /// Pending erasure requests of this signal the catalog HEAD check held in
+    /// a bucket that cycle's passes judged (ADR-4747 decision (a)), summed
+    /// over the pairs. A gauge, rendered as
+    /// `ravel_maintain_erasure_requests_blocked_by_head`.
+    pub erasure_requests_blocked_by_head: u64,
+    /// Pending erasure requests of this signal that cycle held only for a
+    /// newer catalog HEAD (ADR-4747, the fold race amendment), summed over the
+    /// pairs. A gauge, rendered as
+    /// `ravel_maintain_erasure_requests_waiting_for_newer_head`.
+    pub erasure_requests_waiting_for_newer_head: u64,
+    /// Requests of this signal counted on either gauge above by a pass whose
+    /// tick had no refold route, since process start. A counter, rendered as
+    /// `ravel_maintain_erasure_requests_without_refold_route_total`.
+    pub erasure_requests_without_refold_route: u64,
+    /// First sights of this signal held in memory after each pair's pass that
+    /// cycle, summed over the pairs. A gauge, rendered as
+    /// `ravel_maintain_erasure_first_sights`.
+    pub erasure_first_sights: u64,
     /// Claim acquisitions for this signal since process start, fresh or
     /// stolen (ADR-1029 decision 3, issue #1035). A counter, backing
     /// `ravel_maintain_claims_acquired_total`.
@@ -6326,6 +6344,13 @@ impl MaintenanceSafetySnapshot {
                     units_scan_failed: metrics.units_scan_failed(signal),
                     erasure_oldest_pending_age_ns: metrics.erasure_oldest_pending_age_ns(signal),
                     erasure_requests_past_deadline: metrics.erasure_requests_past_deadline(signal),
+                    erasure_requests_blocked_by_head: metrics
+                        .erasure_requests_blocked_by_head(signal),
+                    erasure_requests_waiting_for_newer_head: metrics
+                        .erasure_requests_waiting_for_newer_head(signal),
+                    erasure_requests_without_refold_route: metrics
+                        .erasure_requests_without_refold_route(signal),
+                    erasure_first_sights: metrics.erasure_first_sights(signal),
                     claims_acquired: metrics.claims_acquired(signal),
                     claims_stolen: metrics.claims_stolen(signal),
                     claims_lost: metrics.claims_lost(signal),
@@ -7069,6 +7094,105 @@ fn render_maintain_safety_family(
             "ravel_maintain_erasure_requests_past_deadline",
             &labels(mode, signal.signal),
             signal.erasure_requests_past_deadline,
+        );
+    }
+
+    // Catalog waits of an erasure request's .done (ADR-4747 decision (a) and
+    // the fold race amendment's decision point 6). The deadline gauges above
+    // page for any of them past 72 h; these say which wait holds it.
+    write_header(
+        out,
+        "ravel_maintain_erasure_requests_blocked_by_head",
+        "Pending selective-erasure requests whose .done the catalog HEAD check withheld in \
+         this process's most recent completed maintenance cycle, by signal: the HEAD the check \
+         read still names an object the request's rewrites superseded, or HEAD or a part it \
+         names could not be read, in at least one bucket the pass judged. The pass queues the \
+         hours whose HEAD entries name such an object for the scheduled fold of the pair, or, \
+         in a process with no scheduled fold, logs them in a WARN line containing \
+         \"no refold route\". A gauge, summed over the \
+         (tenant, signal) pairs whose erasure pass this process ran: sum across maintain \
+         replicas for the fleet. Recorded on every pass that listed pending requests, deferred \
+         or not, from the buckets it judged, so a deferred pass can miss a request held in a \
+         bucket it did not judge. A failed pending-request listing contributes nothing that \
+         cycle.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_requests_blocked_by_head",
+            &labels(mode, signal.signal),
+            signal.erasure_requests_blocked_by_head,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_erasure_requests_waiting_for_newer_head",
+        "Pending selective-erasure requests held only for a newer catalog HEAD in this \
+         process's most recent completed maintenance cycle, by signal: no HEAD read since this \
+         process first listed the request's rewrite records is at another version yet, and no \
+         judged bucket's served set or HEAD check blocks the request. These are the request \
+         ids of the INFO line \"erasure completion held for a newer catalog HEAD\"; a fold of \
+         the pair that publishes a new HEAD ends this wait. A gauge, summed over the (tenant, \
+         signal) pairs whose erasure pass this process ran: sum across maintain replicas for \
+         the fleet. Recorded on every pass that listed pending requests, deferred or not, from \
+         the buckets it judged, so a deferred pass can miss a request, and can count here one \
+         that a bucket it did not judge blocks. A failed pending-request listing contributes \
+         nothing that cycle.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_requests_waiting_for_newer_head",
+            &labels(mode, signal.signal),
+            signal.erasure_requests_waiting_for_newer_head,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_erasure_requests_without_refold_route_total",
+        "Selective-erasure requests counted on ravel_maintain_erasure_requests_blocked_by_head \
+         or ravel_maintain_erasure_requests_waiting_for_newer_head by a pass in a process with \
+         no scheduled fold (--disable-fold), by signal, plus one per request per pass, deferred \
+         or not, since process start. Such a request waits for an \
+         operator fold (ravel-cli catalog fold, with --refold-from-hour and --refold-to-hour \
+         for a HEAD-blocked hour). Moves only in a process with no scheduled fold. Per \
+         process: sum across maintain replicas for the fleet. A tenant the --maintain-tenant \
+         or --tenant-token restriction leaves out gets no maintenance pass, so no erasure \
+         series counts its requests; ravel_maintain_tenants_maintained below \
+         ravel_maintain_tenants_discovered shows it.",
+        "counter",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_requests_without_refold_route_total",
+            &labels(mode, signal.signal),
+            signal.erasure_requests_without_refold_route,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_erasure_first_sights",
+        "First sights the erasure pass holds in memory (ADR-4747: one catalog HEAD version per \
+         live rewrite record heading a chain it gathered), by signal, read after each (tenant, \
+         signal) pair's pass in this process's most recent completed maintenance cycle and \
+         summed over the pairs whose pass ran: sum across maintain replicas for the fleet. A \
+         size for diagnosis. It reads low for a pair whose tick did not reach its erasure pass \
+         (a failed legal-hold refresh, a failed provisioning or shard-generation read), and it \
+         does not count the state still held for a tenant that left the maintained set.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_first_sights",
+            &labels(mode, signal.signal),
+            signal.erasure_first_sights,
         );
     }
 
@@ -16396,6 +16520,10 @@ mod tests {
                     units_scan_failed: 2,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
+                    erasure_requests_blocked_by_head: 0,
+                    erasure_requests_waiting_for_newer_head: 0,
+                    erasure_requests_without_refold_route: 0,
+                    erasure_first_sights: 0,
                     claims_acquired: 15,
                     claims_stolen: 14,
                     claims_lost: 17,
@@ -16423,6 +16551,10 @@ mod tests {
                     units_scan_failed: 0,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
+                    erasure_requests_blocked_by_head: 0,
+                    erasure_requests_waiting_for_newer_head: 0,
+                    erasure_requests_without_refold_route: 0,
+                    erasure_first_sights: 0,
                     claims_acquired: 0,
                     claims_stolen: 0,
                     claims_lost: 0,
@@ -18147,6 +18279,10 @@ mod tests {
                 units_scan_failed: 1,
                 erasure_oldest_pending_age_ns: 1,
                 erasure_requests_past_deadline: 1,
+                erasure_requests_blocked_by_head: 1,
+                erasure_requests_waiting_for_newer_head: 1,
+                erasure_requests_without_refold_route: 1,
+                erasure_first_sights: 1,
                 claims_acquired: 1,
                 claims_stolen: 1,
                 claims_lost: 1,
@@ -18211,6 +18347,10 @@ mod tests {
                 || line.starts_with("ravel_maintain_units_scan_failed")
                 || line.starts_with("ravel_maintain_erasure_oldest_pending_request_age_seconds")
                 || line.starts_with("ravel_maintain_erasure_requests_past_deadline")
+                || line.starts_with("ravel_maintain_erasure_requests_blocked_by_head")
+                || line.starts_with("ravel_maintain_erasure_requests_waiting_for_newer_head")
+                || line.starts_with("ravel_maintain_erasure_requests_without_refold_route_total")
+                || line.starts_with("ravel_maintain_erasure_first_sights")
                 || line.starts_with("ravel_maintain_late_commit_records_total")
                 || line.starts_with("ravel_maintain_store_clock_unobserved_total")
             {
@@ -18240,9 +18380,10 @@ mod tests {
         }
     }
 
-    /// A fresh maintain process renders both erasure deadline gauges at 0 for
-    /// every maintained signal before its first cycle (issue #1375), so a rule
-    /// reads 0 rather than nothing.
+    /// A fresh maintain process renders both erasure deadline gauges (issue
+    /// #1375) and the four ADR-4747 catalog-wait series at 0 for every
+    /// maintained signal before its first cycle, so a rule reads 0 rather than
+    /// nothing.
     #[test]
     fn erasure_deadline_gauges_render_zero_from_process_start() {
         let safety = crate::maintain::MaintenanceSafetyMetrics::default();
@@ -18281,13 +18422,26 @@ mod tests {
             MemoryBudgetSnapshot::default(),
             false,
         );
-        for name in [
-            "ravel_maintain_erasure_oldest_pending_request_age_seconds",
-            "ravel_maintain_erasure_requests_past_deadline",
+        for (name, kind) in [
+            (
+                "ravel_maintain_erasure_oldest_pending_request_age_seconds",
+                "gauge",
+            ),
+            ("ravel_maintain_erasure_requests_past_deadline", "gauge"),
+            ("ravel_maintain_erasure_requests_blocked_by_head", "gauge"),
+            (
+                "ravel_maintain_erasure_requests_waiting_for_newer_head",
+                "gauge",
+            ),
+            (
+                "ravel_maintain_erasure_requests_without_refold_route_total",
+                "counter",
+            ),
+            ("ravel_maintain_erasure_first_sights", "gauge"),
         ] {
             assert_eq!(
                 body.lines()
-                    .filter(|l| *l == format!("# TYPE {name} gauge"))
+                    .filter(|l| *l == format!("# TYPE {name} {kind}"))
                     .count(),
                 1,
                 "{name} TYPE line:\n{body}"
