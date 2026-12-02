@@ -71,7 +71,8 @@ fn read_list(dir: &Path) -> Vec<ListedObject> {
 }
 
 /// Writes the fixture under `dir` and returns its holder pairs and a body
-/// ceiling at which `class_objects` takes about 12 leaves.
+/// ceiling of a twelfth of `class_objects`' body, at which it takes at
+/// least 8 leaves (the test asserts the count each child reports).
 fn write_fixture(dir: &Path) -> (u64, u64) {
     let tenant = TenantId::new("series-classes-memory");
     let mut objects: Vec<(u32, u64)> = Vec::new();
