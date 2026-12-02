@@ -3017,9 +3017,12 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   then list every page of `snap/` and `idx/` and GET the HEAD once. It writes
   nothing.
 
-A hold that covers catalog keys does not hold up an erasure: the rewrite,
-the refold and the request's `.done` go ahead, and only the catalog sweep
-keeps the objects. On `/metrics`, the gauge
+A hold whose scope reaches only catalog keys (`t/<tenant_hex>/catalog/`) does
+not hold up an erasure: the rewrite, the refold and the request's `.done` go
+ahead, and only the catalog sweep keeps the objects. A hold that also covers a
+bucket's commit records, as a whole-tenant, signal or shard scope does, holds
+up that bucket's rewrite, and the request stays pending with no `.done` until
+the hold is cleared. On `/metrics`, the gauge
 `ravel_maintain_catalog_objects_held_by_legal_hold`, by `mode` and `signal`,
 counts the catalog objects the HEAD does not name, older than the sweep's
 protection horizon, that the sweep kept because a hold covers them. It is
