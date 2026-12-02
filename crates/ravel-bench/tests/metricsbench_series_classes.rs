@@ -22,6 +22,19 @@ use ravel_catalog::{
 };
 use ravel_codec::key_idx::{KeyType, key8_i64};
 
+use proptest::prelude::*;
+use ravel_bench::metrics_holders::ListedObject;
+use ravel_bench::metrics_series_classes::{
+    ObjectsPath, TodayLeaves, class_lists, class_postings_field, encode_posting_field_at,
+    load_listed_objects, load_part_series, object_series, run_objects_at, series_postings_field,
+    today_fields_at, today_fields_windowed, windowed_entry_slices,
+};
+use ravel_bench::segment_support::build_segment_v5;
+use ravel_catalog::{
+    KeyIndexLeafEncodeError, KeyIndexLeafEntry, KeyIndexLeafLimits, encoded_entry_len,
+    split_key_index_entries,
+};
+
 const SEED: u64 = 4146;
 
 /// T1's parameters: about 410 series on one sender (not a multiple of the
@@ -760,4 +773,499 @@ fn the_bin_exit_codes_on_a_forced_fold_mismatch() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(74), "unwritable out: {stderr}");
     assert!(!out.exists());
+}
+
+fn splitmix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A downloaded part in a tempdir: `objects/<key>` per object and
+/// `list.jsonl` in the `catalog list --json` form.
+struct PartFixture {
+    dir: tempfile::TempDir,
+    list: Vec<ListedObject>,
+}
+
+impl PartFixture {
+    fn objects_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("objects")
+    }
+
+    fn list_file(&self) -> std::path::PathBuf {
+        self.dir.path().join("list.jsonl")
+    }
+
+    fn read(&self) -> impl FnMut(&str) -> Result<Vec<u8>, String> + '_ {
+        move |key| std::fs::read(self.objects_dir().join(key)).map_err(|e| format!("{key}: {e}"))
+    }
+}
+
+/// One L0 object of a fixture: its key fields and its series.
+struct ObjectSpec {
+    shard: u32,
+    writer: u8,
+    seq: u64,
+    series: Vec<(ravel_types::SeriesId, ravel_types::LabelSet)>,
+}
+
+fn labelled(
+    tenant: &ravel_types::TenantId,
+    name: &str,
+    pairs: &[(&str, String)],
+) -> (ravel_types::SeriesId, ravel_types::LabelSet) {
+    let mut labels = vec![ravel_types::Label {
+        name: "__name__".into(),
+        value: name.into(),
+    }];
+    labels.extend(pairs.iter().map(|(n, v)| ravel_types::Label {
+        name: (*n).into(),
+        value: v.clone(),
+    }));
+    let set = ravel_types::LabelSet::new(labels).expect("labels");
+    let id = ravel_types::SeriesId::compute(tenant, name, &set).expect("id");
+    (id, set)
+}
+
+/// Writes `objects` as RSEG v5 objects and lists them, with `l1_lines` L1
+/// lines, in reverse of the order given (so list order is not part order).
+fn write_fixture(
+    tenant: &ravel_types::TenantId,
+    objects: Vec<ObjectSpec>,
+    l1_lines: usize,
+) -> PartFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut list = Vec::new();
+    for spec in objects {
+        let key = ravel_commit::keys::data_key(
+            &tenant.hash(),
+            ravel_types::Signal::Metrics,
+            spec.shard,
+            uuid::Uuid::from_bytes([spec.writer; 16]),
+            1,
+            spec.seq,
+            &[spec.seq as u8; 32],
+        )
+        .expect("key");
+        let raw = spec
+            .series
+            .into_iter()
+            .map(|(id, labels)| {
+                (
+                    id,
+                    labels,
+                    vec![ravel_types::Sample {
+                        ts_ns: 1,
+                        value: 1.0,
+                    }],
+                )
+            })
+            .collect();
+        let path = dir.path().join("objects").join(&key);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, build_segment_v5(raw).bytes.as_ref()).expect("write object");
+        list.push(ListedObject {
+            key,
+            level: "L0".to_string(),
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+        });
+    }
+    for i in 0..l1_lines {
+        list.push(ListedObject {
+            key: format!("t/elsewhere/l1-{i}"),
+            level: "L1".to_string(),
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+        });
+    }
+    list.reverse();
+    let mut lines = String::new();
+    for listed in &list {
+        lines.push_str(&serde_json::to_string(listed).expect("json"));
+        lines.push('\n');
+    }
+    std::fs::write(dir.path().join("list.jsonl"), lines).expect("write list");
+    PartFixture { dir, list }
+}
+
+/// `shards x writers x seqs` objects; each shard's `series_per_shard` series
+/// held by a seeded half of its shard's objects (at least one), pairs of
+/// series sharing a holder set on even shards so some classes hold two.
+fn generated_fixture(
+    tenant: &ravel_types::TenantId,
+    shards: u32,
+    writers: u8,
+    seqs: u64,
+    series_per_shard: u64,
+    l1_lines: usize,
+) -> PartFixture {
+    let mut objects = Vec::new();
+    for shard in 0..shards {
+        let keys: Vec<(u8, u64)> = (1..=writers)
+            .flat_map(|w| (1..=seqs).map(move |s| (w, s)))
+            .collect();
+        let mut held: Vec<Vec<(ravel_types::SeriesId, ravel_types::LabelSet)>> =
+            vec![Vec::new(); keys.len()];
+        for i in 0..series_per_shard {
+            let n = u64::from(shard) * 1_000 + i;
+            let series = labelled(
+                tenant,
+                &format!("m{}", n % 40),
+                &[("i", n.to_string()), ("j", (n % 60).to_string())],
+            );
+            let set_seed = if shard % 2 == 0 { n / 2 } else { n };
+            let mut any = false;
+            for (o, slot) in held.iter_mut().enumerate() {
+                if splitmix(set_seed * 1_000 + o as u64) & 1 == 1 {
+                    slot.push(series.clone());
+                    any = true;
+                }
+            }
+            if !any {
+                held[(n as usize) % keys.len()].push(series);
+            }
+        }
+        for ((writer, seq), series) in keys.into_iter().zip(held) {
+            objects.push(ObjectSpec {
+                shard,
+                writer,
+                seq,
+                series,
+            });
+        }
+    }
+    write_fixture(tenant, objects, l1_lines)
+}
+
+/// D1's checks on one fixture at `limits`: the two paths' runs serialize
+/// identically, the streaming load equals the whole load's part, and
+/// today's fields and candidates (b) and (c) encode to the same leaves.
+/// Returns the streaming fields and (b)'s and (c)'s leaf counts.
+fn assert_paths_agree(
+    name: &str,
+    fixture: &PartFixture,
+    limits: &KeyIndexLeafLimits,
+) -> (TodayLeaves, usize, usize) {
+    let streaming = run_objects_at(
+        &fixture.list,
+        fixture.read(),
+        limits,
+        ObjectsPath::Streaming,
+    )
+    .expect("streaming run");
+    let whole = run_objects_at(
+        &fixture.list,
+        fixture.read(),
+        limits,
+        ObjectsPath::WholeLoad,
+    )
+    .expect("whole-load run");
+    let streaming = serde_json::to_string_pretty(&streaming).expect("json");
+    let whole = serde_json::to_string_pretty(&whole).expect("json");
+    if let Some((line, (s, w))) = streaming
+        .lines()
+        .zip(whole.lines())
+        .enumerate()
+        .find(|(_, (s, w))| s != w)
+    {
+        panic!("{name}: the two paths' runs differ at line {line}: streaming {s:?}, whole {w:?}");
+    }
+    assert_eq!(streaming, whole, "{name}: the two paths' runs");
+
+    let (part, _) = load_part_series(&fixture.list, fixture.read()).expect("streaming load");
+    let (objects, _) = load_listed_objects(&fixture.list, fixture.read()).expect("whole load");
+    assert!(
+        part == part_series(objects),
+        "{name}: load_part_series differs from part_series"
+    );
+
+    let borrowed = class_lists(&part);
+    let owned = classes(&part);
+    let windowed = today_fields_windowed(&part, &borrowed, limits).expect("windowed");
+    let at = today_fields_at(&part, &owned, limits).expect("whole");
+    for (field, w, a) in [
+        ("series_label", &windowed.series_label, &at.series_label),
+        ("series_class", &windowed.series_class, &at.series_class),
+        ("class_objects", &windowed.class_objects, &at.class_objects),
+    ] {
+        assert!(w.leaves == a.leaves, "{name}: {field} leaves differ");
+        assert_eq!(
+            (w.bytes, w.decompressed_bytes, w.pairs),
+            (a.bytes, a.decompressed_bytes, a.pairs),
+            "{name}: {field}"
+        );
+    }
+
+    let n = part.objects.len() as u64;
+    let b = class_postings_field(&borrowed.lists, n, limits).expect("b");
+    let b_whole = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::I64,
+        &class_postings(&owned),
+        n,
+        limits,
+    )
+    .expect("b whole");
+    assert!(b.leaves == b_whole.leaves, "{name}: (b) leaves differ");
+    let c = series_postings_field(&part, limits).expect("c");
+    let c_whole = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &series_postings(&part),
+        n,
+        limits,
+    )
+    .expect("c whole");
+    assert!(c.leaves == c_whole.leaves, "{name}: (c) leaves differ");
+    (windowed, b.leaves.len(), c.leaves.len())
+}
+
+/// The bin with and without `--old-path` writes the same report, stdout and
+/// stderr.
+fn assert_bin_paths_agree(name: &str, fixture: &PartFixture) {
+    let run = |old_path: bool| {
+        let out = fixture
+            .dir
+            .path()
+            .join(if old_path { "old.json" } else { "new.json" });
+        let mut command =
+            std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"));
+        command
+            .arg("objects")
+            .arg("--objects-list")
+            .arg(fixture.list_file())
+            .arg("--objects-dir")
+            .arg(fixture.objects_dir())
+            .arg("--out")
+            .arg(&out);
+        if old_path {
+            command.arg("--old-path");
+        }
+        let output = command.output().expect("run the bin");
+        assert!(
+            output.status.success(),
+            "{name}: old_path {old_path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            std::fs::read(&out).expect("read out"),
+            output.stdout,
+            output.stderr,
+        )
+    };
+    let (new_out, new_stdout, new_stderr) = run(false);
+    let (old_out, old_stdout, old_stderr) = run(true);
+    assert!(new_out == old_out, "{name}: --out files differ");
+    assert_eq!(
+        String::from_utf8_lossy(&new_stdout),
+        String::from_utf8_lossy(&old_stdout),
+        "{name}: stdout"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&new_stderr),
+        String::from_utf8_lossy(&old_stderr),
+        "{name}: stderr"
+    );
+}
+
+/// D1: the streaming objects path and the whole-load path give the same
+/// run, the same part, and byte-identical leaves, on three fixtures: F1
+/// several shards and writers with an L1 line; F2 one skey under two label
+/// sets and one skey twice in an object; F3 a lowered body ceiling at which
+/// `class_objects` takes at least 8 leaves and one leaf ends exactly at the
+/// ceiling on a class boundary.
+#[test]
+fn objects_paths_write_identical_reports() {
+    let tenant = ravel_types::TenantId::new("series-classes-paths");
+    let default_limits = KeyIndexLeafLimits::default();
+
+    // F1.
+    let f1 = generated_fixture(&tenant, 3, 2, 4, 20, 1);
+    let (_, l0) = load_part_series(&f1.list, f1.read()).expect("F1 load");
+    assert_eq!((l0.l0_loaded, l0.skipped_not_l0), (24, 1));
+    assert_paths_agree("F1", &f1, &default_limits);
+    assert_bin_paths_agree("F1", &f1);
+
+    // F2.
+    let x_a = labelled(&tenant, "x", &[("k", "a".to_string())]);
+    let x_b = (x_a.0, labelled(&tenant, "x", &[("k", "b".to_string())]).1);
+    let y1 = labelled(&tenant, "y", &[("k", "1".to_string())]);
+    let mut y2_id = y1.0;
+    y2_id.0[15] ^= 0xff;
+    let y2 = (y2_id, labelled(&tenant, "y", &[("k", "2".to_string())]).1);
+    let z = labelled(&tenant, "z", &[("k", "z".to_string())]);
+    let w = labelled(&tenant, "w", &[("k", "w".to_string())]);
+    let f2 = write_fixture(
+        &tenant,
+        vec![
+            ObjectSpec {
+                shard: 0,
+                writer: 1,
+                seq: 1,
+                series: vec![x_a.clone(), y1.clone(), y2, z.clone()],
+            },
+            ObjectSpec {
+                shard: 0,
+                writer: 1,
+                seq: 2,
+                series: vec![x_b, z],
+            },
+            ObjectSpec {
+                shard: 1,
+                writer: 2,
+                seq: 1,
+                series: vec![w],
+            },
+        ],
+        0,
+    );
+    assert_paths_agree("F2", &f2, &default_limits);
+    assert_bin_paths_agree("F2", &f2);
+    // The fixture holds the cases it names.
+    let (part, _) = load_part_series(&f2.list, f2.read()).expect("F2 load");
+    let skey = |id: &ravel_types::SeriesId| {
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&id.0[..8]);
+        u64::from_be_bytes(first)
+    };
+    let first_object = &part.objects[0];
+    let mut read = f2.read();
+    let tuples = object_series(&read(&first_object.key).expect("read")).expect("decode");
+    assert_eq!(
+        tuples.len(),
+        4,
+        "F2: four series entries in the first object"
+    );
+    assert_eq!(first_object.skeys.len(), 3, "F2: y1 and y2 share one skey");
+    assert_eq!(
+        part.series[&skey(&x_a.0)].pairs.len(),
+        3,
+        "F2: x keeps __name__ and both k pairs"
+    );
+    assert_eq!(part.series[&skey(&y1.0)].ordinals, vec![0]);
+
+    // F3: the ceiling is the body of the first k class runs, the smallest
+    // such sum at or above 600 B (above every run, series_label posting and
+    // candidate posting of this fixture), so the first leaf ends exactly at
+    // the ceiling on a class boundary.
+    let f3 = generated_fixture(&tenant, 4, 2, 8, 50, 0);
+    let (part, _) = load_part_series(&f3.list, f3.read()).expect("F3 load");
+    let owned = classes(&part);
+    let entries: Vec<KeyIndexLeafEntry> = owned
+        .lists
+        .iter()
+        .enumerate()
+        .flat_map(|(class, list)| {
+            list.iter().map(move |&entry_ordinal| KeyIndexLeafEntry {
+                key8: key8_i64(class as i64),
+                entry_ordinal,
+                blocks: vec![0],
+            })
+        })
+        .collect();
+    let run_bodies: Vec<u64> = entries
+        .chunk_by(|a, b| a.key8 == b.key8)
+        .map(|run| run.iter().map(encoded_entry_len).sum())
+        .collect();
+    let mut ceiling = 0u64;
+    for body in &run_bodies {
+        ceiling += body;
+        if ceiling >= 600 {
+            break;
+        }
+    }
+    let limits = KeyIndexLeafLimits {
+        max_body_bytes: ceiling,
+    };
+    let slices = windowed_entry_slices(&entries, ceiling).expect("slices");
+    let body_of = |range: std::ops::Range<usize>| -> u64 {
+        entries[range].iter().map(encoded_entry_len).sum()
+    };
+    assert!(
+        slices[..slices.len() - 1]
+            .iter()
+            .any(|s| body_of(s.entries.clone()) == ceiling
+                && entries[s.entries.end - 1].key8 != entries[s.entries.end].key8),
+        "F3: a leaf ends exactly at the {ceiling}-byte ceiling on a class boundary"
+    );
+    let (windowed, b_leaves, c_leaves) = assert_paths_agree("F3", &f3, &limits);
+    eprintln!(
+        "F3: ceiling {ceiling} B, {} class_objects entries, leaves: class_objects {}, (b) \
+         {b_leaves}, (c) {c_leaves}",
+        entries.len(),
+        slices.len()
+    );
+    assert_eq!(windowed.class_objects.leaves.len(), slices.len());
+    assert!(
+        slices.len() >= 8,
+        "F3: class_objects leaves {}",
+        slices.len()
+    );
+    assert!(b_leaves >= 2, "F3: (b) leaves {b_leaves}");
+    assert!(c_leaves >= 2, "F3: (c) leaves {c_leaves}");
+}
+
+/// A sorted unique `(key8, entry_ordinal)` list: one run per `(gap, len,
+/// seed)`, its key8 `gap` past the previous run's (the first at `gap - 1`),
+/// `len` ascending ordinals of 1 to 3 uvarint bytes.
+fn entry_list(runs: &[(u64, usize, u64)]) -> Vec<KeyIndexLeafEntry> {
+    let mut out = Vec::new();
+    let mut key: Option<u64> = None;
+    for &(gap, len, seed) in runs {
+        let k = key.map_or(gap - 1, |prev| prev + gap);
+        key = Some(k);
+        let mut ordinal = seed % (1 << 20);
+        for i in 0..len {
+            out.push(KeyIndexLeafEntry {
+                key8: k.to_be_bytes(),
+                entry_ordinal: ordinal,
+                blocks: vec![0],
+            });
+            ordinal += 1 + splitmix(seed ^ i as u64) % (1 << 14);
+        }
+    }
+    out
+}
+
+proptest! {
+    /// P1: the windowed split the class_objects encoder uses gives the
+    /// catalog's whole-list split, ranges and bounds, at every ceiling from
+    /// the largest run's body to the whole list's, and the same
+    /// `BodyOverCeiling` below the largest run.
+    #[test]
+    fn windowed_split_equals_the_catalog_split(
+        runs in prop::collection::vec((1u64..=1u64 << 40, 1usize..=40, any::<u64>()), 1..80),
+        pick in any::<u64>(),
+        narrow in any::<bool>(),
+        below in any::<u64>(),
+    ) {
+        let entries = entry_list(&runs);
+        let run_bodies: Vec<u64> = entries
+            .chunk_by(|a, b| a.key8 == b.key8)
+            .map(|run| run.iter().map(encoded_entry_len).sum())
+            .collect();
+        let largest = run_bodies.iter().copied().max().unwrap_or(0);
+        let total: u64 = run_bodies.iter().sum();
+        let span = if narrow {
+            largest.min(total - largest)
+        } else {
+            total - largest
+        };
+        let ceiling = largest + pick % (span + 1);
+        prop_assert_eq!(
+            windowed_entry_slices(&entries, ceiling),
+            split_key_index_entries(&entries, ceiling)
+        );
+        let under = below % largest;
+        let windowed = windowed_entry_slices(&entries, under);
+        prop_assert!(
+            matches!(windowed, Err(KeyIndexLeafEncodeError::BodyOverCeiling { .. })),
+            "{:?}",
+            windowed
+        );
+        prop_assert_eq!(windowed, split_key_index_entries(&entries, under));
+    }
 }

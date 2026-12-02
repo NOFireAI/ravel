@@ -9,6 +9,13 @@
 //! it encodes four candidate routing forms, decodes each one back, and
 //! reports the objects each routes every series to.
 //!
+//! Objects mode ([`run_objects`]) reads a downloaded part one object at a
+//! time ([`load_part_series`]) and analyzes it with [`analyze_part`], which
+//! encodes `class_objects` one leaf at a time; [`analyze`] runs the same
+//! analysis. [`ObjectsPath::WholeLoad`] keeps the earlier analysis, which
+//! holds every object's series list and every `class_objects` entry at
+//! once, for comparison; both give the same report.
+//!
 //! [`predict_classes`] is the batching model: the classes the Remote Write
 //! lane's sender batching implies with one request in flight per sender and
 //! one flush per batch slice, with no ingest. [`drive_synthetic`] drives a
@@ -25,10 +32,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ravel_catalog::{
-    Catalog, CatalogConfig, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEntry, KeyIndexLeafInput,
-    KeyIndexLeafLimits, KeyIndexPostingEntry, KeyIndexPostingLeafInput,
-    METRICS_CLASS_OBJECTS_FIELD, METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD,
-    RefoldRequest, SeriesIndexOverCapPart, encode_key_index_leaf, encode_key_index_posting_leaf,
+    Catalog, CatalogConfig, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
+    KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexPostingEntry,
+    KeyIndexPostingLeafInput, KeyIndexSlice, METRICS_CLASS_OBJECTS_FIELD,
+    METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD, RefoldRequest, SeriesIndexOverCapPart,
+    encode_key_index_leaf, encode_key_index_posting_leaf, encoded_entry_len,
     restamp_key_index_leaf_version, series_label_pair_key8, split_key_index_entries,
     split_key_index_postings, verify_key_index_leaf,
 };
@@ -94,6 +102,12 @@ fn encode_error(e: impl std::fmt::Display) -> SeriesClassError {
     SeriesClassError::Encode(e.to_string())
 }
 
+impl From<KeyIndexLeafEncodeError> for SeriesClassError {
+    fn from(e: KeyIndexLeafEncodeError) -> Self {
+        encode_error(e)
+    }
+}
+
 /// The part order of an L0 entry: the fold sorts a part's entries by
 /// `(ingest_hour_bucket, shard, writer_id, writer_epoch, writer_seq)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -139,7 +153,7 @@ pub fn object_series(bytes: &[u8]) -> Result<Vec<(u64, Vec<Key8>)>, String> {
 }
 
 /// One object of a [`PartSeries`], at its part ordinal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PartObject {
     pub key: String,
     pub shard: u32,
@@ -148,7 +162,7 @@ pub struct PartObject {
 }
 
 /// One series of a [`PartSeries`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeriesHolders {
     /// The part ordinals of the objects holding it, ascending.
     pub ordinals: Vec<u64>,
@@ -157,7 +171,7 @@ pub struct SeriesHolders {
 }
 
 /// A part's objects in part order and its series keyed by skey.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PartSeries {
     pub objects: Vec<PartObject>,
     pub series: BTreeMap<u64, SeriesHolders>,
@@ -214,10 +228,22 @@ pub struct Classes {
     pub sizes: Vec<u64>,
 }
 
-/// Numbers the classes of `part` as the fold's `series_index_entries` does.
-pub fn classes(part: &PartSeries) -> Classes {
+/// The classes of a part as [`Classes`] numbers them, each list borrowed
+/// from its first member series' ordinals instead of copied.
+#[derive(Clone, Debug)]
+pub struct ClassLists<'a> {
+    /// Each series' class, in skey order (the order of `PartSeries::series`).
+    pub class_of: Vec<u64>,
+    /// Each class's ordinal list, by class number.
+    pub lists: Vec<&'a [u64]>,
+    /// Each class's series count, by class number.
+    pub sizes: Vec<u64>,
+}
+
+/// Numbers the classes of `part` as [`classes`] does, borrowing each list.
+pub fn class_lists(part: &PartSeries) -> ClassLists<'_> {
     let mut class_of_set: HashMap<&[u64], u64> = HashMap::new();
-    let mut lists: Vec<Vec<u64>> = Vec::new();
+    let mut lists: Vec<&[u64]> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
     let mut class_of = Vec::with_capacity(part.series.len());
     for holders in part.series.values() {
@@ -226,7 +252,7 @@ pub fn classes(part: &PartSeries) -> Classes {
             None => {
                 let class = lists.len() as u64;
                 class_of_set.insert(holders.ordinals.as_slice(), class);
-                lists.push(holders.ordinals.clone());
+                lists.push(holders.ordinals.as_slice());
                 sizes.push(0);
                 class
             }
@@ -234,10 +260,20 @@ pub fn classes(part: &PartSeries) -> Classes {
         sizes[class as usize] += 1;
         class_of.push(class);
     }
-    Classes {
+    ClassLists {
         class_of,
         lists,
         sizes,
+    }
+}
+
+/// Numbers the classes of `part` as the fold's `series_index_entries` does.
+pub fn classes(part: &PartSeries) -> Classes {
+    let borrowed = class_lists(part);
+    Classes {
+        class_of: borrowed.class_of,
+        lists: borrowed.lists.iter().map(|list| list.to_vec()).collect(),
+        sizes: borrowed.sizes,
     }
 }
 
@@ -287,10 +323,14 @@ fn leaf_limits() -> KeyIndexLeafLimits {
 const HEADER_TENANT: TenantHash = TenantHash([0u8; 16]);
 const HEADER_PART: [u8; 32] = [0u8; 32];
 
-fn summarize(leaves: Vec<Vec<u8>>, pairs: u64) -> Result<EncodedField, SeriesClassError> {
+fn summarize(
+    leaves: Vec<Vec<u8>>,
+    pairs: u64,
+    limits: &KeyIndexLeafLimits,
+) -> Result<EncodedField, SeriesClassError> {
     let mut decompressed_bytes = 0u64;
     for leaf in &leaves {
-        decompressed_bytes += verify_key_index_leaf(leaf, &leaf_limits())
+        decompressed_bytes += verify_key_index_leaf(leaf, limits)
             .map_err(encode_error)?
             .body_uncompressed_len;
     }
@@ -311,7 +351,17 @@ pub fn encode_posting_field(
     postings: &[KeyIndexPostingEntry],
     part_entry_count: u64,
 ) -> Result<EncodedField, SeriesClassError> {
-    let limits = leaf_limits();
+    encode_posting_field_at(field, key_type, postings, part_entry_count, &leaf_limits())
+}
+
+/// [`encode_posting_field`] at the body ceiling `limits` gives.
+pub fn encode_posting_field_at(
+    field: &str,
+    key_type: KeyType,
+    postings: &[KeyIndexPostingEntry],
+    part_entry_count: u64,
+    limits: &KeyIndexLeafLimits,
+) -> Result<EncodedField, SeriesClassError> {
     let mut leaves = Vec::new();
     for slice in split_key_index_postings(postings, limits.max_body_bytes).map_err(encode_error)? {
         let leaf = encode_key_index_posting_leaf(
@@ -327,13 +377,44 @@ pub fn encode_posting_field(
                 uncovered_entry_ordinals: &[],
                 postings: &postings[slice.entries],
             },
-            &limits,
+            limits,
         )
         .map_err(encode_error)?;
         leaves.push(leaf.bytes);
     }
     let pairs = postings.iter().map(|p| p.values.len() as u64).sum();
-    summarize(leaves, pairs)
+    summarize(leaves, pairs, limits)
+}
+
+/// One `class_objects` leaf of `entries` (one slice's share, sorted by
+/// `(key8, entry_ordinal)`), encoded as the fold does: kind 0, restamped to
+/// version 3.
+fn encode_class_objects_leaf(
+    entries: &[KeyIndexLeafEntry],
+    key8_lo: u64,
+    key8_hi: u64,
+    part_entry_count: u64,
+    limits: &KeyIndexLeafLimits,
+) -> Result<Vec<u8>, SeriesClassError> {
+    let leaf = encode_key_index_leaf(
+        &KeyIndexLeafInput {
+            tenant_hash: HEADER_TENANT,
+            signal: Signal::Metrics,
+            part_blake3: HEADER_PART,
+            part_entry_count,
+            field: METRICS_CLASS_OBJECTS_FIELD,
+            key_type: KeyType::I64,
+            key8_lo,
+            key8_hi,
+            uncovered_entry_ordinals: &[],
+            entries,
+        },
+        limits,
+    )
+    .map_err(encode_error)?;
+    let restamped = restamp_key_index_leaf_version(&leaf.bytes, KEY_INDEX_LEAF_FORMAT_VERSION_3)
+        .map_err(encode_error)?;
+    Ok(restamped.bytes)
 }
 
 /// Encodes `class_objects` (sorted by `(key8, entry_ordinal)`) as the fold
@@ -341,32 +422,145 @@ pub fn encode_posting_field(
 fn encode_class_objects(
     entries: &[KeyIndexLeafEntry],
     part_entry_count: u64,
+    limits: &KeyIndexLeafLimits,
 ) -> Result<EncodedField, SeriesClassError> {
-    let limits = leaf_limits();
     let mut leaves = Vec::new();
     for slice in split_key_index_entries(entries, limits.max_body_bytes).map_err(encode_error)? {
-        let leaf = encode_key_index_leaf(
-            &KeyIndexLeafInput {
-                tenant_hash: HEADER_TENANT,
-                signal: Signal::Metrics,
-                part_blake3: HEADER_PART,
-                part_entry_count,
-                field: METRICS_CLASS_OBJECTS_FIELD,
-                key_type: KeyType::I64,
-                key8_lo: slice.key8_lo,
-                key8_hi: slice.key8_hi,
-                uncovered_entry_ordinals: &[],
-                entries: &entries[slice.entries],
-            },
-            &limits,
-        )
-        .map_err(encode_error)?;
-        let restamped =
-            restamp_key_index_leaf_version(&leaf.bytes, KEY_INDEX_LEAF_FORMAT_VERSION_3)
-                .map_err(encode_error)?;
-        leaves.push(restamped.bytes);
+        leaves.push(encode_class_objects_leaf(
+            &entries[slice.entries],
+            slice.key8_lo,
+            slice.key8_hi,
+            part_entry_count,
+            limits,
+        )?);
     }
-    summarize(leaves, entries.len() as u64)
+    summarize(leaves, entries.len() as u64, limits)
+}
+
+/// Splits a `(key8, entry_ordinal)`-sorted entry stream, delivered as whole
+/// `key8` runs, into the slices [`split_key_index_entries`] cuts from the
+/// whole list, while holding one window of entries at a time. A window holds
+/// whole runs, appended until its body (by [`encoded_entry_len`]) passes
+/// `max_body_bytes`, so it ends on the first run that does not fit; it is
+/// split with [`split_key_index_entries`]; if it holds the stream's last
+/// run every slice is emitted, otherwise only the first; each emitted
+/// slice's `key8_lo` is the previous emitted `key8_hi` plus one (0 for the
+/// first), its entry range counts from the stream's start, and the next
+/// window starts at the emitted slice's end. One run alone over the ceiling
+/// is [`KeyIndexLeafEncodeError::BodyOverCeiling`], as the whole-list split
+/// reports it. `emit` receives each slice with its entries.
+fn split_windowed<R, E>(
+    runs: R,
+    max_body_bytes: u64,
+    mut emit: impl FnMut(&[KeyIndexLeafEntry], KeyIndexSlice) -> Result<(), E>,
+) -> Result<(), E>
+where
+    R: Iterator,
+    R::Item: IntoIterator<Item = KeyIndexLeafEntry>,
+    E: From<KeyIndexLeafEncodeError>,
+{
+    let mut runs = runs.peekable();
+    let mut window: Vec<KeyIndexLeafEntry> = Vec::new();
+    let mut window_body = 0u64;
+    let mut base = 0usize;
+    let mut next_lo = 0u64;
+    loop {
+        while window_body <= max_body_bytes {
+            let Some(run) = runs.next() else {
+                break;
+            };
+            for entry in run {
+                window_body = window_body.saturating_add(encoded_entry_len(&entry));
+                window.push(entry);
+            }
+        }
+        let holds_last = runs.peek().is_none();
+        let slices = split_key_index_entries(&window, max_body_bytes)?;
+        let emitted = if holds_last { slices.len() } else { 1 };
+        let mut end = 0usize;
+        for slice in slices.into_iter().take(emitted) {
+            end = slice.entries.end;
+            emit(
+                &window[slice.entries.clone()],
+                KeyIndexSlice {
+                    key8_lo: next_lo,
+                    key8_hi: slice.key8_hi,
+                    entries: base + slice.entries.start..base + slice.entries.end,
+                },
+            )?;
+            next_lo = slice.key8_hi.wrapping_add(1);
+        }
+        if holds_last {
+            return Ok(());
+        }
+        window_body -= window[..end].iter().map(encoded_entry_len).sum::<u64>();
+        window.drain(..end);
+        base += end;
+    }
+}
+
+/// The slices [`split_windowed`] emits for `entries`, sorted and unique by
+/// `(key8, entry_ordinal)`: the routine `class_objects` is encoded with,
+/// fed from a list instead of from class lists. They equal
+/// [`split_key_index_entries`]`(entries, max_body_bytes)`, errors included;
+/// an unsorted list gets that function's own refusal.
+pub fn windowed_entry_slices(
+    entries: &[KeyIndexLeafEntry],
+    max_body_bytes: u64,
+) -> Result<Vec<KeyIndexSlice>, KeyIndexLeafEncodeError> {
+    if entries
+        .windows(2)
+        .any(|w| (w[0].key8, w[0].entry_ordinal) >= (w[1].key8, w[1].entry_ordinal))
+    {
+        return split_key_index_entries(entries, max_body_bytes);
+    }
+    let mut slices = Vec::new();
+    split_windowed(
+        entries
+            .chunk_by(|a, b| a.key8 == b.key8)
+            .map(|run| run.iter().cloned()),
+        max_body_bytes,
+        |_, slice| {
+            slices.push(slice);
+            Ok::<(), KeyIndexLeafEncodeError>(())
+        },
+    )?;
+    Ok(slices)
+}
+
+/// `class_objects` of `lists` encoded as [`today_fields_at`] encodes it,
+/// generated in `(key8, entry_ordinal)` order and encoded one leaf at a time
+/// by [`split_windowed`], so at most one window of entries exists at once.
+fn encode_class_objects_windowed(
+    lists: &[&[u64]],
+    part_entry_count: u64,
+    limits: &KeyIndexLeafLimits,
+) -> Result<EncodedField, SeriesClassError> {
+    let runs = lists.iter().enumerate().map(|(class, list)| {
+        list.iter().map(move |&entry_ordinal| KeyIndexLeafEntry {
+            key8: key8_i64(class as i64),
+            entry_ordinal,
+            blocks: vec![0],
+        })
+    });
+    let mut field = EncodedField::default();
+    split_windowed(runs, limits.max_body_bytes, |entries, slice| {
+        let leaf = encode_class_objects_leaf(
+            entries,
+            slice.key8_lo,
+            slice.key8_hi,
+            part_entry_count,
+            limits,
+        )?;
+        field.decompressed_bytes += verify_key_index_leaf(&leaf, limits)
+            .map_err(encode_error)?
+            .body_uncompressed_len;
+        field.bytes += leaf.len() as u64;
+        field.pairs += entries.len() as u64;
+        field.leaves.push(leaf);
+        Ok::<(), SeriesClassError>(())
+    })?;
+    Ok(field)
 }
 
 /// The `series_class` postings of `part`: each skey to its class, with the
@@ -399,17 +593,33 @@ pub struct TodayLeaves {
 /// every entry: the leaves list no uncovered entry ordinals, where the fold
 /// lists the entries it could not read.
 pub fn today_fields(part: &PartSeries, classes: &Classes) -> Result<TodayLeaves, SeriesClassError> {
-    let part_entry_count = part.objects.len() as u64;
+    today_fields_at(part, classes, &leaf_limits())
+}
+
+/// The `series_label` postings of `part`: each pair key8 to the ascending
+/// skeys of the series carrying it.
+fn series_label_postings(part: &PartSeries) -> Vec<KeyIndexPostingEntry> {
     let mut pair_postings: BTreeMap<Key8, Vec<u64>> = BTreeMap::new();
     for (skey, holders) in &part.series {
         for pair in &holders.pairs {
             pair_postings.entry(*pair).or_default().push(*skey);
         }
     }
-    let series_label: Vec<KeyIndexPostingEntry> = pair_postings
+    pair_postings
         .into_iter()
         .map(|(key8, values)| KeyIndexPostingEntry { key8, values })
-        .collect();
+        .collect()
+}
+
+/// [`today_fields`] at the body ceiling `limits` gives. It builds and sorts
+/// every `class_objects` entry at once.
+pub fn today_fields_at(
+    part: &PartSeries,
+    classes: &Classes,
+    limits: &KeyIndexLeafLimits,
+) -> Result<TodayLeaves, SeriesClassError> {
+    let part_entry_count = part.objects.len() as u64;
+    let series_label = series_label_postings(part);
     let series_class = series_class_postings(part, &classes.class_of, |c| c);
     let mut class_objects: Vec<KeyIndexLeafEntry> = classes
         .lists
@@ -425,19 +635,55 @@ pub fn today_fields(part: &PartSeries, classes: &Classes) -> Result<TodayLeaves,
         .collect();
     class_objects.sort_by_key(|e| (e.key8, e.entry_ordinal));
     Ok(TodayLeaves {
-        series_label: encode_posting_field(
+        series_label: encode_posting_field_at(
             METRICS_SERIES_LABEL_FIELD,
             KeyType::Bytes,
             &series_label,
             part_entry_count,
+            limits,
         )?,
-        series_class: encode_posting_field(
+        series_class: encode_posting_field_at(
             METRICS_SERIES_CLASS_FIELD,
             KeyType::Id16,
             &series_class,
             part_entry_count,
+            limits,
         )?,
-        class_objects: encode_class_objects(&class_objects, part_entry_count)?,
+        class_objects: encode_class_objects(&class_objects, part_entry_count, limits)?,
+    })
+}
+
+/// [`today_fields_at`] with `class_objects` encoded one leaf at a time: its
+/// entries are generated in `(key8, entry_ordinal)` order from `classes`'
+/// lists one window at a time (see [`windowed_entry_slices`]), so they never
+/// all exist at once. `series_label` and `series_class` are built and
+/// encoded as [`today_fields_at`] builds them. The leaves are the same
+/// bytes.
+pub fn today_fields_windowed(
+    part: &PartSeries,
+    classes: &ClassLists<'_>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<TodayLeaves, SeriesClassError> {
+    let part_entry_count = part.objects.len() as u64;
+    let series_label = encode_posting_field_at(
+        METRICS_SERIES_LABEL_FIELD,
+        KeyType::Bytes,
+        &series_label_postings(part),
+        part_entry_count,
+        limits,
+    )?;
+    let series_class = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &series_class_postings(part, &classes.class_of, |c| c),
+        part_entry_count,
+        limits,
+    )?;
+    let class_objects = encode_class_objects_windowed(&classes.lists, part_entry_count, limits)?;
+    Ok(TodayLeaves {
+        series_label,
+        series_class,
+        class_objects,
     })
 }
 
@@ -468,11 +714,61 @@ pub fn series_postings(part: &PartSeries) -> Vec<KeyIndexPostingEntry> {
         .collect()
 }
 
+/// Candidate (b)'s field as [`analyze_part`] encodes it: each class of
+/// `lists` to its ordinals as kind-1 postings under the field name
+/// `series_class`, at the ceiling `limits` gives.
+pub fn class_postings_field(
+    lists: &[&[u64]],
+    part_entry_count: u64,
+    limits: &KeyIndexLeafLimits,
+) -> Result<EncodedField, SeriesClassError> {
+    let mut postings: Vec<KeyIndexPostingEntry> = lists
+        .iter()
+        .enumerate()
+        .map(|(class, list)| KeyIndexPostingEntry {
+            key8: key8_i64(class as i64),
+            values: list.to_vec(),
+        })
+        .collect();
+    postings.sort_by_key(|p| p.key8);
+    encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::I64,
+        &postings,
+        part_entry_count,
+        limits,
+    )
+}
+
+/// Candidate (c)'s field as [`analyze_part`] encodes it: each skey to its
+/// ordinals as kind-1 postings under the field name `series_class`, at the
+/// ceiling `limits` gives.
+pub fn series_postings_field(
+    part: &PartSeries,
+    limits: &KeyIndexLeafLimits,
+) -> Result<EncodedField, SeriesClassError> {
+    encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &series_postings(part),
+        part.objects.len() as u64,
+        limits,
+    )
+}
+
 /// Decodes posting leaves back to key8 to values.
 pub fn decode_postings(leaves: &[Vec<u8>]) -> Result<HashMap<Key8, Vec<u64>>, SeriesClassError> {
+    decode_postings_at(leaves, &leaf_limits())
+}
+
+/// [`decode_postings`] at the body ceiling `limits` gives.
+pub fn decode_postings_at(
+    leaves: &[Vec<u8>],
+    limits: &KeyIndexLeafLimits,
+) -> Result<HashMap<Key8, Vec<u64>>, SeriesClassError> {
     let mut out = HashMap::new();
     for leaf in leaves {
-        let summary = verify_key_index_leaf(leaf, &leaf_limits()).map_err(encode_error)?;
+        let summary = verify_key_index_leaf(leaf, limits).map_err(encode_error)?;
         for posting in summary.postings {
             out.insert(posting.key8, posting.values);
         }
@@ -565,12 +861,12 @@ impl DiffModel {
 /// writes no removed ordinals and its whole list as added. Each chunk of
 /// [`DIFF_MODEL_KEYFRAME_EVERY`] classes starts with a keyframe and is
 /// compressed on its own at [`DIFF_MODEL_ZSTD_LEVEL`].
-pub fn encode_diff_model(
-    lists: &[Vec<u64>],
+pub fn encode_diff_model<L: AsRef<[u64]>>(
+    lists: &[L],
     encoding: DiffEncoding,
 ) -> Result<DiffModel, SeriesClassError> {
     let mut order: Vec<usize> = (0..lists.len()).collect();
-    order.sort_by(|&a, &b| lists[a].cmp(&lists[b]));
+    order.sort_by(|&a, &b| lists[a].as_ref().cmp(lists[b].as_ref()));
     let mut rank_of_class = vec![0u64; lists.len()];
     for (rank, &class) in order.iter().enumerate() {
         rank_of_class[class] = rank as u64;
@@ -580,7 +876,7 @@ pub fn encode_diff_model(
     for (chunk_index, chunk) in order.chunks(DIFF_MODEL_KEYFRAME_EVERY).enumerate() {
         let mut raw = Vec::new();
         for (i, &class) in chunk.iter().enumerate() {
-            let list = &lists[class];
+            let list = lists[class].as_ref();
             if i == 0 {
                 write_uvarint(&mut raw, 0);
                 write_list(&mut raw, &[]);
@@ -588,6 +884,7 @@ pub fn encode_diff_model(
                 continue;
             }
             let prev: BTreeSet<u64> = lists[order[chunk_index * DIFF_MODEL_KEYFRAME_EVERY + i - 1]]
+                .as_ref()
                 .iter()
                 .copied()
                 .collect();
@@ -825,10 +1122,10 @@ pub struct GapReport {
     pub entropy_bits_per_gap: f64,
 }
 
-fn gap_report(lists: &[Vec<u64>]) -> GapReport {
+fn gap_report<L: AsRef<[u64]>>(lists: &[L]) -> GapReport {
     let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
     for list in lists {
-        for w in list.windows(2) {
+        for w in list.as_ref().windows(2) {
             *counts.entry(w[1] - w[0]).or_insert(0) += 1;
         }
     }
@@ -1009,8 +1306,20 @@ fn candidate(
     }
 }
 
-/// Analyzes one part's objects.
+/// Analyzes one part's objects: [`part_series`], then [`analyze_part`] at
+/// the default body ceiling.
 pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesClassError> {
+    analyze_part(part_series(objects), &leaf_limits())
+}
+
+/// The earlier analysis, kept for comparison with [`analyze_part`]: it
+/// holds every object's series list and every `class_objects` entry at
+/// once, copies each class's ordinal list, and keeps every candidate's
+/// postings and decoded map to its end. Its report is the same.
+pub fn analyze_whole_load(
+    objects: Vec<ObjectSeries>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<SeriesClassReport, SeriesClassError> {
     let part = part_series(objects);
     let classes = classes(&part);
     let series = part.series.len() as u64;
@@ -1057,7 +1366,7 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
         .filter(|o| o.contiguous && o.series >= 5)
         .count() as u64;
 
-    let today = today_fields(&part, &classes)?;
+    let today = today_fields_at(&part, &classes, limits)?;
     let today_total =
         today.series_label.bytes + today.series_class.bytes + today.class_objects.bytes;
 
@@ -1109,13 +1418,14 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
 
     // (b) class to ordinals as kind-1 postings.
     let b_postings = class_postings(&classes);
-    let b_field = encode_posting_field(
+    let b_field = encode_posting_field_at(
         METRICS_SERIES_CLASS_FIELD,
         KeyType::I64,
         &b_postings,
         part_entry_count,
+        limits,
     )?;
-    let b_decoded = decode_postings(&b_field.leaves)?;
+    let b_decoded = decode_postings_at(&b_field.leaves, limits)?;
     let mut tally_b = RouteTally::new();
     for (holders, &class) in part.series.values().zip(&classes.class_of) {
         let routed = b_decoded
@@ -1140,13 +1450,14 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
 
     // (c) skey to ordinals as kind-1 postings, no classes.
     let c_postings = series_postings(&part);
-    let c_field = encode_posting_field(
+    let c_field = encode_posting_field_at(
         METRICS_SERIES_CLASS_FIELD,
         KeyType::Id16,
         &c_postings,
         part_entry_count,
+        limits,
     )?;
-    let c_decoded = decode_postings(&c_field.leaves)?;
+    let c_decoded = decode_postings_at(&c_field.leaves, limits)?;
     let mut tally_c = RouteTally::new();
     for (skey, holders) in &part.series {
         let routed = c_decoded
@@ -1177,13 +1488,14 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
         let routed = by_rank.get(rank as usize).map(Vec::as_slice).unwrap_or(&[]);
         tally_d.add(routed, &holders.ordinals);
     }
-    let rank_class = encode_posting_field(
+    let rank_class = encode_posting_field_at(
         METRICS_SERIES_CLASS_FIELD,
         KeyType::Id16,
         &series_class_postings(&part, &classes.class_of, |c| {
             model.rank_of_class[c as usize]
         }),
         part_entry_count,
+        limits,
     )?;
     let d = DiffCandidate {
         cost: candidate(
@@ -1229,6 +1541,244 @@ pub fn analyze(objects: Vec<ObjectSeries>) -> Result<SeriesClassReport, SeriesCl
             class_objects: FieldCost::from(&today.class_objects),
             total_bytes: today_total,
         },
+        candidates: Candidates {
+            a_object_min_max_skey: a,
+            b_class_postings: b,
+            c_series_postings: c,
+            d_class_diff_model: d,
+        },
+    })
+}
+
+/// Analyzes a part: the report [`analyze_whole_load`] gives for the same
+/// objects, with less held at once. The classes borrow their ordinal lists
+/// from the part (a class's list is its first member series' ordinals);
+/// `class_objects` is encoded one leaf at a time
+/// ([`today_fields_windowed`]); and the candidates run one at a time, each
+/// candidate's postings dropped before its leaves are decoded and its
+/// decoded map dropped before the next candidate starts.
+pub fn analyze_part(
+    part: PartSeries,
+    limits: &KeyIndexLeafLimits,
+) -> Result<SeriesClassReport, SeriesClassError> {
+    let classes = class_lists(&part);
+    let series = part.series.len() as u64;
+    let part_entry_count = part.objects.len() as u64;
+    let holder_incidence: u64 = part.series.values().map(|h| h.ordinals.len() as u64).sum();
+
+    // Contiguity: each object's skeys against the sorted skeys of its shard.
+    let (per_object, shards) = {
+        let mut shard_keys: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+        for object in &part.objects {
+            shard_keys
+                .entry(object.shard)
+                .or_default()
+                .extend(object.skeys.iter().copied());
+        }
+        let shard_rank: BTreeMap<u32, HashMap<u64, usize>> = shard_keys
+            .iter()
+            .map(|(&shard, keys)| {
+                (
+                    shard,
+                    keys.iter().enumerate().map(|(i, &k)| (k, i)).collect(),
+                )
+            })
+            .collect();
+        let mut per_object = Vec::with_capacity(part.objects.len());
+        for (ordinal, object) in part.objects.iter().enumerate() {
+            let contiguous = match (object.skeys.first(), object.skeys.last()) {
+                (Some(lo), Some(hi)) => {
+                    let ranks = &shard_rank[&object.shard];
+                    ranks[hi] - ranks[lo] + 1 == object.skeys.len()
+                }
+                _ => false,
+            };
+            per_object.push(ObjectReport {
+                ordinal: ordinal as u64,
+                key: object.key.clone(),
+                shard: object.shard,
+                series: object.skeys.len() as u64,
+                contiguous,
+            });
+        }
+        (per_object, shard_keys.len() as u64)
+    };
+    let contiguous_objects = per_object.iter().filter(|o| o.contiguous).count() as u64;
+    let contiguous_objects_with_5_or_more_series = per_object
+        .iter()
+        .filter(|o| o.contiguous && o.series >= 5)
+        .count() as u64;
+
+    let today = {
+        let leaves = today_fields_windowed(&part, &classes, limits)?;
+        TodayFields {
+            series_label: FieldCost::from(&leaves.series_label),
+            series_class: FieldCost::from(&leaves.series_class),
+            class_objects: FieldCost::from(&leaves.class_objects),
+            total_bytes: leaves.series_label.bytes
+                + leaves.series_class.bytes
+                + leaves.class_objects.bytes,
+        }
+    };
+    let today_total = today.total_bytes;
+
+    // (a) per-object min/max skey; each series' shards are those of its
+    // holders: one, since shard_for maps a series to one shard, as a router
+    // would derive it from the id.
+    let a = {
+        let table = encode_min_max(&part);
+        let router = MinMaxRouter::new(&part, decode_min_max(&table)?);
+        let mut tally_a = RouteTally::new();
+        let mut fraction_sum = 0.0;
+        for (skey, holders) in &part.series {
+            let shards: BTreeSet<u32> = holders
+                .ordinals
+                .iter()
+                .map(|&o| part.objects[o as usize].shard)
+                .collect();
+            let routed = router.route(*skey, &shards);
+            let shard_objects: u64 = shards.iter().map(|&s| router.shard_objects(s)).sum();
+            if shard_objects > 0 {
+                fraction_sum += routed.len() as f64 / shard_objects as f64;
+            }
+            tally_a.add(&routed, &holders.ordinals);
+        }
+        MinMaxCandidate {
+            cost: candidate(
+                "per-object min and max skey, 16 bytes per object; a series routes to every \
+                 object of its shard whose range covers its skey",
+                &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+                table.len() as u64,
+                None,
+                today.series_label.bytes + table.len() as u64,
+                &tally_a,
+                series,
+                holder_incidence,
+                "uncompressed fixed-width records",
+            ),
+            mean_fraction_of_shard_objects: if series == 0 {
+                0.0
+            } else {
+                fraction_sum / series as f64
+            },
+        }
+    };
+
+    // (b) class to ordinals as kind-1 postings.
+    let b = {
+        let b_field = class_postings_field(&classes.lists, part_entry_count, limits)?;
+        let b_decoded = decode_postings_at(&b_field.leaves, limits)?;
+        let mut tally_b = RouteTally::new();
+        for (holders, &class) in part.series.values().zip(&classes.class_of) {
+            let routed = b_decoded
+                .get(&key8_i64(class as i64))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            tally_b.add(routed, &holders.ordinals);
+        }
+        candidate(
+            "class_objects as kind-1 postings: each class to its ascending ordinals",
+            &[METRICS_CLASS_OBJECTS_FIELD],
+            b_field.bytes,
+            Some(b_field.decompressed_bytes),
+            today_total - today.class_objects.bytes + b_field.bytes,
+            &tally_b,
+            series,
+            holder_incidence,
+            "encoded with encode_key_index_posting_leaf under the field name series_class: the \
+             encoder refuses a field key_index_field_entry_kind does not list as a posting \
+             field, and class_objects is a kind-0 field",
+        )
+    };
+
+    // (c) skey to ordinals as kind-1 postings, no classes.
+    let c = {
+        let c_field = series_postings_field(&part, limits)?;
+        let c_decoded = decode_postings_at(&c_field.leaves, limits)?;
+        let mut tally_c = RouteTally::new();
+        for (skey, holders) in &part.series {
+            let routed = c_decoded
+                .get(&skey.to_be_bytes())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            tally_c.add(routed, &holders.ordinals);
+        }
+        candidate(
+            "no classes: each skey to its ascending ordinals as kind-1 postings",
+            &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+            c_field.bytes,
+            Some(c_field.decompressed_bytes),
+            today.series_label.bytes + c_field.bytes,
+            &tally_c,
+            series,
+            holder_incidence,
+            "encoded with encode_key_index_posting_leaf under the field name series_class, for \
+             the same reason as (b)",
+        )
+    };
+
+    // (d) each class as a diff from its lexicographic predecessor.
+    let d = {
+        let model = encode_diff_model(&classes.lists, DiffEncoding::Full)?;
+        let tally_d = {
+            let by_rank = decode_diff_model(&model)?;
+            let mut tally_d = RouteTally::new();
+            for (holders, &class) in part.series.values().zip(&classes.class_of) {
+                let rank = model.rank_of_class[class as usize];
+                let routed = by_rank.get(rank as usize).map(Vec::as_slice).unwrap_or(&[]);
+                tally_d.add(routed, &holders.ordinals);
+            }
+            tally_d
+        };
+        let rank_class = encode_posting_field_at(
+            METRICS_SERIES_CLASS_FIELD,
+            KeyType::Id16,
+            &series_class_postings(&part, &classes.class_of, |c| {
+                model.rank_of_class[c as usize]
+            }),
+            part_entry_count,
+            limits,
+        )?;
+        DiffCandidate {
+            cost: candidate(
+                "each class as a diff from its lexicographic predecessor (classes sorted by \
+                 ordinal list): predecessor offset, removed ordinals, added ordinals, uvarint \
+                 delta coded, zstd compressed per chunk with a keyframe every 64 classes",
+                &[METRICS_SERIES_CLASS_FIELD, METRICS_CLASS_OBJECTS_FIELD],
+                model.bytes(),
+                Some(model.decompressed_bytes),
+                today.series_label.bytes + rank_class.bytes + model.bytes(),
+                &tally_d,
+                series,
+                holder_incidence,
+                "model encoding, not a format: bytes are the compressed chunks plus a 4-byte \
+                 offset per chunk",
+            ),
+            chunks: model.chunks.len() as u64,
+            keyframe_every: DIFF_MODEL_KEYFRAME_EVERY as u64,
+            zstd_level: DIFF_MODEL_ZSTD_LEVEL,
+            series_class_by_rank_bytes: rank_class.bytes,
+        }
+    };
+
+    Ok(SeriesClassReport {
+        objects: part_entry_count,
+        shards,
+        series,
+        classes: classes.lists.len() as u64,
+        classes_per_series: if series == 0 {
+            0.0
+        } else {
+            classes.lists.len() as f64 / series as f64
+        },
+        objects_per_series: min_mean_max(part.series.values().map(|h| h.ordinals.len() as u64)),
+        holder_incidence,
+        class_size_histogram: ClassSizeHistogram::of(classes.sizes.iter().copied()),
+        ordinal_gaps: gap_report(&classes.lists),
+        per_object,
+        contiguous_objects,
+        contiguous_objects_with_5_or_more_series,
+        today,
         candidates: Candidates {
             a_object_min_max_skey: a,
             b_class_postings: b,
@@ -1850,13 +2400,191 @@ pub fn load_listed_objects(
     Ok((objects, input))
 }
 
-/// Analyzes a downloaded part.
+/// The [`PartSeries`] [`part_series`] builds from [`load_listed_objects`]'s
+/// objects, read one object at a time. A first pass over `listed` applies
+/// the same level handling (L1 skipped and counted, any other level
+/// refused) and parses every L0 key; the objects are then read in part
+/// order, each decoded by [`object_series`] and dropped before the next is
+/// read, so only one object's bytes and series list exist at once. Each
+/// series' ordinal list is allocated at its exact holder count after the
+/// last object. A refused level or an unparsable key is reported before any
+/// object is read, and a read or decode error names the first failing
+/// object in part order, where [`load_listed_objects`] names the first in
+/// list order; the bin's exit code for both (66) is the same.
+pub fn load_part_series(
+    listed: &[crate::metrics_holders::ListedObject],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(PartSeries, ObjectsInput), SeriesClassError> {
+    let mut order: Vec<(ObjectOrder, &str)> = Vec::new();
+    let mut skipped_not_l0 = 0u64;
+    for listed_object in listed {
+        let key = &listed_object.key;
+        let fail = |detail: String| SeriesClassError::Object {
+            key: key.clone(),
+            detail,
+        };
+        match listed_object.level.as_str() {
+            "L0" => {}
+            "L1" => {
+                skipped_not_l0 += 1;
+                continue;
+            }
+            other => return Err(fail(format!("unknown level `{other}`"))),
+        }
+        let parsed = parse_data_key(key).map_err(|e| fail(e.to_string()))?;
+        order.push((
+            ObjectOrder {
+                ingest_hour_bucket: 0,
+                shard: parsed.shard,
+                writer_id: *parsed.writer_id.as_bytes(),
+                epoch: parsed.epoch,
+                seq: parsed.seq,
+            },
+            key.as_str(),
+        ));
+    }
+    order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+    // Per series: its holder count and the union of its pair sets.
+    let mut acc: HashMap<u64, (u64, Vec<Key8>)> = HashMap::new();
+    let mut objects = Vec::with_capacity(order.len());
+    for (object_order, key) in &order {
+        let fail = |detail: String| SeriesClassError::Object {
+            key: (*key).to_string(),
+            detail,
+        };
+        let mut series = {
+            let bytes = read(key).map_err(fail)?;
+            object_series(&bytes).map_err(fail)?
+        };
+        series.sort_unstable_by_key(|(skey, _)| *skey);
+        let mut skeys: Vec<u64> = Vec::with_capacity(series.len());
+        for (skey, pairs) in series {
+            let entry = acc.entry(skey).or_default();
+            if skeys.last() != Some(&skey) {
+                skeys.push(skey);
+                entry.0 += 1;
+            }
+            union_sorted(&mut entry.1, pairs);
+        }
+        skeys.shrink_to_fit();
+        objects.push(PartObject {
+            key: (*key).to_string(),
+            shard: object_order.shard,
+            skeys,
+        });
+    }
+
+    let mut sorted: Vec<(u64, (u64, Vec<Key8>))> = acc.into_iter().collect();
+    sorted.sort_unstable_by_key(|(skey, _)| *skey);
+    let index: HashMap<u64, usize> = sorted
+        .iter()
+        .enumerate()
+        .map(|(i, (skey, _))| (*skey, i))
+        .collect();
+    let mut holders: Vec<SeriesHolders> = sorted
+        .iter_mut()
+        .map(|(_, (count, pairs))| SeriesHolders {
+            ordinals: Vec::with_capacity(*count as usize),
+            pairs: std::mem::take(pairs),
+        })
+        .collect();
+    for (ordinal, object) in objects.iter().enumerate() {
+        for skey in &object.skeys {
+            holders[index[skey]].ordinals.push(ordinal as u64);
+        }
+    }
+    drop(index);
+    let series: BTreeMap<u64, SeriesHolders> = sorted
+        .into_iter()
+        .map(|(skey, _)| skey)
+        .zip(holders)
+        .collect();
+    let input = ObjectsInput {
+        listed: listed.len() as u64,
+        l0_loaded: objects.len() as u64,
+        skipped_not_l0,
+    };
+    Ok((PartSeries { objects, series }, input))
+}
+
+/// Merges ascending, deduped `add` into ascending, deduped `into`.
+fn union_sorted(into: &mut Vec<Key8>, add: Vec<Key8>) {
+    if *into == add {
+        return;
+    }
+    if into.is_empty() {
+        *into = add;
+        return;
+    }
+    let mut merged = Vec::with_capacity(into.len() + add.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < into.len() && j < add.len() {
+        match into[i].cmp(&add[j]) {
+            std::cmp::Ordering::Less => {
+                merged.push(into[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                merged.push(add[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                merged.push(into[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    merged.extend_from_slice(&into[i..]);
+    merged.extend_from_slice(&add[j..]);
+    merged.shrink_to_fit();
+    *into = merged;
+}
+
+/// Which analysis objects mode runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectsPath {
+    /// [`load_part_series`] then [`analyze_part`].
+    Streaming,
+    /// [`load_listed_objects`] then [`analyze_whole_load`]: every object's
+    /// series list and every `class_objects` entry held at once. Kept only
+    /// to compare against `Streaming`.
+    WholeLoad,
+}
+
+/// Analyzes a downloaded part on the [`ObjectsPath::Streaming`] path at the
+/// default body ceiling.
 pub fn run_objects(
     listed: &[crate::metrics_holders::ListedObject],
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<SeriesClassRun, SeriesClassError> {
-    let (objects, input) = load_listed_objects(listed, read)?;
-    let report = analyze(objects)?;
+    run_objects_at(
+        listed,
+        read,
+        &KeyIndexLeafLimits::default(),
+        ObjectsPath::Streaming,
+    )
+}
+
+/// Analyzes a downloaded part on `path`, encoding every field at the body
+/// ceiling `limits` gives.
+pub fn run_objects_at(
+    listed: &[crate::metrics_holders::ListedObject],
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    limits: &KeyIndexLeafLimits,
+    path: ObjectsPath,
+) -> Result<SeriesClassRun, SeriesClassError> {
+    let (report, input) = match path {
+        ObjectsPath::Streaming => {
+            let (part, input) = load_part_series(listed, read)?;
+            (analyze_part(part, limits)?, input)
+        }
+        ObjectsPath::WholeLoad => {
+            let (objects, input) = load_listed_objects(listed, read)?;
+            (analyze_whole_load(objects, limits)?, input)
+        }
+    };
     Ok(SeriesClassRun {
         tool: "metricsbench_series_classes".to_string(),
         mode: "objects".to_string(),
