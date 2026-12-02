@@ -2112,3 +2112,18 @@ no decision and no persistent format. It names functions and tests, not
 lines. It supersedes the "Not landed" list of the 2026-12-02 correction
 above: every item on that list has landed, test row 8 without its second
 leg.
+
+**What landed, by pull request.**
+
+| Part of the W2 row | Pull request | On `main` |
+|---|---|---|
+| The pass's one cache; first sights per tenant and signal in the maintain memo; the `.done` gate; the held log line | #4801 | as the 2026-12-02 correction above records |
+| Blocked hours sent to the refold queue | #4807 | `run_erasure_pass` returns the union of every judged bucket's refold hours, and `run_tick_with_refold` sends them once per pair after the pass, so after the first sights of the buckets the pass judged. With no queue, a pass that has such hours logs one WARN line for the pair whose message contains `no refold route`. The hours of a request held only for a newer HEAD are not sent: a refold of an hour in which HEAD names nothing writes no HEAD. Tests: `erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route` and `erasure_pass_queues_the_hours_of_every_judged_bucket` (test module of `services/ravel-server/src/maintain.rs`), `a_blocked_request_completes_after_the_refold_without_the_horizon` (`services/ravel-server/src/erasure_e2e.rs`) |
+| The waiting gauge, the no-route counter, test row 8 | #4810 | "The series" and "Test row 8" below |
+| The `--disable-fold` text | #4811 | the flag's help in `services/ravel-server/src/config.rs`, with the `--maintain-tenant` help, the flags reference and the operator's CRD description |
+| The `.dreq` sweep's held hours | #4812 | "The `.dreq` sweep's held hours" below |
+| The wording of decision (e) | #4813 | `docs/object-store-contract.md` ("A lock on the catalog family"), `docs/deletion-and-gc.md` and the stage table of `docs/consistency-model.md` state the stale catalog objects' bound from `.done`, for a `.done` written under both HEAD conditions. Residuals 15 and 18 are its exceptions, where the bound still counts from `T_f`, and under a hold over catalog keys there is no bound (residual 5) |
+| The catalog sweep's held count and test row (c) | #4823 | "The held count" below |
+
+The wording of decision (a), with both HEAD conditions, is in the `.done`
+row of `docs/consistency-model.md` and in `docs/deletion-and-gc.md`.
