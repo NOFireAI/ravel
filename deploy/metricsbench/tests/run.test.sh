@@ -6966,6 +6966,15 @@ for rk_what in first shape deadline collector image_b droppable; do
   rk_expect_refused "readback_kept_recreate_${rk_what}" 64
   expect_err "readback_kept_recreate_${rk_what}: stderr names the rule" "recreate false keeps the previous list's processes, so it needs the same shape, server_deadline_s, collector and image_b as the list before it"
 done
+# A retry list may send nothing, so a later recreate false has no processes
+# it can rely on: here the first list of a second file follows one.
+printf '{"bucket": "mbt-ravel", "retry_timeout_s": 600, "lists": [{"label": "one", "shape": "single", "statements": [%s]}]}\n' "${RK_Q}" \
+  >"${TMP}/rk-statements/recreate_retry_a.json"
+rk_list_file recreate_retry_b "[{\"label\": \"two\", \"shape\": \"single\", \"server_deadline_s\": 600, \"recreate\": false, \"statements\": [${RK_Q}]}]"
+rk_case readback_kept_recreate_retry --statements "${TMP}/rk-statements/recreate_retry_a.json" \
+  --statements "${TMP}/rk-statements/recreate_retry_b.json"
+rk_expect_refused readback_kept_recreate_retry 64
+expect_err "readback_kept_recreate_retry: stderr names the rule" "list two: recreate false keeps the previous list's processes"
 
 # FILL: a probe selector, and a query written by hand.
 mkdir -p "${TMP}/rk-fill"
@@ -7121,8 +7130,9 @@ PY
 # rk_shipped_ids NAME EXPECTED-PY: the plan's labels in order, and per label
 # the ids of its records in order (none for a list that sent nothing), equal
 # to the Python dict EXPECTED-PY. W is the 90 window ids in probe order, P
-# the probes' id slugs, U the 30 UTC days ANCHOR's windows end on midnights
-# of (ANCHOR is 2025-10-09T08:53:30Z).
+# the probes' id slugs, U the 30 UTC midnights the history source's span
+# holds, as YYYYMMDD (ANCHOR is 2025-10-09T08:53:30Z, the span the 30 days
+# after it).
 rk_shipped_ids() {
   if python3 -I - "${OUT}" "$2" <<'PY'; then
 import json, os, sys
@@ -7176,6 +7186,8 @@ rk_shipped_ids "readback_kept_shipped_leg_h: the labels in order, every record i
     **{f"{g}-600s": [] for g in ("prime", "windows-primed", "30d-unaligned", "windows-fresh", "utc-days", "30d-aligned", "multistep")}}'
 check "readback_kept_shipped_leg_h: record counts 1, 5 times 90, 3, 90, 90, 3 and 3, 640 in all" \
   '(lambda c: c == {"prime": 1, **{f"windows-primed-p{p}": 90 for p in range(1, 6)}, "30d-unaligned": 3, "windows-fresh": 90, "utc-days": 90, "30d-aligned": 3, "multistep": 3, **{l: 0 for l in c if l.endswith("-600s")}} and sum(c.values()) == 640)({l: v["results"]["record_count"] for l, v in j("stamps.json")["readback_kept"]["lists"].items()})'
+check "readback_kept_shipped_leg_h: time_limit_s 21600 and retry_timeout_s 600, the droppable lists carrying the limit" \
+  '[(f["time_limit_s"], f["retry_timeout_s"]) for f in j("readback-kept.plan.json")["files"]] == [(21600, 600)] and [l["label"] for l in j("readback-kept.plan.json")["lists"] if l["time_limit_s"] == 21600] == ["windows-fresh", "utc-days", "30d-aligned", "multistep", "windows-fresh-600s", "utc-days-600s", "30d-aligned-600s", "multistep-600s"]'
 check "readback_kept_shipped_leg_h: primed passes keep prime's processes, probe-checked on p1, droppable after 30d-unaligned" \
   '[(l["label"], l["recreate"], l["probe_check"], l["droppable"]) for l in j("readback-kept.plan.json")["lists"][:11]] == [("prime", True, False, False), ("windows-primed-p1", False, True, False), ("windows-primed-p2", False, False, False), ("windows-primed-p3", False, False, False), ("windows-primed-p4", False, False, False), ("windows-primed-p5", False, False, False), ("30d-unaligned", False, False, False), ("windows-fresh", True, False, True), ("utc-days", True, False, True), ("30d-aligned", True, False, True), ("multistep", True, False, True)] and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched"'
 check "readback_kept_shipped_leg_h: multistep is one 1d-step range of 30 steps per probe ending at the newest window end" \
@@ -7198,6 +7210,8 @@ rk_shipped_ids "readback_kept_shipped_leg_c: the labels in order, every record i
     **{f"overhead-p{p}": ["mb_single_gauge_instant-a", "mb_single_gauge_instant-b"] for p in range(1, 6)},
     **{f"overhead-aa-p{p}": ["mb_single_gauge_instant-a", "mb_single_gauge_instant-b"] for p in range(1, 6)},
     "local-600s": [], "fanout-600s": [], "overhead-600s": [], "overhead-aa-600s": []}'
+check "readback_kept_shipped_leg_c: retry_timeout_s 600, no time limit, no droppable list" \
+  '[(f["time_limit_s"], f["retry_timeout_s"]) for f in j("readback-kept.plan.json")["files"]] == [(None, 600)] and not any(l["droppable"] for l in j("readback-kept.plan.json")["lists"])'
 check "readback_kept_shipped_leg_c: 66 records, 10 of them flight-sql skipped" \
   '(lambda v: sum(x["results"]["record_count"] for x in v) == 66 and sum(x["results"]["classes"].get("skipped", 0) for x in v) == 10)(j("stamps.json")["readback_kept"]["lists"].values())'
 check "readback_kept_shipped_leg_c: the rate grid is 121 points 15 s apart ending at the newest sample" \
