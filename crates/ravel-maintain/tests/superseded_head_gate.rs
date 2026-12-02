@@ -1894,6 +1894,11 @@ async fn named_chain_cut_at_its_oldest_record(mem: &Arc<MemoryStore>) -> (FixedC
         mem.head(&r1).await.is_err(),
         "the sweep deleted R1's record"
     );
+    assert_eq!(
+        present_keys(mem.as_ref(), &fixture.input_data_keys).await,
+        BTreeSet::new(),
+        "and the raw inputs R1 superseded"
+    );
     assert!(mem.head(&r2).await.is_ok(), "R2's record survives");
 
     run_rewrite_with(
