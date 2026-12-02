@@ -837,3 +837,25 @@ This section records three measurements on one part, says what they do
 not establish, and adds two rules. It changes no decision of this ADR. The
 three fields, the cap, the reader constants and decision 5's format stand
 as written, and `metrics_series_index` stays off by default.
+
+All three measurements ran on the one metrics part of the `cardinality`
+tenant that M1 built: 15,249 L0 objects and 16,021,086,848 B of data
+(comment 7074837666). M1 read it in bucket `mbr-4146-876e36-ravel`; the
+other two read its copy, `mbr-4146r-7a92b7-ravel` (comment 7116411876). A
+byte figure of a field below is an on-object byte of its encoded leaves,
+this ADR's byte basis. Two candidates are not leaves, and their rows say
+what their bytes count (comment 7343711867). MB is 10^6 bytes.
+
+**M1, the acceptance run (measured 2026-11-22).** The fold built the three
+fields and did not publish them, because together they were over the cap.
+The routed HEAD carried `label_value` refs only, and the series route did
+not run (comment 7074837666).
+
+| row | outcome | source |
+|---|---|---|
+| A1 objects opened | not answered: all 75 routed records with a series stamp show the series route absent. `series_holders` for `mb_single_counter_rate` is 141, inside 139 to 143 | comment 7074837666 |
+| A2 probe wire, A3 leaf reads | not answered: both need the series route | comment 7074837666 |
+| A4 result agreement | routed and unrouted result hashes are equal on 18 of 18 entries compared, for the label-value route only. There is no hash comparison with the label-value-only build | comment 7074837666 |
+| A5 nonselective control | a partial answer: the series route was absent in both arms. Latency: 0 of 18 statements slower, ratio median 0.995, largest 1.041. The GET and byte clause was not judged | comment 7074837666 |
+| A6 fold | missed. The three fields need 621,259,358 B, 3.878 % of the part's data bytes, against the cap of 160,210,868 B (1 %) and a predicted 39.3 to 40.5 MB. One part has no series index. The advancing-fold clause was not measured | comment 7074837666 |
+| A7 to A10 | not measured | comment 7074837666 |
