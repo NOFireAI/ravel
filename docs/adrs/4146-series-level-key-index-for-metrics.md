@@ -859,3 +859,25 @@ not run (comment 7074837666).
 | A5 nonselective control | a partial answer: the series route was absent in both arms. Latency: 0 of 18 statements slower, ratio median 0.995, largest 1.041. The GET and byte clause was not judged | comment 7074837666 |
 | A6 fold | missed. The three fields need 621,259,358 B, 3.878 % of the part's data bytes, against the cap of 160,210,868 B (1 %) and a predicted 39.3 to 40.5 MB. One part has no series index. The advancing-fold clause was not measured | comment 7074837666 |
 | A7 to A10 | not measured | comment 7074837666 |
+
+**The split by field (a rebuild on the copy, measured 2026-11-23).** Every
+pre-registered figure of this run was inside its range, and its total is
+M1's byte count (comment 7116411876).
+
+| figure | value | this ADR predicted | source |
+|---|---|---|---|
+| series | 1,000,000 | 1,000,000 | comment 7116411876 |
+| classes | 810,285 | about 21 | comment 7116411876 |
+| `series_label` | 29,750,168 B, 4,170,000 posting values | 29.8 MB | comment 7116411876 |
+| `series_class` | 11,678,488 B, 1,000,000 posting values | 9.55 to 10.65 MB | comment 7116411876 |
+| `class_objects` | 579,830,702 B, 290,987,356 entries, 1.99 B per entry | 34 to 95 KB | comment 7116411876 |
+| the three fields | 621,259,358 B, of which `class_objects` is 93.3 % | 39.3 to 40.5 MB | comment 7116411876 |
+
+So the whole excess is one field, `class_objects`, which holds one entry
+per class and object of the class (comment 7116411876). A series of this
+profile sits in about 359 of the part's 15,249 objects: 359,281,333
+(series, object) pairs over 1,000,000 series (comment 7086481859). A class
+holds 359.1 objects on average and 1.23 series (comment 7116411876).
+Decision 1's "Why classes" paragraph assumes that the series of one shard
+share one object set. On this part they do not. What decides a series'
+object set on this profile is not measured.
