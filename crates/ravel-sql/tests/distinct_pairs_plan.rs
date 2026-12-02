@@ -24,7 +24,8 @@
 //! configuration and spill decision (the query's session is private to
 //! `PinnedQuery`) and asserts `subset_repartition_threshold` is DataFusion's
 //! default of 4. Nothing in this repository sets it today, so that check fails
-//! only if `session_config` starts to set it.
+//! when `session_config` starts to set it or when a DataFusion upgrade moves
+//! the default.
 
 #![cfg(feature = "flight-sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
