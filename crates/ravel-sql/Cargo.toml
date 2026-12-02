@@ -352,6 +352,11 @@ path = "tests/declared_stat_cstat_drops.rs"
 name = "flight_span"
 path = "tests/flight_span.rs"
 
+# Asserts the captured figures line, for the same reason as flight_span.
+[[test]]
+name = "flight_statement_figures"
+path = "tests/flight_statement_figures.rs"
+
 # Installs a global `tracing` subscriber whose probe parks a block decode, and
 # for the same callsite-interest reason as flight_span needs no other test
 # reaching the fetcher's `decode` span in its process.

@@ -32,6 +32,9 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_plan::InputDistributionRequirements;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
@@ -61,6 +64,10 @@ pub struct RsegDedupExec {
     /// which runs the optimizer, vs. the crate's own tests, which all call
     /// `collect()` directly on a hand-built plan and never exercise it.
     input_ordering: OrderingRequirements,
+    /// `output_rows` and `elapsed_compute` (the dedup's own work, not the time
+    /// spent waiting on its input), and `input_rows`: the rows the merge fed
+    /// in, before the dedup.
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl RsegDedupExec {
@@ -102,6 +109,7 @@ impl RsegDedupExec {
             max_samples,
             properties,
             input_ordering,
+            metrics: ExecutionPlanMetricsSet::new(),
         })
     }
 }
@@ -160,6 +168,10 @@ impl ExecutionPlan for RsegDedupExec {
         Ok(Arc::new(RsegDedupExec::new(input, self.max_samples)?))
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -183,6 +195,8 @@ impl ExecutionPlan for RsegDedupExec {
             out_dict_values: None,
             out_multi_dict: false,
             labels_memo: None,
+            baseline: BaselineMetrics::new(&self.metrics, partition),
+            input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
         }))
     }
 }
@@ -222,6 +236,8 @@ struct DedupStream {
     /// next row's source dictionary and key are unchanged. See
     /// [`LabelsMemo`].
     labels_memo: Option<LabelsMemo>,
+    baseline: BaselineMetrics,
+    input_rows: Count,
 }
 
 /// The last (source dictionary, key) pair `flush`'s per-row labels
@@ -436,11 +452,24 @@ impl Stream for DedupStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        let poll = this.poll_dedup(cx);
+        this.baseline.record_poll(poll)
+    }
+}
+
+impl DedupStream {
+    /// One poll of the dedup, timing its own work into `elapsed_compute` and
+    /// leaving the wait on the input out of it.
+    fn poll_dedup(&mut self, cx: &mut Context<'_>) -> Poll<Option<DFResult<RecordBatch>>> {
+        let this = self;
+        let elapsed = this.baseline.elapsed_compute().clone();
         loop {
             if this.out_rows >= FLUSH_ROWS {
+                let _timer = elapsed.timer();
                 return Poll::Ready(Some(this.flush()));
             }
             if this.input_done {
+                let _timer = elapsed.timer();
                 if let Some(prev) = this.pending.take()
                     && let Err(e) = this.finalize(prev)
                 {
@@ -453,6 +482,8 @@ impl Stream for DedupStream {
             }
             match this.input.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
+                    this.input_rows.add(batch.num_rows());
+                    let _timer = elapsed.timer();
                     if let Err(e) = this.process_batch(&batch) {
                         return Poll::Ready(Some(Err(e)));
                     }
@@ -568,6 +599,8 @@ mod tests {
             out_dict_values: None,
             out_multi_dict: false,
             labels_memo: None,
+            baseline: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            input_rows: Count::new(),
         }
     }
 
