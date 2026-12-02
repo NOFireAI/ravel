@@ -464,8 +464,11 @@ groups:
             A Ravel tenant prefix holds data with no maintaining owner
           description: >-
             Ten minutes is two cycles at the default interval, long enough that
-            a restart or a tenant mid-onboarding does not page. For a
-            dynamically resolved tenant, add it with --maintain-tenant.
+            a restart or a tenant mid-onboarding does not page. The gap means
+            --maintain-tenant, --tenant-token or --tenant-token-file names
+            tenants and a tenant none of them names has no config record: these
+            flags restrict maintenance and never enable it. Name the tenant with
+            one more --maintain-tenant, or give it a config record.
           runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
       - alert: RavelMaintainTenantDiscoveryFailing
         expr: |
