@@ -5541,6 +5541,17 @@ impl MergedSource {
             .saturating_add(histogram as u64)
             .saturating_add(counted as u64)
     }
+
+    /// A matcher set fetched as a pushed operation holds counts and no raw
+    /// samples, so a raw read of it is refused rather than answered empty.
+    fn refuse_pushed_selector(&self, matchers: &[LabelMatcher]) -> Result<(), SourceError> {
+        match &self.precomputed_count {
+            Some(pc) if pc.matchers.as_slice() == matchers => {
+                Err(SourceError::PushedSelectorHasNoRawSource)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Index range of the samples inside the inclusive `window`, found by two
@@ -5564,6 +5575,7 @@ impl SeriesSource for MergedSource {
         matchers: &[LabelMatcher],
         window: TimeRange,
     ) -> Result<Vec<SeriesData>, SourceError> {
+        self.refuse_pushed_selector(matchers)?;
         let is_log_pool = log_series::log_metric_of(matchers).is_some();
         let pool = if is_log_pool {
             &self.log_series
@@ -5603,6 +5615,7 @@ impl SeriesSource for MergedSource {
         matchers: &[LabelMatcher],
         window: TimeRange,
     ) -> Result<Vec<HistogramSeriesData>, SourceError> {
+        self.refuse_pushed_selector(matchers)?;
         Ok(self
             .histogram_series
             .iter()
@@ -10086,6 +10099,77 @@ mod prefetch_tests {
         assert_eq!(count_a[0].value, 2.0, "two in-window samples");
     }
 
+    /// Issue #4803: a `count_over_time` under a subquery is evaluated at every
+    /// subquery step with its own window, so a precomputed count for the
+    /// instant's one window cannot answer it. The engine with a distributed
+    /// context (pushdown possible) and the one without it (local fetch) must
+    /// answer the instant query identically: labels, timestamps and value bits.
+    #[tokio::test]
+    async fn count_over_time_under_a_subquery_pushdown_on_and_off_agree() {
+        const QUERY: &str = "max_over_time(count_over_time(m[5m])[1h:1m])";
+        let store = Arc::new(MemoryStore::new());
+        let tenant_hash = TenantId::new("acme").hash();
+        let samples: Vec<Sample> = (1..=70)
+            .map(|k| Sample {
+                ts_ns: BASE_NS - k * NS_PER_MIN,
+                value: k as f64,
+            })
+            .collect();
+        publish_metric_segment(
+            &store,
+            tenant_hash,
+            1,
+            "m",
+            samples,
+            u32::try_from(BASE_NS / (3_600 * NS_PER_SEC)).expect("hour bucket"),
+            BASE_NS,
+        )
+        .await;
+        let segments = resolve_metric_segments(Arc::clone(&store), tenant_hash, BASE_NS).await;
+        assert_eq!(segments.len(), 1, "one published segment resolves");
+        let (worker, handle) = spawn_metric_worker(Arc::clone(&store), segments).await;
+        let eng_a = engine(Arc::clone(&store)).with_distributed(Arc::new(
+            crate::distrib::Distributed::new(Arc::new(worker), zero_thresholds()),
+        ));
+        let eng_b = engine(Arc::clone(&store));
+
+        let vector = |value: Value| -> Vec<(LabelSet, i64, u64)> {
+            let Value::Vector(v) = value else {
+                panic!("expected an instant vector, got {value:?}");
+            };
+            v.into_iter()
+                .map(|s| (s.labels, s.ts_ns, s.value.to_bits()))
+                .collect()
+        };
+        let (value_a, _coverage) = eng_a
+            .instant(
+                tenant_hash,
+                QUERY,
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("distributed engine answers");
+        let (value_b, _coverage) = eng_b
+            .instant(
+                tenant_hash,
+                QUERY,
+                BASE_MS,
+                &[],
+                BASE_NS,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("local engine answers");
+        handle.abort();
+        let got_a = vector(value_a);
+        let got_b = vector(value_b);
+        assert!(!got_b.is_empty(), "the local engine answers a point");
+        assert_eq!(got_a, got_b, "distributed and local answers agree");
+    }
+
     /// ADR-0103 (epic #64) regression: a worker's `count: Some(0)` for a
     /// series with no samples in the reduction window must never surface as
     /// a phantom `0.0`-valued output row -- `SeriesSource::query_precomputed_count`'s
@@ -10224,6 +10308,85 @@ mod prefetch_tests {
                 .expect("no fault"),
             None,
             "a different matcher set must not serve the stale table"
+        );
+    }
+
+    /// Issue #4803: the pushed matcher set has counts and no raw samples, so a
+    /// raw read of it is the typed error for every window, never an empty
+    /// answer. Another matcher set reads its raw samples as before.
+    #[test]
+    fn pushed_selector_read_is_a_typed_error() {
+        let matchers = vec![name_matcher("m")];
+        let other_matchers = vec![name_matcher("other")];
+        let other_sample = Sample {
+            ts_ns: 150,
+            value: 7.0,
+        };
+        let source = MergedSource {
+            series: vec![SeriesData {
+                labels: labels("other"),
+                samples: vec![other_sample],
+            }],
+            histogram_series: Vec::new(),
+            log_series: Vec::new(),
+            precomputed_count: Some(PrecomputedCount {
+                matchers: matchers.clone(),
+                start_ns: 100,
+                end_ns: 200,
+                counts: vec![(labels("m"), 5)],
+            }),
+            _held: Vec::new(),
+        };
+
+        for window in [
+            TimeRange {
+                start_ns: 101,
+                end_ns: 200,
+            },
+            TimeRange {
+                start_ns: 0,
+                end_ns: i64::MAX,
+            },
+        ] {
+            assert!(
+                matches!(
+                    source.query(&matchers, window),
+                    Err(SourceError::PushedSelectorHasNoRawSource)
+                ),
+                "query over the pushed matchers is refused for {window:?}"
+            );
+            assert!(
+                matches!(
+                    source.query_histograms(&matchers, window),
+                    Err(SourceError::PushedSelectorHasNoRawSource)
+                ),
+                "query_histograms over the pushed matchers is refused for {window:?}"
+            );
+        }
+
+        let window = TimeRange {
+            start_ns: 0,
+            end_ns: 200,
+        };
+        let other = source.query(&other_matchers, window).expect("other reads");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].labels, labels("other"));
+        assert_eq!(other[0].samples.len(), 1);
+        assert_eq!(other[0].samples[0].ts_ns, 150);
+        assert_eq!(other[0].samples[0].value.to_bits(), 7.0_f64.to_bits());
+        assert!(
+            source
+                .query_histograms(&other_matchers, window)
+                .expect("other reads")
+                .is_empty(),
+            "no histogram series for the other matchers"
+        );
+        assert_eq!(
+            source
+                .query_precomputed_count(&matchers, 100, 200)
+                .expect("no fault"),
+            Some(vec![(labels("m"), 5)]),
+            "the count lookup itself is unchanged"
         );
     }
 

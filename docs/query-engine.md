@@ -3267,6 +3267,17 @@ computes the pushdown target, and sends the resulting request live on the
 wire for the one eligible plan; `MergedSource` overrides
 `SeriesSource::query_precomputed_count` to serve the collected partials back
 to the PromQL fast path, and `PROTOCOL_VERSION` 4 and later carry the wire opt-in.
+The one eligible plan is a `count_over_time` over a literal matrix selector,
+not under a subquery, in an instant query that holds exactly one such call and
+reads that matcher set from no other selector (`count_over_time_pushdown_target`
+in `engine.rs`). Under a subquery the call is evaluated once per subquery step,
+each with its own window, which one pushed count for the instant's window
+cannot answer (#4803), so the planner tags no `count_over_time` nested in a
+subquery. A raw read of a matcher set whose fetch the pushdown answered fails
+with `SourceError::PushedSelectorHasNoRawSource`, which the HTTP layer renders
+as the non-retryable 500 `internal`, never as an empty series; with the
+eligibility rule above no query reaches it, and the fast-path lookup
+`query_precomputed_count` itself still answers `None` for any other window.
 A worker's `count: Some(0)` (a real,
 correctly-computed zero-in-window count) is dropped before it reaches
 `MergedSource`, never surfaced as a phantom zero-valued series, the same

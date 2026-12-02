@@ -220,6 +220,12 @@ impl LabelMatcher {
 pub enum SourceError {
     #[error("series source error: {0}")]
     Backend(String),
+    /// A raw read of a matcher set whose fetch was answered by an aggregation
+    /// pushdown (ADR-0103): the source holds per-series counts for it and no
+    /// samples, so an empty answer would be wrong rather than empty. The
+    /// message names no label value.
+    #[error("series source error: a selector fetched as a pushed aggregation has no raw samples")]
+    PushedSelectorHasNoRawSource,
 }
 
 /// Storage abstraction queried by [`crate::eval::Evaluator`]. See the module
