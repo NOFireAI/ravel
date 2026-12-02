@@ -11178,16 +11178,17 @@ mod prefetch_tests {
                 false,
             ),
         ];
+        // Every case runs before the verdict, so a failure names each query.
+        let mut wrong = Vec::new();
         for (query, eligible) in cases {
             let plans = plan_selectors(query, 0, 0).expect("plan");
             let target =
                 count_over_time_pushdown_target(&plans, &instant, true).expect("no overflow");
-            assert_eq!(
-                target.is_some(),
-                eligible,
-                "{query}: expected a pushdown target: {eligible}"
-            );
+            if target.is_some() != eligible {
+                wrong.push(format!("{query}: expected a pushdown target: {eligible}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// ADR-0044: `estimate_cost`'s output must be a genuine upper envelope,
