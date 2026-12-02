@@ -945,3 +945,20 @@ entry in every shard against 1.99 (comment 7345015221). The sum of today's
 three fields missed with it. The tool and the fold call the same encoder
 with the same leaf limits (comment 7345015221). The difference is not
 explained.
+
+**Not established.**
+
+- A whole-part byte figure for any candidate. The pre-registration had put
+  the difference between four shard encodings and one whole-part encoding
+  at about 5 MB (comment 7343711867). For the one field that has both
+  figures it is 122 MB. So the run shows that each candidate fits as four
+  shard encodings, and it shows no margin to a whole-part encoding.
+- Anything end to end: leaf GETs per query, objects opened, bytes decoded
+  per lookup, the fold's build time and memory for a candidate, query wall
+  time. No reader and no writer exists for a candidate.
+- Any other part shape: another profile, tenant, part or level. (b) and
+  (c) fit here because this profile's gaps are regular. The
+  pre-registration, pricing irregular gaps, expected both over the cap, at
+  about 1.4 % and 1.6 % (comment 7343711867).
+- That (d) is a format, the cause of the class count, and the cause of the
+  `class_objects` difference.
