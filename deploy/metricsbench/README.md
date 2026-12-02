@@ -2547,6 +2547,13 @@ A check that could not run is a failure, never a pass:
   `not checked: REASON`, as is a HEAD read that fails (cases
   readback_kept_list_*_before, readback_kept_list_*_after,
   readback_kept_inspect_fail_after).
+- `ravel-cli catalog inspect` prints `HEAD at KEY is absent or unreadable`
+  and exits 0 when its HEAD GET fails for any reason. When the listing
+  taken just before holds that key, the HEAD counts as unreadable: exit 70
+  at `readonly-before`, 71 at `readonly-after`. When the listing does not
+  hold it, the HEAD is absent, an unfolded catalog, and both sides record
+  it (cases readback_kept_head_unreadable_before,
+  readback_kept_head_unreadable_after, readback_kept_head_absent).
 - `readonly-before` fails with exit 70 when no key is under `t/`, since an
   empty listing would compare equal to an empty one (case
   readback_kept_empty_bucket).

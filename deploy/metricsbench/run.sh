@@ -3893,19 +3893,33 @@ def compare(args):
 
 
 def inspect(args):
-    text_path, out_path = args
+    # services/ravel-cli/src/catalog.rs prints "HEAD at KEY is absent or
+    # unreadable: ERR" and exits 0 on any failed HEAD GET, so the bucket
+    # listing taken just before decides which: a listed HEAD is unreadable.
+    text_path, out_path, listing_path = args
     head, parts = {}, []
-    absent = False
+    absent = None
     with open(text_path) as f:
         for line in f:
             m = re.match(r"^(watermark_hour|folder_id|created_unix_ns): (\S+)\s*$", line)
             if m:
                 head[m.group(1)] = m.group(2)
-            if re.match(r"^HEAD at \S+ is absent", line):
-                absent = True
+            m = re.match(r"^HEAD at (\S+) is absent or unreadable: (.*)$", line)
+            if m:
+                absent = (m.group(1), m.group(2).strip())
             m = re.match(r"^  part\[[0-9]+\] range=\S+ key=(\S+) blake3=(\S+) ", line)
             if m:
                 parts.append({"key": m.group(1), "blake3": m.group(2)})
+    if absent is not None:
+        try:
+            listed = {o["key"] for o in load(listing_path)["objects"]}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"catalog inspect found no HEAD at {absent[0]}, and the listing to confirm it could not be read "
+                  f"({type(e).__name__})")
+            sys.exit(3)
+        if absent[0] in listed:
+            print(f"catalog inspect could not read HEAD at {absent[0]}, which the listing holds: {absent[1]}")
+            sys.exit(3)
     if not absent and set(head) != {"watermark_hour", "folder_id", "created_unix_ns"}:
         print(f"catalog inspect printed no watermark_hour, folder_id and created_unix_ns (got {sorted(head)})")
         sys.exit(3)
@@ -7154,7 +7168,9 @@ rk_list_bucket() {
 # rk_inspect NAME: ravel-cli catalog inspect --signal metrics through
 # ravel-qualify with its entrypoint named (its default command, store
 # qualify, writes under sys/ and never runs here); the HEAD fields and parts
-# into <out>/NAME.head.json. Returns 1 when the read failed; the summary or
+# into <out>/NAME.head.json. The CLI prints "absent or unreadable" and exits 0
+# when its HEAD GET fails for any reason, so a HEAD the listing <out>/NAME.json
+# holds counts as unreadable. Returns 1 when the read failed; the summary or
 # the reason is left in RK_LINE.
 rk_inspect() {
   local name="$1" code=0
@@ -7166,7 +7182,7 @@ rk_inspect() {
     RK_LINE="readonly: ravel-cli catalog inspect --tenant ${RAVEL_TENANT} --signal metrics exited ${code}; see ${out_dir}/${name}.inspect.log"
     return 1
   fi
-  RK_LINE="$(rkpy inspect "${out_dir}/${name}.inspect.txt" "${out_dir}/${name}.head.json")" || {
+  RK_LINE="$(rkpy inspect "${out_dir}/${name}.inspect.txt" "${out_dir}/${name}.head.json" "${out_dir}/${name}.json")" || {
     RK_LINE="readonly: ${RK_LINE}"
     return 1
   }
