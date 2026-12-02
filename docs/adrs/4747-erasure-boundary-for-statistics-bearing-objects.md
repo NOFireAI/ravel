@@ -2080,8 +2080,12 @@ landed as `a_misordered_judge_takes_a_fresh_first_sight`
 (`crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs` near
 1206), where one cache serves all of pass 1 instead of pass 1 deferring on
 another actor's claim. `a_pass_reads_head_once_for_every_bucket` (near 1160)
-pins one HEAD GET for a pass over six buckets and has no row. Whether the
-deferred-pass case is pinned elsewhere was not established.
+pins one HEAD GET for a pass over six buckets and has no row. The
+deferred-pass case is pinned in the server instead:
+`a_deferred_pass_takes_the_first_sights_it_gathered`
+(`services/ravel-server/src/erasure_e2e.rs` near 4401) fails the scan-hour
+LIST of shard 1 once, and the pass that defers still takes the first sight
+of each shard 0 rewrite record it gathered.
 
 **A tenant the restriction leaves out (fold race amendment: decision point
 6, "The cases", Cost, residual 13, test row 8).** Both loops are given
