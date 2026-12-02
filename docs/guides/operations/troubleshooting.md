@@ -1399,7 +1399,8 @@ fixed constant, not a flag. The maintenance pass withholds the request's
   request's rewrites superseded. The pass queues the hour for the scheduled
   fold of the pair, which re-lists it; in a process with no scheduled fold
   (`--disable-fold`) it logs the hours in a `WARN` line containing `no refold
-  route` and the request waits for an operator fold. Check
+  route` and `erasure completion blocked by catalog HEAD entries`, and the
+  request waits for an operator fold. Check
   `ravel_maintain_erasure_requests_blocked_by_head`,
   `ravel_maintain_erasure_requests_without_refold_route_total` and that
   `WARN` line.
@@ -1410,7 +1411,7 @@ fixed constant, not a flag. The maintenance pass withholds the request's
   Neither clears on its own. The request counts on
   `ravel_maintain_erasure_requests_blocked_by_head`, and with
   `--disable-fold` on the no-route counter, but nothing is queued for the
-  fold and no `no refold route` line is logged. The per-request `INFO` line
+  fold and no `no refold route` line names its hours. The per-request `INFO` line
   `erasure completion withheld; the catalog HEAD still names an object`
   carries `refold_hours={}` for it on a pass that deferred nothing.
 - No HEAD read since this process first listed the request's rewrite records
@@ -1444,13 +1445,21 @@ What the deadline guards is physical erasure from storage.
   only for a newer HEAD, both in the most recent completed cycle.
   `ravel_maintain_erasure_requests_without_refold_route_total` rises by one a
   pass for each such request in a process with no scheduled fold. The
-  maintain log carries the `WARN` line containing `no refold route`, with the
-  blocked hours, in a process with no scheduled fold, the `INFO` line
+  maintain log carries the `WARN` line containing `no refold route` and
+  `erasure completion blocked by catalog HEAD entries`, with the blocked
+  hours, in a process with no scheduled fold, the `INFO` line
   `erasure completion withheld; the catalog HEAD still names an object` per
   HEAD-blocked request on a pass that deferred nothing, and the `INFO` line
   `erasure completion held for a newer catalog HEAD` on every pass that holds
   a request only for a newer HEAD. A deferred pass counts what it judged, so
   it can miss a request.
+- A second `WARN` line containing `no refold route` and
+  `a completed erasure request's .dreq is kept` concerns a request that already has its `.done`:
+  its `.dreq` and query filter stay at least until a fold re-lists the hours
+  it names, and after that until a deleting sweep has walked the chain and
+  the pinned-query window has passed. It is not counted on
+  `ravel_maintain_erasure_requests_without_refold_route_total` and does not
+  hold this alert.
 - `ravel-cli erase status --tenant <name> --signal <signal>` lists the request
   as `PENDING` with its `created_unix_ns`.
 - Every gauge and the counter above count nothing for a (tenant, signal)
@@ -1482,7 +1491,7 @@ What the deadline guards is physical erasure from storage.
 | Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
 | Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |
 | HEAD blocks with no hour to refold (`refold_hours={}`) | No fold ends this wait, and it does not clear on its own. For a HEAD or snapshot part that cannot be read or is missing, [rebuild the snapshot](#rebuild-the-snapshot). For a refused chain walk, the `WARN` line names the record and the reason; the bucket stays blocked until that chain can be walked. |
-| HEAD names a superseded input (`refold_hours` not empty), or held for a newer HEAD | A fold of the pair ends both. Where a process runs the scheduled fold for the pair, check that its fold is advancing: see [catalog fold](#catalog-fold-stalled). Where none does (`--disable-fold`), run the fold yourself: `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` covering the hours of the `no refold route` `WARN` line for a HEAD-blocked request; for a request held only for a newer HEAD, any `ravel-cli catalog fold` of the pair that publishes a new HEAD (a fold with nothing to publish leaves HEAD as it is, and the request keeps waiting). |
+| HEAD names a superseded input (`refold_hours` not empty), or held for a newer HEAD | A fold of the pair ends both. Where a process runs the scheduled fold for the pair, check that its fold is advancing: see [catalog fold](#catalog-fold-stalled). Where none does (`--disable-fold`), run the fold yourself: `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` covering the hours of the `WARN` line containing `erasure completion blocked by catalog HEAD entries`; for a request held only for a newer HEAD, any `ravel-cli catalog fold` of the pair that publishes a new HEAD (a fold with nothing to publish leaves HEAD as it is, and the request keeps waiting). |
 | Tenant left out by the restriction | Name the tenant with `--maintain-tenant`, or give it a config record. An operator fold does not end the wait, because no pass judges the request. |
 
 ## Data integrity and correctness alarms
