@@ -577,7 +577,8 @@ tenant and signal, as an operator metric (task W1); `CatalogSweepOutcome`
 has no such count today, only `deleted`, `kept` and the per-kind deletes
 (`crates/ravel-maintain/src/sweep.rs` near 4014 to 4036), and the count is
 a per-run figure that is not stored anywhere (task W1 did not add it: see
-the implementation correction below). This agrees with ADR-0064
+the implementation correction below; how it landed, and why its series is by
+signal: see the W2 closing correction below). This agrees with ADR-0064
 decision 6: a hold wins over destruction, and a refold destroys nothing.
 The rule describes what the code does today: the catalog sweep honours a
 hold (`sweep.rs` near 4195 to 4198), and the completion pass checks holds
@@ -1407,6 +1408,8 @@ Eleven more rows for decision (a) are in the fold race amendment below.
 The rows `the_completion_pass_reads_head_once_per_tenant_and_signal` (with
 the fold race amendment), `a_late_compaction_that_touched_no_subject_row_does_not_block`,
 and the (c), (f) and (g) rows: see the implementation correction below.
+Where the (c) and (e) rows stand after task W2: see the W2 closing
+correction below.
 
 ## Task decomposition
 
@@ -1456,7 +1459,8 @@ Waited for the owner's approval of this ADR, given on 2026-12-01.
 Task W1b and the change to task W2 are in the fold race amendment below.
 
 What landed, the W1 row's held count, W3's dependency on W1 and W6's
-crates: see the implementation correction below.
+crates: see the implementation correction below. Task W2 as landed: see the
+W2 closing correction below.
 
 Not planned: the fold-side `.cstat` switch (the draft's T6). It needs the
 fact of owner question 3 and its own issue with the fold cost measured.
@@ -1576,7 +1580,8 @@ stand.
    counter of decision (a) when this process does not fold the pair: the
    scheduled fold is off, or the fold's tenant restriction leaves the
    tenant out. The test is per tenant and signal, not per process. (See
-   the 2026-12-02 correction below.)
+   the 2026-12-02 correction below.) (The series and the counter's unit:
+   see the W2 closing correction below.)
 
 The entry check of rule 1 stays. A changed version alone proves nothing
 about the entries (the first row of the test plan already rules that out).
@@ -1759,7 +1764,8 @@ reason. It does not ask for the refold: its result (`SupersededHolds`,
 `sweep.rs` near 1270) carries request ids and buckets, no hours, so today
 the hours reach the refold queue only from the deleting sweep. Task W1b
 adds the held hours to that result and task W2 sends them to the refold
-queue. No release has run the completion check, so no
+queue. (Both halves landed in one pull request: see the W2 closing
+correction below.) No release has run the completion check, so no
 released `.done` was written by this race in the narrow sense; every
 release to date writes `.done` with no HEAD condition at all, so any
 existing `.done` may predate the refold of its hours.
@@ -1773,7 +1779,8 @@ H2), or field 10 of `ErasureCompletion` as "Format rule answers" describes.
 11 are in `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`,
 which lands inverted; row 8 is in the test module of
 `services/ravel-server/src/maintain.rs`. "Pass" is one erasure pass. (See
-the 2026-12-02 correction below.)
+the 2026-12-02 correction below.) (Row 8's file and figures: see the W2
+closing correction below.)
 
 | Decision | Test | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
 |---|---|---|---|
@@ -1928,7 +1935,8 @@ objects the sweep keeps because of a hold. `CatalogSweepOutcome`
 (`sweep.rs` near 4096 to 4115) holds `deleted`, `kept` and the per-kind
 delete counts, and no held count. The count moves to the server half
 (#4747 comment 7303743316, item 6). This covers the held count among the
-new surface Consequences lists too.
+new surface Consequences lists too. (It landed later: see the W2 closing
+correction below.)
 
 **Slice bounds since task W5 (Value inventory, decisions (b), (e) and (f),
 Residuals, Changes to ADR-0064 and ADR-4628).** The text above states the
@@ -2064,7 +2072,8 @@ part of W2 landed in #4801: first sights kept per tenant and signal in the
 maintain memo, the `.done` gate on them, and the held log line. Not landed
 at 68e822822: the rest of W2 (the blocked hours sent to the refold queue,
 the waiting gauge, the no-route counter, the catalog sweep's held count, the
-`.dreq` sweep's held hours, test row 8).
+`.dreq` sweep's held hours, test row 8). (What has landed since: see the W2
+closing correction below.)
 
 **The pass's HEAD cache.** The erasure pass now builds one
 `SnapshotReachability` per pass, after its gathers, and judges every
@@ -2100,5 +2109,187 @@ operator does not end it. `ravel_maintain_tenants_maintained` below
 `--maintain-tenant`, or a config record, puts it back under the pass and the
 fold. The second leg of test row 8 cannot be built through `start`'s wiring.
 Decision point 6 is unchanged where a pass runs.
+
+Refs: #4747, #4749
+
+## Correction (2026-12-02, #4747): task W2 as landed, and what its row does not get
+
+<!-- amendment-applies: sections="(c) Legal hold over catalog objects|Test plan|Task decomposition|Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Correction (2026-12-01, #4747): what the implementation tasks found|Correction (2026-12-02, #4747): what landed after the implementation correction, and a tenant the restriction leaves out" pointer="W2 closing correction" -->
+
+This section records how task W2 landed, read on `main` at e00d04a79. It changes
+no decision and no persistent format. It names functions and tests, not
+lines. It supersedes the "Not landed" list of the 2026-12-02 correction
+above: every item on that list has landed, test row 8 without its second
+leg.
+
+**What landed, by pull request.**
+
+| Part of the W2 row | Pull request | On `main` |
+|---|---|---|
+| The pass's one cache; first sights per tenant and signal in the maintain memo; the `.done` gate; the held log line | #4801 | as the 2026-12-02 correction above records |
+| Blocked hours sent to the refold queue | #4807 | `run_erasure_pass` returns the union of every judged bucket's refold hours, and `run_tick_with_refold` sends them once per pair after the pass, so after the first sights of the buckets the pass judged. With no queue, a pass that has such hours logs one WARN line for the pair whose message contains `no refold route`. The hours of a request held only for a newer HEAD are not sent: a refold of an hour in which HEAD names nothing writes no HEAD. Tests: `erasure_pass_queues_blocked_hours_and_withholds_done_without_a_route` and `erasure_pass_queues_the_hours_of_every_judged_bucket` (test module of `services/ravel-server/src/maintain.rs`), `a_blocked_request_completes_after_the_refold_without_the_horizon` (`services/ravel-server/src/erasure_e2e.rs`) |
+| The waiting gauge, the no-route counter, test row 8 | #4810 | "The series" and "Test row 8" below |
+| The `--disable-fold` text | #4811 | the flag's help in `services/ravel-server/src/config.rs`, with the `--maintain-tenant` help, the flags reference and the operator's CRD description |
+| The `.dreq` sweep's held hours | #4812 | "The `.dreq` sweep's held hours" below |
+| The wording of decision (e) | #4813 | `docs/object-store-contract.md` ("A lock on the catalog family"), `docs/deletion-and-gc.md` and the stage table of `docs/consistency-model.md` state the stale catalog objects' bound from `.done`, for a `.done` written under both HEAD conditions. Residuals 15 and 18 are its exceptions, where the bound still counts from `T_f`, and under a hold over catalog keys there is no bound (residual 5) |
+| The catalog sweep's held count and test row (c) | #4823 | "The held count" below |
+
+The wording of decision (a), with both HEAD conditions, is in the `.done`
+row of `docs/consistency-model.md` and in `docs/deletion-and-gc.md`.
+
+**The series (fold race amendment: decision point 6, "The cases", Task
+changes).** Decision point 6 asks for one gauge and the no-route counter.
+Four series landed in #4810, each by `mode` and `signal`, none with an
+alert:
+
+- `ravel_maintain_erasure_requests_waiting_for_newer_head`, the gauge of
+  decision point 6: the requests of the held log line;
+- `ravel_maintain_erasure_requests_blocked_by_head`, a gauge of the requests
+  the HEAD check held in a bucket the pass judged;
+- `ravel_maintain_erasure_first_sights`, a gauge of the size of the
+  first-sight state;
+- `ravel_maintain_erasure_requests_without_refold_route_total`.
+
+The three gauges are per cycle, summed over the pairs a process ran, and
+carry nothing from an earlier cycle. The pass records all three on every
+exit: the two request gauges from the buckets it judged, deferred or not,
+and empty when nothing is pending or the pending listing failed; the
+first-sight gauge as the size of the pair's first-sight state after the
+pass. The counter adds one per request per pass, for each request on either
+request gauge, in a tick with no refold queue. "Counted per pair" in "The
+cases" and "the no-route count per pair" in the W2 row give the scope of
+the route test, which is per tenant and signal; the unit counted is the
+request, as decision (a) says ("counts the request").
+`a_request_blocked_by_head_is_counted` pins it: two requests in one pair
+add 2 a tick. A request held for a newer HEAD in one bucket and blocked by
+HEAD in another is on the blocked gauge only and is counted once
+(`a_request_held_in_one_bucket_and_blocked_by_head_in_another_is_counted_once`).
+
+**Test row 8 (fold race amendment, Tests).** The Tests paragraph puts row 8
+in the test module of `maintain.rs`. It landed in #4810 as
+`a_request_waiting_for_a_newer_head_is_counted` in the `fold_race` module of
+`services/ravel-server/src/erasure_e2e.rs`, with the row's figures: three
+passes write 0 `.done` and leave waiting 1 and blocked 0; pass 1 issues at
+most two HEAD GETs and passes 2 and 3 one each, and the erasure side neither
+writes nor lists `maint/unn/`; one fold that moves HEAD and one pass write
+exactly one `.done` and leave waiting 0; through the maintain tick the
+no-route counter reads 1, 2, 3 over three ticks with no refold queue. In
+place of the row's second leg, the same three ticks with a refold queue
+leave the counter at 0. The tenant the restriction leaves out is pinned by
+`a_tenant_outside_the_restriction_is_counted_by_no_erasure_series` (test
+module of `maintain.rs`): discovered 2, maintained 1, no rewrite record, and
+the counter and the five erasure gauges read 0, where the same store with
+no restriction counts the request (waiting 1, first sights 1, counter 1).
+
+**The `.dreq` sweep's held hours (fold race amendment, "A `.done` already
+written" and Task changes).** That paragraph says the sweep "does not ask
+for the refold" and gives the result's hours to task W1b and the send to
+task W2. W1b (#4792) did not add the hours; #4812 did both halves. The
+observing pass reports, for each erasure request id, the hours of the chain
+groups it held because the live HEAD names an object in them
+(`SupersededHolds::named_hours_by_request`). `sweep_erasure_requests`
+returns those hours for each request whose `.dreq` has its `.done`, is past
+the horizon and is not lease-protected
+(`ErasureRequestSweepOutcome::refold_hours`). `run_tick_with_refold` sends
+them with the pass's own hours in its one send, and with no queue logs a
+second WARN line whose message contains `no refold route`. Such a request is
+completed, so it is on neither request gauge and is not counted on the
+no-route counter (`dreq_hours_join_the_erasure_pass_send`). Only a group
+held because HEAD names an object in it adds an hour: a group held for any
+other reason and a refused chain walk add none, and a `.dreq` kept only
+because a chain could not be walked to its end adds none of its own
+(`a_dreq_kept_for_another_reason_reports_no_hours`,
+`a_cut_chain_hour_is_reported_only_for_a_surviving_candidate` and
+`a_lease_protected_dreq_reports_no_hours`, in
+`crates/ravel-maintain/tests/superseded_head_gate.rs`). The refold ends only
+the reason "HEAD names it": the `.dreq` then stays at least until a deleting
+sweep has written the chain's unnamed-since marker and that marker is older
+than the pinned-query window
+(`a_kept_dreq_is_swept_after_the_refold_it_queued`).
+
+**The held count (decision (c), Consequences, Task decomposition, Test
+plan).** Task W1 did not add it (the implementation correction above);
+#4823 did. `CatalogSweepOutcome::held_by_legal_hold` counts, of `kept`, the
+objects HEAD does not name, older than the protection horizon, that the
+tick's legal holds protect or that the delete batch's hold re-read finds
+held. The catalog sweep now answers a refused admit in two arms:
+`Admit::Held` keeps the object and counts it, and `Admit::ReadFailed` keeps
+it and does not, since a failed re-read is not a hold. Neither absent-HEAD
+return counts any. The gauge `ravel_maintain_catalog_objects_held_by_legal_hold`
+renders it by `mode` and `signal`, summed over the pairs a process swept in
+its last completed cycle, with no alert. Decision (c) asks for the count
+"per tenant and signal". No maintenance series carries a tenant label
+(`docs/guides/observability.md`, "Maintenance safety"), so the per-tenant
+figure is the `held_by_legal_hold` field of the sweep's INFO line
+(`unreferenced catalog object sweep pass complete`) and the series sums it
+by signal. The gauge applies the sweep's age gate, where the `erase status`
+notice applies none, so it can read below the notice's figure for the same
+tenant and signal. Unit tests: `catalog_sweep_counts_what_a_legal_hold_keeps`
+(`crates/ravel-maintain/src/sweep.rs`),
+`catalog_hold_gauge_sums_tenants_per_cycle` (`maintain.rs`) and
+`catalog_objects_held_by_legal_hold_renders_per_signal`
+(`services/ravel-server/src/metrics.rs`).
+
+Test row (c) landed under its name in
+`services/ravel-server/src/erasure_e2e.rs`, not in the
+`crates/ravel-maintain/tests/legal_hold_catalog.rs` the row names; its
+`erase status` half is `services/ravel-cli/tests/erase_status_hold_notice.rs`
+(the implementation correction above). With a hold on the tenant's
+`catalog/` prefix written before the rewrite, the rewrite record is
+published, the refold writes a HEAD that names neither input, and exactly
+one `.done` is written, as with no hold; past the horizon of two routine
+folds the sweep deletes no catalog object and the gauge equals the number
+of unnamed `snap/` and `idx/` keys the test lists (7); after the hold is
+cleared the next sweep deletes all of them and the gauge reads 0. So a hold
+over catalog keys pauses neither the rewrite, the refold nor `.done`, as
+decision (c) states, and `docs/deletion-and-gc.md` ("paused, overlapping
+legal hold") now states it too.
+
+**What the row does not get.**
+
+- The second leg of test row 8, and a no-route count for a tenant the
+  restriction leaves out. Such a tenant gets no maintain tick, so no pass
+  runs for it and the leg cannot be built through the server's wiring (the
+  2026-12-02 correction above).
+- A prune of the first sights of a tenant that leaves the maintained set.
+  The drop of decision point 4 runs in a tick of the tenant, for a pair
+  whose shard 0 this process does not own (`run_tick_with_refold`;
+  `a_move_of_shard_zero_drops_only_that_pairs_first_sights`). A tenant that
+  gets no tick keeps its pairs' entries in the memo until it is ticked again
+  or the process restarts: at most one for each rewrite record its passes
+  gathered heading a chain on or since its last complete pass.
+  `ravel_maintain_erasure_first_sights` does not count them. A kept first
+  sight is still valid when the tenant returns: it was read after this
+  process listed the record, which is all the argument above needs ("any
+  later read by any process serves"), so it lets no `.done` through early.
+  That rests on the record staying listed. A tenant whose objects are
+  deleted and written back at the same keys under a running maintain
+  process is outside it, as residual 14 is for HEAD.
+
+**Not done, and not established.** None of these is part of the W2 row and
+no task holds them; each is tracked in #4747 comment 7338012236.
+
+- Test row (e) under its name: no test is named
+  `stale_catalog_objects_go_within_one_sweep_of_done`.
+  `metrics_erasure_rewrites_refolds_a_new_leaf_and_sweeps_the_stale_one`
+  (`erasure_e2e.rs`) pins that the stale `.kidx` leaf is swept after `.done`
+  and that the new leaf answers without the erased keys, and
+  `crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs` (task S4)
+  that a refold leaves no pair, `.cstat` segment or stamp of the superseded
+  entry; the row's figure of exactly 3 deletes in one sweep is not pinned.
+- Decision (g)'s full read of each released reader from v0.33.0 on was not
+  done: task W5 (#4779) shipped the cut on a read of this tree's readers, so
+  the released readers stay not established, as "Format rule answers" says.
+- Of the fold race amendment's "Not established" bullets, the first no
+  longer stands, since rows 1 to 11 run the rule; the other six stand as
+  written.
+- Residuals item 12: which catalog objects the query-node disk cache holds
+  is still not verified, so its row in decision (e) is still not
+  established.
+- The reproduction branch `task/6f7c1430-d1e1-40f4-9b12-94dc4c2398d2/result`
+  was kept until W1b landed. W1b landed in #4792 and the reproduction is on
+  `main`, inverted, in
+  `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`, so the
+  branch may be deleted.
 
 Refs: #4747, #4749
