@@ -594,20 +594,30 @@
 # MB_SERIES_INDEX, MB_CONTROL_IMAGE, MB_CONTROL_SOURCE_COMMIT,
 # MB_L1_MAX_PART_BYTES, --ravel-only, --resume-l1-from, the diagnostic,
 # --passes, --reps, --rss-band, the folded-catalog and objects bands,
-# --anchor-ms, --profile) and a writer flag in RAVEL_SERVER_EXTRA_FLAGS or
-# RAVEL_SERVER_B_EXTRA_FLAGS; a list that does not parse is 64. Steps: image,
+# --anchor-ms, --profile). RAVEL_SERVER_EXTRA_FLAGS and
+# RAVEL_SERVER_B_EXTRA_FLAGS take only --otlp-trace-endpoint URL and
+# --gc-max-query-duration DURATION, as `flag value` or `flag=value`, and
+# anything else in them is refused 65 naming the word; the overlay writes
+# them into the command, replacing ravel.yml's value. A list that does not
+# parse is 64. Steps: image,
 # readonly-before, then per list (tls for the first fanout list, collector
 # once; the list's services recreated with --no-deps and waited for unless it
 # says recreate false; sampler once; list-LABEL), stop, memory,
 # readonly-after. A server that does not become ready fails step ready.
-# readonly-before and readonly-after list every key, size and ETag under t/,
-# sys/, admission/ and quarantine/ (the bucket's four top-level prefixes) and
-# read the metrics HEAD with ravel-cli catalog inspect, through compose run
-# --rm --no-deps with the entrypoint replaced, so createbuckets' and
-# ravel-qualify's own commands never run; any difference fails
-# readonly-after, and readonly-before fails when t/ holds no object.
-# sys/query/workers/ is left out of the sys/ comparison, listed apart and its
-# count stamped as the named exception. The harness issues no put, copy, sync, rm or delete
+# readonly-before and readonly-after list the whole bucket, no prefix and
+# every page, with each key's size and ETag, and read the metrics HEAD with
+# ravel-cli catalog inspect, through compose run --rm --no-deps with the
+# entrypoint replaced, so createbuckets' and ravel-qualify's own commands
+# never run. The one tolerated difference is a key added under
+# sys/query/workers/ (stamped in readonly.exceptions.sys_query_workers); any
+# other difference, a pre-existing worker key changed or removed among them,
+# fails readonly-after with 70. A listing that exits non-zero, does not parse
+# or carries a continuation token fails, and readonly-before fails when no key
+# is under t/. With sys/tenancy or sys/gc absent the run exits 67 before any
+# server starts. Once readonly-before completed, readonly-after runs on
+# success, after a failed step, and on INT or TERM (from on_exit, before
+# teardown); it exits 71 when it could not run or complete. The harness
+# issues no put, copy, sync, rm or delete
 # toward the bucket in this mode. A list's shape is single (ravel-server),
 # pair (adds ravel-server-b on RAVEL_IMAGE_B, host port 4319) or fanout
 # (ravel-server, ravel-worker-1 and ravel-worker-2 with --distributed-query;
@@ -629,13 +639,23 @@
 #   65  a refused input (see refusals above), or an s3s-fs binary whose
 #       sha256 is not the pinned one (step fetch-s3s-fs); nothing was
 #       started
+#   67  --readback-kept: sys/tenancy or sys/gc is absent from the kept
+#       bucket, which a query server would create at start-up; nothing
+#       was started
 #   70  a step failed; its name is in the message and in stamps.json
 #       (failed_step). After a failed ingest verification this is ingest,
 #       even when a later step failed or the memory bands were violated.
 #       In a resumed run a failed inherited-state check also names
-#       ravel_only.resume.verify.CHECK
+#       ravel_only.resume.verify.CHECK. With --readback-kept, a bucket
+#       that differs after the run is readonly-after, replacing an earlier
+#       failure, and both are stamped in readback_kept.readonly.failures
+#   71  --readback-kept: readonly-after could not run or complete (a
+#       listing or HEAD read failed, did not parse or was cut short); the
+#       verdict is stamped "not checked: REASON"
 #   75  a --rss-band was violated or a container was OOM-killed, and no
 #       later step failed
+#   130, 143  --readback-kept interrupted by INT or TERM, with the bucket
+#       found unchanged afterwards
 #
 # Environment, for tests: METRICSBENCH_DOCKER (default docker),
 # METRICSBENCH_CAPTURE (default capture-effective-config.sh beside this
@@ -3908,7 +3928,7 @@ collector=0
 readback_source=""
 statement_files=()
 # The caller's values, before the stamps section resets the first for the
-# Stage 1 steps: --readback-kept refuses a writer flag in either.
+# Stage 1 steps: --readback-kept allows only two query flags in either.
 caller_extra_flags="${RAVEL_SERVER_EXTRA_FLAGS:-}"
 caller_b_extra_flags="${RAVEL_SERVER_B_EXTRA_FLAGS:-}"
 

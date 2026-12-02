@@ -580,15 +580,40 @@
 #                                       entrypoint replaced; the
 #                                       Authorization header from a 0600 file;
 #                                       flight-sql recorded skipped
+#                                       the whole bucket listed twice, no
+#                                       prefix, pages, keys and bytes stamped
 #   readback_kept_key_added          a key added under a catalog path after
-#                                       the lists -> 70 naming readonly and
-#                                       the key
+#                                       the lists -> 70 naming readonly-after
+#                                       and the key
 #   readback_kept_etag_changed       one key's ETag changed -> 70
 #   readback_kept_head_changed       HEAD created_unix_ns changed -> 70
 #   readback_kept_sys_key_added,     a key added under sys/ (not under
-#   readback_kept_admission_key_added   sys/query/workers/) or under
-#                                       admission/ -> 70 naming the prefix
-#                                       and the key
+#   readback_kept_admission_key_added,  sys/query/workers/) or under
+#   readback_kept_tenancy_changed       admission/, sys/tenancy's ETag
+#                                       changed -> 70 naming the key
+#   readback_kept_worker_*           keys added under sys/query/workers/
+#                                       (changed or not) -> 0, stamped with
+#                                       their count; a pre-existing one
+#                                       changed or removed -> 70
+#   readback_kept_list_*_before,     a listing that exits non-zero, does not
+#   readback_kept_list_*_after          parse or carries a NextToken -> 70 at
+#                                       readonly-before, nothing up; 71 "not
+#                                       checked" at readonly-after
+#   readback_kept_inspect_fail_after the after HEAD read fails -> 71
+#   readback_kept_failed_list_*      a failed list plus an added key -> 70
+#                                       readonly-after, both stamped; plus a
+#                                       failed after-listing -> 71
+#   readback_kept_term, _int_key_added, _term_during_check
+#                                       TERM during a list -> 143, checked
+#                                       before compose down; INT plus an
+#                                       added key -> 70; TERM during the
+#                                       after-check is ignored -> 0
+#   readback_kept_absent_tenancy,    sys/tenancy or sys/gc absent -> 67,
+#   readback_kept_absent_gc             nothing up
+#   readback_kept_extra_*            --frobnicate and a flag with no value
+#                                       -> 65; both allowed flags in both
+#                                       forms reach each server's command
+#                                       once, the entrypoints append nothing
 #   readback_kept_writer_*           each writer switch (MB_STAGE1,
 #                                       MB_STAGE1_ARMS, MB_SERIES_INDEX,
 #                                       MB_CONTROL_IMAGE, --ravel-only,
@@ -601,15 +626,17 @@
 #   readback_kept_collector_*        --collector with an empty and with a
 #                                       malformed digest -> 65; with a
 #                                       well-formed one the collector is up,
-#                                       server a alone exports, spans stamped
+#                                       server a alone exports and has
+#                                       RUST_LOG (the A/A pair differs by
+#                                       exactly those), spans stamped
 #   readback_kept_fanout             three query services with
 #                                       --distributed-query and the key and
 #                                       TLS mount, the real-S3 environment on
 #                                       each, openssl with the SAN and both
 #                                       EKUs, the TLS directory gone and
 #                                       never stamped, memory.jsonl naming
-#                                       both workers, sys/query/workers/
-#                                       counted apart
+#                                       both workers, the added
+#                                       sys/query/workers/ keys stamped
 #   readback_kept_pair               server b on RAVEL_IMAGE_B, port 4319,
 #                                       the same environment
 #   readback_kept_dropped_record     one id recorded twice, one never -> 70
@@ -620,7 +647,9 @@
 #                                       list's --gc-max-query-duration
 #   readback_kept_not_ready          a server refusing the bucket's
 #                                       qualification -> 70 naming store
-#                                       qualify
+#                                       qualify; a warning naming
+#                                       qualification beside another failure
+#                                       -> 70 not ready, not that refusal
 #   readback_kept_bucket_*           a statements file written for another
 #                                       bucket, and a bucket the source does
 #                                       not name -> 65, nothing started
@@ -630,7 +659,7 @@
 #                                       nothing started
 #   readback_kept_fill_*             a probe selector or a query holding
 #                                       FILL -> 65, nothing started
-#   readback_kept_empty_bucket       no object under t/ before the lists
+#   readback_kept_empty_bucket       no key under t/ before the lists
 #                                       -> 70 at readonly-before, no list run
 #   readback_kept_shipped_*          statements/run-a-history.json,
 #                                       run-b-leg-h.json and run-b-leg-c.json
