@@ -6922,6 +6922,12 @@ impl PinnedStream {
         Arc::clone(&self.schema)
     }
 
+    /// The physical plan this stream executes: the same handle, whose
+    /// operators record their metrics as the stream is pulled.
+    pub fn executed_plan(&self) -> Arc<dyn ExecutionPlan> {
+        Arc::clone(&self.plan)
+    }
+
     /// The `(blocks_total, blocks_scanned, blocks_pruned_by_postings)` the
     /// plan's logs scan recorded. Meaningful only once the stream has drained;
     /// zero on a plan with no logs scan. Reads the existing DataFusion counters

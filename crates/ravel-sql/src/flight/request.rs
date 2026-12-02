@@ -61,6 +61,14 @@ pub const START_KEY: &str = "x-ravel-start";
 pub const END_KEY: &str = "x-ravel-end";
 /// Per-request wall deadline in seconds. Clamped to the server maximum.
 pub const TIMEOUT_KEY: &str = "x-ravel-timeout";
+/// A client's id for one statement `DoGet`: exactly 32 lowercase hex
+/// characters (16 bytes). With it, the stream's end logs the statement's
+/// figures under this id (crate::flight::stream).
+pub const QUERY_ID_KEY: &str = "x-ravel-query-id";
+
+/// The refusal for a malformed [`QUERY_ID_KEY`]. Fixed, so no client text
+/// reaches a status or a log.
+const QUERY_ID_REFUSAL: &str = "x-ravel-query-id must be 32 lowercase hex characters";
 
 const NS_PER_SEC: f64 = 1_000_000_000.0;
 
@@ -139,6 +147,28 @@ pub fn min_commit_tokens_from_metadata(
                 .map_err(|err| Status::invalid_argument(format!("invalid {key}: {raw:?}: {err}")))
         })
         .collect()
+}
+
+/// The [`QUERY_ID_KEY`] a request carries, if any. One value of exactly 32
+/// lowercase hex characters is accepted; any other value, or more than one,
+/// is `INVALID_ARGUMENT` with a fixed message.
+pub(super) fn query_id(metadata: &MetadataMap) -> Result<Option<String>, Status> {
+    let mut values = metadata.get_all(QUERY_ID_KEY).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let well_formed = value.as_bytes().len() == 32
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !well_formed || values.next().is_some() {
+        return Err(Status::invalid_argument(QUERY_ID_REFUSAL));
+    }
+    value
+        .to_str()
+        .map(|id| Some(id.to_string()))
+        .map_err(|_| Status::invalid_argument(QUERY_ID_REFUSAL))
 }
 
 /// Read one optional float-seconds metadata value.
@@ -229,6 +259,34 @@ mod tests {
             map.insert(*key, value.parse().expect("ascii value"));
         }
         map
+    }
+
+    #[test]
+    fn a_query_id_is_32_lowercase_hex_characters_or_a_fixed_refusal() {
+        assert_eq!(query_id(&MetadataMap::new()).expect("absent is fine"), None);
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            query_id(&metadata(&[(QUERY_ID_KEY, id)])).expect("well formed"),
+            Some(id.to_string())
+        );
+        for bad in [
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef0123456789abcdeg",
+            "label=secret-value-in-the-id-xyz",
+            "",
+        ] {
+            let status = query_id(&metadata(&[(QUERY_ID_KEY, bad)])).expect_err(bad);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad:?}");
+            assert_eq!(status.message(), QUERY_ID_REFUSAL, "{bad:?}");
+        }
+        let mut twice = metadata(&[(QUERY_ID_KEY, id)]);
+        twice.append(QUERY_ID_KEY, id.parse().expect("ascii"));
+        assert_eq!(
+            query_id(&twice).expect_err("two ids").message(),
+            QUERY_ID_REFUSAL
+        );
     }
 
     fn build(pairs: &[(&'static str, &str)], now_ns: i64) -> Result<SqlRequest, Status> {

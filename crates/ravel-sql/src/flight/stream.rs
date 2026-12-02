@@ -59,6 +59,7 @@ use arrow_flight::FlightData;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use datafusion::arrow::array::RecordBatch;
+use datafusion::physical_plan::ExecutionPlan;
 use futures::{Stream, StreamExt};
 use ravel_catalog::Snapshot;
 use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus, query_audit_event};
@@ -70,6 +71,7 @@ use ravel_types::accounting::{
 use std::sync::Arc;
 use tonic::Status;
 
+use crate::distributed::DistributedScanExec;
 use crate::error::SqlError;
 use crate::executor::{
     DistributedScan, ParquetPlan, PinnedPlanInputs, PinnedStream, RetryDecision, SqlExecutor,
@@ -105,7 +107,12 @@ pub(super) async fn statement_stream(
     span: tracing::Span,
     permit: QueryPermit,
     distributed: Option<DistributedScan>,
+    query_id: Option<String>,
 ) -> Result<DoGetStream, Status> {
+    // Created first, so a refusal or failure from here on still logs the
+    // statement's figures when this guard drops.
+    let mut figures = query_id.map(|id| StatementFigures::start(id, Arc::clone(&clock)));
+
     // Re-run the security gate on redemption. The statement is carried in
     // bytes a client holds, and the gate is cheap; running it again means a
     // tampered or replayed ticket cannot reach the planner even if it somehow
@@ -143,6 +150,9 @@ pub(super) async fn statement_stream(
 
     let (first, stream, accounting) = started.map_err(|err| status_from_sql(&err, tenant))?;
     let schema = stream.schema();
+    if let Some(figures) = figures.as_mut() {
+        figures.plan = Some(stream.executed_plan());
+    }
 
     // Fold this RPC's execution cost into the aggregator when the result stream
     // ends (ADR-0044 section 4). `accounting` is the successful
@@ -215,7 +225,144 @@ pub(super) async fn statement_stream(
             item.map_err(flight_error_to_status)
         });
 
-    Ok(Box::pin(encoded))
+    Ok(match figures {
+        Some(figures) => Box::pin(FiguresStream {
+            inner: Box::pin(encoded),
+            figures,
+        }),
+        None => Box::pin(encoded),
+    })
+}
+
+/// The `tracing` target of the statement figures line.
+const FIGURES_TARGET: &str = "ravel_sql::flight::figures";
+
+/// Logs one statement's figures when it drops: one INFO line on
+/// [`FIGURES_TARGET`] for a client `DoGet` that carried a query id
+/// ([`QUERY_ID_KEY`](crate::flight::request::QUERY_ID_KEY)).
+///
+/// The line holds the id, the outcome, the wall time on the injected clock,
+/// each slice's figures and each operator's name, output rows and compute
+/// time. It never holds the plan's display text, the statement, a label value
+/// or the tenant: an operator is named by `ExecutionPlan::name` alone, since
+/// its display carries the statement's literals.
+struct StatementFigures {
+    query_id: String,
+    clock: ClockRef,
+    started_ns: i64,
+    /// The executed plan, once the statement's stream started. `None` when it
+    /// never did, and then the attempt's plan is gone.
+    plan: Option<Arc<dyn ExecutionPlan>>,
+    /// `ok` or `error` once the stream reached its end or yielded an error.
+    terminal: Option<&'static str>,
+}
+
+impl StatementFigures {
+    fn start(query_id: String, clock: ClockRef) -> Self {
+        let started_ns = clock.now_ns();
+        StatementFigures {
+            query_id,
+            clock,
+            started_ns,
+            plan: None,
+            terminal: None,
+        }
+    }
+}
+
+impl Drop for StatementFigures {
+    fn drop(&mut self) {
+        let outcome = match (self.terminal, &self.plan) {
+            (Some(terminal), _) => terminal,
+            (None, Some(_)) => "dropped",
+            (None, None) => "error",
+        };
+        let wall_ms = self.clock.now_ns().saturating_sub(self.started_ns).max(0) / 1_000_000;
+        let (slices, operators) = match &self.plan {
+            Some(plan) => (slices_json(plan), operators_json(plan)),
+            None => (Vec::new(), Vec::new()),
+        };
+        // `parent: None` keeps the request span, and the tenant hash it
+        // carries, off the line.
+        tracing::info!(
+            target: FIGURES_TARGET,
+            parent: None,
+            query_id = %self.query_id,
+            outcome = %outcome,
+            wall_ms = %wall_ms,
+            slices = %serde_json::Value::Array(slices),
+            operators = %serde_json::Value::Array(operators),
+            "flight sql statement figures"
+        );
+    }
+}
+
+/// Every distributed scan's slices in `plan`, as `{slice, rows,
+/// decoded_bytes, attempts, outcome}`. Empty for a plan without fan-out.
+fn slices_json(plan: &Arc<dyn ExecutionPlan>) -> Vec<serde_json::Value> {
+    fn walk(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<serde_json::Value>) {
+        if let Some(scan) = plan.downcast_ref::<DistributedScanExec>() {
+            out.extend(scan.slice_figures().into_iter().map(|figures| {
+                serde_json::json!({
+                    "slice": figures.slice,
+                    "rows": figures.rows,
+                    "decoded_bytes": figures.decoded_bytes,
+                    "attempts": figures.attempts,
+                    "outcome": figures.outcome,
+                })
+            }));
+        }
+        for child in plan.children() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
+    out
+}
+
+/// `plan`'s operators in pre-order, as `{position, name, output_rows,
+/// compute_ns}`; a metric the operator does not report is `null`.
+fn operators_json(plan: &Arc<dyn ExecutionPlan>) -> Vec<serde_json::Value> {
+    fn walk(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<serde_json::Value>) {
+        let metrics = plan.metrics();
+        out.push(serde_json::json!({
+            "position": out.len(),
+            "name": plan.name(),
+            "output_rows": metrics.as_ref().and_then(|m| m.output_rows()),
+            "compute_ns": metrics.as_ref().and_then(|m| m.elapsed_compute()),
+        }));
+        for child in plan.children() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(plan, &mut out);
+    out
+}
+
+/// A statement's encoded stream, noting in its [`StatementFigures`] how the
+/// stream ended. Dropping it drops the figures, which logs them.
+struct FiguresStream {
+    inner: DoGetStream,
+    figures: StatementFigures,
+}
+
+impl Stream for FiguresStream {
+    type Item = Result<FlightData, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let polled = this.inner.poll_next_unpin(cx);
+        match &polled {
+            Poll::Ready(Some(Err(_))) => this.figures.terminal = Some("error"),
+            Poll::Ready(None) if this.figures.terminal.is_none() => {
+                this.figures.terminal = Some("ok");
+            }
+            _ => {}
+        }
+        polled
+    }
 }
 
 /// Serve one distributed slice's worker fragment for `DoGet` (ADR-0071) and return the encoded, internal-schema `FlightData` stream.
