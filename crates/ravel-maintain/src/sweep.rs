@@ -1193,7 +1193,14 @@ pub struct SupersededSweepOutcome {
     /// `ravel_maintain_superseded_groups_held_by_legal_hold_total`.
     pub chain_groups_held_by_legal_hold: usize,
     /// Every erasure request id applied anywhere on a chain group this pass
-    /// held, for any of the three reasons above. While a request is in this
+    /// held: a group the [`LeaseCheck`] protects
+    /// ([`Self::chain_groups_held_by_legal_hold`]); a group the snapshot gate
+    /// blocked as named ([`Self::held_by_snapshot`]), unreadable
+    /// ([`Self::held_by_unreadable_head`]) or inside the pinned-query window
+    /// ([`Self::held_by_pinned_window`]); a cleared group stopped at delete
+    /// time (its batch's hold re-read found a hold or failed, or the store
+    /// refused one of its deletes); and the requests the records of a chain
+    /// whose walk was refused applied themselves. While a request is in this
     /// set an object that predates its rewrite is still in the store, so its
     /// `.dreq` (and with it the query-time exclusion filter) must survive.
     pub held_request_ids: BTreeSet<String>,
@@ -4161,6 +4168,14 @@ pub struct CatalogSweepOutcome {
     pub deleted_kidx: usize,
     /// Of `deleted`, keys with none of those four suffixes.
     pub deleted_other: usize,
+    /// Of `kept`, objects HEAD did not name, older than the protection
+    /// horizon, that the [`LeaseCheck`] protects (the server passes the
+    /// tick's legal holds) or that the delete batch's hold re-read found
+    /// held. One the batch kept because its re-read failed is not counted,
+    /// and neither absent-HEAD return counts any. The lease check runs
+    /// before the fresh HEAD read, which can still name an object counted
+    /// here.
+    pub held_by_legal_hold: usize,
 }
 
 impl CatalogSweepOutcome {
@@ -4306,6 +4321,7 @@ pub async fn sweep_unreferenced_catalog_objects(
     };
 
     let mut kept = 0usize;
+    let mut held_by_legal_hold = 0usize;
     let mut candidates: Vec<ObjectMeta> = Vec::new();
     for meta in listed {
         // Named by the current HEAD: a live part or the live postings object.
@@ -4323,6 +4339,7 @@ pub async fn sweep_unreferenced_catalog_objects(
         }
         if lease.is_protected(&meta.key) {
             kept += 1;
+            held_by_legal_hold += 1;
             continue;
         }
         candidates.push(meta);
@@ -4361,14 +4378,24 @@ pub async fn sweep_unreferenced_catalog_objects(
 
     let mut outcome = CatalogSweepOutcome {
         kept,
+        held_by_legal_hold,
         ..CatalogSweepOutcome::default()
     };
     // The pass's catalog object deletes are one delete batch (#4501).
     let mut batch = DeleteBatch::new(lease, tenant, "catalog object sweep");
     for meta in &candidates {
-        if batch.admit(store, &[meta.key.as_str()]).await != Admit::Delete {
-            outcome.kept += 1;
-            continue;
+        match batch.admit(store, &[meta.key.as_str()]).await {
+            Admit::Delete => {}
+            Admit::Held => {
+                outcome.kept += 1;
+                outcome.held_by_legal_hold += 1;
+                continue;
+            }
+            // Counted on the hold source's re-read failures, not as held.
+            Admit::ReadFailed => {
+                outcome.kept += 1;
+                continue;
+            }
         }
         if !config.dry_run {
             batch.assert_delete(&[meta.key.as_str()]);
@@ -7968,6 +7995,7 @@ mod tests {
                 deleted_cstat: 1,
                 deleted_kidx: 1,
                 deleted_other: 1,
+                held_by_legal_hold: 0,
             }
         );
         assert_eq!(
@@ -8352,6 +8380,228 @@ mod tests {
         .expect("sweep");
         assert_eq!((outcome.deleted, outcome.kept), (0, 2));
         assert!(present(&store, &unreferenced).await);
+    }
+
+    /// `held_by_legal_hold` counts the unnamed objects past the protection
+    /// horizon that a legal hold keeps: through the pass's snapshot or
+    /// through the delete batch's re-read. Not counted: an object kept for
+    /// its age, one kept because the batch's re-read failed, and any object
+    /// of a pass with no HEAD at either read. A dry run counts as a deleting
+    /// pass does. Each leg seeds its own store: HEAD names one `.csnap`, five
+    /// unnamed objects are older than the horizon (a `.csnap`, a `.npost`, a
+    /// `.cstat`, a `.kidx` and one with no known suffix) and one unnamed
+    /// `.csnap` is younger.
+    #[tokio::test]
+    async fn catalog_sweep_counts_what_a_legal_hold_keeps() {
+        use crate::legal_hold::{LegalHoldCheck, write_hold_set};
+
+        struct Seeded {
+            named: String,
+            old: Vec<String>,
+            young: String,
+        }
+        async fn seed(
+            store: &MemoryStore,
+            tenant: &TenantHash,
+            now_ns: i64,
+            with_head: bool,
+        ) -> Seeded {
+            let signal = Signal::Metrics;
+            let snap = catalog_snap_prefix(tenant, signal);
+            let idx = catalog_idx_prefix(tenant, signal);
+            let named = format!("{snap}20260101T00.aaaa.csnap");
+            let old = vec![
+                format!("{snap}20251230T00.3333.csnap"),
+                format!("{idx}20251230T00.4444.npost"),
+                format!("{idx}20251230T00.5555.cstat"),
+                format!("{idx}20251230T00.6666.kidx"),
+                format!("{idx}20251230T00.7777.tmp"),
+            ];
+            put_catalog_object(store, &named).await;
+            for key in &old {
+                put_catalog_object(store, key).await;
+            }
+            if with_head {
+                put_head(
+                    store,
+                    tenant,
+                    signal,
+                    vec![part_ref(&named, [1u8; 32])],
+                    None,
+                )
+                .await;
+            }
+            store.set_clock_ms((now_ns / 1_000_000) as u64);
+            let young = format!("{snap}20260201T00.8888.csnap");
+            put_catalog_object(store, &young).await;
+            Seeded { named, old, young }
+        }
+        async fn hold_snapshot(
+            store: &dyn ObjectStoreBackend,
+            tenant: &TenantHash,
+            scope: &str,
+        ) -> LegalHoldCheck {
+            write_hold_set(store, tenant, Uuid::from_u128(0x4747), 1, scope, "catalog")
+                .await
+                .expect("place hold");
+            let snapshot = LegalHoldCheck::refresh(store, tenant)
+                .await
+                .expect("refresh");
+            assert!(!snapshot.is_empty(), "the snapshot holds {scope}");
+            snapshot
+        }
+        fn figures(outcome: &CatalogSweepOutcome) -> (usize, usize, usize) {
+            (outcome.deleted, outcome.kept, outcome.held_by_legal_hold)
+        }
+
+        let tenant = tenant();
+        let signal = Signal::Metrics;
+        let config = CompactorConfig::default();
+        let now_ns = config.protection_horizon_ns.saturating_mul(2);
+        let clock = FixedClock::new(now_ns);
+        let catalog_scope = format!("t/{}/catalog/", tenant.to_hex());
+        let snap_scope = catalog_snap_prefix(&tenant, signal);
+
+        // L1: no hold. Kept: the named part and the young one, neither held.
+        let store = MemoryStore::new();
+        let seeded = seed(&store, &tenant, now_ns, true).await;
+        let snapshot = LegalHoldCheck::refresh(&store, &tenant)
+            .await
+            .expect("refresh");
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L1 sweep");
+        assert_eq!(figures(&outcome), (5, 2, 0), "L1");
+        for key in &seeded.old {
+            assert!(!present(&store, key).await, "L1: {key} is swept");
+        }
+
+        // L2: a hold on the catalog prefix in the snapshot keeps the five old
+        // unnamed objects, and only those are counted.
+        let store = MemoryStore::new();
+        let seeded = seed(&store, &tenant, now_ns, true).await;
+        let snapshot = hold_snapshot(&store, &tenant, &catalog_scope).await;
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L2 sweep");
+        assert_eq!(figures(&outcome), (0, 7, 5), "L2");
+        for key in seeded.old.iter().chain([&seeded.named, &seeded.young]) {
+            assert!(present(&store, key).await, "L2: {key} stays");
+        }
+
+        // L3: a hold on snap/ alone keeps the old unnamed `.csnap`; the four
+        // idx/ objects go.
+        let store = MemoryStore::new();
+        let seeded = seed(&store, &tenant, now_ns, true).await;
+        let snapshot = hold_snapshot(&store, &tenant, &snap_scope).await;
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L3 sweep");
+        assert_eq!(figures(&outcome), (4, 3, 1), "L3");
+        assert!(present(&store, &seeded.old[0]).await, "L3: the held .csnap");
+        for key in &seeded.old[1..] {
+            assert!(!present(&store, key).await, "L3: {key} is swept");
+        }
+
+        // L4: a hold on the catalog prefix written after the snapshot is seen
+        // by the delete batch's re-read.
+        let store = MemoryStore::new();
+        let seeded = seed(&store, &tenant, now_ns, true).await;
+        let snapshot = snapshot_then_hold(&store, &tenant, &catalog_scope).await;
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L4 sweep");
+        assert_eq!(figures(&outcome), (0, 7, 5), "L4");
+        for key in &seeded.old {
+            assert!(present(&store, key).await, "L4: {key} stays");
+        }
+
+        // L5: L4's state behind a store whose first LIST of the audit hold
+        // shard fails: that LIST is the batch's re-read, so the batch deletes
+        // nothing and counts nothing held.
+        let hold_prefix =
+            keys::commit_shard_prefix(&tenant, Signal::Audit, crate::legal_hold::AUDIT_HOLD_SHARD)
+                .unwrap();
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::List, ScriptedFault::Transient("hold shard down".into()))
+                    .with_key_contains(hold_prefix)
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        );
+        let seeded = seed(store.inner(), &tenant, now_ns, true).await;
+        let snapshot = snapshot_then_hold(store.inner(), &tenant, &catalog_scope).await;
+        let source = std::sync::Arc::clone(snapshot.source().expect("bound"));
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("a failed re-read is not a pass error");
+        assert_eq!(
+            store.fault_count(Op::List, FaultKind::Transient),
+            1,
+            "L5: the batch's re-read faulted"
+        );
+        assert_eq!(source.reread_failures(), 1, "L5");
+        assert_eq!(figures(&outcome), (0, 7, 0), "L5");
+        for key in &seeded.old {
+            assert!(present(store.inner(), key).await, "L5: {key} stays");
+        }
+
+        // L6: no HEAD. The no-anchor return keeps everything and counts
+        // nothing, even under a hold on the catalog prefix.
+        let store = MemoryStore::new();
+        seed(&store, &tenant, now_ns, false).await;
+        let snapshot = hold_snapshot(&store, &tenant, &catalog_scope).await;
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L6 sweep");
+        assert_eq!(figures(&outcome), (0, 7, 0), "L6");
+
+        // L7: a hold on snap/ alone, and HEAD gone at the re-verify read. The
+        // second absent-HEAD return drops the count site (a) took.
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::NotFoundBlip)
+                    .with_key_contains(catalog_head_key(&tenant, signal))
+                    .with_occurrence(Occurrence::Nth(2)),
+            ),
+        );
+        seed(store.inner(), &tenant, now_ns, true).await;
+        let snapshot = hold_snapshot(store.inner(), &tenant, &snap_scope).await;
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &config, &snapshot, &tenant, signal)
+                .await
+                .expect("L7 sweep");
+        assert_eq!(
+            store.fault_count(Op::Get, FaultKind::NotFoundBlip),
+            1,
+            "L7: the re-verify read found no HEAD"
+        );
+        assert_eq!(figures(&outcome), (0, 7, 0), "L7");
+
+        // L8: a dry run under L4's hold counts what the batch holds.
+        let store = MemoryStore::new();
+        let seeded = seed(&store, &tenant, now_ns, true).await;
+        let snapshot = snapshot_then_hold(&store, &tenant, &catalog_scope).await;
+        let dry = CompactorConfig {
+            dry_run: true,
+            ..config.clone()
+        };
+        let outcome =
+            sweep_unreferenced_catalog_objects(&store, &clock, &dry, &snapshot, &tenant, signal)
+                .await
+                .expect("L8 sweep");
+        assert_eq!(figures(&outcome), (0, 7, 5), "L8");
+        for key in seeded.old.iter().chain([&seeded.named, &seeded.young]) {
+            assert!(present(&store, key).await, "L8: {key} stays");
+        }
     }
 
     /// A hold over the idempotency-marker prefix written after the pass's

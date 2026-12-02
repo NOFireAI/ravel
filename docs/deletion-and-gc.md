@@ -1448,6 +1448,14 @@ into them. An operator with erasure obligations must budget them deliberately.
   never clears a hold, and no re-submission is needed; the next pass
   completes once the hold clears. Query-time exclusion (above) stays active
   throughout: a hold does not oblige Ravel to keep *serving* the data.
+  A hold scoped to catalog keys only (`t/<tenant_hex>/catalog/`) pauses
+  neither the rewrite, the refold nor `.done`, since both the rewrite and
+  completion check holds over the bucket's own records only
+  (`bucket_is_held` in `crates/ravel-maintain/src/erasure_rewrite.rs`). It
+  keeps the catalog objects HEAD no longer names out of the catalog sweep
+  until it clears, and `ravel_maintain_catalog_objects_held_by_legal_hold`
+  counts those older than the protection horizon: none younger, and none
+  for a signal with no catalog HEAD.
 
 - **+ replica residue, a level 1 or level 2 DR replica exists.** When the operator
   runs a cross-region cross-account replica (the DR posture of ADR-0077
