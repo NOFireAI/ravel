@@ -1405,10 +1405,9 @@ fixed constant, not a flag. The maintenance pass withholds the request's
   `WARN` line.
 - The HEAD check blocks the request without naming an hour to refold: HEAD,
   or a snapshot part HEAD names, is present but cannot be read or is
-  missing; a rewrite chain of the bucket could not be walked to its end
-  (the `WARN` line containing `a supersession chain walk was refused`); or
-  an object left HEAD less than the pinned-query window ago, which clears on
-  its own. The request counts on
+  missing, or a rewrite chain of the bucket could not be walked to its end
+  (the `WARN` line containing `a supersession chain walk was refused`).
+  Neither clears on its own. The request counts on
   `ravel_maintain_erasure_requests_blocked_by_head`, and with
   `--disable-fold` on the no-route counter, but nothing is queued for the
   fold and no `no refold route` line is logged. The per-request `INFO` line
@@ -1482,7 +1481,7 @@ What the deadline guards is physical erasure from storage.
 | Catalog resolver still serves the subject | Check for a late commit record in the bucket: see [late commit records](#late-commit-records). Otherwise inspect the bucket with `ravel-cli maintain status`. |
 | Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
 | Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |
-| HEAD blocks with no hour to refold (`refold_hours={}`) | No fold ends this wait. A pinned-window block clears on its own. For a HEAD or snapshot part that cannot be read or is missing, [rebuild the snapshot](#rebuild-the-snapshot). For a refused chain walk, the `WARN` line names the record and the reason; the bucket stays blocked until that chain can be walked. |
+| HEAD blocks with no hour to refold (`refold_hours={}`) | No fold ends this wait, and it does not clear on its own. For a HEAD or snapshot part that cannot be read or is missing, [rebuild the snapshot](#rebuild-the-snapshot). For a refused chain walk, the `WARN` line names the record and the reason; the bucket stays blocked until that chain can be walked. |
 | HEAD names a superseded input (`refold_hours` not empty), or held for a newer HEAD | A fold of the pair ends both. Where a process runs the scheduled fold for the pair, check that its fold is advancing: see [catalog fold](#catalog-fold-stalled). Where none does (`--disable-fold`), run the fold yourself: `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` covering the hours of the `no refold route` `WARN` line for a HEAD-blocked request; for a request held only for a newer HEAD, any `ravel-cli catalog fold` of the pair that publishes a new HEAD (a fold with nothing to publish leaves HEAD as it is, and the request keeps waiting). |
 | Tenant left out by the restriction | Name the tenant with `--maintain-tenant`, or give it a config record. An operator fold does not end the wait, because no pass judges the request. |
 
