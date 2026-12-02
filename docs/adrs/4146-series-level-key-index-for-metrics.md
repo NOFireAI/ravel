@@ -560,9 +560,9 @@ series count.
 | plan phase | 1,067 GETs and 69.9 MB scaled by 145 / 1,601: about 97 GETs and 6.3 MB | predicted, assuming plan cost per opened object stays as measured in comment 6790288400 |
 | dollars, plan plus probe plus leaf | about 220 GETs ($0.0001) and 68 MB = 0.064 GiB ($0.0006), about $0.0007, against $0.0074 | predicted, at the $0.40 per million GETs and $0.01 per GiB of docs/adrs/3694-long-range-metrics-exact-economics.md:789-794 |
 
-The classes row, and the `class_objects` and index-bytes rows that follow
-from it, did not hold on the part M1 measured (see the 2026-12-02
-amendment below).
+The classes row, and the `series_class`, `class_objects` and index-bytes
+rows that follow from it, did not hold on the part M1 measured (see the
+2026-12-02 amendment below).
 
 Decode memory, from decompressed bytes as the decode bounds take them: the
 largest frame pass A reads is the `__name__` posting's bucket, about 2.1
@@ -934,7 +934,11 @@ runs:
 | (b), (c), (d) routing | every holder kept, no object added | comment 7345015221 |
 | (a) routing | every holder kept; 3,452,027,756 (series, object) pairs added; 3,811.3 objects per series against 359.3 holders, 10.608 times the holders; 0.99975 of the shard's objects | comment 7345015221 |
 | objects whose `skey`s are a contiguous run of their shard's | 0 | comment 7345015221 |
-| gaps between consecutive entry ordinals of a class | 99.75 % fall in 9 to 16; 1.29 bits per gap (order-0 entropy) in each shard | comment 7345015221 |
+
+In every shard, with entry ordinals local to the shard, 99.75 % of the
+gaps between consecutive entry ordinals of a class fall in 9 to 16, at
+1.29 bits per gap (order-0 entropy). The run gives no whole-part gap
+figure (comment 7345015221).
 
 Bytes, as four per-shard encodings summed. The tool's load of the whole
 part was estimated at 31 to 35 GB and the machine had 29.6 GiB available,
@@ -967,8 +971,8 @@ explained.
 
 - A whole-part byte figure for any candidate. The pre-registration had put
   the difference between four shard encodings and one whole-part encoding
-  at about 5 MB (comment 7343711867). For the one field that has both
-  figures it is 122 MB. So the run shows that each candidate fits as four
+  at about 5 MB (comment 7343711867). For `class_objects` it is 122 MB.
+  So the run shows that each candidate fits as four
   shard encodings, and it shows no margin to a whole-part encoding.
 - Anything end to end: leaf GETs per query, objects opened, bytes decoded
   per lookup, the fold's build time and memory for a candidate, query wall
