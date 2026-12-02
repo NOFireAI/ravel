@@ -2931,17 +2931,18 @@ is logged. A `DoGet` without the key logs no line, and a worker's slice
 `DoGet` never logs one.
 
 The line is written once: when the statement's result stream ends, when it
-yields an error, or when the client drops it, and also when the statement
-fails after the server started executing it but before its first batch (an
-expired ticket, a planning error). A `DoGet` refused before execution starts
-(a ticket that does not decode, a ticket for another tenant, the concurrency
-ceiling) logs no line.
+yields an error, or when the client drops it. It is also written when the
+statement fails before its first batch once the server has decoded the
+ticket, matched it to the tenant and admitted it (for example an expired
+ticket or a planning error), and then `operators` is empty. A `DoGet` refused
+before that point (a ticket that does not decode, a ticket for another tenant,
+the concurrency ceiling) logs no line.
 
 | Field | Meaning |
 |---|---|
 | `query_id` | The client's id. |
 | `outcome` | `ok`: the stream reached its end. `error`: the stream yielded an error, or the statement failed before its first batch. `dropped`: the client dropped the stream before its end. |
-| `wall_ms` | Milliseconds on the server's clock from the start of the statement's execution to the line. |
+| `wall_ms` | Milliseconds on the server's injected clock from the point the ticket was decoded, matched to the tenant and admitted to the line. |
 | `slices` | A compact JSON array, one entry per distributed slice: `{slice, rows, decoded_bytes, attempts, outcome}`. `rows` is the slice's rows before the coordinator's dedup. `decoded_bytes` is the in-memory size of the slice's batches, the figure the coordinator folds into its byte accounting for a worker's batches. `attempts` is 1 to 3. `outcome` is `served_assigned`, `served_redispatched`, `served_coordinator` or `failed`. Empty when the statement did not fan out. |
 | `operators` | A compact JSON array of the executed plan's operators in pre-order: `{position, name, output_rows, compute_ns}`. `name` is the operator's type name, such as `RsegDedupExec`. A figure the operator does not report is `null`, never 0: the distributed scan reports no `compute_ns`, and the local samples scan (`RsegScanExec`) reports neither. Empty when the statement failed before its first batch. |
 

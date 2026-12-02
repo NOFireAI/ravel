@@ -282,8 +282,8 @@ impl Drop for StatementFigures {
             Some(plan) => (slices_json(plan), operators_json(plan)),
             None => (Vec::new(), Vec::new()),
         };
-        // `parent: None` keeps the request span, and the tenant hash it
-        // carries, off the line.
+        // Under the text formatter the server installs, `parent: None` keeps
+        // the request span, and the tenant hash it carries, off the line.
         tracing::info!(
             target: FIGURES_TARGET,
             parent: None,
