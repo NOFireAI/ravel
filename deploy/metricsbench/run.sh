@@ -14,6 +14,9 @@
 #     [--folded-catalog-get-floor N]
 #     [--real-s3-bucket-prefix PREFIX --real-s3-region REGION]
 #     [--resume-l1-from DIR --resume-source-run RUN_ID]
+#   run.sh --readback-kept --ravel-image REF@sha256:DIGEST --ravel-source-commit SHA
+#     --out-dir DIR --real-s3-bucket-prefix PREFIX --real-s3-region REGION
+#     --readback-source DIR --statements FILE [--statements FILE]... [--collector] [--keep]
 #
 # The Ravel image comes in one of two forms, and stamps.json says which ran
 # (ravel_image.kind):
@@ -580,6 +583,38 @@
 # narrows createbuckets' check to <PREFIX>-ravel, Mimir never starts, and
 # object_store lists that bucket alone.
 #
+# With --readback-kept the run is the read-only kept-bucket mode (#4802): it
+# starts only query processes (ravel.yml's ravel-server command item for item,
+# --mode all replaced by --mode query) against <PREFIX>-ravel, a bucket an
+# earlier run kept, and sends the statement lists of each --statements file in
+# order. --readback-source names that earlier run's out-dir: stamps.json gives
+# the anchor, profile and bucket, readback-l1.json the read-back's windows and
+# counts. It refuses with 65, before anything starts, every ingest, fold,
+# compaction, erasure and Stage 1 switch (MB_STAGE1, MB_STAGE1_ARMS,
+# MB_SERIES_INDEX, MB_CONTROL_IMAGE, MB_CONTROL_SOURCE_COMMIT,
+# MB_L1_MAX_PART_BYTES, --ravel-only, --resume-l1-from, the diagnostic,
+# --passes, --reps, --rss-band, the folded-catalog and objects bands,
+# --anchor-ms, --profile) and a writer flag in RAVEL_SERVER_EXTRA_FLAGS or
+# RAVEL_SERVER_B_EXTRA_FLAGS; a list that does not parse is 64. Steps: image,
+# readonly-before, then per list (tls for the first fanout list, collector
+# once; the list's services recreated with --no-deps and waited for unless it
+# says recreate false; sampler once; list-LABEL), stop, memory,
+# readonly-after. A server that does not become ready fails step ready.
+# readonly-before and readonly-after list every key, size and ETag under t/
+# and read the metrics HEAD with ravel-cli catalog inspect, through compose run
+# --rm --no-deps with the entrypoint replaced, so createbuckets' and
+# ravel-qualify's own commands never run; any difference fails
+# readonly-after. sys/query/workers/ is listed apart and its count stamped as
+# the named exception. The harness issues no put, copy, sync, rm or delete
+# toward the bucket in this mode. A list's shape is single (ravel-server),
+# pair (adds ravel-server-b on RAVEL_IMAGE_B, host port 4319) or fanout
+# (ravel-server, ravel-worker-1 and ravel-worker-2 with --distributed-query;
+# the key files and fragment TLS material are made with openssl in a mktemp
+# directory outside the out-dir and removed on exit). Each list's results go
+# to <out>/LABEL.results.jsonl and readback_kept.lists.LABEL.results.records.ID
+# in stamps.json; each query service's log to <out>/logs/SERVICE.log.
+# README.md, "Read-only kept-bucket runs", has the list format.
+#
 # The stack is always torn down with `docker compose ... down -v` (after its
 # logs, s3s-fs's among them when it ran, are saved to <out>/compose.log) unless
 # --keep is given. That removes no real-S3 bucket or object.
@@ -619,7 +654,9 @@
 # METRICSBENCH_SLEEP (default sleep)
 # waits for an hour to pass or seal; METRICSBENCH_ERASURE_TRIES and
 # METRICSBENCH_ERASURE_INTERVAL (default 120 tries 15 s apart) bound the
-# erasure rewrite.
+# erasure rewrite. METRICSBENCH_COLLECTOR_DIGEST replaces COLLECTOR_IMAGE_DIGEST
+# below and is checked the same way. RAVEL_IMAGE_B (default the --ravel-image)
+# and RAVEL_SERVER_B_EXTRA_FLAGS are the pair shape's server b.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -736,7 +773,7 @@ say() {
 }
 
 usage() {
-  sed -n '7,16p' "$0" >&2
+  sed -n '7,19p' "$0" >&2
 }
 
 usage_error() {
