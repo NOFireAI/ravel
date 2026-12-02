@@ -1,0 +1,57 @@
+{
+  "description": "Run B of #4802, leg H: the history read-back's windows fresh and primed, one multi-step range query per probe, and the one-day aligned, 30-day unaligned and 30-day aligned statements the draft ADR-0118 table names (#4791).",
+  "bucket": "mbr-3941d-7a92b7-ravel",
+  "probes": "history-probes.json",
+  "lists": [
+    {
+      "label": "windows-fresh",
+      "description": "Every recorded window of every probe on freshly recreated processes, checked against the source read-back's counts.",
+      "shape": "single",
+      "probe_check": true,
+      "statements": [
+        {"expand": "readback-windows"}
+      ]
+    },
+    {
+      "label": "windows-primed",
+      "description": "Every recorded window again on the same processes.",
+      "shape": "single",
+      "recreate": false,
+      "statements": [
+        {"expand": "readback-windows"}
+      ]
+    },
+    {
+      "label": "multistep",
+      "description": "Per probe, count_over_time over one day as one range query of 30 daily steps on the newest 30 window ends.",
+      "shape": "single",
+      "statements": [
+        {"expand": "readback-multistep"}
+      ]
+    },
+    {
+      "label": "utc-days",
+      "description": "Per probe, one-day windows ending at each UTC midnight inside the replayed span.",
+      "shape": "single",
+      "statements": [
+        {"expand": "readback-utc-days"}
+      ]
+    },
+    {
+      "label": "30d-unaligned",
+      "description": "Per probe, count_over_time over 30 days ending at the newest window end.",
+      "shape": "single",
+      "statements": [
+        {"expand": "readback-30d", "aligned": false, "id_prefix": "30d-unaligned"}
+      ]
+    },
+    {
+      "label": "30d-aligned",
+      "description": "Per probe, count_over_time over 30 days ending at the last UTC midnight at or before the newest window end.",
+      "shape": "single",
+      "statements": [
+        {"expand": "readback-30d", "aligned": true, "id_prefix": "30d-aligned"}
+      ]
+    }
+  ]
+}

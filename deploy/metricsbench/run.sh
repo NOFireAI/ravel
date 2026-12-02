@@ -14,6 +14,9 @@
 #     [--folded-catalog-get-floor N]
 #     [--real-s3-bucket-prefix PREFIX --real-s3-region REGION]
 #     [--resume-l1-from DIR --resume-source-run RUN_ID]
+#   run.sh --readback-kept --ravel-image REF@sha256:DIGEST --ravel-source-commit SHA
+#     --out-dir DIR --real-s3-bucket-prefix PREFIX --real-s3-region REGION
+#     --readback-source DIR --statements FILE [--statements FILE]... [--collector] [--keep]
 #
 # The Ravel image comes in one of two forms, and stamps.json says which ran
 # (ravel_image.kind):
@@ -580,6 +583,38 @@
 # narrows createbuckets' check to <PREFIX>-ravel, Mimir never starts, and
 # object_store lists that bucket alone.
 #
+# With --readback-kept the run is the read-only kept-bucket mode (#4802): it
+# starts only query processes (ravel.yml's ravel-server command item for item,
+# --mode all replaced by --mode query) against <PREFIX>-ravel, a bucket an
+# earlier run kept, and sends the statement lists of each --statements file in
+# order. --readback-source names that earlier run's out-dir: stamps.json gives
+# the anchor, profile and bucket, readback-l1.json the read-back's windows and
+# counts. It refuses with 65, before anything starts, every ingest, fold,
+# compaction, erasure and Stage 1 switch (MB_STAGE1, MB_STAGE1_ARMS,
+# MB_SERIES_INDEX, MB_CONTROL_IMAGE, MB_CONTROL_SOURCE_COMMIT,
+# MB_L1_MAX_PART_BYTES, --ravel-only, --resume-l1-from, the diagnostic,
+# --passes, --reps, --rss-band, the folded-catalog and objects bands,
+# --anchor-ms, --profile) and a writer flag in RAVEL_SERVER_EXTRA_FLAGS or
+# RAVEL_SERVER_B_EXTRA_FLAGS; a list that does not parse is 64. Steps: image,
+# readonly-before, then per list (tls for the first fanout list, collector
+# once; the list's services recreated with --no-deps and waited for unless it
+# says recreate false; sampler once; list-LABEL), stop, memory,
+# readonly-after. A server that does not become ready fails step ready.
+# readonly-before and readonly-after list every key, size and ETag under t/
+# and read the metrics HEAD with ravel-cli catalog inspect, through compose run
+# --rm --no-deps with the entrypoint replaced, so createbuckets' and
+# ravel-qualify's own commands never run; any difference fails
+# readonly-after. sys/query/workers/ is listed apart and its count stamped as
+# the named exception. The harness issues no put, copy, sync, rm or delete
+# toward the bucket in this mode. A list's shape is single (ravel-server),
+# pair (adds ravel-server-b on RAVEL_IMAGE_B, host port 4319) or fanout
+# (ravel-server, ravel-worker-1 and ravel-worker-2 with --distributed-query;
+# the key files and fragment TLS material are made with openssl in a mktemp
+# directory outside the out-dir and removed on exit). Each list's results go
+# to <out>/LABEL.results.jsonl and readback_kept.lists.LABEL.results.records.ID
+# in stamps.json; each query service's log to <out>/logs/SERVICE.log.
+# README.md, "Read-only kept-bucket runs", has the list format.
+#
 # The stack is always torn down with `docker compose ... down -v` (after its
 # logs, s3s-fs's among them when it ran, are saved to <out>/compose.log) unless
 # --keep is given. That removes no real-S3 bucket or object.
@@ -619,7 +654,9 @@
 # METRICSBENCH_SLEEP (default sleep)
 # waits for an hour to pass or seal; METRICSBENCH_ERASURE_TRIES and
 # METRICSBENCH_ERASURE_INTERVAL (default 120 tries 15 s apart) bound the
-# erasure rewrite.
+# erasure rewrite. METRICSBENCH_COLLECTOR_DIGEST replaces COLLECTOR_IMAGE_DIGEST
+# below and is checked the same way. RAVEL_IMAGE_B (default the --ravel-image)
+# and RAVEL_SERVER_B_EXTRA_FLAGS are the pair shape's server b.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -713,6 +750,19 @@ ERASURE_TRIES="${METRICSBENCH_ERASURE_TRIES:-120}"
 ERASURE_INTERVAL="${METRICSBENCH_ERASURE_INTERVAL:-15}"
 SLEEP="${METRICSBENCH_SLEEP:-sleep}"
 
+# The OpenTelemetry collector --readback-kept --collector starts
+# (collector.yml), pinned by its manifest digest; --collector refuses an empty
+# or malformed one. METRICSBENCH_COLLECTOR_DIGEST replaces it for tests, and
+# stamps.json says which was used.
+COLLECTOR_IMAGE_TAG="otel/opentelemetry-collector-contrib:0.130.0"
+# MEASUREMENT OPERATOR: fill with the sha256 manifest digest and verify with docker buildx imagetools inspect before Run A
+COLLECTOR_IMAGE_DIGEST=""
+COLLECTOR_IMAGE_DIGEST_SOURCE="run.sh COLLECTOR_IMAGE_DIGEST"
+if [ -n "${METRICSBENCH_COLLECTOR_DIGEST+set}" ]; then
+  COLLECTOR_IMAGE_DIGEST="$METRICSBENCH_COLLECTOR_DIGEST"
+  COLLECTOR_IMAGE_DIGEST_SOURCE="METRICSBENCH_COLLECTOR_DIGEST"
+fi
+
 EXIT_USAGE=64
 EXIT_REFUSED=65
 EXIT_STEP=70
@@ -723,7 +773,7 @@ say() {
 }
 
 usage() {
-  sed -n '7,16p' "$0" >&2
+  sed -n '7,19p' "$0" >&2
 }
 
 usage_error() {
@@ -2986,6 +3036,785 @@ py() {
   MB_PYLIB_DIR="$PYLIB_DIR" python3 -I -c 'import os, sys; sys.path.insert(0, os.environ["MB_PYLIB_DIR"]); import mbpylib' "$@"
 }
 
+# The --readback-kept mode's JSON work: the statement lists, the compose
+# overlay, the read-only listings and the result records. Exit 64 is a list
+# that does not parse, 65 a refused input, 3 a failed check (the message on
+# stdout or stderr names it), 4 a listing that was cut short.
+read -r -d '' RKPY <<'PY'
+import datetime, hashlib, json, os, re, sys
+
+DAY_MS = 86_400_000
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+KINDS = ("promql-instant", "promql-range", "promql-series", "sql-http", "flight-sql")
+SHAPES = {"single": ["ravel-server"], "pair": ["ravel-server", "ravel-server-b"],
+          "fanout": ["ravel-server", "ravel-worker-1", "ravel-worker-2"]}
+FLIGHT_SKIP = "needs the Flight SQL step of task B1"
+STATEMENT_FIELDS = {"id", "kind", "target", "query", "end_offset_ms", "range_ms", "step_ms",
+                    "client_timeout_s", "scrape_metrics"}
+LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector", "recreate",
+               "time_base", "probe_check", "statements"}
+EXPANSIONS = {
+    "readback-windows": {"keys", "first", "targets", "alternate", "id_prefix", "client_timeout_s", "scrape_metrics"},
+    "readback-series-listing": {"id", "client_timeout_s", "scrape_metrics"},
+    "readback-multistep": {"id_prefix", "client_timeout_s", "scrape_metrics"},
+    "readback-utc-days": {"id_prefix", "client_timeout_s", "scrape_metrics"},
+    "readback-30d": {"id_prefix", "aligned", "client_timeout_s", "scrape_metrics"},
+}
+FRAGMENT_DIR = "/etc/ravel/fragment"
+QUERY_RUST_LOG = "info,ravel_query=debug,ravel_catalog=debug"
+COLLECTOR_ENDPOINT = "http://otel-collector:4317"
+
+
+class Bad(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def usage(msg):
+    raise Bad(64, msg)
+
+
+def refused(msg):
+    raise Bad(65, msg)
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def dump(path, doc):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(doc, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def seconds(ms):
+    # metrics_ingest.rs seconds(): Prometheus API time as S.mmm.
+    sign = "-" if ms < 0 else ""
+    a = abs(ms)
+    return f"{sign}{a // 1000}.{a % 1000:03d}"
+
+
+def sql_ts(ms):
+    t = datetime.datetime.fromtimestamp(ms // 1000, tz=datetime.timezone.utc)
+    return t.strftime("%Y-%m-%d %H:%M:%S") + f".{ms % 1000:03d}"
+
+
+def slug(key):
+    return key.replace(".", "-").replace("_", "-")
+
+
+class Source:
+    """The kept run the lists replay: its stamps, workload profile and read-back."""
+
+    def __init__(self, d, workload):
+        self.dir = d
+        path = os.path.join(d, "stamps.json")
+        try:
+            st = load(path)
+        except (OSError, ValueError) as e:
+            refused(f"--readback-source: {path} is unreadable ({type(e).__name__})")
+        anchor, profile = st.get("anchor_ms"), st.get("profile")
+        if not is_int(anchor) or not isinstance(profile, str):
+            refused(f"--readback-source: {path} carries no anchor_ms and profile")
+        self.anchor_ms, self.profile = anchor, profile
+        self.buckets = set()
+        ro = st.get("ravel_only")
+        if isinstance(ro, dict) and isinstance(ro.get("store"), dict) and isinstance(ro["store"].get("bucket"), str):
+            self.buckets.add(ro["store"]["bucket"])
+        store = st.get("object_store")
+        if isinstance(store, dict) and isinstance(store.get("buckets"), list):
+            self.buckets.update(b for b in store["buckets"] if isinstance(b, str))
+        prof = next((p for p in load(workload).get("profiles", []) if p.get("name") == profile), None)
+        if prof is None:
+            refused(f"--readback-source: the workload declares no profile {profile!r}")
+        interval_ms = prof["scrape_interval_secs"] * 1000
+        # metrics_workload.rs:153-155: samples at anchor + n * interval for n
+        # in 0..samples_per_series, so the newest is the last of them.
+        self.newest_ms = anchor + (prof["samples_per_series"] - 1) * interval_ms
+        self.newest_basis = (f"anchor_ms + (samples_per_series - 1) * scrape_interval_secs * 1000 of profile "
+                             f"{profile} (crates/ravel-bench/src/metrics_workload.rs:153-155)")
+        self._readback = None
+
+    def readback(self):
+        if self._readback is None:
+            path = os.path.join(self.dir, "readback-l1.json")
+            try:
+                doc = load(path)
+            except (OSError, ValueError) as e:
+                refused(f"--readback-source: {path} is unreadable ({type(e).__name__})")
+            rb = doc.get("readback") if isinstance(doc, dict) else None
+            if not isinstance(rb, dict):
+                refused(f"--readback-source: {path} holds no complete read-back")
+            self._readback = rb
+        return self._readback
+
+    def windows(self, key):
+        stats = self.readback().get("query_stats", {}).get(key)
+        calls = stats.get("calls") if isinstance(stats, dict) and stats.get("stats") == "per_call" else None
+        if not isinstance(calls, list) or not calls:
+            refused(f"--readback-source: readback-l1.json's query_stats[{key!r}] records no per-call windows")
+        out = []
+        for c in calls:
+            w = c.get("window") if isinstance(c, dict) else None
+            if not isinstance(w, dict) or not is_int(w.get("end_ms")) or not is_int(w.get("range_ms")) or w["range_ms"] <= 0:
+                refused(f"--readback-source: a call of query_stats[{key!r}] has no window end_ms and range_ms")
+            out.append((w["end_ms"], w["range_ms"]))
+        return out
+
+    def span(self, keys):
+        # readback_count_windows (metrics_ingest.rs:4717): the newest window
+        # ends at max_ts and the oldest reaches back to min_ts exactly.
+        ws = [w for k in keys for w in self.windows(k)]
+        return min(e - r + 1 for e, r in ws), max(e for e, _ in ws)
+
+
+def load_probes(path):
+    try:
+        doc = load(path)
+    except OSError as e:
+        refused(f"{path} is unreadable ({type(e).__name__})")
+    except ValueError as e:
+        usage(f"{path} does not parse: {e}")
+    probes = doc.get("probes") if isinstance(doc, dict) else None
+    if not isinstance(probes, dict) or not probes:
+        usage(f"{path}: probes is not a non-empty object")
+    for key, p in probes.items():
+        if not isinstance(p, dict) or not isinstance(p.get("selector"), str) or \
+                p.get("sums_into") not in ("sample_count", "histogram_sample_count"):
+            usage(f"{path}: probe {key!r} needs a selector and sums_into sample_count or histogram_sample_count")
+        if "FILL" in p["selector"]:
+            refused(f"FINDING: history probe selectors: {path} still holds FILL for {key!r}; "
+                    "derive the selector from the read-back's ReadbackPlan::observe before a history list runs")
+    names = doc.get("series_listing_metrics")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        usage(f"{path}: series_listing_metrics is not a non-empty list of metric names")
+    return probes, names
+
+
+def expand(e, ctx, where):
+    kind = e["expand"]
+    allowed = EXPANSIONS.get(kind)
+    if allowed is None:
+        usage(f"{where}: unknown expand {kind!r}")
+    extra = set(e) - allowed - {"expand"}
+    if extra:
+        usage(f"{where}: expand {kind} takes no {sorted(extra)}")
+    probes, names = ctx["probes"]()
+    src, base = ctx["source"], ctx["base"]
+    keys = list(probes)
+    common = {k: e[k] for k in ("client_timeout_s", "scrape_metrics") if k in e}
+    out = []
+    if kind == "readback-windows":
+        keys = e.get("keys", keys)
+        if not isinstance(keys, list) or not keys or any(k not in probes for k in keys):
+            usage(f"{where}: keys must name probes of the probe file ({sorted(probes)})")
+        first = e.get("first")
+        if first is not None and (not is_int(first) or first < 1):
+            usage(f"{where}: first is a positive integer")
+        targets = e.get("targets", ["a"])
+        if not isinstance(targets, list) or not targets or any(t not in ("a", "b") for t in targets) \
+                or len(set(targets)) != len(targets):
+            usage(f"{where}: targets is a list of distinct a and b")
+        prefix = e.get("id_prefix", "w")
+        for key in keys:
+            sel = probes[key]["selector"]
+            ws = src.windows(key)
+            if first is not None:
+                ws = ws[:first]
+            for i, (end, rng) in enumerate(ws):
+                order = targets if not e.get("alternate") or i % 2 == 0 else targets[::-1]
+                for t in order:
+                    sid = f"{prefix}-{slug(key)}-{i:02d}" + (f"-{t}" if len(targets) > 1 else "")
+                    out.append(dict(common, id=sid, kind="promql-instant", target=t,
+                                    query=f"count_over_time({sel}[{rng}ms])",
+                                    end_offset_ms=end - base, probe_key=key))
+        return out
+    lo, hi = src.span(keys)
+    if kind == "readback-series-listing":
+        # metrics_ingest.rs:4836-4843: match[] {__name__=~"<names>"} over
+        # start=min_ts, end=max_ts, the names a BTreeSet, so sorted.
+        alt = "|".join(re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", n) for n in sorted(set(names)))
+        return [dict(common, id=e.get("id", "series"), kind="promql-series", target="a",
+                     query='{__name__=~"' + alt.replace("\\", "\\\\").replace('"', '\\"') + '"}',
+                     end_offset_ms=hi - base, range_ms=hi - lo)]
+    prefix = e.get("id_prefix", kind.split("-", 1)[1])
+    for key in keys:
+        sel = probes[key]["selector"]
+        if kind == "readback-multistep":
+            ends = sorted(end for end, _ in src.windows(key))
+            if any(b - a != DAY_MS for a, b in zip(ends, ends[1:])):
+                refused(f"{where}: query_stats[{key!r}]'s window ends are not one day apart")
+            # One range query whose 30 daily steps land on the newest 30 window ends.
+            steps = min(30, len(ends))
+            out.append(dict(common, id=f"{prefix}-{slug(key)}", kind="promql-range", target="a",
+                            query=f"count_over_time({sel}[{DAY_MS}ms])",
+                            end_offset_ms=ends[-1] - base, range_ms=(steps - 1) * DAY_MS, step_ms=DAY_MS))
+        elif kind == "readback-utc-days":
+            m = -(-lo // DAY_MS) * DAY_MS
+            while m <= hi:
+                day = datetime.datetime.fromtimestamp(m // 1000, tz=datetime.timezone.utc).strftime("%Y%m%d")
+                out.append(dict(common, id=f"{prefix}-{slug(key)}-{day}", kind="promql-instant", target="a",
+                                query=f"count_over_time({sel}[{DAY_MS}ms])", end_offset_ms=m - base))
+                m += DAY_MS
+        else:
+            aligned = e.get("aligned")
+            if not isinstance(aligned, bool):
+                usage(f"{where}: readback-30d needs aligned true or false")
+            end = hi // DAY_MS * DAY_MS if aligned else hi
+            out.append(dict(common, id=f"{prefix}-{slug(key)}", kind="promql-instant", target="a",
+                            query=f"count_over_time({sel}[{30 * DAY_MS}ms])", end_offset_ms=end - base))
+    return out
+
+
+def normalize(s, shape, where):
+    extra = set(s) - STATEMENT_FIELDS - {"probe_key"}
+    if extra:
+        usage(f"{where}: unknown statement fields {sorted(extra)}")
+    sid = s.get("id")
+    if not isinstance(sid, str) or not ID_RE.match(sid):
+        usage(f"{where}: id {sid!r} is not [a-z0-9][a-z0-9_-]*")
+    where = f"{where} ({sid})"
+    kind, target, query = s.get("kind"), s.get("target", "a"), s.get("query")
+    if kind not in KINDS:
+        usage(f"{where}: kind is one of {', '.join(KINDS)}")
+    if target not in ("a", "b"):
+        usage(f"{where}: target is a or b")
+    if target == "b" and shape != "pair":
+        usage(f"{where}: target b needs shape pair")
+    if not isinstance(query, str) or not query:
+        usage(f"{where}: query is a non-empty string")
+    st = {"id": sid, "kind": kind, "target": target, "query": query}
+    for f, default in (("client_timeout_s", 120), ("end_offset_ms", 0)):
+        v = s.get(f, default)
+        if not is_int(v) or (f == "client_timeout_s" and v < 1):
+            usage(f"{where}: {f} is an integer" + (" of at least 1" if f == "client_timeout_s" else ""))
+        st[f] = v
+    sm = s.get("scrape_metrics", False)
+    if not isinstance(sm, bool):
+        usage(f"{where}: scrape_metrics is true or false")
+    st["scrape_metrics"] = sm
+    templated = "{{START}}" in query or "{{END}}" in query
+    needs_range = kind in ("promql-range", "promql-series") or templated
+    for f, needed in (("range_ms", needs_range), ("step_ms", kind == "promql-range")):
+        if f in s:
+            if not needed and f == "step_ms" or kind == "promql-instant":
+                usage(f"{where}: a {kind} statement takes no {f}")
+            if not is_int(s[f]) or s[f] < (0 if f == "range_ms" and kind == "promql-series" else 1):
+                usage(f"{where}: {f} is a positive integer")
+            st[f] = s[f]
+        elif needed:
+            usage(f"{where}: a {kind} statement{' with START/END' if templated else ''} needs {f}")
+    if "probe_key" in s:
+        st["probe_key"] = s["probe_key"]
+    return st
+
+
+def request(st, base):
+    at = base + st["end_offset_ms"]
+    start = at - st.get("range_ms", 0)
+    q, kind = st["query"], st["kind"]
+    if kind == "promql-instant":
+        return {"method": "GET", "path": "/api/v1/query", "params": [["query", q], ["time", seconds(at)]]}
+    if kind == "promql-range":
+        return {"method": "GET", "path": "/api/v1/query_range",
+                "params": [["query", q], ["start", seconds(start)], ["end", seconds(at)], ["step", seconds(st["step_ms"])]]}
+    if kind == "promql-series":
+        return {"method": "GET", "path": "/api/v1/series",
+                "params": [["match[]", q], ["start", seconds(start)], ["end", seconds(at)]]}
+    text = q.replace("{{START}}", sql_ts(start)).replace("{{END}}", sql_ts(at))
+    body = {"query": text}
+    if "range_ms" in st:
+        # services/ravel-server/src/sql.rs SqlBody: the window defaults to the
+        # hour before now, so a replayed statement names its own.
+        body["start"], body["end"] = start / 1000, at / 1000
+    return {"method": "POST", "path": "/api/v1/sql", "body": body}
+
+
+def plan(args):
+    out_path, source_dir, workload, bucket, collector_flag = args[:5]
+    files = args[5:]
+    src = Source(source_dir, workload)
+    if bucket not in src.buckets:
+        refused(f"--readback-source names buckets {sorted(src.buckets) or 'none'}, not {bucket}: "
+                "the lists would replay another run's read-back against this bucket")
+    doc = {"schema": "metricsbench-readback-kept-plan/1", "bucket": bucket,
+           "source": {"dir": source_dir, "anchor_ms": src.anchor_ms, "profile": src.profile,
+                      "newest_ms": src.newest_ms, "newest_basis": src.newest_basis},
+           "files": [], "probes": {}, "lists": []}
+    labels = set()
+    prev = None
+    for path in files:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            refused(f"--statements {path} is unreadable ({type(e).__name__})")
+        try:
+            top = json.loads(raw)
+        except ValueError as e:
+            usage(f"--statements {path} does not parse: {e}")
+        if not isinstance(top, dict) or not isinstance(top.get("lists"), list) or not top["lists"]:
+            usage(f"--statements {path}: the top level is an object with a non-empty lists array")
+        if top.get("bucket") != bucket:
+            refused(f"--statements {path} is written for bucket {top.get('bucket')!r}, not {bucket}")
+        cache = {}
+
+        def probes(path=path, top=top, cache=cache):
+            if "p" not in cache:
+                name = top.get("probes", "history-probes.json")
+                cache["p"] = load_probes(os.path.join(os.path.dirname(os.path.abspath(path)), name))
+                for k, p in cache["p"][0].items():
+                    doc["probes"][k] = {"selector": p["selector"], "sums_into": p["sums_into"]}
+            return cache["p"]
+
+        doc["files"].append({"path": path, "sha256": hashlib.sha256(raw).hexdigest(), "description": top.get("description")})
+        for n, lst in enumerate(top["lists"]):
+            where = f"--statements {path} list {n}"
+            if not isinstance(lst, dict):
+                usage(f"{where}: a list is an object")
+            extra = set(lst) - LIST_FIELDS
+            if extra:
+                usage(f"{where}: unknown list fields {sorted(extra)}")
+            label = lst.get("label")
+            if not isinstance(label, str) or not ID_RE.match(label):
+                usage(f"{where}: label {label!r} is not [a-z0-9][a-z0-9_-]*")
+            if label in labels:
+                usage(f"{where}: label {label} is used twice")
+            labels.add(label)
+            where = f"--statements {path} list {label}"
+            shape = lst.get("shape")
+            if shape not in SHAPES:
+                usage(f"{where}: shape is single, pair or fanout")
+            deadline = lst.get("server_deadline_s")
+            if deadline is not None and (not is_int(deadline) or deadline < 1):
+                usage(f"{where}: server_deadline_s is null or a positive integer of seconds")
+            flags = {}
+            for f, default in (("collector", False), ("recreate", True), ("probe_check", False)):
+                flags[f] = lst.get(f, default)
+                if not isinstance(flags[f], bool):
+                    usage(f"{where}: {f} is true or false")
+            if flags["collector"] and collector_flag != "1":
+                refused(f"{where} asks for the collector; pass --collector")
+            time_base = lst.get("time_base", "anchor")
+            if time_base not in ("anchor", "newest"):
+                usage(f"{where}: time_base is anchor or newest")
+            if not flags["recreate"]:
+                same = prev is not None and all(prev[k] == v for k, v in
+                                                (("shape", shape), ("server_deadline_s", deadline), ("collector", flags["collector"])))
+                if not same:
+                    usage(f"{where}: recreate false keeps the previous list's processes, so it needs the same shape, "
+                          "server_deadline_s and collector as the list before it")
+            base = src.anchor_ms if time_base == "anchor" else src.newest_ms
+            ctx = {"probes": probes, "source": src, "base": base}
+            raw_statements = lst.get("statements")
+            if not isinstance(raw_statements, list) or not raw_statements:
+                usage(f"{where}: statements is a non-empty array")
+            statements, ids = [], set()
+            for s in raw_statements:
+                if not isinstance(s, dict):
+                    usage(f"{where}: a statement is an object")
+                for one in (expand(s, ctx, where) if "expand" in s else [s]):
+                    st = normalize(one, shape, where)
+                    if "FILL" in st["query"]:
+                        refused(f"FINDING: history probe selectors: {where} ({st['id']}) still holds FILL")
+                    if st["id"] in ids:
+                        usage(f"{where}: id {st['id']} is used twice")
+                    ids.add(st["id"])
+                    st["request"] = request(st, base)
+                    statements.append(st)
+            if flags["probe_check"]:
+                if not any("probe_key" in st for st in statements):
+                    usage(f"{where}: probe_check needs readback-windows statements")
+                rb = src.readback()
+                doc["source"]["readback_expected"] = {k: rb.get(k) for k in ("sample_count", "histogram_sample_count")}
+            entry = {"label": label, "file": path, "description": lst.get("description"), "shape": shape,
+                     "services": SHAPES[shape], "server_deadline_s": deadline, "time_base": time_base,
+                     "base_ms": base, **flags, "statements": statements}
+            doc["lists"].append(entry)
+            prev = entry
+    dump(out_path, doc)
+
+
+def find_list(doc, label):
+    for lst in doc["lists"]:
+        if lst["label"] == label:
+            return lst
+    raise Bad(2, f"no list {label}")
+
+
+def service_block(text, service):
+    lines = text.splitlines()
+    starts = [i for i, l in enumerate(lines) if l.rstrip() == f"  {service}:"]
+    if len(starts) != 1:
+        raise Bad(3, f"expected exactly one `  {service}:` service, found {len(starts)}")
+    block = []
+    for l in lines[starts[0] + 1:]:
+        if l.startswith("  ") and not l.startswith("   ") and l.strip():
+            break
+        block.append(l)
+    return lines, starts[0], block
+
+
+def server_command(text):
+    # As services/ravel-server/tests/metricsbench_request_budget.rs
+    # server_command reads it: the quoted items under `    command:`.
+    lines, start, _ = service_block(text, "ravel-server")
+    command = None
+    for at in range(start + 1, len(lines)):
+        line = lines[at]
+        if line.startswith("  ") and not line.startswith("   ") and line.strip():
+            break
+        if line.rstrip() == "    command:":
+            command = at
+            break
+    if command is None:
+        raise Bad(3, "the ravel-server service has no `    command:` list")
+    items = []
+    for line in lines[command + 1:]:
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        if not line.startswith("      - "):
+            break
+        item = line[len("      - "):]
+        if len(item) < 2 or not item.startswith('"') or not item.endswith('"'):
+            raise Bad(3, f"command item is not one quoted string: {line}")
+        items.append(item[1:-1])
+    if not items:
+        raise Bad(3, "the ravel-server command list is empty")
+    return items
+
+
+def replace_value(cmd, flag, old, new):
+    at = [i for i, v in enumerate(cmd) if v == flag]
+    if len(at) != 1 or at[0] + 1 >= len(cmd) or (old is not None and cmd[at[0] + 1] != old):
+        raise Bad(3, f"ravel.yml's ravel-server command does not carry {flag} {old or 'VALUE'} exactly once")
+    cmd[at[0] + 1] = new
+
+
+def overlay(args):
+    out_path, ravel_yml, plan_path, label, tls_dir, here, bucket, region, collector, image_b = args
+    lst = find_list(load(plan_path), label)
+    with open(ravel_yml) as f:
+        text = f.read()
+    base = server_command(text)
+    replace_value(base, "--mode", "all", "query")
+    if lst["server_deadline_s"] is not None:
+        replace_value(base, "--gc-max-query-duration", None, f"{lst['server_deadline_s']}s")
+    _, _, block = service_block(text, "ravel-server")
+    body = "\n".join(l for l in block if not l.strip().startswith("#"))
+    def one(pattern, what):
+        m = re.findall(pattern, body, re.M)
+        if len(m) != 1:
+            raise Bad(3, f"ravel.yml's ravel-server carries no single {what}")
+        return m[0]
+    cpus = one(r'^ {10}cpus: "?([^"\s]+)"?\s*$', "deploy.resources.limits.cpus")
+    memory = one(r"^ {10}memory: (\S+)\s*$", "deploy.resources.limits.memory")
+    soft = int(one(r"^ {8}soft: ([0-9]+)\s*$", "ulimits.nofile.soft"))
+    hard = int(one(r"^ {8}hard: ([0-9]+)\s*$", "ulimits.nofile.hard"))
+    volume = one(r"^ {6}- (\./config/ravel-limits\.toml:\S+)\s*$", "limits-file volume")
+    volumes = [os.path.join(here, volume[2:])]
+    env = {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": bucket, "RAVEL_S3_REGION": region}
+    use_collector = collector == "1" and lst["collector"]
+    if use_collector:
+        env["RUST_LOG"] = QUERY_RUST_LOG
+    fanout = lst["shape"] == "fanout"
+    if fanout:
+        volumes.append(f"{tls_dir}:{FRAGMENT_DIR}:ro")
+    services = {}
+    for name in lst["services"]:
+        cmd = list(base)
+        if name == "ravel-server" and use_collector:
+            cmd += ["--otlp-trace-endpoint", COLLECTOR_ENDPOINT]
+        if fanout:
+            cmd += ["--distributed-query",
+                    "--fragment-key-file", f"{FRAGMENT_DIR}/fragment.keys",
+                    "--sql-ticket-key-file", f"{FRAGMENT_DIR}/sql-ticket.keys",
+                    "--fragment-listener", "0.0.0.0:4319",
+                    "--advertise-fragment-endpoint", f"{name}:4319",
+                    "--fragment-tls-cert", f"{FRAGMENT_DIR}/fragment.crt",
+                    "--fragment-tls-key", f"{FRAGMENT_DIR}/fragment.key",
+                    "--fragment-tls-ca", f"{FRAGMENT_DIR}/ca.crt"]
+        svc = {"command": cmd, "environment": dict(env), "volumes": list(volumes)}
+        if name != "ravel-server":
+            extra = "RAVEL_SERVER_B_EXTRA_FLAGS" if name == "ravel-server-b" else "RAVEL_SERVER_EXTRA_FLAGS"
+            svc.update({"image": image_b if name == "ravel-server-b" else "${RAVEL_IMAGE}",
+                        "entrypoint": f"/usr/local/bin/ravel-server ${{{extra}:-}}",
+                        "ulimits": {"nofile": {"soft": soft, "hard": hard}},
+                        "deploy": {"resources": {"limits": {"cpus": cpus, "memory": memory}}}})
+            if name == "ravel-server-b":
+                svc["ports"] = ["127.0.0.1:4319:4318"]
+        services[name] = svc
+    dump(out_path, {"services": services})
+
+
+def classify(st, curl_exit, http, body_path):
+    doc = None
+    if body_path and os.path.isfile(body_path):
+        try:
+            with open(body_path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            doc = None
+    err_type = doc.get("errorType") if isinstance(doc, dict) else None
+    err = doc.get("error") if isinstance(doc, dict) else None
+    rec = {"error_type": err_type, "error": err[:500] if isinstance(err, str) else None, "timeout_by": None}
+    if curl_exit == 28:
+        rec.update({"class": "timeout", "timeout_by": "client"})
+    elif curl_exit != 0:
+        rec["class"] = "error"
+        rec["error"] = f"curl exited {curl_exit}"
+    elif 200 <= http < 300 and not (isinstance(doc, dict) and doc.get("status") == "error"):
+        rec["class"] = "ok"
+        data = doc.get("data") if isinstance(doc, dict) else None
+        result = data.get("result") if isinstance(data, dict) else data
+        rec["result_count"] = len(result) if isinstance(result, list) else None
+    elif http == 504 or err_type == "timeout":
+        # services/ravel-server/src/service/error.rs: a query deadline is 504
+        # with errorType timeout.
+        rec.update({"class": "timeout", "timeout_by": "server"})
+    elif 400 <= http < 500:
+        rec["class"] = "refused"
+    else:
+        rec["class"] = "error"
+    return rec
+
+
+def record(args):
+    plan_path, label, idx, curl_exit, http, send_ns, recv_ns, body_rel, out_dir, results = args
+    st = find_list(load(plan_path), label)["statements"][int(idx)]
+    rec = {"id": st["id"], "kind": st["kind"], "target": st["target"]}
+    if st["kind"] == "flight-sql":
+        rec.update({"send_ns": None, "recv_ns": None, "http_status": None, "class": "skipped",
+                    "reason": FLIGHT_SKIP, "body": None})
+    else:
+        body_path = os.path.join(out_dir, body_rel)
+        rec.update({"send_ns": int(send_ns), "recv_ns": int(recv_ns),
+                    "elapsed_ms": round((int(recv_ns) - int(send_ns)) / 1e6, 3),
+                    "http_status": int(http) if http.isdigit() and int(http) > 0 else None,
+                    "curl_exit": int(curl_exit),
+                    "body": body_rel if os.path.isfile(body_path) else None})
+        rec.update(classify(st, int(curl_exit), int(http) if http.isdigit() else 0, body_path))
+    if "probe_key" in st:
+        rec["probe_key"] = st["probe_key"]
+    with open(results, "a") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+def read_records(results):
+    recs = []
+    if os.path.exists(results):
+        with open(results) as f:
+            for line in f:
+                if line.strip():
+                    recs.append(json.loads(line))
+    return recs
+
+
+def results_check(args):
+    plan_path, label, results = args
+    want = [st["id"] for st in find_list(load(plan_path), label)["statements"]]
+    recs = read_records(results)
+    got = [r.get("id") for r in recs]
+    missing = [i for i in want if got.count(i) == 0]
+    twice = sorted({i for i in got if got.count(i) > 1})
+    unknown = sorted({i for i in got if i not in want})
+    if missing or twice or unknown:
+        print(f"{results}: {len(recs)} records for {len(want)} statements; "
+              f"missing {missing[:5]}, more than once {twice[:5]}, not in the list {unknown[:5]}")
+        sys.exit(3)
+    classes = {}
+    for r in recs:
+        classes[r["class"]] = classes.get(r["class"], 0) + 1
+    keep = ("class", "http_status", "send_ns", "recv_ns", "elapsed_ms", "timeout_by", "reason", "body")
+    print(json.dumps({"statements": len(want), "record_count": len(recs), "classes": classes,
+                      "records": {r["id"]: {k: r.get(k) for k in keep} for r in recs}}))
+
+
+def probe_check(args):
+    plan_path, label, results, out_dir = args
+    doc = load(plan_path)
+    expected = doc["source"].get("readback_expected", {})
+    sums, problems = {}, []
+    for r in read_records(results):
+        key = r.get("probe_key")
+        if key is None:
+            continue
+        if r.get("class") != "ok" or not r.get("body"):
+            problems.append(f"{r['id']} is {r.get('class')}")
+            continue
+        try:
+            body = load(os.path.join(out_dir, r["body"]))
+            # metrics_ingest.rs instant_count: value[1] as f64, cast to u64, summed.
+            n = sum(int(float(s["value"][1])) for s in body["data"]["result"])
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            problems.append(f"{r['id']}'s body is not an instant vector")
+            continue
+        sums[key] = sums.get(key, 0) + n
+    observed = {}
+    for key, p in doc["probes"].items():
+        observed[p["sums_into"]] = observed.get(p["sums_into"], 0) + sums.get(key, 0)
+    diffs = [f"{k} {observed.get(k, 0)} against the source's {v}" for k, v in sorted(expected.items())
+             if v is not None and observed.get(k, 0) != v]
+    stamp = {"verdict": "matched" if not (diffs or problems) else "mismatch", "per_key": sums,
+             "observed": observed, "expected": expected, "unanswered": problems,
+             "basis": "the read-back's count_over_time windows summed per call key, against readback-l1.json's "
+                      "sample_count (samples.*) and histogram_sample_count (histogram_samples); a match is "
+                      "necessary, not proof, that the replayed windows read what the read-back read"}
+    print(json.dumps(stamp))
+    if diffs or problems:
+        sys.exit(3)
+
+
+def listing(args):
+    raw_path, prefix, out_path = args
+    with open(raw_path) as f:
+        text = f.read()
+    doc = json.loads(text) if text.strip() else {}
+    if not isinstance(doc, dict):
+        print("the listing is not a JSON object")
+        sys.exit(3)
+    if any(doc.get(k) for k in ("NextToken", "NextContinuationToken", "IsTruncated")):
+        print(f"the listing of {prefix} carries a continuation token: a page was not fetched")
+        sys.exit(4)
+    objects = sorted(({"key": o["Key"], "size": o.get("Size"), "etag": o.get("ETag")}
+                      for o in doc.get("Contents") or []), key=lambda o: o["key"])
+    stray = [o["key"] for o in objects if not o["key"].startswith(prefix)]
+    if stray:
+        print(f"the listing of {prefix} holds keys outside it: {stray[:3]}")
+        sys.exit(3)
+    summary = {"prefix": prefix, "count": len(objects), "bytes": sum(o["size"] or 0 for o in objects)}
+    dump(out_path, dict(summary, objects=objects))
+    print(json.dumps(summary))
+
+
+def compare(args):
+    before_path, after_path = args
+    before = {o["key"]: o for o in load(before_path)["objects"]}
+    after = {o["key"]: o for o in load(after_path)["objects"]}
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    changed = sorted(k for k in set(before) & set(after)
+                     if (before[k]["size"], before[k]["etag"]) != (after[k]["size"], after[k]["etag"]))
+    if added or removed or changed:
+        first = [f"added {k}" for k in added[:3]] + [f"removed {k}" for k in removed[:3]] + \
+                [f"changed {k}" for k in changed[:3]]
+        print(f"readonly: {len(added)} added, {len(removed)} removed, {len(changed)} changed under "
+              f"{load(before_path)['prefix']}; first keys: {', '.join(first)}")
+        sys.exit(3)
+    print(json.dumps({"objects": len(before), "added": 0, "removed": 0, "changed": 0}))
+
+
+def inspect(args):
+    text_path, out_path = args
+    head, parts = {}, []
+    absent = False
+    with open(text_path) as f:
+        for line in f:
+            m = re.match(r"^(watermark_hour|folder_id|created_unix_ns): (\S+)\s*$", line)
+            if m:
+                head[m.group(1)] = m.group(2)
+            if re.match(r"^HEAD at \S+ is absent", line):
+                absent = True
+            m = re.match(r"^  part\[[0-9]+\] range=\S+ key=(\S+) blake3=(\S+) ", line)
+            if m:
+                parts.append({"key": m.group(1), "blake3": m.group(2)})
+    if not absent and set(head) != {"watermark_hour", "folder_id", "created_unix_ns"}:
+        print(f"catalog inspect printed no watermark_hour, folder_id and created_unix_ns (got {sorted(head)})")
+        sys.exit(3)
+    doc = {"head": None if absent else head, "parts": parts}
+    dump(out_path, doc)
+    print(json.dumps({"head": doc["head"], "parts": len(parts)}))
+
+
+def head_compare(args):
+    before, after = load(args[0]), load(args[1])
+    diffs = []
+    if (before["head"] is None) != (after["head"] is None):
+        diffs.append(f"HEAD {'absent' if before['head'] is None else 'present'} before, "
+                     f"{'absent' if after['head'] is None else 'present'} after")
+    elif before["head"] is not None:
+        diffs += [f"{k} {before['head'][k]} -> {after['head'][k]}" for k in sorted(before["head"])
+                  if before["head"][k] != after["head"].get(k)]
+    if before["parts"] != after["parts"]:
+        b = {p["key"]: p["blake3"] for p in before["parts"]}
+        a = {p["key"]: p["blake3"] for p in after["parts"]}
+        keys = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+        diffs.append(f"parts differ at {keys[:3] or 'their order'}")
+    if diffs:
+        print("readonly: the metrics catalog HEAD changed: " + "; ".join(diffs))
+        sys.exit(3)
+    print(json.dumps({"head": after["head"], "parts": len(after["parts"])}))
+
+
+def lists(args):
+    for lst in load(args[0])["lists"]:
+        print("\t".join([lst["label"], lst["shape"], str(lst["server_deadline_s"] or "-"),
+                         "1" if lst["collector"] else "0", "1" if lst["recreate"] else "0",
+                         "1" if lst["probe_check"] else "0", str(len(lst["statements"])),
+                         " ".join(lst["services"])]))
+
+
+def requests(args):
+    plan_path, label, req_dir = args
+    for i, st in enumerate(find_list(load(plan_path), label)["statements"]):
+        r = st["request"]
+        argv = []
+        if r["method"] == "GET":
+            argv.append("-G")
+            for k, v in r["params"]:
+                argv += ["--data-urlencode", f"{k}={v}"]
+        else:
+            body = os.path.join(req_dir, f"{i}.body.json")
+            with open(body, "w") as f:
+                json.dump(r["body"], f)
+            argv += ["-H", "Content-Type: application/json", "--data-binary", f"@{body}"]
+        with open(os.path.join(req_dir, f"{i}.args"), "wb") as f:
+            f.write(b"".join(a.encode() + b"\0" for a in argv))
+        skip = FLIGHT_SKIP if st["kind"] == "flight-sql" else "-"
+        print("\t".join([str(i), st["id"], st["kind"], st["target"], str(st["client_timeout_s"]),
+                         "1" if st["scrape_metrics"] else "0", r["path"], skip]))
+
+
+def void(args):
+    plan_path, label = args
+    doc = load(plan_path)
+    file = find_list(doc, label)["file"]
+    print(" ".join(l["label"] for l in doc["lists"] if l["file"] == file))
+
+
+OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "results-check": results_check,
+       "probe-check": probe_check, "listing": listing, "compare": compare, "inspect": inspect,
+       "head-compare": head_compare, "overlay": overlay, "void": void}
+
+op, args = sys.argv[1], sys.argv[2:]
+if op not in OPS:
+    print(f"unknown op {op}", file=sys.stderr)
+    sys.exit(2)
+try:
+    OPS[op](args)
+except Bad as e:
+    print(str(e))
+    sys.exit(e.code)
+PY
+printf '%s\n' "$RKPY" >"${PYLIB_DIR}/mbrk.py" || {
+  echo "metricsbench-run: cannot write ${PYLIB_DIR}/mbrk.py" >&2
+  exit 70
+}
+
+rkpy() {
+  MB_PYLIB_DIR="$PYLIB_DIR" python3 -I -c 'import os, sys; sys.path.insert(0, os.environ["MB_PYLIB_DIR"]); import mbrk' "$@"
+}
+
 stamp_set() { py set "$STAMPS" "$1" "$2"; }
 stamp_str() { py setstr "$STAMPS" "$1" "$2"; }
 
@@ -3013,6 +3842,14 @@ objects_band=""
 resume_dir=""
 resume_run=""
 bands=()
+readback_kept=0
+collector=0
+readback_source=""
+statement_files=()
+# The caller's values, before the stamps section resets the first for the
+# Stage 1 steps: --readback-kept refuses a writer flag in either.
+caller_extra_flags="${RAVEL_SERVER_EXTRA_FLAGS:-}"
+caller_b_extra_flags="${RAVEL_SERVER_B_EXTRA_FLAGS:-}"
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
@@ -3028,6 +3865,16 @@ while [ $# -gt 0 ]; do
       shift
       continue
       ;;
+    --readback-kept)
+      readback_kept=1
+      shift
+      continue
+      ;;
+    --collector)
+      collector=1
+      shift
+      continue
+      ;;
     -h | --help)
       usage
       exit 0
@@ -3036,7 +3883,7 @@ while [ $# -gt 0 ]; do
       --anchor-ms | --passes | --reps | --rss-band | --diagnostic-prometheus-max-samples | \
       --real-s3-bucket-prefix | --real-s3-region | --ravel-objects-band | \
       --folded-catalog-get-max-fraction | --folded-catalog-get-floor | \
-      --resume-l1-from | --resume-source-run)
+      --resume-l1-from | --resume-source-run | --readback-source | --statements)
       [ $# -ge 2 ] || usage_error "$1 needs a value"
       ;;
     *)
@@ -3068,12 +3915,69 @@ while [ $# -gt 0 ]; do
     --ravel-objects-band) objects_band="$2" ;;
     --resume-l1-from) resume_dir="$2" ;;
     --resume-source-run) resume_run="$2" ;;
+    --readback-source) readback_source="$2" ;;
+    --statements) statement_files+=("$2") ;;
   esac
   shift 2
 done
 
 diagnostic=0
 [ -n "$diag_max_samples" ] && diagnostic=1
+# The read-only mode is checked first, against everything that could make
+# it write: it reads a bucket an earlier run kept and must leave it as found.
+if [ "$readback_kept" -eq 0 ]; then
+  [ "$collector" -eq 0 ] && [ -z "$readback_source" ] && [ "${#statement_files[@]}" -eq 0 ] ||
+    usage_error "--collector, --readback-source and --statements belong to --readback-kept"
+else
+  rk_why="the mode only reads a kept bucket, and this flag drives an ingest, fold, compaction, erasure or a step the mode does not run"
+  for v in MB_STAGE1 MB_SERIES_INDEX; do
+    case "${!v:-}" in
+      "" | 0) ;;
+      *) refuse "--readback-kept with ${v}=${!v}: ${rk_why}" ;;
+    esac
+  done
+  for v in MB_STAGE1_ARMS MB_CONTROL_IMAGE MB_CONTROL_SOURCE_COMMIT MB_L1_MAX_PART_BYTES; do
+    [ -z "${!v:-}" ] || refuse "--readback-kept with ${v}: ${rk_why}"
+  done
+  [ "$ravel_only" -eq 0 ] || refuse "--readback-kept with --ravel-only: ${rk_why}"
+  [ -z "$resume_dir" ] && [ -z "$resume_run" ] ||
+    refuse "--readback-kept with --resume-l1-from: ${rk_why}"
+  [ "$diagnostic" -eq 0 ] || refuse "--readback-kept with --diagnostic-prometheus-max-samples: ${rk_why}"
+  [ -z "$passes" ] || refuse "--readback-kept with --passes: ${rk_why}"
+  [ -z "$reps" ] || refuse "--readback-kept with --reps: ${rk_why}"
+  [ "${#bands[@]}" -eq 0 ] || refuse "--readback-kept with --rss-band: ${rk_why}"
+  [ -z "$folded_catalog_get_flags" ] || refuse "--readback-kept with${folded_catalog_get_flags}: ${rk_why}"
+  [ -z "$objects_band" ] || refuse "--readback-kept with --ravel-objects-band: ${rk_why}"
+  [ -z "$anchor_ms" ] && [ -z "$profile" ] ||
+    refuse "--readback-kept with --anchor-ms or --profile: both come from --readback-source's stamps.json, so the statements replay the windows the kept run wrote"
+  for word in $caller_extra_flags $caller_b_extra_flags; do
+    case "$word" in
+      --mode | --mode=* | --fold* | --no-fold* | --background-migrate* | --maintain* | --audit* | \
+        --retention* | --scrub* | --agents* | --alert* | --write-below-format-floor* | --compact* | \
+        --eras* | --distributed-query* | --store | --store=* | --s3-*)
+        refuse "--readback-kept with ${word} in RAVEL_SERVER_EXTRA_FLAGS or RAVEL_SERVER_B_EXTRA_FLAGS: a query process may not write to, or be pointed away from, the kept bucket"
+        ;;
+    esac
+  done
+  [ -n "$real_s3_prefix" ] && [ -n "$real_s3_region" ] ||
+    usage_error "--readback-kept reads a kept real-S3 bucket and needs --real-s3-bucket-prefix and --real-s3-region"
+  [ -n "$readback_source" ] || usage_error "--readback-kept needs --readback-source DIR, the kept run's output"
+  [ "${#statement_files[@]}" -gt 0 ] || usage_error "--readback-kept needs at least one --statements FILE"
+  if [ "$collector" -eq 1 ]; then
+    [ -n "$COLLECTOR_IMAGE_DIGEST" ] ||
+      refuse "--collector with COLLECTOR_IMAGE_DIGEST empty (${COLLECTOR_IMAGE_DIGEST_SOURCE}): the operator fills it with the sha256 manifest digest of ${COLLECTOR_IMAGE_TAG}, checked with docker buildx imagetools inspect, before a run"
+    [[ "$COLLECTOR_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+      refuse "--collector with COLLECTOR_IMAGE_DIGEST '${COLLECTOR_IMAGE_DIGEST}' (${COLLECTOR_IMAGE_DIGEST_SOURCE}), not sha256: and 64 hex digits"
+  fi
+  # The profile and anchor are the kept run's, from its stamps.
+  if [ -f "${readback_source}/stamps.json" ]; then
+    profile="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("profile") or "")' "${readback_source}/stamps.json" 2>/dev/null)" || profile=""
+    anchor_ms="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("anchor_ms") or "")' "${readback_source}/stamps.json" 2>/dev/null)" || anchor_ms=""
+  fi
+  [ -n "$profile" ] && is_uint "$anchor_ms" ||
+    refuse "--readback-source ${readback_source}: stamps.json names no profile and anchor_ms"
+  [ -n "$bin_dir" ] || bin_dir="$here"
+fi
 # The Ravel-only shape is checked first: each refusal below names a flag that
 # acts on a step it does not run, which the generic checks would misreport.
 if [ "$ravel_only" -eq 1 ]; then
@@ -3253,6 +4157,8 @@ fi
 required_bins="metricsbench_ingest metricsbench_query metricsbench_report"
 [ "$stage1" -eq 0 ] || required_bins="${required_bins} metricsbench_holders"
 [ "$ravel_only" -eq 0 ] || required_bins="metricsbench_ingest"
+# The read-only mode sends its statements with curl and runs no bin.
+[ "$readback_kept" -eq 0 ] || required_bins=""
 for bin in $required_bins; do
   [ -x "${bin_dir}/${bin}" ] || refuse "${bin_dir}/${bin} is missing or not executable"
 done
@@ -3322,6 +4228,7 @@ if [ "$resume" -eq 1 ] && [ -z "$anchor_ms" ]; then
 elif [ -n "$anchor_ms" ]; then
   [ $((anchor_ms % interval_ms)) -eq 0 ] ||
     refuse "--anchor-ms $anchor_ms is not on profile '$profile''s ${interval_ms} ms scrape grid (remainder $((anchor_ms % interval_ms)))"
+  [ "$readback_kept" -eq 0 ] || anchor_source="readback-source: the anchor_ms of ${readback_source}/stamps.json"
 else
   # Ravel drops a sample older than its --max-ingest-lag (45d) and refuses
   # one more than 10m in the future, so the default window ends 10 minutes
@@ -3330,6 +4237,23 @@ else
   now_ms=$(($(date +%s) * 1000))
   anchor_ms=$(((now_ms - duration_secs * 1000 - 600000) / interval_ms * interval_ms))
   anchor_source="clock: the profile's window ending at least 10 minutes before the run started, on the scrape grid"
+fi
+# Every list is read, expanded and checked before anything starts: one that
+# does not parse exits 64, one that cannot run here 65.
+if [ "$readback_kept" -eq 1 ]; then
+  rk_bucket="${real_s3_prefix}-ravel"
+  rk_plan="${PYLIB_DIR}/readback-kept.plan.json"
+  code=0
+  line="$(rkpy plan "$rk_plan" "$readback_source" "$WORKLOAD" "$rk_bucket" "$collector" "${statement_files[@]}")" || code=$?
+  case "$code" in
+    0) ;;
+    64) usage_error "$line" ;;
+    *) refuse "${line:-the statement lists could not be read (exit ${code})}" ;;
+  esac
+  # Server b of the pair shape; its image is pinned like the main one.
+  ravel_image_b="${RAVEL_IMAGE_B:-$ravel_image}"
+  [[ "$ravel_image_b" =~ @sha256:[0-9a-f]{64}$ ]] ||
+    refuse "RAVEL_IMAGE_B '${ravel_image_b}' carries no @sha256: digest"
 fi
 
 host_arch="$(uname -m)"
@@ -3396,6 +4320,16 @@ export S3S_FS_BIN="/nonexistent/s3s-fs-not-fetched"
 # stage1-flags sets it to STAGE1_UP_FLAGS before up, and the Stage 1 steps
 # replace it with STAGE1_UNROUTED_FLAGS, then STAGE1_ROUTED_FLAGS.
 export RAVEL_SERVER_EXTRA_FLAGS=""
+if [ "$readback_kept" -eq 1 ]; then
+  # Checked above for writer flags; the query processes take them as given.
+  export RAVEL_SERVER_EXTRA_FLAGS="$caller_extra_flags" RAVEL_SERVER_B_EXTRA_FLAGS="$caller_b_extra_flags"
+  if [ "$collector" -eq 1 ]; then
+    compose_files+=(-f "${here}/collector.yml")
+    export MB_COLLECTOR_IMAGE="${COLLECTOR_IMAGE_TAG}@${COLLECTOR_IMAGE_DIGEST}"
+    MB_COLLECTOR_USER="$(id -u):$(id -g)"
+    export MB_COLLECTOR_USER
+  fi
+fi
 
 compose() {
   "$DOCKER" compose "${compose_files[@]}" "$@"
@@ -3414,6 +4348,13 @@ mkdir -p "$out_dir" || refuse "cannot create --out-dir $out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 bin_dir="$(cd "$bin_dir" && pwd)"
 STAMPS="${out_dir}/stamps.json"
+if [ "$readback_kept" -eq 1 ]; then
+  # collector.yml's file exporter writes here; compose reads it on every
+  # command, so it is set before the first.
+  export MB_COLLECTOR_OUT_DIR="${out_dir}/collector"
+  cp "$rk_plan" "${out_dir}/readback-kept.plan.json" || refuse "cannot write ${out_dir}/readback-kept.plan.json"
+  rk_plan="${out_dir}/readback-kept.plan.json"
+fi
 
 instance_type() {
   # The IMDS session token and the answer stay outside the out-dir, which a
@@ -3560,6 +4501,30 @@ print(json.dumps({
     done
   fi
 fi
+if [ "$readback_kept" -eq 1 ]; then
+  stamp_str comparability non-comparable
+  stamp_str comparability_reason "read-only query lists over the bucket ${readback_source} kept"
+  stamp_set readback_kept "$(python3 -I -c '
+import json, sys
+plan_path, bucket, region, source, collector, image_tag, digest, digest_source, image_b, extra, extra_b = sys.argv[1:12]
+plan = json.load(open(plan_path))
+print(json.dumps({
+    "enabled": True, "bucket": bucket, "region": region, "endpoint": "regional AWS endpoint",
+    "source": plan["source"], "files": plan["files"], "plan": "readback-kept.plan.json",
+    "image_b": image_b, "server_extra_flags": extra, "server_b_extra_flags": extra_b,
+    "collector": {"enabled": collector == "1", "image_tag": image_tag,
+                  "image_digest": digest if collector == "1" else None, "digest_source": digest_source},
+    "readonly": {"before": None, "after": None, "head_before": None, "head_after": None, "verdict": None,
+                 "exceptions": {"sys_query_workers": None,
+                                "query_audit": "none written: ravel.yml passes --audit-mode off to every query process"}},
+    "lists": {l["label"]: {"shape": l["shape"], "services": l["services"], "server_deadline_s": l["server_deadline_s"],
+                           "collector": l["collector"], "statements": len(l["statements"]), "results": None}
+              for l in plan["lists"]},
+    "probe_check": None, "void_lists": [], "tls": None, "memory_sample_interval_s": None,
+}))' "$rk_plan" "$rk_bucket" "$real_s3_region" "$readback_source" "$collector" "$COLLECTOR_IMAGE_TAG" \
+    "$COLLECTOR_IMAGE_DIGEST" "$COLLECTOR_IMAGE_DIGEST_SOURCE" "$ravel_image_b" "$caller_extra_flags" "$caller_b_extra_flags")" ||
+    refuse "cannot stamp readback_kept"
+fi
 stamp_set steps_completed '[]'
 stamp_set failed_after_ingest '[]'
 stamp_set deferred_failures '[]'
@@ -3570,6 +4535,13 @@ stamp_set teardown null
 # --- teardown ----------------------------------------------------------------
 
 STACK_UP=0
+# The read-only mode's fanout key and TLS directory, outside the out-dir and
+# removed on exit; the query services the current list started; the time it
+# started them, for the per-service logs.
+RK_TLS_DIR=""
+RK_SERVICES=""
+RK_LIST_LABEL=""
+RK_LIST_SINCE=""
 # Set while a resumed run checks what it inherited: the
 # ravel_only.resume.verify check a failed step stamps as failed_check.
 RESUME_VERIFY_CHECK=""
@@ -3604,9 +4576,19 @@ MEMORY_FAILURE=""
 # the ingest step ended; the fold must have folded through it.
 INGEST_END_HOUR=""
 
+# project_ids [-a]: the compose project's container ids by label, whichever
+# overlay started them (the read-only mode's workers included).
+project_ids() {
+  "$DOCKER" ps -q "$@" --filter "label=com.docker.compose.project=${PROJECT}" 2>/dev/null
+}
+
 sample_once() {
   local ids ts
-  ids="$(compose ps -q 2>/dev/null)" || return 0
+  if [ "$readback_kept" -eq 1 ]; then
+    ids="$(project_ids)" || return 0
+  else
+    ids="$(compose ps -q 2>/dev/null)" || return 0
+  fi
   [ -n "$ids" ] || return 0
   ts="$(utc_now)"
   # shellcheck disable=SC2086 # one container id per word
@@ -3639,7 +4621,11 @@ memory_summary() {
   local ids code=0
   stop_sampler
   MEMORY_DONE=1
-  ids="$(compose ps -a -q 2>/dev/null)"
+  if [ "$readback_kept" -eq 1 ]; then
+    ids="$(project_ids -a)"
+  else
+    ids="$(compose ps -a -q 2>/dev/null)"
+  fi
   if [ -n "$ids" ]; then
     # shellcheck disable=SC2086 # one container id per word
     "$DOCKER" inspect $ids >"${out_dir}/containers-inspect.json" 2>/dev/null ||
@@ -3663,6 +4649,7 @@ on_exit() {
       memory_summary >/dev/null 2>&1
     fi
     stop_sampler
+    [ "$readback_kept" -eq 0 ] || [ "$code" -eq 0 ] || rk_service_logs "failure"
     compose logs --no-color >"${out_dir}/compose.log" 2>&1
     if [ "$keep" -eq 1 ]; then
       stamp_str teardown "kept (--keep)"
@@ -3684,6 +4671,10 @@ on_exit() {
     stamp_str teardown "nothing to tear down"
   fi
   [ -z "$STAGE1_KEY_FILE" ] || rm -f "$STAGE1_KEY_FILE"
+  if [ -n "$RK_TLS_DIR" ]; then
+    rm -rf "$RK_TLS_DIR"
+    stamp_str readback_kept.tls.removed "$(utc_now)"
+  fi
   [ -z "$FAILED_STEP" ] || stamp_str failed_step "$FAILED_STEP"
   stamp_set exit_code "$code"
   stamp_str ended_at "$(utc_now)"
@@ -5882,7 +6873,344 @@ run_full() {
   [ "$INGEST_FAILED" -eq 0 ] || fail_after_ingest
 }
 
-if [ "$diagnostic" -eq 1 ]; then
+# --- read-only kept-bucket mode (--readback-kept) ------------------------------
+
+RK_B_BASE="http://127.0.0.1:4319"
+RK_LINE=""
+
+# rk_list_prefix STEP PREFIX NAME: every object under PREFIX in the kept
+# bucket, through createbuckets with its entrypoint replaced (its default
+# command checks that buckets are empty and never runs here). The AWS CLI
+# follows every continuation token and prints one document; <out>/NAME.json
+# holds each key, size and ETag. Its summary is left in RK_LINE.
+rk_list_prefix() {
+  local step="$1" prefix="$2" name="$3" code=0
+  compose run --rm --no-deps -T --entrypoint aws createbuckets \
+    s3api list-objects-v2 --output json --bucket "$rk_bucket" --prefix "$prefix" \
+    >"${out_dir}/${name}.listing.json" 2>"${out_dir}/${name}.log" || code=$?
+  if [ "$code" -ne 0 ]; then
+    show_log "${out_dir}/${name}.log"
+    fail_step "$step" "readonly: listing s3://${rk_bucket}/${prefix} exited ${code}; see ${out_dir}/${name}.log"
+  fi
+  code=0
+  RK_LINE="$(rkpy listing "${out_dir}/${name}.listing.json" "$prefix" "${out_dir}/${name}.json")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "$step" "readonly: ${RK_LINE}"
+}
+
+# rk_inspect STEP NAME: ravel-cli catalog inspect --signal metrics through
+# ravel-qualify with its entrypoint named (its default command, store
+# qualify, writes under sys/ and never runs here); the HEAD fields and parts
+# into <out>/NAME.head.json, the summary in RK_LINE.
+rk_inspect() {
+  local step="$1" name="$2" code=0
+  compose run --rm --no-deps -T --entrypoint /usr/local/bin/ravel-cli ravel-qualify \
+    --store s3 --tenant-hash-unkeyed catalog inspect --tenant "$RAVEL_TENANT" --signal metrics \
+    >"${out_dir}/${name}.inspect.txt" 2>"${out_dir}/${name}.inspect.log" || code=$?
+  if [ "$code" -ne 0 ]; then
+    show_log "${out_dir}/${name}.inspect.log"
+    fail_step "$step" "readonly: ravel-cli catalog inspect --tenant ${RAVEL_TENANT} --signal metrics exited ${code}; see ${out_dir}/${name}.inspect.log"
+  fi
+  code=0
+  RK_LINE="$(rkpy inspect "${out_dir}/${name}.inspect.txt" "${out_dir}/${name}.head.json")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "$step" "readonly: ${RK_LINE}"
+}
+
+# rk_readonly before|after: step readonly-before or readonly-after. After,
+# any key added, removed or changed under t/, or a HEAD field or part that
+# differs, fails the step. sys/query/workers/ (the fanout workers'
+# heartbeats) is listed apart and counted as the named exception.
+rk_readonly() {
+  local when="$1" step="readonly-$1" code=0 line
+  rk_list_prefix "$step" t/ "readonly-${when}"
+  stamp_set "readback_kept.readonly.${when}" "$RK_LINE"
+  rk_list_prefix "$step" sys/query/workers/ "readonly-${when}.workers"
+  stamp_set "readback_kept.readonly.exceptions.sys_query_workers.${when}" "$RK_LINE"
+  rk_inspect "$step" "readonly-${when}"
+  stamp_set "readback_kept.readonly.head_${when}" "$RK_LINE"
+  if [ "$when" = after ]; then
+    line="$(rkpy compare "${out_dir}/readonly-before.json" "${out_dir}/readonly-after.json")" || code=$?
+    if [ "$code" -ne 0 ]; then
+      stamp_str readback_kept.readonly.verdict "failed: ${line}"
+      fail_step "$step" "$line"
+    fi
+    line="$(rkpy head-compare "${out_dir}/readonly-before.head.json" "${out_dir}/readonly-after.head.json")" || code=$?
+    if [ "$code" -ne 0 ]; then
+      stamp_str readback_kept.readonly.verdict "failed: ${line}"
+      fail_step "$step" "$line"
+    fi
+    stamp_str readback_kept.readonly.verdict "unchanged: every key, size and ETag under t/ and the metrics HEAD"
+  fi
+  step_done "$step"
+}
+
+# rk_service_logs WHY: each query service's log since the current list
+# started, appended to <out>/logs/SERVICE.log under a marker line.
+rk_service_logs() {
+  local svc
+  [ -n "$RK_SERVICES" ] || return 0
+  mkdir -p "${out_dir}/logs"
+  for svc in $RK_SERVICES; do
+    printf '=== list %s, %s, since %s ===\n' "${RK_LIST_LABEL:-none}" "$1" "${RK_LIST_SINCE:-start}" \
+      >>"${out_dir}/logs/${svc}.log"
+    compose logs --timestamps --no-color ${RK_LIST_SINCE:+--since "$RK_LIST_SINCE"} "$svc" \
+      >>"${out_dir}/logs/${svc}.log" 2>&1
+  done
+}
+
+# rk_make_tls: the fanout shape's key files and fragment TLS material, in a
+# mktemp directory outside the out-dir that on_exit removes. Its content is
+# never stamped or logged.
+rk_make_tls() {
+  local dir code=0
+  [ -z "$RK_TLS_DIR" ] || return 0
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/metricsbench-fragment.XXXXXX")" || fail_step tls "mktemp -d failed"
+  RK_TLS_DIR="$dir"
+  {
+    openssl rand -hex 32 >"${dir}/fragment.keys" &&
+      openssl rand -hex 32 >"${dir}/sql-ticket.keys" &&
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 \
+        -subj /CN=metricsbench-fragment-ca -keyout "${dir}/ca.key" -out "${dir}/ca.crt" \
+        -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign &&
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 \
+        -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" \
+        -subj /CN=ravel-fragment -keyout "${dir}/fragment.key" -out "${dir}/fragment.crt" \
+        -addext subjectAltName=DNS:ravel-fragment -addext extendedKeyUsage=serverAuth,clientAuth \
+        -addext basicConstraints=critical,CA:FALSE
+  } >"${out_dir}/tls.log" 2>&1 || code=$?
+  [ "$code" -eq 0 ] || fail_step tls "openssl exited ${code}; see ${out_dir}/tls.log"
+  # The CA key signs nothing more; the containers read the rest as another uid.
+  rm -f "${dir}/ca.key"
+  chmod 0755 "$dir" && chmod 0644 "${dir}"/* || fail_step tls "chmod of the TLS directory failed"
+  stamp_set readback_kept.tls '{"made": true, "method": "openssl rand -hex 32 for the fragment and SQL ticket key files; an EC P-256 CA; one fragment certificate signed by it, SAN DNS:ravel-fragment (FRAGMENT_TLS_SERVER_NAME, services/ravel-server/src/distrib.rs), extendedKeyUsage serverAuth and clientAuth", "location": "a mktemp directory outside the out-dir, mounted read-only, removed on exit; its content is not stamped", "removed": null}'
+  step_done tls
+}
+
+# rk_wait_http URL: 200 within READY_TRIES tries; the last status in RK_LINE.
+rk_wait_http() {
+  local i http
+  for ((i = 1; i <= READY_TRIES; i++)); do
+    http="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null)" || http=""
+    [ "$http" != "200" ] || return 0
+    sleep "$READY_INTERVAL"
+  done
+  RK_LINE="$http"
+  return 1
+}
+
+# rk_wait_running SERVICE: its container running after READY_TRIES tries.
+rk_wait_running() {
+  local i id state=""
+  for ((i = 1; i <= READY_TRIES; i++)); do
+    id="$(compose ps -q "$1" 2>/dev/null)" || id=""
+    if [ -n "$id" ]; then
+      state="$("$DOCKER" inspect --format '{{.State.Status}}' "$id" 2>/dev/null)" || state=""
+      [ "$state" != running ] || return 0
+    fi
+    sleep "$READY_INTERVAL"
+  done
+  RK_LINE="${state:-no container}"
+  return 1
+}
+
+# rk_not_ready SERVICE: fail step ready, naming store qualify when the
+# service's log says it refused the bucket's qualification record.
+rk_not_ready() {
+  local svc="$1" log="${out_dir}/logs/$1.ready.log"
+  mkdir -p "${out_dir}/logs"
+  compose logs --timestamps --no-color "$svc" >"$log" 2>&1
+  if grep -qi 'qualif' "$log"; then
+    fail_step ready "${svc} refused to start on the bucket's sys/qualification record (see ${log}). Store qualify would be a write outside the two named exceptions (sys/query/workers/ and query audit records), so this mode never runs it; it runs only as an operator's explicit step"
+  fi
+  fail_step ready "${svc} did not become ready after ${READY_TRIES} tries ${READY_INTERVAL}s apart (last: '${RK_LINE}'); see ${log}"
+}
+
+rk_ready() {
+  local svc
+  for svc in $RK_SERVICES; do
+    case "$svc" in
+      ravel-server) rk_wait_http "${RAVEL_BASE}/api/v1/status/buildinfo" || rk_not_ready "$svc" ;;
+      ravel-server-b) rk_wait_http "${RK_B_BASE}/api/v1/status/buildinfo" || rk_not_ready "$svc" ;;
+    esac
+  done
+  # The workers bind no host port; they are checked after the coordinator
+  # answered, by then past their own start-up checks.
+  for svc in $RK_SERVICES; do
+    case "$svc" in
+      ravel-worker-*) rk_wait_running "$svc" || rk_not_ready "$svc" ;;
+    esac
+  done
+}
+
+# rk_spans: spans.jsonl's line and byte counts, "0 0" before the first line.
+rk_spans() {
+  local f="${MB_COLLECTOR_OUT_DIR}/spans.jsonl"
+  if [ -f "$f" ]; then
+    printf '%s %s\n' "$(wc -l <"$f" | tr -d ' ')" "$(wc -c <"$f" | tr -d ' ')"
+  else
+    printf '0 0\n'
+  fi
+}
+
+# rk_send LABEL: the list's statements in order, one at a time, a second
+# apart. Each answer body is kept under <out>/bodies/LABEL/, and one record
+# per statement goes to <out>/LABEL.results.jsonl.
+rk_send() {
+  local label="$1" reqdir="${PYLIB_DIR}/requests-$1" bodies="bodies/$1"
+  local results="${out_dir}/$1.results.jsonl" code=0 first=1
+  local idx id kind target timeout scrape api_path skip base cexit http send_ns recv_ns a
+  local req_args=()
+  mkdir -p "$reqdir" "${out_dir}/${bodies}"
+  : >"$results"
+  rkpy requests "$rk_plan" "$label" "$reqdir" >"${reqdir}/index.tsv" || code=$?
+  [ "$code" -eq 0 ] || fail_step "statements-${label}" "the list's requests could not be written (exit ${code})"
+  while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path skip; do
+    if [ "$skip" != "-" ]; then
+      rkpy record "$rk_plan" "$label" "$idx" 0 0 0 0 "" "$out_dir" "$results" ||
+        fail_step "statements-${label}" "recording ${id} failed"
+      continue
+    fi
+    [ "$first" -eq 1 ] || "$SLEEP" 1
+    first=0
+    base="$RAVEL_BASE"
+    [ "$target" = a ] || base="$RK_B_BASE"
+    req_args=()
+    while IFS= read -r -d '' a; do req_args+=("$a"); done <"${reqdir}/${idx}.args"
+    if [ "$scrape" = 1 ]; then
+      curl -sS --max-time 10 -o "${out_dir}/${bodies}/${id}.metrics-before.txt" "${base}/metrics" 2>/dev/null ||
+        say "statements ${label}: /metrics before ${id} was not read"
+    fi
+    cexit=0
+    send_ns="$(date +%s%N)"
+    http="$(curl -sS --max-time "$timeout" -H "@${RK_AUTH_FILE}" -o "${out_dir}/${bodies}/${id}.json" \
+      -w '%{http_code}' "${req_args[@]}" "${base}${api_path}" 2>"${out_dir}/${bodies}/${id}.curl.log")" || cexit=$?
+    recv_ns="$(date +%s%N)"
+    if [ "$scrape" = 1 ]; then
+      curl -sS --max-time 10 -o "${out_dir}/${bodies}/${id}.metrics-after.txt" "${base}/metrics" 2>/dev/null ||
+        say "statements ${label}: /metrics after ${id} was not read"
+    fi
+    rkpy record "$rk_plan" "$label" "$idx" "$cexit" "${http:-0}" "$send_ns" "$recv_ns" "${bodies}/${id}.json" \
+      "$out_dir" "$results" || fail_step "statements-${label}" "recording ${id} failed"
+  done 3<"${reqdir}/index.tsv"
+}
+
+# rk_list LABEL SHAPE DEADLINE COLLECTOR RECREATE PROBE_CHECK COUNT SERVICES
+rk_list() {
+  local label="$1" shape="$2" deadline="$3" list_collector="$4" recreate="$5" probe_check="$6"
+  local count="$7" services="$8" overlay="${out_dir}/$1.overlay.yml" code=0 line spans_before spans_after i
+  if [ "$recreate" -eq 1 ]; then
+    if [ -n "$RK_SERVICES" ]; then
+      # shellcheck disable=SC2086 # one service per word
+      compose rm -s -f $RK_SERVICES >>"${out_dir}/compose-recreate.log" 2>&1 ||
+        fail_step "up-${label}" "removing the previous list's services failed; see ${out_dir}/compose-recreate.log"
+    fi
+    RK_SERVICES=""
+    [ "$shape" != fanout ] || rk_make_tls
+    line="$(rkpy overlay "$overlay" "${here}/ravel.yml" "$rk_plan" "$label" "${RK_TLS_DIR:--}" "$here" \
+      "$rk_bucket" "$real_s3_region" "$collector" "$ravel_image_b")" || code=$?
+    [ "$code" -eq 0 ] || fail_step "overlay-${label}" "${line:-the overlay could not be written (exit ${code})}"
+    compose_files=("${RK_BASE_FILES[@]}" -f "$overlay")
+    if [ "$list_collector" -eq 1 ] && [ "$RK_COLLECTOR_UP" -eq 0 ]; then
+      mkdir -p "$MB_COLLECTOR_OUT_DIR"
+      compose up -d --no-deps otel-collector >>"${out_dir}/compose-up.log" 2>&1 ||
+        fail_step collector "compose up otel-collector failed; see ${out_dir}/compose-up.log"
+      RK_COLLECTOR_UP=1
+      STACK_UP=1
+      step_done collector
+    fi
+    RK_LIST_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    RK_LIST_LABEL="$label"
+    RK_SERVICES="$services"
+    STACK_UP=1
+    # shellcheck disable=SC2086 # one service per word
+    compose up -d --no-deps --force-recreate $services >>"${out_dir}/compose-up.log" 2>&1 ||
+      fail_step "up-${label}" "compose up of ${services} failed; see ${out_dir}/compose-up.log"
+    stamp_set "readback_kept.lists.${label}.recreated" \
+      "$(python3 -I -c 'import json, sys; print(json.dumps({"at": sys.argv[1], "services": sys.argv[2].split(), "overlay": sys.argv[3]}))' \
+        "$RK_LIST_SINCE" "$services" "${label}.overlay.yml")"
+    rk_ready
+    stamp_str "readback_kept.lists.${label}.ready_at" "$(utc_now)"
+  else
+    RK_LIST_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    RK_LIST_LABEL="$label"
+    stamp_str "readback_kept.lists.${label}.recreated" "no: recreate false keeps the previous list's processes"
+  fi
+  if [ -z "$SAMPLER_PID" ]; then
+    stamp_set readback_kept.memory_sample_interval_s "$SAMPLE_INTERVAL"
+    start_sampler
+  fi
+  spans_before="$(rk_spans)"
+  rk_send "$label"
+  code=0
+  line="$(rkpy results-check "$rk_plan" "$label" "${out_dir}/${label}.results.jsonl")" || code=$?
+  if [ "$code" -ne 0 ]; then
+    stamp_str "readback_kept.lists.${label}.results" "failed: ${line}"
+    fail_step "results-${label}" "$line"
+  fi
+  stamp_set "readback_kept.lists.${label}.results" "$line"
+  if [ "$probe_check" -eq 1 ]; then
+    code=0
+    line="$(rkpy probe-check "$rk_plan" "$label" "${out_dir}/${label}.results.jsonl" "$out_dir")" || code=$?
+    [ -z "$line" ] || stamp_set "readback_kept.probe_check" "$line"
+    if [ "$code" -ne 0 ]; then
+      stamp_set readback_kept.void_lists "$(rkpy void "$rk_plan" "$label" | python3 -I -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')"
+      fail_step probe-check "probe-mismatch: the first pass of ${label}'s windows, summed per call key, does not equal the source's sample_count and histogram_sample_count; this file's lists are void (readback_kept.probe_check, readback_kept.void_lists)"
+    fi
+  fi
+  if [ "$list_collector" -eq 1 ]; then
+    # The server's exporter and the collector's batch both hold spans a
+    # moment; the list's spans are counted once the file grows or 30 s pass.
+    spans_after="$(rk_spans)"
+    for ((i = 0; i < 30; i++)); do
+      [ "${spans_after%% *}" -le "${spans_before%% *}" ] || break
+      "$SLEEP" 1
+      spans_after="$(rk_spans)"
+    done
+    stamp_set "readback_kept.lists.${label}.spans" \
+      "{\"lines_before\": ${spans_before%% *}, \"bytes_before\": ${spans_before##* }, \"lines_after\": ${spans_after%% *}, \"bytes_after\": ${spans_after##* }, \"file\": \"collector/spans.jsonl\"}"
+    [ "${spans_after%% *}" -gt "${spans_before%% *}" ] ||
+      fail_step "spans-${label}" "the collector list ${label} ended with no new line in collector/spans.jsonl"
+  fi
+  rk_service_logs "end"
+  step_done "list-${label}"
+  say "list ${label}: ${count} statements, $(py get "$STAMPS" "readback_kept.lists.${label}.results.classes")"
+}
+
+run_readback_kept() {
+  local lists label shape deadline list_collector recreate probe_check count services code=0 resolved
+  RK_BASE_FILES=("${compose_files[@]}")
+  RK_COLLECTOR_UP=0
+  image_step
+  if [ "$ravel_image_b" != "$ravel_image" ]; then
+    resolved="$("$DOCKER" image inspect "$ravel_image_b" 2>/dev/null | py image-inspect "$ravel_image_b")" || code=$?
+    [ -z "$resolved" ] || stamp_set readback_kept.image_b_resolved "$resolved"
+    [ "$code" -eq 0 ] || fail_step image "docker image inspect of RAVEL_IMAGE_B ${ravel_image_b} did not list the digest the reference names"
+  fi
+  RK_AUTH_FILE="${PYLIB_DIR}/authorization.header"
+  (umask 077 && printf 'Authorization: Bearer %s\n' "$RAVEL_TOKEN_VALUE" >"$RK_AUTH_FILE") ||
+    fail_step setup "cannot write the Authorization header file"
+  rk_readonly before
+  lists="$(rkpy lists "$rk_plan")" || fail_step setup "the plan's lists could not be read"
+  while IFS=$'\t' read -r -u 3 label shape deadline list_collector recreate probe_check count services; do
+    rk_list "$label" "$shape" "$deadline" "$list_collector" "$recreate" "$probe_check" "$count" "$services"
+  done 3<<<"$lists"
+  code=0
+  # shellcheck disable=SC2086 # one service per word
+  compose stop $RK_SERVICES >>"${out_dir}/compose-stop.log" 2>&1 ||
+    fail_step stop "compose stop of ${RK_SERVICES} failed; see ${out_dir}/compose-stop.log"
+  step_done stop
+  memory_summary || code=$?
+  if [ "$code" -ne 0 ]; then
+    FAILED_STEP=memory
+    say "step memory failed: $(head -n 1 "${out_dir}/memory-verdict.txt")"
+    exit "$EXIT_MEMORY"
+  fi
+  step_done memory
+  rk_readonly after
+}
+
+if [ "$readback_kept" -eq 1 ]; then
+  run_readback_kept
+elif [ "$diagnostic" -eq 1 ]; then
   run_diagnostic
 elif [ "$resume" -eq 1 ]; then
   run_ravel_only_resume
