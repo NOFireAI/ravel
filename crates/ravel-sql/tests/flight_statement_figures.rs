@@ -377,12 +377,23 @@ fn sum_count(batches: &[RecordBatch]) -> (u64, i64) {
     (sum.to_bits(), count)
 }
 
-/// The fields of one figures line, by name.
+/// The fields of one figures line, by name. `slices` and `operators` are the
+/// last two and are taken whole, whatever they hold.
 fn fields(line: &str) -> std::collections::BTreeMap<String, String> {
-    line.split(' ')
+    let (head, operators) = line
+        .split_once(" operators=")
+        .unwrap_or_else(|| panic!("operators in {line}"));
+    let (head, slices) = head
+        .split_once(" slices=")
+        .unwrap_or_else(|| panic!("slices in {line}"));
+    let mut fields: std::collections::BTreeMap<String, String> = head
+        .split(' ')
         .filter_map(|token| token.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
+        .collect();
+    fields.insert("slices".to_string(), slices.to_string());
+    fields.insert("operators".to_string(), operators.to_string());
+    fields
 }
 
 /// The one figures line for `id`, parsed.
