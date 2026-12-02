@@ -640,10 +640,24 @@ mod tests {
         format!("{}{}", &body[..start], &body[end..])
     }
 
+    /// `body` with the digits of its one `estimatedRequests` value replaced
+    /// by `N`. The estimate's catalog term counts the hours from the queried
+    /// window to the wall-clock now the handler reads, so with a fixed query
+    /// time it grows as real time passes.
+    fn with_estimated_requests_masked(body: &str) -> String {
+        const KEY: &str = r#""estimatedRequests":"#;
+        assert_eq!(body.matches(KEY).count(), 1, "one estimate: {body}");
+        let start = body.find(KEY).expect("estimate present") + KEY.len();
+        let digits = body[start..].bytes().take_while(u8::is_ascii_digit).count();
+        assert!(digits > 0, "estimatedRequests is an integer: {body}");
+        format!("{}N{}", &body[..start], &body[start + digits..])
+    }
+
     /// Issue #4818: `stats.timings` is additive. Each endpoint's body, with
     /// the one new member removed from its raw text, is byte-identical to
-    /// the body the router served before the member existed, and the member
-    /// carries the route and all seven stages.
+    /// the body the router served before the member existed (apart from
+    /// `estimatedRequests`, which moves with the wall clock, masked on both
+    /// sides), and the member carries the route and all seven stages.
     #[tokio::test]
     async fn timings_block_is_additive_on_both_endpoints() {
         let now = 1_700_000_000 * NS_PER_SEC;
@@ -680,7 +694,11 @@ mod tests {
                 stages.values().all(JsonValue::is_f64),
                 "every stage a number: {body}"
             );
-            assert_eq!(without_timings_member(&body), before, "{uri}");
+            assert_eq!(
+                with_estimated_requests_masked(&without_timings_member(&body)),
+                with_estimated_requests_masked(before),
+                "{uri}"
+            );
         }
     }
 
