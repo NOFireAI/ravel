@@ -587,6 +587,11 @@
 #                                       and the key
 #   readback_kept_etag_changed       one key's ETag changed -> 70
 #   readback_kept_head_changed       HEAD created_unix_ns changed -> 70
+#   readback_kept_head_unreadable_*  catalog inspect prints "absent or
+#                                       unreadable" for a HEAD the listing
+#                                       holds -> 70 before, 71 after
+#   readback_kept_head_absent        no HEAD in the listing or from inspect
+#                                       on either side -> 0, HEAD null
 #   readback_kept_sys_key_added,     a key added under sys/ (not under
 #   readback_kept_admission_key_added,  sys/query/workers/) or under
 #   readback_kept_tenancy_changed       admission/, sys/tenancy's ETag
@@ -6229,7 +6234,9 @@ RK_TH="t/2f7a"
 # STUB_RK_LIST_GARBLED=PHASE print half a document, STUB_RK_LIST_TOKEN=PHASE
 # carry a NextToken. It answers ravel-cli catalog inspect too
 # (created_unix_ns STUB_RK_AFTER_CREATED in the after phase;
-# STUB_RK_INSPECT_FAIL=PHASE exits 1). STUB_RK_SIGNAL_AT=up or list-PHASE
+# STUB_RK_INSPECT_FAIL=PHASE exits 1; STUB_RK_INSPECT_ABSENT="PHASE ..."
+# prints the CLI's "absent or unreadable" line and exits 0 in each phase
+# named). STUB_RK_SIGNAL_AT=up or list-PHASE
 # sends run.sh signal STUB_RK_SIGNAL (default TERM) from that call. compose
 # logs prints the exact qualification refusal line with STUB_RK_NOT_READY
 # set, and with STUB_RK_NOT_READY=warning an identity warning naming
@@ -6351,6 +6358,10 @@ PY
             ;;
           *" catalog inspect "*)
             [ "${STUB_RK_INSPECT_FAIL:-}" != "$phase" ] || { echo "Error: GetObject t/2f7a/catalog/metrics/HEAD: timed out" >&2; exit 1; }
+            # catalog.rs prints this and exits 0 on any failed HEAD GET.
+            case " ${STUB_RK_INSPECT_ABSENT:-} " in
+              *" $phase "*) printf 'HEAD at t/2f7a/catalog/metrics/HEAD is absent or unreadable: service unavailable (503)\n'; exit 0 ;;
+            esac
             created=1760000000123456789
             [ "$phase" = before ] || created="${STUB_RK_AFTER_CREATED:-$created}"
             printf 'HEAD at t/2f7a/catalog/metrics/HEAD:\n'
@@ -6680,6 +6691,28 @@ expect_rc readback_kept_inspect_fail_after 71
 expect_err "readback_kept_inspect_fail_after: stderr names the HEAD read" "step readonly-after failed: readonly: ravel-cli catalog inspect --tenant"
 check "readback_kept_inspect_fail_after: the verdict not checked" \
   'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("not checked: readonly: ravel-cli catalog inspect")'
+
+# The CLI exits 0 with "absent or unreadable" on any failed HEAD GET. A HEAD
+# the listing holds is then unreadable: 70 at readonly-before, 71 after.
+STUB_RK_INSPECT_ABSENT=before rk_case readback_kept_head_unreadable_before --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_head_unreadable_before 70
+expect_err "readback_kept_head_unreadable_before: stderr names the unreadable HEAD" "step readonly-before failed: readonly: catalog inspect could not read HEAD at t/2f7a/catalog/metrics/HEAD, which the listing holds: service unavailable (503)"
+expect_no_log "readback_kept_head_unreadable_before: no query service started" "docker-compose-up"
+STUB_RK_INSPECT_ABSENT=after rk_case readback_kept_head_unreadable_after --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_head_unreadable_after 71
+check "readback_kept_head_unreadable_after: the verdict not checked, naming the HEAD" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("not checked: readonly: catalog inspect could not read HEAD at t/2f7a/catalog/metrics/HEAD") and j("stamps.json")["failed_step"] == "readonly-after"'
+# A bucket with no metrics HEAD (an unfolded catalog): the listing confirms
+# the absence, so both sides record it and the run passes.
+RK_T_LISTING_SAVED="${RK_T_LISTING}"
+RK_T_LISTING="${TMP}/rk-t-listing-nohead.json"
+python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); d["Contents"] = [o for o in d["Contents"] if not o["Key"].endswith("/catalog/metrics/HEAD")]; json.dump(d, open(sys.argv[2], "w"))' \
+  "${RK_T_LISTING_SAVED}" "${RK_T_LISTING}"
+STUB_RK_INSPECT_ABSENT="before after" rk_case readback_kept_head_absent --statements "${TMP}/rk-statements/single.json"
+RK_T_LISTING="${RK_T_LISTING_SAVED}"
+expect_rc readback_kept_head_absent 0
+check "readback_kept_head_absent: HEAD null on both sides, the verdict unchanged" \
+  'j("readonly-before.head.json")["head"] is None and j("readonly-after.head.json")["head"] is None and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
 
 # The after-check runs on a failed list too: a stub python3 records a
 # statement twice, so results-one fails 70.
