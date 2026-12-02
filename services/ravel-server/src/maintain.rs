@@ -9167,13 +9167,15 @@ mod tests {
     }
 
     /// One maintain tick of `tenant` at [`TEST_ERASURE_NOW_NS`] over one
-    /// shard, handing `refold` to [`run_tick_with_refold`].
+    /// shard, handing `refold` to [`run_tick_with_refold`] and recording into
+    /// `safety`.
     async fn refold_tick(
         store: &dyn ObjectStoreBackend,
         tenant: &TenantHash,
         memo: &mut MaintainMemo,
         worker: &WorkerSet,
         refold: Option<&RefoldQueue>,
+        safety: &MaintenanceSafetyMetrics,
     ) {
         run_tick_with_refold(
             &ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS),
@@ -9188,7 +9190,7 @@ mod tests {
             &RetentionConfig::default(),
             1,
             memo,
-            &MaintenanceSafetyMetrics::default(),
+            safety,
             &MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS),
             worker,
             &worker.solo_live_set(),
@@ -9209,12 +9211,15 @@ mod tests {
     /// HEAD names the input the rewrite of hour 0 superseded:
     ///
     /// - with a queue, one tick queues exactly hour 0 and writes no `.done`;
-    /// - with no queue, the tick writes no `.done` and logs one WARN line
-    ///   naming hour 0 and saying there is no refold route;
+    /// - with no queue, the tick writes no `.done`, logs one WARN line
+    ///   naming hour 0 and saying there is no refold route, and the no-route
+    ///   counter reads exactly 1;
     /// - with the judge's HEAD GET failing once, the tick writes no `.done`,
     ///   queues nothing and logs the pass's own resolution warning once;
     /// - with a queue of capacity 1, a send for another pair evicts the entry
     ///   and the next tick sends hour 0 again.
+    ///
+    /// Every leg with a queue reads 0 on the no-route counter.
     ///
     /// Rules out "no queue" read as "nothing to wait for" (a `.done`), and an
     /// hour sent once and remembered (the queue stays empty after the
@@ -9230,11 +9235,17 @@ mod tests {
         let done_key = head_named_bucket(&store, &tenant_id).await;
         let refold = RefoldQueue::default();
         let mut memo = MaintainMemo::with_default_interval();
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert_eq!(queued(&refold, &tenant), vec![0]);
         assert_eq!(refold.pending_len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            0,
+            "a tick with a queue counts no request without a route"
+        );
         // A sweep's hours for the same pair merge into the one entry.
         refold.send(
             tenant,
@@ -9249,12 +9260,18 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let done_key = head_named_bucket(&store, &tenant_id).await;
         let mut memo = MaintainMemo::with_default_interval();
+        let safety = MaintenanceSafetyMetrics::default();
         {
             let _subscriber = log.install();
-            refold_tick(&store, &tenant, &mut memo, &worker, None).await;
+            refold_tick(&store, &tenant, &mut memo, &worker, None, &safety).await;
         }
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            1,
+            "the blocked request counted once without a route"
+        );
         let no_route = log.lines_with(&[NO_ROUTE_LINE]);
         assert_eq!(no_route.len(), 1, "one no-route line: {no_route:?}");
         assert!(
@@ -9282,13 +9299,18 @@ mod tests {
         );
         let refold = RefoldQueue::default();
         let mut memo = MaintainMemo::with_default_interval();
+        let safety = MaintenanceSafetyMetrics::default();
         {
             let _subscriber = log.install();
-            refold_tick(&fault, &tenant, &mut memo, &worker, Some(&refold)).await;
+            refold_tick(&fault, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
         }
         assert_eq!(
             fault.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
             1
+        );
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            0
         );
         assert_eq!(rewrite_records(&inner, &tenant).await.len(), 1);
         assert!(inner.get(&done_key, GetRange::Full).await.is_err());
@@ -9303,7 +9325,8 @@ mod tests {
         let done_key = head_named_bucket(&store, &tenant_id).await;
         let refold = RefoldQueue::new(1);
         let mut memo = MaintainMemo::with_default_interval();
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
         assert_eq!(queued(&refold, &tenant), vec![0]);
         let other = TenantId::new("other").hash();
         refold.send(
@@ -9313,10 +9336,14 @@ mod tests {
         );
         assert_eq!(refold.dropped_requests(), 1);
         assert!(queued(&refold, &tenant).is_empty());
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold), &safety).await;
         assert_eq!(queued(&refold, &tenant), vec![0], "sent again");
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(store.get(&done_key, GetRange::Full).await.is_err());
+        assert_eq!(
+            safety.erasure_requests_without_refold_route(Signal::Metrics),
+            0
+        );
     }
 
     /// The occurrence of the metrics HEAD GET the erasure judge issues in one
@@ -9352,7 +9379,15 @@ mod tests {
         let mut memo = MaintainMemo::with_default_interval();
         {
             let _subscriber = log.install_info();
-            refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+            refold_tick(
+                &store,
+                &tenant,
+                &mut memo,
+                &worker,
+                Some(&refold),
+                &MaintenanceSafetyMetrics::default(),
+            )
+            .await;
         }
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         let held = log.lines_with(&[HELD_LINE, &request_id.to_string()]);
@@ -9401,7 +9436,15 @@ mod tests {
         .await;
         let refold = RefoldQueue::default();
         let mut memo = MaintainMemo::with_default_interval();
-        refold_tick(&store, &tenant, &mut memo, &worker, Some(&refold)).await;
+        refold_tick(
+            &store,
+            &tenant,
+            &mut memo,
+            &worker,
+            Some(&refold),
+            &MaintenanceSafetyMetrics::default(),
+        )
+        .await;
         assert_eq!(rewrite_records_at_hour(&store, &tenant, 0).await.len(), 1);
         assert_eq!(rewrite_records_at_hour(&store, &tenant, 1).await.len(), 1);
         assert_eq!(queued(&refold, &tenant), vec![0, 1]);
@@ -11399,6 +11442,97 @@ mod tests {
             memo.len(),
             1,
             "only the maintained tenant's bucket is memoized"
+        );
+    }
+
+    /// A tenant the flag restriction leaves out gets no erasure pass, so no
+    /// erasure series counts its pending request (the ADR-4747 divergence the
+    /// no-route counter's HELP states); the discovery gauges show it. `acme`
+    /// holds an erasable bucket and a pending request and has no config
+    /// record; the restriction names only `globex`. Discovered 2, maintained
+    /// 1, no rewrite record, and the no-route counter and all five erasure
+    /// gauges read 0. The control, the same store with no restriction:
+    /// maintained 2, the rewrite record exists, and with HEAD absent the
+    /// request waits for a newer HEAD: waiting 1, first sights 1, no-route
+    /// counter 1.
+    ///
+    /// Rules out the request counted without a pass (a nonzero series under
+    /// the restriction) and a control that never reaches the pass.
+    #[tokio::test]
+    async fn a_tenant_outside_the_restriction_is_counted_by_no_erasure_series() {
+        let store = MemoryStore::new();
+        let acme = TenantId::new("acme");
+        let globex = TenantId::new("globex");
+        publish_erasable_bucket(&store, &acme).await;
+        publish_terminal_bucket(&store, &globex).await;
+        submit_erasure_request(
+            &store,
+            &acme.hash(),
+            Signal::Metrics,
+            Uuid::from_u128(0x4747_0F00),
+            TEST_ERASED_SUBJECT,
+            1_000,
+        )
+        .await;
+        let compactor = CompactorConfig {
+            max_query_duration_ns: 0,
+            head_cache_ttl_ns: 0,
+            clock_skew_allowance_ns: 0,
+            ..CompactorConfig::default()
+        };
+        let retention = RetentionConfig::default();
+        let worker = solo_worker();
+        let clock = ravel_maintain::FixedClock::new(TEST_ERASURE_NOW_NS);
+        let restrict = [globex.hash()];
+
+        let mut figures = Vec::new();
+        for allow in [Some(&restrict[..]), None] {
+            let mut memo = MaintainMemo::with_default_interval();
+            let metrics = TenantDiscoveryMetrics::default();
+            let safety = MaintenanceSafetyMetrics::default();
+            let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+            run_discovery_cycle(
+                &store,
+                allow,
+                &compactor,
+                &retention,
+                1,
+                &mut memo,
+                &metrics,
+                &safety,
+                &ownership,
+                &worker,
+                &worker.solo_live_set(),
+                &clock,
+                None,
+            )
+            .await;
+            figures.push((
+                metrics.tenants_discovered(),
+                metrics.tenants_maintained(),
+                rewrite_records(&store, &acme.hash()).await.len(),
+                safety.erasure_requests_without_refold_route(Signal::Metrics),
+                safety.erasure_requests_blocked_by_head(Signal::Metrics),
+                safety.erasure_requests_waiting_for_newer_head(Signal::Metrics),
+                safety.erasure_first_sights(Signal::Metrics),
+                safety.erasure_requests_past_deadline(Signal::Metrics),
+                safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            ));
+        }
+        assert_eq!(
+            figures[0],
+            (2, 1, 0, 0, 0, 0, 0, 0, 0),
+            "restricted: (discovered, maintained, acme rewrite records, no-route counter, \
+             blocked, waiting, first sights, past deadline, oldest pending age)"
+        );
+        let control = figures[1];
+        assert_eq!(
+            (
+                control.0, control.1, control.2, control.3, control.4, control.5, control.6
+            ),
+            (2, 2, 1, 1, 0, 1, 1),
+            "control: (discovered, maintained, acme rewrite records, no-route counter, \
+             blocked, waiting, first sights)"
         );
     }
 
