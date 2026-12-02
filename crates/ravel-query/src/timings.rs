@@ -31,8 +31,8 @@ pub enum QueryStage {
     /// The fleet-global admission check and the request setup that follows
     /// it, up to the first resolve.
     Admission,
-    /// Catalog snapshot resolve, segment admission and the request-budget
-    /// check after it.
+    /// Catalog snapshot resolve and segment admission, and on the metrics
+    /// lane the request-budget check after it.
     Resolve,
     /// Key-index routing, every segment and slice fetch, federation, and the
     /// per-batch fold that runs inside the fetch.
@@ -89,7 +89,8 @@ impl QueryStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FallbackReason {
     /// A worker answered that it cannot serve the slice (version skew, a
-    /// histogram-bearing slice), so the coordinator fetched it locally.
+    /// resolve-scope slice, or a pushdown over native-histogram series), so
+    /// the coordinator fetched the matcher set locally.
     Unsupported,
 }
 
@@ -175,7 +176,7 @@ pub struct TimingsSnapshot {
     pub route: QueryRoute,
     /// Resolved metrics segments at level L0, before key-index pruning.
     pub l0_segments: u64,
-    /// Resolved metrics segments that are L1 parts, before key-index pruning.
+    /// Resolved metrics segments at level L1, before key-index pruning.
     pub l1_parts: u64,
     /// The cost estimate's segment count.
     pub segments_predicted: u64,
