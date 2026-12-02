@@ -225,7 +225,8 @@ pub(crate) struct PhaseTimes {
     /// GET limiter and read gate waits; `None` for resolve, whose waits are
     /// inside the catalog.
     pub(crate) wait_ns: Option<u64>,
-    /// Synchronous decode and fold sections; `None` for resolve.
+    /// Synchronous decode and fold sections; `None` for resolve, plan and
+    /// keyIndex, whose synchronous work is not timed.
     pub(crate) compute_ns: Option<u64>,
     /// GETs issued inside the phase's scope.
     pub(crate) gets: u64,
@@ -257,6 +258,9 @@ struct StageState {
     open: Option<(QueryStage, u64)>,
     totals: [u64; 7],
     sealed_at: Option<u64>,
+    /// The phase figures computed at the seal's reading, returned by every
+    /// later seal or snapshot.
+    sealed_phases: Option<[PhaseTimes; QueryPhase::ALL.len()]>,
     resolve_parts: ResolveTimings,
 }
 
@@ -272,13 +276,15 @@ struct PhaseIntervals {
     union_open_at: u64,
     busy_ns: u64,
     union_ns: u64,
+    wait_ns: u64,
+    compute_ns: u64,
 }
 
+/// Lock order: the stage lock, then phase locks in [`QueryPhase::index`]
+/// order. No path takes a phase lock and then the stage lock.
 #[derive(Debug, Default)]
 struct PhaseTimer {
     intervals: Mutex<PhaseIntervals>,
-    wait_ns: AtomicU64,
-    compute_ns: AtomicU64,
     gets: AtomicU64,
     get_wire_bytes: AtomicU64,
 }
@@ -333,6 +339,7 @@ impl QueryTimings {
                 open: None,
                 totals: [0; 7],
                 sealed_at: None,
+                sealed_phases: None,
                 resolve_parts: ResolveTimings::default(),
             }),
             route: AtomicU8::new(QueryRoute::Local.rank()),
@@ -379,28 +386,38 @@ impl QueryTimings {
     /// no further reading.
     pub fn seal(&self) -> TimingsSnapshot {
         let mut state = self.lock();
-        let end = match state.sealed_at {
-            Some(end) => end,
-            None => {
-                let now = self.read_clock();
-                close_open(&mut state, now);
-                state.sealed_at = Some(now);
-                now
-            }
-        };
-        self.figures(&state, end)
+        if let Some((end, phases)) = sealed(&state) {
+            return self.figures(&state, end, phases);
+        }
+        let intervals = self.lock_phases();
+        let now = self.read_clock();
+        close_open(&mut state, now);
+        state.sealed_at = Some(now);
+        let phases = self.phase_figures(&state, &intervals, now);
+        drop(intervals);
+        state.sealed_phases = Some(phases);
+        self.figures(&state, now, phases)
     }
 
     /// The figures so far, without sealing: one clock reading unless already
-    /// sealed. The open stage's elapsed time is reported apart from the
-    /// closed totals.
+    /// sealed, when it returns the sealed figures. The open stage's elapsed
+    /// time is reported apart from the closed totals.
     pub fn snapshot(&self) -> TimingsSnapshot {
         let state = self.lock();
-        let end = match state.sealed_at {
-            Some(end) => end,
-            None => self.read_clock(),
-        };
-        self.figures(&state, end)
+        if let Some((end, phases)) = sealed(&state) {
+            return self.figures(&state, end, phases);
+        }
+        let intervals = self.lock_phases();
+        let now = self.read_clock();
+        let phases = self.phase_figures(&state, &intervals, now);
+        drop(intervals);
+        self.figures(&state, now, phases)
+    }
+
+    /// Every phase's lock, in index order, so a reading taken while they are
+    /// held sees no interval open or close between it and the figures.
+    fn lock_phases(&self) -> [MutexGuard<'_, PhaseIntervals>; QueryPhase::ALL.len()] {
+        std::array::from_fn(|index| self.phases[index].lock())
     }
 
     /// Records the route one matcher set's fetch took. The request keeps the
@@ -492,16 +509,14 @@ impl QueryTimings {
 
     /// Adds `ns` to `phase`'s wait time.
     pub(crate) fn add_phase_wait(&self, phase: QueryPhase, ns: u64) {
-        self.phases[phase.index()]
-            .wait_ns
-            .fetch_add(ns, Ordering::Relaxed);
+        let mut intervals = self.phases[phase.index()].lock();
+        intervals.wait_ns = intervals.wait_ns.saturating_add(ns);
     }
 
     /// Adds `ns` to `phase`'s compute time.
     pub(crate) fn add_phase_compute(&self, phase: QueryPhase, ns: u64) {
-        self.phases[phase.index()]
-            .compute_ns
-            .fetch_add(ns, Ordering::Relaxed);
+        let mut intervals = self.phases[phase.index()].lock();
+        intervals.compute_ns = intervals.compute_ns.saturating_add(ns);
     }
 
     /// Counts one GET issued in `phase`, where the accounting counts it.
@@ -519,7 +534,14 @@ impl QueryTimings {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn phase_figures(&self, state: &StageState, end: u64) -> [PhaseTimes; QueryPhase::ALL.len()] {
+    /// Each phase's figures at `end`, read from `held`, the phase locks
+    /// [`Self::lock_phases`] took before `end` was read.
+    fn phase_figures(
+        &self,
+        state: &StageState,
+        held: &[MutexGuard<'_, PhaseIntervals>; QueryPhase::ALL.len()],
+        end: u64,
+    ) -> [PhaseTimes; QueryPhase::ALL.len()] {
         let mut out = [PhaseTimes::default(); QueryPhase::ALL.len()];
         for phase in QueryPhase::ALL {
             let timer = &self.phases[phase.index()];
@@ -538,7 +560,7 @@ impl QueryTimings {
                 times.union_ns = total;
                 continue;
             }
-            let intervals = timer.lock();
+            let intervals = &held[phase.index()];
             let mut busy = intervals.busy_ns;
             let mut union = intervals.union_ns;
             if intervals.active > 0 {
@@ -549,8 +571,8 @@ impl QueryTimings {
             }
             times.busy_ns = busy;
             times.union_ns = union;
-            times.wait_ns = Some(timer.wait_ns.load(Ordering::Relaxed));
-            times.compute_ns = Some(timer.compute_ns.load(Ordering::Relaxed));
+            times.wait_ns = Some(intervals.wait_ns);
+            times.compute_ns = times_compute(phase).then_some(intervals.compute_ns);
         }
         out
     }
@@ -564,7 +586,12 @@ impl QueryTimings {
         now
     }
 
-    fn figures(&self, state: &StageState, end: u64) -> TimingsSnapshot {
+    fn figures(
+        &self,
+        state: &StageState,
+        end: u64,
+        phases: [PhaseTimes; QueryPhase::ALL.len()],
+    ) -> TimingsSnapshot {
         let wall_ns = end.saturating_sub(self.wall_start);
         let (open_stage, open_stage_elapsed_ns) = match state.open {
             Some((stage, opened_at)) => (Some(stage), end.saturating_sub(opened_at)),
@@ -577,7 +604,7 @@ impl QueryTimings {
             open_stage,
             open_stage_elapsed_ns,
             resolve_parts: state.resolve_parts,
-            phases: self.phase_figures(state, end),
+            phases,
             ..self.counts_only()
         };
         snapshot.other_ns = wall_ns
@@ -617,10 +644,25 @@ impl QueryTimings {
     }
 }
 
+/// The seal's reading and phase figures, once sealed.
+fn sealed(state: &StageState) -> Option<(u64, [PhaseTimes; QueryPhase::ALL.len()])> {
+    state.sealed_at.zip(state.sealed_phases)
+}
+
 fn close_open(state: &mut StageState, now: u64) {
     if let Some((stage, opened_at)) = state.open.take() {
         let slot = &mut state.totals[stage.index()];
         *slot = slot.saturating_add(now.saturating_sub(opened_at));
+    }
+}
+
+/// Whether `phase` times its synchronous work as compute. Resolve's runs in
+/// the catalog, and plan's footer decode and keyIndex's leaf decode are not
+/// timed, so their compute is `None` rather than a 0 nothing measured.
+fn times_compute(phase: QueryPhase) -> bool {
+    match phase {
+        QueryPhase::Probe | QueryPhase::Scan | QueryPhase::Fetch => true,
+        QueryPhase::Resolve | QueryPhase::Plan | QueryPhase::KeyIndex => false,
     }
 }
 
@@ -867,9 +909,107 @@ mod tests {
         assert_eq!(plan.busy_ns, 20_000 + 19_000 + 1_000);
         assert_eq!(plan.union_ns, 29_000 + 1_000);
         assert_eq!(plan.wait_ns, Some(4_000));
-        assert_eq!(plan.compute_ns, Some(0));
+        assert_eq!(plan.compute_ns, None);
         assert_eq!(sealed.phase(QueryPhase::Scan).compute_ns, Some(6_000));
         assert_eq!(sealed.timer_reads, clock.reads());
+    }
+
+    /// Issue #4818: the seal freezes the phase figures. An interval and a
+    /// compute section still open at the seal count up to its reading, and
+    /// closing them, or adding wait, after it changes no figure that a later
+    /// seal or snapshot returns.
+    #[test]
+    fn a_sealed_block_keeps_its_phase_figures() {
+        let (clock, t) = timings();
+        // start at 0.
+        let interval = t.phase_interval(QueryPhase::Plan); // 1_000
+        let compute = t.phase_compute(QueryPhase::Probe); // 2_000
+        let s1 = t.seal(); // 3_000
+        clock.advance(10_000);
+        drop(interval); // 14_000
+        drop(compute); // 15_000
+        t.add_phase_wait(QueryPhase::Plan, 4_000);
+        let s2 = t.seal();
+        let s3 = t.snapshot();
+
+        assert_eq!(s1.wall_ns, 3_000);
+        let plan = s1.phase(QueryPhase::Plan);
+        assert_eq!(plan.busy_ns, 2_000);
+        assert_eq!(plan.union_ns, 2_000);
+        assert!(plan.union_ns <= s1.wall_ns);
+        assert_eq!(plan.wait_ns, Some(0));
+        assert_eq!(plan.compute_ns, None);
+        assert_eq!(s1.phase(QueryPhase::Probe).compute_ns, Some(0));
+        for phase in QueryPhase::ALL {
+            assert_eq!(s2.phase(phase), s1.phase(phase), "seal: {}", phase.name());
+            assert_eq!(
+                s3.phase(phase),
+                s1.phase(phase),
+                "snapshot: {}",
+                phase.name()
+            );
+        }
+    }
+
+    /// A clock that, on its first reading after [`Self::armed`] is set,
+    /// records whether every phase lock of its timings is held.
+    #[derive(Default)]
+    struct LockProbeClock {
+        now: AtomicU64,
+        timings: std::sync::OnceLock<std::sync::Weak<QueryTimings>>,
+        armed: std::sync::atomic::AtomicBool,
+        recorded: Mutex<Vec<bool>>,
+    }
+
+    impl MonotonicClock for LockProbeClock {
+        fn now_nanos(&self) -> u64 {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let timings = self
+                    .timings
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("timings set before arming");
+                let all_held = timings.phases.iter().all(|phase| {
+                    matches!(
+                        phase.intervals.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    )
+                });
+                self.recorded.lock().expect("recorded").push(all_held);
+            }
+            self.now
+                .fetch_add(TestClock::READ_STEP_NS, Ordering::SeqCst)
+        }
+    }
+
+    fn lock_probe_timings() -> (Arc<LockProbeClock>, Arc<QueryTimings>) {
+        let clock = Arc::new(LockProbeClock::default());
+        let timings = QueryTimings::start(
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            Arc::new(MemoryBudget::unlimited()),
+        );
+        clock
+            .timings
+            .set(Arc::downgrade(&timings))
+            .expect("set once");
+        (clock, timings)
+    }
+
+    /// Issue #4818: an unsealed snapshot and the seal take their clock
+    /// reading while holding every phase's lock, so no interval opens or
+    /// closes between the reading and the phase figures computed at it.
+    #[test]
+    fn snapshot_reads_its_clock_under_every_phase_lock() {
+        let (clock, t) = lock_probe_timings();
+        let _open = t.phase_interval(QueryPhase::Plan);
+        clock.armed.store(true, Ordering::SeqCst);
+        let _ = t.snapshot();
+        assert_eq!(*clock.recorded.lock().expect("recorded"), vec![true]);
+
+        let (clock, t) = lock_probe_timings();
+        clock.armed.store(true, Ordering::SeqCst);
+        let _ = t.seal();
+        assert_eq!(*clock.recorded.lock().expect("recorded"), vec![true]);
     }
 
     #[test]

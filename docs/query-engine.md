@@ -4823,14 +4823,31 @@ figures per phase:
 - `busyMs`: the summed duration of the phase's intervals. Under
   concurrency it can exceed the wall time they span.
 - `unionMs`: the wall time covered by at least one of the phase's
-  intervals, so overlapping intervals count once; at most `busyMs`.
+  intervals, so overlapping intervals count once; at most `busyMs`. A
+  snapshot or the seal takes its clock reading while it holds every phase's
+  lock, so a phase figure counts only time up to that reading: `unionMs` is
+  at most `busyMs` and at most `wallMs`, and work that ends after the seal
+  changes no figure of the sealed block.
 - `waitMs`: for each GET issued in the phase, the wait for the GET
   limiter's permit; for each catalog decode job sent through the read gate,
   the gate call's time outside the job itself (the permit wait, the handoff
   to the blocking pool and the return, or only the call overhead for a job
   the gate runs inline). Without a read gate no gate wait is counted.
-- `computeMs`: sections that run without awaiting. It is the busy time of
-  those sections, not operating-system CPU time.
+- `computeMs`: the sections the fetch times as compute: the catalog decodes
+  (probe), and the page decodes with the per-batch fold (scan). It is the
+  busy time of those sections, not operating-system CPU time, and it is
+  `null` where a phase's synchronous work is not timed.
+
+The rest of a phase's `busyMs` is neither wait nor compute: the GETs
+themselves, from the permit to the last byte; read cache lookups and waits
+behind another fetch of the same range; work outside the timed sections; and
+the time a segment's fetch waits to be polled while its task runs other
+segments. The engine runs a matcher set's segment fetches with
+`buffer_unordered` on one task (`fetch_all_samples_and_histograms` in
+`crates/ravel-query/src/engine.rs`), so while one segment's fetch runs,
+another segment's open interval keeps counting busy time. A probe split with
+a large remainder and small wait and compute points at the store and at
+scheduling, not at the decode.
 
 Per phase:
 
@@ -4839,7 +4856,9 @@ Per phase:
   and decodes run inside ravel-catalog, whose split is the four resolve
   fields above.
 - **plan**: one interval per segment, around its open (the footer read and
-  any footer chase). `waitMs` is its GETs' limiter wait; `computeMs` is 0.
+  any footer chase). `waitMs` is its GETs' limiter wait; `computeMs` is
+  `null`: the footer decode and identity check run without awaiting but are
+  not timed, so they count in `busyMs` only.
 - **probe**: one interval per segment, around its catalog fetch and
   decode. `waitMs` is its GETs' limiter wait plus the gate wait of its
   catalog decode jobs (the catalog decode and the sparse probe's dictionary
@@ -4850,7 +4869,8 @@ Per phase:
   and the per-batch fold the fetch hands them to.
 - **keyIndex**: one interval around each key-index route call of the
   metrics fetch, which issues the leaf reads. `waitMs` is the leaf GETs' limiter
-  wait; `computeMs` is 0.
+  wait; `computeMs` is `null`: the route's leaf decode runs without awaiting
+  but is not timed, so it counts in `busyMs` only.
 - **fetch**: TopK late materialization's row fetch, which PromQL never
   runs, so all four figures are 0.
 
@@ -4858,7 +4878,8 @@ Per phase:
 opens and closes inside the fetch stage, so each of their `unionMs` is at
 most `fetchMs`. The phases sit inside `fetchMs` without tiling it: the
 fetch stage also holds the dictionary probe's arming, the distributed slice
-fetches, federation, the budget checks, and each matcher set's
+fetches, federation, the budget check after each segment completes (the
+check inside each batch's fold is scan compute), and each matcher set's
 native-histogram fold and their union, which are in no phase, and a
 phase's `busyMs` can exceed `fetchMs` under concurrency. The phases do not
 sum to `fetchMs`.
@@ -4869,7 +4890,8 @@ log lane (`LogSegmentFetcher`, its GETs and its read gate jobs), the span
 fetcher, the series listing paths' segment opens
 (`fetch_series_phase_accounted`, `list_series_phase_accounted`), and every
 pooled fetch entry point (`PhaseAccounting::pooled_over`, which `ravel-sql`
-reaches) carry no timings and read no clock. Slices fetched by workers are
+reaches) are not timed: no phase scope or interval is set on them, so they
+add nothing to phases. Slices fetched by workers are
 not in these figures.
 
 **`timerReads`** counts this request's clock readings: one at the start,
