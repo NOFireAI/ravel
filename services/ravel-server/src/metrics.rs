@@ -7155,8 +7155,8 @@ fn render_maintain_safety_family(
         "ravel_maintain_erasure_requests_without_refold_route_total",
         "Selective-erasure requests counted on ravel_maintain_erasure_requests_blocked_by_head \
          or ravel_maintain_erasure_requests_waiting_for_newer_head by a pass in a process with \
-         no scheduled fold (--disable-fold, or a mode that runs none), by signal, plus one per \
-         request per pass, deferred or not, since process start. Such a request waits for an \
+         no scheduled fold (--disable-fold), by signal, plus one per request per pass, deferred \
+         or not, since process start. Such a request waits for an \
          operator fold (ravel-cli catalog fold, with --refold-from-hour and --refold-to-hour \
          for a HEAD-blocked hour). Moves only in a process with no scheduled fold. Per \
          process: sum across maintain replicas for the fleet. A tenant the --maintain-tenant \
