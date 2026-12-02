@@ -2452,9 +2452,11 @@ impl QueryEngine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             held.extend(scalar_fold.take_reservations());
             let mut series = scalar_fold.into_series(max_samples, &mut held)?;
-            // The pushed matcher set's series and samples never entered the
-            // fold, which the local route charges them to, so they are added to
-            // its totals here before the caps are checked again (issue #4804).
+            // No other selector reads a series of the pushed matcher set
+            // (`count_over_time_pushdown_target`), so its series and samples
+            // never entered the fold, which the local route charges them to;
+            // they are added to its totals here before the caps are checked
+            // again.
             if let Some(pushed) = &collected_pushdown {
                 if series.len().saturating_add(pushed.partials.len()) > max_series {
                     return Err(QueryError::TooManySeries {
@@ -4090,8 +4092,8 @@ struct PushdownTarget {
 
 /// Decide whether ADR-0103 `count_over_time` pushdown applies to this query,
 /// and for which matcher set. Returns the single eligible matcher set's
-/// reduction window, or `None` when no matcher set qualifies. All four of the
-/// amendment's conditions are checked here:
+/// reduction window, or `None` when no matcher set qualifies. The amendment's
+/// four conditions and the disjointness rule are checked here:
 ///
 /// - `EvalWindow::Instant`: a range window evaluates at N steps, each needing
 ///   its own sub-window; one whole-fetch partial per series cannot serve more
@@ -4106,6 +4108,14 @@ struct PushdownTarget {
 ///   a second consumer -- a raw `a` in `count_over_time(a[5m]) + a`, or a
 ///   different window in `count_over_time(a[5m]) + count_over_time(a[10m])` --
 ///   forces the shared fetch to stay raw.
+/// - Disjointness: every other plan carries an equality `__name__` matcher
+///   naming a different metric from the one the candidate names by an
+///   equality `__name__` matcher (the first such matcher of each). A series
+///   has one metric name, so no other selector can read a series of the
+///   pushed matcher set, which the pushed totals would otherwise charge a
+///   second time. A plan with no such matcher on either side, such as
+///   `count({id="s1"})` or `count({__name__=~"b"})`, disqualifies the query.
+///   A query whose only plan is the candidate stays eligible.
 /// - `snapshot_eligible`: the resolved-segment/generation gate
 ///   ([`crate::distrib::is_pushdown_eligible`]), computed ONCE per query by the
 ///   caller over the whole snapshot and passed in, never re-evaluated per plan.
@@ -4143,6 +4153,25 @@ fn count_over_time_pushdown_target(
         .filter(|p| p.matchers == candidate.matchers)
         .count();
     if consumers != 1 {
+        return Ok(None);
+    }
+    // Disjointness: a series has one metric name, so a plan naming another
+    // metric by equality cannot read a series of the candidate's set.
+    fn equality_name(plan: &SelectorPlan) -> Option<&str> {
+        plan.matchers
+            .iter()
+            .find(|m| m.name == METRIC_NAME_LABEL && m.op == MatchOp::Eq)
+            .map(|m| m.value.as_str())
+    }
+    let candidate_name = equality_name(candidate);
+    let disjoint = plans
+        .iter()
+        .filter(|p| p.matchers != candidate.matchers)
+        .all(|p| match (candidate_name, equality_name(p)) {
+            (Some(ours), Some(theirs)) => ours != theirs,
+            _ => false,
+        });
+    if !disjoint {
         return Ok(None);
     }
     let window = selector_fetch_window(candidate, eval_window)?;
@@ -10152,6 +10181,29 @@ mod prefetch_tests {
         ));
         let eng_b = engine(Arc::clone(&store));
 
+        // The fixture trips the cost gate: the control query takes the
+        // pushdown on engine A, so the subquery shape is the only reason the
+        // subquery query does not.
+        for (query, pushed) in [("count_over_time(m[5m])", true), (QUERY, false)] {
+            let plans = plan_selectors(query, BASE_MS, BASE_MS).expect("plans");
+            let (source, _stats) = eng_a
+                .prefetch(
+                    tenant_hash,
+                    &plans,
+                    &EvalWindow::Instant { t_ns: BASE_NS },
+                    &[],
+                    BASE_NS,
+                    far_deadline(),
+                )
+                .await
+                .expect("prefetch succeeds");
+            assert_eq!(
+                source.precomputed_count.is_some(),
+                pushed,
+                "{query}: expected the pushdown taken: {pushed}"
+            );
+        }
+
         let vector = |value: Value| -> Vec<(LabelSet, i64, u64)> {
             let Value::Vector(v) = value else {
                 panic!("expected an instant vector, got {value:?}");
@@ -10185,7 +10237,11 @@ mod prefetch_tests {
         handle.abort();
         let got_a = vector(value_a);
         let got_b = vector(value_b);
-        assert!(!got_b.is_empty(), "the local engine answers a point");
+        // A 5m window that ends on a sample holds five of the one-minute
+        // samples, so the maximum count over the subquery steps is 5.
+        let expected = vec![(LabelSet::default(), BASE_NS, 5.0_f64.to_bits())];
+        assert_eq!(got_a, expected, "the distributed engine's answer");
+        assert_eq!(got_b, expected, "the local engine's answer");
         assert_eq!(got_a, got_b, "distributed and local answers agree");
     }
 
@@ -11092,6 +11148,46 @@ mod prefetch_tests {
                 .is_none(),
             "sum_over_time is not a candidate"
         );
+    }
+
+    /// Issue #4804: the pushdown is taken only when every other plan names a
+    /// metric different from the candidate's by an equality `__name__`
+    /// matcher, so that no other selector can read a series of the pushed
+    /// matcher set.
+    #[test]
+    fn pushdown_target_requires_every_other_selector_to_name_another_metric() {
+        let instant = EvalWindow::Instant { t_ns: BASE_NS };
+        let cases = [
+            ("count_over_time(a[5m]) + on() group_left() count(b)", true),
+            ("count_over_time(a[5m])", true),
+            ("count_over_time({id=\"s1\"}[5m])", true),
+            (
+                "count_over_time(a[5m]) + on() group_left() count(a{id=\"s1\"})",
+                false,
+            ),
+            (
+                "count_over_time(a[5m]) + on() group_left() count({id=\"s1\"})",
+                false,
+            ),
+            (
+                "count_over_time(a[5m]) + on() group_left() count({__name__=~\"b\"})",
+                false,
+            ),
+            (
+                "count_over_time({id=\"s1\"}[5m]) + on() group_left() count(b)",
+                false,
+            ),
+        ];
+        for (query, eligible) in cases {
+            let plans = plan_selectors(query, 0, 0).expect("plan");
+            let target =
+                count_over_time_pushdown_target(&plans, &instant, true).expect("no overflow");
+            assert_eq!(
+                target.is_some(),
+                eligible,
+                "{query}: expected a pushdown target: {eligible}"
+            );
+        }
     }
 
     /// ADR-0044: `estimate_cost`'s output must be a genuine upper envelope,
