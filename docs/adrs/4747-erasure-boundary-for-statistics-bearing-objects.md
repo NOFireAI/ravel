@@ -2197,3 +2197,26 @@ the reason "HEAD names it": the `.dreq` then stays at least until a deleting
 sweep has written the chain's unnamed-since marker and that marker is older
 than the pinned-query window
 (`a_kept_dreq_is_swept_after_the_refold_it_queued`).
+
+**The held count (decision (c), Consequences, Task decomposition, Test
+plan).** Task W1 did not add it (the implementation correction above);
+#4823 did. `CatalogSweepOutcome::held_by_legal_hold` counts, of `kept`, the
+objects HEAD does not name, older than the protection horizon, that the
+tick's legal holds protect or that the delete batch's hold re-read finds
+held. The catalog sweep now answers a refused admit in two arms:
+`Admit::Held` keeps the object and counts it, and `Admit::ReadFailed` keeps
+it and does not, since a failed re-read is not a hold. Neither absent-HEAD
+return counts any. The gauge `ravel_maintain_catalog_objects_held_by_legal_hold`
+renders it by `mode` and `signal`, summed over the pairs a process swept in
+its last completed cycle, with no alert. Decision (c) asks for the count
+"per tenant and signal". No maintenance series carries a tenant label
+(`docs/guides/observability.md`, "Maintenance safety"), so the per-tenant
+figure is the `held_by_legal_hold` field of the sweep's INFO line
+(`unreferenced catalog object sweep pass complete`) and the series sums it
+by signal. The gauge applies the sweep's age gate, where the `erase status`
+notice applies none, so it can read below the notice's figure for the same
+tenant and signal. Unit tests: `catalog_sweep_counts_what_a_legal_hold_keeps`
+(`crates/ravel-maintain/src/sweep.rs`),
+`catalog_hold_gauge_sums_tenants_per_cycle` (`maintain.rs`) and
+`catalog_objects_held_by_legal_hold_renders_per_signal`
+(`services/ravel-server/src/metrics.rs`).
