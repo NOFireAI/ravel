@@ -1,50 +1,51 @@
 {
-  "description": "Run A of #4802: the span pass on the kept history bucket, every list with the collector. Window times come from the source run's readback-l1.json per-call windows, selectors from history-probes.json.",
+  "description": "Run A of #4802: the span pass on the kept history bucket, every list with the collector. Window times come from the source run's readback-l1.json per-call windows, selectors from history-probes.json. Run A runs on one image, so the A/A pair's server b is on --ravel-image whatever RAVEL_IMAGE_B says.",
   "bucket": "mbr-3941d-7a92b7-ravel",
   "probes": "history-probes.json",
   "lists": [
     {
       "label": "probe-deadline",
-      "description": "The first recorded one-day window of samples.0 under a 2 s server deadline.",
+      "description": "Decision 2, Run A step 1, first probe: the first recorded one-day window of samples.0 under a 2 s server deadline.",
       "shape": "single",
       "server_deadline_s": 2,
       "collector": true,
       "statements": [
-        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "deadline"}
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "deadline", "expected_count": 1}
       ]
     },
     {
       "label": "probe-disconnect",
-      "description": "The same window with the client giving up after 2 s while the server deadline is 120 s.",
+      "description": "Run A step 1, second probe: the same window with the client giving up after 2 s while the server deadline is 120 s.",
       "shape": "single",
       "server_deadline_s": 120,
       "collector": true,
       "statements": [
-        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "disconnect", "client_timeout_s": 2}
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "disconnect", "client_timeout_s": 2, "expected_count": 1}
       ]
     },
     {
       "label": "aa-pair",
-      "description": "An A/A pair: the first 10 windows of samples.0, alternating which server answers first; only server a exports spans.",
+      "description": "Run A step 2: an A/A pair over the first 10 windows of samples.0, alternating which server answers first; only server a exports spans and logs at debug.",
       "shape": "pair",
+      "image_b": "same",
       "collector": true,
       "statements": [
-        {"expand": "readback-windows", "keys": ["samples.0"], "first": 10, "targets": ["a", "b"], "alternate": true, "id_prefix": "aa"}
+        {"expand": "readback-windows", "keys": ["samples.0"], "first": 10, "targets": ["a", "b"], "alternate": true, "id_prefix": "aa", "expected_count": 20}
       ]
     },
     {
       "label": "windows-fresh",
-      "description": "Every recorded window of every probe on freshly recreated processes, checked against the source read-back's counts.",
+      "description": "Run A step 3: the 90 windows on freshly recreated processes, checked against the source read-back's counts.",
       "shape": "single",
       "collector": true,
       "probe_check": true,
       "statements": [
-        {"expand": "readback-windows"}
+        {"expand": "readback-windows", "expected_count": 90}
       ]
     },
     {
       "label": "prime",
-      "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on the same processes.",
+      "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on the same processes, priming them.",
       "shape": "single",
       "collector": true,
       "recreate": false,
@@ -54,12 +55,12 @@
     },
     {
       "label": "windows-primed",
-      "description": "Every recorded window again, on the processes the two lists before it warmed.",
+      "description": "Run A step 3: the 90 windows again on the primed processes; two /metrics scrapes around the first give gate wait and run as a process delta.",
       "shape": "single",
       "collector": true,
       "recreate": false,
       "statements": [
-        {"expand": "readback-windows"}
+        {"expand": "readback-windows", "scrape_metrics": "first", "expected_count": 90}
       ]
     }
   ]

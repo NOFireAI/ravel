@@ -6233,7 +6233,9 @@ RK_TH="t/2f7a"
 # sends run.sh signal STUB_RK_SIGNAL (default TERM) from that call. compose
 # logs prints the exact qualification refusal line with STUB_RK_NOT_READY
 # set, and with STUB_RK_NOT_READY=warning an identity warning naming
-# sys/qualification beside another start-up failure instead.
+# sys/qualification beside another start-up failure instead. A listing with
+# --prefix lists only the keys under it. With STUB_RK_CLOCK_AFTER_UP set,
+# compose up makes the date stub's `date -u +%s` print it from then on.
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6281,6 +6283,7 @@ case "$1" in
         printf 'docker-compose-up %s\n' "$*" >>"${STUB_LOG}"
         printf 'docker-compose-up-env extra=[%s] extra_b=[%s]\n' "${RAVEL_SERVER_EXTRA_FLAGS-unset}" "${RAVEL_SERVER_B_EXTRA_FLAGS-unset}" >>"${STUB_LOG}"
         [ "${STUB_RK_SIGNAL_AT:-}" != up ] || kill -"${STUB_RK_SIGNAL:-TERM}" "$PPID"
+        [ -z "${STUB_RK_CLOCK_AFTER_UP:-}" ] || echo "${STUB_RK_CLOCK_AFTER_UP}" >"${STUB_STATE}.clock"
         for a in "$@"; do
           case "$a" in -*) ;; *) services | grep -qxF -- "$a" || echo "$a" >>"${STUB_STATE}.services" ;; esac
         done
@@ -6314,9 +6317,15 @@ case "$1" in
             [ "${STUB_RK_SIGNAL_AT:-}" != "list-${phase}" ] || kill -"${STUB_RK_SIGNAL:-TERM}" "$PPID"
             [ "${STUB_RK_LIST_FAIL:-}" != "$phase" ] || { echo "An error occurred (AccessDenied) when calling the ListObjectsV2 operation" >&2; exit 254; }
             [ "${STUB_RK_LIST_GARBLED:-}" != "$phase" ] || { echo '{"Contents": ['; exit 0; }
-            python3 -I - "$phase" <<'PY'
+            prefix=""
+            prev=""
+            for a in "$@"; do
+              [ "$prev" != --prefix ] || prefix="$a"
+              prev="$a"
+            done
+            python3 -I - "$phase" "$prefix" <<'PY'
 import json, os, sys
-phase = sys.argv[1]
+phase, prefix = sys.argv[1], sys.argv[2]
 n = int(os.environ.get("STUB_RK_WORKER_KEYS", "0"))
 if phase == "after":
     n = int(os.environ.get("STUB_RK_WORKER_KEYS_AFTER", n))
@@ -6332,6 +6341,7 @@ if phase == "after":
     for o in doc["Contents"]:
         if o["Key"] == etag:
             o["ETag"] = '"changed"'
+doc["Contents"] = [o for o in doc["Contents"] if o["Key"].startswith(prefix)]
 if os.environ.get("STUB_RK_LIST_TOKEN") == phase:
     doc["NextToken"] = "eyJDb250aW51YXRpb25Ub2tlbiI6IG51bGx9"
 if not doc["Contents"]:
@@ -6359,17 +6369,21 @@ STUB
 # /metrics answer 200 (buildinfo 503 with STUB_RK_NOT_READY set); an instant query answers one series of value
 # STUB_RK_COUNT (default 5), the others an empty success. A query appends a
 # line to $MB_COLLECTOR_OUT_DIR/spans.jsonl when that directory exists. The
-# -H @FILE header file's mode and content are logged as curl-auth.
+# -H @FILE header file's mode and content are logged as curl-auth. A query
+# whose data holds STUB_RK_TIMEOUT_MATCH, sent with --max-time below 600,
+# times out as curl does (exit 28, logged as curl-timeout MAX-TIME).
 cat >"${RK_BIN}/curl" <<'STUB'
 #!/usr/bin/env bash
 out=""
 url=""
 hdr=""
+maxt=""
 data=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    -w | --max-time | -X) shift 2 ;;
+    --max-time) maxt="$2"; shift 2 ;;
+    -w | -X) shift 2 ;;
     -H)
       case "$2" in @*) hdr="${2#@}" ;; esac
       shift 2
@@ -6392,6 +6406,11 @@ if [ -n "$hdr" ]; then
   else
     printf 'curl-auth %s other\n' "$mode" >>"${STUB_LOG}"
   fi
+fi
+if [ -n "${STUB_RK_TIMEOUT_MATCH:-}" ] && [[ "${data[*]}" == *"${STUB_RK_TIMEOUT_MATCH}"* ]] && [ "${maxt:-0}" -lt 600 ]; then
+  printf 'curl-timeout %s\n' "$maxt" >>"${STUB_LOG}"
+  printf '000'
+  exit 28
 fi
 case "$url" in
   */api/v1/query) body="{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1,\"${STUB_RK_COUNT:-5}\"]}]}}" ;;
@@ -6936,11 +6955,16 @@ rk_list_file recreate_deadline "[{\"label\": \"one\", \"shape\": \"single\", \"s
   {\"label\": \"two\", \"shape\": \"single\", \"server_deadline_s\": 7, \"recreate\": false, \"statements\": [${RK_Q}]}]"
 rk_list_file recreate_collector "[{\"label\": \"one\", \"shape\": \"single\", \"collector\": true, \"statements\": [${RK_Q}]},
   {\"label\": \"two\", \"shape\": \"single\", \"recreate\": false, \"statements\": [${RK_Q}]}]"
-for rk_what in first shape deadline collector; do
+rk_list_file recreate_image_b "[{\"label\": \"one\", \"shape\": \"pair\", \"statements\": [${RK_Q}]},
+  {\"label\": \"two\", \"shape\": \"pair\", \"image_b\": \"same\", \"recreate\": false, \"statements\": [${RK_Q}]}]"
+printf '{"bucket": "mbt-ravel", "time_limit_s": 60, "lists": [{"label": "one", "shape": "single", "droppable": true, "statements": [%s]},
+  {"label": "two", "shape": "single", "recreate": false, "statements": [%s]}]}\n' "${RK_Q}" "${RK_Q}" \
+  >"${TMP}/rk-statements/recreate_droppable.json"
+for rk_what in first shape deadline collector image_b droppable; do
   METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case "readback_kept_recreate_${rk_what}" \
     --statements "${TMP}/rk-statements/recreate_${rk_what}.json" --collector
   rk_expect_refused "readback_kept_recreate_${rk_what}" 64
-  expect_err "readback_kept_recreate_${rk_what}: stderr names the rule" "recreate false keeps the previous list's processes, so it needs the same shape, server_deadline_s and collector as the list before it"
+  expect_err "readback_kept_recreate_${rk_what}: stderr names the rule" "recreate false keeps the previous list's processes, so it needs the same shape, server_deadline_s, collector and image_b as the list before it"
 done
 
 # FILL: a probe selector, and a query written by hand.
@@ -6975,48 +6999,219 @@ check "readback_kept_empty_bucket: readonly-before failed, no list ran" \
   'j("stamps.json")["failed_step"] == "readonly-before" and not os.path.exists(os.path.join(out, "one.results.jsonl"))'
 expect_no_log "readback_kept_empty_bucket: no query service started" "docker-compose-up"
 
+# passes: a list with passes 3 is three plan lists, x-p1 to x-p3; the later
+# two keep the first's processes and only the first is probe-checked.
+rk_list_file passes '[{"label": "x", "shape": "single", "passes": 3, "probe_check": true, "statements": [
+  {"expand": "readback-windows"}]}]'
+rk_case readback_kept_passes --statements "${TMP}/rk-statements/passes.json"
+expect_rc readback_kept_passes 0
+check "readback_kept_passes: three lists x-p1 to x-p3, six records each, probe-checked on x-p1 alone" \
+  '[(l["label"], l["group"], l["pass"], l["recreate"], l["probe_check"], len(l["statements"])) for l in j("readback-kept.plan.json")["lists"]] == [("x-p1", "x", 1, True, True, 6), ("x-p2", "x", 2, False, False, 6), ("x-p3", "x", 3, False, False, 6)] and [j("stamps.json")["readback_kept"]["lists"][l]["results"]["record_count"] for l in ("x-p1", "x-p2", "x-p3")] == [6, 6, 6]'
+check "readback_kept_passes: x-p2 and x-p3 kept x-p1's processes" \
+  'isinstance(j("stamps.json")["readback_kept"]["lists"]["x-p1"]["recreated"], dict) and all(j("stamps.json")["readback_kept"]["lists"][l]["recreated"].startswith("no:") for l in ("x-p2", "x-p3"))'
+if [ "$(grep -c '^docker-compose-up -d --no-deps --force-recreate ravel-server$' "${LOG}")" -eq 1 ]; then
+  pass "readback_kept_passes: one compose up for the three passes"
+else
+  fail "readback_kept_passes: compose up lines: $(grep '^docker-compose-up' "${LOG}")"
+fi
+rk_list_file passes_six '[{"label": "x", "shape": "single", "passes": 6, "statements": [{"expand": "readback-windows"}]}]'
+rk_case readback_kept_passes_six --statements "${TMP}/rk-statements/passes_six.json"
+rk_expect_refused readback_kept_passes_six 64
+expect_err "readback_kept_passes_six: stderr names the bound" "passes is an integer from 1 to 5"
+
+# image_b: server b on RAVEL_IMAGE_B (b, the default) or on --ravel-image
+# (same); a list recreated when it changes.
+rk_list_file image_b "[{\"label\": \"on-b\", \"shape\": \"pair\", \"image_b\": \"b\", \"statements\": [${RK_Q}]},
+  {\"label\": \"on-same\", \"shape\": \"pair\", \"image_b\": \"same\", \"statements\": [${RK_Q}]},
+  {\"label\": \"default\", \"shape\": \"pair\", \"statements\": [${RK_Q}]}]"
+RAVEL_IMAGE_B="${RK_IMAGE_B}" rk_case readback_kept_image_b --statements "${TMP}/rk-statements/image_b.json"
+expect_rc readback_kept_image_b 0
+check "readback_kept_image_b: b on RAVEL_IMAGE_B, same on --ravel-image, the default b" \
+  '[j(f"{l}.overlay.yml")["services"]["ravel-server-b"]["image"] for l in ("on-b", "on-same", "default")] == ["ghcr.io/nofireai/ravel-server:other@sha256:" + "0" * 63 + "1", j("stamps.json")["ravel_image"]["reference"], "ghcr.io/nofireai/ravel-server:other@sha256:" + "0" * 63 + "1"] and "other" not in j("stamps.json")["ravel_image"]["reference"]'
+rk_list_file image_b_single "[{\"label\": \"one\", \"shape\": \"single\", \"image_b\": \"same\", \"statements\": [${RK_Q}]}]"
+rk_case readback_kept_image_b_single --statements "${TMP}/rk-statements/image_b_single.json"
+rk_expect_refused readback_kept_image_b_single 64
+expect_err "readback_kept_image_b_single: stderr names the rule" "image_b belongs to the pair shape"
+
+# A droppable list that starts once time_limit_s since readonly-before has
+# passed is recorded not run, every id once; at the limit itself it runs.
+printf '%s\n' '{"bucket": "mbt-ravel", "time_limit_s": 60, "lists": [
+  {"label": "first", "shape": "single", "statements": [{"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+  {"label": "later", "shape": "single", "droppable": true, "statements": [
+    {"id": "q1", "kind": "promql-instant", "query": "count_over_time(m[5m])"},
+    {"id": "q2", "kind": "promql-instant", "query": "count_over_time(n[5m])"}]},
+  {"label": "last", "shape": "single", "droppable": true, "recreate": false, "statements": [
+    {"id": "q3", "kind": "promql-instant", "query": "count_over_time(o[5m])"}]}]}' >"${TMP}/rk-statements/droppable.json"
+STUB_CLOCK=1000000 STUB_RK_CLOCK_AFTER_UP=1000061 rk_case readback_kept_droppable_late --statements "${TMP}/rk-statements/droppable.json"
+expect_rc readback_kept_droppable_late 0
+check "readback_kept_droppable_late: later and last recorded not run, time limit, each id once" \
+  '[(json.loads(l)["id"], json.loads(l)["class"], json.loads(l)["reason"]) for f in ("later", "last") for l in open(os.path.join(out, f + ".results.jsonl"))] == [("q1", "not-run", "not run, time limit"), ("q2", "not-run", "not run, time limit"), ("q3", "not-run", "not run, time limit")] and {l: j("stamps.json")["readback_kept"]["lists"][l]["results"]["classes"] for l in ("first", "later", "last")} == {"first": {"ok": 1}, "later": {"not-run": 2}, "last": {"not-run": 1}}'
+if [ "$(grep -c '^docker-compose-up ' "${LOG}")" -eq 1 ] && [ "$(grep -c '/api/v1/query ' "${LOG}")" -eq 1 ]; then
+  pass "readback_kept_droppable_late: one compose up and one query, both for first"
+else
+  fail "readback_kept_droppable_late: up and query lines: $(grep -E '^docker-compose-up |/api/v1/query ' "${LOG}")"
+fi
+STUB_CLOCK=1000000 STUB_RK_CLOCK_AFTER_UP=1000060 rk_case readback_kept_droppable_in_time --statements "${TMP}/rk-statements/droppable.json"
+expect_rc readback_kept_droppable_in_time 0
+check "readback_kept_droppable_in_time: at the limit itself every list runs" \
+  '{l: j("stamps.json")["readback_kept"]["lists"][l]["results"]["classes"] for l in ("first", "later", "last")} == {"first": {"ok": 1}, "later": {"ok": 2}, "last": {"ok": 1}}'
+printf '{"bucket": "mbt-ravel", "lists": [{"label": "one", "shape": "single", "droppable": true, "statements": [%s]}]}\n' "${RK_Q}" \
+  >"${TMP}/rk-statements/droppable_no_limit.json"
+rk_case readback_kept_droppable_no_limit --statements "${TMP}/rk-statements/droppable_no_limit.json"
+rk_expect_refused readback_kept_droppable_no_limit 64
+
+# retry_timeout_s: a statement that timed out in any pass of a list gets one
+# record in LABEL-600s, at a 600 s server deadline and client timeout; one
+# that answered gets none.
+printf '%s\n' '{"bucket": "mbt-ravel", "retry_timeout_s": 600, "lists": [
+  {"label": "l", "shape": "single", "passes": 2, "statements": [
+    {"id": "slow", "kind": "promql-instant", "query": "count_over_time(slow[5m])"},
+    {"id": "fast", "kind": "promql-instant", "query": "count_over_time(fast[5m])"}]}]}' >"${TMP}/rk-statements/retry.json"
+STUB_RK_TIMEOUT_MATCH=slow rk_case readback_kept_retry --statements "${TMP}/rk-statements/retry.json"
+expect_rc readback_kept_retry 0
+check "readback_kept_retry: slow timed out in both passes, fast answered" \
+  '[(json.loads(l)["id"], json.loads(l)["class"]) for p in ("l-p1", "l-p2") for l in open(os.path.join(out, p + ".results.jsonl"))] == [("slow", "timeout"), ("fast", "ok"), ("slow", "timeout"), ("fast", "ok")]'
+check "readback_kept_retry: l-600s holds exactly one record, slow's, answered" \
+  '[(json.loads(l)["id"], json.loads(l)["class"]) for l in open(os.path.join(out, "l-600s.results.jsonl"))] == [("slow", "ok")] and j("stamps.json")["readback_kept"]["lists"]["l-600s"]["retry"] == {"of": ["l-p1", "l-p2"], "timed_out": ["slow"], "selected": ["slow"], "covered": {}}'
+check "readback_kept_retry: l-600s at a 600 s server deadline and client timeout" \
+  '(lambda c: c[c.index("--gc-max-query-duration") + 1] == "600s")(j("l-600s.overlay.yml")["services"]["ravel-server"]["command"]) and [s["client_timeout_s"] for s in j("readback-kept.plan.json")["lists"][2]["statements"]] == [600]'
+if [ "$(grep -c '^curl-timeout 120$' "${LOG}")" -eq 2 ]; then
+  pass "readback_kept_retry: two client timeouts at 120 s, none at 600 s"
+else
+  fail "readback_kept_retry: timeouts: $(grep '^curl-timeout' "${LOG}")"
+fi
+rk_case readback_kept_retry_none --statements "${TMP}/rk-statements/retry.json"
+expect_rc readback_kept_retry_none 0
+check "readback_kept_retry_none: nothing timed out, l-600s not needed and sends nothing" \
+  'j("stamps.json")["readback_kept"]["lists"]["l-600s"]["results"]["record_count"] == 0 and not os.path.exists(os.path.join(out, "l-600s.results.jsonl")) and not os.path.exists(os.path.join(out, "l-600s.overlay.yml"))'
+# A statement the file already sends at 600 s on the same shape has its pass.
+printf '%s\n' '{"bucket": "mbt-ravel", "retry_timeout_s": 600, "lists": [
+  {"label": "l", "shape": "single", "statements": [{"id": "slow", "kind": "promql-instant", "query": "count_over_time(slow[5m])"}]},
+  {"label": "long", "shape": "single", "server_deadline_s": 600, "statements": [
+    {"id": "slow", "kind": "promql-instant", "query": "count_over_time(slow[5m])", "client_timeout_s": 600}]}]}' \
+  >"${TMP}/rk-statements/retry_covered.json"
+STUB_RK_TIMEOUT_MATCH=slow rk_case readback_kept_retry_covered --statements "${TMP}/rk-statements/retry_covered.json"
+expect_rc readback_kept_retry_covered 0
+check "readback_kept_retry_covered: slow covered by long, no retry of long, l-600s sends nothing" \
+  '[l["label"] for l in j("readback-kept.plan.json")["lists"]] == ["l", "long", "l-600s"] and j("stamps.json")["readback_kept"]["lists"]["l-600s"]["retry"]["covered"] == {"slow": "long"} and j("stamps.json")["readback_kept"]["lists"]["l-600s"]["retry"]["selected"] == [] and j("stamps.json")["readback_kept"]["lists"]["long"]["results"]["classes"] == {"ok": 1}'
+
 # The shipped lists, each against a source naming its bucket: the history
-# source has RK_SRC's windows and counts, the leg C source no read-back.
+# source has 30 contiguous one-day windows per probe and the counts five a
+# window gives (the real read-back's 90 windows over 3 probes), the leg C
+# source no read-back.
 RK_SHIPPED="${HERE}/../statements"
 RK_SRC_H="${TMP}/rk-source-history"
+RK_SRC_H_GAP="${TMP}/rk-source-history-gap"
 RK_SRC_C="${TMP}/rk-source-legc"
-mkdir -p "${RK_SRC_H}" "${RK_SRC_C}"
-python3 -I - "${RK_SRC}" "${RK_SRC_H}" "${RK_SRC_C}" <<'PY'
-import json, os, shutil, sys
-src, h, c = sys.argv[1:4]
+mkdir -p "${RK_SRC_H}" "${RK_SRC_H_GAP}" "${RK_SRC_C}"
+python3 -I - "${RK_SRC}" "${RK_SRC_H}" "${RK_SRC_H_GAP}" "${RK_SRC_C}" <<'PY'
+import json, os, sys
+src, h, gap, c = sys.argv[1:5]
 st = json.load(open(os.path.join(src, "stamps.json")))
-shutil.copy(os.path.join(src, "readback-l1.json"), h)
-json.dump(dict(st, profile="history", ravel_only={"store": {"bucket": "mbr-3941d-7a92b7-ravel"}}), open(os.path.join(h, "stamps.json"), "w"))
+anchor, day = st["anchor_ms"], 86_400_000
+# The gap source skips day 30 for day 31: 30 windows per probe over 31 days.
+for d, days in ((h, range(1, 31)), (gap, [*range(1, 30), 31])):
+    calls = [{"window": {"end_ms": anchor + k * day, "range_ms": day}} for k in days]
+    stats = {k: {"stats": "per_call", "calls": calls} for k in ("samples.0", "samples.1", "histogram_samples")}
+    json.dump({"readback": {"sample_count": 2 * 30 * 5, "histogram_sample_count": 30 * 5, "query_stats": stats}},
+              open(os.path.join(d, "readback-l1.json"), "w"))
+    json.dump(dict(st, profile="history", ravel_only={"store": {"bucket": "mbr-3941d-7a92b7-ravel"}}), open(os.path.join(d, "stamps.json"), "w"))
 json.dump(dict(st, profile="cardinality", ravel_only={"store": {"bucket": "mbr-4146-876e36-ravel"}}), open(os.path.join(c, "stamps.json"), "w"))
 PY
+# rk_shipped_ids NAME EXPECTED-PY: the plan's labels in order, and per label
+# the ids of its records in order (none for a list that sent nothing), equal
+# to the Python dict EXPECTED-PY. W is the 90 window ids in probe order, P
+# the probes' id slugs, U the 30 UTC days ANCHOR's windows end on midnights
+# of (ANCHOR is 2025-10-09T08:53:30Z).
+rk_shipped_ids() {
+  if python3 -I - "${OUT}" "$2" <<'PY'; then
+import json, os, sys
+out, expr = sys.argv[1], sys.argv[2]
+P = ("samples-0", "samples-1", "histogram-samples")
+W = [f"w-{k}-{i:02d}" for k in P for i in range(30)]
+U = [f"202510{d}" for d in range(10, 32)] + [f"202511{d:02d}" for d in range(1, 9)]
+want = eval(expr)
+plan = json.load(open(os.path.join(out, "readback-kept.plan.json")))
+got = {}
+for l in plan["lists"]:
+    f = os.path.join(out, l["label"] + ".results.jsonl")
+    got[l["label"]] = [json.loads(x)["id"] for x in open(f)] if os.path.exists(f) else []
+if list(got) != list(want) or got != want:
+    print(f"labels {list(got)}", file=sys.stderr)
+    print("differ at " + ", ".join(k for k in set(got) | set(want) if got.get(k) != want.get(k)), file=sys.stderr)
+    sys.exit(1)
+PY
+    pass "$1"
+  else
+    fail "$1"
+  fi
+}
 # rk_case passes --real-s3-bucket-prefix mbt first; the later one wins.
 RK_SRC_SAVED="${RK_SRC}"
 RK_SRC="${RK_SRC_H}"
-METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case readback_kept_shipped_run_a \
+METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" RAVEL_IMAGE_B="${RK_IMAGE_B}" rk_case readback_kept_shipped_run_a \
   --statements "${RK_SHIPPED}/run-a-history.json" --collector --real-s3-bucket-prefix mbr-3941d-7a92b7
 expect_rc readback_kept_shipped_run_a 0
-check "readback_kept_shipped_run_a: the six lists, their record counts" \
-  '{l: j("stamps.json")["readback_kept"]["lists"][l]["results"]["record_count"] for l in ("probe-deadline", "probe-disconnect", "aa-pair", "windows-fresh", "prime", "windows-primed")} == {"probe-deadline": 1, "probe-disconnect": 1, "aa-pair": 4, "windows-fresh": 6, "prime": 1, "windows-primed": 6}'
-check "readback_kept_shipped_run_a: deadlines 2 s and 120 s, client timeout 2 s, the probe check matched" \
-  'j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"][j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "2s" and j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"][j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "120s" and j("readback-kept.plan.json")["lists"][1]["statements"][0]["client_timeout_s"] == 2 and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched"'
+rk_shipped_ids "readback_kept_shipped_run_a: the six labels in order, every record id in order" \
+  '{"probe-deadline": ["deadline-samples-0-00"], "probe-disconnect": ["disconnect-samples-0-00"],
+    "aa-pair": [f"aa-samples-0-{i:02d}-{t}" for i in range(10) for t in (("a", "b") if i % 2 == 0 else ("b", "a"))],
+    "windows-fresh": W, "prime": ["series"], "windows-primed": W}'
+check "readback_kept_shipped_run_a: record counts 1, 1, 20, 90, 1 and 90, 203 in all" \
+  '(lambda c: c == {"probe-deadline": 1, "probe-disconnect": 1, "aa-pair": 20, "windows-fresh": 90, "prime": 1, "windows-primed": 90} and sum(c.values()) == 203)({l: v["results"]["record_count"] for l, v in j("stamps.json")["readback_kept"]["lists"].items()})'
+check "readback_kept_shipped_run_a: deadlines 2 s and 120 s, client timeout 2 s, the probe check matched 300 and 150" \
+  'j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"][j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "2s" and j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"][j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "120s" and j("readback-kept.plan.json")["lists"][1]["statements"][0]["client_timeout_s"] == 2 and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched" and j("stamps.json")["readback_kept"]["probe_check"]["observed"] == {"sample_count": 300, "histogram_sample_count": 150}'
 check "readback_kept_shipped_run_a: the series listing over the seven metric names" \
   'j("readback-kept.plan.json")["lists"][4]["statements"][0]["request"]["params"][0][1].count("metricsbench_") == 7'
-RK_SRC="${RK_SRC_H}"
+check "readback_kept_shipped_run_a: /metrics scraped around the first primed window alone" \
+  '[s["id"] for s in j("readback-kept.plan.json")["lists"][5]["statements"] if s["scrape_metrics"]] == ["w-samples-0-00"] and sum(f.endswith(".txt") for f in os.listdir(os.path.join(out, "bodies", "windows-primed"))) == 2 and os.path.exists(os.path.join(out, "bodies", "windows-primed", "w-samples-0-00.metrics-before.txt")) and os.path.exists(os.path.join(out, "bodies", "windows-primed", "w-samples-0-00.metrics-after.txt"))'
+check "readback_kept_shipped_run_a: the A/A pair on one image though RAVEL_IMAGE_B is set" \
+  'j("aa-pair.overlay.yml")["services"]["ravel-server-b"]["image"] == j("stamps.json")["ravel_image"]["reference"] and "other" not in j("stamps.json")["ravel_image"]["reference"]'
 rk_case readback_kept_shipped_leg_h --statements "${RK_SHIPPED}/run-b-leg-h.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
 expect_rc readback_kept_shipped_leg_h 0
-check "readback_kept_shipped_leg_h: multistep is one 1d-step range per probe over the window ends" \
-  'all(s["kind"] == "promql-range" and s["step_ms"] == 86400000 and s["range_ms"] == 86400000 for s in j("readback-kept.plan.json")["lists"][2]["statements"]) and len(j("readback-kept.plan.json")["lists"][2]["statements"]) == 3'
-check "readback_kept_shipped_leg_h: 30d aligned ends on a UTC midnight, unaligned at the newest window end" \
-  'all(s["end_offset_ms"] == 4 * 86400000 for s in j("readback-kept.plan.json")["lists"][4]["statements"]) and all((j("readback-kept.plan.json")["source"]["anchor_ms"] + s["end_offset_ms"]) % 86400000 == 0 for s in j("readback-kept.plan.json")["lists"][5]["statements"])'
+rk_shipped_ids "readback_kept_shipped_leg_h: the labels in order, every record id in order, the retry lists empty" \
+  '{"prime": ["series"], **{f"windows-primed-p{p}": W for p in range(1, 6)},
+    "30d-unaligned": [f"30d-unaligned-{k}" for k in P], "windows-fresh": W,
+    "utc-days": [f"utc-days-{k}-{u}" for k in P for u in U],
+    "30d-aligned": [f"30d-aligned-{k}" for k in P], "multistep": [f"multistep-{k}" for k in P],
+    **{f"{g}-600s": [] for g in ("prime", "windows-primed", "30d-unaligned", "windows-fresh", "utc-days", "30d-aligned", "multistep")}}'
+check "readback_kept_shipped_leg_h: record counts 1, 5 times 90, 3, 90, 90, 3 and 3, 640 in all" \
+  '(lambda c: c == {"prime": 1, **{f"windows-primed-p{p}": 90 for p in range(1, 6)}, "30d-unaligned": 3, "windows-fresh": 90, "utc-days": 90, "30d-aligned": 3, "multistep": 3, **{l: 0 for l in c if l.endswith("-600s")}} and sum(c.values()) == 640)({l: v["results"]["record_count"] for l, v in j("stamps.json")["readback_kept"]["lists"].items()})'
+check "readback_kept_shipped_leg_h: primed passes keep prime's processes, probe-checked on p1, droppable after 30d-unaligned" \
+  '[(l["label"], l["recreate"], l["probe_check"], l["droppable"]) for l in j("readback-kept.plan.json")["lists"][:11]] == [("prime", True, False, False), ("windows-primed-p1", False, True, False), ("windows-primed-p2", False, False, False), ("windows-primed-p3", False, False, False), ("windows-primed-p4", False, False, False), ("windows-primed-p5", False, False, False), ("30d-unaligned", False, False, False), ("windows-fresh", True, False, True), ("utc-days", True, False, True), ("30d-aligned", True, False, True), ("multistep", True, False, True)] and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched"'
+check "readback_kept_shipped_leg_h: multistep is one 1d-step range of 30 steps per probe ending at the newest window end" \
+  'all(s["kind"] == "promql-range" and s["step_ms"] == 86400000 and s["range_ms"] == 29 * 86400000 and s["end_offset_ms"] == 30 * 86400000 for s in j("readback-kept.plan.json")["lists"][10]["statements"])'
+check "readback_kept_shipped_leg_h: 30d unaligned ends at the newest window end, aligned on the UTC midnight before it" \
+  'all(s["end_offset_ms"] == 30 * 86400000 for s in j("readback-kept.plan.json")["lists"][6]["statements"]) and all((j("readback-kept.plan.json")["source"]["anchor_ms"] + s["end_offset_ms"]) % 86400000 == 0 and 0 < 30 * 86400000 - s["end_offset_ms"] < 86400000 for s in j("readback-kept.plan.json")["lists"][9]["statements"])'
+# utc-days names expected_count 90: a source whose windows span 31 days
+# gives 93 and is refused before anything starts.
+RK_SRC="${RK_SRC_H_GAP}"
+rk_case readback_kept_utc_days_not_90 --statements "${RK_SHIPPED}/run-b-leg-h.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
+rk_expect_refused readback_kept_utc_days_not_90 65
+expect_err "readback_kept_utc_days_not_90: stderr names the list and both counts" "list utc-days: expand readback-utc-days gives 93 statements against this source, not its expected_count 90"
 RK_SRC="${RK_SRC_C}"
-rk_case readback_kept_shipped_leg_c --statements "${RK_SHIPPED}/run-b-leg-c.json" --real-s3-bucket-prefix mbr-4146-876e36
+RAVEL_IMAGE_B="${RK_IMAGE_B}" rk_case readback_kept_shipped_leg_c --statements "${RK_SHIPPED}/run-b-leg-c.json" --real-s3-bucket-prefix mbr-4146-876e36
 expect_rc readback_kept_shipped_leg_c 0
+rk_shipped_ids "readback_kept_shipped_leg_c: the labels in order, every record id in order, the retry lists empty" \
+  '{**{f"local-p{p}": ["rate", "pairs-sql", "pairs-flight"] for p in range(1, 6)},
+    **{f"fanout-p{p}": ["rate", "count-15s", "count-60s", "count-instant", "presence", "pairs-flight"] for p in range(1, 6)},
+    "diagnostic-deadline": ["rate"],
+    **{f"overhead-p{p}": ["mb_single_gauge_instant-a", "mb_single_gauge_instant-b"] for p in range(1, 6)},
+    **{f"overhead-aa-p{p}": ["mb_single_gauge_instant-a", "mb_single_gauge_instant-b"] for p in range(1, 6)},
+    "local-600s": [], "fanout-600s": [], "overhead-600s": [], "overhead-aa-600s": []}'
+check "readback_kept_shipped_leg_c: 66 records, 10 of them flight-sql skipped" \
+  '(lambda v: sum(x["results"]["record_count"] for x in v) == 66 and sum(x["results"]["classes"].get("skipped", 0) for x in v) == 10)(j("stamps.json")["readback_kept"]["lists"].values())'
 check "readback_kept_shipped_leg_c: the rate grid is 121 points 15 s apart ending at the newest sample" \
   '(lambda s: s["range_ms"] // s["step_ms"] + 1 == 121 and s["step_ms"] == 15000 and s["end_offset_ms"] == 0)(j("readback-kept.plan.json")["lists"][0]["statements"][0]) and j("readback-kept.plan.json")["lists"][0]["base_ms"] == j("readback-kept.plan.json")["source"]["newest_ms"]'
 check "readback_kept_shipped_leg_c: the SQL window is the grid's first and last instants" \
-  '"ts >= TIMESTAMP '"'"'" in j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["query"] and "{{" not in j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["query"] and j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["end"] - j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["start"] == 1800'
-check "readback_kept_shipped_leg_c: three lists, the fanout one on three services" \
-  '[l["label"] for l in j("readback-kept.plan.json")["lists"]] == ["single", "diagnostic-deadline", "fanout"] and j("readback-kept.plan.json")["lists"][2]["services"] == ["ravel-server", "ravel-worker-1", "ravel-worker-2"]'
+  '"ts >= TIMESTAMP '"'"'" in j("readback-kept.plan.json")["lists"][0]["statements"][1]["request"]["body"]["query"] and "{{" not in j("readback-kept.plan.json")["lists"][0]["statements"][1]["request"]["body"]["query"] and j("readback-kept.plan.json")["lists"][0]["statements"][1]["request"]["body"]["end"] - j("readback-kept.plan.json")["lists"][0]["statements"][1]["request"]["body"]["start"] == 1800'
+check "readback_kept_shipped_leg_c: fanout on three services, diagnostic-deadline at 600 s" \
+  'j("readback-kept.plan.json")["lists"][5]["services"] == ["ravel-server", "ravel-worker-1", "ravel-worker-2"] and (lambda c: c[c.index("--gc-max-query-duration") + 1] == "600s")(j("diagnostic-deadline.overlay.yml")["services"]["ravel-server"]["command"])'
+check "readback_kept_shipped_leg_c: the local rate retry is diagnostic-deadline's pass, the fanout rate keeps its own" \
+  '(lambda ls: [s["id"] for s in ls["local-600s"]["candidates"]] == ["pairs-sql", "pairs-flight"] and ls["local-600s"]["retry_covered"] == {"rate": "diagnostic-deadline"} and [s["id"] for s in ls["fanout-600s"]["candidates"]][0] == "rate" and "diagnostic-deadline-600s" not in ls)({l["label"]: l for l in j("readback-kept.plan.json")["lists"]})'
+check "readback_kept_shipped_leg_c: overhead server b on RAVEL_IMAGE_B, overhead-aa on --ravel-image, later passes keep the processes" \
+  'j("overhead-p1.overlay.yml")["services"]["ravel-server-b"]["image"] == "ghcr.io/nofireai/ravel-server:other@sha256:" + "0" * 63 + "1" and j("overhead-aa-p1.overlay.yml")["services"]["ravel-server-b"]["image"] == j("stamps.json")["ravel_image"]["reference"] and all(j("stamps.json")["readback_kept"]["lists"][f"{g}-p{p}"]["recreated"].startswith("no:") for g in ("overhead", "overhead-aa") for p in range(2, 6))'
+check "readback_kept_shipped_leg_c: mb_single_gauge_instant at the newest sample, a then b" \
+  '[(s["target"], s["query"], s["end_offset_ms"]) for s in j("readback-kept.plan.json")["lists"][11]["statements"]] == [(t, "metricsbench_gauge_cpu_percent{job=\"metricsbench-api\",region=\"eu-west-1\",instance=\"metricsbench-instance-0\"}", 0) for t in ("a", "b")] and j("readback-kept.plan.json")["lists"][11]["base_ms"] == j("readback-kept.plan.json")["source"]["newest_ms"]'
 RK_SRC="${RK_SRC_SAVED}"
 
 echo

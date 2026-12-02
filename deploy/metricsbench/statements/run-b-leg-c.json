@@ -1,25 +1,38 @@
 {
-  "description": "Run B of #4802, leg C: the 121-point grid 1,800 s back at a 15 s step on the kept concurrency bucket. Times are relative to the newest sample (time_base newest): stamps.json's anchor_ms is the first sample, so a grid ending there would hold no data.",
+  "description": "Run B of #4802, leg C, on the kept cardinality bucket: the nine statements of ADR-4802 Decision 2's Passes per statement, five passes each (rate, pairs-sql and pairs-flight local; rate, the two count ranges, the count instant, presence and pairs-flight on the fan-out arm, where the tracks read them), the fixed 600 s local rate pass, then the overhead step: mb_single_gauge_instant on two servers in turn, server a on --ravel-image (the Run B image) and server b on RAVEL_IMAGE_B (the Run A image), five passes, and the same on two servers of --ravel-image for the A/A band. Every statement that times out at 120 s gets one 600 s pass after the lists; the local rate query's is diagnostic-deadline. Times are relative to the newest sample (time_base newest): stamps.json's anchor_ms is the first sample, so a grid ending there would hold no data.",
   "bucket": "mbr-4146-876e36-ravel",
+  "retry_timeout_s": 600,
   "lists": [
     {
-      "label": "single",
-      "description": "Rate, the two count ranges, the count instant, presence and the distinct-pair statement over SQL and Flight SQL.",
+      "label": "local",
+      "description": "The rate query and the distinct-pair statement over SQL and Flight SQL, local, at the frozen limits; the 121-point grid 1,800 s back at a 15 s step.",
       "shape": "single",
       "time_base": "newest",
+      "passes": 5,
+      "statements": [
+        {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000},
+        {"id": "pairs-sql", "kind": "sql-http", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000},
+        {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000}
+      ]
+    },
+    {
+      "label": "fanout",
+      "description": "The coordinator and two workers: the rate query, the range count at 15 s and 60 s steps, the instant count, presence and the distinct-pair Flight SQL statement.",
+      "shape": "fanout",
+      "time_base": "newest",
+      "passes": 5,
       "statements": [
         {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000},
         {"id": "count-15s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 15000},
         {"id": "count-60s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 60000},
         {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])"},
         {"id": "presence", "kind": "promql-range", "query": "count(group by (method, status) (present_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[1m])))", "range_ms": 1800000, "step_ms": 60000},
-        {"id": "pairs-sql", "kind": "sql-http", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000},
         {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000}
       ]
     },
     {
       "label": "diagnostic-deadline",
-      "description": "The rate query alone with a 600 s server deadline and a 600 s client timeout.",
+      "description": "The local rate query alone with a 600 s server deadline and a 600 s client timeout: its one 600 s pass.",
       "shape": "single",
       "server_deadline_s": 600,
       "time_base": "newest",
@@ -28,17 +41,27 @@
       ]
     },
     {
-      "label": "fanout",
-      "description": "The coordinator and two workers: rate, the two count ranges, the count instant, presence and the distinct-pair Flight SQL statement.",
-      "shape": "fanout",
+      "label": "overhead",
+      "description": "The overhead step: mb_single_gauge_instant (benchmarks/metrics/metrics.corpus.json) at the newest sample, sent to server a on --ravel-image (Run B) then server b on RAVEL_IMAGE_B (Run A), five passes.",
+      "shape": "pair",
+      "image_b": "b",
       "time_base": "newest",
+      "passes": 5,
       "statements": [
-        {"id": "rate", "kind": "promql-range", "query": "sum(rate(metricsbench_requests_total[5m]))", "range_ms": 1800000, "step_ms": 15000},
-        {"id": "count-15s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 15000},
-        {"id": "count-60s", "kind": "promql-range", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])", "range_ms": 1800000, "step_ms": 60000},
-        {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[5m])"},
-        {"id": "presence", "kind": "promql-range", "query": "count(group by (method, status) (present_over_time(metricsbench_requests_total{job=\"metricsbench-api\"}[1m])))", "range_ms": 1800000, "step_ms": 60000},
-        {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT minute, COUNT(*) FROM (SELECT DISTINCT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01 00:00:00') AS minute, label(labels, 'method') AS a, label(labels, 'status') AS b FROM samples WHERE label(labels, '__name__') = 'metricsbench_requests_total' AND label(labels, 'job') = 'metricsbench-api' AND ts >= TIMESTAMP '{{START}}' AND ts < TIMESTAMP '{{END}}') AS seen GROUP BY minute ORDER BY minute", "range_ms": 1800000}
+        {"id": "mb_single_gauge_instant-a", "kind": "promql-instant", "target": "a", "query": "metricsbench_gauge_cpu_percent{job=\"metricsbench-api\",region=\"eu-west-1\",instance=\"metricsbench-instance-0\"}"},
+        {"id": "mb_single_gauge_instant-b", "kind": "promql-instant", "target": "b", "query": "metricsbench_gauge_cpu_percent{job=\"metricsbench-api\",region=\"eu-west-1\",instance=\"metricsbench-instance-0\"}"}
+      ]
+    },
+    {
+      "label": "overhead-aa",
+      "description": "The overhead step's A/A band: the same statement on two servers of --ravel-image, five passes.",
+      "shape": "pair",
+      "image_b": "same",
+      "time_base": "newest",
+      "passes": 5,
+      "statements": [
+        {"id": "mb_single_gauge_instant-a", "kind": "promql-instant", "target": "a", "query": "metricsbench_gauge_cpu_percent{job=\"metricsbench-api\",region=\"eu-west-1\",instance=\"metricsbench-instance-0\"}"},
+        {"id": "mb_single_gauge_instant-b", "kind": "promql-instant", "target": "b", "query": "metricsbench_gauge_cpu_percent{job=\"metricsbench-api\",region=\"eu-west-1\",instance=\"metricsbench-instance-0\"}"}
       ]
     }
   ]
