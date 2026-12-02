@@ -1579,13 +1579,11 @@ mod tests {
                     Some(READ_NS * j),
                     "{case}: compute in {probe:?}"
                 );
-                if gated {
-                    assert_eq!(
-                        probe.busy_ns - wait - READ_NS * j,
-                        g * STORE_GET_NS + READ_NS * (1 + j + g),
-                        "{case}: neither wait nor compute in {probe:?}"
-                    );
-                }
+                assert_eq!(
+                    probe.busy_ns - wait - READ_NS * j,
+                    g * STORE_GET_NS + READ_NS * (1 + j + g),
+                    "{case}: neither wait nor compute in {probe:?}"
+                );
             }
         }
     }
