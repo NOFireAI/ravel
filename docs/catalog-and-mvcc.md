@@ -3347,8 +3347,8 @@ request's `.done`; the queue merges them into the pair's one entry with the
 sweep's. It sends them again on every pass that finds them, so an entry lost
 or evicted is sent again by its next pass. It does not send the hours in
 which the first-sight condition alone holds a request: that hold ends on any
-later HEAD version, and a re-fold of an hour HEAD names nothing in writes no
-HEAD. Only a process that runs the scheduled fold feeds the queue: in
+later HEAD version, and a re-fold of an hour in which HEAD names nothing
+writes no HEAD. Only a process that runs the scheduled fold feeds the queue: in
 `--mode all` no maintain loop runs, and a maintain process whose scheduled
 fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
 queue, so neither queues anything and every fold request in `--mode all` is
