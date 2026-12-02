@@ -936,3 +936,12 @@ shard encodings: `series_label` (31,100,946 B) for all four,
 position (11,706,470 B) for (d) (comment 7345015221). All four are under
 the pre-registered line of 152,200,324 B, 0.95 % of the part's data bytes
 (comments 7343711867 and 7345013129).
+
+**The unexplained difference.** In the same four runs the tool encoded
+today's `class_objects` at 701,896,222 B, against a predicted 550,839,166
+to 608,822,237 B. That is 15.3 % above the top of the range and
+122,065,520 B above the rebuild's whole-part 579,830,702 B: 2.41 B per
+entry in every shard against 1.99 (comment 7345015221). The sum of today's
+three fields missed with it. The tool and the fold call the same encoder
+with the same leaf limits (comment 7345015221). The difference is not
+explained.
