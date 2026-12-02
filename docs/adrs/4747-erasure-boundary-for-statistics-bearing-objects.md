@@ -2102,3 +2102,13 @@ fold. The second leg of test row 8 cannot be built through `start`'s wiring.
 Decision point 6 is unchanged where a pass runs.
 
 Refs: #4747, #4749
+
+## Correction (2026-12-02, #4747): task W2 as landed, and what its row does not get
+
+<!-- amendment-applies: sections="(c) Legal hold over catalog objects|Test plan|Task decomposition|Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Correction (2026-12-01, #4747): what the implementation tasks found|Correction (2026-12-02, #4747): what landed after the implementation correction, and a tenant the restriction leaves out" pointer="W2 closing correction" -->
+
+This section records how task W2 landed, read on `main` at e00d04a79. It changes
+no decision and no persistent format. It names functions and tests, not
+lines. It supersedes the "Not landed" list of the 2026-12-02 correction
+above: every item on that list has landed, test row 8 without its second
+leg.
