@@ -368,7 +368,7 @@ fn segment_decompressed_bytes_upper_bound(seg: &SegmentRef, limits: &ReaderLimit
     per_sample_scaled.min(section_capped)
 }
 
-/// The resolved snapshot's L0 segments and L1 parts, before key-index
+/// The resolved snapshot's L0 and L1 segment counts, before key-index
 /// pruning, for the request's timings.
 fn snapshot_levels(snapshot: &Snapshot) -> (u64, u64) {
     snapshot
