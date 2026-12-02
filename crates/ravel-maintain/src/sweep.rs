@@ -1166,8 +1166,10 @@ pub struct SupersededSweepOutcome {
     pub held_by_pinned_window: usize,
     /// The ingest hours of the chain groups counted in
     /// [`Self::held_by_snapshot`]: hours whose snapshot entries still name
-    /// inputs a published compaction or rewrite record superseded, so a fold
-    /// that re-lists them releases the hold. Only that reason fills it; a group
+    /// inputs a published compaction or rewrite record superseded. A fold that
+    /// re-lists them ends this reason for the hold; a deleting pass then holds
+    /// the group for the pinned-query window until the unnamed-since marker it
+    /// writes has aged. Only that reason fills it; a group
     /// held for an unreadable HEAD, the pinned-query window, a legal hold, or a
     /// refused delete is not here, since no re-fold releases those.
     pub blocked_named_hours: BTreeSet<u32>,

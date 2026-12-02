@@ -277,7 +277,8 @@ struct RefoldPending {
 /// catalog HEAD still names their superseded inputs
 /// ([`ravel_maintain::SweepReport::blocked_named_hours`]); and the erasure
 /// pass (ADR-4747 decision (a) rule 1), the hours whose HEAD entries block a
-/// pending request's `.done`
+/// pending request's `.done`, and in the same send the hours whose HEAD
+/// entries keep a completed request's `.dreq` past its horizon
 /// ([`crate::maintain::run_tick_with_refold`]).
 ///
 /// The queue holds one entry per pair, and a send for a pair already queued

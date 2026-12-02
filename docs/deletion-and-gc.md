@@ -1091,10 +1091,12 @@ marker (ADR-2993, erasure amendment):
   sweep walks a chain only once its live record is past the horizon. A group
   held for an unreadable HEAD or snapshot part, for the pinned-query window
   or for a legal hold adds no hour. A `.dreq` held only because the second
-  set is non-empty adds no hour of its own: the truncated chain's hour is
-  queued when that group names another request whose `.dreq` meets those
-  three conditions, and otherwise the deleting sweep remains its only route
-  to a refold. The hours are derived
+  set is non-empty adds no hour of its own. A chain cut at a missing rewrite
+  record adds its hour only when the live HEAD names an object in it, and
+  then under the requests its surviving records name, so the hour is queued
+  only when one of those requests' `.dreq` meets the three conditions. A
+  chain walk that was refused (too deep, a version 2 link or a cycle) is not
+  gated on HEAD and adds no hour. The hours are derived
   again on every pass that keeps the `.dreq` for that reason and are never
   remembered. A fold that re-lists such an hour writes a HEAD naming none of
   the chain's inputs, which ends only that reason: the observation then holds
