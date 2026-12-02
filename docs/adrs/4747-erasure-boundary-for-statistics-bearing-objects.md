@@ -2256,3 +2256,31 @@ legal hold") now states it too.
   That rests on the record staying listed. A tenant whose objects are
   deleted and written back at the same keys under a running maintain
   process is outside it, as residual 14 is for HEAD.
+
+**Not done, and not established.** None of these is part of the W2 row and
+no task holds them; each is tracked in #4747 comment 7338012236.
+
+- Test row (e) under its name: no test is named
+  `stale_catalog_objects_go_within_one_sweep_of_done`.
+  `metrics_erasure_rewrites_refolds_a_new_leaf_and_sweeps_the_stale_one`
+  (`erasure_e2e.rs`) pins that the stale `.kidx` leaf is swept after `.done`
+  and that the new leaf answers without the erased keys, and
+  `crates/ravel-catalog/src/fold/tests/erasure_refold_carriers.rs` (task S4)
+  that a refold leaves no pair, `.cstat` segment or stamp of the superseded
+  entry; the row's figure of exactly 3 deletes in one sweep is not pinned.
+- Decision (g)'s full read of each released reader from v0.33.0 on was not
+  done: task W5 (#4779) shipped the cut on a read of this tree's readers, so
+  the released readers stay not established, as "Format rule answers" says.
+- Of the fold race amendment's "Not established" bullets, the first no
+  longer stands, since rows 1 to 11 run the rule; the other six stand as
+  written.
+- Residuals item 12: which catalog objects the query-node disk cache holds
+  is still not verified, so its row in decision (e) is still not
+  established.
+- The reproduction branch `task/6f7c1430-d1e1-40f4-9b12-94dc4c2398d2/result`
+  was kept until W1b landed. W1b landed in #4792 and the reproduction is on
+  `main`, inverted, in
+  `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`, so the
+  branch may be deleted.
+
+Refs: #4747, #4749
