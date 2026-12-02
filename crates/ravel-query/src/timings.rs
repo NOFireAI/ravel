@@ -884,6 +884,104 @@ mod tests {
         assert_eq!(sealed.timer_reads, clock.reads());
     }
 
+    /// Issue #4818: the seal freezes the phase figures. An interval and a
+    /// compute section still open at the seal count up to its reading, and
+    /// closing them, or adding wait, after it changes no figure that a later
+    /// seal or snapshot returns.
+    #[test]
+    fn a_sealed_block_keeps_its_phase_figures() {
+        let (clock, t) = timings();
+        // start at 0.
+        let interval = t.phase_interval(QueryPhase::Plan); // 1_000
+        let compute = t.phase_compute(QueryPhase::Probe); // 2_000
+        let s1 = t.seal(); // 3_000
+        clock.advance(10_000);
+        drop(interval); // 14_000
+        drop(compute); // 15_000
+        t.add_phase_wait(QueryPhase::Plan, 4_000);
+        let s2 = t.seal();
+        let s3 = t.snapshot();
+
+        assert_eq!(s1.wall_ns, 3_000);
+        let plan = s1.phase(QueryPhase::Plan);
+        assert_eq!(plan.busy_ns, 2_000);
+        assert_eq!(plan.union_ns, 2_000);
+        assert!(plan.union_ns <= s1.wall_ns);
+        assert_eq!(plan.wait_ns, Some(0));
+        assert_eq!(plan.compute_ns, None);
+        assert_eq!(s1.phase(QueryPhase::Probe).compute_ns, Some(0));
+        for phase in QueryPhase::ALL {
+            assert_eq!(s2.phase(phase), s1.phase(phase), "seal: {}", phase.name());
+            assert_eq!(
+                s3.phase(phase),
+                s1.phase(phase),
+                "snapshot: {}",
+                phase.name()
+            );
+        }
+    }
+
+    /// A clock that, on its first reading after [`Self::armed`] is set,
+    /// records whether every phase lock of its timings is held.
+    #[derive(Default)]
+    struct LockProbeClock {
+        now: AtomicU64,
+        timings: std::sync::OnceLock<std::sync::Weak<QueryTimings>>,
+        armed: std::sync::atomic::AtomicBool,
+        recorded: Mutex<Vec<bool>>,
+    }
+
+    impl MonotonicClock for LockProbeClock {
+        fn now_nanos(&self) -> u64 {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let timings = self
+                    .timings
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("timings set before arming");
+                let all_held = timings.phases.iter().all(|phase| {
+                    matches!(
+                        phase.intervals.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    )
+                });
+                self.recorded.lock().expect("recorded").push(all_held);
+            }
+            self.now
+                .fetch_add(TestClock::READ_STEP_NS, Ordering::SeqCst)
+        }
+    }
+
+    fn lock_probe_timings() -> (Arc<LockProbeClock>, Arc<QueryTimings>) {
+        let clock = Arc::new(LockProbeClock::default());
+        let timings = QueryTimings::start(
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            Arc::new(MemoryBudget::unlimited()),
+        );
+        clock
+            .timings
+            .set(Arc::downgrade(&timings))
+            .expect("set once");
+        (clock, timings)
+    }
+
+    /// Issue #4818: an unsealed snapshot and the seal take their clock
+    /// reading while holding every phase's lock, so no interval opens or
+    /// closes between the reading and the phase figures computed at it.
+    #[test]
+    fn snapshot_reads_its_clock_under_every_phase_lock() {
+        let (clock, t) = lock_probe_timings();
+        let _open = t.phase_interval(QueryPhase::Plan);
+        clock.armed.store(true, Ordering::SeqCst);
+        let _ = t.snapshot();
+        assert_eq!(*clock.recorded.lock().expect("recorded"), vec![true]);
+
+        let (clock, t) = lock_probe_timings();
+        clock.armed.store(true, Ordering::SeqCst);
+        let _ = t.seal();
+        assert_eq!(*clock.recorded.lock().expect("recorded"), vec![true]);
+    }
+
     #[test]
     fn resolve_phase_is_the_resolve_stage_with_no_wait_or_compute() {
         let (clock, t) = timings();
