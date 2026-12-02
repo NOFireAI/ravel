@@ -577,7 +577,8 @@ tenant and signal, as an operator metric (task W1); `CatalogSweepOutcome`
 has no such count today, only `deleted`, `kept` and the per-kind deletes
 (`crates/ravel-maintain/src/sweep.rs` near 4014 to 4036), and the count is
 a per-run figure that is not stored anywhere (task W1 did not add it: see
-the implementation correction below). This agrees with ADR-0064
+the implementation correction below; how it landed, and why its series is by
+signal: see the W2 closing correction below). This agrees with ADR-0064
 decision 6: a hold wins over destruction, and a refold destroys nothing.
 The rule describes what the code does today: the catalog sweep honours a
 hold (`sweep.rs` near 4195 to 4198), and the completion pass checks holds
@@ -1407,6 +1408,8 @@ Eleven more rows for decision (a) are in the fold race amendment below.
 The rows `the_completion_pass_reads_head_once_per_tenant_and_signal` (with
 the fold race amendment), `a_late_compaction_that_touched_no_subject_row_does_not_block`,
 and the (c), (f) and (g) rows: see the implementation correction below.
+Where the (c) and (e) rows stand after task W2: see the W2 closing
+correction below.
 
 ## Task decomposition
 
@@ -1456,7 +1459,8 @@ Waited for the owner's approval of this ADR, given on 2026-12-01.
 Task W1b and the change to task W2 are in the fold race amendment below.
 
 What landed, the W1 row's held count, W3's dependency on W1 and W6's
-crates: see the implementation correction below.
+crates: see the implementation correction below. Task W2 as landed: see the
+W2 closing correction below.
 
 Not planned: the fold-side `.cstat` switch (the draft's T6). It needs the
 fact of owner question 3 and its own issue with the fold cost measured.
@@ -1576,7 +1580,8 @@ stand.
    counter of decision (a) when this process does not fold the pair: the
    scheduled fold is off, or the fold's tenant restriction leaves the
    tenant out. The test is per tenant and signal, not per process. (See
-   the 2026-12-02 correction below.)
+   the 2026-12-02 correction below.) (The series and the counter's unit:
+   see the W2 closing correction below.)
 
 The entry check of rule 1 stays. A changed version alone proves nothing
 about the entries (the first row of the test plan already rules that out).
@@ -1759,7 +1764,8 @@ reason. It does not ask for the refold: its result (`SupersededHolds`,
 `sweep.rs` near 1270) carries request ids and buckets, no hours, so today
 the hours reach the refold queue only from the deleting sweep. Task W1b
 adds the held hours to that result and task W2 sends them to the refold
-queue. No release has run the completion check, so no
+queue. (Both halves landed in one pull request: see the W2 closing
+correction below.) No release has run the completion check, so no
 released `.done` was written by this race in the narrow sense; every
 release to date writes `.done` with no HEAD condition at all, so any
 existing `.done` may predate the refold of its hours.
@@ -1773,7 +1779,8 @@ H2), or field 10 of `ErasureCompletion` as "Format rule answers" describes.
 11 are in `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`,
 which lands inverted; row 8 is in the test module of
 `services/ravel-server/src/maintain.rs`. "Pass" is one erasure pass. (See
-the 2026-12-02 correction below.)
+the 2026-12-02 correction below.) (Row 8's file and figures: see the W2
+closing correction below.)
 
 | Decision | Test | Wrong implementation 1 it rules out | Wrong implementation 2 it rules out |
 |---|---|---|---|
@@ -1928,7 +1935,8 @@ objects the sweep keeps because of a hold. `CatalogSweepOutcome`
 (`sweep.rs` near 4096 to 4115) holds `deleted`, `kept` and the per-kind
 delete counts, and no held count. The count moves to the server half
 (#4747 comment 7303743316, item 6). This covers the held count among the
-new surface Consequences lists too.
+new surface Consequences lists too. (It landed later: see the W2 closing
+correction below.)
 
 **Slice bounds since task W5 (Value inventory, decisions (b), (e) and (f),
 Residuals, Changes to ADR-0064 and ADR-4628).** The text above states the
@@ -2064,7 +2072,8 @@ part of W2 landed in #4801: first sights kept per tenant and signal in the
 maintain memo, the `.done` gate on them, and the held log line. Not landed
 at 68e822822: the rest of W2 (the blocked hours sent to the refold queue,
 the waiting gauge, the no-route counter, the catalog sweep's held count, the
-`.dreq` sweep's held hours, test row 8).
+`.dreq` sweep's held hours, test row 8). (What has landed since: see the W2
+closing correction below.)
 
 **The pass's HEAD cache.** The erasure pass now builds one
 `SnapshotReachability` per pass, after its gathers, and judges every
