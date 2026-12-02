@@ -4712,7 +4712,7 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   metrics fetch took (below).
 - `fallbackReason`: present only when `route` is `fallback`. Today the one
   reason is `unsupported`: a worker answered that it cannot serve a slice,
-  and the coordinator fetched it locally.
+  and the coordinator fetched that matcher set locally.
 - `wallMs`, `otherMs`.
 - `stages`: `admissionMs`, `resolveMs`, `fetchMs`, `foldMs`, `evaluateMs`,
   `auditMs`, `encodeMs`.
@@ -4737,19 +4737,20 @@ next stage is entered:
   once with a 503, so this stage measures the check, not a wait. It also
   holds the request setup that follows (deadline and budget clamping, the
   usage guard, selector planning) up to the first resolve.
-- **resolve**: the catalog snapshot resolve, with segment admission and the
-  request-budget check after it, for each resolve attempt of the metrics
-  lane and for the log lane's resolve.
+- **resolve**: the catalog snapshot resolve with its segment admission, for
+  each resolve attempt of the metrics lane and for the log lane's resolve.
+  On the metrics lane it also holds the request-budget check that follows
+  the resolve; the log lane runs that check in its fetch stage.
 - **fetch**: from the end of a resolve until the fetch returns. On the
   metrics lane that is the dictionary probe's arming, key-index routing,
   every segment fetch, the distributed slice fetches, federation
-  (`federate_scalar`), and the per-batch fold the fetch runs as each object
-  completes. On the log lane it is the lane's budget checks and its log
-  fetch.
+  (`federate_scalar`), the per-batch fold the fetch runs as each object
+  completes, and each matcher set's native-histogram fold and their union.
+  On the log lane it is the lane's budget checks and its log fetch.
 - **fold**: the metrics lane's post-fetch merge on the coordinator: the
   scalar fold's result, the cap checks over it and any pushed partials, the
-  histogram union and the precomputed count. The log lane has no fold
-  stage.
+  sorting of the scalar and histogram series, and the precomputed count.
+  The log lane has no fold stage.
 - **evaluate**: the PromQL evaluation, including any wait for the read
   gate's `promql_eval` site, and the usage record's fold that follows the
   engine call.
@@ -4778,10 +4779,11 @@ leaves the route as it is.
 **Counts.** All from the metrics lane; a query with no metrics selector
 reports 0 for each. `l0Segments` and `l1Parts` count the resolved segments
 by level (`SegmentLevel::L0` and `SegmentLevel::L1`, the compacted
-segments), before key-index pruning, from the winning resolve attempt. `segmentsPredicted` is that attempt's estimate
-(`stats.estimate.segments`); `segmentsOpened` is its
-pooled `segmentsOpened`, so on a query with log selectors it leaves out the
-log lane's opens that `stats.accounting.segmentsOpened` includes.
+segments), before key-index pruning, from the winning resolve attempt.
+`segmentsPredicted` is that attempt's estimate (`stats.estimate.segments`);
+`segmentsOpened` is its pooled `segmentsOpened`, so on a query with log
+selectors it leaves out the log lane's opens that
+`stats.accounting.segmentsOpened` includes.
 `seriesFolded` is the series the fold produced plus pushed partial series
 plus native-histogram series; `samplesFolded` is the samples the fold
 produced (the sum `max_samples` is checked against) plus the pushed samples
@@ -4799,8 +4801,9 @@ one resolve attempt reads the clock 10 times whatever its segment and sample
 counts (`timings_tile_the_request` pins this over 1, 2 and 4 segments and 10
 and 1,000 samples per series).
 
-The engine reads time only through the `ravel_cpu_gate::MonotonicClock` it
-holds (`QueryEngine::with_monotonic_clock`, `InstantClock` by default). The
+The timings read time only through the `ravel_cpu_gate::MonotonicClock` the
+engine holds (`QueryEngine::with_monotonic_clock`, `InstantClock` by
+default); the engine's deadlines keep their own clock. The
 figures live in a request-scoped `QueryTimings` handle, not in
 `QueryStats`, which exists only when the query succeeds, so a holder of
 the handle can still read them after an error, a timeout or a dropped

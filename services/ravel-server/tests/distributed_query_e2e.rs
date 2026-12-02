@@ -448,7 +448,7 @@ async fn distributed_query_http_equals_local_http() {
     assert_eq!(
         strip_diagnostics(&distributed_body),
         strip_diagnostics(&local_body),
-        "distributed `data` must be byte-identical to local outside the per-phase cost attribution:\n  distributed={distributed_body}\n  local={local_body}"
+        "distributed `data` must be byte-identical to local outside the per-phase cost attribution and the stage timings:\n  distributed={distributed_body}\n  local={local_body}"
     );
     // Sanity: the query actually returned the published series, so the equality
     // above is not the trivial equality of two empty results.
