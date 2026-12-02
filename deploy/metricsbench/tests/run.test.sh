@@ -580,6 +580,48 @@
 #                                       entrypoint replaced; the
 #                                       Authorization header from a 0600 file;
 #                                       flight-sql recorded skipped
+#   readback_kept_key_added          a key added under a catalog path after
+#                                       the lists -> 70 naming readonly and
+#                                       the key
+#   readback_kept_etag_changed       one key's ETag changed -> 70
+#   readback_kept_head_changed       HEAD created_unix_ns changed -> 70
+#   readback_kept_writer_*           each writer switch (MB_STAGE1,
+#                                       MB_STAGE1_ARMS, MB_SERIES_INDEX,
+#                                       MB_CONTROL_IMAGE, --ravel-only,
+#                                       --resume-l1-from, the diagnostic,
+#                                       --passes, --reps, --rss-band, a
+#                                       writer flag in either extra-flags
+#                                       variable) -> 65, nothing started
+#   readback_kept_list_unparsable    a statement file that does not parse
+#                                       -> 64, nothing started
+#   readback_kept_collector_*        --collector with an empty and with a
+#                                       malformed digest -> 65; with a
+#                                       well-formed one the collector is up,
+#                                       server a alone exports, spans stamped
+#   readback_kept_fanout             three query services with
+#                                       --distributed-query and the key and
+#                                       TLS mount, the real-S3 environment on
+#                                       each, openssl with the SAN and both
+#                                       EKUs, the TLS directory gone and
+#                                       never stamped, memory.jsonl naming
+#                                       both workers, sys/query/workers/
+#                                       counted apart
+#   readback_kept_pair               server b on RAVEL_IMAGE_B, port 4319,
+#                                       the same environment
+#   readback_kept_dropped_record     one id recorded twice, one never -> 70
+#   readback_kept_probe_check        the windows' counts sum to the source's
+#                                       -> 0; four per window -> 70
+#                                       probe-mismatch, the lists void
+#   readback_kept_deadline           server_deadline_s changes only that
+#                                       list's --gc-max-query-duration
+#   readback_kept_not_ready          a server refusing the bucket's
+#                                       qualification -> 70 naming store
+#                                       qualify
+#   readback_kept_shipped_*          statements/run-a-history.json,
+#                                       run-b-leg-h.json and run-b-leg-c.json
+#                                       each run against a source naming its
+#                                       bucket -> 0; their deadlines, grids
+#                                       and SQL window
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
@@ -6138,7 +6180,8 @@ RK_TH="t/2f7a"
 # --prefix; after compose stop, STUB_RK_AFTER_ADD adds a key and
 # STUB_RK_AFTER_ETAG changes one key's ETag; sys/query/workers/ holds
 # STUB_RK_WORKER_KEYS keys) and ravel-cli catalog inspect (created_unix_ns
-# STUB_RK_AFTER_CREATED after compose stop).
+# STUB_RK_AFTER_CREATED after compose stop). With STUB_RK_NOT_READY set,
+# compose logs prints a qualification refusal.
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6199,7 +6242,10 @@ case "$1" in
         : >"${STUB_STATE}.stopped"
         ;;
       down) rm -f "${STUB_STATE}.services" ;;
-      logs) echo "stub log $*" ;;
+      logs)
+        echo "stub log $*"
+        [ -z "${STUB_RK_NOT_READY:-}" ] || echo "Error: the bucket's sys/qualification record names a newer image; run store qualify"
+        ;;
       run)
         printf 'docker-compose-run %s\n' "$*" >>"${STUB_LOG}"
         case " $* " in
@@ -6245,7 +6291,7 @@ exit 0
 STUB
 
 # curl: logs the URL and the request data. The IMDS fails; buildinfo and
-# /metrics answer 200; an instant query answers one series of value
+# /metrics answer 200 (buildinfo 503 with STUB_RK_NOT_READY set); an instant query answers one series of value
 # STUB_RK_COUNT (default 5), the others an empty success. A query appends a
 # line to $MB_COLLECTOR_OUT_DIR/spans.jsonl when that directory exists. The
 # -H @FILE header file's mode and content are logged as curl-auth.
@@ -6271,6 +6317,7 @@ done
 printf 'curl %s %s\n' "$url" "${data[*]}" >>"${STUB_LOG}"
 case "$url" in
   *imds.invalid*) exit 6 ;;
+  */buildinfo) if [ -n "${STUB_RK_NOT_READY:-}" ]; then printf '503'; exit 0; fi ;;
 esac
 if [ -n "$hdr" ]; then
   mode="$(stat -c %a "$hdr")"
@@ -6455,6 +6502,240 @@ expect_file readback_kept_changes_no_object bodies/one/series.metrics-after.txt
 expect_file readback_kept_changes_no_object logs/ravel-server.log
 check "readback_kept_changes_no_object: the flight-sql record skipped with its reason" \
   'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["class"] == "skipped" and j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["reason"] == "needs the Flight SQL step of task B1"'
+
+# The three readonly legs: the stubs change the bucket once compose stop ran.
+RK_ADDED="${RK_TH}/catalog/metrics/snap/488891.eeee.csnap"
+STUB_RK_AFTER_ADD="${RK_ADDED}" rk_case readback_kept_key_added --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_key_added 70
+expect_err "readback_kept_key_added: stderr names readonly and the added key" "readonly: 1 added, 0 removed, 0 changed under t/; first keys: added ${RK_ADDED}"
+check "readback_kept_key_added: the verdict stamped failed, readonly-after failed" \
+  'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("failed: readonly: 1 added") and j("stamps.json")["failed_step"] == "readonly-after"'
+
+RK_ETAG_KEY="${RK_TH}/m/l1/0/488890/cccc.0000.dddd.rseg"
+STUB_RK_AFTER_ETAG="${RK_ETAG_KEY}" rk_case readback_kept_etag_changed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_etag_changed 70
+expect_err "readback_kept_etag_changed: stderr names the changed key" "readonly: 0 added, 0 removed, 1 changed under t/; first keys: changed ${RK_ETAG_KEY}"
+
+STUB_RK_AFTER_CREATED=1760000000999999999 rk_case readback_kept_head_changed --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_head_changed 70
+expect_err "readback_kept_head_changed: stderr names created_unix_ns" "readonly: the metrics catalog HEAD changed: created_unix_ns 1760000000123456789 -> 1760000000999999999"
+
+# rk_expect_refused NAME RC: refused with RC before any compose command or
+# HTTP request.
+rk_expect_refused() {
+  expect_rc "$1" "$2"
+  if grep -E '^(docker-compose-|curl )' "${LOG}" >/dev/null; then
+    fail "$1: something started: $(grep -E '^(docker-compose-|curl )' "${LOG}")"
+  else
+    pass "$1: nothing started"
+  fi
+}
+RK_ONE="${TMP}/rk-statements/single.json"
+MB_STAGE1=1 rk_case readback_kept_writer_stage1 --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_stage1 65
+MB_STAGE1_ARMS=routed rk_case readback_kept_writer_stage1_arms --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_stage1_arms 65
+MB_SERIES_INDEX=1 rk_case readback_kept_writer_series_index --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_series_index 65
+MB_CONTROL_IMAGE="${IMAGE}" rk_case readback_kept_writer_control_image --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_control_image 65
+rk_case readback_kept_writer_ravel_only --statements "${RK_ONE}" --ravel-only
+rk_expect_refused readback_kept_writer_ravel_only 65
+rk_case readback_kept_writer_resume --statements "${RK_ONE}" --resume-l1-from "${RK_SRC}"
+rk_expect_refused readback_kept_writer_resume 65
+rk_case readback_kept_writer_diagnostic --statements "${RK_ONE}" --diagnostic-prometheus-max-samples 5
+rk_expect_refused readback_kept_writer_diagnostic 65
+rk_case readback_kept_writer_passes --statements "${RK_ONE}" --passes 2
+rk_expect_refused readback_kept_writer_passes 65
+rk_case readback_kept_writer_reps --statements "${RK_ONE}" --reps 2
+rk_expect_refused readback_kept_writer_reps 65
+rk_case readback_kept_writer_rss_band --statements "${RK_ONE}" --rss-band ravel-server:1:1000000000
+rk_expect_refused readback_kept_writer_rss_band 65
+RAVEL_SERVER_EXTRA_FLAGS="--fold-interval 1s" rk_case readback_kept_writer_extra_fold --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_extra_fold 65
+expect_err "readback_kept_writer_extra_fold: stderr names the flag" "--readback-kept with --fold-interval in RAVEL_SERVER_EXTRA_FLAGS"
+RAVEL_SERVER_B_EXTRA_FLAGS="--mode all" rk_case readback_kept_writer_extra_b_mode --statements "${RK_ONE}"
+rk_expect_refused readback_kept_writer_extra_b_mode 65
+
+printf '{"bucket": "mbt-ravel", "lists": [\n' >"${TMP}/rk-statements/broken.json"
+rk_case readback_kept_list_unparsable --statements "${TMP}/rk-statements/broken.json"
+rk_expect_refused readback_kept_list_unparsable 64
+
+# Collector: the digest is refused empty and malformed before anything starts.
+rk_list_file spans '[{"label": "spans", "shape": "pair", "collector": true, "statements": [
+  {"id": "on-a", "kind": "promql-instant", "query": "count_over_time(m[5m])"},
+  {"id": "on-b", "kind": "promql-instant", "target": "b", "query": "count_over_time(m[5m])"}]}]'
+RK_SPANS="${TMP}/rk-statements/spans.json"
+rk_case readback_kept_collector_empty --statements "${RK_SPANS}" --collector
+rk_expect_refused readback_kept_collector_empty 65
+expect_err "readback_kept_collector_empty: stderr names the empty digest" "--collector with COLLECTOR_IMAGE_DIGEST empty (run.sh COLLECTOR_IMAGE_DIGEST)"
+METRICSBENCH_COLLECTOR_DIGEST="sha256:abc" rk_case readback_kept_collector_malformed --statements "${RK_SPANS}" --collector
+rk_expect_refused readback_kept_collector_malformed 65
+expect_err "readback_kept_collector_malformed: stderr names the digest" "--collector with COLLECTOR_IMAGE_DIGEST 'sha256:abc' (METRICSBENCH_COLLECTOR_DIGEST), not sha256: and 64 hex digits"
+rk_case readback_kept_collector_list_without_flag --statements "${RK_SPANS}"
+rk_expect_refused readback_kept_collector_list_without_flag 65
+RK_GOOD_DIGEST="sha256:$(printf '%064d' 0)"
+METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case readback_kept_collector_ok --statements "${RK_SPANS}" --collector
+expect_rc readback_kept_collector_ok 0
+expect_log "readback_kept_collector_ok: the collector up with --no-deps" "docker-compose-up -d --no-deps otel-collector"
+expect_log "readback_kept_collector_ok: then both servers" "docker-compose-up -d --no-deps --force-recreate ravel-server ravel-server-b"
+check "readback_kept_collector_ok: the export flag on server a only, RUST_LOG on both" \
+  'j("spans.overlay.yml")["services"]["ravel-server"]["command"][-2:] == ["--otlp-trace-endpoint", "http://otel-collector:4317"] and "--otlp-trace-endpoint" not in j("spans.overlay.yml")["services"]["ravel-server-b"]["command"] and all(s["environment"]["RUST_LOG"] == "info,ravel_query=debug,ravel_catalog=debug" for s in j("spans.overlay.yml")["services"].values())'
+check "readback_kept_collector_ok: spans.jsonl lines and bytes stamped, grown by the list" \
+  'j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["lines_before"] == 0 and j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["lines_after"] == 2 and j("stamps.json")["readback_kept"]["lists"]["spans"]["spans"]["bytes_after"] > 0'
+check "readback_kept_collector_ok: steps include collector before the list" \
+  'j("stamps.json")["steps_completed"] == ["image", "readonly-before", "collector", "sampler", "list-spans", "stop", "memory", "readonly-after"]'
+
+# Fanout: the coordinator and two workers, the TLS material in TMPDIR.
+rk_list_file fan '[{"label": "fan", "shape": "fanout", "statements": [
+  {"id": "rate", "kind": "promql-range", "query": "sum(rate(m[5m]))", "range_ms": 1800000, "step_ms": 15000},
+  {"id": "pairs-flight", "kind": "flight-sql", "query": "SELECT 1"}]}]'
+STUB_RK_WORKER_KEYS=2 rk_case readback_kept_fanout --statements "${TMP}/rk-statements/fan.json"
+expect_rc readback_kept_fanout 0
+expect_log "readback_kept_fanout: up names the three query services, with --no-deps" "docker-compose-up -d --no-deps --force-recreate ravel-server ravel-worker-1 ravel-worker-2"
+if python3 -I - "${OUT}/fan.overlay.yml" "${RK_TMPDIR}" <<'PY'; then
+import json, sys
+services = json.load(open(sys.argv[1]))["services"]
+tmpdir = sys.argv[2]
+assert sorted(services) == ["ravel-server", "ravel-worker-1", "ravel-worker-2"], sorted(services)
+env = {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": "mbt-ravel", "RAVEL_S3_REGION": "eu-west-1"}
+for name, s in services.items():
+    cmd = s["command"]
+    assert "--distributed-query" in cmd, name
+    for flag, want in (("--fragment-key-file", "/etc/ravel/fragment/fragment.keys"),
+                       ("--sql-ticket-key-file", "/etc/ravel/fragment/sql-ticket.keys"),
+                       ("--fragment-tls-cert", "/etc/ravel/fragment/fragment.crt"),
+                       ("--fragment-tls-key", "/etc/ravel/fragment/fragment.key"),
+                       ("--fragment-tls-ca", "/etc/ravel/fragment/ca.crt"),
+                       ("--advertise-fragment-endpoint", f"{name}:4319")):
+        assert cmd[cmd.index(flag) + 1] == want, (name, flag)
+    assert s["environment"] == env, (name, s["environment"])
+    mounts = [v for v in s["volumes"] if v.endswith(":/etc/ravel/fragment:ro")]
+    assert len(mounts) == 1 and mounts[0].startswith(tmpdir + "/metricsbench-fragment."), (name, s["volumes"])
+for name in ("ravel-worker-1", "ravel-worker-2"):
+    assert "ports" not in services[name], name
+    assert services[name]["deploy"]["resources"]["limits"] == {"cpus": "2.0", "memory": "8g"}, name
+PY
+  pass "readback_kept_fanout: three services with --distributed-query, the key and TLS mount, the real-S3 environment"
+else
+  fail "readback_kept_fanout: overlay $(cat "${OUT}/fan.overlay.yml")"
+fi
+expect_log "readback_kept_fanout: the fragment certificate with the SAN" "-addext subjectAltName=DNS:ravel-fragment"
+expect_log "readback_kept_fanout: and both EKUs" "-addext extendedKeyUsage=serverAuth,clientAuth"
+if compgen -G "${RK_TMPDIR}/metricsbench-fragment.*" >/dev/null; then
+  fail "readback_kept_fanout: the TLS directory is left: $(ls -d "${RK_TMPDIR}"/metricsbench-fragment.*)"
+else
+  pass "readback_kept_fanout: the TLS directory removed at teardown"
+fi
+if grep -rqF "$(printf '%064d' 0)" "${OUT}"; then
+  fail "readback_kept_fanout: key material under the out-dir: $(grep -rlF "$(printf '%064d' 0)" "${OUT}")"
+else
+  pass "readback_kept_fanout: no key material under the out-dir"
+fi
+check "readback_kept_fanout: the TLS stamp says made and removed, holds no content" \
+  'j("stamps.json")["readback_kept"]["tls"]["made"] is True and j("stamps.json")["readback_kept"]["tls"]["removed"] is not None'
+check "readback_kept_fanout: memory.jsonl names both workers" \
+  'all(any(w in l for l in open(os.path.join(out, "memory.jsonl"))) for w in ("ravel-worker-1", "ravel-worker-2"))'
+check "readback_kept_fanout: sys/query/workers/ counted apart, before and after" \
+  'j("stamps.json")["readback_kept"]["readonly"]["exceptions"]["sys_query_workers"]["after"]["count"] == 2 and j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")'
+
+# Pair: server b on its own image and host port 4319.
+rk_list_file ab '[{"label": "ab", "shape": "pair", "statements": [
+  {"id": "on-a", "kind": "promql-instant", "query": "count_over_time(m[5m])"},
+  {"id": "on-b", "kind": "promql-instant", "target": "b", "query": "count_over_time(m[5m])"}]}]'
+RK_IMAGE_B="ghcr.io/nofireai/ravel-server:other@sha256:$(printf '%064d' 1)"
+RAVEL_IMAGE_B="${RK_IMAGE_B}" rk_case readback_kept_pair --statements "${TMP}/rk-statements/ab.json"
+expect_rc readback_kept_pair 0
+check "readback_kept_pair: server b on RAVEL_IMAGE_B, 127.0.0.1:4319, the same environment and command" \
+  'j("ab.overlay.yml")["services"]["ravel-server-b"]["image"] == "ghcr.io/nofireai/ravel-server:other@sha256:" + "0" * 63 + "1" and j("ab.overlay.yml")["services"]["ravel-server-b"]["ports"] == ["127.0.0.1:4319:4318"] and j("ab.overlay.yml")["services"]["ravel-server-b"]["environment"] == j("ab.overlay.yml")["services"]["ravel-server"]["environment"] and j("ab.overlay.yml")["services"]["ravel-server-b"]["command"] == j("ab.overlay.yml")["services"]["ravel-server"]["command"]'
+expect_log "readback_kept_pair: statement on-b sent to server b" "curl http://127.0.0.1:4319/api/v1/query "
+expect_log "readback_kept_pair: image b inspected" "docker image inspect ${RK_IMAGE_B}"
+
+# A stub python3 records statement 2 as statement 1: as many records as
+# statements, one id twice and one never.
+STUB_RK_DROP_IDX=2 rk_case readback_kept_dropped_record --statements "${RK_ONE}"
+expect_rc readback_kept_dropped_record 70
+expect_err "readback_kept_dropped_record: stderr names the missing and the doubled id" "5 records for 5 statements; missing ['series'], more than once ['count-instant']"
+check "readback_kept_dropped_record: results-one failed" 'j("stamps.json")["failed_step"] == "results-one"'
+
+# The probe check: two windows per key, five per window match the source.
+rk_list_file windows '[{"label": "windows", "shape": "single", "probe_check": true, "statements": [
+  {"expand": "readback-windows"}]},
+  {"label": "again", "shape": "single", "recreate": false, "statements": [{"expand": "readback-windows"}]}]'
+rk_case readback_kept_probe_check --statements "${TMP}/rk-statements/windows.json"
+expect_rc readback_kept_probe_check 0
+check "readback_kept_probe_check: six window statements, ids per key and window" \
+  '[json.loads(l)["id"] for l in open(os.path.join(out, "windows.results.jsonl"))] == ["w-samples-0-00", "w-samples-0-01", "w-samples-1-00", "w-samples-1-01", "w-histogram-samples-00", "w-histogram-samples-01"]'
+check "readback_kept_probe_check: the sums stamped equal" \
+  'j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched" and j("stamps.json")["readback_kept"]["probe_check"]["observed"] == {"sample_count": 20, "histogram_sample_count": 10} and j("stamps.json")["readback_kept"]["probe_check"]["per_key"] == {"samples.0": 10, "samples.1": 10, "histogram_samples": 10}'
+check "readback_kept_probe_check: the second list kept the processes" \
+  'j("stamps.json")["readback_kept"]["lists"]["again"]["recreated"].startswith("no:")'
+STUB_RK_COUNT=4 rk_case readback_kept_probe_mismatch --statements "${TMP}/rk-statements/windows.json"
+expect_rc readback_kept_probe_mismatch 70
+expect_err "readback_kept_probe_mismatch: stderr names probe-mismatch" "probe-mismatch: the first pass of windows's windows"
+check "readback_kept_probe_mismatch: both lists of the file void, the sums stamped" \
+  'j("stamps.json")["readback_kept"]["void_lists"] == ["windows", "again"] and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "mismatch" and j("stamps.json")["readback_kept"]["probe_check"]["observed"] == {"sample_count": 16, "histogram_sample_count": 8}'
+
+# server_deadline_s: the first list's value, the second ravel.yml's.
+rk_list_file deadline '[{"label": "short", "shape": "single", "server_deadline_s": 7, "statements": [
+  {"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+  {"label": "plain", "shape": "single", "statements": [
+  {"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]}]'
+rk_case readback_kept_deadline --statements "${TMP}/rk-statements/deadline.json"
+expect_rc readback_kept_deadline 0
+check "readback_kept_deadline: only --gc-max-query-duration differs, 7s then ravel.yml's" \
+  '(lambda a, b: len(a) == len(b) and [i for i in range(len(a)) if a[i] != b[i]] == [a.index("--gc-max-query-duration") + 1] and a[a.index("--gc-max-query-duration") + 1] == "7s")(j("short.overlay.yml")["services"]["ravel-server"]["command"], j("plain.overlay.yml")["services"]["ravel-server"]["command"])'
+check "readback_kept_deadline: each list recreated, stamped" \
+  'all(isinstance(j("stamps.json")["readback_kept"]["lists"][l]["recreated"], dict) for l in ("short", "plain"))'
+expect_log "readback_kept_deadline: the first list's server removed before the second" "docker-compose-rm -s -f ravel-server"
+
+STUB_RK_NOT_READY=1 rk_case readback_kept_not_ready --statements "${RK_ONE}"
+expect_rc readback_kept_not_ready 70
+expect_err "readback_kept_not_ready: stderr names store qualify as a write outside the exceptions" "Store qualify would be a write outside the two named exceptions"
+
+# The shipped lists, each against a source naming its bucket: the history
+# source has RK_SRC's windows and counts, the leg C source no read-back.
+RK_SHIPPED="${HERE}/../statements"
+RK_SRC_H="${TMP}/rk-source-history"
+RK_SRC_C="${TMP}/rk-source-legc"
+mkdir -p "${RK_SRC_H}" "${RK_SRC_C}"
+python3 -I - "${RK_SRC}" "${RK_SRC_H}" "${RK_SRC_C}" <<'PY'
+import json, os, shutil, sys
+src, h, c = sys.argv[1:4]
+st = json.load(open(os.path.join(src, "stamps.json")))
+shutil.copy(os.path.join(src, "readback-l1.json"), h)
+json.dump(dict(st, profile="history", ravel_only={"store": {"bucket": "mbr-3941d-7a92b7-ravel"}}), open(os.path.join(h, "stamps.json"), "w"))
+json.dump(dict(st, profile="cardinality", ravel_only={"store": {"bucket": "mbr-4146-876e36-ravel"}}), open(os.path.join(c, "stamps.json"), "w"))
+PY
+# rk_case passes --real-s3-bucket-prefix mbt first; the later one wins.
+RK_SRC_SAVED="${RK_SRC}"
+RK_SRC="${RK_SRC_H}"
+METRICSBENCH_COLLECTOR_DIGEST="${RK_GOOD_DIGEST}" rk_case readback_kept_shipped_run_a \
+  --statements "${RK_SHIPPED}/run-a-history.json" --collector --real-s3-bucket-prefix mbr-3941d-7a92b7
+expect_rc readback_kept_shipped_run_a 0
+check "readback_kept_shipped_run_a: the six lists, their record counts" \
+  '{l: j("stamps.json")["readback_kept"]["lists"][l]["results"]["record_count"] for l in ("probe-deadline", "probe-disconnect", "aa-pair", "windows-fresh", "prime", "windows-primed")} == {"probe-deadline": 1, "probe-disconnect": 1, "aa-pair": 4, "windows-fresh": 6, "prime": 1, "windows-primed": 6}'
+check "readback_kept_shipped_run_a: deadlines 2 s and 120 s, client timeout 2 s, the probe check matched" \
+  'j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"][j("probe-deadline.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "2s" and j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"][j("probe-disconnect.overlay.yml")["services"]["ravel-server"]["command"].index("--gc-max-query-duration") + 1] == "120s" and j("readback-kept.plan.json")["lists"][1]["statements"][0]["client_timeout_s"] == 2 and j("stamps.json")["readback_kept"]["probe_check"]["verdict"] == "matched"'
+check "readback_kept_shipped_run_a: the series listing over the seven metric names" \
+  'j("readback-kept.plan.json")["lists"][4]["statements"][0]["request"]["params"][0][1].count("metricsbench_") == 7'
+RK_SRC="${RK_SRC_H}"
+rk_case readback_kept_shipped_leg_h --statements "${RK_SHIPPED}/run-b-leg-h.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
+expect_rc readback_kept_shipped_leg_h 0
+check "readback_kept_shipped_leg_h: multistep is one 1d-step range per probe over the window ends" \
+  'all(s["kind"] == "promql-range" and s["step_ms"] == 86400000 and s["range_ms"] == 86400000 for s in j("readback-kept.plan.json")["lists"][2]["statements"]) and len(j("readback-kept.plan.json")["lists"][2]["statements"]) == 3'
+check "readback_kept_shipped_leg_h: 30d aligned ends on a UTC midnight, unaligned at the newest window end" \
+  'all(s["end_offset_ms"] == 4 * 86400000 for s in j("readback-kept.plan.json")["lists"][4]["statements"]) and all((j("readback-kept.plan.json")["source"]["anchor_ms"] + s["end_offset_ms"]) % 86400000 == 0 for s in j("readback-kept.plan.json")["lists"][5]["statements"])'
+RK_SRC="${RK_SRC_C}"
+rk_case readback_kept_shipped_leg_c --statements "${RK_SHIPPED}/run-b-leg-c.json" --real-s3-bucket-prefix mbr-4146-876e36
+expect_rc readback_kept_shipped_leg_c 0
+check "readback_kept_shipped_leg_c: the rate grid is 121 points 15 s apart ending at the newest sample" \
+  '(lambda s: s["range_ms"] // s["step_ms"] + 1 == 121 and s["step_ms"] == 15000 and s["end_offset_ms"] == 0)(j("readback-kept.plan.json")["lists"][0]["statements"][0]) and j("readback-kept.plan.json")["lists"][0]["base_ms"] == j("readback-kept.plan.json")["source"]["newest_ms"]'
+check "readback_kept_shipped_leg_c: the SQL window is the grid's first and last instants" \
+  '"ts >= TIMESTAMP '"'"'" in j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["query"] and "{{" not in j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["query"] and j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["end"] - j("readback-kept.plan.json")["lists"][0]["statements"][5]["request"]["body"]["start"] == 1800'
+check "readback_kept_shipped_leg_c: three lists, the fanout one on three services" \
+  '[l["label"] for l in j("readback-kept.plan.json")["lists"]] == ["single", "diagnostic-deadline", "fanout"] and j("readback-kept.plan.json")["lists"][2]["services"] == ["ravel-server", "ravel-worker-1", "ravel-worker-2"]'
+RK_SRC="${RK_SRC_SAVED}"
 
 echo
 echo "${passes} passed, ${fails} failed"
