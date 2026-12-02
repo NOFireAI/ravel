@@ -10,6 +10,10 @@
 //! cross-shard duplicate, four after the dedup), published through the
 //! catalog under metric names found nowhere else.
 //!
+//! Leg 8 pins the fields ADR-4802's tracks T7, T8 and T9 read, on a
+//! statement with a filter above the dedup and a DISTINCT, planned with a
+//! spill directory as the server's default `--sql-spill auto` plans it.
+//!
 //! Its own test target: `tracing` caches a callsite's interest process-wide,
 //! so another test reaching the figures callsite with no subscriber could
 //! suppress the line asserted on (Cargo.toml, above the `flight_span`
@@ -46,7 +50,8 @@ use ravel_query::{
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_sql::{
     DistributedFlightConfig, FlightClock, FlightListenerRole, FlightSqlConfig,
-    RavelFlightSqlService, SqlConfig, SqlExecutor, SqlTicketKeys, StaticWorkerEndpoints,
+    RavelFlightSqlService, SpillConfig, SqlConfig, SqlExecutor, SqlTicketKeys,
+    StaticWorkerEndpoints,
 };
 use ravel_types::accounting::NoopQueryCostRecorder;
 use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
@@ -63,6 +68,9 @@ use util::flight_harness::{
 
 const TENANT: &str = "figures-tenant";
 const SQL: &str = "SELECT sum(value), count(*) FROM samples";
+/// Leg 8's statement: a filter above the dedup, then a DISTINCT on the name.
+const DISTINCT_SQL: &str = "SELECT count(*) FROM (SELECT DISTINCT label(labels, '__name__') \
+     AS m FROM samples WHERE value < 100) AS seen";
 const METRIC_A: &str = "zzfixturea";
 const METRIC_B: &str = "zzfixtureb";
 const FILE_KEY: &[u8] = b"adr-4802 figures ticket file key";
@@ -213,7 +221,7 @@ async fn fixture_store(tenant: &TenantId) -> Arc<dyn ObjectStoreBackend> {
     store
 }
 
-fn executor(store: &Arc<dyn ObjectStoreBackend>) -> Arc<SqlExecutor> {
+fn executor(store: &Arc<dyn ObjectStoreBackend>, config: SqlConfig) -> Arc<SqlExecutor> {
     let catalog_config = CatalogConfig {
         shard_count: 2,
         ..CatalogConfig::default()
@@ -224,7 +232,7 @@ fn executor(store: &Arc<dyn ObjectStoreBackend>) -> Arc<SqlExecutor> {
         SegmentFetcher::new(Arc::clone(store)),
         LogSegmentFetcher::new(Arc::clone(store)),
         ravel_sql::SpanSegmentFetcher::new(Arc::clone(store)),
-        SqlConfig::default(),
+        config,
         1 << 30,
     ))
 }
@@ -235,8 +243,18 @@ fn flight_service(
     tenant: &TenantId,
     clock: &Arc<TestClock>,
 ) -> RavelFlightSqlService {
+    flight_service_with(store, tenant, clock, SqlConfig::default())
+}
+
+/// The same, its executor built with `config`.
+fn flight_service_with(
+    store: &Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+    clock: &Arc<TestClock>,
+    config: SqlConfig,
+) -> RavelFlightSqlService {
     RavelFlightSqlService::new(
-        executor(store),
+        executor(store, config),
         TestAuth::new(&[(TENANT, tenant)]),
         Arc::clone(clock) as Arc<dyn FlightClock>,
         FlightSqlConfig {
@@ -298,27 +316,45 @@ fn coordinator(
     clock: &Arc<TestClock>,
     workers: &[&SliceWorker],
 ) -> RavelFlightSqlService {
-    flight_service(store, tenant, clock).with_distributed_scan(DistributedFlightConfig {
-        workers: Arc::new(StaticWorkerEndpoints::new(
-            workers.iter().map(|worker| worker.location.clone()),
-        )),
-        thresholds: DistribThresholds {
-            min_store_bytes: 0,
-            min_segments: 2,
-            max_parallel_slices: 8,
+    coordinator_with(store, tenant, clock, workers, SqlConfig::default())
+}
+
+/// The same, its executor built with `config`.
+fn coordinator_with(
+    store: &Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+    clock: &Arc<TestClock>,
+    workers: &[&SliceWorker],
+    config: SqlConfig,
+) -> RavelFlightSqlService {
+    flight_service_with(store, tenant, clock, config).with_distributed_scan(
+        DistributedFlightConfig {
+            workers: Arc::new(StaticWorkerEndpoints::new(
+                workers.iter().map(|worker| worker.location.clone()),
+            )),
+            thresholds: DistribThresholds {
+                min_store_bytes: 0,
+                min_segments: 2,
+                max_parallel_slices: 8,
+            },
+            shared_ticket_key: None,
         },
-        shared_ticket_key: None,
-    })
+    )
 }
 
 async fn ticket(service: &RavelFlightSqlService) -> Ticket {
-    let mut req = Request::new(FlightDescriptor::new_cmd(SQL.as_bytes().to_vec()));
+    ticket_for(service, SQL).await
+}
+
+/// A client ticket for `sql`.
+async fn ticket_for(service: &RavelFlightSqlService, sql: &str) -> Ticket {
+    let mut req = Request::new(FlightDescriptor::new_cmd(sql.as_bytes().to_vec()));
     insert(req.metadata_mut(), TOKEN_KEY, TENANT);
     window_metadata(req.metadata_mut());
     let info = service
         .get_flight_info_statement(
             CommandStatementQuery {
-                query: SQL.to_string(),
+                query: sql.to_string(),
                 transaction_id: None,
             },
             req,
@@ -426,6 +462,28 @@ fn operator<'a>(operators: &'a [Value], name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} in {operators:?}"))
 }
 
+/// Every operator but the scan named `scan` reports its compute time as an
+/// unsigned integer (ADR-4802 T8 sums it over the operators), and the dedup's
+/// shows timed work. DataFusion's `MetricsSet` sum counts an elapsed-compute
+/// timer that never ran as 1 ns, so timed work is above 1, not above 0.
+fn assert_compute_ns(operators: &[Value], scan: &str, line: &str) {
+    for (position, op) in operators.iter().enumerate() {
+        let name = op["name"].as_str().expect("a name");
+        if name == scan {
+            continue;
+        }
+        let compute_ns = op["compute_ns"].as_u64().unwrap_or_else(|| {
+            panic!("{name} at position {position} reports compute_ns as an integer: {line}")
+        });
+        if name == "RsegDedupExec" {
+            assert!(
+                compute_ns > 1,
+                "RsegDedupExec at position {position} reports timed work: {line}"
+            );
+        }
+    }
+}
+
 fn id(n: u8) -> String {
     format!("{:032x}", 0x4802_0000_u128 + u128::from(n))
 }
@@ -508,6 +566,7 @@ async fn legs(log: &CapturedLog) {
         scan["compute_ns"].is_null(),
         "the scan reports no compute time, written null: {line}"
     );
+    assert_compute_ns(&operators, "DistributedScanExec", &line);
     for absent in [
         METRIC_A,
         METRIC_B,
@@ -581,6 +640,7 @@ async fn legs(log: &CapturedLog) {
         scan["output_rows"].is_null() && scan["compute_ns"].is_null(),
         "the local scan reports neither figure: {line}"
     );
+    assert_compute_ns(&operators, "RsegScanExec", &line);
 
     // Leg 6: past the ticket's deadline before the DoGet.
     let clock = TestClock::at(NOW_NS);
@@ -611,11 +671,104 @@ async fn legs(log: &CapturedLog) {
     assert_eq!(leg["outcome"], "error", "{line}");
     assert!(!json(&leg, "operators").is_empty(), "{line}");
 
+    // Leg 8: a filter above the dedup and a DISTINCT, on a coordinator whose
+    // executor has a spill directory, as the server's default `--sql-spill
+    // auto` gives. Five rows reach the coordinator, the dedup keeps four (A at
+    // 100 takes shard 1's 111.0), `value < 100` keeps three (A 200, B 150,
+    // A 300), and those hold two names.
+    let scratch = tempfile::tempdir().expect("spill root");
+    let spill = SqlConfig {
+        spill: Some(SpillConfig {
+            dir: scratch.path().to_path_buf(),
+            max_bytes: 512 * 1024 * 1024,
+            merge_fan_in: ravel_sql::DEFAULT_SPILL_MERGE_FAN_IN,
+        }),
+        ..SqlConfig::default()
+    };
+    let clock = TestClock::at(NOW_NS);
+    let service = coordinator_with(&store, &tenant, &clock, &[&first, &second], spill);
+    let leg8 = id(8);
+    let stream = do_get(
+        &service,
+        &ticket_for(&service, DISTINCT_SQL).await,
+        Some(&leg8),
+    )
+    .await
+    .expect("leg 8 DoGet");
+    let batches = drain(stream).await.expect("leg 8 drains");
+    let [batch] = batches.as_slice() else {
+        panic!("one batch, got {}", batches.len());
+    };
+    let answer = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count i64");
+    assert_eq!((answer.len(), answer.value(0)), (1, 2), "two names");
+    let (line, leg) = one_line(&log.figures_lines(), &leg8);
+    assert_eq!(leg["outcome"], "ok", "{line}");
+    let rows: u64 = json(&leg, "slices")
+        .iter()
+        .map(|slice| slice["rows"].as_u64().expect("slice rows"))
+        .sum();
+    assert_eq!(rows, 5, "a slice ships its rows before the filter: {line}");
+    let operators = json(&leg, "operators");
+    let names: Vec<&str> = operators
+        .iter()
+        .map(|op| op["name"].as_str().expect("a name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "ProjectionExec",
+            "AggregateExec",
+            "ProjectionExec",
+            "AggregateExec",
+            "ProjectionExec",
+            "FilterExec",
+            "ProjectionExec",
+            "RsegDedupExec",
+            "SortPreservingMergeExec",
+            "DistributedScanExec",
+        ],
+        "{line}"
+    );
+    let filter = names
+        .iter()
+        .position(|name| *name == "FilterExec")
+        .expect("the filter");
+    let distinct = names[..filter]
+        .iter()
+        .rposition(|name| *name == "AggregateExec")
+        .expect("the DISTINCT aggregate above the filter");
+    let count = names
+        .iter()
+        .position(|name| *name == "AggregateExec")
+        .expect("the count aggregate");
+    assert_eq!(
+        operator(&operators, "RsegDedupExec")["output_rows"],
+        4,
+        "{line}"
+    );
+    assert_eq!(
+        operators[filter]["output_rows"], 3,
+        "T7 and T9's filter: {line}"
+    );
+    assert_eq!(
+        operators[distinct]["output_rows"], 2,
+        "T9's DISTINCT: {line}"
+    );
+    assert_eq!(operators[count]["output_rows"], 1, "the count: {line}");
+    assert_compute_ns(&operators, "DistributedScanExec", &line);
+    for absent in [METRIC_A, METRIC_B, "value < 100"] {
+        assert!(!line.contains(absent), "{absent:?} in {line}");
+    }
+
     // Leg 6's line is written inside the request span, which carries the
     // tenant hash; no line may carry it.
     let tenant_hex = tenant.hash().to_hex();
     let lines = log.figures_lines();
-    assert_eq!(lines.len(), 5, "legs 1, 3, 5, 6 and 7: {lines:?}");
+    assert_eq!(lines.len(), 6, "legs 1, 3, 5, 6, 7 and 8: {lines:?}");
     for line in &lines {
         assert!(!line.contains(&tenant_hex), "{line}");
         assert!(!line.contains(TENANT), "{line}");

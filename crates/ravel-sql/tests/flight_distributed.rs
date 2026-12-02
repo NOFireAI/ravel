@@ -113,13 +113,15 @@ use ravel_query::{
     QueryConcurrencyLimit, SegmentFetcher,
 };
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
-use ravel_sql::distributed::{CoordinatorSliceReader, SliceFallback, SliceFallbackCounters};
+use ravel_sql::distributed::{
+    CoordinatorSliceReader, SliceFallback, SliceFallbackCounters, SliceFigures,
+};
 use ravel_sql::{
-    DistributedFlightConfig, FlightAuth, FlightClock, FlightListenerRole, FlightSqlConfig,
-    FlightTicket, FlightTicketError, FlightWorkerSliceClient, ParquetPlan, PinnedPlanInputs,
-    RavelFlightSqlService, RavelTableProvider, SegmentPin, SliceReject, SqlConfig, SqlExecutor,
-    SqlTicketKeys, StaticWorkerEndpoints, TicketSurface, WorkerSlice, WorkerSliceClient,
-    distributed_samples_plan, internal_schema, plan_distributed_slices,
+    DistributedFlightConfig, DistributedScanExec, FlightAuth, FlightClock, FlightListenerRole,
+    FlightSqlConfig, FlightTicket, FlightTicketError, FlightWorkerSliceClient, ParquetPlan,
+    PinnedPlanInputs, RavelFlightSqlService, RavelTableProvider, SegmentPin, SliceReject,
+    SqlConfig, SqlExecutor, SqlTicketKeys, StaticWorkerEndpoints, TicketSurface, WorkerSlice,
+    WorkerSliceClient, distributed_samples_plan, internal_schema, plan_distributed_slices,
 };
 use ravel_types::accounting::{
     CostEstimate, NoopQueryCostRecorder, QueryAccounting, QueryAccountingSnapshot,
@@ -1755,6 +1757,102 @@ async fn every_worker_dead_reads_on_the_coordinator() {
     // what distinguishes this case from the one above: a pooled "a fallback
     // happened" figure would read the same for both.
     assert_counters(&counters, 2, 2, 0);
+}
+
+/// Each step of the fallback sequence names itself in the slice's figures:
+/// the attempts it took and the step that served it.
+#[tokio::test]
+async fn slice_figures_name_each_fallback_step() {
+    /// Collect the distributed plan over `endpoints` and return its scan's
+    /// slice figures, found as the figures line finds them.
+    async fn slice_figures_after(
+        endpoints: Vec<WorkerSlice>,
+        client: Arc<dyn WorkerSliceClient>,
+        fallback: SliceFallback,
+    ) -> Vec<SliceFigures> {
+        let plan = distributed_samples_plan(
+            endpoints,
+            client,
+            EngineConfig::default().max_samples,
+            None,
+            QueryAccounting::new(),
+            ByteLimit::Unlimited,
+            fallback,
+        )
+        .expect("plan");
+        collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
+            .await
+            .expect("collect");
+        fn scan(plan: &Arc<dyn ExecutionPlan>) -> Option<Vec<SliceFigures>> {
+            if let Some(scan) = plan.downcast_ref::<DistributedScanExec>() {
+                return Some(scan.slice_figures());
+            }
+            plan.children().into_iter().find_map(scan)
+        }
+        scan(&plan).expect("a DistributedScanExec in the plan")
+    }
+
+    let (store, snapshot) = two_shard_snapshot().await;
+    let backend: Arc<dyn ObjectStoreBackend> = store;
+    let fetcher = SegmentFetcher::new(Arc::clone(&backend));
+    let dead_client = |dead: BTreeSet<String>| -> Arc<dyn WorkerSliceClient> {
+        Arc::new(RefusedPortWorkers {
+            healthy: InProcessWorker::new(fetcher.clone()),
+            flight: FlightWorkerSliceClient::new(
+                ravel_sql::derive_ticket_key(b"fallback-cases"),
+                None,
+                Duration::from_secs(1),
+            ),
+            dead,
+        })
+    };
+    let rows = |figures: &[SliceFigures]| -> usize {
+        figures
+            .iter()
+            .map(|slice| slice.rows.expect("slice rows"))
+            .sum()
+    };
+
+    // Case a: the first location dead, so slice 0, assigned to it, is
+    // re-dispatched to the second, and slice 1 is served where it was assigned.
+    let dead = dead_location();
+    let locations = vec![dead.clone(), "grpc://worker-live".to_string()];
+    let figures = slice_figures_after(
+        endpoints_at(&snapshot, &locations),
+        dead_client([dead].into_iter().collect()),
+        SliceFallback::with_local(local_reader(&fetcher)),
+    )
+    .await;
+    assert_eq!(figures.len(), 2, "{figures:?}");
+    assert_eq!(figures[0].attempts, Some(2), "{figures:?}");
+    assert_eq!(
+        figures[0].outcome,
+        Some("served_redispatched"),
+        "{figures:?}"
+    );
+    assert_eq!(figures[1].attempts, Some(1), "{figures:?}");
+    assert_eq!(figures[1].outcome, Some("served_assigned"), "{figures:?}");
+    assert_eq!(rows(&figures), 5, "{figures:?}");
+
+    // Case b: both locations dead, so each slice takes its assigned worker, its
+    // one re-dispatch and the coordinator's own read.
+    let locations = vec![dead_location(), dead_location()];
+    let figures = slice_figures_after(
+        endpoints_at(&snapshot, &locations),
+        dead_client(locations.iter().cloned().collect()),
+        SliceFallback::with_local(local_reader(&fetcher)),
+    )
+    .await;
+    assert_eq!(figures.len(), 2, "{figures:?}");
+    for slice in &figures {
+        assert_eq!(slice.attempts, Some(3), "{figures:?}");
+        assert_eq!(slice.outcome, Some("served_coordinator"), "{figures:?}");
+        assert!(
+            slice.decoded_bytes.expect("decoded bytes") > 0,
+            "{figures:?}"
+        );
+    }
+    assert_eq!(rows(&figures), 5, "{figures:?}");
 }
 
 /// A `MemoryPool` that records the name of every consumer registered against
