@@ -2171,3 +2171,29 @@ leave the counter at 0. The tenant the restriction leaves out is pinned by
 module of `maintain.rs`): discovered 2, maintained 1, no rewrite record, and
 the counter and the five erasure gauges read 0, where the same store with
 no restriction counts the request (waiting 1, first sights 1, counter 1).
+
+**The `.dreq` sweep's held hours (fold race amendment, "A `.done` already
+written" and Task changes).** That paragraph says the sweep "does not ask
+for the refold" and gives the result's hours to task W1b and the send to
+task W2. W1b (#4792) did not add the hours; #4812 did both halves. The
+observing pass reports, for each erasure request id, the hours of the chain
+groups it held because the live HEAD names an object in them
+(`SupersededHolds::named_hours_by_request`). `sweep_erasure_requests`
+returns those hours for each request whose `.dreq` has its `.done`, is past
+the horizon and is not lease-protected
+(`ErasureRequestSweepOutcome::refold_hours`). `run_tick_with_refold` sends
+them with the pass's own hours in its one send, and with no queue logs a
+second WARN line whose message contains `no refold route`. Such a request is
+completed, so it is on neither request gauge and is not counted on the
+no-route counter (`dreq_hours_join_the_erasure_pass_send`). Only a group
+held because HEAD names an object in it adds an hour: a group held for any
+other reason and a refused chain walk add none, and a `.dreq` kept only
+because a chain could not be walked to its end adds none of its own
+(`a_dreq_kept_for_another_reason_reports_no_hours`,
+`a_cut_chain_hour_is_reported_only_for_a_surviving_candidate` and
+`a_lease_protected_dreq_reports_no_hours`, in
+`crates/ravel-maintain/tests/superseded_head_gate.rs`). The refold ends only
+the reason "HEAD names it": the `.dreq` then stays at least until a deleting
+sweep has written the chain's unnamed-since marker and that marker is older
+than the pinned-query window
+(`a_kept_dreq_is_swept_after_the_refold_it_queued`).
