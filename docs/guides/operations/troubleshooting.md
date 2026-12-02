@@ -1404,7 +1404,7 @@ fixed constant, not a flag. The maintenance pass withholds the request's
   `ravel_maintain_erasure_requests_without_refold_route_total` and that
   `WARN` line.
 - No HEAD read since this process first listed the request's rewrite records
-  is at another version yet (the first-sight condition, ADR-4747), so the
+  is at another version yet (the first-sight condition), so the
   request waits for a fold of the pair to publish a new HEAD. Check
   `ravel_maintain_erasure_requests_waiting_for_newer_head` and the `INFO`
   line `erasure completion held for a newer catalog HEAD`, which names the
