@@ -1625,8 +1625,7 @@ mod metrics_leaves {
             .collect();
         inputs.sort_by_key(|s| s.series_id);
         let tenant_hash = tenant.hash();
-        let writer_id =
-            Uuid::from_u128(0x4147_0000 + u128::from(shard) + (u128::from(hour) << 32));
+        let writer_id = Uuid::from_u128(0x4147_0000 + u128::from(shard) + (u128::from(hour) << 32));
         let max_ts = base_ts + SAMPLES as i64 * 1_000_000;
         let written = SegmentWriter::write(
             inputs,

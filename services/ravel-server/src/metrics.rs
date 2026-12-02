@@ -18053,7 +18053,11 @@ mod tests {
     fn catalog_objects_held_by_legal_hold_renders_per_signal() {
         let safety = crate::maintain::MaintenanceSafetyMetrics::default();
         safety.begin_scan_cycle();
-        for (signal, held) in [(Signal::Metrics, 5), (Signal::Metrics, 2), (Signal::Logs, 3)] {
+        for (signal, held) in [
+            (Signal::Metrics, 5),
+            (Signal::Metrics, 2),
+            (Signal::Logs, 3),
+        ] {
             safety.record_catalog_sweep(
                 signal,
                 &ravel_maintain::CatalogSweepOutcome {
