@@ -213,7 +213,9 @@ fn signal_index(signal: Signal) -> usize {
 /// `ravel_maintain_erasure_requests_waiting_for_newer_head`,
 /// `ravel_maintain_erasure_requests_without_refold_route_total` and
 /// `ravel_maintain_erasure_first_sights`. They carry `mode` and `signal`
-/// only: no tenant, request or object label.
+/// only: no tenant, request or object label. So does
+/// `ravel_maintain_catalog_objects_held_by_legal_hold`; the catalog sweep's
+/// INFO line carries its per-tenant figure.
 #[derive(Debug, Default)]
 pub struct MaintenanceSafetyMetrics {
     legal_hold_refresh_failures: AtomicU64,
@@ -325,6 +327,14 @@ pub struct MaintenanceSafetyMetrics {
     erasure_first_sights: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// The in-progress cycle's first-sight accumulator.
     erasure_first_sights_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published count of catalog objects the catalog sweep kept because
+    /// of a legal hold
+    /// ([`ravel_maintain::CatalogSweepOutcome::held_by_legal_hold`]), summed
+    /// over the pairs swept in the most recent completed cycle. Backs
+    /// `ravel_maintain_catalog_objects_held_by_legal_hold`.
+    catalog_objects_held_by_legal_hold: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's catalog-hold accumulator.
+    catalog_objects_held_by_legal_hold_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// Requests counted on either request gauge above by a pass whose tick had
     /// no refold route, one per request per pass, since process start (ADR-4747
     /// decision (a), "No refold route"). Backs
@@ -811,12 +821,29 @@ impl MaintenanceSafetyMetrics {
         self.catalog_objects_deleted[catalog_kind_index(kind)].load(Ordering::Relaxed)
     }
 
-    /// Adds one catalog sweep pass's per-kind deletes.
-    pub fn record_catalog_sweep(&self, outcome: &ravel_maintain::CatalogSweepOutcome) {
+    /// Adds one catalog sweep pass's per-kind deletes, and its held count to
+    /// `signal`'s accumulator for the current cycle, published by
+    /// [`publish_scan_cycle`](Self::publish_scan_cycle).
+    pub fn record_catalog_sweep(
+        &self,
+        signal: Signal,
+        outcome: &ravel_maintain::CatalogSweepOutcome,
+    ) {
         for kind in CatalogObjectKind::ALL {
             self.catalog_objects_deleted[catalog_kind_index(kind)]
                 .fetch_add(outcome.deleted_of(kind) as u64, Ordering::Relaxed);
         }
+        self.catalog_objects_held_by_legal_hold_accum[signal_index(signal)]
+            .fetch_add(outcome.held_by_legal_hold as u64, Ordering::Relaxed);
+    }
+
+    /// Catalog objects of `signal` that HEAD did not name, older than the
+    /// protection horizon, that the catalog sweep kept because of a legal
+    /// hold, summed over the pairs whose sweep ran in the most recent
+    /// completed cycle. A pair with no catalog HEAD adds 0. Backs
+    /// `ravel_maintain_catalog_objects_held_by_legal_hold`.
+    pub fn catalog_objects_held_by_legal_hold(&self, signal: Signal) -> u64 {
+        self.catalog_objects_held_by_legal_hold[signal_index(signal)].load(Ordering::Relaxed)
     }
 
     /// Bytes reclaimed for `signal` by the size-known sweep deletions (the
@@ -1163,6 +1190,7 @@ impl MaintenanceSafetyMetrics {
             .iter()
             .chain(&self.erasure_requests_waiting_for_newer_head_accum)
             .chain(&self.erasure_first_sights_accum)
+            .chain(&self.catalog_objects_held_by_legal_hold_accum)
         {
             accum.store(0, Ordering::Relaxed);
         }
@@ -1224,6 +1252,10 @@ impl MaintenanceSafetyMetrics {
                 &self.erasure_requests_waiting_for_newer_head_accum,
             ),
             (&self.erasure_first_sights, &self.erasure_first_sights_accum),
+            (
+                &self.catalog_objects_held_by_legal_hold,
+                &self.catalog_objects_held_by_legal_hold_accum,
+            ),
         ]
         .into_iter()
         .flat_map(|(published, accum)| published.iter().zip(accum.iter()))
@@ -3306,13 +3338,14 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
             {
                 Ok(outcome) => {
                     deleted += outcome.deleted;
-                    safety.record_catalog_sweep(&outcome);
+                    safety.record_catalog_sweep(signal, &outcome);
                     tracing::info!(
                         tenant = %tenant.to_hex(),
                         signal = ?signal,
                         deleted = outcome.deleted,
                         deleted_kidx = outcome.deleted_kidx,
                         kept = outcome.kept,
+                        held_by_legal_hold = outcome.held_by_legal_hold,
                         "maintenance: unreferenced catalog object sweep pass complete"
                     )
                 }
@@ -7360,6 +7393,249 @@ mod tests {
             store.get(&referenced_key, GetRange::Full).await.is_ok(),
             "the object the live HEAD still names must survive the sweep"
         );
+    }
+
+    /// `ravel_maintain_catalog_objects_held_by_legal_hold` is per cycle and
+    /// summed over the tenants swept in it: two tenants, each with a hold on
+    /// its catalog prefix, keep 5 and 2 unnamed old objects, and the gauge
+    /// reads 7, again 7 on an unchanged cycle, the other tenant's figure
+    /// alone when one tenant's sweep fails or its tick is skipped, and drops
+    /// as each hold clears and the sweep deletes what it kept. The INFO line
+    /// gives each tenant's figure.
+    #[tokio::test]
+    async fn catalog_hold_gauge_sums_tenants_per_cycle() {
+        use ravel_maintain::write_hold_clear;
+        use ravel_object_store::fault::{FaultKind, Occurrence};
+        use ravel_proto::catalog::v1::{SnapshotHead, SnapshotPartRef};
+
+        async fn seed(store: &MemoryStore, tenant: &TenantHash, unnamed: usize) -> Vec<String> {
+            let catalog = format!(
+                "t/{}/catalog/{}",
+                tenant.to_hex(),
+                Signal::Metrics.key_prefix()
+            );
+            let snap = format!("{catalog}/snap/");
+            let named = format!("{snap}20260101T00.aaaa.csnap");
+            let unnamed: Vec<String> = (0..unnamed)
+                .map(|i| format!("{snap}20251230T{i:02}.cccc.csnap"))
+                .collect();
+            for key in std::iter::once(&named).chain(&unnamed) {
+                store
+                    .put(
+                        key,
+                        bytes::Bytes::from_static(b"catalog-object"),
+                        PutOptions::default(),
+                    )
+                    .await
+                    .expect("seed catalog object");
+            }
+            let head = SnapshotHead {
+                format_version: 1,
+                tenant_hash: tenant.0.to_vec(),
+                signal: 0,
+                shard_count: 1,
+                watermark_hour: 100,
+                parts: vec![SnapshotPartRef {
+                    key: named,
+                    blake3: vec![1u8; 32],
+                    size: 1,
+                    entry_count: 1,
+                    watermark_hour: 100,
+                    min_hour: 0,
+                    column_stats: None,
+                    key_index: Vec::new(),
+                    retired_hours: Vec::new(),
+                }],
+                folder_id: vec![0u8; 16],
+                created_unix_ns: 0,
+                postings: None,
+                shard_generation_count: 1,
+            };
+            store
+                .put(
+                    &format!("{catalog}/HEAD"),
+                    bytes::Bytes::from(
+                        ravel_catalog::encode_head(&head).expect("valid HEAD encodes"),
+                    ),
+                    PutOptions::default(),
+                )
+                .await
+                .expect("seed HEAD");
+            unnamed
+        }
+        fn deleted(safety: &MaintenanceSafetyMetrics) -> u64 {
+            CatalogObjectKind::ALL
+                .iter()
+                .map(|kind| safety.catalog_objects_deleted(*kind))
+                .sum()
+        }
+        fn gauge(safety: &MaintenanceSafetyMetrics) -> (u64, u64, u64) {
+            (
+                safety.catalog_objects_held_by_legal_hold(Signal::Metrics),
+                safety.catalog_objects_held_by_legal_hold(Signal::Logs),
+                safety.catalog_objects_held_by_legal_hold(Signal::Spans),
+            )
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let acme = TenantId::new("acme").hash();
+        let globex = TenantId::new("globex").hash();
+        let acme_unnamed = seed(&store, &acme, 5).await;
+        let globex_unnamed = seed(&store, &globex, 2).await;
+        let scope = |tenant: &TenantHash| format!("t/{}/catalog/", tenant.to_hex());
+        for (id, tenant) in [(0x4747_a, &acme), (0x4747_b, &globex)] {
+            write_hold_set(
+                &*store,
+                tenant,
+                Uuid::from_u128(id),
+                1,
+                &scope(tenant),
+                "catalog",
+            )
+            .await
+            .expect("place hold");
+        }
+
+        let compactor = CompactorConfig::default();
+        let clock =
+            ravel_maintain::FixedClock::new(compactor.protection_horizon_ns.saturating_mul(2));
+        let mut memo = MaintainMemo::with_default_interval();
+        let safety = MaintenanceSafetyMetrics::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let worker = solo_worker();
+        let live_set = worker.solo_live_set();
+        let mut cycle = async |store: &dyn ObjectStoreBackend| -> u64 {
+            let metrics = TenantDiscoveryMetrics::default();
+            run_discovery_cycle(
+                store,
+                None,
+                &compactor,
+                &RetentionConfig::default(),
+                1,
+                &mut memo,
+                &metrics,
+                &safety,
+                &ownership,
+                &worker,
+                &live_set,
+                &clock,
+                None,
+            )
+            .await;
+            metrics.tenants_maintained()
+        };
+
+        // C1: both holds stand. The gauge is the sum, and each tenant's
+        // figure is in its INFO line.
+        let log = CapturedLog::default();
+        {
+            let _guard = log.install_info();
+            assert_eq!(cycle(&*store).await, 2, "C1: both tenants ticked");
+        }
+        assert_eq!(gauge(&safety), (7, 0, 0), "C1");
+        for (tenant, held) in [(&acme, 5), (&globex, 2)] {
+            let held = format!("held_by_legal_hold={held}");
+            assert_eq!(
+                log.lines_with(&[
+                    "unreferenced catalog object sweep pass complete",
+                    "signal=Metrics",
+                    &tenant.to_hex(),
+                    &held,
+                ])
+                .len(),
+                1,
+                "C1: one sweep line for {} with {held}",
+                tenant.to_hex()
+            );
+        }
+        assert_eq!(deleted(&safety), 0, "C1: nothing deleted under the holds");
+
+        // C2: nothing changed. The cycle starts from zero.
+        cycle(&*store).await;
+        assert_eq!(gauge(&safety), (7, 0, 0), "C2");
+
+        // C3: acme's metrics sweep fails its first LIST and adds nothing.
+        let faulted = FaultStore::new(
+            Arc::clone(&store),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::List, ScriptedFault::Transient("snap down".into()))
+                    .with_key_contains(format!(
+                        "t/{}/catalog/{}/snap/",
+                        acme.to_hex(),
+                        Signal::Metrics.key_prefix()
+                    ))
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        );
+        cycle(&faulted).await;
+        assert_eq!(
+            faulted.fault_count(Op::List, FaultKind::Transient),
+            1,
+            "C3: acme's catalog LIST faulted"
+        );
+        assert_eq!(gauge(&safety), (2, 0, 0), "C3");
+
+        // C4: acme's legal-hold refresh fails, so its tick does not reach
+        // the sweep.
+        let hold_prefix = keys::commit_shard_prefix(&acme, Signal::Audit, AUDIT_HOLD_SHARD)
+            .expect("hold shard prefix");
+        let faulted = FaultStore::new(
+            Arc::clone(&store),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::List, ScriptedFault::Transient("hold shard down".into()))
+                    .with_key_contains(hold_prefix)
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        );
+        let failures_before = safety.legal_hold_refresh_failures();
+        cycle(&faulted).await;
+        assert_eq!(
+            faulted.fault_count(Op::List, FaultKind::Transient),
+            1,
+            "C4: acme's hold refresh faulted"
+        );
+        assert_eq!(
+            safety.legal_hold_refresh_failures(),
+            failures_before + 1,
+            "C4"
+        );
+        assert_eq!(gauge(&safety), (2, 0, 0), "C4");
+
+        // C5: acme's hold clears; its five objects go.
+        write_hold_clear(&*store, &acme, Uuid::from_u128(0x4747_c), 2, &scope(&acme))
+            .await
+            .expect("clear acme's hold");
+        let deleted_before = deleted(&safety);
+        cycle(&*store).await;
+        assert_eq!(gauge(&safety), (2, 0, 0), "C5");
+        assert_eq!(deleted(&safety), deleted_before + 5, "C5");
+        for key in &acme_unnamed {
+            assert!(
+                store.get(key, GetRange::Full).await.is_err(),
+                "C5: {key} is swept"
+            );
+        }
+
+        // C6: globex's hold clears; the gauge publishes 0.
+        write_hold_clear(
+            &*store,
+            &globex,
+            Uuid::from_u128(0x4747_d),
+            2,
+            &scope(&globex),
+        )
+        .await
+        .expect("clear globex's hold");
+        let deleted_before = deleted(&safety);
+        cycle(&*store).await;
+        assert_eq!(gauge(&safety), (0, 0, 0), "C6");
+        assert_eq!(deleted(&safety), deleted_before + 2, "C6");
+        for key in &globex_unnamed {
+            assert!(
+                store.get(key, GetRange::Full).await.is_err(),
+                "C6: {key} is swept"
+            );
+        }
     }
 
     // --- ADR-0064 selective erasure, driven through `run_tick` ---

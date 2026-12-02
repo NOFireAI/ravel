@@ -6147,6 +6147,10 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// cycle, summed over the pairs. A gauge, rendered as
     /// `ravel_maintain_erasure_first_sights`.
     pub erasure_first_sights: u64,
+    /// Catalog objects of this signal the catalog sweep kept because of a
+    /// legal hold, summed over the pairs swept that cycle. A gauge, rendered
+    /// as `ravel_maintain_catalog_objects_held_by_legal_hold`.
+    pub catalog_objects_held_by_legal_hold: u64,
     /// Claim acquisitions for this signal since process start, fresh or
     /// stolen (ADR-1029 decision 3, issue #1035). A counter, backing
     /// `ravel_maintain_claims_acquired_total`.
@@ -6351,6 +6355,8 @@ impl MaintenanceSafetySnapshot {
                     erasure_requests_without_refold_route: metrics
                         .erasure_requests_without_refold_route(signal),
                     erasure_first_sights: metrics.erasure_first_sights(signal),
+                    catalog_objects_held_by_legal_hold: metrics
+                        .catalog_objects_held_by_legal_hold(signal),
                     claims_acquired: metrics.claims_acquired(signal),
                     claims_stolen: metrics.claims_stolen(signal),
                     claims_lost: metrics.claims_lost(signal),
@@ -7195,6 +7201,29 @@ fn render_maintain_safety_family(
             "ravel_maintain_erasure_first_sights",
             &labels(mode, signal.signal),
             signal.erasure_first_sights,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_catalog_objects_held_by_legal_hold",
+        "Catalog objects (snapshot parts and index objects under the catalog's snap/ and idx/ \
+         prefixes) that the catalog HEAD does not name, older than the protection horizon, \
+         that the catalog sweep kept because of a legal hold, by signal, summed over the \
+         (tenant, signal) pairs swept in this process's most recent completed maintenance \
+         cycle: sum across maintain replicas for the fleet. A pair with no catalog HEAD adds \
+         0. A pair whose sweep failed, or whose tick did not reach the sweep (a failed \
+         legal-hold refresh), adds nothing that cycle. A hold over catalog keys pauses \
+         neither the erasure rewrite nor the request's .done. The sweep's INFO line gives \
+         the figure per tenant.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_catalog_objects_held_by_legal_hold",
+            &labels(mode, signal.signal),
+            signal.catalog_objects_held_by_legal_hold,
         );
     }
 
@@ -16526,6 +16555,7 @@ mod tests {
                     erasure_requests_waiting_for_newer_head: 0,
                     erasure_requests_without_refold_route: 0,
                     erasure_first_sights: 0,
+                    catalog_objects_held_by_legal_hold: 0,
                     claims_acquired: 15,
                     claims_stolen: 14,
                     claims_lost: 17,
@@ -16557,6 +16587,7 @@ mod tests {
                     erasure_requests_waiting_for_newer_head: 0,
                     erasure_requests_without_refold_route: 0,
                     erasure_first_sights: 0,
+                    catalog_objects_held_by_legal_hold: 0,
                     claims_acquired: 0,
                     claims_stolen: 0,
                     claims_lost: 0,
@@ -17944,15 +17975,19 @@ mod tests {
     fn render_includes_catalog_objects_deleted_by_kind() {
         let safety = crate::maintain::MaintenanceSafetyMetrics::default();
         for _ in 0..2 {
-            safety.record_catalog_sweep(&ravel_maintain::CatalogSweepOutcome {
-                deleted: 15,
-                kept: 99,
-                deleted_csnap: 1,
-                deleted_npost: 2,
-                deleted_cstat: 3,
-                deleted_kidx: 4,
-                deleted_other: 5,
-            });
+            safety.record_catalog_sweep(
+                Signal::Metrics,
+                &ravel_maintain::CatalogSweepOutcome {
+                    deleted: 15,
+                    kept: 99,
+                    deleted_csnap: 1,
+                    deleted_npost: 2,
+                    deleted_cstat: 3,
+                    deleted_kidx: 4,
+                    deleted_other: 5,
+                    held_by_legal_hold: 0,
+                },
+            );
         }
         let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
         let body = render(
@@ -18007,6 +18042,50 @@ mod tests {
                 "ravel_maintain_catalog_objects_deleted_total{mode=\"maintain\",kind=\"cstat\"} 6",
                 "ravel_maintain_catalog_objects_deleted_total{mode=\"maintain\",kind=\"kidx\"} 8",
                 "ravel_maintain_catalog_objects_deleted_total{mode=\"maintain\",kind=\"other\"} 10",
+            ]
+        );
+    }
+
+    /// The catalog sweep's held count reaches `/metrics` per signal: the
+    /// passes recorded in one cycle add up per signal, and a signal with no
+    /// pass renders 0.
+    #[test]
+    fn catalog_objects_held_by_legal_hold_renders_per_signal() {
+        let safety = crate::maintain::MaintenanceSafetyMetrics::default();
+        safety.begin_scan_cycle();
+        for (signal, held) in [(Signal::Metrics, 5), (Signal::Metrics, 2), (Signal::Logs, 3)] {
+            safety.record_catalog_sweep(
+                signal,
+                &ravel_maintain::CatalogSweepOutcome {
+                    kept: held,
+                    held_by_legal_hold: held,
+                    ..ravel_maintain::CatalogSweepOutcome::default()
+                },
+            );
+        }
+        safety.publish_scan_cycle();
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let mut body = String::new();
+        render_maintain_safety_family(&mut body, Mode::Maintain, &snapshot);
+
+        let name = "ravel_maintain_catalog_objects_held_by_legal_hold";
+        assert_eq!(
+            body.lines()
+                .filter(|l| *l == format!("# TYPE {name} gauge"))
+                .count(),
+            1,
+            "exactly one TYPE line:\n{body}"
+        );
+        let samples: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with(&format!("{name}{{")))
+            .collect();
+        assert_eq!(
+            samples,
+            vec![
+                "ravel_maintain_catalog_objects_held_by_legal_hold{mode=\"maintain\",signal=\"metrics\"} 7",
+                "ravel_maintain_catalog_objects_held_by_legal_hold{mode=\"maintain\",signal=\"logs\"} 3",
+                "ravel_maintain_catalog_objects_held_by_legal_hold{mode=\"maintain\",signal=\"spans\"} 0",
             ]
         );
     }
@@ -18286,6 +18365,7 @@ mod tests {
                 erasure_requests_waiting_for_newer_head: 1,
                 erasure_requests_without_refold_route: 1,
                 erasure_first_sights: 1,
+                catalog_objects_held_by_legal_hold: 1,
                 claims_acquired: 1,
                 claims_stolen: 1,
                 claims_lost: 1,
@@ -18354,6 +18434,7 @@ mod tests {
                 || line.starts_with("ravel_maintain_erasure_requests_waiting_for_newer_head")
                 || line.starts_with("ravel_maintain_erasure_requests_without_refold_route_total")
                 || line.starts_with("ravel_maintain_erasure_first_sights")
+                || line.starts_with("ravel_maintain_catalog_objects_held_by_legal_hold")
                 || line.starts_with("ravel_maintain_late_commit_records_total")
                 || line.starts_with("ravel_maintain_store_clock_unobserved_total")
             {
@@ -18441,6 +18522,7 @@ mod tests {
                 "counter",
             ),
             ("ravel_maintain_erasure_first_sights", "gauge"),
+            ("ravel_maintain_catalog_objects_held_by_legal_hold", "gauge"),
         ] {
             assert_eq!(
                 body.lines()
@@ -18448,6 +18530,13 @@ mod tests {
                     .count(),
                 1,
                 "{name} TYPE line:\n{body}"
+            );
+            assert_eq!(
+                body.lines()
+                    .filter(|l| l.starts_with(&format!("# HELP {name} ")))
+                    .count(),
+                1,
+                "{name} HELP line:\n{body}"
             );
             for signal in ["metrics", "logs", "spans"] {
                 let line = format!("{name}{{mode=\"maintain\",signal=\"{signal}\"}} 0");
