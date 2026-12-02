@@ -1171,6 +1171,14 @@ pub struct SupersededSweepOutcome {
     /// held for an unreadable HEAD, the pinned-query window, a legal hold, or a
     /// refused delete is not here, since no re-fold releases those.
     pub blocked_named_hours: BTreeSet<u32>,
+    /// For each erasure request id applied on a chain group counted in
+    /// [`Self::held_by_snapshot`], the ingest hours of those groups. Filled
+    /// only for the reason that fills [`Self::blocked_named_hours`]: a group
+    /// held for an unreadable HEAD, the pinned-query window, or a legal hold
+    /// adds no hour here. A group whose chain could not be walked to the end
+    /// adds its hour under the requests its surviving records name and under
+    /// no other.
+    pub named_hours_by_request: BTreeMap<String, BTreeSet<u32>>,
     /// The unnamed-since marker requests and transitions of this pass.
     pub unnamed_markers: MarkerStats,
     /// What this pass's orphan-marker reap did, when one ran.
@@ -1278,6 +1286,12 @@ pub struct SupersededHolds {
     /// [`SupersededSweepOutcome::conflict_truncated_buckets`], unioned across
     /// shards.
     pub conflict_truncated_buckets: BTreeSet<HeldBucket>,
+    /// [`SupersededSweepOutcome::named_hours_by_request`], the hours unioned
+    /// per request across shards. Its keys are a subset of
+    /// [`Self::request_ids`] by construction (the arm that adds an hour here
+    /// also notes the group's requests there), so [`Self::is_empty`] does not
+    /// read it.
+    pub named_hours_by_request: BTreeMap<String, BTreeSet<u32>>,
 }
 
 impl SupersededHolds {
@@ -1291,6 +1305,12 @@ impl SupersededHolds {
             .extend(outcome.conflict_request_ids.iter().cloned());
         self.conflict_truncated_buckets
             .extend(outcome.conflict_truncated_buckets.iter().copied());
+        for (request_id, hours) in &outcome.named_hours_by_request {
+            self.named_hours_by_request
+                .entry(request_id.clone())
+                .or_default()
+                .extend(hours.iter().copied());
+        }
     }
 
     /// `true` when nothing was held: every `.dreq` past its horizon is
@@ -1608,6 +1628,13 @@ async fn sweep_superseded_impl(
             SnapshotGate::Blocked(SnapshotBlock::Named) => {
                 outcome.held_by_snapshot += group.object_count();
                 outcome.blocked_named_hours.insert(group.ingest_hour_bucket);
+                for request_id in &group.request_ids {
+                    outcome
+                        .named_hours_by_request
+                        .entry(request_id.clone())
+                        .or_default()
+                        .insert(group.ingest_hour_bucket);
+                }
                 outcome.note_hold(group, shard);
             }
             SnapshotGate::Blocked(SnapshotBlock::Unreadable) => {
@@ -4470,7 +4497,7 @@ fn catalog_idx_prefix(tenant: &TenantHash, signal: Signal) -> String {
 // --- Rule 6: erasure-request (.dreq) removal (ADR-0064 decision 5) -----------
 
 /// What one erasure-request sweep pass did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErasureRequestSweepOutcome {
     /// `.dreq` objects deleted (or, under `dry_run`, that would have been).
     pub deleted: usize,
@@ -4496,6 +4523,20 @@ pub struct ErasureRequestSweepOutcome {
     /// sums it into
     /// `ravel_maintain_dreq_held_by_superseded_inputs_total`.
     pub held_by_superseded_inputs: usize,
+    /// The ingest hours of the chain groups this pass's observing rule-2 pass
+    /// held because the live HEAD snapshot names an object in them
+    /// ([`SupersededHolds::named_hours_by_request`]), taken over the
+    /// candidates only: requests with a `.done`, past their horizon, and not
+    /// lease-protected. A fold that re-lists such an hour writes a HEAD that
+    /// names none of the chain's inputs, which ends that reason for the
+    /// hold; the `.dreq` still waits for a deleting pass to write and age the
+    /// chain's unnamed-since marker. A candidate kept only because a chain
+    /// could not be walked to the end adds no hour of its own, and a group
+    /// held for an unreadable HEAD, the pinned-query window or a legal hold
+    /// adds none. Derived afresh on every pass, never remembered. Empty when
+    /// there is no candidate and when the observation's hold re-read failed.
+    /// The server's maintain loop sends these hours to its refold queue.
+    pub refold_hours: BTreeSet<u32>,
 }
 
 /// Delete every erasure request `t/<tenant_hash>/<signal>/del/<request_id>.dreq`
@@ -4566,6 +4607,17 @@ pub struct ErasureRequestSweepOutcome {
 ///   by it.
 /// - the [`LeaseCheck`] passes: a legal hold over the `del/` keyspace pins the
 ///   request exactly as it pins any other object.
+///
+/// The result carries [`ErasureRequestSweepOutcome::refold_hours`]: the hours
+/// of the chain groups the observation held because the live HEAD names an
+/// object in them, for the requests that are candidates. A `.done` written
+/// while HEAD still named a rewrite's inputs keeps its `.dreq` here, and
+/// nothing else asks for those hours on the request's behalf while its chain
+/// is young: the completion pass does not look at a completed request, and
+/// the deleting rule-2 pass walks a chain only once its live record is past
+/// the horizon. The caller
+/// sends them to the fold's refold queue. Nothing remembers them: a pass that
+/// keeps the `.dreq` for that reason reports them again.
 ///
 /// A completion's `bucket_drops` is informational only. No part of this rule
 /// reads it: not the hold decision, and not the scope of the observation. The
@@ -4663,6 +4715,7 @@ pub async fn sweep_erasure_requests(
             deleted: 0,
             kept,
             held_by_superseded_inputs: 0,
+            refold_hours: BTreeSet::new(),
         });
     }
 
@@ -4676,9 +4729,19 @@ pub async fn sweep_erasure_requests(
             deleted: 0,
             kept,
             held_by_superseded_inputs: 0,
+            refold_hours: BTreeSet::new(),
         });
     };
     let late_buckets = late_commit_buckets(store, config, tenant, signal, &commit_keyspace).await?;
+
+    // Taken over every candidate before any of the keeps below, so which keep
+    // a candidate meets first does not decide its hours.
+    let refold_hours: BTreeSet<u32> = candidates
+        .iter()
+        .filter_map(|(request_id, _)| holds.named_hours_by_request.get(&request_id.to_string()))
+        .flatten()
+        .copied()
+        .collect();
 
     let mut deleted = 0usize;
     let mut held_by_superseded_inputs = 0usize;
@@ -4771,6 +4834,7 @@ pub async fn sweep_erasure_requests(
         deleted,
         kept,
         held_by_superseded_inputs,
+        refold_hours,
     })
 }
 

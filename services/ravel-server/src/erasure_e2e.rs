@@ -2509,6 +2509,239 @@ mod metrics_leaves {
                 .collect();
         assert_eq!(dones, vec![done_key], "exactly one .done");
     }
+
+    /// Put a `.done` for the metrics request `request_id`, completed at
+    /// `completed_ns`, as a release with no HEAD condition writes it. Returns
+    /// its key.
+    async fn put_done(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        request_id: Uuid,
+        completed_ns: i64,
+    ) -> String {
+        let completion = ravel_proto::commit::v1::ErasureCompletion {
+            format_version: ravel_commit::erasure::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: request_id.to_string(),
+            predicate_hash: vec![0x11; 32],
+            bucket_drops: Vec::new(),
+            requested_unix_ns: completed_ns,
+            completed_unix_ns: completed_ns,
+            deferral_cause: 0,
+        };
+        ravel_commit::erasure::validate_completion(&completion).expect("valid .done");
+        let key = keys::erasure_completion_key_for(&completion).expect("done key");
+        store
+            .put(
+                &key,
+                ravel_commit::erasure::encode_completion(&completion),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put .done, which no tick wrote");
+        key
+    }
+
+    /// Issue #4747, ADR-4747 "A `.done` already written": a `.dreq` kept
+    /// because HEAD names an object its rewrites superseded queues its own
+    /// hour, and goes once the refold and a deleting sweep have both run.
+    ///
+    /// R1 is rewritten at t1 under a HEAD naming its input, and its `.done`
+    /// put at t1. R2 is rewritten at t2, past R1's horizon, superseding R1's
+    /// record, and its `.done` put at t2. At t3 a fresh queue holds exactly
+    /// [0]: no request is pending and the deleting sweep walks no chain whose
+    /// live record is inside its horizon, so only the `.dreq` sweep sends it,
+    /// and it is sent again on a later pass because nothing remembers it. The
+    /// fold at t3 + 1 min re-lists hour 0 and writes a HEAD naming neither of
+    /// R1's inputs. At t3 + 2 min the `.dreq` is still kept, now for the
+    /// pinned-query window (no deleting sweep has written the chain's
+    /// unnamed-since marker), and nothing is queued. At R2's horizon the
+    /// deleting sweep walks the chain and the `.dreq` goes; both `.done`
+    /// records stay.
+    ///
+    /// Against the tick that sends only the completion hours, the queue is
+    /// empty at t3.
+    #[tokio::test]
+    async fn a_kept_dreq_is_swept_after_the_refold_it_queued() {
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStoreBackend> = mem.clone();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let set_clock = |now_ns: i64| mem.set_clock_ms(u64::try_from(now_ns / 1_000_000).unwrap());
+        const MINUTE_NS: i64 = NS_PER_HOUR / 60;
+
+        let s0 = publish_object(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            &[
+                (ERASED_INSTANCE, SHARED_JOB),
+                (ERASED_INSTANCE, ERASED_ONLY_JOB),
+                (SURVIVING_INSTANCE, SHARED_JOB),
+            ],
+        )
+        .await;
+        publish_object(
+            store.as_ref(),
+            &tenant_id,
+            1,
+            &[(OTHER_INSTANCE, SHARED_JOB)],
+        )
+        .await;
+        let catalog = leaf_catalog(Arc::clone(&store));
+        let mut harness = TickHarness::new();
+        let horizon = harness.protection_horizon_ns();
+        let queued = |refold: &RefoldQueue| {
+            refold
+                .peek(&tenant, Signal::Metrics, usize::MAX)
+                .hours()
+                .collect::<Vec<_>>()
+        };
+
+        let t1 = TEST_NOW_NS;
+        set_clock(t1);
+        let report = fold_at(
+            &catalog,
+            store.as_ref(),
+            &tenant,
+            &harness,
+            &RefoldQueue::default(),
+            t1,
+        )
+        .await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        let r1 = Uuid::from_u128(0x4747_00E1);
+        let r1_dreq = submit_erasure_request_on(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            r1,
+            "instance",
+            ERASED_INSTANCE,
+            t1,
+        )
+        .await;
+        harness
+            .tick_with_refold(
+                store.as_ref(),
+                &tenant,
+                t1,
+                SHARD_COUNT,
+                &RefoldQueue::default(),
+            )
+            .await;
+        assert_eq!(
+            rewrite_records(store.as_ref(), &tenant, Signal::Metrics, 0, 0)
+                .await
+                .len(),
+            1
+        );
+        let r1_done = put_done(store.as_ref(), &tenant, r1, t1).await;
+
+        let t2 = t1 + horizon + MINUTE_NS;
+        set_clock(t2);
+        let r2 = Uuid::from_u128(0x4747_00E2);
+        submit_erasure_request_on(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            r2,
+            "instance",
+            SURVIVING_INSTANCE,
+            t2,
+        )
+        .await;
+        harness
+            .tick_with_refold(
+                store.as_ref(),
+                &tenant,
+                t2,
+                SHARD_COUNT,
+                &RefoldQueue::default(),
+            )
+            .await;
+        let records = rewrite_records(store.as_ref(), &tenant, Signal::Metrics, 0, 0).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| !r.superseded_record_key.is_empty())
+                .count(),
+            1,
+            "R2's record supersedes R1's"
+        );
+        let r2_done = put_done(store.as_ref(), &tenant, r2, t2).await;
+
+        let t3 = t2 + MINUTE_NS;
+        set_clock(t3);
+        let refold = RefoldQueue::default();
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t3, SHARD_COUNT, &refold)
+            .await;
+        assert_eq!(queued(&refold), vec![0], "the .dreq sweep sends hour 0");
+        assert_eq!(refold.pending_len(), 1);
+
+        set_clock(t3 + MINUTE_NS);
+        let report = fold_at(
+            &catalog,
+            store.as_ref(),
+            &tenant,
+            &harness,
+            &refold,
+            t3 + MINUTE_NS,
+        )
+        .await;
+        assert_eq!(report.folded, vec![tenant], "{report:?}");
+        assert!(report.no_op.is_empty(), "an entry changed: {report:?}");
+        assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+        let entries = head_entries(store.as_ref(), &read_head(store.as_ref(), &tenant).await).await;
+        assert!(
+            entries
+                .iter()
+                .all(|(_, _, hash)| hash[..] != s0.content_hash[..]),
+            "HEAD names neither of R1's inputs: {entries:?}"
+        );
+        assert_eq!(refold.pending_len(), 0);
+
+        let held = harness
+            .safety
+            .dreq_held_by_superseded_inputs(Signal::Metrics);
+        set_clock(t3 + 2 * MINUTE_NS);
+        harness
+            .tick_with_refold(
+                store.as_ref(),
+                &tenant,
+                t3 + 2 * MINUTE_NS,
+                SHARD_COUNT,
+                &refold,
+            )
+            .await;
+        assert!(
+            object_exists(store.as_ref(), &r1_dreq).await,
+            "the refold does not release the .dreq"
+        );
+        assert_eq!(refold.pending_len(), 0, "nothing queued after the refold");
+        assert_eq!(
+            harness
+                .safety
+                .dreq_held_by_superseded_inputs(Signal::Metrics),
+            held + 1,
+            "R1's .dreq held for the pinned-query window"
+        );
+
+        let t4 = t2 + horizon + MINUTE_NS;
+        set_clock(t4);
+        harness
+            .tick_with_refold(store.as_ref(), &tenant, t4, SHARD_COUNT, &refold)
+            .await;
+        assert!(
+            !object_exists(store.as_ref(), &r1_dreq).await,
+            "R1's .dreq is gone"
+        );
+        assert!(object_exists(store.as_ref(), &r1_done).await);
+        assert!(object_exists(store.as_ref(), &r2_done).await);
+    }
 }
 
 // === Logs: full HTTP e2e chain (SQL surface) ==============================

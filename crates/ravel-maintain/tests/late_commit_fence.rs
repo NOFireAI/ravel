@@ -1447,6 +1447,7 @@ async fn a_late_l0_landing_after_completion_keeps_the_dreq() {
             deleted: 0,
             kept: 1,
             held_by_superseded_inputs: 1,
+            refold_hours: BTreeSet::new(),
         }
     );
     assert!(exists(&store, &pending[0].request_key).await);
@@ -1467,6 +1468,7 @@ async fn with_the_fence_off_a_late_l0_landing_after_completion_keeps_the_dreq() 
             deleted: 0,
             kept: 1,
             held_by_superseded_inputs: 1,
+            refold_hours: BTreeSet::new(),
         }
     );
     assert!(exists(&store, &pending[0].request_key).await);
@@ -1498,6 +1500,7 @@ async fn a_late_l0_outside_the_window_does_not_keep_the_dreq() {
             deleted: 1,
             kept: 0,
             held_by_superseded_inputs: 0,
+            refold_hours: BTreeSet::new(),
         }
     );
     assert!(!exists(&store, &pending[0].request_key).await);
@@ -1552,6 +1555,7 @@ async fn a_late_l0_in_a_tombstoned_bucket_keeps_the_dreq_until_it_is_deleted() {
             deleted: 0,
             kept: 1,
             held_by_superseded_inputs: 1,
+            refold_hours: BTreeSet::new(),
         }
     );
     assert!(exists(&store, &pending[0].request_key).await);

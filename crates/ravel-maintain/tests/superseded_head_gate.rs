@@ -957,6 +957,11 @@ async fn dreq_outlives_every_superseded_input_case(drops: Drops) {
         .await
         .expect("dreq sweep");
         assert_eq!(dreq.deleted, 0, "{step}: the .dreq horizon has not elapsed");
+        assert_eq!(
+            dreq.refold_hours,
+            BTreeSet::new(),
+            "{step}: no candidate, so no hour"
+        );
         assert_ordering(mem.as_ref(), &dreq_key, &input_data_keys, step).await;
     }
 
@@ -989,6 +994,11 @@ async fn dreq_outlives_every_superseded_input_case(drops: Drops) {
         dreq.held_by_superseded_inputs, 1,
         "held for the stated reason, not merely by the horizon"
     );
+    assert_eq!(
+        dreq.refold_hours,
+        BTreeSet::from([OLD_HOUR]),
+        "the hour whose HEAD entries keep the .dreq is reported for a refold"
+    );
     assert_ordering(mem.as_ref(), &dreq_key, &input_data_keys, "at the horizon").await;
     assert!(
         mem.head(&rw_key).await.is_ok(),
@@ -1019,11 +1029,215 @@ async fn dreq_outlives_every_superseded_input_case(drops: Drops) {
     .expect("dreq sweep");
     assert_eq!(dreq.deleted, 1, "the .dreq is removed once, and only now");
     assert_eq!(dreq.held_by_superseded_inputs, 0);
+    assert_eq!(dreq.refold_hours, BTreeSet::new(), "nothing left to refold");
     assert!(mem.head(&dreq_key).await.is_err(), ".dreq physically gone");
     assert!(
         mem.head(&done_key).await.is_ok(),
         ".done is permanent audit evidence, never swept"
     );
+}
+
+/// One L0 input in `hour` carrying `keep` and `victim`, written by its own
+/// writer.
+async fn seed_victim_input(store: &dyn ObjectStoreBackend, hour: u32, writer: u128) -> String {
+    let hour_ns = i64::from(hour) * NS_PER_HOUR;
+    seed_input(
+        store,
+        &InputSpec::new_at(
+            hour,
+            Uuid::from_u128(writer),
+            1,
+            1,
+            vec![
+                raw_series("keep", &[("k", "a")], &[(hour_ns + 1_000, 1.0)]),
+                raw_series("victim", &[("k", "b")], &[(hour_ns + 2_000, 5.0)]),
+            ],
+        ),
+    )
+    .await
+}
+
+/// Each candidate reports the hours of its own HEAD-named chain groups and
+/// nothing else. P and Q are completed past their horizon over two distinct
+/// hours; X is completed over a third hour but is still inside its horizon, so
+/// it is no candidate although HEAD names its rewrite's inputs too.
+///
+/// Flipped lines: sending the observation's whole `blocked_named_hours` adds
+/// X's hour; letting each candidate's hours replace the last leaves one hour.
+#[tokio::test]
+async fn a_held_dreq_reports_only_its_own_named_hours() {
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let (hour_p, hour_q, hour_x) = (OLD_HOUR, OLD_HOUR - 1, OLD_HOUR - 2);
+    let (id_p, id_q, id_x) = (request_id_n(1), request_id_n(2), request_id_n(3));
+    seed_victim_input(mem.as_ref(), hour_p, 0xC1).await;
+    seed_victim_input(mem.as_ref(), hour_q, 0xC2).await;
+    seed_victim_input(mem.as_ref(), hour_x, 0xC3).await;
+    let recent_ns = i64::from(RECENT_HOUR) * NS_PER_HOUR;
+    seed_input(
+        mem.as_ref(),
+        &InputSpec::new_at(
+            RECENT_HOUR,
+            Uuid::from_u128(0xB1),
+            1,
+            1,
+            vec![raw_series(
+                "keep",
+                &[("k", "c")],
+                &[(recent_ns + 1_000, 2.0)],
+            )],
+        ),
+    )
+    .await;
+
+    fold_head(&mem, created, 1, None).await;
+    let bucket = |hour| Bucket::new(tenant_hash(), Signal::Metrics, SHARD, hour);
+    for (hour, id) in [(hour_p, id_p), (hour_q, id_q), (hour_x, id_x)] {
+        run_rewrite_in(
+            mem.as_ref(),
+            &clock,
+            &bucket(hour),
+            &[pending_request_for(id, "victim")],
+        )
+        .await;
+    }
+    fold_head(&mem, created + 3 * NS_PER_HOUR, 2, None).await;
+    for hour in [hour_p, hour_q, hour_x] {
+        assert_eq!(
+            head_named_data_keys(mem.as_ref(), hour).await.len(),
+            1,
+            "HEAD still names hour {hour}'s pre-rewrite input"
+        );
+    }
+
+    let now = past_horizon(created);
+    clock.set(now);
+    seed_dreq_and_done_for(mem.as_ref(), id_p, "victim", created, Drops::Absent).await;
+    seed_dreq_and_done_for(mem.as_ref(), id_q, "victim", created, Drops::Absent).await;
+    let (dreq_x, _) =
+        seed_dreq_and_done_for(mem.as_ref(), id_x, "victim", now, Drops::Absent).await;
+
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    assert_eq!(
+        dreq,
+        ErasureRequestSweepOutcome {
+            deleted: 0,
+            kept: 3,
+            held_by_superseded_inputs: 2,
+            refold_hours: BTreeSet::from([hour_p, hour_q]),
+        }
+    );
+    assert!(mem.head(&dreq_x).await.is_ok());
+}
+
+/// C1's fixture at its step-3 clock: a `.done` past its horizon while HEAD
+/// names the rewrite's inputs. Returns the clock, the `.dreq` key and the
+/// old hour's two input commit keys.
+async fn completed_while_head_names_the_inputs(
+    mem: &Arc<MemoryStore>,
+) -> (FixedClock, String, [String; 2]) {
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    let commit_keys = seed_two_hours(mem.as_ref()).await;
+    fold_head(mem, created, 1, None).await;
+    run_rewrite(mem.as_ref(), &clock).await;
+    fold_head(mem, created + 3 * NS_PER_HOUR, 2, None).await;
+    let (dreq_key, _) = seed_dreq_and_done(mem.as_ref(), created, Drops::Absent).await;
+    clock.set(created + cfg().protection_horizon_ns);
+    (clock, dreq_key, commit_keys)
+}
+
+/// A `.dreq` kept for a reason no refold ends reports no hour, and a failed
+/// HEAD read reports nothing at all. Each leg starts from its own store.
+///
+/// Flipped line: recording the hours for every held group (in `note_hold`)
+/// fails legs (a) to (c).
+#[tokio::test]
+async fn a_dreq_kept_for_another_reason_reports_no_hours() {
+    // (a) HEAD present but undecodable: the group is held Unreadable.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, dreq_key, _) = completed_while_head_names_the_inputs(&mem).await;
+    mem.put(
+        &head_key(),
+        b"not a catalog head".to_vec().into(),
+        PutOptions::default(),
+    )
+    .await
+    .expect("overwrite HEAD");
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    let unreadable = (dreq.held_by_superseded_inputs, dreq.refold_hours);
+    assert!(mem.head(&dreq_key).await.is_ok());
+
+    // (b) The hour is reconciled and no deleting sweep has written the
+    // chain's unnamed-since marker: the group is held PinnedWindow.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, dreq_key, _) = completed_while_head_names_the_inputs(&mem).await;
+    let horizon = sealed_now_ns() + cfg().protection_horizon_ns;
+    fold_head(&mem, horizon + 3 * NS_PER_HOUR, 3, Some(200)).await;
+    assert_eq!(
+        head_named_data_keys(mem.as_ref(), OLD_HOUR).await,
+        rewrite_part_keys(mem.as_ref(), &rewrite_record_key(mem.as_ref()).await).await,
+        "(b) the reconcile fold names the rewrite's part, not its inputs"
+    );
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    let pinned = (dreq.held_by_superseded_inputs, dreq.refold_hours);
+    assert!(mem.head(&dreq_key).await.is_ok());
+
+    // (c) A legal hold over one key of a group skips the group before its HEAD
+    // gate is matched. A raw L0 input is its own group, so the hold names one
+    // key of each of the hour's two groups.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, dreq_key, commit_keys) = completed_while_head_names_the_inputs(&mem).await;
+    let hold = HoldKeys(BTreeSet::from(commit_keys));
+    let dreq = sweep_erasure_requests(
+        mem.as_ref(),
+        &clock,
+        &cfg(),
+        &hold,
+        &tenant_hash(),
+        Signal::Metrics,
+    )
+    .await
+    .expect("dreq sweep");
+    let legal_hold = (dreq.held_by_superseded_inputs, dreq.refold_hours);
+    assert!(mem.head(&dreq_key).await.is_ok());
+
+    // Each of (a), (b) and (c) keeps the `.dreq`, counted, with no hour.
+    assert_eq!(
+        vec![unreadable, pinned, legal_hold],
+        vec![(1, BTreeSet::new()); 3],
+        "(held, refold_hours) for the unreadable HEAD, the pinned-query window and the legal \
+         hold"
+    );
+
+    // (d) The HEAD GET fails with a store error: the pass fails, deleting,
+    // counting and reporting nothing. The next pass reports the hour.
+    let mem = Arc::new(MemoryStore::new());
+    let (clock, dreq_key, _) = completed_while_head_names_the_inputs(&mem).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Get, ScriptedFault::Timeout)
+            .with_key_contains(head_key())
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let store = FaultStore::new(mem.clone(), plan);
+    assert!(
+        sweep_dreq(&store, &clock).await.is_err(),
+        "(d) a failed HEAD GET fails the pass"
+    );
+    assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
+    assert!(mem.head(&dreq_key).await.is_ok());
+    let dreq = sweep_dreq(mem.as_ref(), &clock).await.expect("dreq sweep");
+    assert_eq!(dreq.refold_hours, BTreeSet::from([OLD_HOUR]));
+}
+
+/// A [`LeaseCheck`] protecting exact keys, standing in for a legal hold.
+struct HoldKeys(BTreeSet<String>);
+
+impl LeaseCheck for HoldKeys {
+    fn is_protected(&self, key: &str) -> bool {
+        self.0.contains(key)
+    }
 }
 
 // --- (f) the erasure-invariant hole: supersession chains --------------------
