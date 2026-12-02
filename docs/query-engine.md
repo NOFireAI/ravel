@@ -4164,7 +4164,9 @@ label), the same allowlist ADR-0044 sets for `/metrics` labels.
 ### JSON response shape
 
 `GET /api/v1/query` and `/query_range`'s `stats` object carries these
-cost fields alongside the existing `segmentsFetched`/`segmentsPruned`:
+cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
+(the stage wall time under `stats.timings` is in "Stage timings
+(ADR-4802)" below):
 
 - `stats.accounting`: the `QueryAccountingSnapshot`, split by op for the
   S3 counters (`s3GetRequests`/`s3GetBytes`, `s3ListRequests`/
@@ -4692,6 +4694,117 @@ Every figure is the movement of the process-wide RAM-tier counters between
 the statement's start and its end, so statements that run at the same time
 move each other's figures. `misses` and `admittedBytes` are not split by
 intent because the cache does not count them per intent.
+
+### Stage timings (ADR-4802)
+
+`/api/v1/query` and `/api/v1/query_range` render `stats.timings` on every
+successful response (ADR-4802 decision 1, "Where time is recorded"). An
+error response carries no block. The block is built by the HTTP handlers of
+`ravel_query::http::router` only: `ravel-server`'s `QueryService` and the
+MCP backend call the untraced `promql_instant`/`promql_range`, which keep
+their signatures and render nothing new. The code is
+`crates/ravel-query/src/timings.rs`.
+
+Fields, keys exact. Durations are nanoseconds divided by 1e6, as fractional
+milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
+
+- `route`: `local`, `fanout`, `pushdown` or `fallback`, the route the
+  metrics fetch took (below).
+- `fallbackReason`: present only when `route` is `fallback`. Today the one
+  reason is `unsupported`: a worker answered that it cannot serve a slice,
+  and the coordinator fetched it locally.
+- `wallMs`, `otherMs`.
+- `stages`: `admissionMs`, `resolveMs`, `fetchMs`, `foldMs`, `evaluateMs`,
+  `auditMs`, `encodeMs`.
+- `snapshot`: `l0Segments`, `l1Parts`.
+- `segmentsPredicted`, `segmentsOpened`, `seriesFolded`, `samplesFolded`,
+  `peakReservedBytes`, `timerReads`.
+
+**The identity.** The stages run one after another. Opening a stage closes
+the open one at the same clock reading, so the stages leave no gap between
+them, and `otherMs` is the wall time outside every stage:
+`otherMs + sum(stages) == wallMs`, exactly in the integer nanoseconds the
+figures are rendered from (`timings_tile_the_request` in
+`crates/ravel-query/src/http/mod.rs`). A stage entered twice, as resolve and
+fetch are when a snapshot is invalidated and the query re-resolves, sums
+both intervals.
+
+**What each stage covers.** Each runs from where it is entered until the
+next stage is entered:
+
+- **admission**: from the fleet-global admission check. The check is
+  `try_admit`, which never queues: a query over the ceiling is refused at
+  once with a 503, so this stage measures the check, not a wait. It also
+  holds the request setup that follows (deadline and budget clamping, the
+  usage guard, selector planning) up to the first resolve.
+- **resolve**: the catalog snapshot resolve, with segment admission and the
+  request-budget check after it, for each resolve attempt of the metrics
+  lane and for the log lane's resolve.
+- **fetch**: from the end of a resolve until the fetch returns. On the
+  metrics lane that is the dictionary probe's arming, key-index routing,
+  every segment fetch, the distributed slice fetches, federation
+  (`federate_scalar`), and the per-batch fold the fetch runs as each object
+  completes. On the log lane it is the lane's budget checks and its log
+  fetch.
+- **fold**: the metrics lane's post-fetch merge on the coordinator: the
+  scalar fold's result, the cap checks over it and any pushed partials, the
+  histogram union and the precomputed count. The log lane has no fold
+  stage.
+- **evaluate**: the PromQL evaluation, including any wait for the read
+  gate's `promql_eval` site, and the usage record's fold that follows the
+  engine call.
+- **audit**: the audit submission and its durability wait.
+- **encode**: converting the result to its JSON form.
+
+`otherMs` is therefore the time before admission (authentication and
+parameter parsing) and the time between audit and encode (the
+partial-coverage gate and cost recording). A query with no selector (a
+literal) runs no resolve, fetch or fold, so its admission stage runs until
+evaluate.
+
+**The encode boundary.** `wallMs` starts at the handler's first statement
+and ends when the handler seals the block, after the result is converted and
+before the response body is built. Serializing the body, which includes the
+block itself, is outside `wallMs`.
+
+**Route.** `local` when the engine has no distributed context or the cost
+gate declined to distribute; `fanout` when slice workers answered raw runs;
+`pushdown` when they answered a partial aggregate (ADR-0103); `fallback`
+when a distributed fetch fell back to the local path. A query whose matcher
+sets took different routes reports the highest of `fallback`, `pushdown`,
+`fanout`, `local`, in that order. The log lane is never distributed and
+leaves the route as it is.
+
+**Counts.** All from the metrics lane; a query with no metrics selector
+reports 0 for each. `l0Segments` and `l1Parts` count the resolved segments
+by level (`SegmentLevel::L0` and `SegmentLevel::L1`, the compacted
+segments), before key-index pruning, from the winning resolve attempt. `segmentsPredicted` is that attempt's estimate
+(`stats.estimate.segments`); `segmentsOpened` is its
+pooled `segmentsOpened`, so on a query with log selectors it leaves out the
+log lane's opens that `stats.accounting.segmentsOpened` includes.
+`seriesFolded` is the series the fold produced plus pushed partial series
+plus native-histogram series; `samplesFolded` is the samples the fold
+produced (the sum `max_samples` is checked against) plus the pushed samples
+plus the histogram samples.
+
+**`peakReservedBytes`** is the highest `reserved()` of the engine's memory
+budget seen at any of this request's clock readings. The budget is shared by
+every query in the process, so the figure includes other queries'
+reservations, and it is sampled, so a peak between two readings is missed.
+
+**`timerReads`** counts this request's clock readings: one at the start, one
+per stage transition and one at the seal. Timers sit at stage granularity
+and never per sample, series, page row or segment; a metrics-only query with
+one resolve attempt reads the clock 10 times whatever its segment and sample
+counts (`timings_tile_the_request` pins this over 1, 2 and 4 segments and 10
+and 1,000 samples per series).
+
+The engine reads time only through the `ravel_cpu_gate::MonotonicClock` it
+holds (`QueryEngine::with_monotonic_clock`, `InstantClock` by default). The
+figures live in a request-scoped `QueryTimings` handle, not in
+`QueryStats`, which exists only when the query succeeds, so a holder of
+the handle can still read them after an error, a timeout or a dropped
+future.
 
 ### I/O dependency shape
 
