@@ -9136,6 +9136,75 @@ mod tests {
         assert!(log.lines_with(&[SERVED_LINE, &by_head]).is_empty());
     }
 
+    /// One request held for a newer HEAD in the sealed hour-0 bucket (no
+    /// HEAD) and still served in the unsealed hour-9_999 bucket, the hour it
+    /// was acknowledged in. Two ticks with no refold queue: blocked 0,
+    /// waiting 0 and the no-route counter 0 after each, no `.done`, and the
+    /// request still pending. The served line names it on both ticks; no
+    /// held line names it, and no pass defers.
+    ///
+    /// Rules out a waiting set that keeps a request the served set blocked
+    /// (waiting 1, and the counter 1 then 2).
+    #[tokio::test]
+    async fn a_request_held_in_one_bucket_and_served_in_another_waits_on_neither_gauge() {
+        let log = CapturedLog::default();
+        let store = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let worker = solo_worker();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        publish_erasable_bucket_at_hour(&store, &tenant_id, 9_999).await;
+        let request_id = Uuid::from_u128(0x4747_0E00);
+        let id = request_id.to_string();
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS - 1,
+        )
+        .await;
+        let done_key =
+            keys::erasure_completion_key(&tenant, Signal::Metrics, request_id).expect("done key");
+
+        let mut memo = MaintainMemo::with_default_interval();
+        let safety = MaintenanceSafetyMetrics::default();
+        let _subscriber = log.install_info();
+        for tick in 1..=2 {
+            safety.begin_scan_cycle();
+            refold_tick(&store, &tenant, &mut memo, &worker, None, &safety).await;
+            safety.publish_scan_cycle();
+            assert_eq!(
+                (
+                    safety.erasure_requests_blocked_by_head(Signal::Metrics),
+                    safety.erasure_requests_waiting_for_newer_head(Signal::Metrics),
+                    safety.erasure_requests_without_refold_route(Signal::Metrics),
+                ),
+                (0, 0, 0),
+                "(blocked, waiting, no-route counter) after tick {tick}"
+            );
+            assert!(
+                store.get(&done_key, GetRange::Full).await.is_err(),
+                "no .done after tick {tick}"
+            );
+            let pending = ravel_maintain::erasure_rewrite::pending_erasure_requests(
+                store.as_ref(),
+                &tenant,
+                Signal::Metrics,
+            )
+            .await
+            .expect("pending listing");
+            assert_eq!(pending.len(), 1, "pending requests after tick {tick}");
+        }
+        let served = log.lines_with(&[SERVED_LINE, &id]);
+        assert_eq!(served.len(), 2, "one served line a tick: {served:?}");
+        let held = log.lines_with(&[HELD_LINE, &id]);
+        assert!(held.is_empty(), "no held line: {held:?}");
+        let deferred = log.lines_with(&["erasure completion deferred"]);
+        assert!(deferred.is_empty(), "no pass defers: {deferred:?}");
+    }
+
     const NO_ROUTE_LINE: &str = "no refold route";
 
     /// The erasable metrics bucket at hour 0 with one pending request for
