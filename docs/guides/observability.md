@@ -2944,12 +2944,12 @@ the concurrency ceiling) logs no line.
 | `outcome` | `ok`: the stream reached its end. `error`: the stream yielded an error, or the statement failed, or the `DoGet` ended, before its first batch. `dropped`: the client dropped the stream before its end. |
 | `wall_ms` | Milliseconds on the server's injected clock from the point the ticket was decoded, matched to the tenant and admitted, to the line. |
 | `slices` | A compact JSON array, one entry per slice of a samples fan-out (`DistributedScanExec`): `{slice, rows, decoded_bytes, attempts, outcome}`. `rows` is the slice's rows before the coordinator's dedup. `decoded_bytes` is the in-memory size of the slice's batches, the figure the coordinator folds into its byte accounting for a worker's batches. `attempts` is 1 to 3. `outcome` is `served_assigned`, `served_redispatched`, `served_coordinator` or `failed`. A figure is `null` when the slice never recorded it: its partition never executed, or, for `outcome`, its fallback sequence never finished. Empty when the statement did not fan out. Only a statement that reads `samples` alone fans out, so a statement over any other table always has an empty array. |
-| `operators` | A compact JSON array of the executed plan's operators in pre-order: `{position, name, output_rows, compute_ns}`. `name` is the operator's type name, such as `RsegDedupExec`. A figure the operator does not report is `null`, never 0: `RsegScanExec` reports no `output_rows`. For `RsegScanExec` and `DistributedScanExec`, `compute_ns` is the time spent inside the scan's stream polls on the query's task, on a monotonic clock, summed over partitions. It leaves out every wait the scan awaits: store GETs, read-gate permits, a worker's next frame. It also leaves out the segment catalog decodes the fetcher hands to the read gate's blocking pool (those at or above the gate's inline floor; the server always attaches the gate). It includes page decode, the merge and batch building, and for `DistributedScanExec` the decoding of a worker's frames. It is not operating-system CPU time, and each poll adds at least 1 ns. Empty when the statement failed before its first batch. |
+| `operators` | A compact JSON array of the executed plan's operators in pre-order: `{position, name, output_rows, compute_ns}`. `name` is the operator's type name, such as `RsegDedupExec`. A figure the operator does not report is `null`, never 0: `RsegScanExec` reports no `output_rows`, and `CompactSlicesExec` and `LogsScanExec` register no compute timer, so their `compute_ns` is `null`. An operator that registers a compute timer counts 1 ns for each partition whose timer never ran. For `RsegScanExec` and `DistributedScanExec`, `compute_ns` is the time spent inside the scan's stream polls, on a monotonic clock, summed over partitions. It leaves out every wait the scan awaits: store GETs, read-gate permits, a worker's next frame. It also leaves out the segment catalog decodes that the read gate runs on its blocking pool: those whose decode memory reservation is 256 KiB or more, the read gate's inline floor (the server always attaches the gate). It includes page decode, the merge and batch building. For `DistributedScanExec` it includes decoding a worker's frames and the coordinator's own read of a slice that fell back to it. A worker's own scan time is in no figure, because a worker logs no line. It is not operating-system CPU time, and each poll adds at least 1 ns. A rule that divides by the plan's compute time sums the `compute_ns` values that are not `null`. Empty when the statement failed before its first batch. |
 
 The line never carries the statement text, the plan's display text (which
 holds the statement's literals), a label value or the tenant.
 
-The same two nodes report into `EXPLAIN ANALYZE`. `RsegDedupExec` reports
+These nodes report into `EXPLAIN ANALYZE` too. `RsegDedupExec` reports
 `output_rows`, `elapsed_compute` (its own work, not the wait on its input) and
 `input_rows`, the merged rows before the dedup. `DistributedScanExec` reports,
 per slice, `output_rows`, `decoded_bytes`, `attempts` and the four outcome
@@ -2957,8 +2957,9 @@ counters, which the rendered plan sums over the slices. `RsegScanExec` and
 `DistributedScanExec` report `elapsed_compute`, the scan's own time inside its
 stream polls as the `compute_ns` entry above describes it.
 `ravel-cli sql explain --analyze` runs the statement in process and never
-distributes it, so it shows the dedup's figures and never the distributed
-scan's; those reach a reader through the line above.
+distributes it, so it shows the dedup's figures and `RsegScanExec`'s
+`elapsed_compute` and never the distributed scan's figures; those reach a
+reader through the line above.
 
 ## PromQL query diagnostics
 
