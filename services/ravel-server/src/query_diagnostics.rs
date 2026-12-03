@@ -63,6 +63,17 @@
 //! one-second window; a line over that is counted, not written, and the next
 //! line written reports the count. A record kept out of the log is still
 //! stored in the ring.
+//!
+//! # The stage histogram
+//!
+//! The sink [`crate::start`] installs also observes every record into the
+//! `ravel_query_stage_seconds` histogram family on `/metrics`
+//! ([`QueryDiagnostics::with_stage_metrics`]): each record observes all eight
+//! [`PromqlStage`]s once under its [`PromqlOutcome`], a stage it did not reach
+//! observing 0, so a stage's count per outcome is the number of records with
+//! that outcome. The figures are read from the record's JSON; a record whose
+//! JSON lacks one of the eight, or holds something other than a number there,
+//! observes nothing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -85,6 +96,7 @@ use ravel_types::TenantHash;
 use serde_json::Value;
 
 use crate::config::QueryDiagnosticsConfig;
+use crate::metrics::QueryAccountingMetrics;
 use crate::service::{ApiError, authenticate};
 
 /// The route that serves one record by its query id.
@@ -114,6 +126,164 @@ const BAD_ID_MESSAGE: &str =
     "query id must be 32 hex digits or the dashed 8-4-4-4-12 form of the same";
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// The upper bounds, inclusive, of the `ravel_query_stage_seconds` buckets in
+/// milliseconds, below the `+Inf` bucket. The top bound is the shipped query
+/// deadline.
+pub const QUERY_STAGE_BUCKET_BOUNDS_MS: [u64; 12] = [
+    5, 25, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000,
+];
+
+/// The `ravel_query_stage_seconds` buckets per series: one per bound plus
+/// `+Inf`.
+pub const QUERY_STAGE_BUCKET_COUNT: usize = QUERY_STAGE_BUCKET_BOUNDS_MS.len() + 1;
+
+/// The `stage` label of `ravel_query_stage_seconds`: the seven stages of a
+/// record's `timings.stages`, and `other`, its `timings.otherMs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromqlStage {
+    Admission,
+    Resolve,
+    Fetch,
+    Fold,
+    Evaluate,
+    Audit,
+    Encode,
+    Other,
+}
+
+impl PromqlStage {
+    /// Every stage, in render order.
+    pub const ALL: [PromqlStage; 8] = [
+        PromqlStage::Admission,
+        PromqlStage::Resolve,
+        PromqlStage::Fetch,
+        PromqlStage::Fold,
+        PromqlStage::Evaluate,
+        PromqlStage::Audit,
+        PromqlStage::Encode,
+        PromqlStage::Other,
+    ];
+
+    /// The label value.
+    pub fn name(self) -> &'static str {
+        match self {
+            PromqlStage::Admission => "admission",
+            PromqlStage::Resolve => "resolve",
+            PromqlStage::Fetch => "fetch",
+            PromqlStage::Fold => "fold",
+            PromqlStage::Evaluate => "evaluate",
+            PromqlStage::Audit => "audit",
+            PromqlStage::Encode => "encode",
+            PromqlStage::Other => "other",
+        }
+    }
+
+    /// The stage's position in [`PromqlStage::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Where the record's JSON holds this stage's milliseconds.
+    fn json_path(self) -> &'static [&'static str] {
+        match self {
+            PromqlStage::Admission => &["timings", "stages", "admissionMs"],
+            PromqlStage::Resolve => &["timings", "stages", "resolveMs"],
+            PromqlStage::Fetch => &["timings", "stages", "fetchMs"],
+            PromqlStage::Fold => &["timings", "stages", "foldMs"],
+            PromqlStage::Evaluate => &["timings", "stages", "evaluateMs"],
+            PromqlStage::Audit => &["timings", "stages", "auditMs"],
+            PromqlStage::Encode => &["timings", "stages", "encodeMs"],
+            PromqlStage::Other => &["timings", "otherMs"],
+        }
+    }
+}
+
+/// The `outcome` label of `ravel_query_stage_seconds`: the record's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromqlOutcome {
+    Ok,
+    Error,
+    Timeout,
+    Canceled,
+}
+
+impl PromqlOutcome {
+    /// Every outcome, in render order.
+    pub const ALL: [PromqlOutcome; 4] = [
+        PromqlOutcome::Ok,
+        PromqlOutcome::Error,
+        PromqlOutcome::Timeout,
+        PromqlOutcome::Canceled,
+    ];
+
+    /// The label value, the record's `status` spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            PromqlOutcome::Ok => "ok",
+            PromqlOutcome::Error => "error",
+            PromqlOutcome::Timeout => "timeout",
+            PromqlOutcome::Canceled => "canceled",
+        }
+    }
+
+    /// The outcome's position in [`PromqlOutcome::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The outcome of a record with `status`.
+    pub fn of(status: UsageStatus) -> PromqlOutcome {
+        match status {
+            UsageStatus::Success => PromqlOutcome::Ok,
+            UsageStatus::Error => PromqlOutcome::Error,
+            UsageStatus::Timeout => PromqlOutcome::Timeout,
+            UsageStatus::Canceled => PromqlOutcome::Canceled,
+        }
+    }
+}
+
+/// Fractional milliseconds as whole nanoseconds, rounded; a negative or
+/// non-finite value reads 0.
+pub(crate) fn stage_ms_to_nanos(ms: f64) -> u64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        return 0;
+    }
+    (ms * NANOS_PER_MILLI as f64).round() as u64
+}
+
+/// The bucket `nanos` lands in: the first whose bound it does not exceed, or
+/// the `+Inf` bucket past the last.
+pub(crate) fn stage_bucket(nanos: u64) -> usize {
+    QUERY_STAGE_BUCKET_BOUNDS_MS
+        .iter()
+        .position(|bound| nanos <= bound.saturating_mul(NANOS_PER_MILLI))
+        .unwrap_or(QUERY_STAGE_BUCKET_BOUNDS_MS.len())
+}
+
+/// The `le` value of bucket `index`: its bound in seconds, or `+Inf`.
+pub(crate) fn stage_bucket_le(index: usize) -> String {
+    match QUERY_STAGE_BUCKET_BOUNDS_MS.get(index) {
+        Some(bound) => (*bound as f64 / 1000.0).to_string(),
+        None => "+Inf".to_string(),
+    }
+}
+
+/// The eight stage figures of a record's JSON in nanoseconds, in
+/// [`PromqlStage::ALL`] order; `None` when any is missing or not a number.
+pub(crate) fn stage_nanos(record: &Value) -> Option<[u64; 8]> {
+    let mut nanos = [0u64; 8];
+    for (slot, stage) in nanos.iter_mut().zip(PromqlStage::ALL) {
+        let mut value = Some(record);
+        for key in stage.json_path() {
+            value = value.and_then(|v| v.get(*key));
+        }
+        *slot = stage_ms_to_nanos(value.and_then(Value::as_f64)?);
+    }
+    Some(nanos)
+}
 
 type RingKey = (TenantHash, [u8; 16]);
 
@@ -291,6 +461,7 @@ pub struct QueryDiagnostics {
     ring: Mutex<Ring>,
     slow_threshold: Duration,
     limiter: LogLimiter,
+    stage_metrics: Option<Arc<QueryAccountingMetrics>>,
 }
 
 impl QueryDiagnostics {
@@ -308,6 +479,18 @@ impl QueryDiagnostics {
             ring: Mutex::new(Ring::with_capacity(capacity_for(config.max_bytes))),
             slow_threshold: config.slow_threshold,
             limiter: LogLimiter::new(clock),
+            stage_metrics: None,
+        }
+    }
+
+    /// This sink, also observing every record's stage times into `metrics`'s
+    /// `ravel_query_stage_seconds` family. A sink built without it observes
+    /// nothing.
+    #[must_use]
+    pub fn with_stage_metrics(self, metrics: Arc<QueryAccountingMetrics>) -> QueryDiagnostics {
+        QueryDiagnostics {
+            stage_metrics: Some(metrics),
+            ..self
         }
     }
 
@@ -344,9 +527,21 @@ impl QueryDiagnostics {
 impl QueryDiagnosticSink for QueryDiagnostics {
     fn record(&self, record: QueryDiagnosticRecord) {
         let json = record.to_json();
-        let log = self.should_log(record.status(), &json);
+        if let Some(metrics) = &self.stage_metrics
+            && let Some(nanos) = stage_nanos(&json)
+        {
+            metrics.observe_promql_stages(PromqlOutcome::of(record.status()), &nanos);
+        }
+        let admitted = if self.should_log(record.status(), &json) {
+            self.limiter.admit()
+        } else {
+            None
+        };
+        if admitted.is_none() && self.capacity() == 0 {
+            return;
+        }
         let body = serde_json::to_vec(&json).ok();
-        if log && let Some(suppressed) = self.limiter.admit() {
+        if let Some(suppressed) = admitted {
             write_log_line(&json, body.as_deref(), suppressed);
         }
         if let Some(body) = body {
@@ -358,7 +553,7 @@ impl QueryDiagnosticSink for QueryDiagnostics {
 /// Ring slots for a byte bound: one per [`MAX_DIAGNOSTIC_RECORD_BYTES`],
 /// rounded down.
 fn capacity_for(max_bytes: u64) -> usize {
-    let slots = max_bytes / MIN_QUERY_DIAGNOSTICS_MAX_BYTES;
+    let slots = max_bytes / MAX_DIAGNOSTIC_RECORD_BYTES as u64;
     usize::try_from(slots).unwrap_or(usize::MAX)
 }
 
@@ -1456,6 +1651,191 @@ mod tests {
             let body = answer.json();
             assert_eq!(body["errorType"], "bad_data", "{bad}");
             assert_eq!(body["error"], BAD_ID_MESSAGE, "{bad}");
+        }
+    }
+
+    const STAGE_NAMES: [&str; 8] = [
+        "admission",
+        "resolve",
+        "fetch",
+        "fold",
+        "evaluate",
+        "audit",
+        "encode",
+        "other",
+    ];
+    const OUTCOME_NAMES: [&str; 4] = ["ok", "error", "timeout", "canceled"];
+    const STAGE_LES: [&str; 13] = [
+        "0.005", "0.025", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "120", "+Inf",
+    ];
+    const STAGE_FAMILY: &str = "ravel_query_stage_seconds";
+
+    /// The stage family alone, rendered from `metrics` for `mode="query"`.
+    fn render_stages(metrics: &QueryAccountingMetrics) -> String {
+        let mut body = String::new();
+        crate::metrics::render_query_stage_family(
+            &mut body,
+            crate::config::Mode::Query,
+            &metrics.query_stage_snapshot(),
+        );
+        body
+    }
+
+    /// How many lines of `body` are exactly `line`.
+    fn line_count(body: &str, line: &str) -> usize {
+        body.lines().filter(|l| *l == line).count()
+    }
+
+    /// Issue #4819 (ADR-4802 decision 1): one PromQL query of each outcome
+    /// observes all eight stages once under its outcome. The engine's clock
+    /// always reads 0, so every stage of every query observes exactly 0 s, and
+    /// the family renders every (stage, outcome) pair: 8 stages by 4 outcomes
+    /// by 15 series.
+    #[tokio::test(start_paused = true)]
+    async fn the_stage_histogram_counts_one_query_of_each_outcome() {
+        const HANG_CEILING: Duration = Duration::from_secs(30);
+        let acme = TenantId::new("acme");
+        let base_ns = now_ns() - 10 * NS_PER_MIN;
+        let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        publish_segment(store.as_ref(), &acme, base_ns).await;
+        let store_dyn: Arc<dyn ObjectStoreBackend> = store.clone();
+        let catalog = Arc::new(
+            Catalog::new(Arc::clone(&store_dyn), CatalogConfig::default()).expect("catalog"),
+        );
+        let engine = ravel_query::QueryEngine::new(
+            catalog,
+            store_dyn,
+            ravel_query::EngineConfig::default(),
+        )
+        .with_monotonic_clock(Arc::new(ManualClock(AtomicU64::new(0))));
+        let resolver: Arc<dyn TenantResolver> = Arc::new(StaticBearerTokenResolver::new(
+            HashMap::from([(ACME.to_string(), acme.clone())]),
+        ));
+        let metrics = Arc::new(QueryAccountingMetrics::new(HashSet::new()));
+        let diagnostics = Arc::new(
+            QueryDiagnostics::new(QueryDiagnosticsConfig::default())
+                .with_stage_metrics(metrics.clone()),
+        );
+        let state = ravel_query::http::AppState::new(Arc::new(engine), Arc::clone(&resolver))
+            .with_diagnostic_sink(diagnostics.clone());
+        let app = ravel_query::http::router(state).merge(router(diagnostics, resolver));
+        // The first registered gate that matches a call governs it, so this
+        // one gate holds every segment GET of both data queries.
+        let gate = store.hold(Op::Get, Some(".rseg".to_string()), Occurrence::Always);
+
+        let recorded = |answer: Answer, n: u128, expected: &'static str| {
+            assert_eq!(answer.status, StatusCode::OK, "record {n}");
+            assert_eq!(answer.json()["data"]["status"], expected, "record {n}");
+        };
+
+        let answer = run(&app, "query", ONE_PLUS_ONE, ACME, id(1)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        recorded(fetch(&app, ACME, &query_id_hex(id(1))).await, 1, "ok");
+
+        let broken = "m%7Bjob%3D%22a%22";
+        let answer = run(&app, "query", broken, ACME, id(2)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        recorded(fetch(&app, ACME, &query_id_hex(id(2))).await, 2, "error");
+
+        let time_s = (base_ns + NS_PER_MIN) / NS_PER_SEC;
+        let data_uri = format!("/api/v1/query?query={METRIC}&time={time_s}&timeout=2s");
+        let headers = |n: u128| [bearer(ACME), ("x-ravel-query-id", query_id_hex(id(n)))];
+
+        let timed_out_headers = headers(3);
+        let mut call = Box::pin(send(&app, "GET", &data_uri, &timed_out_headers));
+        tokio::time::timeout(HANG_CEILING, async {
+            tokio::select! {
+                biased;
+                answer = &mut call => panic!(
+                    "the query answered before its segment GET was held: {}",
+                    answer.status
+                ),
+                () = gate.wait_until_held(1) => {}
+            }
+        })
+        .await
+        .expect("the timed-out query's segment GET is held");
+        let answer = tokio::time::timeout(HANG_CEILING, call)
+            .await
+            .expect("the 2 s deadline ends the query");
+        assert_eq!(
+            answer.status,
+            StatusCode::GATEWAY_TIMEOUT,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        recorded(fetch(&app, ACME, &query_id_hex(id(3))).await, 3, "timeout");
+
+        let canceled_headers = headers(4);
+        let mut call = Box::pin(send(&app, "GET", &data_uri, &canceled_headers));
+        tokio::time::timeout(HANG_CEILING, async {
+            tokio::select! {
+                biased;
+                answer = &mut call => panic!(
+                    "the query answered before its segment GET was held: {}",
+                    answer.status
+                ),
+                () = gate.wait_until_held(2) => {}
+            }
+        })
+        .await
+        .expect("the canceled query's segment GET is held");
+        drop(call);
+        recorded(fetch(&app, ACME, &query_id_hex(id(4))).await, 4, "canceled");
+
+        let body = render_stages(&metrics);
+        println!(
+            "stage fetch lines:\n{}",
+            body.lines()
+                .filter(|line| line.contains("stage=\"fetch\""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        for stage in STAGE_NAMES {
+            for outcome in OUTCOME_NAMES {
+                let labels = format!("mode=\"query\",stage=\"{stage}\",outcome=\"{outcome}\"");
+                for le in STAGE_LES {
+                    let line = format!("{STAGE_FAMILY}_bucket{{{labels},le=\"{le}\"}} 1");
+                    assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
+                }
+                let line = format!("{STAGE_FAMILY}_sum{{{labels}}} 0");
+                assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
+                let line = format!("{STAGE_FAMILY}_count{{{labels}}} 1");
+                assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
+            }
+        }
+        let samples: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with(STAGE_FAMILY))
+            .collect();
+        assert_eq!(samples.len(), 8 * 4 * 15, "{body}");
+        assert_eq!(
+            line_count(&body, &format!("# TYPE {STAGE_FAMILY} histogram")),
+            1
+        );
+        let help = body
+            .lines()
+            .filter(|line| line.starts_with(&format!("# HELP {STAGE_FAMILY} ")))
+            .count();
+        assert_eq!(help, 1, "{body}");
+        assert_eq!(body.lines().count(), samples.len() + 2, "{body}");
+        for sample in &samples {
+            let (_, rest) = sample.split_once('{').expect("labels");
+            let (labels, _) = rest.split_once('}').expect("labels close");
+            let keys: Vec<&str> = labels
+                .split(',')
+                .map(|pair| pair.split_once('=').expect("key=value").0)
+                .collect();
+            let expected: &[&str] = if sample.contains("_bucket{") {
+                &["mode", "stage", "outcome", "le"]
+            } else {
+                &["mode", "stage", "outcome"]
+            };
+            assert_eq!(keys, expected, "{sample}");
+        }
+
+        for (held, _, _) in gate.held_details() {
+            assert!(gate.release(held));
         }
     }
 }

@@ -11,11 +11,11 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly twenty-seven label keys:
+//! renders exactly twenty-eight label keys:
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
-//! `worker`, `family`, `variant`, `phase`, `source`, and `cause` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `worker`, `family`, `variant`, `phase`, `source`, `cause`, and `stage` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -40,9 +40,10 @@
 //! by issue #2374 for the SQL DDL store-cost families and rendered in every
 //! build since issue #3533 for the logs phase histograms, and `source` added
 //! by ADR-3541 decision 3 for the subject-drop counter, and `cause` added by
-//! issue #3653 for the provisioning read-failure counter). The keys come from
-//! forty-eight `Label` variants, fifty-one in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and fifty-two in a `flight-sql` build,
+//! issue #3653 for the provisioning read-failure counter, and `stage` added by
+//! issue #4819 for the PromQL stage histogram). The keys come from
+//! fifty-four `Label` variants, fifty-seven in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and fifty-eight in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -54,7 +55,8 @@
 //! severity) and `ScrubLevel` (issue #1686, which part of the commit lineage
 //! -- `l0`/`l1`/`rewrite` -- a scrub target came from) both render `level`,
 //! `MergeMemoryKind`, `DeletedObjectKind` and, in a `sql` build, `DdlKind`
-//! render `kind`, `AlertOutcome`, `IpcryptOutcome`, `HeadHoldOutcome`, `KeyIndexOutcome` and,
+//! render `kind`, `AlertOutcome`, `IpcryptOutcome`, `HeadHoldOutcome`, `KeyIndexOutcome`,
+//! `PromqlOutcome` and,
 //! in a `sql` build,
 //! `DdlOutcome` render `outcome`, `ReadGateSite`, `WriteGateSite` and `MemoryRefusalSite`
 //! render `site`, and `FlushPhase`, `StrictAckPhase` and, in a `sql` build,
@@ -89,6 +91,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::extract::State;
@@ -119,6 +122,9 @@ use ravel_types::accounting::{
 use ravel_types::{Signal, TenantHash};
 
 use crate::config::Mode;
+use crate::query_diagnostics::{
+    PromqlOutcome, PromqlStage, QUERY_STAGE_BUCKET_COUNT, stage_bucket, stage_bucket_le,
+};
 
 /// How a query reached the engine, the `workload_class` label on the
 /// per-query cost family (ADR-0044 section 4). A closed set:
@@ -527,6 +533,15 @@ pub enum Label {
     /// Why a writer refused a publish under the `sys/compat` write policy.
     /// Shares the `reason` key.
     CompatRefusalReason(crate::compat::CompatRefusalReason),
+    /// Which stage of a PromQL query a `ravel_query_stage_seconds` sample
+    /// measures (issue #4819): `admission`, `resolve`, `fetch`, `fold`,
+    /// `evaluate`, `audit`, `encode` or `other`. A closed enum owned by
+    /// [`crate::query_diagnostics`]. The only variant with the `stage` key.
+    PromqlStage(PromqlStage),
+    /// How a PromQL query ended: `ok`, `error`, `timeout` or `canceled`, its
+    /// diagnostic record's status. Shares the `outcome` key with
+    /// `AlertOutcome`.
+    PromqlOutcome(PromqlOutcome),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -810,6 +825,8 @@ impl Label {
             Label::KeyIndexOutcome(_) => "outcome",
             Label::CompatFamily(_) => "family",
             Label::CompatRefusalReason(_) => "reason",
+            Label::PromqlStage(_) => "stage",
+            Label::PromqlOutcome(_) => "outcome",
         }
     }
 
@@ -885,6 +902,8 @@ impl Label {
             Label::KeyIndexOutcome(outcome) => outcome.as_str().to_string(),
             Label::CompatFamily(family) => family.as_str().to_string(),
             Label::CompatRefusalReason(reason) => reason.name().to_string(),
+            Label::PromqlStage(stage) => stage.name().to_string(),
+            Label::PromqlOutcome(outcome) => outcome.name().to_string(),
         }
     }
 
@@ -9417,6 +9436,66 @@ fn render_sql_ddl_family(out: &mut String, mode: Mode, snapshot: &DdlCostSnapsho
     }
 }
 
+/// `ravel_query_stage_seconds` (issue #4819, ADR-4802 decision 1): every
+/// (stage, outcome) pair, zeros included, as cumulative buckets, `_sum` in
+/// seconds and `_count`.
+pub(crate) fn render_query_stage_family(
+    out: &mut String,
+    mode: Mode,
+    snapshot: &QueryStageSnapshot,
+) {
+    const NAME: &str = "ravel_query_stage_seconds";
+    write_header(
+        out,
+        NAME,
+        "Wall time of each stage of a PromQL query on /api/v1/query or \
+         /api/v1/query_range that passed admission, from its diagnostic record, by stage and \
+         by how the query ended. Every such query observes all eight stages once; a stage it \
+         did not reach observes 0. stage other is the request time outside the seven named \
+         stages.",
+        "histogram",
+    );
+    for stage in PromqlStage::ALL {
+        for outcome in PromqlOutcome::ALL {
+            let labels = [
+                Label::Mode(mode),
+                Label::PromqlStage(stage),
+                Label::PromqlOutcome(outcome),
+            ];
+            let raw = snapshot
+                .buckets
+                .get(outcome.index())
+                .and_then(|stages| stages.get(stage.index()))
+                .copied()
+                .unwrap_or_default();
+            let sum_nanos = snapshot
+                .sum_nanos
+                .get(outcome.index())
+                .and_then(|sums| sums.get(stage.index()))
+                .copied()
+                .unwrap_or_default();
+            let mut running = 0u64;
+            for (index, count) in raw.iter().enumerate() {
+                running = running.saturating_add(*count);
+                write_histogram_bucket(
+                    out,
+                    "ravel_query_stage_seconds_bucket",
+                    &labels,
+                    &stage_bucket_le(index),
+                    running,
+                );
+            }
+            write_sample_f64(
+                out,
+                "ravel_query_stage_seconds_sum",
+                &labels,
+                sum_nanos as f64 / 1_000_000_000.0,
+            );
+            write_sample(out, "ravel_query_stage_seconds_count", &labels, running);
+        }
+    }
+}
+
 /// Process-global aggregator for per-query cost accounting (ADR-0044 section
 /// 4), written once per completed query by every query handler and read at
 /// scrape time by [`metrics_handler`]. One instance per process, shared with
@@ -9452,6 +9531,38 @@ pub struct QueryAccountingMetrics {
     /// `ravel_query_*` renderer.
     #[cfg(feature = "sql")]
     ddl: parking_lot::Mutex<DdlAccounting>,
+    /// `ravel_query_stage_seconds` (issue #4819), observed by the PromQL
+    /// diagnostic sink. Process-global: it carries no tenant.
+    stages: QueryStageHistograms,
+}
+
+/// Per (outcome, stage): a non-cumulative count per bucket and a nanosecond
+/// sum, all relaxed atomics, so an observation takes no lock and allocates
+/// nothing.
+#[derive(Debug)]
+struct QueryStageHistograms {
+    buckets: [[[AtomicU64; QUERY_STAGE_BUCKET_COUNT]; 8]; 4],
+    sum_nanos: [[AtomicU64; 8]; 4],
+}
+
+impl QueryStageHistograms {
+    fn new() -> QueryStageHistograms {
+        QueryStageHistograms {
+            buckets: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            }),
+            sum_nanos: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
+
+/// A copy of `ravel_query_stage_seconds`, indexed by
+/// [`PromqlOutcome::index`] then [`PromqlStage::index`]: the non-cumulative
+/// count per bucket and the nanosecond sum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryStageSnapshot {
+    pub buckets: [[[u64; QUERY_STAGE_BUCKET_COUNT]; 8]; 4],
+    pub sum_nanos: [[u64; 8]; 4],
 }
 
 impl QueryAccountingMetrics {
@@ -9465,6 +9576,42 @@ impl QueryAccountingMetrics {
             outcomes: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(feature = "sql")]
             ddl: parking_lot::Mutex::new(DdlAccounting::default()),
+            stages: QueryStageHistograms::new(),
+        }
+    }
+
+    /// Observe one PromQL query's eight stage times, in nanoseconds in
+    /// [`PromqlStage::ALL`] order, under `outcome`. Called once per
+    /// diagnostic record by [`crate::query_diagnostics::QueryDiagnostics`].
+    pub fn observe_promql_stages(&self, outcome: PromqlOutcome, nanos: &[u64; 8]) {
+        let (Some(buckets), Some(sums)) = (
+            self.stages.buckets.get(outcome.index()),
+            self.stages.sum_nanos.get(outcome.index()),
+        ) else {
+            return;
+        };
+        for ((stage_buckets, sum), value) in buckets.iter().zip(sums).zip(nanos) {
+            if let Some(bucket) = stage_buckets.get(stage_bucket(*value)) {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+            sum.fetch_add(*value, Ordering::Relaxed);
+        }
+    }
+
+    /// A copy of `ravel_query_stage_seconds`, for rendering.
+    pub fn query_stage_snapshot(&self) -> QueryStageSnapshot {
+        let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+        QueryStageSnapshot {
+            buckets: self
+                .stages
+                .buckets
+                .each_ref()
+                .map(|stages| stages.each_ref().map(|buckets| buckets.each_ref().map(load))),
+            sum_nanos: self
+                .stages
+                .sum_nanos
+                .each_ref()
+                .map(|sums| sums.each_ref().map(load)),
         }
     }
 
@@ -11153,6 +11300,11 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         state.mode,
         &state.query_accounting.ddl_snapshot(),
     );
+    render_query_stage_family(
+        &mut body,
+        state.mode,
+        &state.query_accounting.query_stage_snapshot(),
+    );
     // Appended after `render` rather than threaded through it: the CPU gate
     // and runtime figures are read here, at scrape time, like every other
     // family, and `render`'s positional signature is shared by every render
@@ -11836,6 +11988,8 @@ mod tests {
             Label::KeyIndexOutcome(ravel_query::key_index_route::KeyIndexPartOutcome::Covered),
             Label::CompatFamily(crate::compat::CompatFamilyLabel::of("rlog")),
             Label::CompatRefusalReason(crate::compat::CompatRefusalReason::ViewStale),
+            Label::PromqlStage(PromqlStage::Fetch),
+            Label::PromqlOutcome(PromqlOutcome::Timeout),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -11912,6 +12066,8 @@ mod tests {
                 Label::KeyIndexOutcome(_) => "outcome",
                 Label::CompatFamily(_) => "family",
                 Label::CompatRefusalReason(_) => "reason",
+                Label::PromqlStage(_) => "stage",
+                Label::PromqlOutcome(_) => "outcome",
             })
             .collect();
         assert_eq!(
@@ -12024,6 +12180,11 @@ mod tests {
                 "family",
                 // CompatRefusalReason reuses the `reason` key.
                 "reason",
+                // PromqlStage (issue #4819) is the twenty-eighth key, for the
+                // PromQL stage histogram only.
+                "stage",
+                // PromqlOutcome reuses the `outcome` key.
+                "outcome",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -12033,19 +12194,19 @@ mod tests {
              family), #532's `outcome`, #1170's `allocator`/`stat`, ADR-1170 decision 4's \
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
-             `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, and \
-             issue #1686's `level` reuse by `ScrubLevel`"
+             `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
+             issue #4819's `stage`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            52,
-            "exactly 52 label variants every build has, 27 distinct keys (sql adds DdlKind, \
+            54,
+            "exactly 54 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            27,
-            "exactly 27 distinct keys"
+            28,
+            "exactly 28 distinct keys"
         );
     }
 
