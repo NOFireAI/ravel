@@ -1,7 +1,8 @@
 //! Compares Ravel's `rate` and `sum`, through the public evaluator, with a
 //! port of Prometheus v3.13.1's `extrapolatedRate` and compensated sum over the
-//! MetricsBench counter family. Every expected figure in this file was
-//! registered on #3788 before the file existed.
+//! MetricsBench counter family. The expected figures were posted on #3788
+//! before this file existed; those marked model, in an assertion message or a
+//! table comment, come from the offline model's output files instead.
 #![allow(clippy::expect_used)]
 
 use ravel_promql::{Evaluator, RangeMatrix, testsource::TestSource};
@@ -556,16 +557,28 @@ fn single_series_gap_is_two_ulp() {
     let histogram: Vec<usize> = (0..=2)
         .map(|k| gaps.iter().filter(|&&x| x == k).count())
         .collect();
-    assert_eq!(histogram, vec![79, 39, 3], "points at d 0, 1, 2");
+    assert_eq!(histogram, vec![79, 39, 3], "points at d 0, 1, 2 (model)");
 
     let lower: Vec<usize> = (0..p.points())
         .filter(|&i| gaps[i] != 0 && !ravel_higher(port[i], ravel[i]))
         .collect();
-    assert_eq!(lower, vec![105], "the one point where Ravel is lower");
+    assert_eq!(
+        lower,
+        vec![105],
+        "the one point where Ravel is lower (model)"
+    );
     assert_eq!(p.point_step(105), 344);
     assert_eq!(p.point_step(61), 300);
-    assert_eq!(port[61].to_bits(), 0x3fde8a546f61e8a4, "port at step 300");
-    assert_eq!(ravel[61].to_bits(), 0x3fde8a546f61e8a6, "Ravel at step 300");
+    assert_eq!(
+        port[61].to_bits(),
+        0x3fde8a546f61e8a4,
+        "port at step 300 (model)"
+    );
+    assert_eq!(
+        ravel[61].to_bits(),
+        0x3fde8a546f61e8a6,
+        "Ravel at step 300 (model)"
+    );
 }
 
 #[test]
@@ -626,9 +639,22 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     assert_eq!(
         series.iter().map(Vec::len).sum::<usize>(),
         35_933,
-        "samples"
+        "samples (model)"
     );
     let source = source_for(&gs, p.steps);
+
+    // The query texts are the corpus entries', and PER_SERIES is the fan-out
+    // entry's inner expression.
+    let corpus_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../benchmarks/metrics/metrics.corpus.json"
+    );
+    let corpus = std::fs::read_to_string(corpus_path).expect("read the metrics corpus");
+    for query in [SINGLE, JOB_SUM, FANOUT] {
+        let quoted = format!("\"promql\": \"{}\"", query.replace('"', "\\\""));
+        assert_eq!(corpus.matches(&quoted).count(), 1, "corpus text of {query}");
+    }
+    assert_eq!(FANOUT, format!("sum({PER_SERIES})"));
 
     // (a) The single series.
     let m = ravel_range(&source, SINGLE, p);
@@ -669,7 +695,11 @@ fn ci_profile_sum_gaps_are_one_ulp() {
         port_per.push(port);
     }
     assert_eq!(windows, 30_000);
-    assert_eq!(histogram, [19_134, 10_293, 573], "windows at d 0, 1, 2");
+    assert_eq!(
+        histogram,
+        [19_134, 10_293, 573],
+        "windows at d 0, 1, 2 (model)"
+    );
 
     let order = label_order(p.series);
     let job_members: Vec<usize> = order
@@ -814,7 +844,7 @@ fn cardinality_replay_reproduces_the_published_gaps() {
 
     assert_eq!(walk, label_order(p.series), "the walk is label_order");
     assert_eq!(windows, 36_300_000, "windows compared");
-    assert_eq!(samples_generated, 107_784_742, "samples generated");
+    assert_eq!(samples_generated, 107_784_742, "samples generated (model)");
     let mut rows: Vec<(u64, u64)> = CLAMP_WINDOWS.iter().map(|r| (r.0, r.1)).collect();
     rows.sort_unstable();
     above_64.sort_unstable();
@@ -823,7 +853,7 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(histogram[1], 12_300_422, "d of 1");
     assert_eq!(histogram[2], 667_701, "d of 2");
     assert_eq!(histogram[3], 0, "d from 3 to 64");
-    assert_eq!(histogram[0], 23_331_835, "d of 0");
+    assert_eq!(histogram[0], 23_331_835, "d of 0 (model)");
 
     assert_eq!(series_0_gaps.len(), points);
     assert_eq!(
@@ -852,7 +882,7 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(
         sum_gap_summary(&fanout_gaps),
         (1_072_151_096, 30, 58),
-        "fan-out: max d, its first point, points at d 0"
+        "fan-out: max d, its first point, points at d 0 (model)"
     );
     assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea4ae2f667);
     assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
@@ -863,7 +893,7 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(
         sum_gap_summary(&job_gaps),
         (2_468_810_831, 108, 80),
-        "job sum: max d, its first point, points at d 0"
+        "job sum: max d, its first point, points at d 0 (model)"
     );
     assert_eq!(job_fold[108].value().to_bits(), 0x40e9153e58a8b7d3);
     assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
