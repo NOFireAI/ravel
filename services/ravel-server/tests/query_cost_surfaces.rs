@@ -285,6 +285,14 @@ const KEY_INDEX_ROUTE_FAMILIES: [&str; 2] = [
     "ravel_query_key_index_leaf_gets_total",
 ];
 
+/// The PromQL stage histogram's series: process-wide, keyed by stage and
+/// outcome, not part of the per-tenant query cost family.
+const QUERY_STAGE_SERIES: [&str; 3] = [
+    "ravel_query_stage_seconds_bucket",
+    "ravel_query_stage_seconds_sum",
+    "ravel_query_stage_seconds_count",
+];
+
 /// The metric name of a sample line: everything before its label set or value.
 fn sample_name(line: &str) -> &str {
     line.split(['{', ' ']).next().unwrap_or(line)
@@ -298,6 +306,7 @@ fn query_family_label_key_sets(scrape: &str) -> Vec<Vec<String>> {
         .filter(|line| {
             line.starts_with("ravel_query_")
                 && !KEY_INDEX_ROUTE_FAMILIES.contains(&sample_name(line))
+                && !QUERY_STAGE_SERIES.contains(&sample_name(line))
                 && line.contains('{')
         })
         .map(|line| {
@@ -450,6 +459,18 @@ async fn the_rendered_query_family_uses_only_the_allowlisted_label_keys_after_a_
         assert!(
             scrape.lines().any(|line| sample_name(line) == family),
             "{family} renders no sample:\n{scrape}"
+        );
+    }
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == "# TYPE ravel_query_stage_seconds histogram"),
+        "ravel_query_stage_seconds has no TYPE line:\n{scrape}"
+    );
+    for series in QUERY_STAGE_SERIES {
+        assert!(
+            scrape.lines().any(|line| sample_name(line) == series),
+            "{series} renders no sample:\n{scrape}"
         );
     }
 }

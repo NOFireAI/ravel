@@ -38,16 +38,20 @@ collisions.
 ## The label allowlist
 
 The renderer can attach only these label keys: `tenant_hash`, `signal`,
-`mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `cache`,
-`tier`, `kind`, `outcome`, `allocator`, `stat`, `component`, `class`,
-`carrier`, `gate`, `site`, `worker`, `shard`, `family`, `variant`, and
-`phase`, twenty-four in all. Some keys split more than one family:
+`mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
+`cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
+`component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
+`variant`, `phase`, `source`, `cause`, and `stage`, twenty-eight in all; a
+build with the `agents` feature adds `list` and `cap`, which the
+[Ravel Agents capacity](#ravel-agents-capacity) section names. Some keys
+split more than one family:
 
 | Label | What it splits |
 |---|---|
 | `phase` | The logs ingest histograms `ravel_ingest_flush_phase_seconds` and `ravel_ingest_strict_ack_seconds`, in every build. The [SQL DDL families](#sql-ddl-statements-and-their-store-cost-ravel_sql_ddl_), in a build with the `sql` feature. |
 | `kind` | DDL statements by leading keyword. The maintenance merge-memory gauge into its transient and total high-water marks. |
-| `outcome` | DDL statements by how they ended. The alert-tick counter by how one evaluation tick ended. The IPCrypt values counter by `encrypted` or `unparsed`. |
+| `outcome` | DDL statements by how they ended. The alert-tick counter by how one evaluation tick ended. The IPCrypt values counter by `encrypted` or `unparsed`. The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) by how the query ended: `ok`, `error`, `timeout` or `canceled`. |
+| `stage` | The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) only, by stage: `admission`, `resolve`, `fetch`, `fold`, `evaluate`, `audit`, `encode` or `other`. |
 | `variant` | The IPCrypt values counter only, by `deterministic` or `prefix`. |
 | `reason` | The admission-rejection counter, the scrub counters, the alert retention-skip counter, the superseded-inputs-held counter, the compaction inputs-skipped counter, the ingest rerouted-flushes counter, the fragment capability reject counter, and the SQL slice capability reject counter. |
 | `cache`, `tier` | The read-cache family across its two caches and, when a disk tier is configured, its two tiers. The [caching guide](caching.md) documents both. `cache` alone also splits `ravel_catalog_decoded_cache_reserved_bytes` into its `part` and `postings` decoded-output caches. |
@@ -2491,6 +2495,44 @@ query incurred up to that point, not zeros:
   of the fetches that had completed by then.
 - Fetches that the query did not issue before it stopped are not counted.
 
+### PromQL query stages (`ravel_query_stage_seconds`)
+
+One histogram family gives the fleet-level view of where PromQL queries spend
+their time. It is fed by the
+[diagnostic record](#promql-query-diagnostics) of every `/api/v1/query` and
+`/api/v1/query_range` request that passes admission, on both PromQL listeners.
+The MCP surface and the internal query service run PromQL without a record,
+so they do not feed it. Every mode renders every (stage, outcome) pair on
+every scrape, zeros included.
+
+Labels: `mode`, `stage` and `outcome`, plus `le` on the buckets. `stage` is
+one of the seven stages of the record's `timings.stages` (`admission`,
+`resolve`, `fetch`, `fold`, `evaluate`, `audit` and `encode`) or `other`, its
+`timings.otherMs`, the request time outside those seven, so the eight `_sum`
+series of one outcome add up to the wall time of those queries. `outcome` is
+the record's status: `ok`, `error`, `timeout` or `canceled`. There is no
+`tenant_hash` label: the family is already 8 stages by 4 outcomes by 15
+series, 480 sample lines, and a tenant label would multiply that by the
+tenant count. Read one tenant's queries through the diagnostics endpoint
+instead.
+
+The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
+0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the shipped
+query deadline, so a stage that ran for the whole deadline lands in
+`le="120"`. Every query observes all eight stages once, a stage it did not
+reach observing 0, so `_count` is the same for every stage of one outcome and
+equals the number of queries that ended that way.
+
+The 99th percentile of the fetch stage of queries that timed out:
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(ravel_query_stage_seconds_bucket{stage="fetch",outcome="timeout"}[5m])))
+```
+
+| Metric | Labels | HELP text |
+|---|---|---|
+| `ravel_query_stage_seconds` | `mode`, `stage`, `outcome` | Wall time of each stage of a PromQL query on /api/v1/query or /api/v1/query_range that passed admission, from its diagnostic record, by stage and by how the query ended. Every such query observes all eight stages once; a stage it did not reach observes 0. stage other is the request time outside the seven named stages. |
+
 ### Key-index routing (`ravel_query_key_index_*`)
 
 Two counters cover the tier-2 key-index router, which answers an exact-key
@@ -3100,4 +3142,5 @@ ADR-1737. The CPU gates and the tokio runtime families: ADR-1702. The
 flush-backlog hold at the ingest head and its hold families: ADR-3718.
 The Flight SQL statement figures line: ADR-4802.
 The PromQL diagnostic records, their ring, route and log line: ADR-4802
+decision 1. The PromQL stage histogram, by stage and outcome: ADR-4802
 decision 1.
