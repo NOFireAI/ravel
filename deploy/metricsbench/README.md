@@ -2743,7 +2743,9 @@ readback_kept_retry_ids). Ids are distinct because plan labels are unique and
 statement ids are unique within a list; `plan` in `run.sh` still checks that
 and exits 3, which the run reports as a 65 refusal, if two were ever equal.
 Only a change to the derivation could make them equal, so no input reaches
-that check and no case covers it.
+that check. A derivation that left out the list's label would repeat each
+pass's ids in its retry list, and readback_kept_retry_ids would then fail on
+that refusal (exit 65) before any statement is sent.
 The seed, its source (`METRICSBENCH_QUERY_ID_SEED` or `random`), the
 derivation and the kinds are stamped at `readback_kept.query_id` (cases
 readback_kept_query_id_timings, readback_kept_query_id_same_seed,
