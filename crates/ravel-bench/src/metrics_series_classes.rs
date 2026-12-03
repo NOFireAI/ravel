@@ -19,17 +19,21 @@
 //! Given named statements of a `holders.json` written for the same part
 //! (the bin's `--leaf-read-holders` and `--leaf-read-statements`),
 //! [`run_objects_reads`] adds what reading the index costs each statement
-//! per candidate and pass, computed from the leaves the analysis encodes,
+//! per candidate and pass, computed from the bytes the analysis encodes,
 //! and where each candidate's decoded answers route it ([`LeafReadReport`]).
 //! The passes: today `series_label`, `series_class`, `class_objects`; (a)
 //! `series_label`, `min_max_table`; (b) `series_label`, `series_class`,
 //! `class_postings`; (c) `series_label`, `series_postings`; (d)
 //! `series_label`, `series_rank`, `diff_model_chunks`. Each pass counts
-//! `on_object` bytes, what ranged GETs of the stored leaves return, and
-//! `decompressed` bytes, the decoded frames' declared uncompressed lengths.
-//! Routes are judged on the resolved set: the objects whose listed event
-//! range overlaps the statement's window and that hold a series of its
-//! metric.
+//! `on_object` bytes, what ranged GETs of the stored index objects return
+//! (for (a)'s table and (d)'s chunks, under the layout the tool models),
+//! and `decompressed` bytes, the decoded frames' declared uncompressed
+//! lengths. Routes are judged on the resolved set: the objects whose listed
+//! event range overlaps the statement's window and that hold a series of
+//! its metric. A holders.json of another part is refused: its `objects_l0`
+//! or `objects_l1` differs from the objects list's L0 or L1 count, or, when
+//! the list has no L1 object, a statement's `named_in_window` differs from
+//! the tool's `resolved_objects`.
 //!
 //! [`predict_classes`] is the batching model: the classes the Remote Write
 //! lane's sender batching implies with one request in flight per sender and
@@ -1884,17 +1888,23 @@ pub fn analyze_part_reads(
 
 /// What leaf reads report on: how they are computed and what each byte
 /// figure counts.
-pub const LEAF_READ_NOTE: &str = "leaf reads: computed from the leaves this tool encodes for the \
-     part, not measured on a store; on_object bytes are the bytes ranged GETs of the stored \
-     leaves would return (each touched leaf's prefix plus its planned bucket runs, a bridged run \
-     counting its gap bytes), decompressed bytes the decoded frames' declared uncompressed \
-     lengths (for (d), the zstd output of the chunks read); no allowance (Q_A, Q_BC, S_max), GET \
-     ceiling, cache or read concurrency is applied; one part, its L0 objects only, and no object \
-     a min_commit_token adds; (a) reads its whole min/max table in one GET; (d) reads the \
-     model's offset table (4 B per chunk) in one GET, then one GET per run of consecutive chunks \
-     holding the statement's class ranks; (b) and (c) are encoded under the field name \
-     series_class; each statement's fetch window is the one holders.json gives, and each \
-     object's event times those of the objects list";
+pub const LEAF_READ_NOTE: &str = "leaf reads: computed from the bytes this tool encodes for the \
+     part (the index leaves, (a)'s min/max table, (d)'s diff-model chunks), not measured on a \
+     store; on_object bytes are the bytes ranged GETs of the stored index objects would return \
+     (for a leaf, each touched leaf's prefix plus its planned bucket runs, a bridged run \
+     counting its gap bytes), \
+     decompressed bytes the decoded frames' declared uncompressed lengths (for (d), the zstd \
+     output of the chunks read); no allowance (Q_A, Q_BC, S_max), GET ceiling, cache or read \
+     concurrency is applied; one part, its L0 objects only, and no object a min_commit_token \
+     adds; (a)'s one-GET table read and (d)'s layout are modelled: (a) reads its whole min/max \
+     table in one GET; (d) reads the model's offset table (4 B per chunk), which is not \
+     encoded, in one GET, then one GET per run of consecutive chunks holding the statement's \
+     class ranks, its chunks taken as stored contiguously in rank order so that a run of \
+     consecutive chunks is one GET; (b) and (c) are encoded under the field name series_class; \
+     superset_of_holders is true when no holder is in the resolved set; \
+     holders_json_named_in_window is holders.json's figure beside resolved_objects; each \
+     statement's fetch window is the one holders.json gives, and each object's event times \
+     those of the objects list";
 
 /// One pass of a statement's leaf reads: what reading the index for its
 /// keys costs. A leaf pass reads, per leaf holding a key, the leaf's prefix
@@ -1907,10 +1917,12 @@ pub struct PassReads {
     /// The pass's distinct keys.
     pub keys: u64,
     pub get_requests: u64,
-    /// The touched leaves' prefixes (or (d)'s offset table), on object.
+    /// The touched leaves' prefixes, on object; for (d)'s chunks, its
+    /// offset table as modelled, 4 B per chunk, which is not encoded.
     pub prefix_on_object_bytes: u64,
     /// The runs read past the prefixes, on object, gaps of a bridged run
-    /// included.
+    /// included; for (a), its whole min/max table, and for (d), the
+    /// compressed chunks of the runs read.
     pub runs_on_object_bytes: u64,
     /// `prefix_on_object_bytes + runs_on_object_bytes`.
     pub on_object_bytes: u64,
@@ -1946,7 +1958,8 @@ pub struct FormReads {
     pub routed_objects_in_window: u64,
     /// Those in the resolved set.
     pub routed_objects_resolved: u64,
-    /// Whether the routed resolved objects hold every resolved holder.
+    /// Whether the routed resolved objects hold every resolved holder; true
+    /// when no holder is resolved.
     pub superset_of_holders: bool,
     /// `routed_objects_resolved` less `holders_resolved`, saturating.
     pub extra_objects_resolved: u64,

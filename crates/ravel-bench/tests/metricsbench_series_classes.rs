@@ -2692,7 +2692,13 @@ fn assert_bin_refuses_holders(fixture: &PartFixture, document: &str, expected: &
 
 /// q_single on fixture L's window with `named_in_window` given.
 fn q_single_named(named_in_window: u64) -> HoldersStatement<'static> {
-    ("q_single", Q_SINGLE, (2_999, 4_500), Some(2), named_in_window)
+    (
+        "q_single",
+        Q_SINGLE,
+        (2_999, 4_500),
+        Some(2),
+        named_in_window,
+    )
 }
 
 /// A holders file whose `objects_l0` is not the list's L0 count is another
@@ -2802,7 +2808,10 @@ fn leaf_reads_with_an_empty_window() {
     .expect("run");
     let reads = run.leaf_reads.as_ref().expect("leaf_reads");
     let (single, none) = (&reads.statements[0], &reads.statements[1]);
-    assert_eq!((single.id.as_str(), none.id.as_str()), ("q_single", "q_none"));
+    assert_eq!(
+        (single.id.as_str(), none.id.as_str()),
+        ("q_single", "q_none")
+    );
     assert_eq!(
         (single.holders_json_named_in_window, single.resolved_objects),
         (5, 5)
@@ -2901,7 +2910,10 @@ fn diff_model_reads_route_across_chunks() {
 
     let series_rank = pass_of(&form, "series_rank");
     assert_eq!((series_rank.keys, series_rank.leaves), (4, 1));
-    assert!(!model.chunks[2].is_empty(), "precondition: chunk 2 has bytes");
+    assert!(
+        !model.chunks[2].is_empty(),
+        "precondition: chunk 2 has bytes"
+    );
     let read = [0usize, 1, 3];
     let runs_bytes: u64 = read.iter().map(|&i| model.chunks[i].len() as u64).sum();
     let decompressed: u64 = read
