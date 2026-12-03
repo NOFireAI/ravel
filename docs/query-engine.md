@@ -5692,7 +5692,7 @@ Run: Ravel only. No Prometheus binary was in the loop, so the states
 below are what Ravel reached and answered, not what Prometheus agreed
 with.
 
-Surface: 132 constructs over 273 corpus entries in 10 corpus files.
+Surface: 132 constructs over 275 corpus entries in 10 corpus files.
 
 | State | Constructs |
 | --- | --- |
@@ -5816,7 +5816,7 @@ Surface: 132 constructs over 273 corpus entries in 10 corpus files.
 | `present_over_time` | function | supported | `corpus/over_time.txt`, 1 entry |
 | `quantile_over_time` | function | supported | `corpus/over_time.txt`, 3 entries |
 | `rad` | function | supported | `corpus/transform.txt`, 1 entry |
-| `rate` | function | supported | `corpus/rate.txt`, 5 entries |
+| `rate` | function | supported | `corpus/rate.txt`, 7 entries |
 | `resets` | function | supported | `corpus/rate.txt`, 1 entry |
 | `round` | function | supported | `corpus/transform.txt`, 2 entries |
 | `scalar` | function | supported | `corpus/transform.txt`, 2 entries |
@@ -5835,7 +5835,7 @@ Surface: 132 constructs over 273 corpus entries in 10 corpus files.
 | `timestamp` | function | supported | `corpus/transform.txt`, 2 entries |
 | `vector` | function | supported | `corpus/transform.txt`, 6 entries |
 | `year` | function | supported | `corpus/transform.txt`, 1 entry |
-| float-precision residue (ULP tolerance) | accepted divergence | accepted divergence | ADR-0025, 11 corpus entries; arithmetic and transcendental residue between two independent implementations of the same formula; each entry carries a written justification for its tolerance in the corpus file |
+| float-precision residue (ULP tolerance) | accepted divergence | accepted divergence | ADR-0025, 9 corpus entries; arithmetic and transcendental residue between two independent implementations of the same formula; each entry carries a written justification for its tolerance in the corpus file |
 | subquery per-node point cap | accepted divergence | accepted divergence | ADR-0030, 2 corpus entries; Ravel's per-subquery-node 11,000-point budget has no Prometheus counterpart, so Ravel rejects by design where Prometheus accepts; the comparator asserts exactly that shape |
 <!-- END GENERATED PROMQL CONFORMANCE TABLE -->
 
@@ -5953,7 +5953,7 @@ Each verdict means one thing:
 | `idelta` | EXACT | the hour's last two samples, timestamps included | none | `idelta_exact_from_hour_last_two_samples` |
 | `delta` | EXACT | first and last sample with timestamps, and the sample count; the combination ports `extrapolated_rate` (`functions/rate.rs`) | none | `delta_exact_from_hour_endpoints` |
 | `increase` | EXACT UNDER CONDITION | first and last sample with timestamps, the sample count, and the earlier value of each in-hour reset pair summed in time order; boundary resets and hour sums are added in time order, then extrapolated as `extrapolated_rate` does | at most one counter reset inside each hour segment (a reset across an hour boundary counts toward neither hour); fails on `two_resets_one_hour` over `(0m,120m]`, evaluator `0x402401dca01dca00`, combined `0x402401dca01dca01` | `increase_exact_with_one_reset_per_hour`, `increase_condition_fails_on_two_resets_in_one_hour` |
-| `rate` | EXACT UNDER CONDITION | as `increase` | as `increase`; fails on `two_resets_one_hour` over `(0m,120m]`, evaluator `0x3f56c38a61fb357a`, combined `0x3f56c38a61fb357b` | `rate_exact_with_one_reset_per_hour`, `rate_condition_fails_on_two_resets_in_one_hour` |
+| `rate` | EXACT UNDER CONDITION | as `increase` | as `increase`; fails on `two_resets_one_hour` over `(0m,120m]`, evaluator `0x3f56c38a61fb357b`, combined `0x3f56c38a61fb357c` | `rate_exact_with_one_reset_per_hour`, `rate_condition_fails_on_two_resets_in_one_hour` |
 | `sum_over_time` | RAW ONLY | per-hour compensated sum (`kahan_sum_inc`), combined by the same compensated sum over the hours | differs on `rounding` over `(0m,180m]`, evaluator `0x405c5147ae147ae2`, combined `0x405c5147ae147ae1` | `sum_over_time_raw_only_compensated_hour_sums_differ` |
 | `avg_over_time` | RAW ONLY | per-hour incremental mean times the hour count, compensated sum over the hours, divided by the total count | differs on `rounding` over `(0m,180m]`, evaluator `0x4022e0da740da742`, combined `0x4022e0da740da741` | `avg_over_time_raw_only_weighted_hour_means_differ` |
 | `stdvar_over_time` | RAW ONLY | per-hour compensated Welford `(count, mean, M2)`, merged by Chan's pairwise formula | differs on `rounding` over `(0m,180m]`, evaluator `0x4087624c8ae66094`, combined `0x4087624c8ae66095` | `stdvar_over_time_raw_only_merged_hour_moments_differ` |
