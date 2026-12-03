@@ -17,6 +17,8 @@
 //! `sum` in bits on the ci profile.
 #![allow(clippy::expect_used)]
 
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 use ravel_promql::{Evaluator, RangeMatrix, testsource::TestSource};
 
 /// `seed` in benchmarks/metrics/workload.json.
@@ -214,7 +216,12 @@ fn source_for(gs: &[u64], steps: u64) -> TestSource {
 /// The samples with `eval_ms - RANGE_MS < t <= eval_ms`: promql/engine.go
 /// matrixIterSlice keeps `t > mint`.
 fn in_window(samples: &[(i64, f64)], eval_ms: i64) -> &[(i64, f64)] {
-    let lo = samples.partition_point(|&(t, _)| t <= eval_ms - RANGE_MS);
+    in_window_for(samples, eval_ms, RANGE_MS)
+}
+
+/// The samples with `eval_ms - range_ms < t <= eval_ms`.
+fn in_window_for(samples: &[(i64, f64)], eval_ms: i64, range_ms: i64) -> &[(i64, f64)] {
+    let lo = samples.partition_point(|&(t, _)| t <= eval_ms - range_ms);
     let hi = samples.partition_point(|&(t, _)| t <= eval_ms);
     &samples[lo..hi]
 }
@@ -700,6 +707,183 @@ fn increase_over_the_clamp_windows_matches_the_oracle_port() {
                 differ.iter().filter(|x| x.4).count()
             ))
     );
+}
+
+/// The property test's evaluation instant before its offset.
+const PROPERTY_BASE_MS: i64 = 1_700_000_000_000;
+
+/// One generated series for the property test: whole-second range, instant,
+/// timestamps and the counter and gauge values drawn for them.
+#[derive(Debug, Clone)]
+struct RateCase {
+    range_secs: i64,
+    eval_ms: i64,
+    timestamps: Vec<i64>,
+    counter: Vec<f64>,
+    gauge: Vec<f64>,
+}
+
+/// A counter step: an increment, or a reset to a small value.
+#[derive(Debug, Clone, Copy)]
+enum CounterStep {
+    Add(f64),
+    ResetTo(f64),
+}
+
+fn counter_step() -> impl Strategy<Value = CounterStep> {
+    prop_oneof![
+        6 => (0u32..=20).prop_map(|k| CounterStep::Add(f64::from(k))),
+        3 => (0.0f64..1000.0).prop_map(CounterStep::Add),
+        1 => (0u32..=5).prop_map(|k| CounterStep::ResetTo(f64::from(k))),
+    ]
+}
+
+fn counter_start() -> impl Strategy<Value = f64> {
+    prop_oneof![Just(0.0), (1u32..100).prop_map(f64::from), 1.0e9f64..1.0e15,]
+}
+
+/// Strictly increasing whole-millisecond timestamps from at or before the
+/// window start to the instant, 1 to 24 of them. A gap is a multiple of 15 s
+/// (on a grid from the window start when the lead is one too), any 1 ms up to
+/// the range, or sometimes longer than the range. The two flags add a sample
+/// exactly at the window start (excluded) and exactly at the instant
+/// (included).
+fn rate_case() -> impl Strategy<Value = RateCase> {
+    (1i64..=3_600).prop_flat_map(|range_secs| {
+        let range_ms = range_secs * 1000;
+        let lead = prop_oneof![
+            (0i64..=range_ms / 15_000).prop_map(|k| k * 15_000),
+            0i64..=range_ms,
+        ];
+        let gap = prop_oneof![
+            4 => (1i64..=8).prop_map(|k| k * 15_000),
+            4 => 1i64..=range_ms,
+            1 => range_ms..=3 * range_ms,
+        ];
+        (
+            Just(range_secs),
+            0i64..3_600_000,
+            lead,
+            prop::collection::vec(gap, 0..22),
+            any::<bool>(),
+            any::<bool>(),
+            counter_start(),
+            prop::collection::vec(counter_step(), 24),
+            prop::collection::vec(-1.0e6f64..1.0e6, 24),
+        )
+            .prop_map(
+                |(range_secs, offset, lead, gaps, at_start, at_end, start, steps, gauge)| {
+                    let range_ms = range_secs * 1000;
+                    let eval_ms = PROPERTY_BASE_MS + offset;
+                    let window_start = eval_ms - range_ms;
+                    let mut timestamps = vec![window_start - lead];
+                    for g in gaps {
+                        let next = timestamps[timestamps.len() - 1] + g;
+                        if next > eval_ms {
+                            break;
+                        }
+                        timestamps.push(next);
+                    }
+                    if at_start {
+                        timestamps.push(window_start);
+                    }
+                    if at_end {
+                        timestamps.push(eval_ms);
+                    }
+                    timestamps.sort_unstable();
+                    timestamps.dedup();
+                    let mut counter = Vec::with_capacity(timestamps.len());
+                    let mut value = start;
+                    for step in steps.iter().take(timestamps.len()) {
+                        if !counter.is_empty() {
+                            value = match *step {
+                                CounterStep::Add(inc) => value + inc,
+                                CounterStep::ResetTo(v) => v,
+                            };
+                        }
+                        counter.push(value);
+                    }
+                    let gauge = gauge[..timestamps.len()].to_vec();
+                    RateCase {
+                        range_secs,
+                        eval_ms,
+                        timestamps,
+                        counter,
+                        gauge,
+                    }
+                },
+            )
+    })
+}
+
+/// Ravel's instant answer to `function(m[Ns])` at the case's instant over
+/// one series `m` with `values`, against the port over the same window: no
+/// sample against `None`, or one sample with the port's bits.
+fn check_function_against_port(
+    case: &RateCase,
+    function: &str,
+    values: &[f64],
+    is_counter: bool,
+    is_rate: bool,
+) -> Result<(), TestCaseError> {
+    let samples: Vec<(i64, f64)> = case
+        .timestamps
+        .iter()
+        .copied()
+        .zip(values.iter().copied())
+        .collect();
+    let source_samples: Vec<(i64, f64)> = samples
+        .iter()
+        .map(|&(ts_ms, value)| (ts_ms * 1_000_000, value))
+        .collect();
+    let source = TestSource::new()
+        .with_series(&[("__name__", "m")], &source_samples)
+        .expect("valid series");
+    let query = format!("{function}(m[{}s])", case.range_secs);
+    let got = Evaluator::new()
+        .instant(&source, &query, case.eval_ms)
+        .expect("evaluates");
+    let range_ms = case.range_secs * 1000;
+    let port = prom_extrapolated_rate(
+        in_window_for(&samples, case.eval_ms, range_ms),
+        case.eval_ms - range_ms,
+        case.eval_ms,
+        case.range_secs as f64,
+        is_counter,
+        is_rate,
+    );
+    match port {
+        None => prop_assert!(got.is_empty(), "{query}: port none, Ravel {got:?}"),
+        Some(want) => {
+            prop_assert_eq!(got.len(), 1, "{}: port {} but Ravel {:?}", query, want, got);
+            prop_assert_eq!(
+                got[0].value.to_bits(),
+                want.to_bits(),
+                "{}: Ravel {} ({:#018x}), port {} ({:#018x})",
+                query,
+                got[0].value,
+                got[0].value.to_bits(),
+                want,
+                want.to_bits()
+            );
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
+
+    /// Ravel's `rate`, `increase` and `delta` equal the port bit for bit over
+    /// aligned and unaligned samples, counter resets, gaps longer than the
+    /// range and samples on both window boundaries. It covers whole-second
+    /// ranges only until the range conversion difference is fixed (#3788).
+    #[test]
+    fn rate_family_matches_the_oracle_port_bit_for_bit(case in rate_case()) {
+        check_function_against_port(&case, "rate", &case.counter, true, true)?;
+        check_function_against_port(&case, "increase", &case.counter, true, false)?;
+        check_function_against_port(&case, "delta", &case.gauge, false, false)?;
+    }
 }
 
 #[test]
