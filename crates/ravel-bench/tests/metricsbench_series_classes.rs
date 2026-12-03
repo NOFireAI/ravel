@@ -1429,15 +1429,43 @@ fn keys_in(
 /// directory: per touched leaf, GET 1 plus one GET per distinct non-empty
 /// bucket the keys locate to, the prefix plus those buckets' ranges on
 /// object, and the frames' decompressed bytes from the catalog's decoder
-/// over each bucket read alone (no bridging).
+/// over each bucket read alone (no bridging). `bridged_on_object_bytes` is
+/// the prefix plus [`bridged_run_bytes`] over the leaf's located ranges.
 #[derive(Debug, Default, PartialEq)]
 struct Located {
     leaves: u64,
     get_requests: u64,
     prefix_bytes: u64,
     on_object_bytes: u64,
+    bridged_on_object_bytes: u64,
     decompressed_bytes: u64,
     most_buckets: usize,
+}
+
+/// The bytes `ranges` (one leaf's located bucket ranges) read as at most
+/// `b_run` runs, by `bound_runs`' rule: in body order, the `n - b_run`
+/// smallest gaps (ties to the earlier gap) are bridged, so the result is the
+/// ranges' lengths plus those gaps.
+fn bridged_run_bytes(ranges: &[std::ops::Range<u64>], b_run: usize) -> u64 {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable_by_key(|r| r.start);
+    let lengths: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    let b_run = b_run.max(1);
+    if ranges.len() <= b_run {
+        return lengths;
+    }
+    let mut gaps: Vec<(u64, usize)> = ranges
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| (pair[1].start.saturating_sub(pair[0].end), i))
+        .collect();
+    gaps.sort_unstable();
+    lengths
+        + gaps
+            .iter()
+            .take(ranges.len() - b_run)
+            .map(|&(gap, _)| gap)
+            .sum::<u64>()
 }
 
 fn located(
@@ -1472,6 +1500,9 @@ fn located(
         out.prefix_bytes += prefix_len as u64;
         out.on_object_bytes +=
             prefix_len as u64 + buckets.values().map(|r| r.end - r.start).sum::<u64>();
+        let ranges: Vec<std::ops::Range<u64>> = buckets.values().cloned().collect();
+        out.bridged_on_object_bytes +=
+            prefix_len as u64 + bridged_run_bytes(&ranges, KEY_INDEX_SET_PROBE_MAX_RUNS);
         out.most_buckets = out.most_buckets.max(buckets.len());
         let plan =
             plan_key_index_leaf_set(&leaf[..prefix_len], &leaf_ref, &request, &own, usize::MAX)
@@ -1674,15 +1705,15 @@ fn six_passes<'a>(
     ]
 }
 
-/// R1: a leaf pass costs what the catalog's set probe reads. (i) On one
-/// bridged leaf (more than 64 buckets touched) a pass issues exactly 65
-/// GETs; the kind-0 pass equals `probe_key_index_leaf_set_ranged` exactly,
-/// and the posting pass decodes the frames the catalog's posting decoder
-/// decodes. (ii) On fixture L at a lowered ceiling, each of `q_job`'s six
-/// leaf passes equals the sum over its touched leaves of the prefix plus
-/// the located buckets, and the kind-0 pass equals the catalog probe.
+/// R1: every pass's GETs and on-object bytes equal the leaf's own bucket
+/// table (the prefix plus the located buckets, bridged by `bound_runs`' rule
+/// above 64 buckets); its decompressed bytes equal the catalog's own decoder
+/// run one bucket at a time, the same decoder and not an independent
+/// figure; the kind-0 pass also equals `probe_key_index_leaf_set_ranged`,
+/// which rejects posting leaves. (i) is one bridged leaf of each kind, (ii)
+/// `q_job`'s six leaf passes on fixture L at a lowered ceiling.
 #[test]
-fn leaf_pass_costs_match_the_catalog_set_probe() {
+fn leaf_pass_costs_match_the_bucket_table_and_the_kind_0_probe() {
     let limits = KeyIndexLeafLimits::default();
 
     // (i) One leaf of 3,000 keys at 10 bucket bits, every third key probed.
@@ -1785,10 +1816,14 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
         "the posting pass decodes the located frames"
     );
     assert!(
-        posting.on_object_bytes >= posting_located.on_object_bytes,
-        "bridged runs read every located bucket and the gaps between: {} < {}",
-        posting.on_object_bytes,
+        posting_located.bridged_on_object_bytes > posting_located.on_object_bytes,
+        "precondition: gaps are bridged: {} <= {}",
+        posting_located.bridged_on_object_bytes,
         posting_located.on_object_bytes
+    );
+    assert_eq!(
+        posting.on_object_bytes, posting_located.bridged_on_object_bytes,
+        "the posting pass reads the prefix and the bridged located buckets"
     );
     assert_eq!(
         posting.on_object_bytes,
@@ -1825,22 +1860,34 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
     assert_eq!(answers, expected, "the kind-0 pass answers every key");
     assert_eq!(entry.get_requests, 65, "bridged: 1 + 64 runs");
     assert_eq!(
+        entry.on_object_bytes, entry_located.bridged_on_object_bytes,
+        "the kind-0 pass reads the prefix and the bridged located buckets"
+    );
+    let entry_probe = catalog_probe(
+        METRICS_CLASS_OBJECTS_FIELD,
+        &entry_leaves,
+        KeyType::I64,
+        3_000,
+        &probed,
+        &limits,
+    );
+    assert_eq!(
+        entry_probe.1, entry_located.bridged_on_object_bytes,
+        "the bridged reference equals the catalog probe's wire bytes"
+    );
+    assert_eq!(
         (
             entry.get_requests,
             entry.on_object_bytes,
             entry.decompressed_bytes
         ),
-        catalog_probe(
-            METRICS_CLASS_OBJECTS_FIELD,
-            &entry_leaves,
-            KeyType::I64,
-            3_000,
-            &probed,
-            &limits,
-        ),
+        entry_probe,
         "the kind-0 pass equals the catalog set probe"
     );
-    eprintln!("R1 (i): posting {posting:?}; kind 0 {entry:?}");
+    eprintln!(
+        "R1 (i): posting {posting:?} against {posting_located:?}; kind 0 {entry:?} against \
+         {entry_located:?}"
+    );
 
     // No key reads nothing.
     let none = leaf_pass(
@@ -1933,6 +1980,10 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
         let got = leaf_pass(pass, leaves, key_type, n, &keys, &low, |_, _| {}).expect(pass);
         let want = located(field, leaves, key_type, n, &keys, &low);
         assert!(want.most_buckets <= 64, "{pass}: unbridged");
+        assert_eq!(
+            want.bridged_on_object_bytes, want.on_object_bytes,
+            "{pass}: unbridged, the bridged reference is the located sum"
+        );
         assert_eq!(got.leaves, want.leaves, "{pass}: leaves");
         assert_eq!(got.keys, keys.len() as u64, "{pass}: keys");
         assert_eq!(got.get_requests, want.get_requests, "{pass}: get_requests");
