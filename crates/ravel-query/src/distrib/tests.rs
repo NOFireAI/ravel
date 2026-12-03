@@ -9549,12 +9549,17 @@ struct InProcessSlices {
     unreported: Vec<usize>,
     /// Each shard's report as its worker sent it.
     sent: std::sync::Mutex<Vec<Option<WorkerSliceReport>>>,
+    /// Shards whose slice never answers, held before its worker runs.
+    held: Vec<usize>,
 }
 
 #[async_trait::async_trait]
 impl SliceFetcher for InProcessSlices {
     async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
         let shard = pinned_shard(&request);
+        if self.held.contains(&shard) {
+            std::future::pending::<()>().await;
+        }
         let response = SeriesFetch::fetch(&self.workers[shard], tonic::Request::new(request))
             .await
             .map_err(|s| DistribError::Transport(s.to_string()))?;
@@ -9640,6 +9645,7 @@ async fn timed_fan_out(
         first_frame_clock: stamp.then(|| Arc::clone(&clock) as Arc<dyn MonotonicClock>),
         unreported,
         sent: std::sync::Mutex::new(vec![None; segments.len()]),
+        held: Vec::new(),
     });
     let timings = crate::QueryTimings::start(
         Arc::clone(&clock) as Arc<dyn MonotonicClock>,
@@ -10071,4 +10077,454 @@ async fn wire_union_is_null_without_first_frame_stamps() {
     }
     assert_eq!(bare.sealed.timer_reads, stamped.sealed.timer_reads);
     assert_eq!(bare.clock.reads(), stamped.clock.reads() - 2);
+}
+
+/// What one shard's slice does in a [`ScriptedSlices`] fetch.
+enum Scripted {
+    /// Answers this status at once, with no report and no stamp.
+    Answer(pb::status::Code),
+    /// Fails at once with a transport error.
+    Fail,
+    /// Never answers.
+    Pending,
+    /// Answers OK once the notify fires.
+    AwaitNotify(Arc<tokio::sync::Notify>),
+    /// Fires the notify, then answers this status at once.
+    NotifyThenAnswer(Arc<tokio::sync::Notify>, pb::status::Code),
+}
+
+/// A [`SliceFetcher`] double whose slice for shard `n` does what entry `n`
+/// says, reading no clock (the [`LyingBudgetWorker`] pattern).
+struct ScriptedSlices(Vec<Scripted>);
+
+fn canned_slice(status: pb::status::Code) -> SliceResponse {
+    SliceResponse {
+        scalar: Vec::new(),
+        histogram: Vec::new(),
+        partials: Vec::new(),
+        accounting: QueryAccounting::new().snapshot(),
+        stats: crate::fetcher::FetchStats::default(),
+        series_returned: 0,
+        samples_returned: 0,
+        status,
+        status_message: String::new(),
+        carried_abandoned_spend: false,
+        timing: crate::distrib::client::SliceTiming::default(),
+    }
+}
+
+#[async_trait::async_trait]
+impl SliceFetcher for ScriptedSlices {
+    async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        match &self.0[pinned_shard(&request)] {
+            Scripted::Answer(status) => Ok(canned_slice(*status)),
+            Scripted::Fail => Err(DistribError::Transport("refused".to_string())),
+            Scripted::Pending => std::future::pending().await,
+            Scripted::AwaitNotify(notify) => {
+                notify.notified().await;
+                Ok(canned_slice(pb::status::Code::Ok))
+            }
+            Scripted::NotifyThenAnswer(notify, status) => {
+                notify.notify_one();
+                Ok(canned_slice(*status))
+            }
+        }
+    }
+}
+
+/// One timed fan-out over [`ScriptedSlices`], one slice per shard, all
+/// dispatched at once, on a step clock the query's timings read.
+struct ScriptedRun {
+    clock: Arc<TestClock>,
+    sealed: crate::TimingsSnapshot,
+    result: Result<(), QueryError>,
+}
+
+impl ScriptedRun {
+    /// `timings.fanout` as the response renders it.
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(crate::http::json::TimingsJson::new(&self.sealed, [0; 16]))
+            .expect("serialize")["fanout"]
+            .clone()
+    }
+
+    /// Each listed entry's (index, status, wallMs bits).
+    fn entries(&self) -> Vec<(u64, String, u64)> {
+        self.json()["slices"]
+            .as_array()
+            .expect("slices")
+            .iter()
+            .map(|slice| {
+                (
+                    slice["index"].as_u64().expect("index"),
+                    slice["status"].as_str().expect("status").to_string(),
+                    json_ms_bits(&slice["wallMs"]),
+                )
+            })
+            .collect()
+    }
+}
+
+async fn scripted_fan_out(script: Vec<Scripted>) -> ScriptedRun {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &vec![1; script.len()]).await;
+    let clock = Arc::new(TestClock::default());
+    let timings = crate::QueryTimings::start(
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    );
+    let distributed = Distributed::new(
+        Arc::new(ScriptedSlices(script)) as Arc<dyn SliceFetcher>,
+        fan_out(segments.len()),
+    );
+    let accounting = QueryAccounting::new();
+    let result = distributed
+        .fetch_reporting_carried_spend(
+            TENANT,
+            Signal::Metrics,
+            &snapshot_of(&segments),
+            &[],
+            &[],
+            &accounting,
+            &EngineConfig::default(),
+            test_deadline(),
+            None,
+            Some(&timings),
+        )
+        .await
+        .map(|_| ());
+    let sealed = timings.seal();
+    ScriptedRun {
+        clock,
+        sealed,
+        result,
+    }
+}
+
+/// Asserts `slice` carries no worker figure: `reported` false and
+/// `firstFrameMs`, `worker` and every worker field `null`, never 0.
+fn assert_no_worker_figures(slice: &serde_json::Value) {
+    assert_eq!(slice["reported"], false, "{slice}");
+    for field in [
+        "firstFrameMs",
+        "worker",
+        "workerWallMs",
+        "reduceMs",
+        "workerPeakReservedBytes",
+        "recordGets",
+        "phases",
+        "workerTimerReads",
+    ] {
+        assert!(slice[field].is_null(), "{field}: {slice}");
+    }
+}
+
+/// Issue #4818: a slice whose fetch fails with a transport error is listed,
+/// status `error`, with no worker figure, after the slice that answered
+/// first, and the fetch returns the error. Slice 0 answers at once: start
+/// 1_000, received 2_000, folded 3_000. Slice 1 is polled next: start
+/// 4_000, received 5_000, folded 6_000. The seal reads 7_000.
+#[tokio::test]
+async fn an_errored_slice_is_listed_with_null_worker_figures() {
+    let run = scripted_fan_out(vec![Scripted::Answer(pb::status::Code::Ok), Scripted::Fail]).await;
+    assert!(
+        matches!(run.result, Err(QueryError::Distrib { .. })),
+        "{:?}",
+        run.result
+    );
+    let entries: Vec<_> = run
+        .sealed
+        .fanout
+        .as_ref()
+        .expect("dispatched")
+        .slices
+        .iter()
+        .map(|entry| {
+            (
+                entry.index,
+                entry.start_ns,
+                entry.received_ns,
+                entry.folded_ns,
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(0, 1_000, 2_000, 3_000), (1, 4_000, 5_000, 6_000)]
+    );
+    assert_eq!(
+        run.entries(),
+        vec![
+            (0, "ok".to_string(), ms_bits(1_000)),
+            (1, "error".to_string(), ms_bits(1_000)),
+        ]
+    );
+    let json = run.json();
+    assert_no_worker_figures(&json["slices"][1]);
+    assert!(json["wireUnionMs"].is_null(), "{json}");
+    assert_eq!(json["slicesOmitted"], 0);
+    assert_eq!(run.sealed.wall_ns, 7_000);
+    assert_eq!(run.sealed.timer_reads, 8);
+    assert_eq!(run.clock.reads(), 8);
+}
+
+/// Each entry's (index, status, start, received, folded), in listed order.
+fn slice_readings(sealed: &crate::TimingsSnapshot) -> Vec<(u64, &'static str, u64, u64, u64)> {
+    sealed
+        .fanout
+        .as_ref()
+        .expect("dispatched")
+        .slices
+        .iter()
+        .map(|entry| {
+            (
+                entry.index,
+                entry.status_name(),
+                entry.start_ns,
+                entry.received_ns,
+                entry.folded_ns,
+            )
+        })
+        .collect()
+}
+
+/// Asserts every index below `count` is listed exactly once, and no other.
+fn assert_each_index_once(leg: &str, sealed: &crate::TimingsSnapshot, count: u64) {
+    let mut indexes: Vec<u64> = slice_readings(sealed)
+        .into_iter()
+        .map(|(index, ..)| index)
+        .collect();
+    indexes.sort_unstable();
+    assert_eq!(indexes, (0..count).collect::<Vec<_>>(), "{leg}");
+}
+
+/// Asserts every `abandoned` entry `json` lists carries no worker figure.
+fn assert_abandoned_entries_bare(leg: &str, json: &serde_json::Value) {
+    let slices = json["slices"].as_array().expect("slices");
+    let abandoned: Vec<_> = slices
+        .iter()
+        .filter(|slice| slice["status"] == "abandoned")
+        .collect();
+    assert!(!abandoned.is_empty(), "{leg}: {json}");
+    for slice in abandoned {
+        assert_no_worker_figures(slice);
+    }
+}
+
+/// Issue #4818: every slice the coordinator started is listed exactly once,
+/// and one the fetch stopped waiting for is listed `abandoned`, its wall
+/// from its start to the one reading its drop takes, with no worker figure.
+/// Completed entries come first, in completion order, then abandoned ones
+/// by index. Runs on tokio's paused clock for the deadline leg (c).
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_slice_is_listed_once() {
+    use pb::status::Code;
+
+    // (a) A refusal with a sibling running. Slice 0 starts at 1_000 and
+    // never answers. Slice 1 starts at 2_000 and is refused: received
+    // 3_000, folded 4_000. The return drops slice 0, which reads 5_000.
+    // The seal reads 6_000.
+    let run = scripted_fan_out(vec![
+        Scripted::Pending,
+        Scripted::Answer(Code::BudgetExceeded),
+    ])
+    .await;
+    assert!(run.result.is_err(), "refused");
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![
+            (1, "budget_exceeded", 2_000, 3_000, 4_000),
+            (0, "abandoned", 1_000, 5_000, 5_000),
+        ]
+    );
+    assert_each_index_once("refusal", &run.sealed, 2);
+    assert_eq!(
+        run.entries(),
+        vec![
+            (1, "budget_exceeded".to_string(), ms_bits(1_000)),
+            (0, "abandoned".to_string(), ms_bits(4_000)),
+        ]
+    );
+    let json = run.json();
+    assert_abandoned_entries_bare("refusal", &json);
+    assert!(json["wireUnionMs"].is_null(), "{json}");
+    assert_eq!(run.sealed.timer_reads, 7);
+    assert_eq!(run.clock.reads(), 7);
+
+    // Two slices abandoned: listed by index after the completed one,
+    // whatever order their drops read the clock in. Slices 0, 1 and 2 start
+    // at 1_000, 2_000 and 3_000; slice 2 is refused, received 4_000 and
+    // folded 5_000; the drop then records slice 1 at 6_000 before slice 0
+    // at 7_000.
+    let run = scripted_fan_out(vec![
+        Scripted::Pending,
+        Scripted::Pending,
+        Scripted::Answer(Code::BudgetExceeded),
+    ])
+    .await;
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![
+            (2, "budget_exceeded", 3_000, 4_000, 5_000),
+            (0, "abandoned", 1_000, 7_000, 7_000),
+            (1, "abandoned", 2_000, 6_000, 6_000),
+        ]
+    );
+    assert_each_index_once("two abandoned", &run.sealed, 3);
+    assert_abandoned_entries_bare("two abandoned", &run.json());
+    assert_eq!(run.sealed.timer_reads, 9);
+
+    // (b) The boundary. Slice 1 wakes slice 0 and is refused in the same
+    // poll, so slice 0 is woken but never polled again: the readings of
+    // (a).
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let run = scripted_fan_out(vec![
+        Scripted::AwaitNotify(Arc::clone(&notify)),
+        Scripted::NotifyThenAnswer(notify, Code::BudgetExceeded),
+    ])
+    .await;
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![
+            (1, "budget_exceeded", 2_000, 3_000, 4_000),
+            (0, "abandoned", 1_000, 5_000, 5_000),
+        ]
+    );
+    assert_each_index_once("woken", &run.sealed, 2);
+    assert_abandoned_entries_bare("woken", &run.json());
+    assert_eq!(run.sealed.timer_reads, 7);
+    // The other side: slice 0 answers at once and is folded before slice 1
+    // starts, so nothing is abandoned.
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let run = scripted_fan_out(vec![
+        Scripted::Answer(Code::Ok),
+        Scripted::NotifyThenAnswer(notify, Code::BudgetExceeded),
+    ])
+    .await;
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![
+            (0, "ok", 1_000, 2_000, 3_000),
+            (1, "budget_exceeded", 4_000, 5_000, 6_000),
+        ]
+    );
+    assert_each_index_once("answered", &run.sealed, 2);
+    assert_eq!(run.sealed.timer_reads, 8);
+
+    // A slice never polled has no entry: slice 0 is refused at once and the
+    // loop returns before slice 1's future is first polled. Start 1_000,
+    // received 2_000, folded 3_000, seal 4_000.
+    let run = scripted_fan_out(vec![
+        Scripted::Answer(Code::BudgetExceeded),
+        Scripted::Pending,
+    ])
+    .await;
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![(0, "budget_exceeded", 1_000, 2_000, 3_000)]
+    );
+    assert_eq!(run.sealed.timer_reads, 5);
+
+    deadline_abandons_the_slice_in_flight().await;
+}
+
+/// Leg (c) of [`an_abandoned_slice_is_listed_once`]: a fetch the wall
+/// deadline drops lists its slice still in flight as `abandoned` after the
+/// two that completed, and the wire union covers only the completed slices.
+async fn deadline_abandons_the_slice_in_flight() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[1, 1, 1]).await;
+    let clock = Arc::new(TestClock::default());
+    let workers = segments
+        .iter()
+        .map(|_| {
+            reporting_worker(
+                &store,
+                &clock,
+                &Arc::new(SeenRecordGets::default()),
+                &Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            )
+        })
+        .collect();
+    let fetcher = Arc::new(InProcessSlices {
+        workers,
+        first_frame_clock: Some(Arc::clone(&clock) as Arc<dyn MonotonicClock>),
+        unreported: Vec::new(),
+        sent: std::sync::Mutex::new(vec![None; segments.len()]),
+        held: vec![2],
+    });
+    let timings = crate::QueryTimings::start(
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    );
+    let distributed = Distributed::new(Arc::clone(&fetcher) as Arc<dyn SliceFetcher>, fan_out(3));
+    let accounting = QueryAccounting::new();
+    let cut = tokio::time::timeout(
+        Duration::from_secs(2),
+        distributed.fetch_reporting_carried_spend(
+            TENANT,
+            Signal::Metrics,
+            &snapshot_of(&segments),
+            &[],
+            &[],
+            &accounting,
+            &EngineConfig::default(),
+            test_deadline(),
+            None,
+            Some(&timings),
+        ),
+    )
+    .await;
+    assert!(cut.is_err(), "the deadline cut the fetch");
+    let sealed = timings.seal();
+    let fanout = sealed.fanout.as_ref().expect("dispatched");
+
+    // The query starts at 0. Slice 0 starts at 1_000; its worker reads the
+    // clock 16 times from 2_000 to 2_017_000 and its first frame is stamped
+    // at 2_018_000 before the yield. Slice 1 starts at 2_019_000, its worker
+    // runs from 2_020_000 to 4_035_000 and its first frame is stamped at
+    // 4_036_000. Slice 2 starts at 4_037_000 and is held. Slice 1 completes
+    // first: received 4_038_000, folded 4_039_000; slice 0 is received at
+    // 4_040_000 and folded at 4_041_000. The timeout then drops the fetch,
+    // and slice 2's drop reads 4_042_000. The seal reads 4_043_000.
+    assert_eq!(
+        slice_readings(&sealed),
+        vec![
+            (1, "ok", 2_019_000, 4_038_000, 4_039_000),
+            (0, "ok", 1_000, 4_040_000, 4_041_000),
+            (2, "abandoned", 4_037_000, 4_042_000, 4_042_000),
+        ]
+    );
+    assert_each_index_once("deadline", &sealed, 3);
+    assert_eq!(
+        fanout
+            .slices
+            .iter()
+            .map(|entry| entry.first_frame_ns)
+            .collect::<Vec<_>>(),
+        vec![Some(4_036_000), Some(2_018_000), None]
+    );
+    let json = serde_json::to_value(crate::http::json::TimingsJson::new(&sealed, [0; 16]))
+        .expect("serialize")["fanout"]
+        .clone();
+    let walls: Vec<u64> = json["slices"]
+        .as_array()
+        .expect("slices")
+        .iter()
+        .map(|slice| json_ms_bits(&slice["wallMs"]))
+        .collect();
+    assert_eq!(
+        walls,
+        vec![ms_bits(2_019_000), ms_bits(4_039_000), ms_bits(5_000)]
+    );
+    assert_abandoned_entries_bare("deadline", &json);
+    // [2_018_000, 4_041_000] and [4_036_000, 4_039_000]: the first holds
+    // the second, so the union is 2_023_000, and slice 2 adds nothing.
+    assert_eq!(fanout.wire_union_ns, Some(2_023_000));
+    assert_eq!(json_ms_bits(&json["wireUnionMs"]), ms_bits(2_023_000));
+    // The start, three readings per completed slice, slice 2's start and
+    // its drop, and the seal.
+    assert_eq!(sealed.timer_reads, 10);
+    // Plus two first-frame stamps and the two workers' 16 readings each.
+    assert_eq!(clock.reads(), 10 + 2 + 2 * 16);
 }

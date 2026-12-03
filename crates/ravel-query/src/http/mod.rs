@@ -925,6 +925,9 @@ mod tests {
         faults: Option<Arc<FaultStore<Arc<MemoryStore>>>>,
         /// Every diagnostic record the router's queries left.
         diagnostics: Arc<CollectingSink>,
+        /// Notified once per slice a [`FixtureOptions::hung_slices`] fetcher
+        /// starts.
+        hung_entered: Arc<tokio::sync::Notify>,
     }
 
     /// The fault store a [`clocked_fixture_with`] fixture puts between its
@@ -968,6 +971,9 @@ mod tests {
         /// A distributed context whose every slice answers `TIMEOUT`, with
         /// thresholds that distribute every query.
         stopped_slices: bool,
+        /// A distributed context whose every slice never answers, one slice
+        /// at a time, with thresholds that distribute every query.
+        hung_slices: bool,
         /// A distributed context over one loopback `SeriesFetch` worker on
         /// the fixture's store, stamping first frames on the query's clock,
         /// with thresholds that distribute every query.
@@ -992,6 +998,7 @@ mod tests {
                 max_samples: None,
                 audit_fails: false,
                 stopped_slices: false,
+                hung_slices: false,
                 loopback_worker: false,
                 refuse_admission: false,
             }
@@ -1185,6 +1192,17 @@ mod tests {
                 },
             )));
         }
+        let hung_entered = Arc::new(tokio::sync::Notify::new());
+        if opts.hung_slices {
+            engine = engine.with_distributed(Arc::new(crate::distrib::Distributed::new(
+                Arc::new(HungSlices(Arc::clone(&hung_entered))),
+                crate::distrib::partition::DistribThresholds {
+                    min_store_bytes: 0,
+                    min_segments: 0,
+                    max_parallel_slices: 1,
+                },
+            )));
+        }
         if opts.loopback_worker {
             engine = engine.with_distributed(Arc::new(crate::distrib::Distributed::new(
                 Arc::new(
@@ -1229,6 +1247,23 @@ mod tests {
             object_sizes,
             faults,
             diagnostics,
+            hung_entered,
+        }
+    }
+
+    /// A slice fetcher whose every slice notifies its [`tokio::sync::Notify`]
+    /// and then never answers.
+    struct HungSlices(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl crate::distrib::client::SliceFetcher for HungSlices {
+        async fn fetch(
+            &self,
+            _request: ravel_proto::queryfrag::v1::FetchRequest,
+        ) -> Result<crate::distrib::client::SliceResponse, crate::distrib::client::DistribError>
+        {
+            self.0.notify_one();
+            std::future::pending().await
         }
     }
 
@@ -2413,6 +2448,64 @@ mod tests {
         let record = one_record(&fixture.diagnostics, "cancel");
         println!("cancel leg record: {record}");
         assert_cut_at_the_held_get(&record, &fixture, "canceled", JsonValue::Null, "cancel");
+    }
+
+    /// Asserts `record`'s `timings.fanout` lists exactly one entry, slice 0
+    /// abandoned, with no worker figure and nothing omitted.
+    fn assert_one_abandoned_slice(record: &JsonValue, case: &str) {
+        let fanout = &record["timings"]["fanout"];
+        let slices = fanout["slices"].as_array().expect("slices");
+        assert_eq!(slices.len(), 1, "{case}: {record}");
+        let slice = &slices[0];
+        assert_eq!(slice["index"], 0, "{case}: {record}");
+        assert_eq!(slice["status"], "abandoned", "{case}: {record}");
+        assert_eq!(slice["reported"], false, "{case}: {record}");
+        assert!(slice["firstFrameMs"].is_null(), "{case}: {record}");
+        assert!(slice["worker"].is_null(), "{case}: {record}");
+        assert!(slice["wallMs"].is_f64(), "{case}: {record}");
+        assert_eq!(fanout["slicesOmitted"], 0, "{case}: {record}");
+        assert!(fanout["wireUnionMs"].is_null(), "{case}: {record}");
+    }
+
+    /// Issue #4818: a distributed query whose one slice never answers lists
+    /// that slice once, `abandoned`, in the record its deadline leaves and in
+    /// the record its client's disconnect leaves. Both legs run on tokio's
+    /// paused clock, which reaches the 2 s timeout only once the runtime
+    /// idles on the hung slice.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_distributed_query_lists_its_abandoned_slice() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let options = FixtureOptions {
+            hung_slices: true,
+            ..FixtureOptions::new(1, 10)
+        };
+
+        // Deadline leg: the engine's timeout drops the fetch.
+        let fixture = clocked_fixture_with(options, now).await;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}&timeout=2s");
+        let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
+        let record = one_record(&fixture.diagnostics, "deadline");
+        assert_eq!(record["status"], "timeout", "{record}");
+        assert_eq!(record["timings"]["route"], "fanout", "{record}");
+        assert_one_abandoned_slice(&record, "deadline");
+
+        // Cancel leg: the client drops the handler future once the slice
+        // has started.
+        let fixture = clocked_fixture_with(options, now).await;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let mut call = Box::pin(fixture.app.clone().oneshot(query_request(&uri, None, true)));
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("the query answered while its slice hung"),
+            () = fixture.hung_entered.notified() => {}
+        }
+        assert!(fixture.diagnostics.take().is_empty(), "no record in flight");
+        drop(call);
+        let record = one_record(&fixture.diagnostics, "cancel");
+        assert_eq!(record["status"], "canceled", "{record}");
+        assert_one_abandoned_slice(&record, "cancel");
     }
 
     /// Issue #4818: an engine error, a success, an audit failure and a

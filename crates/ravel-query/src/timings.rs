@@ -27,7 +27,8 @@
 //! run without one, two per key-index route call, and two per GET issued
 //! inside a phase scope. A metrics fan-out adds one reading when each slice
 //! starts and two when the coordinator takes its result and folds it
-//! ([`QueryTimings::record_slice`]). Nothing reads it per sample, series or
+//! ([`QueryTimings::record_slice`]), or one when the fetch abandons it.
+//! Nothing reads it per sample, series or
 //! page row. `timerReads` counts every reading.
 
 use std::future::Future;
@@ -185,22 +186,35 @@ impl QueryRoute {
 /// counted in [`FanoutSnapshot::slices_omitted`].
 pub const MAX_FANOUT_SLICES: usize = 64;
 
-/// One dispatched metrics slice as the coordinator saw it (ADR-4802 decision
+/// How a started metrics slice ended for the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceStatus {
+    /// The slice answered with this terminal status.
+    Answered(ravel_proto::queryfrag::v1::status::Code),
+    /// The slice ended in a transport or decode error.
+    Error,
+    /// The fetch stopped waiting for the slice before it completed.
+    Abandoned,
+}
+
+/// One started metrics slice as the coordinator saw it (ADR-4802 decision
 /// 1, `timings.fanout`). The three readings are of the query's clock; the
 /// first-frame stamp is the transport's reading of the clock it was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceEntry {
-    /// The slice's position in dispatch order.
+    /// The slice's position in dispatch order within its fetch call.
     pub index: u64,
     /// Segments the slice was dispatched with.
     pub segments: u64,
-    /// The slice's terminal status, `None` for a transport or decode error.
-    pub status: Option<ravel_proto::queryfrag::v1::status::Code>,
+    /// How the slice ended.
+    pub status: SliceStatus,
     /// The slice's future was first polled.
     pub start_ns: u64,
-    /// The coordinator took the slice's result.
+    /// The coordinator took the slice's result; for an abandoned slice, the
+    /// one reading its drop took.
     pub received_ns: u64,
-    /// The coordinator finished folding the slice's accounting.
+    /// The coordinator finished folding the slice's accounting; for an
+    /// abandoned slice, the one reading its drop took.
     pub folded_ns: u64,
     /// The transport accepted the slice's first frame, if it stamped one.
     pub first_frame_ns: Option<u64>,
@@ -212,20 +226,21 @@ pub struct SliceEntry {
 
 impl SliceEntry {
     /// The slice's name for its status: the lower snake case of the
-    /// fragment protocol's status code, or `error`.
+    /// fragment protocol's status code, `error` or `abandoned`.
     pub fn status_name(&self) -> &'static str {
         use ravel_proto::queryfrag::v1::status::Code;
         match self.status {
-            None => "error",
-            Some(Code::Ok) => "ok",
-            Some(Code::BadData) => "bad_data",
-            Some(Code::Unsupported) => "unsupported",
-            Some(Code::Corrupt) => "corrupt",
-            Some(Code::Unavailable) => "unavailable",
-            Some(Code::Timeout) => "timeout",
-            Some(Code::SnapshotInvalidated) => "snapshot_invalidated",
-            Some(Code::BudgetExceeded) => "budget_exceeded",
-            Some(Code::Internal) => "internal",
+            SliceStatus::Error => "error",
+            SliceStatus::Abandoned => "abandoned",
+            SliceStatus::Answered(Code::Ok) => "ok",
+            SliceStatus::Answered(Code::BadData) => "bad_data",
+            SliceStatus::Answered(Code::Unsupported) => "unsupported",
+            SliceStatus::Answered(Code::Corrupt) => "corrupt",
+            SliceStatus::Answered(Code::Unavailable) => "unavailable",
+            SliceStatus::Answered(Code::Timeout) => "timeout",
+            SliceStatus::Answered(Code::SnapshotInvalidated) => "snapshot_invalidated",
+            SliceStatus::Answered(Code::BudgetExceeded) => "budget_exceeded",
+            SliceStatus::Answered(Code::Internal) => "internal",
         }
     }
 
@@ -245,7 +260,9 @@ impl SliceEntry {
 /// [`TimingsSnapshot`] only once the request dispatched a slice.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FanoutSnapshot {
-    /// At most [`MAX_FANOUT_SLICES`] entries, in completion order.
+    /// At most [`MAX_FANOUT_SLICES`] entries, the first recorded: completed
+    /// ones (answered or errored) in completion order, then abandoned ones
+    /// by index.
     pub slices: Vec<SliceEntry>,
     /// Entries recorded beyond [`MAX_FANOUT_SLICES`].
     pub slices_omitted: u64,
@@ -730,8 +747,14 @@ impl QueryTimings {
             return None;
         }
         let fanout = self.lock_fanout();
+        let mut slices = fanout.slices.clone();
+        // Stable: completed entries keep their completion order.
+        slices.sort_by_key(|entry| match entry.status {
+            SliceStatus::Abandoned => (true, entry.index),
+            SliceStatus::Answered(_) | SliceStatus::Error => (false, 0),
+        });
         Some(FanoutSnapshot {
-            slices: fanout.slices.clone(),
+            slices,
             slices_omitted: fanout.omitted,
             wire_union_ns: (!fanout.wire.is_empty()).then(|| union_ns(fanout.wire.clone())),
         })
@@ -1294,7 +1317,7 @@ mod tests {
         SliceEntry {
             index,
             segments: 1,
-            status: None,
+            status: SliceStatus::Error,
             start_ns: 0,
             received_ns: folded_ns,
             folded_ns,

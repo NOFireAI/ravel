@@ -4891,7 +4891,10 @@ produced (the sum `max_samples` is checked against) plus the pushed samples
 plus the histogram samples. `l0Segments`, `l1Parts`, `segmentsPredicted`
 and `segmentsOpened` are written only once a fetch attempt succeeds, so on a
 query that timed out, was canceled or failed in its fetch they read 0 and
-say nothing about the snapshot.
+say nothing about the snapshot. `seriesFolded` and `samplesFolded` are
+written once, after the metrics fold and its series and sample cap checks,
+so a query cut before that, or refused by those caps, reads 0 there too
+(code only: `engine.rs`, the `record_folded` call).
 
 **`peakReservedBytes`** is the highest `reserved()` of the engine's memory
 budget seen at any of this request's clock readings. The budget is shared by
@@ -4993,13 +4996,31 @@ not in these figures; `fanout` lists them.
 (`route` `fanout` or `pushdown`, or a `fallback` after slices answered),
 `Distributed::fetch_reporting_carried_spend` records one entry per slice
 result it takes, in completion order: an OK answer, every non-OK status and
-a transport or decode error alike, each before the fetch returns on it. The
-coordinator reads the request's clock three times per slice: when the
+a transport or decode error alike, each before the fetch returns on it
+(`two_slice_query_reports_each_slice_exactly`,
+`an_errored_slice_is_listed_with_null_worker_figures`). The
+coordinator reads the request's clock three times per slice it takes: when the
 slice's future is first polled (its start), when it takes the slice's result
-(received), and when that slice's accounting fold is done (folded). A slice
-still in flight when the query ends has no entry. `fanout` holds:
+(received), and when that slice's accounting fold is done (folded).
 
-- `slices`: at most 64 entries (`MAX_FANOUT_SLICES`), in completion order.
+Every slice the fetch started has one entry, no more and no fewer. One the fetch stopped
+waiting for is listed `abandoned`: on an early return on a refused or failed
+slice (`an_abandoned_slice_is_listed_once`, legs a and b), at the wall
+deadline (its leg c, and the deadline leg of
+`a_cut_distributed_query_lists_its_abandoned_slice`) and on a client
+disconnect (that test's cancel leg). Its `wallMs` runs from its start to one
+reading of the request's clock taken when its future is dropped, which is
+also its received and folded instant; `reported` is false and
+`firstFrameMs`, `worker` and every worker figure are `null`, never 0. It adds
+nothing to `wireUnionMs`, which runs from a first frame: an abandoned
+slice's decoder is dropped with its future, so no stamp arrives. A slice
+never polled has no entry (the leg of `an_abandoned_slice_is_listed_once`
+whose first slice is refused before the second is polled). `fanout` holds:
+
+- `slices`: at most 64 entries (`MAX_FANOUT_SLICES`), the first 64 recorded:
+  completed entries (answered or `error`) in completion order, then
+  abandoned ones by index (`an_abandoned_slice_is_listed_once`, the leg with
+  two abandoned slices).
 - `slicesOmitted`: the entries recorded after the first 64.
 - `wireUnionMs`: the wall covered by at least one slice's interval from its
   first frame to its fold, merged over every slice with a first-frame
@@ -5010,12 +5031,20 @@ Each entry, keys exact. The coordinator fills `index`, `segments`, `status`,
 `wallMs`; the transport fills `firstFrameMs` and `worker`; the worker's own
 slice report ("The worker's slice report", below) fills the rest:
 
-- `index`: the slice's position in dispatch order.
+- `index`: the slice's position in dispatch order within one fetch call. A
+  query whose distinct matcher sets each distribute, or that resolves again
+  after a snapshot invalidation, makes one fetch call per matcher set and
+  attempt; each lists its slices from 0, so indexes can repeat, and every
+  call shares the cap of 64. Entries with the same index are different
+  slices, told apart by their position in the list, never by index alone
+  (code only: `engine.rs`, the per-plan fetch stream and
+  `resolve_snapshot_with_retry`).
 - `segments`: the segments the slice was dispatched with.
 - `status`: the lower snake case of the slice's `queryfrag` status code
   (`ok`, `bad_data`, `unsupported`, `corrupt`, `unavailable`, `timeout`,
   `snapshot_invalidated`, `budget_exceeded`, `internal`), or `error` for a
-  transport or decode error.
+  transport or decode error, or `abandoned` for a slice the fetch stopped
+  waiting for.
 - `wallMs`: from the slice's start to received.
 - `firstFrameMs`: from the slice's start to the first frame that passed the
   decoder's frame and byte caps; `null` without a stamp.
@@ -5065,8 +5094,9 @@ readings in the metrics fetch: two per plan and per probe interval of each
 segment, two per scan page batch and two per decode group in it, four per
 catalog decode job sent through the read gate and two per catalog decode run
 without one, two per key-index route call, two per GET issued inside a
-phase, one per metrics slice started and two per slice result the
-coordinator takes. Nothing reads the clock per sample, series or page row, so the count
+phase, one per metrics slice started, two per slice result the
+coordinator takes and one per slice abandoned (`an_abandoned_slice_is_listed_once`
+pins the count on each leg). Nothing reads the clock per sample, series or page row, so the count
 is linear in segments, page batches, decode groups, gate jobs and GETs. A
 metrics-only query with one resolve attempt over L0 segments of one series
 each, each opened by one whole-object GET, with no read gate, reads the
@@ -5121,8 +5151,9 @@ flight is read:
 - **Success**: status `ok`, no stage in flight. The timings block is the
   one the handler sealed for the response, so the record's `timings` and
   `phases` equal the response's `stats.timings` and `stats.phases` on a
-  metrics-only query that resolved once and took at most 5 slice results
-  with worker names of at most 128 bytes (the record's caps, below).
+  metrics-only query that resolved once, whose slice entries all fit the
+  record and whose worker names are at most 128 bytes (the record's bound,
+  below).
 - **Engine error**: right after the engine call returns its error, before
   usage and audit, the traced function keeps the stage the engine left
   open. A `max_samples` refusal is in `fold`; an expression that does not
@@ -5183,14 +5214,27 @@ transport's name for the worker, which the record cuts to at most 128 bytes
 (`MAX_RECORD_WORKER_BYTES`). A serialized record is at most
 `MAX_DIAGNOSTIC_RECORD_BYTES` (16 KiB), which holds by construction: a closed
 field set, no list longer than the query phases except `timings.fanout.slices`,
-and that list cut to `MAX_RECORD_FANOUT_SLICES`, 5 entries, with the rest
-counted in its `slicesOmitted`. 5 is the largest count for which the
-worst-case record fits: every figure at `u64::MAX`, every phase reported,
-and 128-byte worker names of control bytes, which JSON escapes to six bytes
-each. That record is 16,312 bytes with 5 entries and 18,664 with 6
-(`a_worst_case_record_fits_its_bound`). The response block keeps its own
-cap of 64, so a record of a query with more than 5 slice results lists fewer
-entries than its response.
+and that list fitted to the bound. The record lists the response block's
+entries in its order while the serialized record, measured on its bytes,
+stays within 16 KiB; the first entry that does not fit and every later one
+are counted in `slicesOmitted`, so the record lists a prefix and never skips
+an entry to list a later one (`the_record_lists_the_prefix_that_fits`, which
+also pins a record of exactly 16,384 bytes listing its entries and one byte
+more listing one fewer). One pass measures each entry once and predicts the
+record's length for each count listed, `slicesOmitted`'s digits included
+(the same test checks the prediction against the serialized length for
+every count). A record that holds at least `MIN_RECORD_FANOUT_SLICES`, 5,
+entries lists at least 5 whatever their figures: the worst case, not a cap.
+With every figure at `u64::MAX`, every phase reported and 128-byte worker
+names of control bytes, which JSON escapes to six bytes each, a record of 8
+entries lists 5 and counts 3, in 16,293 bytes; with 6 listed it would be
+18,645 (16,312 and 18,664 when `slicesOmitted` is already `u64::MAX`;
+`a_worst_case_record_fits_its_bound`). Ordinary entries cost far less: one
+with walls of a few ms, 37 segments, a 14-byte worker name and a raw
+slice's report is 698 bytes, and 8 of them beside the rest of the record at
+its worst case are all listed, in 10,125 bytes
+(`eight_ordinary_slices_fit_the_record`). The response block keeps its own
+cap of 64, so a record can list fewer entries than its response.
 
 **Where it goes.** The guard hands the record to the `QueryDiagnosticSink`
 on `AppState` (`AppState::with_diagnostic_sink`); `AppState::new` installs

@@ -295,6 +295,18 @@ impl SliceEntryJson {
     }
 }
 
+/// The serialized length of `entry` as a `timings.fanout.slices` member, its
+/// worker name cut to at most `max_worker_bytes` bytes when that is `Some`;
+/// `None` when it does not serialize.
+pub(crate) fn slice_entry_json_bytes(
+    entry: &crate::timings::SliceEntry,
+    max_worker_bytes: Option<usize>,
+) -> Option<usize> {
+    serde_json::to_vec(&SliceEntryJson::new(entry, max_worker_bytes))
+        .ok()
+        .map(|bytes| bytes.len())
+}
+
 /// The longest prefix of `text` that is at most `max` bytes and ends on a
 /// character boundary.
 fn truncate_to_char_boundary(text: &str, max: usize) -> &str {
