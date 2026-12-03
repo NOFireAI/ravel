@@ -631,10 +631,9 @@ fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
         let gap = d(port_rate(samples, row.1), ravel[point]) as usize;
         row_gaps[gap] += 1;
     }
-    println!(
-        "rows at d 0: {}, d 1: {}, d 2: {}",
-        row_gaps[0], row_gaps[1], row_gaps[2]
-    );
+    // From the planning script (r2-r3-derive.py): 29 rows equal, 13 at 1 ULP
+    // (difference B).
+    assert_eq!(row_gaps, [29, 13, 0], "rows at d 0, 1, 2 (model)");
 
     let mut windows = 0;
     let mut above_64: Vec<(u64, u64)> = Vec::new();
@@ -915,10 +914,13 @@ fn cardinality_replay_meets_the_registered_figures() {
     above_64.sort_unstable();
     assert_eq!(above_64, Vec::new(), "windows with d above 64");
     assert_eq!(histogram[4], 0, "d above 64");
-    println!("windows at d 0: {}", histogram[0]);
-    println!("windows at d 1: {}", histogram[1]);
-    println!("windows at d 2: {}", histogram[2]);
-    println!("windows at d 3 to 64: {}", histogram[3]);
+    // Not registered for this column: the "On main" counts with the 42 clamp
+    // rows moved to d 0 (29) and d 1 (13), as the planning script gives after
+    // fix A. The executor's release replay of this tree printed exactly these.
+    assert_eq!(histogram[3], 0, "d from 3 to 64 (model)");
+    assert_eq!(histogram[2], 667_701, "d of 2 (model)");
+    assert_eq!(histogram[1], 12_300_435, "d of 1 (model)");
+    assert_eq!(histogram[0], 23_331_864, "d of 0 (model)");
 
     assert_eq!(series_0_gaps.len(), points);
     assert_eq!(
