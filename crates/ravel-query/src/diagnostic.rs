@@ -27,14 +27,12 @@ use crate::{LiveQueryAccounting, QueryStage, QueryTimings, QueryTrace, TimingsSn
 
 /// The most bytes one serialized [`QueryDiagnosticRecord`] may take.
 ///
-/// The record holds today by construction: a closed set of fields, and no
-/// list longer than `QueryPhase::ALL`. A list added later keeps it, by this
-/// rule: per-slice fan-out entries (`fanout.slices[]`, over 1 KiB each at
-/// worst, so 64 of them cannot fit) are listed in completion order only
-/// while the serialized record stays within this bound, and the rest are
-/// counted in `slicesOmitted`; the response block keeps its own cap of 64; a
-/// free string such as a worker name is cut to a fixed length; and the
-/// worst-case record test grows with every list.
+/// The record holds by construction: a closed set of fields, no list longer
+/// than `QueryPhase::ALL` but the fan-out entries, which are listed in
+/// completion order up to [`MAX_RECORD_FANOUT_SLICES`] and counted in
+/// `slicesOmitted` beyond it, and the one free string, a worker name, cut to
+/// [`MAX_RECORD_WORKER_BYTES`]. The response block keeps its own cap of 64
+/// entries, and the worst-case record test grows with every list.
 pub const MAX_DIAGNOSTIC_RECORD_BYTES: usize = 16 * 1024;
 
 /// The most `timings.fanout.slices` entries a record lists: the largest count

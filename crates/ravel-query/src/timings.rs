@@ -25,8 +25,10 @@
 //! segment, two per scan page batch and two per decode group in it, four per
 //! catalog decode job sent through the read gate and two per catalog decode
 //! run without one, two per key-index route call, and two per GET issued
-//! inside a phase scope. Nothing reads it per sample, series or page row.
-//! `timerReads` counts every reading.
+//! inside a phase scope. A metrics fan-out adds one reading when each slice
+//! starts and two when the coordinator takes its result and folds it
+//! ([`QueryTimings::record_slice`]). Nothing reads it per sample, series or
+//! page row. `timerReads` counts every reading.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};

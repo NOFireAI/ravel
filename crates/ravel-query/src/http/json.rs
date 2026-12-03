@@ -274,10 +274,13 @@ impl SliceEntryJson {
             status: entry.status_name(),
             wall_ms: ms(entry.wall_ns()),
             first_frame_ms: entry.first_frame_after_start_ns().map(ms),
-            worker: entry.worker.as_deref().map(|worker| match max_worker_bytes {
-                Some(max) => truncate_to_char_boundary(worker, max).to_string(),
-                None => worker.to_string(),
-            }),
+            worker: entry
+                .worker
+                .as_deref()
+                .map(|worker| match max_worker_bytes {
+                    Some(max) => truncate_to_char_boundary(worker, max).to_string(),
+                    None => worker.to_string(),
+                }),
             reported: report.is_some(),
             worker_wall_ms: report.map(|r| ms(r.wall_ns)),
             reduce_ms: report.and_then(|r| r.reduce_ns).map(ms),

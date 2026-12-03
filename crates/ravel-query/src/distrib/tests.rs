@@ -9391,10 +9391,12 @@ fn worst_case_slice_report() -> pb::SliceReport {
     })
 }
 
-/// The largest report adds exactly 370 bytes to a summary frame whose summary
-/// body is under 128 bytes, where the summary's length prefix grows a byte,
-/// and exactly 369 to one at 128 bytes or more: the report is 366 bytes, its
-/// field tag and two-byte length make 369.
+/// The largest report is 366 bytes; its field tag and two-byte length make
+/// 369. Adding 369 bytes to a summary crosses at most one length-prefix
+/// boundary, so the summary frame grows by at most 370. The test pins two
+/// cases: exactly 370 for an OK summary with an empty message, whose body is
+/// under 128 bytes and whose length prefix grows from one byte to two, and
+/// exactly 369 for one with a 200-byte message, whose prefix stays two bytes.
 #[test]
 fn the_slice_report_adds_at_most_370_bytes_to_a_summary_frame() {
     use prost::Message;
@@ -9715,7 +9717,11 @@ async fn two_slice_query_reports_each_slice_exactly() {
     let store = Arc::new(MemoryStore::new());
     let segments = committed_shards(&store, &[1, 1]).await;
     let run = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
-    assert!(matches!(run.result, Ok(Some(_))), "{:?}", run.result.as_ref().err());
+    assert!(
+        matches!(run.result, Ok(Some(_))),
+        "{:?}",
+        run.result.as_ref().err()
+    );
 
     // The query starts at 0. Slice 0 starts at 1_000; its worker reads the
     // clock 16 times and issues two GETs (2_015_000 of worker wall, from
@@ -9761,8 +9767,7 @@ async fn two_slice_query_reports_each_slice_exactly() {
         );
         assert!(rendered["reduceMs"].is_null(), "{leg}: a raw slice");
         assert_eq!(
-            rendered["workerPeakReservedBytes"],
-            sent.peak_reserved_bytes,
+            rendered["workerPeakReservedBytes"], sent.peak_reserved_bytes,
             "{leg}"
         );
         assert_eq!(
@@ -9866,7 +9871,11 @@ async fn two_slice_query_reports_each_slice_exactly() {
         let run = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
         assert!(matches!(run.result, Ok(Some(_))), "{shards} slices");
         assert_eq!(run.fanout().slices.len(), shards);
-        assert_eq!(run.sealed.timer_reads, 2 + 3 * shards as u64, "{shards} slices");
+        assert_eq!(
+            run.sealed.timer_reads,
+            2 + 3 * shards as u64,
+            "{shards} slices"
+        );
         assert_reads_add_up(&format!("{shards} slices"), &run);
     }
 
@@ -9879,9 +9888,8 @@ async fn two_slice_query_reports_each_slice_exactly() {
     let mut servers = Vec::new();
     for segment in &segments {
         let (fetcher, server) = spawn_worker(Arc::clone(&store), vec![segment.clone()]).await;
-        fetchers.push(
-            fetcher.with_first_frame_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>),
-        );
+        fetchers
+            .push(fetcher.with_first_frame_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>));
         servers.push(server);
     }
     let timings = crate::QueryTimings::start(
@@ -9911,7 +9919,11 @@ async fn two_slice_query_reports_each_slice_exactly() {
     for entry in &fanout.slices {
         assert_eq!(entry.status_name(), "ok");
         assert!(entry.report.is_some(), "slice {} reported", entry.index);
-        assert!(entry.first_frame_ns.is_some(), "slice {} stamped", entry.index);
+        assert!(
+            entry.first_frame_ns.is_some(),
+            "slice {} stamped",
+            entry.index
+        );
     }
     assert!(fanout.wire_union_ns.is_some());
     for server in servers {
@@ -9965,7 +9977,8 @@ async fn an_older_worker_is_reported_not_reported() {
         assert_eq!(slice["status"], "ok");
     }
 
-    let (local_runs, local_acct, _) = local_scalar(Arc::clone(&store), &snapshot_of(&segments)).await;
+    let (local_runs, local_acct, _) =
+        local_scalar(Arc::clone(&store), &snapshot_of(&segments)).await;
     let local = merge_soa_runs(local_runs, usize::MAX, usize::MAX).expect("local merge");
     let ((runs, older_stats, _), older_acct) = older.result.expect("fan-out").expect("distributed");
     let ((_, both_stats, _), both_acct) = both.result.expect("fan-out").expect("distributed");
@@ -9998,7 +10011,10 @@ async fn an_older_worker_is_reported_not_reported() {
             .collect();
         refusals.push((format!("{:?}", run.result.err()), statuses));
     }
-    assert!(refusals[0].0.contains("TooManyBytesScanned"), "{refusals:?}");
+    assert!(
+        refusals[0].0.contains("TooManyBytesScanned"),
+        "{refusals:?}"
+    );
     assert_eq!(
         refusals[0].1,
         vec![(1, "ok"), (0, "budget_exceeded")],
@@ -10016,7 +10032,14 @@ async fn wire_union_is_null_without_first_frame_stamps() {
     let store = Arc::new(MemoryStore::new());
     let segments = committed_shards(&store, &[1, 1]).await;
     let stamped = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
-    let bare = timed_fan_out(&store, &segments, false, Vec::new(), EngineConfig::default()).await;
+    let bare = timed_fan_out(
+        &store,
+        &segments,
+        false,
+        Vec::new(),
+        EngineConfig::default(),
+    )
+    .await;
     let json = bare.json();
     assert!(json["wireUnionMs"].is_null(), "{json}");
     assert_eq!(bare.fanout().wire_union_ns, None);

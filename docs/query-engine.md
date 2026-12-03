@@ -3398,7 +3398,8 @@ and the field 1 accounting a slice is charged and folded by is unchanged. It
 rides in the summary frame, so its bytes count toward the coordinator's
 slice byte cap like the rest of the frame, at most 370 bytes from a worker
 of this build (`the_slice_report_adds_at_most_370_bytes_to_a_summary_frame`,
-`a_slice_report_counts_toward_the_slice_byte_cap`). Nothing renders it yet.
+`a_slice_report_counts_toward_the_slice_byte_cap`). The PromQL timing block
+renders it per slice under `timings.fanout` ("Stage timings (ADR-4802)").
 
 Older peers, both ways. A worker built before the field sends no field 7, and
 the coordinator records the report as not reported (`None`), never as zero.
@@ -4808,6 +4809,8 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   `scan`, `keyIndex`, `fetch` in that order (the names and order of
   `QueryPhase::ALL`, the same phases as `stats.phases`), each
   `{ busyMs, unionMs, waitMs, computeMs }` (below).
+- `fanout`: `{ wireUnionMs, slices, slicesOmitted }`, present only when the
+  query dispatched at least one metrics slice ("Fan-out slices", below).
 
 **The identity.** The stages run one after another. Opening a stage closes
 the open one at the same clock reading, so the stages leave no gap between
@@ -4885,7 +4888,10 @@ selectors it leaves out the log lane's opens that
 `seriesFolded` is the series the fold produced plus pushed partial series
 plus native-histogram series; `samplesFolded` is the samples the fold
 produced (the sum `max_samples` is checked against) plus the pushed samples
-plus the histogram samples.
+plus the histogram samples. `l0Segments`, `l1Parts`, `segmentsPredicted`
+and `segmentsOpened` are written only once a fetch attempt succeeds, so on a
+query that timed out, was canceled or failed in its fetch they read 0 and
+say nothing about the snapshot (issue #4843).
 
 **`peakReservedBytes`** is the highest `reserved()` of the engine's memory
 budget seen at any of this request's clock readings. The budget is shared by
@@ -4981,15 +4987,86 @@ fetcher, the series listing paths' segment opens
 pooled fetch entry point (`PhaseAccounting::pooled_over`, which `ravel-sql`
 reaches) are not timed: no phase scope or interval is set on them, so they
 add nothing to phases. Slices fetched by workers are
-not in these figures.
+not in these figures; `fanout` lists them.
+
+**Fan-out slices.** When the metrics fetch distributes a matcher set
+(`route` `fanout` or `pushdown`, or a `fallback` after slices answered),
+`Distributed::fetch_reporting_carried_spend` records one entry per slice
+result it takes, in completion order: an OK answer, every non-OK status and
+a transport or decode error alike, each before the fetch returns on it. The
+coordinator reads the request's clock three times per slice: when the
+slice's future is first polled (its start), when it takes the slice's result
+(received), and when that slice's accounting fold is done (folded). A slice
+still in flight when the query ends has no entry. `fanout` holds:
+
+- `slices`: at most 64 entries (`MAX_FANOUT_SLICES`), in completion order.
+- `slicesOmitted`: the entries recorded after the first 64.
+- `wireUnionMs`: the wall covered by at least one slice's interval from its
+  first frame to its fold, merged over every slice with a first-frame
+  stamp, listed or not, so overlapping slices count once. `null` when no
+  slice carries a stamp.
+
+Each entry, keys exact. The coordinator fills `index`, `segments`, `status`,
+`wallMs`; the transport fills `firstFrameMs` and `worker`; the worker's own
+slice report ("The worker's slice report", below) fills the rest:
+
+- `index`: the slice's position in dispatch order.
+- `segments`: the segments the slice was dispatched with.
+- `status`: the lower snake case of the slice's `queryfrag` status code
+  (`ok`, `bad_data`, `unsupported`, `corrupt`, `unavailable`, `timeout`,
+  `snapshot_invalidated`, `budget_exceeded`, `internal`), or `error` for a
+  transport or decode error.
+- `wallMs`: from the slice's start to received.
+- `firstFrameMs`: from the slice's start to the first frame that passed the
+  decoder's frame and byte caps; `null` without a stamp.
+- `worker`: the worker that answered, as the transport names it; `null`
+  when the transport does not set it.
+- `reported`: false when the worker sent no slice report (a worker built
+  before it, or a slice that ends without one); every field below is then
+  `null`, never 0.
+- `workerWallMs`, `reduceMs` (`null` also for a slice that ran no reduce),
+  `workerPeakReservedBytes`, `recordGets` `{ requests, wireBytes }`,
+  `workerTimerReads`: the report's `wall_ns`, `reduce_ns`,
+  `peak_reserved_bytes`, record GETs and `timer_reads`, on the worker's
+  clock.
+- `phases`: one member per phase the worker reported, keyed by the
+  `QueryPhase` name, each `{ busyMs, unionMs, waitMs, computeMs,
+  getRequests, getWireBytes }`.
+
+The first-frame stamp is read by the transport, not by the coordinator's
+loop: `SliceFetcher::fetch` returns a whole `SliceResponse`, so only the
+code that reads the worker's stream sees the first frame arrive. A
+`SliceStreamDecoder` built `with_first_frame_clock` reads the clock it was
+given once, at the first frame that passes both caps, into
+`SliceTiming::first_frame_ns`; `RemoteSliceFetcher::with_first_frame_clock`
+passes its clock to each slice's decoder. `firstFrameMs` subtracts the
+slice's start from that reading, so the clock must be the one the request's
+`QueryTimings` reads, the coordinator engine's monotonic clock: a stamp read
+on any other clock is off by the gap between the two. `SliceTiming::worker`
+is the transport's to set. ravel-server's `RoutingSliceFetcher` sets neither
+yet (task V1, #4819), so on a shipped server `firstFrameMs`, `worker` and
+`wireUnionMs` read `null` until it does; the worker figures are present for
+every worker that sends the report. The first-frame reading is not counted
+in `timerReads`: the decoder holds the clock, not the `QueryTimings`.
+
+Nothing in an entry is charged to a budget, read by `fold_slice` or used to
+compute an answer (`an_older_worker_is_reported_not_reported` pins that a
+slice without a report merges and folds as one with). The exact figures over
+two overlapping slices are pinned by
+`two_slice_query_reports_each_slice_exactly`, the `null`s without a stamp by
+`wire_union_is_null_without_first_frame_stamps`, and the block on both
+endpoints and in the record by
+`fanout_block_on_both_endpoints_and_in_the_record`. The log and span
+fan-outs and federation record no entries.
 
 **`timerReads`** counts this request's clock readings: one at the start,
 one per stage transition and one at the seal, and the phase timers'
 readings in the metrics fetch: two per plan and per probe interval of each
 segment, two per scan page batch and two per decode group in it, four per
 catalog decode job sent through the read gate and two per catalog decode run
-without one, two per key-index route call, and two per GET issued inside a
-phase. Nothing reads the clock per sample, series or page row, so the count
+without one, two per key-index route call, two per GET issued inside a
+phase, one per metrics slice started and two per slice result the
+coordinator takes. Nothing reads the clock per sample, series or page row, so the count
 is linear in segments, page batches, decode groups, gate jobs and GETs. A
 metrics-only query with one resolve attempt over L0 segments of one series
 each, each opened by one whole-object GET, with no read gate, reads the
@@ -5044,7 +5121,8 @@ flight is read:
 - **Success**: status `ok`, no stage in flight. The timings block is the
   one the handler sealed for the response, so the record's `timings` and
   `phases` equal the response's `stats.timings` and `stats.phases` on a
-  metrics-only query that resolved once.
+  metrics-only query that resolved once and took at most 5 slice results
+  with worker names of at most 128 bytes (the record's caps, below).
 - **Engine error**: right after the engine call returns its error, before
   usage and audit, the traced function keeps the stage the engine left
   open. A `max_samples` refusal is in `fold`; an expression that does not
@@ -5100,15 +5178,26 @@ part reading 0 there means not split, not no time.
 name or value, no tenant name, no error message (a `bad_data` message can
 quote the query) and no header value but the id. Every string is from a
 closed set (endpoint, status, `errorType`, stage, route, `fallbackReason`,
-phase names) or hex. A serialized record is at most
+phase names, slice statuses) or hex, except a slice entry's `worker`, the
+transport's name for the worker, which the record cuts to at most 128 bytes
+(`MAX_RECORD_WORKER_BYTES`). A serialized record is at most
 `MAX_DIAGNOSTIC_RECORD_BYTES` (16 KiB), which holds by construction: a closed
-field set and no list longer than the query phases. A per-slice list added
-later is cut to fit the bound and counts what it leaves out; the constant's
-doc comment states the rule.
+field set, no list longer than the query phases except `timings.fanout.slices`,
+and that list cut to `MAX_RECORD_FANOUT_SLICES`, 5 entries, with the rest
+counted in its `slicesOmitted`. 5 is the largest count for which the
+worst-case record fits: every figure at `u64::MAX`, every phase reported,
+and 128-byte worker names of control bytes, which JSON escapes to six bytes
+each. That record is 16,312 bytes with 5 entries and 18,664 with 6
+(`a_worst_case_record_fits_its_bound`). The response block keeps its own
+cap of 64, so a record of a query with more than 5 slice results lists fewer
+entries than its response.
 
 **Where it goes.** The guard hands the record to the `QueryDiagnosticSink`
 on `AppState` (`AppState::with_diagnostic_sink`); `AppState::new` installs
-`NoopQueryDiagnosticSink`, which keeps nothing. `ravel-server` fills the
+`NoopQueryDiagnosticSink`, which keeps nothing. A sink's `record` must not
+block and must not panic: it runs on the request's exit path, including the
+guard's `Drop`, and a panic there while the guard drops during an unwind
+aborts the process. `ravel-server` fills the
 seam (task V1). ADR-4802 puts the record on the guard that folds
 usage; that guard is consumed before audit and encode, inside a service
 future the handler outlives, so the record lives on a sibling guard the

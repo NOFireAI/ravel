@@ -1268,14 +1268,12 @@ mod tests {
         tenant_hash: TenantHash,
     ) -> crate::distrib::client::RemoteSliceFetcher {
         let limiter = Arc::new(crate::GetLimiter::new(8).expect("limiter"));
-        let resolver = Arc::new(
-            crate::distrib::service::ReconstructingSegmentResolver::new(
-                Arc::clone(&store),
-                tenant_hash,
-                Signal::Metrics,
-                Arc::clone(&limiter),
-            ),
-        );
+        let resolver = Arc::new(crate::distrib::service::ReconstructingSegmentResolver::new(
+            Arc::clone(&store),
+            tenant_hash,
+            Signal::Metrics,
+            Arc::clone(&limiter),
+        ));
         let service = crate::distrib::service::SeriesFetchService::new(
             crate::fetcher::SegmentFetcher::new(store).with_get_limiter(limiter),
             resolver,
@@ -1353,10 +1351,7 @@ mod tests {
             assert_eq!(timings["route"], "local", "{uri}");
             assert!(timings.get("fanout").is_none(), "{uri}: {timings}");
             let record = one_record(&local.diagnostics, uri);
-            assert!(
-                record["timings"].get("fanout").is_none(),
-                "{uri}: {record}"
-            );
+            assert!(record["timings"].get("fanout").is_none(), "{uri}: {record}");
         }
     }
 
