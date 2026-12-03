@@ -57,8 +57,8 @@ pub fn parse_query_id(value: &str) -> Option<[u8; 16]> {
         _ => return None,
     };
     let mut id = [0u8; 16];
-    for (slot, pair) in id.iter_mut().zip(digits.chunks_exact(2)) {
-        let [high, low] = pair else { return None };
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (slot, [high, low]) in id.iter_mut().zip(pairs) {
         *slot = (hex_digit(*high)? << 4) | hex_digit(*low)?;
     }
     Some(id)
