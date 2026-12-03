@@ -142,7 +142,10 @@ proptest = { workspace = true }
 # acceptance and double-counting tests build one in a temp dir. Version from
 # [workspace.dependencies].
 tempfile = { workspace = true }
-tokio = { workspace = true }
+# test-util for `#[tokio::test(start_paused = true)]`: the PromQL deadline
+# test holds a data GET open and needs the runtime's injected clock rather
+# than a real 2 s wait. Same workspace pin, one added feature.
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true }
 criterion = { workspace = true }
