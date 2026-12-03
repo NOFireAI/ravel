@@ -698,6 +698,38 @@
 #                                       list or a target c -> 64
 #   readback_kept_diagnostics_flag_refused
 #                                       --query-diagnostics-max-bytes 0 -> 65
+#   readback_kept_diagnostics_flag_refused_b
+#                                       the same in RAVEL_SERVER_B_EXTRA_FLAGS
+#                                       -> 65, nothing started
+#   readback_kept_listen_grpc_refused   --listen-grpc ADDR -> 65, nothing
+#                                       started
+#   readback_kept_sidecar_dup, _drop, _ghost
+#                                       a record with two sidecar lines or
+#                                       none, a line naming no record -> 70
+#                                       diagnostics, after-check run
+#   a_timeout_records_the_server_diagnostic_bad_request, _record_other_id,
+#   _record_not_envelope, _server_error a 400 one try; a 200 naming another
+#                                       id malformed and a mismatch; a 200
+#                                       outside the envelope malformed and
+#                                       no-response; 500 ten tries, nine
+#                                       waits, other; each missing -> 70
+#   readback_kept_error_response     a 422: refused, error-response, no
+#                                       fetch -> 0
+#   readback_kept_no_response        curl exit 7, no status: error,
+#                                       no-response, no fetch, counted by
+#                                       source -> 0
+#   readback_kept_retry_ids          the ids sent derive from each sent
+#                                       list's label; the 600 s retry's own
+#   readback_kept_fanout_copied      64 slice entries projected in order,
+#                                       abandoned and unknown statuses as
+#                                       returned; a record's five entries
+#   readback_kept_stamp_over_the_cap a list summary above 131,072 bytes
+#                                       stamped whole through stdin -> 0
+#   readback_kept_stamp_fails        a results stamp not written -> 70
+#                                       results-LABEL, after-check run
+#   readback_kept_stamp_fails_diagnostics
+#                                       the diagnostics stamp not written
+#                                       -> 70 diagnostics, after-check run
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
@@ -6420,11 +6452,16 @@ STUB
 # (ffff...ffff with STUB_RK_BLOCK_QID=other). On STUB_RK_UNINSTRUMENTED_PORT
 # no answer names an id or carries a block, and the diagnostics route is a
 # plain 404. A query whose data holds STUB_RK_504_MATCH answers 504 errorType
-# timeout. GET /api/v1/query_diagnostics/ID answers per try the next word
+# timeout, one holding STUB_RK_422_MATCH 422 errorType bad_data with the id
+# header, and one holding STUB_RK_CONNECT_MATCH fails as curl does when it
+# cannot connect (exit 7, 000, no header block, logged as curl-connect-fail).
+# GET /api/v1/query_diagnostics/ID answers per try the next word
 # of STUB_RK_RECORD_SEQ (default 200; the last word repeats): 200 with the
-# record STUB_RK_RECORD names (default a timeout record), its queryId ID;
-# 404, 401 or 400; t a transport error (exit 7, 000). Each such call is
-# logged as curl-diag TRY CODE.
+# record STUB_RK_RECORD names (default a timeout record), its queryId ID, or
+# ffff...ffff with STUB_RK_RECORD_QID=other; 200bad a 200 whose body names
+# the id but is not the {"status":"success","data":...} envelope; 404, 401,
+# 400 or 500; t a transport error (exit 7, 000). Each such call is logged as
+# curl-diag TRY WORD.
 cat >"${RK_BIN}/curl" <<'STUB'
 #!/usr/bin/env bash
 out=""
@@ -6496,7 +6533,12 @@ case "$url" in
       exit 7
     fi
     printf 'curl-diag %s %s\n' "$n" "$word" >>"${STUB_LOG}"
+    answer="$word"
     case "$word" in
+      200bad)
+        answer=200
+        body="{\"queryId\":\"${want}\",\"timings\":{\"queryId\":\"${want}\",\"wallMs\":2000.0}}"
+        ;;
       200) body="$(python3 -I -c '
 import json, os, sys
 want, path = sys.argv[1], os.environ.get("STUB_RK_RECORD")
@@ -6512,13 +6554,16 @@ else:
 rec["queryId"] = want
 if isinstance(rec.get("timings"), dict):
     rec["timings"]["queryId"] = want
+if os.environ.get("STUB_RK_RECORD_QID") == "other":
+    rec["queryId"] = "f" * 32
 print(json.dumps({"status": "success", "data": rec}))' "$want")" ;;
       404) body='{"status":"error","errorType":"not_found","error":"no diagnostic record for that query id"}' ;;
       401) body='{"status":"error","errorType":"unauthorized","error":"unauthorized"}' ;;
+      500) body='{"status":"error","errorType":"internal","error":"internal server error"}' ;;
       *) body='{"status":"error","errorType":"bad_data","error":"the query id does not parse"}' ;;
     esac
     [ -z "$out" ] || printf '%s\n' "$body" >"$out"
-    printf '%s' "$word"
+    printf '%s' "$answer"
     exit 0
     ;;
 esac
@@ -6537,6 +6582,12 @@ if [ -n "$hdr" ]; then
     printf 'curl-auth %s other\n' "$mode" >>"${STUB_LOG}"
   fi
 fi
+if [ -n "${STUB_RK_CONNECT_MATCH:-}" ] && [[ "${data[*]}" == *"${STUB_RK_CONNECT_MATCH}"* ]]; then
+  printf 'curl-connect-fail\n' >>"${STUB_LOG}"
+  echo "curl: (7) Failed to connect to 127.0.0.1 port ${port}" >&2
+  printf '000'
+  exit 7
+fi
 if [ -n "${STUB_RK_TIMEOUT_MATCH:-}" ] && [[ "${data[*]}" == *"${STUB_RK_TIMEOUT_MATCH}"* ]] && [ "${maxt:-0}" -lt 600 ]; then
   printf 'curl-timeout %s\n' "$maxt" >>"${STUB_LOG}"
   printf '000'
@@ -6548,6 +6599,9 @@ case "$url" in
     if [ -n "${STUB_RK_504_MATCH:-}" ] && [[ "${data[*]}" == *"${STUB_RK_504_MATCH}"* ]]; then
       code=504
       body='{"status":"error","errorType":"timeout","error":"query timed out"}'
+    elif [ -n "${STUB_RK_422_MATCH:-}" ] && [[ "${data[*]}" == *"${STUB_RK_422_MATCH}"* ]]; then
+      code=422
+      body='{"status":"error","errorType":"bad_data","error":"parse error: unexpected character"}'
     else
       case "$url" in
         */api/v1/query) result="{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[1,\"${STUB_RK_COUNT:-5}\"]}]" ;;
@@ -6603,7 +6657,56 @@ if [ "\${4:-}" = record ] && [ "\${7:-}" = "\${STUB_RK_DROP_IDX:-}" ]; then
 fi
 exec "$(command -v python3)" "\$@"
 STUB
-chmod +x "${RK_BIN}/docker" "${RK_BIN}/curl" "${RK_BIN}/openssl" "${RK_DROP_DIR}/python3"
+
+# python3 in RK_SHIM_DIR, on PATH when any of its variables is set. After
+# the real rkpy record of statement STUB_RK_SIDECAR_IDX, STUB_RK_SIDECAR=dup
+# writes that statement's sidecar line a second time, drop removes it, and
+# ghost appends a line with id ghost. STUB_RK_STAMP_FAIL=KEY makes mbpylib's
+# setstdin for KEY exit 1 without writing. STUB_RK_SAVE_SUMMARY=FILE copies
+# what rkpy results-check prints to FILE.
+RK_SHIM_DIR="${TMP}/rk-shim"
+mkdir -p "${RK_SHIM_DIR}"
+{
+  printf '#!/usr/bin/env bash\nreal=%q\n' "$(command -v python3)"
+  cat <<'STUB'
+op="${4:-}"
+if [ "$op" = setstdin ] && [ -n "${STUB_RK_STAMP_FAIL:-}" ] && [ "${6:-}" = "${STUB_RK_STAMP_FAIL}" ]; then
+  echo "stub python3: setstdin ${6} refused" >&2
+  exit 1
+fi
+if [ "$op" = results-check ] && [ -n "${STUB_RK_SAVE_SUMMARY:-}" ]; then
+  rc=0
+  "$real" "$@" >"${STUB_RK_SAVE_SUMMARY}" || rc=$?
+  cat "${STUB_RK_SAVE_SUMMARY}"
+  exit "$rc"
+fi
+if [ "$op" = record ] && [ -n "${STUB_RK_SIDECAR:-}" ] && [ "${7:-}" = "${STUB_RK_SIDECAR_IDX:-}" ]; then
+  rc=0
+  "$real" "$@" || rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+  # $17 is record's sidecar argument.
+  "$real" -I -c '
+import json, sys
+path, mode = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    lines = f.read().splitlines(keepends=True)
+if mode == "dup":
+    lines.append(lines[-1])
+elif mode == "drop":
+    lines.pop()
+elif mode == "ghost":
+    lines.append(json.dumps({"id": "ghost", "query_id": None, "source": "response", "timings": None,
+                             "record": None, "query_id_header": None}, sort_keys=True) + "\n")
+else:
+    sys.exit(2)
+with open(path, "w") as f:
+    f.writelines(lines)' "${17}" "${STUB_RK_SIDECAR}" || exit 1
+  exit 0
+fi
+exec "$real" "$@"
+STUB
+} >"${RK_SHIM_DIR}/python3"
+chmod +x "${RK_BIN}/docker" "${RK_BIN}/curl" "${RK_BIN}/openssl" "${RK_DROP_DIR}/python3" "${RK_SHIM_DIR}/python3"
 
 # The kept run's output: stamps.json (profile ci, ANCHOR, bucket
 # mbt-ravel) and readback-l1.json with two one-day windows per probe key,
@@ -6667,6 +6770,7 @@ rk_case() {
   rc=0
   local run_path="${RK_BIN}:${BIN}:${PATH}"
   [ -z "${STUB_RK_DROP_IDX:-}" ] || run_path="${RK_DROP_DIR}:${run_path}"
+  [ -z "${STUB_RK_SIDECAR:-}${STUB_RK_STAMP_FAIL:-}${STUB_RK_SAVE_SUMMARY:-}" ] || run_path="${RK_SHIM_DIR}:${run_path}"
   PATH="${run_path}" TMPDIR="${RK_TMPDIR}" \
     STUB_LOG="${LOG}" STUB_STATE="${TMP}/${name}/state" STUB_REAL_UNAME="${REAL_UNAME}" STUB_REAL_DATE="${REAL_DATE}" \
     STUB_RK_T_LISTING="${RK_T_LISTING}" \
@@ -7660,6 +7764,282 @@ expect_err "readback_kept_uninstrumented_c: stderr names the rule" "uninstrument
 RAVEL_SERVER_EXTRA_FLAGS="--query-diagnostics-max-bytes 0" rk_case readback_kept_diagnostics_flag_refused --statements "${RK_ONE}"
 rk_expect_refused readback_kept_diagnostics_flag_refused 65
 expect_err "readback_kept_diagnostics_flag_refused: stderr names the flag" "--readback-kept with --query-diagnostics-max-bytes in RAVEL_SERVER_EXTRA_FLAGS"
+RAVEL_SERVER_B_EXTRA_FLAGS="--query-diagnostics-max-bytes 0" rk_case readback_kept_diagnostics_flag_refused_b --statements "${RK_ONE}"
+rk_expect_refused readback_kept_diagnostics_flag_refused_b 65
+expect_err "readback_kept_diagnostics_flag_refused_b: stderr names the flag in server b's variable" "--readback-kept with --query-diagnostics-max-bytes in RAVEL_SERVER_B_EXTRA_FLAGS"
+# readback_kept_listen_grpc_refused: a listener flag is outside the allow-list.
+RAVEL_SERVER_EXTRA_FLAGS="--listen-grpc 0.0.0.0:4317" rk_case readback_kept_listen_grpc_refused --statements "${RK_ONE}"
+rk_expect_refused readback_kept_listen_grpc_refused 65
+expect_err "readback_kept_listen_grpc_refused: stderr names the flag" "--readback-kept with --listen-grpc in RAVEL_SERVER_EXTRA_FLAGS"
+
+# The sidecar's exactly-once rule: one line per record of the instrumented
+# kinds and no line without a record, or step diagnostics fails once the
+# lists ran, with the after-check still run.
+for rk_mode in dup drop ghost; do
+  METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_SIDECAR="${rk_mode}" STUB_RK_SIDECAR_IDX=1 \
+    rk_case "readback_kept_sidecar_${rk_mode}" --statements "${RK_ONE}"
+  expect_rc "readback_kept_sidecar_${rk_mode}" 70
+  case "${rk_mode}" in
+    dup) rk_want="one/count-instant has 2 sidecar lines" ;;
+    drop) rk_want="one/count-instant has 0 sidecar lines" ;;
+    ghost) rk_want="one's sidecar line ghost names no record" ;;
+  esac
+  expect_err "readback_kept_sidecar_${rk_mode}: stderr names step diagnostics and the problem" "step diagnostics failed: failed: 1 sidecar problems; first: "
+  expect_err "readback_kept_sidecar_${rk_mode}: stderr says ${rk_want}" "${rk_want}"
+  rk_assert "readback_kept_sidecar_${rk_mode}: failed_step diagnostics, the after-check ran, the bucket unchanged" "${rk_mode}" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert "readonly-after" in st["steps_completed"] and st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["steps_completed"]
+d = st["readback_kept"]["diagnostics"]
+assert d["verdict"].startswith("failed: 1 sidecar problems; first: "), d
+assert d["missing"] == d["absent"] == d["mismatch"] == [], d
+assert d["instrumented_records"] == 2 and d["sidecar_lines"] == {"dup": 3, "drop": 1, "ghost": 3}[ARGS[0]], d
+assert [x["id"] for x in side("one")] == {"dup": ["rate", "count-instant", "count-instant"], "drop": ["rate"],
+                                          "ghost": ["rate", "count-instant", "ghost"]}[ARGS[0]], side("one")
+PY
+done
+
+# The record fetch's other outcomes, each a timed-out count-instant whose
+# record is not found: source missing, step diagnostics fails.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=400 \
+  rk_case a_timeout_records_the_server_diagnostic_bad_request --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_bad_request 70
+rk_assert "a_timeout_records_the_server_diagnostic_bad_request: one try, 400 bad_data, bad_request, missing" <<'PY'
+r = recs("one")["count-instant"]
+d = r["diagnostic"]
+assert d["fetch"] == {"outcome": "bad_request", "tries": [{"try": 1, "http_status": 400, "curl_exit": 0, "error_type": "bad_data"}]}, d
+assert d["source"] == "missing" and d["record_status"] is None and r["timings"] is None, r
+assert [l for l in lines() if l.startswith("curl-diag ")] == ["curl-diag 1 400"], lines()
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["readback_kept"]["diagnostics"]["missing"] == ["one/count-instant"], st["failed_step"]
+PY
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200 STUB_RK_RECORD_QID=other \
+  rk_case a_timeout_records_the_server_diagnostic_record_other_id --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_record_other_id 70
+rk_assert "a_timeout_records_the_server_diagnostic_record_other_id: one try, a 200 naming another id is malformed, missing and a mismatch" <<'PY'
+r = recs("one")["count-instant"]
+d = r["diagnostic"]
+assert d["fetch"] == {"outcome": "malformed", "tries": [{"try": 1, "http_status": 200, "curl_exit": 0, "error_type": None}]}, d
+assert d["source"] == "missing" and d["record_status"] is None and r["timings"] is None, r
+assert r["query_id_check"] == "mismatch" and r["query_id_header"] is None, r
+x = [s for s in side("one") if s["id"] == "count-instant"]
+assert len(x) == 1 and x[0]["record"] is None and x[0]["timings"] is None and x[0]["source"] == "missing", x
+st = j("stamps.json")
+d = st["readback_kept"]["diagnostics"]
+assert st["failed_step"] == "diagnostics" and d["missing"] == ["one/count-instant"] and d["mismatch"] == ["one/count-instant"], d
+PY
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200bad \
+  rk_case a_timeout_records_the_server_diagnostic_record_not_envelope --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_record_not_envelope 70
+rk_assert "a_timeout_records_the_server_diagnostic_record_not_envelope: one try, malformed, missing, no-response not mismatch" <<'PY'
+r = recs("one")["count-instant"]
+d = r["diagnostic"]
+assert d["fetch"] == {"outcome": "malformed", "tries": [{"try": 1, "http_status": 200, "curl_exit": 0, "error_type": None}]}, d
+assert d["source"] == "missing" and r["query_id_check"] == "no-response" and r["timings"] is None, r
+d = j("stamps.json")["readback_kept"]["diagnostics"]
+assert d["missing"] == ["one/count-instant"] and d["mismatch"] == [], d
+PY
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=500 \
+  rk_case a_timeout_records_the_server_diagnostic_server_error --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_server_error 70
+rk_assert "a_timeout_records_the_server_diagnostic_server_error: ten tries of 500, nine waits between them, other, missing" "${rk_sleeps_a}" <<'PY'
+d = recs("one")["count-instant"]["diagnostic"]
+assert d["source"] == "missing" and d["fetch"]["outcome"] == "other", d
+assert [(t["try"], t["http_status"], t["curl_exit"]) for t in d["fetch"]["tries"]] == [(n, 500, 0) for n in range(1, 11)], d
+assert d["fetch"]["tries"][-1]["error_type"] == "internal" and all(t["error_type"] is None for t in d["fetch"]["tries"][:-1]), d
+assert len([l for l in lines() if l.startswith("curl-diag ")]) == 10 and between("curl-diag ", "stubsleep 1") == 9, lines()
+assert sum(1 for l in lines() if l == "stubsleep 1") == int(ARGS[0]) + 9, (ARGS, lines())
+assert j("stamps.json")["failed_step"] == "diagnostics"
+PY
+
+# readback_kept_error_response, readback_kept_no_response: an answer with an
+# HTTP status that is not a timeout carries no block and fetches no record
+# (error-response); a query with no HTTP response at all is no-response.
+# Neither fails step diagnostics.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_422_MATCH=count_over_time \
+  rk_case readback_kept_error_response --statements "${RK_ONE}"
+expect_rc readback_kept_error_response 0
+rk_assert "readback_kept_error_response: a 422 is refused, error-response, no fetch, the echoed id equal" <<'PY'
+r = recs("one")["count-instant"]
+assert r["class"] == "refused" and r["http_status"] == 422 and r["error_type"] == "bad_data", r
+assert r["diagnostic"] == {"source": "error-response", "fetch": None, "record_status": None, "ungraded": [],
+                           "ungraded_reason": None}, r["diagnostic"]
+assert r["query_id_check"] == "equal" and r["query_id_header"] == derive(SEED, "one", "count-instant"), r
+assert r["timings"] is None and r["timings_absent"] is None, r
+assert not any(l.startswith("curl-diag ") for l in lines()), lines()
+rk = j("stamps.json")["readback_kept"]
+assert rk["lists"]["one"]["results"]["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 3}, rk["lists"]["one"]["results"]
+assert rk["diagnostics"]["verdict"] == "passed" and rk["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 3}, rk["diagnostics"]
+PY
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_CONNECT_MATCH=count_over_time \
+  rk_case readback_kept_no_response --statements "${RK_ONE}"
+expect_rc readback_kept_no_response 0
+rk_assert "readback_kept_no_response: curl exit 7 with no status is class error, source no-response, no fetch, counted by source" <<'PY'
+r = recs("one")["count-instant"]
+assert r["class"] == "error" and r["http_status"] is None and r["curl_exit"] == 7, r
+assert r["diagnostic"] == {"source": "no-response", "fetch": None, "record_status": None, "ungraded": [],
+                           "ungraded_reason": None}, r["diagnostic"]
+assert r["query_id_check"] == "no-response" and r["query_id_header"] is None and r["timings"] is None, r
+assert "curl-connect-fail" in lines() and not any(l.startswith("curl-diag ") for l in lines()), lines()
+x = [s for s in side("one") if s["id"] == "count-instant"]
+assert len(x) == 1 and x[0]["source"] == "no-response" and x[0]["record"] is None, x
+rk = j("stamps.json")["readback_kept"]
+res = rk["lists"]["one"]["results"]
+assert res["diagnostics"] == {"by_source": {"response": 1, "no-response": 1, "not-instrumented": 3},
+                              "by_query_id_check": {"equal": 1, "no-response": 1}}, res["diagnostics"]
+assert res["records"]["count-instant"]["diagnostic"]["source"] == "no-response", res["records"]["count-instant"]
+d = rk["diagnostics"]
+assert d["verdict"] == "passed" and d["by_source"] == {"response": 1, "no-response": 1, "not-instrumented": 3}, d
+PY
+
+# readback_kept_retry_ids: each sent list's label goes into its ids, so the
+# 600 s retry of slow is sent an id of its own, not either pass's.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=slow \
+  rk_case readback_kept_retry_ids --statements "${TMP}/rk-statements/retry.json"
+expect_rc readback_kept_retry_ids 0
+rk_assert "readback_kept_retry_ids: the ids sent, in order, derived from the seed, each sent list's label and the id" <<'PY'
+labels = [l["label"] for l in j("readback-kept.plan.json")["lists"]]
+assert labels == ["l-p1", "l-p2", "l-600s"], labels
+want = [derive(SEED, label, r["id"]) for label in labels for r in jl(label + ".results.jsonl")]
+sent = [l.split(" ", 1)[1] for l in lines() if l.startswith("curl-qid ")]
+assert len(want) == 5 and sent == want, (sent, want)
+slow = {label: recs(label)["slow"]["query_id"] for label in labels}
+assert slow["l-600s"] == derive(SEED, "l-600s", "slow") and slow["l-600s"] not in (slow["l-p1"], slow["l-p2"]), slow
+assert slow["l-p1"] != slow["l-p2"], slow
+assert recs("l-600s")["slow"]["class"] == "ok" and recs("l-600s")["slow"]["query_id_check"] == "equal", recs("l-600s")
+PY
+
+# A fan-out block as the instrument writes it: 64 entries, completed first,
+# then two abandoned ones; every key the block carries, one key no build
+# writes yet, a status no build emits, slicesOmitted 3 and one index twice.
+# The record a timed-out statement leaves lists the first five entries of
+# the same shape, with 128-byte workers, and slicesOmitted 62.
+python3 -I - "${TMP}/rk-blocks" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+def entry(i, index, worker_len, status="ok", abandoned=False):
+    e = {"index": index, "segments": 3 + i % 4, "status": status, "wallMs": 400.0 + i * 1.25,
+         "firstFrameMs": None if abandoned else 12.5 + i, "reported": not abandoned,
+         "worker": None if abandoned else (f"ravel-worker-{1 + i % 2}-" + "w" * worker_len)[:worker_len],
+         "workerWallMs": None if abandoned else 380.5 + i, "reduceMs": None if abandoned else 2.25 + i / 4,
+         "workerPeakReservedBytes": None if abandoned else 1048576 + 4096 * i,
+         "recordGets": None if abandoned else {"requests": 7 + i, "wireBytes": 524288 + 1024 * i},
+         "phases": None if abandoned else {
+             name: {"busyMs": 50.0 + i, "unionMs": 40.0 + i, "waitMs": 10.0 + i / 2, "computeMs": 30.0 + i / 2,
+                    "getRequests": 3 + i % 5, "getWireBytes": 65536 + 512 * i}
+             for name in ("resolve", "probe", "fetch")},
+         "workerTimerReads": None if abandoned else 40 + i, "futureKey": {"i": i}}
+    return e
+def block(entries, omitted):
+    return {"queryId": "set-by-the-stub", "route": "fanout", "wallMs": 1250.5, "otherMs": 3.5,
+            "seriesFolded": 4096, "samplesFolded": 491520, "stages": {"foldMs": 120.25, "evaluateMs": 80.5},
+            "phases": {"probe": {"busyMs": 900.0, "unionMs": 450.0, "waitMs": 120.0, "computeMs": 330.0}},
+            "fanout": {"wireUnionMs": 412.5, "slicesOmitted": omitted, "slices": entries}}
+slices = []
+for i in range(62):
+    status = "not_a_status_yet" if i == 5 else ("budget_exceeded" if i == 7 else "ok")
+    slices.append(entry(i, 9 if i == 10 else i, 40, status))
+slices += [entry(i, i, 40, "abandoned", abandoned=True) for i in (62, 63)]
+json.dump(block(slices, 3), open(os.path.join(d, "fanout64.json"), "w"))
+rec = {"queryId": "set-by-the-stub", "tenant": "9f3c", "endpoint": "query", "status": "timeout",
+       "errorType": "timeout", "inFlightStage": "fanout", "inFlightMs": 1999.0,
+       "timings": block([entry(i, i, 128, "not_a_status_yet" if i == 3 else "ok") for i in range(5)], 62),
+       "phases": {"probe": {"getRequests": 41}}}
+json.dump(rec, open(os.path.join(d, "fanout-record.json"), "w"))
+# Six instrumented statements whose blocks each carry 64 entries with
+# 256-byte workers: a summary of more than 131,072 bytes.
+json.dump(block([entry(i, i, 256) for i in range(64)], 0), open(os.path.join(d, "cap64.json"), "w"))
+PY
+
+# readback_kept_fanout_copied: every slice entry projected to its eight keys,
+# status copied as returned, in the block's order; the record's five.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMINGS="${TMP}/rk-blocks/fanout64.json" \
+  STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200 STUB_RK_RECORD="${TMP}/rk-blocks/fanout-record.json" \
+  rk_case readback_kept_fanout_copied --statements "${RK_ONE}"
+expect_rc readback_kept_fanout_copied 0
+rk_assert "readback_kept_fanout_copied: 64 entries projected in order, abandoned and unknown statuses unchanged, the record's five" \
+  "${TMP}/rk-blocks/fanout64.json" "${TMP}/rk-blocks/fanout-record.json" <<'PY'
+KEYS = ("index", "worker", "status", "reported", "wallMs", "firstFrameMs", "reduceMs", "workerPeakReservedBytes")
+block, record = json.load(open(ARGS[0])), json.load(open(ARGS[1]))
+r = recs("one")
+f = r["rate"]["timings"]["fanout"]
+want = [{k: e[k] for k in KEYS} for e in block["fanout"]["slices"]]
+assert len(f["slices"]) == 64 and f["slices"] == want, f["slices"][:3]
+assert [s["status"] for s in f["slices"]].count("abandoned") == 2 and f["slices"][5]["status"] == "not_a_status_yet", f["slices"][5]
+assert f["slices"][-1] == {"index": 63, "worker": None, "status": "abandoned", "reported": False, "wallMs": 400.0 + 63 * 1.25,
+                           "firstFrameMs": None, "reduceMs": None, "workerPeakReservedBytes": None}, f["slices"][-1]
+assert [s["index"] for s in f["slices"]][9:11] == [9, 9], f["slices"][9:11]
+assert f["slicesOmitted"] == 3 and f["wireUnionMs"] == 412.5 and r["rate"]["timings_absent"] == [], r["rate"]
+c = r["count-instant"]
+assert c["diagnostic"]["source"] == "server-record" and c["diagnostic"]["record_status"] == "timeout", c["diagnostic"]
+cf = c["timings"]["fanout"]
+assert cf["slicesOmitted"] == 62 and cf["slices"] == [{k: e[k] for k in KEYS} for e in record["timings"]["fanout"]["slices"]], cf
+assert len(cf["slices"]) == 5 and all(len(s["worker"]) == 128 for s in cf["slices"]) and cf["slices"][3]["status"] == "not_a_status_yet", cf
+s = {x["id"]: x for x in side("one")}
+assert s["rate"]["timings"] == dict(block, queryId=derive(SEED, "one", "rate")), "the rate block is not whole in the sidecar"
+qid = derive(SEED, "one", "count-instant")
+whole = dict(record, queryId=qid, timings=dict(record["timings"], queryId=qid))
+assert s["count-instant"]["record"] == whole and s["count-instant"]["timings"] == whole["timings"], "the record is not whole in the sidecar"
+st = stamped("one")
+assert st["rate"]["timings"] == r["rate"]["timings"] and st["count-instant"]["timings"] == c["timings"]
+assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
+PY
+
+# readback_kept_stamp_over_the_cap: six instrumented statements whose
+# projected fan-out entries make the list's summary longer than one
+# command-line argument may be (131,072 bytes on Linux); it reaches the stamp
+# whole through standard input.
+rk_list_file cap '[{"label": "cap", "shape": "single", "statements": [
+  {"id": "r1", "kind": "promql-range", "query": "sum(rate(a[5m]))", "range_ms": 1800000, "step_ms": 15000},
+  {"id": "r2", "kind": "promql-range", "query": "sum(rate(b[5m]))", "range_ms": 1800000, "step_ms": 15000},
+  {"id": "r3", "kind": "promql-range", "query": "sum(rate(c[5m]))", "range_ms": 1800000, "step_ms": 15000},
+  {"id": "i1", "kind": "promql-instant", "query": "count_over_time(a[5m])"},
+  {"id": "i2", "kind": "promql-instant", "query": "count_over_time(b[5m])"},
+  {"id": "i3", "kind": "promql-instant", "query": "count_over_time(c[5m])"}]}]'
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMINGS="${TMP}/rk-blocks/cap64.json" \
+  STUB_RK_SAVE_SUMMARY="${TMP}/readback_kept_stamp_over_the_cap/summary.json" \
+  rk_case readback_kept_stamp_over_the_cap --statements "${TMP}/rk-statements/cap.json"
+expect_rc readback_kept_stamp_over_the_cap 0
+rk_cap_bytes="$(wc -c <"${TMP}/readback_kept_stamp_over_the_cap/summary.json" | tr -d ' ')"
+rk_assert "readback_kept_stamp_over_the_cap: the ${rk_cap_bytes}-byte summary stamped whole, equal byte for byte once both are serialized alike" \
+  "${TMP}/readback_kept_stamp_over_the_cap/summary.json" <<'PY'
+size = os.path.getsize(ARGS[0])
+assert 131072 < size < 262144, size
+saved = json.loads(open(ARGS[0]).read())
+res = j("stamps.json")["readback_kept"]["lists"]["cap"]["results"]
+assert res is not None, "readback_kept.lists.cap.results is null"
+assert res == saved, "the stamp differs from what results-check printed"
+canon = lambda v: json.dumps(v, sort_keys=True, separators=(",", ":"))
+assert canon(res) == canon(saved)
+r = recs("cap")
+assert sorted(res["records"]) == sorted(r) == sorted(["r1", "r2", "r3", "i1", "i2", "i3"]), sorted(res["records"])
+for sid in r:
+    assert res["records"][sid]["timings"] == r[sid]["timings"] and len(r[sid]["timings"]["fanout"]["slices"]) == 64, sid
+    assert all(len(s["worker"]) == 256 for s in r[sid]["timings"]["fanout"]["slices"]), sid
+assert res["diagnostics"] == {"by_source": {"response": 6}, "by_query_id_check": {"equal": 6}}, res["diagnostics"]
+assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
+PY
+# readback_kept_stamp_fails: a results stamp that could not be written fails
+# the list's results step, and the after-check still runs.
+STUB_RK_STAMP_FAIL=readback_kept.lists.one.results rk_case readback_kept_stamp_fails --statements "${RK_ONE}"
+expect_rc readback_kept_stamp_fails 70
+expect_err "readback_kept_stamp_fails: stderr names step results-one and the stamp" "step results-one failed: the results summary could not be stamped at readback_kept.lists.one.results"
+rk_assert "readback_kept_stamp_fails: failed_step results-one, no results stamp, the after-check ran, the bucket unchanged" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "results-one" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert st["readback_kept"]["lists"]["one"]["results"] is None, st["readback_kept"]["lists"]["one"]["results"]
+assert "readonly-after" in st["steps_completed"] and "list-one" not in st["steps_completed"], st["steps_completed"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+PY
+STUB_RK_STAMP_FAIL=readback_kept.diagnostics rk_case readback_kept_stamp_fails_diagnostics --statements "${RK_ONE}"
+expect_rc readback_kept_stamp_fails_diagnostics 70
+expect_err "readback_kept_stamp_fails_diagnostics: stderr names step diagnostics and the stamp" "step diagnostics failed: the diagnostics check could not be stamped at readback_kept.diagnostics"
+rk_assert "readback_kept_stamp_fails_diagnostics: failed_step diagnostics, no diagnostics stamp, the after-check ran" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert st["readback_kept"]["diagnostics"] is None and "list-one" in st["steps_completed"], st["readback_kept"]["diagnostics"]
+assert "readonly-after" in st["steps_completed"] and st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["steps_completed"]
+PY
 
 # The shipped lists, each against a source naming its bucket: the history
 # source has 30 contiguous one-day windows per probe and the counts five a

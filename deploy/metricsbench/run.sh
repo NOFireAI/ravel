@@ -637,7 +637,11 @@
 # kept whole in <out>/LABEL.diagnostics.jsonl and projected into its record,
 # and a timed-out one on an instrumented target has its server record
 # fetched by GET /api/v1/query_diagnostics/ID, up to 10 tries 1 s apart; step
-# diagnostics checks them after the last list.
+# diagnostics checks them after the last list. Ids are distinct because plan
+# labels are unique and statement ids are unique within a list; plan exits 3
+# (a 65 refusal) if two were ever equal, which no input can cause. Each
+# list's results summary reaches stamps.json through standard input, never as
+# one argument, which Linux caps at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -665,7 +669,9 @@
 #       failure, and both are stamped in readback_kept.readonly.failures;
 #       and step diagnostics, after the last list, for a timed-out
 #       statement with no record, an instrumented answer with no timing
-#       block, or a query id that differs
+#       block, a query id that differs, or a sidecar that disagrees with
+#       the records; and a results, retry, probe-check or diagnostics
+#       stamp that could not be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
@@ -1055,6 +1061,14 @@ elif op == "setstr":
     path, dotted, raw = args
     doc = load(path)
     set_path(doc, dotted, raw)
+    dump(path, doc)
+elif op == "setstdin":
+    # The JSON value on stdin: a document of any size, where an argument is
+    # capped at 131,072 bytes on Linux.
+    path, dotted = args
+    value = json.loads(sys.stdin.read())
+    doc = load(path)
+    set_path(doc, dotted, value)
     dump(path, doc)
 elif op == "append":
     path, dotted, raw = args
@@ -3983,6 +3997,9 @@ def record(args):
             source = "response" if block is not None else "absent"
         elif rec["class"] == "timeout":
             source = "server-record" if found is not None else "missing"
+        elif rec["class"] == "error" and rec["http_status"] is None:
+            # curl failed with no HTTP response (not a timeout): nothing answered.
+            source = "no-response"
         else:
             source = "error-response"
         whole = block if block is not None else (
@@ -4040,7 +4057,7 @@ def results_check(args):
 
     def short(r):
         # The fetch's tries and the ungraded reason stay in results.jsonl and
-        # the sidecar: the whole summary is one argument to stamp_set.
+        # the sidecar, so stamps.json keeps one short entry per record.
         d = r.get("diagnostic") or {}
         fetch = d.get("fetch")
         return {"source": d.get("source"), "fetch_outcome": fetch.get("outcome") if fetch else None,
@@ -4313,7 +4330,7 @@ def void(args):
     plan_path, label = args
     doc = load(plan_path)
     file = find_list(doc, label)["file"]
-    print(" ".join(l["label"] for l in doc["lists"] if l["file"] == file))
+    print(json.dumps([l["label"] for l in doc["lists"] if l["file"] == file]))
 
 
 OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "results-check": results_check,
@@ -4342,6 +4359,9 @@ rkpy() {
 
 stamp_set() { py set "$STAMPS" "$1" "$2"; }
 stamp_str() { py setstr "$STAMPS" "$1" "$2"; }
+# stamp_stdin KEY <<<"$json" (or <FILE): stamp_set for a document that can
+# outgrow one command-line argument.
+stamp_stdin() { py setstdin "$STAMPS" "$1"; }
 
 # --- arguments ---------------------------------------------------------------
 
@@ -5061,7 +5081,8 @@ fi
 if [ "$readback_kept" -eq 1 ]; then
   stamp_str comparability non-comparable
   stamp_str comparability_reason "read-only query lists over the bucket ${readback_source} kept"
-  stamp_set readback_kept "$(python3 -I -c '
+  rk_stamp_code=0
+  python3 -I -c '
 import json, sys
 plan_path, bucket, region, source, collector, image_tag, digest, digest_source, image_b, extra, extra_b, seed_source = sys.argv[1:13]
 plan = json.load(open(plan_path))
@@ -5086,8 +5107,9 @@ print(json.dumps({
     "diagnostics": None,
 }))' "$rk_plan" "$rk_bucket" "$real_s3_region" "$readback_source" "$collector" "$COLLECTOR_IMAGE_TAG" \
     "$COLLECTOR_IMAGE_DIGEST" "$COLLECTOR_IMAGE_DIGEST_SOURCE" "$ravel_image_b" "$caller_extra_flags" "$caller_b_extra_flags" \
-    "$rk_seed_source")" ||
-    refuse "cannot stamp readback_kept"
+    "$rk_seed_source" >"${PYLIB_DIR}/readback-kept.stamp.json" || rk_stamp_code=$?
+  [ "$rk_stamp_code" -ne 0 ] || stamp_stdin readback_kept <"${PYLIB_DIR}/readback-kept.stamp.json" || rk_stamp_code=$?
+  [ "$rk_stamp_code" -eq 0 ] || refuse "cannot stamp readback_kept"
 fi
 stamp_set steps_completed '[]'
 stamp_set failed_after_ingest '[]'
@@ -7836,16 +7858,15 @@ rk_fetch_record() {
 # block or a query id that differs fails step diagnostics here, once every
 # list and retry has run, never mid-list.
 rk_diagnostics() {
-  local line code=0
+  local line code=0 scode=0
   line="$(rkpy diagnostics-check "$rk_plan" "$out_dir")" || code=$?
   case "$code" in
-    0)
-      stamp_set readback_kept.diagnostics "$line"
-      say "diagnostics: $(py get "$STAMPS" readback_kept.diagnostics.by_source)"
-      ;;
-    3)
-      stamp_set readback_kept.diagnostics "$line"
-      fail_step diagnostics "$(py get "$STAMPS" readback_kept.diagnostics.verdict)"
+    0 | 3)
+      stamp_stdin readback_kept.diagnostics <<<"$line" || scode=$?
+      [ "$scode" -eq 0 ] ||
+        fail_step diagnostics "the diagnostics check could not be stamped at readback_kept.diagnostics (exit ${scode})"
+      [ "$code" -eq 3 ] || say "diagnostics: $(py get "$STAMPS" readback_kept.diagnostics.by_source)"
+      [ "$code" -eq 0 ] || fail_step diagnostics "$(py get "$STAMPS" readback_kept.diagnostics.verdict)"
       ;;
     *)
       stamp_str readback_kept.diagnostics "not checked: exit ${code}: ${line}"
@@ -7857,7 +7878,7 @@ rk_diagnostics() {
 # rk_list LABEL SHAPE DEADLINE COLLECTOR RECREATE PROBE_CHECK COUNT SERVICES
 rk_list() {
   local label="$1" shape="$2" deadline="$3" list_collector="$4" recreate="$5" probe_check="$6"
-  local count="$7" services="$8" overlay="${out_dir}/$1.overlay.yml" code=0 line spans_before spans_after i
+  local count="$7" services="$8" overlay="${out_dir}/$1.overlay.yml" code=0 scode=0 line spans_before spans_after i
   if [ "$recreate" -eq 1 ]; then
     if [ -n "$RK_SERVICES" ]; then
       # shellcheck disable=SC2086 # one service per word
@@ -7908,13 +7929,22 @@ rk_list() {
     stamp_str "readback_kept.lists.${label}.results" "failed: ${line}"
     fail_step "results-${label}" "$line"
   fi
-  stamp_set "readback_kept.lists.${label}.results" "$line"
+  # Through stdin: a fan-out list's summary can pass the argument cap.
+  stamp_stdin "readback_kept.lists.${label}.results" <<<"$line" || code=$?
+  [ "$code" -eq 0 ] ||
+    fail_step "results-${label}" "the results summary could not be stamped at readback_kept.lists.${label}.results (exit ${code})"
   if [ "$probe_check" -eq 1 ]; then
     code=0
     line="$(rkpy probe-check "$rk_plan" "$label" "${out_dir}/${label}.results.jsonl" "$out_dir")" || code=$?
-    [ -z "$line" ] || stamp_set "readback_kept.probe_check" "$line"
+    scode=0
+    [ -z "$line" ] || stamp_stdin readback_kept.probe_check <<<"$line" || scode=$?
+    [ "$scode" -eq 0 ] ||
+      fail_step probe-check "the probe check could not be stamped at readback_kept.probe_check (exit ${scode}): ${line}"
     if [ "$code" -ne 0 ]; then
-      stamp_set readback_kept.void_lists "$(rkpy void "$rk_plan" "$label" | python3 -I -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))')"
+      rkpy void "$rk_plan" "$label" >"${PYLIB_DIR}/void-lists.json" || scode=$?
+      [ "$scode" -ne 0 ] || stamp_stdin readback_kept.void_lists <"${PYLIB_DIR}/void-lists.json" || scode=$?
+      [ "$scode" -eq 0 ] ||
+        fail_step probe-check "probe-mismatch, and the void lists could not be stamped at readback_kept.void_lists (exit ${scode})"
       fail_step probe-check "probe-mismatch: the first pass of ${label}'s windows, summed per call key, does not equal the source's sample_count and histogram_sample_count; this file's lists are void (readback_kept.probe_check, readback_kept.void_lists)"
     fi
   fi
@@ -7944,8 +7974,10 @@ rk_retry_select() {
   local label="$1" line code=0
   line="$(rkpy retry-select "$rk_plan" "$label" "$out_dir")" || code=$?
   [ "$code" -eq 0 ] || fail_step "retry-${label}" "the retry list could not be selected (exit ${code}): ${line}"
-  stamp_set "readback_kept.lists.${label}.retry" "$line"
-  RK_COUNT="$(python3 -I -c 'import json, sys; print(len(json.loads(sys.argv[1])["selected"]))' "$line")" ||
+  stamp_stdin "readback_kept.lists.${label}.retry" <<<"$line" || code=$?
+  [ "$code" -eq 0 ] ||
+    fail_step "retry-${label}" "the retry selection could not be stamped at readback_kept.lists.${label}.retry (exit ${code})"
+  RK_COUNT="$(python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)["selected"]))' <<<"$line")" ||
     fail_step "retry-${label}" "the retry selection did not parse: ${line}"
   stamp_set "readback_kept.lists.${label}.statements" "$RK_COUNT"
   [ "$RK_COUNT" -eq 0 ] || return 0
@@ -7963,7 +7995,9 @@ rk_not_run() {
   rkpy not-run "$rk_plan" "$label" "$results" || fail_step "results-${label}" "the not-run records could not be written"
   line="$(rkpy results-check "$rk_plan" "$label" "$results")" || code=$?
   [ "$code" -eq 0 ] || fail_step "results-${label}" "$line"
-  stamp_set "readback_kept.lists.${label}.results" "$line"
+  stamp_stdin "readback_kept.lists.${label}.results" <<<"$line" || code=$?
+  [ "$code" -eq 0 ] ||
+    fail_step "results-${label}" "the results summary could not be stamped at readback_kept.lists.${label}.results (exit ${code})"
   stamp_str "readback_kept.lists.${label}.recreated" "no: not run, time limit (${2} s since readonly-before started had passed)"
   say "list ${label}: not run, time limit: ${2} s since readonly-before started had passed"
 }

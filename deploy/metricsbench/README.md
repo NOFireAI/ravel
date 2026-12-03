@@ -2495,9 +2495,10 @@ only `--otlp-trace-endpoint URL` and `--gc-max-query-duration DURATION`, as
 `flag value` or `flag=value`. Any other word is refused with exit 65 before
 anything starts, naming the word, whether or not it would write: a flag
 nobody listed is refused like `--max-concurrent-queries`, which writes
-`admission/query/<process_id>.snapshot` (cases
-readback_kept_writer_extra_max_concurrent_queries,
-readback_kept_extra_unknown, readback_kept_extra_no_value). Neither allowed
+`admission/query/<process_id>.snapshot`, and a listener flag such as
+`--listen-grpc` (cases readback_kept_writer_extra_max_concurrent_queries,
+readback_kept_extra_unknown, readback_kept_extra_no_value,
+readback_kept_listen_grpc_refused). Neither allowed
 flag writes to the store (`services/ravel-server/src/config.rs`). The overlay
 writes them into each query process's command, replacing the value
 `ravel.yml` already carries for `--gc-max-query-duration`, so no flag
@@ -2559,14 +2560,17 @@ A check that could not run is a failure, never a pass:
   readback_kept_empty_bucket).
 - Once `readonly-before` completed, `readonly-after` always runs once: at the
   end of a passing run, after a failed list, statement, probe or results
-  check, and on INT or TERM, from the exit handler before teardown, with
+  check, a failed step `diagnostics` or a stamp that could not be written,
+  and on INT or TERM, from the exit handler before teardown, with
   both signals ignored while it runs. A difference then replaces the
   earlier failure as `failed_step` with exit 70, and both failures are
   stamped in `readback_kept.readonly.failures`; a check that could not
   complete exits 71 (cases readback_kept_failed_list_key_added,
   readback_kept_failed_list_not_checked, readback_kept_int_key_added,
-  readback_kept_term_during_check). An interrupted run whose bucket is as
-  found keeps its own exit code, 130 or 143 (case readback_kept_term).
+  readback_kept_term_during_check, and for step `diagnostics` and a failed
+  stamp readback_kept_sidecar_dup, readback_kept_stamp_fails). An
+  interrupted run whose bucket is as found keeps its own exit code, 130 or
+  143 (case readback_kept_term).
 
 A query process creates `sys/tenancy` and `sys/gc` at start-up when they are
 absent. If either is missing from the before-listing the run exits 67
@@ -2731,7 +2735,15 @@ for `promql-instant` and `promql-range` statements alone (`QUERY_ID_KINDS` in
 `GROUP-600s`) and the statement id, joined by newlines. The seed is
 `METRICSBENCH_QUERY_ID_SEED`, which must be 32 lowercase hex digits or the run
 exits 65 before anything starts, and otherwise 16 random bytes. The same seed
-and statement files give the same ids; the plan refuses an id that repeats.
+and statement files give the same ids. A measurement kit that wants its ids
+known before the run sets `METRICSBENCH_QUERY_ID_SEED`; the seed is stamped
+either way. Each sent list's own label goes into its ids, so the passes of
+one list and its 600 s retry send each statement a different id (case
+readback_kept_retry_ids). Ids are distinct because plan labels are unique and
+statement ids are unique within a list; `plan` in `run.sh` still checks that
+and exits 3, which the run reports as a 65 refusal, if two were ever equal.
+Only a change to the derivation could make them equal, so no input reaches
+that check and no case covers it.
 The seed, its source (`METRICSBENCH_QUERY_ID_SEED` or `random`), the
 derivation and the kinds are stamped at `readback_kept.query_id` (cases
 readback_kept_query_id_timings, readback_kept_query_id_same_seed,
@@ -2748,14 +2760,21 @@ kept in `bodies/LABEL/STATEMENT.headers`.
   `queryId` or a fetched record's `queryId` names another id), `not-echoed`
   (a response without the header), `no-response` (no HTTP response), or null
   with no id (cases readback_kept_query_id_mismatch,
-  readback_kept_query_id_block_mismatch).
+  readback_kept_query_id_block_mismatch,
+  a_timeout_records_the_server_diagnostic_record_other_id,
+  readback_kept_no_response).
 - `diagnostic`: `source`, `fetch`, `record_status`, `ungraded` and
   `ungraded_reason`. The source is `response` (an answer on an instrumented
   target that carries a block), `absent` (one that carries none),
-  `error-response` (a refusal or an error: no block there and no fetch),
-  `server-record` (a timeout whose record was found), `missing` (a timeout
-  whose record was not found after the tries) or `not-instrumented` (another
-  kind, an uninstrumented target, `skipped`, `not-run`).
+  `error-response` (a refusal or an error with an HTTP status: no block there
+  and no fetch; case readback_kept_error_response), `no-response` (curl
+  failed with no HTTP response, other than a client timeout, so
+  `http_status` is null: no block and no fetch; case
+  readback_kept_no_response), `server-record` (a timeout whose record was
+  found), `missing` (a timeout whose record was not found after the tries)
+  or `not-instrumented` (another kind, an uninstrumented target, `skipped`,
+  `not-run`). Neither `error-response` nor `no-response` fails step
+  `diagnostics`.
 - `timings`: the projection below, or null; `timings_absent`: the projection
   paths the block lacks, as dotted paths such as
   `fanout.slices[1].reduceMs`, or null with no block.
@@ -2769,11 +2788,14 @@ projected to `index`, `worker`, `status`, `reported`, `wallMs`,
 decision 2's track rules read. The nesting is the block's, so a band file
 names `readback_kept.lists.LABEL.results.records.ID.timings.phases.probe.unionMs`
 and `stage1-check.sh`'s `key[field=value]` selector reaches a slice. A value
-is copied as returned, so null stays null. A path the block lacks, or whose
-parent or slice entry is not an object, is left out and named in
-`timings_absent`; unknown keys are ignored. Null and absent therefore stay
-apart, and neither becomes 0 (case readback_kept_timings_nulls). Nothing is
-defaulted, summed or divided: the readout derives every track figure.
+is copied as returned, so null stays null, and every slice entry is kept in
+the block's order with its `status` as the server wrote it, `abandoned` and
+values no build emits yet included (case readback_kept_fanout_copied). A path
+the block lacks, or whose parent or slice entry is not an object, is left out
+and named in `timings_absent`; unknown keys are ignored. Null and absent
+therefore stay apart, and neither becomes 0 (case
+readback_kept_timings_nulls). Nothing is defaulted, summed or divided: the
+readout derives every track figure.
 
 **The record of a timed-out statement.** A statement of those kinds on an
 instrumented target that times out, by the client (curl exit 28) or by the
@@ -2792,12 +2814,16 @@ with `data.queryId` the id), `malformed` (any other 200), `not_found` (404),
 with no status) or `other`. Only `found` makes the source `server-record`;
 every other outcome is `missing`, with its own row (cases
 a_timeout_records_the_server_diagnostic and its `_third_try`, `_not_found`,
-`_unauthorized`, `_transport` and `_server_504` legs). By the route as #4845
+`_unauthorized`, `_bad_request`, `_record_other_id`, `_record_not_envelope`,
+`_server_error`, `_transport` and `_server_504` legs). A found-looking 200
+whose `data.queryId` names another id is `malformed` and also makes
+`query_id_check` `mismatch`. By the route as #4845
 lands it, a 404 means the record was never written, was evicted (512 a
 process by default), belongs to another tenant or process, or the ring is
 off. The ring is on by default there, and `--query-diagnostics-max-bytes`
-is refused like any flag outside the allow-list (case
-readback_kept_diagnostics_flag_refused).
+is refused like any flag outside the allow-list, in either server's
+variable (cases readback_kept_diagnostics_flag_refused,
+readback_kept_diagnostics_flag_refused_b).
 
 **#4843.** A record whose status is not `ok` reads 0 for `seriesFolded` and
 `samplesFolded`, because the server writes those counts only when a fetch
@@ -2823,8 +2849,13 @@ carries `query_id`, `query_id_check`, `timings` and a short `diagnostic`
 (`source`, `fetch_outcome`, `fetch_tries` as a count, `record_status`,
 `ungraded`), and each list's `results` stamp a `diagnostics` count by source
 and by `query_id_check`. The fetch's tries and `ungraded_reason` stay in
-`results.jsonl` and the sidecar, since the summary reaches the stamp as one
-command-line argument.
+`results.jsonl` and the sidecar. The summary reaches the stamp through
+standard input, never as a command-line argument, so a fan-out list's
+summary is stamped whole past Linux's 131,072-byte cap on one argument (case
+readback_kept_stamp_over_the_cap), and a stamp that cannot be written fails
+step `results-LABEL` with exit 70 (case readback_kept_stamp_fails). The retry
+selection, the probe check, the void lists and the diagnostics check are
+stamped the same way.
 
 **Step diagnostics.** After the last list and before step `stop`, every
 list's records are checked against its sidecar and the result stamped at
@@ -2833,9 +2864,13 @@ list's records are checked against its sidecar and the result stamped at
 `LABEL/ID` lists). A record of those kinds with no sidecar line or more than
 one, a sidecar line that names no record, a source `missing` or `absent`, or
 a `query_id_check` of `mismatch` fails step `diagnostics` with exit 70,
-naming the first five `LABEL/ID`; `readonly-after` still runs. A statement
-is never failed mid-list for these, so the remaining lists and the 600 s
-retries still run (case a_timeout_records_the_server_diagnostic_not_found).
+naming the first five `LABEL/ID`; `readonly-after` still runs (cases
+a_timeout_records_the_server_diagnostic_not_found,
+readback_kept_sidecar_dup, readback_kept_sidecar_drop,
+readback_kept_sidecar_ghost). A diagnostics stamp that cannot be written
+fails it the same way (case readback_kept_stamp_fails_diagnostics). A
+statement is never failed mid-list for these, so the remaining lists and the
+600 s retries still run.
 
 **What the mode asks a server.** `GET` of `/api/v1/status/buildinfo`,
 `/metrics`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series` and
@@ -2945,9 +2980,9 @@ deploy/metricsbench/run.sh --profile history --bin-dir target/release \
 |---|---|
 | 0 | Every step passed (cases a, f, g). |
 | 64 | Usage error (cases h, p, s2 to s7, u17 to u19, u24 to u27, v3, v4). |
-| 65 | A refused input, or an s3s-fs binary whose sha256 is not the pin; nothing was started (cases c, h, p, n2, n3, n4). |
+| 65 | A refused input, or an s3s-fs binary whose sha256 is not the pin; nothing was started (cases c, h, p, n2, n3, n4). With `--readback-kept`, a `METRICSBENCH_QUERY_ID_SEED` that is not 32 lowercase hex digits is one (case readback_kept_query_id_bad_seed). |
 | 67 | `--readback-kept` only: `sys/tenancy` or `sys/gc` is absent from the kept bucket, and a query server would create it; nothing was started (cases readback_kept_absent_tenancy, readback_kept_absent_gc). |
-| 70 | A step failed; its name is in the message and in `stamps.json` as `failed_step` (cases b, e2, i, k, n6, r, u1, u2, u2a, u2b, u3, u4, u12, u14, u15a, u15b, u22, v2, v6, v7). A step among 15 to 18 that fails after a failed `memory` step exits 70 naming that step rather than 75, with `memory` in `deferred_failures` (case e2). After a failed ingest verification (a row's read-back failed or a row stalled) the run queries as a diagnostic, records the failure, and exits 70 naming step ingest, even when a later step failed too; the first later step to fail ends the run, except `memory`, after which steps 15 to 18 still run, so an `--rss-band` breach reaches `failed_after_ingest` only when every step before `memory` passed and no step after it failed, while `memory-summary.json` records it either way (cases q, q2, q3, q4); such a run whose Ravel row has a `row_failure` lists `memory` in `failed_after_ingest` after the four are skipped (case e4); steps 15 to 18 still run when the Ravel row replayed, and a failure there is listed in `failed_after_ingest` (cases u5, u6, u13), and are skipped when it did not (cases u7, u8); a failed `objects` band check after a failed ingest is listed the same way (case v5). |
+| 70 | A step failed; its name is in the message and in `stamps.json` as `failed_step` (cases b, e2, i, k, n6, r, u1, u2, u2a, u2b, u3, u4, u12, u14, u15a, u15b, u22, v2, v6, v7). A step among 15 to 18 that fails after a failed `memory` step exits 70 naming that step rather than 75, with `memory` in `deferred_failures` (case e2). After a failed ingest verification (a row's read-back failed or a row stalled) the run queries as a diagnostic, records the failure, and exits 70 naming step ingest, even when a later step failed too; the first later step to fail ends the run, except `memory`, after which steps 15 to 18 still run, so an `--rss-band` breach reaches `failed_after_ingest` only when every step before `memory` passed and no step after it failed, while `memory-summary.json` records it either way (cases q, q2, q3, q4); such a run whose Ravel row has a `row_failure` lists `memory` in `failed_after_ingest` after the four are skipped (case e4); steps 15 to 18 still run when the Ravel row replayed, and a failure there is listed in `failed_after_ingest` (cases u5, u6, u13), and are skipped when it did not (cases u7, u8); a failed `objects` band check after a failed ingest is listed the same way (case v5). With `--readback-kept`, step `diagnostics` fails after the last list for a timed-out statement with no record, an instrumented answer with no block, a query id that differs, or a sidecar that disagrees with the records (cases a_timeout_records_the_server_diagnostic_not_found, readback_kept_uninstrumented_undeclared, readback_kept_query_id_mismatch, readback_kept_sidecar_dup, readback_kept_sidecar_drop, readback_kept_sidecar_ghost), and a list's results, retry or probe-check stamp, or the diagnostics stamp, that could not be written fails `results-LABEL`, `retry-LABEL`, `probe-check` or `diagnostics` (cases readback_kept_stamp_fails, readback_kept_stamp_fails_diagnostics). |
 | 71 | `--readback-kept` only: `readonly-after` could not run or complete, so the bucket was not checked; the verdict is stamped `not checked: REASON` (cases readback_kept_list_*_after, readback_kept_inspect_fail_after, readback_kept_failed_list_not_checked). A bucket that differs is 70 naming `readonly-after`, replacing an earlier failure (case readback_kept_failed_list_key_added). |
 | 75 | An `--rss-band` was violated or a container was OOM-killed, and no later step failed. In a full run steps 15 to 18 run first and `stamps.json` lists `memory` in `deferred_failures` (cases d, e); the diagnostic mode exits at once (case e3). |
 | 130, 143 | `--readback-kept` only: interrupted by INT or TERM, and `readonly-after` then found the bucket as it was (case readback_kept_term). |
