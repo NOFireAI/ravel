@@ -14,6 +14,11 @@
 //! statement with a filter above the dedup and a DISTINCT, planned with a
 //! spill directory as the server's default `--sql-spill auto` plans it.
 //!
+//! Leg 9 runs a GROUP BY under an ORDER BY with the same spill directory on
+//! the service without distribution, the run ADR-4802's T8 reads; its plan
+//! holds a `CompactSlicesExec`, which reports no compute time, so the line
+//! writes its `compute_ns` as null, not 0.
+//!
 //! Its own test target: `tracing` caches a callsite's interest process-wide,
 //! so another test reaching the figures callsite with no subscriber could
 //! suppress the line asserted on (Cargo.toml, above the `flight_span`
@@ -71,6 +76,10 @@ const SQL: &str = "SELECT sum(value), count(*) FROM samples";
 /// Leg 8's statement: a filter above the dedup, then a DISTINCT on the name.
 const DISTINCT_SQL: &str = "SELECT count(*) FROM (SELECT DISTINCT label(labels, '__name__') \
      AS m FROM samples WHERE value < 100) AS seen";
+/// Leg 9's statement: a GROUP BY under an ORDER BY, which plans a
+/// `CompactSlicesExec`.
+const LEG9_SQL: &str = "SELECT label(labels, '__name__') AS name, count(*) AS n FROM samples \
+     GROUP BY 1 ORDER BY 1";
 const METRIC_A: &str = "zzfixturea";
 const METRIC_B: &str = "zzfixtureb";
 const FILE_KEY: &[u8] = b"adr-4802 figures ticket file key";
@@ -474,12 +483,20 @@ fn timed(compute_ns: &Value, partitions: u64) -> bool {
     compute_ns.as_u64().is_some_and(|ns| ns > partitions)
 }
 
-/// Every operator, the scan included, reports its compute time as an
-/// unsigned integer (ADR-4802 T8 sums it over the operators), and the dedup's
-/// (one partition) and either samples scan's show timed work.
+/// `CompactSlicesExec`, which registers counters only, reports its compute
+/// time as null; every other operator, the scan included, as an unsigned
+/// integer (ADR-4802 T8 sums the non-null figures over the operators). The
+/// dedup's (one partition) and either samples scan's show timed work.
 fn assert_compute_ns(operators: &[Value], line: &str) {
     for (position, op) in operators.iter().enumerate() {
         let name = op["name"].as_str().expect("a name");
+        if name == "CompactSlicesExec" {
+            assert!(
+                op["compute_ns"].is_null(),
+                "{name} at position {position} reports compute_ns as null: {line}"
+            );
+            continue;
+        }
         assert!(
             op["compute_ns"].is_u64(),
             "{name} at position {position} reports compute_ns as an integer: {line}"
@@ -703,7 +720,7 @@ async fn legs(log: &CapturedLog) {
         ..SqlConfig::default()
     };
     let clock = TestClock::at(NOW_NS);
-    let service = coordinator_with(&store, &tenant, &clock, &[&first, &second], spill);
+    let service = coordinator_with(&store, &tenant, &clock, &[&first, &second], spill.clone());
     let leg8 = id(8);
     let stream = do_get(
         &service,
@@ -781,11 +798,68 @@ async fn legs(log: &CapturedLog) {
         assert!(!line.contains(absent), "{absent:?} in {line}");
     }
 
+    // Leg 9: a GROUP BY under an ORDER BY on the service without
+    // distribution, with leg 8's spill directory. The dedup keeps four rows:
+    // three of A and one of B.
+    let clock = TestClock::at(NOW_NS);
+    let local = flight_service_with(&store, &tenant, &clock, spill);
+    let leg9 = id(9);
+    let stream = do_get(&local, &ticket_for(&local, LEG9_SQL).await, Some(&leg9))
+        .await
+        .expect("leg 9 DoGet");
+    let batches = drain(stream).await.expect("leg 9 drains");
+    let mut groups = Vec::new();
+    for batch in &batches {
+        let names = datafusion::arrow::compute::cast(
+            batch.column(0),
+            &datafusion::arrow::datatypes::DataType::Utf8,
+        )
+        .expect("name as utf8");
+        let names = names
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .expect("utf8 names");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count i64");
+        for row in 0..batch.num_rows() {
+            groups.push((names.value(row).to_string(), counts.value(row)));
+        }
+    }
+    assert_eq!(
+        groups,
+        [(METRIC_A.to_string(), 3), (METRIC_B.to_string(), 1)],
+        "leg 9 groups"
+    );
+    let (line, leg) = one_line(&log.figures_lines(), &leg9);
+    assert_eq!(leg["outcome"], "ok", "{line}");
+    assert!(json(&leg, "slices").is_empty(), "{line}");
+    let operators = json(&leg, "operators");
+    let compact = operator(&operators, "CompactSlicesExec");
+    assert!(
+        compact["compute_ns"].is_null(),
+        "CompactSlicesExec reports no compute time: {line}"
+    );
+    assert_ne!(compact["compute_ns"], 0, "null, not 0: {line}");
+    assert!(
+        timed(
+            &operator(&operators, "RsegScanExec")["compute_ns"],
+            SCAN_PARTITIONS
+        ),
+        "the local scan reports its compute time: {line}"
+    );
+    assert_compute_ns(&operators, &line);
+    for absent in [METRIC_A, METRIC_B] {
+        assert!(!line.contains(absent), "{absent:?} in {line}");
+    }
+
     // Leg 6's line is written inside the request span, which carries the
     // tenant hash; no line may carry it.
     let tenant_hex = tenant.hash().to_hex();
     let lines = log.figures_lines();
-    assert_eq!(lines.len(), 6, "legs 1, 3, 5, 6, 7 and 8: {lines:?}");
+    assert_eq!(lines.len(), 7, "legs 1, 3, 5, 6, 7, 8 and 9: {lines:?}");
     for line in &lines {
         assert!(!line.contains(&tenant_hex), "{line}");
         assert!(!line.contains(TENANT), "{line}");
