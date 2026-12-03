@@ -4893,7 +4893,7 @@ plus the histogram samples.
 
 Each count is written when the query reaches it, so a query that timed out,
 was canceled or failed reports the counts it reached, and a count it did not
-reach is null, never 0 (issue #4843). `l0Segments`, `l1Parts` and
+reach is null, never 0. `l0Segments`, `l1Parts` and
 `segmentsPredicted` are the last resolved attempt's, written once its resolve
 returns, before its fetch starts; a retry overwrites them with the second
 attempt's (code only: `engine.rs`, `resolve_snapshot_with_retry`).
