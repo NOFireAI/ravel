@@ -59,6 +59,7 @@ impl SliceFetcher for FixedCostFetcher {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: ravel_query::distrib::client::SliceTiming::default(),
         })
     }
 }

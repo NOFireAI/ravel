@@ -38,6 +38,7 @@ use ravel_memory::MemoryBudget;
 use ravel_types::TenantHash;
 
 use crate::diagnostic::QueryExitCell;
+use crate::distrib::codec::{WorkerPhase, WorkerSliceReport};
 use crate::phase_accounting::QueryPhase;
 use crate::{LiveQueryAccounting, QueryEngine};
 
@@ -260,6 +261,40 @@ impl TimingsSnapshot {
         self.stages_ns
             .iter()
             .fold(0u64, |sum, ns| sum.saturating_add(*ns))
+    }
+
+    /// A worker's slice report from these figures: one entry per phase in
+    /// `timed`, each phase's wait and compute exactly as [`Self::phase`]
+    /// holds them, beside the reduce time and the record GETs the caller
+    /// measured apart.
+    pub(crate) fn worker_slice_report(
+        &self,
+        timed: &[QueryPhase],
+        reduce_ns: Option<u64>,
+        record_get_requests: u64,
+        record_get_wire_bytes: u64,
+    ) -> WorkerSliceReport {
+        let mut phases = [None; QueryPhase::ALL.len()];
+        for phase in timed {
+            let times = self.phase(*phase);
+            phases[phase.index()] = Some(WorkerPhase {
+                busy_ns: times.busy_ns,
+                union_ns: times.union_ns,
+                wait_ns: times.wait_ns,
+                compute_ns: times.compute_ns,
+                get_requests: times.gets,
+                get_wire_bytes: times.get_wire_bytes,
+            });
+        }
+        WorkerSliceReport {
+            wall_ns: self.wall_ns,
+            phases,
+            reduce_ns,
+            peak_reserved_bytes: self.peak_reserved_bytes,
+            record_get_requests,
+            record_get_wire_bytes,
+            timer_reads: self.timer_reads,
+        }
     }
 }
 

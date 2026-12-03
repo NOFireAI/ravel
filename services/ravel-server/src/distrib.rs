@@ -1698,6 +1698,7 @@ fn expired_capability_timeout(spend: AttemptSpend) -> SliceResponse {
         status: pb::status::Code::Timeout,
         status_message: "fragment slice refused: its capability expired".to_string(),
         carried_abandoned_spend: false,
+        timing: ravel_query::distrib::client::SliceTiming::default(),
     }
 }
 
@@ -6346,6 +6347,7 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
                     }),
                     raw_f64_pages: self.raw_f64_pages,
                     raw_f64_bytes: self.raw_f64_bytes,
+                    slice_report: None,
                 })),
             }
         }

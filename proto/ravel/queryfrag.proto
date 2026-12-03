@@ -501,6 +501,31 @@ message Summary {
   // (ADR-0071). Additive fields, appended after the frozen 1..4.
   uint64 raw_f64_pages = 5;
   uint64 raw_f64_bytes = 6;
+  // What the worker measured while it ran this slice (ADR-4802). Reported
+  // only: nothing here is charged to a budget or changes an answer. A worker
+  // built before this field sends none, which the coordinator reports as not
+  // reported, never as zero; an older coordinator skips it.
+  SliceReport slice_report = 7;
+}
+
+message SliceReport {
+  uint64 wall_ns = 1;              // request receipt to this summary
+  repeated PhaseReport phases = 2; // one per phase the worker timed
+  optional uint64 reduce_ns = 3;   // the pushdown reduce; absent on a raw slice
+  uint64 peak_reserved_bytes = 4;  // fetch budget reserved, highest at a timer read
+  uint64 record_get_requests = 5;  // pinned resolve record GETs, off the budget
+  uint64 record_get_wire_bytes = 6;
+  uint64 timer_reads = 7;
+}
+
+message PhaseReport {
+  string phase = 1;                // a QueryPhase name: resolve, plan, probe, scan, keyIndex, fetch
+  uint64 busy_ns = 2;
+  uint64 union_ns = 3;
+  optional uint64 wait_ns = 4;     // absent where not measured
+  optional uint64 compute_ns = 5;
+  uint64 get_requests = 6;         // GETs at the fetcher's funnel, wire bytes as transferred
+  uint64 get_wire_bytes = 7;
 }
 
 // Typed per-slice status, mirroring the local query's typed errors so the

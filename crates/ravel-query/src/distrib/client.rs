@@ -190,6 +190,19 @@ pub struct SliceResponse {
     /// longer call that estimate an upper envelope (issue #3789). False for
     /// a response decoded off the wire: only a re-dispatching fetcher sets it.
     pub carried_abandoned_spend: bool,
+    /// What the slice's timing is known to be. Reported only: no fold, budget
+    /// check or refusal reads it.
+    pub timing: SliceTiming,
+}
+
+/// One metrics slice's timing as the coordinator holds it (ADR-4802).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SliceTiming {
+    /// The worker's own report from its terminal summary (`Summary` field 7),
+    /// decoded by [`codec::decode_slice_report`]. `None` when the summary
+    /// carried none: a worker built before the field, or a slice built
+    /// without a decoded summary.
+    pub report: Option<codec::WorkerSliceReport>,
 }
 
 /// One RLOG-family slice's fully-decoded response (Logs, Alerts, Audit). The
@@ -537,6 +550,9 @@ pub fn decode_slice_frames(frames: Vec<pb::FetchResponse>) -> Result<SliceRespon
         status: code,
         status_message: status.message,
         carried_abandoned_spend: false,
+        timing: SliceTiming {
+            report: codec::decode_slice_report(summary.slice_report),
+        },
     })
 }
 
@@ -614,6 +630,7 @@ mod tests {
                 }),
                 raw_f64_pages: 5,
                 raw_f64_bytes: 40,
+                slice_report: None,
             })),
         }
     }
@@ -818,6 +835,7 @@ mod tests {
                 status: None,
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         let hs = histogram_series();
@@ -982,6 +1000,7 @@ mod tests {
                 status: None,
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         assert!(matches!(
@@ -1005,6 +1024,7 @@ mod tests {
                 }),
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         assert!(matches!(

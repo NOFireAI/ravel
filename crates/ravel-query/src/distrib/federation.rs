@@ -739,6 +739,7 @@ mod tests {
                 status: pb::status::Code::Unsupported,
                 status_message: self.0.clone(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -1410,6 +1411,7 @@ mod tests {
                 status: pb::status::Code::Timeout,
                 status_message: "stopped at the deadline".to_string(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -1508,6 +1510,7 @@ mod tests {
                 status: self.0,
                 status_message: "refused: the query's deadline has passed".to_string(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }

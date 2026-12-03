@@ -9669,6 +9669,7 @@ mod tick_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Ok,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: ravel_query::distrib::client::SliceTiming::default(),
             })
         }
     }

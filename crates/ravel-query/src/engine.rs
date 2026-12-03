@@ -8375,6 +8375,7 @@ mod prefetch_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::SnapshotInvalidated,
                 status_message: "vanished".to_string(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -8407,6 +8408,7 @@ mod prefetch_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Ok,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -9413,6 +9415,7 @@ mod prefetch_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Timeout,
                 status_message: "stopped at the deadline".to_string(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -9592,6 +9595,7 @@ mod prefetch_tests {
                 status: self.0,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -9666,6 +9670,7 @@ mod prefetch_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Ok,
                 status_message: String::new(),
                 carried_abandoned_spend: self.0,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -10050,6 +10055,7 @@ mod prefetch_tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Ok,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -10191,6 +10197,7 @@ mod prefetch_tests {
                 status,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
@@ -12855,6 +12862,7 @@ mod coverage_wrapper_tests {
                 status: pb::status::Code::Ok,
                 status_message: String::new(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }

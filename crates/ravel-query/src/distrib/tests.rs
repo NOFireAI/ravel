@@ -1278,6 +1278,7 @@ impl SliceFetcher for LyingBudgetWorker {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -1547,6 +1548,7 @@ impl SliceFetcher for RecordingBudgetWorker {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -1807,6 +1809,7 @@ impl SliceFetcher for FaithfulBudgetWorker {
             status,
             status_message,
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -2110,6 +2113,7 @@ impl SliceFetcher for RemoteCapRefusalFetcher {
             status: pb::status::Code::BudgetExceeded,
             status_message: self.message.clone(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -2370,6 +2374,7 @@ impl SliceFetcher for AlwaysInvalidated {
             status: pb::status::Code::SnapshotInvalidated,
             status_message: "segment vanished".to_string(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -2716,6 +2721,7 @@ impl SliceFetcher for OverflowingLyingWorker {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -4105,6 +4111,7 @@ impl SliceFetcher for CapIgnoringWorker {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -4693,6 +4700,7 @@ impl SliceFetcher for DuplicatePartialWorker {
             status: pb::status::Code::Ok,
             status_message: String::new(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -5202,6 +5210,7 @@ impl SliceFetcher for UnavailableWorker {
             status: pb::status::Code::Unavailable,
             status_message: "every attempt was unavailable".to_string(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 }
@@ -5318,6 +5327,7 @@ impl SliceFetcher for StatusSpendWorker {
             status: self.status,
             status_message: "scripted".to_string(),
             carried_abandoned_spend: false,
+            timing: crate::distrib::client::SliceTiming::default(),
         })
     }
 

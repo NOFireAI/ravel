@@ -1232,6 +1232,7 @@ mod tests {
                 status: ravel_proto::queryfrag::v1::status::Code::Timeout,
                 status_message: "stopped at the deadline".to_string(),
                 carried_abandoned_spend: false,
+                timing: crate::distrib::client::SliceTiming::default(),
             })
         }
     }
