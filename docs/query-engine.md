@@ -4891,7 +4891,7 @@ produced (the sum `max_samples` is checked against) plus the pushed samples
 plus the histogram samples. `l0Segments`, `l1Parts`, `segmentsPredicted`
 and `segmentsOpened` are written only once a fetch attempt succeeds, so on a
 query that timed out, was canceled or failed in its fetch they read 0 and
-say nothing about the snapshot (issue #4843).
+say nothing about the snapshot.
 
 **`peakReservedBytes`** is the highest `reserved()` of the engine's memory
 budget seen at any of this request's clock readings. The budget is shared by
@@ -5044,7 +5044,7 @@ slice's start from that reading, so the clock must be the one the request's
 `QueryTimings` reads, the coordinator engine's monotonic clock: a stamp read
 on any other clock is off by the gap between the two. `SliceTiming::worker`
 is the transport's to set. ravel-server's `RoutingSliceFetcher` sets neither
-yet (task V1, #4819), so on a shipped server `firstFrameMs`, `worker` and
+yet (task V1), so on a shipped server `firstFrameMs`, `worker` and
 `wireUnionMs` read `null` until it does; the worker figures are present for
 every worker that sends the report. The first-frame reading is not counted
 in `timerReads`: the decoder holds the clock, not the `QueryTimings`.
