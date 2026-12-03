@@ -1391,6 +1391,7 @@ async fn analyzed_plan_reports_slice_and_dedup_rows() {
     assert_eq!(scan["output_rows"], "5", "{plan}");
     assert_eq!(scan["attempts"], "2", "one attempt per slice: {plan}");
     assert_eq!(scan["served_assigned"], "2", "{plan}");
+    assert!(scan.contains_key("elapsed_compute"), "{plan}");
     let dedup = analyzed_metrics(plan, "RsegDedupExec");
     assert_eq!(dedup["input_rows"], "5", "{plan}");
     assert_eq!(dedup["output_rows"], "4", "{plan}");

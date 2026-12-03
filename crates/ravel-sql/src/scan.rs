@@ -573,11 +573,17 @@ impl ExecutionPlan for RsegScanExec {
             self.phase_accounting.clone(),
             MetricBuilder::new(&self.metrics).counter(HISTOGRAM_SERIES_SKIPPED_METRIC, partition),
         ));
-        Ok(Box::pin(ScanStream {
+        let compute = MetricBuilder::new(&self.metrics).elapsed_compute(partition);
+        let stream: SendableRecordBatchStream = Box::pin(ScanStream {
             schema,
             state: ScanState::Fetching(fut),
             metrics: ScanMetrics::new(&self.metrics, partition),
-        }))
+        });
+        Ok(Box::pin(crate::compute_time::TimedStream::new(
+            stream,
+            compute,
+            crate::compute_time::compute_clock(),
+        )))
     }
 }
 
