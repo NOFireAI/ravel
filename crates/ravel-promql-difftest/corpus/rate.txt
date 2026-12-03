@@ -120,6 +120,22 @@ kind: instant
 time: +600s
 mode: unordered
 
+# #3788: a young counter's first sample after a start gap above 1.1 intervals,
+# with its zero point between half an interval and 1.1 intervals before it.
+name: instant_increase_young_counter_after_a_gap
+query: increase(diff_young_counter_total[5m])
+kind: instant
+time: +720s
+mode: unordered
+
+name: range_increase_young_counter_after_a_gap
+query: increase(diff_young_counter_total[5m])
+kind: range
+start: +600s
+end: +1170s
+step: 30s
+mode: unordered
+
 name: instant_rate_single_sample_in_window_is_absent
 query: rate(diff_boundary[5m])
 kind: instant
