@@ -2774,3 +2774,66 @@ fn named_in_window_is_reported_with_l1_objects() {
         (4, 5)
     );
 }
+
+/// A window that holds no object resolves nothing and routes nothing in it,
+/// while the part's holders, the routes in the part and every pass's cost
+/// are those of the same selector over a window that holds objects.
+#[test]
+fn leaf_reads_with_an_empty_window() {
+    let fixture = fixture_l();
+    let statements = leaf_read_statements(
+        &holders_json_with(
+            9,
+            0,
+            &[
+                ("q_single", Q_SINGLE, (2_999, 4_500), Some(2), 5),
+                ("q_none", Q_SINGLE, (10, 20), Some(2), 0),
+            ],
+        ),
+        &["q_single".to_string(), "q_none".to_string()],
+    )
+    .expect("statements");
+    let run = run_objects_reads(
+        &fixture.list,
+        fixture.read(),
+        &KeyIndexLeafLimits::default(),
+        &statements,
+    )
+    .expect("run");
+    let reads = run.leaf_reads.as_ref().expect("leaf_reads");
+    let (single, none) = (&reads.statements[0], &reads.statements[1]);
+    assert_eq!((single.id.as_str(), none.id.as_str()), ("q_single", "q_none"));
+    assert_eq!(
+        (single.holders_json_named_in_window, single.resolved_objects),
+        (5, 5)
+    );
+    assert_eq!(
+        (
+            none.objects_in_window,
+            none.resolved_objects,
+            none.holders_json_named_in_window,
+            none.holders_in_part,
+            none.holders_resolved,
+            none.pair_keys,
+            none.series,
+            none.classes,
+        ),
+        (0, 0, 0, 3, 0, 3, 1, 1)
+    );
+    let in_part: Vec<(&str, u64)> = forms(single)
+        .iter()
+        .map(|(name, form)| (*name, form.routed_objects_in_part))
+        .collect();
+    assert_eq!(
+        in_part,
+        [("today", 3), ("a", 4), ("b", 3), ("c", 3), ("d", 3)]
+    );
+    for ((name, form), (_, single_form)) in forms(none).into_iter().zip(forms(single)) {
+        assert_eq!(
+            routed(form),
+            (single_form.routed_objects_in_part, 0, 0, true, 0),
+            "{name}"
+        );
+        assert_eq!(form.passes, single_form.passes, "{name}: passes");
+    }
+}
