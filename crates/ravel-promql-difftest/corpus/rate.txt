@@ -26,10 +26,10 @@ time: +300s
 mode: unordered
 
 # ADR-0025 allowlist: measured 1 ULP off Prometheus at one grid point.
-# extrapolated_rate is a deliberate operation-for-operation port
-# (rate.rs's module doc), so this is very likely a real, findable
-# arithmetic difference upstream of this function, not an inherent
-# limit; it is left for a separate investigation rather than pursued here.
+# extrapolated_rate still differs from Prometheus v3.13.1 in its last step:
+# it divides by the range after scaling the delta (rate.rs's module doc).
+# On this entry's data a port of v3.13.1 differs from Ravel by 1 ULP, and
+# by none with that step changed; #3788 changes it separately.
 # tolerance: 2 is 1 ULP of headroom over the measured gap.
 name: range_rate_across_reset_at_boundary
 query: rate(diff_counter_total{shape="reset_at_boundary"}[5m])
