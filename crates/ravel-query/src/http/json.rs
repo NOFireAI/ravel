@@ -184,9 +184,11 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
 }
 
-/// `stats.timings`: one sealed [`crate::TimingsSnapshot`]. The stages tile the
-/// request, so `otherMs` plus every stage equals `wallMs` (exactly in the
-/// integer nanoseconds the figures are rendered from).
+/// `stats.timings`: one sealed [`crate::TimingsSnapshot`]. The seven stages
+/// tile the request, so `otherMs` plus the seven stage figures equals
+/// `wallMs` (exactly in the integer nanoseconds the figures are rendered
+/// from). The four resolve-split members of `stages` sit inside `resolveMs`
+/// and are not part of that sum.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimingsJson {

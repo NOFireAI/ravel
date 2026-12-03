@@ -4733,9 +4733,11 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
 **The identity.** The stages run one after another. Opening a stage closes
 the open one at the same clock reading, so the stages leave no gap between
 them, and `otherMs` is the wall time outside every stage:
-`otherMs + sum(stages) == wallMs`, exactly in the integer nanoseconds the
+`otherMs + admissionMs + resolveMs + fetchMs + foldMs + evaluateMs +
+auditMs + encodeMs == wallMs`, exactly in the integer nanoseconds the
 figures are rendered from (`timings_tile_the_request` in
-`crates/ravel-query/src/http/mod.rs`). A stage entered twice, as resolve and
+`crates/ravel-query/src/http/mod.rs`). The four resolve-split members of
+`stages` sit inside `resolveMs` and are not part of the sum. A stage entered twice, as resolve and
 fetch are when a snapshot is invalidated and the query re-resolves, sums
 both intervals.
 
