@@ -631,7 +631,13 @@
 # at that deadline, the statements of a list group that timed out in any of
 # its passes. Each list's results go
 # to <out>/LABEL.results.jsonl and readback_kept.lists.LABEL.results.records.ID
-# in stamps.json; each query service's log to <out>/logs/SERVICE.log.
+# in stamps.json; each query service's log to <out>/logs/SERVICE.log. Each
+# promql-instant and promql-range statement is sent a query id derived from
+# METRICSBENCH_QUERY_ID_SEED (or a random seed), its answer's timing block is
+# kept whole in <out>/LABEL.diagnostics.jsonl and projected into its record,
+# and a timed-out one on an instrumented target has its server record
+# fetched by GET /api/v1/query_diagnostics/ID, up to 10 tries 1 s apart; step
+# diagnostics checks them after the last list.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -643,9 +649,10 @@
 #   64  usage error, including --ravel-image-id with a digest-pinned
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
 #       image at all on a run that starts Ravel (neither form)
-#   65  a refused input (see refusals above), or an s3s-fs binary whose
-#       sha256 is not the pinned one (step fetch-s3s-fs); nothing was
-#       started
+#   65  a refused input (see refusals above, and with --readback-kept a
+#       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits),
+#       or an s3s-fs binary whose sha256 is not the pinned one (step
+#       fetch-s3s-fs); nothing was started
 #   67  --readback-kept: sys/tenancy or sys/gc is absent from the kept
 #       bucket, which a query server would create at start-up; nothing
 #       was started
@@ -655,7 +662,10 @@
 #       In a resumed run a failed inherited-state check also names
 #       ravel_only.resume.verify.CHECK. With --readback-kept, a bucket
 #       that differs after the run is readonly-after, replacing an earlier
-#       failure, and both are stamped in readback_kept.readonly.failures
+#       failure, and both are stamped in readback_kept.readonly.failures;
+#       and step diagnostics, after the last list, for a timed-out
+#       statement with no record, an instrumented answer with no timing
+#       block, or a query id that differs
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
@@ -686,6 +696,8 @@
 # erasure rewrite. METRICSBENCH_COLLECTOR_DIGEST replaces COLLECTOR_IMAGE_DIGEST
 # below and is checked the same way. RAVEL_IMAGE_B (default the --ravel-image)
 # and RAVEL_SERVER_B_EXTRA_FLAGS are the pair shape's server b.
+# METRICSBENCH_QUERY_ID_SEED (32 lowercase hex digits; default 16 random
+# bytes) is the seed --readback-kept derives its query ids from.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -3083,7 +3095,26 @@ FLIGHT_SKIP = "needs the Flight SQL step of task B1"
 STATEMENT_FIELDS = {"id", "kind", "target", "query", "end_offset_ms", "range_ms", "step_ms",
                     "client_timeout_s", "scrape_metrics"}
 LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector", "recreate",
-               "time_base", "probe_check", "statements", "passes", "image_b", "droppable"}
+               "time_base", "probe_check", "statements", "passes", "image_b", "droppable", "uninstrumented"}
+# ADR-4802 decision 1: only the query and query_range handlers read and echo
+# X-Ravel-Query-Id and render data.stats.timings.
+QUERY_ID_KINDS = ("promql-instant", "promql-range")
+QUERY_ID_DOMAIN = "ravel-metricsbench-query-id/1"
+QUERY_ID_DERIVATION = (f"the first 32 hex digits of sha256 over the UTF-8 of {QUERY_ID_DOMAIN}, the seed, the plan "
+                       "list's label and the statement id, joined by newlines")
+SLICE_FIELDS = ("index", "worker", "status", "reported", "wallMs", "firstFrameMs", "reduceMs",
+                "workerPeakReservedBytes")
+# The block's fields the track rules of ADR-4802 decision 2 read, as paths;
+# fanout.slices is a list whose entries are projected onto SLICE_FIELDS.
+TIMING_FIELDS = (("queryId",), ("route",), ("wallMs",), ("otherMs",), ("seriesFolded",), ("samplesFolded",),
+                 ("stages", "foldMs"), ("stages", "evaluateMs"),
+                 ("phases", "probe", "busyMs"), ("phases", "probe", "unionMs"), ("phases", "probe", "waitMs"),
+                 ("phases", "probe", "computeMs"),
+                 ("fanout", "wireUnionMs"), ("fanout", "slicesOmitted"), ("fanout", "slices"))
+UNGRADED_COUNTS = ["samplesFolded", "seriesFolded"]
+UNGRADED_REASON = ("the server writes seriesFolded and samplesFolded only when a fetch attempt succeeds, so a "
+                   "record that did not end ok reads 0 for them (#4843); they are left out of this projection and "
+                   "kept as returned in the sidecar's record")
 FILE_FIELDS = {"description", "bucket", "probes", "lists", "time_limit_s", "retry_timeout_s"}
 EXPAND_COMMON = {"client_timeout_s", "scrape_metrics", "expected_count"}
 EXPANSIONS = {
@@ -3396,9 +3427,16 @@ def request(st, base):
     return {"method": "POST", "path": "/api/v1/sql", "body": body}
 
 
+def derive_query_id(seed, label, statement_id):
+    text = "\n".join([QUERY_ID_DOMAIN, seed, label, statement_id])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
 def plan(args):
-    out_path, source_dir, workload, bucket, collector_flag = args[:5]
-    files = args[5:]
+    out_path, source_dir, workload, bucket, collector_flag, seed = args[:6]
+    files = args[6:]
+    if not re.fullmatch(r"[0-9a-f]{32}", seed):
+        refused(f"the query id seed {seed!r} is not 32 lowercase hex digits")
     src = Source(source_dir, workload)
     if bucket not in src.buckets:
         refused(f"--readback-source names buckets {sorted(src.buckets) or 'none'}, not {bucket}: "
@@ -3480,6 +3518,12 @@ def plan(args):
                 image_b = "b" if image_b is None else image_b
                 if image_b not in ("same", "b"):
                     usage(f"{where}: image_b is same (server b on --ravel-image) or b (on RAVEL_IMAGE_B)")
+            uninstrumented = lst.get("uninstrumented", [])
+            if not isinstance(uninstrumented, list) or any(t not in ("a", "b") for t in uninstrumented) \
+                    or len(set(uninstrumented)) != len(uninstrumented):
+                usage(f"{where}: uninstrumented is a list of distinct targets a and b")
+            if "b" in uninstrumented and shape != "pair":
+                usage(f"{where}: uninstrumented b needs shape pair")
             time_base = lst.get("time_base", "anchor")
             if time_base not in ("anchor", "newest"):
                 usage(f"{where}: time_base is anchor or newest")
@@ -3512,6 +3556,7 @@ def plan(args):
                          "pass": p if passes > 1 else None, "file": path, "description": lst.get("description"),
                          "shape": shape, "services": SHAPES[shape], "server_deadline_s": deadline,
                          "time_base": time_base, "base_ms": base, "image_b": image_b,
+                         "uninstrumented": list(uninstrumented),
                          **dict(flags, recreate=flags["recreate"] if p == 1 else False,
                                 probe_check=flags["probe_check"] and p == 1),
                          "time_limit_s": limits["time_limit_s"] if flags["droppable"] else None,
@@ -3524,6 +3569,19 @@ def plan(args):
             for entry in retry_lists(file_lists, retry):
                 add_list(doc, labels, entry, prev, f"--statements {path} retry list {entry['label']}")
                 prev = entry
+    # After every list, retry lists included: a retry list's statements are its
+    # candidates, each with an id of its own label.
+    seen = {}
+    for lst in doc["lists"]:
+        for st in lst["statements"]:
+            if st["kind"] not in QUERY_ID_KINDS:
+                continue
+            qid = derive_query_id(seed, lst["label"], st["id"])
+            if qid in seen:
+                raise Bad(3, f"the query id of {lst['label']}/{st['id']} repeats {seen[qid]}'s")
+            seen[qid] = f"{lst['label']}/{st['id']}"
+            st["query_id"] = qid
+    doc["query_id"] = {"seed": seed, "derivation": QUERY_ID_DERIVATION, "kinds": list(QUERY_ID_KINDS)}
     dump(out_path, doc)
 
 
@@ -3746,10 +3804,159 @@ def classify(st, curl_exit, http, body_path):
     return rec
 
 
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def last_header(path, name):
+    # curl -D writes one block per response it read (a 100 Continue or a
+    # redirect before the answer); the last block is the answer's.
+    try:
+        with open(path, encoding="latin-1") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    block = []
+    for line in lines:
+        if line.startswith("HTTP/"):
+            block = []
+        block.append(line)
+    for line in block[1:]:
+        key, sep, value = line.partition(":")
+        if sep and key.strip().lower() == name:
+            return value.strip()
+    return None
+
+
+def timings_block(doc):
+    data = doc.get("data") if isinstance(doc, dict) else None
+    stats = data.get("stats") if isinstance(data, dict) else None
+    block = stats.get("timings") if isinstance(stats, dict) else None
+    return block if isinstance(block, dict) else None
+
+
+def project(block):
+    """TIMING_FIELDS of a timings block, nested as in the block. A value is
+    copied as returned, null included; a path the block lacks, or whose parent
+    or slice entry is not an object, is left out and named in the second list."""
+    out, absent = {}, []
+    for path in TIMING_FIELDS:
+        node = block
+        for key in path[:-1]:
+            node = node.get(key) if isinstance(node, dict) else None
+        dotted = ".".join(path)
+        if not isinstance(node, dict) or path[-1] not in node:
+            absent.append(dotted)
+            continue
+        value = node[path[-1]]
+        if path == ("fanout", "slices") and value is not None:
+            if not isinstance(value, list):
+                absent.append(dotted)
+                continue
+            slices = []
+            for i, entry in enumerate(value):
+                if not isinstance(entry, dict):
+                    absent.append(f"{dotted}[{i}]")
+                    continue
+                absent.extend(f"{dotted}[{i}].{k}" for k in SLICE_FIELDS if k not in entry)
+                slices.append({k: entry[k] for k in SLICE_FIELDS if k in entry})
+            value = slices
+        target = out
+        for key in path[:-1]:
+            target = target.setdefault(key, {})
+        target[path[-1]] = value
+    return out, absent
+
+
+def fetch_result(tries_path, body_path, qid):
+    """The record fetch's tries ("TRY HTTP CURL_EXIT" lines) and the body the
+    last try left: (fetch, the RECORD when found, a queryId a 200 named)."""
+    tries = []
+    try:
+        with open(tries_path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 3 and all(p.isdigit() for p in parts):
+                    tries.append({"try": int(parts[0]),
+                                  "http_status": int(parts[1]) if int(parts[1]) > 0 else None,
+                                  "curl_exit": int(parts[2]), "error_type": None})
+    except OSError:
+        pass
+    if not tries:
+        return {"outcome": "other", "tries": []}, None, None
+    body = read_json(body_path)
+    last = tries[-1]
+    s = last["http_status"]
+    if isinstance(body, dict) and s is not None and s != 200 and isinstance(body.get("errorType"), str):
+        last["error_type"] = body["errorType"]
+    data = body.get("data") if isinstance(body, dict) and body.get("status") == "success" else None
+    found, named = None, None
+    if s is None:
+        outcome = "transport_error" if last["curl_exit"] != 0 else "other"
+    elif s == 200:
+        named = data.get("queryId") if isinstance(data, dict) and isinstance(data.get("queryId"), str) else None
+        if named == qid:
+            outcome, found = "found", data
+        else:
+            outcome = "malformed"
+    else:
+        outcome = {404: "not_found", 401: "unauthorized", 400: "bad_request"}.get(s, "other")
+    return {"outcome": outcome, "tries": tries}, found, named
+
+
+def id_check(qid, responded, header, block, record_qid):
+    if qid is None:
+        return None
+    block_qid = block.get("queryId") if block is not None else None
+    if any(v is not None and v != qid for v in (header, block_qid, record_qid)):
+        return "mismatch"
+    if not responded:
+        return "no-response"
+    return "equal" if header is not None else "not-echoed"
+
+
+def diagnostic(source, fetch=None, record_status=None, ungraded=(), reason=None):
+    return {"source": source, "fetch": fetch, "record_status": record_status, "ungraded": list(ungraded),
+            "ungraded_reason": reason}
+
+
+def sidecar_line(rec, timings, found):
+    return {"id": rec["id"], "query_id": rec["query_id"], "source": rec["diagnostic"]["source"],
+            "timings": timings, "record": found, "query_id_header": rec["query_id_header"]}
+
+
+def instrumented(lst, st):
+    return st["kind"] in QUERY_ID_KINDS and st["target"] not in lst.get("uninstrumented", [])
+
+
+def needs_record(args):
+    # Exit 0: the statement timed out on an instrumented target, so the
+    # server's record is fetched; 1: it is not; 2: could not tell.
+    plan_path, label, idx, curl_exit, http, body_path = args
+    try:
+        lst = find_list(load(plan_path), label)
+        st = lst["statements"][int(idx)]
+        due = instrumented(lst, st) and \
+            classify(st, int(curl_exit), int(http) if http.isdigit() else 0, body_path)["class"] == "timeout"
+    except Exception as e:
+        print(f"needs-record: {type(e).__name__}: {e}")
+        sys.exit(2)
+    sys.exit(0 if due else 1)
+
+
 def record(args):
-    plan_path, label, idx, curl_exit, http, send_ns, recv_ns, body_rel, out_dir, results = args
-    st = find_list(load(plan_path), label)["statements"][int(idx)]
-    rec = {"id": st["id"], "kind": st["kind"], "target": st["target"]}
+    (plan_path, label, idx, curl_exit, http, send_ns, recv_ns, body_rel, out_dir, results,
+     headers_rel, tries_rel, sidecar) = args
+    lst = find_list(load(plan_path), label)
+    st = lst["statements"][int(idx)]
+    rec = {"id": st["id"], "kind": st["kind"], "target": st["target"], "query_id": None, "query_id_header": None,
+           "query_id_check": None, "diagnostic": diagnostic("not-instrumented"), "timings": None,
+           "timings_absent": None}
+    block = found = None
     if st["kind"] == "flight-sql":
         rec.update({"send_ns": None, "recv_ns": None, "http_status": None, "class": "skipped",
                     "reason": FLIGHT_SKIP, "body": None})
@@ -3761,6 +3968,38 @@ def record(args):
                     "curl_exit": int(curl_exit),
                     "body": body_rel if os.path.isfile(body_path) else None})
         rec.update(classify(st, int(curl_exit), int(http) if http.isdigit() else 0, body_path))
+    if st["kind"] in QUERY_ID_KINDS:
+        qid = st["query_id"]
+        header = last_header(os.path.join(out_dir, headers_rel), "x-ravel-query-id") if headers_rel != "-" else None
+        if rec["class"] == "ok":
+            block = timings_block(read_json(body_path))
+        fetch = record_qid = None
+        if tries_rel != "-":
+            diag_body = os.path.join(out_dir, tries_rel[:-len(".tries")] + ".json")
+            fetch, found, record_qid = fetch_result(os.path.join(out_dir, tries_rel), diag_body, qid)
+        if not instrumented(lst, st):
+            source = "not-instrumented"
+        elif rec["class"] == "ok":
+            source = "response" if block is not None else "absent"
+        elif rec["class"] == "timeout":
+            source = "server-record" if found is not None else "missing"
+        else:
+            source = "error-response"
+        whole = block if block is not None else (
+            found["timings"] if found is not None and isinstance(found.get("timings"), dict) else None)
+        proj, absent = project(whole) if whole is not None else (None, None)
+        record_status = found.get("status") if found is not None else None
+        ungraded, reason = [], None
+        if source == "server-record" and record_status != "ok":
+            ungraded, reason = UNGRADED_COUNTS, UNGRADED_REASON
+            for k in ungraded:
+                (proj or {}).pop(k, None)
+        rec.update({"query_id": qid, "query_id_header": header,
+                    "query_id_check": id_check(qid, rec["http_status"] is not None, header, block, record_qid),
+                    "diagnostic": diagnostic(source, fetch, record_status, ungraded, reason),
+                    "timings": proj, "timings_absent": absent})
+        with open(sidecar, "a") as f:
+            f.write(json.dumps(sidecar_line(rec, whole, found), sort_keys=True) + "\n")
     if "probe_key" in st:
         rec["probe_key"] = st["probe_key"]
     with open(results, "a") as f:
@@ -3789,12 +4028,73 @@ def results_check(args):
         print(f"{results}: {len(recs)} records for {len(want)} statements; "
               f"missing {missing[:5]}, more than once {twice[:5]}, not in the list {unknown[:5]}")
         sys.exit(3)
-    classes = {}
+    classes, by_source, by_check = {}, {}, {}
     for r in recs:
         classes[r["class"]] = classes.get(r["class"], 0) + 1
-    keep = ("class", "http_status", "send_ns", "recv_ns", "elapsed_ms", "timeout_by", "reason", "body")
+        src = (r.get("diagnostic") or {}).get("source")
+        by_source[src] = by_source.get(src, 0) + 1
+        if r.get("query_id") is not None:
+            by_check[r.get("query_id_check")] = by_check.get(r.get("query_id_check"), 0) + 1
+    keep = ("class", "http_status", "send_ns", "recv_ns", "elapsed_ms", "timeout_by", "reason", "body",
+            "query_id", "query_id_check", "timings")
+
+    def short(r):
+        # The fetch's tries and the ungraded reason stay in results.jsonl and
+        # the sidecar: the whole summary is one argument to stamp_set.
+        d = r.get("diagnostic") or {}
+        fetch = d.get("fetch")
+        return {"source": d.get("source"), "fetch_outcome": fetch.get("outcome") if fetch else None,
+                "fetch_tries": len(fetch.get("tries") or []) if fetch else None,
+                "record_status": d.get("record_status"), "ungraded": d.get("ungraded")}
+
     print(json.dumps({"statements": len(want), "record_count": len(recs), "classes": classes,
-                      "records": {r["id"]: {k: r.get(k) for k in keep} for r in recs}}))
+                      "diagnostics": {"by_source": by_source, "by_query_id_check": by_check},
+                      "records": {r["id"]: dict({k: r.get(k) for k in keep}, diagnostic=short(r)) for r in recs}},
+                     separators=(",", ":")))
+
+
+def diagnostics_check(args):
+    # Every record of QUERY_ID_KINDS has exactly one sidecar line, every
+    # sidecar line a record; no source missing or absent, no id mismatch.
+    plan_path, out_dir = args
+    by_source, missing, absent, mismatch, problems = {}, [], [], [], []
+    count = lines = 0
+    for lst in load(plan_path)["lists"]:
+        label = lst["label"]
+        recs = read_records(os.path.join(out_dir, f"{label}.results.jsonl"))
+        side = [s.get("id") for s in read_records(os.path.join(out_dir, f"{label}.diagnostics.jsonl"))]
+        lines += len(side)
+        kinds = {r.get("id") for r in recs if r.get("kind") in QUERY_ID_KINDS}
+        for r in recs:
+            name = f"{label}/{r.get('id')}"
+            src = (r.get("diagnostic") or {}).get("source")
+            by_source[src] = by_source.get(src, 0) + 1
+            if r.get("kind") in QUERY_ID_KINDS:
+                n = side.count(r.get("id"))
+                if n != 1:
+                    problems.append((name, f"{name} has {n} sidecar lines"))
+                count += src != "not-instrumented"
+            if src == "missing":
+                missing.append(name)
+            elif src == "absent":
+                absent.append(name)
+            if r.get("query_id_check") == "mismatch":
+                mismatch.append(name)
+        for sid in sorted(set(side) - kinds, key=str):
+            problems.append((f"{label}/{sid}", f"{label}'s sidecar line {sid} names no record"))
+    parts = [f"{n} {what}" for n, what in (
+        (len(missing), "timed-out statements with no server record (source missing)"),
+        (len(absent), "instrumented answers with no timing block (source absent)"),
+        (len(mismatch), "query ids that differ (query_id_check mismatch)"),
+        (len(problems), "sidecar problems")) if n]
+    first = (missing + absent + mismatch + [p[0] for p in problems])[:5]
+    verdict = "passed" if not parts else \
+        f"failed: {'; '.join(parts)}; first: {', '.join(first)}" + \
+        (f"; {problems[0][1]}" if problems else "")
+    print(json.dumps({"verdict": verdict, "instrumented_records": count, "sidecar_lines": lines,
+                      "by_source": by_source, "missing": missing, "absent": absent, "mismatch": mismatch}))
+    if parts:
+        sys.exit(3)
 
 
 def probe_check(args):
@@ -3976,11 +4276,16 @@ def retry_select(args):
 
 def not_run(args):
     plan_path, label, results = args
-    with open(results, "w") as f:
+    sidecar = os.path.join(os.path.dirname(results), f"{label}.diagnostics.jsonl")
+    with open(results, "w") as f, open(sidecar, "w") as side:
         for st in find_list(load(plan_path), label)["statements"]:
-            f.write(json.dumps({"id": st["id"], "kind": st["kind"], "target": st["target"], "class": "not-run",
-                                "reason": NOT_RUN, "send_ns": None, "recv_ns": None, "http_status": None,
-                                "body": None}, sort_keys=True) + "\n")
+            rec = {"id": st["id"], "kind": st["kind"], "target": st["target"], "class": "not-run",
+                   "reason": NOT_RUN, "send_ns": None, "recv_ns": None, "http_status": None, "body": None,
+                   "query_id": None, "query_id_header": None, "query_id_check": None,
+                   "diagnostic": diagnostic("not-instrumented"), "timings": None, "timings_absent": None}
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+            if st["kind"] in QUERY_ID_KINDS:
+                side.write(json.dumps(sidecar_line(rec, None, None), sort_keys=True) + "\n")
 
 
 def requests(args):
@@ -4001,7 +4306,7 @@ def requests(args):
             f.write(b"".join(a.encode() + b"\0" for a in argv))
         skip = FLIGHT_SKIP if st["kind"] == "flight-sql" else "-"
         print("\t".join([str(i), st["id"], st["kind"], st["target"], str(st["client_timeout_s"]),
-                         "1" if st["scrape_metrics"] else "0", r["path"], skip]))
+                         "1" if st["scrape_metrics"] else "0", r["path"], skip, st.get("query_id") or "-"]))
 
 
 def void(args):
@@ -4014,7 +4319,7 @@ def void(args):
 OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "results-check": results_check,
        "probe-check": probe_check, "listing": listing, "compare": compare, "inspect": inspect,
        "head-compare": head_compare, "overlay": overlay, "void": void, "retry-select": retry_select,
-       "not-run": not_run}
+       "not-run": not_run, "needs-record": needs_record, "diagnostics-check": diagnostics_check}
 
 op, args = sys.argv[1], sys.argv[2:]
 if op not in OPS:
@@ -4482,8 +4787,19 @@ fi
 if [ "$readback_kept" -eq 1 ]; then
   rk_bucket="${real_s3_prefix}-ravel"
   rk_plan="${PYLIB_DIR}/readback-kept.plan.json"
+  # The seed every query id is derived from (RKPY derive_query_id).
+  if [ -n "${METRICSBENCH_QUERY_ID_SEED+set}" ]; then
+    [[ "$METRICSBENCH_QUERY_ID_SEED" =~ ^[0-9a-f]{32}$ ]] ||
+      refuse "METRICSBENCH_QUERY_ID_SEED '${METRICSBENCH_QUERY_ID_SEED}' is not 32 lowercase hex digits"
+    rk_seed="$METRICSBENCH_QUERY_ID_SEED"
+    rk_seed_source=METRICSBENCH_QUERY_ID_SEED
+  else
+    rk_seed="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')" ||
+      refuse "the query id seed could not be drawn"
+    rk_seed_source=random
+  fi
   code=0
-  line="$(rkpy plan "$rk_plan" "$readback_source" "$WORKLOAD" "$rk_bucket" "$collector" "${statement_files[@]}")" || code=$?
+  line="$(rkpy plan "$rk_plan" "$readback_source" "$WORKLOAD" "$rk_bucket" "$collector" "$rk_seed" "${statement_files[@]}")" || code=$?
   case "$code" in
     0) ;;
     64) usage_error "$line" ;;
@@ -4747,8 +5063,9 @@ if [ "$readback_kept" -eq 1 ]; then
   stamp_str comparability_reason "read-only query lists over the bucket ${readback_source} kept"
   stamp_set readback_kept "$(python3 -I -c '
 import json, sys
-plan_path, bucket, region, source, collector, image_tag, digest, digest_source, image_b, extra, extra_b = sys.argv[1:12]
+plan_path, bucket, region, source, collector, image_tag, digest, digest_source, image_b, extra, extra_b, seed_source = sys.argv[1:13]
 plan = json.load(open(plan_path))
+qid = plan["query_id"]
 print(json.dumps({
     "enabled": True, "bucket": bucket, "region": region, "endpoint": "regional AWS endpoint",
     "source": plan["source"], "files": plan["files"], "plan": "readback-kept.plan.json",
@@ -4760,11 +5077,16 @@ print(json.dumps({
                  "exceptions": {"sys_query_workers": None,
                                 "query_audit": "none written: ravel.yml passes --audit-mode off to every query process"}},
     "lists": {l["label"]: {"shape": l["shape"], "services": l["services"], "server_deadline_s": l["server_deadline_s"],
-                           "collector": l["collector"], "statements": len(l["statements"]), "results": None}
+                           "collector": l["collector"], "uninstrumented": l["uninstrumented"],
+                           "statements": len(l["statements"]), "results": None}
               for l in plan["lists"]},
     "probe_check": None, "void_lists": [], "tls": None, "memory_sample_interval_s": None,
+    "query_id": {"seed": qid["seed"], "seed_source": seed_source, "derivation": qid["derivation"],
+                 "kinds": qid["kinds"]},
+    "diagnostics": None,
 }))' "$rk_plan" "$rk_bucket" "$real_s3_region" "$readback_source" "$collector" "$COLLECTOR_IMAGE_TAG" \
-    "$COLLECTOR_IMAGE_DIGEST" "$COLLECTOR_IMAGE_DIGEST_SOURCE" "$ravel_image_b" "$caller_extra_flags" "$caller_b_extra_flags")" ||
+    "$COLLECTOR_IMAGE_DIGEST" "$COLLECTOR_IMAGE_DIGEST_SOURCE" "$ravel_image_b" "$caller_extra_flags" "$caller_b_extra_flags" \
+    "$rk_seed_source")" ||
     refuse "cannot stamp readback_kept"
 fi
 stamp_set steps_completed '[]'
@@ -7421,20 +7743,26 @@ rk_spans() {
 
 # rk_send LABEL: the list's statements in order, one at a time, a second
 # apart. Each answer body is kept under <out>/bodies/LABEL/, and one record
-# per statement goes to <out>/LABEL.results.jsonl.
+# per statement goes to <out>/LABEL.results.jsonl. A statement with a query
+# id sends it in X-Ravel-Query-Id and keeps its response headers in
+# bodies/LABEL/ID.headers; one that timed out on an instrumented target has
+# its server record fetched (rk_fetch_record) after recv_ns, before the next
+# statement's wait. Each record of RKPY QUERY_ID_KINDS adds one line to
+# <out>/LABEL.diagnostics.jsonl.
 rk_send() {
   local label="$1" reqdir="${PYLIB_DIR}/requests-$1" bodies="bodies/$1"
-  local results="${out_dir}/$1.results.jsonl" code=0 first=1
-  local idx id kind target timeout scrape api_path skip base cexit http send_ns recv_ns a
-  local req_args=()
+  local results="${out_dir}/$1.results.jsonl" sidecar="${out_dir}/$1.diagnostics.jsonl" code=0 first=1
+  local idx id kind target timeout scrape api_path skip qid base cexit http send_ns recv_ns a headers_rel tries_rel
+  local req_args=() qid_args=()
   mkdir -p "$reqdir" "${out_dir}/${bodies}"
   : >"$results"
+  : >"$sidecar"
   rkpy requests "$rk_plan" "$label" "$reqdir" >"${reqdir}/index.tsv" || code=$?
   [ "$code" -eq 0 ] || fail_step "statements-${label}" "the list's requests could not be written (exit ${code})"
   # shellcheck disable=SC2034 # kind is a column of the index, read to reach the ones after it
-  while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path skip; do
+  while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path skip qid; do
     if [ "$skip" != "-" ]; then
-      rkpy record "$rk_plan" "$label" "$idx" 0 0 0 0 "" "$out_dir" "$results" ||
+      rkpy record "$rk_plan" "$label" "$idx" 0 0 0 0 "" "$out_dir" "$results" - - "$sidecar" ||
         fail_step "statements-${label}" "recording ${id} failed"
       continue
     fi
@@ -7444,22 +7772,86 @@ rk_send() {
     [ "$target" = a ] || base="$RK_B_BASE"
     req_args=()
     while IFS= read -r -d '' a; do req_args+=("$a"); done <"${reqdir}/${idx}.args"
+    qid_args=()
+    headers_rel="-"
+    if [ "$qid" != "-" ]; then
+      headers_rel="${bodies}/${id}.headers"
+      qid_args=(-H "X-Ravel-Query-Id: ${qid}" -D "${out_dir}/${headers_rel}")
+    fi
     if [ "$scrape" = 1 ]; then
       curl -sS --max-time 10 -o "${out_dir}/${bodies}/${id}.metrics-before.txt" "${base}/metrics" 2>/dev/null ||
         say "statements ${label}: /metrics before ${id} was not read"
     fi
     cexit=0
     send_ns="$(date +%s%N)"
-    http="$(curl -sS --max-time "$timeout" -H "@${RK_AUTH_FILE}" -o "${out_dir}/${bodies}/${id}.json" \
+    http="$(curl -sS --max-time "$timeout" -H "@${RK_AUTH_FILE}" ${qid_args[@]+"${qid_args[@]}"} -o "${out_dir}/${bodies}/${id}.json" \
       -w '%{http_code}' "${req_args[@]}" "${base}${api_path}" 2>"${out_dir}/${bodies}/${id}.curl.log")" || cexit=$?
     recv_ns="$(date +%s%N)"
     if [ "$scrape" = 1 ]; then
       curl -sS --max-time 10 -o "${out_dir}/${bodies}/${id}.metrics-after.txt" "${base}/metrics" 2>/dev/null ||
         say "statements ${label}: /metrics after ${id} was not read"
     fi
+    tries_rel="-"
+    code=0
+    rkpy needs-record "$rk_plan" "$label" "$idx" "$cexit" "${http:-0}" "${out_dir}/${bodies}/${id}.json" >/dev/null || code=$?
+    case "$code" in
+      0)
+        tries_rel="${bodies}/${id}.diagnostic.tries"
+        rk_fetch_record "$base" "$qid" "${out_dir}/${bodies}/${id}"
+        ;;
+      1) ;;
+      *) fail_step "statements-${label}" "whether ${id} needs its server record could not be told (exit ${code})" ;;
+    esac
     rkpy record "$rk_plan" "$label" "$idx" "$cexit" "${http:-0}" "$send_ns" "$recv_ns" "${bodies}/${id}.json" \
-      "$out_dir" "$results" || fail_step "statements-${label}" "recording ${id} failed"
+      "$out_dir" "$results" "$headers_rel" "$tries_rel" "$sidecar" || fail_step "statements-${label}" "recording ${id} failed"
   done 3<"${reqdir}/index.tsv"
+}
+
+# rk_fetch_record BASE QUERY_ID PREFIX: GET /api/v1/query_diagnostics/QUERY_ID
+# from the server that was sent the statement, up to RK_RECORD_TRIES tries one
+# second apart (ADR-4802 decision 1), stopping at 200, 400 or 401. Each try
+# appends "TRY HTTP CURL_EXIT" to PREFIX.diagnostic.tries and leaves its body
+# in PREFIX.diagnostic.json; at most RK_RECORD_TRIES x RK_RECORD_MAX_TIME s
+# plus RK_RECORD_TRIES - 1 waits, outside the timed region.
+RK_RECORD_TRIES=10
+RK_RECORD_MAX_TIME=5
+rk_fetch_record() {
+  local base="$1" qid="$2" prefix="$3" try http cexit
+  : >"${prefix}.diagnostic.tries"
+  for ((try = 1; try <= RK_RECORD_TRIES; try++)); do
+    [ "$try" -eq 1 ] || "$SLEEP" 1
+    rm -f "${prefix}.diagnostic.json"
+    cexit=0
+    http="$(curl -sS --max-time "$RK_RECORD_MAX_TIME" -H "@${RK_AUTH_FILE}" -o "${prefix}.diagnostic.json" \
+      -w '%{http_code}' "${base}/api/v1/query_diagnostics/${qid}" 2>>"${prefix}.diagnostic.curl.log")" || cexit=$?
+    printf '%s %s %s\n' "$try" "${http:-000}" "$cexit" >>"${prefix}.diagnostic.tries"
+    case "$http" in 200 | 400 | 401) return 0 ;; esac
+  done
+  return 0
+}
+
+# rk_diagnostics: after the last list, every list's records against its
+# sidecar (RKPY diagnostics_check), stamped at readback_kept.diagnostics. A
+# timed-out statement with no record, an instrumented answer with no timing
+# block or a query id that differs fails step diagnostics here, once every
+# list and retry has run, never mid-list.
+rk_diagnostics() {
+  local line code=0
+  line="$(rkpy diagnostics-check "$rk_plan" "$out_dir")" || code=$?
+  case "$code" in
+    0)
+      stamp_set readback_kept.diagnostics "$line"
+      say "diagnostics: $(py get "$STAMPS" readback_kept.diagnostics.by_source)"
+      ;;
+    3)
+      stamp_set readback_kept.diagnostics "$line"
+      fail_step diagnostics "$(py get "$STAMPS" readback_kept.diagnostics.verdict)"
+      ;;
+    *)
+      stamp_str readback_kept.diagnostics "not checked: exit ${code}: ${line}"
+      fail_step diagnostics "the diagnostics check could not run (exit ${code}): ${line}"
+      ;;
+  esac
 }
 
 # rk_list LABEL SHAPE DEADLINE COLLECTOR RECREATE PROBE_CHECK COUNT SERVICES
@@ -7542,7 +7934,7 @@ rk_list() {
   fi
   rk_service_logs "end"
   step_done "list-${label}"
-  say "list ${label}: ${count} statements, $(py get "$STAMPS" "readback_kept.lists.${label}.results.classes")"
+  say "list ${label}: ${count} statements, $(py get "$STAMPS" "readback_kept.lists.${label}.results.classes"), diagnostics $(py get "$STAMPS" "readback_kept.lists.${label}.results.diagnostics")"
 }
 
 # rk_retry_select LABEL: a retry list narrowed to the statements that timed
@@ -7602,6 +7994,7 @@ run_readback_kept() {
     fi
     rk_list "$label" "$shape" "$deadline" "$list_collector" "$recreate" "$probe_check" "$count" "$services"
   done 3<<<"$lists"
+  rk_diagnostics
   code=0
   # shellcheck disable=SC2086 # one service per word
   compose stop $RK_SERVICES >>"${out_dir}/compose-stop.log" 2>&1 ||
