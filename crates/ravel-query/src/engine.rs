@@ -461,6 +461,17 @@ impl LiveQueryAccounting {
             })
     }
 
+    /// The spend issued so far across every registered handle, phase by
+    /// phase and not pooled (ADR-4802 decision 1, "What a deadline or a
+    /// cancellation leaves behind").
+    pub fn phase_snapshot(&self) -> PhaseAccountingSnapshot {
+        self.lock()
+            .iter()
+            .fold(PhaseAccountingSnapshot::default(), |total, accounting| {
+                combine_phase_accounting(&total, &accounting.snapshot())
+            })
+    }
+
     /// Register `accounting` (the lane or attempt about to run) with this
     /// view. Clones the handle, so the two share one counter block and every
     /// increment the lane makes is visible through [`Self::snapshot`].
@@ -3385,6 +3396,14 @@ impl QueryEngine {
             // big enough to distribute".
             let cost = estimate_cost(snapshot, 1, 0);
             if crate::distrib::partition::should_distribute(distributed.thresholds(), &cost) {
+                // Noted before the slices are asked, so a slice fetch the
+                // deadline cuts still reports its route; a fallback below
+                // outranks it.
+                self.note_route(if want_pushdown {
+                    QueryRoute::Pushdown
+                } else {
+                    QueryRoute::Fanout
+                });
                 let erasure = snapshot_erasure_predicates(snapshot);
                 // `distributed.fetch` takes a single pooled `QueryAccounting`
                 // handle: a worker's per-slice spend crosses the
@@ -3448,11 +3467,6 @@ impl QueryEngine {
                     // in `scalar`, `pushed` empty): only the former yields a
                     // pushdown result the caller may stash.
                     let pushdown = want_pushdown.then_some(pushed);
-                    self.note_route(if want_pushdown {
-                        QueryRoute::Pushdown
-                    } else {
-                        QueryRoute::Fanout
-                    });
                     return Ok((stats, pushdown, carried_abandoned_spend));
                 }
                 // `None`: a worker asked for local fallback (version skew, a

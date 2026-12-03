@@ -10,9 +10,16 @@
 //!
 //! Authentication precedes admission: an anonymous caller is rejected before
 //! it can consume a permit from the fleet-global concurrency ceiling.
+//!
+//! The two PromQL handlers, `query` and `query_range`, also start the
+//! request's trace under its query id, own its diagnostic guard, and name the
+//! id on every response they return (docs/query-engine.md "Query id and
+//! diagnostic record").
+
+use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, body::Body};
 
@@ -32,7 +39,7 @@ use crate::http::params::{
 use crate::http::service::{self, InstantRequest, MetadataRequest, RangeRequest};
 use crate::http::{AppState, ONE_HOUR_NS};
 use crate::log_series;
-use crate::{QueryStage, QueryTrace};
+use crate::{QueryDiagnosticGuard, QueryEndpoint, QueryStage, QueryTrace};
 
 /// Caps the size of a request body read into memory. There is no
 /// Prometheus-mandated limit; this is a defensive bound for a JSON-free,
@@ -95,15 +102,65 @@ fn authenticate_principal(
     Ok(state.tenant_resolver.resolve_principal(headers)?)
 }
 
-pub async fn query(State(state): State<AppState>, req: Request<Body>) -> Response {
-    match handle_query(&state, req).await {
-        Ok(response) => response,
-        Err(e) => e.into_response(),
+/// The request header a client names its query id in, and the response
+/// header that names the id that counts. Header names match
+/// case-insensitively.
+pub(crate) const QUERY_ID_HEADER: &str = "x-ravel-query-id";
+
+/// Starts a PromQL request's trace, under the id the client sent in
+/// [`QUERY_ID_HEADER`] when it parses ([`crate::parse_query_id`]), else under
+/// a minted one. A malformed id is ignored, never refused.
+fn start_trace(state: &AppState, headers: &HeaderMap) -> QueryTrace {
+    let trace = QueryTrace::start(&state.engine);
+    let sent = headers
+        .get(QUERY_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::parse_query_id);
+    match sent {
+        Some(id) => trace.with_query_id(id),
+        None => trace,
     }
 }
 
-async fn handle_query(state: &AppState, req: Request<Body>) -> Result<Response, ApiError> {
-    let trace = QueryTrace::start(&state.engine);
+/// Finishes `guard` with how the request ended and names the query id on
+/// the response, success and error alike.
+fn finish_traced(
+    result: Result<Response, ApiError>,
+    guard: QueryDiagnosticGuard,
+    trace: &QueryTrace,
+) -> Response {
+    let mut response = match result {
+        Ok(response) => {
+            guard.finish_ok();
+            response
+        }
+        Err(e) => {
+            guard.finish_err(&e);
+            e.into_response()
+        }
+    };
+    if let Ok(value) = HeaderValue::from_str(&crate::query_id_hex(trace.query_id())) {
+        response.headers_mut().insert(QUERY_ID_HEADER, value);
+    }
+    response
+}
+
+pub async fn query(State(state): State<AppState>, req: Request<Body>) -> Response {
+    let trace = start_trace(&state, req.headers());
+    let guard = QueryDiagnosticGuard::new(
+        Arc::clone(&state.diagnostic_sink),
+        &trace,
+        QueryEndpoint::Query,
+    );
+    let result = handle_query(&state, req, &trace).await;
+    finish_traced(result, guard, &trace)
+}
+
+async fn handle_query(
+    state: &AppState,
+    req: Request<Body>,
+    trace: &QueryTrace,
+) -> Result<Response, ApiError> {
     let headers = req.headers().clone();
     let principal = authenticate_principal(state, &headers)?;
     let tenant_hash = principal.tenant.hash();
@@ -128,14 +185,14 @@ async fn handle_query(state: &AppState, req: Request<Body>) -> Result<Response, 
         tenant_hash,
         subject.as_ref(),
         &request,
-        &trace,
+        trace,
     )
     .await?;
     trace.timings.enter(QueryStage::Encode);
     let result = instant_value_to_json(outcome.value, request.time_ms)?;
     let sealed = trace.timings.seal();
     let mut data = with_stats(result, outcome.stats);
-    data.stats.timings = Some(TimingsJson::from(&sealed));
+    data.stats.timings = Some(TimingsJson::new(&sealed, trace.query_id()));
     Ok(success_annotated(
         data,
         outcome.partial,
@@ -145,14 +202,21 @@ async fn handle_query(state: &AppState, req: Request<Body>) -> Result<Response, 
 }
 
 pub async fn query_range(State(state): State<AppState>, req: Request<Body>) -> Response {
-    match handle_query_range(&state, req).await {
-        Ok(response) => response,
-        Err(e) => e.into_response(),
-    }
+    let trace = start_trace(&state, req.headers());
+    let guard = QueryDiagnosticGuard::new(
+        Arc::clone(&state.diagnostic_sink),
+        &trace,
+        QueryEndpoint::QueryRange,
+    );
+    let result = handle_query_range(&state, req, &trace).await;
+    finish_traced(result, guard, &trace)
 }
 
-async fn handle_query_range(state: &AppState, req: Request<Body>) -> Result<Response, ApiError> {
-    let trace = QueryTrace::start(&state.engine);
+async fn handle_query_range(
+    state: &AppState,
+    req: Request<Body>,
+    trace: &QueryTrace,
+) -> Result<Response, ApiError> {
     let headers = req.headers().clone();
     let principal = authenticate_principal(state, &headers)?;
     let tenant_hash = principal.tenant.hash();
@@ -175,7 +239,7 @@ async fn handle_query_range(state: &AppState, req: Request<Body>) -> Result<Resp
         tenant_hash,
         subject.as_ref(),
         &request,
-        &trace,
+        trace,
     )
     .await?;
     trace.timings.enter(QueryStage::Encode);
@@ -187,7 +251,7 @@ async fn handle_query_range(state: &AppState, req: Request<Body>) -> Result<Resp
     )?;
     let sealed = trace.timings.seal();
     let mut data = with_stats(result, outcome.stats);
-    data.stats.timings = Some(TimingsJson::from(&sealed));
+    data.stats.timings = Some(TimingsJson::new(&sealed, trace.query_id()));
     Ok(success_annotated(
         data,
         outcome.partial,

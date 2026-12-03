@@ -473,7 +473,8 @@ pub struct LabelValuesOutcome {
 }
 
 /// `/api/v1/query`: one instant PromQL evaluation under the shared controls,
-/// under a trace of its own that no caller reads.
+/// under a trace of its own that no caller reads, so it leaves no diagnostic
+/// record.
 pub async fn promql_instant(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -488,6 +489,12 @@ pub async fn promql_instant(
 /// [`promql_instant`], recording its stages, route and counts on `trace`
 /// (ADR-4802 decision 1): admission from the admission check, the engine's
 /// own stages, and audit from the submission until it returns.
+///
+/// Right after admission it arms the trace's diagnostic record (a request
+/// refused before that leaves none). When the engine call fails it keeps the
+/// stage the engine left open, and when the audit fails it keeps audit, as the
+/// record's stage in flight; the first one kept wins. Only a
+/// [`crate::QueryDiagnosticGuard`] made from `trace` writes the record.
 pub async fn promql_instant_traced(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -501,6 +508,7 @@ pub async fn promql_instant_traced(
     let deadline = controls.clamp_deadline(request.deadline, engine.config().deadline);
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
+    trace.mark_admitted(tenant_hash, &live);
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
     let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
 
@@ -516,6 +524,9 @@ pub async fn promql_instant_traced(
         )
         .await
         .map_err(ApiError::from);
+    if exec.is_err() {
+        trace.note_exit();
+    }
 
     let status = finish_usage(
         guard,
@@ -536,6 +547,9 @@ pub async fn promql_instant_traced(
             subject,
         )
         .await;
+    if audited.is_err() {
+        trace.note_exit();
+    }
     trace.timings.leave();
     audited?;
     let (value, annotations, stats) = exec?;
@@ -554,7 +568,8 @@ pub async fn promql_instant_traced(
 }
 
 /// `/api/v1/query_range`: one range PromQL evaluation under the shared
-/// controls, under a trace of its own that no caller reads.
+/// controls, under a trace of its own that no caller reads, so it leaves no diagnostic
+/// record.
 pub async fn promql_range(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -567,7 +582,7 @@ pub async fn promql_range(
 }
 
 /// [`promql_range`], recording its stages, route and counts on `trace`, as
-/// [`promql_instant_traced`] does.
+/// [`promql_instant_traced`] does, and keeping the same exit points.
 pub async fn promql_range_traced(
     controls: &QueryControls,
     engine: &QueryEngine,
@@ -581,6 +596,7 @@ pub async fn promql_range_traced(
     let deadline = controls.clamp_deadline(request.deadline, engine.config().deadline);
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
+    trace.mark_admitted(tenant_hash, &live);
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
     let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
 
@@ -598,6 +614,9 @@ pub async fn promql_range_traced(
         )
         .await
         .map_err(ApiError::from);
+    if exec.is_err() {
+        trace.note_exit();
+    }
 
     let status = finish_usage(
         guard,
@@ -617,6 +636,9 @@ pub async fn promql_range_traced(
             subject,
         )
         .await;
+    if audited.is_err() {
+        trace.note_exit();
+    }
     trace.timings.leave();
     audited?;
     let (value, annotations, stats) = exec?;

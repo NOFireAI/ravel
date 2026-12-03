@@ -451,21 +451,35 @@ impl QueryErrorResponse {
 }
 
 impl ApiError {
+    /// The stable `errorType` tag this error renders to, read without
+    /// consuming it, so a diagnostic record and the response it describes
+    /// carry the same tag.
+    pub fn error_type(&self) -> &'static str {
+        match self {
+            ApiError::BadData(_) => "bad_data",
+            ApiError::Unsupported(_) | ApiError::BudgetExceeded(_) => "execution",
+            ApiError::Corrupt(_) => "internal",
+            ApiError::Unavailable(_) => "unavailable",
+            ApiError::Timeout(_) => "timeout",
+            ApiError::Unauthenticated => "unauthorized",
+        }
+    }
+
     /// The status, stable `errorType` tag, and message this error renders to.
     /// Extracted so both [`IntoResponse`] and the public
     /// [`QueryErrorResponse`] mapping share one table and cannot drift.
     pub fn into_parts(self) -> QueryErrorResponse {
-        let (status, error_type, message) = match self {
-            ApiError::BadData(msg) => (StatusCode::BAD_REQUEST, "bad_data", msg),
+        let error_type = self.error_type();
+        let (status, message) = match self {
+            ApiError::BadData(msg) => (StatusCode::BAD_REQUEST, msg),
             ApiError::Unsupported(msg) | ApiError::BudgetExceeded(msg) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "execution", msg)
+                (StatusCode::UNPROCESSABLE_ENTITY, msg)
             }
-            ApiError::Corrupt(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
-            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", msg),
-            ApiError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, "timeout", msg),
+            ApiError::Corrupt(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            ApiError::Timeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg),
             ApiError::Unauthenticated => (
                 StatusCode::UNAUTHORIZED,
-                "unauthorized",
                 "authentication required".to_string(),
             ),
         };
