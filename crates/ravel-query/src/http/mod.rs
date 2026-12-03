@@ -2200,10 +2200,10 @@ mod tests {
     /// elapsed time, a sealed timings block and the per-phase GETs issued so
     /// far, the held one included.
     ///
-    /// The deadline leg runs on tokio's real clock: ravel-query's tokio has
-    /// no `test-util`, so `start_paused` is not available. No record reads
-    /// that clock; the timings read the store clock.
-    #[tokio::test]
+    /// Both legs run on tokio's paused clock, which advances to the engine's
+    /// 2 s timeout only once the runtime idles on the held GET. No record
+    /// reads that clock; the timings read the store clock.
+    #[tokio::test(start_paused = true)]
     async fn a_timed_out_and_a_cancelled_query_each_leave_one_record() {
         let now = 1_700_000_000 * NS_PER_SEC;
         let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
