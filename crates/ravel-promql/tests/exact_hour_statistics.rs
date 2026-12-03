@@ -626,7 +626,8 @@ fn extrapolate(
     }
     let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        factor /= ns_to_seconds(w.range_ns());
+        factor /=
+            (w.range_ns() / 1_000_000_000) as f64 + (w.range_ns() % 1_000_000_000) as f64 / 1e9;
     }
     result *= factor;
     Some(result)
