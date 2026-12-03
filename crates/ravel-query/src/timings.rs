@@ -35,9 +35,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ravel_catalog::ResolveTimings;
 use ravel_cpu_gate::MonotonicClock;
 use ravel_memory::MemoryBudget;
+use ravel_types::TenantHash;
 
-use crate::QueryEngine;
+use crate::diagnostic::QueryExitCell;
 use crate::phase_accounting::QueryPhase;
+use crate::{LiveQueryAccounting, QueryEngine};
 
 /// One stage of a PromQL request, in execution order. Where each stage
 /// starts and ends is written once, in docs/query-engine.md, "What each
@@ -117,9 +119,12 @@ impl FallbackReason {
 
 /// The route the metrics fetch took. When a request fetches several matcher
 /// sets, the block reports the highest by the precedence
-/// `Fallback > Pushdown > Fanout > Local`.
+/// `Fallback > Pushdown > Fanout > Local > NoFetch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryRoute {
+    /// No metrics matcher set reached its fetch: a literal, a query over the
+    /// log metrics only, or a query that ended before its metrics fetch.
+    NoFetch,
     /// Fetched in this process: no distributed context, or the cost gate
     /// declined to distribute.
     Local,
@@ -134,6 +139,7 @@ pub enum QueryRoute {
 impl QueryRoute {
     pub fn name(self) -> &'static str {
         match self {
+            QueryRoute::NoFetch => "none",
             QueryRoute::Local => "local",
             QueryRoute::Fanout => "fanout",
             QueryRoute::Pushdown => "pushdown",
@@ -151,19 +157,23 @@ impl QueryRoute {
 
     fn rank(self) -> u8 {
         match self {
-            QueryRoute::Local => 0,
-            QueryRoute::Fanout => 1,
-            QueryRoute::Pushdown => 2,
-            QueryRoute::Fallback(FallbackReason::Unsupported) => 3,
+            QueryRoute::NoFetch => 0,
+            QueryRoute::Local => 1,
+            QueryRoute::Fanout => 2,
+            QueryRoute::Pushdown => 3,
+            QueryRoute::Fallback(FallbackReason::Unsupported) => 4,
         }
     }
 
+    /// The route of `rank`. Only [`Self::rank`] values are stored, and the
+    /// highest of them is the fallback.
     fn from_rank(rank: u8) -> QueryRoute {
         match rank {
-            1 => QueryRoute::Fanout,
-            2 => QueryRoute::Pushdown,
-            3 => QueryRoute::Fallback(FallbackReason::Unsupported),
-            _ => QueryRoute::Local,
+            0 => QueryRoute::NoFetch,
+            1 => QueryRoute::Local,
+            2 => QueryRoute::Fanout,
+            3 => QueryRoute::Pushdown,
+            _ => QueryRoute::Fallback(FallbackReason::Unsupported),
         }
     }
 }
@@ -342,7 +352,7 @@ impl QueryTimings {
                 sealed_phases: None,
                 resolve_parts: ResolveTimings::default(),
             }),
-            route: AtomicU8::new(QueryRoute::Local.rank()),
+            route: AtomicU8::new(QueryRoute::NoFetch.rank()),
             l0_segments: AtomicU64::new(0),
             l1_parts: AtomicU64::new(0),
             segments_predicted: AtomicU64::new(0),
@@ -422,7 +432,7 @@ impl QueryTimings {
     }
 
     /// Records the route one matcher set's fetch took. The request keeps the
-    /// highest by `Fallback > Pushdown > Fanout > Local`.
+    /// highest by `Fallback > Pushdown > Fanout > Local > NoFetch`.
     pub fn note_route(&self, route: QueryRoute) {
         self.route.fetch_max(route.rank(), Ordering::Relaxed);
     }
@@ -746,17 +756,54 @@ pub(crate) fn current_phase_scope() -> Option<PhaseScope> {
 
 /// What one PromQL request carries through the handler, the service layer
 /// and the engine.
+///
+/// Clones share the timings and the exit cell; none of them writes a
+/// diagnostic record. Only a [`crate::QueryDiagnosticGuard`] does.
 #[derive(Debug, Clone)]
 pub struct QueryTrace {
     pub timings: Arc<QueryTimings>,
+    id: [u8; 16],
+    exit: Arc<QueryExitCell>,
 }
 
 impl QueryTrace {
-    /// Starts a trace on `engine`'s monotonic clock and memory budget.
+    /// Starts a trace on `engine`'s monotonic clock and memory budget, under
+    /// a freshly minted query id (a uuid v4's 16 bytes).
     pub fn start(engine: &QueryEngine) -> QueryTrace {
         QueryTrace {
             timings: QueryTimings::start(engine.monotonic_clock(), engine.memory_budget()),
+            id: *uuid::Uuid::new_v4().as_bytes(),
+            exit: Arc::new(QueryExitCell::default()),
         }
+    }
+
+    /// The same trace under the query id `id`, as a client sent it.
+    #[must_use]
+    pub fn with_query_id(self, id: [u8; 16]) -> QueryTrace {
+        QueryTrace { id, ..self }
+    }
+
+    /// The request's query id (ADR-4802, "The id"). It is not the fragment
+    /// protocol's query id, which `distrib` derives from the tenant, signal,
+    /// deadline and snapshot.
+    pub fn query_id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    /// Arms the request's diagnostic record: from here on its guard records
+    /// how the query ended. Called once admission has passed.
+    pub(crate) fn mark_admitted(&self, tenant_hash: TenantHash, live: &LiveQueryAccounting) {
+        self.exit.admit(tenant_hash, live.clone());
+    }
+
+    /// Keeps the stage open now, and how long it has run, as the record's
+    /// stage in flight, unless an earlier failure already kept one.
+    pub(crate) fn note_exit(&self) {
+        self.exit.note_exit(&self.timings);
+    }
+
+    pub(crate) fn exit_cell(&self) -> &Arc<QueryExitCell> {
+        &self.exit
     }
 }
 
@@ -873,6 +920,11 @@ mod tests {
     #[test]
     fn route_keeps_the_highest_precedence() {
         let (_clock, t) = timings();
+        assert_eq!(t.route(), QueryRoute::NoFetch);
+        assert_eq!(t.route().name(), "none");
+        t.note_route(QueryRoute::Local);
+        assert_eq!(t.route(), QueryRoute::Local);
+        t.note_route(QueryRoute::NoFetch);
         assert_eq!(t.route(), QueryRoute::Local);
         t.note_route(QueryRoute::Pushdown);
         t.note_route(QueryRoute::Fanout);

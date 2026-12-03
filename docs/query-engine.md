@@ -4712,8 +4712,11 @@ their signatures and render nothing new. The code is
 Fields, keys exact. Durations are nanoseconds divided by 1e6, as fractional
 milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
 
-- `route`: `local`, `fanout`, `pushdown` or `fallback`, the route the
-  metrics fetch took (below).
+- `queryId`: the request's query id as 32 lowercase hex digits, the value
+  of the `X-Ravel-Query-Id` response header ("Query id and diagnostic
+  record", below). The first key of the block.
+- `route`: `none`, `local`, `fanout`, `pushdown` or `fallback`, the route
+  the metrics fetch took (below).
 - `fallbackReason`: present only when `route` is `fallback`. Today the one
   reason is `unsupported`: a worker answered that it cannot serve a slice,
   and the coordinator fetched that matcher set locally.
@@ -4780,13 +4783,20 @@ and ends when the handler seals the block, after the result is converted and
 before the response body is built. Serializing the body, which includes the
 block itself, is outside `wallMs`.
 
-**Route.** `local` when the engine has no distributed context or the cost
-gate declined to distribute; `fanout` when slice workers answered raw runs;
-`pushdown` when they answered a partial aggregate (ADR-0103); `fallback`
-when a distributed fetch fell back to the local path. A query whose matcher
-sets took different routes reports the highest of `fallback`, `pushdown`,
-`fanout`, `local`, in that order. The log lane is never distributed and
-leaves the route as it is.
+**Route.** `none` when no metrics matcher set reached its fetch: a literal
+such as `1 + 1`, a query over the log metrics only, or a query that failed
+before its metrics fetch. `local` when the engine has no distributed context
+or the cost gate declined to distribute; `fanout` when the slices were asked
+for raw runs; `pushdown` when they were asked for a partial aggregate
+(ADR-0103); `fallback` when a distributed fetch fell back to the local path.
+`local` is noted before the local fetch starts, and `fanout` and `pushdown`
+when the slices are asked, before their answers return, so a query whose
+slice fetch the deadline cuts still names its route. A metrics query whose
+snapshot holds no segment still reaches its fetch, which notes its route
+before it finds nothing to read: `local` unless the cost gate distributes
+it. A query whose matcher sets took different routes reports the highest of
+`fallback`, `pushdown`, `fanout`, `local`, `none`, in that order. The log
+lane is never distributed and leaves the route as it is.
 
 **Counts.** All from the metrics lane; a query with no metrics selector
 reports 0 for each. `l0Segments` and `l1Parts` count the resolved segments
@@ -4920,6 +4930,108 @@ figures live in a request-scoped `QueryTimings` handle, not in
 `QueryStats`, which exists only when the query succeeds, so a holder of
 the handle can still read them after an error, a timeout or a dropped
 future.
+
+### Query id and diagnostic record (ADR-4802)
+
+Every `/api/v1/query` and `/api/v1/query_range` request has a query id, and
+every one that passed admission leaves one diagnostic record, whatever its
+end (ADR-4802 decision 1, "What a deadline or a cancellation leaves behind"
+and "The id"). The code is `crates/ravel-query/src/diagnostic.rs`.
+
+**The id.** 16 bytes. A client may send it in the `X-Ravel-Query-Id`
+request header (the name matches in any case) as 32 hex digits or in the
+36-character `8-4-4-4-12` dashed form, in any case. It is rendered
+everywhere as 32 lowercase hex digits. Any other value, and a missing
+header, gets a freshly minted id (a uuid v4's 16 bytes): a malformed id is
+ignored, never refused with a 400. Every response of the two endpoints
+names the id that counts in its `X-Ravel-Query-Id` header, a 400, 401, 503
+or 504 included, and a successful one also in `stats.timings.queryId`.
+ADR-4802 names that field `data.stats.queryId`; it is built inside the
+timings block instead. The Flight SQL side (task SQ0) is to accept only 32
+lowercase hex digits, so a harness that sends its id in that form can use
+one id on both surfaces. This id is not the fragment protocol's
+`query_id`, which `distrib` derives from the tenant, signal, deadline and
+snapshot.
+
+**When a record is written.** The handler wrapper owns a
+`QueryDiagnosticGuard`. The traced service function arms it right after the
+admission check passes, so a request refused before admission leaves no
+record: a 401, a 400 from parameter parsing, the 503 of the concurrency
+ceiling, and a client that disconnects before admission. An armed guard
+hands exactly one record to the sink. Each exit, and where its stage in
+flight is read:
+
+- **Success**: status `ok`, no stage in flight. The timings block is the
+  one the handler sealed for the response, so the record's `timings` and
+  `phases` equal the response's `stats.timings` and `stats.phases` on a
+  metrics-only query that resolved once.
+- **Engine error**: right after the engine call returns its error, before
+  usage and audit, the traced function keeps the stage the engine left
+  open. A `max_samples` refusal is in `fold`; an expression that does not
+  parse fails before any resolve, in `admission`.
+- **The engine's own deadline**, such as a slice answering `TIMEOUT`: the
+  same point, so the stage is where it tripped (`fetch` for a slice).
+- **The engine's timeout**, which drops its inner future: the same point.
+  The dropped future's stage is still open there (`fetch` while a GET is
+  held), and its elapsed time is read on the timings clock, not on tokio's.
+- **A client disconnect**, which drops the handler future: the guard's
+  `Drop` reads the open stage from one snapshot and records `canceled`.
+  It reads only its own handles, never blocks or awaits, and makes no store
+  call.
+
+An audit failure keeps `audit` as the stage, unless an engine failure
+already kept one: the first failure's stage wins. A partial-coverage refusal
+runs between stages, so its stage in flight is `null`, and an encode failure
+leaves `encode` open. The ring, the
+`GET /api/v1/query_diagnostics/{queryId}` endpoint and the log line are task
+V1, in `ravel-server`.
+
+**Fields**, keys exact:
+
+- `queryId`, `tenant` (the tenant hash in hex), `endpoint` (`query` or
+  `query_range`).
+- `status`: `ok`, `error`, `timeout` (the response was a 504 `timeout`) or
+  `canceled` (the future was dropped).
+- `errorType`: the response's `errorType`, `null` on `ok` and `canceled`.
+- `inFlightStage`: the stage open at the exit, by its `stats.timings` name
+  without `Ms`; `null` on `ok` and when no stage was open. `inFlightMs`:
+  how long that stage had run, `null` with it.
+- `timings`: the `stats.timings` block, sealed on every exit, so `otherMs`
+  plus the seven stages is exactly `wallMs` and the stage in flight's time
+  sits inside its stage's figure. It carries the response block's `null`s,
+  never a 0 for a figure nothing measured.
+- `phases`: one entry per query phase in the shape of a `stats.phases`
+  entry, read from the live per-phase handles of every lane and attempt
+  the request ran, summed phase by phase and not pooled. A GET counts as
+  soon as it is issued, so a GET held when the query ended is in it.
+
+The success path reads the clock no more than it did before the record
+existed; another exit may add one reading for its stage in flight and one
+for its seal. On a record whose `inFlightStage` is `resolve` (an error or a
+deadline inside a resolve), the four resolve parts sum only the resolves
+that returned, so the rest of `resolveMs` belongs to the resolve that did
+not return and is not split: a part reading 0 there means not split, not no
+time.
+
+**What it never holds, and its size.** No query text, no matcher, no label
+name or value, no tenant name, no error message (a `bad_data` message can
+quote the query) and no header value but the id. Every string is from a
+closed set (endpoint, status, `errorType`, stage, route, `fallbackReason`,
+phase names) or hex. A serialized record is at most
+`MAX_DIAGNOSTIC_RECORD_BYTES` (16 KiB), which holds by construction: a closed
+field set and no list longer than the query phases. A per-slice list added
+later is cut to fit the bound and counts what it leaves out; the constant's
+doc comment states the rule.
+
+**Where it goes.** The guard hands the record to the `QueryDiagnosticSink`
+on `AppState` (`AppState::with_diagnostic_sink`); `AppState::new` installs
+`NoopQueryDiagnosticSink`, which keeps nothing. `ravel-server` fills the
+seam (task V1). ADR-4802 puts the record on the guard that folds
+usage; that guard is consumed before audit and encode, inside a service
+future the handler outlives, so the record lives on a sibling guard the
+handler owns. The metadata endpoints (labels, label values, series) and the
+untraced `promql_instant`/`promql_range`, which `ravel-server`'s
+`QueryService` and the MCP backend call, own no guard and leave no record.
 
 ### I/O dependency shape
 
