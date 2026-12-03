@@ -1291,13 +1291,23 @@ const Q_JOB: &str = r#"sum by (job) (rate(m_a{job="api"}[5m]))"#;
 /// two or more leaves (R1 (ii) asserts it).
 const LOWERED_CEILING: u64 = 48;
 
+/// One series of fixture L: `(shard, skey, metric, job, instance, seqs)`.
+type FixtureSeries = (
+    u32,
+    u64,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [u64],
+);
+
 /// Fixture L: shard 0, writer 1, seqs 1 to 4 (ordinals 0 to 3); shard 1,
 /// writer 2, seqs 1 to 5 (ordinals 4 to 8). Each SeriesId's first 8 bytes
 /// are its skey, big-endian, and each object's event range is `[1000 seq,
 /// 1000 seq + 999]`.
 fn fixture_l() -> PartFixture {
     let tenant = ravel_types::TenantId::new("series-classes-leaf-reads");
-    let rows: [(u32, u64, &str, &str, &str, &[u64]); 8] = [
+    let rows: [FixtureSeries; 8] = [
         (0, 10, "m_a", "api", "i1", &[2, 4]),
         (0, 20, "m_a", "api", "i0", &[1, 2, 3]),
         (0, 30, "m_a", "db", "i9", &[4]),
@@ -1601,18 +1611,20 @@ fn l_fields(fixture: &PartFixture, limits: &KeyIndexLeafLimits) -> LFields {
     }
 }
 
-/// The six leaf passes of `shared`'s statement over `fields`: `(pass, field,
-/// leaves, key type, keys)`.
-fn six_passes<'a>(
-    fields: &'a LFields,
-    shared: &ravel_bench::metrics_series_classes::SharedPasses,
-) -> Vec<(
+/// One leaf pass's input: `(pass, field, leaves, key type, keys)`.
+type LeafPassInput<'a> = (
     &'static str,
     &'static str,
     &'a [Vec<u8>],
     KeyType,
     Vec<Key8>,
-)> {
+);
+
+/// The six leaf passes of `shared`'s statement over `fields`.
+fn six_passes<'a>(
+    fields: &'a LFields,
+    shared: &ravel_bench::metrics_series_classes::SharedPasses,
+) -> Vec<LeafPassInput<'a>> {
     let s: Vec<Key8> = shared.series.iter().map(|s| s.to_be_bytes()).collect();
     let mut c: Vec<Key8> = shared.classes.iter().map(|&c| key8_i64(c as i64)).collect();
     c.sort_unstable();
