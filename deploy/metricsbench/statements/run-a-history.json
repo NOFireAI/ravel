@@ -9,6 +9,7 @@
       "shape": "single",
       "server_deadline_s": 2,
       "collector": true,
+      "uninstrumented": ["a"],
       "statements": [
         {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "deadline", "expected_count": 1}
       ]
@@ -19,6 +20,7 @@
       "shape": "single",
       "server_deadline_s": 120,
       "collector": true,
+      "uninstrumented": ["a"],
       "statements": [
         {"expand": "readback-windows", "keys": ["samples.0"], "first": 1, "id_prefix": "disconnect", "client_timeout_s": 2, "expected_count": 1}
       ]
@@ -29,6 +31,7 @@
       "shape": "pair",
       "image_b": "same",
       "collector": true,
+      "uninstrumented": ["a", "b"],
       "statements": [
         {"expand": "readback-windows", "keys": ["samples.0"], "first": 10, "targets": ["a", "b"], "alternate": true, "id_prefix": "aa", "expected_count": 20}
       ]
@@ -38,6 +41,7 @@
       "description": "Run A step 3: the 90 windows on freshly recreated processes, checked against the source read-back's counts.",
       "shape": "single",
       "collector": true,
+      "uninstrumented": ["a"],
       "probe_check": true,
       "statements": [
         {"expand": "readback-windows", "expected_count": 90}
@@ -48,6 +52,7 @@
       "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on the same processes, priming them.",
       "shape": "single",
       "collector": true,
+      "uninstrumented": ["a"],
       "recreate": false,
       "statements": [
         {"expand": "readback-series-listing", "id": "series"}
@@ -58,6 +63,7 @@
       "description": "Run A step 3: the 90 windows again on the primed processes; two /metrics scrapes around the first give gate wait and run as a process delta.",
       "shape": "single",
       "collector": true,
+      "uninstrumented": ["a"],
       "recreate": false,
       "statements": [
         {"expand": "readback-windows", "scrape_metrics": "first", "expected_count": 90}
