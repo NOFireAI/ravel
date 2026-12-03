@@ -15,6 +15,11 @@
 //! holds every record, while 7200 to 10800 seconds and the server's default
 //! window (the hour before its clock) hold none. That difference is what
 //! shows the window metadata reached the server.
+//!
+//! The real service fails a statement only at `GetFlightInfo` for the cases
+//! these tests can provoke, so F7 serves a fake Flight SQL service that fails
+//! at `DoGet` or while its stream is drained, and records every call's
+//! metadata.
 #![cfg(feature = "flight-lane")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -25,6 +30,15 @@ use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::error::FlightError;
+use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::sql::server::FlightSqlService;
+use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt, SqlInfo, TicketStatementQuery};
+use arrow_flight::{FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, Ticket};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+use futures::{Stream, StreamExt};
+use prost::Message;
 use ravel_bench::metrics_flight_sql::{
     FlightStatement, FlightStatementResult, Outcome, Phase, SCHEMA, run_flight_statement,
     valid_query_id,
@@ -802,4 +816,460 @@ fn the_bin_writes_its_result_and_hides_the_token() {
         Some(TOKEN),
     );
     assert_eq!(output.status.code(), Some(70));
+}
+
+// ---------------------------------------------------------------------------
+// Failure runs of the bin, shared by F6 and F7
+// ---------------------------------------------------------------------------
+
+/// One run of the bin that reaches the point of writing its out file.
+struct BinRun<'a> {
+    /// Names the query and out files inside the temp dir.
+    name: &'a str,
+    endpoint: String,
+    sql: &'a str,
+    query_id: &'a str,
+    /// The value of the token environment variable.
+    token: &'a str,
+    timeout_secs: &'a str,
+    window: &'a [&'a str],
+}
+
+/// Run the bin and check what every run that writes its out file shows:
+/// exit 0, nothing on stdout or stderr, exactly one line in the out file
+/// with the schema's keys in order and the id sent, and neither [`TOKEN`]
+/// nor the run's token anywhere. Returns the out file's value.
+fn run_to_out(dir: &Path, run: &BinRun<'_>) -> serde_json::Value {
+    let query = dir.join(format!("{}.sql", run.name));
+    std::fs::write(&query, run.sql).expect("write the statement");
+    let out = dir.join(format!("{}.json", run.name));
+    let mut args = bin_args(&run.endpoint, &query, run.query_id, &out, run.window);
+    let at = args
+        .iter()
+        .position(|arg| arg == "--timeout-secs")
+        .expect("the flag");
+    args[at + 1] = run.timeout_secs.to_string();
+    assert!(
+        args.iter()
+            .all(|arg| !arg.contains(TOKEN) && !arg.contains(run.token)),
+        "the token is not in argv: {args:?}"
+    );
+
+    let output = run_bin(&args, Some(run.token));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let name = run.name;
+    assert_eq!(output.status.code(), Some(0), "{name}: stderr: {stderr}");
+    assert!(stdout.is_empty(), "{name}: stdout: {stdout}");
+    assert!(stderr.is_empty(), "{name}: stderr: {stderr}");
+
+    let text = std::fs::read_to_string(&out).expect("--out is written");
+    println!("{name}: {text}");
+    for secret in [TOKEN, run.token] {
+        assert!(!text.contains(secret), "{name}: the token is in --out");
+        assert!(!stdout.contains(secret), "{name}: the token is on stdout");
+        assert!(!stderr.contains(secret), "{name}: the token is on stderr");
+    }
+    assert!(text.ends_with('\n'), "{name}: {text}");
+    assert_eq!(text.matches('\n').count(), 1, "{name}: one line: {text}");
+    assert_eq!(keys_in_order(&text), KEYS, "{name}: {text}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("--out is JSON");
+    assert_eq!(value["schema"], SCHEMA, "{name}: {text}");
+    assert_eq!(value["query_id"], run.query_id, "{name}: {text}");
+    value
+}
+
+// ---------------------------------------------------------------------------
+// F6
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_bin_writes_one_line_on_every_failure() {
+    let log = CapturedLog::new();
+    let addr = serve_on_thread(log.clone());
+    let dir = tempfile::tempdir().expect("temp dir");
+    let endpoint = format!("http://{addr}");
+    let window = ["--start", "0", "--end", "14400"];
+
+    // (a) A closed port: bind and immediately drop.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    };
+    let closed_id = id(60);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "closed",
+            endpoint: format!("http://{closed}"),
+            sql: "SELECT body FROM logs",
+            query_id: &closed_id,
+            token: TOKEN,
+            timeout_secs: "60",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "error", "{value}");
+    assert_eq!(value["phase"], "get_flight_info", "{value}");
+    assert_eq!(value["do_get_sent"], false, "{value}");
+    assert_eq!(value["grpc_code"], "Unavailable", "{value}");
+    assert!(value["rows"].is_null(), "{value}");
+    assert!(value["batches"].is_null(), "{value}");
+    assert!(value["endpoints"].is_null(), "{value}");
+    assert!(value["client_elapsed_ms"].is_f64(), "{value}");
+
+    // (b) Writing statements with the right token: the server refuses each at
+    // GetFlightInfo, before any DoGet.
+    for (name, sql, n) in [
+        ("insert", "INSERT INTO logs (body) VALUES ('x')", 61),
+        ("drop", "DROP TABLE logs", 62),
+    ] {
+        let query_id = id(n);
+        let value = run_to_out(
+            dir.path(),
+            &BinRun {
+                name,
+                endpoint: endpoint.clone(),
+                sql,
+                query_id: &query_id,
+                token: TOKEN,
+                timeout_secs: "60",
+                window: &window,
+            },
+        );
+        assert_eq!(value["outcome"], "error", "{name}: {value}");
+        assert_eq!(value["phase"], "get_flight_info", "{name}: {value}");
+        assert_eq!(value["do_get_sent"], false, "{name}: {value}");
+        assert_eq!(value["grpc_code"], "InvalidArgument", "{name}: {value}");
+        assert!(value["endpoints"].is_null(), "{name}: {value}");
+        assert!(value["rows"].is_null(), "{name}: {value}");
+        assert!(value["batches"].is_null(), "{name}: {value}");
+    }
+
+    // (c) The right statement under a wrong token.
+    let wrong = "metricsbench-wrong-token-4820";
+    let wrong_id = id(63);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "wrong-token",
+            endpoint: endpoint.clone(),
+            sql: "SELECT body FROM logs",
+            query_id: &wrong_id,
+            token: wrong,
+            timeout_secs: "60",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "error", "{value}");
+    assert_eq!(value["phase"], "get_flight_info", "{value}");
+    assert_eq!(value["do_get_sent"], false, "{value}");
+    assert_eq!(value["grpc_code"], "Unauthenticated", "{value}");
+    let message = value["message"].as_str().expect("a message");
+    assert!(
+        !message.contains(TOKEN) && !message.contains(wrong),
+        "{message}"
+    );
+
+    // (d) The positive control: the right statement and token.
+    let ok_id = id(64);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "ok",
+            endpoint,
+            sql: "SELECT body FROM logs",
+            query_id: &ok_id,
+            token: TOKEN,
+            timeout_secs: "60",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "ok", "{value}");
+    assert_eq!(value["rows"], RECORDS as u64, "{value}");
+
+    // Only the statement that reached DoGet logged a figures line.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let lines = rt.block_on(settled_lines(&log, &ok_id));
+    assert_eq!(lines.len(), 1, "the control's line: {lines:?}");
+    let all = log.figures_lines();
+    assert_eq!(all.len(), 1, "no line for a refused case: {all:?}");
+    assert!(all[0].contains(&format!("query_id={ok_id} ")), "{all:?}");
+}
+
+// ---------------------------------------------------------------------------
+// F7: a fake Flight SQL service that fails after GetFlightInfo
+// ---------------------------------------------------------------------------
+
+/// How the fake's `DoGet` ends.
+#[derive(Clone, Copy, Debug)]
+enum FakeMode {
+    /// `DeadlineExceeded` before any stream.
+    Deadline,
+    /// One batch, then `Internal`.
+    Break,
+    /// One batch, then a stream that never yields.
+    Hang,
+}
+
+/// Every call the fake answered: its RPC name and its request metadata.
+type Calls = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+
+struct FakeFlight {
+    mode: FakeMode,
+    calls: Calls,
+}
+
+impl FakeFlight {
+    fn record(&self, rpc: &str, metadata: &MetadataMap) {
+        let headers = metadata.clone().into_headers();
+        let map = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = value.to_str().ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+        self.calls
+            .lock()
+            .expect("call record lock")
+            .push((rpc.to_string(), map));
+    }
+}
+
+/// Five `Int64` rows in one batch, encoded as Flight data.
+fn one_batch() -> impl Stream<Item = Result<FlightData, tonic::Status>> + Send + 'static {
+    let column: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4, 5]));
+    let batch = RecordBatch::try_from_iter([("v", column)]).expect("one batch");
+    FlightDataEncoderBuilder::new()
+        .build(futures::stream::iter([Ok::<_, FlightError>(batch)]))
+        .map(|item| item.map_err(|err| tonic::Status::internal(err.to_string())))
+}
+
+#[tonic::async_trait]
+impl FlightSqlService for FakeFlight {
+    type FlightService = Self;
+
+    async fn get_flight_info_statement(
+        &self,
+        _query: CommandStatementQuery,
+        request: tonic::Request<FlightDescriptor>,
+    ) -> Result<tonic::Response<FlightInfo>, tonic::Status> {
+        self.record("get_flight_info", request.metadata());
+        let ticket = Ticket::new(
+            TicketStatementQuery {
+                statement_handle: b"fake-statement-4820".to_vec().into(),
+            }
+            .as_any()
+            .encode_to_vec(),
+        );
+        Ok(tonic::Response::new(
+            FlightInfo::new().with_endpoint(FlightEndpoint::new().with_ticket(ticket)),
+        ))
+    }
+
+    async fn do_get_statement(
+        &self,
+        _ticket: TicketStatementQuery,
+        request: tonic::Request<Ticket>,
+    ) -> Result<tonic::Response<<Self as FlightService>::DoGetStream>, tonic::Status> {
+        self.record("do_get", request.metadata());
+        let stream: <Self as FlightService>::DoGetStream = match self.mode {
+            FakeMode::Deadline => {
+                return Err(tonic::Status::deadline_exceeded("fake deadline"));
+            }
+            FakeMode::Break => Box::pin(one_batch().chain(futures::stream::once(async {
+                Err(tonic::Status::internal("fake break"))
+            }))),
+            FakeMode::Hang => Box::pin(one_batch().chain(futures::stream::pending())),
+        };
+        Ok(tonic::Response::new(stream))
+    }
+
+    async fn register_sql_info(&self, _id: i32, _result: &SqlInfo) {}
+}
+
+/// Serve a fake in `mode` on an ephemeral loopback port from a runtime on its
+/// own thread, as [`serve_on_thread`] does. Returns the address and the call
+/// record.
+fn serve_fake(mode: FakeMode) -> (std::net::SocketAddr, Calls) {
+    let calls: Calls = Arc::default();
+    let service = FakeFlight {
+        mode,
+        calls: Arc::clone(&calls),
+    };
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fake runtime");
+        rt.block_on(async move {
+            let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("loopback addr"))
+                .expect("bind listener");
+            sent.send(incoming.local_addr().expect("listener local addr"))
+                .expect("hand the address back");
+            Server::builder()
+                .add_service(FlightServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .expect("serve the fake");
+        });
+    });
+    let addr = received
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the fake binds");
+    (addr, calls)
+}
+
+/// The fake answered exactly `GetFlightInfo` then `DoGet`, each carrying the
+/// token, the id and, when given, the window, and neither an
+/// `x-ravel-timeout`.
+fn assert_calls(calls: &Calls, query_id: &str, window: Option<(&str, &str)>) {
+    let calls = calls.lock().expect("call record lock").clone();
+    let names: Vec<&str> = calls.iter().map(|(rpc, _)| rpc.as_str()).collect();
+    assert_eq!(names, ["get_flight_info", "do_get"], "{names:?}");
+    let bearer = format!("Bearer {TOKEN}");
+    for (rpc, metadata) in &calls {
+        assert_eq!(
+            metadata.get("authorization"),
+            Some(&bearer),
+            "{rpc}: authorization"
+        );
+        assert_eq!(
+            metadata.get("x-ravel-query-id").map(String::as_str),
+            Some(query_id),
+            "{rpc}"
+        );
+        match window {
+            Some((start, end)) => {
+                assert_eq!(
+                    metadata.get("x-ravel-start").map(String::as_str),
+                    Some(start),
+                    "{rpc}"
+                );
+                assert_eq!(
+                    metadata.get("x-ravel-end").map(String::as_str),
+                    Some(end),
+                    "{rpc}"
+                );
+            }
+            None => {
+                assert!(!metadata.contains_key("x-ravel-start"), "{rpc}");
+                assert!(!metadata.contains_key("x-ravel-end"), "{rpc}");
+            }
+        }
+        assert!(!metadata.contains_key("x-ravel-timeout"), "{rpc}");
+    }
+}
+
+#[test]
+fn the_bin_reports_each_failure_at_its_phase() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let window = ["--start", "0", "--end", "14400"];
+
+    // Deadline at DoGet, before any stream.
+    let (addr, calls) = serve_fake(FakeMode::Deadline);
+    let deadline_id = id(70);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "deadline",
+            endpoint: format!("http://{addr}"),
+            sql: "SELECT v FROM fake",
+            query_id: &deadline_id,
+            token: TOKEN,
+            timeout_secs: "5",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "error", "{value}");
+    assert_eq!(value["phase"], "do_get", "{value}");
+    assert_eq!(value["do_get_sent"], true, "{value}");
+    assert_eq!(value["grpc_code"], "DeadlineExceeded", "{value}");
+    assert_eq!(value["message"], "fake deadline", "{value}");
+    assert_eq!(value["endpoints"], 1, "{value}");
+    assert!(value["rows"].is_null(), "{value}");
+    assert!(value["batches"].is_null(), "{value}");
+    assert_calls(&calls, &deadline_id, Some(("0", "14400")));
+
+    // A stream that breaks after one batch of five rows.
+    let (addr, calls) = serve_fake(FakeMode::Break);
+    let break_id = id(71);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "break",
+            endpoint: format!("http://{addr}"),
+            sql: "SELECT v FROM fake",
+            query_id: &break_id,
+            token: TOKEN,
+            timeout_secs: "5",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "error", "{value}");
+    assert_eq!(value["phase"], "decode", "{value}");
+    assert_eq!(value["do_get_sent"], true, "{value}");
+    assert_eq!(value["grpc_code"], "Internal", "{value}");
+    assert_eq!(value["endpoints"], 1, "{value}");
+    assert!(value["rows"].is_null(), "{value}");
+    assert!(value["batches"].is_null(), "{value}");
+    assert_calls(&calls, &break_id, Some(("0", "14400")));
+
+    // A stream that hangs after one batch, cut by the one-second client
+    // timeout.
+    let (addr, calls) = serve_fake(FakeMode::Hang);
+    let hang_id = id(72);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "hang",
+            endpoint: format!("http://{addr}"),
+            sql: "SELECT v FROM fake",
+            query_id: &hang_id,
+            token: TOKEN,
+            timeout_secs: "1",
+            window: &window,
+        },
+    );
+    assert_eq!(value["outcome"], "timeout", "{value}");
+    assert_eq!(value["phase"], "decode", "{value}");
+    assert_eq!(value["do_get_sent"], true, "{value}");
+    assert!(value["grpc_code"].is_null(), "{value}");
+    assert!(value["message"].is_null(), "{value}");
+    assert_eq!(value["endpoints"], 1, "{value}");
+    assert!(value["rows"].is_null(), "{value}");
+    assert!(value["batches"].is_null(), "{value}");
+    // A lower bound only: the bin reads its clock before it arms the tokio
+    // timer and that timer never fires before its duration, so the bound
+    // holds on any machine however loaded.
+    assert!(
+        value["client_elapsed_ms"]
+            .as_f64()
+            .is_some_and(|ms| ms >= 1000.0),
+        "{value}"
+    );
+    assert_calls(&calls, &hang_id, Some(("0", "14400")));
+
+    // No window: neither window key on either call.
+    let (addr, calls) = serve_fake(FakeMode::Deadline);
+    let bare_id = id(73);
+    let value = run_to_out(
+        dir.path(),
+        &BinRun {
+            name: "no-window",
+            endpoint: format!("http://{addr}"),
+            sql: "SELECT v FROM fake",
+            query_id: &bare_id,
+            token: TOKEN,
+            timeout_secs: "5",
+            window: &[],
+        },
+    );
+    assert_eq!(value["grpc_code"], "DeadlineExceeded", "{value}");
+    assert_calls(&calls, &bare_id, None);
 }
