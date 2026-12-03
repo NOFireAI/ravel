@@ -23,7 +23,8 @@ use ravel_commit::publish::{self, RetryPolicy};
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
+use ravel_proto::catalog::v1::{SnapshotHead, SnapshotPartRef};
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantId};
 use uuid::Uuid;
@@ -44,14 +45,20 @@ fn now_ns() -> i64 {
 /// poorly, so the object is large enough that its `label_value` leaf stays
 /// under the default 1% byte cap.
 fn random_samples(seed: u64, end_ns: i64) -> Vec<Sample> {
+    random_samples_n(seed, end_ns, 4_000)
+}
+
+/// `count` samples ending at `end_ns`, one per millisecond, with xorshift
+/// values.
+fn random_samples_n(seed: u64, end_ns: i64, count: i64) -> Vec<Sample> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..4_000i64)
+    (0..count)
         .map(|i| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             Sample {
-                ts_ns: end_ns - (4_000 - i) * 1_000_000,
+                ts_ns: end_ns - (count - i) * 1_000_000,
                 value: f64::from_bits(x >> 12 | 0x3ff0_0000_0000_0000),
             }
         })
@@ -61,9 +68,6 @@ fn random_samples(seed: u64, end_ns: i64) -> Vec<Sample> {
 /// Publishes one real RSEG object, writer `writer_seq`, with one `up` series
 /// labelled `region=<region>`.
 async fn publish_metrics(store: &MemoryStore, writer_seq: u64, region: &str, created_unix_ns: i64) {
-    let tenant_hash = TenantId::new(TENANT).hash();
-    let ingest_hour_bucket = u32::try_from(created_unix_ns / 3_600_000_000_000).expect("fits u32");
-    let writer_id = Uuid::from_u128(u128::from(writer_seq));
     let series = vec![SeriesInput {
         series_id: SeriesId([writer_seq as u8; 16]),
         labels: LabelSet::new(vec![
@@ -79,6 +83,19 @@ async fn publish_metrics(store: &MemoryStore, writer_seq: u64, region: &str, cre
         .expect("valid labels"),
         samples: random_samples(writer_seq, created_unix_ns),
     }];
+    publish_series(store, writer_seq, series, created_unix_ns).await;
+}
+
+/// Publishes one real RSEG object, writer `writer_seq`, holding `series`.
+async fn publish_series(
+    store: &MemoryStore,
+    writer_seq: u64,
+    series: Vec<SeriesInput>,
+    created_unix_ns: i64,
+) {
+    let tenant_hash = TenantId::new(TENANT).hash();
+    let ingest_hour_bucket = u32::try_from(created_unix_ns / 3_600_000_000_000).expect("fits u32");
+    let writer_id = Uuid::from_u128(u128::from(writer_seq));
     let identity = SegmentIdentity {
         tenant_hash: tenant_hash.0,
         shard: 0,
@@ -291,7 +308,11 @@ async fn the_metrics_label_index_opt_out_reaches_the_rebuild() {
 /// Four objects in one sealed hour, enough data bytes that the three series
 /// fields of their part stay under the default 1% cap.
 async fn publish_series_fixture(store: &MemoryStore) {
-    let created = now_ns() - SEALED_AGE_NS;
+    publish_series_fixture_at(store, now_ns() - SEALED_AGE_NS).await;
+}
+
+/// [`publish_series_fixture`] with every object created at `created`.
+async fn publish_series_fixture_at(store: &MemoryStore, created: i64) {
     for (writer_seq, region) in [(1, "east"), (2, "west"), (3, "east"), (4, "north")] {
         publish_metrics(store, writer_seq, region, created).await;
     }
@@ -592,4 +613,382 @@ async fn a_failed_sys_compat_check_refuses_the_series_index_fold_and_rebuild() {
     }
     assert_eq!(faulty.fault_count(Op::Head, FaultKind::Permanent), 2);
     assert_eq!(store_objects(inner.as_ref()).await, before);
+}
+
+const SERIES_FIELDS: [&str; 3] = ["series_label", "series_class", "class_objects"];
+
+const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+
+/// 08:00 UTC of the day before today: every fixture and fold of the cap
+/// tests runs at one fixed clock, so the fixture's hours, and the hour one
+/// sealed-age later, fall in one UTC day whatever time the test runs.
+fn fixed_now() -> i64 {
+    let day = 24 * NS_PER_HOUR;
+    now_ns().div_euclid(day) * day - day + 8 * NS_PER_HOUR
+}
+
+/// The catalog's default series-index cap, 10,000 ppm.
+fn default_series_cap() -> u32 {
+    ravel_catalog::CatalogConfig::default().metrics_series_index_max_ratio_ppm
+}
+
+/// Series per object in the wide fixture: every combination of 3 regions, 6
+/// zones and 10 racks, so 180 series share 19 label values besides `up`.
+const WIDE_REGIONS: [&str; 3] = ["east", "west", "north"];
+const WIDE_ZONES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+const WIDE_RACKS: u32 = 10;
+/// Samples per series in the wide fixture.
+const WIDE_SAMPLES: i64 = 20;
+
+/// The wide fixture's series for writer `writer_seq`: many series over few
+/// label values with few samples each, so the part's three series fields
+/// pass 1% of its objects' bytes while its `label_value` leaf, keyed by the
+/// few distinct strings, stays under its own 1% cap. A label set has the
+/// same series id in every object, and the ordinal sits in the id's first 8
+/// bytes, the series key the index uses.
+fn wide_series(writer_seq: u64, end_ns: i64) -> Vec<SeriesInput> {
+    let mut series = Vec::new();
+    let mut ordinal: u128 = 0;
+    for region in WIDE_REGIONS {
+        for zone in WIDE_ZONES {
+            for rack in 0..WIDE_RACKS {
+                ordinal += 1;
+                let label = |name: &str, value: String| Label {
+                    name: name.to_string(),
+                    value,
+                };
+                series.push(SeriesInput {
+                    series_id: SeriesId((ordinal << 64 | ordinal).to_be_bytes()),
+                    labels: LabelSet::new(vec![
+                        label(METRIC_NAME_LABEL, "up".to_string()),
+                        label("region", region.to_string()),
+                        label("zone", zone.to_string()),
+                        label("rack", rack.to_string()),
+                    ])
+                    .expect("valid labels"),
+                    samples: random_samples_n(
+                        writer_seq * 1_000 + ordinal as u64,
+                        end_ns,
+                        WIDE_SAMPLES,
+                    ),
+                });
+            }
+        }
+    }
+    series
+}
+
+/// A store holding four wide-fixture objects, all created at `created`.
+async fn wide_store(created: i64) -> Arc<MemoryStore> {
+    let store = Arc::new(MemoryStore::new());
+    for writer_seq in 1..=4 {
+        publish_series(
+            &store,
+            writer_seq,
+            wide_series(writer_seq, created),
+            created,
+        )
+        .await;
+    }
+    store
+}
+
+/// D: the summed sizes of every data object in the store.
+async fn data_bytes(store: &MemoryStore) -> u64 {
+    list_all(store, "")
+        .await
+        .expect("list the whole store")
+        .into_iter()
+        .filter(|meta| meta.key.ends_with(".rseg"))
+        .map(|meta| meta.size)
+        .sum()
+}
+
+/// A part's series-index byte cap at `ppm`: D times ppm / 1,000,000, rounded
+/// down.
+fn cap_at(data_bytes: u64, ppm: u32) -> u64 {
+    u64::try_from(u128::from(data_bytes) * u128::from(ppm) / 1_000_000).expect("fits u64")
+}
+
+/// P: the smallest ppm whose cap is at least `leaf_bytes`.
+fn smallest_ppm(data_bytes: u64, leaf_bytes: u64) -> u32 {
+    let p = (u128::from(leaf_bytes) * 1_000_000).div_ceil(u128::from(data_bytes));
+    u32::try_from(p).expect("fits u32")
+}
+
+async fn read_metrics_head(store: &MemoryStore) -> SnapshotHead {
+    let key = format!(
+        "t/{}/catalog/{}/HEAD",
+        TenantId::new(TENANT).hash().to_hex(),
+        Signal::Metrics.key_prefix()
+    );
+    let got = store.get(&key, GetRange::Full).await.expect("HEAD");
+    ravel_catalog::decode_head(&got.data).expect("HEAD decodes")
+}
+
+/// The one part of HEAD, which every fixture here folds into.
+async fn only_part(store: &MemoryStore) -> SnapshotPartRef {
+    let head = read_metrics_head(store).await;
+    assert_eq!(head.parts.len(), 1, "{head:?}");
+    head.parts[0].clone()
+}
+
+fn fields_of(part: &SnapshotPartRef) -> Vec<&str> {
+    part.key_index
+        .iter()
+        .map(|leaf| leaf.field.as_str())
+        .collect()
+}
+
+/// The part's series refs: their count and summed sizes.
+fn series_refs(part: &SnapshotPartRef) -> (usize, u64) {
+    let refs: Vec<_> = part
+        .key_index
+        .iter()
+        .filter(|leaf| SERIES_FIELDS.contains(&leaf.field.as_str()))
+        .collect();
+    (refs.len(), refs.iter().map(|leaf| leaf.size).sum())
+}
+
+/// `catalog fold --signal metrics --metrics-series-index-max-ratio-ppm <cap>`
+/// at `now`, with `--metrics-series-index` when `series`.
+async fn capped_fold(
+    store: Arc<MemoryStore>,
+    series: bool,
+    cap: u32,
+    now: i64,
+) -> ravel_catalog::FoldReport {
+    let (report, _printed) = catalog::fold_with_series_index_cap(
+        store as Arc<dyn ObjectStoreBackend>,
+        MEMORY,
+        TENANT,
+        1,
+        SignalArg::Metrics,
+        None,
+        false,
+        true,
+        ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
+        true,
+        series,
+        cap,
+        None,
+        None,
+        None,
+        now,
+        false,
+    )
+    .await
+    .expect("fold");
+    assert_eq!(report.metrics_label_index_parts_over_cap, 0, "{report:?}");
+    report
+}
+
+/// `catalog fold --rebuild-key-index --metrics-series-index
+/// --metrics-series-index-max-ratio-ppm <cap>`.
+async fn capped_rebuild(store: Arc<MemoryStore>, cap: u32) -> ravel_catalog::KeyIndexRebuildReport {
+    let (report, _printed) = catalog::rebuild_key_index_with_series_index_cap(
+        store as Arc<dyn ObjectStoreBackend>,
+        MEMORY,
+        TENANT,
+        1,
+        SignalArg::Metrics,
+        None,
+        250_000,
+        ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
+        None,
+        true,
+        true,
+        cap,
+        false,
+    )
+    .await
+    .expect("rebuild");
+    assert_eq!(report.parts_over_cap, 0, "{report:?}");
+    report
+}
+
+/// The one over-cap part a report lists: its leaf bytes L and its cap.
+fn only_over_cap(parts: &[ravel_catalog::SeriesIndexOverCapPart]) -> (u64, u64) {
+    let [part] = parts else {
+        panic!("expected one over-cap part, got {parts:?}");
+    };
+    (part.leaf_bytes.expect("the byte-cap branch"), part.cap)
+}
+
+/// Issue #4146: `--metrics-series-index-max-ratio-ppm` reaches the fold and
+/// the rebuild. On a fixture whose three series fields pass 1% of its
+/// objects' bytes D, the default cap leaves the part with the `label_value`
+/// leaf alone and reports leaf bytes L over a cap of D * 10,000 / 1,000,000;
+/// the smallest ppm P whose cap reaches L publishes the three series refs,
+/// summing to exactly L, and P - 1 refuses them again. The rebuild leg
+/// attaches nothing at the default and the three refs at P.
+#[tokio::test]
+async fn a_raised_series_cap_publishes_what_the_default_refuses() {
+    let now = fixed_now();
+    let created = now - SEALED_AGE_NS;
+    let default_cap = default_series_cap();
+    assert_eq!(default_cap, 10_000);
+
+    let at_default = wide_store(created).await;
+    let d = data_bytes(&at_default).await;
+    let report = capped_fold(at_default.clone(), true, default_cap, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 1, "{report:?}");
+    let (l, cap) = only_over_cap(&report.metrics_series_index_over_cap_parts);
+    assert_eq!(cap, cap_at(d, default_cap));
+    assert!(l > cap, "L {l} must pass the default cap {cap}");
+    assert_eq!(fields_of(&only_part(&at_default).await), ["label_value"]);
+
+    let p = smallest_ppm(d, l);
+    assert!(cap_at(d, p) >= l && cap_at(d, p - 1) < l, "P {p}");
+    assert!(p > default_cap && p <= 1_000_000, "P {p}");
+    eprintln!(
+        "D {d} L {l} default cap {cap} P {p} cap at P {}",
+        cap_at(d, p)
+    );
+
+    let at_p = wide_store(created).await;
+    let report = capped_fold(at_p.clone(), true, p, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    assert!(report.metrics_series_index_over_cap_parts.is_empty());
+    let part = only_part(&at_p).await;
+    assert!(fields_of(&part).contains(&"label_value"), "{part:?}");
+    assert_eq!(series_refs(&part), (3, l), "{part:?}");
+
+    let below_p = wide_store(created).await;
+    let report = capped_fold(below_p.clone(), true, p - 1, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 1, "{report:?}");
+    assert_eq!(
+        only_over_cap(&report.metrics_series_index_over_cap_parts),
+        (l, cap_at(d, p - 1))
+    );
+    assert_eq!(fields_of(&only_part(&below_p).await), ["label_value"]);
+
+    let rebuilt = wide_store(created).await;
+    let report = capped_fold(rebuilt.clone(), false, default_cap, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(fields_of(&only_part(&rebuilt).await), ["label_value"]);
+    let report = capped_rebuild(rebuilt.clone(), default_cap).await;
+    assert_eq!(report.series_index_parts_over_cap, 1, "{report:?}");
+    assert_eq!(only_over_cap(&report.series_index_over_cap_parts), (l, cap));
+    assert_eq!(report.leaves_written, 0, "{report:?}");
+    assert_eq!(fields_of(&only_part(&rebuilt).await), ["label_value"]);
+    let report = capped_rebuild(rebuilt.clone(), p).await;
+    assert_eq!(report.series_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(report.leaves_written, 3, "{report:?}");
+    assert_eq!(series_refs(&only_part(&rebuilt).await), (3, l));
+}
+
+/// Issue #4146: a fold or rebuild at the default cap after a fold at a
+/// raised one. (a) A fold with no new commit leaves the part and its series
+/// refs as they were. (b) A rebuild attaches nothing. (c) Once one more
+/// object in a later sealed hour makes the fold re-encode the part, the part
+/// is written with no series refs and counted over the cap.
+#[tokio::test]
+async fn a_fold_at_the_default_cap_after_a_raised_one() {
+    let now = fixed_now();
+    let created = now - SEALED_AGE_NS;
+    let default_cap = default_series_cap();
+
+    let twin = wide_store(created).await;
+    let d = data_bytes(&twin).await;
+    let report = capped_fold(twin, true, default_cap, now).await;
+    let (l, _) = only_over_cap(&report.metrics_series_index_over_cap_parts);
+    let p = smallest_ppm(d, l);
+
+    let store = wide_store(created).await;
+    let report = capped_fold(store.clone(), true, p, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    let raised = read_metrics_head(&store).await;
+    let raised_part = only_part(&store).await;
+    assert_eq!(series_refs(&raised_part), (3, l));
+
+    // (a)
+    let report = capped_fold(store.clone(), true, default_cap, now).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(report.key_index_leaves_written, 0, "{report:?}");
+    assert_eq!(read_metrics_head(&store).await.parts, raised.parts);
+
+    // (b)
+    let report = capped_rebuild(store.clone(), default_cap).await;
+    assert_eq!(report.series_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(report.leaves_written, 0, "{report:?}");
+    assert_eq!(read_metrics_head(&store).await.parts, raised.parts);
+
+    // (c)
+    publish_series(&store, 5, wide_series(5, now), now).await;
+    let report = capped_fold(store.clone(), true, default_cap, now + SEALED_AGE_NS).await;
+    assert_eq!(report.metrics_series_index_parts_over_cap, 1, "{report:?}");
+    let part = only_part(&store).await;
+    assert_ne!(part.blake3, raised_part.blake3, "the part was re-encoded");
+    assert_eq!(part.entry_count, raised_part.entry_count + 1);
+    assert_eq!(fields_of(&part), ["label_value"]);
+    assert_eq!(series_refs(&part), (0, 0));
+}
+
+/// The leaf refs of HEAD's one part as (field, size, key8_lo, key8_hi).
+async fn leaf_ref_shapes(store: &MemoryStore) -> Vec<(String, u64, u64, u64)> {
+    only_part(store)
+        .await
+        .key_index
+        .into_iter()
+        .map(|leaf| (leaf.field, leaf.size, leaf.key8_lo, leaf.key8_hi))
+        .collect()
+}
+
+/// Issue #4146: a fold through `fold_with_series_index_cap` at 10,000 ppm
+/// equals one through `fold_with_refold_hours`, which passes the catalog
+/// default: the same report (but for the HEAD digest, which binds the
+/// folder id) and the same leaf refs, on a fixture under the cap and on one
+/// over it.
+#[tokio::test]
+async fn the_series_cap_at_its_default_folds_as_the_default_path() {
+    let now = fixed_now();
+    let created = now - SEALED_AGE_NS;
+    for wide in [false, true] {
+        let fixture = || async {
+            if wide {
+                wide_store(created).await
+            } else {
+                let store = Arc::new(MemoryStore::new());
+                publish_series_fixture_at(&store, created).await;
+                store
+            }
+        };
+        let explicit = fixture().await;
+        let mut explicit_report = capped_fold(explicit.clone(), true, 10_000, now).await;
+        let defaulted = fixture().await;
+        let (mut default_report, _printed) = catalog::fold_with_refold_hours(
+            defaulted.clone() as Arc<dyn ObjectStoreBackend>,
+            MEMORY,
+            TENANT,
+            1,
+            SignalArg::Metrics,
+            None,
+            false,
+            true,
+            ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
+            true,
+            true,
+            None,
+            None,
+            None,
+            now,
+            false,
+        )
+        .await
+        .expect("fold at the default");
+        assert_eq!(
+            default_report.metrics_series_index_parts_over_cap,
+            u64::from(wide),
+            "{default_report:?}"
+        );
+        explicit_report.head_digest.clear();
+        default_report.head_digest.clear();
+        assert_eq!(explicit_report, default_report, "wide {wide}");
+        assert_eq!(
+            leaf_ref_shapes(&explicit).await,
+            leaf_ref_shapes(&defaulted).await,
+            "wide {wide}"
+        );
+    }
 }

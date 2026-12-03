@@ -381,6 +381,51 @@ pub async fn fold_with_refold_hours(
     now_ns: i64,
     json: bool,
 ) -> anyhow::Result<(FoldReport, String)> {
+    fold_with_series_index_cap(
+        store,
+        selection,
+        tenant,
+        shard_count,
+        signal,
+        max_flush_lifetime_ns,
+        writers_stopped,
+        build_key_index_leaves,
+        key_index_build_max_pairs,
+        metrics_label_index,
+        metrics_series_index,
+        CatalogConfig::default().metrics_series_index_max_ratio_ppm,
+        snapshot_part_max_entries,
+        default_retention_ns,
+        refold_hours,
+        now_ns,
+        json,
+    )
+    .await
+}
+
+/// [`fold_with_refold_hours`], plus `--metrics-series-index-max-ratio-ppm`:
+/// sets [`CatalogConfig::metrics_series_index_max_ratio_ppm`], the byte cap
+/// on one part's three series-index fields, for this fold.
+#[allow(clippy::too_many_arguments)]
+pub async fn fold_with_series_index_cap(
+    store: Arc<dyn ObjectStoreBackend>,
+    selection: StoreSelection,
+    tenant: &str,
+    shard_count: u32,
+    signal: SignalArg,
+    max_flush_lifetime_ns: Option<i64>,
+    writers_stopped: bool,
+    build_key_index_leaves: bool,
+    key_index_build_max_pairs: u64,
+    metrics_label_index: bool,
+    metrics_series_index: bool,
+    metrics_series_index_max_ratio_ppm: u32,
+    snapshot_part_max_entries: Option<usize>,
+    default_retention_ns: Option<i64>,
+    refold_hours: Option<RefoldHours>,
+    now_ns: i64,
+    json: bool,
+) -> anyhow::Result<(FoldReport, String)> {
     let refold_request = match refold_hours {
         Some(hours) => hours.request(now_ns)?,
         None => RefoldRequest::new(),
@@ -411,6 +456,7 @@ pub async fn fold_with_refold_hours(
         key_index_build_max_pairs,
         metrics_label_index,
         metrics_series_index,
+        metrics_series_index_max_ratio_ppm,
         snapshot_part_max_entries,
         default_retention_ns,
         &refold_request,
@@ -513,6 +559,7 @@ pub async fn fold_inner(
         ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
         false,
         false,
+        CatalogConfig::default().metrics_series_index_max_ratio_ppm,
         None,
         None,
         &RefoldRequest::new(),
@@ -536,6 +583,7 @@ async fn fold_core(
     key_index_build_max_pairs: u64,
     metrics_label_index: bool,
     metrics_series_index: bool,
+    metrics_series_index_max_ratio_ppm: u32,
     snapshot_part_max_entries: Option<usize>,
     default_retention_ns: Option<i64>,
     refold_request: &RefoldRequest,
@@ -550,6 +598,7 @@ async fn fold_core(
         key_index_build_max_pairs,
         metrics_label_index,
         metrics_series_index,
+        metrics_series_index_max_ratio_ppm,
         ..CatalogConfig::default()
     };
     if let Some(ns) = max_flush_lifetime_ns {
@@ -1264,6 +1313,44 @@ pub async fn rebuild_key_index_with_series_index(
     metrics_series_index: bool,
     json: bool,
 ) -> anyhow::Result<(KeyIndexRebuildReport, String)> {
+    rebuild_key_index_with_series_index_cap(
+        store,
+        selection,
+        tenant,
+        shard_count,
+        signal,
+        field,
+        batch_entries,
+        key_index_build_max_pairs,
+        key_index_repair_hold_bytes,
+        metrics_label_index,
+        metrics_series_index,
+        CatalogConfig::default().metrics_series_index_max_ratio_ppm,
+        json,
+    )
+    .await
+}
+
+/// [`rebuild_key_index_with_series_index`], plus
+/// `--metrics-series-index-max-ratio-ppm`, which sets
+/// [`CatalogConfig::metrics_series_index_max_ratio_ppm`], the byte cap on one
+/// part's three series-index fields.
+#[allow(clippy::too_many_arguments)]
+pub async fn rebuild_key_index_with_series_index_cap(
+    store: Arc<dyn ObjectStoreBackend>,
+    selection: StoreSelection,
+    tenant: &str,
+    shard_count: u32,
+    signal: SignalArg,
+    field: Option<String>,
+    batch_entries: u64,
+    key_index_build_max_pairs: u64,
+    key_index_repair_hold_bytes: Option<u64>,
+    metrics_label_index: bool,
+    metrics_series_index: bool,
+    metrics_series_index_max_ratio_ppm: u32,
+    json: bool,
+) -> anyhow::Result<(KeyIndexRebuildReport, String)> {
     let (result, out) = rebuild_key_index_outcome_with_series_index(
         store,
         selection,
@@ -1276,6 +1363,7 @@ pub async fn rebuild_key_index_with_series_index(
         key_index_repair_hold_bytes,
         metrics_label_index,
         metrics_series_index,
+        metrics_series_index_max_ratio_ppm,
         json,
     )
     .await?;
@@ -1349,6 +1437,7 @@ pub async fn rebuild_key_index_outcome_at_budget(
         key_index_repair_hold_bytes,
         metrics_label_index,
         CatalogConfig::default().metrics_series_index,
+        CatalogConfig::default().metrics_series_index_max_ratio_ppm,
         json,
     )
     .await
@@ -1357,7 +1446,9 @@ pub async fn rebuild_key_index_outcome_at_budget(
 /// [`rebuild_key_index_outcome_at_budget`], plus `--metrics-series-index`,
 /// which sets [`CatalogConfig::metrics_series_index`]: with it and
 /// `metrics_label_index` a metrics rebuild also attaches the three
-/// series-index fields (ADR-4146 decision 2) to every part that lacks them.
+/// series-index fields (ADR-4146 decision 2) to every part that lacks them,
+/// under the byte cap `metrics_series_index_max_ratio_ppm`
+/// ([`CatalogConfig::metrics_series_index_max_ratio_ppm`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn rebuild_key_index_outcome_with_series_index(
     store: Arc<dyn ObjectStoreBackend>,
@@ -1371,6 +1462,7 @@ pub async fn rebuild_key_index_outcome_with_series_index(
     key_index_repair_hold_bytes: Option<u64>,
     metrics_label_index: bool,
     metrics_series_index: bool,
+    metrics_series_index_max_ratio_ppm: u32,
     json: bool,
 ) -> anyhow::Result<(Result<KeyIndexRebuildReport, KeyIndexRebuildError>, String)> {
     refuse_series_index_on_compat_store(store.as_ref(), metrics_series_index).await?;
@@ -1391,6 +1483,7 @@ pub async fn rebuild_key_index_outcome_with_series_index(
             key_index_repair_hold_bytes,
             metrics_label_index,
             metrics_series_index,
+            metrics_series_index_max_ratio_ppm,
             ..CatalogConfig::default()
         },
     )
