@@ -32,8 +32,10 @@ const HISTOGRAM_CLASSIC_CORPUS: &str = include_str!("../corpus/histogram_classic
 /// The exact PromQL queries whose difference from the pinned Prometheus
 /// binary is a 1-ULP summation-order residue in the last digit (e.g.
 /// `-4.235967390124592` vs `-4.235967390124591`), not a semantic bug.
-/// `avg_over_time`'s incremental Kahan mean and `rate()`'s Kahan sum
-/// reduce their windows in an order Prometheus does not reproduce bit-for-bit;
+/// `avg_over_time`'s incremental mean, and the quantile arithmetic over
+/// `rate()` of the buckets, do not reproduce Prometheus bit-for-bit (`rate()`
+/// itself has no sum and matches Prometheus' operation order since #3788; the
+/// 6 ULP below was measured before that change);
 /// making the output bit-exact would mean changing Ravel's reduction strategy,
 /// a decision deferred to a tolerance ADR that is not yet written.
 /// Until then these two queries (and only these two) compare within a small

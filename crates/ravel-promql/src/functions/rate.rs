@@ -3,10 +3,16 @@
 //! `predict_linear`. Every formula ports Prometheus' own
 //! `promql/functions.go` (`extrapolatedRate`, `instantValue`,
 //! `linearRegression`, `funcResets`, `funcChanges`). `extrapolated_rate`
-//! follows v3.13.1's `extrapolatedRate` statement for statement except in its
-//! last step: it scales the delta by the extrapolation factor and then divides
-//! by the range, where v3.13.1 divides the factor by the range first, which
-//! can change the last bits of `rate` (#3788).
+//! follows the float branch of v3.13.1's `extrapolatedRate` statement for
+//! statement, for the selectors Ravel has, and `tests/rate_oracle_3788.rs`
+//! compares it with a port of that branch bit for bit over whole-second
+//! ranges. Two differences are known (#3788): a range that is not a whole
+//! number of seconds is converted to seconds with one rounding here and two
+//! in v3.13.1, which moves `rate` by 1 ULP at some range lengths between
+//! 1.118 s and 31.952 s, until a follow-up change; and v3.13.1 also clamps a
+//! native-histogram counter at its zero point, which
+//! `histogram_extrapolated_rate` does not. The other formulas have not been
+//! checked against v3.13.1 at that level.
 //!
 //! Timestamps are nanoseconds. Every interval this family divides by goes
 //! through [`ns_diff_to_seconds`], which picks its conversion path by
@@ -306,11 +312,11 @@ fn extrapolated_rate(
     if duration_to_end >= extrapolation_threshold {
         duration_to_end = average_duration_between_samples / 2.0;
     }
-    let extrapolate_to_interval = sampled_interval + duration_to_start + duration_to_end;
-    result_value *= extrapolate_to_interval / sampled_interval;
+    let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        result_value /= ns_to_seconds(w.range_ns);
+        factor /= ns_to_seconds(w.range_ns);
     }
+    result_value *= factor;
     Some(result_value)
 }
 
@@ -740,8 +746,9 @@ mod tests {
     fn rate_extrapolates_to_the_window_boundary() {
         // Four samples, evenly spaced 60s apart, starting exactly at the
         // window's left edge and ending exactly at its right edge: no
-        // extrapolation headroom is needed, so `rate` is exactly
-        // `(last - first) / range_seconds`.
+        // extrapolation headroom is needed, so the factor is 1.0 and `rate`
+        // is `(last - first) * (1 / range_seconds)`, as v3.13.1 rounds it:
+        // 30 * (1 / 180) is 0x3fc5555555555556, one ULP above 30 / 180.
         let samples = [
             sample(0, 10.0),
             sample(60_000, 20.0),
@@ -750,7 +757,7 @@ mod tests {
         ];
         let w = window(0, 180_000, 180_000);
         let got = rate(&samples, w).expect("2+ samples");
-        assert_eq!(got, 30.0 / 180.0);
+        assert_eq!(got.to_bits(), 0x3fc5555555555556, "rate {got}");
     }
 
     #[test]
@@ -883,6 +890,35 @@ mod tests {
             got.to_bits(),
             0x4042c00000000000,
             "(c) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+    }
+
+    #[test]
+    fn rate_scales_the_factor_by_the_range_before_the_delta() {
+        // Prometheus v3.13.1 divides the extrapolation factor by the range and
+        // then multiplies the delta by it (#3788). Expected bits are computed
+        // from that order, not from Ravel. Delta 9, sampled 15 s, threshold
+        // 16.5 s; the start gap of 280 s becomes 7.5 s, the end gap of 5 s is
+        // kept, and the zero point 15 * 1000 / 9 s does not clamp. The factor
+        // (15 + 7.5 + 5) / 15, divided by 300, times 9 is 0.05499999999999999;
+        // 9 * (27.5 / 15), then divided by 300, would be 0.055, one ULP above.
+        let samples = [sample(280_000, 1000.0), sample(295_000, 1009.0)];
+        let w = window(0, 300_000, 300_000);
+        let got = rate(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x3fac28f5c28f5c28,
+            "rate {got}: {:#018x}",
+            got.to_bits()
+        );
+        // increase has no range division, so both orders give 9 * (27.5 / 15)
+        // = 16.5.
+        let got = increase(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4030800000000000,
+            "increase {got}: {:#018x}",
             got.to_bits()
         );
     }
@@ -1471,7 +1507,7 @@ mod tests {
         ];
         let w = window(0, 180_000, 180_000);
         let got = rate(&samples, w).expect("2+ samples");
-        assert_eq!(got.to_bits(), (30.0_f64 / 180.0).to_bits());
+        assert_eq!(got.to_bits(), 0x3fc5555555555556);
 
         let samples = [sample(0, 0.0), sample(60_000, 10.0), sample(120_000, 2.0)];
         let w = window(0, 120_000, 120_000);
