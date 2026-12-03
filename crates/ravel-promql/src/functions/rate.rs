@@ -8,9 +8,10 @@
 //! compares it with a port of that branch bit for bit over whole-second
 //! ranges. Two differences are known (#3788): a range that is not a whole
 //! number of seconds is converted to seconds with one rounding here and two
-//! in v3.13.1, which moves `rate` by 1 ULP at some range lengths between
-//! 1.118 s and 31.952 s, until a follow-up change; and v3.13.1 also clamps a
-//! native-histogram counter at its zero point, which
+//! in v3.13.1, which moves the range in seconds by 1 ULP, and so `rate` in
+//! its last bits, at some range lengths between 1.118 s and 31.952 s, until
+//! a follow-up change; and v3.13.1 also clamps a
+//! native-histogram counter at its zero point (#4852), which
 //! `histogram_extrapolated_rate` does not. The other formulas have not been
 //! checked against v3.13.1 at that level.
 //!
@@ -123,10 +124,10 @@ fn delta_hist(samples: &[TimedHistogram], w: RangeWindow) -> Option<FloatHistogr
 
 /// The native-histogram counterpart of [`extrapolated_rate`] (Prometheus'
 /// `extrapolatedRate` histogram branch): reduce the window to one histogram
-/// via [`histogram::histogram_rate`], then multiply by the identical boundary-
+/// via [`histogram::histogram_rate`], then multiply by the boundary-
 /// extrapolation factor (`isRate` also dividing by the range in seconds). The
-/// counter zero-floor clamp is float-only in Prometheus and is not applied
-/// here.
+/// counter zero-floor clamp is not applied here, although v3.13.1 applies it
+/// to native histograms too (by `Count`); #4852 tracks that difference.
 fn histogram_extrapolated_rate(
     samples: &[TimedHistogram],
     w: RangeWindow,
