@@ -119,7 +119,7 @@ use tonic::metadata::MetadataMap;
 use crate::min_commit_token::MinCommitToken;
 
 pub use metadata::{CATALOG_NAME, SCHEMA_NAME, TABLE_TYPE};
-pub use request::{END_KEY, START_KEY, TIMEOUT_KEY, min_commit_tokens_from_metadata};
+pub use request::{END_KEY, QUERY_ID_KEY, START_KEY, TIMEOUT_KEY, min_commit_tokens_from_metadata};
 pub use service::{DISTRIB_SLICE_CONNECT_TIMEOUT, RavelFlightSqlService};
 pub use slice::{FlightListenerRole, SliceReject, SliceRejectCounters};
 

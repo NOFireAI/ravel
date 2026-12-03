@@ -1,13 +1,13 @@
 //! SQL-lane distributed read fan-out acceptance tests (ADR-0071).
 //!
-//! These prove the deliverables end to end. Nothing in the shipping binary
-//! reaches the distributed scan or the slice-fragment `do_get` path until the
-//! coordinator wiring lands; the callers here are the acceptance
-//! tests themselves. Two of them stand in for that future coordinator: the
-//! `InProcessWorker` calls the worker fragment directly, and the `WireWorker`
-//! redeems slice tickets through the real `RavelFlightSqlService::do_get`, so
-//! the coordinator and worker halves are proven to compose over the actual
-//! Flight wire, not just in the abstract.
+//! These prove the deliverables end to end. The shipping server installs the
+//! fan-out under `--distributed-query` (`services/ravel-server/src/sql_distrib.rs`
+//! and the Flight service's `with_distributed_scan`), and these tests drive the
+//! same minting and fan-out path in process: the `InProcessWorker` calls the
+//! worker fragment directly, and the `WireWorker` redeems slice tickets through
+//! the real `RavelFlightSqlService::do_get`, so the coordinator and worker
+//! halves are proven to compose over the actual Flight wire, not just in the
+//! abstract.
 //!
 //! - `single_client_endpoint_even_when_distributed`: an external Flight SQL
 //!   client ALWAYS receives exactly ONE endpoint from `GetFlightInfo`, even
@@ -38,8 +38,8 @@
 //!   scanned-too-many-bytes error through `collect`.
 //! - `distributed_plan_shape_is_dedup_over_merge_over_scan`: the coordinator
 //!   plan is `RsegDedupExec -> SortPreservingMergeExec -> DistributedScanExec`,
-//!   single-partitioned at the top with no repartition, so aggregation stays
-//!   single-partition and the `session.rs` determinism ban is untouched.
+//!   single-partitioned at the top with no repartition inside it; any
+//!   exchange above the dedup is the session's, as on the local path.
 //! - `limit_hint_returns_exactly_limit_rows_over_multiple_slices`: a limited
 //!   distributed scan returns exactly the limit's rows, equal to the first
 //!   `limit` rows of the local scan.
