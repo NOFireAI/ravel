@@ -2,10 +2,10 @@
 //! server `ravel_server::start` builds and served by
 //! `GET /api/v1/query_diagnostics/{query_id}` on the same listener.
 //!
-//! The first test holds the query's first segment GET open, so the request
+//! The first leg holds the query's first segment GET open, so the request
 //! can end only on its own 5 s deadline, and reads the record of that
 //! timed-out query back by the id the client sent, before the held GET is
-//! released. The second starts a server whose `QueryBudgets` set a one-slot
+//! released. The second leg starts a server whose `QueryBudgets` set a one-slot
 //! ring and a zero slow threshold, and shows both values reached the sink
 //! `start` installed: the first of two records is evicted, and each ok query
 //! logs one line.
