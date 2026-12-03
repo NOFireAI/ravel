@@ -35,6 +35,20 @@ use ravel_catalog::{
     split_key_index_entries,
 };
 
+use ravel_bench::metrics_series_classes::{
+    DiffModel, FormReads, LeafReadStatement, PassReads, class_postings_reads, diff_chunk_runs,
+    diff_model_reads, leaf_pass, leaf_read_statements, min_max_reads, run_objects,
+    run_objects_reads, series_postings_reads, shared_passes, today_reads,
+};
+use ravel_catalog::{
+    KEY_INDEX_SET_PROBE_MAX_RUNS, KeyIndexEntryKind, KeyIndexLeafInput, KeyIndexLeafPrefix,
+    KeyIndexLeafRequest, KeyIndexPostingEntry, KeyIndexPostingLeafInput, KeyIndexSetAnswer,
+    KeyIndexSetPolicy, encode_key_index_leaf_with_bucket_bits,
+    encode_key_index_posting_leaf_with_bucket_bits, plan_key_index_leaf_set,
+    probe_key_index_leaf_set_ranged, verify_key_index_leaf,
+};
+use ravel_codec::key_idx::Key8;
+
 const SEED: u64 = 4146;
 
 /// T1's parameters: about 410 series on one sender (not a multiple of the
@@ -1268,4 +1282,1310 @@ proptest! {
         );
         prop_assert_eq!(windowed, split_key_index_entries(&entries, under));
     }
+}
+
+const Q_SINGLE: &str = r#"rate(m_a{job="api",instance="i0"}[5m])"#;
+const Q_JOB: &str = r#"sum by (job) (rate(m_a{job="api"}[5m]))"#;
+
+/// The body ceiling at which some leaf pass of `q_job` on fixture L touches
+/// two or more leaves (R1 (ii) asserts it).
+const LOWERED_CEILING: u64 = 48;
+
+/// One series of fixture L: `(shard, skey, metric, job, instance, seqs)`.
+type FixtureSeries = (
+    u32,
+    u64,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [u64],
+);
+
+/// Fixture L: shard 0, writer 1, seqs 1 to 4 (ordinals 0 to 3); shard 1,
+/// writer 2, seqs 1 to 5 (ordinals 4 to 8). Each SeriesId's first 8 bytes
+/// are its skey, big-endian, and each object's event range is `[1000 seq,
+/// 1000 seq + 999]`.
+fn fixture_l() -> PartFixture {
+    let tenant = ravel_types::TenantId::new("series-classes-leaf-reads");
+    let rows: [FixtureSeries; 8] = [
+        (0, 10, "m_a", "api", "i1", &[2, 4]),
+        (0, 20, "m_a", "api", "i0", &[1, 2, 3]),
+        (0, 30, "m_a", "db", "i9", &[4]),
+        (1, 40, "m_a", "api", "i2", &[1, 3]),
+        (1, 50, "m_a", "web", "i0", &[1, 2, 3, 5]),
+        (1, 60, "m_b", "api", "i0", &[4]),
+        (1, 70, "m_a", "api", "i3", &[1, 3]),
+        (1, 80, "m_b", "web", "i5", &[4]),
+    ];
+    let mut objects = Vec::new();
+    for (shard, writer, seqs) in [(0u32, 1u8, 4u64), (1, 2, 5)] {
+        for seq in 1..=seqs {
+            let series = rows
+                .iter()
+                .filter(|row| row.0 == shard && row.5.contains(&seq))
+                .map(|&(_, skey, metric, job, instance, _)| {
+                    let (mut id, labels) = labelled(
+                        &tenant,
+                        metric,
+                        &[("job", job.to_string()), ("instance", instance.to_string())],
+                    );
+                    id.0[..8].copy_from_slice(&skey.to_be_bytes());
+                    (id, labels)
+                })
+                .collect();
+            objects.push(ObjectSpec {
+                shard,
+                writer,
+                seq,
+                series,
+            });
+        }
+    }
+    let mut fixture = write_fixture(&tenant, objects, 0);
+    let mut lines = String::new();
+    for listed in &mut fixture.list {
+        let seq = ravel_commit::keys::parse_data_key(&listed.key)
+            .expect("data key")
+            .seq as i64;
+        listed.min_event_ts_ns = 1_000 * seq;
+        listed.max_event_ts_ns = 1_000 * seq + 999;
+        lines.push_str(&serde_json::to_string(listed).expect("json"));
+        lines.push('\n');
+    }
+    std::fs::write(fixture.list_file(), lines).expect("rewrite list");
+    fixture
+}
+
+/// A holders.json whose statements all have the window `[2999, 4500]`; each
+/// statement is `(id, promql, series_holders)`, and a `None` leaves the key
+/// out.
+fn holders_json(statements: &[(&str, &str, Option<u64>)]) -> String {
+    let statements: Vec<serde_json::Value> = statements
+        .iter()
+        .map(|&(id, promql, series_holders)| {
+            let mut statement = serde_json::json!({
+                "id": id,
+                "promql": promql,
+                "eval": "range",
+                "fetch_window": {"start_ns": 2_999, "end_ns": 4_500},
+                "holders": 99,
+            });
+            if let Some(n) = series_holders {
+                statement["series_holders"] = serde_json::json!(n);
+            }
+            statement
+        })
+        .collect();
+    serde_json::json!({"method": "fixture", "statements": statements}).to_string()
+}
+
+fn l_holders_json() -> String {
+    holders_json(&[("q_single", Q_SINGLE, Some(2)), ("q_job", Q_JOB, Some(4))])
+}
+
+fn l_statements() -> Vec<LeafReadStatement> {
+    leaf_read_statements(
+        &l_holders_json(),
+        &["q_single".to_string(), "q_job".to_string()],
+    )
+    .expect("statements")
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+        .block_on(future)
+}
+
+const ZERO_PART: [u8; 32] = [0u8; 32];
+
+fn leaf_request(field: &str, key_type: KeyType, part_entry_count: u64) -> KeyIndexLeafRequest<'_> {
+    KeyIndexLeafRequest {
+        tenant_hash: ravel_types::TenantHash([0u8; 16]),
+        signal: ravel_types::Signal::Metrics,
+        part_blake3: &ZERO_PART,
+        part_entry_count,
+        field,
+        key_type,
+    }
+}
+
+/// `keys` (sorted) that fall in `leaf`'s slice.
+fn keys_in(
+    leaf_ref: &ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef,
+    keys: &[Key8],
+) -> Vec<Key8> {
+    keys.iter()
+        .copied()
+        .filter(|k| {
+            let key = u64::from_be_bytes(*k);
+            leaf_ref.key8_lo <= key && key <= leaf_ref.key8_hi
+        })
+        .collect()
+}
+
+/// What reading `keys` from `leaves` costs, computed from each leaf's own
+/// directory: per touched leaf, GET 1 plus one GET per distinct non-empty
+/// bucket the keys locate to, the prefix plus those buckets' ranges on
+/// object, and the frames' decompressed bytes from the catalog's decoder
+/// over each bucket read alone (no bridging).
+#[derive(Debug, Default, PartialEq)]
+struct Located {
+    leaves: u64,
+    get_requests: u64,
+    prefix_bytes: u64,
+    on_object_bytes: u64,
+    decompressed_bytes: u64,
+    most_buckets: usize,
+}
+
+fn located(
+    field: &str,
+    leaves: &[Vec<u8>],
+    key_type: KeyType,
+    part_entry_count: u64,
+    keys: &[Key8],
+    limits: &KeyIndexLeafLimits,
+) -> Located {
+    let mut out = Located::default();
+    for leaf in leaves {
+        let leaf_ref = verify_key_index_leaf(leaf, limits)
+            .expect("verify")
+            .leaf_ref();
+        let own = keys_in(&leaf_ref, keys);
+        if own.is_empty() {
+            continue;
+        }
+        let request = leaf_request(field, key_type, part_entry_count);
+        let prefix_len = leaf_ref.prefix_len as usize;
+        let prefix =
+            KeyIndexLeafPrefix::parse(&leaf[..prefix_len], &leaf_ref, &request).expect("prefix");
+        let mut buckets: BTreeMap<u32, std::ops::Range<u64>> = BTreeMap::new();
+        for key in &own {
+            if let Some(bucket) = prefix.locate(key).expect("locate") {
+                buckets.insert(bucket.bucket, bucket.range);
+            }
+        }
+        out.leaves += 1;
+        out.get_requests += 1 + buckets.len() as u64;
+        out.prefix_bytes += prefix_len as u64;
+        out.on_object_bytes +=
+            prefix_len as u64 + buckets.values().map(|r| r.end - r.start).sum::<u64>();
+        out.most_buckets = out.most_buckets.max(buckets.len());
+        let plan =
+            plan_key_index_leaf_set(&leaf[..prefix_len], &leaf_ref, &request, &own, usize::MAX)
+                .expect("plan");
+        assert_eq!(plan.runs().len(), buckets.len(), "one run per bucket");
+        let read = |run: &std::ops::Range<u64>| &leaf[run.start as usize..run.end as usize];
+        out.decompressed_bytes += match plan.entry_kind() {
+            KeyIndexEntryKind::Posting => {
+                let mut decoder = plan.posting_decoder::<()>();
+                for run in plan.runs() {
+                    decoder
+                        .decode_next_run(read(run), limits, &mut |_| Some(()))
+                        .expect("decode");
+                }
+                decoder.decompressed_bytes()
+            }
+            KeyIndexEntryKind::Entry => {
+                let mut decoder = plan.decoder::<()>();
+                for run in plan.runs() {
+                    decoder
+                        .decode_next_run(read(run), limits, &mut |_| Some(()))
+                        .expect("decode");
+                }
+                decoder.decompressed_bytes()
+            }
+        };
+    }
+    out
+}
+
+/// `probe_key_index_leaf_set_ranged` over each touched kind-0 leaf (policy
+/// `b_run` 64, no bridged-byte bound, an in-memory read, every reservation
+/// granted), summed: `(get_requests, wire_bytes, decompressed_bytes)`.
+fn catalog_probe(
+    field: &str,
+    leaves: &[Vec<u8>],
+    key_type: KeyType,
+    part_entry_count: u64,
+    keys: &[Key8],
+    limits: &KeyIndexLeafLimits,
+) -> (u64, u64, u64) {
+    let policy = KeyIndexSetPolicy {
+        b_run: KEY_INDEX_SET_PROBE_MAX_RUNS,
+        max_bridged_bytes: u64::MAX,
+    };
+    let mut sum = (0u64, 0u64, 0u64);
+    for leaf in leaves {
+        let leaf_ref = verify_key_index_leaf(leaf, limits)
+            .expect("verify")
+            .leaf_ref();
+        let own = keys_in(&leaf_ref, keys);
+        if own.is_empty() {
+            continue;
+        }
+        let request = leaf_request(field, key_type, part_entry_count);
+        let probe = block_on(probe_key_index_leaf_set_ranged(
+            &leaf_ref,
+            &request,
+            &own,
+            limits,
+            &policy,
+            |range: std::ops::Range<u64>| {
+                let bytes =
+                    bytes::Bytes::copy_from_slice(&leaf[range.start as usize..range.end as usize]);
+                async move { Ok::<bytes::Bytes, String>(bytes) }
+            },
+            |_| Some(()),
+        ))
+        .expect("probe");
+        assert!(
+            matches!(probe.answer, KeyIndexSetAnswer::Answered { .. }),
+            "{field}: {:?}",
+            probe.answer
+        );
+        sum.0 += u64::from(probe.get_requests);
+        sum.1 += probe.wire_bytes;
+        sum.2 += probe.decompressed_bytes;
+    }
+    sum
+}
+
+/// One fixture-L part's fields at `limits`, as `analyze_part_reads` encodes
+/// them.
+struct LFields {
+    part: PartSeries,
+    today: TodayLeaves,
+    b: EncodedFieldOwned,
+    c: EncodedFieldOwned,
+    rank: EncodedFieldOwned,
+    model: DiffModel,
+    table: Vec<u8>,
+}
+
+type EncodedFieldOwned = ravel_bench::metrics_series_classes::EncodedField;
+
+/// `series_class` keyed by skey with each series' class rank as its value.
+fn rank_postings(
+    part: &PartSeries,
+    class_of: &[u64],
+    rank_of_class: &[u64],
+) -> Vec<KeyIndexPostingEntry> {
+    part.series
+        .keys()
+        .zip(class_of)
+        .map(|(skey, &class)| KeyIndexPostingEntry {
+            key8: skey.to_be_bytes(),
+            values: vec![rank_of_class[class as usize]],
+        })
+        .collect()
+}
+
+fn l_fields(fixture: &PartFixture, limits: &KeyIndexLeafLimits) -> LFields {
+    let (part, _) = load_part_series(&fixture.list, fixture.read()).expect("load");
+    let cls = classes(&part);
+    let n = part.objects.len() as u64;
+    let today = today_fields_at(&part, &cls, limits).expect("today");
+    let b = class_postings_field(&class_lists(&part).lists, n, limits).expect("b");
+    let c = series_postings_field(&part, limits).expect("c");
+    let model = encode_diff_model(&cls.lists, DiffEncoding::Full).expect("d");
+    let rank = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &rank_postings(&part, &cls.class_of, &model.rank_of_class),
+        n,
+        limits,
+    )
+    .expect("rank");
+    let table = encode_min_max(&part);
+    LFields {
+        part,
+        today,
+        b,
+        c,
+        rank,
+        model,
+        table,
+    }
+}
+
+/// One leaf pass's input: `(pass, field, leaves, key type, keys)`.
+type LeafPassInput<'a> = (
+    &'static str,
+    &'static str,
+    &'a [Vec<u8>],
+    KeyType,
+    Vec<Key8>,
+);
+
+/// The six leaf passes of `shared`'s statement over `fields`.
+fn six_passes<'a>(
+    fields: &'a LFields,
+    shared: &ravel_bench::metrics_series_classes::SharedPasses,
+) -> Vec<LeafPassInput<'a>> {
+    let s: Vec<Key8> = shared.series.iter().map(|s| s.to_be_bytes()).collect();
+    let mut c: Vec<Key8> = shared.classes.iter().map(|&c| key8_i64(c as i64)).collect();
+    c.sort_unstable();
+    vec![
+        (
+            "series_label",
+            METRICS_SERIES_LABEL_FIELD,
+            &fields.today.series_label.leaves,
+            KeyType::Bytes,
+            shared.pair_keys.clone(),
+        ),
+        (
+            "series_class",
+            METRICS_SERIES_CLASS_FIELD,
+            &fields.today.series_class.leaves,
+            KeyType::Id16,
+            s.clone(),
+        ),
+        (
+            "class_objects",
+            METRICS_CLASS_OBJECTS_FIELD,
+            &fields.today.class_objects.leaves,
+            KeyType::I64,
+            c.clone(),
+        ),
+        (
+            "class_postings",
+            METRICS_SERIES_CLASS_FIELD,
+            &fields.b.leaves,
+            KeyType::I64,
+            c,
+        ),
+        (
+            "series_postings",
+            METRICS_SERIES_CLASS_FIELD,
+            &fields.c.leaves,
+            KeyType::Id16,
+            s.clone(),
+        ),
+        (
+            "series_rank",
+            METRICS_SERIES_CLASS_FIELD,
+            &fields.rank.leaves,
+            KeyType::Id16,
+            s,
+        ),
+    ]
+}
+
+/// R1: a leaf pass costs what the catalog's set probe reads. (i) On one
+/// bridged leaf (more than 64 buckets touched) a pass issues exactly 65
+/// GETs; the kind-0 pass equals `probe_key_index_leaf_set_ranged` exactly,
+/// and the posting pass decodes the frames the catalog's posting decoder
+/// decodes. (ii) On fixture L at a lowered ceiling, each of `q_job`'s six
+/// leaf passes equals the sum over its touched leaves of the prefix plus
+/// the located buckets, and the kind-0 pass equals the catalog probe.
+#[test]
+fn leaf_pass_costs_match_the_catalog_set_probe() {
+    let limits = KeyIndexLeafLimits::default();
+
+    // (i) One leaf of 3,000 keys at 10 bucket bits, every third key probed.
+    let mut keyed: Vec<(Key8, u64)> = (0..3_000u64)
+        .map(|i| (splitmix(i ^ 0x4146).to_be_bytes(), i))
+        .collect();
+    keyed.sort_unstable();
+    let postings: Vec<KeyIndexPostingEntry> = keyed
+        .iter()
+        .map(|&(key8, i)| KeyIndexPostingEntry {
+            key8,
+            values: vec![i],
+        })
+        .collect();
+    let posting_leaf = encode_key_index_posting_leaf_with_bucket_bits(
+        &KeyIndexPostingLeafInput {
+            tenant_hash: ravel_types::TenantHash([0u8; 16]),
+            signal: ravel_types::Signal::Metrics,
+            part_blake3: ZERO_PART,
+            part_entry_count: 3_000,
+            field: METRICS_SERIES_CLASS_FIELD,
+            key_type: KeyType::Id16,
+            key8_lo: 0,
+            key8_hi: u64::MAX,
+            uncovered_entry_ordinals: &[],
+            postings: &postings,
+        },
+        10,
+        &limits,
+    )
+    .expect("posting leaf")
+    .bytes;
+    let entries: Vec<KeyIndexLeafEntry> = keyed
+        .iter()
+        .map(|&(key8, i)| KeyIndexLeafEntry {
+            key8,
+            entry_ordinal: i,
+            blocks: vec![0],
+        })
+        .collect();
+    let entry_leaf = encode_key_index_leaf_with_bucket_bits(
+        &KeyIndexLeafInput {
+            tenant_hash: ravel_types::TenantHash([0u8; 16]),
+            signal: ravel_types::Signal::Metrics,
+            part_blake3: ZERO_PART,
+            part_entry_count: 3_000,
+            field: METRICS_CLASS_OBJECTS_FIELD,
+            key_type: KeyType::I64,
+            key8_lo: 0,
+            key8_hi: u64::MAX,
+            uncovered_entry_ordinals: &[],
+            entries: &entries,
+        },
+        10,
+        &limits,
+    )
+    .expect("entry leaf")
+    .bytes;
+    let probed: Vec<Key8> = keyed.iter().step_by(3).map(|&(key8, _)| key8).collect();
+    let expected: BTreeMap<Key8, Vec<u64>> = keyed
+        .iter()
+        .step_by(3)
+        .map(|&(key8, i)| (key8, vec![i]))
+        .collect();
+
+    let posting_leaves = vec![posting_leaf];
+    let posting_located = located(
+        METRICS_SERIES_CLASS_FIELD,
+        &posting_leaves,
+        KeyType::Id16,
+        3_000,
+        &probed,
+        &limits,
+    );
+    assert!(
+        posting_located.most_buckets > 64,
+        "precondition: the keys fall in {} buckets",
+        posting_located.most_buckets
+    );
+    let mut answers = BTreeMap::new();
+    let posting = leaf_pass(
+        "series_class",
+        &posting_leaves,
+        KeyType::Id16,
+        3_000,
+        &probed,
+        &limits,
+        |key, values| {
+            answers.insert(*key, values.to_vec());
+        },
+    )
+    .expect("posting pass");
+    assert_eq!(answers, expected, "the posting pass answers every key");
+    assert_eq!(posting.get_requests, 65, "bridged: 1 + 64 runs");
+    assert_eq!(posting.leaves, 1);
+    assert_eq!(posting.keys, probed.len() as u64);
+    assert_eq!(posting.prefix_on_object_bytes, posting_located.prefix_bytes);
+    assert_eq!(
+        posting.decompressed_bytes, posting_located.decompressed_bytes,
+        "the posting pass decodes the located frames"
+    );
+    assert!(
+        posting.on_object_bytes >= posting_located.on_object_bytes,
+        "bridged runs read every located bucket and the gaps between: {} < {}",
+        posting.on_object_bytes,
+        posting_located.on_object_bytes
+    );
+    assert_eq!(
+        posting.on_object_bytes,
+        posting.prefix_on_object_bytes + posting.runs_on_object_bytes
+    );
+
+    let entry_leaves = vec![entry_leaf];
+    let entry_located = located(
+        METRICS_CLASS_OBJECTS_FIELD,
+        &entry_leaves,
+        KeyType::I64,
+        3_000,
+        &probed,
+        &limits,
+    );
+    assert!(
+        entry_located.most_buckets > 64,
+        "precondition: the keys fall in {} buckets",
+        entry_located.most_buckets
+    );
+    let mut answers = BTreeMap::new();
+    let entry = leaf_pass(
+        "class_objects",
+        &entry_leaves,
+        KeyType::I64,
+        3_000,
+        &probed,
+        &limits,
+        |key, values| {
+            answers.insert(*key, values.to_vec());
+        },
+    )
+    .expect("entry pass");
+    assert_eq!(answers, expected, "the kind-0 pass answers every key");
+    assert_eq!(entry.get_requests, 65, "bridged: 1 + 64 runs");
+    assert_eq!(
+        (
+            entry.get_requests,
+            entry.on_object_bytes,
+            entry.decompressed_bytes
+        ),
+        catalog_probe(
+            METRICS_CLASS_OBJECTS_FIELD,
+            &entry_leaves,
+            KeyType::I64,
+            3_000,
+            &probed,
+            &limits,
+        ),
+        "the kind-0 pass equals the catalog set probe"
+    );
+    eprintln!("R1 (i): posting {posting:?}; kind 0 {entry:?}");
+
+    // No key reads nothing.
+    let none = leaf_pass(
+        "series_class",
+        &posting_leaves,
+        KeyType::Id16,
+        3_000,
+        &[],
+        &limits,
+        |_, _| panic!("no key, no answer"),
+    )
+    .expect("no key");
+    assert_eq!(
+        none,
+        PassReads {
+            pass: "series_class".to_string(),
+            ..PassReads::default()
+        }
+    );
+
+    // A leaf that does not answer, or lists uncovered entries, is an error
+    // naming the pass and the leaf.
+    let rejected = leaf_pass(
+        "series_class",
+        &posting_leaves,
+        KeyType::Bytes,
+        3_000,
+        &probed,
+        &limits,
+        |_, _| {},
+    )
+    .expect_err("a key type the leaf does not carry");
+    assert!(
+        rejected.to_string().contains("series_class pass, leaf 0"),
+        "{rejected}"
+    );
+    let uncovered_leaf = encode_key_index_posting_leaf_with_bucket_bits(
+        &KeyIndexPostingLeafInput {
+            tenant_hash: ravel_types::TenantHash([0u8; 16]),
+            signal: ravel_types::Signal::Metrics,
+            part_blake3: ZERO_PART,
+            part_entry_count: 3_000,
+            field: METRICS_SERIES_CLASS_FIELD,
+            key_type: KeyType::Id16,
+            key8_lo: 0,
+            key8_hi: u64::MAX,
+            uncovered_entry_ordinals: &[5],
+            postings: &postings,
+        },
+        10,
+        &limits,
+    )
+    .expect("uncovered leaf")
+    .bytes;
+    let uncovered = leaf_pass(
+        "series_class",
+        &[uncovered_leaf],
+        KeyType::Id16,
+        3_000,
+        &probed,
+        &limits,
+        |_, _| {},
+    )
+    .expect_err("a leaf with an uncovered entry");
+    assert!(
+        uncovered
+            .to_string()
+            .contains("series_class pass, leaf 0: 1 uncovered entries"),
+        "{uncovered}"
+    );
+
+    // (ii) Fixture L at the lowered ceiling.
+    let fixture = fixture_l();
+    let low = KeyIndexLeafLimits {
+        max_body_bytes: LOWERED_CEILING,
+    };
+    let fields = l_fields(&fixture, &low);
+    let n = fields.part.objects.len() as u64;
+    let statements = l_statements();
+    let shared = shared_passes(
+        &fields.part,
+        &fixture.list,
+        &statements[1],
+        &fields.today,
+        &low,
+    )
+    .expect("shared");
+    let mut most_leaves = 0u64;
+    for (pass, field, leaves, key_type, keys) in six_passes(&fields, &shared) {
+        let got = leaf_pass(pass, leaves, key_type, n, &keys, &low, |_, _| {}).expect(pass);
+        let want = located(field, leaves, key_type, n, &keys, &low);
+        assert!(want.most_buckets <= 64, "{pass}: unbridged");
+        assert_eq!(got.leaves, want.leaves, "{pass}: leaves");
+        assert_eq!(got.keys, keys.len() as u64, "{pass}: keys");
+        assert_eq!(got.get_requests, want.get_requests, "{pass}: get_requests");
+        assert_eq!(
+            got.prefix_on_object_bytes, want.prefix_bytes,
+            "{pass}: prefix"
+        );
+        assert_eq!(
+            got.on_object_bytes, want.on_object_bytes,
+            "{pass}: on_object_bytes"
+        );
+        assert_eq!(
+            got.decompressed_bytes, want.decompressed_bytes,
+            "{pass}: decompressed_bytes"
+        );
+        if key_type == KeyType::I64 && field == METRICS_CLASS_OBJECTS_FIELD {
+            assert_eq!(
+                (
+                    got.get_requests,
+                    got.on_object_bytes,
+                    got.decompressed_bytes
+                ),
+                catalog_probe(field, leaves, key_type, n, &keys, &low),
+                "{pass}: the catalog set probe"
+            );
+        }
+        eprintln!("R1 (ii) at {LOWERED_CEILING} B: {got:?}");
+        most_leaves = most_leaves.max(got.leaves);
+    }
+    assert!(
+        most_leaves >= 2,
+        "precondition: some pass touches two or more leaves at {LOWERED_CEILING} B"
+    );
+}
+
+fn pass_of<'a>(form: &'a FormReads, name: &str) -> &'a PassReads {
+    form.passes
+        .iter()
+        .find(|p| p.pass == name)
+        .unwrap_or_else(|| panic!("no pass {name}"))
+}
+
+fn routed(form: &FormReads) -> (u64, u64, u64, bool, u64) {
+    (
+        form.routed_objects_in_part,
+        form.routed_objects_in_window,
+        form.routed_objects_resolved,
+        form.superset_of_holders,
+        form.extra_objects_resolved,
+    )
+}
+
+fn forms(
+    statement: &ravel_bench::metrics_series_classes::StatementLeafReads,
+) -> [(&'static str, &FormReads); 5] {
+    [
+        ("today", &statement.today),
+        ("a", &statement.a_object_min_max_skey),
+        ("b", &statement.b_class_postings),
+        ("c", &statement.c_series_postings),
+        ("d", &statement.d_class_diff_model),
+    ]
+}
+
+/// R2: objects mode with both statements routes each form on fixture L as
+/// worked out by hand, at the default ceiling and at the lowered one.
+#[test]
+fn leaf_reads_route_each_form_on_the_fixture() {
+    let fixture = fixture_l();
+    let statements = l_statements();
+    assert_eq!(
+        statements
+            .iter()
+            .map(|s| (s.id.as_str(), s.holders_json_series_holders))
+            .collect::<Vec<_>>(),
+        vec![("q_single", Some(2)), ("q_job", Some(4))]
+    );
+    assert_eq!(
+        statements[0].fetch_window,
+        ravel_bench::metrics_holders::FetchWindow {
+            start_ns: 2_999,
+            end_ns: 4_500
+        }
+    );
+    let missing = leaf_read_statements(
+        &holders_json(&[("q_single", Q_SINGLE, None)]),
+        &["q_single".to_string()],
+    )
+    .expect("a missing series_holders");
+    assert_eq!(missing[0].holders_json_series_holders, None);
+
+    let default_limits = KeyIndexLeafLimits::default();
+    let run = run_objects_reads(&fixture.list, fixture.read(), &default_limits, &statements)
+        .expect("run");
+    let r = &run.report;
+    assert_eq!(
+        (r.objects, r.shards, r.series, r.classes, r.holder_incidence),
+        (9, 2, 8, 6, 16)
+    );
+    let reads = run.leaf_reads.as_ref().expect("leaf_reads");
+    assert_eq!(reads.statements.len(), 2);
+    let (single, job) = (&reads.statements[0], &reads.statements[1]);
+    assert_eq!((single.id.as_str(), job.id.as_str()), ("q_single", "q_job"));
+    let figures = |s: &ravel_bench::metrics_series_classes::StatementLeafReads| {
+        (
+            s.pair_keys,
+            s.series,
+            s.classes,
+            s.objects_in_window,
+            s.resolved_objects,
+            s.holders_in_part,
+            s.holders_resolved,
+        )
+    };
+    assert_eq!(figures(single), (3, 1, 1, 6, 5, 3, 2));
+    assert_eq!(figures(job), (2, 4, 3, 6, 5, 6, 4));
+    let expected_routes = |s: &ravel_bench::metrics_series_classes::StatementLeafReads| {
+        forms(s).map(|(name, form)| (name, routed(form)))
+    };
+    assert_eq!(
+        expected_routes(single),
+        [
+            ("today", (3, 2, 2, true, 0)),
+            ("a", (4, 3, 3, true, 1)),
+            ("b", (3, 2, 2, true, 0)),
+            ("c", (3, 2, 2, true, 0)),
+            ("d", (3, 2, 2, true, 0)),
+        ]
+    );
+    assert_eq!(
+        expected_routes(job),
+        [
+            ("today", (6, 4, 4, true, 0)),
+            ("a", (7, 5, 4, true, 0)),
+            ("b", (6, 4, 4, true, 0)),
+            ("c", (6, 4, 4, true, 0)),
+            ("d", (6, 4, 4, true, 0)),
+        ]
+    );
+
+    let names = |form: &FormReads| {
+        form.passes
+            .iter()
+            .map(|p| p.pass.clone())
+            .collect::<Vec<_>>()
+    };
+    for statement in [single, job] {
+        let id = &statement.id;
+        assert_eq!(
+            names(&statement.today),
+            ["series_label", "series_class", "class_objects"],
+            "{id}"
+        );
+        assert_eq!(
+            names(&statement.a_object_min_max_skey),
+            ["series_label", "min_max_table"],
+            "{id}"
+        );
+        assert_eq!(
+            names(&statement.b_class_postings),
+            ["series_label", "series_class", "class_postings"],
+            "{id}"
+        );
+        assert_eq!(
+            names(&statement.c_series_postings),
+            ["series_label", "series_postings"],
+            "{id}"
+        );
+        assert_eq!(
+            names(&statement.d_class_diff_model),
+            ["series_label", "series_rank", "diff_model_chunks"],
+            "{id}"
+        );
+        for (name, form) in forms(statement) {
+            for pass in &form.passes {
+                assert_eq!(
+                    pass.on_object_bytes,
+                    pass.prefix_on_object_bytes + pass.runs_on_object_bytes,
+                    "{id} {name} {}",
+                    pass.pass
+                );
+            }
+            assert_eq!(
+                (
+                    form.get_requests,
+                    form.on_object_bytes,
+                    form.decompressed_bytes
+                ),
+                (
+                    form.passes.iter().map(|p| p.get_requests).sum(),
+                    form.passes.iter().map(|p| p.on_object_bytes).sum(),
+                    form.passes.iter().map(|p| p.decompressed_bytes).sum(),
+                ),
+                "{id} {name}: sums"
+            );
+        }
+        let table = pass_of(&statement.a_object_min_max_skey, "min_max_table");
+        assert_eq!(
+            (
+                table.get_requests,
+                table.on_object_bytes,
+                table.decompressed_bytes
+            ),
+            (1, 144, 0),
+            "{id}"
+        );
+        let chunks = pass_of(&statement.d_class_diff_model, "diff_model_chunks");
+        let d = &r.candidates.d_class_diff_model.cost;
+        assert_eq!(
+            (
+                chunks.get_requests,
+                chunks.prefix_on_object_bytes,
+                chunks.on_object_bytes,
+                Some(chunks.decompressed_bytes)
+            ),
+            (2, 4, d.bytes, d.decompressed_bytes),
+            "{id}"
+        );
+    }
+    let keys_and_leaves = |s: &ravel_bench::metrics_series_classes::StatementLeafReads| {
+        [
+            pass_of(&s.today, "series_label"),
+            pass_of(&s.today, "series_class"),
+            pass_of(&s.today, "class_objects"),
+            pass_of(&s.b_class_postings, "class_postings"),
+            pass_of(&s.c_series_postings, "series_postings"),
+            pass_of(&s.d_class_diff_model, "series_rank"),
+            pass_of(&s.a_object_min_max_skey, "min_max_table"),
+            pass_of(&s.d_class_diff_model, "diff_model_chunks"),
+        ]
+        .map(|p| (p.keys, p.leaves))
+    };
+    assert_eq!(
+        keys_and_leaves(single),
+        [
+            (3, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 1),
+            (1, 0),
+            (1, 0)
+        ]
+    );
+    assert_eq!(
+        keys_and_leaves(job),
+        [
+            (2, 1),
+            (4, 1),
+            (3, 1),
+            (3, 1),
+            (4, 1),
+            (4, 1),
+            (4, 0),
+            (3, 0)
+        ]
+    );
+
+    // The lowered ceiling: the same routes and statement figures, and each
+    // leaf pass equal to leaf_pass on the same leaves and keys.
+    let low = KeyIndexLeafLimits {
+        max_body_bytes: LOWERED_CEILING,
+    };
+    let low_run =
+        run_objects_reads(&fixture.list, fixture.read(), &low, &statements).expect("low run");
+    let low_reads = low_run.leaf_reads.as_ref().expect("leaf_reads");
+    let fields = l_fields(&fixture, &low);
+    let n = fields.part.objects.len() as u64;
+    for (default_statement, low_statement) in reads.statements.iter().zip(&low_reads.statements) {
+        let id = &low_statement.id;
+        assert_eq!(figures(default_statement), figures(low_statement), "{id}");
+        assert_eq!(
+            expected_routes(default_statement),
+            expected_routes(low_statement),
+            "{id}"
+        );
+        let statement = statements.iter().find(|s| &s.id == id).expect("statement");
+        let shared = shared_passes(&fields.part, &fixture.list, statement, &fields.today, &low)
+            .expect("shared");
+        let in_forms = [
+            pass_of(&low_statement.today, "series_label"),
+            pass_of(&low_statement.today, "series_class"),
+            pass_of(&low_statement.today, "class_objects"),
+            pass_of(&low_statement.b_class_postings, "class_postings"),
+            pass_of(&low_statement.c_series_postings, "series_postings"),
+            pass_of(&low_statement.d_class_diff_model, "series_rank"),
+        ];
+        for ((pass, _, leaves, key_type, keys), reported) in
+            six_passes(&fields, &shared).into_iter().zip(in_forms)
+        {
+            let direct = leaf_pass(pass, leaves, key_type, n, &keys, &low, |_, _| {}).expect(pass);
+            assert_eq!(reported, &direct, "{id} {pass}");
+        }
+        for (name, form) in forms(low_statement) {
+            assert_eq!(
+                pass_of(form, "series_label"),
+                pass_of(&low_statement.today, "series_label"),
+                "{id} {name}"
+            );
+        }
+    }
+}
+
+/// R3: each form's routes come from the leaves it is given: correct leaves
+/// cover `q_job`'s resolved holders, and each defective form misses one.
+#[test]
+fn a_defective_form_misses_a_holder() {
+    let fixture = fixture_l();
+    let limits = KeyIndexLeafLimits::default();
+    let fields = l_fields(&fixture, &limits);
+    let part = &fields.part;
+    let n = part.objects.len() as u64;
+    let statements = l_statements();
+    let shared =
+        shared_passes(part, &fixture.list, &statements[1], &fields.today, &limits).expect("shared");
+    let resolved = |form: &FormReads| (form.routed_objects_resolved, form.superset_of_holders);
+
+    let correct = [
+        (
+            "today",
+            today_reads(&shared, &fields.today.class_objects, &limits).expect("today"),
+        ),
+        ("a", min_max_reads(&shared, part, &fields.table).expect("a")),
+        (
+            "b",
+            class_postings_reads(&shared, &fields.b, &limits).expect("b"),
+        ),
+        (
+            "c",
+            series_postings_reads(&shared, &fields.c, &limits).expect("c"),
+        ),
+        (
+            "d",
+            diff_model_reads(&shared, &fields.rank, &fields.model, &limits).expect("d"),
+        ),
+    ];
+    for (name, form) in &correct {
+        assert_eq!(resolved(form), (4, true), "{name}: correct leaves");
+    }
+
+    let cls = classes(part);
+    assert_eq!(cls.lists[0], vec![1, 3], "class 0 is skey 10's");
+    let mut cut = cls.clone();
+    cut.lists[0] = vec![1];
+    let today_cut = today_fields_at(part, &cut, &limits).expect("cut today");
+    let cut_lists: Vec<&[u64]> = cut.lists.iter().map(Vec::as_slice).collect();
+    let b_cut = class_postings_field(&cut_lists, n, &limits).expect("cut b");
+    let mut part_cut = part.clone();
+    part_cut.series.get_mut(&10).expect("skey 10").ordinals = vec![1];
+    let c_cut = series_postings_field(&part_cut, &limits).expect("cut c");
+    let omit = encode_diff_model(&cls.lists, DiffEncoding::OmitAdded).expect("omit");
+    assert_eq!(omit.rank_of_class, fields.model.rank_of_class);
+    let mut table_cut = fields.table.clone();
+    table_cut[48..56].copy_from_slice(&u64::MAX.to_be_bytes());
+    table_cut[56..64].copy_from_slice(&0u64.to_be_bytes());
+
+    let defective = [
+        (
+            "today",
+            today_reads(&shared, &today_cut.class_objects, &limits).expect("today"),
+            3,
+        ),
+        ("a", min_max_reads(&shared, part, &table_cut).expect("a"), 3),
+        (
+            "b",
+            class_postings_reads(&shared, &b_cut, &limits).expect("b"),
+            3,
+        ),
+        (
+            "c",
+            series_postings_reads(&shared, &c_cut, &limits).expect("c"),
+            3,
+        ),
+        (
+            "d",
+            diff_model_reads(&shared, &fields.rank, &omit, &limits).expect("d"),
+            2,
+        ),
+    ];
+    for (name, form, want) in &defective {
+        assert_eq!(resolved(form), (*want, false), "{name}: defective leaves");
+    }
+}
+
+fn run_bin(
+    fixture: &PartFixture,
+    out: &std::path::Path,
+    extra: &[&std::ffi::OsStr],
+) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
+        .arg("objects")
+        .arg("--objects-list")
+        .arg(fixture.list_file())
+        .arg("--objects-dir")
+        .arg(fixture.objects_dir())
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .expect("run the bin")
+}
+
+/// R4: leaf reads add one top-level key and change nothing else, in the
+/// library's document and in the bin's.
+#[test]
+fn leaf_reads_leave_the_report_unchanged() {
+    let fixture = fixture_l();
+    let statements = l_statements();
+    let limits = KeyIndexLeafLimits::default();
+    let plain = serde_json::to_string_pretty(
+        &run_objects_at(
+            &fixture.list,
+            fixture.read(),
+            &limits,
+            ObjectsPath::Streaming,
+        )
+        .expect("plain"),
+    )
+    .expect("json");
+    let with =
+        run_objects_reads(&fixture.list, fixture.read(), &limits, &statements).expect("with");
+    let mut without = with.clone();
+    without.leaf_reads = None;
+    assert_eq!(serde_json::to_string_pretty(&without).expect("json"), plain);
+    assert!(!plain.contains("leaf_reads"));
+    let with_text = serde_json::to_string_pretty(&with).expect("json");
+    let top_keys: Vec<&str> = with_text
+        .lines()
+        .filter(|line| line.starts_with("  \""))
+        .collect();
+    assert!(
+        top_keys
+            .last()
+            .is_some_and(|line| line.starts_with("  \"leaf_reads\": ")),
+        "leaf_reads is the last top-level key: {top_keys:?}"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_plain = dir.path().join("plain.json");
+    let output = run_bin(&fixture, &out_plain, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected =
+        serde_json::to_string_pretty(&run_objects(&fixture.list, fixture.read()).expect("run"))
+            .expect("json")
+            + "\n";
+    assert_eq!(std::fs::read_to_string(&out_plain).expect("read"), expected);
+
+    let holders = dir.path().join("holders.json");
+    std::fs::write(&holders, l_holders_json()).expect("holders");
+    let out_with = dir.path().join("with.json");
+    let with_output = run_bin(
+        &fixture,
+        &out_with,
+        &[
+            "--leaf-read-holders".as_ref(),
+            holders.as_os_str(),
+            "--leaf-read-statements".as_ref(),
+            "q_single,q_job".as_ref(),
+        ],
+    );
+    assert!(
+        with_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&with_output.stdout),
+        String::from_utf8_lossy(&output.stdout),
+        "stdout"
+    );
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_with).expect("read")).expect("json");
+    let leaf_reads = doc
+        .as_object_mut()
+        .expect("object")
+        .remove("leaf_reads")
+        .expect("leaf_reads");
+    let plain_doc: serde_json::Value = serde_json::from_str(&expected).expect("json");
+    assert_eq!(doc, plain_doc, "the document less leaf_reads");
+    assert_eq!(
+        leaf_reads,
+        serde_json::to_value(with.leaf_reads.as_ref().expect("library leaf_reads")).expect("value"),
+        "the bin's leaf_reads is the library's"
+    );
+    assert_eq!(
+        leaf_reads
+            .pointer("/statements")
+            .and_then(|s| s.as_array())
+            .map(|s| s.iter().map(|s| s["id"].clone()).collect::<Vec<_>>()),
+        Some(vec![
+            serde_json::json!("q_single"),
+            serde_json::json!("q_job")
+        ])
+    );
+}
+
+/// R5: the leaf-read flags' refusals: clap's exit 2 for a flag without its
+/// partner or beside --old-path, exit 66 naming the file or the id for a bad
+/// holders file or statement, and no report in either case.
+#[test]
+fn the_bin_refuses_bad_leaf_read_inputs() {
+    let fixture = fixture_l();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holders = dir.path().join("holders.json");
+    std::fs::write(
+        &holders,
+        holders_json(&[
+            ("q_single", Q_SINGLE, Some(2)),
+            ("q_bare", "rate(m_a[5m])", None),
+            (
+                "q_two",
+                r#"rate(m_a{job="api"}[5m]) / rate(m_b{job="api"}[5m])"#,
+                None,
+            ),
+            ("q_log", r#"rate(ravel_log_lines{job="api"}[5m])"#, None),
+            ("q_dup", Q_JOB, None),
+            ("q_dup", Q_JOB, None),
+        ]),
+    )
+    .expect("holders");
+    let missing = dir.path().join("no-such-holders.json");
+    let garbled = dir.path().join("garbled-holders.json");
+    std::fs::write(&garbled, "{\"statements\": [").expect("garbled");
+    let out = dir.path().join("out.json");
+    let with_ids = |file: &std::path::Path, ids: &'static str| -> Vec<std::ffi::OsString> {
+        vec![
+            "--leaf-read-holders".into(),
+            file.as_os_str().to_owned(),
+            "--leaf-read-statements".into(),
+            ids.into(),
+        ]
+    };
+    let more: Vec<(&str, Vec<std::ffi::OsString>, String)> = vec![
+        (
+            "an unparsable holders file",
+            with_ids(&garbled, "q_single"),
+            garbled.display().to_string(),
+        ),
+        (
+            "an id twice in the file",
+            with_ids(&holders, "q_dup"),
+            "q_dup".to_string(),
+        ),
+        (
+            "an id named twice",
+            with_ids(&holders, "q_single,q_single"),
+            "q_single".to_string(),
+        ),
+        (
+            "a log metric",
+            with_ids(&holders, "q_log"),
+            "q_log".to_string(),
+        ),
+    ];
+    for (name, args, names) in more {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+        let output = run_bin(&fixture, &out, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(66), "{name}: {stderr}");
+        assert!(stderr.contains(&names), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}: a report was written");
+    }
+    let cases: Vec<(&str, Vec<&std::ffi::OsStr>, i32, String)> = vec![
+        (
+            "statements alone",
+            vec!["--leaf-read-statements".as_ref(), "q_single".as_ref()],
+            2,
+            String::new(),
+        ),
+        (
+            "holders alone",
+            vec!["--leaf-read-holders".as_ref(), holders.as_os_str()],
+            2,
+            String::new(),
+        ),
+        (
+            "with --old-path",
+            vec![
+                "--leaf-read-holders".as_ref(),
+                holders.as_os_str(),
+                "--leaf-read-statements".as_ref(),
+                "q_single".as_ref(),
+                "--old-path".as_ref(),
+            ],
+            2,
+            String::new(),
+        ),
+        (
+            "a missing holders file",
+            vec![
+                "--leaf-read-holders".as_ref(),
+                missing.as_os_str(),
+                "--leaf-read-statements".as_ref(),
+                "q_single".as_ref(),
+            ],
+            66,
+            missing.display().to_string(),
+        ),
+        (
+            "an absent id",
+            vec![
+                "--leaf-read-holders".as_ref(),
+                holders.as_os_str(),
+                "--leaf-read-statements".as_ref(),
+                "q_single,q_absent".as_ref(),
+            ],
+            66,
+            "q_absent".to_string(),
+        ),
+        (
+            "no positive equality",
+            vec![
+                "--leaf-read-holders".as_ref(),
+                holders.as_os_str(),
+                "--leaf-read-statements".as_ref(),
+                "q_bare".as_ref(),
+            ],
+            66,
+            "q_bare".to_string(),
+        ),
+        (
+            "two selectors",
+            vec![
+                "--leaf-read-holders".as_ref(),
+                holders.as_os_str(),
+                "--leaf-read-statements".as_ref(),
+                "q_two".as_ref(),
+            ],
+            66,
+            "q_two".to_string(),
+        ),
+    ];
+    for (name, args, code, names) in cases {
+        let output = run_bin(&fixture, &out, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{name}: {stderr}");
+        assert!(stderr.contains(&names), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}: a report was written");
+    }
+}
+
+/// R6: chunk runs are the maximal runs of consecutive chunk indexes.
+#[test]
+fn diff_chunk_runs_group_consecutive_chunks() {
+    assert_eq!(diff_chunk_runs(&[]), Vec::<std::ops::Range<u64>>::new());
+    assert_eq!(diff_chunk_runs(&[0, 63]), vec![0..1]);
+    assert_eq!(
+        diff_chunk_runs(&[1000, 0, 64, 200, 63]),
+        vec![0..2, 3..4, 15..16]
+    );
 }
