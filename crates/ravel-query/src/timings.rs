@@ -179,9 +179,114 @@ impl QueryRoute {
     }
 }
 
+/// The most slice entries a request's `timings.fanout` lists. Later ones are
+/// counted in [`FanoutSnapshot::slices_omitted`].
+pub const MAX_FANOUT_SLICES: usize = 64;
+
+/// One dispatched metrics slice as the coordinator saw it (ADR-4802 decision
+/// 1, `timings.fanout`). The three readings are of the query's clock; the
+/// first-frame stamp is the transport's reading of the clock it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceEntry {
+    /// The slice's position in dispatch order.
+    pub index: u64,
+    /// Segments the slice was dispatched with.
+    pub segments: u64,
+    /// The slice's terminal status, `None` for a transport or decode error.
+    pub status: Option<ravel_proto::queryfrag::v1::status::Code>,
+    /// The slice's future was first polled.
+    pub start_ns: u64,
+    /// The coordinator took the slice's result.
+    pub received_ns: u64,
+    /// The coordinator finished folding the slice's accounting.
+    pub folded_ns: u64,
+    /// The transport accepted the slice's first frame, if it stamped one.
+    pub first_frame_ns: Option<u64>,
+    /// The worker that answered, if the transport named it.
+    pub worker: Option<String>,
+    /// The worker's own report, `None` for a worker that sent none.
+    pub report: Option<WorkerSliceReport>,
+}
+
+impl SliceEntry {
+    /// The slice's name for its status: the lower snake case of the
+    /// fragment protocol's status code, or `error`.
+    pub fn status_name(&self) -> &'static str {
+        use ravel_proto::queryfrag::v1::status::Code;
+        match self.status {
+            None => "error",
+            Some(Code::Ok) => "ok",
+            Some(Code::BadData) => "bad_data",
+            Some(Code::Unsupported) => "unsupported",
+            Some(Code::Corrupt) => "corrupt",
+            Some(Code::Unavailable) => "unavailable",
+            Some(Code::Timeout) => "timeout",
+            Some(Code::SnapshotInvalidated) => "snapshot_invalidated",
+            Some(Code::BudgetExceeded) => "budget_exceeded",
+            Some(Code::Internal) => "internal",
+        }
+    }
+
+    /// From the slice's start to the coordinator taking its result.
+    pub fn wall_ns(&self) -> u64 {
+        self.received_ns.saturating_sub(self.start_ns)
+    }
+
+    /// From the slice's start to its first frame, `None` without a stamp.
+    pub fn first_frame_after_start_ns(&self) -> Option<u64> {
+        self.first_frame_ns
+            .map(|first| first.saturating_sub(self.start_ns))
+    }
+}
+
+/// A request's slice entries at one instant. Present in a
+/// [`TimingsSnapshot`] only once the request dispatched a slice.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FanoutSnapshot {
+    /// At most [`MAX_FANOUT_SLICES`] entries, in completion order.
+    pub slices: Vec<SliceEntry>,
+    /// Entries recorded beyond [`MAX_FANOUT_SLICES`].
+    pub slices_omitted: u64,
+    /// The wall covered by at least one stamped slice's interval from its
+    /// first frame to its fold, `None` when no slice carried a stamp.
+    pub wire_union_ns: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct FanoutState {
+    slices: Vec<SliceEntry>,
+    omitted: u64,
+    /// One `[first frame, folded]` pair per stamped slice, all of them.
+    wire: Vec<(u64, u64)>,
+}
+
+/// The length of the union of `intervals`, each `[start, end]`.
+fn union_ns(mut intervals: Vec<(u64, u64)>) -> u64 {
+    intervals.sort_unstable();
+    let mut total = 0u64;
+    let mut open: Option<(u64, u64)> = None;
+    for (start, end) in intervals {
+        let end = end.max(start);
+        open = match open {
+            Some((open_start, open_end)) if start <= open_end => {
+                Some((open_start, open_end.max(end)))
+            }
+            Some((open_start, open_end)) => {
+                total = total.saturating_add(open_end - open_start);
+                Some((start, end))
+            }
+            None => Some((start, end)),
+        };
+    }
+    if let Some((open_start, open_end)) = open {
+        total = total.saturating_add(open_end - open_start);
+    }
+    total
+}
+
 /// The figures of one request's timings at one instant, in integer
 /// nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimingsSnapshot {
     /// From the request's start to the seal, or to this reading when not
     /// sealed.
@@ -223,6 +328,9 @@ pub struct TimingsSnapshot {
     /// Each phase's sums, indexed by [`QueryPhase::index`]. Read with
     /// [`Self::phase`].
     pub(crate) phases: [PhaseTimes; QueryPhase::ALL.len()],
+    /// The metrics slices this request dispatched, `None` when it dispatched
+    /// none.
+    pub fanout: Option<FanoutSnapshot>,
 }
 
 /// One [`QueryPhase`]'s sums over its concurrent work, in integer
@@ -360,6 +468,10 @@ pub struct QueryTimings {
     series_folded: AtomicU64,
     samples_folded: AtomicU64,
     phases: [PhaseTimer; QueryPhase::ALL.len()],
+    slices_dispatched: AtomicU64,
+    /// Taken after the stage lock when both are held, and once per slice
+    /// alone.
+    fanout: Mutex<FanoutState>,
 }
 
 impl std::fmt::Debug for QueryTimings {
@@ -395,6 +507,8 @@ impl QueryTimings {
             series_folded: AtomicU64::new(0),
             samples_folded: AtomicU64::new(0),
             phases: std::array::from_fn(|_| PhaseTimer::default()),
+            slices_dispatched: AtomicU64::new(0),
+            fanout: Mutex::new(FanoutState::default()),
         };
         let wall_start = timings.read_clock();
         Arc::new(QueryTimings {
@@ -580,6 +694,54 @@ impl QueryTimings {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// One clock reading at a metrics slice's first poll, which also marks
+    /// the request as having dispatched a slice.
+    pub(crate) fn fanout_start(&self) -> u64 {
+        self.slices_dispatched.fetch_add(1, Ordering::Relaxed);
+        self.read_clock()
+    }
+
+    /// One clock reading for a slice's received or folded instant.
+    pub(crate) fn fanout_reading(&self) -> u64 {
+        self.read_clock()
+    }
+
+    /// Keeps one slice's entry: listed while fewer than
+    /// [`MAX_FANOUT_SLICES`] are, counted as omitted after that. A stamped
+    /// slice's wire interval is kept either way.
+    pub(crate) fn record_slice(&self, entry: SliceEntry) {
+        let mut fanout = self.lock_fanout();
+        if let Some(first_frame_ns) = entry.first_frame_ns {
+            fanout.wire.push((first_frame_ns, entry.folded_ns));
+        }
+        if fanout.slices.len() < MAX_FANOUT_SLICES {
+            fanout.slices.push(entry);
+        } else {
+            fanout.omitted = fanout.omitted.saturating_add(1);
+        }
+    }
+
+    /// The slice entries so far, `None` before the first slice was
+    /// dispatched. Reads no clock.
+    fn fanout_snapshot(&self) -> Option<FanoutSnapshot> {
+        if self.slices_dispatched.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let fanout = self.lock_fanout();
+        Some(FanoutSnapshot {
+            slices: fanout.slices.clone(),
+            slices_omitted: fanout.omitted,
+            wire_union_ns: (!fanout.wire.is_empty()).then(|| union_ns(fanout.wire.clone())),
+        })
+    }
+
+    fn lock_fanout(&self) -> MutexGuard<'_, FanoutState> {
+        match self.fanout.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Each phase's figures at `end`, read from `held`, the phase locks
     /// [`Self::lock_phases`] took before `end` was read.
     fn phase_figures(
@@ -677,6 +839,7 @@ impl QueryTimings {
             timer_reads: self.reads.load(Ordering::Relaxed),
             resolve_parts: ResolveTimings::default(),
             phases: [PhaseTimes::default(); QueryPhase::ALL.len()],
+            fanout: self.fanout_snapshot(),
         }
     }
 

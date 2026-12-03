@@ -42,6 +42,7 @@ use std::time::Duration;
 use futures::{StreamExt, stream};
 use prost::Message;
 use ravel_catalog::{SegmentRef, Snapshot};
+use ravel_cpu_gate::MonotonicClock;
 use ravel_logseg::LogRecord;
 use ravel_promql::LabelMatcher;
 use ravel_proto::queryfrag::v1 as pb;
@@ -60,6 +61,7 @@ use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::{FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa};
 use crate::span_fetcher::SpanRow;
+use crate::timings::{QueryTimings, SliceEntry};
 
 pub use partition::{DISTRIBUTE_MIN_SEGMENTS, DISTRIBUTE_MIN_STORE_BYTES};
 
@@ -185,6 +187,7 @@ impl Distributed {
                 config,
                 deadline,
                 partial_aggregate,
+                None,
             )
             .await?
             .map(|(triple, pushed, _carried)| (triple, pushed.partials)))
@@ -223,6 +226,12 @@ impl Distributed {
     ///   the whole query once (not once per slice).
     /// - `Err(..)` for a terminal slice failure (corrupt segment, transport,
     ///   framing) or a budget overrun the coordinator re-enforces.
+    ///
+    /// With `timings`, each slice reads the query's clock three times: when
+    /// its future is first polled, when its result is taken and when its
+    /// fold is done. Every result taken, an error or a non-OK status
+    /// included, records one entry in `timings` (ADR-4802 decision 1,
+    /// `timings.fanout`). Nothing here reads the entries back.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch_reporting_carried_spend(
         &self,
@@ -235,6 +244,7 @@ impl Distributed {
         config: &EngineConfig,
         deadline: WallDeadline,
         partial_aggregate: Option<pb::PartialAggregateRequest>,
+        timings: Option<&QueryTimings>,
     ) -> Result<Option<(FetchedTriple, PushedPartials, bool)>, QueryError> {
         let slices = partition_snapshot(snapshot, self.thresholds.max_parallel_slices);
         if slices.is_empty() {
@@ -265,8 +275,9 @@ impl Distributed {
         let query_id = query_id_bytes(&tenant_bytes, signal_disc, deadline.unix_ns, snapshot);
 
         let concurrency = self.thresholds.max_parallel_slices.max(1);
-        let mut stream = stream::iter(slices)
-            .map(|slice| {
+        let mut stream = stream::iter(slices.into_iter().enumerate())
+            .map(|(index, slice)| {
+                let segments = slice.segments.len();
                 // Carry the event-time envelope of this slice's pinned segments
                 // The worker resolves its interim
                 // content-hash resolver over exactly this window instead of the
@@ -319,7 +330,12 @@ impl Distributed {
                     partial_aggregate,
                 };
                 let fetcher = Arc::clone(&self.fetcher);
-                async move { fetcher.fetch_within(request, deadline.instant).await }
+                async move {
+                    // Read at the first poll: the slice's start.
+                    let started = timings.map(QueryTimings::fanout_start);
+                    let result = fetcher.fetch_within(request, deadline.instant).await;
+                    (index, segments, started, result)
+                }
             })
             .buffer_unordered(concurrency);
 
@@ -360,18 +376,26 @@ impl Distributed {
         let mut unsupported = false;
         let mut carried_abandoned_spend = false;
 
-        while let Some(result) = stream.next().await {
+        while let Some((index, segments, started, result)) = stream.next().await {
+            // Each slice's entry is recorded once its fold is done, before any
+            // return below, whatever the slice's outcome (ADR-4802).
+            let mut stamp = SliceStamp::received(timings, index, segments, started);
             // A slice whose FINAL attempt failed carries every attempt's
             // spend on the error (issue #1723); fold it before the error
             // leaves the loop, or the query reports a cost the store never
             // charged.
             let response = match result {
                 Ok(response) => response,
-                Err(err) => return Err(fold_error_spend(accounting, err)),
+                Err(err) => {
+                    let err = fold_error_spend(accounting, err);
+                    stamp.record_error();
+                    return Err(err);
+                }
             };
             match response.status {
                 pb::status::Code::Ok => {
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     carried_abandoned_spend |= response.carried_abandoned_spend;
                     // Series cap re-enforcement: a lying worker cannot overrun
                     // the query's distinct-series cap. The sample cap is
@@ -461,6 +485,7 @@ impl Distributed {
                     // fourth vanished paid for the three, and the whole query
                     // is about to run again (issue #1723).
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     invalidated = true;
                 }
                 pb::status::Code::Unsupported => {
@@ -469,6 +494,7 @@ impl Distributed {
                     // remote fetch would be silently dropped from the reported
                     // cost (a histogram-bearing query would pay ~2x, report 1x).
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     unsupported = true;
                 }
                 pb::status::Code::BudgetExceeded => {
@@ -478,6 +504,7 @@ impl Distributed {
                     // fetch-layer memory refusal; `budget_exceeded_error`
                     // disambiguates and surfaces each typed.
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     return Err(budget_exceeded_error(
                         running.total_s3_bytes(),
                         config.max_bytes_scanned,
@@ -494,6 +521,7 @@ impl Distributed {
                     // folded first (issue #1723): a failed request is still a
                     // request the store served.
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     return Err(QueryError::Distrib {
                         reason: format!(
                             "slice reported a corrupt segment: {}",
@@ -516,6 +544,7 @@ impl Distributed {
                     // cost the store's real cost when a slice is served three
                     // times and answers none of them.
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     return Err(QueryError::Distrib {
                         reason: format!(
                             "slice unavailable after re-dispatch and local execution: {}",
@@ -532,10 +561,12 @@ impl Distributed {
                     // and the spend the worker made before it stopped is
                     // folded first (issue #1723).
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     return Err(slice_deadline_exceeded(deadline));
                 }
                 other => {
                     fold_slice(accounting, &mut running, &mut stats, &response);
+                    stamp.record(&response);
                     return Err(QueryError::Distrib {
                         reason: format!("slice returned {other:?}: {}", response.status_message),
                     });
@@ -931,6 +962,69 @@ impl Distributed {
         }
 
         Ok(Some(merge_spans(per_slice)))
+    }
+}
+
+/// One metrics slice's coordinator readings from the moment its result is
+/// taken until its entry is recorded. Empty when the query is not timed.
+struct SliceStamp<'a> {
+    open: Option<OpenSlice<'a>>,
+}
+
+struct OpenSlice<'a> {
+    timings: &'a QueryTimings,
+    index: usize,
+    segments: usize,
+    start_ns: u64,
+    received_ns: u64,
+}
+
+impl<'a> SliceStamp<'a> {
+    /// Reads the clock once: the slice's result was taken.
+    fn received(
+        timings: Option<&'a QueryTimings>,
+        index: usize,
+        segments: usize,
+        started: Option<u64>,
+    ) -> Self {
+        let open = timings.zip(started).map(|(timings, start_ns)| OpenSlice {
+            timings,
+            index,
+            segments,
+            start_ns,
+            received_ns: timings.fanout_reading(),
+        });
+        SliceStamp { open }
+    }
+
+    /// Reads the clock once more, the fold done, and records the slice's
+    /// entry under its typed status. A second call records nothing.
+    fn record(&mut self, response: &client::SliceResponse) {
+        self.close(Some(response.status), response.timing.clone());
+    }
+
+    /// [`Self::record`] for a slice that ended in a transport or decode
+    /// error.
+    fn record_error(&mut self) {
+        self.close(None, client::SliceTiming::default());
+    }
+
+    fn close(&mut self, status: Option<pb::status::Code>, timing: client::SliceTiming) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        let folded_ns = open.timings.fanout_reading();
+        open.timings.record_slice(SliceEntry {
+            index: u64::try_from(open.index).unwrap_or(u64::MAX),
+            segments: u64::try_from(open.segments).unwrap_or(u64::MAX),
+            status,
+            start_ns: open.start_ns,
+            received_ns: open.received_ns,
+            folded_ns,
+            first_frame_ns: timing.first_frame_ns,
+            worker: timing.worker,
+            report: timing.report,
+        });
     }
 }
 
@@ -1522,6 +1616,8 @@ pub struct SliceStreamDecoder {
     histogram: Vec<FetchedHistogramSeries>,
     partials: Vec<codec::PartialAggregate>,
     summary: Option<pb::Summary>,
+    first_frame_clock: Option<Arc<dyn MonotonicClock>>,
+    first_frame_ns: Option<u64>,
 }
 
 impl SliceStreamDecoder {
@@ -1542,7 +1638,21 @@ impl SliceStreamDecoder {
             histogram: Vec::new(),
             partials: Vec::new(),
             summary: None,
+            first_frame_clock: None,
+            first_frame_ns: None,
         }
+    }
+
+    /// Read `clock` once, at the first frame that passes both caps, and
+    /// report the reading as [`client::SliceTiming::first_frame_ns`]. The
+    /// coordinator subtracts the slice's start, a reading of the query's
+    /// [`crate::QueryTimings`], from it, so `clock` must be the clock those
+    /// read: the coordinator engine's monotonic clock. This reading is not
+    /// counted in the query's `timerReads`. Without a clock the decoder reads
+    /// none and the stamp is `None`.
+    pub fn with_first_frame_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.first_frame_clock = Some(clock);
+        self
     }
 
     /// Replace the frame cap with `max_frames`.
@@ -1644,6 +1754,11 @@ impl SliceStreamDecoder {
                 max: self.max_bytes,
             }));
         }
+        if self.first_frame_ns.is_none()
+            && let Some(clock) = &self.first_frame_clock
+        {
+            self.first_frame_ns = Some(clock.now_nanos());
+        }
         match frame.frame {
             Some(pb::fetch_response::Frame::Series(sf)) => {
                 self.scalar.extend(codec::decode_series_frame(sf)?);
@@ -1704,6 +1819,8 @@ impl SliceStreamDecoder {
             carried_abandoned_spend: false,
             timing: client::SliceTiming {
                 report: codec::decode_slice_report(summary.slice_report),
+                first_frame_ns: self.first_frame_ns,
+                worker: None,
             },
         })
     }

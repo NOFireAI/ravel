@@ -3425,6 +3425,7 @@ impl QueryEngine {
                         &self.config,
                         wall_deadline,
                         partial_aggregate,
+                        self.timings.as_deref(),
                     )
                     .await?
                 {

@@ -427,6 +427,7 @@ mod tests {
                 other: Duration::MAX,
             },
             phases: [max_times; QueryPhase::ALL.len()],
+            fanout: None,
         };
         // Every figure a `stats.phases` entry renders.
         let max_accounting = QueryAccountingSnapshot {

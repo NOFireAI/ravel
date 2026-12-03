@@ -4188,6 +4188,7 @@ fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
                         &config,
                         test_deadline(),
                         Some(want),
+                        None,
                     )
                     .await;
                 (got, accounting.snapshot().total_s3_bytes())
@@ -9126,6 +9127,7 @@ async fn an_older_worker_summary_decodes_as_not_reported() {
                     &accounting,
                     &EngineConfig::default(),
                     test_deadline(),
+                    None,
                     None,
                 )
                 .await
