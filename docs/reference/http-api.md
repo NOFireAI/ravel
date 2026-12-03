@@ -720,11 +720,21 @@ This route reads one record back by the request's query id, the value of the
   id never used, an id another tenant used, an evicted record, and any id
   while `--query-diagnostics-max-bytes` is 0. The answer is the same in each
   case, so it does not tell a caller whether another tenant used an id.
-- Methods other than GET are 405.
+- HEAD answers as GET, with the same authentication and the same status
+  codes, and no body. Other methods are 405.
+
+A record of a query that did not finish (`timeout`, `canceled` or `error`)
+holds the times, the stage in flight and the per-phase requests as measured
+up to that exit. The count fields of `timings` do not describe it: the
+segment counts (`snapshot.l0Segments`, `snapshot.l1Parts`,
+`segmentsPredicted`, `segmentsOpened`) are written only when a fetch attempt
+succeeds, and `seriesFolded` and `samplesFolded` only when the fold
+finishes, so a query cut before then reads 0 there.
 
 Records are kept in a bounded ring in the memory of the process that ran the
-query, are not durable, and are lost when it restarts. A request that reaches
-another replica gets a 404. See
+query, are not durable, and are lost when it restarts. In a fan-out
+deployment that is the coordinator that answered the request. A request that
+reaches another replica gets a 404. See
 [PromQL query diagnostics](../guides/observability.md#promql-query-diagnostics)
 for the ring's size, eviction and the log line.
 

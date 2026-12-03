@@ -18,21 +18,23 @@
 //! 8 MiB, so 512 slots); a slot holds one serialized record of at most
 //! [`MAX_DIAGNOSTIC_RECORD_BYTES`], so the record bytes held never exceed
 //! `max_bytes`. A record over that size is not stored. `0` turns the ring
-//! off. The ring is outside the process memory budget and every tenant's
-//! query budget: it is a fixed reservation the flag bounds.
+//! off. Memory is taken as records arrive, up to that bound plus the maps
+//! that index the records; nothing is allocated at start. None of it is
+//! charged to the process memory budget or to any tenant's query budget.
 //!
 //! A record is keyed by the pair (tenant hash, query id). Inserting a key
 //! that is already held replaces its record. When the ring is full, the
 //! oldest record of the tenant that holds the most records is evicted, ties
 //! going to the tenant whose oldest record is older. With one tenant that is
 //! oldest-first eviction. With several, a tenant loses a record only while
-//! it holds the most, so with `k` tenants active each keeps at least about
-//! `capacity / k` of its newest records, however fast another tenant
-//! queries.
+//! it holds the most, a tie included, so with `k` tenants active each keeps
+//! about `capacity / k` of its newest records. That bound is derived from
+//! the rule, not guaranteed: a tie can leave a tenant one record below its
+//! share.
 //!
 //! The ring is not durable. It is lost when the process restarts, nothing
 //! recovers it, and each process serves only the records of the queries it
-//! ran.
+//! ran: in a fan-out deployment, the coordinator that answered the request.
 //!
 //! # The endpoint and its tenancy
 //!
