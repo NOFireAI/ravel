@@ -247,9 +247,7 @@ mod tests {
     use ravel_commit::{keys, publish, record};
     use ravel_cpu_gate::MonotonicClock;
     use ravel_maintain::QueryAuditSink;
-    use ravel_object_store::fault::{
-        FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
-    };
+    use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
         Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta,
@@ -2260,12 +2258,11 @@ mod tests {
             Occurrence::Nth(2),
         );
         let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
-        let mut call = Box::pin(
-            fixture
-                .app
-                .clone()
-                .oneshot(query_request(&uri, Some(SENT_ID), true)),
-        );
+        let mut call = Box::pin(fixture.app.clone().oneshot(query_request(
+            &uri,
+            Some(SENT_ID),
+            true,
+        )));
         tokio::select! {
             biased;
             _ = &mut call => panic!("the query answered while its GET was held"),
@@ -2320,8 +2317,14 @@ mod tests {
         assert_eq!(record["inFlightStage"], JsonValue::Null, "{record}");
         assert_eq!(record["inFlightMs"], JsonValue::Null, "{record}");
         assert_eq!(record["endpoint"], "query", "{record}");
-        assert_eq!(record["timings"], json["data"]["stats"]["timings"], "{record}");
-        assert_eq!(record["phases"], json["data"]["stats"]["phases"], "{record}");
+        assert_eq!(
+            record["timings"], json["data"]["stats"]["timings"],
+            "{record}"
+        );
+        assert_eq!(
+            record["phases"], json["data"]["stats"]["phases"],
+            "{record}"
+        );
         assert_eq!(id.as_deref(), record["queryId"].as_str());
         assert_tiles(&record["timings"], "success");
 
@@ -2334,9 +2337,10 @@ mod tests {
             now,
         )
         .await;
-        let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+        let (status, id, json) = send(&fixture.app, &uri, None, true).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
         let record = one_record(&fixture.diagnostics, "audit");
+        assert_eq!(id.as_deref(), record["queryId"].as_str());
         assert_eq!(record["status"], "error", "{record}");
         assert_eq!(record["errorType"], "unavailable", "{record}");
         assert_eq!(record["inFlightStage"], "audit", "{record}");
@@ -2361,6 +2365,7 @@ mod tests {
         assert_eq!(record["errorType"], json["errorType"], "{record}");
         assert_eq!(record["inFlightStage"], "resolve", "{record}");
         let timings = &record["timings"];
+        assert_eq!(timings["route"], "none", "no fetch was reached: {record}");
         assert!(rendered_ns(timings, "/stages/resolveMs") > 0, "{record}");
         for part in [
             "resolveGenerationsMs",
@@ -2456,13 +2461,21 @@ mod tests {
         let fixture = clocked_fixture(1, 10, now).await;
         let secret = r#"zebra_secret_metric{team="ultraviolet-77"}"#;
         let unclosed = r#"zebra_secret_metric{team="ultraviolet-77""#;
-        for (query, want) in [(secret, StatusCode::OK), (unclosed, StatusCode::BAD_REQUEST)] {
+        for (query, want) in [
+            (secret, StatusCode::OK),
+            (unclosed, StatusCode::BAD_REQUEST),
+        ] {
             let uri = format!("/api/v1/query?query={}&time={time}", encode(query));
             let (status, _, json) = send(&fixture.app, &uri, None, true).await;
             assert_eq!(status, want, "{query}: {json}");
             let record = one_record(&fixture.diagnostics, query);
             let text = serde_json::to_string(&record).expect("serialize");
-            for needle in ["zebra_secret_metric", "ultraviolet-77", "team", "tenant-tiling"] {
+            for needle in [
+                "zebra_secret_metric",
+                "ultraviolet-77",
+                "team",
+                "tenant-tiling",
+            ] {
                 assert!(!text.contains(needle), "{needle} in {text}");
             }
             if want != StatusCode::OK {
@@ -2518,5 +2531,16 @@ mod tests {
             let record = one_record(&fixture.diagnostics, query);
             assert_eq!(record["timings"]["route"], route, "{query}: {record}");
         }
+
+        // A snapshot that holds no segment still reaches the fetch, which
+        // notes its route before it finds nothing to read.
+        let empty = clocked_fixture(0, 10, now).await;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let (status, _, json) = send(&empty.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let timings = &json["data"]["stats"]["timings"];
+        assert_eq!(timings["snapshot"]["l0Segments"], 0, "{json}");
+        assert_eq!(timings["route"], "local", "{json}");
+        one_record(&empty.diagnostics, "empty snapshot");
     }
 }

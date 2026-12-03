@@ -38,8 +38,8 @@ use ravel_memory::MemoryBudget;
 use ravel_types::TenantHash;
 
 use crate::diagnostic::QueryExitCell;
-use crate::{LiveQueryAccounting, QueryEngine};
 use crate::phase_accounting::QueryPhase;
+use crate::{LiveQueryAccounting, QueryEngine};
 
 /// One stage of a PromQL request, in execution order. Where each stage
 /// starts and ends is written once, in docs/query-engine.md, "What each

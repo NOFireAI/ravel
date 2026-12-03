@@ -10,6 +10,11 @@
 //!
 //! Authentication precedes admission: an anonymous caller is rejected before
 //! it can consume a permit from the fleet-global concurrency ceiling.
+//!
+//! The two PromQL handlers, `query` and `query_range`, also start the
+//! request's trace under its query id, own its diagnostic guard, and name the
+//! id on every response they return (docs/query-engine.md "Query id and
+//! diagnostic record").
 
 use std::sync::Arc;
 
