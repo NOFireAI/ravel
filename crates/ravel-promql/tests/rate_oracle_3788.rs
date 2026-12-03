@@ -7,7 +7,9 @@
 //! `rate` equals the port in every window compared, and both sums equal the
 //! port's. `rate_family_matches_the_oracle_port_bit_for_bit` compares `rate`,
 //! `increase` and `delta` with the port over generated series and
-//! whole-second ranges.
+//! whole-second ranges, and
+//! `rate_family_matches_the_oracle_port_over_millisecond_ranges` does the same
+//! over ranges of any whole number of milliseconds up to an hour.
 //!
 //! The port is tied to 81 answers the v3.13.1 oracle recorded: 25 in the
 //! default tests and 56 only in `cardinality_replay_meets_the_registered_figures`.
@@ -706,11 +708,11 @@ fn increase_over_the_clamp_windows_matches_the_oracle_port() {
 /// The property test's evaluation instant before its offset.
 const PROPERTY_BASE_MS: i64 = 1_700_000_000_000;
 
-/// One generated series for the property test: whole-second range, instant,
-/// timestamps and the counter and gauge values drawn for them.
+/// One generated series for the property tests: range in milliseconds,
+/// instant, timestamps and the counter and gauge values drawn for them.
 #[derive(Debug, Clone)]
 struct RateCase {
-    range_secs: i64,
+    range_ms: i64,
     eval_ms: i64,
     timestamps: Vec<i64>,
     counter: Vec<f64>,
@@ -736,85 +738,116 @@ fn counter_start() -> impl Strategy<Value = f64> {
     prop_oneof![Just(0.0), (1u32..100).prop_map(f64::from), 1.0e9f64..1.0e15,]
 }
 
+/// A case over a whole-second range, 1 s to 3,600 s.
+fn rate_case() -> impl Strategy<Value = RateCase> {
+    (1i64..=3_600).prop_flat_map(|range_secs| case_for_range(range_secs * 1000))
+}
+
+/// A case over a range of any whole number of milliseconds, from three
+/// equally weighted branches: whole seconds 1 s to 3,600 s, any length 1 ms
+/// to 3,600,000 ms, and any length 1,118 ms to 31,952 ms, the band where
+/// converting the range to seconds with one rounding and with Prometheus'
+/// two can part (#3788).
+fn rate_case_ms() -> impl Strategy<Value = RateCase> {
+    prop_oneof![
+        (1i64..=3_600).prop_map(|range_secs| range_secs * 1000),
+        1i64..=3_600_000,
+        1_118i64..=31_952,
+    ]
+    .prop_flat_map(case_for_range)
+}
+
 /// Strictly increasing whole-millisecond timestamps from at or before the
 /// window start to the instant, 1 to 24 of them. A gap is a multiple of 15 s
 /// (on a grid from the window start when the lead is one too), any 1 ms up to
 /// the range, or sometimes longer than the range. The two flags add a sample
 /// exactly at the window start (excluded) and exactly at the instant
 /// (included).
-fn rate_case() -> impl Strategy<Value = RateCase> {
-    (1i64..=3_600).prop_flat_map(|range_secs| {
-        let range_ms = range_secs * 1000;
-        let lead = prop_oneof![
-            (0i64..=range_ms / 15_000).prop_map(|k| k * 15_000),
-            0i64..=range_ms,
-        ];
-        let gap = prop_oneof![
-            4 => (1i64..=8).prop_map(|k| k * 15_000),
-            4 => 1i64..=range_ms,
-            1 => range_ms..=3 * range_ms,
-        ];
-        (
-            Just(range_secs),
-            0i64..3_600_000,
-            lead,
-            prop::collection::vec(gap, 0..22),
-            any::<bool>(),
-            any::<bool>(),
-            counter_start(),
-            prop::collection::vec(counter_step(), 24),
-            prop::collection::vec(-1.0e6f64..1.0e6, 24),
+fn case_for_range(range_ms: i64) -> impl Strategy<Value = RateCase> {
+    let lead = prop_oneof![
+        (0i64..=range_ms / 15_000).prop_map(|k| k * 15_000),
+        0i64..=range_ms,
+    ];
+    let gap = prop_oneof![
+        4 => (1i64..=8).prop_map(|k| k * 15_000),
+        4 => 1i64..=range_ms,
+        1 => range_ms..=3 * range_ms,
+    ];
+    (
+        Just(range_ms),
+        0i64..3_600_000,
+        lead,
+        prop::collection::vec(gap, 0..22),
+        any::<bool>(),
+        any::<bool>(),
+        counter_start(),
+        prop::collection::vec(counter_step(), 24),
+        prop::collection::vec(-1.0e6f64..1.0e6, 24),
+    )
+        .prop_map(
+            |(range_ms, offset, lead, gaps, at_start, at_end, start, steps, gauge)| {
+                let eval_ms = PROPERTY_BASE_MS + offset;
+                let window_start = eval_ms - range_ms;
+                let mut timestamps = vec![window_start - lead];
+                for g in gaps {
+                    let next = timestamps[timestamps.len() - 1] + g;
+                    if next > eval_ms {
+                        break;
+                    }
+                    timestamps.push(next);
+                }
+                if at_start {
+                    timestamps.push(window_start);
+                }
+                if at_end {
+                    timestamps.push(eval_ms);
+                }
+                timestamps.sort_unstable();
+                timestamps.dedup();
+                let mut counter = Vec::with_capacity(timestamps.len());
+                let mut value = start;
+                for step in steps.iter().take(timestamps.len()) {
+                    if !counter.is_empty() {
+                        value = match *step {
+                            CounterStep::Add(inc) => value + inc,
+                            CounterStep::ResetTo(v) => v,
+                        };
+                    }
+                    counter.push(value);
+                }
+                let gauge = gauge[..timestamps.len()].to_vec();
+                RateCase {
+                    range_ms,
+                    eval_ms,
+                    timestamps,
+                    counter,
+                    gauge,
+                }
+            },
         )
-            .prop_map(
-                |(range_secs, offset, lead, gaps, at_start, at_end, start, steps, gauge)| {
-                    let range_ms = range_secs * 1000;
-                    let eval_ms = PROPERTY_BASE_MS + offset;
-                    let window_start = eval_ms - range_ms;
-                    let mut timestamps = vec![window_start - lead];
-                    for g in gaps {
-                        let next = timestamps[timestamps.len() - 1] + g;
-                        if next > eval_ms {
-                            break;
-                        }
-                        timestamps.push(next);
-                    }
-                    if at_start {
-                        timestamps.push(window_start);
-                    }
-                    if at_end {
-                        timestamps.push(eval_ms);
-                    }
-                    timestamps.sort_unstable();
-                    timestamps.dedup();
-                    let mut counter = Vec::with_capacity(timestamps.len());
-                    let mut value = start;
-                    for step in steps.iter().take(timestamps.len()) {
-                        if !counter.is_empty() {
-                            value = match *step {
-                                CounterStep::Add(inc) => value + inc,
-                                CounterStep::ResetTo(v) => v,
-                            };
-                        }
-                        counter.push(value);
-                    }
-                    let gauge = gauge[..timestamps.len()].to_vec();
-                    RateCase {
-                        range_secs,
-                        eval_ms,
-                        timestamps,
-                        counter,
-                        gauge,
-                    }
-                },
-            )
-    })
 }
 
-/// Ravel's instant answer to `function(m[Ns])` at the case's instant over
+/// The range in seconds as v3.13.1's `Duration.Seconds()` computes it: whole
+/// seconds plus the remaining nanoseconds over 1e9.
+fn go_range_seconds(range_ms: i64) -> f64 {
+    (range_ms / 1000) as f64 + ((range_ms % 1000) * 1_000_000) as f64 / 1e9
+}
+
+/// How a property test writes the case's range in its query.
+#[derive(Debug, Clone, Copy)]
+enum RangeUnit {
+    /// `m[Ns]`, for a whole-second range; the port divides by N.
+    Seconds,
+    /// `m[Nms]`; the port divides by `go_range_seconds(N)`.
+    Milliseconds,
+}
+
+/// Ravel's instant answer to `function(m[range])` at the case's instant over
 /// one series `m` with `values`, against the port over the same window: no
 /// sample against `None`, or one sample with the port's bits.
 fn check_function_against_port(
     case: &RateCase,
+    unit: RangeUnit,
     function: &str,
     values: &[f64],
     is_counter: bool,
@@ -833,16 +866,25 @@ fn check_function_against_port(
     let source = TestSource::new()
         .with_series(&[("__name__", "m")], &source_samples)
         .expect("valid series");
-    let query = format!("{function}(m[{}s])", case.range_secs);
+    let range_ms = case.range_ms;
+    let (query, range_secs) = match unit {
+        RangeUnit::Seconds => (
+            format!("{function}(m[{}s])", range_ms / 1000),
+            (range_ms / 1000) as f64,
+        ),
+        RangeUnit::Milliseconds => (
+            format!("{function}(m[{range_ms}ms])"),
+            go_range_seconds(range_ms),
+        ),
+    };
     let got = Evaluator::new()
         .instant(&source, &query, case.eval_ms)
         .expect("evaluates");
-    let range_ms = case.range_secs * 1000;
     let port = prom_extrapolated_rate(
         in_window_for(&samples, case.eval_ms, range_ms),
         case.eval_ms - range_ms,
         case.eval_ms,
-        case.range_secs as f64,
+        range_secs,
         is_counter,
         is_rate,
     );
@@ -870,14 +912,56 @@ proptest! {
 
     /// Ravel's `rate`, `increase` and `delta` equal the port bit for bit over
     /// aligned and unaligned samples, counter resets, gaps longer than the
-    /// range and samples on both window boundaries. It covers whole-second
-    /// ranges only until the range conversion difference is fixed (#3788).
+    /// range and samples on both window boundaries, over whole-second ranges
+    /// written in seconds.
     #[test]
     fn rate_family_matches_the_oracle_port_bit_for_bit(case in rate_case()) {
-        check_function_against_port(&case, "rate", &case.counter, true, true)?;
-        check_function_against_port(&case, "increase", &case.counter, true, false)?;
-        check_function_against_port(&case, "delta", &case.gauge, false, false)?;
+        check_function_against_port(&case, RangeUnit::Seconds, "rate", &case.counter, true, true)?;
+        check_function_against_port(&case, RangeUnit::Seconds, "increase", &case.counter, true, false)?;
+        check_function_against_port(&case, RangeUnit::Seconds, "delta", &case.gauge, false, false)?;
     }
+
+    /// The same comparison over ranges of any whole number of milliseconds,
+    /// 1 ms to 3,600,000 ms, written in milliseconds, a third of them drawn
+    /// from 1,118 ms to 31,952 ms, where the range's conversion to seconds
+    /// can part from a single division (#3788).
+    #[test]
+    fn rate_family_matches_the_oracle_port_over_millisecond_ranges(case in rate_case_ms()) {
+        check_function_against_port(&case, RangeUnit::Milliseconds, "rate", &case.counter, true, true)?;
+        check_function_against_port(&case, RangeUnit::Milliseconds, "increase", &case.counter, true, false)?;
+        check_function_against_port(&case, RangeUnit::Milliseconds, "delta", &case.gauge, false, false)?;
+    }
+}
+
+/// A millisecond range literal selects the same range as the equal duration in
+/// minutes: `rate(m[300000ms])` answers in bits what `rate(m[5m])` does.
+#[test]
+fn a_millisecond_range_literal_answers_as_its_minute_form() {
+    let samples: Vec<(i64, f64)> = (0..30)
+        .map(|k| {
+            let ts_ms = PROPERTY_BASE_MS - 400_000 + 7_000 + k * 15_000;
+            (ts_ms * 1_000_000, 3.0 + 1.7 * k as f64)
+        })
+        .collect();
+    let source = TestSource::new()
+        .with_series(&[("__name__", "m")], &samples)
+        .expect("valid series");
+    let eval_ms = PROPERTY_BASE_MS;
+    let ms = Evaluator::new()
+        .instant(&source, "rate(m[300000ms])", eval_ms)
+        .expect("300000ms parses and evaluates");
+    let minutes = Evaluator::new()
+        .instant(&source, "rate(m[5m])", eval_ms)
+        .expect("5m parses and evaluates");
+    assert_eq!(ms.len(), 1, "300000ms: {ms:?}");
+    assert_eq!(minutes.len(), 1, "5m: {minutes:?}");
+    assert_eq!(
+        ms[0].value.to_bits(),
+        minutes[0].value.to_bits(),
+        "300000ms {} vs 5m {}",
+        ms[0].value,
+        minutes[0].value
+    );
 }
 
 #[test]

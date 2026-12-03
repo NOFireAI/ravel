@@ -4,16 +4,13 @@
 //! `promql/functions.go` (`extrapolatedRate`, `instantValue`,
 //! `linearRegression`, `funcResets`, `funcChanges`). `extrapolated_rate`
 //! follows the float branch of v3.13.1's `extrapolatedRate` statement for
-//! statement, for the selectors Ravel has, and `tests/rate_oracle_3788.rs`
-//! compares it with a port of that branch bit for bit over whole-second
-//! ranges. Two differences are known (#3788): a range that is not a whole
-//! number of seconds is converted to seconds with one rounding here and two
-//! in v3.13.1, which moves the range in seconds by 1 ULP, and so `rate` in
-//! its last bits, at some range lengths between 1.118 s and 31.952 s, until
-//! a follow-up change; and v3.13.1 also clamps a
-//! native-histogram counter at its zero point (#4852), which
-//! `histogram_extrapolated_rate` does not. The other formulas have not been
-//! checked against v3.13.1 at that level.
+//! statement, for the selectors Ravel has, the range's conversion to seconds
+//! included, and `tests/rate_oracle_3788.rs` compares it with a port of that
+//! branch bit for bit over ranges of any whole number of milliseconds (#3788).
+//! `histogram_extrapolated_rate` still differs from v3.13.1's native-histogram
+//! branch in two ways, both tracked in #4852: it has no zero-point clamp, and
+//! it converts a range with a fraction of a second with a single division.
+//! The other formulas have not been checked against v3.13.1 at that level.
 //!
 //! Timestamps are nanoseconds. Every interval this family divides by goes
 //! through [`ns_diff_to_seconds`], which picks its conversion path by
@@ -315,7 +312,7 @@ fn extrapolated_rate(
     }
     let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        factor /= ns_to_seconds(w.range_ns);
+        factor /= range_seconds(w.range_ns);
     }
     result_value *= factor;
     Some(result_value)
@@ -675,6 +672,14 @@ fn ns_to_seconds(ns: i64) -> f64 {
     }
 }
 
+/// The range in seconds as Prometheus' `Duration.Seconds()` computes it,
+/// whole seconds plus the remaining nanoseconds over 1e9, which for a range
+/// that is not a whole number of seconds can differ by 1 ULP from
+/// `ns_to_seconds`' single division (#3788).
+fn range_seconds(range_ns: i64) -> f64 {
+    (range_ns / 1_000_000_000) as f64 + (range_ns % 1_000_000_000) as f64 / 1e9
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -922,6 +927,55 @@ mod tests {
             "increase {got}: {:#018x}",
             got.to_bits()
         );
+    }
+
+    #[test]
+    fn rate_converts_a_fractional_range_to_seconds_as_prometheus_does() {
+        // Prometheus v3.13.1 divides by the range's Duration.Seconds(), whole
+        // seconds plus the remaining nanoseconds over 1e9 (#3788). Expected
+        // bits are computed from that conversion, not from Ravel. Sampled
+        // 1.118 s, both boundary gaps 0, so the factor is 1.0. The range in
+        // seconds is 1 + 0.118, 0x3ff1e353f7ced916, where 1118 / 1000 is
+        // 0x3ff1e353f7ced917; rate is 10 * (1.0 / (1 + 0.118)).
+        let samples = [sample(0, 10.0), sample(1_118, 20.0)];
+        let w = window(0, 1_118, 1_118);
+        let got = rate(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4021e39b3fa81252,
+            "rate {got}: {:#018x}",
+            got.to_bits()
+        );
+        // increase has no range division, so the conversion does not reach
+        // it: 10.
+        let got = increase(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4024000000000000,
+            "increase {got}: {:#018x}",
+            got.to_bits()
+        );
+    }
+
+    #[test]
+    fn range_seconds_departs_from_one_rounding_at_788_lengths() {
+        // Of the range lengths from 1 ms to 1 h, the two conversions part at
+        // exactly 788, from 1,118 ms to 31,952 ms, each by 1 ULP (#3788).
+        let mut departs = Vec::new();
+        for range_ms in 1_i64..=3_600_000 {
+            let one = ns_to_seconds(ms(range_ms)).to_bits();
+            let two = range_seconds(ms(range_ms)).to_bits();
+            if one != two {
+                assert_eq!(one.abs_diff(two), 1, "{range_ms} ms");
+                departs.push(range_ms);
+            }
+            if range_ms % 1000 == 0 {
+                assert_eq!(one, two, "whole-second {range_ms} ms");
+            }
+        }
+        assert_eq!(departs.len(), 788);
+        assert_eq!(departs.first(), Some(&1_118));
+        assert_eq!(departs.last(), Some(&31_952));
     }
 
     #[test]
