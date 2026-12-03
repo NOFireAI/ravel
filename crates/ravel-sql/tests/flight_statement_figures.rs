@@ -462,25 +462,37 @@ fn operator<'a>(operators: &'a [Value], name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} in {operators:?}"))
 }
 
-/// Every operator but the scan named `scan` reports its compute time as an
+/// The partitions of either samples scan over the fixture's two segments: two
+/// slices on a coordinator, at most two `RsegScanExec` partitions locally.
+const SCAN_PARTITIONS: u64 = 2;
+
+/// Whether `compute_ns` shows timed work for an operator of `partitions`
+/// partitions. DataFusion's `MetricsSet` sum counts an elapsed-compute timer
+/// that never ran as 1 ns per partition, so timed work is above the partition
+/// count, not above 0.
+fn timed(compute_ns: &Value, partitions: u64) -> bool {
+    compute_ns.as_u64().is_some_and(|ns| ns > partitions)
+}
+
+/// Every operator, the scan included, reports its compute time as an
 /// unsigned integer (ADR-4802 T8 sums it over the operators), and the dedup's
-/// shows timed work. DataFusion's `MetricsSet` sum counts an elapsed-compute
-/// timer that never ran as 1 ns, so timed work is above 1, not above 0.
-fn assert_compute_ns(operators: &[Value], scan: &str, line: &str) {
+/// (one partition) and either samples scan's show timed work.
+fn assert_compute_ns(operators: &[Value], line: &str) {
     for (position, op) in operators.iter().enumerate() {
         let name = op["name"].as_str().expect("a name");
-        if name == scan {
-            continue;
-        }
-        let compute_ns = op["compute_ns"].as_u64().unwrap_or_else(|| {
-            panic!("{name} at position {position} reports compute_ns as an integer: {line}")
-        });
-        if name == "RsegDedupExec" {
-            assert!(
-                compute_ns > 1,
-                "RsegDedupExec at position {position} reports timed work: {line}"
-            );
-        }
+        assert!(
+            op["compute_ns"].is_u64(),
+            "{name} at position {position} reports compute_ns as an integer: {line}"
+        );
+        let partitions = match name {
+            "RsegDedupExec" => 1,
+            "RsegScanExec" | "DistributedScanExec" => SCAN_PARTITIONS,
+            _ => continue,
+        };
+        assert!(
+            timed(&op["compute_ns"], partitions),
+            "{name} at position {position} reports timed work: {line}"
+        );
     }
 }
 
@@ -563,10 +575,10 @@ async fn legs(log: &CapturedLog) {
     let scan = operator(&operators, "DistributedScanExec");
     assert_eq!(scan["output_rows"], 5, "{line}");
     assert!(
-        scan["compute_ns"].is_null(),
-        "the scan reports no compute time, written null: {line}"
+        timed(&scan["compute_ns"], SCAN_PARTITIONS),
+        "the distributed scan reports its compute time: {line}"
     );
-    assert_compute_ns(&operators, "DistributedScanExec", &line);
+    assert_compute_ns(&operators, &line);
     for absent in [
         METRIC_A,
         METRIC_B,
@@ -637,10 +649,14 @@ async fn legs(log: &CapturedLog) {
     let operators = json(&leg, "operators");
     let scan = operator(&operators, "RsegScanExec");
     assert!(
-        scan["output_rows"].is_null() && scan["compute_ns"].is_null(),
-        "the local scan reports neither figure: {line}"
+        scan["output_rows"].is_null(),
+        "the local scan reports no output_rows: {line}"
     );
-    assert_compute_ns(&operators, "RsegScanExec", &line);
+    assert!(
+        timed(&scan["compute_ns"], SCAN_PARTITIONS),
+        "the local scan reports its compute time: {line}"
+    );
+    assert_compute_ns(&operators, &line);
 
     // Leg 6: past the ticket's deadline before the DoGet.
     let clock = TestClock::at(NOW_NS);
@@ -759,7 +775,7 @@ async fn legs(log: &CapturedLog) {
         "T9's DISTINCT: {line}"
     );
     assert_eq!(operators[count]["output_rows"], 1, "the count: {line}");
-    assert_compute_ns(&operators, "DistributedScanExec", &line);
+    assert_compute_ns(&operators, &line);
     for absent in [METRIC_A, METRIC_B, "value < 100"] {
         assert!(!line.contains(absent), "{absent:?} in {line}");
     }

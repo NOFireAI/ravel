@@ -966,6 +966,7 @@ impl ExecutionPlan for DistributedScanExec {
         let max_bytes_scanned = self.max_bytes_scanned;
         let schema = self.schema();
         let figures = SliceMetrics::new(&self.metrics, partition);
+        let compute = MetricBuilder::new(&self.metrics).elapsed_compute(partition);
 
         // The whole sequence runs inside the partition's stream, so it is paid
         // lazily, on the first poll, exactly where a single fetch used to be.
@@ -1061,7 +1062,13 @@ impl ExecutionPlan for DistributedScanExec {
         };
 
         let batches = futures::stream::once(setup).try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+        Ok(Box::pin(crate::compute_time::TimedStream::new(
+            stream,
+            compute,
+            crate::compute_time::compute_clock(),
+        )))
     }
 }
 
