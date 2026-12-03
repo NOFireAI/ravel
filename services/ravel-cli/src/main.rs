@@ -10355,4 +10355,146 @@ mod rebuild_key_index_dispatch_tests {
             1
         );
     }
+
+    /// A fake S3 holding four sealed metrics objects, each with 180
+    /// 20-sample series over 19 label values: the part's three series
+    /// fields pass the default 1% cap and stay under a cap of 1,000,000 ppm,
+    /// while its `label_value` leaf stays under its own cap.
+    async fn wide_metrics_store() -> (String, std::sync::Arc<FakeS3>) {
+        use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
+        use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId};
+
+        let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
+        let args = store::StoreArgs::try_parse_from(&argv(&endpoint, &[])[..11])
+            .expect("store flags parse");
+        let plain = store::build_store(&args).expect("store");
+        let tenant_hash = TenantId::new(TENANT).hash();
+        let created = ravel_cli::now_ns().expect("wall clock") - 3 * NS_PER_HOUR;
+        for writer_seq in 1..=4u64 {
+            let mut series = Vec::new();
+            let mut ordinal: u128 = 0;
+            let mut x = writer_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            for region in ["east", "west", "north"] {
+                for zone in ["a", "b", "c", "d", "e", "f"] {
+                    for rack in 0..10 {
+                        ordinal += 1;
+                        let label = |name: &str, value: String| Label {
+                            name: name.to_string(),
+                            value,
+                        };
+                        series.push(SeriesInput {
+                            series_id: SeriesId((ordinal << 64 | ordinal).to_be_bytes()),
+                            labels: LabelSet::new(vec![
+                                label(METRIC_NAME_LABEL, "up".to_string()),
+                                label("region", region.to_string()),
+                                label("zone", zone.to_string()),
+                                label("rack", rack.to_string()),
+                            ])
+                            .expect("valid labels"),
+                            samples: (0..20i64)
+                                .map(|i| {
+                                    x ^= x << 13;
+                                    x ^= x >> 7;
+                                    x ^= x << 17;
+                                    Sample {
+                                        ts_ns: created - (20 - i) * 1_000_000,
+                                        value: f64::from_bits(x >> 12 | 0x3ff0_0000_0000_0000),
+                                    }
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+            }
+            let writer_id = Uuid::from_u128(u128::from(writer_seq));
+            let written = SegmentWriter::write(
+                series,
+                SegmentIdentity {
+                    tenant_hash: tenant_hash.0,
+                    shard: 0,
+                    writer_id: writer_id.to_string(),
+                    writer_epoch: 1,
+                    writer_seq,
+                },
+                IngestBounds {
+                    min_ingest_ts_ns: created - 1_000,
+                    max_ingest_ts_ns: created,
+                },
+            )
+            .expect("write RSEG");
+            let commit = record::build(NewCommitRecord {
+                tenant_hash,
+                signal: Signal::Metrics,
+                shard: 0,
+                writer_id,
+                writer_epoch: 1,
+                writer_seq,
+                object_size: written.bytes.len() as u64,
+                content_hash: written.summary.blake3,
+                sample_count: written.summary.sample_count,
+                series_count: written.summary.series_count,
+                min_event_ts_ns: written.summary.min_event_ts_ns,
+                max_event_ts_ns: written.summary.max_event_ts_ns,
+                min_ingest_ts_ns: created - 1_000,
+                max_ingest_ts_ns: created,
+                segment_format_version: 1,
+                created_unix_ns: created,
+                ingest_hour_bucket: u32::try_from(created.div_euclid(NS_PER_HOUR))
+                    .expect("fits u32"),
+            })
+            .expect("valid record");
+            let data_key = keys::reconstruct_data_key(&commit).expect("data key");
+            publish::put_data_object(plain.as_ref(), &data_key, written.bytes)
+                .await
+                .expect("put data object");
+            publish::publish(plain.as_ref(), &commit, &RetryPolicy::default())
+                .await
+                .expect("publish");
+        }
+        (endpoint, fake)
+    }
+
+    /// Leaf PUTs of a metrics fold with `--metrics-series-index` and `extra`;
+    /// with `rebuild`, of a `--rebuild-key-index --metrics-series-index` run
+    /// with `extra` after a fold with the leaf build off.
+    async fn metrics_series_leaf_puts(rebuild: bool, extra: &[&str]) -> usize {
+        let (endpoint, fake) = wide_metrics_store().await;
+        let base = [
+            "catalog", "fold", "--tenant", TENANT, "--shards", "1", "--signal", "metrics",
+        ];
+        if rebuild {
+            let mut command = base.to_vec();
+            command.push("--no-key-index-leaves");
+            run_command(&endpoint, &command).await;
+            assert_eq!(kidx_puts(&fake), 0, "folded with leaves off");
+        }
+        let mut command = base.to_vec();
+        if rebuild {
+            command.push("--rebuild-key-index");
+        }
+        command.push("--metrics-series-index");
+        command.extend_from_slice(extra);
+        run_command(&endpoint, &command).await;
+        kidx_puts(&fake)
+    }
+
+    /// Issue #4146: `--metrics-series-index-max-ratio-ppm` reaches the fold
+    /// and the rebuild dispatch. At the default cap the part's series fields
+    /// are over it and only the `label_value` leaf is PUT; at 1,000,000 ppm
+    /// the three series leaves are PUT beside it.
+    #[tokio::test]
+    async fn the_series_index_cap_reaches_the_fold_and_rebuild_dispatch() {
+        for rebuild in [false, true] {
+            assert_eq!(metrics_series_leaf_puts(rebuild, &[]).await, 1, "{rebuild}");
+            assert_eq!(
+                metrics_series_leaf_puts(
+                    rebuild,
+                    &["--metrics-series-index-max-ratio-ppm", "1000000"]
+                )
+                .await,
+                4,
+                "{rebuild}"
+            );
+        }
+    }
 }
