@@ -1720,13 +1720,21 @@ mod tests {
                 },
             })
         };
-        assert_eq!(stage_nanos(&record(Value::Null)), None, "null observes nothing");
+        assert_eq!(
+            stage_nanos(&record(Value::Null)),
+            None,
+            "null observes nothing"
+        );
         let mut missing = record(serde_json::json!(7.5));
         missing["timings"]["stages"]
             .as_object_mut()
             .expect("stages")
             .remove("encodeMs");
-        assert_eq!(stage_nanos(&missing), None, "a missing figure observes nothing");
+        assert_eq!(
+            stage_nanos(&missing),
+            None,
+            "a missing figure observes nothing"
+        );
 
         let nanos = stage_nanos(&record(serde_json::json!(7.5))).expect("eight figures");
         assert_eq!(nanos, [0, 0, 7_500_000, 0, 0, 0, 0, 250_000]);
@@ -1780,12 +1788,9 @@ mod tests {
         let catalog = Arc::new(
             Catalog::new(Arc::clone(&store_dyn), CatalogConfig::default()).expect("catalog"),
         );
-        let engine = ravel_query::QueryEngine::new(
-            catalog,
-            store_dyn,
-            ravel_query::EngineConfig::default(),
-        )
-        .with_monotonic_clock(Arc::new(ManualClock(AtomicU64::new(0))));
+        let engine =
+            ravel_query::QueryEngine::new(catalog, store_dyn, ravel_query::EngineConfig::default())
+                .with_monotonic_clock(Arc::new(ManualClock(AtomicU64::new(0))));
         let resolver: Arc<dyn TenantResolver> = Arc::new(StaticBearerTokenResolver::new(
             HashMap::from([(ACME.to_string(), acme.clone())]),
         ));

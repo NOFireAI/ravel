@@ -9602,11 +9602,11 @@ impl QueryAccountingMetrics {
     pub fn query_stage_snapshot(&self) -> QueryStageSnapshot {
         let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
         QueryStageSnapshot {
-            buckets: self
-                .stages
-                .buckets
-                .each_ref()
-                .map(|stages| stages.each_ref().map(|buckets| buckets.each_ref().map(load))),
+            buckets: self.stages.buckets.each_ref().map(|stages| {
+                stages
+                    .each_ref()
+                    .map(|buckets| buckets.each_ref().map(load))
+            }),
             sum_nanos: self
                 .stages
                 .sum_nanos
