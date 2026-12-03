@@ -575,15 +575,16 @@ fn clamp_windows_differ_by_the_registered_bits() {
     let m = ravel_range(&source_for(&gs, p.steps), PER_SERIES, p);
     assert_eq!(m.len(), 42);
 
-    let mut by_series: Vec<(u64, Vec<(i64, f64)>, Vec<f64>)> = (0..m.len())
+    // Per result series: its index, its generated samples, Ravel's values.
+    type SeriesRun = (u64, Vec<(i64, f64)>, Vec<f64>);
+    let mut by_series: Vec<SeriesRun> = (0..m.len())
         .map(|i| {
             let g = series_index(&m, i);
             (g, counter_series(g, p.steps), grid_values(&m, i, p))
         })
         .collect();
     by_series.sort_by_key(|(g, _, _)| *g);
-    let mut found: Vec<u64> = by_series.iter().map(|(g, _, _)| *g).collect();
-    found.dedup();
+    let found: Vec<u64> = by_series.iter().map(|(g, _, _)| *g).collect();
     let mut want = gs.clone();
     want.sort_unstable();
     assert_eq!(found, want, "one result series per row");
@@ -600,9 +601,9 @@ fn clamp_windows_differ_by_the_registered_bits() {
     let mut windows = 0;
     let mut above_64: Vec<(u64, u64)> = Vec::new();
     for (g, samples, ravel) in &by_series {
-        for point in 0..p.points() {
+        for (point, &ravel_value) in ravel.iter().enumerate() {
             let step = p.point_step(point);
-            let gap = d(port_rate(samples, step), ravel[point]);
+            let gap = d(port_rate(samples, step), ravel_value);
             windows += 1;
             if gap > 64 {
                 above_64.push((*g, step));
@@ -673,7 +674,7 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     let order = label_order(p.series);
     let job_members: Vec<usize> = order
         .iter()
-        .filter(|&&g| g % 4 == 0)
+        .filter(|&&g| g.is_multiple_of(4))
         .map(|&g| g as usize)
         .collect();
     let all_members: Vec<usize> = order.iter().map(|&g| g as usize).collect();
@@ -803,7 +804,7 @@ fn cardinality_replay_reproduces_the_published_gaps() {
                 }
                 fanout_port[point].add(port);
                 fanout_fold[point].add(ravel[point]);
-                if g % 4 == 0 {
+                if g.is_multiple_of(4) {
                     job_port[point].add(port);
                     job_fold[point].add(ravel[point]);
                 }
