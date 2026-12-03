@@ -930,6 +930,152 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // Operator figures
+    // -----------------------------------------------------------------
+
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::error::{DataFusionError, Result as DFResult};
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+    use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+    use datafusion::physical_plan::{
+        DisplayAs, DisplayFormatType, Partitioning, PlanProperties, SendableRecordBatchStream,
+    };
+
+    /// A plan node that reports the metrics it is given and executes nothing.
+    #[derive(Debug)]
+    struct FiguresStub {
+        name: &'static str,
+        metrics: Option<ExecutionPlanMetricsSet>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl FiguresStub {
+        fn plan(
+            name: &'static str,
+            metrics: Option<ExecutionPlanMetricsSet>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Arc<dyn ExecutionPlan> {
+            let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
+            Arc::new(FiguresStub {
+                name,
+                metrics,
+                children,
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+            })
+        }
+    }
+
+    impl DisplayAs for FiguresStub {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "{}", self.name)
+        }
+    }
+
+    impl ExecutionPlan for FiguresStub {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            self.children.iter().collect()
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+        ) -> DFResult<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+            self.metrics
+                .as_ref()
+                .map(ExecutionPlanMetricsSet::clone_inner)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> DFResult<SendableRecordBatchStream> {
+            Err(DataFusionError::Internal(
+                "a figures stub never runs".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn operators_json_writes_null_for_a_figure_not_reported() {
+        let counted = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&counted).output_rows(0).add(3);
+        let timed = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&timed)
+            .elapsed_compute(0)
+            .add_duration(Duration::from_nanos(1_500));
+        let root = FiguresStub::plan(
+            "CountedExec",
+            Some(counted),
+            vec![
+                FiguresStub::plan("UnreportedExec", None, Vec::new()),
+                FiguresStub::plan("TimedExec", Some(timed), Vec::new()),
+            ],
+        );
+
+        let operators = operators_json(&root);
+        assert_eq!(
+            operators,
+            vec![
+                serde_json::json!({
+                    "position": 0,
+                    "name": "CountedExec",
+                    "output_rows": 3,
+                    "compute_ns": null,
+                }),
+                serde_json::json!({
+                    "position": 1,
+                    "name": "UnreportedExec",
+                    "output_rows": null,
+                    "compute_ns": null,
+                }),
+                serde_json::json!({
+                    "position": 2,
+                    "name": "TimedExec",
+                    "output_rows": null,
+                    "compute_ns": 1_500,
+                }),
+            ]
+        );
+        for (op, field) in [
+            (&operators[0], "compute_ns"),
+            (&operators[1], "output_rows"),
+            (&operators[1], "compute_ns"),
+            (&operators[2], "output_rows"),
+        ] {
+            assert!(op[field].is_null(), "{field} of {op}");
+            assert_ne!(op[field], 0, "{field} of {op}");
+        }
+    }
+
+    // -----------------------------------------------------------------
     // Stream-completion audit (ADR-0062 §2a)
     // -----------------------------------------------------------------
 
