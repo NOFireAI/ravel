@@ -44,9 +44,10 @@
 //! | `message` | `null`, or the status message or error text, at most 500 characters, with the token removed. |
 //! | `rows`, `batches` | Integers when the outcome is `ok`, else `null`. |
 //! | `endpoints` | The `FlightInfo`'s endpoint count, or `null` before it arrived. |
-//! | `client_elapsed_ms` | Milliseconds on a monotonic clock from just before `GetFlightInfo` to the end or the cut. |
+//! | `client_elapsed_ms` | Milliseconds on a monotonic clock from just before `GetFlightInfo` to the end or the cut; `null` when no call started (an endpoint that is not a URI). |
 //!
-//! The token appears in no field.
+//! The token appears in no field. [`FlightStatement`]'s `Debug` output shows
+//! the token as `<redacted>`.
 
 use std::time::{Duration, Instant};
 
@@ -67,8 +68,9 @@ pub const SCHEMA: &str = "metricsbench-flight-sql/1";
 /// The longest `message` kept, in characters.
 pub const MESSAGE_MAX_CHARS: usize = 500;
 
-/// One statement to send.
-#[derive(Debug, Clone)]
+/// One statement to send. Its `Debug` output shows the token as
+/// `<redacted>`.
+#[derive(Clone)]
 pub struct FlightStatement {
     /// `http://HOST:PORT`.
     pub endpoint: String,
@@ -83,6 +85,19 @@ pub struct FlightStatement {
     pub window: Option<(String, String)>,
     /// The limit on the whole flow.
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for FlightStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightStatement")
+            .field("endpoint", &self.endpoint)
+            .field("token", &format_args!("<redacted>"))
+            .field("sql", &self.sql)
+            .field("query_id", &self.query_id)
+            .field("window", &self.window)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// How the statement ended.
@@ -135,8 +150,9 @@ pub struct FlightStatementResult {
     pub batches: Option<u64>,
     /// The `FlightInfo`'s endpoint count, once it arrived.
     pub endpoints: Option<u64>,
-    /// Client-side elapsed milliseconds, monotonic.
-    pub client_elapsed_ms: f64,
+    /// Client-side elapsed milliseconds, monotonic; `None` when no call
+    /// started (an endpoint that is not a URI).
+    pub client_elapsed_ms: Option<f64>,
 }
 
 /// Whether `hex` is a query id the server accepts: exactly 32 characters of
@@ -205,7 +221,7 @@ pub async fn run_flight_statement(statement: &FlightStatement) -> FlightStatemen
                 grpc_code: None,
                 message: format!("invalid endpoint: {error}"),
             };
-            return result(statement, &progress, Err(Some(failure)), 0.0);
+            return result(statement, &progress, Err(Some(failure)), None);
         }
     };
     let mut client = FlightSqlServiceClient::new(channel.connect_lazy());
@@ -228,7 +244,7 @@ pub async fn run_flight_statement(statement: &FlightStatement) -> FlightStatemen
         Ok(Err(failure)) => Err(Some(failure)),
         Err(_elapsed) => Err(None),
     };
-    result(statement, &progress, ended, elapsed_ms)
+    result(statement, &progress, ended, Some(elapsed_ms))
 }
 
 /// `GetFlightInfo`, then `DoGet` per endpoint, draining every batch.
@@ -266,7 +282,7 @@ fn result(
     statement: &FlightStatement,
     progress: &Progress,
     ended: Result<(), Option<Failure>>,
-    client_elapsed_ms: f64,
+    client_elapsed_ms: Option<f64>,
 ) -> FlightStatementResult {
     let (outcome, grpc_code, message, rows, batches) = match ended {
         Ok(()) => (
@@ -330,6 +346,22 @@ mod tests {
         assert_eq!(clean_message(&long, "t").chars().count(), MESSAGE_MAX_CHARS);
     }
 
+    #[test]
+    fn a_statement_debug_hides_the_token() {
+        let statement = FlightStatement {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            token: "debug-secret-token-4820".to_string(),
+            sql: "SELECT 1".to_string(),
+            query_id: "abc".repeat(10) + "de",
+            window: Some(("0".to_string(), "14400".to_string())),
+            timeout: Duration::from_secs(30),
+        };
+        let debug = format!("{statement:?}");
+        assert!(!debug.contains("debug-secret-token-4820"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains(&statement.query_id), "{debug}");
+    }
+
     #[tokio::test]
     async fn an_endpoint_that_is_not_a_uri_is_an_error_result() {
         let result = run_flight_statement(&FlightStatement {
@@ -352,6 +384,8 @@ mod tests {
                 .is_some_and(|m| m.starts_with("invalid endpoint")),
             "{result:?}"
         );
+        // No call started, so nothing was measured.
+        assert_eq!(result.client_elapsed_ms, None, "{result:?}");
     }
 
     #[tokio::test]
