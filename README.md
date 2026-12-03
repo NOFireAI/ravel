@@ -183,6 +183,10 @@ is also in the 0.37.0 image the quickstart pins. Query surfaces serve in
   ([PromQL over logs](docs/guides/query.md#promql-over-logs)).
 - Parquet tables read files in place from a location an operator grants the
   tenant ([Parquet table DDL](docs/guides/query.md#parquet-table-ddl)).
+- `GET /api/v1/query_diagnostics/{query_id}` returns how a recent PromQL
+  query ran (its status, the stage in flight when it failed, and its timings)
+  to the tenant that ran it, from the memory of the process that served it
+  ([PromQL query diagnostics](docs/guides/observability.md#promql-query-diagnostics)).
 
 The [query guide](docs/guides/query.md) covers each surface, and the
 [HTTP API reference](docs/reference/http-api.md) lists every route.

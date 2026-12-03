@@ -113,7 +113,9 @@ The key layout and the mutability rule for every one of them are in
 ## Which processes are disposable
 
 All of them. Disposable is a stronger claim than stateless. A process holds
-buffered records, a resolved snapshot, a read cache, and a membership view.
+buffered records, a resolved snapshot, a read cache, and a membership view,
+and a query process also holds the diagnostic records of its recent PromQL
+queries, which a restart discards.
 It never holds state that another process needs to recover. No restart path
 reads a file that another process wrote locally, and no correctness argument
 depends on a particular process returning.
