@@ -870,7 +870,11 @@ mod tests {
 
     impl crate::QueryDiagnosticSink for CollectingSink {
         fn record(&self, record: crate::QueryDiagnosticRecord) {
-            self.records.lock().expect("records").push(record);
+            // A sink must not panic: the guard may record while unwinding.
+            match self.records.lock() {
+                Ok(mut records) => records.push(record),
+                Err(poisoned) => poisoned.into_inner().push(record),
+            }
         }
     }
 
