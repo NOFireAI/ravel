@@ -2,7 +2,17 @@
 //! port of Prometheus v3.13.1's `extrapolatedRate` and compensated sum over the
 //! MetricsBench counter family. The expected figures were posted on #3788
 //! before this file existed; those marked model, in an assertion message or a
-//! table comment, come from the offline model's output files instead.
+//! comment, come from the offline model's output files instead.
+//!
+//! The port is tied to 81 answers the v3.13.1 oracle recorded: 25 in the
+//! default tests and 56 only in `cardinality_replay_reproduces_the_published_gaps`.
+//! That replay is ignored, and no CI job runs it. Run it in release mode with
+//! `cargo test --locked -p ravel-promql --release --test rate_oracle_3788 --
+//! --ignored --exact cardinality_replay_reproduces_the_published_gaps`. On a
+//! 16-core amd64 host it ran in 12 s, after a 33 s cold build. Its sums are
+//! not Ravel's `sum`: they fold Ravel's per-series `rate` values with
+//! `ZeroFold`, which `ci_profile_sum_gaps_are_one_ulp` shows equal to Ravel's
+//! `sum` in bits on the ci profile.
 #![allow(clippy::expect_used)]
 
 use ravel_promql::{Evaluator, RangeMatrix, testsource::TestSource};
@@ -882,8 +892,9 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(
         sum_gap_summary(&fanout_gaps),
         (1_072_151_096, 30, 58),
-        "fan-out: max d, its first point, points at d 0 (model)"
+        "fan-out: max d and its first point; points at d 0 (model)"
     );
+    // Ravel's fold and the port's sum at point 30 (model).
     assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea4ae2f667);
     assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
 
@@ -893,8 +904,9 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(
         sum_gap_summary(&job_gaps),
         (2_468_810_831, 108, 80),
-        "job sum: max d, its first point, points at d 0 (model)"
+        "job sum: max d and its first point; points at d 0 (model)"
     );
+    // Ravel's fold and the port's sum at point 108 (model).
     assert_eq!(job_fold[108].value().to_bits(), 0x40e9153e58a8b7d3);
     assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
 }
