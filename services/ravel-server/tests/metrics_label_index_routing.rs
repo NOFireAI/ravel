@@ -140,6 +140,7 @@ impl ObjectStoreBackend for RecordingStore {
 /// Writes and commits one RSEG object into `hour`, its samples starting at
 /// `base_ts`: one series `instance="{instance}"`, plus one
 /// `instance="target", object="o{seq}"` series when `holds_target`.
+#[allow(clippy::too_many_arguments)]
 async fn publish_object(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantId,
