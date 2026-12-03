@@ -233,10 +233,10 @@ pub(crate) struct PhaseTimes {
     /// The wall time covered by at least one of its intervals.
     pub(crate) union_ns: u64,
     /// GET limiter and read gate waits; `None` for resolve, whose waits are
-    /// inside the catalog.
+    /// inside the catalog, and for fetch, which no PromQL path times.
     pub(crate) wait_ns: Option<u64>,
-    /// Synchronous decode and fold sections; `None` for resolve, plan and
-    /// keyIndex, whose synchronous work is not timed.
+    /// Synchronous decode and fold sections; `None` for resolve, plan,
+    /// keyIndex and fetch, whose synchronous work is not timed.
     pub(crate) compute_ns: Option<u64>,
     /// GETs issued inside the phase's scope.
     pub(crate) gets: u64,
@@ -582,7 +582,7 @@ impl QueryTimings {
             }
             times.busy_ns = busy;
             times.union_ns = union;
-            times.wait_ns = Some(intervals.wait_ns);
+            times.wait_ns = times_wait(phase).then_some(intervals.wait_ns);
             times.compute_ns = times_compute(phase).then_some(intervals.compute_ns);
         }
         out
@@ -667,13 +667,24 @@ fn close_open(state: &mut StageState, now: u64) {
     }
 }
 
+/// Whether `phase` times its waits. Resolve's run in the catalog, and no
+/// PromQL path opens a fetch interval, so their wait is `None` rather than a
+/// 0 nothing measured.
+fn times_wait(phase: QueryPhase) -> bool {
+    match phase {
+        QueryPhase::Plan | QueryPhase::Probe | QueryPhase::Scan | QueryPhase::KeyIndex => true,
+        QueryPhase::Resolve | QueryPhase::Fetch => false,
+    }
+}
+
 /// Whether `phase` times its synchronous work as compute. Resolve's runs in
 /// the catalog, and plan's footer decode and keyIndex's leaf decode are not
-/// timed, so their compute is `None` rather than a 0 nothing measured.
+/// timed, nor is anything in fetch, which no PromQL path opens, so their
+/// compute is `None` rather than a 0 nothing measured.
 fn times_compute(phase: QueryPhase) -> bool {
     match phase {
-        QueryPhase::Probe | QueryPhase::Scan | QueryPhase::Fetch => true,
-        QueryPhase::Resolve | QueryPhase::Plan | QueryPhase::KeyIndex => false,
+        QueryPhase::Probe | QueryPhase::Scan => true,
+        QueryPhase::Resolve | QueryPhase::Plan | QueryPhase::KeyIndex | QueryPhase::Fetch => false,
     }
 }
 

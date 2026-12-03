@@ -964,6 +964,8 @@ mod tests {
         /// A distributed context whose every slice answers `TIMEOUT`, with
         /// thresholds that distribute every query.
         stopped_slices: bool,
+        /// A concurrency limit of 0, so admission refuses every query.
+        refuse_admission: bool,
     }
 
     impl FixtureOptions {
@@ -982,6 +984,7 @@ mod tests {
                 max_samples: None,
                 audit_fails: false,
                 stopped_slices: false,
+                refuse_admission: false,
             }
         }
     }
@@ -1176,13 +1179,20 @@ mod tests {
         let mut tokens = HashMap::new();
         tokens.insert("secret-phases".to_string(), tenant_id);
         let diagnostics = Arc::new(CollectingSink::default());
-        let state = AppState::new(
+        let mut state = AppState::new(
             Arc::clone(&engine),
             Arc::new(StaticBearerTokenResolver::new(tokens)),
         )
         .with_audit_sink(audit.clone())
-        .with_cost_recorder(cost.clone())
-        .with_diagnostic_sink(diagnostics.clone());
+        .with_cost_recorder(cost.clone());
+        if opts.refuse_admission {
+            // A bounded controller's threshold starts at its cap, so a cap
+            // of 0 refuses every query with no reconcile pass.
+            state = state.with_query_admission(crate::QueryAdmissionController::shared(
+                crate::QueryConcurrencyLimit::Bounded(0),
+            ));
+        }
+        let state = state.with_diagnostic_sink(diagnostics.clone());
         ClockedFixture {
             app: router(state),
             engine,
@@ -1476,11 +1486,15 @@ mod tests {
         assert!(union < busy, "{timings}");
         assert_eq!(wait, Some(7 * MS), "plan waitMs in {timings}");
         assert_eq!(compute, None, "plan computeMs in {timings}");
-        for phase in ["probe", "scan", "keyIndex", "fetch"] {
-            let compute = (phase != "keyIndex").then_some(0);
+        for (phase, wait, compute) in [
+            ("probe", Some(0), Some(0)),
+            ("scan", Some(0), Some(0)),
+            ("keyIndex", Some(0), None),
+            ("fetch", None, None),
+        ] {
             assert_eq!(
                 phase_ns(&timings, phase),
-                (0, 0, Some(0), compute),
+                (0, 0, wait, compute),
                 "{phase} in {timings}"
             );
         }
@@ -1790,8 +1804,9 @@ mod tests {
     /// Issue #4818: `timings.phases` has one member per `QueryPhase`, keyed by
     /// its name in `QueryPhase::ALL` order, read on the raw response text (a
     /// parsed `serde_json::Value` sorts its keys here). `waitMs` is `null` for
-    /// resolve and a number for every other phase; `computeMs` is `null` for
-    /// resolve, plan and keyIndex and a number for probe, scan and fetch.
+    /// resolve and fetch and a number for every other phase; `computeMs` is
+    /// `null` for resolve, plan, keyIndex and fetch and a number for probe and
+    /// scan.
     #[tokio::test]
     async fn phases_object_has_every_query_phase() {
         use crate::phase_accounting::QueryPhase;
@@ -1829,12 +1844,16 @@ mod tests {
         let phases = &json["data"]["stats"]["timings"]["phases"];
         assert!(phases["resolve"]["waitMs"].is_null(), "{phases}");
         for phase in &want[1..] {
-            assert!(phases[phase]["waitMs"].is_f64(), "{phase}: {phases}");
+            if *phase == "fetch" {
+                assert!(phases[phase]["waitMs"].is_null(), "{phase}: {phases}");
+            } else {
+                assert!(phases[phase]["waitMs"].is_f64(), "{phase}: {phases}");
+            }
         }
-        for phase in ["resolve", "plan", "keyIndex"] {
+        for phase in ["resolve", "plan", "keyIndex", "fetch"] {
             assert!(phases[phase]["computeMs"].is_null(), "{phase}: {phases}");
         }
-        for phase in ["probe", "scan", "fetch"] {
+        for phase in ["probe", "scan"] {
             assert!(phases[phase]["computeMs"].is_f64(), "{phase}: {phases}");
         }
         assert_eq!(
@@ -2200,10 +2219,10 @@ mod tests {
     /// elapsed time, a sealed timings block and the per-phase GETs issued so
     /// far, the held one included.
     ///
-    /// The deadline leg runs on tokio's real clock: ravel-query's tokio has
-    /// no `test-util`, so `start_paused` is not available. No record reads
-    /// that clock; the timings read the store clock.
-    #[tokio::test]
+    /// Both legs run on tokio's paused clock, which advances to the engine's
+    /// 2 s timeout only once the runtime idles on the held GET. No record
+    /// reads that clock; the timings read the store clock.
+    #[tokio::test(start_paused = true)]
     async fn a_timed_out_and_a_cancelled_query_each_leave_one_record() {
         let now = 1_700_000_000 * NS_PER_SEC;
         let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
@@ -2511,6 +2530,128 @@ mod tests {
         assert_eq!(record["inFlightStage"], "fetch", "{record}");
         assert_eq!(record["timings"]["route"], "fanout", "{record}");
         assert_tiles(&record["timings"], "stopped slice");
+    }
+
+    /// Issue #4818: on `/api/v1/query_range`, an engine error, an audit
+    /// failure and a slice stopped at the deadline each leave exactly one
+    /// record, with the response's id, status and `errorType` and the stage
+    /// the query exited in.
+    #[tokio::test]
+    async fn range_exits_each_leave_one_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let uri =
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s");
+        // (case, options, response status, record status, errorType, stage)
+        let legs = [
+            (
+                "max_samples",
+                FixtureOptions {
+                    max_samples: Some(1),
+                    ..FixtureOptions::new(2, 10)
+                },
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "error",
+                "execution",
+                "fold",
+            ),
+            (
+                "audit",
+                FixtureOptions {
+                    audit_fails: true,
+                    ..FixtureOptions::new(2, 10)
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                "error",
+                "unavailable",
+                "audit",
+            ),
+            (
+                "stopped slice",
+                FixtureOptions {
+                    stopped_slices: true,
+                    ..FixtureOptions::new(1, 10)
+                },
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "timeout",
+                "fetch",
+            ),
+        ];
+        for (case, options, want_status, record_status, error_type, stage) in legs {
+            let fixture = clocked_fixture_with(options, now).await;
+            let (status, id, json) = send(&fixture.app, &uri, None, true).await;
+            assert_eq!(status, want_status, "{case}: {json}");
+            assert_eq!(json["errorType"], error_type, "{case}: {json}");
+            let record = one_record(&fixture.diagnostics, case);
+            assert_eq!(record["endpoint"], "query_range", "{case}: {record}");
+            assert_eq!(id.as_deref(), record["queryId"].as_str(), "{case}");
+            assert_eq!(record["status"], record_status, "{case}: {record}");
+            assert_eq!(record["errorType"], error_type, "{case}: {record}");
+            assert_eq!(record["inFlightStage"], stage, "{case}: {record}");
+            if case == "stopped slice" {
+                assert_eq!(record["timings"]["route"], "fanout", "{case}: {record}");
+            }
+            assert_tiles(&record["timings"], case);
+        }
+    }
+
+    /// Issue #4818: when the engine refuses inside the fold and the audit
+    /// then fails, the response is the audit's 503, and the record keeps the
+    /// first failure's stage, fold.
+    #[tokio::test]
+    async fn the_first_failure_keeps_its_stage() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                max_samples: Some(1),
+                audit_fails: true,
+                ..FixtureOptions::new(2, 10)
+            },
+            now,
+        )
+        .await;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let (status, id, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["errorType"], "unavailable", "{json}");
+        let record = one_record(&fixture.diagnostics, "fold then audit");
+        assert_eq!(id.as_deref(), record["queryId"].as_str());
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(record["errorType"], "unavailable", "{record}");
+        assert_eq!(record["inFlightStage"], "fold", "{record}");
+        assert_tiles(&record["timings"], "fold then audit");
+    }
+
+    /// Issue #4818 (ADR-4802, "The id"): a query the concurrency limit
+    /// refuses, on either endpoint, gets the 503 with the client's id in the
+    /// header and leaves no record, since the record is armed only after
+    /// admission.
+    #[tokio::test]
+    async fn a_refused_admission_carries_the_id_and_leaves_no_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let instant = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let range =
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s");
+        for uri in [&instant, &range] {
+            let fixture = clocked_fixture_with(
+                FixtureOptions {
+                    refuse_admission: true,
+                    ..FixtureOptions::new(1, 10)
+                },
+                now,
+            )
+            .await;
+            let (status, id, json) = send(&fixture.app, uri, Some(SENT_ID), true).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {json}");
+            assert_eq!(json["errorType"], "unavailable", "{uri}: {json}");
+            assert_eq!(id.as_deref(), Some(SENT_ID), "{uri}");
+            assert!(fixture.diagnostics.take().is_empty(), "{uri}: no record");
+        }
     }
 
     /// Issue #4818: a request that reaches no metrics fetch reports route
