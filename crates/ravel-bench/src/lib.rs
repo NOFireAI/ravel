@@ -44,6 +44,8 @@ pub mod logbody_report;
 #[cfg(feature = "sql-latency")]
 pub mod logs_scan_scaling;
 pub mod metrics_correctness;
+#[cfg(feature = "flight-lane")]
+pub mod metrics_flight_sql;
 pub mod metrics_gen;
 pub mod metrics_holders;
 pub mod metrics_ingest;
