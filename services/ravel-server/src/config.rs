@@ -2879,6 +2879,60 @@ pub struct QueryArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub max_samples: Option<usize>,
+
+    /// Bytes of this process's memory kept for PromQL query diagnostic
+    /// records (ADR-4802), served by `GET /api/v1/query_diagnostics/{id}`
+    /// to the tenant that ran the query. The ring holds one record per
+    /// 16384 bytes, rounded down: the default 8388608 (8 MiB) holds 512, and
+    /// when full the oldest record of the tenant holding the most is
+    /// evicted. `0` keeps no record. Otherwise at least 16384 (one record)
+    /// and at most 1073741824 (1 GiB). The ring is per process, outside the
+    /// process memory budget, not durable, and lost at restart. Accepted in
+    /// every mode; inert where no PromQL surface runs.
+    #[arg(
+        long = "query-diagnostics-max-bytes",
+        value_name = "BYTES",
+        default_value = "8388608",
+        value_parser = parse_query_diagnostics_max_bytes
+    )]
+    pub query_diagnostics_max_bytes: u64,
+
+    /// An `ok` PromQL query whose wall time is at or above this logs its
+    /// diagnostic record at INFO, as every query that ends in error,
+    /// timeout or cancellation does (ADR-4802). Default `10s`; `0s` logs
+    /// every `ok` query. All such lines share a fixed limit of 10 per
+    /// second; lines over it are counted and reported on the next line
+    /// written. Accepted in every mode; inert where no PromQL surface runs.
+    #[arg(
+        long = "query-diagnostics-slow-threshold",
+        value_name = "DURATION",
+        default_value = "10s",
+        value_parser = parse_query_diagnostics_slow_threshold
+    )]
+    pub query_diagnostics_slow_threshold: Duration,
+}
+
+fn parse_query_diagnostics_max_bytes(value: &str) -> Result<u64, String> {
+    use crate::query_diagnostics::{
+        MAX_QUERY_DIAGNOSTICS_MAX_BYTES, MIN_QUERY_DIAGNOSTICS_MAX_BYTES,
+    };
+    let bytes: u64 = value
+        .parse()
+        .map_err(|err| format!("--query-diagnostics-max-bytes takes a byte count: {err}"))?;
+    if bytes == 0
+        || (MIN_QUERY_DIAGNOSTICS_MAX_BYTES..=MAX_QUERY_DIAGNOSTICS_MAX_BYTES).contains(&bytes)
+    {
+        Ok(bytes)
+    } else {
+        Err(format!(
+            "--query-diagnostics-max-bytes must be 0 (off) or between \
+             {MIN_QUERY_DIAGNOSTICS_MAX_BYTES} and {MAX_QUERY_DIAGNOSTICS_MAX_BYTES}"
+        ))
+    }
+}
+
+fn parse_query_diagnostics_slow_threshold(value: &str) -> Result<Duration, String> {
+    humantime::parse_duration(value).map_err(|err| err.to_string())
 }
 
 /// Ingest admission, the buffer byte budget and the flush cadence and
@@ -4896,6 +4950,29 @@ pub struct QueryBudgets {
     /// `--decoded-cache-max-bytes` (ADR-3326). `0` builds no decoded
     /// column-block cache.
     pub decoded_cache_max_bytes: u64,
+    /// `--query-diagnostics-max-bytes` and
+    /// `--query-diagnostics-slow-threshold` (ADR-4802). Not a query budget;
+    /// it rides here because this is the query-surface configuration `start`
+    /// receives.
+    pub query_diagnostics: QueryDiagnosticsConfig,
+}
+
+/// The PromQL diagnostic ring's byte bound and the wall time at or above
+/// which an `ok` query's record is logged ([`crate::query_diagnostics`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryDiagnosticsConfig {
+    /// `0` keeps no record; otherwise one record per 16384 bytes.
+    pub max_bytes: u64,
+    pub slow_threshold: Duration,
+}
+
+impl Default for QueryDiagnosticsConfig {
+    fn default() -> Self {
+        QueryDiagnosticsConfig {
+            max_bytes: crate::query_diagnostics::DEFAULT_QUERY_DIAGNOSTICS_MAX_BYTES,
+            slow_threshold: crate::query_diagnostics::DEFAULT_QUERY_DIAGNOSTICS_SLOW_THRESHOLD,
+        }
+    }
 }
 
 impl Default for QueryBudgets {
@@ -4928,6 +5005,7 @@ impl Default for QueryBudgets {
             fold_lag_interval: None,
             sql_spill: SqlSpillSettings::default(),
             decoded_cache_max_bytes: 0,
+            query_diagnostics: QueryDiagnosticsConfig::default(),
         }
     }
 }
@@ -8909,6 +8987,10 @@ impl Cli {
                 retry_partitions: DEFAULT_SQL_RETRY_PARTITIONS,
             },
             decoded_cache_max_bytes: self.cache.decoded_cache_max_bytes,
+            query_diagnostics: QueryDiagnosticsConfig {
+                max_bytes: self.query.query_diagnostics_max_bytes,
+                slow_threshold: self.query.query_diagnostics_slow_threshold,
+            },
         })
     }
 
@@ -14524,6 +14606,56 @@ mod tests {
             assert!(err.to_string().contains(flag), "{flag} 0: {err}");
             Cli::try_parse_from(["ravel-server", flag, "1"])
                 .unwrap_or_else(|e| panic!("{flag} 1 must parse: {e}"));
+        }
+    }
+
+    /// Issue #4819: the diagnostic ring's two flags default to 8 MiB and 10 s,
+    /// reach `QueryBudgets`, and a ring size that is neither 0 nor one to
+    /// 65,536 slots is refused at parse time naming the flag.
+    #[test]
+    fn query_diagnostics_flags_default_and_bound() {
+        let budgets = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv).expect("flags parse");
+            cli.query_budgets(&resolved_from(&cli))
+                .expect("budgets resolve")
+                .query_diagnostics
+        };
+        assert_eq!(
+            budgets(&["ravel-server"]),
+            QueryDiagnosticsConfig {
+                max_bytes: 8_388_608,
+                slow_threshold: Duration::from_secs(10),
+            }
+        );
+        const FLAG: &str = "--query-diagnostics-max-bytes";
+        for accepted in [0u64, 16_384, 1_073_741_824] {
+            let value = accepted.to_string();
+            assert_eq!(
+                budgets(&["ravel-server", FLAG, &value]).max_bytes,
+                accepted,
+                "{FLAG} {value}"
+            );
+        }
+        for refused in ["1", "16383", "1073741825"] {
+            let err = Cli::try_parse_from(["ravel-server", FLAG, refused])
+                .expect_err(&format!("{FLAG} {refused} must not parse"));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{FLAG} {refused}: {err}"
+            );
+            assert!(err.to_string().contains(FLAG), "{FLAG} {refused}: {err}");
+        }
+        for (value, want) in [
+            ("0s", Duration::ZERO),
+            ("250ms", Duration::from_millis(250)),
+        ] {
+            assert_eq!(
+                budgets(&["ravel-server", "--query-diagnostics-slow-threshold", value])
+                    .slow_threshold,
+                want,
+                "{value}"
+            );
         }
     }
 

@@ -88,6 +88,7 @@ pub mod provisioning;
 pub mod qualification;
 pub mod query;
 pub mod query_admission_reconcile;
+pub mod query_diagnostics;
 pub mod query_postings_metrics;
 pub mod remote_write;
 pub mod scrub;
@@ -3842,6 +3843,12 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             }
             Some(Arc::new(ravel_query::distrib::Federation::new(remotes)))
         };
+        // ADR-4802 decision 1: one ring of PromQL diagnostic records per
+        // process, written by both PromQL listeners and read back on each
+        // through `query_diagnostics::ROUTE`.
+        let query_diagnostics = Arc::new(query_diagnostics::QueryDiagnostics::new(
+            config.query_budgets.query_diagnostics,
+        ));
         let app_state = query::build_app_state(
             catalog.clone(),
             store.clone(),
@@ -3861,7 +3868,9 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         // with the process-wide pipeline (ADR-0062 decision 2b) so PromQL
         // instant/range queries, labels, label_values, and series all reach
         // it too, same as the SQL and exemplars/analytics surfaces below.
-        let app_state = app_state.with_audit_sink(audit_sink.clone());
+        let app_state = app_state
+            .with_audit_sink(audit_sink.clone())
+            .with_diagnostic_sink(query_diagnostics.clone());
         // Bound without an initializer and assigned exactly once inside the
         // block below, which always runs under this feature: a `None` default
         // would be an assignment no reader ever sees.
@@ -4217,6 +4226,12 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             published: published_alerts.clone(),
         };
         http_router = http_router.merge(alerts_api::router(alert_rules_state));
+        // GET /api/v1/query_diagnostics/{query_id} (ADR-4802 decision 1),
+        // scoped by each listener's own resolver like the routes above.
+        http_router = http_router.merge(query_diagnostics::router(
+            query_diagnostics.clone(),
+            config.tenant_resolver.clone(),
+        ));
         if let Some(mtls) = &config.mtls_listener {
             let mtls_alert_rules_state = alerts_api::AlertRulesState {
                 rules: config.alerting.rules.clone(),
@@ -4225,6 +4240,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 published: published_alerts.clone(),
             };
             mtls_router = mtls_router.merge(alerts_api::router(mtls_alert_rules_state));
+            mtls_router = mtls_router.merge(query_diagnostics::router(
+                query_diagnostics.clone(),
+                mtls.resolver.clone(),
+            ));
         }
 
         // GET/POST /api/v1/query_exemplars (ADR-0047 decision 4):
@@ -4425,7 +4444,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                     .with_cost_recorder(query_accounting.clone())
                     .with_usage_sink(query_accounting.clone())
                     .with_query_admission(query_admission.clone())
-                    .with_audit_sink(audit_sink.clone());
+                    .with_audit_sink(audit_sink.clone())
+                    .with_diagnostic_sink(query_diagnostics.clone());
             // Same read-side metadata cache the primary listener serves from
             // (ADR-0085 decision 1): the mTLS `/api/v1/metadata` must serve the
             // same per-tenant record, not fall back to the empty object.

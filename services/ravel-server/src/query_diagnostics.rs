@@ -1,0 +1,1039 @@
+//! The diagnostic records PromQL queries leave in this process, and
+//! `GET /api/v1/query_diagnostics/{query_id}`, which reads one back
+//! (ADR-4802 decision 1, "Where it is kept").
+//!
+//! # What is kept
+//!
+//! Every `/api/v1/query` and `/api/v1/query_range` request that passes
+//! admission hands one [`QueryDiagnosticRecord`] to [`QueryDiagnostics`],
+//! the sink [`crate::start`] installs on both PromQL listeners. A request
+//! refused before admission, the metadata routes, and the callers that run
+//! PromQL without a trace (the `QueryService` and the MCP backend) leave no
+//! record.
+//!
+//! # The ring
+//!
+//! Records are held in a bounded ring in this process's memory. The ring has
+//! `max_bytes / 16384` slots (`--query-diagnostics-max-bytes`, default
+//! 8 MiB, so 512 slots); a slot holds one serialized record of at most
+//! [`MAX_DIAGNOSTIC_RECORD_BYTES`], so the record bytes held never exceed
+//! `max_bytes`. A record over that size is not stored. `0` turns the ring
+//! off. The ring is outside the process memory budget and every tenant's
+//! query budget: it is a fixed reservation the flag bounds.
+//!
+//! A record is keyed by the pair (tenant hash, query id). Inserting a key
+//! that is already held replaces its record. When the ring is full, the
+//! oldest record of the tenant that holds the most records is evicted, ties
+//! going to the tenant whose oldest record is older. With one tenant that is
+//! oldest-first eviction; with several, one tenant's burst of queries evicts
+//! its own records before it evicts another tenant's.
+//!
+//! The ring is not durable. It is lost when the process restarts, nothing
+//! recovers it, and each process serves only the records of the queries it
+//! ran.
+//!
+//! # The endpoint and its tenancy
+//!
+//! The route resolves the caller with the same resolver the query routes of
+//! its listener use, and a credential that does not resolve gets the same
+//! 401. The lookup key is the caller's tenant hash and the full 16-byte id,
+//! so a caller can only ever be served a record its own tenant's query left.
+//! Another tenant's id, an unknown id, an evicted id, and any id while the
+//! ring is off all get one 404 with one body, so the answer does not tell a
+//! caller whether some other tenant used an id. There is no listing and no
+//! prefix match. A path segment that is not 32 hex digits or the dashed
+//! `8-4-4-4-12` form is a 400 that does not echo the input.
+//!
+//! # The log line
+//!
+//! A record whose status is `timeout`, `canceled` or `error`, and an `ok`
+//! record whose `timings.wallMs` is at or above
+//! `--query-diagnostics-slow-threshold` (default 10 s), is logged at INFO
+//! under this module's target with the message `promql query diagnostic`.
+//! The line carries the query id, the tenant hash, the endpoint, the status,
+//! the error type, the stage in flight and its time, the wall time, the
+//! count of lines suppressed before it, and the record as compact JSON. It
+//! never carries query text, a label, a tenant name or an error message,
+//! because the record holds none. At most
+//! [`QUERY_DIAGNOSTIC_LOG_LINES_PER_SECOND`] lines are written per fixed
+//! one-second window; a line over that is counted, not written, and the next
+//! line written reports the count. A record kept out of the log is still
+//! stored in the ring.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use parking_lot::Mutex;
+use ravel_cpu_gate::{InstantClock, MonotonicClock};
+use ravel_query::http::{TenantResolver, UsageStatus};
+use ravel_query::{
+    MAX_DIAGNOSTIC_RECORD_BYTES, QueryDiagnosticRecord, QueryDiagnosticSink, parse_query_id,
+};
+use ravel_types::TenantHash;
+use serde_json::Value;
+
+use crate::config::QueryDiagnosticsConfig;
+use crate::service::{ApiError, authenticate};
+
+/// The route that serves one record by its query id.
+pub const ROUTE: &str = "/api/v1/query_diagnostics/{query_id}";
+
+/// `--query-diagnostics-max-bytes` when unset: 512 slots.
+pub const DEFAULT_QUERY_DIAGNOSTICS_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The smallest nonzero `--query-diagnostics-max-bytes`: one slot.
+pub const MIN_QUERY_DIAGNOSTICS_MAX_BYTES: u64 = MAX_DIAGNOSTIC_RECORD_BYTES as u64;
+
+/// The largest `--query-diagnostics-max-bytes`: 1 GiB, 65,536 slots.
+pub const MAX_QUERY_DIAGNOSTICS_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// `--query-diagnostics-slow-threshold` when unset.
+pub const DEFAULT_QUERY_DIAGNOSTICS_SLOW_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// The most diagnostic log lines written in one fixed one-second window.
+pub const QUERY_DIAGNOSTIC_LOG_LINES_PER_SECOND: u32 = 10;
+
+/// The message every diagnostic log line carries.
+pub const LOG_MESSAGE: &str = "promql query diagnostic";
+
+const NOT_FOUND_MESSAGE: &str = "no diagnostic record for this query id in this process";
+
+const BAD_ID_MESSAGE: &str =
+    "query id must be 32 hex digits or the dashed 8-4-4-4-12 form of the same";
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+type RingKey = (TenantHash, [u8; 16]);
+
+/// The records, keyed by (tenant hash, query id), and each tenant's keys in
+/// insertion order. Both are kept under one lock and always agree.
+#[derive(Default)]
+struct Ring {
+    capacity: usize,
+    next_seq: u64,
+    entries: HashMap<RingKey, (u64, Arc<[u8]>)>,
+    per_tenant: HashMap<TenantHash, VecDeque<(u64, [u8; 16])>>,
+}
+
+impl Ring {
+    fn with_capacity(capacity: usize) -> Ring {
+        Ring {
+            capacity,
+            ..Ring::default()
+        }
+    }
+
+    fn insert(&mut self, tenant: TenantHash, id: [u8; 16], body: Arc<[u8]>) {
+        if self.capacity == 0 || body.len() > MAX_DIAGNOSTIC_RECORD_BYTES {
+            return;
+        }
+        if let Some((seq, _)) = self.entries.remove(&(tenant, id)) {
+            self.forget(tenant, seq);
+        }
+        while self.entries.len() >= self.capacity {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert((tenant, id), (seq, body));
+        self.per_tenant
+            .entry(tenant)
+            .or_default()
+            .push_back((seq, id));
+    }
+
+    fn lookup(&self, tenant: TenantHash, id: [u8; 16]) -> Option<Arc<[u8]>> {
+        self.entries
+            .get(&(tenant, id))
+            .map(|(_, body)| Arc::clone(body))
+    }
+
+    /// Drops `seq` from `tenant`'s queue, and the queue once it is empty.
+    fn forget(&mut self, tenant: TenantHash, seq: u64) {
+        if let Some(queue) = self.per_tenant.get_mut(&tenant) {
+            queue.retain(|(held, _)| *held != seq);
+            if queue.is_empty() {
+                self.per_tenant.remove(&tenant);
+            }
+        }
+    }
+
+    /// Evicts the oldest record of the tenant holding the most records, ties
+    /// to the tenant whose oldest record is older. `false` when nothing is
+    /// held.
+    fn evict_one(&mut self) -> bool {
+        let victim = self
+            .per_tenant
+            .iter()
+            .max_by(|(_, a), (_, b)| {
+                let oldest_a = a.front().map_or(u64::MAX, |(seq, _)| *seq);
+                let oldest_b = b.front().map_or(u64::MAX, |(seq, _)| *seq);
+                a.len().cmp(&b.len()).then_with(|| oldest_b.cmp(&oldest_a))
+            })
+            .map(|(tenant, _)| *tenant);
+        let Some(tenant) = victim else {
+            return false;
+        };
+        let popped = self
+            .per_tenant
+            .get_mut(&tenant)
+            .and_then(VecDeque::pop_front);
+        if self.per_tenant.get(&tenant).is_some_and(VecDeque::is_empty) {
+            self.per_tenant.remove(&tenant);
+        }
+        match popped {
+            Some((_, id)) => {
+                self.entries.remove(&(tenant, id));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Test-only: the map and the per-tenant queues hold the same keys with
+    /// the same sequence numbers, and each queue is in insertion order.
+    #[cfg(test)]
+    fn check_consistent(&self) -> Result<(), String> {
+        let mut queued = 0usize;
+        for (tenant, queue) in &self.per_tenant {
+            if queue.is_empty() {
+                return Err(format!("empty queue kept for {}", tenant.to_hex()));
+            }
+            let mut previous: Option<u64> = None;
+            for (seq, id) in queue {
+                if previous.is_some_and(|p| p >= *seq) {
+                    return Err(format!("queue of {} out of order", tenant.to_hex()));
+                }
+                previous = Some(*seq);
+                match self.entries.get(&(*tenant, *id)) {
+                    Some((held, _)) if held == seq => {}
+                    other => {
+                        return Err(format!(
+                            "queue entry {seq} of {} maps to {:?}",
+                            tenant.to_hex(),
+                            other.map(|(held, _)| held)
+                        ));
+                    }
+                }
+                queued += 1;
+            }
+        }
+        if queued != self.entries.len() {
+            return Err(format!(
+                "{queued} queued keys against {} entries",
+                self.entries.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// At most [`QUERY_DIAGNOSTIC_LOG_LINES_PER_SECOND`] lines per fixed
+/// one-second window of the injected clock.
+struct LogLimiter {
+    clock: Arc<dyn MonotonicClock>,
+    state: Mutex<LimiterState>,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    window: u64,
+    written: u32,
+    suppressed: u64,
+}
+
+impl LogLimiter {
+    fn new(clock: Arc<dyn MonotonicClock>) -> LogLimiter {
+        LogLimiter {
+            clock,
+            state: Mutex::new(LimiterState::default()),
+        }
+    }
+
+    /// `Some(n)` when a line may be written now, `n` being the lines
+    /// suppressed since the last one written; `None` when this line is
+    /// suppressed and counted.
+    fn admit(&self) -> Option<u64> {
+        let window = self.clock.now_nanos() / NANOS_PER_SECOND;
+        let mut state = self.state.lock();
+        if state.window != window {
+            state.window = window;
+            state.written = 0;
+        }
+        if state.written < QUERY_DIAGNOSTIC_LOG_LINES_PER_SECOND {
+            state.written = state.written.saturating_add(1);
+            Some(std::mem::take(&mut state.suppressed))
+        } else {
+            state.suppressed = state.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+/// This process's diagnostic records: the ring the endpoint reads and the
+/// rate-limited log line. Installed on both PromQL `AppState`s as their
+/// [`QueryDiagnosticSink`].
+pub struct QueryDiagnostics {
+    ring: Mutex<Ring>,
+    slow_threshold: Duration,
+    limiter: LogLimiter,
+}
+
+impl QueryDiagnostics {
+    /// A sink sized by `config`, rate-limiting its log on the wall clock.
+    pub fn new(config: QueryDiagnosticsConfig) -> QueryDiagnostics {
+        QueryDiagnostics::with_clock(config, Arc::new(InstantClock::new()))
+    }
+
+    /// [`QueryDiagnostics::new`] with the clock the log rate limit reads.
+    pub fn with_clock(
+        config: QueryDiagnosticsConfig,
+        clock: Arc<dyn MonotonicClock>,
+    ) -> QueryDiagnostics {
+        QueryDiagnostics {
+            ring: Mutex::new(Ring::with_capacity(capacity_for(config.max_bytes))),
+            slow_threshold: config.slow_threshold,
+            limiter: LogLimiter::new(clock),
+        }
+    }
+
+    /// The ring's size in records.
+    pub fn capacity(&self) -> usize {
+        self.ring.lock().capacity
+    }
+
+    /// The serialized record `tenant`'s query `id` left, if this process
+    /// still holds it.
+    pub fn lookup(&self, tenant: TenantHash, id: [u8; 16]) -> Option<Arc<[u8]>> {
+        self.ring.lock().lookup(tenant, id)
+    }
+
+    fn insert(&self, tenant: TenantHash, id: [u8; 16], body: Arc<[u8]>) {
+        self.ring.lock().insert(tenant, id, body);
+    }
+
+    fn should_log(&self, status: UsageStatus, record: &Value) -> bool {
+        match status {
+            UsageStatus::Success => {
+                let wall_ms = record
+                    .get("timings")
+                    .and_then(|timings| timings.get("wallMs"))
+                    .and_then(Value::as_f64);
+                let threshold_ms = self.slow_threshold.as_secs_f64() * 1000.0;
+                wall_ms.is_some_and(|wall| wall >= threshold_ms)
+            }
+            UsageStatus::Error | UsageStatus::Timeout | UsageStatus::Canceled => true,
+        }
+    }
+}
+
+impl QueryDiagnosticSink for QueryDiagnostics {
+    fn record(&self, record: QueryDiagnosticRecord) {
+        let json = record.to_json();
+        let log = self.should_log(record.status(), &json);
+        let body = serde_json::to_vec(&json).ok();
+        if log && let Some(suppressed) = self.limiter.admit() {
+            write_log_line(&json, body.as_deref(), suppressed);
+        }
+        if let Some(body) = body {
+            self.insert(record.tenant_hash(), record.query_id(), Arc::from(body));
+        }
+    }
+}
+
+/// Ring slots for a byte bound: one per [`MAX_DIAGNOSTIC_RECORD_BYTES`],
+/// rounded down.
+fn capacity_for(max_bytes: u64) -> usize {
+    let slots = max_bytes / MIN_QUERY_DIAGNOSTICS_MAX_BYTES;
+    usize::try_from(slots).unwrap_or(usize::MAX)
+}
+
+/// One field of the record as the log line renders it: a string bare, `null`
+/// as the word, anything else as its JSON.
+fn field(record: &Value, path: &[&str]) -> String {
+    let mut value = Some(record);
+    for key in path {
+        value = value.and_then(|v| v.get(*key));
+    }
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn write_log_line(record: &Value, body: Option<&[u8]>, suppressed: u64) {
+    let compact = body
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or("null");
+    tracing::info!(
+        query_id = %field(record, &["queryId"]),
+        tenant = %field(record, &["tenant"]),
+        endpoint = %field(record, &["endpoint"]),
+        status = %field(record, &["status"]),
+        error_type = %field(record, &["errorType"]),
+        in_flight_stage = %field(record, &["inFlightStage"]),
+        in_flight_ms = %field(record, &["inFlightMs"]),
+        wall_ms = %field(record, &["timings", "wallMs"]),
+        suppressed,
+        record = %compact,
+        "{LOG_MESSAGE}"
+    );
+}
+
+#[derive(Clone)]
+struct RouteState {
+    diagnostics: Arc<QueryDiagnostics>,
+    tenant_resolver: Arc<dyn TenantResolver>,
+}
+
+/// The `GET /api/v1/query_diagnostics/{query_id}` router for one listener,
+/// resolving callers with that listener's `tenant_resolver`.
+pub fn router(
+    diagnostics: Arc<QueryDiagnostics>,
+    tenant_resolver: Arc<dyn TenantResolver>,
+) -> Router {
+    Router::new()
+        .route(ROUTE, get(handle_lookup))
+        .with_state(RouteState {
+            diagnostics,
+            tenant_resolver,
+        })
+}
+
+async fn handle_lookup(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    query_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let tenant = match authenticate(state.tenant_resolver.as_ref(), &headers) {
+        Ok(tenant) => tenant,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    let Some(id) = query_id
+        .ok()
+        .and_then(|Path(raw)| parse_query_id(raw.as_str()))
+    else {
+        return ApiError::bad_request(BAD_ID_MESSAGE.to_string()).into_response();
+    };
+    let Some(record) = state.diagnostics.lookup(tenant, id) else {
+        return ApiError {
+            status: StatusCode::NOT_FOUND,
+            error_type: "not_found",
+            message: NOT_FOUND_MESSAGE.to_string(),
+        }
+        .into_response();
+    };
+    const HEAD: &[u8] = b"{\"status\":\"success\",\"data\":";
+    let mut body = Vec::with_capacity(HEAD.len().saturating_add(record.len()).saturating_add(1));
+    body.extend_from_slice(HEAD);
+    body.extend_from_slice(&record);
+    body.push(b'}');
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        Body::from(body),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use axum::http::Request;
+    use ravel_catalog::{Catalog, CatalogConfig};
+    use ravel_object_store::ObjectStoreBackend;
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_query::http::StaticBearerTokenResolver;
+    use ravel_query::{GetLimiter, QueryAdmissionController, QueryConcurrencyLimit, query_id_hex};
+    use ravel_types::TenantId;
+    use tower::ServiceExt;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+    use crate::metrics::QueryAccountingMetrics;
+
+    const ACME: &str = "acme-token";
+    const BETA: &str = "beta-token";
+    /// `1 + 1`, percent-encoded: a bare `+` decodes to a space.
+    const ONE_PLUS_ONE: &str = "1%20%2B%201";
+
+    fn tenant(name: &str) -> TenantHash {
+        TenantId::new(name).hash()
+    }
+
+    fn id(n: u128) -> [u8; 16] {
+        (0x5eed_0000_0000_0000_0000_0000_0000_0000u128 + n).to_be_bytes()
+    }
+
+    fn body_of(len: usize, tag: u8) -> Arc<[u8]> {
+        Arc::from(vec![tag; len])
+    }
+
+    fn config(max_bytes: u64, slow_threshold: Duration) -> QueryDiagnosticsConfig {
+        QueryDiagnosticsConfig {
+            max_bytes,
+            slow_threshold,
+        }
+    }
+
+    #[test]
+    fn ring_capacity_is_one_slot_per_16_kib_rounded_down() {
+        assert_eq!(capacity_for(8_388_608), 512);
+        assert_eq!(capacity_for(16_384), 1);
+        assert_eq!(capacity_for(32_767), 1);
+        assert_eq!(capacity_for(0), 0);
+        let off = QueryDiagnostics::new(config(0, Duration::ZERO));
+        assert_eq!(off.capacity(), 0);
+        off.insert(tenant("a"), id(1), body_of(10, 1));
+        assert!(off.lookup(tenant("a"), id(1)).is_none());
+        assert_eq!(off.ring.lock().entries.len(), 0);
+    }
+
+    #[test]
+    fn one_tenant_evicts_oldest_first_and_latest_wins() {
+        let diagnostics = QueryDiagnostics::new(QueryDiagnosticsConfig::default());
+        assert_eq!(diagnostics.capacity(), 512);
+        let a = tenant("a");
+        for n in 1..=513u128 {
+            diagnostics.insert(a, id(n), body_of(8, 1));
+        }
+        assert!(diagnostics.lookup(a, id(1)).is_none(), "id 1 is evicted");
+        for n in 2..=513u128 {
+            assert!(diagnostics.lookup(a, id(n)).is_some(), "id {n} is held");
+        }
+
+        let mut ring = Ring::with_capacity(4);
+        ring.insert(a, id(7), body_of(3, 1));
+        ring.insert(a, id(7), body_of(5, 2));
+        assert_eq!(ring.entries.len(), 1);
+        assert_eq!(ring.per_tenant.get(&a).map(VecDeque::len), Some(1));
+        assert_eq!(&*ring.lookup(a, id(7)).expect("held"), &[2u8; 5][..]);
+        ring.check_consistent().expect("consistent");
+    }
+
+    #[test]
+    fn a_body_over_16_kib_is_not_stored_and_evicts_nothing() {
+        let a = tenant("a");
+        let mut ring = Ring::with_capacity(1);
+        ring.insert(a, id(1), body_of(MAX_DIAGNOSTIC_RECORD_BYTES, 1));
+        ring.insert(a, id(2), body_of(MAX_DIAGNOSTIC_RECORD_BYTES + 1, 2));
+        assert!(ring.lookup(a, id(2)).is_none());
+        assert!(
+            ring.lookup(a, id(1)).is_some(),
+            "the full ring evicted nothing"
+        );
+        ring.check_consistent().expect("consistent");
+    }
+
+    #[test]
+    fn a_full_ring_evicts_from_the_tenant_holding_the_most() {
+        let (a, b) = (tenant("a"), tenant("b"));
+        let mut ring = Ring::with_capacity(4);
+        for n in 1..=4u128 {
+            ring.insert(a, id(n), body_of(4, 1));
+        }
+        ring.insert(b, id(101), body_of(4, 2));
+        ring.insert(b, id(102), body_of(4, 2));
+        let held = |ring: &Ring| -> Vec<(bool, u128)> {
+            let mut keys: Vec<(bool, u128)> = ring
+                .entries
+                .keys()
+                .map(|(t, i)| (*t == b, u128::from_be_bytes(*i) & 0xffff))
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(
+            held(&ring),
+            vec![(false, 3), (false, 4), (true, 101), (true, 102)],
+            "A's two oldest go first"
+        );
+        ring.insert(b, id(103), body_of(4, 2));
+        assert_eq!(
+            held(&ring),
+            vec![(false, 4), (true, 101), (true, 102), (true, 103)],
+            "a tie at two each evicts the tenant whose oldest is older: a3"
+        );
+        ring.check_consistent().expect("consistent");
+    }
+
+    #[test]
+    fn concurrent_inserts_keep_the_map_and_the_queues_in_step() {
+        let diagnostics = Arc::new(QueryDiagnostics::new(config(64 * 16_384, Duration::ZERO)));
+        let threads: Vec<_> = (0..8u128)
+            .map(|thread| {
+                let diagnostics = Arc::clone(&diagnostics);
+                std::thread::spawn(move || {
+                    let owner = tenant(&format!("t{}", thread % 4));
+                    for n in 0..1_000u128 {
+                        let key = id(thread * 10_000 + n);
+                        diagnostics.insert(owner, key, Arc::from(key.to_vec()));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("insert thread");
+        }
+        let ring = diagnostics.ring.lock();
+        assert_eq!(ring.entries.len(), 64);
+        ring.check_consistent().expect("consistent");
+        let held: Vec<RingKey> = ring.entries.keys().copied().collect();
+        drop(ring);
+        for (owner, key) in held {
+            let body = diagnostics.lookup(owner, key).expect("held body found");
+            assert_eq!(&*body, &key[..]);
+        }
+    }
+
+    struct ManualClock(AtomicU64);
+
+    impl MonotonicClock for ManualClock {
+        fn now_nanos(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn the_limiter_writes_ten_a_window_and_reports_what_it_suppressed() {
+        let clock = Arc::new(ManualClock(AtomicU64::new(5 * NANOS_PER_SECOND)));
+        let limiter = LogLimiter::new(clock.clone());
+        for line in 0..10 {
+            assert_eq!(limiter.admit(), Some(0), "line {line}");
+        }
+        assert_eq!(limiter.admit(), None, "the 11th is suppressed");
+        assert_eq!(limiter.admit(), None, "the 12th is suppressed");
+        clock.0.store(6 * NANOS_PER_SECOND, Ordering::SeqCst);
+        assert_eq!(limiter.admit(), Some(2), "the next window reports two");
+        assert_eq!(limiter.admit(), Some(0), "and the count resets");
+    }
+
+    fn harness(diagnostics_config: QueryDiagnosticsConfig) -> (Arc<QueryDiagnostics>, Router) {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let catalog =
+            Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
+        let tokens = HashMap::from([
+            (ACME.to_string(), TenantId::new("acme")),
+            (BETA.to_string(), TenantId::new("beta")),
+        ]);
+        let resolver: Arc<dyn TenantResolver> = Arc::new(StaticBearerTokenResolver::new(tokens));
+        let diagnostics = Arc::new(QueryDiagnostics::new(diagnostics_config));
+        let state = crate::query::build_app_state(
+            catalog,
+            store,
+            Arc::clone(&resolver),
+            None,
+            ravel_query::EngineConfig::default(),
+            Arc::new(GetLimiter::new(8).expect("nonzero permits")),
+            Arc::new(QueryAccountingMetrics::new(HashSet::new())),
+            QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
+            None,
+            None,
+            None,
+            Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            crate::cpu_gates::CpuGates::new(Default::default()).read,
+        )
+        .with_diagnostic_sink(diagnostics.clone());
+        let app = ravel_query::http::router(state).merge(router(diagnostics.clone(), resolver));
+        (diagnostics, app)
+    }
+
+    struct Answer {
+        status: StatusCode,
+        content_type: Option<String>,
+        body: Vec<u8>,
+    }
+
+    impl Answer {
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+                panic!("not JSON ({e}): {}", String::from_utf8_lossy(&self.body))
+            })
+        }
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, headers: &[(&str, String)]) -> Answer {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("oneshot");
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec();
+        Answer {
+            status,
+            content_type,
+            body,
+        }
+    }
+
+    fn bearer(token: &str) -> (&'static str, String) {
+        ("authorization", format!("Bearer {token}"))
+    }
+
+    async fn run(
+        app: &Router,
+        endpoint: &str,
+        query: &str,
+        token: &str,
+        query_id: [u8; 16],
+    ) -> Answer {
+        let uri = match endpoint {
+            "query" => format!("/api/v1/query?query={query}&time=1700000000"),
+            _ => {
+                format!("/api/v1/query_range?query={query}&start=1700000000&end=1700000060&step=30")
+            }
+        };
+        send(
+            app,
+            "GET",
+            &uri,
+            &[bearer(token), ("x-ravel-query-id", query_id_hex(query_id))],
+        )
+        .await
+    }
+
+    async fn fetch(app: &Router, token: &str, query_id: &str) -> Answer {
+        send(
+            app,
+            "GET",
+            &format!("/api/v1/query_diagnostics/{query_id}"),
+            &[bearer(token)],
+        )
+        .await
+    }
+
+    /// Issue #4819: a record is served only to the tenant whose query left it,
+    /// and another tenant's id answers exactly as an id never used.
+    #[tokio::test]
+    async fn a_record_is_served_only_to_its_tenant() {
+        let (_diagnostics, app) = harness(QueryDiagnosticsConfig::default());
+        for n in 0..=512u128 {
+            let answer = run(&app, "query", ONE_PLUS_ONE, ACME, id(n)).await;
+            assert_eq!(answer.status, StatusCode::OK, "query {n}");
+        }
+        assert_eq!(
+            fetch(&app, ACME, &query_id_hex(id(0))).await.status,
+            StatusCode::NOT_FOUND,
+            "the 513th record evicts the first of 512 slots"
+        );
+        let acme_hex = tenant("acme").to_hex();
+        for n in [1u128, 512] {
+            let answer = fetch(&app, ACME, &query_id_hex(id(n))).await;
+            assert_eq!(answer.status, StatusCode::OK, "id {n}");
+            assert_eq!(answer.content_type.as_deref(), Some("application/json"));
+            let body = answer.json();
+            assert_eq!(body["status"], "success");
+            assert_eq!(body["data"]["queryId"], query_id_hex(id(n)));
+            assert_eq!(body["data"]["status"], "ok");
+            assert_eq!(body["data"]["tenant"], acme_hex.as_str());
+            assert_eq!(body["data"]["endpoint"], "query");
+        }
+
+        let theirs = fetch(&app, BETA, &query_id_hex(id(512))).await;
+        let never = fetch(&app, BETA, &query_id_hex(id(99_999))).await;
+        assert_eq!(theirs.status, StatusCode::NOT_FOUND);
+        assert_eq!(theirs.status, never.status);
+        assert_eq!(theirs.content_type, never.content_type);
+        assert_eq!(
+            theirs.body, never.body,
+            "another tenant's id reads as unknown"
+        );
+        assert_eq!(
+            never.json(),
+            serde_json::json!({
+                "status": "error",
+                "errorType": "not_found",
+                "error": NOT_FOUND_MESSAGE,
+            })
+        );
+
+        let answer = run(&app, "query_range", ONE_PLUS_ONE, BETA, id(512)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let acme_record = fetch(&app, ACME, &query_id_hex(id(512))).await.json();
+        let beta_record = fetch(&app, BETA, &query_id_hex(id(512))).await.json();
+        assert_eq!(acme_record["data"]["endpoint"], "query");
+        assert_eq!(acme_record["data"]["tenant"], acme_hex.as_str());
+        assert_eq!(beta_record["data"]["endpoint"], "query_range");
+        assert_eq!(
+            beta_record["data"]["tenant"],
+            tenant("beta").to_hex().as_str()
+        );
+    }
+
+    #[derive(Clone)]
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn new() -> CapturedLog {
+            CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())))
+        }
+
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_max_level(tracing::Level::INFO)
+                .without_time()
+                .with_ansi(false)
+                .finish()
+        }
+
+        /// The diagnostic lines captured so far.
+        fn lines(&self) -> Vec<String> {
+            let bytes = self.0.lock().expect("log buffer").clone();
+            String::from_utf8(bytes)
+                .expect("utf-8 log")
+                .lines()
+                .filter(|line| line.contains(LOG_MESSAGE))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// `name=value` fields of one log line, by name.
+    fn fields(line: &str) -> HashMap<String, String> {
+        line.split(' ')
+            .filter_map(|token| token.split_once('='))
+            .filter(|(name, _)| {
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_log_line_names_bad_and_slow_records_only() {
+        let log = CapturedLog::new();
+        let _guard = tracing::subscriber::set_default(log.subscriber());
+        let (_diagnostics, app) = harness(config(
+            DEFAULT_QUERY_DIAGNOSTICS_MAX_BYTES,
+            Duration::from_secs(3600),
+        ));
+
+        let answer = run(&app, "query", ONE_PLUS_ONE, ACME, id(1)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(
+            log.lines().is_empty(),
+            "a fast ok query logs nothing: {:?}",
+            log.lines()
+        );
+
+        // zebra_secret_metric{team="ultraviolet-77" with its closing brace removed.
+        let broken = "zebra_secret_metric%7Bteam%3D%22ultraviolet-77%22";
+        let answer = run(&app, "query", broken, ACME, id(2)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        let refusal = answer.json();
+        assert_eq!(refusal["errorType"], "bad_data");
+        let message = refusal["error"]
+            .as_str()
+            .expect("error message")
+            .to_string();
+        assert!(!message.is_empty());
+
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "exactly one line: {lines:?}");
+        let line = &lines[0];
+        let got = fields(line);
+        let mut names: Vec<&str> = got.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "endpoint",
+                "error_type",
+                "in_flight_ms",
+                "in_flight_stage",
+                "query_id",
+                "record",
+                "status",
+                "suppressed",
+                "tenant",
+                "wall_ms",
+            ],
+            "{line}"
+        );
+        assert_eq!(got["query_id"], query_id_hex(id(2)));
+        assert_eq!(got["tenant"], tenant("acme").to_hex());
+        assert_eq!(got["endpoint"], "query");
+        assert_eq!(got["status"], "error");
+        assert_eq!(got["error_type"], "bad_data");
+        assert_eq!(got["in_flight_stage"], "admission");
+        assert_eq!(got["suppressed"], "0");
+        assert!(
+            line.contains("INFO ravel_server::query_diagnostics:"),
+            "{line}"
+        );
+
+        let record = fetch(&app, ACME, &query_id_hex(id(2))).await;
+        assert_eq!(record.status, StatusCode::OK);
+        let record_text = String::from_utf8(record.body).expect("utf-8 body");
+        for secret in [
+            "zebra_secret_metric",
+            "ultraviolet-77",
+            "acme",
+            message.as_str(),
+        ] {
+            assert!(!line.contains(secret), "the line leaks {secret:?}: {line}");
+            assert!(
+                !record_text.contains(secret),
+                "the record leaks {secret:?}: {record_text}"
+            );
+        }
+
+        let log = CapturedLog::new();
+        let _guard = tracing::subscriber::set_default(log.subscriber());
+        let (_diagnostics, app) =
+            harness(config(DEFAULT_QUERY_DIAGNOSTICS_MAX_BYTES, Duration::ZERO));
+        let answer = run(&app, "query", ONE_PLUS_ONE, ACME, id(3)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let lines = log.lines();
+        assert_eq!(
+            lines.len(),
+            1,
+            "a 0s threshold logs every ok query: {lines:?}"
+        );
+        assert_eq!(fields(&lines[0])["status"], "ok");
+        assert_eq!(fields(&lines[0])["query_id"], query_id_hex(id(3)));
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_refuses_and_hides_alike() {
+        let (_diagnostics, app) = harness(QueryDiagnosticsConfig::default());
+        let stored = id(42);
+        assert_eq!(
+            run(&app, "query", ONE_PLUS_ONE, ACME, stored).await.status,
+            StatusCode::OK
+        );
+
+        let ours = send(
+            &app,
+            "GET",
+            &format!("/api/v1/query_diagnostics/{}", query_id_hex(stored)),
+            &[],
+        )
+        .await;
+        let query_route = send(
+            &app,
+            "GET",
+            &format!("/api/v1/query?query={ONE_PLUS_ONE}"),
+            &[],
+        )
+        .await;
+        assert_eq!(ours.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(query_route.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            ours.json(),
+            query_route.json(),
+            "the same 401 the query route gives"
+        );
+
+        let short = "0123456789abcdef0123456789abcde";
+        let long = "0123456789abcdef0123456789abcdef0";
+        for bad in [short, long] {
+            let answer = fetch(&app, ACME, bad).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{bad}");
+            let body = answer.json();
+            assert_eq!(body["errorType"], "bad_data");
+            let message = body["error"].as_str().expect("message");
+            assert!(
+                !message.contains(short) && !message.contains(long),
+                "{message}"
+            );
+        }
+
+        let plain = fetch(&app, ACME, &query_id_hex(stored)).await;
+        let hex = query_id_hex(stored).to_uppercase();
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let upper = fetch(&app, ACME, &dashed).await;
+        assert_eq!(plain.status, StatusCode::OK);
+        assert_eq!(upper.status, StatusCode::OK);
+        assert_eq!(plain.body, upper.body);
+
+        let post = send(
+            &app,
+            "POST",
+            &format!("/api/v1/query_diagnostics/{}", query_id_hex(stored)),
+            &[bearer(ACME)],
+        )
+        .await;
+        assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
+
+        let never = fetch(&app, ACME, &query_id_hex(id(99_999))).await;
+        let log = CapturedLog::new();
+        let _guard = tracing::subscriber::set_default(log.subscriber());
+        let (off, app) = harness(config(0, Duration::from_secs(3600)));
+        assert_eq!(off.capacity(), 0);
+        assert_eq!(
+            run(&app, "query", ONE_PLUS_ONE, ACME, stored).await.status,
+            StatusCode::OK
+        );
+        let gone = fetch(&app, ACME, &query_id_hex(stored)).await;
+        assert_eq!(gone.status, never.status);
+        assert_eq!(gone.content_type, never.content_type);
+        assert_eq!(gone.body, never.body);
+        let broken = "zebra_secret_metric%7Bteam%3D%22ultraviolet-77%22";
+        assert_eq!(
+            run(&app, "query", broken, ACME, id(43)).await.status,
+            StatusCode::BAD_REQUEST
+        );
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "an off ring still logs: {lines:?}");
+        assert_eq!(fields(&lines[0])["query_id"], query_id_hex(id(43)));
+    }
+}
