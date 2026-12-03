@@ -2291,11 +2291,17 @@ also for `--rebuild-key-index`) set the byte cap on the three metrics
 series fields of one part together, in parts per million of the part's
 data bytes. The default is 10,000 (1%); values from 1 to 1,000,000 are
 accepted. A part whose three fields would pass the cap gets none of them
-and is counted in `metrics_series_index_parts_over_cap`. Each flag is
+and is counted in `metrics_series_index_parts_over_cap` by a fold and in
+`series_index_parts_over_cap` by `--rebuild-key-index`. Each flag is
 refused without its series-index switch (`--fold-metrics-series-index`,
 `--metrics-series-index`), and `--mode gateway` refuses the server flag.
 A later fold or rebuild at a lower cap leaves a part's series fields as
 they are until a fold re-encodes that part, which applies its own cap.
+Every process that folds a tenant (ravel-server in `--mode maintain` or
+`--mode all`, any on-demand fold, `ravel-cli catalog fold`) therefore
+needs the same value: a fold at a lower cap drops the series fields of
+each part it re-encodes whose fields pass that cap, such as the tail
+part on every fold that advances the watermark.
 
 The leaf build is on by default. An advancing fold reads
 the sections of the new entries and of the entries still uncovered, but it
