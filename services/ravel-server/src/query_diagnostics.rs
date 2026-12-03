@@ -572,6 +572,15 @@ mod tests {
             vec![(false, 4), (true, 101), (true, 102), (true, 103)],
             "a tie at two each evicts the tenant whose oldest is older: a3"
         );
+        // Every eviction above also evicted the globally oldest record. Here
+        // the two rules part: a4 is the oldest record held, but B holds three
+        // to A's one, so B's oldest, b1, goes.
+        ring.insert(a, id(5), body_of(4, 1));
+        assert_eq!(
+            held(&ring),
+            vec![(false, 4), (false, 5), (true, 102), (true, 103)],
+            "the tenant holding the most loses its oldest, not the oldest overall"
+        );
         ring.check_consistent().expect("consistent");
     }
 
