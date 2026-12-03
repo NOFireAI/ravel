@@ -508,6 +508,14 @@ path = "src/bin/sql_latency_bench.rs"
 required-features = ["sql-latency"]
 bench = false
 
+# MetricsBench's one-statement Flight SQL client (ADR-4802 task B1, #4820):
+# sends one statement with a query id and writes its outcome as JSON.
+[[bin]]
+name = "metricsbench_flight_sql"
+path = "src/bin/metricsbench_flight_sql.rs"
+required-features = ["flight-lane"]
+bench = false
+
 # The ClickBench Parquet lane's operator entry point (ADR-2040 D7, #2055).
 [[bin]]
 name = "clickbench_parquet_bench"
@@ -641,6 +649,13 @@ bench = false
 [[test]]
 name = "sql_latency_flight_smoke"
 path = "tests/sql_latency_flight_smoke.rs"
+bench = false
+
+# The one-statement MetricsBench Flight SQL client (issue #4820). The body is
+# gated on `flight-lane` (empty crate without it), as the entry above is.
+[[test]]
+name = "metricsbench_flight_sql"
+path = "tests/metricsbench_flight_sql.rs"
 bench = false
 
 [[test]]
