@@ -1715,3 +1715,67 @@ leg H, that varies only the read gate's permits.
   Run B does not wait: the pair and the token read below are left out, the
   pre-registration says so, and the pair becomes a follow-up that needs its
   own machine.
+
+### What the pre-registration also takes in
+
+Each item is labelled, and no track reads any of them.
+
+- **Issue #3788's three statements, on leg C.** The query of
+  `mb_fanout_total_rate`, `sum(rate(metricsbench_requests_total[5m]))`, is
+  already leg C's rate statement. The corpus entries
+  `mb_single_counter_rate` and `mb_selective_job_rate_sum`
+  (`benchmarks/metrics/metrics.corpus.json`) run as one list of two
+  statements, one pass each, last on leg C, so that no track statement
+  runs on a cache they warmed. With their 600 s passes they cost at most
+  24 min, against the 220 of 300 min Decision 2 plans for leg C. They do
+  not wait for 4802-B1d: the kit can carry them in a statement file of its
+  own. Each answer is compared with the recorded oracle points and, at the
+  other points, with the port of Prometheus 3.13.1's `extrapolatedRate`;
+  no Prometheus runs in Run B. The reading's own pre-registration goes on
+  #3788.
+- **The draft ADR-0118's task M1** (pull request #4791). Its statements
+  are already in leg H by Decision 2, so nothing is added to the run. M1's
+  predictions go on #118 before the run, and Run B's pre-registration
+  cites them.
+- **Peak live memory in a window.** No new statement. The readout reports
+  each primed window's `peakReservedBytes` beside the sampler's container
+  peak and the allocator's figures from the `/metrics` scrapes, and says
+  that the reserved figure is a lower bound, read at timer readings (the
+  instrument amendment above, "Peak reserved memory").
+- **The four decodes at process start.** No new statement. Run A found
+  that each new process decodes four segments before its first statement,
+  from a source not yet identified (comment 7393205953), so its first
+  fresh window found 4 of its 29 segments already in the cache. A reading
+  of the code, with no machine, names what in a query-mode server resolves
+  the catalog and opens those segments, and the answer goes into the
+  pre-registration's definition of `fresh-process`. The readout adds one
+  row: gate jobs by site and store GETs between readiness and the first
+  statement, from the first `/metrics` scrape.
+- **The commit-token read.** One read answers two open questions: the
+  commit tokens below and the baseline's four extra LISTs on its newest
+  window. It is taken in only if task 4802-B1d can add a statement field
+  for the tokens that reuses the harness's existing token code. It is then
+  one droppable list of two statements, windows 00 and 01 of the first
+  probe, sent with the source run's tokens, expected to equal the
+  baseline's per-call `segmentsOpened` and LIST counts exactly. If the
+  field needs more than the existing code, the read is left out and the
+  pre-registration says so. The cause is already on #4802 with its count
+  check (comment 7393205953: four token objects of 26,556 B, and 348
+  inline decodes, which is 4 times 87), and Run B's bands come from Run
+  A's per-window values, not from the baseline.
+
+### The segment counts in Context
+
+Context's "29 to 60 segments opened, median 31" for the one-day windows
+was counted by a read-back that sent one `min_commit_token` per shard,
+four in all, on every call. The resolve adds a token's segment even when
+its event range does not overlap the window, and leaves it out once the
+resolved set holds a part of the token's replacement
+(`crates/ravel-catalog/src/catalog.rs`). On the compacted catalog that
+adds each token's L0 object to every window but the newest of each probe.
+Without tokens, as Run A's read-only mode sends its statements, the same
+windows open 25 to 56 segments, median 27: 4 fewer in 87 of the 90
+windows and the same number in the other 3 (comment 7393205953). Run B's
+segment figures are banded from Run A's per-window values.
+
+Refs: #4802, #3788, #4817, #4821, #4861
