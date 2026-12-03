@@ -3,10 +3,16 @@
 //! `predict_linear`. Every formula ports Prometheus' own
 //! `promql/functions.go` (`extrapolatedRate`, `instantValue`,
 //! `linearRegression`, `funcResets`, `funcChanges`). `extrapolated_rate`
-//! follows v3.13.1's `extrapolatedRate` statement for statement except in its
-//! last step: it scales the delta by the extrapolation factor and then divides
-//! by the range, where v3.13.1 divides the factor by the range first, which
-//! can change the last bits of `rate` (#3788).
+//! follows the float branch of v3.13.1's `extrapolatedRate` statement for
+//! statement, for the selectors Ravel has, and `tests/rate_oracle_3788.rs`
+//! compares it with a port of that branch bit for bit over whole-second
+//! ranges. Two differences are known (#3788): a range that is not a whole
+//! number of seconds is converted to seconds with one rounding here and two
+//! in v3.13.1, which moves `rate` by 1 ULP at some range lengths between
+//! 1.118 s and 31.952 s, until a follow-up change; and v3.13.1 also clamps a
+//! native-histogram counter at its zero point, which
+//! `histogram_extrapolated_rate` does not. The other formulas have not been
+//! checked against v3.13.1 at that level.
 //!
 //! Timestamps are nanoseconds. Every interval this family divides by goes
 //! through [`ns_diff_to_seconds`], which picks its conversion path by
@@ -306,11 +312,11 @@ fn extrapolated_rate(
     if duration_to_end >= extrapolation_threshold {
         duration_to_end = average_duration_between_samples / 2.0;
     }
-    let extrapolate_to_interval = sampled_interval + duration_to_start + duration_to_end;
-    result_value *= extrapolate_to_interval / sampled_interval;
+    let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        result_value /= ns_to_seconds(w.range_ns);
+        factor /= ns_to_seconds(w.range_ns);
     }
+    result_value *= factor;
     Some(result_value)
 }
 
@@ -740,8 +746,9 @@ mod tests {
     fn rate_extrapolates_to_the_window_boundary() {
         // Four samples, evenly spaced 60s apart, starting exactly at the
         // window's left edge and ending exactly at its right edge: no
-        // extrapolation headroom is needed, so `rate` is exactly
-        // `(last - first) / range_seconds`.
+        // extrapolation headroom is needed, so the factor is 1.0 and `rate`
+        // is `(last - first) * (1 / range_seconds)`, as v3.13.1 rounds it:
+        // 30 * (1 / 180) is 0x3fc5555555555556, one ULP above 30 / 180.
         let samples = [
             sample(0, 10.0),
             sample(60_000, 20.0),
@@ -750,7 +757,7 @@ mod tests {
         ];
         let w = window(0, 180_000, 180_000);
         let got = rate(&samples, w).expect("2+ samples");
-        assert_eq!(got, 30.0 / 180.0);
+        assert_eq!(got.to_bits(), 0x3fc5555555555556, "rate {got}");
     }
 
     #[test]
@@ -1500,7 +1507,7 @@ mod tests {
         ];
         let w = window(0, 180_000, 180_000);
         let got = rate(&samples, w).expect("2+ samples");
-        assert_eq!(got.to_bits(), (30.0_f64 / 180.0).to_bits());
+        assert_eq!(got.to_bits(), 0x3fc5555555555556);
 
         let samples = [sample(0, 0.0), sample(60_000, 10.0), sample(120_000, 2.0)];
         let w = window(0, 120_000, 120_000);

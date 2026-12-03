@@ -367,9 +367,10 @@ fn r5_table_bound_is_jemalloc_size_class_spacing() {
     assert!(!within_size_class(299_024, 290_000, 4_096));
 }
 
-/// The digest of shape D's answer captured from main's code (c9ef663) before
-/// the R5 step 2 change (issue #4530): the answer must not change.
-const SHAPE_D_DIGEST: u64 = 0x5979_357e_63c2_980e;
+/// The digest of shape D's answer, recaptured under #3788 when `rate` took
+/// Prometheus' scaling order, every value checked against a port of v3.13.1.
+/// The R5 step 2 change (issue #4530) must still not change it.
+const SHAPE_D_DIGEST: u64 = 0x5903_430b_e663_bbd0;
 
 /// FNV-1a over the matrix's `Debug` text with its series sorted by labels.
 /// `Debug` prints each float in its shortest round-trip form, so two answers

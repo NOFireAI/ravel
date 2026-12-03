@@ -3,8 +3,11 @@
 //! MetricsBench counter family. The expected figures were posted on #3788
 //! before this file existed; those marked model, in an assertion message or a
 //! comment, come from the offline model's output files instead. The figures
-//! follow the "After fix A" column of the #3788 registration; there `rate` can
-//! still differ from the port in its last bits (difference B, a later change).
+//! follow the "After A and B" column of the #3788 registration: Ravel's
+//! `rate` equals the port in every window compared, and both sums equal the
+//! port's. `rate_family_matches_the_oracle_port_bit_for_bit` compares `rate`,
+//! `increase` and `delta` with the port over generated series and
+//! whole-second ranges.
 //!
 //! The port is tied to 81 answers the v3.13.1 oracle recorded: 25 in the
 //! default tests and 56 only in `cardinality_replay_meets_the_registered_figures`.
@@ -13,7 +16,7 @@
 //! --ignored --exact cardinality_replay_meets_the_registered_figures`. On a
 //! 16-core amd64 host it ran in 12 s, after a 33 s cold build. Its sums are
 //! not Ravel's `sum`: they fold Ravel's per-series `rate` values with
-//! `ZeroFold`, which `ci_profile_sum_gaps_are_one_ulp` shows equal to Ravel's
+//! `ZeroFold`, which `ci_profile_matches_the_port` shows equal to Ravel's
 //! `sum` in bits on the ci profile.
 #![allow(clippy::expect_used)]
 
@@ -320,7 +323,7 @@ impl PromSum {
 
 /// The fold the cardinality replay applies to Ravel's per-series values in
 /// place of Ravel's `sum`, starting at a zero sum and compensation;
-/// `ci_profile_sum_gaps_are_one_ulp` shows the two equal in bits.
+/// `ci_profile_matches_the_port` shows the two equal in bits.
 #[derive(Default, Clone, Copy)]
 struct ZeroFold {
     sum: f64,
@@ -522,10 +525,11 @@ fn check_clamp_row(row: &(u64, u64, usize, u64, u64), samples: &[(i64, f64)], ra
         "series {g} step {step}: port bits {:#018x}",
         port.to_bits()
     );
-    let gap = d(port, ravel);
-    assert!(
-        gap <= 2,
-        "series {g} step {step}: d {gap}, Ravel bits {:#018x}",
+    assert_eq!(
+        ravel.to_bits(),
+        port_bits,
+        "series {g} step {step}: d {}, Ravel bits {:#018x}",
+        d(port, ravel),
         ravel.to_bits()
     );
 }
@@ -554,7 +558,7 @@ fn oracle_port_matches_the_recorded_single_series_points() {
 }
 
 #[test]
-fn single_series_gap_is_two_ulp() {
+fn single_series_matches_the_recorded_oracle_points() {
     let p = &CARDINALITY;
     let gs: Vec<u64> = (0..64).collect();
     let m = ravel_range(&source_for(&gs, p.steps), SINGLE, p);
@@ -562,37 +566,28 @@ fn single_series_gap_is_two_ulp() {
     assert_eq!(series_index(&m, 0), 0);
     let ravel = grid_values(&m, 0, p);
     let port = port_values(&counter_series(0, p.steps), p);
+    assert_eq!(ravel.len(), 121, "points");
 
     let gaps: Vec<u64> = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).collect();
-    assert_eq!(gaps.iter().max().copied(), Some(2), "max d");
     assert_eq!(
         gaps.iter().filter(|&&x| x != 0).count(),
-        42,
-        "points that differ"
+        0,
+        "points that differ from the port"
     );
-    let histogram: Vec<usize> = (0..=2)
-        .map(|k| gaps.iter().filter(|&&x| x == k).count())
-        .collect();
-    assert_eq!(histogram, vec![79, 39, 3], "points at d 0, 1, 2 (model)");
 
-    let lower: Vec<usize> = (0..p.points())
-        .filter(|&i| gaps[i] != 0 && !ravel_higher(port[i], ravel[i]))
-        .collect();
-    assert_eq!(
-        lower,
-        vec![105],
-        "the one point where Ravel is lower (model)"
-    );
-    assert_eq!(p.point_step(105), 344);
+    // Ravel's own values against the v3.13.1 oracle's recorded answers.
+    for (point, want) in ORACLE_SINGLE.iter().enumerate() {
+        assert_eq!(
+            ravel[point].to_bits(),
+            *want,
+            "point {point}: Ravel {:#018x}",
+            ravel[point].to_bits()
+        );
+    }
     assert_eq!(p.point_step(61), 300);
     assert_eq!(
-        port[61].to_bits(),
-        0x3fde8a546f61e8a4,
-        "port at step 300 (model)"
-    );
-    assert_eq!(
         ravel[61].to_bits(),
-        0x3fde8a546f61e8a6,
+        0x3fde8a546f61e8a4,
         "Ravel at step 300 (model)"
     );
 }
@@ -623,7 +618,7 @@ fn clamp_series_runs(query: &str) -> Vec<SeriesRun> {
 }
 
 #[test]
-fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
+fn rate_over_the_clamp_windows_matches_the_port() {
     let p = &CARDINALITY;
     let by_series = clamp_series_runs(PER_SERIES);
 
@@ -638,9 +633,8 @@ fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
         let gap = d(port_rate(samples, row.1), ravel[point]) as usize;
         row_gaps[gap] += 1;
     }
-    // From the planning script (r2-r3-derive.py): 29 rows equal, 13 at 1 ULP
-    // (difference B).
-    assert_eq!(row_gaps, [29, 13, 0], "rows at d 0, 1, 2 (model)");
+    // The "After A and B" column of #3788: every row equals the port.
+    assert_eq!(row_gaps, [42, 0, 0], "rows at d 0, 1, 2 (registered)");
 
     let mut windows = 0;
     let mut above_64: Vec<(u64, u64)> = Vec::new();
@@ -652,7 +646,7 @@ fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
             if gap > 64 {
                 above_64.push((*g, step));
             } else {
-                assert!(gap <= 2, "series {g} step {step}: d {gap}");
+                assert_eq!(gap, 0, "series {g} step {step}: d {gap}");
             }
         }
     }
@@ -887,7 +881,7 @@ proptest! {
 }
 
 #[test]
-fn ci_profile_sum_gaps_are_one_ulp() {
+fn ci_profile_matches_the_port() {
     let p = &CI;
     let gs: Vec<u64> = (0..p.series).collect();
     let series: Vec<Vec<(i64, f64)>> = gs.iter().map(|&g| counter_series(g, p.steps)).collect();
@@ -918,7 +912,7 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     let ravel = grid_values(&m, 0, p);
     let port = port_values(&series[0], p);
     let max = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).max();
-    assert_eq!(max, Some(1), "single: max d");
+    assert_eq!(max, Some(0), "single: max d (registered)");
 
     // (b) Every window of every series.
     let m = ravel_range(&source, PER_SERIES, p);
@@ -952,8 +946,8 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     assert_eq!(windows, 30_000);
     assert_eq!(
         histogram,
-        [19_134, 10_293, 573],
-        "windows at d 0, 1, 2 (model)"
+        [30_000, 0, 0],
+        "windows at d 0, 1, 2 (registered)"
     );
 
     let order = label_order(p.series);
@@ -1007,8 +1001,8 @@ fn ci_profile_sum_gaps_are_one_ulp() {
             "fan-out fold at point {point}"
         );
     }
-    assert_eq!(job_max, 1, "job sum: max d");
-    assert_eq!(fanout_max, 1, "fan-out: max d");
+    assert_eq!(job_max, 0, "job sum: max d (registered)");
+    assert_eq!(fanout_max, 0, "fan-out: max d (registered)");
 }
 
 /// Max d over `gaps`, the first point that reaches it, and the count of
@@ -1098,33 +1092,45 @@ fn cardinality_replay_meets_the_registered_figures() {
     above_64.sort_unstable();
     assert_eq!(above_64, Vec::new(), "windows with d above 64");
     assert_eq!(histogram[4], 0, "d above 64");
-    // Not registered for this column: the "On main" counts with the 42 clamp
-    // rows moved to d 0 (29) and d 1 (13), as the planning script gives after
-    // fix A. The executor's release replay of this tree printed exactly these.
+    // The "After A and B" column of #3788: no window at 1 ULP, at 2 ULP or
+    // above 64 ULP (registered); none from 3 to 64 (model, implied).
     assert_eq!(histogram[3], 0, "d from 3 to 64 (model)");
-    assert_eq!(histogram[2], 667_701, "d of 2 (model)");
-    assert_eq!(histogram[1], 12_300_435, "d of 1 (model)");
-    assert_eq!(histogram[0], 23_331_864, "d of 0 (model)");
+    assert_eq!(histogram[2], 0, "d of 2 (registered)");
+    assert_eq!(histogram[1], 0, "d of 1 (registered)");
+    assert_eq!(
+        histogram[0], 36_300_000,
+        "d of 0 (registered: none at 1, 2 or above 64)"
+    );
 
     assert_eq!(series_0_gaps.len(), points);
     assert_eq!(
         series_0_gaps.iter().max().copied(),
-        Some(2),
-        "series 0: max d"
+        Some(0),
+        "series 0: max d (registered)"
     );
     assert_eq!(
         series_0_gaps.iter().filter(|&&x| x != 0).count(),
-        42,
+        0,
         "series 0: points that differ"
     );
 
     for (point, want) in ORACLE_FANOUT.iter().enumerate() {
         let got = fanout_port[point].value().to_bits();
         assert_eq!(got, *want, "fan-out oracle point {point}: port {got:#018x}");
+        let got = fanout_fold[point].value().to_bits();
+        assert_eq!(
+            got, *want,
+            "fan-out oracle point {point}: Ravel {got:#018x}"
+        );
     }
     for (point, want) in ORACLE_JOB_SUM.iter().enumerate() {
         let got = job_port[point].value().to_bits();
         assert_eq!(got, *want, "job sum oracle point {point}: port {got:#018x}");
+        let got = job_fold[point].value().to_bits();
+        assert_eq!(
+            got, *want,
+            "job sum oracle point {point}: Ravel {got:#018x}"
+        );
     }
 
     let fanout_gaps: Vec<u64> = (0..points)
@@ -1132,20 +1138,22 @@ fn cardinality_replay_meets_the_registered_figures() {
         .collect();
     assert_eq!(
         sum_gap_summary(&fanout_gaps),
-        (1, 2, 81),
+        (0, 0, 121),
         "fan-out: max d; its first point and points at d 0 (model)"
     );
-    // The port's sum at point 30 (model).
+    // The port's sum at point 30 (model), and Ravel's.
     assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
+    assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea0afb3c2f);
 
     let job_gaps: Vec<u64> = (0..points)
         .map(|i| d(job_port[i].value(), job_fold[i].value()))
         .collect();
     assert_eq!(
         sum_gap_summary(&job_gaps),
-        (1, 1, 88),
+        (0, 0, 121),
         "job sum: max d; its first point and points at d 0 (model)"
     );
-    // The port's sum at point 108 (model).
+    // The port's sum at point 108 (model), and Ravel's.
     assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
+    assert_eq!(job_fold[108].value().to_bits(), 0x40e9153dc581a784);
 }
