@@ -25,8 +25,10 @@
 //! that is already held replaces its record. When the ring is full, the
 //! oldest record of the tenant that holds the most records is evicted, ties
 //! going to the tenant whose oldest record is older. With one tenant that is
-//! oldest-first eviction; with several, one tenant's burst of queries evicts
-//! its own records before it evicts another tenant's.
+//! oldest-first eviction. With several, a tenant loses a record only while
+//! it holds the most, so with `k` tenants active each keeps at least about
+//! `capacity / k` of its newest records, however fast another tenant
+//! queries.
 //!
 //! The ring is not durable. It is lost when the process restarts, nothing
 //! recovers it, and each process serves only the records of the queries it

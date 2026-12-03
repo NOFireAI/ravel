@@ -2974,9 +2974,10 @@ memory. The ring has one slot per 16 KiB of `--query-diagnostics-max-bytes`,
 rounded down: the default, 8 MiB, holds 512 records, and `0` keeps none.
 When the ring is full, the oldest record of the tenant holding the most
 records is evicted, ties going to the tenant whose oldest record is older. A
-single tenant therefore sees oldest-first eviction, and with several tenants
-active, one tenant's burst of queries evicts its own older records before it
-evicts another tenant's. A new record under an id the same tenant already
+single tenant therefore sees oldest-first eviction. With several, a tenant
+loses a record only while it holds the most, so with `k` tenants active each
+keeps at least about 512 / `k` of its newest records (at the default size),
+however fast another tenant queries. A new record under an id the same tenant already
 used replaces the old one. The ring is per process and not durable: it is
 lost when the process restarts, and a replica holds only the records of the
 queries it ran. It sits outside the process memory budget and every tenant's
