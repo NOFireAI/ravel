@@ -144,6 +144,16 @@ end: +1170s
 step: 30s
 mode: unordered
 
+# Exact, no tolerance (#3788): a range with a fraction of a second, which
+# rate converts to seconds as Prometheus v3.13.1 does.
+name: range_rate_young_counter_over_a_fractional_second_range
+query: rate(diff_young_counter_total[30577ms])
+kind: range
+start: +600s
+end: +1170s
+step: 30s
+mode: unordered
+
 name: instant_rate_single_sample_in_window_is_absent
 query: rate(diff_boundary[5m])
 kind: instant
