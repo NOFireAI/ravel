@@ -5,7 +5,9 @@
 //! The first leg holds the query's first segment GET open, so the request
 //! can end only on its own 5 s deadline, and reads the record of that
 //! timed-out query back by the id the client sent, before the held GET is
-//! released. The second leg starts a server whose `QueryBudgets` set a one-slot
+//! released, and checks the one diagnostic log line that query left: its ten
+//! fields, and a `record` field equal to the record the route serves. The
+//! second leg starts a server whose `QueryBudgets` set a one-slot
 //! ring and a zero slow threshold, and shows both values reached the sink
 //! `start` installed: the first of two records is evicted, and each ok query
 //! logs one line.
@@ -245,6 +247,17 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
     publish_segment(store.as_ref(), &acme, base_ns).await;
     let store_dyn: Arc<dyn ObjectStoreBackend> = store.clone();
+    // The test runs on tokio's current-thread runtime, so the handler's
+    // events reach this thread's default subscriber.
+    let buffer = CapturedLog(Arc::new(Mutex::new(Vec::new())));
+    let log_guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .finish(),
+    );
     let running = start_test_server(store_dyn, QueryBudgets::default()).await;
     // Armed after start: a gate counts from its registration, so the
     // server's startup reads are not held.
@@ -318,6 +331,52 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     assert_eq!(data["timings"]["route"], "local", "{text}");
     assert_eq!(gate.held_count(), 1, "the GET is still held");
 
+    // The timed-out query logs exactly one line, with the ten fields and
+    // the record the route serves.
+    let text = String::from_utf8(buffer.0.lock().expect("log buffer").clone()).expect("utf-8");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("promql query diagnostic"))
+        .collect();
+    println!("timed-out line: {lines:?}");
+    assert_eq!(lines.len(), 1, "exactly one line: {lines:?}");
+    let line = lines[0];
+    let got = fields(line);
+    let mut names: Vec<&str> = got.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "endpoint",
+            "error_type",
+            "in_flight_ms",
+            "in_flight_stage",
+            "query_id",
+            "record",
+            "status",
+            "suppressed",
+            "tenant",
+            "wall_ms",
+        ],
+        "{line}"
+    );
+    assert_eq!(got["query_id"], TIMED_OUT_ID, "{line}");
+    assert_eq!(got["tenant"], acme.hash().to_hex(), "{line}");
+    assert_eq!(got["endpoint"], "query", "{line}");
+    assert_eq!(got["status"], "timeout", "{line}");
+    assert_eq!(got["error_type"], "timeout", "{line}");
+    assert_eq!(got["in_flight_stage"], "fetch", "{line}");
+    assert_eq!(got["suppressed"], "0", "{line}");
+    for name in ["in_flight_ms", "wall_ms"] {
+        let ms: f64 = got[name]
+            .parse()
+            .unwrap_or_else(|e| panic!("{name} is not a number ({e}): {line}"));
+        assert!(ms.is_finite() && ms > 0.0, "{name}: {line}");
+    }
+    let (_, logged) = line.split_once(" record=").expect("record field");
+    let logged: Value = serde_json::from_str(logged).expect("logged record is JSON");
+    assert_eq!(&logged, data, "the logged record is the served record");
+
     let theirs = fetch_record(&client, &base, BETA_TOKEN, TIMED_OUT_ID).await;
     let never = fetch_record(&client, &base, BETA_TOKEN, NEVER_USED_ID).await;
     assert_eq!(theirs.0, 404);
@@ -330,8 +389,20 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert!(gate.release(held[0].0));
     running.shutdown().await.expect("graceful shutdown");
+    drop(log_guard);
 
     the_flags_reach_the_ring_through_start().await;
+}
+
+/// `name=value` fields of one log line, by name.
+fn fields(line: &str) -> HashMap<String, String> {
+    line.split(' ')
+        .filter_map(|token| token.split_once('='))
+        .filter(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 #[derive(Clone)]
