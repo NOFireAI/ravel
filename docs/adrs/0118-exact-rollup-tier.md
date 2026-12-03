@@ -716,7 +716,7 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    first-sight state is in `crates/ravel-maintain` (`ErasureFirstSights`,
    `erasure_rewrite.rs` near 3648 to 3740, #4792). The server half that
    keeps it across passes and gates `.done` on it (ADR-4747 task W2) has
-   not landed, so ravel-server does not apply that condition yet. This
+   since landed (#4801; ADR-4747's two 2026-12-02 corrections). This
    ADR adds: and every rollup day
    that the manifest named by that same HEAD lists, whose source ingest-hour
    range holds a bucket the request rewrote, carries for each of its hours
@@ -747,7 +747,8 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
 6. **Legal hold.** A hold on catalog keys pauses the catalog sweep's
    deletes (ADR-4747 decision (c)), so stale rollups under it stay, are
    counted in that decision's held count (which ADR-4747's implementation
-   correction, near 1919 to 1926, moves to its server half, not landed),
+   correction, near 1919 to 1926, moves to its server half, since landed
+   in #4823),
    and are never served (unnamed,
    and their coverage no longer matches). It does not defer `.done`. A hold
    on a bucket's data keys defers the rewrite, so the request stays
