@@ -5,6 +5,7 @@
 mod cache_correctness;
 mod config;
 mod dedup_order;
+mod diagnostic;
 pub mod distrib;
 mod engine;
 pub mod erasure;
@@ -42,6 +43,10 @@ pub use config::{
     resolve_logs_fetch,
 };
 pub use dedup_order::{DedupKey, serves_over};
+pub use diagnostic::{
+    MAX_DIAGNOSTIC_RECORD_BYTES, NoopQueryDiagnosticSink, QueryDiagnosticGuard,
+    QueryDiagnosticRecord, QueryDiagnosticSink, QueryEndpoint, parse_query_id, query_id_hex,
+};
 /// Test and bench support only: the sample fold's R5 measurement hooks
 /// (issue #4530), built only with the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]

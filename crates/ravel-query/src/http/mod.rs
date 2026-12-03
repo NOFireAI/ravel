@@ -5,7 +5,7 @@
 mod compat;
 mod error;
 mod handlers;
-mod json;
+pub(crate) mod json;
 mod metadata_cache;
 mod params;
 pub mod service;
@@ -36,7 +36,10 @@ pub use tenant::{
     StaticBearerTokenResolver, TenantResolver,
 };
 
-use crate::{QueryAdmissionController, QueryConcurrencyLimit, QueryEngine};
+use crate::{
+    NoopQueryDiagnosticSink, QueryAdmissionController, QueryConcurrencyLimit, QueryDiagnosticSink,
+    QueryEngine,
+};
 
 const ONE_HOUR_NS: i64 = 60 * 60 * 1_000_000_000;
 
@@ -96,6 +99,12 @@ pub struct AppState {
     /// a deployment attaches the `/metrics` aggregator with
     /// [`AppState::with_usage_sink`].
     pub usage_sink: Arc<dyn QueryUsageSink>,
+    /// The sink each admitted `/api/v1/query` and `/api/v1/query_range`
+    /// request hands its one diagnostic record to, on success, error,
+    /// deadline and a dropped future alike (ADR-4802 decision 1). Defaults to
+    /// [`NoopQueryDiagnosticSink`] in [`AppState::new`]; a deployment attaches
+    /// its own with [`AppState::with_diagnostic_sink`].
+    pub diagnostic_sink: Arc<dyn QueryDiagnosticSink>,
 }
 
 impl AppState {
@@ -110,7 +119,15 @@ impl AppState {
             audit_sink: Arc::new(NoopQueryAuditSink),
             metadata_cache: None,
             usage_sink: Arc::new(NoopQueryUsageSink),
+            diagnostic_sink: Arc::new(NoopQueryDiagnosticSink),
         }
+    }
+
+    /// Set the sink each PromQL query's diagnostic record is handed to.
+    /// Returns `self` so it chains off [`AppState::new`].
+    pub fn with_diagnostic_sink(mut self, diagnostic_sink: Arc<dyn QueryDiagnosticSink>) -> Self {
+        self.diagnostic_sink = diagnostic_sink;
+        self
     }
 
     /// The [`QueryControls`] every handler runs its query through: the one

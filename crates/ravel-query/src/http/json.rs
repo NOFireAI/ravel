@@ -180,7 +180,7 @@ pub struct QueryStatsJson {
 
 /// Nanoseconds as fractional milliseconds, as `stats.timings` renders every
 /// duration.
-fn ms(ns: u64) -> f64 {
+pub(crate) fn ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
 }
 
@@ -192,6 +192,9 @@ fn ms(ns: u64) -> f64 {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimingsJson {
+    /// The request's query id as 32 lowercase hex digits, the value of the
+    /// `X-Ravel-Query-Id` response header.
+    pub query_id: String,
     pub route: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<&'static str>,
@@ -277,10 +280,13 @@ pub struct SnapshotLevelsJson {
     pub l1_parts: u64,
 }
 
-impl From<&crate::TimingsSnapshot> for TimingsJson {
-    fn from(t: &crate::TimingsSnapshot) -> Self {
+impl TimingsJson {
+    /// The block for snapshot `t` of the request whose query id is
+    /// `query_id`.
+    pub fn new(t: &crate::TimingsSnapshot, query_id: [u8; 16]) -> Self {
         use crate::QueryStage;
         TimingsJson {
+            query_id: crate::diagnostic::query_id_hex(query_id),
             route: t.route.name(),
             fallback_reason: t.route.fallback_reason().map(|reason| reason.name()),
             wall_ms: ms(t.wall_ns),
@@ -659,7 +665,7 @@ pub struct PhaseCostJson {
 /// phase added to the enum cannot be silently dropped from the response, the
 /// same reason `ravel-bench`'s `sql_latency::phase_wire_bytes` is built this
 /// way (issue #913).
-fn phase_costs(snapshot: &PhaseAccountingSnapshot) -> Vec<PhaseCostJson> {
+pub(crate) fn phase_costs(snapshot: &PhaseAccountingSnapshot) -> Vec<PhaseCostJson> {
     QueryPhase::ALL
         .iter()
         .map(|phase| {
