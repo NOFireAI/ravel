@@ -4883,8 +4883,9 @@ Per phase:
   metrics fetch, which issues the leaf reads. `waitMs` is the leaf GETs' limiter
   wait; `computeMs` is `null`: the route's leaf decode runs without awaiting
   but is not timed, so it counts in `busyMs` only.
-- **fetch**: TopK late materialization's row fetch, which PromQL never
-  runs, so all four figures are 0.
+- **fetch**: TopK late materialization's row fetch. No PromQL path opens a
+  fetch interval, so `busyMs` and `unionMs` read 0, and `waitMs` and
+  `computeMs` are `null`.
 
 **Phases against stages.** Every plan, probe, scan and keyIndex interval
 opens and closes inside the fetch stage, so each of their `unionMs` is at
@@ -4998,8 +4999,10 @@ V1, in `ravel-server`.
   how long that stage had run, `null` with it.
 - `timings`: the `stats.timings` block, sealed on every exit, so `otherMs`
   plus the seven stages is exactly `wallMs` and the stage in flight's time
-  sits inside its stage's figure. It carries the response block's `null`s,
-  never a 0 for a figure nothing measured.
+  sits inside its stage's figure. It carries the response block's `null`s:
+  `waitMs` and `computeMs` are `null` where nothing times them, and the
+  fetch phase's `busyMs` and `unionMs` read 0 because no PromQL path opens
+  a fetch interval.
 - `phases`: one entry per query phase in the shape of a `stats.phases`
   entry, read from the live per-phase handles of every lane and attempt
   the request ran, summed phase by phase and not pooled. A GET counts as
