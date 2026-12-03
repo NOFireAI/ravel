@@ -1,8 +1,8 @@
 # ADR-0118: an exact rollup tier for long-range metrics, bound to the acceleration matrix
 
-Status: Proposed (2026-12-01). Ticket #118, epic #4749. It amends no ADR
-as it stands; if it is accepted, decision (e) needs an amendment to
-ADR-4747 (task A1), approved by the owner on its own.
+Status: Accepted (2026-12-04). Ticket #118, epic #4749. It amends no ADR
+as it stands; decision (e) needs an amendment to ADR-4747 (task A1),
+approved by the owner on its own.
 
 Builds on ADR-3694 (decision 8: exact acceleration is a matrix and an
 oracle, no lossy tier; decision 6: the L2 trigger), the exact acceleration
@@ -253,9 +253,9 @@ predictions in decision (g) state which geometry they assume.
 
 ## Decision
 
-Proposed. Each subsection states the rule, the options weighed and why one
-won, and the owner question it rests on, if any ("Open owner questions"
-below). The tier is called the rollup tier everywhere in this ADR, never
+Accepted (2026-12-04). Each subsection states the rule, the options
+weighed and why one won, and the owner question it rests on, if any
+("Open owner questions" below). The tier is called the rollup tier everywhere in this ADR, never
 L2: ADR-0593 owns that name.
 
 Out of scope, by decision: a tier coarser than the one chosen in (a) (a
@@ -1068,6 +1068,18 @@ the tier as a whole.
 
 Real decisions only. Each has a recommendation and what changes under the
 other answer.
+
+Approval of this ADR approves the recommendations below unless the owner
+says otherwise. The owner approved the ADR on 2026-12-04 with the
+recommended answer to each question (#118): (1) build nothing of the tier
+yet, run tasks P1 and M1, and schedule R1 to R7 only when M1 shows a
+30-day window at L1 above 25 s or above 300 MB of probe bytes from cache;
+(2) no ordering between this tier and ADR-0593's L2; (3) rollups are built
+at first only for tenants named by a maintenance process flag; (4) per-hour
+resolution; (5) up to 15 % of L1 bytes per tenant. The approval does not
+cover the ADR-4747 amendment of task A1 or the rule for tombstoned
+buckets it waits for; the owner approves both on their own
+(decision (e)).
 
 1. **Build the tier now?** The evidence: the baseline windows are bound by
    probing about 30 segment catalogs from cache, not by store requests or
