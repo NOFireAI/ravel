@@ -4827,7 +4827,7 @@ figures per phase:
   snapshot or the seal takes its clock reading while it holds every phase's
   lock, so a phase figure counts only time up to that reading: `unionMs` is
   at most `busyMs` and at most `wallMs`, and work that ends after the seal
-  changes no figure of the sealed block.
+  changes no phase figure of the sealed block.
 - `waitMs`: for each GET issued in the phase, the wait for the GET
   limiter's permit; for each catalog decode job sent through the read gate,
   the gate call's time outside the job itself (the permit wait, the handoff
