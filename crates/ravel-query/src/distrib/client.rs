@@ -190,6 +190,20 @@ pub struct SliceResponse {
     /// longer call that estimate an upper envelope (issue #3789). False for
     /// a response decoded off the wire: only a re-dispatching fetcher sets it.
     pub carried_abandoned_spend: bool,
+    /// What the slice's timing is known to be. Reported only: no fold, budget
+    /// check or refusal reads it.
+    pub timing: SliceTiming,
+}
+
+/// One metrics slice's timing as the coordinator holds it (ADR-4802).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SliceTiming {
+    /// The worker's own report from its terminal summary (`Summary` field 7),
+    /// decoded by [`codec::decode_slice_report`]. `None` when the summary
+    /// carried none (a worker built before the field, or a metrics slice
+    /// that failed before its fetch) or the response was not decoded from a
+    /// summary.
+    pub report: Option<codec::WorkerSliceReport>,
 }
 
 /// One RLOG-family slice's fully-decoded response (Logs, Alerts, Audit). The
@@ -537,6 +551,9 @@ pub fn decode_slice_frames(frames: Vec<pb::FetchResponse>) -> Result<SliceRespon
         status: code,
         status_message: status.message,
         carried_abandoned_spend: false,
+        timing: SliceTiming {
+            report: codec::decode_slice_report(summary.slice_report),
+        },
     })
 }
 
@@ -614,6 +631,7 @@ mod tests {
                 }),
                 raw_f64_pages: 5,
                 raw_f64_bytes: 40,
+                slice_report: None,
             })),
         }
     }
@@ -818,6 +836,7 @@ mod tests {
                 status: None,
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         let hs = histogram_series();
@@ -861,6 +880,32 @@ mod tests {
             s.status = Some(pb::Status {
                 code: -1,
                 message: String::new(),
+            });
+        }
+        let mut reported = summary_frame(pb::status::Code::Ok);
+        if let Some(pb::fetch_response::Frame::Summary(s)) = reported.frame.as_mut() {
+            s.slice_report = Some(pb::SliceReport {
+                wall_ns: 9_000,
+                phases: vec![
+                    pb::PhaseReport {
+                        phase: "scan".to_string(),
+                        busy_ns: 4_000,
+                        union_ns: 3_000,
+                        wait_ns: Some(1_000),
+                        compute_ns: Some(500),
+                        get_requests: 2,
+                        get_wire_bytes: 77,
+                    },
+                    pb::PhaseReport {
+                        phase: "nextPhase".to_string(),
+                        ..pb::PhaseReport::default()
+                    },
+                ],
+                reduce_ns: Some(1_000),
+                peak_reserved_bytes: 4_096,
+                record_get_requests: 1,
+                record_get_wire_bytes: 120,
+                timer_reads: 11,
             });
         }
 
@@ -958,6 +1003,11 @@ mod tests {
                 vec![series_frame(&soa), unknown_code],
                 "UnknownStatusCode(-1)",
             ),
+            (
+                "a summary carrying the worker's slice report",
+                vec![series_frame(&soa), reported],
+                "report: Some(WorkerSliceReport { wall_ns: 9000",
+            ),
         ];
 
         for (what, frames, expected) in sequences {
@@ -982,6 +1032,7 @@ mod tests {
                 status: None,
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         assert!(matches!(
@@ -1005,6 +1056,7 @@ mod tests {
                 }),
                 raw_f64_pages: 0,
                 raw_f64_bytes: 0,
+                slice_report: None,
             })),
         };
         assert!(matches!(

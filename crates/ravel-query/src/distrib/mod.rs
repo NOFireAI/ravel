@@ -1702,6 +1702,9 @@ impl SliceStreamDecoder {
             status: code,
             status_message: status.message,
             carried_abandoned_spend: false,
+            timing: client::SliceTiming {
+                report: codec::decode_slice_report(summary.slice_report),
+            },
         })
     }
 }

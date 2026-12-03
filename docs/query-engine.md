@@ -3333,6 +3333,68 @@ The SQL-lane distributed scan that drives that log and trace search is a
 separate step, and it exists only in a `flight-sql` build, which the published
 image is; see "The SQL-lane distributed scan" below.
 
+### The worker's slice report (ADR-4802)
+
+A metrics slice's terminal summary carries what the worker measured while it
+ran the slice, in `Summary` field 7, a nested `SliceReport`. The worker times
+the slice on its own monotonic clock (`SeriesFetchService::with_monotonic_clock`
+replaces it, for tests) with the same per-phase timer the PromQL timing block
+uses (see "Stage timings (ADR-4802)"):
+
+- `wall_ns`: from the start of the worker's metrics slice run, after the
+  request has been decoded, to the clock reading the report is built at.
+- `phases`: one `PhaseReport` for each of `resolve`, `plan`, `probe` and
+  `scan`; the worker opens no `keyIndex` or `fetch` interval and reports
+  neither. All times are integer nanoseconds: `busy_ns` is the summed
+  duration of the phase's intervals and `union_ns` the wall they cover.
+  `wait_ns` (GET limiter and read gate waits) is absent for resolve, and
+  `compute_ns` (synchronous decode sections) is absent for resolve and plan,
+  exactly where the PromQL timing block renders `null`. `get_requests` and
+  `get_wire_bytes` count the GETs the worker's fetcher issues inside the
+  phase and the bytes those GETs returned, as transferred. Resolve's busy and
+  union time are the worker's pinned resolve; its record GETs do not pass the
+  fetcher, so its GET figures are zero and the record GETs have fields of
+  their own.
+- `reduce_ns`: two clock readings around the aggregation pushdown's merge
+  and reduce. Absent on a raw slice and on a pushdown slice refused before
+  its reduce.
+- `peak_reserved_bytes`: the highest reserved bytes of the worker fetcher's
+  memory budget seen at any of the slice's clock readings. In `ravel-server`
+  that budget is process-wide, so the figure includes what other work on the
+  worker held at those readings, and it is sampled, not a true maximum.
+- `record_get_requests` and `record_get_wire_bytes`: the pinned resolve's
+  record GETs and the bytes they returned, the totals the worker's
+  `RecordGetObserver` receives. They stay outside field 1 and off the slice's
+  budget, as before.
+- `timer_reads`: the clock readings the worker made for this report.
+
+The report is sent on every summary a metrics slice ends with once its pinned
+resolve has returned: the raw and pushdown answers, the byte-budget refusal,
+the pushdown refusal for native-histogram series, the resolve-scope series
+and sample refusal, and every failure that carries the slice's spend. A logs
+or spans slice, a slice the worker stopped at its deadline
+(`expired_slice_summary`), and a failure before the fetch (version skew, a
+malformed request, a refused resolve) send none. Coordinator-local slices run
+through the same `SeriesFetchService`, so they carry it too.
+
+The coordinator decodes the field into `SliceResponse::timing.report`
+(`SliceTiming`, holding an `Option<WorkerSliceReport>`) in both
+`decode_slice_frames` and `SliceStreamDecoder::finish`, through
+`codec::decode_slice_report`. A phase entry with a name that is not a
+`QueryPhase` name is skipped, and of two entries with one name the first is
+kept. The report is reported only: no fold, budget check or refusal reads it,
+and the field 1 accounting a slice is charged and folded by is unchanged.
+Nothing renders it yet.
+
+Older peers, both ways. A worker built before the field sends no field 7, and
+the coordinator records the report as not reported (`None`), never as zero.
+A coordinator built before the field skips it and reads field 1 as before.
+The protocol version stays 5: the repository's proto-record rule allows a new
+field with no version change when an older reader that ignores it and an
+older writer that omits it leave query answers, durability, retention and
+fencing unchanged, and no figure in the report is charged to a budget or
+changes an answer.
+
 ### The log/span coordinator merge: order-independent, no dedup
 
 The metrics coordinator merge is the order-insensitive k-way merge keyed on

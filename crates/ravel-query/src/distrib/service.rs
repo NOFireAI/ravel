@@ -91,6 +91,7 @@ use std::sync::Arc;
 use futures::Stream;
 use ravel_catalog::{DeclaredColumnStats, SegmentLevel, SegmentRef};
 use ravel_commit::keys;
+use ravel_cpu_gate::{InstantClock, MonotonicClock};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::queryfrag::v1 as pb;
 use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
@@ -109,7 +110,9 @@ use crate::fetcher::{
     FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
 };
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
+use crate::phase_accounting::{PhaseAccounting, QueryPhase};
 use crate::span_fetcher::{SpanFetchError, SpanSegmentFetcher};
+use crate::timings::{QueryStage, QueryTimings};
 
 /// Why a shipped [`pb::SegmentIdentity`] could not be turned into the
 /// [`SegmentRef`] a worker fetches.
@@ -658,6 +661,9 @@ struct SliceFailure {
     spent: QueryAccountingSnapshot,
     /// The page counters the attempt had accumulated before it failed.
     stats: FetchStats,
+    /// The worker's slice report for the summary, if the failing path built
+    /// one.
+    report: Option<pb::SliceReport>,
 }
 
 impl From<(pb::status::Code, String)> for SliceFailure {
@@ -667,6 +673,7 @@ impl From<(pb::status::Code, String)> for SliceFailure {
             message,
             spent: QueryAccountingSnapshot::default(),
             stats: FetchStats::default(),
+            report: None,
         }
     }
 }
@@ -679,7 +686,23 @@ impl SliceFailure {
         self.stats = *stats;
         self
     }
+
+    /// Attach the worker's slice report (`Summary` field 7). Called beside
+    /// [`Self::with_spend`] on the metrics slice path.
+    fn with_report(mut self, report: pb::SliceReport) -> Self {
+        self.report = Some(report);
+        self
+    }
 }
+
+/// The phases a metrics slice reports: the worker opens no key-index or
+/// fetch interval.
+const WORKER_REPORTED_PHASES: [QueryPhase; 4] = [
+    QueryPhase::Resolve,
+    QueryPhase::Plan,
+    QueryPhase::Probe,
+    QueryPhase::Scan,
+];
 
 /// The worker-side fragment service. Holds a [`SegmentFetcher`] over the same
 /// object store the coordinator's snapshot pins, and a [`SegmentResolver`] to
@@ -734,6 +757,9 @@ pub struct SeriesFetchService<R: SegmentResolver + 'static> {
     /// [`with_slice_accounting`](Self::with_slice_accounting). `None` (the
     /// default) charges each slice to a fresh handle of its own.
     slice_accounting: Option<QueryAccounting>,
+    /// The clock a metrics slice's report is timed on, wired via
+    /// [`with_monotonic_clock`](Self::with_monotonic_clock).
+    clock: Arc<dyn MonotonicClock>,
 }
 
 impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
@@ -748,7 +774,16 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             record_get_observer: None,
             local_attempt: false,
             slice_accounting: None,
+            clock: Arc::new(InstantClock::new()),
         }
+    }
+
+    /// Times each metrics slice's report (`Summary` field 7) on `clock`
+    /// instead of the process's monotonic clock.
+    #[must_use]
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Charges the slice this service runs to `accounting` instead of a fresh
@@ -878,6 +913,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                 failure.code,
                 failure.message,
                 &failure.stats,
+                failure.report,
             )],
         }
     }
@@ -1021,6 +1057,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         histograms: &[FetchedHistogramSeries],
         accounting: &QueryAccounting,
         stats: &FetchStats,
+        report: impl FnOnce() -> pb::SliceReport,
     ) -> Option<Vec<pb::FetchResponse>> {
         if !self.resolve_scope {
             return None;
@@ -1067,6 +1104,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::BudgetExceeded,
             err.to_string(),
             stats,
+            Some(report()),
         )])
     }
 
@@ -1093,16 +1131,28 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         &self,
         identities: &[pb::SegmentIdentity],
     ) -> Result<Vec<SegmentRef>, SliceFailure> {
+        self.resolve_pinned_counted(identities).await.0
+    }
+
+    /// [`Self::resolve_pinned`], also returning the record GETs it issued and
+    /// the wire bytes they transferred, the figures its observer is handed.
+    async fn resolve_pinned_counted(
+        &self,
+        identities: &[pb::SegmentIdentity],
+    ) -> (Result<Vec<SegmentRef>, SliceFailure>, (u64, u64)) {
         let records = QueryAccounting::new();
         let resolved = resolve_identities(self.resolver.as_ref(), identities, &records).await;
+        let spent = records.snapshot();
+        let record_gets = (
+            spent.s3_requests(AccountedOp::Get),
+            spent.s3_bytes(AccountedOp::Get),
+        );
         if let Some(observer) = &self.record_get_observer {
-            let spent = records.snapshot();
-            observer.observe_record_gets(
-                spent.s3_requests(AccountedOp::Get),
-                spent.s3_bytes(AccountedOp::Get),
-            );
+            observer.observe_record_gets(record_gets.0, record_gets.1);
         }
-        resolved.map_err(|err| SliceFailure::from((self.resolve_status(&err), err.to_string())))
+        let resolved = resolved
+            .map_err(|err| SliceFailure::from((self.resolve_status(&err), err.to_string())));
+        (resolved, record_gets)
     }
 
     /// The status a resolve refusal fails this slice with. Every variant takes
@@ -1141,6 +1191,12 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         erasure: Vec<crate::erasure::ErasurePredicate>,
         partial_aggregate: Option<pb::PartialAggregateRequest>,
     ) -> Result<Vec<pb::FetchResponse>, SliceFailure> {
+        // The slice report's clock (ADR-4802). It samples the fetch memory
+        // budget at each reading for the report's peak.
+        let timings = QueryTimings::start(
+            Arc::clone(&self.clock),
+            Arc::clone(self.fetcher.memory_budget()),
+        );
         let identities = match scope {
             Some(pb::fetch_request::Scope::Pinned(pinned)) => pinned.segments,
             // Cross-cluster resolve scope is future work; fall back to local.
@@ -1152,7 +1208,21 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             }
         };
 
-        let segments = self.resolve_pinned(&identities).await?;
+        // The resolve phase's busy and union time are the resolve stage's.
+        timings.enter(QueryStage::Resolve);
+        let (resolved, (record_get_requests, record_get_wire_bytes)) =
+            self.resolve_pinned_counted(&identities).await;
+        timings.leave();
+        let segments = resolved?;
+        // Seals the timings and encodes the report a summary carries.
+        let report = |reduce_ns: Option<u64>| {
+            codec::encode_slice_report(&timings.seal().worker_slice_report(
+                &WORKER_REPORTED_PHASES,
+                reduce_ns,
+                record_get_requests,
+                record_get_wire_bytes,
+            ))
+        };
         // One accounting handle per slice: the coordinator folds the returned
         // snapshot into the query's aggregate (ADR-0071).
         let accounting = self.slice_accounting();
@@ -1165,16 +1235,28 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         let mut histograms: Vec<FetchedHistogramSeries> = Vec::new();
         let mut stats = FetchStats::default();
         for seg in &segments {
+            // Every phase charges the one pooled slice handle, as the pooled
+            // fetch does, so a caller holding it reads the spend live; the
+            // timings add the per-phase time and GETs beside it.
+            let phase_accounting =
+                PhaseAccounting::pooled_over(&accounting).with_timings(Some(Arc::clone(&timings)));
             let (seg_scalar, seg_stats, seg_hist) = self
                 .fetcher
-                .fetch_soa_and_histograms_accounted(tenant_hash, seg, &matchers, &accounting)
+                .fetch_soa_and_histograms_phase_accounted(
+                    tenant_hash,
+                    seg,
+                    &matchers,
+                    &phase_accounting,
+                )
                 .await
                 // The failing segment's predecessors already cost real GETs
                 // (issue #1723): the terminal summary carries them, so the
                 // coordinator folds this attempt's spend before it re-dispatches
                 // the slice to another worker.
                 .map_err(|e| {
-                    SliceFailure::from(map_fetch_error(e)).with_spend(&accounting, &stats)
+                    SliceFailure::from(map_fetch_error(e))
+                        .with_spend(&accounting, &stats)
+                        .with_report(report(None))
                 })?;
             histograms.extend(seg_hist);
             stats.raw_f64_pages += seg_stats.raw_f64_pages;
@@ -1196,6 +1278,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::BudgetExceeded,
                     err.to_string(),
                     &stats,
+                    Some(report(None)),
                 )]);
             }
         }
@@ -1219,7 +1302,9 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         }
 
         if let Some(frames) =
-            self.resolve_scope_count_refusal(&scalar, &histograms, &accounting, &stats)
+            self.resolve_scope_count_refusal(&scalar, &histograms, &accounting, &stats, || {
+                report(None)
+            })
         {
             return Ok(frames);
         }
@@ -1248,6 +1333,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::Unsupported,
                     "aggregation pushdown is not defined for native-histogram series".to_string(),
                     &stats,
+                    Some(report(None)),
                 )]);
             }
             // The reduction window (ADR-0103 amendment): `reduce_start_ns`
@@ -1271,7 +1357,8 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                          reduce_start_ns/reduce_end_ns; a caller must set both or neither"
                             .to_string(),
                     ))
-                    .with_spend(&accounting, &stats));
+                    .with_spend(&accounting, &stats)
+                    .with_report(report(None)));
                 }
             };
             // This slice returns no samples, so no other process counts the
@@ -1291,10 +1378,14 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             // The merge runs after the whole fetch loop, so a merge failure or a
             // cap refusal is a slice that already paid for every one of its
             // segments (issue #1723), and its summary carries that spend.
-            let (partials, samples_merged) = reduce_partial_aggregates(scalar, &want, window, caps)
-                .map_err(|e| {
-                    SliceFailure::from(map_merge_error(e)).with_spend(&accounting, &stats)
-                })?;
+            let reduce_started = timings.phase_reading();
+            let reduced = reduce_partial_aggregates(scalar, &want, window, caps);
+            let reduce_ns = Some(timings.phase_reading().saturating_sub(reduce_started));
+            let (partials, samples_merged) = reduced.map_err(|e| {
+                SliceFailure::from(map_merge_error(e))
+                    .with_spend(&accounting, &stats)
+                    .with_report(report(reduce_ns))
+            })?;
             let series_returned = partials.len() as u64;
             let mut frames = Vec::with_capacity(partials.len() + 1);
             for partial in &partials {
@@ -1315,6 +1406,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                 pb::status::Code::Ok,
                 String::new(),
                 &stats,
+                Some(report(reduce_ns)),
             ));
             return Ok(frames);
         }
@@ -1359,6 +1451,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::Ok,
             String::new(),
             &stats,
+            Some(report(None)),
         ));
         Ok(frames)
     }
@@ -1468,6 +1561,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::BudgetExceeded,
                     err.to_string(),
                     &stats,
+                    None,
                 )]);
             }
         }
@@ -1493,6 +1587,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::Ok,
             String::new(),
             &stats,
+            None,
         ));
         Ok(frames)
     }
@@ -1602,6 +1697,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::BudgetExceeded,
                     err.to_string(),
                     &stats,
+                    None,
                 )]);
             }
         }
@@ -1635,6 +1731,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::Ok,
             String::new(),
             &stats,
+            None,
         ));
         Ok(frames)
     }
@@ -1726,9 +1823,14 @@ pub fn expired_slice_summary(
         pb::status::Code::Timeout,
         message,
         &FetchStats::default(),
+        None,
     )
 }
 
+/// A terminal summary. `report` is the worker's slice report (`Summary` field
+/// 7): a metrics slice that got past its resolve passes one, and logs, spans,
+/// an expired slice and a failure before the fetch pass `None`.
+#[allow(clippy::too_many_arguments)]
 fn summary_frame(
     accounting: &QueryAccountingSnapshot,
     series_returned: u64,
@@ -1736,6 +1838,7 @@ fn summary_frame(
     code: pb::status::Code,
     message: String,
     stats: &FetchStats,
+    report: Option<pb::SliceReport>,
 ) -> pb::FetchResponse {
     pb::FetchResponse {
         frame: Some(pb::fetch_response::Frame::Summary(pb::Summary {
@@ -1748,6 +1851,7 @@ fn summary_frame(
             }),
             raw_f64_pages: stats.raw_f64_pages,
             raw_f64_bytes: stats.raw_f64_bytes,
+            slice_report: report,
         })),
     }
 }

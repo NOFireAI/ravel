@@ -1215,6 +1215,7 @@ fn summary_frame(code: pb::status::Code) -> pb::FetchResponse {
             }),
             raw_f64_pages: 0,
             raw_f64_bytes: 0,
+            slice_report: None,
         })),
     }
 }
