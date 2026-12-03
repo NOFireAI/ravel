@@ -1420,11 +1420,13 @@ from the text above, in task Q2's five pull requests (#4833, #4837, #4841,
 #4844, #4848) and the first of task V1 (#4845). Each entry quotes the earlier
 text or names the row it reads, says what landed and names the pull request;
 what landed is read on `main` at ef14ad504, and the ADR-4802 sections of
-`docs/query-engine.md` and `docs/reference/http-api.md` describe it in full.
-An issue named in an entry is open and tracks a gap that is true on `main`.
-The section records nothing that has not landed. It changes no decision, no
-rule threshold and no format. Where an entry touches what a track rule
-reads, it names the rule and what Run B's pre-registration must state.
+`docs/query-engine.md` and `docs/reference/http-api.md` describe it in full,
+with the ring and the log line in "PromQL query diagnostics" of
+`docs/guides/observability.md`. An issue named in an entry is open and tracks
+a gap that is true on `main`. The section records nothing that has not
+landed. It changes no decision, no rule threshold and no format. Where an
+entry touches what a track rule reads, it names the rule and what Run B's
+pre-registration must state.
 
 ### The timing block
 
@@ -1555,7 +1557,7 @@ reads, it names the rule and what Run B's pre-registration must state.
   `l1Parts`, `segmentsPredicted` and `segmentsOpened` only when a fetch
   attempt succeeds. A query cut by a deadline, a cancellation, an error or a
   cap refusal before then shows them as 0, which means not written (#4833,
-  #4841; issue #4843 changes this). Until that fix lands, the
+  #4841; issue #4843 tracks this). Until that fix lands, the
   pre-registration reads these six fields from an answered statement only,
   never from a record whose status is not `ok`: T5's and T6's steps times
   `seriesFolded` against `samplesFolded`, and the "30-day unaligned window,
@@ -1586,11 +1588,12 @@ reads, it names the rule and what Run B's pre-registration must state.
   it.
 - **First-frame time and the wire union.** "`slices[].firstFrameMs` over
   `slices[].wallMs`" (T4) and "`timings.fanout.wireUnionMs`" (T5): both
-  subtract the coordinator's readings from the transport's stamp, so the
-  stamp must be read on the clock the request's timings read, the
-  coordinator engine's monotonic clock; a stamp read on another clock is off
-  by the gap between the two. T4 and T5 read these figures, so the
-  pre-registration states which clock the run's image reads the stamp on.
-  #4848.
+  pair the transport's stamp with a coordinator reading (`firstFrameMs`
+  runs from the slice's start to the stamp, the wire union from the stamp
+  to the fold), so the stamp must be read on the clock the request's
+  timings read, the coordinator engine's monotonic clock; a stamp read on
+  another clock is off by the gap between the two. T4 and T5 read these
+  figures, so the pre-registration states which clock the run's image reads
+  the stamp on. #4848.
 
 Refs: #4802, #4818, #4838, #4842, #4843
