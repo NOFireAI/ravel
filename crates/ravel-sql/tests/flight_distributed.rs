@@ -686,10 +686,9 @@ async fn distributed_plan_shape_is_dedup_over_merge_over_scan() {
         "plan must be RsegDedupExec -> SortPreservingMergeExec -> DistributedScanExec; got:\n{text}"
     );
 
-    // No parallel-aggregation hazard: nothing reshuffles above the dedup, and
-    // the dedup emits a single partition, so any aggregate the session plans on
-    // top runs single-partitioned (the session.rs determinism ban is
-    // untouched).
+    // Nothing in the coordinator's scan plan reshuffles, and the dedup emits a
+    // single partition. An exchange above it, when the session plans one, is
+    // the session's own, as on the local path.
     assert!(
         !text.contains("RepartitionExec"),
         "distributed plan must not repartition; got:\n{text}"

@@ -28,9 +28,7 @@
 //! `RsegDedupExec` emits one partition, but the session may repartition above
 //! it exactly as on the local path. Without a spill directory an exact-typed
 //! aggregate gets a round-robin fan-out and hash exchanges (ADR-0094;
-//! `session.rs` `session_config_with` sets `repartition_aggregations`): the
-//! Flight figures test's plan without spill (`tests/flight_statement_figures.rs`)
-//! shows `RepartitionExec` and `CoalescePartitionsExec` above the dedup. With
+//! `session.rs` `session_config_with` sets `repartition_aggregations`). With
 //! one, as the server's default `--sql-spill auto` gives, the Flight plan holds
 //! no exchange (`tests/distinct_pairs_plan.rs`). Distribution changes the
 //! scan's partitions, never where the aggregation runs.
