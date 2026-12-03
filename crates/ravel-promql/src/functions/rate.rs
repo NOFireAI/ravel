@@ -818,6 +818,78 @@ mod tests {
     }
 
     #[test]
+    fn increase_zero_point_clamp_runs_after_the_threshold_test() {
+        // Prometheus v3.13.1 replaces a start gap at or above 1.1 average
+        // intervals by half an interval first and clamps to the counter's
+        // zero point after (#3788). Expected bits are computed from that
+        // order, not from Ravel.
+        let w = window(0, 300_000, 300_000);
+
+        // (a) A counter one minute old: delta 8, sampled 60 s, average 15 s,
+        // threshold 16.5 s. The raw start gap of 240 s is at or above it, so
+        // it becomes 7.5 s; the zero point 60 * 2 / 8 = 15 s is not below
+        // 7.5 s; the end gap is 0. 8 * (67.5 / 60) = 9. Clamping first would
+        // take the 15 s zero point, below 16.5 s, and give 8 * (75 / 60) = 10.
+        let young = [
+            sample(240_000, 2.0),
+            sample(255_000, 4.0),
+            sample(270_000, 6.0),
+            sample(285_000, 8.0),
+            sample(300_000, 10.0),
+        ];
+        let got = increase(&young, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4022000000000000,
+            "(a) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+
+        // (b) The clamp still binds after the threshold: delta 16, the zero
+        // point 60 * 1 / 16 = 3.75 s is below 7.5 s, so 16 * (63.75 / 60) =
+        // 17. delta is a gauge function and is not clamped: 16 * (67.5 / 60)
+        // = 18.
+        let steep = [
+            sample(240_000, 1.0),
+            sample(255_000, 5.0),
+            sample(270_000, 9.0),
+            sample(285_000, 13.0),
+            sample(300_000, 17.0),
+        ];
+        let got = increase(&steep, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4031000000000000,
+            "(b) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+        let got = delta(&steep, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4032000000000000,
+            "(b) delta {got}: {:#018x}",
+            got.to_bits()
+        );
+
+        // (c) A start gap exactly at the threshold is replaced: average 15 s,
+        // 15.0 * 1.1 is exactly 16.5, the gap is 16.5 s, so it becomes 7.5 s
+        // and 30 * (37.5 / 30) = 37.5.
+        assert_eq!((15.0_f64 * 1.1).to_bits(), 0x4030800000000000);
+        let at_threshold = [
+            sample(16_500, 1000.0),
+            sample(31_500, 1015.0),
+            sample(46_500, 1030.0),
+        ];
+        let got = increase(&at_threshold, window(0, 46_500, 46_500)).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4042c00000000000,
+            "(c) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+    }
+
+    #[test]
     fn delta_does_not_compensate_for_counter_resets() {
         // Same samples as the increase-reset-compensation case, but delta
         // must NOT add back the drop: it is meant for gauges.
