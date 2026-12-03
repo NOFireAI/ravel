@@ -609,26 +609,22 @@ fn extrapolate(
         return None;
     }
     let mut duration_to_start = ns_to_seconds(first.0 - w.start_ns());
-    let duration_to_end = ns_to_seconds(w.end_ns() - last.0);
+    let mut duration_to_end = ns_to_seconds(w.end_ns() - last.0);
     let average = sampled_interval / (n - 1) as f64;
+    let threshold = average * 1.1;
+    if duration_to_start >= threshold {
+        duration_to_start = average / 2.0;
+    }
     if is_counter && result > 0.0 && first.1 >= 0.0 {
         let duration_to_zero = sampled_interval * (first.1 / result);
         if duration_to_zero < duration_to_start {
             duration_to_start = duration_to_zero;
         }
     }
-    let threshold = average * 1.1;
-    let mut extrapolate_to = sampled_interval;
-    if duration_to_start < threshold {
-        extrapolate_to += duration_to_start;
-    } else {
-        extrapolate_to += average / 2.0;
+    if duration_to_end >= threshold {
+        duration_to_end = average / 2.0;
     }
-    if duration_to_end < threshold {
-        extrapolate_to += duration_to_end;
-    } else {
-        extrapolate_to += average / 2.0;
-    }
+    let extrapolate_to = sampled_interval + duration_to_start + duration_to_end;
     result *= extrapolate_to / sampled_interval;
     if is_rate {
         result /= ns_to_seconds(w.range_ns());

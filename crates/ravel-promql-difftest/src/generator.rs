@@ -145,6 +145,7 @@ pub fn generate(config: &DatasetConfig) -> Dataset {
         boundary_aligned(config),
         special_values(config),
         stale_then_live(config),
+        young_counter(config),
     ];
     series.extend(classic_histogram_family(&mut rng, config, false));
     series.extend(classic_histogram_family(&mut rng, config, true));
@@ -444,6 +445,27 @@ fn stale_then_live(config: &DatasetConfig) -> GeneratedSeries {
     ];
     GeneratedSeries {
         labels: metric("diff_stale", &[("shape", "stale")]),
+        samples,
+    }
+}
+
+/// A counter first scraped halfway through the dataset, at
+/// `config.base_ts_ms + (config.sample_count / 2) * config.step_ms`, then
+/// every `config.step_ms` to the dataset's end, with value `3 + 4k` at its
+/// k-th sample (3, 7, 11, ...). It draws nothing from the rng.
+fn young_counter(config: &DatasetConfig) -> GeneratedSeries {
+    let first = config.sample_count / 2;
+    let samples = (first..config.sample_count)
+        .enumerate()
+        .map(|(k, i)| {
+            (
+                config.base_ts_ms + i as i64 * config.step_ms,
+                3.0 + 4.0 * k as f64,
+            )
+        })
+        .collect();
+    GeneratedSeries {
+        labels: metric("diff_young_counter_total", &[("shape", "young")]),
         samples,
     }
 }

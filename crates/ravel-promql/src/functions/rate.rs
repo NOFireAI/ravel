@@ -1,9 +1,12 @@
 //! Counter/regression function family: `rate`, `irate`,
 //! `increase`, `delta`, `idelta`, `resets`, `changes`, `deriv`,
-//! `predict_linear`. Every formula is a direct, bit-exact-oriented port of
-//! Prometheus' own `promql/functions.go` (`extrapolatedRate`,
-//! `instantValue`, `linearRegression`, `funcResets`, `funcChanges`), down to
-//! its operation order.
+//! `predict_linear`. Every formula ports Prometheus' own
+//! `promql/functions.go` (`extrapolatedRate`, `instantValue`,
+//! `linearRegression`, `funcResets`, `funcChanges`). `extrapolated_rate`
+//! follows v3.13.1's `extrapolatedRate` statement for statement except in its
+//! last step: it scales the delta by the extrapolation factor and then divides
+//! by the range, where v3.13.1 divides the factor by the range first, which
+//! can change the last bits of `rate` (#3788).
 //!
 //! Timestamps are nanoseconds. Every interval this family divides by goes
 //! through [`ns_diff_to_seconds`], which picks its conversion path by
@@ -237,9 +240,10 @@ fn predict_linear(samples: &[Sample], w: RangeWindow, duration_seconds: f64) -> 
 /// Port of Prometheus' `extrapolatedRate` (`rate`/`increase`/`delta`):
 /// boundary extrapolation with the 1.1x average-interval cap, plus (for
 /// `isCounter`) counter-reset compensation and the zero-floor clamp that
-/// keeps extrapolation from projecting a counter below zero. Fewer than two
-/// samples in the window has no defined rate (Prometheus drops the series);
-/// callers get `None`.
+/// keeps extrapolation from projecting a counter below zero. The 1.1x cap is
+/// applied to the start gap first and the zero-point clamp after it, as
+/// v3.13.1 orders them. Fewer than two samples in the window has no defined
+/// rate (Prometheus drops the series); callers get `None`.
 fn extrapolated_rate(
     samples: &[Sample],
     w: RangeWindow,
@@ -281,10 +285,14 @@ fn extrapolated_rate(
     }
 
     let mut duration_to_start = ns_diff_to_seconds(first.ts_ns, w.start_ns);
-    let duration_to_end = ns_diff_to_seconds(w.end_ns, last.ts_ns);
+    let mut duration_to_end = ns_diff_to_seconds(w.end_ns, last.ts_ns);
 
     let average_duration_between_samples = sampled_interval / (samples.len() - 1) as f64;
+    let extrapolation_threshold = average_duration_between_samples * 1.1;
 
+    if duration_to_start >= extrapolation_threshold {
+        duration_to_start = average_duration_between_samples / 2.0;
+    }
     if is_counter && result_value > 0.0 && first.value >= 0.0 {
         // Counters cannot be negative: if there is any slope at all, the
         // zero point of the counter can be extrapolated, and if that zero
@@ -295,20 +303,10 @@ fn extrapolated_rate(
             duration_to_start = duration_to_zero;
         }
     }
-
-    let extrapolation_threshold = average_duration_between_samples * 1.1;
-    let mut extrapolate_to_interval = sampled_interval;
-
-    if duration_to_start < extrapolation_threshold {
-        extrapolate_to_interval += duration_to_start;
-    } else {
-        extrapolate_to_interval += average_duration_between_samples / 2.0;
+    if duration_to_end >= extrapolation_threshold {
+        duration_to_end = average_duration_between_samples / 2.0;
     }
-    if duration_to_end < extrapolation_threshold {
-        extrapolate_to_interval += duration_to_end;
-    } else {
-        extrapolate_to_interval += average_duration_between_samples / 2.0;
-    }
+    let extrapolate_to_interval = sampled_interval + duration_to_start + duration_to_end;
     result_value *= extrapolate_to_interval / sampled_interval;
     if is_rate {
         result_value /= ns_to_seconds(w.range_ns);
@@ -815,6 +813,78 @@ mod tests {
         // duration_to_end=0 exact boundary. extrapolate_to_interval =
         // 60+10+0=70s.
         assert_eq!(got, 60.0 * (70.0 / 60.0));
+    }
+
+    #[test]
+    fn increase_zero_point_clamp_runs_after_the_threshold_test() {
+        // Prometheus v3.13.1 replaces a start gap at or above 1.1 average
+        // intervals by half an interval first and clamps to the counter's
+        // zero point after (#3788). Expected bits are computed from that
+        // order, not from Ravel.
+        let w = window(0, 300_000, 300_000);
+
+        // (a) A counter one minute old: delta 8, sampled 60 s, average 15 s,
+        // threshold 16.5 s. The raw start gap of 240 s is at or above it, so
+        // it becomes 7.5 s; the zero point 60 * 2 / 8 = 15 s is not below
+        // 7.5 s; the end gap is 0. 8 * (67.5 / 60) = 9. Clamping first would
+        // take the 15 s zero point, below 16.5 s, and give 8 * (75 / 60) = 10.
+        let young = [
+            sample(240_000, 2.0),
+            sample(255_000, 4.0),
+            sample(270_000, 6.0),
+            sample(285_000, 8.0),
+            sample(300_000, 10.0),
+        ];
+        let got = increase(&young, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4022000000000000,
+            "(a) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+
+        // (b) The clamp still binds after the threshold: delta 16, the zero
+        // point 60 * 1 / 16 = 3.75 s is below 7.5 s, so 16 * (63.75 / 60) =
+        // 17. delta is a gauge function and is not clamped: 16 * (67.5 / 60)
+        // = 18.
+        let steep = [
+            sample(240_000, 1.0),
+            sample(255_000, 5.0),
+            sample(270_000, 9.0),
+            sample(285_000, 13.0),
+            sample(300_000, 17.0),
+        ];
+        let got = increase(&steep, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4031000000000000,
+            "(b) increase {got}: {:#018x}",
+            got.to_bits()
+        );
+        let got = delta(&steep, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4032000000000000,
+            "(b) delta {got}: {:#018x}",
+            got.to_bits()
+        );
+
+        // (c) A start gap exactly at the threshold is replaced: average 15 s,
+        // 15.0 * 1.1 is exactly 16.5, the gap is 16.5 s, so it becomes 7.5 s
+        // and 30 * (37.5 / 30) = 37.5.
+        assert_eq!((15.0_f64 * 1.1).to_bits(), 0x4030800000000000);
+        let at_threshold = [
+            sample(16_500, 1000.0),
+            sample(31_500, 1015.0),
+            sample(46_500, 1030.0),
+        ];
+        let got = increase(&at_threshold, window(0, 46_500, 46_500)).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4042c00000000000,
+            "(c) increase {got}: {:#018x}",
+            got.to_bits()
+        );
     }
 
     #[test]

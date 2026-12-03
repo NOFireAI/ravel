@@ -5692,7 +5692,7 @@ Run: Ravel only. No Prometheus binary was in the loop, so the states
 below are what Ravel reached and answered, not what Prometheus agreed
 with.
 
-Surface: 132 constructs over 271 corpus entries in 10 corpus files.
+Surface: 132 constructs over 273 corpus entries in 10 corpus files.
 
 | State | Constructs |
 | --- | --- |
@@ -5799,7 +5799,7 @@ Surface: 132 constructs over 271 corpus entries in 10 corpus files.
 | `histogram_sum` | function | supported | `corpus/histogram_native.txt`, 3 entries |
 | `hour` | function | supported | `corpus/transform.txt`, 2 entries |
 | `idelta` | function | supported | `corpus/rate.txt`, 1 entry |
-| `increase` | function | supported | `corpus/rate.txt`, 2 entries |
+| `increase` | function | supported | `corpus/rate.txt`, 4 entries |
 | `irate` | function | supported | `corpus/rate.txt`, 1 entry |
 | `label_join` | function | supported | `corpus/transform.txt`, 2 entries |
 | `label_replace` | function | supported | `corpus/transform.txt`, 4 entries |
