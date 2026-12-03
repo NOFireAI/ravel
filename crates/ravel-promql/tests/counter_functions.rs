@@ -14,8 +14,9 @@ use ravel_promql::{Error, Evaluator, testsource::TestSource};
 
 /// A counter that increases by exactly 1 per second: sample at `t` seconds
 /// carries value `t`. Its true rate is 1.0/s everywhere the window has at
-/// least two samples. The expectations below are the values Prometheus
-/// v3.13.1's `extrapolatedRate` rounds to on this series, bit for bit.
+/// least two samples. The `rate` expectations below are the values
+/// Prometheus v3.13.1's `extrapolatedRate` rounds to on this series, bit for
+/// bit.
 fn one_per_second_counter() -> TestSource {
     TestSource::new()
         .with_series(
