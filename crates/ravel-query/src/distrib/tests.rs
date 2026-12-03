@@ -4460,6 +4460,82 @@ fn staleness_filter_runs_after_the_merge() {
     });
 }
 
+/// Writes one RSEG segment holding the single native-histogram series `h0`,
+/// one sample at `NS`, and returns its ref.
+async fn write_histogram_segment(store: &MemoryStore) -> SegmentRef {
+    use ravel_segment::{
+        HistogramCounts, HistogramSample, HistogramValue, ResetHint, SeriesInputV3,
+    };
+
+    let metric = "h0";
+    let label_set = labels(metric);
+    let series_id = SeriesId::compute(&tenant_id(), metric, &label_set).expect("series id");
+    let hist = HistogramValue {
+        scale: 0,
+        zero_threshold: 0.0,
+        sum: Some(2.5),
+        custom_values: None,
+        positive_spans: vec![ravel_segment::HistogramSpan {
+            offset: 0,
+            length: 1,
+        }],
+        negative_spans: Vec::new(),
+        counts: HistogramCounts::Int {
+            zero_count: 0,
+            count: 1,
+            positive: vec![1],
+            negative: Vec::new(),
+        },
+        reset_hint: ResetHint::Unknown,
+    };
+    let identity = SegmentIdentity {
+        tenant_hash: TENANT.0,
+        shard: 0,
+        writer_id: Uuid::from_u128(1).to_string(),
+        writer_epoch: 1,
+        writer_seq: 0,
+    };
+    let written = SegmentWriter::write_histograms(
+        vec![SeriesInputV3 {
+            series_id,
+            labels: label_set,
+            values: SeriesValues::Histogram(vec![HistogramSample {
+                ts_ns: NS,
+                value: hist,
+            }]),
+        }],
+        identity,
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+    )
+    .expect("write histogram segment");
+    let object_key = "seg/f1_hist.rseg".to_string();
+    store
+        .put(&object_key, written.bytes.clone(), PutOptions::default())
+        .await
+        .expect("put segment");
+    SegmentRef {
+        data_object_key: object_key,
+        object_size: written.bytes.len() as u64,
+        min_event_ts_ns: written.summary.min_event_ts_ns,
+        max_event_ts_ns: written.summary.max_event_ts_ns,
+        ingest_hour_bucket: 100,
+        sample_count: written.summary.sample_count,
+        series_count: written.summary.series_count,
+        shard: 0,
+        content_hash: written.summary.blake3,
+        writer_id: Uuid::from_u128(1),
+        writer_epoch: 1,
+        writer_seq: 0,
+        created_unix_ns: 0,
+        level: SegmentLevel::L0,
+        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        declared_column_stats: Default::default(),
+    }
+}
+
 /// ADR-0103 amendment F1: a slice that spends real fetch cost before refusing a
 /// pushdown over native-histogram data must report that cost, not lose it. The
 /// native-histogram refusal now returns an `Unsupported` terminal summary
@@ -4475,80 +4551,8 @@ fn staleness_filter_runs_after_the_merge() {
 fn native_histogram_pushdown_refusal_reports_real_accounting() {
     let rt = Runtime::new().expect("runtime");
     rt.block_on(async {
-        use ravel_segment::{
-            HistogramCounts, HistogramSample, HistogramValue, ResetHint, SeriesInputV3,
-            SeriesValues,
-        };
-
         let store = Arc::new(MemoryStore::new());
-        let metric = "h0";
-        let label_set = labels(metric);
-        let series_id = SeriesId::compute(&tenant_id(), metric, &label_set).expect("series id");
-        let hist = HistogramValue {
-            scale: 0,
-            zero_threshold: 0.0,
-            sum: Some(2.5),
-            custom_values: None,
-            positive_spans: vec![ravel_segment::HistogramSpan {
-                offset: 0,
-                length: 1,
-            }],
-            negative_spans: Vec::new(),
-            counts: HistogramCounts::Int {
-                zero_count: 0,
-                count: 1,
-                positive: vec![1],
-                negative: Vec::new(),
-            },
-            reset_hint: ResetHint::Unknown,
-        };
-        let identity = SegmentIdentity {
-            tenant_hash: TENANT.0,
-            shard: 0,
-            writer_id: Uuid::from_u128(1).to_string(),
-            writer_epoch: 1,
-            writer_seq: 0,
-        };
-        let written = SegmentWriter::write_histograms(
-            vec![SeriesInputV3 {
-                series_id,
-                labels: label_set,
-                values: SeriesValues::Histogram(vec![HistogramSample {
-                    ts_ns: NS,
-                    value: hist,
-                }]),
-            }],
-            identity,
-            IngestBounds {
-                min_ingest_ts_ns: 0,
-                max_ingest_ts_ns: 0,
-            },
-        )
-        .expect("write histogram segment");
-        let object_key = "seg/f1_hist.rseg".to_string();
-        store
-            .put(&object_key, written.bytes.clone(), PutOptions::default())
-            .await
-            .expect("put segment");
-        let seg = SegmentRef {
-            data_object_key: object_key,
-            object_size: written.bytes.len() as u64,
-            min_event_ts_ns: written.summary.min_event_ts_ns,
-            max_event_ts_ns: written.summary.max_event_ts_ns,
-            ingest_hour_bucket: 100,
-            sample_count: written.summary.sample_count,
-            series_count: written.summary.series_count,
-            shard: 0,
-            content_hash: written.summary.blake3,
-            writer_id: Uuid::from_u128(1),
-            writer_epoch: 1,
-            writer_seq: 0,
-            created_unix_ns: 0,
-            level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
-            declared_column_stats: Default::default(),
-        };
-        let segments = vec![seg];
+        let segments = vec![write_histogram_segment(&store).await];
 
         let (fetcher, server) = spawn_worker(Arc::clone(&store), segments.clone()).await;
         let response = SliceFetcher::fetch(
@@ -8682,11 +8686,13 @@ async fn committed_pair(store: &MemoryStore) -> Vec<SegmentRef> {
 }
 
 /// A metrics worker over `store` read through a [`ClockedStore`], timing its
-/// slices on `clock` and reporting record GETs to `observer`.
+/// slices on `clock`, reporting record GETs to `observer` and reserving its
+/// fetch buffers on `budget`.
 fn reporting_worker(
     store: &Arc<MemoryStore>,
     clock: &Arc<TestClock>,
     observer: &Arc<SeenRecordGets>,
+    budget: &Arc<ravel_memory::MemoryBudget>,
 ) -> SeriesFetchService<ReconstructingSegmentResolver> {
     let clocked: Arc<dyn ObjectStoreBackend> = Arc::new(ClockedStore {
         inner: Arc::clone(store),
@@ -8700,7 +8706,9 @@ fn reporting_worker(
         Arc::clone(&limiter),
     ));
     SeriesFetchService::new(
-        SegmentFetcher::new(clocked).with_get_limiter(limiter),
+        SegmentFetcher::new(clocked)
+            .with_get_limiter(limiter)
+            .with_memory_budget(Arc::clone(budget)),
         resolver,
     )
     .with_monotonic_clock(Arc::clone(clock) as Arc<dyn MonotonicClock>)
@@ -8737,17 +8745,33 @@ fn count_request() -> pb::PartialAggregateRequest {
     }
 }
 
+/// The most bytes `Summary` field 7 takes on the wire, tag and length prefix
+/// included: a report with every phase a worker reports and every figure at
+/// `u64::MAX` (pinned by
+/// `the_slice_report_adds_at_most_370_bytes_to_a_summary_frame`).
+const SLICE_REPORT_FIELD_MAX_BYTES: usize = 369;
+
 /// The figures every report must hold whatever the slice: the clock's own
-/// reading count, the wall as the step clock and the store's GET advances
-/// make it, the observer's record GETs, phase GETs that add up to field 1's,
-/// and wait and compute present exactly where measured. Returns the decoded
-/// report.
+/// reading count, the wall as the step clock, the store's GET advances and
+/// `advanced_ns` (what the test moved the clock by outside a GET) make it, the
+/// observer's record GETs, phase GETs that add up to field 1's, wait and
+/// compute present exactly where measured, and a field no larger than
+/// [`SLICE_REPORT_FIELD_MAX_BYTES`]. Returns the decoded report.
 fn check_report_identities(
     leg: &str,
     summary: &pb::Summary,
     clock: &TestClock,
     observer: &SeenRecordGets,
+    advanced_ns: u64,
 ) -> WorkerSliceReport {
+    let field_bytes = prost::Message::encoded_len(&pb::Summary {
+        slice_report: summary.slice_report.clone(),
+        ..pb::Summary::default()
+    });
+    assert!(
+        field_bytes <= SLICE_REPORT_FIELD_MAX_BYTES,
+        "{leg}: field 7 takes {field_bytes} bytes"
+    );
     let report = crate::distrib::codec::decode_slice_report(summary.slice_report.clone())
         .unwrap_or_else(|| panic!("{leg}: the summary carries a report"));
     let field1 = crate::distrib::codec::decode_accounting(summary.accounting.expect("field 1"));
@@ -8773,7 +8797,8 @@ fn check_report_identities(
     assert_eq!(
         report.wall_ns,
         (report.timer_reads - 1) * TestClock::READ_STEP_NS
-            + (record_gets + data_gets) * ClockedStore::GET_NS,
+            + (record_gets + data_gets) * ClockedStore::GET_NS
+            + advanced_ns,
         "{leg}: wall"
     );
     let shape = |phase: QueryPhase| {
@@ -8807,6 +8832,12 @@ fn phase_times(report: &WorkerSliceReport) -> Vec<(u64, u64)> {
     .collect()
 }
 
+/// The highest reserved bytes a slice over [`committed_pair`] reads on a
+/// budget nothing else reserves on: the raw, pushdown and byte-budget legs of
+/// `a_worker_reports_its_slice_times_exactly` all reach it while the second
+/// segment is fetched.
+const RAW_SLICE_PEAK_BYTES: u64 = 635;
+
 /// A worker reports each metrics slice's times exactly, on a step clock and a
 /// store that moves it per GET: a raw slice, a pushdown slice and a slice
 /// refused over its byte budget at the second segment.
@@ -8829,8 +8860,12 @@ async fn a_worker_reports_its_slice_times_exactly() {
         async move {
             let clock = Arc::new(TestClock::default());
             let observer = Arc::new(SeenRecordGets::default());
-            let summary =
-                serve_summary(&reporting_worker(&store, &clock, &observer), request).await;
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let summary = serve_summary(
+                &reporting_worker(&store, &clock, &observer, &budget),
+                request,
+            )
+            .await;
             (summary, clock, observer)
         }
     };
@@ -8846,7 +8881,8 @@ async fn a_worker_reports_its_slice_times_exactly() {
 
     let (raw, clock, observer) = run(pushdown_request(&segments, None)).await;
     assert_eq!(raw.status.as_ref().map(|s| s.code), Some(0));
-    let report = check_report_identities("raw", &raw, &clock, &observer);
+    let report = check_report_identities("raw", &raw, &clock, &observer, 0);
+    assert_eq!(report.peak_reserved_bytes, RAW_SLICE_PEAK_BYTES);
     assert_eq!(report.wall_ns, 4_027_000);
     assert_eq!(report.timer_reads, 28);
     assert_eq!(phase_times(&report), times);
@@ -8858,7 +8894,8 @@ async fn a_worker_reports_its_slice_times_exactly() {
 
     let (pushed, clock, observer) = run(pushdown_request(&segments, Some(count_request()))).await;
     assert_eq!(pushed.status.as_ref().map(|s| s.code), Some(0));
-    let report = check_report_identities("pushdown", &pushed, &clock, &observer);
+    let report = check_report_identities("pushdown", &pushed, &clock, &observer, 0);
+    assert_eq!(report.peak_reserved_bytes, RAW_SLICE_PEAK_BYTES);
     assert_eq!(
         report.wall_ns, 4_029_000,
         "the raw slice's plus two readings"
@@ -8881,7 +8918,8 @@ async fn a_worker_reports_its_slice_times_exactly() {
         refused.status.as_ref().map(|s| s.code),
         Some(pb::status::Code::BudgetExceeded as i32)
     );
-    let report = check_report_identities("budget", &refused, &clock, &observer);
+    let report = check_report_identities("budget", &refused, &clock, &observer, 0);
+    assert_eq!(report.peak_reserved_bytes, RAW_SLICE_PEAK_BYTES);
     assert_eq!(
         report.wall_ns, 4_027_000,
         "both segments fetched, then refused"
@@ -8909,7 +8947,9 @@ async fn the_slice_report_changes_no_spend_or_budget() {
     let clock = Arc::new(TestClock::default());
     let observer = Arc::new(SeenRecordGets::default());
     let slice = QueryAccounting::new();
-    let service = reporting_worker(&store, &clock, &observer).with_slice_accounting(slice.clone());
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let service =
+        reporting_worker(&store, &clock, &observer, &budget).with_slice_accounting(slice.clone());
     let summary = serve_summary(&service, pushdown_request(&segments, None)).await;
     assert_eq!(summary.status.as_ref().map(|s| s.code), Some(0));
     let field1 = crate::distrib::codec::decode_accounting(summary.accounting.expect("field 1"));
@@ -8947,7 +8987,7 @@ async fn the_slice_report_changes_no_spend_or_budget() {
         max_bytes_scanned: field1.total_s3_bytes(),
         ..pb::Budgets::default()
     });
-    let summary = serve_summary(&reporting_worker(&store, &clock, &observer), exact).await;
+    let summary = serve_summary(&reporting_worker(&store, &clock, &observer, &budget), exact).await;
     assert_eq!(
         summary.status.as_ref().map(|s| s.code),
         Some(0),
@@ -9113,4 +9153,354 @@ async fn an_older_worker_summary_decodes_as_not_reported() {
     let none_reported = fold([false, false]).await;
     assert_eq!(one_reported.0.len(), 2, "both slices merged");
     assert_eq!(one_reported, none_reported);
+}
+
+/// What the clock moves by at each call of a worker's reduce hook.
+const REDUCE_HOOK_NS: u64 = 1_000_000;
+
+/// The pushdown's `reduce_ns` holds the merge and reduce alone. A hook that
+/// moves the clock by [`REDUCE_HOOK_NS`] directly before the first of its two
+/// readings and directly after the second leaves it one reading step, on an
+/// answered slice and on one the merge refuses over its series cap; the wall
+/// still counts both advances.
+#[tokio::test]
+async fn a_pushdown_reduce_is_timed_alone() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let run = |request: pb::FetchRequest| {
+        let store = Arc::clone(&store);
+        async move {
+            let clock = Arc::new(TestClock::default());
+            let observer = Arc::new(SeenRecordGets::default());
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let calls = Arc::new(AtomicU64::new(0));
+            let hook = {
+                let clock = Arc::clone(&clock);
+                let calls = Arc::clone(&calls);
+                move || {
+                    calls.fetch_add(1, SeqCst);
+                    clock.advance(REDUCE_HOOK_NS);
+                }
+            };
+            let worker = reporting_worker(&store, &clock, &observer, &budget)
+                .with_reduce_hook(Arc::new(hook));
+            let summary = serve_summary(&worker, request).await;
+            (summary, clock, observer, calls.load(SeqCst))
+        }
+    };
+
+    let (pushed, clock, observer, calls) =
+        run(pushdown_request(&segments, Some(count_request()))).await;
+    assert_eq!(pushed.status.as_ref().map(|s| s.code), Some(0));
+    assert_eq!(calls, 2, "the hook ran before and after the reduce");
+    let report =
+        check_report_identities("pushdown", &pushed, &clock, &observer, 2 * REDUCE_HOOK_NS);
+    assert_eq!(report.reduce_ns, Some(TestClock::READ_STEP_NS));
+    assert_eq!(report.timer_reads, 30);
+    assert_eq!(
+        report.wall_ns, 6_029_000,
+        "4,029,000 plus the hook's two advances"
+    );
+
+    let mut capped = pushdown_request(&segments, Some(count_request()));
+    capped.budgets = Some(pb::Budgets {
+        max_series: 1,
+        ..pb::Budgets::default()
+    });
+    let (refused, clock, observer, calls) = run(capped).await;
+    let status = refused.status.clone().expect("status");
+    assert_eq!(
+        status.code,
+        pb::status::Code::BudgetExceeded as i32,
+        "{}",
+        status.message
+    );
+    assert_eq!(
+        status.message,
+        QueryError::TooManySeries { count: 2, max: 1 }.to_string(),
+        "the merge refused over its series cap"
+    );
+    assert_eq!(calls, 2, "the hook ran before and after the refused reduce");
+    let report = check_report_identities("cap", &refused, &clock, &observer, 2 * REDUCE_HOOK_NS);
+    assert_eq!(report.reduce_ns, Some(TestClock::READ_STEP_NS));
+}
+
+/// The report's peak reads the worker's memory budget, which a process shares
+/// across queries: a reservation another query holds on that budget across a
+/// raw slice adds exactly its size to the slice's `peak_reserved_bytes`.
+#[tokio::test]
+async fn the_slice_report_peak_reads_the_worker_memory_budget() {
+    const OTHER_QUERY_BYTES: u64 = 1_000_000;
+
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let clock = Arc::new(TestClock::default());
+    let observer = Arc::new(SeenRecordGets::default());
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let other_query = budget
+        .reserve(OTHER_QUERY_BYTES)
+        .expect("an unlimited budget admits it");
+    let summary = serve_summary(
+        &reporting_worker(&store, &clock, &observer, &budget),
+        pushdown_request(&segments, None),
+    )
+    .await;
+    assert_eq!(summary.status.as_ref().map(|s| s.code), Some(0));
+    let report = check_report_identities("raw", &summary, &clock, &observer, 0);
+    assert_eq!(
+        report.peak_reserved_bytes,
+        OTHER_QUERY_BYTES + RAW_SLICE_PEAK_BYTES
+    );
+    drop(other_query);
+}
+
+/// A fresh reporting worker, adjusted by `configure`, serves `request` and
+/// refuses it with `want`; the summary carries a report that holds every
+/// identity and no reduce time.
+async fn refused_with_report(
+    leg: &str,
+    store: &Arc<MemoryStore>,
+    request: pb::FetchRequest,
+    configure: impl FnOnce(
+        SeriesFetchService<ReconstructingSegmentResolver>,
+    ) -> SeriesFetchService<ReconstructingSegmentResolver>,
+    want: pb::status::Code,
+) -> (String, WorkerSliceReport) {
+    let clock = Arc::new(TestClock::default());
+    let observer = Arc::new(SeenRecordGets::default());
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let worker = configure(reporting_worker(store, &clock, &observer, &budget));
+    let summary = serve_summary(&worker, request).await;
+    let status = summary.status.clone().expect("status");
+    assert_eq!(status.code, want as i32, "{leg}: {}", status.message);
+    let report = check_report_identities(leg, &summary, &clock, &observer, 0);
+    assert_eq!(report.reduce_ns, None, "{leg}: refused before its reduce");
+    (status.message, report)
+}
+
+/// Each refusal a metrics slice can meet after its pinned resolve succeeded,
+/// other than the byte budget and the merge cap pinned above, carries the
+/// slice report: a data object that is gone, a pushdown with one reduce
+/// bound, a pushdown over a native-histogram series and a resolve-scope
+/// slice over its series count.
+#[tokio::test]
+async fn every_listed_refusal_carries_the_slice_report() {
+    let keep = |worker| worker;
+
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    store
+        .delete(&segments[1].data_object_key)
+        .await
+        .expect("delete the second data object");
+    let (message, _) = refused_with_report(
+        "fetch error",
+        &store,
+        pushdown_request(&segments, None),
+        keep,
+        pb::status::Code::SnapshotInvalidated,
+    )
+    .await;
+    assert!(message.contains("not found"), "{message}");
+
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let (message, _) = refused_with_report(
+        "one reduce bound",
+        &store,
+        pushdown_request(
+            &segments,
+            Some(pb::PartialAggregateRequest {
+                reduce_start_ns: Some(0),
+                ..count_request()
+            }),
+        ),
+        keep,
+        pb::status::Code::Internal,
+    )
+    .await;
+    assert!(
+        message.contains("reduce_start_ns/reduce_end_ns"),
+        "{message}"
+    );
+
+    let store = Arc::new(MemoryStore::new());
+    let histogram = write_histogram_segment(&store).await;
+    let segments = vec![commit_segment(&store, histogram).await.0];
+    let (message, _) = refused_with_report(
+        "native histogram",
+        &store,
+        pushdown_request(&segments, Some(count_request())),
+        keep,
+        pb::status::Code::Unsupported,
+    )
+    .await;
+    assert!(message.contains("native-histogram"), "{message}");
+
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let (message, _) = refused_with_report(
+        "resolve-scope count",
+        &store,
+        pushdown_request(&segments, None),
+        |worker| {
+            worker
+                .with_resolve_scope()
+                .with_engine_config(EngineConfig {
+                    max_series: 1,
+                    ..EngineConfig::default()
+                })
+        },
+        pb::status::Code::BudgetExceeded,
+    )
+    .await;
+    assert_eq!(
+        message,
+        QueryError::TooManySeries { count: 2, max: 1 }.to_string()
+    );
+}
+
+/// A report with every phase a metrics slice reports and every figure, each
+/// optional one included, at `u64::MAX`: the largest field 7 a worker of this
+/// build sends.
+fn worst_case_slice_report() -> pb::SliceReport {
+    let max = u64::MAX;
+    let mut phases = [None; QueryPhase::ALL.len()];
+    for phase in crate::distrib::service::WORKER_REPORTED_PHASES {
+        phases[phase.index()] = Some(WorkerPhase {
+            busy_ns: max,
+            union_ns: max,
+            wait_ns: Some(max),
+            compute_ns: Some(max),
+            get_requests: max,
+            get_wire_bytes: max,
+        });
+    }
+    crate::distrib::codec::encode_slice_report(&WorkerSliceReport {
+        wall_ns: max,
+        phases,
+        reduce_ns: Some(max),
+        peak_reserved_bytes: max,
+        record_get_requests: max,
+        record_get_wire_bytes: max,
+        timer_reads: max,
+    })
+}
+
+/// The largest report adds exactly 370 bytes to a summary frame whose summary
+/// body is under 128 bytes, where the summary's length prefix grows a byte,
+/// and exactly 369 to one at 128 bytes or more: the report is 366 bytes, its
+/// field tag and two-byte length make 369.
+#[test]
+fn the_slice_report_adds_at_most_370_bytes_to_a_summary_frame() {
+    use prost::Message;
+
+    let report = worst_case_slice_report();
+    let phase_bytes: Vec<(String, usize)> = report
+        .phases
+        .iter()
+        .map(|p| (p.phase.clone(), p.encoded_len()))
+        .collect();
+    assert_eq!(
+        phase_bytes,
+        vec![
+            ("resolve".to_string(), 75),
+            ("plan".to_string(), 72),
+            ("probe".to_string(), 73),
+            ("scan".to_string(), 72),
+        ],
+        "2 + name + 6 x 11 bytes each"
+    );
+    assert_eq!(report.encoded_len(), 366, "300 of phases and 66 of scalars");
+    let only_report = pb::Summary {
+        slice_report: Some(report.clone()),
+        ..pb::Summary::default()
+    };
+    assert_eq!(only_report.encoded_len(), 369);
+    assert_eq!(SLICE_REPORT_FIELD_MAX_BYTES, 369);
+
+    let growth = |message: String| {
+        let without = pb::Summary {
+            status: Some(pb::Status {
+                code: pb::status::Code::Ok as i32,
+                message,
+            }),
+            ..pb::Summary::default()
+        };
+        let with = pb::Summary {
+            slice_report: Some(report.clone()),
+            ..without.clone()
+        };
+        (
+            without.encoded_len(),
+            summary_response(with).encoded_len() - summary_response(without).encoded_len(),
+        )
+    };
+    let (body, added) = growth(String::new());
+    assert!(body < 128, "{body}");
+    assert_eq!(added, 370);
+    let (body, added) = growth("x".repeat(200));
+    assert!(body >= 128, "{body}");
+    assert_eq!(added, 369);
+}
+
+/// The report's bytes count toward the slice byte cap with the summary
+/// frame: at a cap one byte under a series frame plus a summary carrying the
+/// largest report, the summary's push is the typed byte-cap refusal naming
+/// that cap and the summed bytes, and the same frames without the report
+/// decode.
+#[test]
+fn a_slice_report_counts_toward_the_slice_byte_cap() {
+    use prost::Message;
+
+    let soa = crate::fetcher::FetchedSeriesSoa {
+        series_id: SeriesId([1; 16]),
+        labels: labels("m0"),
+        timestamps: vec![NS, 2 * NS],
+        values: vec![1.0, 2.0],
+        created_unix_ns: 0,
+        writer_epoch: 1,
+        writer_seq: 0,
+        per_sample_priorities: None,
+    };
+    let series = pb::FetchResponse {
+        frame: Some(pb::fetch_response::Frame::Series(
+            crate::distrib::codec::encode_series_frame(&soa),
+        )),
+    };
+    let summary = |slice_report: Option<pb::SliceReport>| {
+        summary_response(pb::Summary {
+            series_returned: 1,
+            samples_returned: 2,
+            status: Some(pb::Status {
+                code: pb::status::Code::Ok as i32,
+                message: String::new(),
+            }),
+            slice_report,
+            ..pb::Summary::default()
+        })
+    };
+    let reported = summary(Some(worst_case_slice_report()));
+    let sum = (series.encoded_len() + reported.encoded_len()) as u64;
+    let cap = sum - 1;
+
+    let mut decoder = SliceStreamDecoder::new(&EngineConfig::default()).with_max_bytes(cap);
+    decoder.push(series.clone()).expect("the series frame fits");
+    match decoder.push(reported) {
+        Err(DistribError::Codec(CodecError::SliceByteCapExceeded { bytes, max })) => {
+            assert_eq!((bytes, max), (sum, cap));
+        }
+        other => panic!("the summary's push refuses over the cap, got {other:?}"),
+    }
+
+    let mut decoder = SliceStreamDecoder::new(&EngineConfig::default()).with_max_bytes(cap);
+    decoder.push(series).expect("the series frame fits");
+    decoder
+        .push(summary(None))
+        .expect("the summary without a report fits");
+    let slice = decoder.finish().expect("decodes under the cap");
+    assert_eq!(slice.scalar.len(), 1);
+    assert_eq!(slice.timing.report, None);
 }

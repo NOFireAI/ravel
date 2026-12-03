@@ -105,6 +105,18 @@ Class D encodings (commit tokens and series identity) are never activated
 through `sys/compat`; a change to one is its own ADR with per-bucket
 containment (ADR-4233 decision 8).
 
+The distributed-query wire protocol is not persisted. Within protocol 5,
+`Summary` field 7, the worker's slice report (ADR-4802), is additive: a
+worker built before it sends none and the coordinator reports it as not
+reported, and a coordinator built before it skips it. It rides in the
+summary frame, so its bytes count toward the coordinator's slice byte cap
+like the rest of that frame, at most 370 bytes per slice. Nothing in it is
+charged to a series, sample or memory budget or read to compute an answer.
+Peers of different protocol versions exchange no slices, since the worker
+refuses the request and the coordinator runs the slice locally (the
+`PROTOCOL_VERSION` doc in `ravel_query::distrib::codec`). The field adds no
+protocol version, so the table's row for the protocol is unchanged.
+
 ## Regimes by family
 
 Every family follows one of four regimes. A new version of any family is

@@ -501,18 +501,30 @@ message Summary {
   // (ADR-0071). Additive fields, appended after the frozen 1..4.
   uint64 raw_f64_pages = 5;
   uint64 raw_f64_bytes = 6;
-  // What the worker measured while it ran this slice (ADR-4802). Reported
-  // only: nothing here is charged to a budget or changes an answer. A worker
-  // built before this field sends none, which the coordinator reports as not
-  // reported, never as zero; an older coordinator skips it.
+  // What the worker measured while it ran this slice (ADR-4802). It rides in
+  // this summary frame, so its bytes count toward the coordinator's slice byte
+  // cap like the rest of the frame, at most 370 bytes from a worker of this
+  // build. Nothing in it is charged to a series, sample or memory budget or
+  // read to compute an answer. A worker built before this field sends none,
+  // which the coordinator reports as not reported, never as zero; an older
+  // coordinator skips it.
   SliceReport slice_report = 7;
 }
 
 message SliceReport {
-  uint64 wall_ns = 1;              // request receipt to this summary
+  // From the first statement of the worker's metrics slice run, after the
+  // request's protocol version check and decode, to the clock reading taken
+  // when this report is built: after the slice's series or partial frames are
+  // encoded and before this summary is, or at the failure on a failing path.
+  uint64 wall_ns = 1;
   repeated PhaseReport phases = 2; // one per phase the worker timed
-  optional uint64 reduce_ns = 3;   // the pushdown reduce; absent on a raw slice
-  uint64 peak_reserved_bytes = 4;  // fetch budget reserved, highest at a timer read
+  // Two clock readings around the pushdown merge and reduce alone.
+  optional uint64 reduce_ns = 3;   // a raw slice carries a report with reduce_ns absent
+  // All reservations on the worker's memory budget, read at this slice's
+  // timer readings, highest value kept. In ravel-server that is one budget for
+  // the whole process, so on a worker serving several queries at once the
+  // figure includes the other queries' reservations.
+  uint64 peak_reserved_bytes = 4;
   uint64 record_get_requests = 5;  // pinned resolve record GETs, off the budget
   uint64 record_get_wire_bytes = 6;
   uint64 timer_reads = 7;

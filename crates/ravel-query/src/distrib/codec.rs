@@ -1653,7 +1653,9 @@ pub struct WorkerPhase {
 }
 
 /// What a worker measured while it ran one metrics slice (`Summary` field 7,
-/// ADR-4802). Reported only: nothing in it is charged to a budget.
+/// ADR-4802). Reported only: nothing in it is charged to a series, sample or
+/// memory budget or read to compute an answer; its bytes count toward the
+/// slice byte cap with the summary frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkerSliceReport {
     /// From the start of the worker's metrics slice run to the reading this

@@ -3341,8 +3341,11 @@ the slice on its own monotonic clock (`SeriesFetchService::with_monotonic_clock`
 replaces it, for tests) with the same per-phase timer the PromQL timing block
 uses (see "Stage timings (ADR-4802)"):
 
-- `wall_ns`: from the start of the worker's metrics slice run, after the
-  request has been decoded, to the clock reading the report is built at.
+- `wall_ns`: from the first statement of the worker's metrics slice run,
+  after the request's protocol version check and decode, to the clock
+  reading taken when this report is built: after the slice's series or
+  partial frames are encoded and before this summary is, or at the failure
+  on a failing path.
 - `phases`: one `PhaseReport` for each of `resolve`, `plan`, `probe` and
   `scan`; the worker opens no `keyIndex` or `fetch` interval and reports
   neither. All times are integer nanoseconds: `busy_ns` is the summed
@@ -3356,12 +3359,15 @@ uses (see "Stage timings (ADR-4802)"):
   fetcher, so its GET figures are zero and the record GETs have fields of
   their own.
 - `reduce_ns`: two clock readings around the aggregation pushdown's merge
-  and reduce. Absent on a raw slice and on a pushdown slice refused before
-  its reduce.
-- `peak_reserved_bytes`: the highest reserved bytes of the worker fetcher's
-  memory budget seen at any of the slice's clock readings. In `ravel-server`
-  that budget is process-wide, so the figure includes what other work on the
-  worker held at those readings, and it is sampled, not a true maximum.
+  and reduce alone (`a_pushdown_reduce_is_timed_alone`). A raw slice
+  carries a report with `reduce_ns` absent, and a pushdown slice refused
+  before its reduce leaves it absent too.
+- `peak_reserved_bytes`: all reservations on the worker's memory budget,
+  read at this slice's timer readings, highest value kept. In
+  `ravel-server` that is one budget for the whole process, so on a worker
+  serving several queries at once the figure includes the other queries'
+  reservations (`the_slice_report_peak_reads_the_worker_memory_budget`). It
+  is the highest value at a reading, not a true maximum between readings.
 - `record_get_requests` and `record_get_wire_bytes`: the pinned resolve's
   record GETs and the bytes they returned, the totals the worker's
   `RecordGetObserver` receives. They stay outside field 1 and off the slice's
@@ -3369,12 +3375,17 @@ uses (see "Stage timings (ADR-4802)"):
 - `timer_reads`: the clock readings the worker made for this report.
 
 The report is sent on every summary a metrics slice ends with once its pinned
-resolve has returned: the raw and pushdown answers, the byte-budget refusal,
-the pushdown refusal for native-histogram series, the resolve-scope series
-and sample refusal, and every failure that carries the slice's spend. A logs
-or spans slice, a slice the worker stopped at its deadline
-(`expired_slice_summary`), and a failure before the fetch (version skew, a
-malformed request, a refused resolve) send none. Coordinator-local slices run
+resolve has succeeded: the raw and pushdown answers
+(`a_worker_reports_its_slice_times_exactly`) and six refusals. The
+byte-budget refusal is pinned by `a_worker_reports_its_slice_times_exactly`,
+a refused pushdown merge (over its series cap) by
+`a_pushdown_reduce_is_timed_alone`, and a fetch error, a pushdown with one
+reduce bound, the pushdown refusal for native-histogram series and the
+resolve-scope count refusal by
+`every_listed_refusal_carries_the_slice_report`. A logs or spans slice, a
+slice the worker stopped at its deadline (`expired_slice_summary`), and a
+failure before the fetch (version skew, a malformed request, an unsupported
+scope, a refused resolve) send none. Coordinator-local slices run
 through the same `SeriesFetchService`, so they carry it too.
 
 The coordinator decodes the field into `SliceResponse::timing.report`
@@ -3383,8 +3394,11 @@ The coordinator decodes the field into `SliceResponse::timing.report`
 `codec::decode_slice_report`. A phase entry with a name that is not a
 `QueryPhase` name is skipped, and of two entries with one name the first is
 kept. The report is reported only: no fold, budget check or refusal reads it,
-and the field 1 accounting a slice is charged and folded by is unchanged.
-Nothing renders it yet.
+and the field 1 accounting a slice is charged and folded by is unchanged. It
+rides in the summary frame, so its bytes count toward the coordinator's
+slice byte cap like the rest of the frame, at most 370 bytes from a worker
+of this build (`the_slice_report_adds_at_most_370_bytes_to_a_summary_frame`,
+`a_slice_report_counts_toward_the_slice_byte_cap`). Nothing renders it yet.
 
 Older peers, both ways. A worker built before the field sends no field 7, and
 the coordinator records the report as not reported (`None`), never as zero.
@@ -3392,8 +3406,8 @@ A coordinator built before the field skips it and reads field 1 as before.
 The protocol version stays 5: the repository's proto-record rule allows a new
 field with no version change when an older reader that ignores it and an
 older writer that omits it leave query answers, durability, retention and
-fencing unchanged, and no figure in the report is charged to a budget or
-changes an answer.
+fencing unchanged, and nothing in the report is charged to a series, sample
+or memory budget or read to compute an answer.
 
 ### The log/span coordinator merge: order-independent, no dedup
 
