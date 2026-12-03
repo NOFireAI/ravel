@@ -20,14 +20,26 @@
 //! The token is read from the environment variable `--bearer-token-env`
 //! names, never from argv, and is written to neither `--out` nor stderr.
 //!
-//! Exit codes: 0 `--out` was written, whatever the statement's outcome (the
-//! caller classifies it); 2 a clap parse error; 64 an argument was refused
-//! before any connection (a query id that is not 32 characters of `0-9` and
-//! `a-f`, the token variable unset or empty, `--start` without `--end` or the
-//! reverse, a seconds value that does not parse as a finite number, an
-//! unreadable or empty query file, a timeout outside 1 to 86400), with one
-//! line on stderr naming the flag and nothing written; 70 `--out` could not
-//! be written, or the async runtime could not be built.
+//! It only reads: it calls `GetFlightInfo` and `DoGet` and nothing else, and
+//! `ravel-server` refuses every writing statement on that `GetFlightInfo`
+//! call before planning it (ravel-sql's `validate_query`, which
+//! `get_flight_info_statement` runs right after authentication, answers
+//! `InvalidArgument`). The one store write the Flight path can still make is
+//! the query audit record, which `deploy/metricsbench/ravel.yml` turns off
+//! with `--audit-mode off`. So `deploy/metricsbench/run.sh --readback-kept`
+//! must check that flag on every list holding a flight-sql statement, and its
+//! whole-bucket before and after comparison remains the backstop.
+//!
+//! Exit codes: 0 the out file was written, whatever the outcome, including
+//! an error or a timeout, so exit 0 does not mean the statement succeeded:
+//! the out file's `outcome` says how it ended; 2 a clap parse error; 64 an
+//! argument was refused before any connection (a query id that is not 32
+//! characters of `0-9` and `a-f`, the token variable unset or empty,
+//! `--start` without `--end` or the reverse, a seconds value that does not
+//! parse as a finite number, an unreadable or empty query file, a timeout
+//! outside 1 to 86400), with one line on stderr naming the flag and nothing
+//! written; 70 no out file was written, because `--out` could not be written
+//! or the async runtime could not be built.
 //!
 //! Build: `cargo build --release --locked -p ravel-bench --features
 //! flight-lane --bin metricsbench_flight_sql`.
