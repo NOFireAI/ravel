@@ -1356,27 +1356,51 @@ fn fixture_l() -> PartFixture {
     fixture
 }
 
-/// A holders.json whose statements all have the window `[2999, 4500]`; each
-/// statement is `(id, promql, series_holders)`, and a `None` leaves the key
-/// out.
-fn holders_json(statements: &[(&str, &str, Option<u64>)]) -> String {
+/// One holders.json statement: `(id, promql, (start_ns, end_ns),
+/// series_holders, named_in_window)`.
+type HoldersStatement<'a> = (&'a str, &'a str, (i64, i64), Option<u64>, u64);
+
+/// A holders.json with top-level `objects_l0` and `objects_l1`, and each
+/// statement's window and `named_in_window`; a `None` `series_holders`
+/// leaves the key out.
+fn holders_json_with(objects_l0: u64, objects_l1: u64, statements: &[HoldersStatement]) -> String {
     let statements: Vec<serde_json::Value> = statements
         .iter()
-        .map(|&(id, promql, series_holders)| {
-            let mut statement = serde_json::json!({
-                "id": id,
-                "promql": promql,
-                "eval": "range",
-                "fetch_window": {"start_ns": 2_999, "end_ns": 4_500},
-                "holders": 99,
-            });
-            if let Some(n) = series_holders {
-                statement["series_holders"] = serde_json::json!(n);
-            }
-            statement
-        })
+        .map(
+            |&(id, promql, (start_ns, end_ns), series_holders, named_in_window)| {
+                let mut statement = serde_json::json!({
+                    "id": id,
+                    "promql": promql,
+                    "eval": "range",
+                    "fetch_window": {"start_ns": start_ns, "end_ns": end_ns},
+                    "named_in_window": named_in_window,
+                    "holders": 99,
+                });
+                if let Some(n) = series_holders {
+                    statement["series_holders"] = serde_json::json!(n);
+                }
+                statement
+            },
+        )
         .collect();
-    serde_json::json!({"method": "fixture", "statements": statements}).to_string()
+    serde_json::json!({
+        "method": "fixture",
+        "objects_l0": objects_l0,
+        "objects_l1": objects_l1,
+        "statements": statements,
+    })
+    .to_string()
+}
+
+/// A holders.json of fixture L (9 L0 objects, no L1) whose statements all
+/// have the window `[2999, 4500]` and `named_in_window` 5; each statement is
+/// `(id, promql, series_holders)`, and a `None` leaves the key out.
+fn holders_json(statements: &[(&str, &str, Option<u64>)]) -> String {
+    let statements: Vec<HoldersStatement> = statements
+        .iter()
+        .map(|&(id, promql, series_holders)| (id, promql, (2_999, 4_500), series_holders, 5))
+        .collect();
+    holders_json_with(9, 0, &statements)
 }
 
 fn l_holders_json() -> String {
@@ -2638,5 +2662,115 @@ fn diff_chunk_runs_group_consecutive_chunks() {
     assert_eq!(
         diff_chunk_runs(&[1000, 0, 64, 200, 63]),
         vec![0..2, 3..4, 15..16]
+    );
+}
+
+/// Runs the bin on fixture L with `document` as the holders file and
+/// `q_single` named, and asserts exit 66, `expected` in stderr and no
+/// report.
+fn assert_bin_refuses_holders(fixture: &PartFixture, document: &str, expected: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holders = dir.path().join("holders.json");
+    std::fs::write(&holders, document).expect("holders");
+    let out = dir.path().join("out.json");
+    let output = run_bin(
+        fixture,
+        &out,
+        &[
+            "--leaf-read-holders".as_ref(),
+            holders.as_os_str(),
+            "--leaf-read-statements".as_ref(),
+            "q_single".as_ref(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(66), "{stderr}");
+    let expected = expected.replace("{holders}", &holders.display().to_string());
+    assert!(stderr.contains(&expected), "want {expected:?} in {stderr}");
+    assert!(!out.exists(), "a report was written");
+}
+
+/// q_single on fixture L's window with `named_in_window` given.
+fn q_single_named(named_in_window: u64) -> HoldersStatement<'static> {
+    ("q_single", Q_SINGLE, (2_999, 4_500), Some(2), named_in_window)
+}
+
+/// A holders file whose `objects_l0` is not the list's L0 count is another
+/// part's, and one without `objects_l0` does not parse.
+#[test]
+fn refuses_a_holders_file_of_another_part_by_l0() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(8, 0, &[q_single_named(5)]),
+        "holders.json objects_l0 is 8, the objects list has 9 L0 objects",
+    );
+    let mut document: serde_json::Value =
+        serde_json::from_str(&holders_json_with(9, 0, &[q_single_named(5)])).expect("json");
+    document
+        .as_object_mut()
+        .expect("object")
+        .remove("objects_l0")
+        .expect("objects_l0");
+    assert_bin_refuses_holders(
+        &fixture,
+        &document.to_string(),
+        "{holders}: leaf reads: holders.json does not parse: missing field `objects_l0`",
+    );
+}
+
+/// A holders file whose `objects_l1` is not the list's L1 count is another
+/// part's.
+#[test]
+fn refuses_a_holders_file_of_another_part_by_l1() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(9, 1, &[q_single_named(5)]),
+        "holders.json objects_l1 is 1, the objects list has 0 L1 objects",
+    );
+}
+
+/// With no L1 object listed, a statement's `named_in_window` must equal the
+/// tool's resolved set.
+#[test]
+fn refuses_a_named_in_window_mismatch() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(9, 0, &[q_single_named(4)]),
+        "statement q_single: holders.json named_in_window is 4, the tool's resolved_objects is 5",
+    );
+}
+
+/// With an L1 object listed, `named_in_window` (which counts L1 objects) is
+/// not compared, and the report carries it beside `resolved_objects`.
+#[test]
+fn named_in_window_is_reported_with_l1_objects() {
+    let fixture = fixture_l();
+    let mut list = fixture.list.clone();
+    list.push(ListedObject {
+        key: "t/elsewhere/l1-0".to_string(),
+        level: "L1".to_string(),
+        min_event_ts_ns: 0,
+        max_event_ts_ns: 0,
+    });
+    let statements = leaf_read_statements(
+        &holders_json_with(9, 1, &[q_single_named(4)]),
+        &["q_single".to_string()],
+    )
+    .expect("statements");
+    let run = run_objects_reads(
+        &list,
+        fixture.read(),
+        &KeyIndexLeafLimits::default(),
+        &statements,
+    )
+    .expect("run");
+    let reads = run.leaf_reads.as_ref().expect("leaf_reads");
+    let single = &reads.statements[0];
+    assert_eq!(
+        (single.holders_json_named_in_window, single.resolved_objects),
+        (4, 5)
     );
 }

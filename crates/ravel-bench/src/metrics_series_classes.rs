@@ -1970,6 +1970,9 @@ pub struct StatementLeafReads {
     pub objects_in_window: u64,
     /// Objects in the window holding a series of the statement's metric.
     pub resolved_objects: u64,
+    /// `named_in_window` as holders.json gives it, for comparison with
+    /// `resolved_objects`.
+    pub holders_json_named_in_window: u64,
     /// Objects holding a series that carries every pair, from the part's
     /// series, not from a leaf.
     pub holders_in_part: u64,
@@ -1997,10 +2000,19 @@ pub struct LeafReadStatement {
     pub promql: String,
     pub fetch_window: FetchWindow,
     pub holders_json_series_holders: Option<u64>,
+    /// The file's top-level `objects_l0` and `objects_l1`, which
+    /// [`run_objects_reads`] compares with the objects list.
+    pub holders_json_objects_l0: u64,
+    pub holders_json_objects_l1: u64,
+    /// The statement's `named_in_window`, which the leaf reads compare with
+    /// `resolved_objects` when no listed object is L1.
+    pub holders_json_named_in_window: u64,
 }
 
 #[derive(Deserialize)]
 struct HoldersJson {
+    objects_l0: u64,
+    objects_l1: u64,
     statements: Vec<HoldersJsonStatement>,
 }
 
@@ -2011,6 +2023,7 @@ struct HoldersJsonStatement {
     fetch_window: HoldersJsonWindow,
     #[serde(default)]
     series_holders: Option<u64>,
+    named_in_window: u64,
 }
 
 #[derive(Deserialize)]
@@ -2023,7 +2036,9 @@ struct HoldersJsonWindow {
 /// `holders.json` `metricsbench_holders` wrote for the same part. Each id
 /// must be named once and appear once in the file, and each statement must
 /// have one selector, not a log metric, with a positive equality matcher;
-/// otherwise [`SeriesClassError::LeafRead`] names the id and why.
+/// otherwise [`SeriesClassError::LeafRead`] names the id and why. The file's
+/// `objects_l0` and `objects_l1` and each statement's `named_in_window` are
+/// required: a file without them does not parse.
 pub fn leaf_read_statements(
     holders_json: &str,
     ids: &[String],
@@ -2053,6 +2068,9 @@ pub fn leaf_read_statements(
                 end_ns: statement.fetch_window.end_ns,
             },
             holders_json_series_holders: statement.series_holders,
+            holders_json_objects_l0: file.objects_l0,
+            holders_json_objects_l1: file.objects_l1,
+            holders_json_named_in_window: statement.named_in_window,
         });
     }
     Ok(out)
@@ -2409,6 +2427,16 @@ fn shared_passes_with(
                 })
         })
         .collect();
+    if !listed.iter().any(|o| o.level == "L1") {
+        let resolved_objects = resolved.iter().filter(|&&r| r).count() as u64;
+        if statement.holders_json_named_in_window != resolved_objects {
+            return Err(SeriesClassError::LeafRead(format!(
+                "statement {}: holders.json named_in_window is {}, the tool's resolved_objects \
+                 is {resolved_objects}",
+                statement.id, statement.holders_json_named_in_window
+            )));
+        }
+    }
     let holders: BTreeSet<u64> = part
         .series
         .values()
@@ -2761,6 +2789,7 @@ fn statement_leaf_reads(
         classes: shared.classes.len() as u64,
         objects_in_window: count(&shared.in_window),
         resolved_objects: count(&shared.resolved),
+        holders_json_named_in_window: shared.statement.holders_json_named_in_window,
         holders_in_part: shared.holders.len() as u64,
         holders_resolved: shared
             .holders
@@ -3596,13 +3625,34 @@ pub fn run_objects_at(
 /// [`run_objects_at`] on the [`ObjectsPath::Streaming`] path
 /// ([`load_part_series`], then [`analyze_part_reads`]) with the leaf reads
 /// of `statements`, which `leaf_reads` carries; the rest of the run is the
-/// one [`run_objects_at`] gives.
+/// one [`run_objects_at`] gives. Before any object is read, a statement
+/// whose holders.json `objects_l0` or `objects_l1` differs from `listed`'s
+/// L0 or L1 count is [`SeriesClassError::LeafRead`]: the file belongs to
+/// another part. When no listed object is L1, a statement whose
+/// `named_in_window` differs from its `resolved_objects` is refused the same
+/// way.
 pub fn run_objects_reads(
     listed: &[ListedObject],
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     limits: &KeyIndexLeafLimits,
     statements: &[LeafReadStatement],
 ) -> Result<SeriesClassRun, SeriesClassError> {
+    let level_count = |level: &str| listed.iter().filter(|o| o.level == level).count() as u64;
+    let (l0, l1) = (level_count("L0"), level_count("L1"));
+    for statement in statements {
+        if statement.holders_json_objects_l0 != l0 {
+            return Err(SeriesClassError::LeafRead(format!(
+                "holders.json objects_l0 is {}, the objects list has {l0} L0 objects",
+                statement.holders_json_objects_l0
+            )));
+        }
+        if statement.holders_json_objects_l1 != l1 {
+            return Err(SeriesClassError::LeafRead(format!(
+                "holders.json objects_l1 is {}, the objects list has {l1} L1 objects",
+                statement.holders_json_objects_l1
+            )));
+        }
+    }
     let (part, input) = load_part_series(listed, read)?;
     let (report, leaf_reads) = analyze_part_reads(part, limits, listed, statements)?;
     Ok(SeriesClassRun {
