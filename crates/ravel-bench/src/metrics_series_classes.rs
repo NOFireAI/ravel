@@ -19,7 +19,8 @@
 //! Given named statements of a `holders.json` written for the same part
 //! (the bin's `--leaf-read-holders` and `--leaf-read-statements`),
 //! [`run_objects_reads`] adds what reading the index costs each statement
-//! per candidate and pass, computed from the bytes the analysis encodes,
+//! per candidate and pass, computed from the bytes the analysis encodes
+//! plus (d)'s modelled offset table of 4 B per chunk, which is not encoded,
 //! and where each candidate's decoded answers route it ([`LeafReadReport`]).
 //! The passes: today `series_label`, `series_class`, `class_objects`; (a)
 //! `series_label`, `min_max_table`; (b) `series_label`, `series_class`,
