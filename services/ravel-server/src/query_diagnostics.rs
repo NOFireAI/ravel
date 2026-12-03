@@ -1686,6 +1686,84 @@ mod tests {
         body.lines().filter(|l| *l == line).count()
     }
 
+    /// Issue #4819: a bucket's bound is inclusive, a value past 120 s lands in
+    /// `+Inf`, a negative or non-finite figure reads 0, and a record's sums
+    /// render in seconds from whole nanoseconds.
+    #[test]
+    fn stage_bucket_bounds_are_inclusive() {
+        const MS: u64 = 1_000_000;
+        let le = |nanos: u64| stage_bucket_le(stage_bucket(nanos));
+        assert_eq!(le(0), "0.005");
+        assert_eq!(le(5 * MS), "0.005");
+        assert_eq!(le(5 * MS + 1), "0.025");
+        assert_eq!(le(120_000 * MS), "120");
+        assert_eq!(le(120_000 * MS + 1), "+Inf");
+        assert_eq!(stage_ms_to_nanos(-1.0), 0);
+        assert_eq!(stage_ms_to_nanos(f64::NAN), 0);
+        assert_eq!(stage_ms_to_nanos(f64::INFINITY), 0);
+        assert_eq!(stage_ms_to_nanos(5.0), 5 * MS);
+
+        let record = |fetch: Value| {
+            serde_json::json!({
+                "timings": {
+                    "wallMs": 7.75,
+                    "otherMs": 0.25,
+                    "stages": {
+                        "admissionMs": 0.0,
+                        "resolveMs": 0.0,
+                        "fetchMs": fetch,
+                        "foldMs": 0.0,
+                        "evaluateMs": 0.0,
+                        "auditMs": 0.0,
+                        "encodeMs": 0.0,
+                    },
+                },
+            })
+        };
+        assert_eq!(stage_nanos(&record(Value::Null)), None, "null observes nothing");
+        let mut missing = record(serde_json::json!(7.5));
+        missing["timings"]["stages"]
+            .as_object_mut()
+            .expect("stages")
+            .remove("encodeMs");
+        assert_eq!(stage_nanos(&missing), None, "a missing figure observes nothing");
+
+        let nanos = stage_nanos(&record(serde_json::json!(7.5))).expect("eight figures");
+        assert_eq!(nanos, [0, 0, 7_500_000, 0, 0, 0, 0, 250_000]);
+        let metrics = QueryAccountingMetrics::new(HashSet::new());
+        metrics.observe_promql_stages(PromqlOutcome::Ok, &nanos);
+        let body = render_stages(&metrics);
+        for line in [
+            "ravel_query_stage_seconds_sum{mode=\"query\",stage=\"fetch\",outcome=\"ok\"} 0.0075",
+            "ravel_query_stage_seconds_sum{mode=\"query\",stage=\"other\",outcome=\"ok\"} 0.00025",
+            "ravel_query_stage_seconds_bucket{mode=\"query\",stage=\"fetch\",outcome=\"ok\",le=\"0.005\"} 0",
+            "ravel_query_stage_seconds_bucket{mode=\"query\",stage=\"fetch\",outcome=\"ok\",le=\"0.025\"} 1",
+            "ravel_query_stage_seconds_count{mode=\"query\",stage=\"fetch\",outcome=\"ok\"} 1",
+            "ravel_query_stage_seconds_count{mode=\"query\",stage=\"fetch\",outcome=\"error\"} 0",
+        ] {
+            assert_eq!(line_count(&body, line), 1, "{line}\n{body}");
+        }
+    }
+
+    /// Issue #4819: with the ring off and no line written, the sink skips
+    /// serialising the record but still observes its stages.
+    #[tokio::test]
+    async fn a_sink_with_the_ring_off_still_observes_stages() {
+        let metrics = Arc::new(QueryAccountingMetrics::new(HashSet::new()));
+        let off = Arc::new(
+            QueryDiagnostics::new(config(0, Duration::from_secs(3600)))
+                .with_stage_metrics(metrics.clone()),
+        );
+        let app = harness_with(Arc::new(MemoryStore::new()), off);
+        let answer = run(&app, "query", ONE_PLUS_ONE, ACME, id(2)).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let snapshot = metrics.query_stage_snapshot();
+        for stage in PromqlStage::ALL {
+            let counts = snapshot.buckets[PromqlOutcome::Ok.index()][stage.index()];
+            assert_eq!(counts.iter().sum::<u64>(), 1, "{}", stage.name());
+        }
+    }
+
     /// Issue #4819 (ADR-4802 decision 1): one PromQL query of each outcome
     /// observes all eight stages once under its outcome. The engine's clock
     /// always reads 0, so every stage of every query observes exactly 0 s, and
