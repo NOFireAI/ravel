@@ -6,8 +6,11 @@
 //! can end only on its own 5 s deadline, and reads the record of that
 //! timed-out query back by the id the client sent, before the held GET is
 //! released, and checks the one diagnostic log line that query left: its ten
-//! fields, and a `record` field equal to the record the route serves. The
-//! second leg starts a server whose `QueryBudgets` set a one-slot
+//! fields, and a `record` field equal to the record the route serves. Still
+//! before the release it scrapes `GET /metrics` on the same listener:
+//! `ravel_query_stage_seconds` holds that query's eight stage figures under
+//! `outcome="timeout"`, and a stage it did not reach as one observation of 0.
+//! The second leg starts a server whose `QueryBudgets` set a one-slot
 //! ring and a zero slow threshold, and shows both values reached the sink
 //! `start` installed: the first of two records is evicted, and each ok query
 //! logs one line.
@@ -46,6 +49,33 @@ const TIMED_OUT_ID: &str = "4819e1e1000000000000000000000001";
 const NEVER_USED_ID: &str = "4819e1e10000000000000000000000ff";
 const ID_A: &str = "4819e1e1000000000000000000000a0a";
 const ID_B: &str = "4819e1e1000000000000000000000b0b";
+
+const STAGE_FAMILY: &str = "ravel_query_stage_seconds";
+const STAGES: [&str; 8] = [
+    "admission",
+    "resolve",
+    "fetch",
+    "fold",
+    "evaluate",
+    "audit",
+    "encode",
+    "other",
+];
+/// Each finite bucket's `le` text and its bound in milliseconds.
+const STAGE_BUCKETS: [(&str, u64); 12] = [
+    ("0.005", 5),
+    ("0.025", 25),
+    ("0.1", 100),
+    ("0.25", 250),
+    ("0.5", 500),
+    ("1", 1000),
+    ("2.5", 2500),
+    ("5", 5000),
+    ("10", 10000),
+    ("30", 30000),
+    ("60", 60000),
+    ("120", 120000),
+];
 
 const NS_PER_SEC: i64 = 1_000_000_000;
 const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
@@ -377,6 +407,72 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     let logged: Value = serde_json::from_str(logged).expect("logged record is JSON");
     assert_eq!(&logged, data, "the logged record is the served record");
 
+    // The sink `start` installed feeds `ravel_query_stage_seconds` on
+    // `GET /metrics`: the timed-out query observed each stage once, at the
+    // figure its record holds.
+    let response = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("metrics request completes");
+    assert_eq!(response.status().as_u16(), 200);
+    let metrics = response.text().await.expect("metrics body readable");
+    let count = |line: &str| metrics.lines().filter(|l| *l == line).count();
+    let labels = |stage: &str, outcome: &str| {
+        format!("mode=\"all\",stage=\"{stage}\",outcome=\"{outcome}\"")
+    };
+    assert_eq!(
+        STAGE_BUCKETS.map(|(_, ms)| ms),
+        ravel_server::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS
+    );
+    for stage in STAGES {
+        println!(
+            "stage {stage} timeout lines:\n{}",
+            metrics
+                .lines()
+                .filter(|line| line.starts_with(STAGE_FAMILY)
+                    && line.contains(&labels(stage, "timeout")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let ns = (stage_figure_ms(data, stage) * 1_000_000.0).round() as u64;
+        let timeout = labels(stage, "timeout");
+        let mut expected = vec![
+            format!("{STAGE_FAMILY}_count{{{timeout}}} 1"),
+            format!("{STAGE_FAMILY}_sum{{{timeout}}} {}", ns as f64 / 1e9),
+            format!("{STAGE_FAMILY}_bucket{{{timeout},le=\"+Inf\"}} 1"),
+        ];
+        for (le, bound_ms) in STAGE_BUCKETS {
+            let within = u64::from(ns <= bound_ms * 1_000_000);
+            expected.push(format!(
+                "{STAGE_FAMILY}_bucket{{{timeout},le=\"{le}\"}} {within}"
+            ));
+        }
+        for outcome in ["ok", "error", "canceled"] {
+            expected.push(format!(
+                "{STAGE_FAMILY}_count{{{}}} 0",
+                labels(stage, outcome)
+            ));
+        }
+        for line in expected {
+            assert_eq!(count(&line), 1, "{line}\n{metrics}");
+        }
+    }
+    // A stage the query did not reach observes 0; the stage in flight carries
+    // its time.
+    for stage in ["fold", "evaluate", "encode"] {
+        let ms = stage_figure_ms(data, stage);
+        assert_eq!(ms.to_bits(), 0.0f64.to_bits(), "{stage}: {data}");
+        let timeout = labels(stage, "timeout");
+        for line in [
+            format!("{STAGE_FAMILY}_sum{{{timeout}}} 0"),
+            format!("{STAGE_FAMILY}_bucket{{{timeout},le=\"0.005\"}} 1"),
+        ] {
+            assert_eq!(count(&line), 1, "{line}\n{metrics}");
+        }
+    }
+    assert!(stage_figure_ms(data, "fetch") > 0.0, "{data}");
+
     let theirs = fetch_record(&client, &base, BETA_TOKEN, TIMED_OUT_ID).await;
     let never = fetch_record(&client, &base, BETA_TOKEN, NEVER_USED_ID).await;
     assert_eq!(theirs.0, 404);
@@ -390,6 +486,20 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     assert!(gate.release(held[0].0));
     running.shutdown().await.expect("graceful shutdown");
     drop(log_guard);
+}
+
+/// The record's milliseconds for `stage`: `timings.otherMs` for `other`,
+/// else `timings.stages.<stage>Ms`.
+fn stage_figure_ms(record: &Value, stage: &str) -> f64 {
+    let timings = &record["timings"];
+    let figure = if stage == "other" {
+        &timings["otherMs"]
+    } else {
+        &timings["stages"][format!("{stage}Ms")]
+    };
+    figure
+        .as_f64()
+        .unwrap_or_else(|| panic!("{stage} figure is a number: {record}"))
 }
 
 /// `name=value` fields of one log line, by name.
