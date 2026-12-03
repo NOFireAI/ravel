@@ -1,9 +1,12 @@
 //! Counter/regression function family: `rate`, `irate`,
 //! `increase`, `delta`, `idelta`, `resets`, `changes`, `deriv`,
-//! `predict_linear`. Every formula is a direct, bit-exact-oriented port of
-//! Prometheus' own `promql/functions.go` (`extrapolatedRate`,
-//! `instantValue`, `linearRegression`, `funcResets`, `funcChanges`), down to
-//! its operation order.
+//! `predict_linear`. Every formula ports Prometheus' own
+//! `promql/functions.go` (`extrapolatedRate`, `instantValue`,
+//! `linearRegression`, `funcResets`, `funcChanges`). `extrapolated_rate`
+//! follows v3.13.1's `extrapolatedRate` statement for statement except in its
+//! last step: it scales the delta by the extrapolation factor and then divides
+//! by the range, where v3.13.1 divides the factor by the range first, which
+//! can change the last bits of `rate` (#3788).
 //!
 //! Timestamps are nanoseconds. Every interval this family divides by goes
 //! through [`ns_diff_to_seconds`], which picks its conversion path by
@@ -237,9 +240,10 @@ fn predict_linear(samples: &[Sample], w: RangeWindow, duration_seconds: f64) -> 
 /// Port of Prometheus' `extrapolatedRate` (`rate`/`increase`/`delta`):
 /// boundary extrapolation with the 1.1x average-interval cap, plus (for
 /// `isCounter`) counter-reset compensation and the zero-floor clamp that
-/// keeps extrapolation from projecting a counter below zero. Fewer than two
-/// samples in the window has no defined rate (Prometheus drops the series);
-/// callers get `None`.
+/// keeps extrapolation from projecting a counter below zero. The 1.1x cap is
+/// applied to the start gap first and the zero-point clamp after it, as
+/// v3.13.1 orders them. Fewer than two samples in the window has no defined
+/// rate (Prometheus drops the series); callers get `None`.
 fn extrapolated_rate(
     samples: &[Sample],
     w: RangeWindow,
@@ -281,10 +285,14 @@ fn extrapolated_rate(
     }
 
     let mut duration_to_start = ns_diff_to_seconds(first.ts_ns, w.start_ns);
-    let duration_to_end = ns_diff_to_seconds(w.end_ns, last.ts_ns);
+    let mut duration_to_end = ns_diff_to_seconds(w.end_ns, last.ts_ns);
 
     let average_duration_between_samples = sampled_interval / (samples.len() - 1) as f64;
+    let extrapolation_threshold = average_duration_between_samples * 1.1;
 
+    if duration_to_start >= extrapolation_threshold {
+        duration_to_start = average_duration_between_samples / 2.0;
+    }
     if is_counter && result_value > 0.0 && first.value >= 0.0 {
         // Counters cannot be negative: if there is any slope at all, the
         // zero point of the counter can be extrapolated, and if that zero
@@ -295,20 +303,10 @@ fn extrapolated_rate(
             duration_to_start = duration_to_zero;
         }
     }
-
-    let extrapolation_threshold = average_duration_between_samples * 1.1;
-    let mut extrapolate_to_interval = sampled_interval;
-
-    if duration_to_start < extrapolation_threshold {
-        extrapolate_to_interval += duration_to_start;
-    } else {
-        extrapolate_to_interval += average_duration_between_samples / 2.0;
+    if duration_to_end >= extrapolation_threshold {
+        duration_to_end = average_duration_between_samples / 2.0;
     }
-    if duration_to_end < extrapolation_threshold {
-        extrapolate_to_interval += duration_to_end;
-    } else {
-        extrapolate_to_interval += average_duration_between_samples / 2.0;
-    }
+    let extrapolate_to_interval = sampled_interval + duration_to_start + duration_to_end;
     result_value *= extrapolate_to_interval / sampled_interval;
     if is_rate {
         result_value /= ns_to_seconds(w.range_ns);
