@@ -248,12 +248,12 @@ impl QueryExitCell {
         self.lock().exit.get_or_insert(point);
     }
 
-    /// The tenant, the live handles and the kept exit point, once: `None`
-    /// before admission and after an earlier take.
-    fn take(&self) -> Option<(TenantHash, LiveQueryAccounting, Option<ExitPoint>)> {
-        let mut state = self.lock();
-        let (tenant_hash, live) = state.admitted.take()?;
-        Some((tenant_hash, live, state.exit))
+    /// The tenant, the live handles and the kept exit point; `None` before
+    /// admission.
+    fn read(&self) -> Option<(TenantHash, LiveQueryAccounting, Option<ExitPoint>)> {
+        let state = self.lock();
+        let (tenant_hash, live) = state.admitted.as_ref()?;
+        Some((*tenant_hash, live.clone(), state.exit))
     }
 
     /// Recovers a poisoned guard: the state is plain values written whole.
@@ -319,7 +319,7 @@ impl QueryDiagnosticGuard {
             return;
         }
         self.armed = false;
-        let Some((tenant_hash, live, kept)) = self.exit.take() else {
+        let Some((tenant_hash, live, kept)) = self.exit.read() else {
             return;
         };
         let in_flight = if status == UsageStatus::Success {
