@@ -4995,15 +4995,17 @@ not in these figures; `fanout` lists them.
 **Fan-out slices.** When the metrics fetch distributes a matcher set
 (`route` `fanout` or `pushdown`, or a `fallback` after slices answered),
 `Distributed::fetch_reporting_carried_spend` records one entry per slice
-result it takes, in completion order: an OK answer, every non-OK status and
-a transport or decode error alike, each before the fetch returns on it
+result it takes, in completion order, each before the fetch returns on it:
+an OK answer, every non-OK status and a transport error alike
 (`two_slice_query_reports_each_slice_exactly`,
-`an_errored_slice_is_listed_with_null_worker_figures`). The
-coordinator reads the request's clock three times per slice it takes: when the
-slice's future is first polled (its start), when it takes the slice's result
-(received), and when that slice's accounting fold is done (folded).
+`an_errored_slice_is_listed_with_null_worker_figures`); a decode error takes
+the same error arm and is listed the same way, as `error` (code only). The
+coordinator reads the request's clock three times per slice it takes: when
+the slice's future is first polled (its start), when it takes the slice's
+result (received), and when that slice's accounting fold is done (folded).
 
-Every slice the fetch started has one entry, no more and no fewer. One the fetch stopped
+Every slice the fetch started has one entry, no more and no fewer, listed
+or, past the first 64, counted in `slicesOmitted`. One the fetch stopped
 waiting for is listed `abandoned`: on an early return on a refused or failed
 slice (`an_abandoned_slice_is_listed_once`, legs a and b), at the wall
 deadline (its leg c, and the deadline leg of
@@ -5094,10 +5096,11 @@ readings in the metrics fetch: two per plan and per probe interval of each
 segment, two per scan page batch and two per decode group in it, four per
 catalog decode job sent through the read gate and two per catalog decode run
 without one, two per key-index route call, two per GET issued inside a
-phase, one per metrics slice started, two per slice result the
-coordinator takes and one per slice abandoned (`an_abandoned_slice_is_listed_once`
-pins the count on each leg). Nothing reads the clock per sample, series or page row, so the count
-is linear in segments, page batches, decode groups, gate jobs and GETs. A
+phase, one per metrics slice started, two per slice result the coordinator
+takes and one per slice abandoned (`an_abandoned_slice_is_listed_once` pins
+the count on each leg). Nothing reads the clock per sample, series or page
+row, so the count is linear in segments, page batches, decode groups, gate
+jobs, GETs and slices. A
 metrics-only query with one resolve attempt over L0 segments of one series
 each, each opened by one whole-object GET, with no read gate, reads the
 clock 12 + 12 x segments times (`timings_tile_the_request` pins this over
