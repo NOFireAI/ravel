@@ -56,15 +56,16 @@
 //!
 //! # Reachability
 //!
-//! Like the metrics lane today, nothing in the shipping binary reaches this
-//! yet: an RLOG distributed scan is installed on a provider via
+//! The metrics lane is reached from the production Flight `DoGet`; this RLOG
+//! fan-out still has no production caller, because
+//! `SqlExecutor::plan_distributed_slices_for` mints slices only for a
+//! statement over `samples` alone, and the worker slice-fragment `do_get`
+//! serves only the samples fragment. An RLOG distributed scan is installed on
+//! a provider via
 //! [`LogsTableProvider::with_distributed_scan`](crate::LogsTableProvider) (and
 //! the alerts/audit siblings) and is exercised end to end by the acceptance
-//! tests (`tests/flight_distributed.rs`) driving `provider.scan(..)`. The
-//! server-side coordinator that installs the context from
-//! `get_flight_info_statement`, and the worker `do_get` slice-fragment branch
-//! that runs [`LogsTableProvider::worker_fragment`], are later wiring (see the
-//! task report).
+//! tests (`tests/flight_distributed.rs`) driving `provider.scan(..)`; nothing
+//! in production calls [`LogsTableProvider::worker_fragment`].
 
 use std::fmt;
 use std::sync::Arc;

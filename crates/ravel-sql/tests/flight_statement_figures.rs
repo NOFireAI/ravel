@@ -540,6 +540,7 @@ async fn legs(log: &CapturedLog) {
     let (line, leg) = one_line(&log.figures_lines(), &leg1);
     assert_eq!(leg["outcome"], "ok", "{line}");
     assert_eq!(leg["wall_ms"], ADVANCE_MS.to_string(), "{line}");
+    assert_eq!(QUERY_ID_KEY, ravel_sql::flight::QUERY_ID_KEY);
     let slices = json(&leg, "slices");
     assert_eq!(slices.len(), 2, "two slices: {line}");
     let rows: u64 = slices
