@@ -355,6 +355,7 @@ pub fn build_catalog_for_server(
             key_index_build_max_pairs: config.fold.key_index_build_max_pairs,
             metrics_label_index: config.fold.metrics_label_index,
             metrics_series_index: config.fold.metrics_series_index,
+            metrics_series_index_max_ratio_ppm: config.fold.metrics_series_index_max_ratio_ppm,
             ..server_catalog_config_base()
         },
         store,
@@ -2636,6 +2637,38 @@ mod catalog_cache_tests {
         }
         assert!(!crate::FoldTaskConfig::default().metrics_series_index);
         assert!(!ravel_catalog::CatalogConfig::default().metrics_series_index);
+    }
+
+    /// Issue #4146: `--fold-metrics-series-index-max-ratio-ppm` reaches the
+    /// catalog the folds run with, and `FoldTaskConfig::default()` builds the
+    /// same catalog configuration as the field set to 10,000 explicitly.
+    #[test]
+    fn build_catalog_for_server_maps_the_metrics_series_index_cap() {
+        let catalog_config = |fold: crate::FoldTaskConfig| {
+            let config = crate::ServerConfig {
+                fold,
+                cpu_gate_permits: Default::default(),
+                ..server_config()
+            };
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            *build_catalog_for_server(store, &config, 7_200_000_000_000)
+                .expect("catalog builds")
+                .config()
+        };
+        let raised = catalog_config(crate::FoldTaskConfig {
+            build_key_index_leaves: true,
+            metrics_series_index: true,
+            metrics_series_index_max_ratio_ppm: 50_000,
+            ..crate::FoldTaskConfig::default()
+        });
+        assert_eq!(raised.metrics_series_index_max_ratio_ppm, 50_000);
+        let defaulted = catalog_config(crate::FoldTaskConfig::default());
+        let explicit = catalog_config(crate::FoldTaskConfig {
+            metrics_series_index_max_ratio_ppm: 10_000,
+            ..crate::FoldTaskConfig::default()
+        });
+        assert_eq!(defaulted, explicit);
+        assert_eq!(defaulted.metrics_series_index_max_ratio_ppm, 10_000);
     }
 
     /// `--fold-key-index-build-max-pairs` reaches the catalog the folds run

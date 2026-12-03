@@ -1796,7 +1796,10 @@ from `label_value`'s build:
 - **Cap.** The three fields together are capped at
   `metrics_series_index_max_ratio_ppm` of the part's summed object sizes,
   rounded down, by default `DEFAULT_METRICS_SERIES_INDEX_MAX_RATIO_PPM`, a
-  ratio of 1 %, and a cap apart from `label_value`'s.
+  ratio of 1 %, and a cap apart from `label_value`'s. ravel-server's
+  `--fold-metrics-series-index-max-ratio-ppm` and `ravel-cli catalog fold
+  --metrics-series-index-max-ratio-ppm` set it, from 1 to 1,000,000 ppm;
+  it is a write-time limit, no object records it, and no reader applies it.
   A part whose series leaves would pass it, or one key of which exceeds
   the leaf body ceiling (`BodyOverCeiling`), gets none of the three refs,
   no series leaf is PUT, and the fold counts it in

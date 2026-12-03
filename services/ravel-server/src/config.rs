@@ -1876,17 +1876,34 @@ pub struct MaintenanceArgs {
     /// `label_value` leaf on also builds the three series fields
     /// (`series_label`, `series_class`, `class_objects`) of each metrics part
     /// it re-encodes, from each object's SERIES_IDS and stored label sets.
-    /// A part whose three fields would total more than 1% of its data bytes
-    /// gets none of them. While a tenant has a pending metrics erasure the
-    /// fold writes no series leaf. Off by default: turn it on only after
-    /// every query, maintain and fold process runs a build that reads leaf
-    /// format version 3. The series leaves are key-index (kidx) version 3,
-    /// so on a store whose `sys/compat` record has kidx active at 2 every
-    /// metrics fold is refused while this is on, and nothing is written; drop
-    /// the flag to resume metrics folding (activation to kidx 3 is issue
-    /// #4545). Refused in `--mode gateway`, which runs no fold.
+    /// A part whose three fields would total more than
+    /// `--fold-metrics-series-index-max-ratio-ppm` of its data bytes (10,000
+    /// ppm, 1%, by default) gets none of them. While a tenant has a pending
+    /// metrics erasure the fold writes no series leaf. Off by default: turn
+    /// it on only after every query, maintain and fold process runs a build
+    /// that reads leaf format version 3. The series leaves are key-index
+    /// (kidx) version 3, so on a store whose `sys/compat` record has kidx
+    /// active at 2 every metrics fold is refused while this is on, and
+    /// nothing is written; drop the flag to resume metrics folding
+    /// (activation to kidx 3 is issue #4545). Refused in `--mode gateway`,
+    /// which runs no fold.
     #[arg(long)]
     pub fold_metrics_series_index: bool,
+
+    /// The byte cap on the three series fields of one metrics part together,
+    /// in parts per million of the summed bytes of the part's data objects:
+    /// a part whose three fields would pass it gets none of them. Default
+    /// 10,000 (1%); from 1 to 1,000,000 (a cap equal to the part's data
+    /// bytes). Applies to every fold this process runs, scheduled and
+    /// on-demand. Refused without `--fold-metrics-series-index`, whose build
+    /// it caps, and in `--mode gateway`, which runs no fold. A later fold at
+    /// a lower cap leaves a part's series fields as they are until it
+    /// re-encodes that part, and then applies its own cap.
+    #[arg(long, value_name = "PPM",
+          default_value_t = ravel_catalog::CatalogConfig::default()
+              .metrics_series_index_max_ratio_ppm,
+          value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    pub fold_metrics_series_index_max_ratio_ppm: u32,
 
     /// The interval, in seconds, of the scheduled fold another process runs
     /// for this one's catalog: set it to the maintain tier's
@@ -7675,6 +7692,10 @@ impl Cli {
                     "--no-fold-metrics-label-index",
                 ),
                 ("fold_metrics_series_index", "--fold-metrics-series-index"),
+                (
+                    "fold_metrics_series_index_max_ratio_ppm",
+                    "--fold-metrics-series-index-max-ratio-ppm",
+                ),
             ] {
                 if passed(id) {
                     return Err(Self::command().error(
@@ -7705,6 +7726,15 @@ impl Cli {
                 clap::error::ErrorKind::ArgumentConflict,
                 "--fold-key-index-build-max-pairs bounds the key-index leaf build, which \
                  --no-fold-key-index-leaves turns off. Drop one of the two flags.",
+            ));
+        }
+        if passed("fold_metrics_series_index_max_ratio_ppm")
+            && !cli.maintenance.fold_metrics_series_index
+        {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--fold-metrics-series-index-max-ratio-ppm caps the metrics series index, which \
+                 only --fold-metrics-series-index turns on. Pass that flag too, or drop the cap.",
             ));
         }
         if !cli.mode.runs_scheduled_fold() {
@@ -8609,6 +8639,9 @@ impl Cli {
             key_index_build_max_pairs: self.fold_key_index_build_max_pairs,
             metrics_label_index: !self.maintenance.no_fold_metrics_label_index,
             metrics_series_index: self.maintenance.fold_metrics_series_index,
+            metrics_series_index_max_ratio_ppm: self
+                .maintenance
+                .fold_metrics_series_index_max_ratio_ppm,
         }
     }
 
@@ -12977,6 +13010,80 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("--fold-metrics-series-index") && message.contains("gateway"),
+            "the refusal must name the flag and the mode, got: {message}"
+        );
+    }
+
+    /// Issue #4146: `--fold-metrics-series-index-max-ratio-ppm` defaults to
+    /// the catalog's 10,000 ppm, is accepted beside
+    /// `--fold-metrics-series-index` in every mode that folds and reaches the
+    /// fold configuration, is refused without that switch (naming both
+    /// flags), in `gateway` (naming the mode), and outside 1..=1,000,000.
+    #[test]
+    fn fold_metrics_series_index_max_ratio_ppm_is_refused_without_the_switch() {
+        const FLAG: &str = "--fold-metrics-series-index-max-ratio-ppm";
+        for mode in ["maintain", "all", "query"] {
+            let cli = Cli::parse_validated_from(["ravel-server", "--mode", mode])
+                .unwrap_or_else(|err| panic!("--mode {mode} starts without the flag: {err}"));
+            assert_eq!(
+                cli.maintenance.fold_metrics_series_index_max_ratio_ppm,
+                10_000
+            );
+            assert_eq!(
+                cli.fold_task_config().metrics_series_index_max_ratio_ppm,
+                ravel_catalog::CatalogConfig::default().metrics_series_index_max_ratio_ppm
+            );
+            for (value, expected) in [("50000", 50_000), ("1", 1), ("1000000", 1_000_000)] {
+                let cli = Cli::parse_validated_from([
+                    "ravel-server",
+                    "--mode",
+                    mode,
+                    "--fold-metrics-series-index",
+                    FLAG,
+                    value,
+                ])
+                .unwrap_or_else(|err| panic!("--mode {mode} must accept {FLAG} {value}: {err}"));
+                assert_eq!(
+                    cli.maintenance.fold_metrics_series_index_max_ratio_ppm,
+                    expected
+                );
+                assert_eq!(
+                    cli.fold_task_config().metrics_series_index_max_ratio_ppm,
+                    expected
+                );
+            }
+            let err = Cli::parse_validated_from(["ravel-server", "--mode", mode, FLAG, "50000"])
+                .expect_err("the cap without the series index must be refused");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            let message = err.to_string();
+            assert!(
+                message.contains(FLAG)
+                    && message
+                        .replace(FLAG, "")
+                        .contains("--fold-metrics-series-index"),
+                "the refusal must name both flags, got: {message}"
+            );
+            for value in ["0", "1000001"] {
+                let err = Cli::parse_validated_from([
+                    "ravel-server",
+                    "--mode",
+                    mode,
+                    "--fold-metrics-series-index",
+                    FLAG,
+                    value,
+                ])
+                .expect_err("a cap outside 1..=1,000,000 must be refused");
+                assert!(
+                    err.to_string().contains(FLAG),
+                    "{value}: the refusal must name the flag, got: {err}"
+                );
+            }
+        }
+        let err = Cli::parse_validated_from(["ravel-server", "--mode", "gateway", FLAG, "50000"])
+            .expect_err("a gateway runs no fold and must refuse the cap");
+        let message = err.to_string();
+        assert!(
+            message.contains(FLAG) && message.contains("gateway"),
             "the refusal must name the flag and the mode, got: {message}"
         );
     }
