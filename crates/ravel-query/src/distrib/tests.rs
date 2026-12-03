@@ -4188,6 +4188,7 @@ fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
                         &config,
                         test_deadline(),
                         Some(want),
+                        None,
                     )
                     .await;
                 (got, accounting.snapshot().total_s3_bytes())
@@ -9127,6 +9128,7 @@ async fn an_older_worker_summary_decodes_as_not_reported() {
                     &EngineConfig::default(),
                     test_deadline(),
                     None,
+                    None,
                 )
                 .await
                 .expect("fan-out")
@@ -9389,10 +9391,12 @@ fn worst_case_slice_report() -> pb::SliceReport {
     })
 }
 
-/// The largest report adds exactly 370 bytes to a summary frame whose summary
-/// body is under 128 bytes, where the summary's length prefix grows a byte,
-/// and exactly 369 to one at 128 bytes or more: the report is 366 bytes, its
-/// field tag and two-byte length make 369.
+/// The largest report is 366 bytes; its field tag and two-byte length make
+/// 369. Adding 369 bytes to a summary crosses at most one length-prefix
+/// boundary, so the summary frame grows by at most 370. The test pins two
+/// cases: exactly 370 for an OK summary with an empty message, whose body is
+/// under 128 bytes and whose length prefix grows from one byte to two, and
+/// exactly 369 for one with a 200-byte message, whose prefix stays two bytes.
 #[test]
 fn the_slice_report_adds_at_most_370_bytes_to_a_summary_frame() {
     use prost::Message;
@@ -9503,4 +9507,568 @@ fn a_slice_report_counts_toward_the_slice_byte_cap() {
     let slice = decoder.finish().expect("decodes under the cap");
     assert_eq!(slice.scalar.len(), 1);
     assert_eq!(slice.timing.report, None);
+}
+
+// --- the coordinator's slice entries (ADR-4802, timings.fanout) -------------
+
+/// One committed segment per shard, `series[shard]` two-sample series each,
+/// resolvable from their commit records.
+async fn committed_shards(store: &MemoryStore, series: &[usize]) -> Vec<SegmentRef> {
+    let mut segments = Vec::new();
+    for (shard, count) in series.iter().enumerate() {
+        let shard = u32::try_from(shard).expect("shard");
+        let descs: Vec<SeriesDesc> = (0..*count)
+            .map(|n| SeriesDesc {
+                metric: format!("s{shard}_m{n}"),
+                samples: vec![(NS, 1.0f64.to_bits()), (2 * NS, 2.0f64.to_bits())],
+            })
+            .collect();
+        let seg = write_segment(store, u64::from(shard), shard, 100, &descs).await;
+        segments.push(commit_segment(store, seg).await.0);
+    }
+    segments
+}
+
+fn pinned_shard(request: &pb::FetchRequest) -> usize {
+    match &request.scope {
+        Some(pb::fetch_request::Scope::Pinned(pinned)) => pinned.segments[0].shard as usize,
+        other => panic!("a pinned slice, got {other:?}"),
+    }
+}
+
+/// Serves each slice in process, on the task that polls it: the worker for
+/// the shard of the slice's first pinned segment builds every frame, and the
+/// frames go through a decoder stamping on `first_frame_clock` when set. A
+/// test-only yield after the first frame lets the next slice start and take
+/// its first frame before this one is folded, so two slices overlap.
+struct InProcessSlices {
+    workers: Vec<SeriesFetchService<ReconstructingSegmentResolver>>,
+    first_frame_clock: Option<Arc<dyn MonotonicClock>>,
+    /// Shards whose response is handed on with no report, as an older
+    /// worker's would be.
+    unreported: Vec<usize>,
+    /// Each shard's report as its worker sent it.
+    sent: std::sync::Mutex<Vec<Option<WorkerSliceReport>>>,
+}
+
+#[async_trait::async_trait]
+impl SliceFetcher for InProcessSlices {
+    async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        let shard = pinned_shard(&request);
+        let response = SeriesFetch::fetch(&self.workers[shard], tonic::Request::new(request))
+            .await
+            .map_err(|s| DistribError::Transport(s.to_string()))?;
+        let frames: Vec<pb::FetchResponse> =
+            futures::StreamExt::collect::<Vec<_>>(response.into_inner())
+                .await
+                .into_iter()
+                .map(|f| f.expect("frame"))
+                .collect();
+        if let Some(pb::fetch_response::Frame::Summary(summary)) =
+            frames.last().and_then(|f| f.frame.clone())
+        {
+            self.sent.lock().expect("sent")[shard] =
+                crate::distrib::codec::decode_slice_report(summary.slice_report);
+        }
+        let mut decoder = SliceStreamDecoder::new(&EngineConfig::default());
+        if let Some(clock) = &self.first_frame_clock {
+            decoder = decoder.with_first_frame_clock(Arc::clone(clock));
+        }
+        let mut frames = frames.into_iter();
+        if let Some(first) = frames.next() {
+            decoder.push(first)?;
+        }
+        tokio::task::yield_now().await;
+        for frame in frames {
+            decoder.push(frame)?;
+        }
+        let mut response = decoder.finish()?;
+        if self.unreported.contains(&shard) {
+            response.timing.report = None;
+        }
+        Ok(response)
+    }
+}
+
+/// What one timed fan-out over [`InProcessSlices`] left behind.
+struct TimedFanOut {
+    clock: Arc<TestClock>,
+    sealed: crate::TimingsSnapshot,
+    sent: Vec<Option<WorkerSliceReport>>,
+    result: Result<Option<(FetchedTripleForTest, QueryAccountingSnapshot)>, QueryError>,
+}
+
+type FetchedTripleForTest = crate::distrib::FetchedTriple;
+
+impl TimedFanOut {
+    fn fanout(&self) -> &crate::timings::FanoutSnapshot {
+        self.sealed.fanout.as_ref().expect("the fan-out dispatched")
+    }
+
+    /// `timings.fanout` as the response renders it.
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(crate::http::json::TimingsJson::new(&self.sealed, [0; 16]))
+            .expect("serialize")["fanout"]
+            .clone()
+    }
+}
+
+/// Fans `segments` out one slice per shard over in-process reporting
+/// workers that share one step clock with the query's timings, on the
+/// current-thread runtime the test runs on.
+async fn timed_fan_out(
+    store: &Arc<MemoryStore>,
+    segments: &[SegmentRef],
+    stamp: bool,
+    unreported: Vec<usize>,
+    config: EngineConfig,
+) -> TimedFanOut {
+    let clock = Arc::new(TestClock::default());
+    let workers = segments
+        .iter()
+        .map(|_| {
+            reporting_worker(
+                store,
+                &clock,
+                &Arc::new(SeenRecordGets::default()),
+                &Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            )
+        })
+        .collect();
+    let fetcher = Arc::new(InProcessSlices {
+        workers,
+        first_frame_clock: stamp.then(|| Arc::clone(&clock) as Arc<dyn MonotonicClock>),
+        unreported,
+        sent: std::sync::Mutex::new(vec![None; segments.len()]),
+    });
+    let timings = crate::QueryTimings::start(
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    );
+    let distributed = Distributed::new(
+        Arc::clone(&fetcher) as Arc<dyn SliceFetcher>,
+        fan_out(segments.len()),
+    );
+    let accounting = QueryAccounting::new();
+    let result = distributed
+        .fetch_reporting_carried_spend(
+            TENANT,
+            Signal::Metrics,
+            &snapshot_of(segments),
+            &[],
+            &[],
+            &accounting,
+            &config,
+            test_deadline(),
+            None,
+            Some(&timings),
+        )
+        .await
+        .map(|fetched| fetched.map(|(triple, _, _)| (triple, accounting.snapshot())));
+    let sealed = timings.seal();
+    let sent = fetcher.sent.lock().expect("sent").clone();
+    TimedFanOut {
+        clock,
+        sealed,
+        sent,
+        result,
+    }
+}
+
+fn ms_bits(ns: u64) -> u64 {
+    (ns as f64 / 1_000_000.0).to_bits()
+}
+
+fn json_ms_bits(value: &serde_json::Value) -> u64 {
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("a number, got {value}"))
+        .to_bits()
+}
+
+/// The clock's own reading count is the query's `timerReads`, plus one
+/// first-frame reading per stamped slice, plus every worker's own
+/// `workerTimerReads`: the workers read the same clock.
+fn assert_reads_add_up(leg: &str, run: &TimedFanOut) {
+    let stamped = run
+        .fanout()
+        .slices
+        .iter()
+        .filter(|entry| entry.first_frame_ns.is_some())
+        .count() as u64;
+    let worker_reads: u64 = run
+        .fanout()
+        .slices
+        .iter()
+        .map(|entry| entry.report.as_ref().expect("reported").timer_reads)
+        .sum();
+    assert_eq!(
+        run.clock.reads(),
+        run.sealed.timer_reads + stamped + worker_reads,
+        "{leg}: clock reads"
+    );
+}
+
+/// Issue #4818 (ADR-4802 decision 1): a two-slice fan-out records one entry
+/// per slice, exactly, on one step clock that the coordinator, the decoder's
+/// first-frame stamp and both workers read.
+#[tokio::test]
+async fn two_slice_query_reports_each_slice_exactly() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[1, 1]).await;
+    let run = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
+    assert!(
+        matches!(run.result, Ok(Some(_))),
+        "{:?}",
+        run.result.as_ref().err()
+    );
+
+    // The query starts at 0. Slice 0 starts at 1_000; its worker reads the
+    // clock 16 times and issues two GETs (2_015_000 of worker wall, from
+    // 2_000 to 2_017_000), and its first frame is stamped at 2_018_000
+    // before the yield. Slice 1 then starts at 2_019_000, its worker runs
+    // from 2_020_000 to 4_035_000 and its first frame is stamped at
+    // 4_036_000. Slice 1 completes first: received 4_037_000, folded
+    // 4_038_000; slice 0 is received at 4_039_000 and folded at 4_040_000.
+    let want = [
+        // (index, wall, first frame after start)
+        (1, 2_018_000, 2_017_000),
+        (0, 4_038_000, 2_017_000),
+    ];
+    let fanout = run.fanout();
+    assert_eq!(fanout.slices.len(), 2);
+    assert_eq!(fanout.slices_omitted, 0);
+    let json = run.json();
+    let rendered = json["slices"].as_array().expect("slices");
+    assert_eq!(rendered.len(), 2);
+    for ((entry, rendered), (index, wall, first)) in fanout.slices.iter().zip(rendered).zip(want) {
+        let leg = format!("slice {index}");
+        assert_eq!(entry.index, index, "{leg}: completion order");
+        assert_eq!(rendered["index"], index, "{leg}");
+        assert_eq!(rendered["segments"], 1, "{leg}");
+        assert_eq!(rendered["status"], "ok", "{leg}");
+        assert_eq!(json_ms_bits(&rendered["wallMs"]), ms_bits(wall), "{leg}");
+        assert_eq!(
+            json_ms_bits(&rendered["firstFrameMs"]),
+            ms_bits(first),
+            "{leg}"
+        );
+        assert!(rendered["worker"].is_null(), "{leg}: no transport name");
+        assert_eq!(rendered["reported"], true, "{leg}");
+        // The worker's own report, as its worker sent it.
+        let sent = run.sent[index as usize].as_ref().expect("sent a report");
+        assert_eq!(entry.report.as_ref(), Some(sent), "{leg}");
+        assert_eq!(sent.wall_ns, 2_015_000, "{leg}: 15 steps and two GETs");
+        assert_eq!(sent.timer_reads, 16, "{leg}");
+        assert_eq!(
+            json_ms_bits(&rendered["workerWallMs"]),
+            ms_bits(sent.wall_ns),
+            "{leg}"
+        );
+        assert!(rendered["reduceMs"].is_null(), "{leg}: a raw slice");
+        assert_eq!(
+            rendered["workerPeakReservedBytes"], sent.peak_reserved_bytes,
+            "{leg}"
+        );
+        assert_eq!(
+            rendered["recordGets"],
+            serde_json::json!({
+                "requests": sent.record_get_requests,
+                "wireBytes": sent.record_get_wire_bytes,
+            }),
+            "{leg}"
+        );
+        assert_eq!(rendered["workerTimerReads"], sent.timer_reads, "{leg}");
+        let phases = rendered["phases"].as_object().expect("phases");
+        let reported: Vec<&str> = QueryPhase::ALL
+            .into_iter()
+            .filter(|phase| sent.phase(*phase).is_some())
+            .map(QueryPhase::name)
+            .collect();
+        assert_eq!(phases.len(), reported.len(), "{leg}");
+        for name in reported {
+            let phase = QueryPhase::ALL
+                .into_iter()
+                .find(|phase| phase.name() == name)
+                .expect("phase");
+            let times = sent.phase(phase).expect("reported");
+            let shown = &phases[name];
+            assert_eq!(
+                json_ms_bits(&shown["busyMs"]),
+                ms_bits(times.busy_ns),
+                "{leg} {name}"
+            );
+            assert_eq!(
+                json_ms_bits(&shown["unionMs"]),
+                ms_bits(times.union_ns),
+                "{leg} {name}"
+            );
+            assert_eq!(
+                shown["waitMs"].as_f64().map(f64::to_bits),
+                times.wait_ns.map(ms_bits),
+                "{leg} {name}"
+            );
+            assert_eq!(
+                shown["computeMs"].as_f64().map(f64::to_bits),
+                times.compute_ns.map(ms_bits),
+                "{leg} {name}"
+            );
+            assert_eq!(shown["getRequests"], times.get_requests, "{leg} {name}");
+            assert_eq!(shown["getWireBytes"], times.get_wire_bytes, "{leg} {name}");
+        }
+    }
+
+    // [2_018_000, 4_040_000] and [4_036_000, 4_038_000] overlap: the union
+    // is the first, below the intervals' sum.
+    let intervals: u64 = fanout
+        .slices
+        .iter()
+        .map(|entry| entry.folded_ns - entry.first_frame_ns.expect("stamped"))
+        .sum();
+    assert_eq!(intervals, 2_024_000);
+    assert_eq!(fanout.wire_union_ns, Some(2_022_000));
+    assert_eq!(json_ms_bits(&json["wireUnionMs"]), ms_bits(2_022_000));
+    assert!(fanout.wire_union_ns < Some(intervals));
+
+    // The start, three readings per slice and the seal.
+    assert_eq!(run.sealed.timer_reads, 8);
+    assert_eq!(run.clock.reads(), 42);
+    assert_reads_add_up("two slices", &run);
+
+    // One slice ends BUDGET_EXCEEDED: both entries stay, that one's status
+    // budget_exceeded. Slice 0 holds three series, so a budget of slice
+    // 1's spend answers slice 1, which completes first, and refuses slice 0
+    // at its worker.
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[3, 1]).await;
+    let slice1_bytes = local_scalar(Arc::clone(&store), &snapshot_of(&segments[1..]))
+        .await
+        .1
+        .total_s3_bytes();
+    let config = EngineConfig {
+        max_bytes_scanned: crate::config::ByteLimit::Bounded(slice1_bytes),
+        ..EngineConfig::default()
+    };
+    let run = timed_fan_out(&store, &segments, true, Vec::new(), config).await;
+    assert!(
+        matches!(run.result, Err(QueryError::TooManyBytesScanned { .. })),
+        "{:?}",
+        run.result.as_ref().err()
+    );
+    let statuses: Vec<(u64, &str)> = run
+        .fanout()
+        .slices
+        .iter()
+        .map(|entry| (entry.index, entry.status_name()))
+        .collect();
+    assert_eq!(statuses, vec![(1, "ok"), (0, "budget_exceeded")]);
+    assert_reads_add_up("budget", &run);
+
+    // Linear in slices: the start, the seal and three readings per slice.
+    for shards in [1usize, 2, 4] {
+        let store = Arc::new(MemoryStore::new());
+        let segments = committed_shards(&store, &vec![1; shards]).await;
+        let run = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
+        assert!(matches!(run.result, Ok(Some(_))), "{shards} slices");
+        assert_eq!(run.fanout().slices.len(), shards);
+        assert_eq!(
+            run.sealed.timer_reads,
+            2 + 3 * shards as u64,
+            "{shards} slices"
+        );
+        assert_reads_add_up(&format!("{shards} slices"), &run);
+    }
+
+    // Over two loopback workers, through a RemoteSliceFetcher stamping on
+    // the query's clock: entries present, OK and reported.
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[1, 1]).await;
+    let clock = Arc::new(TestClock::default());
+    let mut fetchers = Vec::new();
+    let mut servers = Vec::new();
+    for segment in &segments {
+        let (fetcher, server) = spawn_worker(Arc::clone(&store), vec![segment.clone()]).await;
+        fetchers
+            .push(fetcher.with_first_frame_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>));
+        servers.push(server);
+    }
+    let timings = crate::QueryTimings::start(
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    );
+    let accounting = QueryAccounting::new();
+    Distributed::new(Arc::new(ByShard(fetchers)), fan_out(2))
+        .fetch_reporting_carried_spend(
+            TENANT,
+            Signal::Metrics,
+            &snapshot_of(&segments),
+            &[],
+            &[],
+            &accounting,
+            &EngineConfig::default(),
+            test_deadline(),
+            None,
+            Some(&timings),
+        )
+        .await
+        .expect("fan-out")
+        .expect("distributed");
+    let sealed = timings.seal();
+    let fanout = sealed.fanout.as_ref().expect("dispatched");
+    assert_eq!(fanout.slices.len(), 2);
+    for entry in &fanout.slices {
+        assert_eq!(entry.status_name(), "ok");
+        assert!(entry.report.is_some(), "slice {} reported", entry.index);
+        assert!(
+            entry.first_frame_ns.is_some(),
+            "slice {} stamped",
+            entry.index
+        );
+    }
+    assert!(fanout.wire_union_ns.is_some());
+    for server in servers {
+        server.abort();
+    }
+}
+
+/// Routes each slice to the fetcher of its first pinned segment's shard.
+struct ByShard(Vec<RemoteSliceFetcher>);
+
+#[async_trait::async_trait]
+impl SliceFetcher for ByShard {
+    async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        let shard = pinned_shard(&request);
+        self.0[shard].fetch(request).await
+    }
+}
+
+/// Issue #4818: a slice whose worker sent no report is listed with
+/// `reported` false and every worker figure `null`, not 0, beside a slice
+/// that reported; the merged answer is the local one bit for bit, the folded
+/// accounting is the run's where both slices report, and the same byte
+/// budget refuses at the same slice either way.
+#[tokio::test]
+async fn an_older_worker_is_reported_not_reported() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[1, 1]).await;
+    // Slice 1 completes first and answers with no report.
+    let older = timed_fan_out(&store, &segments, true, vec![1], EngineConfig::default()).await;
+    let both = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
+
+    let json = older.json();
+    let rendered = json["slices"].as_array().expect("slices");
+    assert_eq!(rendered.len(), 2);
+    assert_eq!(rendered[0]["index"], 1);
+    assert_eq!(rendered[0]["reported"], false);
+    assert_eq!(rendered[1]["reported"], true);
+    for slice in rendered {
+        let reported = slice["index"] != 1;
+        assert_eq!(slice["reported"], reported, "{slice}");
+        for field in [
+            "workerWallMs",
+            "workerPeakReservedBytes",
+            "recordGets",
+            "phases",
+            "workerTimerReads",
+        ] {
+            assert_eq!(slice[field].is_null(), !reported, "{field}: {slice}");
+        }
+        assert!(slice["reduceMs"].is_null(), "a raw slice: {slice}");
+        assert_eq!(slice["status"], "ok");
+    }
+
+    let (local_runs, local_acct, _) =
+        local_scalar(Arc::clone(&store), &snapshot_of(&segments)).await;
+    let local = merge_soa_runs(local_runs, usize::MAX, usize::MAX).expect("local merge");
+    let ((runs, older_stats, _), older_acct) = older.result.expect("fan-out").expect("distributed");
+    let ((_, both_stats, _), both_acct) = both.result.expect("fan-out").expect("distributed");
+    let merged = merge_soa_runs(runs, usize::MAX, usize::MAX).expect("merge");
+    assert_series_bit_identical(&local, &merged);
+    assert_eq!(older_acct, both_acct, "the fold ignores the report");
+    assert_eq!(older_stats, both_stats);
+    assert_eq!(older_acct, local_acct);
+
+    let store = Arc::new(MemoryStore::new());
+    // Slice 1 answers within slice 1's spend and folds first, with no report
+    // in the first run; slice 0 is refused in both.
+    let segments = committed_shards(&store, &[3, 1]).await;
+    let slice1_bytes = local_scalar(Arc::clone(&store), &snapshot_of(&segments[1..]))
+        .await
+        .1
+        .total_s3_bytes();
+    let config = EngineConfig {
+        max_bytes_scanned: crate::config::ByteLimit::Bounded(slice1_bytes),
+        ..EngineConfig::default()
+    };
+    let mut refusals: Vec<(String, Vec<(u64, &'static str)>)> = Vec::new();
+    for unreported in [vec![1], Vec::new()] {
+        let run = timed_fan_out(&store, &segments, true, unreported, config).await;
+        let statuses = run
+            .fanout()
+            .slices
+            .iter()
+            .map(|entry| (entry.index, entry.status_name()))
+            .collect();
+        refusals.push((format!("{:?}", run.result.err()), statuses));
+    }
+    assert!(
+        refusals[0].0.contains("TooManyBytesScanned"),
+        "{refusals:?}"
+    );
+    assert_eq!(
+        refusals[0].1,
+        vec![(1, "ok"), (0, "budget_exceeded")],
+        "the refusal is at slice 0"
+    );
+    assert_eq!(refusals[0], refusals[1]);
+}
+
+/// Issue #4818: the same two slices through decoders holding no clock leave
+/// `firstFrameMs` and `wireUnionMs` null. Every other figure is the stamped
+/// run's: the workers' reports are equal, and each wall is shorter by the
+/// first-frame readings inside it (two for slice 0, one for slice 1).
+#[tokio::test]
+async fn wire_union_is_null_without_first_frame_stamps() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &[1, 1]).await;
+    let stamped = timed_fan_out(&store, &segments, true, Vec::new(), EngineConfig::default()).await;
+    let bare = timed_fan_out(
+        &store,
+        &segments,
+        false,
+        Vec::new(),
+        EngineConfig::default(),
+    )
+    .await;
+    let json = bare.json();
+    assert!(json["wireUnionMs"].is_null(), "{json}");
+    assert_eq!(bare.fanout().wire_union_ns, None);
+    let rendered = json["slices"].as_array().expect("slices");
+    assert_eq!(rendered.len(), 2);
+    let stamped_json = stamped.json();
+    let stamped_rendered = stamped_json["slices"].as_array().expect("slices");
+    // (index, wall): 2_018_000 and 4_038_000 less the stamps inside each.
+    let want = [(1, 2_017_000), (0, 4_036_000)];
+    for ((slice, with_stamp), (index, wall)) in rendered.iter().zip(stamped_rendered).zip(want) {
+        assert_eq!(slice["index"], index);
+        assert!(slice["firstFrameMs"].is_null(), "{slice}");
+        assert_eq!(json_ms_bits(&slice["wallMs"]), ms_bits(wall), "{slice}");
+        for field in [
+            "index",
+            "segments",
+            "status",
+            "worker",
+            "reported",
+            "workerWallMs",
+            "reduceMs",
+            "workerPeakReservedBytes",
+            "recordGets",
+            "phases",
+            "workerTimerReads",
+        ] {
+            assert_eq!(slice[field], with_stamp[field], "{field}");
+        }
+    }
+    assert_eq!(bare.sealed.timer_reads, stamped.sealed.timer_reads);
+    assert_eq!(bare.clock.reads(), stamped.clock.reads() - 2);
 }

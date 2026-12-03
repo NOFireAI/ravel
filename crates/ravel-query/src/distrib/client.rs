@@ -17,6 +17,9 @@
 //! [`SliceFetcher::fetch_logs`] states what wiring either signal across the
 //! slice boundary in production owes.
 
+use std::sync::Arc;
+
+use ravel_cpu_gate::MonotonicClock;
 use ravel_logseg::LogRecord;
 use ravel_proto::queryfrag::v1 as pb;
 use ravel_types::accounting::QueryAccountingSnapshot;
@@ -204,6 +207,15 @@ pub struct SliceTiming {
     /// failed before its fetch, or one the worker stopped at its deadline)
     /// or the response was not decoded from a summary.
     pub report: Option<codec::WorkerSliceReport>,
+    /// A reading of the coordinator's query clock, the monotonic clock the
+    /// query's [`crate::QueryTimings`] reads, taken when the slice's first
+    /// frame passed both decoder caps. `None` when the decoder held no clock
+    /// ([`crate::distrib::SliceStreamDecoder::with_first_frame_clock`]) or
+    /// no frame was accepted.
+    pub first_frame_ns: Option<u64>,
+    /// The worker that answered, as the transport names it. `None` when the
+    /// transport does not set it.
+    pub worker: Option<String>,
 }
 
 /// One RLOG-family slice's fully-decoded response (Logs, Alerts, Audit). The
@@ -375,6 +387,8 @@ pub struct RemoteSliceFetcher {
     /// `None` leaves the decoder's own byte cap ([`codec::slice_byte_cap`]) in
     /// force.
     max_bytes: Option<u64>,
+    /// The clock each slice's decoder stamps its first frame on, if any.
+    first_frame_clock: Option<Arc<dyn MonotonicClock>>,
 }
 
 impl RemoteSliceFetcher {
@@ -383,7 +397,18 @@ impl RemoteSliceFetcher {
             channel,
             max_frames: None,
             max_bytes: None,
+            first_frame_clock: None,
         }
+    }
+
+    /// Stamp each slice's first accepted frame on `clock`, the
+    /// [`SliceStreamDecoder::with_first_frame_clock`] seam one level up. The
+    /// stamp is compared with readings of the query's
+    /// [`crate::QueryTimings`], so `clock` must be the clock those read: the
+    /// coordinator engine's monotonic clock.
+    pub fn with_first_frame_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.first_frame_clock = Some(clock);
+        self
     }
 
     /// Replace this fetcher's per-slice frame cap, the
@@ -420,6 +445,9 @@ impl RemoteSliceFetcher {
         }
         if let Some(max_bytes) = self.max_bytes {
             decoder = decoder.with_max_bytes(max_bytes);
+        }
+        if let Some(clock) = &self.first_frame_clock {
+            decoder = decoder.with_first_frame_clock(Arc::clone(clock));
         }
         decoder
     }
@@ -553,6 +581,8 @@ pub fn decode_slice_frames(frames: Vec<pb::FetchResponse>) -> Result<SliceRespon
         carried_abandoned_spend: false,
         timing: SliceTiming {
             report: codec::decode_slice_report(summary.slice_report),
+            first_frame_ns: None,
+            worker: None,
         },
     })
 }

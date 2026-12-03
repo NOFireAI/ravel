@@ -209,6 +209,150 @@ pub struct TimingsJson {
     pub peak_reserved_bytes: u64,
     pub timer_reads: u64,
     pub(crate) phases: PhasesJson,
+    /// The metrics slices the request dispatched; absent when it dispatched
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fanout: Option<FanoutJson>,
+}
+
+/// `stats.timings.fanout`: the request's slice entries in completion order,
+/// at most a cap of them, the count beyond the cap and the wire union.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FanoutJson {
+    wire_union_ms: Option<f64>,
+    slices: Vec<SliceEntryJson>,
+    slices_omitted: u64,
+}
+
+impl FanoutJson {
+    /// At most `max_slices` of `fanout`'s entries, each worker name cut to
+    /// at most `max_worker_bytes` bytes when that is `Some`.
+    fn new(
+        fanout: &crate::timings::FanoutSnapshot,
+        max_slices: usize,
+        max_worker_bytes: Option<usize>,
+    ) -> Self {
+        let listed = fanout.slices.len().min(max_slices);
+        let cut = u64::try_from(fanout.slices.len() - listed).unwrap_or(u64::MAX);
+        FanoutJson {
+            wire_union_ms: fanout.wire_union_ns.map(ms),
+            slices: fanout.slices[..listed]
+                .iter()
+                .map(|entry| SliceEntryJson::new(entry, max_worker_bytes))
+                .collect(),
+            slices_omitted: fanout.slices_omitted.saturating_add(cut),
+        }
+    }
+}
+
+/// One slice entry. Every worker figure is `null` when `reported` is false.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SliceEntryJson {
+    index: u64,
+    segments: u64,
+    status: &'static str,
+    wall_ms: f64,
+    first_frame_ms: Option<f64>,
+    worker: Option<String>,
+    reported: bool,
+    worker_wall_ms: Option<f64>,
+    reduce_ms: Option<f64>,
+    worker_peak_reserved_bytes: Option<u64>,
+    record_gets: Option<RecordGetsJson>,
+    phases: Option<WorkerPhasesJson>,
+    worker_timer_reads: Option<u64>,
+}
+
+impl SliceEntryJson {
+    fn new(entry: &crate::timings::SliceEntry, max_worker_bytes: Option<usize>) -> Self {
+        let report = entry.report.as_ref();
+        SliceEntryJson {
+            index: entry.index,
+            segments: entry.segments,
+            status: entry.status_name(),
+            wall_ms: ms(entry.wall_ns()),
+            first_frame_ms: entry.first_frame_after_start_ns().map(ms),
+            worker: entry
+                .worker
+                .as_deref()
+                .map(|worker| match max_worker_bytes {
+                    Some(max) => truncate_to_char_boundary(worker, max).to_string(),
+                    None => worker.to_string(),
+                }),
+            reported: report.is_some(),
+            worker_wall_ms: report.map(|r| ms(r.wall_ns)),
+            reduce_ms: report.and_then(|r| r.reduce_ns).map(ms),
+            worker_peak_reserved_bytes: report.map(|r| r.peak_reserved_bytes),
+            record_gets: report.map(|r| RecordGetsJson {
+                requests: r.record_get_requests,
+                wire_bytes: r.record_get_wire_bytes,
+            }),
+            phases: report.map(|r| WorkerPhasesJson(r.phases)),
+            worker_timer_reads: report.map(|r| r.timer_reads),
+        }
+    }
+}
+
+/// The longest prefix of `text` that is at most `max` bytes and ends on a
+/// character boundary.
+fn truncate_to_char_boundary(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordGetsJson {
+    requests: u64,
+    wire_bytes: u64,
+}
+
+/// A worker's reported phases, one member per phase it reported, keyed by
+/// [`QueryPhase::name`] in [`QueryPhase::ALL`] order.
+#[derive(Debug)]
+struct WorkerPhasesJson([Option<crate::distrib::codec::WorkerPhase>; QueryPhase::ALL.len()]);
+
+impl Serialize for WorkerPhasesJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let reported = self.0.iter().flatten().count();
+        let mut map = serializer.serialize_map(Some(reported))?;
+        for phase in QueryPhase::ALL {
+            if let Some(times) = self.0[phase.index()] {
+                map.serialize_entry(
+                    phase.name(),
+                    &WorkerPhaseJson {
+                        busy_ms: ms(times.busy_ns),
+                        union_ms: ms(times.union_ns),
+                        wait_ms: times.wait_ns.map(ms),
+                        compute_ms: times.compute_ns.map(ms),
+                        get_requests: times.get_requests,
+                        get_wire_bytes: times.get_wire_bytes,
+                    },
+                )?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerPhaseJson {
+    busy_ms: f64,
+    union_ms: f64,
+    wait_ms: Option<f64>,
+    compute_ms: Option<f64>,
+    get_requests: u64,
+    get_wire_bytes: u64,
 }
 
 /// `stats.timings.phases`: one member per [`QueryPhase`], keyed by
@@ -283,8 +427,20 @@ pub struct SnapshotLevelsJson {
 
 impl TimingsJson {
     /// The block for snapshot `t` of the request whose query id is
-    /// `query_id`.
+    /// `query_id`, listing at most [`crate::timings::MAX_FANOUT_SLICES`]
+    /// slice entries.
     pub fn new(t: &crate::TimingsSnapshot, query_id: [u8; 16]) -> Self {
+        Self::with_slice_cap(t, query_id, crate::timings::MAX_FANOUT_SLICES, None)
+    }
+
+    /// [`Self::new`] listing at most `max_slices` slice entries, each worker
+    /// name cut to at most `max_worker_bytes` bytes when that is `Some`.
+    pub(crate) fn with_slice_cap(
+        t: &crate::TimingsSnapshot,
+        query_id: [u8; 16],
+        max_slices: usize,
+        max_worker_bytes: Option<usize>,
+    ) -> Self {
         use crate::QueryStage;
         TimingsJson {
             query_id: crate::diagnostic::query_id_hex(query_id),
@@ -316,6 +472,10 @@ impl TimingsJson {
             peak_reserved_bytes: t.peak_reserved_bytes,
             timer_reads: t.timer_reads,
             phases: PhasesJson(QueryPhase::ALL.map(|phase| t.phase(phase))),
+            fanout: t
+                .fanout
+                .as_ref()
+                .map(|fanout| FanoutJson::new(fanout, max_slices, max_worker_bytes)),
         }
     }
 }

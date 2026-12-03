@@ -870,7 +870,11 @@ mod tests {
 
     impl crate::QueryDiagnosticSink for CollectingSink {
         fn record(&self, record: crate::QueryDiagnosticRecord) {
-            self.records.lock().expect("records").push(record);
+            // A sink must not panic: the guard may record while unwinding.
+            match self.records.lock() {
+                Ok(mut records) => records.push(record),
+                Err(poisoned) => poisoned.into_inner().push(record),
+            }
         }
     }
 
@@ -964,6 +968,10 @@ mod tests {
         /// A distributed context whose every slice answers `TIMEOUT`, with
         /// thresholds that distribute every query.
         stopped_slices: bool,
+        /// A distributed context over one loopback `SeriesFetch` worker on
+        /// the fixture's store, stamping first frames on the query's clock,
+        /// with thresholds that distribute every query.
+        loopback_worker: bool,
         /// A concurrency limit of 0, so admission refuses every query.
         refuse_admission: bool,
     }
@@ -984,6 +992,7 @@ mod tests {
                 max_samples: None,
                 audit_fails: false,
                 stopped_slices: false,
+                loopback_worker: false,
                 refuse_admission: false,
             }
         }
@@ -1110,6 +1119,7 @@ mod tests {
             };
             Arc::new(FaultStore::new(Arc::clone(&inner), plan))
         });
+        let worker_store: Arc<dyn ObjectStoreBackend> = inner.clone();
         let below: Arc<dyn ObjectStoreBackend> = match &faults {
             Some(faults) => faults.clone(),
             None => inner,
@@ -1148,8 +1158,8 @@ mod tests {
         } else {
             Arc::clone(&clock) as Arc<dyn MonotonicClock>
         };
-        let mut engine =
-            QueryEngine::new(catalog, clocked, config).with_monotonic_clock(query_clock);
+        let mut engine = QueryEngine::new(catalog, clocked, config)
+            .with_monotonic_clock(Arc::clone(&query_clock));
         if let Some(permits) = opts.get_permits {
             engine = engine
                 .with_get_limiter(Arc::new(crate::GetLimiter::new(permits).expect("limiter")));
@@ -1172,6 +1182,19 @@ mod tests {
                     min_store_bytes: 0,
                     min_segments: 0,
                     max_parallel_slices: 1,
+                },
+            )));
+        }
+        if opts.loopback_worker {
+            engine = engine.with_distributed(Arc::new(crate::distrib::Distributed::new(
+                Arc::new(
+                    spawn_loopback_worker(worker_store, tenant_hash)
+                        .with_first_frame_clock(Arc::clone(&query_clock)),
+                ),
+                crate::distrib::partition::DistribThresholds {
+                    min_store_bytes: 0,
+                    min_segments: 0,
+                    max_parallel_slices: 2,
                 },
             )));
         }
@@ -1234,6 +1257,101 @@ mod tests {
                 carried_abandoned_spend: false,
                 timing: crate::distrib::client::SliceTiming::default(),
             })
+        }
+    }
+
+    /// Starts a `SeriesFetch` worker on `127.0.0.1:0` that resolves
+    /// `tenant_hash`'s metrics slices from their commit records in `store`,
+    /// and returns a fetcher connected to it.
+    fn spawn_loopback_worker(
+        store: Arc<dyn ObjectStoreBackend>,
+        tenant_hash: TenantHash,
+    ) -> crate::distrib::client::RemoteSliceFetcher {
+        let limiter = Arc::new(crate::GetLimiter::new(8).expect("limiter"));
+        let resolver = Arc::new(crate::distrib::service::ReconstructingSegmentResolver::new(
+            Arc::clone(&store),
+            tenant_hash,
+            Signal::Metrics,
+            Arc::clone(&limiter),
+        ));
+        let service = crate::distrib::service::SeriesFetchService::new(
+            crate::fetcher::SegmentFetcher::new(store).with_get_limiter(limiter),
+            resolver,
+        )
+        .into_server();
+        let incoming =
+            tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().expect("addr"))
+                .expect("bind");
+        let addr = incoming.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await
+                .expect("serve");
+        });
+        let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect_lazy();
+        crate::distrib::client::RemoteSliceFetcher::new(channel)
+    }
+
+    /// Issue #4818 (ADR-4802 decision 1): through the router, a query a
+    /// distributed engine fans out to a loopback worker renders
+    /// `timings.fanout` on `/api/v1/query` and `/api/v1/query_range`, one
+    /// entry per slice, and the success record's `timings.fanout` is the
+    /// response's. A local query's block has no `fanout` key, in the
+    /// response or the record.
+    #[tokio::test]
+    async fn fanout_block_on_both_endpoints_and_in_the_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let uris = [
+            format!("/api/v1/query?query=bench_gauge&time={time}"),
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s"),
+        ];
+        for uri in &uris {
+            let fixture = clocked_fixture_with(
+                FixtureOptions {
+                    loopback_worker: true,
+                    ..FixtureOptions::new(2, 10)
+                },
+                now,
+            )
+            .await;
+            let (status, _, json) = send(&fixture.app, uri, None, true).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+            let timings = &json["data"]["stats"]["timings"];
+            assert_eq!(timings["route"], "fanout", "{uri}: {timings}");
+            let fanout = &timings["fanout"];
+            let slices = fanout["slices"].as_array().expect("slices");
+            assert!(!slices.is_empty(), "{uri}: {fanout}");
+            let segments: u64 = slices
+                .iter()
+                .map(|slice| slice["segments"].as_u64().expect("segments"))
+                .sum();
+            assert_eq!(segments, 2, "{uri}: every segment in one slice");
+            for slice in slices {
+                assert_eq!(slice["status"], "ok", "{uri}: {slice}");
+                assert_eq!(slice["reported"], true, "{uri}: {slice}");
+                assert!(slice["firstFrameMs"].is_f64(), "{uri}: {slice}");
+                assert!(slice["worker"].is_null(), "{uri}: {slice}");
+            }
+            assert_eq!(fanout["slicesOmitted"], 0, "{uri}");
+            assert!(fanout["wireUnionMs"].is_f64(), "{uri}: {fanout}");
+            let record = one_record(&fixture.diagnostics, uri);
+            assert_eq!(record["status"], "ok", "{uri}: {record}");
+            assert_eq!(record["timings"]["fanout"], *fanout, "{uri}");
+
+            let local = clocked_fixture(2, 10, now).await;
+            let (status, _, json) = send(&local.app, uri, None, true).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+            let timings = &json["data"]["stats"]["timings"];
+            assert_eq!(timings["route"], "local", "{uri}");
+            assert!(timings.get("fanout").is_none(), "{uri}: {timings}");
+            let record = one_record(&local.diagnostics, uri);
+            assert!(record["timings"].get("fanout").is_none(), "{uri}: {record}");
         }
     }
 
