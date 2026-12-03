@@ -209,7 +209,8 @@ worker's own per-phase costs and times, its `reduceMs`, its
 `workerPeakReservedBytes` (the worker's reserved-memory high-water mark
 while the slice ran) and its record GETs, which today reach only a process
 counter (`service.rs` near 1089 to 1103). The spans are not extended: they
-keep the per-segment detail, and the block keeps sums.
+keep the per-segment detail, and the block keeps sums. (The block, the record
+and its store landed with differences: see the instrument amendment below.)
 
 **What a deadline or a cancellation leaves behind.** One diagnostic record
 per query, written by the guard that already folds usage on every exit:
@@ -528,7 +529,8 @@ verdict, so the orchestrator applies it with no further owner question.
 Every threshold below is proposed here and pre-registered on #4802 before
 Run B. Shares are of the statement's median wall unless stated. The second
 table names the field that holds each start figure and the task that
-produces it before Run B.
+produces it before Run B. (What the pre-registration must state about the
+fields as landed: see the instrument amendment below.)
 
 | Track | Statement | Starts when | Closed when | Figure it must move | Source |
 |---|---|---|---|---|---|
@@ -1178,7 +1180,8 @@ the slice's budget, as they are today (`distrib/service.rs` near 1073 to
 1085), so an older worker's omission changes no refusal. Answers, budgets
 and fencing do not change, so the repository's proto-record rule asks for
 no bump. ADR-0096 and ADR-0103 both bumped and are no precedent for this
-case.
+case. (Field 7's bytes count toward the slice byte cap: see the
+instrument amendment below.)
 
 **The Flight slice ticket (`RFT1`).** Not a frozen persistent contract: a
 MAC'd blob bounded by its deadline (`flight_ticket.rs` near 300 to 320).
@@ -1407,3 +1410,187 @@ one is free and otherwise refuses the query at once; it never queues
 task Q2 adds to the timing block is the duration of that check.
 
 Refs: #4802, #4804, #4818, #4819
+
+## Amendment (2026-12-03, #4802): the instrument as landed
+
+<!-- amendment-applies: sections="1. The instrument|2. The measurement that completes Stage 0|Format rule answers" pointer="instrument amendment" -->
+
+This section records where the instrument of Decision 1 landed differently
+from the text above, in task Q2's five pull requests (#4833, #4837, #4841,
+#4844, #4848) and the first of task V1 (#4845). Each entry quotes the earlier
+text or names the row it reads, says what landed and names the pull request;
+what landed is read on `main` at ef14ad504, and the ADR-4802 sections of
+`docs/query-engine.md` and `docs/reference/http-api.md` describe it in full.
+An issue named in an entry is open and tracks a gap that is true on `main`.
+The section records nothing that has not landed. It changes no decision, no
+rule threshold and no format. Where an entry touches what a track rule
+reads, it names the rule and what Run B's pre-registration must state.
+
+### The timing block
+
+- **Stages.** "fetch, fold, evaluate, encode, audit": audit runs before
+  encode, so the order is admission, resolve, fetch, fold, evaluate, audit,
+  encode. "In the engine" holds for resolve, fetch, fold and evaluate only:
+  admission and audit are entered in `ravel_query::http::service`, encode
+  and the seal in the HTTP handlers. `wallMs` ends at the seal, after the
+  result is converted and before the response body is serialized, so the
+  serialization is outside it. #4833.
+- **Route.** "(`local`, `fanout`, `pushdown`, or `fallback` with its
+  reason)": a fifth value, `none`, for a request in which no metrics matcher
+  set reached its fetch (a literal such as `1 + 1`, a query over log metrics
+  only, or one that failed before its metrics fetch). `fanout` and
+  `pushdown` are noted when the slices are asked, so a query the deadline
+  cuts during its slice fetch still names its route. #4841.
+- **Per-phase figures.** "`busyMs`", "`unionMs`", "`waitMs`" and
+  "`computeMs`" for every phase: `waitMs` is `null` for resolve and fetch,
+  and `computeMs` is timed for probe and scan only and is `null` for the
+  other four. A figure nothing times is `null`, not 0. The fetch phase's
+  `busyMs` and `unionMs` read 0, since no PromQL path opens a fetch
+  interval. #4837 and #4841.
+- **The id.** "as a response header and as `data.stats.queryId`": the
+  header is `X-Ravel-Query-Id`, and the body field is
+  `data.stats.timings.queryId`, the first key of the timing block. Every
+  response of the two handlers names the id in the header, a 400, 401, 503
+  or 504 included. An id that does not parse is replaced by a minted one and
+  never refused, so a harness checks the returned id against the one it
+  sent. #4841.
+- **The resolve split.** "(with the split `ResolveTimings` already holds)":
+  the four split figures sum only the resolves that returned. A resolve
+  that errors or is cut returns no split, and its time sits unsplit in the
+  rest of `resolveMs`, so a split figure of 0 there means not split (issue
+  #4838). No track rule reads the split. #4833 and #4841.
+- **Cost.** "the record carries its own `timerReads`" and "linear in
+  segments, gate jobs and slices": the count is also linear in page batches,
+  decode groups and GETs (two readings per GET issued in a phase). A slice
+  costs one reading when it starts, two when the coordinator takes its
+  result and one when it is abandoned. The transport's first-frame reading
+  is not counted, and the worker's readings are reported per slice as
+  `workerTimerReads`. Run B's overhead row still measures the cost. #4837
+  and #4848.
+
+### The record and its store
+
+- **Which guard, which requests.** "written by the guard that already folds
+  usage on every exit": that guard is consumed before audit and encode,
+  inside a future the handler outlives, so the record is written by a
+  sibling `QueryDiagnosticGuard` that the PromQL handler owns and arms right
+  after admission. "One diagnostic record per query" therefore holds for
+  `/api/v1/query` and `/api/v1/query_range` after admission only. A request
+  refused before admission (a 401, a parameter 400, the concurrency 503)
+  leaves none, though its response names its id, and so does a client that
+  disconnects before admission. The metadata routes leave none, and neither
+  does PromQL run through `ravel-server`'s `QueryService` or the MCP backend
+  (the MCP case is issue #4842). Run B sends its PromQL statements through
+  the two HTTP routes, so no track rule is affected. #4841.
+- **What the record holds.** "the same block with what was spent so far":
+  the record also carries `tenant` (the tenant hash in hex), `endpoint`,
+  `status` and `errorType`, and is served only to that tenant. Its slice
+  list is fitted to the 16 KiB bound: it lists a prefix of the response's
+  entries, in the same order, while the serialized record stays within
+  16 KiB, and counts the rest in `fanout.slicesOmitted`. It lists at least
+  5 entries when it has that many, and cuts a worker name to 128 bytes. A
+  record can therefore list fewer entries than its response; listed entries
+  plus `slicesOmitted` are the same in both. #4841, #4845 and #4848.
+- **The ring.** "Default 512 records of at most 16 KiB each, 8 MiB in all;
+  0 turns it off": as stated, one slot per 16 KiB of
+  `--query-diagnostics-max-bytes`. Memory is taken as records arrive, plus
+  the maps that index them, and none of it is charged to a memory budget.
+  A full ring evicts the oldest record of the tenant holding the most
+  records. #4845.
+- **The endpoint and the log line.** The route answers HEAD as GET without
+  a body, and is mounted in the `all` and `query` modes, on the primary
+  and the mTLS listener. Beside "the id, the tenant hash, the status and the
+  block", the log line carries the endpoint, `errorType`, the stage in
+  flight and its time, the wall time, a `suppressed` count and the whole
+  record. It is limited to 10 lines a second; a record kept out of the log
+  is still kept in the ring. #4845.
+
+### The worker's report
+
+- **What it holds.** "the worker's own per-phase costs and times, its
+  `reduceMs`, its `workerPeakReservedBytes` ... and its record GETs": also
+  the worker's own wall (`workerWallMs`, from after the request's version
+  check and decode to the report) and its timer reads (`workerTimerReads`),
+  and a `reported` flag, false when the worker sent no report, with every
+  worker figure then `null`. Phases are reported for resolve, plan, probe
+  and scan only, the four a worker runs. The entries render under
+  `timings.fanout.slices[]`, which the track tables write as `slices[]`.
+  #4844 and #4848.
+- **Which slices, and how they are told apart.** "one entry per slice": one
+  entry for each slice the coordinator started, that is, whose future was
+  first polled. A slice still running when the fetch stopped waiting (an
+  early return on a refused or failed slice, the wall deadline, a client
+  disconnect) is listed with status `abandoned`, `reported` false and every
+  worker figure, `firstFrameMs` and `worker` `null`. A slice never polled
+  has no entry. A status is the lower snake case of the fragment status
+  code, `error` for a transport or decode error, or `abandoned`. The
+  response lists at most 64 entries, completed ones in completion order and
+  then abandoned ones by index, and counts the rest in `slicesOmitted`.
+  `index` counts slices within one fetch call, so a query with several
+  distributed matcher sets, or a resolve retried after a snapshot
+  invalidation, repeats indexes; entries are told apart by position. #4848.
+- **The wire union.** "by the interval from a slice's first frame to its
+  folded summary": from the first frame that passed the decoder's frame and
+  byte caps to the end of the coordinator's fold of that slice, merged over
+  every slice with a first-frame stamp, listed or not. An abandoned slice
+  has no stamp and adds nothing. #4848.
+- **`Summary` field 7 and the slice byte cap.** "so an older worker's
+  omission changes no refusal": that holds, and nothing in the report is
+  charged to a series, sample or memory budget. But the report rides in the
+  summary frame, and the coordinator counts each frame's encoded length
+  toward the slice byte cap (`MAX_SLICE_RESPONSE_BYTES`, 230,331,648 bytes).
+  A worker of this build adds at most 370 bytes per slice. An older worker
+  sends no report, and a coordinator built before the field decodes the
+  summary without it, so the message it measures re-encodes without the
+  report. Only a pair of two builds that carry the field counts the report,
+  and it can move a slice-bytes refusal only for a slice that ends within
+  370 bytes of the cap. Answers, durability, retention and fencing do not
+  change, and `PROTOCOL_VERSION` stays 5. #4844.
+
+### What a run rule may read
+
+- **Counts on a query that did not finish.** "`seriesFolded` and
+  `samplesFolded` (the counts the caps are checked against)": these two are
+  written once, after the fold and its cap checks, and `l0Segments`,
+  `l1Parts`, `segmentsPredicted` and `segmentsOpened` only when a fetch
+  attempt succeeds. A query cut by a deadline, a cancellation, an error or a
+  cap refusal before then shows them as 0, which means not written (#4833,
+  #4841; issue #4843 changes this). Until that fix lands, the
+  pre-registration reads these six fields from an answered statement only,
+  never from a record whose status is not `ok`: T5's and T6's steps times
+  `seriesFolded` against `samplesFolded`, and the "30-day unaligned window,
+  segments opened" row.
+- **Peak reserved memory.** "the worker's reserved-memory high-water mark
+  while the slice ran": `workerPeakReservedBytes`, like the block's
+  `peakReservedBytes`, is the highest `reserved()` of the memory budget seen
+  at the slice's own timer readings. In `ravel-server` that budget is one per
+  process, so the figure includes every reservation in the process, other
+  queries' and other slices' of the same query, and it can miss a peak
+  between two readings. T3 subtracts a worker's largest figure from its
+  resident growth, so the pre-registration states that T3's statement runs
+  with no other statement in flight, and that the figure is a lower bound on
+  the reserved peak. #4844.
+- **Per-slice figures on a cut query.** The T2, T3 and T4 rows read
+  `slices[]`. An abandoned entry carries no worker figure and no first-frame
+  time, and a record can list fewer entries than its response. T2, T3 and
+  T4 read completed entries only, and from a record its `slicesOmitted` too;
+  the pre-registration states that a figure read from a record with omitted
+  or abandoned slices covers the listed completed slices only. #4848.
+- **T2's figures.** "Q2 (the worker split), rendered by V1": task Q2's last
+  part renders `slices[].reduceMs` (#4848), and of an entry's fields only
+  `firstFrameMs` and `worker` are the transport's to fill. T2 divides
+  `reduceMs`, read on the worker's clock, by `wallMs`, read on the
+  coordinator's from the slice's start to its result, so the denominator
+  includes dispatch and transfer. The rule is unchanged; the
+  pre-registration keeps that denominator and records `workerWallMs` beside
+  it.
+- **First-frame time and the wire union.** "`slices[].firstFrameMs` over
+  `slices[].wallMs`" (T4) and "`timings.fanout.wireUnionMs`" (T5): both
+  subtract the coordinator's readings from the transport's stamp, so the
+  stamp must be read on the clock the request's timings read, the
+  coordinator engine's monotonic clock; a stamp read on another clock is off
+  by the gap between the two. T4 and T5 read these figures, so the
+  pre-registration states which clock the run's image reads the stamp on.
+  #4848.
+
+Refs: #4802, #4818, #4838, #4842, #4843
