@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc eac2faf78ef58c6897e4694e7672a832ddefb1dd6a03b05d073a3445072e0377 # shrinks to case = RateCase { range_secs: 5, eval_ms: 1700000000000, timestamps: [1699999990942, 1699999991369, 1699999995247, 1699999995248, 1700000000000], counter: [12.0, 15.0, 21.0, 206.5513992521912, 1205.7034534743125], gauge: [0.0, 0.0, 0.0, 0.0, 0.0] }
+cc 703df7f36a146434be099c247b86028b4bb725d7ad234fb552cd7ea2017e6c6f # shrinks to case = RateCase { range_secs: 1, eval_ms: 1700000000000, timestamps: [1699999999000, 1699999999524, 1700000000000], counter: [0.0, 10.0, 20.0], gauge: [0.0, 0.0, 0.0] }
