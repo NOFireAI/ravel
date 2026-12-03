@@ -130,8 +130,10 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const NANOS_PER_MILLI: u64 = 1_000_000;
 
 /// The upper bounds, inclusive, of the `ravel_query_stage_seconds` buckets in
-/// milliseconds, below the `+Inf` bucket. The top bound is the shipped query
-/// deadline.
+/// milliseconds, below the `+Inf` bucket. The top bound, 120 s, is the harness
+/// deadline of ADR-4802's measurement runs. The server's default deadline is
+/// 660 s (`--gc-max-query-duration` unset), so at the default a stage longer
+/// than 120 s counts only in `+Inf`.
 pub const QUERY_STAGE_BUCKET_BOUNDS_MS: [u64; 12] = [
     5, 25, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000,
 ];
@@ -1751,6 +1753,62 @@ mod tests {
         ] {
             assert_eq!(line_count(&body, line), 1, "{line}\n{body}");
         }
+    }
+
+    /// Issue #4819: each stage reads its own figure of the record, one
+    /// distinct value per stage, and none reads a resolve split member. Stage
+    /// `i` of eight observes `i` ms, so its `_sum` reads `0.00i` and only the
+    /// first five fall in the inclusive 5 ms bucket.
+    #[test]
+    fn each_stage_reads_its_own_figure() {
+        let record = serde_json::json!({
+            "timings": {
+                "wallMs": 36.0,
+                "otherMs": 8.0,
+                "stages": {
+                    "admissionMs": 1.0,
+                    "resolveMs": 2.0,
+                    "resolveGenerationsMs": 50.0,
+                    "resolveListWaveMs": 50.0,
+                    "resolveRecordsMs": 50.0,
+                    "resolveOtherMs": 50.0,
+                    "fetchMs": 3.0,
+                    "foldMs": 4.0,
+                    "evaluateMs": 5.0,
+                    "auditMs": 6.0,
+                    "encodeMs": 7.0,
+                },
+            },
+        });
+        let nanos = stage_nanos(&record).expect("eight figures");
+        let metrics = QueryAccountingMetrics::new(HashSet::new());
+        metrics.observe_promql_stages(PromqlOutcome::Error, &nanos);
+        let body = render_stages(&metrics);
+        for (i, stage) in STAGE_NAMES.into_iter().enumerate() {
+            let labels = format!("mode=\"query\",stage=\"{stage}\",outcome=\"error\"");
+            let in_first_bucket = if i < 5 { 1 } else { 0 };
+            for line in [
+                format!("{STAGE_FAMILY}_sum{{{labels}}} 0.00{}", i + 1),
+                format!("{STAGE_FAMILY}_count{{{labels}}} 1"),
+                format!("{STAGE_FAMILY}_bucket{{{labels},le=\"0.005\"}} {in_first_bucket}"),
+                format!("{STAGE_FAMILY}_bucket{{{labels},le=\"0.025\"}} 1"),
+            ] {
+                assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
+            }
+            for outcome in ["ok", "timeout", "canceled"] {
+                let line = format!(
+                    "{STAGE_FAMILY}_count{{mode=\"query\",stage=\"{stage}\",outcome=\"{outcome}\"}} 0"
+                );
+                assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
+            }
+        }
+        assert_eq!(
+            nanos,
+            [
+                1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000,
+                8_000_000,
+            ]
+        );
     }
 
     /// Issue #4819: with the ring off and no line written, the sink skips
