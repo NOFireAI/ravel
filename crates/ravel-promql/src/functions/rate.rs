@@ -925,6 +925,34 @@ mod tests {
     }
 
     #[test]
+    fn rate_converts_a_fractional_range_to_seconds_as_prometheus_does() {
+        // Prometheus v3.13.1 divides by the range's Duration.Seconds(), whole
+        // seconds plus the remaining nanoseconds over 1e9 (#3788). Expected
+        // bits are computed from that conversion, not from Ravel. Sampled
+        // 1.118 s, both boundary gaps 0, so the factor is 1.0. The range in
+        // seconds is 1 + 0.118, 0x3ff1e353f7ced916, where 1118 / 1000 is
+        // 0x3ff1e353f7ced917; rate is 10 * (1.0 / (1 + 0.118)).
+        let samples = [sample(0, 10.0), sample(1_118, 20.0)];
+        let w = window(0, 1_118, 1_118);
+        let got = rate(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4021e39b3fa81252,
+            "rate {got}: {:#018x}",
+            got.to_bits()
+        );
+        // increase has no range division, so the conversion does not reach
+        // it: 10.
+        let got = increase(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4024000000000000,
+            "increase {got}: {:#018x}",
+            got.to_bits()
+        );
+    }
+
+    #[test]
     fn delta_does_not_compensate_for_counter_resets() {
         // Same samples as the increase-reset-compensation case, but delta
         // must NOT add back the drop: it is meant for gauges.
