@@ -888,6 +888,35 @@ mod tests {
     }
 
     #[test]
+    fn rate_scales_the_factor_by_the_range_before_the_delta() {
+        // Prometheus v3.13.1 divides the extrapolation factor by the range and
+        // then multiplies the delta by it (#3788). Expected bits are computed
+        // from that order, not from Ravel. Delta 9, sampled 15 s, threshold
+        // 16.5 s; the start gap of 280 s becomes 7.5 s, the end gap of 5 s is
+        // kept, and the zero point 15 * 1000 / 9 s does not clamp. The factor
+        // (15 + 7.5 + 5) / 15, divided by 300, times 9 is 0.05499999999999999;
+        // 9 * (27.5 / 15), then divided by 300, would be 0.055, one ULP above.
+        let samples = [sample(280_000, 1000.0), sample(295_000, 1009.0)];
+        let w = window(0, 300_000, 300_000);
+        let got = rate(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x3fac28f5c28f5c28,
+            "rate {got}: {:#018x}",
+            got.to_bits()
+        );
+        // increase has no range division, so both orders give 9 * (27.5 / 15)
+        // = 16.5.
+        let got = increase(&samples, w).expect("2+ samples");
+        assert_eq!(
+            got.to_bits(),
+            0x4030800000000000,
+            "increase {got}: {:#018x}",
+            got.to_bits()
+        );
+    }
+
+    #[test]
     fn delta_does_not_compensate_for_counter_resets() {
         // Same samples as the increase-reset-compensation case, but delta
         // must NOT add back the drop: it is meant for gauges.
