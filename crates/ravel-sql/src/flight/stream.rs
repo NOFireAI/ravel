@@ -953,7 +953,7 @@ mod tests {
     }
 
     impl FiguresStub {
-        fn new(
+        fn plan(
             name: &'static str,
             metrics: Option<ExecutionPlanMetricsSet>,
             children: Vec<Arc<dyn ExecutionPlan>>,
@@ -1031,12 +1031,12 @@ mod tests {
         MetricBuilder::new(&timed)
             .elapsed_compute(0)
             .add_duration(Duration::from_nanos(1_500));
-        let root = FiguresStub::new(
+        let root = FiguresStub::plan(
             "CountedExec",
             Some(counted),
             vec![
-                FiguresStub::new("UnreportedExec", None, Vec::new()),
-                FiguresStub::new("TimedExec", Some(timed), Vec::new()),
+                FiguresStub::plan("UnreportedExec", None, Vec::new()),
+                FiguresStub::plan("TimedExec", Some(timed), Vec::new()),
             ],
         );
 
