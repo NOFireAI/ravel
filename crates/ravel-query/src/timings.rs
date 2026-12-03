@@ -323,19 +323,21 @@ pub struct TimingsSnapshot {
     pub open_stage_elapsed_ns: u64,
     pub route: QueryRoute,
     /// Resolved metrics segments at level L0, before key-index pruning.
-    pub l0_segments: u64,
+    /// This and the five counts below are `None` until written: a query that
+    /// ended before reaching a count reports it as not reported, never 0.
+    pub l0_segments: Option<u64>,
     /// Resolved metrics segments at level L1, before key-index pruning.
-    pub l1_parts: u64,
+    pub l1_parts: Option<u64>,
     /// The cost estimate's segment count.
-    pub segments_predicted: u64,
+    pub segments_predicted: Option<u64>,
     /// The metrics lane's pooled `segmentsOpened`.
-    pub segments_opened: u64,
+    pub segments_opened: Option<u64>,
     /// Series the metrics fold produced, plus pushed partials and histogram
     /// series.
-    pub series_folded: u64,
+    pub series_folded: Option<u64>,
     /// Samples the metrics fold produced (the count `max_samples` is checked
     /// against), plus pushed samples and histogram samples.
-    pub samples_folded: u64,
+    pub samples_folded: Option<u64>,
     /// The highest process-wide reserved memory seen at any of this
     /// request's clock readings.
     pub peak_reserved_bytes: u64,
@@ -470,6 +472,24 @@ impl PhaseTimer {
     }
 }
 
+/// The six counts a request writes once it reaches them, each with its bit in
+/// [`QueryTimings`]'s written flags.
+#[derive(Debug, Clone, Copy)]
+enum WrittenCount {
+    L0Segments,
+    L1Parts,
+    SegmentsPredicted,
+    SegmentsOpened,
+    SeriesFolded,
+    SamplesFolded,
+}
+
+impl WrittenCount {
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
 /// One request's stage clock and counts. Create with [`QueryTimings::start`];
 /// share the `Arc` between the handler and the engine.
 pub struct QueryTimings {
@@ -486,6 +506,9 @@ pub struct QueryTimings {
     segments_opened: AtomicU64,
     series_folded: AtomicU64,
     samples_folded: AtomicU64,
+    /// One [`WrittenCount`] bit per count above, set after its value is
+    /// stored. A count whose bit is clear reads as `None`.
+    written: AtomicU8,
     phases: [PhaseTimer; QueryPhase::ALL.len()],
     slices_dispatched: AtomicU64,
     /// Taken after the stage lock when both are held, and once per slice
@@ -525,6 +548,7 @@ impl QueryTimings {
             segments_opened: AtomicU64::new(0),
             series_folded: AtomicU64::new(0),
             samples_folded: AtomicU64::new(0),
+            written: AtomicU8::new(0),
             phases: std::array::from_fn(|_| PhaseTimer::default()),
             slices_dispatched: AtomicU64::new(0),
             fanout: Mutex::new(FanoutState::default()),
@@ -610,23 +634,49 @@ impl QueryTimings {
         QueryRoute::from_rank(self.route.load(Ordering::Relaxed))
     }
 
-    /// The winning resolve's metrics segments by level, before key-index
-    /// pruning.
+    /// The last resolved attempt's metrics segments by level, before
+    /// key-index pruning.
     pub fn record_snapshot_levels(&self, l0_segments: u64, l1_parts: u64) {
-        self.l0_segments.store(l0_segments, Ordering::Relaxed);
-        self.l1_parts.store(l1_parts, Ordering::Relaxed);
+        self.write_count(WrittenCount::L0Segments, l0_segments);
+        self.write_count(WrittenCount::L1Parts, l1_parts);
     }
 
-    /// The winning attempt's estimated and opened segment counts.
-    pub fn record_segments(&self, predicted: u64, opened: u64) {
-        self.segments_predicted.store(predicted, Ordering::Relaxed);
-        self.segments_opened.store(opened, Ordering::Relaxed);
+    /// The last resolved attempt's estimated segment count.
+    pub fn record_segments_predicted(&self, predicted: u64) {
+        self.write_count(WrittenCount::SegmentsPredicted, predicted);
+    }
+
+    /// The segments the last resolved attempt opened.
+    pub fn record_segments_opened(&self, opened: u64) {
+        self.write_count(WrittenCount::SegmentsOpened, opened);
     }
 
     /// The metrics fold's output counts.
     pub fn record_folded(&self, series: u64, samples: u64) {
-        self.series_folded.store(series, Ordering::Relaxed);
-        self.samples_folded.store(samples, Ordering::Relaxed);
+        self.write_count(WrittenCount::SeriesFolded, series);
+        self.write_count(WrittenCount::SamplesFolded, samples);
+    }
+
+    fn write_count(&self, count: WrittenCount, value: u64) {
+        self.count_cell(count).store(value, Ordering::Relaxed);
+        self.written.fetch_or(count.bit(), Ordering::Release);
+    }
+
+    /// `count`'s value, `None` until written. `written` is one load of the
+    /// presence bits shared by every count of one reading.
+    fn read_count(&self, written: u8, count: WrittenCount) -> Option<u64> {
+        (written & count.bit() != 0).then(|| self.count_cell(count).load(Ordering::Relaxed))
+    }
+
+    fn count_cell(&self, count: WrittenCount) -> &AtomicU64 {
+        match count {
+            WrittenCount::L0Segments => &self.l0_segments,
+            WrittenCount::L1Parts => &self.l1_parts,
+            WrittenCount::SegmentsPredicted => &self.segments_predicted,
+            WrittenCount::SegmentsOpened => &self.segments_opened,
+            WrittenCount::SeriesFolded => &self.series_folded,
+            WrittenCount::SamplesFolded => &self.samples_folded,
+        }
     }
 
     /// Adds one resolve's split, measured on the catalog's clock.
@@ -847,6 +897,7 @@ impl QueryTimings {
     }
 
     fn counts_only(&self) -> TimingsSnapshot {
+        let written = self.written.load(Ordering::Acquire);
         TimingsSnapshot {
             wall_ns: 0,
             other_ns: 0,
@@ -854,12 +905,12 @@ impl QueryTimings {
             open_stage: None,
             open_stage_elapsed_ns: 0,
             route: self.route(),
-            l0_segments: self.l0_segments.load(Ordering::Relaxed),
-            l1_parts: self.l1_parts.load(Ordering::Relaxed),
-            segments_predicted: self.segments_predicted.load(Ordering::Relaxed),
-            segments_opened: self.segments_opened.load(Ordering::Relaxed),
-            series_folded: self.series_folded.load(Ordering::Relaxed),
-            samples_folded: self.samples_folded.load(Ordering::Relaxed),
+            l0_segments: self.read_count(written, WrittenCount::L0Segments),
+            l1_parts: self.read_count(written, WrittenCount::L1Parts),
+            segments_predicted: self.read_count(written, WrittenCount::SegmentsPredicted),
+            segments_opened: self.read_count(written, WrittenCount::SegmentsOpened),
+            series_folded: self.read_count(written, WrittenCount::SeriesFolded),
+            samples_folded: self.read_count(written, WrittenCount::SamplesFolded),
             peak_reserved_bytes: self.peak_reserved.load(Ordering::Relaxed),
             timer_reads: self.reads.load(Ordering::Relaxed),
             resolve_parts: ResolveTimings::default(),
@@ -1113,6 +1164,49 @@ mod tests {
         assert_eq!(sealed.timer_reads, 7);
         assert_eq!(sealed.timer_reads, clock.reads());
         assert_eq!(sealed.open_stage, None);
+    }
+
+    /// Issue #4843: a count reads `None` until written, a written zero reads
+    /// `Some(0)`, and `u64::MAX` is a figure like any other.
+    #[test]
+    fn unwritten_counts_are_not_reported() {
+        let (_, t) = timings();
+        let fresh = t.snapshot();
+        assert_eq!(
+            (
+                fresh.l0_segments,
+                fresh.l1_parts,
+                fresh.segments_predicted,
+                fresh.segments_opened,
+                fresh.series_folded,
+                fresh.samples_folded,
+            ),
+            (None, None, None, None, None, None)
+        );
+
+        t.record_snapshot_levels(0, 0);
+        let levels = t.snapshot();
+        assert_eq!(levels.l0_segments, Some(0));
+        assert_eq!(levels.l1_parts, Some(0));
+        assert_eq!(
+            (
+                levels.segments_predicted,
+                levels.segments_opened,
+                levels.series_folded,
+                levels.samples_folded,
+            ),
+            (None, None, None, None)
+        );
+
+        t.record_segments_predicted(u64::MAX);
+        t.record_segments_opened(3);
+        t.record_folded(u64::MAX, 0);
+        let all = t.seal();
+        assert_eq!(all.segments_predicted, Some(u64::MAX));
+        assert_eq!(all.segments_opened, Some(3));
+        assert_eq!(all.series_folded, Some(u64::MAX));
+        assert_eq!(all.samples_folded, Some(0));
+        assert_eq!(all.l0_segments, Some(0));
     }
 
     #[test]

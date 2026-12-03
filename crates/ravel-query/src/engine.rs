@@ -380,6 +380,29 @@ fn snapshot_levels(snapshot: &Snapshot) -> (u64, u64) {
         })
 }
 
+/// Writes one fetch attempt's opened segments to the request's timings when
+/// dropped: after the attempt returns, or when the deadline or a client
+/// disconnect drops the attempt's future. Reads atomics only.
+struct OpenedSegmentsWriter {
+    accounting: PhaseAccounting,
+}
+
+impl OpenedSegmentsWriter {
+    fn new(accounting: &PhaseAccounting) -> Self {
+        OpenedSegmentsWriter {
+            accounting: accounting.clone(),
+        }
+    }
+}
+
+impl Drop for OpenedSegmentsWriter {
+    fn drop(&mut self) {
+        if let Some(timings) = self.accounting.timings() {
+            timings.record_segments_opened(self.accounting.snapshot().pooled().segments_opened);
+        }
+    }
+}
+
 /// Computes the upper-envelope [`CostEstimate`] for a resolved snapshot
 /// (ADR-0044 decision 3), before any page fetch. `catalog_requests` is the
 /// separately-computed catalog term (`Catalog::estimated_catalog_requests`),
@@ -2912,16 +2935,19 @@ impl QueryEngine {
             .dictionary_probe()
             .record_postings_filtered(first_postings_filtered);
         let first_levels = self.timings.as_ref().map(|_| snapshot_levels(&first));
+        self.record_attempt_counts(first_levels, &first_estimate);
+        let first_opened = OpenedSegmentsWriter::new(&first_accounting);
         self.enter_stage(QueryStage::Fetch);
-        match attempt(
+        let first_outcome = attempt(
             first,
             first_generations,
             first_accounting.clone(),
             first_fold_lag,
             first_parts,
         )
-        .await
-        {
+        .await;
+        drop(first_opened);
+        match first_outcome {
             Err(QueryError::Fetch(FetchError::Store {
                 source: StoreError::NotFound,
                 ..
@@ -2972,75 +2998,61 @@ impl QueryEngine {
                     .dictionary_probe()
                     .record_postings_filtered(second_postings_filtered);
                 let second_levels = self.timings.as_ref().map(|_| snapshot_levels(&second));
+                self.record_attempt_counts(second_levels, &second_estimate);
+                let second_opened = OpenedSegmentsWriter::new(&second_accounting);
                 self.enter_stage(QueryStage::Fetch);
-                match attempt(
+                let second_outcome = attempt(
                     second,
                     second_generations,
                     second_accounting.clone(),
                     second_fold_lag,
                     second_parts,
                 )
-                .await
-                {
+                .await;
+                drop(second_opened);
+                match second_outcome {
                     Err(QueryError::Fetch(FetchError::Store {
                         source: StoreError::NotFound,
                         ..
                     })) => Err(QueryError::SnapshotInvalidated),
-                    Ok((t, page_stats)) => {
-                        self.record_attempt_counts(
-                            second_levels,
-                            &second_estimate,
-                            &second_accounting,
-                        );
-                        Ok((
-                            t,
-                            QueryStats::new(
-                                second_segments,
-                                second_pruned,
-                                page_stats,
-                                second_accounting.snapshot(),
-                                second_estimate,
-                                second_io_shape,
-                                second_accounting.dictionary_probe().stats(),
-                            ),
-                        ))
-                    }
+                    Ok((t, page_stats)) => Ok((
+                        t,
+                        QueryStats::new(
+                            second_segments,
+                            second_pruned,
+                            page_stats,
+                            second_accounting.snapshot(),
+                            second_estimate,
+                            second_io_shape,
+                            second_accounting.dictionary_probe().stats(),
+                        ),
+                    )),
                     Err(other) => Err(other),
                 }
             }
-            Ok((t, page_stats)) => {
-                self.record_attempt_counts(first_levels, &first_estimate, &first_accounting);
-                Ok((
-                    t,
-                    QueryStats::new(
-                        first_segments,
-                        first_pruned,
-                        page_stats,
-                        first_accounting.snapshot(),
-                        first_estimate,
-                        first_io_shape,
-                        first_accounting.dictionary_probe().stats(),
-                    ),
-                ))
-            }
+            Ok((t, page_stats)) => Ok((
+                t,
+                QueryStats::new(
+                    first_segments,
+                    first_pruned,
+                    page_stats,
+                    first_accounting.snapshot(),
+                    first_estimate,
+                    first_io_shape,
+                    first_accounting.dictionary_probe().stats(),
+                ),
+            )),
             Err(other) => Err(other),
         }
     }
 
-    /// The winning attempt's snapshot levels, estimated segments and opened
-    /// segments, on this request's timings.
-    fn record_attempt_counts(
-        &self,
-        levels: Option<(u64, u64)>,
-        estimate: &CostEstimate,
-        accounting: &PhaseAccounting,
-    ) {
+    /// A resolved attempt's snapshot levels and estimated segments, on this
+    /// request's timings, before the attempt runs. The segments it opens are
+    /// [`OpenedSegmentsWriter`]'s.
+    fn record_attempt_counts(&self, levels: Option<(u64, u64)>, estimate: &CostEstimate) {
         if let (Some(timings), Some((l0_segments, l1_parts))) = (&self.timings, levels) {
             timings.record_snapshot_levels(l0_segments, l1_parts);
-            timings.record_segments(
-                estimate.segments,
-                accounting.snapshot().pooled().segments_opened,
-            );
+            timings.record_segments_predicted(estimate.segments);
         }
     }
 

@@ -202,10 +202,12 @@ pub struct TimingsJson {
     pub other_ms: f64,
     pub stages: StageTimingsJson,
     pub snapshot: SnapshotLevelsJson,
-    pub segments_predicted: u64,
-    pub segments_opened: u64,
-    pub series_folded: u64,
-    pub samples_folded: u64,
+    /// This count, the three after it and the two in `snapshot` render null
+    /// when the request did not reach them.
+    pub segments_predicted: Option<u64>,
+    pub segments_opened: Option<u64>,
+    pub series_folded: Option<u64>,
+    pub samples_folded: Option<u64>,
     pub peak_reserved_bytes: u64,
     pub timer_reads: u64,
     pub(crate) phases: PhasesJson,
@@ -433,8 +435,8 @@ pub struct StageTimingsJson {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotLevelsJson {
-    pub l0_segments: u64,
-    pub l1_parts: u64,
+    pub l0_segments: Option<u64>,
+    pub l1_parts: Option<u64>,
 }
 
 impl TimingsJson {
