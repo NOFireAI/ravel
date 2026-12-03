@@ -152,7 +152,7 @@ pub struct FetchWindow {
 }
 
 impl FetchWindow {
-    fn overlaps(&self, object: &ListedObject) -> bool {
+    pub fn overlaps(&self, object: &ListedObject) -> bool {
         object.min_event_ts_ns <= self.end_ns && self.start_ns <= object.max_event_ts_ns
     }
 }
@@ -317,7 +317,7 @@ pub fn fetch_window(
 
 /// Whether `selector` names a log metric, the test `fetch_window` applies to
 /// the engine's own selector plans.
-fn is_log(selector: &SelectorMatch) -> bool {
+pub fn is_log(selector: &SelectorMatch) -> bool {
     log_metric_of(&[LabelMatcher::equal(
         METRIC_NAME_LABEL,
         selector.metric.as_str(),

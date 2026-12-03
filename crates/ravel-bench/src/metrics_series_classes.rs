@@ -16,6 +16,21 @@
 //! holds every object's series list and every `class_objects` entry at
 //! once, for comparison; both give the same report.
 //!
+//! Given named statements of a `holders.json` written for the same part
+//! (the bin's `--leaf-read-holders` and `--leaf-read-statements`),
+//! [`run_objects_reads`] adds what reading the index costs each statement
+//! per candidate and pass, computed from the leaves the analysis encodes,
+//! and where each candidate's decoded answers route it ([`LeafReadReport`]).
+//! The passes: today `series_label`, `series_class`, `class_objects`; (a)
+//! `series_label`, `min_max_table`; (b) `series_label`, `series_class`,
+//! `class_postings`; (c) `series_label`, `series_postings`; (d)
+//! `series_label`, `series_rank`, `diff_model_chunks`. Each pass counts
+//! `on_object` bytes, what ranged GETs of the stored leaves return, and
+//! `decompressed` bytes, the decoded frames' declared uncompressed lengths.
+//! Routes are judged on the resolved set: the objects whose listed event
+//! range overlaps the statement's window and that hold a series of its
+//! metric.
+//!
 //! [`predict_classes`] is the batching model: the classes the Remote Write
 //! lane's sender batching implies with one request in flight per sender and
 //! one flush per batch slice, with no ingest. [`drive_synthetic`] drives a
@@ -28,33 +43,39 @@
 //! carry over to a part ingested on S3.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ravel_catalog::{
-    Catalog, CatalogConfig, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
-    KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexPostingEntry,
-    KeyIndexPostingLeafInput, KeyIndexSlice, METRICS_CLASS_OBJECTS_FIELD,
-    METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD, RefoldRequest, SeriesIndexOverCapPart,
-    encode_key_index_leaf, encode_key_index_posting_leaf, encoded_entry_len,
-    restamp_key_index_leaf_version, series_label_pair_key8, split_key_index_entries,
-    split_key_index_postings, verify_key_index_leaf,
+    Catalog, CatalogConfig, KEY_INDEX_LEAF_FORMAT_VERSION_3, KEY_INDEX_SET_PROBE_MAX_RUNS,
+    KeyIndexEntryKind, KeyIndexKeyAnswer, KeyIndexLeafEncodeError, KeyIndexLeafEntry,
+    KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexLeafRequest, KeyIndexPostingEntry,
+    KeyIndexPostingLeafInput, KeyIndexPostingSetAnswer, KeyIndexSetAnswer, KeyIndexSlice,
+    METRICS_CLASS_OBJECTS_FIELD, METRICS_SERIES_CLASS_FIELD, METRICS_SERIES_LABEL_FIELD,
+    RefoldRequest, SERIES_LABEL_METRIC_NAME, SeriesIndexOverCapPart, encode_key_index_leaf,
+    encode_key_index_posting_leaf, encoded_entry_len, plan_key_index_leaf_set,
+    restamp_key_index_leaf_version, select_key_index_slice, series_label_pair_key8,
+    split_key_index_entries, split_key_index_postings, verify_key_index_leaf,
 };
 use ravel_codec::key_idx::{Key8, KeyType, key8_i64, key8_id16};
 use ravel_commit::keys::parse_data_key;
 use ravel_ingest::{Clock, IngestConfig, IngestPoint, IngestRouter, PendingAckBudget, WriteMode};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef;
 use ravel_segment::{ReaderLimits, decode_catalog_v5, open_from_full};
 use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::metrics_gen::Generator;
+use crate::metrics_holders::{FetchWindow, ListedObject, is_log};
 use crate::metrics_ingest::{
     GeneratedStream, LaneError, LogicalPoint, Producer, Receiver, SampleBatches, ingest_point,
     series_shard,
 };
 use crate::metrics_workload::{Profile, WorkloadFile};
+use crate::promql_corpus::selector_matches;
 
 /// The tenant every synthetic run and [`predict_classes`] compute series ids
 /// under; a series' ingest shard depends on it.
@@ -96,6 +117,9 @@ pub enum SeriesClassError {
     Object { key: String, detail: String },
     #[error("leaf encode: {0}")]
     Encode(String),
+    /// A holders file or a named statement leaf reads cannot take.
+    #[error("leaf reads: {0}")]
+    LeafRead(String),
 }
 
 fn encode_error(e: impl std::fmt::Display) -> SeriesClassError {
@@ -1556,11 +1580,34 @@ pub fn analyze_whole_load(
 /// `class_objects` is encoded one leaf at a time
 /// ([`today_fields_windowed`]); and the candidates run one at a time, each
 /// candidate's postings dropped before its leaves are decoded and its
-/// decoded map dropped before the next candidate starts.
+/// decoded map dropped before the next candidate starts. It is
+/// [`analyze_part_reads`] with no statement.
 pub fn analyze_part(
     part: PartSeries,
     limits: &KeyIndexLeafLimits,
 ) -> Result<SeriesClassReport, SeriesClassError> {
+    Ok(analyze_part_reads(part, limits, &[], &[])?.0)
+}
+
+/// [`analyze_part`], plus the leaf reads of `statements` (see
+/// [`LeafReadReport`]) over `listed`, the objects list the part was loaded
+/// from. Each candidate's reads run in that candidate's block, while its
+/// leaves exist, with each field's leaf refs built once and shared by the
+/// statements; only each statement's [`SharedPasses`] and its finished
+/// [`FormReads`] outlive a block. With no statement no ref is built and no
+/// leaf is read.
+pub fn analyze_part_reads(
+    part: PartSeries,
+    limits: &KeyIndexLeafLimits,
+    listed: &[ListedObject],
+    statements: &[LeafReadStatement],
+) -> Result<(SeriesClassReport, LeafReadReport), SeriesClassError> {
+    let mut shared: Vec<SharedPasses> = Vec::with_capacity(statements.len());
+    let mut today_reads_of: Vec<FormReads> = Vec::with_capacity(statements.len());
+    let mut a_reads: Vec<FormReads> = Vec::with_capacity(statements.len());
+    let mut b_reads: Vec<FormReads> = Vec::with_capacity(statements.len());
+    let mut c_reads: Vec<FormReads> = Vec::with_capacity(statements.len());
+    let mut d_reads: Vec<FormReads> = Vec::with_capacity(statements.len());
     let classes = class_lists(&part);
     let series = part.series.len() as u64;
     let part_entry_count = part.objects.len() as u64;
@@ -1611,6 +1658,16 @@ pub fn analyze_part(
 
     let today = {
         let leaves = today_fields_windowed(&part, &classes, limits)?;
+        if !statements.is_empty() {
+            let label = FieldLeaves::new(&leaves.series_label.leaves, limits)?;
+            let class = FieldLeaves::new(&leaves.series_class.leaves, limits)?;
+            let objects = FieldLeaves::new(&leaves.class_objects.leaves, limits)?;
+            for statement in statements {
+                let passes = shared_passes_with(&part, listed, statement, &label, &class, limits)?;
+                today_reads_of.push(today_reads_with(&passes, &objects, limits)?);
+                shared.push(passes);
+            }
+        }
         TodayFields {
             series_label: FieldCost::from(&leaves.series_label),
             series_class: FieldCost::from(&leaves.series_class),
@@ -1627,6 +1684,9 @@ pub fn analyze_part(
     // would derive it from the id.
     let a = {
         let table = encode_min_max(&part);
+        for passes in &shared {
+            a_reads.push(min_max_reads(passes, &part, &table)?);
+        }
         let router = MinMaxRouter::new(&part, decode_min_max(&table)?);
         let mut tally_a = RouteTally::new();
         let mut fraction_sum = 0.0;
@@ -1667,6 +1727,12 @@ pub fn analyze_part(
     // (b) class to ordinals as kind-1 postings.
     let b = {
         let b_field = class_postings_field(&classes.lists, part_entry_count, limits)?;
+        if !shared.is_empty() {
+            let leaves = FieldLeaves::new(&b_field.leaves, limits)?;
+            for passes in &shared {
+                b_reads.push(class_postings_reads_with(passes, &leaves, limits)?);
+            }
+        }
         let b_decoded = decode_postings_at(&b_field.leaves, limits)?;
         let mut tally_b = RouteTally::new();
         for (holders, &class) in part.series.values().zip(&classes.class_of) {
@@ -1694,6 +1760,12 @@ pub fn analyze_part(
     // (c) skey to ordinals as kind-1 postings, no classes.
     let c = {
         let c_field = series_postings_field(&part, limits)?;
+        if !shared.is_empty() {
+            let leaves = FieldLeaves::new(&c_field.leaves, limits)?;
+            for passes in &shared {
+                c_reads.push(series_postings_reads_with(passes, &leaves, limits)?);
+            }
+        }
         let c_decoded = decode_postings_at(&c_field.leaves, limits)?;
         let mut tally_c = RouteTally::new();
         for (skey, holders) in &part.series {
@@ -1739,6 +1811,12 @@ pub fn analyze_part(
             part_entry_count,
             limits,
         )?;
+        if !shared.is_empty() {
+            let leaves = FieldLeaves::new(&rank_class.leaves, limits)?;
+            for passes in &shared {
+                d_reads.push(diff_model_reads_with(passes, &leaves, &model, limits)?);
+            }
+        }
         DiffCandidate {
             cost: candidate(
                 "each class as a diff from its lexicographic predecessor (classes sorted by \
@@ -1761,7 +1839,7 @@ pub fn analyze_part(
         }
     };
 
-    Ok(SeriesClassReport {
+    let report = SeriesClassReport {
         objects: part_entry_count,
         shards,
         series,
@@ -1785,7 +1863,920 @@ pub fn analyze_part(
             c_series_postings: c,
             d_class_diff_model: d,
         },
+    };
+    let statements = shared
+        .into_iter()
+        .zip(today_reads_of)
+        .zip(a_reads)
+        .zip(b_reads)
+        .zip(c_reads)
+        .zip(d_reads)
+        .map(|(((((passes, today), a), b), c), d)| statement_leaf_reads(passes, today, a, b, c, d))
+        .collect();
+    Ok((
+        report,
+        LeafReadReport {
+            note: LEAF_READ_NOTE.to_string(),
+            statements,
+        },
+    ))
+}
+
+/// What leaf reads report on: how they are computed and what each byte
+/// figure counts.
+pub const LEAF_READ_NOTE: &str = "leaf reads: computed from the leaves this tool encodes for the \
+     part, not measured on a store; on_object bytes are the bytes ranged GETs of the stored \
+     leaves would return (each touched leaf's prefix plus its planned bucket runs, a bridged run \
+     counting its gap bytes), decompressed bytes the decoded frames' declared uncompressed \
+     lengths (for (d), the zstd output of the chunks read); no allowance (Q_A, Q_BC, S_max), GET \
+     ceiling, cache or read concurrency is applied; one part, its L0 objects only, and no object \
+     a min_commit_token adds; (a) reads its whole min/max table in one GET; (d) reads the \
+     model's offset table (4 B per chunk) in one GET, then one GET per run of consecutive chunks \
+     holding the statement's class ranks; (b) and (c) are encoded under the field name \
+     series_class; each statement's fetch window is the one holders.json gives, and each \
+     object's event times those of the objects list";
+
+/// One pass of a statement's leaf reads: what reading the index for its
+/// keys costs. A leaf pass reads, per leaf holding a key, the leaf's prefix
+/// (one GET) and its planned bucket runs (one GET each).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PassReads {
+    pub pass: String,
+    /// Leaves holding at least one key; 0 for a pass over a model table.
+    pub leaves: u64,
+    /// The pass's distinct keys.
+    pub keys: u64,
+    pub get_requests: u64,
+    /// The touched leaves' prefixes (or (d)'s offset table), on object.
+    pub prefix_on_object_bytes: u64,
+    /// The runs read past the prefixes, on object, gaps of a bridged run
+    /// included.
+    pub runs_on_object_bytes: u64,
+    /// `prefix_on_object_bytes + runs_on_object_bytes`.
+    pub on_object_bytes: u64,
+    /// The decoded frames' declared uncompressed bytes, or (d)'s
+    /// decompressed chunks.
+    pub decompressed_bytes: u64,
+}
+
+impl PassReads {
+    fn none(pass: &str) -> Self {
+        PassReads {
+            pass: pass.to_string(),
+            ..PassReads::default()
+        }
+    }
+}
+
+/// One candidate's reads for a statement, and where its decoded answers
+/// route the statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FormReads {
+    /// Its passes, in read order.
+    pub passes: Vec<PassReads>,
+    /// The passes' `get_requests`, summed.
+    pub get_requests: u64,
+    /// The passes' `on_object_bytes`, summed.
+    pub on_object_bytes: u64,
+    /// The passes' `decompressed_bytes`, summed.
+    pub decompressed_bytes: u64,
+    /// Distinct part ordinals the answers route to.
+    pub routed_objects_in_part: u64,
+    /// Those in the statement's fetch window.
+    pub routed_objects_in_window: u64,
+    /// Those in the resolved set.
+    pub routed_objects_resolved: u64,
+    /// Whether the routed resolved objects hold every resolved holder.
+    pub superset_of_holders: bool,
+    /// `routed_objects_resolved` less `holders_resolved`, saturating.
+    pub extra_objects_resolved: u64,
+}
+
+/// One statement's leaf reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StatementLeafReads {
+    pub id: String,
+    pub promql: String,
+    pub fetch_window: FetchWindow,
+    /// `series_holders` as holders.json gives it, for comparison.
+    pub holders_json_series_holders: Option<u64>,
+    /// Distinct `(name, value)` pair keys: `__name__` plus the selector's
+    /// positive equalities.
+    pub pair_keys: u64,
+    /// Series keys carrying every pair (`S`), from `series_label`.
+    pub series: u64,
+    /// Their distinct classes (`C`), from `series_class`.
+    pub classes: u64,
+    pub objects_in_window: u64,
+    /// Objects in the window holding a series of the statement's metric.
+    pub resolved_objects: u64,
+    /// Objects holding a series that carries every pair, from the part's
+    /// series, not from a leaf.
+    pub holders_in_part: u64,
+    pub holders_resolved: u64,
+    pub today: FormReads,
+    pub a_object_min_max_skey: FormReads,
+    pub b_class_postings: FormReads,
+    pub c_series_postings: FormReads,
+    pub d_class_diff_model: FormReads,
+}
+
+/// The `leaf_reads` key of an objects-mode run given named statements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LeafReadReport {
+    /// [`LEAF_READ_NOTE`].
+    pub note: String,
+    /// One per statement, in the order named.
+    pub statements: Vec<StatementLeafReads>,
+}
+
+/// A statement to read, from holders.json.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafReadStatement {
+    pub id: String,
+    pub promql: String,
+    pub fetch_window: FetchWindow,
+    pub holders_json_series_holders: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct HoldersJson {
+    statements: Vec<HoldersJsonStatement>,
+}
+
+#[derive(Deserialize)]
+struct HoldersJsonStatement {
+    id: String,
+    promql: String,
+    fetch_window: HoldersJsonWindow,
+    #[serde(default)]
+    series_holders: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct HoldersJsonWindow {
+    start_ns: i64,
+    end_ns: i64,
+}
+
+/// The statements `ids` names, in that order, from the text of a
+/// `holders.json` `metricsbench_holders` wrote for the same part. Each id
+/// must be named once and appear once in the file, and each statement must
+/// have one selector, not a log metric, with a positive equality matcher;
+/// otherwise [`SeriesClassError::LeafRead`] names the id and why.
+pub fn leaf_read_statements(
+    holders_json: &str,
+    ids: &[String],
+) -> Result<Vec<LeafReadStatement>, SeriesClassError> {
+    let file: HoldersJson = serde_json::from_str(holders_json)
+        .map_err(|e| SeriesClassError::LeafRead(format!("holders.json does not parse: {e}")))?;
+    let mut out = Vec::with_capacity(ids.len());
+    for (n, id) in ids.iter().enumerate() {
+        if ids[..n].contains(id) {
+            return Err(SeriesClassError::LeafRead(format!(
+                "statement {id} is named twice"
+            )));
+        }
+        let mut found = file.statements.iter().filter(|s| &s.id == id);
+        let (Some(statement), None) = (found.next(), found.next()) else {
+            let count = file.statements.iter().filter(|s| &s.id == id).count();
+            return Err(SeriesClassError::LeafRead(format!(
+                "statement {id} appears {count} times in holders.json, not once"
+            )));
+        };
+        statement_keys(id, &statement.promql)?;
+        out.push(LeafReadStatement {
+            id: id.clone(),
+            promql: statement.promql.clone(),
+            fetch_window: FetchWindow {
+                start_ns: statement.fetch_window.start_ns,
+                end_ns: statement.fetch_window.end_ns,
+            },
+            holders_json_series_holders: statement.series_holders,
+        });
+    }
+    Ok(out)
+}
+
+/// A statement's `__name__` pair key and its sorted, distinct pair keys:
+/// `("__name__", metric)` plus its one selector's positive equalities.
+fn statement_keys(id: &str, promql: &str) -> Result<(Key8, Vec<Key8>), SeriesClassError> {
+    let refuse = |why: String| SeriesClassError::LeafRead(format!("statement {id}: {why}"));
+    let selectors =
+        selector_matches(promql).map_err(|e| refuse(format!("selectors do not parse: {e}")))?;
+    let [selector] = selectors.as_slice() else {
+        return Err(refuse(format!(
+            "{} selectors; leaf reads take a statement of one",
+            selectors.len()
+        )));
+    };
+    if is_log(selector) {
+        return Err(refuse(format!(
+            "{} is a log metric, which the metrics resolve never reads",
+            selector.metric
+        )));
+    }
+    if selector.positive_equalities.is_empty() {
+        return Err(refuse(format!(
+            "{} has no label=\"value\" matcher",
+            selector.text
+        )));
+    }
+    let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    pairs.insert((SERIES_LABEL_METRIC_NAME, selector.metric.as_str()));
+    pairs.extend(
+        selector
+            .positive_equalities
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+    let mut keys = pairs
+        .iter()
+        .map(|(name, value)| series_label_pair_key8(name, value))
+        .collect::<Result<Vec<Key8>, _>>()?;
+    keys.sort_unstable();
+    keys.dedup();
+    Ok((
+        series_label_pair_key8(SERIES_LABEL_METRIC_NAME, &selector.metric)?,
+        keys,
+    ))
+}
+
+/// A field's leaves with each leaf's ref, built once by
+/// `verify_key_index_leaf(..).leaf_ref()`.
+struct FieldLeaves<'a> {
+    leaves: &'a [Vec<u8>],
+    refs: Vec<SnapshotKeyIndexLeafRef>,
+}
+
+impl<'a> FieldLeaves<'a> {
+    fn new(leaves: &'a [Vec<u8>], limits: &KeyIndexLeafLimits) -> Result<Self, SeriesClassError> {
+        let refs = leaves
+            .iter()
+            .enumerate()
+            .map(|(i, leaf)| {
+                verify_key_index_leaf(leaf, limits)
+                    .map(|summary| summary.leaf_ref())
+                    .map_err(|e| SeriesClassError::Encode(format!("leaf {i}: {e}")))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(FieldLeaves { leaves, refs })
+    }
+}
+
+/// The leaf field a pass reads: (b), (c) and (d)'s rank field are encoded
+/// under `series_class`.
+fn pass_field(pass: &str) -> Result<&'static str, SeriesClassError> {
+    match pass {
+        "series_label" => Ok(METRICS_SERIES_LABEL_FIELD),
+        "series_class" | "class_postings" | "series_postings" | "series_rank" => {
+            Ok(METRICS_SERIES_CLASS_FIELD)
+        }
+        "class_objects" => Ok(METRICS_CLASS_OBJECTS_FIELD),
+        other => Err(SeriesClassError::Encode(format!(
+            "unknown leaf pass {other}"
+        ))),
+    }
+}
+
+/// The leaf pass `pass` over `leaves` for `keys` (sorted, distinct): each
+/// key goes to its leaf by `select_key_index_slice`; for each leaf holding
+/// a key, its prefix is planned with `plan_key_index_leaf_set` at
+/// [`KEY_INDEX_SET_PROBE_MAX_RUNS`] runs, counted as one GET plus one per
+/// run, and its runs decoded in order from the in-memory leaf. `each`
+/// receives each key the leaves answer, with its posting (kind 1) or the
+/// entry ordinals holding it (kind 0). A leaf that does not answer
+/// (rejected, or declined) or that lists uncovered entries is
+/// [`SeriesClassError::Encode`] naming the pass and the leaf. No allowance
+/// is applied. Empty `keys` read nothing.
+pub fn leaf_pass(
+    pass: &str,
+    leaves: &[Vec<u8>],
+    key_type: KeyType,
+    part_entry_count: u64,
+    keys: &[Key8],
+    limits: &KeyIndexLeafLimits,
+    each: impl FnMut(&Key8, &[u64]),
+) -> Result<PassReads, SeriesClassError> {
+    if keys.is_empty() {
+        return Ok(PassReads::none(pass));
+    }
+    let field = FieldLeaves::new(leaves, limits)?;
+    leaf_pass_with(pass, &field, key_type, part_entry_count, keys, limits, each)
+}
+
+fn leaf_pass_with(
+    pass: &str,
+    field: &FieldLeaves<'_>,
+    key_type: KeyType,
+    part_entry_count: u64,
+    keys: &[Key8],
+    limits: &KeyIndexLeafLimits,
+    mut each: impl FnMut(&Key8, &[u64]),
+) -> Result<PassReads, SeriesClassError> {
+    let mut reads = PassReads {
+        keys: keys.len() as u64,
+        ..PassReads::none(pass)
+    };
+    if keys.is_empty() {
+        return Ok(reads);
+    }
+    let field_name = pass_field(pass)?;
+    let fail = |leaf: Option<usize>, detail: String| {
+        SeriesClassError::Encode(match leaf {
+            Some(leaf) => format!("{pass} pass, leaf {leaf}: {detail}"),
+            None => format!("{pass} pass: {detail}"),
+        })
+    };
+    let mut by_leaf: BTreeMap<usize, Vec<Key8>> = BTreeMap::new();
+    for key8 in keys {
+        let selected = select_key_index_slice(&field.refs, field_name, key8)
+            .map_err(|e| fail(None, e.to_string()))?
+            .ok_or_else(|| fail(None, format!("no {field_name} leaf")))?;
+        let leaf = field
+            .refs
+            .iter()
+            .position(|r| std::ptr::eq(r, selected))
+            .ok_or_else(|| fail(None, "the selected slice is not a leaf ref".to_string()))?;
+        by_leaf.entry(leaf).or_default().push(*key8);
+    }
+    let request = KeyIndexLeafRequest {
+        tenant_hash: HEADER_TENANT,
+        signal: Signal::Metrics,
+        part_blake3: &HEADER_PART,
+        part_entry_count,
+        field: field_name,
+        key_type,
+    };
+    let mut reserve = |_: u64| Some(());
+    for (index, leaf_keys) in by_leaf {
+        let (leaf, leaf_ref) = (&field.leaves[index], &field.refs[index]);
+        let prefix_len = u64::from(leaf_ref.prefix_len);
+        let prefix = leaf.get(..prefix_len as usize).ok_or_else(|| {
+            fail(
+                Some(index),
+                format!("prefix_len {prefix_len} past its {} bytes", leaf.len()),
+            )
+        })?;
+        let plan = plan_key_index_leaf_set(
+            prefix,
+            leaf_ref,
+            &request,
+            &leaf_keys,
+            KEY_INDEX_SET_PROBE_MAX_RUNS,
+        )
+        .map_err(|e| fail(Some(index), e.to_string()))?;
+        reads.leaves += 1;
+        reads.get_requests += 1 + plan.runs().len() as u64;
+        reads.prefix_on_object_bytes += prefix_len;
+        let mut runs: Vec<&[u8]> = Vec::with_capacity(plan.runs().len());
+        for run in plan.runs() {
+            reads.runs_on_object_bytes += run.end - run.start;
+            runs.push(
+                leaf.get(run.start as usize..run.end as usize)
+                    .ok_or_else(|| fail(Some(index), format!("run {run:?} past the leaf")))?,
+            );
+        }
+        let refused = |answer: String| fail(Some(index), answer);
+        match plan.entry_kind() {
+            KeyIndexEntryKind::Posting => {
+                let mut decoder = plan.posting_decoder::<()>();
+                for bytes in &runs {
+                    decoder
+                        .decode_next_run(bytes, limits, &mut reserve)
+                        .map_err(|e| refused(format!("{e:?}")))?;
+                }
+                reads.decompressed_bytes += decoder.decompressed_bytes();
+                match decoder.finish() {
+                    KeyIndexPostingSetAnswer::Answered {
+                        per_key,
+                        uncovered_entry_ordinals,
+                    } => {
+                        if !uncovered_entry_ordinals.is_empty() {
+                            return Err(refused(format!(
+                                "{} uncovered entries",
+                                uncovered_entry_ordinals.len()
+                            )));
+                        }
+                        for (key8, posting) in leaf_keys.iter().zip(per_key) {
+                            if let Some(values) = posting {
+                                each(key8, &values);
+                            }
+                        }
+                    }
+                    KeyIndexPostingSetAnswer::Declined(decline) => {
+                        return Err(refused(format!("declined: {decline:?}")));
+                    }
+                    KeyIndexPostingSetAnswer::Rejected(rejection) => {
+                        return Err(refused(format!("rejected: {rejection}")));
+                    }
+                }
+            }
+            KeyIndexEntryKind::Entry => {
+                let mut decoder = plan.decoder::<()>();
+                for bytes in &runs {
+                    decoder
+                        .decode_next_run(bytes, limits, &mut reserve)
+                        .map_err(|e| refused(format!("{e:?}")))?;
+                }
+                reads.decompressed_bytes += decoder.decompressed_bytes();
+                match decoder.finish() {
+                    KeyIndexSetAnswer::Answered {
+                        per_key,
+                        uncovered_entry_ordinals,
+                    } => {
+                        if !uncovered_entry_ordinals.is_empty() {
+                            return Err(refused(format!(
+                                "{} uncovered entries",
+                                uncovered_entry_ordinals.len()
+                            )));
+                        }
+                        for (key8, answer) in leaf_keys.iter().zip(per_key) {
+                            if let KeyIndexKeyAnswer::Matches(matches) = answer {
+                                let ordinals: Vec<u64> =
+                                    matches.iter().map(|m| m.entry_ordinal).collect();
+                                each(key8, &ordinals);
+                            }
+                        }
+                    }
+                    KeyIndexSetAnswer::Declined(decline) => {
+                        return Err(refused(format!("declined: {decline:?}")));
+                    }
+                    KeyIndexSetAnswer::Rejected(rejection) => {
+                        return Err(refused(format!("rejected: {rejection}")));
+                    }
+                }
+            }
+        }
+    }
+    reads.on_object_bytes = reads.prefix_on_object_bytes + reads.runs_on_object_bytes;
+    Ok(reads)
+}
+
+/// What every candidate of one statement shares: the statement's keys and
+/// sets, and the reads of `series_label` (giving `S`) and `series_class`
+/// (giving `C`), which today's form and (b) read and (a), (c) and (d)
+/// read the first of.
+#[derive(Clone, Debug)]
+pub struct SharedPasses {
+    pub statement: LeafReadStatement,
+    pub part_entry_count: u64,
+    /// The statement's pair keys, sorted and distinct.
+    pub pair_keys: Vec<Key8>,
+    /// Per part ordinal: its listed object's event range overlaps the
+    /// statement's window.
+    pub in_window: Vec<bool>,
+    /// Per part ordinal: in the window and holding a series of the
+    /// statement's metric.
+    pub resolved: Vec<bool>,
+    /// Part ordinals holding a series that carries every pair, ascending,
+    /// from the part's series.
+    pub holders: Vec<u64>,
+    /// `S`: the skeys every pair key's `series_label` posting holds,
+    /// ascending.
+    pub series: Vec<u64>,
+    /// `C`: the distinct classes `series_class` gives `S`, ascending.
+    pub classes: Vec<u64>,
+    pub series_label: PassReads,
+    pub series_class: PassReads,
+}
+
+impl SharedPasses {
+    fn is_resolved(&self, ordinal: u64) -> bool {
+        self.resolved
+            .get(ordinal as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn series_keys(&self) -> Vec<Key8> {
+        self.series.iter().map(|skey| skey.to_be_bytes()).collect()
+    }
+
+    fn class_keys(&self) -> Vec<Key8> {
+        let mut keys: Vec<Key8> = self.classes.iter().map(|&c| key8_i64(c as i64)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
+
+/// `statement`'s [`SharedPasses`] over `part`, `listed` (the objects list,
+/// for event times) and today's `series_label` and `series_class` leaves.
+pub fn shared_passes(
+    part: &PartSeries,
+    listed: &[ListedObject],
+    statement: &LeafReadStatement,
+    today: &TodayLeaves,
+    limits: &KeyIndexLeafLimits,
+) -> Result<SharedPasses, SeriesClassError> {
+    let label = FieldLeaves::new(&today.series_label.leaves, limits)?;
+    let class = FieldLeaves::new(&today.series_class.leaves, limits)?;
+    shared_passes_with(part, listed, statement, &label, &class, limits)
+}
+
+fn shared_passes_with(
+    part: &PartSeries,
+    listed: &[ListedObject],
+    statement: &LeafReadStatement,
+    label: &FieldLeaves<'_>,
+    class: &FieldLeaves<'_>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<SharedPasses, SeriesClassError> {
+    let part_entry_count = part.objects.len() as u64;
+    let (name_key, pair_keys) = statement_keys(&statement.id, &statement.promql)?;
+    let listed_by_key: HashMap<&str, &ListedObject> =
+        listed.iter().map(|o| (o.key.as_str(), o)).collect();
+    let in_window: Vec<bool> = part
+        .objects
+        .iter()
+        .map(|object| {
+            listed_by_key
+                .get(object.key.as_str())
+                .is_some_and(|listed| statement.fetch_window.overlaps(listed))
+        })
+        .collect();
+    let resolved: Vec<bool> = part
+        .objects
+        .iter()
+        .zip(&in_window)
+        .map(|(object, &in_window)| {
+            in_window
+                && object.skeys.iter().any(|skey| {
+                    part.series
+                        .get(skey)
+                        .is_some_and(|h| h.pairs.binary_search(&name_key).is_ok())
+                })
+        })
+        .collect();
+    let holders: BTreeSet<u64> = part
+        .series
+        .values()
+        .filter(|h| pair_keys.iter().all(|k| h.pairs.binary_search(k).is_ok()))
+        .flat_map(|h| h.ordinals.iter().copied())
+        .collect();
+
+    let mut postings: HashMap<Key8, Vec<u64>> = HashMap::new();
+    let series_label = leaf_pass_with(
+        "series_label",
+        label,
+        KeyType::Bytes,
+        part_entry_count,
+        &pair_keys,
+        limits,
+        |key8, values| {
+            postings.insert(*key8, values.to_vec());
+        },
+    )?;
+    let mut series: Option<BTreeSet<u64>> = None;
+    for key8 in &pair_keys {
+        let posting: BTreeSet<u64> = postings
+            .get(key8)
+            .map(|values| values.iter().copied().collect())
+            .unwrap_or_default();
+        series = Some(match series {
+            None => posting,
+            Some(so_far) => so_far.intersection(&posting).copied().collect(),
+        });
+    }
+    let series: Vec<u64> = series.unwrap_or_default().into_iter().collect();
+    let series_keys: Vec<Key8> = series.iter().map(|skey| skey.to_be_bytes()).collect();
+    let mut classes: BTreeSet<u64> = BTreeSet::new();
+    let series_class = leaf_pass_with(
+        "series_class",
+        class,
+        KeyType::Id16,
+        part_entry_count,
+        &series_keys,
+        limits,
+        |_, values| classes.extend(values.iter().copied()),
+    )?;
+    Ok(SharedPasses {
+        statement: statement.clone(),
+        part_entry_count,
+        pair_keys,
+        in_window,
+        resolved,
+        holders: holders.into_iter().collect(),
+        series,
+        classes: classes.into_iter().collect(),
+        series_label,
+        series_class,
     })
+}
+
+/// A form's reads from its passes and the ordinals its answers route to.
+fn form_reads(shared: &SharedPasses, passes: Vec<PassReads>, routed: &BTreeSet<u64>) -> FormReads {
+    let in_window = routed
+        .iter()
+        .filter(|&&o| shared.in_window.get(o as usize).copied().unwrap_or(false))
+        .count() as u64;
+    let routed_resolved = routed.iter().filter(|&&o| shared.is_resolved(o)).count() as u64;
+    let holders_resolved: Vec<u64> = shared
+        .holders
+        .iter()
+        .copied()
+        .filter(|&o| shared.is_resolved(o))
+        .collect();
+    let superset = holders_resolved.iter().all(|o| routed.contains(o));
+    let holders_resolved = holders_resolved.len() as u64;
+    FormReads {
+        get_requests: passes.iter().map(|p| p.get_requests).sum(),
+        on_object_bytes: passes.iter().map(|p| p.on_object_bytes).sum(),
+        decompressed_bytes: passes.iter().map(|p| p.decompressed_bytes).sum(),
+        passes,
+        routed_objects_in_part: routed.len() as u64,
+        routed_objects_in_window: in_window,
+        routed_objects_resolved: routed_resolved,
+        superset_of_holders: superset,
+        extra_objects_resolved: routed_resolved.saturating_sub(holders_resolved),
+    }
+}
+
+/// Today's form: `series_label`, `series_class`, then `class_objects` (the
+/// given leaves) for `C`, routing to the entries its answers name.
+pub fn today_reads(
+    shared: &SharedPasses,
+    class_objects: &EncodedField,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    today_reads_with(
+        shared,
+        &FieldLeaves::new(&class_objects.leaves, limits)?,
+        limits,
+    )
+}
+
+fn today_reads_with(
+    shared: &SharedPasses,
+    class_objects: &FieldLeaves<'_>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    let mut routed = BTreeSet::new();
+    let pass = leaf_pass_with(
+        "class_objects",
+        class_objects,
+        KeyType::I64,
+        shared.part_entry_count,
+        &shared.class_keys(),
+        limits,
+        |_, ordinals| routed.extend(ordinals.iter().copied()),
+    )?;
+    Ok(form_reads(
+        shared,
+        vec![
+            shared.series_label.clone(),
+            shared.series_class.clone(),
+            pass,
+        ],
+        &routed,
+    ))
+}
+
+/// Candidate (a): `series_label`, then the whole min/max `table` (given)
+/// in one GET when `S` is not empty; each skey of `S` routes, as the (a)
+/// tally routes it, to the objects of its holders' shards whose range
+/// covers it.
+pub fn min_max_reads(
+    shared: &SharedPasses,
+    part: &PartSeries,
+    table: &[u8],
+) -> Result<FormReads, SeriesClassError> {
+    let mut routed = BTreeSet::new();
+    let mut pass = PassReads::none("min_max_table");
+    if !shared.series.is_empty() {
+        let ranges = decode_min_max(table)?;
+        if ranges.len() != part.objects.len() {
+            return Err(SeriesClassError::Encode(format!(
+                "min_max_table: {} records for {} objects",
+                ranges.len(),
+                part.objects.len()
+            )));
+        }
+        let router = MinMaxRouter::new(part, ranges);
+        for skey in &shared.series {
+            let shards: BTreeSet<u32> = part
+                .series
+                .get(skey)
+                .map(|h| {
+                    h.ordinals
+                        .iter()
+                        .filter_map(|&o| part.objects.get(o as usize))
+                        .map(|object| object.shard)
+                        .collect()
+                })
+                .unwrap_or_default();
+            routed.extend(router.route(*skey, &shards));
+        }
+        pass = PassReads {
+            keys: shared.series.len() as u64,
+            get_requests: 1,
+            runs_on_object_bytes: table.len() as u64,
+            on_object_bytes: table.len() as u64,
+            ..pass
+        };
+    }
+    Ok(form_reads(
+        shared,
+        vec![shared.series_label.clone(), pass],
+        &routed,
+    ))
+}
+
+/// Candidate (b): `series_label`, `series_class`, then `class_postings`
+/// (the given leaves) for `C`, routing to its postings.
+pub fn class_postings_reads(
+    shared: &SharedPasses,
+    b: &EncodedField,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    class_postings_reads_with(shared, &FieldLeaves::new(&b.leaves, limits)?, limits)
+}
+
+fn class_postings_reads_with(
+    shared: &SharedPasses,
+    b: &FieldLeaves<'_>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    let mut routed = BTreeSet::new();
+    let pass = leaf_pass_with(
+        "class_postings",
+        b,
+        KeyType::I64,
+        shared.part_entry_count,
+        &shared.class_keys(),
+        limits,
+        |_, ordinals| routed.extend(ordinals.iter().copied()),
+    )?;
+    Ok(form_reads(
+        shared,
+        vec![
+            shared.series_label.clone(),
+            shared.series_class.clone(),
+            pass,
+        ],
+        &routed,
+    ))
+}
+
+/// Candidate (c): `series_label`, then `series_postings` (the given
+/// leaves) for `S`, routing to its postings.
+pub fn series_postings_reads(
+    shared: &SharedPasses,
+    c: &EncodedField,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    series_postings_reads_with(shared, &FieldLeaves::new(&c.leaves, limits)?, limits)
+}
+
+fn series_postings_reads_with(
+    shared: &SharedPasses,
+    c: &FieldLeaves<'_>,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    let mut routed = BTreeSet::new();
+    let pass = leaf_pass_with(
+        "series_postings",
+        c,
+        KeyType::Id16,
+        shared.part_entry_count,
+        &shared.series_keys(),
+        limits,
+        |_, ordinals| routed.extend(ordinals.iter().copied()),
+    )?;
+    Ok(form_reads(
+        shared,
+        vec![shared.series_label.clone(), pass],
+        &routed,
+    ))
+}
+
+/// The maximal runs of consecutive chunk indexes (`rank /`
+/// [`DIFF_MODEL_KEYFRAME_EVERY`]) of `ranks`, ascending; `ranks` may be in
+/// any order and repeat.
+pub fn diff_chunk_runs(ranks: &[u64]) -> Vec<Range<u64>> {
+    let chunks: BTreeSet<u64> = ranks
+        .iter()
+        .map(|&rank| rank / DIFF_MODEL_KEYFRAME_EVERY as u64)
+        .collect();
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for chunk in chunks {
+        match runs.last_mut() {
+            Some(run) if run.end == chunk => run.end = chunk + 1,
+            _ => runs.push(chunk..chunk + 1),
+        }
+    }
+    runs
+}
+
+/// Candidate (d): `series_label`, `series_rank` (the given rank field) for
+/// `S` giving the class ranks `R`, then, when `R` is not empty, `model`'s
+/// offset table in one GET and one GET per run of [`diff_chunk_runs`];
+/// each chunk read is decoded alone, and rank `r` routes to entry `r mod
+/// 64` of chunk `r / 64`.
+pub fn diff_model_reads(
+    shared: &SharedPasses,
+    rank_field: &EncodedField,
+    model: &DiffModel,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    diff_model_reads_with(
+        shared,
+        &FieldLeaves::new(&rank_field.leaves, limits)?,
+        model,
+        limits,
+    )
+}
+
+fn diff_model_reads_with(
+    shared: &SharedPasses,
+    rank_field: &FieldLeaves<'_>,
+    model: &DiffModel,
+    limits: &KeyIndexLeafLimits,
+) -> Result<FormReads, SeriesClassError> {
+    let mut ranks: BTreeSet<u64> = BTreeSet::new();
+    let series_rank = leaf_pass_with(
+        "series_rank",
+        rank_field,
+        KeyType::Id16,
+        shared.part_entry_count,
+        &shared.series_keys(),
+        limits,
+        |_, values| ranks.extend(values.iter().copied()),
+    )?;
+    let ranks: Vec<u64> = ranks.into_iter().collect();
+    let every = DIFF_MODEL_KEYFRAME_EVERY as u64;
+    let mut routed = BTreeSet::new();
+    let mut chunks = PassReads::none("diff_model_chunks");
+    if !ranks.is_empty() {
+        let runs = diff_chunk_runs(&ranks);
+        chunks.keys = ranks.len() as u64;
+        chunks.get_requests = 1 + runs.len() as u64;
+        chunks.prefix_on_object_bytes = 4 * model.chunks.len() as u64;
+        for chunk_index in runs.iter().flat_map(|run| run.clone()) {
+            let chunk = model.chunks.get(chunk_index as usize).ok_or_else(|| {
+                SeriesClassError::Encode(format!(
+                    "diff_model_chunks: chunk {chunk_index} past the model's {} chunks",
+                    model.chunks.len()
+                ))
+            })?;
+            chunks.runs_on_object_bytes += chunk.len() as u64;
+            chunks.decompressed_bytes += zstd::decode_all(chunk.as_slice())
+                .map_err(encode_error)?
+                .len() as u64;
+            let lists = decode_diff_model(&DiffModel {
+                chunks: vec![chunk.clone()],
+                decompressed_bytes: 0,
+                rank_of_class: Vec::new(),
+            })?;
+            let first = ranks.partition_point(|&r| r < chunk_index * every);
+            let end = ranks.partition_point(|&r| r < (chunk_index + 1) * every);
+            for &rank in &ranks[first..end] {
+                if let Some(list) = lists.get((rank % every) as usize) {
+                    routed.extend(list.iter().copied());
+                }
+            }
+        }
+        chunks.on_object_bytes = chunks.prefix_on_object_bytes + chunks.runs_on_object_bytes;
+    }
+    Ok(form_reads(
+        shared,
+        vec![shared.series_label.clone(), series_rank, chunks],
+        &routed,
+    ))
+}
+
+fn statement_leaf_reads(
+    shared: SharedPasses,
+    today: FormReads,
+    a: FormReads,
+    b: FormReads,
+    c: FormReads,
+    d: FormReads,
+) -> StatementLeafReads {
+    let count = |mask: &[bool]| mask.iter().filter(|&&m| m).count() as u64;
+    StatementLeafReads {
+        pair_keys: shared.pair_keys.len() as u64,
+        series: shared.series.len() as u64,
+        classes: shared.classes.len() as u64,
+        objects_in_window: count(&shared.in_window),
+        resolved_objects: count(&shared.resolved),
+        holders_in_part: shared.holders.len() as u64,
+        holders_resolved: shared
+            .holders
+            .iter()
+            .filter(|&&o| shared.is_resolved(o))
+            .count() as u64,
+        id: shared.statement.id,
+        promql: shared.statement.promql,
+        fetch_window: shared.statement.fetch_window,
+        holders_json_series_holders: shared.statement.holders_json_series_holders,
+        today,
+        a_object_min_max_skey: a,
+        b_class_postings: b,
+        c_series_postings: c,
+        d_class_diff_model: d,
+    }
 }
 
 /// A point's skey and ingest shard under [`SYNTHETIC_TENANT`].
@@ -2316,6 +3307,10 @@ pub struct SeriesClassRun {
     pub order_basis: String,
     pub timing_note: String,
     pub report: SeriesClassReport,
+    /// Objects mode with named statements only ([`run_objects_reads`]);
+    /// absent from the document otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaf_reads: Option<LeafReadReport>,
 }
 
 /// Runs `config` end to end: the prediction, the synthetic ingest and fold,
@@ -2351,6 +3346,7 @@ pub async fn run_synthetic(config: &SyntheticConfig) -> Result<SeriesClassRun, S
         order_basis: SYNTHETIC_ORDER_NOTE.to_string(),
         timing_note: TIMING_NOTE.to_string(),
         report,
+        leaf_reads: None,
     })
 }
 
@@ -2593,6 +3589,31 @@ pub fn run_objects_at(
         order_basis: OBJECTS_ORDER_NOTE.to_string(),
         timing_note: TIMING_NOTE.to_string(),
         report,
+        leaf_reads: None,
+    })
+}
+
+/// [`run_objects_at`] on the [`ObjectsPath::Streaming`] path
+/// ([`load_part_series`], then [`analyze_part_reads`]) with the leaf reads
+/// of `statements`, which `leaf_reads` carries; the rest of the run is the
+/// one [`run_objects_at`] gives.
+pub fn run_objects_reads(
+    listed: &[ListedObject],
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    limits: &KeyIndexLeafLimits,
+    statements: &[LeafReadStatement],
+) -> Result<SeriesClassRun, SeriesClassError> {
+    let (part, input) = load_part_series(listed, read)?;
+    let (report, leaf_reads) = analyze_part_reads(part, limits, listed, statements)?;
+    Ok(SeriesClassRun {
+        tool: "metricsbench_series_classes".to_string(),
+        mode: "objects".to_string(),
+        synthetic: None,
+        objects_input: Some(input),
+        order_basis: OBJECTS_ORDER_NOTE.to_string(),
+        timing_note: TIMING_NOTE.to_string(),
+        report,
+        leaf_reads: Some(leaf_reads),
     })
 }
 

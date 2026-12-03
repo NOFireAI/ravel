@@ -13,11 +13,23 @@
 //! comparison. Both modes write one JSON report to `--out`; the analysis
 //! and its fields are [`ravel_bench::metrics_series_classes`].
 //!
-//! Exit codes: 0 the report was written; 65 the list names no L0 object;
-//! 66 an input is unreadable, a list line does not parse or names a level
-//! other than L0 or L1, or an object is missing or does not decode; 70 the
-//! synthetic ingest or fold failed, or the synthetic analysis does not match
-//! the fold's own figures; 74 the report could not be written, which is
+//! In objects mode, `--leaf-read-holders PATH` (a `holders.json`
+//! `metricsbench_holders` wrote for the same part) with
+//! `--leaf-read-statements ID[,ID]` adds the report's `leaf_reads` key: for
+//! each named statement, what reading the index costs per candidate and
+//! pass, and where each candidate routes it. Each flag requires the other,
+//! and either one beside `--old-path` is refused by the argument parser
+//! (exit 2).
+//!
+//! Exit codes: 0 the report was written; 2 the arguments do not parse; 65
+//! the list names no L0 object; 66 an input is unreadable, a list line does
+//! not parse or names a level other than L0 or L1, an object is missing or
+//! does not decode, or, before any report is written, the holders file is
+//! unreadable or does not parse, a named id is absent from it, repeated in
+//! it or named twice, or a named statement is not one selector of a metric
+//! (not a log metric) with a `label="value"` matcher; 70 the synthetic
+//! ingest or fold failed, or the synthetic analysis does not match the
+//! fold's own figures; 74 the report could not be written, which is
 //! checked before the fold match.
 
 use std::fs;
@@ -28,7 +40,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ravel_bench::metrics_holders::ListedObject;
 use ravel_bench::metrics_series_classes::{
-    ObjectsPath, SeriesClassRun, SyntheticConfig, run_objects, run_objects_at, run_synthetic,
+    ObjectsPath, SeriesClassRun, SyntheticConfig, run_objects, run_objects_at, run_objects_reads,
+    run_synthetic,
 };
 use ravel_catalog::KeyIndexLeafLimits;
 
@@ -83,6 +96,22 @@ enum Mode {
         /// report.
         #[arg(long)]
         old_path: bool,
+        /// The holders.json metricsbench_holders wrote for the same part,
+        /// whose statements give each named statement's promql and fetch
+        /// window; requires --leaf-read-statements.
+        #[arg(long, requires = "leaf_read_statements", conflicts_with = "old_path")]
+        leaf_read_holders: Option<PathBuf>,
+        /// Statement ids of the holders file to report leaf reads for, in
+        /// this order: what reading the index costs per candidate and pass,
+        /// and where each candidate routes the statement (report key
+        /// leaf_reads); requires --leaf-read-holders.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            requires = "leaf_read_holders",
+            conflicts_with = "old_path"
+        )]
+        leaf_read_statements: Option<Vec<String>>,
     },
 }
 
@@ -162,7 +191,22 @@ fn main() -> ExitCode {
             objects_dir,
             out,
             old_path,
+            leaf_read_holders,
+            leaf_read_statements,
         } => {
+            let statements = match (&leaf_read_holders, &leaf_read_statements) {
+                (Some(holders), Some(ids)) => {
+                    let text = match fs::read_to_string(holders) {
+                        Ok(text) => text,
+                        Err(e) => return fail(66, format!("{}: {e}", holders.display())),
+                    };
+                    match ravel_bench::metrics_series_classes::leaf_read_statements(&text, ids) {
+                        Ok(statements) => Some(statements),
+                        Err(e) => return fail(66, format!("{}: {e}", holders.display())),
+                    }
+                }
+                _ => None,
+            };
             let text = match fs::read_to_string(&objects_list) {
                 Ok(text) => text,
                 Err(e) => return fail(66, format!("{}: {e}", objects_list.display())),
@@ -196,6 +240,8 @@ fn main() -> ExitCode {
                     &KeyIndexLeafLimits::default(),
                     ObjectsPath::WholeLoad,
                 )
+            } else if let Some(statements) = &statements {
+                run_objects_reads(&listed, read, &KeyIndexLeafLimits::default(), statements)
             } else {
                 run_objects(&listed, read)
             };
