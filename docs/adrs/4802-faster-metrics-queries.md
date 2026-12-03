@@ -1661,3 +1661,57 @@ more, both of T1's candidate benchmarks are named as next steps: the read
 gate's permits, which the pair below measures, and the cache of matching
 series ordinals. No existing threshold moves, and neither is built before
 its benchmark. The cache benchmark is not designed here.
+
+### The read-gate pair on leg H
+
+Decision 1 names one labelled pass, `diagnostic-deadline` at 600 s, and
+owner question 2 allows that one. Run B adds a second labelled list, on
+leg H, that varies only the read gate's permits.
+
+- **Shape.** The harness's pair shape. Server a runs as in every other
+  list: 2 CPUs and the default read-gate permits, which is 1. Server b is
+  the same image at the same limits with `--cpu-gate-read-permits 2`.
+  Statements go to the two in turn, one in flight.
+- **Statements.** The ten one-day windows of Run A's A/A pair, five
+  passes. Then the three unaligned 30-day windows, one pass on each
+  server.
+- **Place.** Its own statement file, after every list of
+  `deploy/metricsbench/statements/run-b-leg-h.json`, and droppable. The
+  order Decision 2 fixes is unchanged, and the lists that carry rows run
+  first. About 20 min (derived from Run A's 11.1 s median window and the
+  41 to 56 s predicted for a 30-day window), against the 250 of 360 min
+  Decision 2 plans for leg H.
+- **Label.** `diagnostic-gate`. Its figures go to the diagnostics sidecar
+  and to a diagnostic section of the readout. They judge no track and are
+  never reported as benchmark figures: server b is outside the frozen flag
+  table.
+- **Band, derived.** The ratio of server b's wall to server a's on the
+  same window is inside 0.45 to 0.80, with 0.50 to 0.65 expected if the
+  decode is bound by CPU and two cores are free. Outside the band is a
+  miss in either direction. Below 0.45 is faster than a second core can
+  explain and points at a state difference between the two servers. Above
+  0.80 means the decode does not scale with a second permit, and that is
+  then the next thing to explain. A miss is a diagnostic finding, not a
+  track verdict.
+- **A refusal or a kill on server b is an outcome, not a void list.** Two
+  decodes at once hold more memory, and Run A's container already peaked
+  at 6,704,443,949 B of its 8 GiB limit with one permit (comment
+  7392623597). The pre-registration says so, as Decision 2's 30-day wall
+  row does ("a refusal or kill recorded as the outcome"). The kit counts a
+  restart or an out-of-memory kill of server b apart from server a's, so
+  that it cannot fail a state row of the lists a track reads.
+- **Not added: a pass that changes the CPU count.** The compose file pins
+  `cpus: "2.0"`. Another CPU count changes the default permits with it, so
+  two variables would move. Scaling over resources belongs to the scaling
+  run of Decision 6 and owner question 6.
+- **What it needs.** At f74a0f38f, the read-only mode lets a query process,
+  server a and server b alike, take only two extra flags,
+  `--otlp-trace-endpoint` and `--gc-max-query-duration`
+  (`rk_allow_extra_flags` in `deploy/metricsbench/run.sh`), so that no flag
+  can make a query process write or point it at another bucket. A permit
+  count can do neither. Task 4802-B1d adds `--cpu-gate-read-permits` to
+  that list for the pair's server b, with its test case, and carries the
+  statement files. If 4802-B1d has not merged when Run B's pin is taken,
+  Run B does not wait: the pair and the token read below are left out, the
+  pre-registration says so, and the pair becomes a follow-up that needs its
+  own machine.
