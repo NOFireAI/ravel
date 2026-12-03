@@ -631,7 +631,13 @@
 # at that deadline, the statements of a list group that timed out in any of
 # its passes. Each list's results go
 # to <out>/LABEL.results.jsonl and readback_kept.lists.LABEL.results.records.ID
-# in stamps.json; each query service's log to <out>/logs/SERVICE.log.
+# in stamps.json; each query service's log to <out>/logs/SERVICE.log. Each
+# promql-instant and promql-range statement is sent a query id derived from
+# METRICSBENCH_QUERY_ID_SEED (or a random seed), its answer's timing block is
+# kept whole in <out>/LABEL.diagnostics.jsonl and projected into its record,
+# and a timed-out one on an instrumented target has its server record
+# fetched by GET /api/v1/query_diagnostics/ID, up to 10 tries 1 s apart; step
+# diagnostics checks them after the last list.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -643,9 +649,10 @@
 #   64  usage error, including --ravel-image-id with a digest-pinned
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
 #       image at all on a run that starts Ravel (neither form)
-#   65  a refused input (see refusals above), or an s3s-fs binary whose
-#       sha256 is not the pinned one (step fetch-s3s-fs); nothing was
-#       started
+#   65  a refused input (see refusals above, and with --readback-kept a
+#       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits),
+#       or an s3s-fs binary whose sha256 is not the pinned one (step
+#       fetch-s3s-fs); nothing was started
 #   67  --readback-kept: sys/tenancy or sys/gc is absent from the kept
 #       bucket, which a query server would create at start-up; nothing
 #       was started
@@ -655,7 +662,10 @@
 #       In a resumed run a failed inherited-state check also names
 #       ravel_only.resume.verify.CHECK. With --readback-kept, a bucket
 #       that differs after the run is readonly-after, replacing an earlier
-#       failure, and both are stamped in readback_kept.readonly.failures
+#       failure, and both are stamped in readback_kept.readonly.failures;
+#       and step diagnostics, after the last list, for a timed-out
+#       statement with no record, an instrumented answer with no timing
+#       block, or a query id that differs
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
@@ -686,6 +696,8 @@
 # erasure rewrite. METRICSBENCH_COLLECTOR_DIGEST replaces COLLECTOR_IMAGE_DIGEST
 # below and is checked the same way. RAVEL_IMAGE_B (default the --ravel-image)
 # and RAVEL_SERVER_B_EXTRA_FLAGS are the pair shape's server b.
+# METRICSBENCH_QUERY_ID_SEED (32 lowercase hex digits; default 16 random
+# bytes) is the seed --readback-kept derives its query ids from.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
