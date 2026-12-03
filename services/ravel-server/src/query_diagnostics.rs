@@ -1790,6 +1790,20 @@ mod tests {
             HashMap::from([(ACME.to_string(), acme.clone())]),
         ));
         let metrics = Arc::new(QueryAccountingMetrics::new(HashSet::new()));
+        let zeros = render_stages(&metrics);
+        let zero_samples = zeros
+            .lines()
+            .filter(|line| line.starts_with(STAGE_FAMILY))
+            .count();
+        assert_eq!(zero_samples, 8 * 4 * 15, "zeros included:\n{zeros}");
+        for stage in STAGE_NAMES {
+            for outcome in OUTCOME_NAMES {
+                let line = format!(
+                    "{STAGE_FAMILY}_count{{mode=\"query\",stage=\"{stage}\",outcome=\"{outcome}\"}} 0"
+                );
+                assert_eq!(line_count(&zeros, &line), 1, "{line}\n{zeros}");
+            }
+        }
         let diagnostics = Arc::new(
             QueryDiagnostics::new(QueryDiagnosticsConfig::default())
                 .with_stage_metrics(metrics.clone()),
