@@ -606,6 +606,8 @@ mod tests {
             one_more > MAX_DIAGNOSTIC_RECORD_BYTES,
             "{one_more} bytes with one more entry: the cap is not the largest that fits"
         );
+        // The figures docs/query-engine.md states.
+        assert_eq!((bytes, one_more), (16_312, 18_664));
 
         // N + 1 slices and nothing omitted before: N listed, one counted.
         let mut fanout = record.timings.fanout.clone().expect("fanout");

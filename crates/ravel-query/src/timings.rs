@@ -1290,6 +1290,57 @@ mod tests {
         assert_eq!(resolve.compute_ns, None);
     }
 
+    fn slice(index: u64, first_frame_ns: Option<u64>, folded_ns: u64) -> SliceEntry {
+        SliceEntry {
+            index,
+            segments: 1,
+            status: None,
+            start_ns: 0,
+            received_ns: folded_ns,
+            folded_ns,
+            first_frame_ns,
+            worker: None,
+            report: None,
+        }
+    }
+
+    /// Issue #4818: the block lists the first [`MAX_FANOUT_SLICES`] entries
+    /// in the order recorded and counts the rest, the wire union merges
+    /// every stamped slice's interval, listed or not, and a request that
+    /// dispatched no slice has no fan-out at all.
+    #[test]
+    fn fanout_lists_64_entries_and_unions_every_stamped_slice() {
+        let (_clock, t) = timings();
+        assert_eq!(t.snapshot().fanout, None, "nothing dispatched");
+        let _ = t.fanout_start();
+        assert_eq!(
+            t.snapshot().fanout,
+            Some(FanoutSnapshot::default()),
+            "dispatched, nothing taken"
+        );
+        let count = MAX_FANOUT_SLICES as u64 + 2;
+        for index in 0..count {
+            // Unstamped, except slice 0 over [100, 200), slice 1 over
+            // [150, 300) and the last over [1_000, 1_100).
+            let (first, folded) = match index {
+                0 => (Some(100), 200),
+                1 => (Some(150), 300),
+                _ if index == count - 1 => (Some(1_000), 1_100),
+                _ => (None, 400),
+            };
+            t.record_slice(slice(index, first, folded));
+        }
+        let fanout = t.seal().fanout.expect("dispatched");
+        assert_eq!(fanout.slices.len(), MAX_FANOUT_SLICES);
+        assert_eq!(
+            fanout.slices.iter().map(|s| s.index).collect::<Vec<_>>(),
+            (0..MAX_FANOUT_SLICES as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(fanout.slices_omitted, 2);
+        assert_eq!(fanout.wire_union_ns, Some(200 + 100));
+        assert_eq!(slice(0, None, 1).status_name(), "error");
+    }
+
     #[test]
     fn peak_reserved_is_sampled_at_each_reading() {
         let clock = Arc::new(TestClock::default());
