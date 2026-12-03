@@ -697,7 +697,7 @@ impl SliceFailure {
 
 /// The phases a metrics slice reports: the worker opens no key-index or
 /// fetch interval.
-const WORKER_REPORTED_PHASES: [QueryPhase; 4] = [
+pub(crate) const WORKER_REPORTED_PHASES: [QueryPhase; 4] = [
     QueryPhase::Resolve,
     QueryPhase::Plan,
     QueryPhase::Probe,
@@ -760,6 +760,9 @@ pub struct SeriesFetchService<R: SegmentResolver + 'static> {
     /// The clock a metrics slice's report is timed on, wired via
     /// [`with_monotonic_clock`](Self::with_monotonic_clock).
     clock: Arc<dyn MonotonicClock>,
+    /// Called on each side of the pushdown reduce's two clock readings.
+    #[cfg(test)]
+    reduce_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
@@ -775,7 +778,18 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             local_attempt: false,
             slice_accounting: None,
             clock: Arc::new(InstantClock::new()),
+            #[cfg(test)]
+            reduce_hook: None,
         }
+    }
+
+    /// Runs `hook` directly before and directly after the pushdown reduce's
+    /// two clock readings.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn with_reduce_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.reduce_hook = Some(hook);
+        self
     }
 
     /// Times each metrics slice's report (`Summary` field 7) on `clock`
@@ -1378,9 +1392,17 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             // The merge runs after the whole fetch loop, so a merge failure or a
             // cap refusal is a slice that already paid for every one of its
             // segments (issue #1723), and its summary carries that spend.
+            #[cfg(test)]
+            if let Some(hook) = &self.reduce_hook {
+                hook();
+            }
             let reduce_started = timings.phase_reading();
             let reduced = reduce_partial_aggregates(scalar, &want, window, caps);
             let reduce_ns = Some(timings.phase_reading().saturating_sub(reduce_started));
+            #[cfg(test)]
+            if let Some(hook) = &self.reduce_hook {
+                hook();
+            }
             let (partials, samples_merged) = reduced.map_err(|e| {
                 SliceFailure::from(map_merge_error(e))
                     .with_spend(&accounting, &stats)
