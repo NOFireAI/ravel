@@ -24,11 +24,16 @@
 //! not deduplicate: the coordinator's `RsegDedupExec` is the one dedup, sitting
 //! as an idempotent belt above the merge.
 //!
-//! Aggregation does not move (ADR-0071 rejected alternative 3, and the
-//! `session.rs` single-partition determinism ban): `RsegDedupExec` emits a
-//! single partition, so any aggregate the session plans above it runs
-//! single-partitioned exactly as on the local path. Distribution changes the
-//! scan's partitions, never the aggregation's.
+//! Aggregation never moves to a worker (ADR-0071 rejected alternative 3), and
+//! `RsegDedupExec` emits one partition, but the session may repartition above
+//! it exactly as on the local path. Without a spill directory an exact-typed
+//! aggregate gets a round-robin fan-out and hash exchanges (ADR-0094;
+//! `session.rs` `session_config_with` sets `repartition_aggregations`): the
+//! Flight figures test's plan without spill (`tests/flight_statement_figures.rs`)
+//! shows `RepartitionExec` and `CoalescePartitionsExec` above the dedup. With
+//! one, as the server's default `--sql-spill auto` gives, the Flight plan holds
+//! no exchange (`tests/distinct_pairs_plan.rs`). Distribution changes the
+//! scan's partitions, never where the aggregation runs.
 //!
 //! # Reachability
 //!
