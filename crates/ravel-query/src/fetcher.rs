@@ -1686,6 +1686,11 @@ impl SegmentFetcher {
         self
     }
 
+    /// The memory budget this fetcher reserves its fetch buffers against.
+    pub(crate) fn memory_budget(&self) -> &std::sync::Arc<ravel_memory::MemoryBudget> {
+        &self.memory_budget
+    }
+
     /// This fetcher's current memory budget, for a test to `Arc::ptr_eq`
     /// against another fetcher's or an engine's, proving they share one budget
     /// rather than each holding an equal-but-distinct one.

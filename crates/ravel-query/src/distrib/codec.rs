@@ -33,6 +33,7 @@ use ravel_types::logstream::{AttrValue, LogStreamId};
 use crate::config::{DEFAULT_MAX_SAMPLES, EngineConfig};
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{FetchedHistogramSeries, FetchedSeriesSoa, SamplePriority};
+use crate::phase_accounting::QueryPhase;
 use crate::span_fetcher::SpanRow;
 
 /// The queryfrag protocol version this build speaks. A `FetchRequest` carrying
@@ -1628,6 +1629,123 @@ pub fn decode_accounting(snap: pb::QueryAccountingSnapshot) -> QueryAccountingSn
 /// status it does not model), never a silent success.
 pub fn decode_status_code(raw: i32) -> Result<pb::status::Code, CodecError> {
     pb::status::Code::try_from(raw).map_err(|_| CodecError::UnknownStatusCode(raw))
+}
+
+// ---- SliceReport <-> WorkerSliceReport -------------------------------------
+
+/// One phase of a [`WorkerSliceReport`], in integer nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkerPhase {
+    /// The summed duration of the phase's intervals.
+    pub busy_ns: u64,
+    /// The wall time covered by at least one of its intervals.
+    pub union_ns: u64,
+    /// GET limiter and read gate waits; `None` where the worker does not
+    /// measure them.
+    pub wait_ns: Option<u64>,
+    /// Synchronous decode sections; `None` where the worker does not measure
+    /// them.
+    pub compute_ns: Option<u64>,
+    /// GETs issued at the worker fetcher's GET funnel inside the phase.
+    pub get_requests: u64,
+    /// Wire bytes those GETs transferred.
+    pub get_wire_bytes: u64,
+}
+
+/// What a worker measured while it ran one metrics slice (`Summary` field 7,
+/// ADR-4802). Reported only: nothing in it is charged to a budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkerSliceReport {
+    /// From the start of the worker's metrics slice run to the reading this
+    /// report was built at.
+    pub wall_ns: u64,
+    /// Each phase the worker reported, indexed by [`QueryPhase::index`];
+    /// `None` for a phase it did not report.
+    pub phases: [Option<WorkerPhase>; QueryPhase::ALL.len()],
+    /// The pushdown reduce; `None` on a slice that ran none.
+    pub reduce_ns: Option<u64>,
+    /// The highest reserved bytes of the worker's fetch memory budget seen at
+    /// any of the slice's clock readings. The budget is process-wide.
+    pub peak_reserved_bytes: u64,
+    /// The pinned resolve's record GETs, which no budget is charged with.
+    pub record_get_requests: u64,
+    /// Wire bytes those record GETs transferred.
+    pub record_get_wire_bytes: u64,
+    /// Clock readings the worker made for this report.
+    pub timer_reads: u64,
+}
+
+impl WorkerSliceReport {
+    /// `phase`'s figures, if the worker reported it.
+    pub fn phase(&self, phase: QueryPhase) -> Option<WorkerPhase> {
+        self.phases[phase.index()]
+    }
+}
+
+/// Encodes a worker's slice report, one `PhaseReport` per reported phase in
+/// [`QueryPhase::ALL`] order.
+pub fn encode_slice_report(report: &WorkerSliceReport) -> pb::SliceReport {
+    let phases = QueryPhase::ALL
+        .iter()
+        .filter_map(|phase| {
+            report.phase(*phase).map(|times| pb::PhaseReport {
+                phase: phase.name().to_string(),
+                busy_ns: times.busy_ns,
+                union_ns: times.union_ns,
+                wait_ns: times.wait_ns,
+                compute_ns: times.compute_ns,
+                get_requests: times.get_requests,
+                get_wire_bytes: times.get_wire_bytes,
+            })
+        })
+        .collect();
+    pb::SliceReport {
+        wall_ns: report.wall_ns,
+        phases,
+        reduce_ns: report.reduce_ns,
+        peak_reserved_bytes: report.peak_reserved_bytes,
+        record_get_requests: report.record_get_requests,
+        record_get_wire_bytes: report.record_get_wire_bytes,
+        timer_reads: report.timer_reads,
+    }
+}
+
+/// Decodes `Summary` field 7. An absent field is `None`, a summary from a
+/// worker that reported nothing, never a zero report. A phase entry whose name
+/// is not a [`QueryPhase::name`] is skipped, and of two entries with one name
+/// the first is kept. Infallible: the report changes no answer, so nothing in
+/// it can fail a slice.
+pub fn decode_slice_report(report: Option<pb::SliceReport>) -> Option<WorkerSliceReport> {
+    let report = report?;
+    let mut phases = [None; QueryPhase::ALL.len()];
+    for entry in report.phases {
+        let Some(phase) = QueryPhase::ALL
+            .into_iter()
+            .find(|phase| phase.name() == entry.phase)
+        else {
+            continue;
+        };
+        let slot = &mut phases[phase.index()];
+        if slot.is_none() {
+            *slot = Some(WorkerPhase {
+                busy_ns: entry.busy_ns,
+                union_ns: entry.union_ns,
+                wait_ns: entry.wait_ns,
+                compute_ns: entry.compute_ns,
+                get_requests: entry.get_requests,
+                get_wire_bytes: entry.get_wire_bytes,
+            });
+        }
+    }
+    Some(WorkerSliceReport {
+        wall_ns: report.wall_ns,
+        phases,
+        reduce_ns: report.reduce_ns,
+        peak_reserved_bytes: report.peak_reserved_bytes,
+        record_get_requests: report.record_get_requests,
+        record_get_wire_bytes: report.record_get_wire_bytes,
+        timer_reads: report.timer_reads,
+    })
 }
 
 #[cfg(test)]
