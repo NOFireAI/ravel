@@ -2347,6 +2347,20 @@ mod tests {
         assert_tiles(timings, case);
         assert_eq!(timings["route"], "local", "{case}: {record}");
         assert_eq!(timings["queryId"], SENT_ID, "{case}: {record}");
+        // The resolve returned the fixture's two L0 segments before the fetch
+        // began. The first segment's open completed (one whole-object GET,
+        // then the identity check); the second's open GET is the held one.
+        // The fold never ran.
+        assert_eq!(timings["snapshot"]["l0Segments"], 2, "{case}: {record}");
+        assert_eq!(timings["snapshot"]["l1Parts"], 0, "{case}: {record}");
+        assert_eq!(timings["segmentsPredicted"], 2, "{case}: {record}");
+        assert_eq!(timings["segmentsOpened"], 1, "{case}: {record}");
+        assert_eq!(timings["seriesFolded"], JsonValue::Null, "{case}: {record}");
+        assert_eq!(
+            timings["samplesFolded"],
+            JsonValue::Null,
+            "{case}: {record}"
+        );
 
         let catalog_gets = fixture.store.catalog_gets.load(Ordering::SeqCst);
         let lists = fixture.store.lists.load(Ordering::SeqCst);
@@ -2413,7 +2427,6 @@ mod tests {
         assert_eq!(json["errorType"], "timeout", "{json}");
         assert_eq!(id.as_deref(), Some(SENT_ID));
         let record = one_record(&fixture.diagnostics, "deadline");
-        println!("deadline leg record: {record}");
         assert_cut_at_the_held_get(
             &record,
             &fixture,
@@ -2446,8 +2459,85 @@ mod tests {
         assert!(fixture.diagnostics.take().is_empty(), "no record in flight");
         drop(call);
         let record = one_record(&fixture.diagnostics, "cancel");
-        println!("cancel leg record: {record}");
         assert_cut_at_the_held_get(&record, &fixture, "canceled", JsonValue::Null, "cancel");
+    }
+
+    /// The six counts a query reports only once it reaches them.
+    const REACHED_COUNTS: [&str; 6] = [
+        "/snapshot/l0Segments",
+        "/snapshot/l1Parts",
+        "/segmentsPredicted",
+        "/segmentsOpened",
+        "/seriesFolded",
+        "/samplesFolded",
+    ];
+
+    /// Issue #4843: a query the deadline cuts while its resolve's first
+    /// catalog request, a GET, is held reports all six counts as null,
+    /// not 0. Its error body carries no timings block.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_cut_in_its_resolve_reports_no_counts() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                store_clocked_query: true,
+                faults: Some(FixtureFaults::Holds),
+                ..FixtureOptions::new(2, 10)
+            },
+            now,
+        )
+        .await;
+        let gets_before = fixture.store.catalog_gets.load(Ordering::SeqCst);
+        let lists_before = fixture.store.lists.load(Ordering::SeqCst);
+        let gate =
+            fixture
+                .faults
+                .as_ref()
+                .expect("fault store")
+                .hold(Op::Get, None, Occurrence::Nth(1));
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}&timeout=2s");
+        let call = fixture
+            .app
+            .clone()
+            .oneshot(query_request(&uri, Some(SENT_ID), true));
+        let (response, ()) = tokio::join!(call, async {
+            gate.wait_until_held(1).await;
+            assert_eq!(gate.held_count(), 1);
+            // The held GET is a catalog object's and the resolve's first
+            // catalog request: no listing ran before it.
+            assert_eq!(
+                fixture.store.catalog_gets.load(Ordering::SeqCst),
+                gets_before + 1
+            );
+            assert_eq!(fixture.store.lists.load(Ordering::SeqCst), lists_before);
+        });
+        let response = match response {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        let (status, id, json) = read_response(response).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
+        assert_eq!(json["errorType"], "timeout", "{json}");
+        assert_eq!(
+            json.get("data"),
+            None,
+            "no timings in the error body: {json}"
+        );
+        assert_eq!(id.as_deref(), Some(SENT_ID));
+        let record = one_record(&fixture.diagnostics, "resolve");
+        assert_eq!(record["status"], "timeout", "{record}");
+        assert_eq!(record["inFlightStage"], "resolve", "{record}");
+        assert_eq!(fixture.store.data_gets.load(Ordering::SeqCst), 0);
+        let timings = &record["timings"];
+        assert_tiles(timings, "resolve");
+        for count in REACHED_COUNTS {
+            assert_eq!(
+                timings.pointer(count),
+                Some(&JsonValue::Null),
+                "{count}: {record}"
+            );
+        }
     }
 
     /// Asserts `record`'s `timings.fanout` lists exactly one entry, slice 0
@@ -2465,6 +2555,19 @@ mod tests {
         assert!(slice["wallMs"].is_f64(), "{case}: {record}");
         assert_eq!(fanout["slicesOmitted"], 0, "{case}: {record}");
         assert!(fanout["wireUnionMs"].is_null(), "{case}: {record}");
+        // The coordinator resolved the fixture's one L0 segment and opened
+        // none itself; the fold never ran.
+        let timings = &record["timings"];
+        assert_eq!(timings["snapshot"]["l0Segments"], 1, "{case}: {record}");
+        assert_eq!(timings["snapshot"]["l1Parts"], 0, "{case}: {record}");
+        assert_eq!(timings["segmentsPredicted"], 1, "{case}: {record}");
+        assert_eq!(timings["segmentsOpened"], 0, "{case}: {record}");
+        assert_eq!(timings["seriesFolded"], JsonValue::Null, "{case}: {record}");
+        assert_eq!(
+            timings["samplesFolded"],
+            JsonValue::Null,
+            "{case}: {record}"
+        );
     }
 
     /// Issue #4818: a distributed query whose one slice never answers lists
@@ -2835,6 +2938,15 @@ mod tests {
         assert_eq!(record["errorType"], "unavailable", "{record}");
         assert_eq!(record["inFlightStage"], "fold", "{record}");
         assert_tiles(&record["timings"], "fold then audit");
+        // The fetch finished: both segments resolved, predicted and opened.
+        // The sample cap refused the fold, so its counts were never written.
+        let timings = &record["timings"];
+        assert_eq!(timings["snapshot"]["l0Segments"], 2, "{record}");
+        assert_eq!(timings["snapshot"]["l1Parts"], 0, "{record}");
+        assert_eq!(timings["segmentsPredicted"], 2, "{record}");
+        assert_eq!(timings["segmentsOpened"], 2, "{record}");
+        assert_eq!(timings["seriesFolded"], JsonValue::Null, "{record}");
+        assert_eq!(timings["samplesFolded"], JsonValue::Null, "{record}");
     }
 
     /// Issue #4818 (ADR-4802, "The id"): a query the concurrency limit
@@ -2883,16 +2995,34 @@ mod tests {
             );
             let record = one_record(&fixture.diagnostics, query);
             assert_eq!(record["timings"]["route"], route, "{query}: {record}");
+            if route == "none" {
+                // A scalar query resolves nothing, so it reaches no count.
+                for count in REACHED_COUNTS {
+                    for (block, from) in [
+                        (&json["data"]["stats"]["timings"], "response"),
+                        (&record["timings"], "record"),
+                    ] {
+                        assert_eq!(
+                            block.pointer(count),
+                            Some(&JsonValue::Null),
+                            "{query} {from} {count}: {block}"
+                        );
+                    }
+                }
+            }
         }
 
         // A snapshot that holds no segment still reaches the fetch, which
-        // notes its route before it finds nothing to read.
+        // notes its route before it finds nothing to read. Its zeros are
+        // known zeros, not unreached counts.
         let empty = clocked_fixture(0, 10, now).await;
         let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
         let (status, _, json) = send(&empty.app, &uri, None, true).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         let timings = &json["data"]["stats"]["timings"];
         assert_eq!(timings["snapshot"]["l0Segments"], 0, "{json}");
+        assert_eq!(timings["segmentsPredicted"], 0, "{json}");
+        assert_eq!(timings["segmentsOpened"], 0, "{json}");
         assert_eq!(timings["route"], "local", "{json}");
         one_record(&empty.diagnostics, "empty snapshot");
     }
