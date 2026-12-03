@@ -200,8 +200,9 @@ pub struct SliceResponse {
 pub struct SliceTiming {
     /// The worker's own report from its terminal summary (`Summary` field 7),
     /// decoded by [`codec::decode_slice_report`]. `None` when the summary
-    /// carried none: a worker built before the field, or a slice built
-    /// without a decoded summary.
+    /// carried none (a worker built before the field, or a metrics slice
+    /// that failed before its fetch) or the response was not decoded from a
+    /// summary.
     pub report: Option<codec::WorkerSliceReport>,
 }
 

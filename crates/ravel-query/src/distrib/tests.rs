@@ -44,20 +44,17 @@ use tonic::transport::{Channel, Server};
 use uuid::Uuid;
 
 use crate::config::EngineConfig;
+use crate::distrib::client;
 use crate::distrib::client::{
     DistribError, RemoteSliceFetcher, SliceFetcher, SliceLogResponse, SliceResponse,
     SliceSpanResponse,
 };
-use crate::distrib::client;
 use crate::distrib::codec::{CodecError, WorkerPhase, WorkerSliceReport};
 use crate::distrib::federation::{Federation, RemoteCluster};
 use crate::distrib::partition::DistribThresholds;
 use crate::distrib::proto::series_fetch_server::SeriesFetch;
 use crate::distrib::service::RecordGetObserver;
 use crate::distrib::{Distributed, SliceStreamDecoder, WallDeadline};
-use crate::phase_accounting::QueryPhase;
-use crate::timings::TestClock;
-use ravel_cpu_gate::MonotonicClock;
 use crate::distrib::{
     log_record_order_key, service::ReconstructingSegmentResolver, service::SeriesFetchService,
     service::SnapshotSegmentResolver, span_cmp, span_order_key,
@@ -67,7 +64,10 @@ use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::SegmentFetcher;
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
+use crate::phase_accounting::QueryPhase;
 use crate::span_fetcher::{SpanFetchError, SpanRow, SpanSegmentFetcher};
+use crate::timings::TestClock;
+use ravel_cpu_gate::MonotonicClock;
 
 const NS: i64 = 1_000_000;
 pub(super) const TENANT: TenantHash = TenantHash([7u8; 16]);
@@ -8290,8 +8290,14 @@ fn summary_response(summary: pb::Summary) -> pb::FetchResponse {
 /// Every `SliceResponse` field but `timing` agrees.
 fn assert_same_slice_but_timing(what: &str, got: &SliceResponse, want: &SliceResponse) {
     assert!(got.scalar.is_empty() && want.scalar.is_empty(), "{what}");
-    assert!(got.histogram.is_empty() && want.histogram.is_empty(), "{what}");
-    assert!(got.partials.is_empty() && want.partials.is_empty(), "{what}");
+    assert!(
+        got.histogram.is_empty() && want.histogram.is_empty(),
+        "{what}"
+    );
+    assert!(
+        got.partials.is_empty() && want.partials.is_empty(),
+        "{what}"
+    );
     assert_eq!(got.accounting, want.accounting, "{what}: accounting");
     assert_eq!(got.stats, want.stats, "{what}: stats");
     assert_eq!(got.series_returned, want.series_returned, "{what}");
@@ -8454,7 +8460,15 @@ fn arb_summary() -> impl Strategy<Value = pb::Summary> {
         proptest::option::of(arb_slice_report()),
     )
         .prop_map(
-            |(accounting, series_returned, samples_returned, (code, message), pages, bytes, report)| {
+            |(
+                accounting,
+                series_returned,
+                samples_returned,
+                (code, message),
+                pages,
+                bytes,
+                report,
+            )| {
                 pb::Summary {
                     accounting: accounting.map(|(gets, get_bytes, opened, peak)| {
                         pb::QueryAccountingSnapshot {
@@ -8685,9 +8699,12 @@ fn reporting_worker(
         Signal::Metrics,
         Arc::clone(&limiter),
     ));
-    SeriesFetchService::new(SegmentFetcher::new(clocked).with_get_limiter(limiter), resolver)
-        .with_monotonic_clock(Arc::clone(clock) as Arc<dyn MonotonicClock>)
-        .with_record_get_observer(Arc::clone(observer) as Arc<dyn RecordGetObserver>)
+    SeriesFetchService::new(
+        SegmentFetcher::new(clocked).with_get_limiter(limiter),
+        resolver,
+    )
+    .with_monotonic_clock(Arc::clone(clock) as Arc<dyn MonotonicClock>)
+    .with_record_get_observer(Arc::clone(observer) as Arc<dyn RecordGetObserver>)
 }
 
 /// Serves `request` in process and returns its terminal summary.
@@ -8839,11 +8856,13 @@ async fn a_worker_reports_its_slice_times_exactly() {
     );
     assert_eq!(report.reduce_ns, None, "a raw slice runs no reduce");
 
-    let (pushed, clock, observer) =
-        run(pushdown_request(&segments, Some(count_request()))).await;
+    let (pushed, clock, observer) = run(pushdown_request(&segments, Some(count_request()))).await;
     assert_eq!(pushed.status.as_ref().map(|s| s.code), Some(0));
     let report = check_report_identities("pushdown", &pushed, &clock, &observer);
-    assert_eq!(report.wall_ns, 4_029_000, "the raw slice's plus two readings");
+    assert_eq!(
+        report.wall_ns, 4_029_000,
+        "the raw slice's plus two readings"
+    );
     assert_eq!(report.timer_reads, 30);
     assert_eq!(phase_times(&report), times);
     assert_eq!(
@@ -8863,7 +8882,10 @@ async fn a_worker_reports_its_slice_times_exactly() {
         Some(pb::status::Code::BudgetExceeded as i32)
     );
     let report = check_report_identities("budget", &refused, &clock, &observer);
-    assert_eq!(report.wall_ns, 4_027_000, "both segments fetched, then refused");
+    assert_eq!(
+        report.wall_ns, 4_027_000,
+        "both segments fetched, then refused"
+    );
     assert_eq!(report.timer_reads, 28);
     assert_eq!(phase_times(&report), times);
     assert_eq!(report.reduce_ns, None);
@@ -8887,8 +8909,7 @@ async fn the_slice_report_changes_no_spend_or_budget() {
     let clock = Arc::new(TestClock::default());
     let observer = Arc::new(SeenRecordGets::default());
     let slice = QueryAccounting::new();
-    let service =
-        reporting_worker(&store, &clock, &observer).with_slice_accounting(slice.clone());
+    let service = reporting_worker(&store, &clock, &observer).with_slice_accounting(slice.clone());
     let summary = serve_summary(&service, pushdown_request(&segments, None)).await;
     assert_eq!(summary.status.as_ref().map(|s| s.code), Some(0));
     let field1 = crate::distrib::codec::decode_accounting(summary.accounting.expect("field 1"));
@@ -8912,9 +8933,12 @@ async fn the_slice_report_changes_no_spend_or_budget() {
         "the slice handle and field 1 agree"
     );
     assert_eq!(spent, pooled, "the pooled fetch's spend, unchanged");
-    let report = crate::distrib::codec::decode_slice_report(summary.slice_report)
-        .expect("reported");
-    assert!(report.record_get_requests > 0, "the fixture issues record GETs");
+    let report =
+        crate::distrib::codec::decode_slice_report(summary.slice_report).expect("reported");
+    assert!(
+        report.record_get_requests > 0,
+        "the fixture issues record GETs"
+    );
 
     let clock = Arc::new(TestClock::default());
     let observer = Arc::new(SeenRecordGets::default());

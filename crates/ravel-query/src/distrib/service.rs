@@ -1238,8 +1238,8 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             // Every phase charges the one pooled slice handle, as the pooled
             // fetch does, so a caller holding it reads the spend live; the
             // timings add the per-phase time and GETs beside it.
-            let phase_accounting = PhaseAccounting::pooled_over(&accounting)
-                .with_timings(Some(Arc::clone(&timings)));
+            let phase_accounting =
+                PhaseAccounting::pooled_over(&accounting).with_timings(Some(Arc::clone(&timings)));
             let (seg_scalar, seg_stats, seg_hist) = self
                 .fetcher
                 .fetch_soa_and_histograms_phase_accounted(
