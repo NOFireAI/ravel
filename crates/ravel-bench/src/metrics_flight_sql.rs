@@ -67,8 +67,9 @@ pub const SCHEMA: &str = "metricsbench-flight-sql/1";
 /// The longest `message` kept, in characters.
 pub const MESSAGE_MAX_CHARS: usize = 500;
 
-/// One statement to send.
-#[derive(Debug, Clone)]
+/// One statement to send. Its `Debug` output shows the token as
+/// `<redacted>`.
+#[derive(Clone)]
 pub struct FlightStatement {
     /// `http://HOST:PORT`.
     pub endpoint: String,
@@ -83,6 +84,19 @@ pub struct FlightStatement {
     pub window: Option<(String, String)>,
     /// The limit on the whole flow.
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for FlightStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlightStatement")
+            .field("endpoint", &self.endpoint)
+            .field("token", &format_args!("<redacted>"))
+            .field("sql", &self.sql)
+            .field("query_id", &self.query_id)
+            .field("window", &self.window)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// How the statement ended.
@@ -328,6 +342,22 @@ mod tests {
         assert!(cleaned.contains("<token>"), "{cleaned}");
         let long = "é".repeat(MESSAGE_MAX_CHARS + 10);
         assert_eq!(clean_message(&long, "t").chars().count(), MESSAGE_MAX_CHARS);
+    }
+
+    #[test]
+    fn a_statement_debug_hides_the_token() {
+        let statement = FlightStatement {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            token: "debug-secret-token-4820".to_string(),
+            sql: "SELECT 1".to_string(),
+            query_id: "abc".repeat(10) + "de",
+            window: Some(("0".to_string(), "14400".to_string())),
+            timeout: Duration::from_secs(30),
+        };
+        let debug = format!("{statement:?}");
+        assert!(!debug.contains("debug-secret-token-4820"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains(&statement.query_id), "{debug}");
     }
 
     #[tokio::test]
