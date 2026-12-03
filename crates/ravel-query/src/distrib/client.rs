@@ -881,6 +881,32 @@ mod tests {
                 message: String::new(),
             });
         }
+        let mut reported = summary_frame(pb::status::Code::Ok);
+        if let Some(pb::fetch_response::Frame::Summary(s)) = reported.frame.as_mut() {
+            s.slice_report = Some(pb::SliceReport {
+                wall_ns: 9_000,
+                phases: vec![
+                    pb::PhaseReport {
+                        phase: "scan".to_string(),
+                        busy_ns: 4_000,
+                        union_ns: 3_000,
+                        wait_ns: Some(1_000),
+                        compute_ns: Some(500),
+                        get_requests: 2,
+                        get_wire_bytes: 77,
+                    },
+                    pb::PhaseReport {
+                        phase: "nextPhase".to_string(),
+                        ..pb::PhaseReport::default()
+                    },
+                ],
+                reduce_ns: Some(1_000),
+                peak_reserved_bytes: 4_096,
+                record_get_requests: 1,
+                record_get_wire_bytes: 120,
+                timer_reads: 11,
+            });
+        }
 
         // Each sequence names a fragment of the whole-sequence decode's `Debug`
         // rendering, so a sequence that stopped reaching its arm (a fixture
@@ -975,6 +1001,11 @@ mod tests {
                 "an unknown status code",
                 vec![series_frame(&soa), unknown_code],
                 "UnknownStatusCode(-1)",
+            ),
+            (
+                "a summary carrying the worker's slice report",
+                vec![series_frame(&soa), reported],
+                "report: Some(WorkerSliceReport { wall_ns: 9000",
             ),
         ];
 

@@ -48,11 +48,16 @@ use crate::distrib::client::{
     DistribError, RemoteSliceFetcher, SliceFetcher, SliceLogResponse, SliceResponse,
     SliceSpanResponse,
 };
-use crate::distrib::codec::CodecError;
+use crate::distrib::client;
+use crate::distrib::codec::{CodecError, WorkerPhase, WorkerSliceReport};
 use crate::distrib::federation::{Federation, RemoteCluster};
 use crate::distrib::partition::DistribThresholds;
 use crate::distrib::proto::series_fetch_server::SeriesFetch;
-use crate::distrib::{Distributed, WallDeadline};
+use crate::distrib::service::RecordGetObserver;
+use crate::distrib::{Distributed, SliceStreamDecoder, WallDeadline};
+use crate::phase_accounting::QueryPhase;
+use crate::timings::TestClock;
+use ravel_cpu_gate::MonotonicClock;
 use crate::distrib::{
     log_record_order_key, service::ReconstructingSegmentResolver, service::SeriesFetchService,
     service::SnapshotSegmentResolver, span_cmp, span_order_key,
@@ -8255,4 +8260,833 @@ fn record_decoders_refuse_foreign_frames_and_need_one_summary() {
         logs.push(summary()),
         Err(DistribError::MultipleSummaries)
     ));
+}
+
+// --- the worker's slice report, Summary field 7 (ADR-4802) -----------------
+
+/// `Summary` as a build before field 7 declares it: fields 1 to 6, exactly.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OldSummary {
+    #[prost(message, optional, tag = "1")]
+    accounting: Option<pb::QueryAccountingSnapshot>,
+    #[prost(uint64, tag = "2")]
+    series_returned: u64,
+    #[prost(uint64, tag = "3")]
+    samples_returned: u64,
+    #[prost(message, optional, tag = "4")]
+    status: Option<pb::Status>,
+    #[prost(uint64, tag = "5")]
+    raw_f64_pages: u64,
+    #[prost(uint64, tag = "6")]
+    raw_f64_bytes: u64,
+}
+
+fn summary_response(summary: pb::Summary) -> pb::FetchResponse {
+    pb::FetchResponse {
+        frame: Some(pb::fetch_response::Frame::Summary(summary)),
+    }
+}
+
+/// Every `SliceResponse` field but `timing` agrees.
+fn assert_same_slice_but_timing(what: &str, got: &SliceResponse, want: &SliceResponse) {
+    assert!(got.scalar.is_empty() && want.scalar.is_empty(), "{what}");
+    assert!(got.histogram.is_empty() && want.histogram.is_empty(), "{what}");
+    assert!(got.partials.is_empty() && want.partials.is_empty(), "{what}");
+    assert_eq!(got.accounting, want.accounting, "{what}: accounting");
+    assert_eq!(got.stats, want.stats, "{what}: stats");
+    assert_eq!(got.series_returned, want.series_returned, "{what}");
+    assert_eq!(got.samples_returned, want.samples_returned, "{what}");
+    assert_eq!(got.status, want.status, "{what}: status");
+    assert_eq!(got.status_message, want.status_message, "{what}");
+    assert_eq!(
+        got.carried_abandoned_spend, want.carried_abandoned_spend,
+        "{what}"
+    );
+}
+
+/// The decode the report's rules ask for, written apart from the codec: an
+/// unknown phase name is skipped, and of two entries with one name the first
+/// is kept.
+fn reference_report(report: &pb::SliceReport) -> WorkerSliceReport {
+    let mut phases = [None; QueryPhase::ALL.len()];
+    for entry in &report.phases {
+        for phase in QueryPhase::ALL {
+            if phase.name() == entry.phase && phases[phase.index()].is_none() {
+                phases[phase.index()] = Some(WorkerPhase {
+                    busy_ns: entry.busy_ns,
+                    union_ns: entry.union_ns,
+                    wait_ns: entry.wait_ns,
+                    compute_ns: entry.compute_ns,
+                    get_requests: entry.get_requests,
+                    get_wire_bytes: entry.get_wire_bytes,
+                });
+            }
+        }
+    }
+    WorkerSliceReport {
+        wall_ns: report.wall_ns,
+        phases,
+        reduce_ns: report.reduce_ns,
+        peak_reserved_bytes: report.peak_reserved_bytes,
+        record_get_requests: report.record_get_requests,
+        record_get_wire_bytes: report.record_get_wire_bytes,
+        timer_reads: report.timer_reads,
+    }
+}
+
+/// Both directions of the additive field for one summary that carries field 7
+/// or not: an older worker's bytes decode with no report and every other
+/// field unchanged, and an older coordinator reads fields 1 to 6 of a summary
+/// carrying field 7 as they are.
+fn check_slice_report_additive(summary: &pb::Summary) {
+    use prost::Message;
+
+    let old = OldSummary {
+        accounting: summary.accounting,
+        series_returned: summary.series_returned,
+        samples_returned: summary.samples_returned,
+        status: summary.status.clone(),
+        raw_f64_pages: summary.raw_f64_pages,
+        raw_f64_bytes: summary.raw_f64_bytes,
+    };
+    let without = pb::Summary {
+        slice_report: None,
+        ..summary.clone()
+    };
+
+    // An older worker: its bytes decode with field 7 absent.
+    let from_old = pb::Summary::decode(old.encode_to_vec().as_slice()).expect("old bytes");
+    assert_eq!(from_old, without, "fields 1 to 6 decode unchanged");
+    let old_slice =
+        client::decode_slice_frames(vec![summary_response(from_old)]).expect("old slice");
+    assert_eq!(old_slice.timing.report, None, "not reported, never zero");
+
+    // This build's worker: the same fields plus the report.
+    let new_slice =
+        client::decode_slice_frames(vec![summary_response(summary.clone())]).expect("slice");
+    assert_same_slice_but_timing("older worker", &old_slice, &new_slice);
+    assert_eq!(
+        new_slice.timing.report,
+        summary.slice_report.as_ref().map(reference_report),
+        "field 7 decodes by its rules"
+    );
+
+    // An older coordinator skips field 7 and reads fields 1 to 6.
+    let read_by_old = OldSummary::decode(summary.encode_to_vec().as_slice()).expect("new bytes");
+    assert_eq!(read_by_old, old, "an older coordinator reads fields 1 to 6");
+    assert_eq!(read_by_old.encode_to_vec(), without.encode_to_vec());
+}
+
+fn arb_phase_report() -> impl Strategy<Value = pb::PhaseReport> {
+    (
+        prop::sample::select(vec![
+            "resolve",
+            "plan",
+            "probe",
+            "scan",
+            "keyIndex",
+            "fetch",
+            "Scan",
+            "nextPhase",
+            "",
+        ]),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::option::of(any::<u64>()),
+        proptest::option::of(any::<u64>()),
+        any::<u64>(),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(phase, busy_ns, union_ns, wait_ns, compute_ns, get_requests, get_wire_bytes)| {
+                pb::PhaseReport {
+                    phase: phase.to_string(),
+                    busy_ns,
+                    union_ns,
+                    wait_ns,
+                    compute_ns,
+                    get_requests,
+                    get_wire_bytes,
+                }
+            },
+        )
+}
+
+fn arb_slice_report() -> impl Strategy<Value = pb::SliceReport> {
+    (
+        any::<u64>(),
+        proptest::collection::vec(arb_phase_report(), 0..8),
+        proptest::option::of(any::<u64>()),
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(
+                wall_ns,
+                phases,
+                reduce_ns,
+                peak_reserved_bytes,
+                record_get_requests,
+                record_get_wire_bytes,
+                timer_reads,
+            )| pb::SliceReport {
+                wall_ns,
+                phases,
+                reduce_ns,
+                peak_reserved_bytes,
+                record_get_requests,
+                record_get_wire_bytes,
+                timer_reads,
+            },
+        )
+}
+
+fn arb_summary() -> impl Strategy<Value = pb::Summary> {
+    (
+        proptest::option::of((any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>())),
+        any::<u64>(),
+        any::<u64>(),
+        (0i32..=8, "[a-z ]{0,12}"),
+        any::<u64>(),
+        any::<u64>(),
+        proptest::option::of(arb_slice_report()),
+    )
+        .prop_map(
+            |(accounting, series_returned, samples_returned, (code, message), pages, bytes, report)| {
+                pb::Summary {
+                    accounting: accounting.map(|(gets, get_bytes, opened, peak)| {
+                        pb::QueryAccountingSnapshot {
+                            s3_get_requests: gets,
+                            s3_get_bytes: get_bytes,
+                            segments_opened: opened,
+                            peak_intermediate_bytes: peak,
+                            ..pb::QueryAccountingSnapshot::default()
+                        }
+                    }),
+                    series_returned,
+                    samples_returned,
+                    status: Some(pb::Status { code, message }),
+                    raw_f64_pages: pages,
+                    raw_f64_bytes: bytes,
+                    slice_report: report,
+                }
+            },
+        )
+}
+
+proptest! {
+    /// Field 7 is additive both ways for arbitrary values of fields 1 to 7.
+    #[test]
+    fn slice_report_is_additive_both_ways_for_any_summary(summary in arb_summary()) {
+        check_slice_report_additive(&summary);
+    }
+}
+
+/// `Summary` field 7 is additive: a summary from a worker built before it
+/// decodes with `timing.report` `None` and every other field as before, and an
+/// older coordinator reads fields 1 to 6 of a summary that carries it. A phase
+/// entry with an unknown name is skipped and a repeated name keeps the first.
+#[test]
+fn slice_report_is_additive_both_ways() {
+    let mut accounting = QueryAccountingSnapshot::default();
+    accounting.s3_requests[AccountedOp::Get.index()] = 4;
+    accounting.s3_bytes[AccountedOp::Get.index()] = 812;
+    let phase = |name: &str, busy_ns: u64| pb::PhaseReport {
+        phase: name.to_string(),
+        busy_ns,
+        union_ns: busy_ns,
+        wait_ns: Some(0),
+        compute_ns: None,
+        get_requests: 1,
+        get_wire_bytes: 64,
+    };
+    let summary = pb::Summary {
+        accounting: Some(crate::distrib::codec::encode_accounting(&accounting)),
+        series_returned: 2,
+        samples_returned: 4,
+        status: Some(pb::Status {
+            code: pb::status::Code::Ok as i32,
+            message: String::new(),
+        }),
+        raw_f64_pages: 2,
+        raw_f64_bytes: 64,
+        slice_report: Some(pb::SliceReport {
+            wall_ns: 50_000,
+            phases: vec![
+                phase("nextPhase", 7_000),
+                phase("plan", 3_000),
+                phase("plan", 9_000),
+            ],
+            reduce_ns: None,
+            peak_reserved_bytes: 0,
+            record_get_requests: 2,
+            record_get_wire_bytes: 240,
+            timer_reads: 21,
+        }),
+    };
+    check_slice_report_additive(&summary);
+    check_slice_report_additive(&pb::Summary {
+        slice_report: None,
+        ..summary.clone()
+    });
+
+    let report = client::decode_slice_frames(vec![summary_response(summary)])
+        .expect("slice")
+        .timing
+        .report
+        .expect("reported");
+    assert_eq!(
+        report.phase(QueryPhase::Plan).map(|p| p.busy_ns),
+        Some(3_000),
+        "a repeated name keeps the first"
+    );
+    for other in [
+        QueryPhase::Resolve,
+        QueryPhase::Probe,
+        QueryPhase::Scan,
+        QueryPhase::KeyIndex,
+        QueryPhase::Fetch,
+    ] {
+        assert_eq!(
+            report.phase(other),
+            None,
+            "an unknown name fills no phase, {} included",
+            other.name()
+        );
+    }
+}
+
+/// A test clock's reading moves on by [`ClockedStore::GET_NS`] at every GET,
+/// so the GETs a slice issues show in its report's times.
+struct ClockedStore {
+    inner: Arc<MemoryStore>,
+    clock: Arc<TestClock>,
+}
+
+impl ClockedStore {
+    const GET_NS: u64 = 1_000_000;
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for ClockedStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        range: ravel_object_store::GetRange,
+    ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+        self.clock.advance(Self::GET_NS);
+        self.inner.get(key, range).await
+    }
+
+    async fn put_multipart<'a>(
+        &'a self,
+        key: &str,
+    ) -> Result<Box<dyn ravel_object_store::MultipartUpload + 'a>, ravel_object_store::StoreError>
+    {
+        self.inner.put_multipart(key).await
+    }
+
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<ravel_object_store::PageToken>,
+    ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_delimited(
+        &self,
+        prefix: &str,
+    ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> ravel_object_store::Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// Keeps every pinned resolve's record GET totals it is handed.
+#[derive(Default)]
+struct SeenRecordGets(std::sync::Mutex<Vec<(u64, u64)>>);
+
+impl RecordGetObserver for SeenRecordGets {
+    fn observe_record_gets(&self, requests: u64, bytes: u64) {
+        self.0.lock().expect("lock").push((requests, bytes));
+    }
+}
+
+impl SeenRecordGets {
+    fn only(&self) -> (u64, u64) {
+        let seen = self.0.lock().expect("lock");
+        assert_eq!(seen.len(), 1, "one pinned resolve per slice");
+        seen[0]
+    }
+}
+
+/// Two committed segments of one shard and hour, one two-sample series each,
+/// resolvable from their commit records.
+async fn committed_pair(store: &MemoryStore) -> Vec<SegmentRef> {
+    let mut segments = Vec::new();
+    for seq in 0..2u64 {
+        let seg = write_segment(
+            store,
+            seq,
+            0,
+            100,
+            &[SeriesDesc {
+                metric: format!("m{seq}"),
+                samples: vec![(NS, 1.0f64.to_bits()), (2 * NS, 2.0f64.to_bits())],
+            }],
+        )
+        .await;
+        segments.push(commit_segment(store, seg).await.0);
+    }
+    segments
+}
+
+/// A metrics worker over `store` read through a [`ClockedStore`], timing its
+/// slices on `clock` and reporting record GETs to `observer`.
+fn reporting_worker(
+    store: &Arc<MemoryStore>,
+    clock: &Arc<TestClock>,
+    observer: &Arc<SeenRecordGets>,
+) -> SeriesFetchService<ReconstructingSegmentResolver> {
+    let clocked: Arc<dyn ObjectStoreBackend> = Arc::new(ClockedStore {
+        inner: Arc::clone(store),
+        clock: Arc::clone(clock),
+    });
+    let limiter = Arc::new(crate::GetLimiter::new(8).expect("nonzero permits"));
+    let resolver = Arc::new(ReconstructingSegmentResolver::new(
+        Arc::clone(&clocked),
+        TENANT,
+        Signal::Metrics,
+        Arc::clone(&limiter),
+    ));
+    SeriesFetchService::new(SegmentFetcher::new(clocked).with_get_limiter(limiter), resolver)
+        .with_monotonic_clock(Arc::clone(clock) as Arc<dyn MonotonicClock>)
+        .with_record_get_observer(Arc::clone(observer) as Arc<dyn RecordGetObserver>)
+}
+
+/// Serves `request` in process and returns its terminal summary.
+async fn serve_summary(
+    service: &SeriesFetchService<ReconstructingSegmentResolver>,
+    request: pb::FetchRequest,
+) -> pb::Summary {
+    let response = SeriesFetch::fetch(service, tonic::Request::new(request))
+        .await
+        .expect("served");
+    let frames: Vec<pb::FetchResponse> =
+        futures::StreamExt::collect::<Vec<_>>(response.into_inner())
+            .await
+            .into_iter()
+            .map(|f| f.expect("frame"))
+            .collect();
+    match frames.last().and_then(|f| f.frame.clone()) {
+        Some(pb::fetch_response::Frame::Summary(summary)) => summary,
+        other => panic!("the last frame is the summary, got {other:?}"),
+    }
+}
+
+fn count_request() -> pb::PartialAggregateRequest {
+    pb::PartialAggregateRequest {
+        want_count: true,
+        want_min: false,
+        want_max: false,
+        reduce_start_ns: None,
+        reduce_end_ns: None,
+    }
+}
+
+/// The figures every report must hold whatever the slice: the clock's own
+/// reading count, the wall as the step clock and the store's GET advances
+/// make it, the observer's record GETs, phase GETs that add up to field 1's,
+/// and wait and compute present exactly where measured. Returns the decoded
+/// report.
+fn check_report_identities(
+    leg: &str,
+    summary: &pb::Summary,
+    clock: &TestClock,
+    observer: &SeenRecordGets,
+) -> WorkerSliceReport {
+    let report = crate::distrib::codec::decode_slice_report(summary.slice_report.clone())
+        .unwrap_or_else(|| panic!("{leg}: the summary carries a report"));
+    let field1 = crate::distrib::codec::decode_accounting(summary.accounting.expect("field 1"));
+    assert_eq!(report.timer_reads, clock.reads(), "{leg}: timer_reads");
+    let (record_gets, record_bytes) = observer.only();
+    assert_eq!(report.record_get_requests, record_gets, "{leg}");
+    assert_eq!(report.record_get_wire_bytes, record_bytes, "{leg}");
+    let data_gets = field1.s3_requests(AccountedOp::Get);
+    let phases: Vec<WorkerPhase> = QueryPhase::ALL
+        .iter()
+        .filter_map(|p| report.phase(*p))
+        .collect();
+    assert_eq!(
+        phases.iter().map(|p| p.get_requests).sum::<u64>(),
+        data_gets,
+        "{leg}: the phases' GETs are field 1's"
+    );
+    assert_eq!(
+        phases.iter().map(|p| p.get_wire_bytes).sum::<u64>(),
+        field1.s3_bytes(AccountedOp::Get),
+        "{leg}: the phases' GET bytes are field 1's"
+    );
+    assert_eq!(
+        report.wall_ns,
+        (report.timer_reads - 1) * TestClock::READ_STEP_NS
+            + (record_gets + data_gets) * ClockedStore::GET_NS,
+        "{leg}: wall"
+    );
+    let shape = |phase: QueryPhase| {
+        report
+            .phase(phase)
+            .map(|p| (p.wait_ns.is_some(), p.compute_ns.is_some()))
+    };
+    assert_eq!(shape(QueryPhase::Resolve), Some((false, false)), "{leg}");
+    assert_eq!(shape(QueryPhase::Plan), Some((true, false)), "{leg}");
+    assert_eq!(shape(QueryPhase::Probe), Some((true, true)), "{leg}");
+    assert_eq!(shape(QueryPhase::Scan), Some((true, true)), "{leg}");
+    assert_eq!(shape(QueryPhase::KeyIndex), None, "{leg}");
+    assert_eq!(shape(QueryPhase::Fetch), None, "{leg}");
+    report
+}
+
+/// Busy and union of each reported phase, in resolve, plan, probe, scan
+/// order.
+fn phase_times(report: &WorkerSliceReport) -> Vec<(u64, u64)> {
+    [
+        QueryPhase::Resolve,
+        QueryPhase::Plan,
+        QueryPhase::Probe,
+        QueryPhase::Scan,
+    ]
+    .into_iter()
+    .map(|phase| {
+        let times = report.phase(phase).expect("reported");
+        (times.busy_ns, times.union_ns)
+    })
+    .collect()
+}
+
+/// A worker reports each metrics slice's times exactly, on a step clock and a
+/// store that moves it per GET: a raw slice, a pushdown slice and a slice
+/// refused over its byte budget at the second segment.
+#[tokio::test]
+async fn a_worker_reports_its_slice_times_exactly() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let first_only = Snapshot {
+        segments: segments[..1].to_vec(),
+        segments_pruned: 0,
+        pending_erasure: Vec::new(),
+    };
+    let first_bytes = local_scalar(Arc::clone(&store), &first_only)
+        .await
+        .1
+        .total_s3_bytes();
+
+    let run = |request: pb::FetchRequest| {
+        let store = Arc::clone(&store);
+        async move {
+            let clock = Arc::new(TestClock::default());
+            let observer = Arc::new(SeenRecordGets::default());
+            let summary =
+                serve_summary(&reporting_worker(&store, &clock, &observer), request).await;
+            (summary, clock, observer)
+        }
+    };
+
+    // Resolve: two record GETs and one step. Plan: two data GETs, one per
+    // segment, and six steps. Probe and scan: six steps each, no GET.
+    let times = vec![
+        (2_001_000, 2_001_000),
+        (2_006_000, 2_006_000),
+        (6_000, 6_000),
+        (6_000, 6_000),
+    ];
+
+    let (raw, clock, observer) = run(pushdown_request(&segments, None)).await;
+    assert_eq!(raw.status.as_ref().map(|s| s.code), Some(0));
+    let report = check_report_identities("raw", &raw, &clock, &observer);
+    assert_eq!(report.wall_ns, 4_027_000);
+    assert_eq!(report.timer_reads, 28);
+    assert_eq!(phase_times(&report), times);
+    assert_eq!(
+        (report.record_get_requests, report.record_get_wire_bytes),
+        (2, 512)
+    );
+    assert_eq!(report.reduce_ns, None, "a raw slice runs no reduce");
+
+    let (pushed, clock, observer) =
+        run(pushdown_request(&segments, Some(count_request()))).await;
+    assert_eq!(pushed.status.as_ref().map(|s| s.code), Some(0));
+    let report = check_report_identities("pushdown", &pushed, &clock, &observer);
+    assert_eq!(report.wall_ns, 4_029_000, "the raw slice's plus two readings");
+    assert_eq!(report.timer_reads, 30);
+    assert_eq!(phase_times(&report), times);
+    assert_eq!(
+        report.reduce_ns,
+        Some(TestClock::READ_STEP_NS),
+        "two adjacent readings around the reduce alone"
+    );
+
+    let mut over = pushdown_request(&segments, None);
+    over.budgets = Some(pb::Budgets {
+        max_bytes_scanned: first_bytes,
+        ..pb::Budgets::default()
+    });
+    let (refused, clock, observer) = run(over).await;
+    assert_eq!(
+        refused.status.as_ref().map(|s| s.code),
+        Some(pb::status::Code::BudgetExceeded as i32)
+    );
+    let report = check_report_identities("budget", &refused, &clock, &observer);
+    assert_eq!(report.wall_ns, 4_027_000, "both segments fetched, then refused");
+    assert_eq!(report.timer_reads, 28);
+    assert_eq!(phase_times(&report), times);
+    assert_eq!(report.reduce_ns, None);
+}
+
+/// The report changes no spend and no budget: the slice handle the server
+/// reads, field 1 and the pooled local fetch of the same segments agree, a
+/// budget equal to that spend still answers OK, and field 1 carries no
+/// record GET.
+#[tokio::test]
+async fn the_slice_report_changes_no_spend_or_budget() {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_pair(&store).await;
+    let snapshot = Snapshot {
+        segments: segments.clone(),
+        segments_pruned: 0,
+        pending_erasure: Vec::new(),
+    };
+    let (_runs, pooled, _stats) = local_scalar(Arc::clone(&store), &snapshot).await;
+
+    let clock = Arc::new(TestClock::default());
+    let observer = Arc::new(SeenRecordGets::default());
+    let slice = QueryAccounting::new();
+    let service =
+        reporting_worker(&store, &clock, &observer).with_slice_accounting(slice.clone());
+    let summary = serve_summary(&service, pushdown_request(&segments, None)).await;
+    assert_eq!(summary.status.as_ref().map(|s| s.code), Some(0));
+    let field1 = crate::distrib::codec::decode_accounting(summary.accounting.expect("field 1"));
+    let spent = slice.snapshot();
+    // What the same slice spends at the dispatch base: two data GETs, 648
+    // bytes, and no record GET among them.
+    assert_eq!(
+        (
+            field1.s3_requests(AccountedOp::Get),
+            field1.s3_bytes(AccountedOp::Get),
+            field1.segments_opened,
+            field1.series_matched,
+            field1.decompressed_bytes,
+            field1.bytes_reused,
+        ),
+        (2, 648, 2, 2, 64, 222)
+    );
+    assert_eq!(
+        crate::distrib::codec::decode_accounting(crate::distrib::codec::encode_accounting(&spent)),
+        field1,
+        "the slice handle and field 1 agree"
+    );
+    assert_eq!(spent, pooled, "the pooled fetch's spend, unchanged");
+    let report = crate::distrib::codec::decode_slice_report(summary.slice_report)
+        .expect("reported");
+    assert!(report.record_get_requests > 0, "the fixture issues record GETs");
+
+    let clock = Arc::new(TestClock::default());
+    let observer = Arc::new(SeenRecordGets::default());
+    let mut exact = pushdown_request(&segments, None);
+    exact.budgets = Some(pb::Budgets {
+        max_bytes_scanned: field1.total_s3_bytes(),
+        ..pb::Budgets::default()
+    });
+    let summary = serve_summary(&reporting_worker(&store, &clock, &observer), exact).await;
+    assert_eq!(
+        summary.status.as_ref().map(|s| s.code),
+        Some(0),
+        "a budget equal to the spend answers OK"
+    );
+}
+
+/// A summary with no field 7 decodes as not reported through both decoders,
+/// and a fan-out folds a slice with a report exactly as one without.
+#[tokio::test]
+async fn an_older_worker_summary_decodes_as_not_reported() {
+    let whole = client::decode_slice_frames(scripted(0, false)).expect("whole");
+    assert_eq!(whole.timing.report, None);
+    let mut decoder = SliceStreamDecoder::new(&EngineConfig::default());
+    for frame in scripted(0, false) {
+        decoder.push(frame).expect("frame");
+    }
+    assert_eq!(decoder.finish().expect("streamed").timing.report, None);
+    let reported = client::decode_slice_frames(scripted(0, true)).expect("reported");
+    assert_eq!(
+        reported.timing.report.map(|r| (r.wall_ns, r.timer_reads)),
+        Some((7_000, 8))
+    );
+
+    /// Answers each slice from `frames`, by the shard of its pinned segment,
+    /// with a report on the shards `reported` names.
+    struct ScriptedReports {
+        reported: [bool; 2],
+        frames: fn(u32, bool) -> Vec<pb::FetchResponse>,
+    }
+
+    #[async_trait::async_trait]
+    impl SliceFetcher for ScriptedReports {
+        async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+            let shard = match request.scope {
+                Some(pb::fetch_request::Scope::Pinned(pinned)) => pinned.segments[0].shard,
+                other => panic!("a pinned slice, got {other:?}"),
+            };
+            client::decode_slice_frames((self.frames)(shard, self.reported[shard as usize]))
+        }
+
+        async fn fetch_logs(
+            &self,
+            _request: pb::FetchRequest,
+        ) -> Result<SliceLogResponse, DistribError> {
+            unreachable!("metrics only")
+        }
+
+        async fn fetch_spans(
+            &self,
+            _request: pb::FetchRequest,
+        ) -> Result<SliceSpanResponse, DistribError> {
+            unreachable!("metrics only")
+        }
+    }
+
+    fn scripted(shard: u32, report: bool) -> Vec<pb::FetchResponse> {
+        let soa = crate::fetcher::FetchedSeriesSoa {
+            series_id: SeriesId([shard as u8 + 1; 16]),
+            labels: labels(&format!("m{shard}")),
+            timestamps: vec![NS, 2 * NS],
+            values: vec![1.0, 2.0],
+            created_unix_ns: 0,
+            writer_epoch: 1,
+            writer_seq: u64::from(shard),
+            per_sample_priorities: None,
+        };
+        vec![
+            pb::FetchResponse {
+                frame: Some(pb::fetch_response::Frame::Series(
+                    crate::distrib::codec::encode_series_frame(&soa),
+                )),
+            },
+            summary_response(pb::Summary {
+                accounting: Some(crate::distrib::codec::encode_accounting(&scripted_spend(
+                    3 + u64::from(shard),
+                    100 * (u64::from(shard) + 1),
+                ))),
+                series_returned: 1,
+                samples_returned: 2,
+                status: Some(pb::Status {
+                    code: pb::status::Code::Ok as i32,
+                    message: String::new(),
+                }),
+                raw_f64_pages: 1,
+                raw_f64_bytes: 16,
+                slice_report: report.then(|| pb::SliceReport {
+                    wall_ns: 7_000,
+                    timer_reads: 8,
+                    ..pb::SliceReport::default()
+                }),
+            }),
+        ]
+    }
+
+    let store = MemoryStore::new();
+    let mut segments = Vec::new();
+    for shard in 0..2u32 {
+        segments.push(
+            write_segment(
+                &store,
+                u64::from(shard),
+                shard,
+                100,
+                &[SeriesDesc {
+                    metric: format!("m{shard}"),
+                    samples: vec![(NS, 1.0f64.to_bits())],
+                }],
+            )
+            .await,
+        );
+    }
+    let snapshot = Snapshot {
+        segments,
+        segments_pruned: 0,
+        pending_erasure: Vec::new(),
+    };
+    let fold = |reported: [bool; 2]| {
+        let snapshot = &snapshot;
+        async move {
+            let distributed = Distributed::new(
+                Arc::new(ScriptedReports {
+                    reported,
+                    frames: scripted,
+                }),
+                fan_out(2),
+            );
+            let accounting = QueryAccounting::new();
+            let ((scalar, stats, histogram), partials, carried) = distributed
+                .fetch_reporting_carried_spend(
+                    TENANT,
+                    Signal::Metrics,
+                    snapshot,
+                    &[],
+                    &[],
+                    &accounting,
+                    &EngineConfig::default(),
+                    test_deadline(),
+                    None,
+                )
+                .await
+                .expect("fan-out")
+                .expect("distributed");
+            let mut runs: Vec<Vec<u8>> = scalar
+                .iter()
+                .flatten()
+                .map(|soa| {
+                    prost::Message::encode_to_vec(&crate::distrib::codec::encode_series_frame(soa))
+                })
+                .collect();
+            runs.sort();
+            (
+                runs,
+                stats,
+                histogram.iter().flatten().count(),
+                format!("{partials:?}"),
+                carried,
+                accounting.snapshot(),
+            )
+        }
+    };
+    let one_reported = fold([true, false]).await;
+    let none_reported = fold([false, false]).await;
+    assert_eq!(one_reported.0.len(), 2, "both slices merged");
+    assert_eq!(one_reported, none_reported);
 }
