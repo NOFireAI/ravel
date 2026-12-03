@@ -43,7 +43,9 @@ pub const MAX_DIAGNOSTIC_RECORD_BYTES: usize = 16 * 1024;
 /// their figures: the count whose worst-case record (every figure at
 /// `u64::MAX`, every phase reported, 128-byte worker names that JSON escapes
 /// to six bytes a byte) fits [`MAX_DIAGNOSTIC_RECORD_BYTES`], pinned by
-/// `a_worst_case_record_fits_its_bound`. The worst case, not a cap.
+/// `a_worst_case_record_fits_its_bound`. The worst case, not a cap: no code
+/// path reads it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MIN_RECORD_FANOUT_SLICES: usize = 5;
 
 /// The most bytes of a slice entry's worker name a record keeps.

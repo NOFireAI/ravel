@@ -10072,3 +10072,177 @@ async fn wire_union_is_null_without_first_frame_stamps() {
     assert_eq!(bare.sealed.timer_reads, stamped.sealed.timer_reads);
     assert_eq!(bare.clock.reads(), stamped.clock.reads() - 2);
 }
+
+/// What one shard's slice does in a [`ScriptedSlices`] fetch.
+enum Scripted {
+    /// Answers this status at once, with no report and no stamp.
+    Answer(pb::status::Code),
+    /// Fails at once with a transport error.
+    Fail,
+}
+
+/// A [`SliceFetcher`] double whose slice for shard `n` does what entry `n`
+/// says, reading no clock (the [`LyingBudgetWorker`] pattern).
+struct ScriptedSlices(Vec<Scripted>);
+
+fn canned_slice(status: pb::status::Code) -> SliceResponse {
+    SliceResponse {
+        scalar: Vec::new(),
+        histogram: Vec::new(),
+        partials: Vec::new(),
+        accounting: QueryAccounting::new().snapshot(),
+        stats: crate::fetcher::FetchStats::default(),
+        series_returned: 0,
+        samples_returned: 0,
+        status,
+        status_message: String::new(),
+        carried_abandoned_spend: false,
+        timing: crate::distrib::client::SliceTiming::default(),
+    }
+}
+
+#[async_trait::async_trait]
+impl SliceFetcher for ScriptedSlices {
+    async fn fetch(&self, request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        match &self.0[pinned_shard(&request)] {
+            Scripted::Answer(status) => Ok(canned_slice(*status)),
+            Scripted::Fail => Err(DistribError::Transport("refused".to_string())),
+        }
+    }
+}
+
+/// One timed fan-out over [`ScriptedSlices`], one slice per shard, all
+/// dispatched at once, on a step clock the query's timings read.
+struct ScriptedRun {
+    clock: Arc<TestClock>,
+    sealed: crate::TimingsSnapshot,
+    result: Result<(), QueryError>,
+}
+
+impl ScriptedRun {
+    /// `timings.fanout` as the response renders it.
+    fn json(&self) -> serde_json::Value {
+        serde_json::to_value(crate::http::json::TimingsJson::new(&self.sealed, [0; 16]))
+            .expect("serialize")["fanout"]
+            .clone()
+    }
+
+    /// Each listed entry's (index, status, wallMs bits).
+    fn entries(&self) -> Vec<(u64, String, u64)> {
+        self.json()["slices"]
+            .as_array()
+            .expect("slices")
+            .iter()
+            .map(|slice| {
+                (
+                    slice["index"].as_u64().expect("index"),
+                    slice["status"].as_str().expect("status").to_string(),
+                    json_ms_bits(&slice["wallMs"]),
+                )
+            })
+            .collect()
+    }
+}
+
+async fn scripted_fan_out(script: Vec<Scripted>) -> ScriptedRun {
+    let store = Arc::new(MemoryStore::new());
+    let segments = committed_shards(&store, &vec![1; script.len()]).await;
+    let clock = Arc::new(TestClock::default());
+    let timings = crate::QueryTimings::start(
+        Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    );
+    let distributed = Distributed::new(
+        Arc::new(ScriptedSlices(script)) as Arc<dyn SliceFetcher>,
+        fan_out(segments.len()),
+    );
+    let accounting = QueryAccounting::new();
+    let result = distributed
+        .fetch_reporting_carried_spend(
+            TENANT,
+            Signal::Metrics,
+            &snapshot_of(&segments),
+            &[],
+            &[],
+            &accounting,
+            &EngineConfig::default(),
+            test_deadline(),
+            None,
+            Some(&timings),
+        )
+        .await
+        .map(|_| ());
+    let sealed = timings.seal();
+    ScriptedRun {
+        clock,
+        sealed,
+        result,
+    }
+}
+
+/// Asserts `slice` carries no worker figure: `reported` false and
+/// `firstFrameMs`, `worker` and every worker field `null`, never 0.
+fn assert_no_worker_figures(slice: &serde_json::Value) {
+    assert_eq!(slice["reported"], false, "{slice}");
+    for field in [
+        "firstFrameMs",
+        "worker",
+        "workerWallMs",
+        "reduceMs",
+        "workerPeakReservedBytes",
+        "recordGets",
+        "phases",
+        "workerTimerReads",
+    ] {
+        assert!(slice[field].is_null(), "{field}: {slice}");
+    }
+}
+
+/// Issue #4818: a slice whose fetch fails with a transport error is listed,
+/// status `error`, with no worker figure, after the slice that answered
+/// first, and the fetch returns the error. Slice 0 answers at once: start
+/// 1_000, received 2_000, folded 3_000. Slice 1 is polled next: start
+/// 4_000, received 5_000, folded 6_000. The seal reads 7_000.
+#[tokio::test]
+async fn an_errored_slice_is_listed_with_null_worker_figures() {
+    let run = scripted_fan_out(vec![Scripted::Answer(pb::status::Code::Ok), Scripted::Fail]).await;
+    assert!(
+        matches!(run.result, Err(QueryError::Distrib { .. })),
+        "{:?}",
+        run.result
+    );
+    let entries: Vec<_> = run
+        .sealed
+        .fanout
+        .as_ref()
+        .expect("dispatched")
+        .slices
+        .iter()
+        .map(|entry| {
+            (
+                entry.index,
+                entry.start_ns,
+                entry.received_ns,
+                entry.folded_ns,
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(0, 1_000, 2_000, 3_000), (1, 4_000, 5_000, 6_000)]
+    );
+    assert_eq!(
+        run.entries(),
+        vec![
+            (0, "ok".to_string(), ms_bits(1_000)),
+            (1, "error".to_string(), ms_bits(1_000)),
+        ]
+    );
+    let json = run.json();
+    assert_no_worker_figures(&json["slices"][1]);
+    assert!(json["wireUnionMs"].is_null(), "{json}");
+    assert_eq!(json["slicesOmitted"], 0);
+    assert_eq!(run.sealed.wall_ns, 7_000);
+    assert_eq!(run.sealed.timer_reads, 8);
+    assert_eq!(run.clock.reads(), 8);
+}
