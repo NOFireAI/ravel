@@ -4984,7 +4984,7 @@ already kept one: the first failure's stage wins. A partial-coverage refusal
 runs between stages, so its stage in flight is `null`, and an encode failure
 leaves `encode` open. The ring, the
 `GET /api/v1/query_diagnostics/{queryId}` endpoint and the log line are task
-V1 (#4819).
+V1, in `ravel-server`.
 
 **Fields**, keys exact:
 
@@ -5026,7 +5026,7 @@ doc comment states the rule.
 **Where it goes.** The guard hands the record to the `QueryDiagnosticSink`
 on `AppState` (`AppState::with_diagnostic_sink`); `AppState::new` installs
 `NoopQueryDiagnosticSink`, which keeps nothing. `ravel-server` fills the
-seam (task V1, #4819). ADR-4802 puts the record on the guard that folds
+seam (task V1). ADR-4802 puts the record on the guard that folds
 usage; that guard is consumed before audit and encode, inside a service
 future the handler outlives, so the record lives on a sibling guard the
 handler owns. The metadata endpoints (labels, label values, series) and the
