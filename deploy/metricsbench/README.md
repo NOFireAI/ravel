@@ -2620,7 +2620,12 @@ an optional `probes` file name (default `history-probes.json` beside it),
 has `label`, `description`, `shape`, `server_deadline_s` (null for
 `ravel.yml`'s 120 s), `collector`, `recreate`, `time_base` (`anchor`, the
 source's first sample, or `newest`, its newest), `probe_check`, `passes`,
-`image_b`, `droppable` and `statements`. A statement has a stable `id`,
+`image_b`, `droppable`, `uninstrumented` and `statements`. `uninstrumented`
+(default `[]`) lists the distinct targets, `a` and, on the pair shape only,
+`b`, whose image predates the query id and timing block, so nothing is
+expected back from them (below, "Query ids, timing blocks and diagnostic
+records"); any other value exits 64 (cases readback_kept_uninstrumented_single,
+readback_kept_uninstrumented_c). A statement has a stable `id`,
 `kind` (`promql-instant`, `promql-range`, `promql-series`, `sql-http` or
 `flight-sql`), `target`, `query`, `end_offset_ms` from the time base,
 `range_ms`, `step_ms`, `client_timeout_s` (default 120) and
@@ -2679,8 +2684,9 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
   `aa-pair` (20: 10 windows on servers a and b, alternating which answers
   first, both on the `--ravel-image`), `windows-fresh` (90, with the probe
   check), `prime` (1: the read-back's series listing) and `windows-primed`
-  (90 on the same processes, with two `/metrics` scrapes around the first)
-  (case readback_kept_shipped_run_a).
+  (90 on the same processes, with two `/metrics` scrapes around the first).
+  Run A's image has no instrument, so every list is `uninstrumented` on `a`,
+  and `aa-pair` on `a` and `b` (case readback_kept_shipped_run_a).
 - `run-b-leg-h.json`, Run B's leg H on the same bucket, 640 records plus one
   per timed-out statement: `prime` (1: the series listing on fresh
   processes, as the baseline ran), `windows-primed-p1` to `-p5` (90 each, on
@@ -2703,10 +2709,140 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
   readback_kept_shipped_leg_c). The Run B image is the `--ravel-image` and
   the Run A image is `RAVEL_IMAGE_B`, so `overhead` sets the instrument's
   image against Run A's and `overhead-aa` gives the A/A band on the Run B
-  image.
+  image. `overhead` (and its retry list) is `uninstrumented` on `b`, the
+  Run A server; every other leg C list, `overhead-aa` included, expects the
+  instrument on both servers. `run-b-leg-h.json` marks no list.
 
 A source with another window count is refused before anything starts where
 a list names an `expected_count` (case readback_kept_utc_days_not_90).
+
+#### Query ids, timing blocks and diagnostic records
+
+ADR-4802 decision 1 has the harness send its own query id, because a client
+that gave up has no response to read the server's id from. Only
+`/api/v1/query` and `/api/v1/query_range` read `X-Ravel-Query-Id`, echo it
+and render `data.stats.timings`, so the mode mints, sends and checks an id
+for `promql-instant` and `promql-range` statements alone (`QUERY_ID_KINDS` in
+`run.sh`); every other record carries `query_id` null and diagnostic source
+`not-instrumented` (case readback_kept_query_id_timings).
+
+**The id.** The first 32 hex digits of the sha256 of the UTF-8 of
+`ravel-metricsbench-query-id/1`, the seed, the plan list's label (`LABEL-p2`,
+`GROUP-600s`) and the statement id, joined by newlines. The seed is
+`METRICSBENCH_QUERY_ID_SEED`, which must be 32 lowercase hex digits or the run
+exits 65 before anything starts, and otherwise 16 random bytes. The same seed
+and statement files give the same ids; the plan refuses an id that repeats.
+The seed, its source (`METRICSBENCH_QUERY_ID_SEED` or `random`), the
+derivation and the kinds are stamped at `readback_kept.query_id` (cases
+readback_kept_query_id_timings, readback_kept_query_id_same_seed,
+readback_kept_query_id_bad_seed, readback_kept_query_id_random). Each such
+statement is sent with `-H "X-Ravel-Query-Id: ID"` and its response headers
+kept in `bodies/LABEL/STATEMENT.headers`.
+
+**The record fields.** Every record in `<out>/LABEL.results.jsonl` gains:
+
+- `query_id`: the id sent, or null.
+- `query_id_header`: the `x-ravel-query-id` of the last header block, or null.
+- `query_id_check`: `equal` (the header names the id, and the block's
+  `queryId` is absent or names it too), `mismatch` (the header, the block's
+  `queryId` or a fetched record's `queryId` names another id), `not-echoed`
+  (a response without the header), `no-response` (no HTTP response), or null
+  with no id (cases readback_kept_query_id_mismatch,
+  readback_kept_query_id_block_mismatch).
+- `diagnostic`: `source`, `fetch`, `record_status`, `ungraded` and
+  `ungraded_reason`. The source is `response` (an answer on an instrumented
+  target that carries a block), `absent` (one that carries none),
+  `error-response` (a refusal or an error: no block there and no fetch),
+  `server-record` (a timeout whose record was found), `missing` (a timeout
+  whose record was not found after the tries) or `not-instrumented` (another
+  kind, an uninstrumented target, `skipped`, `not-run`).
+- `timings`: the projection below, or null; `timings_absent`: the projection
+  paths the block lacks, as dotted paths such as
+  `fanout.slices[1].reduceMs`, or null with no block.
+
+**The projection.** `TIMING_FIELDS`: `queryId`, `route`, `wallMs`, `otherMs`,
+`seriesFolded`, `samplesFolded`, `stages.foldMs`, `stages.evaluateMs`,
+`phases.probe.busyMs`, `unionMs`, `waitMs` and `computeMs`,
+`fanout.wireUnionMs`, `fanout.slicesOmitted`, and `fanout.slices`, each entry
+projected to `index`, `worker`, `status`, `reported`, `wallMs`,
+`firstFrameMs`, `reduceMs` and `workerPeakReservedBytes`: the fields ADR-4802
+decision 2's track rules read. The nesting is the block's, so a band file
+names `readback_kept.lists.LABEL.results.records.ID.timings.phases.probe.unionMs`
+and `stage1-check.sh`'s `key[field=value]` selector reaches a slice. A value
+is copied as returned, so null stays null. A path the block lacks, or whose
+parent or slice entry is not an object, is left out and named in
+`timings_absent`; unknown keys are ignored. Null and absent therefore stay
+apart, and neither becomes 0 (case readback_kept_timings_nulls). Nothing is
+defaulted, summed or divided: the readout derives every track figure.
+
+**The record of a timed-out statement.** A statement of those kinds on an
+instrumented target that times out, by the client (curl exit 28) or by the
+server (504 or `errorType` `timeout`), has its record fetched after its
+receive time is stamped and before the next statement's one-second wait,
+outside the timed region: up to 10 tries of `GET
+/api/v1/query_diagnostics/ID` against the server that was sent the
+statement, with the same Authorization header, `--max-time` 5 each and 1 s
+apart, stopping at 200, 400 or 401. At most 10 tries and 9 waits, so at most
+59 s per timed-out statement. Each try is recorded as `try`, `http_status`,
+`curl_exit` and `error_type` (read from the body the last try left; earlier
+tries' bodies are overwritten, so theirs is null). The last try decides the
+outcome: `found` (a 200 whose body is `{"status":"success","data":{...}}`
+with `data.queryId` the id), `malformed` (any other 200), `not_found` (404),
+`unauthorized` (401), `bad_request` (400), `transport_error` (curl failed
+with no status) or `other`. Only `found` makes the source `server-record`;
+every other outcome is `missing`, with its own row (cases
+a_timeout_records_the_server_diagnostic and its `_third_try`, `_not_found`,
+`_unauthorized`, `_transport` and `_server_504` legs). By the route as #4845
+lands it, a 404 means the record was never written, was evicted (512 a
+process by default), belongs to another tenant or process, or the ring is
+off. The ring is on by default there, and `--query-diagnostics-max-bytes`
+is refused like any flag outside the allow-list (case
+readback_kept_diagnostics_flag_refused).
+
+**#4843.** A record whose status is not `ok` reads 0 for `seriesFolded` and
+`samplesFolded`, because the server writes those counts only when a fetch
+attempt succeeds. On `server-record` with a status other than `ok` the two
+are left out of the projection, `ungraded` is
+`["samplesFolded", "seriesFolded"]` and `ungraded_reason` says why. The
+record itself is kept whole and unchanged in the sidecar (case
+a_timeout_records_the_server_diagnostic).
+
+**Uninstrumented targets.** A list's `uninstrumented` names the targets whose
+image has no instrument: Run A's lists and leg C's `overhead` server b (the
+Run A image). A statement there is still sent its id, but its echo and block
+are not expected and no record is fetched: source `not-instrumented`. Retry
+lists inherit the field. Without it, the same answers read `absent` and a
+timeout `missing` (cases readback_kept_uninstrumented,
+readback_kept_uninstrumented_undeclared).
+
+**The sidecar.** `<out>/LABEL.diagnostics.jsonl` holds one line per record of
+those kinds: `id`, `query_id`, `source`, `timings` (the block whole as
+returned, or the found record's `timings`, else null), `record` (the found
+record whole, else null) and `query_id_header`. The stamped record summary
+carries `query_id`, `query_id_check`, `timings` and a short `diagnostic`
+(`source`, `fetch_outcome`, `fetch_tries` as a count, `record_status`,
+`ungraded`), and each list's `results` stamp a `diagnostics` count by source
+and by `query_id_check`. The fetch's tries and `ungraded_reason` stay in
+`results.jsonl` and the sidecar, since the summary reaches the stamp as one
+command-line argument.
+
+**Step diagnostics.** After the last list and before step `stop`, every
+list's records are checked against its sidecar and the result stamped at
+`readback_kept.diagnostics` (`verdict`, `instrumented_records`,
+`sidecar_lines`, `by_source`, and `missing`, `absent` and `mismatch` as
+`LABEL/ID` lists). A record of those kinds with no sidecar line or more than
+one, a sidecar line that names no record, a source `missing` or `absent`, or
+a `query_id_check` of `mismatch` fails step `diagnostics` with exit 70,
+naming the first five `LABEL/ID`; `readonly-after` still runs. A statement
+is never failed mid-list for these, so the remaining lists and the 600 s
+retries still run (case a_timeout_records_the_server_diagnostic_not_found).
+
+**What the mode asks a server.** `GET` of `/api/v1/status/buildinfo`,
+`/metrics`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series` and
+`/api/v1/query_diagnostics/ID`, and `POST` of `/api/v1/sql`, with no `-X`
+override (case a_timeout_records_the_server_diagnostic checks every request
+against that list). The ring is process memory, so by #4845 reading it
+writes nothing to the store; `readonly-after` checks the bucket either way.
 
 #### The probe check
 
@@ -2776,6 +2912,12 @@ checks each on the box, in this order, and records the answer on #4802:
    whether spans survive a cut.
 9. The real answers, the probe counts against the real bucket, and a
    `readonly-after` verdict that says the bucket is unchanged.
+10. The real query id and timing block on a Run B image: an instant and a
+    range answer echo the id sent in `x-ravel-query-id` and carry
+    `data.stats.timings` with that `queryId`; the diagnostics route (#4845)
+    answers a timed-out statement's id with its record; and after a client
+    disconnect the record is found within the 10 tries, which the stubs
+    cannot show.
 
 ### The falsification run
 

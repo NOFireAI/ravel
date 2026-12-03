@@ -45,6 +45,7 @@
       "description": "The overhead step: mb_single_gauge_instant (benchmarks/metrics/metrics.corpus.json) at the newest sample, sent to server a on --ravel-image (Run B) then server b on RAVEL_IMAGE_B (Run A), five passes.",
       "shape": "pair",
       "image_b": "b",
+      "uninstrumented": ["b"],
       "time_base": "newest",
       "passes": 5,
       "statements": [
