@@ -1,0 +1,869 @@
+//! Compares Ravel's `rate` and `sum`, through the public evaluator, with a
+//! port of Prometheus v3.13.1's `extrapolatedRate` and compensated sum over the
+//! MetricsBench counter family. Every expected figure in this file was
+//! registered on #3788 before the file existed.
+#![allow(clippy::expect_used)]
+
+use ravel_promql::{Evaluator, RangeMatrix, testsource::TestSource};
+
+/// `seed` in benchmarks/metrics/workload.json.
+const SEED: u64 = 927_000_933;
+/// `metricsbench_requests_total` is `families[1]` in workload.json.
+const FAMILY: u64 = 1;
+const TAG_VALUE: u64 = 0x01;
+const TAG_MISSING: u64 = 0x11;
+const TAG_RESET: u64 = 0x13;
+const TAG_OUT_OF_ORDER: u64 = 0x14;
+/// workload.json `anomalies`; stale markers apply to gauges only.
+const MISSING_ONE_IN: u64 = 500;
+const OUT_OF_ORDER_ONE_IN: u64 = 800;
+const RESET_ONE_IN: u64 = 1200;
+const INTERVAL_MS: i64 = 15_000;
+const RANGE_MS: i64 = 300_000;
+const RANGE_SECS: f64 = 300.0;
+/// The R6 cardinality run's anchor.
+const ANCHOR_MS: i64 = 1_793_595_495_000;
+const METRIC: &str = "metricsbench_requests_total";
+const JOB: [&str; 4] = [
+    "metricsbench-api",
+    "metricsbench-web",
+    "metricsbench-worker",
+    "metricsbench-db",
+];
+const METHOD: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
+const STATUS: [&str; 4] = ["200", "204", "404", "500"];
+
+/// Query texts, verbatim from benchmarks/metrics/metrics.corpus.json
+/// (version 4): mb_single_counter_rate, mb_selective_job_rate_sum,
+/// mb_fanout_total_rate, and the fan-out entry's inner expression.
+const SINGLE: &str = r#"rate(metricsbench_requests_total{job="metricsbench-api",method="GET",status="200",instance="metricsbench-instance-0"}[5m])"#;
+const JOB_SUM: &str =
+    r#"sum by (job) (rate(metricsbench_requests_total{job="metricsbench-api"}[5m]))"#;
+const FANOUT: &str = "sum(rate(metricsbench_requests_total[5m]))";
+const PER_SERIES: &str = "rate(metricsbench_requests_total[5m])";
+
+/// A generated profile: `series` counter series of `steps` scrapes, and the
+/// range query's points at steps `first_point_step` to `steps - 1`.
+struct Profile {
+    series: u64,
+    steps: u64,
+    first_point_step: u64,
+}
+
+/// 1,000,000 series at 300 per mille; the grid runs 1800 s back from step 359.
+const CARDINALITY: Profile = Profile {
+    series: 300_000,
+    steps: 360,
+    first_point_step: 239,
+};
+
+/// 1,000 series at 300 per mille; the grid runs 1485 s back from step 119.
+const CI: Profile = Profile {
+    series: 300,
+    steps: 120,
+    first_point_step: 20,
+};
+
+impl Profile {
+    fn points(&self) -> usize {
+        (self.steps - self.first_point_step) as usize
+    }
+
+    fn point_step(&self, point: usize) -> u64 {
+        self.first_point_step + point as u64
+    }
+}
+
+/// The evaluation instant of step `step`, on both profiles: values depend
+/// only on time differences.
+fn eval_ms(step: u64) -> i64 {
+    ANCHOR_MS + step as i64 * INTERVAL_MS
+}
+
+// Port of the MetricsBench counter generator, crates/ravel-bench/src/
+// metrics_gen.rs: splitmix64, mix, fires, generate_step, labels_for and the
+// Counter arm of emit_instance.
+
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn mix(coords: [u64; 4]) -> u64 {
+    let mut h = splitmix64(SEED);
+    for c in coords {
+        h = splitmix64(h ^ splitmix64(c));
+    }
+    h
+}
+
+fn fires(one_in: u64, tag: u64, g: u64, step: u64) -> bool {
+    mix([tag, FAMILY, g, step]).is_multiple_of(one_in)
+}
+
+/// Series `g`'s samples over `steps` scrapes as `(ts_ms, value)`, sorted by
+/// timestamp.
+fn counter_series(g: u64, steps: u64) -> Vec<(i64, f64)> {
+    let mut total: u64 = 0;
+    let mut samples = Vec::with_capacity(steps as usize);
+    for step in 0..steps {
+        if fires(MISSING_ONE_IN, TAG_MISSING, g, step) {
+            continue;
+        }
+        let mut ts = eval_ms(step);
+        if step >= 2 && fires(OUT_OF_ORDER_ONE_IN, TAG_OUT_OF_ORDER, g, step) {
+            ts -= 22_500;
+        }
+        if fires(RESET_ONE_IN, TAG_RESET, g, step) {
+            total = 0;
+        }
+        total += mix([TAG_VALUE, FAMILY, g, step]) % 16;
+        samples.push((ts, total as f64));
+    }
+    samples.sort_by_key(|&(ts, _)| ts);
+    samples
+}
+
+fn series_labels(g: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("__name__", METRIC.to_string()),
+        ("job", JOB[(g % 4) as usize].to_string()),
+        ("method", METHOD[((g / 4) % 4) as usize].to_string()),
+        ("status", STATUS[((g / 16) % 4) as usize].to_string()),
+        ("instance", format!("metricsbench-instance-{}", g / 64)),
+    ]
+}
+
+/// The inverse of [`series_labels`] for result series `i` of `m`, read from
+/// its instance, job, method and status labels.
+fn series_index(m: &RangeMatrix, i: usize) -> u64 {
+    let labels = &m[i].0;
+    let get = |name: &str| labels.get(name).expect("result series carries the label");
+    let position = |values: &[&str; 4], value: &str| {
+        values
+            .iter()
+            .position(|v| *v == value)
+            .expect("a generated label value") as u64
+    };
+    let instance: u64 = get("instance")
+        .strip_prefix("metricsbench-instance-")
+        .expect("instance prefix")
+        .parse()
+        .expect("decimal instance ordinal");
+    instance * 64
+        + position(&STATUS, get("status")) * 16
+        + position(&METHOD, get("method")) * 4
+        + position(&JOB, get("job"))
+}
+
+/// The label values `sum` orders its input by once `rate` has dropped
+/// `__name__`: label pairs in name order (instance, job, method, status),
+/// each compared as text.
+fn label_key(g: u64) -> Vec<String> {
+    let mut labels = series_labels(g);
+    labels.retain(|(name, _)| *name != "__name__");
+    labels.sort();
+    labels.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Series `0..series` in the order aggregate.rs sorts sum's input in.
+fn label_order(series: u64) -> Vec<u64> {
+    let mut order: Vec<u64> = (0..series).collect();
+    order.sort_by_cached_key(|&g| label_key(g));
+    order
+}
+
+fn source_for(gs: &[u64], steps: u64) -> TestSource {
+    let mut source = TestSource::new();
+    for &g in gs {
+        let labels = series_labels(g);
+        let label_refs: Vec<(&str, &str)> = labels
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let samples: Vec<(i64, f64)> = counter_series(g, steps)
+            .into_iter()
+            .map(|(ts_ms, value)| (ts_ms * 1_000_000, value))
+            .collect();
+        source = source
+            .with_series(&label_refs, &samples)
+            .expect("valid series");
+    }
+    source
+}
+
+// Reference port of Prometheus v3.13.1: promql/functions.go, extrapolatedRate
+// (float branch; the start-timestamp and histogram arms left out), and
+// util/kahansum/kahansum.go, Inc.
+
+/// The samples with `eval_ms - RANGE_MS < t <= eval_ms`: promql/engine.go
+/// matrixIterSlice keeps `t > mint`.
+fn in_window(samples: &[(i64, f64)], eval_ms: i64) -> &[(i64, f64)] {
+    let lo = samples.partition_point(|&(t, _)| t <= eval_ms - RANGE_MS);
+    let hi = samples.partition_point(|&(t, _)| t <= eval_ms);
+    &samples[lo..hi]
+}
+
+fn prom_extrapolated_rate(
+    w: &[(i64, f64)],
+    range_start_ms: i64,
+    range_end_ms: i64,
+    range_secs: f64,
+    is_counter: bool,
+    is_rate: bool,
+) -> Option<f64> {
+    let n = w.len();
+    if n < 2 {
+        return None;
+    }
+    let (t_first, f_first) = w[0];
+    let (t_last, f_last) = w[n - 1];
+    let mut result = f_last - f_first;
+    if is_counter {
+        let mut prev = f_first;
+        for &(_, f) in &w[1..] {
+            if f < prev {
+                result += prev;
+            }
+            prev = f;
+        }
+    }
+    let mut duration_to_start = (t_first - range_start_ms) as f64 / 1000.0;
+    let mut duration_to_end = (range_end_ms - t_last) as f64 / 1000.0;
+    let sampled = (t_last - t_first) as f64 / 1000.0;
+    let avg = sampled / (n - 1) as f64;
+    let threshold = avg * 1.1;
+    if duration_to_start >= threshold {
+        duration_to_start = avg / 2.0;
+    }
+    if is_counter {
+        let mut zero = duration_to_start;
+        if result > 0.0 && f_first >= 0.0 {
+            zero = sampled * (f_first / result);
+        }
+        if zero < duration_to_start {
+            duration_to_start = zero;
+        }
+    }
+    if duration_to_end >= threshold {
+        duration_to_end = avg / 2.0;
+    }
+    let mut factor = (sampled + duration_to_start + duration_to_end) / sampled;
+    if is_rate {
+        factor /= range_secs;
+    }
+    Some(result * factor)
+}
+
+fn kahansum_inc(inc: f64, sum: f64, c: f64) -> (f64, f64) {
+    let t = sum + inc;
+    let c = if t.is_infinite() {
+        0.0
+    } else if sum.abs() >= inc.abs() {
+        c + ((sum - t) + inc)
+    } else {
+        c + ((inc - t) + sum)
+    };
+    (t, c)
+}
+
+/// The oracle's `sum` (promql/engine.go aggregation): the first member sets
+/// the sum, each later one goes through [`kahansum_inc`].
+#[derive(Default, Clone, Copy)]
+struct PromSum {
+    sum: f64,
+    c: f64,
+    seen: bool,
+}
+
+impl PromSum {
+    fn add(&mut self, v: f64) {
+        if self.seen {
+            (self.sum, self.c) = kahansum_inc(v, self.sum, self.c);
+        } else {
+            self.sum = v;
+            self.c = 0.0;
+            self.seen = true;
+        }
+    }
+
+    fn value(&self) -> f64 {
+        if self.sum.is_infinite() {
+            self.sum
+        } else {
+            self.sum + self.c
+        }
+    }
+}
+
+/// The fold the cardinality replay applies to Ravel's per-series values in
+/// place of Ravel's `sum`, starting at a zero sum and compensation;
+/// `ci_profile_sum_gaps_are_one_ulp` shows the two equal in bits.
+#[derive(Default, Clone, Copy)]
+struct ZeroFold {
+    sum: f64,
+    c: f64,
+}
+
+impl ZeroFold {
+    fn add(&mut self, v: f64) {
+        (self.sum, self.c) = kahansum_inc(v, self.sum, self.c);
+    }
+
+    fn value(&self) -> f64 {
+        self.sum + self.c
+    }
+}
+
+// ulp_distance and distance_key are copied from
+// crates/ravel-promql-difftest/src/comparator.rs, the measure behind the
+// benchmark's ulp_gaps (crates/ravel-bench/src/metrics_query.rs, UlpGap).
+// ravel-promql cannot depend on that crate: it depends on ravel-query, which
+// depends on ravel-promql.
+
+fn ulp_distance(a: f64, b: f64) -> Option<u64> {
+    if a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) {
+        return Some(0);
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    Some(distance_key(a).abs_diff(distance_key(b)))
+}
+
+fn distance_key(x: f64) -> u64 {
+    let magnitude = x.to_bits() & !(1u64 << 63);
+    if x.is_sign_negative() {
+        (1u64 << 63) - magnitude
+    } else {
+        (1u64 << 63) + magnitude
+    }
+}
+
+fn d(port: f64, ravel: f64) -> u64 {
+    ulp_distance(port, ravel).expect("finite values")
+}
+
+fn ravel_higher(port: f64, ravel: f64) -> bool {
+    distance_key(ravel) > distance_key(port)
+}
+
+/// The port's rate at series `samples`' window ending at `step`.
+fn port_rate(samples: &[(i64, f64)], step: u64) -> f64 {
+    let e = eval_ms(step);
+    prom_extrapolated_rate(
+        in_window(samples, e),
+        e - RANGE_MS,
+        e,
+        RANGE_SECS,
+        true,
+        true,
+    )
+    .expect("two or more samples in the window")
+}
+
+fn port_values(samples: &[(i64, f64)], p: &Profile) -> Vec<f64> {
+    (0..p.points())
+        .map(|point| port_rate(samples, p.point_step(point)))
+        .collect()
+}
+
+fn ravel_range(source: &TestSource, query: &str, p: &Profile) -> RangeMatrix {
+    Evaluator::new()
+        .range(
+            source,
+            query,
+            eval_ms(p.first_point_step),
+            eval_ms(p.steps - 1),
+            INTERVAL_MS,
+        )
+        .expect("evaluates")
+}
+
+/// Result series `i`'s values, one per point, after asserting each sample
+/// sits on the profile's grid at its own point.
+fn grid_values(m: &RangeMatrix, i: usize, p: &Profile) -> Vec<f64> {
+    let samples = &m[i].1;
+    assert_eq!(samples.len(), p.points(), "result series {i} point count");
+    samples
+        .iter()
+        .enumerate()
+        .map(|(point, s)| {
+            assert_eq!(s.ts_ns % 1_000_000, 0, "whole milliseconds");
+            let offset_ms = s.ts_ns / 1_000_000 - ANCHOR_MS;
+            assert_eq!(offset_ms % INTERVAL_MS, 0, "on the scrape grid");
+            let at = offset_ms / INTERVAL_MS - p.first_point_step as i64;
+            assert_eq!(at, point as i64, "result series {i} sample {point}");
+            s.value
+        })
+        .collect()
+}
+
+// Recorded by the Prometheus v3.13.1 oracle in the R6 benchmark release
+// (metricsbench-r6-20261105, out-cardinality/query.log, anchor 1793595495000
+// ms), which is not in the repository. Point i is step 239 + i.
+
+#[rustfmt::skip]
+const ORACLE_SINGLE: &[u64] = &[
+    0x3fe14a8dec3d14a8, 0x3fe02b1da46102b1, 0x3fe08158ed230815, 0x3fdefd4e25b9efd4, 0x3fdc4b73dfa9c4b6, 0x3fdd31674c59d316, 0x3fdddddddddddddd,
+    0x3fdc4b73dfa9c4b6, 0x3fdcbe6d9601cbe6, 0x3fdb2c0397cdb2bf, 0x3fd87a2951bd87a2, 0x3fdaf286bca1af28, 0x3fda7f8d0649a7f8, 0x3fd8ed2308158ed1,
+    0x3fdb658072f9b657, 0x3fd8b3a62ce98b3a, 0x3fd840ac7691840a, 0x3fdab909e175ab90, 0x3fdd6ae42785d6ad, 0x3fdc84f0bad5c84e, 0x3fdec3d14a8dec3c,
+    0x3fdddddddddddddd, 0x3fdec3d14a8dec3c, 0x3fde175ab909e175, 0x3fdcf7ea712dcf7e,
+];
+
+#[rustfmt::skip]
+const ORACLE_JOB_SUM: &[u64] = &[
+    0x40e6c8e0dbe05e1f, 0x40e6d558a8adfa18, 0x40e6cabcfe6fd2b2, 0x40e6da0461dc8d7b, 0x40e6e671bf2a8498, 0x40e6e5c3c198aed7, 0x40e6eecf5e98132d,
+    0x40e7050289645562, 0x40e7181b1934d841, 0x40e7241b8a420c0f, 0x40e72949ae01b468, 0x40e7357cfce996db, 0x40e748f9a0f89090, 0x40e764b6b873d373,
+    0x40e76fee96bcffa2, 0x40e77dceaea077ca, 0x40e77f194e511a8a, 0x40e78a54e4b966b1, 0x40e7866fdcfb2d0f, 0x40e78d13d650c1c9, 0x40e786a0302e4e88,
+    0x40e78cd06db6f1c1, 0x40e7a883d47a73a9, 0x40e7a80eb01c39ca, 0x40e79d1064ba5b54, 0x40e7ad1b24ad82b1, 0x40e7a8cf811440fa, 0x40e79c67290e7340,
+];
+
+#[rustfmt::skip]
+const ORACLE_FANOUT: &[u64] = &[
+    0x4106e81a70b22d6b, 0x4106eb673e2159a0, 0x4106e978fe2cbabb, 0x4106ed1e5ad975c6, 0x4106f7509c73f94a, 0x4106fb4ddd76a267, 0x41070498f905f530,
+    0x41070b83823c5584, 0x410715c7d139faaa, 0x41071ad1002eb37c, 0x41072160636c4056, 0x410723751129fc78, 0x41072715972cde6c, 0x41073706afc396c6,
+    0x41074602aa82bcd4, 0x41075420063c0e25, 0x41075a549c2023ff, 0x41076043c4540023, 0x410766996f68fcab, 0x41076fbae84dd15b, 0x410772aace1f3c4e,
+    0x4107785f7a16f24c, 0x410787c00c174e60, 0x41078725f89896fc, 0x410784be3da12831, 0x410791229f3bfbc2, 0x410798568e70eb46, 0x410797c57aaa85a0,
+];
+
+// From the offline model of #3788, cardinality profile: series, step, samples
+// in the window, first value in the window, the port's bits, Ravel's bits. In
+// each, the window's first sample is 30 s after the window start.
+#[rustfmt::skip]
+const CLAMP_WINDOWS: &[(u64, u64, usize, u64, u64, u64)] = &[
+    (13809, 309, 19, 6, 0x3fdc10aff9ee8dd7, 0x3fdc962fc962fc96),
+    (17820, 349, 19, 7, 0x3fd96f1f7a80308b, 0x3fda3d70a3d70a3d),
+    (19543, 332, 19, 7, 0x3fe1fab0bc1cd2de, 0x3fe23d70a3d70a3d),
+    (43359, 293, 19, 6, 0x3fd88e99fab0bc1c, 0x3fd92c5f92c5f92c),
+    (46199, 243, 19, 6, 0x3fdd2956d9b1df61, 0x3fdda740da740da6),
+    (46308, 266, 19, 6, 0x3fd81e573ac901e5, 0x3fd8bf258bf258c0),
+    (49069, 272, 19, 7, 0x3fe16e5d4c3b2a19, 0x3fe1b4e81b4e81b5),
+    (50351, 253, 19, 5, 0x3fdabfe7ba375f31, 0x3fdb17e4b17e4b19),
+    (54771, 318, 19, 5, 0x3fdba06d3a06d3a0, 0x3fdbf258bf258bf2),
+    (58682, 282, 19, 6, 0x3fdc10aff9ee8dd7, 0x3fdc962fc962fc96),
+    (73489, 354, 19, 10, 0x3fe4641fdb97530e, 0x3fe4e81b4e81b4e8),
+    (76627, 310, 18, 9, 0x3fe0e8e8e8e8e8e8, 0x3fe162fc962fc963),
+    (84012, 264, 19, 9, 0x3fe313579be02468, 0x3fe3851eb851eb85),
+    (88618, 272, 18, 7, 0x3fdef6f6f6f6f6f6, 0x3fdf92c5f92c5f93),
+    (89319, 258, 19, 7, 0x3fdb684bda12f684, 0x3fdc28f5c28f5c29),
+    (92432, 269, 19, 6, 0x3fdd999999999999, 0x3fde147ae147ae14),
+    (94298, 332, 19, 9, 0x3fe0c5f92c5f92c5, 0x3fe147ae147ae148),
+    (98979, 289, 19, 8, 0x3fe39fab0bc1cd2d, 0x3fe3f258bf258bf3),
+    (115162, 289, 19, 3, 0x3fd5ed097b425ed0, 0x3fd5f92c5f92c5f9),
+    (118643, 316, 19, 4, 0x3fddd1baf98d76b4, 0x3fddddddddddddde),
+    (118921, 253, 19, 3, 0x3fd34b78fbd40184, 0x3fd369d0369d0369),
+    (138686, 251, 19, 5, 0x3fd775f31aed6a92, 0x3fd7e4b17e4b17e6),
+    (142168, 284, 19, 8, 0x3fe08dd7cc6bb5aa, 0x3fe0f5c28f5c28f6),
+    (151956, 301, 19, 4, 0x3fd65d4c3b2a1907, 0x3fd69d0369d0369c),
+    (168378, 260, 19, 10, 0x3fe6091a2b3c4d5e, 0x3fe681b4e81b4e82),
+    (189461, 245, 19, 4, 0x3fd7e635dad524c9, 0x3fd81b4e81b4e81b),
+    (191260, 311, 19, 5, 0x3fe232d21c10aff9, 0x3fe23d70a3d70a3d),
+    (200719, 296, 19, 5, 0x3fd9df623a67eac2, 0x3fda3d70a3d70a3e),
+    (203240, 347, 19, 10, 0x3fe232d21c10aff9, 0x3fe2c5f92c5f92c6),
+    (205251, 357, 19, 6, 0x3fdeb240795ceb23, 0x3fdf258bf258bf24),
+    (217230, 333, 19, 5, 0x3fdcb91419ca252a, 0x3fdd0369d0369d03),
+    (224175, 356, 19, 8, 0x3fdf5aa499388276, 0x3fe01b4e81b4e81a),
+    (227191, 242, 19, 6, 0x3fda17839a5bc7de, 0x3fdaaaaaaaaaaaab),
+    (239780, 343, 19, 7, 0x3fde7a1f19690e07, 0x3fdf258bf258bf26),
+    (243935, 269, 19, 10, 0x3fe26af37c048d15, 0x3fe2fc962fc962fd),
+    (244772, 269, 19, 6, 0x3fe0a9e87c65a438, 0x3fe0da740da740da),
+    (258437, 305, 19, 5, 0x3fe1c28f5c28f5c2, 0x3fe1d0369d0369d0),
+    (263096, 253, 19, 7, 0x3fe0e209dc598153, 0x3fe12c5f92c5f92c),
+    (271733, 252, 19, 5, 0x3fe313579be02468, 0x3fe317e4b17e4b18),
+    (276855, 325, 19, 7, 0x3fe01d950c83fb72, 0x3fe06d3a06d3a06c),
+    (280394, 350, 19, 6, 0x3fe0a9e87c65a438, 0x3fe0da740da740da),
+    (287074, 354, 19, 5, 0x3fdf22833944a55b, 0x3fdf5c28f5c28f5e),
+];
+
+/// One CLAMP_WINDOWS row against the port and Ravel's value at its window.
+fn check_clamp_row(row: &(u64, u64, usize, u64, u64, u64), samples: &[(i64, f64)], ravel: f64) {
+    let &(g, step, count, first_value, port_bits, ravel_bits) = row;
+    let e = eval_ms(step);
+    let w = in_window(samples, e);
+    assert_eq!(w.len(), count, "series {g} step {step}: samples in window");
+    assert_eq!(
+        w[0].1.to_bits(),
+        (first_value as f64).to_bits(),
+        "series {g} step {step}: first value"
+    );
+    assert_eq!(
+        w[0].0 - (e - RANGE_MS),
+        30_000,
+        "series {g} step {step}: first sample offset"
+    );
+    let port = port_rate(samples, step);
+    assert_eq!(
+        port.to_bits(),
+        port_bits,
+        "series {g} step {step}: port bits {:#018x}",
+        port.to_bits()
+    );
+    assert_eq!(
+        ravel.to_bits(),
+        ravel_bits,
+        "series {g} step {step}: Ravel bits {:#018x}",
+        ravel.to_bits()
+    );
+    assert!(
+        ravel_higher(port, ravel),
+        "series {g} step {step}: Ravel higher"
+    );
+}
+
+#[test]
+fn oracle_port_matches_the_recorded_single_series_points() {
+    assert_eq!(ORACLE_SINGLE.len(), 25);
+    assert_eq!(ORACLE_JOB_SUM.len(), 28);
+    assert_eq!(ORACLE_FANOUT.len(), 28);
+    assert_eq!(
+        ORACLE_SINGLE.len() + ORACLE_JOB_SUM.len() + ORACLE_FANOUT.len(),
+        81
+    );
+    assert_eq!(eval_ms(CARDINALITY.first_point_step), 1_793_599_080_000);
+
+    let samples = counter_series(0, CARDINALITY.steps);
+    for (point, want) in ORACLE_SINGLE.iter().enumerate() {
+        let got = port_rate(&samples, CARDINALITY.point_step(point));
+        assert_eq!(
+            got.to_bits(),
+            *want,
+            "point {point}: port {:#018x}",
+            got.to_bits()
+        );
+    }
+}
+
+#[test]
+fn single_series_gap_is_two_ulp() {
+    let p = &CARDINALITY;
+    let gs: Vec<u64> = (0..64).collect();
+    let m = ravel_range(&source_for(&gs, p.steps), SINGLE, p);
+    assert_eq!(m.len(), 1);
+    assert_eq!(series_index(&m, 0), 0);
+    let ravel = grid_values(&m, 0, p);
+    let port = port_values(&counter_series(0, p.steps), p);
+
+    let gaps: Vec<u64> = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).collect();
+    assert_eq!(gaps.iter().max().copied(), Some(2), "max d");
+    assert_eq!(
+        gaps.iter().filter(|&&x| x != 0).count(),
+        42,
+        "points that differ"
+    );
+    let histogram: Vec<usize> = (0..=2)
+        .map(|k| gaps.iter().filter(|&&x| x == k).count())
+        .collect();
+    assert_eq!(histogram, vec![79, 39, 3], "points at d 0, 1, 2");
+
+    let lower: Vec<usize> = (0..p.points())
+        .filter(|&i| gaps[i] != 0 && !ravel_higher(port[i], ravel[i]))
+        .collect();
+    assert_eq!(lower, vec![105], "the one point where Ravel is lower");
+    assert_eq!(p.point_step(105), 344);
+    assert_eq!(p.point_step(61), 300);
+    assert_eq!(port[61].to_bits(), 0x3fde8a546f61e8a4, "port at step 300");
+    assert_eq!(ravel[61].to_bits(), 0x3fde8a546f61e8a6, "Ravel at step 300");
+}
+
+#[test]
+fn clamp_windows_differ_by_the_registered_bits() {
+    let p = &CARDINALITY;
+    let gs: Vec<u64> = CLAMP_WINDOWS.iter().map(|row| row.0).collect();
+    let m = ravel_range(&source_for(&gs, p.steps), PER_SERIES, p);
+    assert_eq!(m.len(), 42);
+
+    let mut by_series: Vec<(u64, Vec<(i64, f64)>, Vec<f64>)> = (0..m.len())
+        .map(|i| {
+            let g = series_index(&m, i);
+            (g, counter_series(g, p.steps), grid_values(&m, i, p))
+        })
+        .collect();
+    by_series.sort_by_key(|(g, _, _)| *g);
+    let mut found: Vec<u64> = by_series.iter().map(|(g, _, _)| *g).collect();
+    found.dedup();
+    let mut want = gs.clone();
+    want.sort_unstable();
+    assert_eq!(found, want, "one result series per row");
+
+    for row in CLAMP_WINDOWS {
+        let (_, samples, ravel) = by_series
+            .iter()
+            .find(|(g, _, _)| *g == row.0)
+            .expect("row series in the result");
+        let point = (row.1 - p.first_point_step) as usize;
+        check_clamp_row(row, samples, ravel[point]);
+    }
+
+    let mut windows = 0;
+    let mut above_64: Vec<(u64, u64)> = Vec::new();
+    for (g, samples, ravel) in &by_series {
+        for point in 0..p.points() {
+            let step = p.point_step(point);
+            let gap = d(port_rate(samples, step), ravel[point]);
+            windows += 1;
+            if gap > 64 {
+                above_64.push((*g, step));
+            } else {
+                assert!(gap <= 2, "series {g} step {step}: d {gap}");
+            }
+        }
+    }
+    assert_eq!(windows, 5_082);
+    let mut rows: Vec<(u64, u64)> = CLAMP_WINDOWS.iter().map(|r| (r.0, r.1)).collect();
+    rows.sort_unstable();
+    assert_eq!(above_64, rows, "windows with d above 64");
+}
+
+#[test]
+fn ci_profile_sum_gaps_are_one_ulp() {
+    let p = &CI;
+    let gs: Vec<u64> = (0..p.series).collect();
+    let series: Vec<Vec<(i64, f64)>> = gs.iter().map(|&g| counter_series(g, p.steps)).collect();
+    assert_eq!(
+        series.iter().map(Vec::len).sum::<usize>(),
+        35_933,
+        "samples"
+    );
+    let source = source_for(&gs, p.steps);
+
+    // (a) The single series.
+    let m = ravel_range(&source, SINGLE, p);
+    assert_eq!(m.len(), 1);
+    assert_eq!(series_index(&m, 0), 0);
+    let ravel = grid_values(&m, 0, p);
+    let port = port_values(&series[0], p);
+    let max = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).max();
+    assert_eq!(max, Some(1), "single: max d");
+
+    // (b) Every window of every series.
+    let m = ravel_range(&source, PER_SERIES, p);
+    assert_eq!(m.len(), 300);
+    let mut ravel_per: Vec<Vec<f64>> = vec![Vec::new(); gs.len()];
+    for i in 0..m.len() {
+        let g = series_index(&m, i) as usize;
+        assert!(ravel_per[g].is_empty(), "series {g} once");
+        ravel_per[g] = grid_values(&m, i, p);
+    }
+    let mut port_per: Vec<Vec<f64>> = Vec::with_capacity(gs.len());
+    let mut histogram = [0usize; 3];
+    let mut windows = 0;
+    for (g, samples) in series.iter().enumerate() {
+        for point in 0..p.points() {
+            let w = in_window(samples, eval_ms(p.point_step(point)));
+            assert!(
+                w.len() >= 2,
+                "series {g} point {point}: two or more samples"
+            );
+        }
+        let port = port_values(samples, p);
+        for (point, (&a, &b)) in port.iter().zip(&ravel_per[g]).enumerate() {
+            let gap = d(a, b);
+            assert!(gap <= 2, "series {g} point {point}: d {gap}");
+            histogram[gap as usize] += 1;
+            windows += 1;
+        }
+        port_per.push(port);
+    }
+    assert_eq!(windows, 30_000);
+    assert_eq!(histogram, [19_134, 10_293, 573], "windows at d 0, 1, 2");
+
+    let order = label_order(p.series);
+    let job_members: Vec<usize> = order
+        .iter()
+        .filter(|&&g| g % 4 == 0)
+        .map(|&g| g as usize)
+        .collect();
+    let all_members: Vec<usize> = order.iter().map(|&g| g as usize).collect();
+
+    // (c) sum by (job) over the api series.
+    let m = ravel_range(&source, JOB_SUM, p);
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].0.len(), 1);
+    assert_eq!(m[0].0.get("job"), Some("metricsbench-api"));
+    let job_sum = grid_values(&m, 0, p);
+
+    // (d) sum over every series.
+    let m = ravel_range(&source, FANOUT, p);
+    assert_eq!(m.len(), 1);
+    assert!(m[0].0.is_empty());
+    let fanout = grid_values(&m, 0, p);
+
+    let mut job_max = 0;
+    let mut fanout_max = 0;
+    for point in 0..p.points() {
+        let mut job_port = PromSum::default();
+        let mut job_fold = ZeroFold::default();
+        for &g in &job_members {
+            job_port.add(port_per[g][point]);
+            job_fold.add(ravel_per[g][point]);
+        }
+        let mut all_port = PromSum::default();
+        let mut all_fold = ZeroFold::default();
+        for &g in &all_members {
+            all_port.add(port_per[g][point]);
+            all_fold.add(ravel_per[g][point]);
+        }
+        job_max = job_max.max(d(job_port.value(), job_sum[point]));
+        fanout_max = fanout_max.max(d(all_port.value(), fanout[point]));
+
+        // (e) Ravel's sum is the fold of Ravel's own per-series values.
+        assert_eq!(
+            job_fold.value().to_bits(),
+            job_sum[point].to_bits(),
+            "job sum fold at point {point}"
+        );
+        assert_eq!(
+            all_fold.value().to_bits(),
+            fanout[point].to_bits(),
+            "fan-out fold at point {point}"
+        );
+    }
+    assert_eq!(job_max, 1, "job sum: max d");
+    assert_eq!(fanout_max, 1, "fan-out: max d");
+}
+
+/// Max d over `gaps`, the first point that reaches it, and the count of
+/// points at d 0.
+fn sum_gap_summary(gaps: &[u64]) -> (u64, usize, usize) {
+    let max = gaps.iter().max().copied().expect("points");
+    let first = gaps.iter().position(|&g| g == max).expect("max is present");
+    let zeros = gaps.iter().filter(|&&g| g == 0).count();
+    (max, first, zeros)
+}
+
+#[test]
+#[ignore = "release-mode replay of the cardinality profile for #3788: cargo test --locked -p ravel-promql --release --test rate_oracle_3788 -- --ignored --exact cardinality_replay_reproduces_the_published_gaps"]
+fn cardinality_replay_reproduces_the_published_gaps() {
+    let p = &CARDINALITY;
+    let points = p.points();
+    let instances = p.series.div_ceil(64);
+    assert_eq!(instances, 4_688);
+    let mut instance_order: Vec<u64> = (0..instances).collect();
+    instance_order.sort_by_cached_key(|k| format!("metricsbench-instance-{k}"));
+
+    let mut walk: Vec<u64> = Vec::with_capacity(p.series as usize);
+    let mut samples_generated = 0usize;
+    let mut windows = 0usize;
+    // d at 0, 1, 2, 3 to 64, above 64.
+    let mut histogram = [0usize; 5];
+    let mut above_64: Vec<(u64, u64)> = Vec::new();
+    let mut series_0_gaps: Vec<u64> = Vec::new();
+    let mut fanout_port = vec![PromSum::default(); points];
+    let mut fanout_fold = vec![ZeroFold::default(); points];
+    let mut job_port = vec![PromSum::default(); points];
+    let mut job_fold = vec![ZeroFold::default(); points];
+
+    for &k in &instance_order {
+        let gs: Vec<u64> = (64 * k..=(64 * k + 63).min(p.series - 1)).collect();
+        let m = ravel_range(&source_for(&gs, p.steps), PER_SERIES, p);
+        assert_eq!(m.len(), gs.len(), "instance {k}: result series");
+        let mut members: Vec<(Vec<String>, usize)> = (0..m.len())
+            .map(|i| {
+                let labels = &m[i].0;
+                let key = ["job", "method", "status"]
+                    .iter()
+                    .map(|name| labels.get(name).expect("label").to_string())
+                    .collect();
+                (key, i)
+            })
+            .collect();
+        members.sort();
+        for (_, i) in members {
+            let g = series_index(&m, i);
+            walk.push(g);
+            let samples = counter_series(g, p.steps);
+            samples_generated += samples.len();
+            let ravel = grid_values(&m, i, p);
+            for point in 0..points {
+                let step = p.point_step(point);
+                let port = port_rate(&samples, step);
+                let gap = d(port, ravel[point]);
+                windows += 1;
+                let bucket = match gap {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3..=64 => 3,
+                    _ => 4,
+                };
+                histogram[bucket] += 1;
+                if gap > 64 {
+                    above_64.push((g, step));
+                    let row = CLAMP_WINDOWS
+                        .iter()
+                        .find(|r| (r.0, r.1) == (g, step))
+                        .expect("a window above 64 ULP is a CLAMP_WINDOWS row");
+                    check_clamp_row(row, &samples, ravel[point]);
+                }
+                if g == 0 {
+                    series_0_gaps.push(gap);
+                }
+                fanout_port[point].add(port);
+                fanout_fold[point].add(ravel[point]);
+                if g % 4 == 0 {
+                    job_port[point].add(port);
+                    job_fold[point].add(ravel[point]);
+                }
+            }
+        }
+    }
+
+    assert_eq!(walk, label_order(p.series), "the walk is label_order");
+    assert_eq!(windows, 36_300_000, "windows compared");
+    assert_eq!(samples_generated, 107_784_742, "samples generated");
+    let mut rows: Vec<(u64, u64)> = CLAMP_WINDOWS.iter().map(|r| (r.0, r.1)).collect();
+    rows.sort_unstable();
+    above_64.sort_unstable();
+    assert_eq!(above_64, rows, "windows with d above 64");
+    assert_eq!(histogram[4], 42, "d above 64");
+    assert_eq!(histogram[1], 12_300_422, "d of 1");
+    assert_eq!(histogram[2], 667_701, "d of 2");
+    assert_eq!(histogram[3], 0, "d from 3 to 64");
+    assert_eq!(histogram[0], 23_331_835, "d of 0");
+
+    assert_eq!(series_0_gaps.len(), points);
+    assert_eq!(
+        series_0_gaps.iter().max().copied(),
+        Some(2),
+        "series 0: max d"
+    );
+    assert_eq!(
+        series_0_gaps.iter().filter(|&&x| x != 0).count(),
+        42,
+        "series 0: points that differ"
+    );
+
+    for (point, want) in ORACLE_FANOUT.iter().enumerate() {
+        let got = fanout_port[point].value().to_bits();
+        assert_eq!(got, *want, "fan-out oracle point {point}: port {got:#018x}");
+    }
+    for (point, want) in ORACLE_JOB_SUM.iter().enumerate() {
+        let got = job_port[point].value().to_bits();
+        assert_eq!(got, *want, "job sum oracle point {point}: port {got:#018x}");
+    }
+
+    let fanout_gaps: Vec<u64> = (0..points)
+        .map(|i| d(fanout_port[i].value(), fanout_fold[i].value()))
+        .collect();
+    assert_eq!(
+        sum_gap_summary(&fanout_gaps),
+        (1_072_151_096, 30, 58),
+        "fan-out: max d, its first point, points at d 0"
+    );
+    assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea4ae2f667);
+    assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
+
+    let job_gaps: Vec<u64> = (0..points)
+        .map(|i| d(job_port[i].value(), job_fold[i].value()))
+        .collect();
+    assert_eq!(
+        sum_gap_summary(&job_gaps),
+        (2_468_810_831, 108, 80),
+        "job sum: max d, its first point, points at d 0"
+    );
+    assert_eq!(job_fold[108].value().to_bits(), 0x40e9153e58a8b7d3);
+    assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
+}
