@@ -1557,7 +1557,8 @@ pre-registration must state.
   `l1Parts`, `segmentsPredicted` and `segmentsOpened` only when a fetch
   attempt succeeds. A query cut by a deadline, a cancellation, an error or a
   cap refusal before then shows them as 0, which means not written (#4833,
-  #4841; issue #4843 tracks this). Until that fix lands, the
+  #4841; issue #4843 tracks this; that fix has landed, see the
+  unfinished-query counts amendment below). Until that fix lands, the
   pre-registration reads these six fields from an answered statement only,
   never from a record whose status is not `ok`: T5's and T6's steps times
   `seriesFolded` against `samplesFolded`, and the "30-day unaligned window,
@@ -1597,3 +1598,31 @@ pre-registration must state.
   the stamp on. #4848.
 
 Refs: #4802, #4818, #4838, #4842, #4843
+
+## Amendment (2026-12-03, #4802): counts on a query that did not finish
+
+<!-- amendment-applies: sections="Amendment (2026-12-03, #4802): the instrument as landed" pointer="unfinished-query counts amendment" -->
+<!-- amendment-supersedes: phrase="Until that fix lands" pointer="unfinished-query counts amendment" -->
+
+The entry "Counts on a query that did not finish" in the instrument
+amendment above describes the six counts before the fix for issue #4843,
+which has now landed, so that issue is no longer open. Each count is now
+written when the query reaches it, and a count the query did not reach
+renders `null`, never 0:
+
+- `l0Segments`, `l1Parts` and `segmentsPredicted` are the last resolved
+  attempt's, written once its resolve and the request-budget check that
+  follows it pass, before its fetch starts.
+- `segmentsOpened` is the segments that attempt opened before it ended,
+  written when the attempt returns or when the deadline or a client
+  disconnect drops it.
+- `seriesFolded` and `samplesFolded` are written only when the fold
+  completes and passes its series and sample cap checks.
+- A query that resolves nothing, such as `1 + 1`, reports all six as
+  `null`, on a successful response too.
+
+So a 0 in any of the six is a real zero. "Stage timings (ADR-4802)" in
+`docs/query-engine.md` describes the counts in full. This section changes
+no decision, no rule threshold and no format.
+
+Refs: #4802, #4843

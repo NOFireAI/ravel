@@ -4802,9 +4802,11 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   `auditMs`, `encodeMs`, and the catalog's split of the resolve stage,
   `resolveGenerationsMs`, `resolveListWaveMs`, `resolveRecordsMs` and
   `resolveOtherMs` (below).
-- `snapshot`: `l0Segments`, `l1Parts`.
+- `snapshot`: `l0Segments`, `l1Parts`, each an integer, or `null` when the
+  query did not reach it ("Counts", below).
 - `segmentsPredicted`, `segmentsOpened`, `seriesFolded`, `samplesFolded`,
-  `peakReservedBytes`, `timerReads`.
+  each an integer or `null` in the same way, then `peakReservedBytes`,
+  `timerReads`.
 - `phases`: one member per query phase, keyed `resolve`, `plan`, `probe`,
   `scan`, `keyIndex`, `fetch` in that order (the names and order of
   `QueryPhase::ALL`, the same phases as `stats.phases`), each
@@ -4895,8 +4897,10 @@ Each count is written when the query reaches it, so a query that timed out,
 was canceled or failed reports the counts it reached, and a count it did not
 reach is null, never 0. `l0Segments`, `l1Parts` and
 `segmentsPredicted` are the last resolved attempt's, written once its resolve
-returns, before its fetch starts; a retry overwrites them with the second
-attempt's (code only: `engine.rs`, `resolve_snapshot_with_retry`).
+and the request-budget check that follows it pass, before its fetch starts,
+so a query that check refuses reports them as null; a retry overwrites them
+with the second attempt's (code only: `engine.rs`,
+`resolve_snapshot_with_retry`).
 `segmentsOpened` is the segments that attempt opened before it
 ended, written on any exit: when the attempt returns, or when the deadline or
 a client disconnect drops it. `seriesFolded` and `samplesFolded` are written
