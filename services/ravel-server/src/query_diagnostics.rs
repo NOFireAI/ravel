@@ -1781,13 +1781,6 @@ mod tests {
             },
         });
         let nanos = stage_nanos(&record).expect("eight figures");
-        assert_eq!(
-            nanos,
-            [
-                1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000,
-                8_000_000,
-            ]
-        );
         let metrics = QueryAccountingMetrics::new(HashSet::new());
         metrics.observe_promql_stages(PromqlOutcome::Error, &nanos);
         let body = render_stages(&metrics);
@@ -1809,6 +1802,13 @@ mod tests {
                 assert_eq!(line_count(&body, &line), 1, "{line}\n{body}");
             }
         }
+        assert_eq!(
+            nanos,
+            [
+                1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000, 7_000_000,
+                8_000_000,
+            ]
+        );
     }
 
     /// Issue #4819: with the ring off and no line written, the sink skips
