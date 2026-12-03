@@ -247,6 +247,9 @@ mod tests {
     use ravel_commit::{keys, publish, record};
     use ravel_cpu_gate::MonotonicClock;
     use ravel_maintain::QueryAuditSink;
+    use ravel_object_store::fault::{
+        FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
         Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta,
@@ -767,7 +770,7 @@ mod tests {
     /// sides of the store time. It counts both by key: a key ending in
     /// `.rseg` is a data object, every other key a catalog object.
     struct ClockedStore {
-        inner: Arc<MemoryStore>,
+        inner: Arc<dyn ObjectStoreBackend>,
         clock: Arc<TestClock>,
         store_clock: Arc<StoreClock>,
         catalog_gets: AtomicU64,
@@ -839,10 +842,12 @@ mod tests {
         }
     }
 
-    /// An audit sink whose every submission moves the test clock 11 ms.
+    /// An audit sink whose every submission moves the test clock 11 ms, and
+    /// fails when `fails` is set.
     struct ClockedAudit {
         clock: Arc<TestClock>,
         submits: AtomicU64,
+        fails: bool,
     }
 
     #[async_trait::async_trait]
@@ -850,7 +855,34 @@ mod tests {
         async fn submit(&self, _event: ravel_maintain::AuditEvent) -> ravel_maintain::Result<()> {
             self.submits.fetch_add(1, Ordering::SeqCst);
             self.clock.advance(AUDIT_SUBMIT_NS);
+            if self.fails {
+                return Err(ravel_maintain::MaintainError::AuditFlush(
+                    "audit store down".to_string(),
+                ));
+            }
             Ok(())
+        }
+    }
+
+    /// A diagnostic sink that keeps every record it is handed.
+    #[derive(Default)]
+    struct CollectingSink {
+        records: std::sync::Mutex<Vec<crate::QueryDiagnosticRecord>>,
+    }
+
+    impl crate::QueryDiagnosticSink for CollectingSink {
+        fn record(&self, record: crate::QueryDiagnosticRecord) {
+            self.records.lock().expect("records").push(record);
+        }
+    }
+
+    impl CollectingSink {
+        /// The records handed over since the last call, as JSON.
+        fn take(&self) -> Vec<JsonValue> {
+            std::mem::take(&mut *self.records.lock().expect("records"))
+                .iter()
+                .map(crate::QueryDiagnosticRecord::to_json)
+                .collect()
         }
     }
 
@@ -886,6 +918,21 @@ mod tests {
         gate: Option<Arc<ravel_cpu_gate::ReadGate>>,
         /// Each segment's written object size in bytes, in segment order.
         object_sizes: Vec<u64>,
+        /// The fault store between the [`ClockedStore`] and its
+        /// [`MemoryStore`], when [`FixtureOptions::faults`] asked for one.
+        faults: Option<Arc<FaultStore<Arc<MemoryStore>>>>,
+        /// Every diagnostic record the router's queries left.
+        diagnostics: Arc<CollectingSink>,
+    }
+
+    /// The fault store a [`clocked_fixture_with`] fixture puts between its
+    /// [`ClockedStore`] and its [`MemoryStore`].
+    #[derive(Debug, Clone, Copy)]
+    enum FixtureFaults {
+        /// No scripted fault; the test arms its own holds.
+        Holds,
+        /// Every listing fails with a permanent error.
+        FailEveryList,
     }
 
     /// The shape of a [`clocked_fixture_with`] fixture.
@@ -909,6 +956,16 @@ mod tests {
         /// Bit-mixed sample values, so every value page stays raw f64 and
         /// the object stays large.
         incompressible: bool,
+        /// A [`FaultStore`] between the [`ClockedStore`] and its
+        /// [`MemoryStore`].
+        faults: Option<FixtureFaults>,
+        /// The engine's `max_samples`, when not the default.
+        max_samples: Option<usize>,
+        /// Every audit submission fails.
+        audit_fails: bool,
+        /// A distributed context whose every slice answers `TIMEOUT`, with
+        /// thresholds that distribute every query.
+        stopped_slices: bool,
     }
 
     impl FixtureOptions {
@@ -923,6 +980,10 @@ mod tests {
                 store_clocked_query: false,
                 ranged: false,
                 incompressible: false,
+                faults: None,
+                max_samples: None,
+                audit_fails: false,
+                stopped_slices: false,
             }
         }
     }
@@ -1038,8 +1099,22 @@ mod tests {
 
         let clock = Arc::new(TestClock::default());
         let store_clock = Arc::new(StoreClock::default());
+        let faults = opts.faults.map(|faults| {
+            let plan = match faults {
+                FixtureFaults::Holds => FaultPlan::empty(),
+                FixtureFaults::FailEveryList => FaultPlan::empty().with_rule(Rule::new(
+                    Op::List,
+                    ScriptedFault::Permanent("fault: listing refused".into()),
+                )),
+            };
+            Arc::new(FaultStore::new(Arc::clone(&inner), plan))
+        });
+        let below: Arc<dyn ObjectStoreBackend> = match &faults {
+            Some(faults) => faults.clone(),
+            None => inner,
+        };
         let store = Arc::new(ClockedStore {
-            inner,
+            inner: below,
             clock: Arc::clone(&clock),
             store_clock: Arc::clone(&store_clock),
             catalog_gets: AtomicU64::new(0),
@@ -1049,6 +1124,7 @@ mod tests {
         let audit = Arc::new(ClockedAudit {
             clock: Arc::clone(&clock),
             submits: AtomicU64::new(0),
+            fails: opts.audit_fails,
         });
         let cost = Arc::new(ClockedCostRecorder {
             clock: Arc::clone(&clock),
@@ -1060,9 +1136,11 @@ mod tests {
                 .expect("catalog")
                 .with_monotonic_clock(Arc::clone(&store_clock) as Arc<dyn MonotonicClock>),
         );
+        let defaults = EngineConfig::default();
         let config = EngineConfig {
             promql_fetch_fanout: Some(opts.fanout),
-            ..EngineConfig::default()
+            max_samples: opts.max_samples.unwrap_or(defaults.max_samples),
+            ..defaults
         };
         let query_clock: Arc<dyn MonotonicClock> = if opts.store_clocked_query {
             Arc::clone(&store_clock) as Arc<dyn MonotonicClock>
@@ -1086,15 +1164,27 @@ mod tests {
                 fetcher.with_whole_object_threshold(0).with_suffix_len(64)
             });
         }
+        if opts.stopped_slices {
+            engine = engine.with_distributed(Arc::new(crate::distrib::Distributed::new(
+                Arc::new(StoppedAtDeadline),
+                crate::distrib::partition::DistribThresholds {
+                    min_store_bytes: 0,
+                    min_segments: 0,
+                    max_parallel_slices: 1,
+                },
+            )));
+        }
         let engine = Arc::new(engine);
         let mut tokens = HashMap::new();
         tokens.insert("secret-phases".to_string(), tenant_id);
+        let diagnostics = Arc::new(CollectingSink::default());
         let state = AppState::new(
             Arc::clone(&engine),
             Arc::new(StaticBearerTokenResolver::new(tokens)),
         )
         .with_audit_sink(audit.clone())
-        .with_cost_recorder(cost.clone());
+        .with_cost_recorder(cost.clone())
+        .with_diagnostic_sink(diagnostics.clone());
         ClockedFixture {
             app: router(state),
             engine,
@@ -1106,6 +1196,35 @@ mod tests {
             cost,
             gate,
             object_sizes,
+            faults,
+            diagnostics,
+        }
+    }
+
+    /// A slice fetcher whose every slice answers `TIMEOUT`, the way a worker
+    /// stopped at the query's deadline does (copied from the engine tests'
+    /// double of the same name).
+    struct StoppedAtDeadline;
+
+    #[async_trait::async_trait]
+    impl crate::distrib::client::SliceFetcher for StoppedAtDeadline {
+        async fn fetch(
+            &self,
+            _request: ravel_proto::queryfrag::v1::FetchRequest,
+        ) -> Result<crate::distrib::client::SliceResponse, crate::distrib::client::DistribError>
+        {
+            Ok(crate::distrib::client::SliceResponse {
+                scalar: Vec::new(),
+                histogram: Vec::new(),
+                partials: Vec::new(),
+                accounting: QueryAccountingSnapshot::default(),
+                stats: crate::fetcher::FetchStats::default(),
+                series_returned: 0,
+                samples_returned: 0,
+                status: ravel_proto::queryfrag::v1::status::Code::Timeout,
+                status_message: "stopped at the deadline".to_string(),
+                carried_abandoned_spend: false,
+            })
         }
     }
 
@@ -1920,6 +2039,484 @@ mod tests {
                 ]),
                 "bucket contents, body: {json}"
             );
+        }
+    }
+
+    /// Time the test moves the store clock while a GET is held.
+    const HOLD_NS: u64 = 250_000_000;
+    /// A client's query id in the 32-hex form.
+    const SENT_ID: &str = "4818aaaabbbbccccddddeeeeffff0003";
+
+    /// `text` with every byte outside `[A-Za-z0-9]` percent-encoded.
+    fn encode(text: &str) -> String {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    }
+
+    /// A GET of `uri`, with the fixture's credential when `authorized`, and
+    /// `X-Ravel-Query-Id: <id>` when `query_id` is set.
+    fn query_request(uri: &str, query_id: Option<&str>, authorized: bool) -> Request<Body> {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if authorized {
+            builder = builder.header("authorization", "Bearer secret-phases");
+        }
+        if let Some(id) = query_id {
+            builder = builder.header("X-Ravel-Query-Id", id);
+        }
+        builder.body(Body::empty()).expect("build request")
+    }
+
+    /// The status, the `x-ravel-query-id` header and the JSON body.
+    async fn read_response(
+        response: axum::response::Response,
+    ) -> (StatusCode, Option<String>, JsonValue) {
+        let status = response.status();
+        let id = response
+            .headers()
+            .get("x-ravel-query-id")
+            .map(|value| value.to_str().expect("ascii header").to_string());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: JsonValue = serde_json::from_slice(&body).expect("parse json");
+        (status, id, json)
+    }
+
+    async fn send(
+        app: &Router,
+        uri: &str,
+        query_id: Option<&str>,
+        authorized: bool,
+    ) -> (StatusCode, Option<String>, JsonValue) {
+        let response = match app
+            .clone()
+            .oneshot(query_request(uri, query_id, authorized))
+            .await
+        {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        read_response(response).await
+    }
+
+    /// The one record `sink` holds, after asserting it holds exactly one.
+    fn one_record(sink: &CollectingSink, case: &str) -> JsonValue {
+        let mut records = sink.take();
+        assert_eq!(records.len(), 1, "{case}: exactly one record: {records:?}");
+        records.remove(0)
+    }
+
+    /// The block is sealed: `otherMs` plus the seven stages is exactly
+    /// `wallMs`, in integer nanoseconds.
+    fn assert_tiles(timings: &JsonValue, case: &str) {
+        let stages: u64 = crate::QueryStage::ALL
+            .iter()
+            .map(|stage| rendered_ns(timings, &format!("/stages/{}Ms", stage.name())))
+            .sum();
+        assert_eq!(
+            rendered_ns(timings, "/otherMs") + stages,
+            rendered_ns(timings, "/wallMs"),
+            "{case}: identity in {timings}"
+        );
+    }
+
+    /// The record's `phases` entry named `phase`.
+    fn phase_entry<'a>(record: &'a JsonValue, phase: &str) -> &'a JsonValue {
+        record["phases"]
+            .as_array()
+            .expect("phases array")
+            .iter()
+            .find(|entry| entry["phase"] == phase)
+            .unwrap_or_else(|| panic!("{phase} entry in {record}"))
+    }
+
+    fn gets(record: &JsonValue, phase: &str) -> u64 {
+        phase_entry(record, phase)["s3GetRequests"]
+            .as_u64()
+            .expect("s3GetRequests")
+    }
+
+    /// One leg of [`a_timed_out_and_a_cancelled_query_each_leave_one_record`]:
+    /// the record of a query cut while its second data GET was held.
+    fn assert_cut_at_the_held_get(
+        record: &JsonValue,
+        fixture: &ClockedFixture,
+        status: &str,
+        error_type: JsonValue,
+        case: &str,
+    ) {
+        assert_eq!(record["status"], status, "{case}: {record}");
+        assert_eq!(record["errorType"], error_type, "{case}: {record}");
+        assert_eq!(record["endpoint"], "query", "{case}: {record}");
+        assert_eq!(record["queryId"], SENT_ID, "{case}: {record}");
+        assert_eq!(
+            record["tenant"],
+            fixture.tenant_hash.to_hex(),
+            "{case}: {record}"
+        );
+        assert_eq!(record["inFlightStage"], "fetch", "{case}: {record}");
+        // The fetch stage opened before either data GET moved the store
+        // clock; both moved it 7 ms before reaching the store, and the test
+        // moved it while the second was held.
+        let in_flight = rendered_ns(record, "/inFlightMs");
+        assert_eq!(in_flight, 2 * STORE_GET_NS + HOLD_NS, "{case}: {record}");
+        let timings = &record["timings"];
+        assert_eq!(
+            rendered_ns(timings, "/stages/fetchMs"),
+            in_flight,
+            "{case}: {record}"
+        );
+        assert_tiles(timings, case);
+        assert_eq!(timings["route"], "local", "{case}: {record}");
+        assert_eq!(timings["queryId"], SENT_ID, "{case}: {record}");
+
+        let catalog_gets = fixture.store.catalog_gets.load(Ordering::SeqCst);
+        let lists = fixture.store.lists.load(Ordering::SeqCst);
+        let data_gets = fixture.store.data_gets.load(Ordering::SeqCst);
+        assert_eq!(data_gets, 2, "{case}");
+        let resolve = phase_entry(record, "resolve");
+        assert_eq!(
+            resolve["s3GetRequests"].as_u64().expect("gets")
+                + resolve["s3ListRequests"].as_u64().expect("lists"),
+            catalog_gets + lists,
+            "{case}: {record}"
+        );
+        assert_eq!(
+            gets(record, "plan") + gets(record, "probe") + gets(record, "scan"),
+            data_gets,
+            "{case}: the held GET is counted: {record}"
+        );
+    }
+
+    /// Issue #4818 (ADR-4802 decision 1, "What a deadline or a cancellation
+    /// leaves behind"): a query whose engine future the deadline drops, and
+    /// a query whose handler future the client drops, each leave exactly one
+    /// record, holding the stage in flight (fetch, on the held GET), its
+    /// elapsed time, a sealed timings block and the per-phase GETs issued so
+    /// far, the held one included.
+    ///
+    /// The deadline leg runs on tokio's real clock: ravel-query's tokio has
+    /// no `test-util`, so `start_paused` is not available. No record reads
+    /// that clock; the timings read the store clock.
+    #[tokio::test]
+    async fn a_timed_out_and_a_cancelled_query_each_leave_one_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let options = FixtureOptions {
+            store_clocked_query: true,
+            faults: Some(FixtureFaults::Holds),
+            ..FixtureOptions::new(2, 10)
+        };
+
+        // Deadline leg: the engine's timeout drops its inner future while
+        // the second data GET is held.
+        let fixture = clocked_fixture_with(options, now).await;
+        let gate = fixture.faults.as_ref().expect("fault store").hold(
+            Op::Get,
+            Some(".rseg".to_string()),
+            Occurrence::Nth(2),
+        );
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}&timeout=2s");
+        let call = fixture
+            .app
+            .clone()
+            .oneshot(query_request(&uri, Some(SENT_ID), true));
+        let (response, ()) = tokio::join!(call, async {
+            gate.wait_until_held(1).await;
+            assert_eq!(gate.held_count(), 1);
+            fixture.store_clock.now.fetch_add(HOLD_NS, Ordering::SeqCst);
+        });
+        let response = match response {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+        let (status, id, json) = read_response(response).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
+        assert_eq!(json["errorType"], "timeout", "{json}");
+        assert_eq!(id.as_deref(), Some(SENT_ID));
+        let record = one_record(&fixture.diagnostics, "deadline");
+        println!("deadline leg record: {record}");
+        assert_cut_at_the_held_get(
+            &record,
+            &fixture,
+            "timeout",
+            JsonValue::from("timeout"),
+            "deadline",
+        );
+
+        // Cancel leg: the client drops the handler future while the second
+        // data GET is held.
+        let fixture = clocked_fixture_with(options, now).await;
+        let gate = fixture.faults.as_ref().expect("fault store").hold(
+            Op::Get,
+            Some(".rseg".to_string()),
+            Occurrence::Nth(2),
+        );
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let mut call = Box::pin(
+            fixture
+                .app
+                .clone()
+                .oneshot(query_request(&uri, Some(SENT_ID), true)),
+        );
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("the query answered while its GET was held"),
+            () = gate.wait_until_held(1) => {}
+        }
+        assert_eq!(gate.held_count(), 1);
+        fixture.store_clock.now.fetch_add(HOLD_NS, Ordering::SeqCst);
+        assert!(fixture.diagnostics.take().is_empty(), "no record in flight");
+        drop(call);
+        let record = one_record(&fixture.diagnostics, "cancel");
+        println!("cancel leg record: {record}");
+        assert_cut_at_the_held_get(&record, &fixture, "canceled", JsonValue::Null, "cancel");
+    }
+
+    /// Issue #4818: an engine error, a success, an audit failure and a
+    /// catalog failure each leave exactly one record, with the status and
+    /// `errorType` of the response and the stage the failure happened in.
+    /// The success record's timings and phases are the response's own.
+    #[tokio::test]
+    async fn an_error_and_a_success_each_leave_one_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+
+        // Engine error: the sample cap refuses inside the fold.
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                max_samples: Some(1),
+                ..FixtureOptions::new(2, 10)
+            },
+            now,
+        )
+        .await;
+        let (status, id, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["errorType"], "execution", "{json}");
+        let record = one_record(&fixture.diagnostics, "max_samples");
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(record["errorType"], "execution", "{record}");
+        assert_eq!(record["inFlightStage"], "fold", "{record}");
+        assert!(record["inFlightMs"].is_f64(), "{record}");
+        assert_eq!(id.as_deref(), record["queryId"].as_str());
+        assert_tiles(&record["timings"], "max_samples");
+
+        // Success: the record's block is the response's block.
+        let fixture = clocked_fixture(2, 10, now).await;
+        let (status, id, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let record = one_record(&fixture.diagnostics, "success");
+        assert_eq!(record["status"], "ok", "{record}");
+        assert_eq!(record["errorType"], JsonValue::Null, "{record}");
+        assert_eq!(record["inFlightStage"], JsonValue::Null, "{record}");
+        assert_eq!(record["inFlightMs"], JsonValue::Null, "{record}");
+        assert_eq!(record["endpoint"], "query", "{record}");
+        assert_eq!(record["timings"], json["data"]["stats"]["timings"], "{record}");
+        assert_eq!(record["phases"], json["data"]["stats"]["phases"], "{record}");
+        assert_eq!(id.as_deref(), record["queryId"].as_str());
+        assert_tiles(&record["timings"], "success");
+
+        // Audit failure: the answer is withheld, the stage is audit.
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                audit_fails: true,
+                ..FixtureOptions::new(2, 10)
+            },
+            now,
+        )
+        .await;
+        let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        let record = one_record(&fixture.diagnostics, "audit");
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(record["errorType"], "unavailable", "{record}");
+        assert_eq!(record["inFlightStage"], "audit", "{record}");
+        assert_tiles(&record["timings"], "audit");
+
+        // Catalog failure: every listing fails, so the resolve errors and
+        // adds no split. resolveMs holds the failed resolve's wall time.
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                faults: Some(FixtureFaults::FailEveryList),
+                ..FixtureOptions::new(2, 10)
+            },
+            now,
+        )
+        .await;
+        let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+        assert!(status.is_server_error(), "{status}: {json}");
+        let record = one_record(&fixture.diagnostics, "catalog");
+        println!("catalog leg record: {record}");
+        assert!(fixture.store.lists.load(Ordering::SeqCst) > 0);
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(record["errorType"], json["errorType"], "{record}");
+        assert_eq!(record["inFlightStage"], "resolve", "{record}");
+        let timings = &record["timings"];
+        assert!(rendered_ns(timings, "/stages/resolveMs") > 0, "{record}");
+        for part in [
+            "resolveGenerationsMs",
+            "resolveListWaveMs",
+            "resolveRecordsMs",
+            "resolveOtherMs",
+        ] {
+            assert_eq!(
+                rendered_ns(timings, &format!("/stages/{part}")),
+                0,
+                "{part}: {record}"
+            );
+        }
+        assert_tiles(timings, "catalog");
+    }
+
+    /// Issue #4818 (ADR-4802, "The id"): a client's id comes back in the
+    /// header and in `timings.queryId` as 32 lowercase hex, in whichever
+    /// accepted form it was sent; a malformed id is replaced, never refused;
+    /// a request refused before admission carries the header and leaves no
+    /// record; a parse failure inside the engine leaves one, at admission.
+    #[tokio::test]
+    async fn a_client_query_id_is_echoed_and_a_malformed_one_is_replaced() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture(1, 10, now).await;
+        let instant = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let range =
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s");
+        let is_id = |id: &str| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        };
+
+        for (uri, sent) in [
+            (&instant, SENT_ID),
+            (&instant, "4818AAAA-BBBB-CCCC-DDDD-EEEEFFFF0003"),
+            (&range, "4818aaaa-bbbb-cccc-dddd-eeeeffff0003"),
+        ] {
+            let (status, id, json) = send(&fixture.app, uri, Some(sent), true).await;
+            assert_eq!(status, StatusCode::OK, "{sent}: {json}");
+            assert_eq!(id.as_deref(), Some(SENT_ID), "{sent}");
+            assert_eq!(json["data"]["stats"]["timings"]["queryId"], SENT_ID);
+            let record = one_record(&fixture.diagnostics, sent);
+            assert_eq!(record["queryId"], SENT_ID, "{sent}");
+        }
+
+        for sent in [Some("not-a-query-id"), Some(""), None] {
+            let (status, id, json) = send(&fixture.app, &instant, sent, true).await;
+            assert_eq!(status, StatusCode::OK, "{sent:?}: {json}");
+            let id = id.expect("the header names the id that counts");
+            assert!(is_id(&id), "{sent:?}: {id}");
+            assert_ne!(Some(id.as_str()), sent);
+            assert_eq!(json["data"]["stats"]["timings"]["queryId"], id.as_str());
+            let record = one_record(&fixture.diagnostics, "minted");
+            assert_eq!(record["queryId"], id.as_str());
+        }
+
+        // Refused before admission: the header, no record.
+        let (status, id, json) = send(&fixture.app, "/api/v1/query", Some(SENT_ID), true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(id.as_deref(), Some(SENT_ID));
+        let (status, id, json) = send(&fixture.app, &instant, Some(SENT_ID), false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(id.as_deref(), Some(SENT_ID));
+        let (status, id, _) = send(&fixture.app, "/api/v1/query_range", None, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(is_id(&id.expect("header on a 401")));
+        assert!(fixture.diagnostics.take().is_empty(), "no record");
+
+        // Refused inside the engine, after admission.
+        let unparsable = format!("/api/v1/query?query={}&time={time}", encode("sum("));
+        let (status, id, json) = send(&fixture.app, &unparsable, Some(SENT_ID), true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["errorType"], "bad_data", "{json}");
+        assert_eq!(id.as_deref(), Some(SENT_ID));
+        let record = one_record(&fixture.diagnostics, "unparsable");
+        assert_eq!(record["status"], "error", "{record}");
+        assert_eq!(record["errorType"], "bad_data", "{record}");
+        assert_eq!(record["inFlightStage"], "admission", "{record}");
+    }
+
+    /// Issue #4818 (ADR-4802, "Where it is kept"): a record carries no query
+    /// text, label name or value, tenant name or error message, whether the
+    /// query answered or failed to parse with a message that quotes it.
+    #[tokio::test]
+    async fn a_record_holds_no_query_text_or_label_value_and_fits_16_kib() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture(1, 10, now).await;
+        let secret = r#"zebra_secret_metric{team="ultraviolet-77"}"#;
+        let unclosed = r#"zebra_secret_metric{team="ultraviolet-77""#;
+        for (query, want) in [(secret, StatusCode::OK), (unclosed, StatusCode::BAD_REQUEST)] {
+            let uri = format!("/api/v1/query?query={}&time={time}", encode(query));
+            let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+            assert_eq!(status, want, "{query}: {json}");
+            let record = one_record(&fixture.diagnostics, query);
+            let text = serde_json::to_string(&record).expect("serialize");
+            for needle in ["zebra_secret_metric", "ultraviolet-77", "team", "tenant-tiling"] {
+                assert!(!text.contains(needle), "{needle} in {text}");
+            }
+            if want != StatusCode::OK {
+                let message = json["error"].as_str().expect("error message");
+                assert!(!message.is_empty());
+                assert!(!text.contains(message), "{message} in {text}");
+            }
+            assert!(text.len() <= crate::MAX_DIAGNOSTIC_RECORD_BYTES, "{text}");
+        }
+    }
+
+    /// Issue #4818: a slice stopped at the deadline fails the query inside
+    /// the engine's budget, and the record names the fetch it stopped in
+    /// and the fanout route noted when the slices were asked.
+    #[tokio::test]
+    async fn a_slice_stopped_at_the_deadline_leaves_one_timeout_record() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture_with(
+            FixtureOptions {
+                stopped_slices: true,
+                ..FixtureOptions::new(1, 10)
+            },
+            now,
+        )
+        .await;
+        let uri = format!("/api/v1/query?query=bench_gauge&time={time}");
+        let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{json}");
+        let record = one_record(&fixture.diagnostics, "stopped slice");
+        assert_eq!(record["status"], "timeout", "{record}");
+        assert_eq!(record["errorType"], "timeout", "{record}");
+        assert_eq!(record["inFlightStage"], "fetch", "{record}");
+        assert_eq!(record["timings"]["route"], "fanout", "{record}");
+        assert_tiles(&record["timings"], "stopped slice");
+    }
+
+    /// Issue #4818: a request that reaches no metrics fetch reports route
+    /// `none`, and a metrics query `local`.
+    #[tokio::test]
+    async fn a_request_that_fetches_nothing_reports_route_none() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let fixture = clocked_fixture(1, 10, now).await;
+        for (query, route) in [("1 + 1", "none"), ("bench_gauge", "local")] {
+            let uri = format!("/api/v1/query?query={}&time={time}", encode(query));
+            let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {json}");
+            assert_eq!(
+                json["data"]["stats"]["timings"]["route"], route,
+                "{query}: {json}"
+            );
+            let record = one_record(&fixture.diagnostics, query);
+            assert_eq!(record["timings"]["route"], route, "{query}: {record}");
         }
     }
 }
