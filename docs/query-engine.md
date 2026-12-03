@@ -4877,10 +4877,11 @@ it. A query whose matcher sets took different routes reports the highest of
 `fallback`, `pushdown`, `fanout`, `local`, `none`, in that order. The log
 lane is never distributed and leaves the route as it is.
 
-**Counts.** All from the metrics lane; a query with no metrics selector
-reports 0 for each. `l0Segments` and `l1Parts` count the resolved segments
+**Counts.** All from the metrics lane; a scalar query such as `1 + 1`, which
+resolves nothing, reports null for each.
+`l0Segments` and `l1Parts` count the resolved segments
 by level (`SegmentLevel::L0` and `SegmentLevel::L1`, the compacted
-segments), before key-index pruning, from the winning resolve attempt.
+segments), before key-index pruning, from the last resolved attempt.
 `segmentsPredicted` is that attempt's estimate (`stats.estimate.segments`);
 `segmentsOpened` is its pooled `segmentsOpened`, so on a query with log
 selectors it leaves out the log lane's opens that
@@ -4888,13 +4889,28 @@ selectors it leaves out the log lane's opens that
 `seriesFolded` is the series the fold produced plus pushed partial series
 plus native-histogram series; `samplesFolded` is the samples the fold
 produced (the sum `max_samples` is checked against) plus the pushed samples
-plus the histogram samples. `l0Segments`, `l1Parts`, `segmentsPredicted`
-and `segmentsOpened` are written only once a fetch attempt succeeds, so on a
-query that timed out, was canceled or failed in its fetch they read 0 and
-say nothing about the snapshot. `seriesFolded` and `samplesFolded` are
-written once, after the metrics fold and its series and sample cap checks,
-so a query cut before that, or refused by those caps, reads 0 there too
-(code only: `engine.rs`, the `record_folded` call).
+plus the histogram samples.
+
+Each count is written when the query reaches it, so a query that timed out,
+was canceled or failed reports the counts it reached, and a count it did not
+reach is null, never 0 (issue #4843). `l0Segments`, `l1Parts` and
+`segmentsPredicted` are the last resolved attempt's, written once its resolve
+returns, before its fetch starts; a retry overwrites them with the second
+attempt's (code only: `engine.rs`, `resolve_snapshot_with_retry`).
+`segmentsOpened` is the segments that attempt opened before it
+ended, written on any exit: when the attempt returns, or when the deadline or
+a client disconnect drops it. `seriesFolded` and `samplesFolded` are written
+only when the metrics fold completes and passes its series and sample cap
+checks, so a query cut before that, or refused by those caps, reports them as
+null. A query cut in its first resolve reports all six as null. Tests:
+`a_timed_out_and_a_cancelled_query_each_leave_one_record` (a fetch cut on a
+held GET: both levels, `segmentsPredicted`, the one segment opened before
+the held GET, null fold counts), `a_query_cut_in_its_resolve_reports_no_counts`,
+`a_cut_distributed_query_lists_its_abandoned_slice` (a coordinator that
+opened none reports 0), `the_first_failure_keeps_its_stage` (the sample cap
+refuses the fold), `a_request_that_fetches_nothing_reports_route_none` (null
+for `1 + 1`, known zeros for an empty snapshot) and
+`unwritten_counts_are_not_reported`.
 
 **`peakReservedBytes`** is the highest `reserved()` of the engine's memory
 budget seen at any of this request's clock readings. The budget is shared by
@@ -5194,7 +5210,8 @@ task V1, in `ravel-server`.
   sits inside its stage's figure. It carries the response block's `null`s:
   `waitMs` and `computeMs` are `null` where nothing times them, and the
   fetch phase's `busyMs` and `unionMs` read 0 because no PromQL path opens
-  a fetch interval.
+  a fetch interval. Its six counts are `null` where the query ended before
+  reaching them ("Stage timings (ADR-4802)", Counts).
 - `phases`: one entry per query phase in the shape of a `stats.phases`
   entry, read from the live per-phase handles of every lane and attempt
   the request ran, summed phase by phase and not pooled. A GET counts as
