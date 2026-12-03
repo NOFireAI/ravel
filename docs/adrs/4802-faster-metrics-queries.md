@@ -1639,3 +1639,25 @@ diagnostic list on leg H that varies only the read gate's permits, and
 labelled lists and readout rows that no track reads. It moves no existing
 threshold and changes no format. Run B's pre-registration on #4802 states
 each addition before the run. Code is read on `main` at f74a0f38f.
+
+### T1's branch
+
+T1's branch compares shares of probe `busyMs`. In the probe phase
+`computeMs` is a read-gate job's own run and `waitMs` is the rest of the
+call, the permit wait included (`run_gate_job` in
+`crates/ravel-query/src/fetcher.rs`). On a 2-CPU server the read gate has
+one permit (its default is `max(1, cores - 1)`), so a window's N catalog
+decodes queue behind each other, and the wait share is high by arithmetic
+while decoding fills the wall: Run A predicts `waitMs` over `busyMs` near
+(N - 1)/(N + 1) (comment 7393205953), 0.93 for 29 segments. As written,
+the branch would then name only the wait measurement and never the cache
+benchmark, although decode time is what the window is made of.
+
+So the pre-registration also registers probe `computeMs` over `wallMs`
+for T1's statement on the frozen server, expected near 1.0 (Run A: about
+0.41 to 0.45 s of decode per segment, and a wall of about 413 ms per
+segment opened). When that figure and the wait share are both 0.5 or
+more, both of T1's candidate benchmarks are named as next steps: the read
+gate's permits, which the pair below measures, and the cache of matching
+series ordinals. No existing threshold moves, and neither is built before
+its benchmark. The cache benchmark is not designed here.
