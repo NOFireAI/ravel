@@ -3846,9 +3846,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         // ADR-4802 decision 1: one ring of PromQL diagnostic records per
         // process, written by both PromQL listeners and read back on each
         // through `query_diagnostics::ROUTE`.
-        let query_diagnostics = Arc::new(query_diagnostics::QueryDiagnostics::new(
-            config.query_budgets.query_diagnostics,
-        ));
+        let query_diagnostics = Arc::new(
+            query_diagnostics::QueryDiagnostics::new(config.query_budgets.query_diagnostics)
+                .with_stage_metrics(query_accounting.clone()),
+        );
         let app_state = query::build_app_state(
             catalog.clone(),
             store.clone(),

@@ -390,8 +390,6 @@ async fn a_timed_out_query_leaves_a_record_its_tenant_can_fetch() {
     assert!(gate.release(held[0].0));
     running.shutdown().await.expect("graceful shutdown");
     drop(log_guard);
-
-    the_flags_reach_the_ring_through_start().await;
 }
 
 /// `name=value` fields of one log line, by name.
@@ -427,10 +425,10 @@ impl<'a> MakeWriter<'a> for CapturedLog {
     }
 }
 
-/// The second leg: `QueryBudgets` with a one-slot ring and a zero slow
-/// threshold, through `start`. The subscriber is this thread's default, and
-/// the test runs on tokio's current-thread runtime, so the handler's events
-/// reach it.
+/// `QueryBudgets` with a one-slot ring and a zero slow threshold, through
+/// `start`. The subscriber is this thread's default, and the test runs on
+/// tokio's current-thread runtime, so the handler's events reach it.
+#[tokio::test]
 async fn the_flags_reach_the_ring_through_start() {
     let buffer = CapturedLog(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt()
