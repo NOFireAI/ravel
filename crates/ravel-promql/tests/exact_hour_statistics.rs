@@ -633,7 +633,8 @@ fn extrapolate(
 }
 
 /// Window-factor-only variant of [`extrapolate`] for native histograms, which
-/// skip the counter zero-floor clamp (`histogram_extrapolated_rate`).
+/// skip the counter zero-floor clamp in Ravel (`histogram_extrapolated_rate`;
+/// v3.13.1 applies it to native histograms too, #4852).
 fn histogram_factor(first_ns: i64, last_ns: i64, n: usize, w: Window, is_rate: bool) -> f64 {
     let sampled_interval = ns_to_seconds(last_ns - first_ns);
     let duration_to_start = ns_to_seconds(first_ns - w.start_ns());
