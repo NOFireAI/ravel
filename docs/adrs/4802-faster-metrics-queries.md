@@ -38,7 +38,8 @@ Both are in the Stage 0 section of #4802.
    mb-3941r-20261201T092735Z-c3ef576ff; #3941 comments 7312711199 and
    7313468170). The server peaked at 5.82 GiB of its 8 GiB cap, and #3818
    (L1 queries refused or killed under 8 GiB) is open. One call per window,
-   so no variance figure exists.
+   so no variance figure exists. (The segment counts were taken with commit
+   tokens: see the Run B additions amendment below.)
 2. **`mb_fanout_total_rate`**, `sum(rate(metricsbench_requests_total[5m]))`
    over 300,000 series and 121 steps: `timeout` at the 120 s client
    deadline in every pass of the M1 run (#4615). On the R6 run it answered
@@ -256,7 +257,8 @@ the server. The record does not depend on which fires first: if a client
 disconnect does not drop the handler (not established; Run A's second
 probe settles it), the server's own deadline still ends the query and
 writes the record. A separate pass, labelled `diagnostic-deadline`, sets
-both to 600 s; its figures go to the sidecar only.
+both to 600 s; its figures go to the sidecar only. (Run B adds a second
+labelled list, `diagnostic-gate`: see the Run B additions amendment below.)
 
 **Read-only read-back.** The kept bucket's HEAD is now the L1 catalog, and
 `--resume-l1-from` refuses a source run already past its L1 fold (`run.sh`
@@ -423,7 +425,8 @@ five per-pass values. Every other statement runs once.
   under fan-out; the range count at 15 s and at 60 s; the instant count;
   the presence count; the distinct-pair statement over HTTP and over
   Flight with and without fan-out), five passes. The overhead step keeps
-  its own five.
+  its own five. (Run B adds labelled lists to both legs that no track
+  reads: see the Run B additions amendment below.)
 
 Both legs fit the limits of owner question 6 (derived, each call at its
 bound, and three probes for each window kind, as the 90 unaligned windows
@@ -568,7 +571,8 @@ segment content hash, reader version and canonical selector, used only
 after the live snapshot is resolved and erasure reapplied, charged to the
 memory budget, compared on repeated and new selectors. Waits at 50 % or
 more: measure queue and compute time per admitted probe before any
-concurrency change. Neither is built before its benchmark.
+concurrency change. Neither is built before its benchmark. (T1's branch
+gains a condition: see the Run B additions amendment below.)
 
 The grid operation is not aimed at the history windows. They match 1 to 2
 series, at most about 11,520 samples a call (derived: 5,760 samples a day
@@ -1048,7 +1052,8 @@ recommended answer to each question (#4802).
 2. **The benchmark deadline rule.** Recommended: harness and server both
    stay at 120 s; the harness fetches the record by id after a timeout; one
    labelled 600 s pass is allowed, sidecar only. The other answer, a server
-   deadline below the client's, changes the server's frozen limit.
+   deadline below the client's, changes the server's frozen limit. (Run B
+   adds one more labelled list: see the Run B additions amendment below.)
 3. **Is the exchange between workers in this epic?** The intent asked to
    prove one distributed SQL aggregate end to end with one exchange among
    workers. Two complete answers:
@@ -1626,3 +1631,156 @@ So a 0 in any of the six is a real zero. "Stage timings (ADR-4802)" in
 no decision, no rule threshold and no format.
 
 Refs: #4802, #4843
+
+## Amendment (2026-12-03, #4802): what Run B adds after Run A
+
+<!-- amendment-applies: sections="The two priced queries|1. The instrument|2. The measurement that completes Stage 0|Open owner questions" pointer="Run B additions amendment" -->
+
+This section records what Run A (#4817) changes in the plan for Run B. Run
+A's readout is #4802 comment 7392623597, the analysis of its six figures
+outside their bands is comment 7393205953, and the read-gate finding is
+issue #4861. The section adds one condition to T1's branch, a labelled
+diagnostic list on leg H that varies only the read gate's permits, and
+labelled lists and readout rows that no track reads. It moves no existing
+threshold and changes no format. Run B's pre-registration on #4802 states
+each addition before the run. Code is read on `main` at f74a0f38f.
+
+### T1's branch
+
+T1's branch compares shares of probe `busyMs`. In the probe phase
+`computeMs` is a read-gate job's own run and `waitMs` is the rest of the
+call, the permit wait included (`run_gate_job` in
+`crates/ravel-query/src/fetcher.rs`). On a 2-CPU server the read gate has
+one permit (its default is `max(1, cores - 1)`), so a window's N catalog
+decodes queue behind each other, and the wait share is high by arithmetic
+while decoding fills the wall: Run A predicts `waitMs` over `busyMs` near
+(N - 1)/(N + 1) (comment 7393205953), 0.93 for 29 segments. As written,
+the branch would then name only the wait measurement and never the cache
+benchmark, although decode time is what the window is made of.
+
+So the pre-registration also registers probe `computeMs` over `wallMs`
+for T1's statement on the frozen server, expected near 1.0 (Run A: about
+0.41 to 0.45 s of decode per segment, and a wall of about 413 ms per
+segment opened). When that figure and the wait share are both 0.5 or
+more, both of T1's candidate benchmarks are named as next steps: the read
+gate's permits, which the pair below measures, and the cache of matching
+series ordinals. No existing threshold moves, and neither is built before
+its benchmark. The cache benchmark is not designed here.
+
+### The read-gate pair on leg H
+
+Decision 1 names one labelled pass, `diagnostic-deadline` at 600 s, and
+owner question 2 allows that one. Run B adds a second labelled list, on
+leg H, that varies only the read gate's permits.
+
+- **Shape.** The harness's pair shape. Server a runs as in every other
+  list: 2 CPUs and the default read-gate permits, which is 1. Server b is
+  the same image at the same limits with `--cpu-gate-read-permits 2`.
+  Statements go to the two in turn, one in flight.
+- **Statements.** The ten one-day windows of Run A's A/A pair, five
+  passes. Then the three unaligned 30-day windows, one pass on each
+  server.
+- **Place.** Its own statement file, after every list of
+  `deploy/metricsbench/statements/run-b-leg-h.json`, and droppable. The
+  order Decision 2 fixes is unchanged, and the lists that carry rows run
+  first. About 20 min (derived from Run A's 11.1 s median window and the
+  41 to 56 s predicted for a 30-day window), against the 250 of 360 min
+  Decision 2 plans for leg H.
+- **Label.** `diagnostic-gate`. Its figures go to the diagnostics sidecar
+  and to a diagnostic section of the readout. They judge no track and are
+  never reported as benchmark figures: server b is outside the frozen flag
+  table.
+- **Band, derived.** The ratio of server b's wall to server a's on the
+  same window is inside 0.45 to 0.80, with 0.50 to 0.65 expected if the
+  decode is bound by CPU and two cores are free. Outside the band is a
+  miss in either direction. Below 0.45 is faster than a second core can
+  explain and points at a state difference between the two servers. Above
+  0.80 means the decode does not scale with a second permit, and that is
+  then the next thing to explain. A miss is a diagnostic finding, not a
+  track verdict.
+- **A refusal or a kill on server b is an outcome, not a void list.** Two
+  decodes at once hold more memory, and Run A's container already peaked
+  at 6,704,443,949 B of its 8 GiB limit with one permit (comment
+  7392623597). The pre-registration says so, as Decision 2's 30-day wall
+  row does ("a refusal or kill recorded as the outcome"). The kit counts a
+  restart or an out-of-memory kill of server b apart from server a's, so
+  that it cannot fail a state row of the lists a track reads.
+- **Not added: a pass that changes the CPU count.** The compose file pins
+  `cpus: "2.0"`. Another CPU count changes the default permits with it, so
+  two variables would move. Scaling over resources belongs to the scaling
+  run of Decision 6 and owner question 6.
+- **What it needs.** At f74a0f38f, the read-only mode lets a query process,
+  server a and server b alike, take only two extra flags,
+  `--otlp-trace-endpoint` and `--gc-max-query-duration`
+  (`rk_allow_extra_flags` in `deploy/metricsbench/run.sh`), so that no flag
+  can make a query process write or point it at another bucket. A permit
+  count can do neither. Task 4802-B1d adds `--cpu-gate-read-permits` to
+  that list for the pair's server b, with its test case, and carries the
+  statement files. If 4802-B1d has not merged when Run B's pin is taken,
+  Run B does not wait: the pair and the token read below are left out, the
+  pre-registration says so, and the pair becomes a follow-up that needs its
+  own machine.
+
+### What the pre-registration also takes in
+
+Each item is labelled, and no track reads any of them.
+
+- **Issue #3788's three statements, on leg C.** The query of
+  `mb_fanout_total_rate`, `sum(rate(metricsbench_requests_total[5m]))`, is
+  already leg C's rate statement. The corpus entries
+  `mb_single_counter_rate` and `mb_selective_job_rate_sum`
+  (`benchmarks/metrics/metrics.corpus.json`) run as one list of two
+  statements, one pass each, last on leg C, so that no track statement
+  runs on a cache they warmed. With their 600 s passes they cost at most
+  24 min, against the 220 of 300 min Decision 2 plans for leg C. They do
+  not wait for 4802-B1d: the kit can carry them in a statement file of its
+  own. Each answer is compared with the recorded oracle points and, at the
+  other points, with the port of Prometheus 3.13.1's `extrapolatedRate`;
+  no Prometheus runs in Run B. The reading's own pre-registration goes on
+  #3788.
+- **The draft ADR-0118's task M1** (pull request #4791). Its statements
+  are already in leg H by Decision 2, so nothing is added to the run. M1's
+  predictions go on #118 before the run, and Run B's pre-registration
+  cites them.
+- **Peak live memory in a window.** No new statement. The readout reports
+  each primed window's `peakReservedBytes` beside the sampler's container
+  peak and the allocator's figures from the `/metrics` scrapes, and says
+  that the reserved figure is a lower bound, read at timer readings (the
+  instrument amendment above, "Peak reserved memory").
+- **The four decodes at process start.** No new statement. Run A found
+  that each new process decodes four segments before its first statement,
+  from a source not yet identified (comment 7393205953), so its first
+  fresh window found 4 of its 29 segments already in the cache. A reading
+  of the code, with no machine, names what in a query-mode server resolves
+  the catalog and opens those segments, and the answer goes into the
+  pre-registration's definition of `fresh-process`. The readout adds one
+  row: gate jobs by site and store GETs between readiness and the first
+  statement, from the first `/metrics` scrape.
+- **The commit-token read.** One read answers two open questions: the
+  commit tokens below and the baseline's four extra LISTs on its newest
+  window. It is taken in only if task 4802-B1d can add a statement field
+  for the tokens that reuses the harness's existing token code. It is then
+  one droppable list of two statements, windows 00 and 01 of the first
+  probe, sent with the source run's tokens, expected to equal the
+  baseline's per-call `segmentsOpened` and LIST counts exactly. If the
+  field needs more than the existing code, the read is left out and the
+  pre-registration says so. The cause is already on #4802 with its count
+  check (comment 7393205953: four token objects of 26,556 B, and 348
+  inline decodes, which is 4 times 87), and Run B's bands come from Run
+  A's per-window values, not from the baseline.
+
+### The segment counts in Context
+
+Context's "29 to 60 segments opened, median 31" for the one-day windows
+was counted by a read-back that sent one `min_commit_token` per shard,
+four in all, on every call. The resolve adds a token's segment even when
+its event range does not overlap the window, and leaves it out once the
+resolved set holds a part of the token's replacement
+(`crates/ravel-catalog/src/catalog.rs`). On the compacted catalog that
+adds each token's L0 object to every window but the newest of each probe.
+Without tokens, as Run A's read-only mode sends its statements, the same
+windows open 25 to 56 segments, median 27: 4 fewer in 87 of the 90
+windows and the same number in the other 3 (comment 7393205953). Run B's
+segment figures are banded from Run A's per-window values.
+
+Refs: #4802, #3788, #4817, #4821, #4861
