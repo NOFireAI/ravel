@@ -5003,7 +5003,7 @@ coordinator reads the request's clock three times per slice it takes: when the
 slice's future is first polled (its start), when it takes the slice's result
 (received), and when that slice's accounting fold is done (folded).
 
-Every slice the fetch started is listed exactly once. One the fetch stopped
+Every slice the fetch started has one entry, no more and no fewer. One the fetch stopped
 waiting for is listed `abandoned`: on an early return on a refused or failed
 slice (`an_abandoned_slice_is_listed_once`, legs a and b), at the wall
 deadline (its leg c, and the deadline leg of
