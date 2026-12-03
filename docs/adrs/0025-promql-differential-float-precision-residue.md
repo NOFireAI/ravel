@@ -117,6 +117,8 @@ two classes below it belongs to and why:
 | `instant_rate_over_irregularly_spaced_samples` | 1 ULP | 2 | arithmetic |
 | `instant_atanh_domain_clamped` | 169 ULP | 256 | transcendental |
 
+(The two `rate` rows no longer apply: see the rate cases amendment below.)
+
 ## Alternatives
 
 **For the four arithmetic cases:**
@@ -183,8 +185,35 @@ two classes below it belongs to and why:
   any test catching it, or could fix it without anyone noticing the
   tolerance is now unnecessarily loose. Whoever next touches
   `rate.rs`/`linear_regression` should treat a tightenable tolerance as a
-  signal worth checking, not just leave it.
+  signal worth checking, not just leave it. (For `rate` the cause was found:
+  see the rate cases amendment below.)
 - `atanh`'s tolerance is scoped to that one function and one corpus entry;
   it does not pre-allowlist the rest of the transcendental family. Adding
   another sibling function's own corpus case that turns out non-exact can
   cite this ADR directly rather than raising a new one.
+
+## Amendment (2026-12-03, #3788): the two rate cases were a port difference and compare exactly
+
+<!-- amendment-applies: sections="Decision|Consequences" pointer="rate cases amendment" -->
+
+Issue #3788 found where Ravel's `extrapolated_rate` left Prometheus v3.13.1's
+`extrapolatedRate`. Ravel scaled the delta by the extrapolation factor and
+then divided by the range, where v3.13.1 divides the factor by the range and
+then scales the delta. The two orders round differently in the last bits; on
+the data of `range_rate_across_reset_at_boundary` the old order is 1 ULP off a
+port of v3.13.1 and the new one is not. Ravel now uses v3.13.1's order, and a
+property test compares its `rate`, `increase` and `delta` with that port bit
+for bit. Both `rate` entries of the table above,
+`range_rate_across_reset_at_boundary` and
+`instant_rate_over_irregularly_spaced_samples`, no longer carry a tolerance,
+and CI's `promql-difftest` job compares them exactly with the pinned binary.
+The same issue moved the counter zero-point clamp after the 1.1x threshold
+test, as v3.13.1 orders it, a difference no corpus entry exercised before the
+`diff_young_counter_total` entries added with that change.
+
+The rest of the decision stands: `instant_deriv_gauge_walk`,
+`range_predict_linear_over_a_grid` and `instant_atanh_domain_clamped` keep
+their tolerances, and this amendment says nothing new about their causes. The
+table above records the gaps as they were measured.
+
+Refs: #3788

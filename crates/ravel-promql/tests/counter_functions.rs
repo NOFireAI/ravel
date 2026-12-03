@@ -14,8 +14,9 @@ use ravel_promql::{Error, Evaluator, testsource::TestSource};
 
 /// A counter that increases by exactly 1 per second: sample at `t` seconds
 /// carries value `t`. Its true rate is 1.0/s everywhere the window has at
-/// least two samples, which keeps every hand-derived expectation below
-/// exact instead of merely approximate.
+/// least two samples. The `rate` expectations below are the values
+/// Prometheus v3.13.1's `extrapolatedRate` rounds to on this series, bit for
+/// bit.
 fn one_per_second_counter() -> TestSource {
     TestSource::new()
         .with_series(
@@ -55,8 +56,13 @@ fn range_query_rate_advances_the_cursor_across_steps() {
         .expect("evaluates");
     assert_eq!(result.len(), 1);
     let (_, samples) = &result[0];
-    let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
-    assert_eq!(values, vec![0.6, 0.8, 1.0]);
+    let bits: Vec<u64> = samples.iter().map(|s| s.value.to_bits()).collect();
+    // At 180 s the factor is 1.0 and Prometheus v3.13.1 computes
+    // 180 * (1 / 300), one ULP above 0.6.
+    assert_eq!(
+        bits,
+        vec![0x3fe3333333333334, 0.8_f64.to_bits(), 1.0_f64.to_bits()]
+    );
 }
 
 #[test]
@@ -66,8 +72,15 @@ fn unary_minus_over_a_range_call_negates_every_step() {
         .range(&source, "-rate(up[5m])", 180_000, 300_000, 60_000)
         .expect("evaluates");
     let (_, samples) = &result[0];
-    let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
-    assert_eq!(values, vec![-0.6, -0.8, -1.0]);
+    let bits: Vec<u64> = samples.iter().map(|s| s.value.to_bits()).collect();
+    assert_eq!(
+        bits,
+        vec![
+            (-f64::from_bits(0x3fe3333333333334)).to_bits(),
+            (-0.8_f64).to_bits(),
+            (-1.0_f64).to_bits()
+        ]
+    );
 }
 
 #[test]

@@ -3,8 +3,11 @@
 //! MetricsBench counter family. The expected figures were posted on #3788
 //! before this file existed; those marked model, in an assertion message or a
 //! comment, come from the offline model's output files instead. The figures
-//! follow the "After fix A" column of the #3788 registration; there `rate` can
-//! still differ from the port in its last bits (difference B, a later change).
+//! follow the "After A and B" column of the #3788 registration: Ravel's
+//! `rate` equals the port in every window compared, and both sums equal the
+//! port's. `rate_family_matches_the_oracle_port_bit_for_bit` compares `rate`,
+//! `increase` and `delta` with the port over generated series and
+//! whole-second ranges.
 //!
 //! The port is tied to 81 answers the v3.13.1 oracle recorded: 25 in the
 //! default tests and 56 only in `cardinality_replay_meets_the_registered_figures`.
@@ -13,10 +16,12 @@
 //! --ignored --exact cardinality_replay_meets_the_registered_figures`. On a
 //! 16-core amd64 host it ran in 12 s, after a 33 s cold build. Its sums are
 //! not Ravel's `sum`: they fold Ravel's per-series `rate` values with
-//! `ZeroFold`, which `ci_profile_sum_gaps_are_one_ulp` shows equal to Ravel's
+//! `ZeroFold`, which `ci_profile_matches_the_port` shows equal to Ravel's
 //! `sum` in bits on the ci profile.
 #![allow(clippy::expect_used)]
 
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
 use ravel_promql::{Evaluator, RangeMatrix, testsource::TestSource};
 
 /// `seed` in benchmarks/metrics/workload.json.
@@ -214,7 +219,12 @@ fn source_for(gs: &[u64], steps: u64) -> TestSource {
 /// The samples with `eval_ms - RANGE_MS < t <= eval_ms`: promql/engine.go
 /// matrixIterSlice keeps `t > mint`.
 fn in_window(samples: &[(i64, f64)], eval_ms: i64) -> &[(i64, f64)] {
-    let lo = samples.partition_point(|&(t, _)| t <= eval_ms - RANGE_MS);
+    in_window_for(samples, eval_ms, RANGE_MS)
+}
+
+/// The samples with `eval_ms - range_ms < t <= eval_ms`.
+fn in_window_for(samples: &[(i64, f64)], eval_ms: i64, range_ms: i64) -> &[(i64, f64)] {
+    let lo = samples.partition_point(|&(t, _)| t <= eval_ms - range_ms);
     let hi = samples.partition_point(|&(t, _)| t <= eval_ms);
     &samples[lo..hi]
 }
@@ -313,7 +323,7 @@ impl PromSum {
 
 /// The fold the cardinality replay applies to Ravel's per-series values in
 /// place of Ravel's `sum`, starting at a zero sum and compensation;
-/// `ci_profile_sum_gaps_are_one_ulp` shows the two equal in bits.
+/// `ci_profile_matches_the_port` shows the two equal in bits.
 #[derive(Default, Clone, Copy)]
 struct ZeroFold {
     sum: f64,
@@ -515,10 +525,11 @@ fn check_clamp_row(row: &(u64, u64, usize, u64, u64), samples: &[(i64, f64)], ra
         "series {g} step {step}: port bits {:#018x}",
         port.to_bits()
     );
-    let gap = d(port, ravel);
-    assert!(
-        gap <= 2,
-        "series {g} step {step}: d {gap}, Ravel bits {:#018x}",
+    assert_eq!(
+        ravel.to_bits(),
+        port_bits,
+        "series {g} step {step}: d {}, Ravel bits {:#018x}",
+        d(port, ravel),
         ravel.to_bits()
     );
 }
@@ -547,7 +558,7 @@ fn oracle_port_matches_the_recorded_single_series_points() {
 }
 
 #[test]
-fn single_series_gap_is_two_ulp() {
+fn single_series_matches_the_recorded_oracle_points() {
     let p = &CARDINALITY;
     let gs: Vec<u64> = (0..64).collect();
     let m = ravel_range(&source_for(&gs, p.steps), SINGLE, p);
@@ -555,37 +566,28 @@ fn single_series_gap_is_two_ulp() {
     assert_eq!(series_index(&m, 0), 0);
     let ravel = grid_values(&m, 0, p);
     let port = port_values(&counter_series(0, p.steps), p);
+    assert_eq!(ravel.len(), 121, "points");
 
     let gaps: Vec<u64> = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).collect();
-    assert_eq!(gaps.iter().max().copied(), Some(2), "max d");
     assert_eq!(
         gaps.iter().filter(|&&x| x != 0).count(),
-        42,
-        "points that differ"
+        0,
+        "points that differ from the port"
     );
-    let histogram: Vec<usize> = (0..=2)
-        .map(|k| gaps.iter().filter(|&&x| x == k).count())
-        .collect();
-    assert_eq!(histogram, vec![79, 39, 3], "points at d 0, 1, 2 (model)");
 
-    let lower: Vec<usize> = (0..p.points())
-        .filter(|&i| gaps[i] != 0 && !ravel_higher(port[i], ravel[i]))
-        .collect();
-    assert_eq!(
-        lower,
-        vec![105],
-        "the one point where Ravel is lower (model)"
-    );
-    assert_eq!(p.point_step(105), 344);
+    // Ravel's own values against the v3.13.1 oracle's recorded answers.
+    for (point, want) in ORACLE_SINGLE.iter().enumerate() {
+        assert_eq!(
+            ravel[point].to_bits(),
+            *want,
+            "point {point}: Ravel {:#018x}",
+            ravel[point].to_bits()
+        );
+    }
     assert_eq!(p.point_step(61), 300);
     assert_eq!(
-        port[61].to_bits(),
-        0x3fde8a546f61e8a4,
-        "port at step 300 (model)"
-    );
-    assert_eq!(
         ravel[61].to_bits(),
-        0x3fde8a546f61e8a6,
+        0x3fde8a546f61e8a4,
         "Ravel at step 300 (model)"
     );
 }
@@ -616,7 +618,7 @@ fn clamp_series_runs(query: &str) -> Vec<SeriesRun> {
 }
 
 #[test]
-fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
+fn rate_over_the_clamp_windows_matches_the_port() {
     let p = &CARDINALITY;
     let by_series = clamp_series_runs(PER_SERIES);
 
@@ -631,9 +633,8 @@ fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
         let gap = d(port_rate(samples, row.1), ravel[point]) as usize;
         row_gaps[gap] += 1;
     }
-    // From the planning script (r2-r3-derive.py): 29 rows equal, 13 at 1 ULP
-    // (difference B).
-    assert_eq!(row_gaps, [29, 13, 0], "rows at d 0, 1, 2 (model)");
+    // The "After A and B" column of #3788: every row equals the port.
+    assert_eq!(row_gaps, [42, 0, 0], "rows at d 0, 1, 2 (registered)");
 
     let mut windows = 0;
     let mut above_64: Vec<(u64, u64)> = Vec::new();
@@ -645,7 +646,7 @@ fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
             if gap > 64 {
                 above_64.push((*g, step));
             } else {
-                assert!(gap <= 2, "series {g} step {step}: d {gap}");
+                assert_eq!(gap, 0, "series {g} step {step}: d {gap}");
             }
         }
     }
@@ -702,8 +703,185 @@ fn increase_over_the_clamp_windows_matches_the_oracle_port() {
     );
 }
 
+/// The property test's evaluation instant before its offset.
+const PROPERTY_BASE_MS: i64 = 1_700_000_000_000;
+
+/// One generated series for the property test: whole-second range, instant,
+/// timestamps and the counter and gauge values drawn for them.
+#[derive(Debug, Clone)]
+struct RateCase {
+    range_secs: i64,
+    eval_ms: i64,
+    timestamps: Vec<i64>,
+    counter: Vec<f64>,
+    gauge: Vec<f64>,
+}
+
+/// A counter step: an increment, or a reset to a small value.
+#[derive(Debug, Clone, Copy)]
+enum CounterStep {
+    Add(f64),
+    ResetTo(f64),
+}
+
+fn counter_step() -> impl Strategy<Value = CounterStep> {
+    prop_oneof![
+        6 => (0u32..=20).prop_map(|k| CounterStep::Add(f64::from(k))),
+        3 => (0.0f64..1000.0).prop_map(CounterStep::Add),
+        1 => (0u32..=5).prop_map(|k| CounterStep::ResetTo(f64::from(k))),
+    ]
+}
+
+fn counter_start() -> impl Strategy<Value = f64> {
+    prop_oneof![Just(0.0), (1u32..100).prop_map(f64::from), 1.0e9f64..1.0e15,]
+}
+
+/// Strictly increasing whole-millisecond timestamps from at or before the
+/// window start to the instant, 1 to 24 of them. A gap is a multiple of 15 s
+/// (on a grid from the window start when the lead is one too), any 1 ms up to
+/// the range, or sometimes longer than the range. The two flags add a sample
+/// exactly at the window start (excluded) and exactly at the instant
+/// (included).
+fn rate_case() -> impl Strategy<Value = RateCase> {
+    (1i64..=3_600).prop_flat_map(|range_secs| {
+        let range_ms = range_secs * 1000;
+        let lead = prop_oneof![
+            (0i64..=range_ms / 15_000).prop_map(|k| k * 15_000),
+            0i64..=range_ms,
+        ];
+        let gap = prop_oneof![
+            4 => (1i64..=8).prop_map(|k| k * 15_000),
+            4 => 1i64..=range_ms,
+            1 => range_ms..=3 * range_ms,
+        ];
+        (
+            Just(range_secs),
+            0i64..3_600_000,
+            lead,
+            prop::collection::vec(gap, 0..22),
+            any::<bool>(),
+            any::<bool>(),
+            counter_start(),
+            prop::collection::vec(counter_step(), 24),
+            prop::collection::vec(-1.0e6f64..1.0e6, 24),
+        )
+            .prop_map(
+                |(range_secs, offset, lead, gaps, at_start, at_end, start, steps, gauge)| {
+                    let range_ms = range_secs * 1000;
+                    let eval_ms = PROPERTY_BASE_MS + offset;
+                    let window_start = eval_ms - range_ms;
+                    let mut timestamps = vec![window_start - lead];
+                    for g in gaps {
+                        let next = timestamps[timestamps.len() - 1] + g;
+                        if next > eval_ms {
+                            break;
+                        }
+                        timestamps.push(next);
+                    }
+                    if at_start {
+                        timestamps.push(window_start);
+                    }
+                    if at_end {
+                        timestamps.push(eval_ms);
+                    }
+                    timestamps.sort_unstable();
+                    timestamps.dedup();
+                    let mut counter = Vec::with_capacity(timestamps.len());
+                    let mut value = start;
+                    for step in steps.iter().take(timestamps.len()) {
+                        if !counter.is_empty() {
+                            value = match *step {
+                                CounterStep::Add(inc) => value + inc,
+                                CounterStep::ResetTo(v) => v,
+                            };
+                        }
+                        counter.push(value);
+                    }
+                    let gauge = gauge[..timestamps.len()].to_vec();
+                    RateCase {
+                        range_secs,
+                        eval_ms,
+                        timestamps,
+                        counter,
+                        gauge,
+                    }
+                },
+            )
+    })
+}
+
+/// Ravel's instant answer to `function(m[Ns])` at the case's instant over
+/// one series `m` with `values`, against the port over the same window: no
+/// sample against `None`, or one sample with the port's bits.
+fn check_function_against_port(
+    case: &RateCase,
+    function: &str,
+    values: &[f64],
+    is_counter: bool,
+    is_rate: bool,
+) -> Result<(), TestCaseError> {
+    let samples: Vec<(i64, f64)> = case
+        .timestamps
+        .iter()
+        .copied()
+        .zip(values.iter().copied())
+        .collect();
+    let source_samples: Vec<(i64, f64)> = samples
+        .iter()
+        .map(|&(ts_ms, value)| (ts_ms * 1_000_000, value))
+        .collect();
+    let source = TestSource::new()
+        .with_series(&[("__name__", "m")], &source_samples)
+        .expect("valid series");
+    let query = format!("{function}(m[{}s])", case.range_secs);
+    let got = Evaluator::new()
+        .instant(&source, &query, case.eval_ms)
+        .expect("evaluates");
+    let range_ms = case.range_secs * 1000;
+    let port = prom_extrapolated_rate(
+        in_window_for(&samples, case.eval_ms, range_ms),
+        case.eval_ms - range_ms,
+        case.eval_ms,
+        case.range_secs as f64,
+        is_counter,
+        is_rate,
+    );
+    match port {
+        None => prop_assert!(got.is_empty(), "{query}: port none, Ravel {got:?}"),
+        Some(want) => {
+            prop_assert_eq!(got.len(), 1, "{}: port {} but Ravel {:?}", query, want, got);
+            prop_assert_eq!(
+                got[0].value.to_bits(),
+                want.to_bits(),
+                "{}: Ravel {} ({:#018x}), port {} ({:#018x})",
+                query,
+                got[0].value,
+                got[0].value.to_bits(),
+                want,
+                want.to_bits()
+            );
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
+
+    /// Ravel's `rate`, `increase` and `delta` equal the port bit for bit over
+    /// aligned and unaligned samples, counter resets, gaps longer than the
+    /// range and samples on both window boundaries. It covers whole-second
+    /// ranges only until the range conversion difference is fixed (#3788).
+    #[test]
+    fn rate_family_matches_the_oracle_port_bit_for_bit(case in rate_case()) {
+        check_function_against_port(&case, "rate", &case.counter, true, true)?;
+        check_function_against_port(&case, "increase", &case.counter, true, false)?;
+        check_function_against_port(&case, "delta", &case.gauge, false, false)?;
+    }
+}
+
 #[test]
-fn ci_profile_sum_gaps_are_one_ulp() {
+fn ci_profile_matches_the_port() {
     let p = &CI;
     let gs: Vec<u64> = (0..p.series).collect();
     let series: Vec<Vec<(i64, f64)>> = gs.iter().map(|&g| counter_series(g, p.steps)).collect();
@@ -734,7 +912,7 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     let ravel = grid_values(&m, 0, p);
     let port = port_values(&series[0], p);
     let max = port.iter().zip(&ravel).map(|(&a, &b)| d(a, b)).max();
-    assert_eq!(max, Some(1), "single: max d");
+    assert_eq!(max, Some(0), "single: max d (registered)");
 
     // (b) Every window of every series.
     let m = ravel_range(&source, PER_SERIES, p);
@@ -768,8 +946,8 @@ fn ci_profile_sum_gaps_are_one_ulp() {
     assert_eq!(windows, 30_000);
     assert_eq!(
         histogram,
-        [19_134, 10_293, 573],
-        "windows at d 0, 1, 2 (model)"
+        [30_000, 0, 0],
+        "windows at d 0, 1, 2 (registered)"
     );
 
     let order = label_order(p.series);
@@ -823,8 +1001,8 @@ fn ci_profile_sum_gaps_are_one_ulp() {
             "fan-out fold at point {point}"
         );
     }
-    assert_eq!(job_max, 1, "job sum: max d");
-    assert_eq!(fanout_max, 1, "fan-out: max d");
+    assert_eq!(job_max, 0, "job sum: max d (registered)");
+    assert_eq!(fanout_max, 0, "fan-out: max d (registered)");
 }
 
 /// Max d over `gaps`, the first point that reaches it, and the count of
@@ -914,33 +1092,45 @@ fn cardinality_replay_meets_the_registered_figures() {
     above_64.sort_unstable();
     assert_eq!(above_64, Vec::new(), "windows with d above 64");
     assert_eq!(histogram[4], 0, "d above 64");
-    // Not registered for this column: the "On main" counts with the 42 clamp
-    // rows moved to d 0 (29) and d 1 (13), as the planning script gives after
-    // fix A. The executor's release replay of this tree printed exactly these.
+    // The "After A and B" column of #3788: no window at 1 ULP, at 2 ULP or
+    // above 64 ULP (registered); none from 3 to 64 (model, implied).
     assert_eq!(histogram[3], 0, "d from 3 to 64 (model)");
-    assert_eq!(histogram[2], 667_701, "d of 2 (model)");
-    assert_eq!(histogram[1], 12_300_435, "d of 1 (model)");
-    assert_eq!(histogram[0], 23_331_864, "d of 0 (model)");
+    assert_eq!(histogram[2], 0, "d of 2 (registered)");
+    assert_eq!(histogram[1], 0, "d of 1 (registered)");
+    assert_eq!(
+        histogram[0], 36_300_000,
+        "d of 0 (registered: none at 1, 2 or above 64)"
+    );
 
     assert_eq!(series_0_gaps.len(), points);
     assert_eq!(
         series_0_gaps.iter().max().copied(),
-        Some(2),
-        "series 0: max d"
+        Some(0),
+        "series 0: max d (registered)"
     );
     assert_eq!(
         series_0_gaps.iter().filter(|&&x| x != 0).count(),
-        42,
+        0,
         "series 0: points that differ"
     );
 
     for (point, want) in ORACLE_FANOUT.iter().enumerate() {
         let got = fanout_port[point].value().to_bits();
         assert_eq!(got, *want, "fan-out oracle point {point}: port {got:#018x}");
+        let got = fanout_fold[point].value().to_bits();
+        assert_eq!(
+            got, *want,
+            "fan-out oracle point {point}: Ravel {got:#018x}"
+        );
     }
     for (point, want) in ORACLE_JOB_SUM.iter().enumerate() {
         let got = job_port[point].value().to_bits();
         assert_eq!(got, *want, "job sum oracle point {point}: port {got:#018x}");
+        let got = job_fold[point].value().to_bits();
+        assert_eq!(
+            got, *want,
+            "job sum oracle point {point}: Ravel {got:#018x}"
+        );
     }
 
     let fanout_gaps: Vec<u64> = (0..points)
@@ -948,20 +1138,22 @@ fn cardinality_replay_meets_the_registered_figures() {
         .collect();
     assert_eq!(
         sum_gap_summary(&fanout_gaps),
-        (1, 2, 81),
+        (0, 0, 121),
         "fan-out: max d; its first point and points at d 0 (model)"
     );
-    // The port's sum at point 30 (model).
+    // The port's sum at point 30 (model), and Ravel's.
     assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
+    assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea0afb3c2f);
 
     let job_gaps: Vec<u64> = (0..points)
         .map(|i| d(job_port[i].value(), job_fold[i].value()))
         .collect();
     assert_eq!(
         sum_gap_summary(&job_gaps),
-        (1, 1, 88),
+        (0, 0, 121),
         "job sum: max d; its first point and points at d 0 (model)"
     );
-    // The port's sum at point 108 (model).
+    // The port's sum at point 108 (model), and Ravel's.
     assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
+    assert_eq!(job_fold[108].value().to_bits(), 0x40e9153dc581a784);
 }

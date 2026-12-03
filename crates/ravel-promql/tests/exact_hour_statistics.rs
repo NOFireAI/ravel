@@ -624,11 +624,11 @@ fn extrapolate(
     if duration_to_end >= threshold {
         duration_to_end = average / 2.0;
     }
-    let extrapolate_to = sampled_interval + duration_to_start + duration_to_end;
-    result *= extrapolate_to / sampled_interval;
+    let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        result /= ns_to_seconds(w.range_ns());
+        factor /= ns_to_seconds(w.range_ns());
     }
+    result *= factor;
     Some(result)
 }
 
@@ -1036,8 +1036,8 @@ fn rate_condition_fails_on_two_resets_in_one_hour() {
     let w = window("(0m,120m]");
     let expected = bits(eval_float(&fx.samples, &Float::Rate.query(w), w));
     let got = bits(combined(Float::Rate, &fx, w, Stale::Drop, Combine::Exact));
-    assert_eq!(expected, Some(0x3f56_c38a_61fb_357a));
-    assert_eq!(got, Some(0x3f56_c38a_61fb_357b));
+    assert_eq!(expected, Some(0x3f56_c38a_61fb_357b));
+    assert_eq!(got, Some(0x3f56_c38a_61fb_357c));
 }
 
 #[test]

@@ -25,12 +25,9 @@ kind: instant
 time: +300s
 mode: unordered
 
-# ADR-0025 allowlist: measured 1 ULP off Prometheus at one grid point.
-# extrapolated_rate still differs from Prometheus v3.13.1 in its last step:
-# it divides by the range after scaling the delta (rate.rs's module doc).
-# On this entry's data a port of v3.13.1 differs from Ravel by 1 ULP, and
-# by none with that step changed; #3788 changes it separately.
-# tolerance: 2 is 1 ULP of headroom over the measured gap.
+# Exact, no tolerance (#3788): ADR-0025 allowlisted this entry at 1 ULP,
+# from rate's scaling order, which now follows Prometheus v3.13.1. It guards
+# rate's last bits across a counter reset on a window boundary.
 name: range_rate_across_reset_at_boundary
 query: rate(diff_counter_total{shape="reset_at_boundary"}[5m])
 kind: range
@@ -38,7 +35,6 @@ start: +0s
 end: +1170s
 step: 60s
 mode: unordered
-tolerance: 2
 
 name: instant_delta_gauge_walk_short_window
 query: delta(diff_gauge_walk[1m])
@@ -103,16 +99,14 @@ step: 60s
 mode: unordered
 tolerance: 8
 
-# ADR-0025 allowlist: measured 1 ULP off Prometheus, same
-# extrapolated_rate function as range_rate_across_reset_at_boundary
-# above.
-# tolerance: 2 is 1 ULP of headroom over the measured gap.
+# Exact, no tolerance (#3788): ADR-0025 allowlisted this entry at 1 ULP;
+# rate's scaling order, its likely cause, now follows Prometheus v3.13.1.
+# It guards rate's last bits over irregularly spaced samples.
 name: instant_rate_over_irregularly_spaced_samples
 query: rate(diff_sparse_jitter[3m])
 kind: instant
 time: +300s
 mode: unordered
-tolerance: 2
 
 name: instant_increase_short_series_two_samples
 query: increase(diff_boundary[10m])
@@ -130,6 +124,20 @@ mode: unordered
 
 name: range_increase_young_counter_after_a_gap
 query: increase(diff_young_counter_total[5m])
+kind: range
+start: +600s
+end: +1170s
+step: 30s
+mode: unordered
+
+name: instant_rate_young_counter_after_a_gap
+query: rate(diff_young_counter_total[5m])
+kind: instant
+time: +720s
+mode: unordered
+
+name: range_rate_young_counter_after_a_gap
+query: rate(diff_young_counter_total[5m])
 kind: range
 start: +600s
 end: +1170s
