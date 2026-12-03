@@ -19,17 +19,21 @@
 //! Given named statements of a `holders.json` written for the same part
 //! (the bin's `--leaf-read-holders` and `--leaf-read-statements`),
 //! [`run_objects_reads`] adds what reading the index costs each statement
-//! per candidate and pass, computed from the leaves the analysis encodes,
+//! per candidate and pass, computed from the bytes the analysis encodes,
 //! and where each candidate's decoded answers route it ([`LeafReadReport`]).
 //! The passes: today `series_label`, `series_class`, `class_objects`; (a)
 //! `series_label`, `min_max_table`; (b) `series_label`, `series_class`,
 //! `class_postings`; (c) `series_label`, `series_postings`; (d)
 //! `series_label`, `series_rank`, `diff_model_chunks`. Each pass counts
-//! `on_object` bytes, what ranged GETs of the stored leaves return, and
-//! `decompressed` bytes, the decoded frames' declared uncompressed lengths.
-//! Routes are judged on the resolved set: the objects whose listed event
-//! range overlaps the statement's window and that hold a series of its
-//! metric.
+//! `on_object` bytes, what ranged GETs of the stored index objects return
+//! (for (a)'s table and (d)'s chunks, under the layout the tool models),
+//! and `decompressed` bytes, the decoded frames' declared uncompressed
+//! lengths. Routes are judged on the resolved set: the objects whose listed
+//! event range overlaps the statement's window and that hold a series of
+//! its metric. A holders.json of another part is refused: its `objects_l0`
+//! or `objects_l1` differs from the objects list's L0 or L1 count, or, when
+//! the list has no L1 object, a statement's `named_in_window` differs from
+//! the tool's `resolved_objects`.
 //!
 //! [`predict_classes`] is the batching model: the classes the Remote Write
 //! lane's sender batching implies with one request in flight per sender and
@@ -1884,17 +1888,23 @@ pub fn analyze_part_reads(
 
 /// What leaf reads report on: how they are computed and what each byte
 /// figure counts.
-pub const LEAF_READ_NOTE: &str = "leaf reads: computed from the leaves this tool encodes for the \
-     part, not measured on a store; on_object bytes are the bytes ranged GETs of the stored \
-     leaves would return (each touched leaf's prefix plus its planned bucket runs, a bridged run \
-     counting its gap bytes), decompressed bytes the decoded frames' declared uncompressed \
-     lengths (for (d), the zstd output of the chunks read); no allowance (Q_A, Q_BC, S_max), GET \
-     ceiling, cache or read concurrency is applied; one part, its L0 objects only, and no object \
-     a min_commit_token adds; (a) reads its whole min/max table in one GET; (d) reads the \
-     model's offset table (4 B per chunk) in one GET, then one GET per run of consecutive chunks \
-     holding the statement's class ranks; (b) and (c) are encoded under the field name \
-     series_class; each statement's fetch window is the one holders.json gives, and each \
-     object's event times those of the objects list";
+pub const LEAF_READ_NOTE: &str = "leaf reads: computed from the bytes this tool encodes for the \
+     part (the index leaves, (a)'s min/max table, (d)'s diff-model chunks), not measured on a \
+     store; on_object bytes are the bytes ranged GETs of the stored index objects would return \
+     (for a leaf, each touched leaf's prefix plus its planned bucket runs, a bridged run \
+     counting its gap bytes), \
+     decompressed bytes the decoded frames' declared uncompressed lengths (for (d), the zstd \
+     output of the chunks read); no allowance (Q_A, Q_BC, S_max), GET ceiling, cache or read \
+     concurrency is applied; one part, its L0 objects only, and no object a min_commit_token \
+     adds; (a)'s one-GET table read and (d)'s layout are modelled: (a) reads its whole min/max \
+     table in one GET; (d) reads the model's offset table (4 B per chunk), which is not \
+     encoded, in one GET, then one GET per run of consecutive chunks holding the statement's \
+     class ranks, its chunks taken as stored contiguously in rank order so that a run of \
+     consecutive chunks is one GET; (b) and (c) are encoded under the field name series_class; \
+     superset_of_holders is true when no holder is in the resolved set; \
+     holders_json_named_in_window is holders.json's figure beside resolved_objects; each \
+     statement's fetch window is the one holders.json gives, and each object's event times \
+     those of the objects list";
 
 /// One pass of a statement's leaf reads: what reading the index for its
 /// keys costs. A leaf pass reads, per leaf holding a key, the leaf's prefix
@@ -1907,10 +1917,12 @@ pub struct PassReads {
     /// The pass's distinct keys.
     pub keys: u64,
     pub get_requests: u64,
-    /// The touched leaves' prefixes (or (d)'s offset table), on object.
+    /// The touched leaves' prefixes, on object; for (d)'s chunks, its
+    /// offset table as modelled, 4 B per chunk, which is not encoded.
     pub prefix_on_object_bytes: u64,
     /// The runs read past the prefixes, on object, gaps of a bridged run
-    /// included.
+    /// included; for (a), its whole min/max table, and for (d), the
+    /// compressed chunks of the runs read.
     pub runs_on_object_bytes: u64,
     /// `prefix_on_object_bytes + runs_on_object_bytes`.
     pub on_object_bytes: u64,
@@ -1946,7 +1958,8 @@ pub struct FormReads {
     pub routed_objects_in_window: u64,
     /// Those in the resolved set.
     pub routed_objects_resolved: u64,
-    /// Whether the routed resolved objects hold every resolved holder.
+    /// Whether the routed resolved objects hold every resolved holder; true
+    /// when no holder is resolved.
     pub superset_of_holders: bool,
     /// `routed_objects_resolved` less `holders_resolved`, saturating.
     pub extra_objects_resolved: u64,
@@ -1970,6 +1983,9 @@ pub struct StatementLeafReads {
     pub objects_in_window: u64,
     /// Objects in the window holding a series of the statement's metric.
     pub resolved_objects: u64,
+    /// `named_in_window` as holders.json gives it, for comparison with
+    /// `resolved_objects`.
+    pub holders_json_named_in_window: u64,
     /// Objects holding a series that carries every pair, from the part's
     /// series, not from a leaf.
     pub holders_in_part: u64,
@@ -1997,10 +2013,19 @@ pub struct LeafReadStatement {
     pub promql: String,
     pub fetch_window: FetchWindow,
     pub holders_json_series_holders: Option<u64>,
+    /// The file's top-level `objects_l0` and `objects_l1`, which
+    /// [`run_objects_reads`] compares with the objects list.
+    pub holders_json_objects_l0: u64,
+    pub holders_json_objects_l1: u64,
+    /// The statement's `named_in_window`, which the leaf reads compare with
+    /// `resolved_objects` when no listed object is L1.
+    pub holders_json_named_in_window: u64,
 }
 
 #[derive(Deserialize)]
 struct HoldersJson {
+    objects_l0: u64,
+    objects_l1: u64,
     statements: Vec<HoldersJsonStatement>,
 }
 
@@ -2011,6 +2036,7 @@ struct HoldersJsonStatement {
     fetch_window: HoldersJsonWindow,
     #[serde(default)]
     series_holders: Option<u64>,
+    named_in_window: u64,
 }
 
 #[derive(Deserialize)]
@@ -2023,7 +2049,9 @@ struct HoldersJsonWindow {
 /// `holders.json` `metricsbench_holders` wrote for the same part. Each id
 /// must be named once and appear once in the file, and each statement must
 /// have one selector, not a log metric, with a positive equality matcher;
-/// otherwise [`SeriesClassError::LeafRead`] names the id and why.
+/// otherwise [`SeriesClassError::LeafRead`] names the id and why. The file's
+/// `objects_l0` and `objects_l1` and each statement's `named_in_window` are
+/// required: a file without them does not parse.
 pub fn leaf_read_statements(
     holders_json: &str,
     ids: &[String],
@@ -2053,6 +2081,9 @@ pub fn leaf_read_statements(
                 end_ns: statement.fetch_window.end_ns,
             },
             holders_json_series_holders: statement.series_holders,
+            holders_json_objects_l0: file.objects_l0,
+            holders_json_objects_l1: file.objects_l1,
+            holders_json_named_in_window: statement.named_in_window,
         });
     }
     Ok(out)
@@ -2409,6 +2440,16 @@ fn shared_passes_with(
                 })
         })
         .collect();
+    if !listed.iter().any(|o| o.level == "L1") {
+        let resolved_objects = resolved.iter().filter(|&&r| r).count() as u64;
+        if statement.holders_json_named_in_window != resolved_objects {
+            return Err(SeriesClassError::LeafRead(format!(
+                "statement {}: holders.json named_in_window is {}, the tool's resolved_objects \
+                 is {resolved_objects}",
+                statement.id, statement.holders_json_named_in_window
+            )));
+        }
+    }
     let holders: BTreeSet<u64> = part
         .series
         .values()
@@ -2761,6 +2802,7 @@ fn statement_leaf_reads(
         classes: shared.classes.len() as u64,
         objects_in_window: count(&shared.in_window),
         resolved_objects: count(&shared.resolved),
+        holders_json_named_in_window: shared.statement.holders_json_named_in_window,
         holders_in_part: shared.holders.len() as u64,
         holders_resolved: shared
             .holders
@@ -3596,13 +3638,34 @@ pub fn run_objects_at(
 /// [`run_objects_at`] on the [`ObjectsPath::Streaming`] path
 /// ([`load_part_series`], then [`analyze_part_reads`]) with the leaf reads
 /// of `statements`, which `leaf_reads` carries; the rest of the run is the
-/// one [`run_objects_at`] gives.
+/// one [`run_objects_at`] gives. Before any object is read, a statement
+/// whose holders.json `objects_l0` or `objects_l1` differs from `listed`'s
+/// L0 or L1 count is [`SeriesClassError::LeafRead`]: the file belongs to
+/// another part. When no listed object is L1, a statement whose
+/// `named_in_window` differs from its `resolved_objects` is refused the same
+/// way.
 pub fn run_objects_reads(
     listed: &[ListedObject],
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
     limits: &KeyIndexLeafLimits,
     statements: &[LeafReadStatement],
 ) -> Result<SeriesClassRun, SeriesClassError> {
+    let level_count = |level: &str| listed.iter().filter(|o| o.level == level).count() as u64;
+    let (l0, l1) = (level_count("L0"), level_count("L1"));
+    for statement in statements {
+        if statement.holders_json_objects_l0 != l0 {
+            return Err(SeriesClassError::LeafRead(format!(
+                "holders.json objects_l0 is {}, the objects list has {l0} L0 objects",
+                statement.holders_json_objects_l0
+            )));
+        }
+        if statement.holders_json_objects_l1 != l1 {
+            return Err(SeriesClassError::LeafRead(format!(
+                "holders.json objects_l1 is {}, the objects list has {l1} L1 objects",
+                statement.holders_json_objects_l1
+            )));
+        }
+    }
     let (part, input) = load_part_series(listed, read)?;
     let (report, leaf_reads) = analyze_part_reads(part, limits, listed, statements)?;
     Ok(SeriesClassRun {

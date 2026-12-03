@@ -26,8 +26,11 @@
 //! not parse or names a level other than L0 or L1, an object is missing or
 //! does not decode, or, before any report is written, the holders file is
 //! unreadable or does not parse, a named id is absent from it, repeated in
-//! it or named twice, or a named statement is not one selector of a metric
-//! (not a log metric) with a `label="value"` matcher; 70 the synthetic
+//! it or named twice, a named statement is not one selector of a metric
+//! (not a log metric) with a `label="value"` matcher, the file's
+//! `objects_l0` or `objects_l1` differs from the list's L0 or L1 count, or,
+//! when the list has no L1 object, a named statement's `named_in_window`
+//! differs from the tool's `resolved_objects`; 70 the synthetic
 //! ingest or fold failed, or the synthetic analysis does not match the
 //! fold's own figures; 74 the report could not be written, which is
 //! checked before the fold match.

@@ -1356,27 +1356,51 @@ fn fixture_l() -> PartFixture {
     fixture
 }
 
-/// A holders.json whose statements all have the window `[2999, 4500]`; each
-/// statement is `(id, promql, series_holders)`, and a `None` leaves the key
-/// out.
-fn holders_json(statements: &[(&str, &str, Option<u64>)]) -> String {
+/// One holders.json statement: `(id, promql, (start_ns, end_ns),
+/// series_holders, named_in_window)`.
+type HoldersStatement<'a> = (&'a str, &'a str, (i64, i64), Option<u64>, u64);
+
+/// A holders.json with top-level `objects_l0` and `objects_l1`, and each
+/// statement's window and `named_in_window`; a `None` `series_holders`
+/// leaves the key out.
+fn holders_json_with(objects_l0: u64, objects_l1: u64, statements: &[HoldersStatement]) -> String {
     let statements: Vec<serde_json::Value> = statements
         .iter()
-        .map(|&(id, promql, series_holders)| {
-            let mut statement = serde_json::json!({
-                "id": id,
-                "promql": promql,
-                "eval": "range",
-                "fetch_window": {"start_ns": 2_999, "end_ns": 4_500},
-                "holders": 99,
-            });
-            if let Some(n) = series_holders {
-                statement["series_holders"] = serde_json::json!(n);
-            }
-            statement
-        })
+        .map(
+            |&(id, promql, (start_ns, end_ns), series_holders, named_in_window)| {
+                let mut statement = serde_json::json!({
+                    "id": id,
+                    "promql": promql,
+                    "eval": "range",
+                    "fetch_window": {"start_ns": start_ns, "end_ns": end_ns},
+                    "named_in_window": named_in_window,
+                    "holders": 99,
+                });
+                if let Some(n) = series_holders {
+                    statement["series_holders"] = serde_json::json!(n);
+                }
+                statement
+            },
+        )
         .collect();
-    serde_json::json!({"method": "fixture", "statements": statements}).to_string()
+    serde_json::json!({
+        "method": "fixture",
+        "objects_l0": objects_l0,
+        "objects_l1": objects_l1,
+        "statements": statements,
+    })
+    .to_string()
+}
+
+/// A holders.json of fixture L (9 L0 objects, no L1) whose statements all
+/// have the window `[2999, 4500]` and `named_in_window` 5; each statement is
+/// `(id, promql, series_holders)`, and a `None` leaves the key out.
+fn holders_json(statements: &[(&str, &str, Option<u64>)]) -> String {
+    let statements: Vec<HoldersStatement> = statements
+        .iter()
+        .map(|&(id, promql, series_holders)| (id, promql, (2_999, 4_500), series_holders, 5))
+        .collect();
+    holders_json_with(9, 0, &statements)
 }
 
 fn l_holders_json() -> String {
@@ -1429,15 +1453,43 @@ fn keys_in(
 /// directory: per touched leaf, GET 1 plus one GET per distinct non-empty
 /// bucket the keys locate to, the prefix plus those buckets' ranges on
 /// object, and the frames' decompressed bytes from the catalog's decoder
-/// over each bucket read alone (no bridging).
+/// over each bucket read alone (no bridging). `bridged_on_object_bytes` is
+/// the prefix plus [`bridged_run_bytes`] over the leaf's located ranges.
 #[derive(Debug, Default, PartialEq)]
 struct Located {
     leaves: u64,
     get_requests: u64,
     prefix_bytes: u64,
     on_object_bytes: u64,
+    bridged_on_object_bytes: u64,
     decompressed_bytes: u64,
     most_buckets: usize,
+}
+
+/// The bytes `ranges` (one leaf's located bucket ranges) read as at most
+/// `b_run` runs, by `bound_runs`' rule: in body order, the `n - b_run`
+/// smallest gaps (ties to the earlier gap) are bridged, so the result is the
+/// ranges' lengths plus those gaps.
+fn bridged_run_bytes(ranges: &[std::ops::Range<u64>], b_run: usize) -> u64 {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable_by_key(|r| r.start);
+    let lengths: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    let b_run = b_run.max(1);
+    if ranges.len() <= b_run {
+        return lengths;
+    }
+    let mut gaps: Vec<(u64, usize)> = ranges
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| (pair[1].start.saturating_sub(pair[0].end), i))
+        .collect();
+    gaps.sort_unstable();
+    lengths
+        + gaps
+            .iter()
+            .take(ranges.len() - b_run)
+            .map(|&(gap, _)| gap)
+            .sum::<u64>()
 }
 
 fn located(
@@ -1472,6 +1524,9 @@ fn located(
         out.prefix_bytes += prefix_len as u64;
         out.on_object_bytes +=
             prefix_len as u64 + buckets.values().map(|r| r.end - r.start).sum::<u64>();
+        let ranges: Vec<std::ops::Range<u64>> = buckets.values().cloned().collect();
+        out.bridged_on_object_bytes +=
+            prefix_len as u64 + bridged_run_bytes(&ranges, KEY_INDEX_SET_PROBE_MAX_RUNS);
         out.most_buckets = out.most_buckets.max(buckets.len());
         let plan =
             plan_key_index_leaf_set(&leaf[..prefix_len], &leaf_ref, &request, &own, usize::MAX)
@@ -1674,15 +1729,15 @@ fn six_passes<'a>(
     ]
 }
 
-/// R1: a leaf pass costs what the catalog's set probe reads. (i) On one
-/// bridged leaf (more than 64 buckets touched) a pass issues exactly 65
-/// GETs; the kind-0 pass equals `probe_key_index_leaf_set_ranged` exactly,
-/// and the posting pass decodes the frames the catalog's posting decoder
-/// decodes. (ii) On fixture L at a lowered ceiling, each of `q_job`'s six
-/// leaf passes equals the sum over its touched leaves of the prefix plus
-/// the located buckets, and the kind-0 pass equals the catalog probe.
+/// R1: every pass's GETs and on-object bytes equal the leaf's own bucket
+/// table (the prefix plus the located buckets, bridged by `bound_runs`' rule
+/// above 64 buckets); its decompressed bytes equal the catalog's own decoder
+/// run one bucket at a time, the same decoder and not an independent
+/// figure; the kind-0 pass also equals `probe_key_index_leaf_set_ranged`,
+/// which rejects posting leaves. (i) is one bridged leaf of each kind, (ii)
+/// `q_job`'s six leaf passes on fixture L at a lowered ceiling.
 #[test]
-fn leaf_pass_costs_match_the_catalog_set_probe() {
+fn leaf_pass_costs_match_the_bucket_table_and_the_kind_0_probe() {
     let limits = KeyIndexLeafLimits::default();
 
     // (i) One leaf of 3,000 keys at 10 bucket bits, every third key probed.
@@ -1785,10 +1840,14 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
         "the posting pass decodes the located frames"
     );
     assert!(
-        posting.on_object_bytes >= posting_located.on_object_bytes,
-        "bridged runs read every located bucket and the gaps between: {} < {}",
-        posting.on_object_bytes,
+        posting_located.bridged_on_object_bytes > posting_located.on_object_bytes,
+        "precondition: gaps are bridged: {} <= {}",
+        posting_located.bridged_on_object_bytes,
         posting_located.on_object_bytes
+    );
+    assert_eq!(
+        posting.on_object_bytes, posting_located.bridged_on_object_bytes,
+        "the posting pass reads the prefix and the bridged located buckets"
     );
     assert_eq!(
         posting.on_object_bytes,
@@ -1825,22 +1884,34 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
     assert_eq!(answers, expected, "the kind-0 pass answers every key");
     assert_eq!(entry.get_requests, 65, "bridged: 1 + 64 runs");
     assert_eq!(
+        entry.on_object_bytes, entry_located.bridged_on_object_bytes,
+        "the kind-0 pass reads the prefix and the bridged located buckets"
+    );
+    let entry_probe = catalog_probe(
+        METRICS_CLASS_OBJECTS_FIELD,
+        &entry_leaves,
+        KeyType::I64,
+        3_000,
+        &probed,
+        &limits,
+    );
+    assert_eq!(
+        entry_probe.1, entry_located.bridged_on_object_bytes,
+        "the bridged reference equals the catalog probe's wire bytes"
+    );
+    assert_eq!(
         (
             entry.get_requests,
             entry.on_object_bytes,
             entry.decompressed_bytes
         ),
-        catalog_probe(
-            METRICS_CLASS_OBJECTS_FIELD,
-            &entry_leaves,
-            KeyType::I64,
-            3_000,
-            &probed,
-            &limits,
-        ),
+        entry_probe,
         "the kind-0 pass equals the catalog set probe"
     );
-    eprintln!("R1 (i): posting {posting:?}; kind 0 {entry:?}");
+    eprintln!(
+        "R1 (i): posting {posting:?} against {posting_located:?}; kind 0 {entry:?} against \
+         {entry_located:?}"
+    );
 
     // No key reads nothing.
     let none = leaf_pass(
@@ -1933,6 +2004,10 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
         let got = leaf_pass(pass, leaves, key_type, n, &keys, &low, |_, _| {}).expect(pass);
         let want = located(field, leaves, key_type, n, &keys, &low);
         assert!(want.most_buckets <= 64, "{pass}: unbridged");
+        assert_eq!(
+            want.bridged_on_object_bytes, want.on_object_bytes,
+            "{pass}: unbridged, the bridged reference is the located sum"
+        );
         assert_eq!(got.leaves, want.leaves, "{pass}: leaves");
         assert_eq!(got.keys, keys.len() as u64, "{pass}: keys");
         assert_eq!(got.get_requests, want.get_requests, "{pass}: get_requests");
@@ -2587,5 +2662,283 @@ fn diff_chunk_runs_group_consecutive_chunks() {
     assert_eq!(
         diff_chunk_runs(&[1000, 0, 64, 200, 63]),
         vec![0..2, 3..4, 15..16]
+    );
+}
+
+/// Runs the bin on fixture L with `document` as the holders file and
+/// `q_single` named, and asserts exit 66, `expected` in stderr and no
+/// report.
+fn assert_bin_refuses_holders(fixture: &PartFixture, document: &str, expected: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let holders = dir.path().join("holders.json");
+    std::fs::write(&holders, document).expect("holders");
+    let out = dir.path().join("out.json");
+    let output = run_bin(
+        fixture,
+        &out,
+        &[
+            "--leaf-read-holders".as_ref(),
+            holders.as_os_str(),
+            "--leaf-read-statements".as_ref(),
+            "q_single".as_ref(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(66), "{stderr}");
+    let expected = expected.replace("{holders}", &holders.display().to_string());
+    assert!(stderr.contains(&expected), "want {expected:?} in {stderr}");
+    assert!(!out.exists(), "a report was written");
+}
+
+/// q_single on fixture L's window with `named_in_window` given.
+fn q_single_named(named_in_window: u64) -> HoldersStatement<'static> {
+    (
+        "q_single",
+        Q_SINGLE,
+        (2_999, 4_500),
+        Some(2),
+        named_in_window,
+    )
+}
+
+/// A holders file whose `objects_l0` is not the list's L0 count is another
+/// part's, and one without `objects_l0` does not parse.
+#[test]
+fn refuses_a_holders_file_of_another_part_by_l0() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(8, 0, &[q_single_named(5)]),
+        "holders.json objects_l0 is 8, the objects list has 9 L0 objects",
+    );
+    let mut document: serde_json::Value =
+        serde_json::from_str(&holders_json_with(9, 0, &[q_single_named(5)])).expect("json");
+    document
+        .as_object_mut()
+        .expect("object")
+        .remove("objects_l0")
+        .expect("objects_l0");
+    assert_bin_refuses_holders(
+        &fixture,
+        &document.to_string(),
+        "{holders}: leaf reads: holders.json does not parse: missing field `objects_l0`",
+    );
+}
+
+/// A holders file whose `objects_l1` is not the list's L1 count is another
+/// part's.
+#[test]
+fn refuses_a_holders_file_of_another_part_by_l1() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(9, 1, &[q_single_named(5)]),
+        "holders.json objects_l1 is 1, the objects list has 0 L1 objects",
+    );
+}
+
+/// With no L1 object listed, a statement's `named_in_window` must equal the
+/// tool's resolved set.
+#[test]
+fn refuses_a_named_in_window_mismatch() {
+    let fixture = fixture_l();
+    assert_bin_refuses_holders(
+        &fixture,
+        &holders_json_with(9, 0, &[q_single_named(4)]),
+        "statement q_single: holders.json named_in_window is 4, the tool's resolved_objects is 5",
+    );
+}
+
+/// With an L1 object listed, `named_in_window` (which counts L1 objects) is
+/// not compared, and the report carries it beside `resolved_objects`.
+#[test]
+fn named_in_window_is_reported_with_l1_objects() {
+    let fixture = fixture_l();
+    let mut list = fixture.list.clone();
+    list.push(ListedObject {
+        key: "t/elsewhere/l1-0".to_string(),
+        level: "L1".to_string(),
+        min_event_ts_ns: 0,
+        max_event_ts_ns: 0,
+    });
+    let statements = leaf_read_statements(
+        &holders_json_with(9, 1, &[q_single_named(4)]),
+        &["q_single".to_string()],
+    )
+    .expect("statements");
+    let run = run_objects_reads(
+        &list,
+        fixture.read(),
+        &KeyIndexLeafLimits::default(),
+        &statements,
+    )
+    .expect("run");
+    let reads = run.leaf_reads.as_ref().expect("leaf_reads");
+    let single = &reads.statements[0];
+    assert_eq!(
+        (single.holders_json_named_in_window, single.resolved_objects),
+        (4, 5)
+    );
+}
+
+/// A window that holds no object resolves nothing and routes nothing in it,
+/// while the part's holders, the routes in the part and every pass's cost
+/// are those of the same selector over a window that holds objects.
+#[test]
+fn leaf_reads_with_an_empty_window() {
+    let fixture = fixture_l();
+    let statements = leaf_read_statements(
+        &holders_json_with(
+            9,
+            0,
+            &[
+                ("q_single", Q_SINGLE, (2_999, 4_500), Some(2), 5),
+                ("q_none", Q_SINGLE, (10, 20), Some(2), 0),
+            ],
+        ),
+        &["q_single".to_string(), "q_none".to_string()],
+    )
+    .expect("statements");
+    let run = run_objects_reads(
+        &fixture.list,
+        fixture.read(),
+        &KeyIndexLeafLimits::default(),
+        &statements,
+    )
+    .expect("run");
+    let reads = run.leaf_reads.as_ref().expect("leaf_reads");
+    let (single, none) = (&reads.statements[0], &reads.statements[1]);
+    assert_eq!(
+        (single.id.as_str(), none.id.as_str()),
+        ("q_single", "q_none")
+    );
+    assert_eq!(
+        (single.holders_json_named_in_window, single.resolved_objects),
+        (5, 5)
+    );
+    assert_eq!(
+        (
+            none.objects_in_window,
+            none.resolved_objects,
+            none.holders_json_named_in_window,
+            none.holders_in_part,
+            none.holders_resolved,
+            none.pair_keys,
+            none.series,
+            none.classes,
+        ),
+        (0, 0, 0, 3, 0, 3, 1, 1)
+    );
+    let in_part: Vec<(&str, u64)> = forms(single)
+        .iter()
+        .map(|(name, form)| (*name, form.routed_objects_in_part))
+        .collect();
+    assert_eq!(
+        in_part,
+        [("today", 3), ("a", 4), ("b", 3), ("c", 3), ("d", 3)]
+    );
+    for ((name, form), (_, single_form)) in forms(none).into_iter().zip(forms(single)) {
+        assert_eq!(
+            routed(form),
+            (single_form.routed_objects_in_part, 0, 0, true, 0),
+            "{name}"
+        );
+        assert_eq!(form.passes, single_form.passes, "{name}: passes");
+    }
+}
+
+/// (d) on a model of four chunks: each rank `r` routes to entry `r mod 64`
+/// of chunk `r / 64`, and the chunks read are runs 0..2 and 3..4 only.
+#[test]
+fn diff_model_reads_route_across_chunks() {
+    let limits = KeyIndexLeafLimits::default();
+    let lists: Vec<Vec<u64>> = (0..200u64).map(|k| vec![k]).collect();
+    let model = encode_diff_model(&lists, DiffEncoding::Full).expect("model");
+    assert_eq!(model.chunks.len(), 4, "precondition: four chunks");
+    assert!(
+        (0..200u64).all(|k| model.rank_of_class[k as usize] == k),
+        "precondition: rank k is class k"
+    );
+    let skeys = [1_005u64, 1_063, 1_064, 1_199];
+    let ranks = [5u64, 63, 64, 199];
+    let postings: Vec<KeyIndexPostingEntry> = skeys
+        .iter()
+        .zip(ranks)
+        .map(|(skey, rank)| KeyIndexPostingEntry {
+            key8: skey.to_be_bytes(),
+            values: vec![rank],
+        })
+        .collect();
+    let rank_field = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &postings,
+        200,
+        &limits,
+    )
+    .expect("rank field");
+    let shared = ravel_bench::metrics_series_classes::SharedPasses {
+        statement: LeafReadStatement {
+            id: "q_chunks".to_string(),
+            promql: Q_SINGLE.to_string(),
+            fetch_window: ravel_bench::metrics_holders::FetchWindow {
+                start_ns: 0,
+                end_ns: 0,
+            },
+            holders_json_series_holders: None,
+            holders_json_objects_l0: 200,
+            holders_json_objects_l1: 0,
+            holders_json_named_in_window: 0,
+        },
+        part_entry_count: 200,
+        pair_keys: Vec::new(),
+        in_window: vec![true; 200],
+        resolved: vec![true; 200],
+        holders: ranks.to_vec(),
+        series: skeys.to_vec(),
+        classes: Vec::new(),
+        series_label: PassReads {
+            pass: "series_label".to_string(),
+            ..PassReads::default()
+        },
+        series_class: PassReads {
+            pass: "series_class".to_string(),
+            ..PassReads::default()
+        },
+    };
+    let form = diff_model_reads(&shared, &rank_field, &model, &limits).expect("d");
+
+    let series_rank = pass_of(&form, "series_rank");
+    assert_eq!((series_rank.keys, series_rank.leaves), (4, 1));
+    assert!(
+        !model.chunks[2].is_empty(),
+        "precondition: chunk 2 has bytes"
+    );
+    let read = [0usize, 1, 3];
+    let runs_bytes: u64 = read.iter().map(|&i| model.chunks[i].len() as u64).sum();
+    let decompressed: u64 = read
+        .iter()
+        .map(|&i| {
+            zstd::decode_all(model.chunks[i].as_slice())
+                .expect("zstd")
+                .len() as u64
+        })
+        .sum();
+    let chunks = pass_of(&form, "diff_model_chunks");
+    assert_eq!(
+        (
+            chunks.keys,
+            chunks.get_requests,
+            chunks.prefix_on_object_bytes,
+            chunks.runs_on_object_bytes,
+            chunks.on_object_bytes,
+            chunks.decompressed_bytes
+        ),
+        (4, 3, 16, runs_bytes, 16 + runs_bytes, decompressed)
+    );
+    assert_eq!(routed(&form), (4, 4, 4, true, 0));
+    assert_eq!(
+        form.get_requests,
+        form.passes.iter().map(|p| p.get_requests).sum::<u64>()
     );
 }
