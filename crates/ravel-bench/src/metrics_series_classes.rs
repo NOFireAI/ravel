@@ -1592,10 +1592,10 @@ pub fn analyze_part(
 /// [`analyze_part`], plus the leaf reads of `statements` (see
 /// [`LeafReadReport`]) over `listed`, the objects list the part was loaded
 /// from. Each candidate's reads run in that candidate's block, while its
-/// leaves exist, with each field's leaf refs built once for every
-/// statement; only each statement's [`SharedPasses`] and its finished
-/// [`FormReads`] outlive a block. With no statement no ref is built and
-/// nothing is read.
+/// leaves exist, with each field's leaf refs built once and shared by the
+/// statements; only each statement's [`SharedPasses`] and its finished
+/// [`FormReads`] outlive a block. With no statement no ref is built and no
+/// leaf is read.
 pub fn analyze_part_reads(
     part: PartSeries,
     limits: &KeyIndexLeafLimits,
@@ -2143,11 +2143,12 @@ fn pass_field(pass: &str) -> Result<&'static str, SeriesClassError> {
 /// key goes to its leaf by `select_key_index_slice`; for each leaf holding
 /// a key, its prefix is planned with `plan_key_index_leaf_set` at
 /// [`KEY_INDEX_SET_PROBE_MAX_RUNS`] runs, counted as one GET plus one per
-/// run, and every run decoded in order from the in-memory leaf. `each`
+/// run, and its runs decoded in order from the in-memory leaf. `each`
 /// receives each key the leaves answer, with its posting (kind 1) or the
-/// entry ordinals holding it (kind 0). A declined or rejected leaf, or one
-/// listing uncovered entries, is [`SeriesClassError::Encode`] naming the
-/// pass and the leaf. No allowance is applied. Empty `keys` read nothing.
+/// entry ordinals holding it (kind 0). A leaf that does not answer
+/// (rejected, or declined) or that lists uncovered entries is
+/// [`SeriesClassError::Encode`] naming the pass and the leaf. No allowance
+/// is applied. Empty `keys` read nothing.
 pub fn leaf_pass(
     pass: &str,
     leaves: &[Vec<u8>],

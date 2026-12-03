@@ -1830,6 +1830,76 @@ fn leaf_pass_costs_match_the_catalog_set_probe() {
     );
     eprintln!("R1 (i): posting {posting:?}; kind 0 {entry:?}");
 
+    // No key reads nothing.
+    let none = leaf_pass(
+        "series_class",
+        &posting_leaves,
+        KeyType::Id16,
+        3_000,
+        &[],
+        &limits,
+        |_, _| panic!("no key, no answer"),
+    )
+    .expect("no key");
+    assert_eq!(
+        none,
+        PassReads {
+            pass: "series_class".to_string(),
+            ..PassReads::default()
+        }
+    );
+
+    // A leaf that does not answer, or lists uncovered entries, is an error
+    // naming the pass and the leaf.
+    let rejected = leaf_pass(
+        "series_class",
+        &posting_leaves,
+        KeyType::Bytes,
+        3_000,
+        &probed,
+        &limits,
+        |_, _| {},
+    )
+    .expect_err("a key type the leaf does not carry");
+    assert!(
+        rejected.to_string().contains("series_class pass, leaf 0"),
+        "{rejected}"
+    );
+    let uncovered_leaf = encode_key_index_posting_leaf_with_bucket_bits(
+        &KeyIndexPostingLeafInput {
+            tenant_hash: ravel_types::TenantHash([0u8; 16]),
+            signal: ravel_types::Signal::Metrics,
+            part_blake3: ZERO_PART,
+            part_entry_count: 3_000,
+            field: METRICS_SERIES_CLASS_FIELD,
+            key_type: KeyType::Id16,
+            key8_lo: 0,
+            key8_hi: u64::MAX,
+            uncovered_entry_ordinals: &[5],
+            postings: &postings,
+        },
+        10,
+        &limits,
+    )
+    .expect("uncovered leaf")
+    .bytes;
+    let uncovered = leaf_pass(
+        "series_class",
+        &[uncovered_leaf],
+        KeyType::Id16,
+        3_000,
+        &probed,
+        &limits,
+        |_, _| {},
+    )
+    .expect_err("a leaf with an uncovered entry");
+    assert!(
+        uncovered
+            .to_string()
+            .contains("series_class pass, leaf 0: 1 uncovered entries"),
+        "{uncovered}"
+    );
+
     // (ii) Fixture L at the lowered ceiling.
     let fixture = fixture_l();
     let low = KeyIndexLeafLimits {
@@ -2370,15 +2440,64 @@ fn the_bin_refuses_bad_leaf_read_inputs() {
                 r#"rate(m_a{job="api"}[5m]) / rate(m_b{job="api"}[5m])"#,
                 None,
             ),
+            ("q_log", r#"rate(ravel_log_lines{job="api"}[5m])"#, None),
+            ("q_dup", Q_JOB, None),
+            ("q_dup", Q_JOB, None),
         ]),
     )
     .expect("holders");
     let missing = dir.path().join("no-such-holders.json");
+    let garbled = dir.path().join("garbled-holders.json");
+    std::fs::write(&garbled, "{\"statements\": [").expect("garbled");
     let out = dir.path().join("out.json");
+    let with_ids = |file: &std::path::Path, ids: &'static str| -> Vec<std::ffi::OsString> {
+        vec![
+            "--leaf-read-holders".into(),
+            file.as_os_str().to_owned(),
+            "--leaf-read-statements".into(),
+            ids.into(),
+        ]
+    };
+    let more: Vec<(&str, Vec<std::ffi::OsString>, String)> = vec![
+        (
+            "an unparsable holders file",
+            with_ids(&garbled, "q_single"),
+            garbled.display().to_string(),
+        ),
+        (
+            "an id twice in the file",
+            with_ids(&holders, "q_dup"),
+            "q_dup".to_string(),
+        ),
+        (
+            "an id named twice",
+            with_ids(&holders, "q_single,q_single"),
+            "q_single".to_string(),
+        ),
+        (
+            "a log metric",
+            with_ids(&holders, "q_log"),
+            "q_log".to_string(),
+        ),
+    ];
+    for (name, args, names) in more {
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+        let output = run_bin(&fixture, &out, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(66), "{name}: {stderr}");
+        assert!(stderr.contains(&names), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}: a report was written");
+    }
     let cases: Vec<(&str, Vec<&std::ffi::OsStr>, i32, String)> = vec![
         (
             "statements alone",
             vec!["--leaf-read-statements".as_ref(), "q_single".as_ref()],
+            2,
+            String::new(),
+        ),
+        (
+            "holders alone",
+            vec!["--leaf-read-holders".as_ref(), holders.as_os_str()],
             2,
             String::new(),
         ),
