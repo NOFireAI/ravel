@@ -637,7 +637,11 @@
 # kept whole in <out>/LABEL.diagnostics.jsonl and projected into its record,
 # and a timed-out one on an instrumented target has its server record
 # fetched by GET /api/v1/query_diagnostics/ID, up to 10 tries 1 s apart; step
-# diagnostics checks them after the last list.
+# diagnostics checks them after the last list. Ids are distinct because plan
+# labels are unique and statement ids are unique within a list; plan exits 3
+# (a 65 refusal) if two were ever equal, which no input can cause. Each
+# list's results summary reaches stamps.json through standard input, never as
+# one argument, which Linux caps at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -665,7 +669,9 @@
 #       failure, and both are stamped in readback_kept.readonly.failures;
 #       and step diagnostics, after the last list, for a timed-out
 #       statement with no record, an instrumented answer with no timing
-#       block, or a query id that differs
+#       block, a query id that differs, or a sidecar that disagrees with
+#       the records; and a results, retry, probe-check or diagnostics
+#       stamp that could not be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
