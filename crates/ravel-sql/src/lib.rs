@@ -59,6 +59,7 @@ mod bucketed_final_aggregate;
 mod clock;
 mod compact_slices;
 pub mod complexity_guard;
+mod compute_time;
 mod config;
 pub mod conformance;
 mod cost;
