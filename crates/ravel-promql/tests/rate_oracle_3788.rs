@@ -924,7 +924,12 @@ proptest! {
     /// The same comparison over ranges of any whole number of milliseconds,
     /// 1 ms to 3,600,000 ms, written in milliseconds, a third of them drawn
     /// from 1,118 ms to 31,952 ms, where the range's conversion to seconds
-    /// can part from a single division (#3788).
+    /// can part from a single division (#3788). It is here to show that
+    /// nothing else on such ranges differs from the port. Its draws reach a
+    /// case where a single division changes `rate` in most runs but not in
+    /// all; the seed committed for such a case, which every run replays, and
+    /// the unit test at 1,118 ms in `functions/rate.rs` catch that change in
+    /// every run.
     #[test]
     fn rate_family_matches_the_oracle_port_over_millisecond_ranges(case in rate_case_ms()) {
         check_function_against_port(&case, RangeUnit::Milliseconds, "rate", &case.counter, true, true)?;

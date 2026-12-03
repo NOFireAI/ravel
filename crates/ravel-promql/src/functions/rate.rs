@@ -6,14 +6,16 @@
 //! follows the float branch of v3.13.1's `extrapolatedRate` statement for
 //! statement, for the selectors Ravel has, the range's conversion to seconds
 //! included, and `tests/rate_oracle_3788.rs` compares it with a port of that
-//! branch bit for bit over ranges of any whole number of milliseconds (#3788).
+//! branch bit for bit over ranges of any whole number of milliseconds up to an
+//! hour (#3788).
 //! `histogram_extrapolated_rate` still differs from v3.13.1's native-histogram
 //! branch in two ways, both tracked in #4852: it has no zero-point clamp, and
 //! it converts a range with a fraction of a second with a single division.
 //! The other formulas have not been checked against v3.13.1 at that level.
 //!
-//! Timestamps are nanoseconds. Every interval this family divides by goes
-//! through [`ns_diff_to_seconds`], which picks its conversion path by
+//! Timestamps are nanoseconds. Every interval this family divides by, but
+//! the one named at the end of this paragraph, goes through
+//! [`ns_diff_to_seconds`], which picks its conversion path by
 //! divisibility, not by magnitude: a nanosecond delta that is an exact
 //! multiple of 1_000_000 converts through the millisecond value exactly as
 //! the pre-ADR-1103 code did, so every millisecond-quantized input (every
@@ -24,7 +26,10 @@
 //! this is the sub-millisecond case #1136 exists for, where a log-derived
 //! series (ADR-1103) can carry two distinct samples less than one
 //! millisecond apart and flooring through milliseconds first would turn a
-//! nonzero nanosecond gap into a zero divisor.
+//! nonzero nanosecond gap into a zero divisor. The exception is the range
+//! `extrapolated_rate` divides by: `range_seconds` converts it as Prometheus
+//! does, which parts from the millisecond path by 1 ULP at 788 range lengths
+//! between 1.118 s and 31.952 s (#3788).
 //!
 //! The magnitude argument alone does not hold: `(a - b) as f64` is only an
 //! exact (not merely correctly-rounded) conversion while `a - b` fits in an
@@ -650,10 +655,11 @@ fn linear_regression(samples: &[Sample], intercept_time_ns: i64) -> (f64, f64) {
 }
 
 /// `(a - b)` converted from nanoseconds to seconds. Every conversion in
-/// this file (interval, range, and regression-`x` alike) routes through
-/// this one helper so there is exactly one place the choice of path is
-/// made: see the module doc for why the path is chosen by divisibility,
-/// not by magnitude.
+/// this file (interval, range, and regression-`x` alike) but the range
+/// `extrapolated_rate` divides by, which goes through `range_seconds`,
+/// routes through this helper or `ns_to_seconds` beneath it, so there is
+/// exactly one place the choice of path is made: see the module doc for why
+/// the path is chosen by divisibility, not by magnitude.
 fn ns_diff_to_seconds(a: i64, b: i64) -> f64 {
     ns_to_seconds(a - b)
 }
