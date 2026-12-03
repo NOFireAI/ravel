@@ -37,6 +37,15 @@ use crate::{LiveQueryAccounting, QueryStage, QueryTimings, QueryTrace, TimingsSn
 /// worst-case record test grows with every list.
 pub const MAX_DIAGNOSTIC_RECORD_BYTES: usize = 16 * 1024;
 
+/// The most `timings.fanout.slices` entries a record lists: the largest count
+/// whose worst-case record fits [`MAX_DIAGNOSTIC_RECORD_BYTES`], pinned by
+/// `a_worst_case_record_fits_its_bound`. The rest are counted in
+/// `slicesOmitted`.
+pub const MAX_RECORD_FANOUT_SLICES: usize = 5;
+
+/// The most bytes of a slice entry's worker name a record keeps.
+pub const MAX_RECORD_WORKER_BYTES: usize = 128;
+
 /// Parses an `X-Ravel-Query-Id` value: 32 hex digits, or the 36-character
 /// `8-4-4-4-12` dashed form, in any case. `None` for anything else.
 pub fn parse_query_id(value: &str) -> Option<[u8; 16]> {
@@ -83,8 +92,9 @@ pub fn query_id_hex(id: [u8; 16]) -> String {
 }
 
 /// Where a process keeps the records its queries leave. `record` takes the
-/// record by value and must not block: it runs on the request's exit path,
-/// including inside a `Drop`.
+/// record by value and must not block and must not panic: it runs on the
+/// request's exit path, including inside a `Drop`, and a panic there while
+/// the guard drops during an unwind aborts the process.
 pub trait QueryDiagnosticSink: Send + Sync {
     fn record(&self, record: QueryDiagnosticRecord);
 }
@@ -161,6 +171,11 @@ impl QueryDiagnosticRecord {
     /// open), `timings` (the sealed `stats.timings` block) and `phases` (one
     /// `stats.phases` entry per query phase).
     pub fn to_json(&self) -> serde_json::Value {
+        self.to_json_listing(MAX_RECORD_FANOUT_SLICES)
+    }
+
+    /// [`Self::to_json`] listing at most `max_slices` slice entries.
+    fn to_json_listing(&self, max_slices: usize) -> serde_json::Value {
         let record = RecordJson {
             query_id: query_id_hex(self.query_id),
             tenant: self.tenant_hash.to_hex(),
@@ -169,7 +184,12 @@ impl QueryDiagnosticRecord {
             error_type: self.error_type,
             in_flight_stage: self.in_flight.map(|(stage, _)| stage.name()),
             in_flight_ms: self.in_flight.map(|(_, ns)| ms(ns)),
-            timings: TimingsJson::new(&self.timings, self.query_id),
+            timings: TimingsJson::with_slice_cap(
+                &self.timings,
+                self.query_id,
+                max_slices,
+                Some(MAX_RECORD_WORKER_BYTES),
+            ),
             phases: phase_costs(&self.phases),
         };
         serde_json::to_value(record).unwrap_or_default()
@@ -392,9 +412,64 @@ mod tests {
         }
     }
 
+    /// A slice entry at its largest: every figure at `u64::MAX`, the longest
+    /// status name, every phase reported with every field, and a worker
+    /// name of `worker_bytes` control bytes, each of which JSON escapes to
+    /// six.
+    fn worst_case_slice(worker_bytes: usize) -> crate::timings::SliceEntry {
+        use crate::distrib::codec::{WorkerPhase, WorkerSliceReport};
+        use ravel_proto::queryfrag::v1::status::Code;
+        let codes = [
+            Code::Ok,
+            Code::BadData,
+            Code::Unsupported,
+            Code::Corrupt,
+            Code::Unavailable,
+            Code::Timeout,
+            Code::SnapshotInvalidated,
+            Code::BudgetExceeded,
+            Code::Internal,
+        ];
+        let entry = |status| crate::timings::SliceEntry {
+            index: u64::MAX,
+            segments: u64::MAX,
+            status,
+            start_ns: 0,
+            received_ns: u64::MAX,
+            folded_ns: u64::MAX,
+            first_frame_ns: Some(u64::MAX),
+            worker: Some("\u{1}".repeat(worker_bytes)),
+            report: Some(WorkerSliceReport {
+                wall_ns: u64::MAX,
+                phases: [Some(WorkerPhase {
+                    busy_ns: u64::MAX,
+                    union_ns: u64::MAX,
+                    wait_ns: Some(u64::MAX),
+                    compute_ns: Some(u64::MAX),
+                    get_requests: u64::MAX,
+                    get_wire_bytes: u64::MAX,
+                }); QueryPhase::ALL.len()],
+                reduce_ns: Some(u64::MAX),
+                peak_reserved_bytes: u64::MAX,
+                record_get_requests: u64::MAX,
+                record_get_wire_bytes: u64::MAX,
+                timer_reads: u64::MAX,
+            }),
+        };
+        let status = codes
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .max_by_key(|status| entry(*status).status_name().len())
+            .expect("statuses");
+        entry(status)
+    }
+
     /// Issue #4818: a record at its largest, every counter at `u64::MAX`,
-    /// the longest stage, status and errorType names and every phase,
-    /// serializes within [`MAX_DIAGNOSTIC_RECORD_BYTES`].
+    /// the longest stage, status and errorType names, every phase and
+    /// [`MAX_RECORD_FANOUT_SLICES`] slice entries at their largest with
+    /// 128-byte worker names, serializes within
+    /// [`MAX_DIAGNOSTIC_RECORD_BYTES`], and one more entry would not.
     #[test]
     fn a_worst_case_record_fits_its_bound() {
         let max_times = PhaseTimes {
@@ -427,7 +502,15 @@ mod tests {
                 other: Duration::MAX,
             },
             phases: [max_times; QueryPhase::ALL.len()],
-            fanout: None,
+            fanout: Some(crate::timings::FanoutSnapshot {
+                // A worker name longer than the cut, so the record cuts it.
+                slices: vec![
+                    worst_case_slice(MAX_RECORD_WORKER_BYTES + 64);
+                    MAX_RECORD_FANOUT_SLICES + 1
+                ],
+                slices_omitted: u64::MAX,
+                wire_union_ns: Some(u64::MAX),
+            }),
         };
         // Every figure a `stats.phases` entry renders.
         let max_accounting = QueryAccountingSnapshot {
@@ -499,10 +582,53 @@ mod tests {
                 .len(),
             QueryPhase::ALL.len()
         );
+        let fanout = &json["timings"]["fanout"];
+        let slices = fanout["slices"].as_array().expect("slices");
+        assert_eq!(slices.len(), MAX_RECORD_FANOUT_SLICES);
+        assert_eq!(fanout["slicesOmitted"].as_u64(), Some(u64::MAX));
+        for slice in slices {
+            assert_eq!(
+                slice["worker"].as_str().map(str::len),
+                Some(MAX_RECORD_WORKER_BYTES)
+            );
+            assert_eq!(
+                slice["phases"].as_object().map(serde_json::Map::len),
+                Some(QueryPhase::ALL.len())
+            );
+        }
         let bytes = serde_json::to_vec(&json).expect("serialize").len();
         assert!(
             bytes <= MAX_DIAGNOSTIC_RECORD_BYTES,
             "{bytes} bytes: {json}"
+        );
+        let one_more = serde_json::to_vec(&record.to_json_listing(MAX_RECORD_FANOUT_SLICES + 1))
+            .expect("serialize")
+            .len();
+        assert!(
+            one_more > MAX_DIAGNOSTIC_RECORD_BYTES,
+            "{one_more} bytes with one more entry: the cap is not the largest that fits"
+        );
+
+        // N + 1 slices and nothing omitted before: N listed, one counted.
+        let mut fanout = record.timings.fanout.clone().expect("fanout");
+        fanout.slices_omitted = 0;
+        let counted = QueryDiagnosticRecord {
+            timings: TimingsSnapshot {
+                fanout: Some(fanout),
+                ..record.timings.clone()
+            },
+            ..record
+        }
+        .to_json();
+        assert_eq!(
+            counted["timings"]["fanout"]["slices"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_RECORD_FANOUT_SLICES)
+        );
+        assert_eq!(
+            counted["timings"]["fanout"]["slicesOmitted"].as_u64(),
+            Some(1)
         );
     }
 }
