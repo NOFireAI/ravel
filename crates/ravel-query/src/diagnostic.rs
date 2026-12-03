@@ -441,7 +441,7 @@ mod tests {
 
     use super::*;
     use crate::phase_accounting::QueryPhase;
-    use crate::timings::PhaseTimes;
+    use crate::timings::{PhaseTimes, SliceStatus};
     use crate::{FallbackReason, QueryRoute};
 
     #[test]
@@ -521,8 +521,8 @@ mod tests {
         };
         let status = codes
             .into_iter()
-            .map(Some)
-            .chain([None])
+            .map(SliceStatus::Answered)
+            .chain([SliceStatus::Error, SliceStatus::Abandoned])
             .max_by_key(|status| entry(*status).status_name().len())
             .expect("statuses");
         entry(status)
@@ -561,7 +561,7 @@ mod tests {
         crate::timings::SliceEntry {
             index,
             segments: 37,
-            status: Some(Code::Ok),
+            status: SliceStatus::Answered(Code::Ok),
             start_ns: 1_000_000,
             received_ns: 4_250_000,
             folded_ns: 4_300_000,
@@ -711,7 +711,7 @@ mod tests {
         use ravel_proto::queryfrag::v1::status::Code;
         crate::timings::SliceEntry {
             index: 1,
-            status: Some(Code::Ok),
+            status: SliceStatus::Answered(Code::Ok),
             worker: Some("\u{1}".repeat(control) + &"w".repeat(plain)),
             ..worst_case_slice(0)
         }

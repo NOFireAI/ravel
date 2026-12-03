@@ -61,7 +61,7 @@ use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::{FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa};
 use crate::span_fetcher::SpanRow;
-use crate::timings::{QueryTimings, SliceEntry};
+use crate::timings::{QueryTimings, SliceEntry, SliceStatus};
 
 pub use partition::{DISTRIBUTE_MIN_SEGMENTS, DISTRIBUTE_MIN_STORE_BYTES};
 
@@ -231,7 +231,9 @@ impl Distributed {
     /// its future is first polled, when its result is taken and when its
     /// fold is done. Every result taken, an error or a non-OK status
     /// included, records one entry in `timings` (ADR-4802 decision 1,
-    /// `timings.fanout`). Nothing here reads the entries back.
+    /// `timings.fanout`), and every slice started but not taken when the
+    /// fetch returns or is dropped records one `abandoned` entry, reading the
+    /// clock once more. Nothing here reads the entries back.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch_reporting_carried_spend(
         &self,
@@ -333,8 +335,11 @@ impl Distributed {
                 async move {
                     // Read at the first poll: the slice's start.
                     let started = timings.map(QueryTimings::fanout_start);
+                    // Records the slice as abandoned if this future is
+                    // dropped unfinished; it leaves with the output otherwise.
+                    let obligation = SliceObligation::new(timings, index, segments, started);
                     let result = fetcher.fetch_within(request, deadline.instant).await;
-                    (index, segments, started, result)
+                    (obligation, result)
                 }
             })
             .buffer_unordered(concurrency);
@@ -376,10 +381,12 @@ impl Distributed {
         let mut unsupported = false;
         let mut carried_abandoned_spend = false;
 
-        while let Some((index, segments, started, result)) = stream.next().await {
+        while let Some((obligation, result)) = stream.next().await {
             // Each slice's entry is recorded once its fold is done, before any
-            // return below, whatever the slice's outcome (ADR-4802).
-            let mut stamp = SliceStamp::received(timings, index, segments, started);
+            // return below, whatever the slice's outcome (ADR-4802). A slice
+            // still in flight when this loop returns is recorded abandoned
+            // when `stream` drops its future.
+            let mut stamp = SliceStamp::received(obligation);
             // A slice whose FINAL attempt failed carries every attempt's
             // spend on the error (issue #1723); fold it before the error
             // leaves the loop, or the query reports a cost the store never
@@ -965,34 +972,102 @@ impl Distributed {
     }
 }
 
-/// One metrics slice's coordinator readings from the moment its result is
-/// taken until its entry is recorded. Empty when the query is not timed.
-struct SliceStamp<'a> {
-    open: Option<OpenSlice<'a>>,
-}
-
-struct OpenSlice<'a> {
+/// A started metrics slice whose entry is not recorded yet.
+struct StartedSlice<'a> {
     timings: &'a QueryTimings,
     index: usize,
     segments: usize,
     start_ns: u64,
-    received_ns: u64,
 }
 
-impl<'a> SliceStamp<'a> {
-    /// Reads the clock once: the slice's result was taken.
-    fn received(
+impl StartedSlice<'_> {
+    fn entry(
+        &self,
+        status: SliceStatus,
+        received_ns: u64,
+        folded_ns: u64,
+        timing: client::SliceTiming,
+    ) -> SliceEntry {
+        SliceEntry {
+            index: u64::try_from(self.index).unwrap_or(u64::MAX),
+            segments: u64::try_from(self.segments).unwrap_or(u64::MAX),
+            status,
+            start_ns: self.start_ns,
+            received_ns,
+            folded_ns,
+            first_frame_ns: timing.first_frame_ns,
+            worker: timing.worker,
+            report: timing.report,
+        }
+    }
+
+    /// Records the slice abandoned, with one clock reading as both its
+    /// received and folded instants and no transport or worker figure. Runs
+    /// in a `Drop`: no await, no I/O, one short lock and one push into a
+    /// capped list.
+    fn abandon(self) {
+        let now = self.timings.fanout_reading();
+        let entry = self.entry(
+            SliceStatus::Abandoned,
+            now,
+            now,
+            client::SliceTiming::default(),
+        );
+        self.timings.record_slice(entry);
+    }
+}
+
+/// One started metrics slice's obligation to record exactly one entry. The
+/// slice's future creates it at its first poll and hands it out with its
+/// output, where it becomes the slice's [`SliceStamp`]. Dropped while it
+/// still holds the slice, because the future was dropped unfinished, it
+/// records the slice abandoned. Empty when the query is not timed.
+struct SliceObligation<'a> {
+    open: Option<StartedSlice<'a>>,
+}
+
+impl<'a> SliceObligation<'a> {
+    fn new(
         timings: Option<&'a QueryTimings>,
         index: usize,
         segments: usize,
         started: Option<u64>,
     ) -> Self {
-        let open = timings.zip(started).map(|(timings, start_ns)| OpenSlice {
-            timings,
-            index,
-            segments,
-            start_ns,
-            received_ns: timings.fanout_reading(),
+        let open = timings
+            .zip(started)
+            .map(|(timings, start_ns)| StartedSlice {
+                timings,
+                index,
+                segments,
+                start_ns,
+            });
+        SliceObligation { open }
+    }
+}
+
+impl Drop for SliceObligation<'_> {
+    fn drop(&mut self) {
+        if let Some(slice) = self.open.take() {
+            slice.abandon();
+        }
+    }
+}
+
+/// One metrics slice's coordinator readings from the moment its result is
+/// taken until its entry is recorded. Empty when the query is not timed. A
+/// stamp dropped before it records (a panic in the fold) records the slice
+/// abandoned.
+struct SliceStamp<'a> {
+    open: Option<(StartedSlice<'a>, u64)>,
+}
+
+impl<'a> SliceStamp<'a> {
+    /// Takes over the slice from its obligation and reads the clock once:
+    /// the slice's result was taken.
+    fn received(mut obligation: SliceObligation<'a>) -> Self {
+        let open = obligation.open.take().map(|slice| {
+            let received_ns = slice.timings.fanout_reading();
+            (slice, received_ns)
         });
         SliceStamp { open }
     }
@@ -1000,31 +1075,33 @@ impl<'a> SliceStamp<'a> {
     /// Reads the clock once more, the fold done, and records the slice's
     /// entry under its typed status. A second call records nothing.
     fn record(&mut self, response: &client::SliceResponse) {
-        self.close(Some(response.status), response.timing.clone());
+        self.close(
+            SliceStatus::Answered(response.status),
+            response.timing.clone(),
+        );
     }
 
     /// [`Self::record`] for a slice that ended in a transport or decode
     /// error.
     fn record_error(&mut self) {
-        self.close(None, client::SliceTiming::default());
+        self.close(SliceStatus::Error, client::SliceTiming::default());
     }
 
-    fn close(&mut self, status: Option<pb::status::Code>, timing: client::SliceTiming) {
-        let Some(open) = self.open.take() else {
+    fn close(&mut self, status: SliceStatus, timing: client::SliceTiming) {
+        let Some((slice, received_ns)) = self.open.take() else {
             return;
         };
-        let folded_ns = open.timings.fanout_reading();
-        open.timings.record_slice(SliceEntry {
-            index: u64::try_from(open.index).unwrap_or(u64::MAX),
-            segments: u64::try_from(open.segments).unwrap_or(u64::MAX),
-            status,
-            start_ns: open.start_ns,
-            received_ns: open.received_ns,
-            folded_ns,
-            first_frame_ns: timing.first_frame_ns,
-            worker: timing.worker,
-            report: timing.report,
-        });
+        let folded_ns = slice.timings.fanout_reading();
+        let entry = slice.entry(status, received_ns, folded_ns, timing);
+        slice.timings.record_slice(entry);
+    }
+}
+
+impl Drop for SliceStamp<'_> {
+    fn drop(&mut self) {
+        if let Some((slice, _)) = self.open.take() {
+            slice.abandon();
+        }
     }
 }
 
