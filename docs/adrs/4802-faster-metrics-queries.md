@@ -1626,3 +1626,16 @@ So a 0 in any of the six is a real zero. "Stage timings (ADR-4802)" in
 no decision, no rule threshold and no format.
 
 Refs: #4802, #4843
+
+## Amendment (2026-12-03, #4802): what Run B adds after Run A
+
+<!-- amendment-applies: sections="The two priced queries|1. The instrument|2. The measurement that completes Stage 0|Open owner questions" pointer="Run B additions amendment" -->
+
+This section records what Run A (#4817) changes in the plan for Run B. Run
+A's readout is #4802 comment 7392623597, the analysis of its six figures
+outside their bands is comment 7393205953, and the read-gate finding is
+issue #4861. The section adds one condition to T1's branch, a labelled
+diagnostic list on leg H that varies only the read gate's permits, and
+labelled lists and readout rows that no track reads. It moves no existing
+threshold and changes no format. Run B's pre-registration on #4802 states
+each addition before the run. Code is read on `main` at f74a0f38f.
