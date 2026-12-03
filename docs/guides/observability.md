@@ -2958,6 +2958,61 @@ counters, which the rendered plan sums over the slices.
 distributes it, so it shows the dedup's figures and never the distributed
 scan's; those reach a reader through the line above.
 
+## PromQL query diagnostics
+
+Every `/api/v1/query` and `/api/v1/query_range` request that passes admission
+leaves one diagnostic record: its query id, the tenant hash, the endpoint,
+how it ended (`ok`, `error`, `timeout` or `canceled`), the error type, the
+stage in flight when it failed and for how long, its `stats.timings` block
+and its per-phase spend. A request refused before admission leaves none, and
+so do the metadata routes and the PromQL the MCP surface and the internal
+query service run. A record holds no query text, label, tenant name or error
+message, and is at most 16 KiB.
+
+The process that ran the query keeps the record in a bounded ring in its
+memory. The ring has one slot per 16 KiB of `--query-diagnostics-max-bytes`,
+rounded down: the default, 8 MiB, holds 512 records, and `0` keeps none.
+When the ring is full, the oldest record of the tenant holding the most
+records is evicted, ties going to the tenant whose oldest record is older. A
+single tenant therefore sees oldest-first eviction. With several, a tenant
+loses a record only while it holds the most, so with `k` tenants active each
+keeps at least about 512 / `k` of its newest records (at the default size),
+however fast another tenant queries. A new record under an id the same tenant already
+used replaces the old one. The ring is per process and not durable: it is
+lost when the process restarts, and a replica holds only the records of the
+queries it ran. It sits outside the process memory budget and every tenant's
+query budget, as a fixed reservation the flag bounds.
+
+`GET /api/v1/query_diagnostics/{query_id}` returns one record to the tenant
+whose query left it, and the same 404 for every other case, including an id
+another tenant used. The [HTTP API reference](../reference/http-api.md#apiv1query_diagnosticsquery_id)
+has the status codes and the response shape.
+
+A record whose status is `error`, `timeout` or `canceled`, and an `ok` record
+whose `timings.wallMs` is at or above `--query-diagnostics-slow-threshold`
+(default `10s`; `0s` logs every `ok` query), is logged at `INFO` on the
+`tracing` target `ravel_server::query_diagnostics`, with the message
+`promql query diagnostic`. A value the record holds as JSON `null` is
+written as the word `null`.
+
+| Field | Meaning |
+|---|---|
+| `query_id` | The query id, 32 lowercase hex digits. |
+| `tenant` | The tenant hash in hex, never the tenant name. |
+| `endpoint` | `query` or `query_range`. |
+| `status` | `ok`, `error`, `timeout` or `canceled`. |
+| `error_type` | The response's `errorType`; `null` on `ok` and `canceled`. |
+| `in_flight_stage` | The stage open when the query failed, such as `admission` or `fetch`; `null` on `ok` and when no stage was open. |
+| `in_flight_ms` | How long that stage had run; `null` when `in_flight_stage` is. |
+| `wall_ms` | `timings.wallMs`, the request's wall time in milliseconds. |
+| `suppressed` | Lines the rate limit kept out of the log since the last line written; 0 otherwise. |
+| `record` | The whole record as compact JSON, the body the route above serves under `data`. |
+
+At most 10 lines are written per fixed one-second window, a limit that is not
+configurable. A line over it is counted and not written, and the next line
+written reports the count in `suppressed`. A record kept out of the log is
+still kept in the ring.
+
 ## Reading estimate against actual
 
 The estimate is an upper envelope, not a prediction. The planner takes the
@@ -3037,3 +3092,5 @@ ADR-0052. The sub-floor hold counter and the flag that turns it on:
 ADR-1737. The CPU gates and the tokio runtime families: ADR-1702. The
 flush-backlog hold at the ingest head and its hold families: ADR-3718.
 The Flight SQL statement figures line: ADR-4802.
+The PromQL diagnostic records, their ring, route and log line: ADR-4802
+decision 1.

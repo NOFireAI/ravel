@@ -102,6 +102,7 @@ string, and on POST, the body. `/api/v1/sql`, `/api/v1/esql` and
 | GET | `/api/v1/status/buildinfo` | none | Prometheus build-info JSON; Ravel's own version, empty `goVersion` | 200 | No | `all`, `query` | none |
 | GET | `/api/v1/metadata` | `metric`, `limit` | Prometheus metric-metadata JSON; an empty object when no tenant resolves | 200 | Optional | `all`, `query` | none |
 | GET, POST | `/api/v1/query_exemplars` | `query`, `start`, `end` | Prometheus exemplars JSON envelope | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query` | none |
+| GET | `/api/v1/query_diagnostics/{query_id}` | path `query_id` | JSON: `status` and `data`, the diagnostic record of one PromQL query this process ran for the caller's tenant | 200, 400, 401, 404, 405 | Yes | `all`, `query`; also on the mTLS listener | none |
 | POST | `/api/v1/analytics` | JSON: `query`, `start`, `end`, `step`, `op`, optional `timeout`, `min_commit_token`, `allow_partial` | JSON analytics envelope, one entry per series | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query` | none |
 | POST | `/api/v1/sql` | JSON: `query`, `start`, `end`, optional `timeout`, `min_commit_token` (each `<token>` or `<table>:<token>`; qualified is required on a statement reading two or more signal tables) | Arrow IPC stream or JSON, per `Accept` | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query` | `sql` |
 | POST | `/api/v1/esql` | JSON: `query`, optional `start`, `end`, `timeout` | JSON: typed columns, rows, `stats`, and `warnings` when there are any | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query` | `esql` |
@@ -693,6 +694,39 @@ first attempt's
 (`agents_effects_e2e::a_destroy_whose_head_write_is_lost_answers_backoff_and_a_retry_answers_destroyed_false`).
 Pinning the incarnation keeps the retry from destroying an incarnation a
 `create` started in between.
+
+### `/api/v1/query_diagnostics/{query_id}`
+
+Every `/api/v1/query` and `/api/v1/query_range` request that passes
+admission leaves one diagnostic record in the process that served it: on
+success, on error, on its deadline and when the client goes away. A request
+refused before admission leaves none, and so do the other query routes.
+This route reads one record back by the request's query id, the value of the
+`X-Ravel-Query-Id` header the client sent or the response carried.
+
+- `query_id` is 32 hexadecimal digits, or the dashed `8-4-4-4-12` form, in
+  either case. Anything else is 400 `bad_data`, and the message does not
+  echo the input.
+- The caller authenticates as on the query routes, with the same resolver
+  on the same listener; no resolvable credential is 401 `unauthorized`.
+- 200 `application/json`: `{"status":"success","data":<record>}`. The record
+  holds `queryId`, `tenant` (the tenant hash in hex), `endpoint` (`query` or
+  `query_range`), `status` (`ok`, `error`, `timeout` or `canceled`),
+  `errorType`, `inFlightStage`, `inFlightMs`, `timings` (the `stats.timings`
+  block) and `phases`. It holds no query text, label, tenant name or error
+  message.
+- 404 `not_found`, with the message `no diagnostic record for this query id
+  in this process`, for every id the caller's tenant has no record under: an
+  id never used, an id another tenant used, an evicted record, and any id
+  while `--query-diagnostics-max-bytes` is 0. The answer is the same in each
+  case, so it does not tell a caller whether another tenant used an id.
+- Methods other than GET are 405.
+
+Records are kept in a bounded ring in the memory of the process that ran the
+query, are not durable, and are lost when it restarts. A request that reaches
+another replica gets a 404. See
+[PromQL query diagnostics](../guides/observability.md#promql-query-diagnostics)
+for the ring's size, eviction and the log line.
 
 ### Query status codes
 
