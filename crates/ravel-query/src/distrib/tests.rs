@@ -10411,6 +10411,20 @@ async fn an_abandoned_slice_is_listed_once() {
     assert_each_index_once("answered", &run.sealed, 2);
     assert_eq!(run.sealed.timer_reads, 8);
 
+    // A slice never polled has no entry: slice 0 is refused at once and the
+    // loop returns before slice 1's future is first polled. Start 1_000,
+    // received 2_000, folded 3_000, seal 4_000.
+    let run = scripted_fan_out(vec![
+        Scripted::Answer(Code::BudgetExceeded),
+        Scripted::Pending,
+    ])
+    .await;
+    assert_eq!(
+        slice_readings(&run.sealed),
+        vec![(0, "budget_exceeded", 1_000, 2_000, 3_000)]
+    );
+    assert_eq!(run.sealed.timer_reads, 5);
+
     deadline_abandons_the_slice_in_flight().await;
 }
 

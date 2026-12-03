@@ -5014,7 +5014,8 @@ also its received and folded instant; `reported` is false and
 `firstFrameMs`, `worker` and every worker figure are `null`, never 0. It adds
 nothing to `wireUnionMs`, which runs from a first frame: an abandoned
 slice's decoder is dropped with its future, so no stamp arrives. A slice
-never polled has no entry. `fanout` holds:
+never polled has no entry (the leg of `an_abandoned_slice_is_listed_once`
+whose first slice is refused before the second is polled). `fanout` holds:
 
 - `slices`: at most 64 entries (`MAX_FANOUT_SLICES`), the first 64 recorded:
   completed entries (answered or `error`) in completion order, then
