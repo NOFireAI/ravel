@@ -44,9 +44,10 @@
 //! | `message` | `null`, or the status message or error text, at most 500 characters, with the token removed. |
 //! | `rows`, `batches` | Integers when the outcome is `ok`, else `null`. |
 //! | `endpoints` | The `FlightInfo`'s endpoint count, or `null` before it arrived. |
-//! | `client_elapsed_ms` | Milliseconds on a monotonic clock from just before `GetFlightInfo` to the end or the cut. |
+//! | `client_elapsed_ms` | Milliseconds on a monotonic clock from just before `GetFlightInfo` to the end or the cut; `null` when no call started (an endpoint that is not a URI). |
 //!
-//! The token appears in no field.
+//! The token appears in no field. [`FlightStatement`]'s `Debug` output shows
+//! the token as `<redacted>`.
 
 use std::time::{Duration, Instant};
 
@@ -149,8 +150,9 @@ pub struct FlightStatementResult {
     pub batches: Option<u64>,
     /// The `FlightInfo`'s endpoint count, once it arrived.
     pub endpoints: Option<u64>,
-    /// Client-side elapsed milliseconds, monotonic.
-    pub client_elapsed_ms: f64,
+    /// Client-side elapsed milliseconds, monotonic; `None` when no call
+    /// started (an endpoint that is not a URI).
+    pub client_elapsed_ms: Option<f64>,
 }
 
 /// Whether `hex` is a query id the server accepts: exactly 32 characters of
@@ -219,7 +221,7 @@ pub async fn run_flight_statement(statement: &FlightStatement) -> FlightStatemen
                 grpc_code: None,
                 message: format!("invalid endpoint: {error}"),
             };
-            return result(statement, &progress, Err(Some(failure)), 0.0);
+            return result(statement, &progress, Err(Some(failure)), None);
         }
     };
     let mut client = FlightSqlServiceClient::new(channel.connect_lazy());
@@ -242,7 +244,7 @@ pub async fn run_flight_statement(statement: &FlightStatement) -> FlightStatemen
         Ok(Err(failure)) => Err(Some(failure)),
         Err(_elapsed) => Err(None),
     };
-    result(statement, &progress, ended, elapsed_ms)
+    result(statement, &progress, ended, Some(elapsed_ms))
 }
 
 /// `GetFlightInfo`, then `DoGet` per endpoint, draining every batch.
@@ -280,7 +282,7 @@ fn result(
     statement: &FlightStatement,
     progress: &Progress,
     ended: Result<(), Option<Failure>>,
-    client_elapsed_ms: f64,
+    client_elapsed_ms: Option<f64>,
 ) -> FlightStatementResult {
     let (outcome, grpc_code, message, rows, batches) = match ended {
         Ok(()) => (
@@ -382,6 +384,8 @@ mod tests {
                 .is_some_and(|m| m.starts_with("invalid endpoint")),
             "{result:?}"
         );
+        // No call started, so nothing was measured.
+        assert_eq!(result.client_elapsed_ms, None, "{result:?}");
     }
 
     #[tokio::test]

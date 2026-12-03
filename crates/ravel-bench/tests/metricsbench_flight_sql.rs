@@ -621,6 +621,7 @@ async fn a_transport_failure_is_an_error_result() {
         result.message.as_deref().unwrap_or("").chars().count() <= 500,
         "{result:?}"
     );
+    assert!(result.client_elapsed_ms.is_some(), "{result:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +650,13 @@ async fn a_statement_that_does_not_answer_times_out() {
     assert_eq!(result.rows, None, "{result:?}");
     assert_eq!(result.batches, None, "{result:?}");
     assert_eq!(result.endpoints, None, "{result:?}");
+    // A lower bound only: the clock is read before the tokio timer is armed
+    // and that timer never fires before its duration, so the bound holds on
+    // any machine however loaded.
+    assert!(
+        result.client_elapsed_ms.is_some_and(|ms| ms >= 200.0),
+        "{result:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
