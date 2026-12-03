@@ -2837,3 +2837,96 @@ fn leaf_reads_with_an_empty_window() {
         assert_eq!(form.passes, single_form.passes, "{name}: passes");
     }
 }
+
+/// (d) on a model of four chunks: each rank `r` routes to entry `r mod 64`
+/// of chunk `r / 64`, and the chunks read are runs 0..2 and 3..4 only.
+#[test]
+fn diff_model_reads_route_across_chunks() {
+    let limits = KeyIndexLeafLimits::default();
+    let lists: Vec<Vec<u64>> = (0..200u64).map(|k| vec![k]).collect();
+    let model = encode_diff_model(&lists, DiffEncoding::Full).expect("model");
+    assert_eq!(model.chunks.len(), 4, "precondition: four chunks");
+    assert!(
+        (0..200u64).all(|k| model.rank_of_class[k as usize] == k),
+        "precondition: rank k is class k"
+    );
+    let skeys = [1_005u64, 1_063, 1_064, 1_199];
+    let ranks = [5u64, 63, 64, 199];
+    let postings: Vec<KeyIndexPostingEntry> = skeys
+        .iter()
+        .zip(ranks)
+        .map(|(skey, rank)| KeyIndexPostingEntry {
+            key8: skey.to_be_bytes(),
+            values: vec![rank],
+        })
+        .collect();
+    let rank_field = encode_posting_field_at(
+        METRICS_SERIES_CLASS_FIELD,
+        KeyType::Id16,
+        &postings,
+        200,
+        &limits,
+    )
+    .expect("rank field");
+    let shared = ravel_bench::metrics_series_classes::SharedPasses {
+        statement: LeafReadStatement {
+            id: "q_chunks".to_string(),
+            promql: Q_SINGLE.to_string(),
+            fetch_window: ravel_bench::metrics_holders::FetchWindow {
+                start_ns: 0,
+                end_ns: 0,
+            },
+            holders_json_series_holders: None,
+            holders_json_objects_l0: 200,
+            holders_json_objects_l1: 0,
+            holders_json_named_in_window: 0,
+        },
+        part_entry_count: 200,
+        pair_keys: Vec::new(),
+        in_window: vec![true; 200],
+        resolved: vec![true; 200],
+        holders: ranks.to_vec(),
+        series: skeys.to_vec(),
+        classes: Vec::new(),
+        series_label: PassReads {
+            pass: "series_label".to_string(),
+            ..PassReads::default()
+        },
+        series_class: PassReads {
+            pass: "series_class".to_string(),
+            ..PassReads::default()
+        },
+    };
+    let form = diff_model_reads(&shared, &rank_field, &model, &limits).expect("d");
+
+    let series_rank = pass_of(&form, "series_rank");
+    assert_eq!((series_rank.keys, series_rank.leaves), (4, 1));
+    assert!(!model.chunks[2].is_empty(), "precondition: chunk 2 has bytes");
+    let read = [0usize, 1, 3];
+    let runs_bytes: u64 = read.iter().map(|&i| model.chunks[i].len() as u64).sum();
+    let decompressed: u64 = read
+        .iter()
+        .map(|&i| {
+            zstd::decode_all(model.chunks[i].as_slice())
+                .expect("zstd")
+                .len() as u64
+        })
+        .sum();
+    let chunks = pass_of(&form, "diff_model_chunks");
+    assert_eq!(
+        (
+            chunks.keys,
+            chunks.get_requests,
+            chunks.prefix_on_object_bytes,
+            chunks.runs_on_object_bytes,
+            chunks.on_object_bytes,
+            chunks.decompressed_bytes
+        ),
+        (4, 3, 16, runs_bytes, 16 + runs_bytes, decompressed)
+    );
+    assert_eq!(routed(&form), (4, 4, 4, true, 0));
+    assert_eq!(
+        form.get_requests,
+        form.passes.iter().map(|p| p.get_requests).sum::<u64>()
+    );
+}
