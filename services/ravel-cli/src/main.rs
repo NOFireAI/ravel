@@ -3197,7 +3197,8 @@ enum CatalogCommand {
         /// leaves cover is carried from them, and any other entry costs a
         /// footer suffix GET (a second footer GET when the footer is larger
         /// than the 8 KiB suffix) and one GET of its catalog sections. A part
-        /// whose three fields would pass 1% of its objects' bytes gets none of
+        /// whose three fields would pass `--metrics-series-index-max-ratio-ppm`
+        /// of its objects' bytes (10,000 ppm, 1%, by default) gets none of
         /// them (`metrics_series_index_parts_over_cap`). While any metrics
         /// erasure request is pending, no series leaf is built. With
         /// `--rebuild-key-index` it attaches the three fields to every part
@@ -3207,6 +3208,20 @@ enum CatalogCommand {
         /// active version there admits leaf format version 3 (issue #4545).
         #[arg(long, conflicts_with = "no_metrics_label_index")]
         metrics_series_index: bool,
+        /// The byte cap on the three series fields of one part together, in
+        /// parts per million of the summed bytes of the part's objects: a
+        /// part whose three fields would pass it gets none of them. Default
+        /// 10,000 (1%); from 1 to 1,000,000 (a cap equal to the part's
+        /// objects' bytes). Applies to the fold and to `--rebuild-key-index`.
+        /// Refused without `--metrics-series-index`, whose build it caps. A
+        /// later fold or rebuild at a lower cap leaves a part's series fields
+        /// as they are until a fold re-encodes that part, which applies its
+        /// own cap.
+        #[arg(long, value_name = "PPM", requires = "metrics_series_index",
+              default_value_t = ravel_catalog::CatalogConfig::default()
+                  .metrics_series_index_max_ratio_ppm,
+              value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        metrics_series_index_max_ratio_ppm: u32,
         /// Instead of folding, attach key-index leaves to the parts already in
         /// HEAD that lack a ref for a declared field (ADR-2707 decision 4,
         /// "Lifecycle"; docs/catalog-and-mvcc.md "Rollout"). Each such part is
@@ -3769,6 +3784,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     key_index_repair_hold_bytes,
                     no_metrics_label_index,
                     metrics_series_index,
+                    metrics_series_index_max_ratio_ppm,
                     json,
                     tenant_kms,
                     ..
@@ -3776,7 +3792,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         } => {
             refuse_series_index_before_tenant_kms(&cli.store, &tenant_kms, metrics_series_index)
                 .await?;
-            catalog::rebuild_key_index_with_series_index(
+            catalog::rebuild_key_index_with_series_index_cap(
                 store::build_tenant_data_store(
                     &cli.store,
                     &tenant_kms,
@@ -3796,6 +3812,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 key_index_repair_hold_bytes,
                 !no_metrics_label_index,
                 metrics_series_index,
+                metrics_series_index_max_ratio_ppm,
                 json,
             )
             .await
@@ -3813,6 +3830,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     key_index_build_max_pairs,
                     no_metrics_label_index,
                     metrics_series_index,
+                    metrics_series_index_max_ratio_ppm,
                     snapshot_part_max_entries,
                     retention_default,
                     refold_from_hour,
@@ -3831,7 +3849,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             }
             refuse_series_index_before_tenant_kms(&cli.store, &tenant_kms, metrics_series_index)
                 .await?;
-            let result = catalog::fold_with_refold_hours(
+            let result = catalog::fold_with_series_index_cap(
                 store::build_tenant_data_store(
                     &cli.store,
                     &tenant_kms,
@@ -3851,6 +3869,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 key_index_build_max_pairs,
                 !no_metrics_label_index,
                 metrics_series_index,
+                metrics_series_index_max_ratio_ppm,
                 snapshot_part_max_entries
                     .map(usize::try_from)
                     .transpose()
@@ -6507,6 +6526,99 @@ mod tests {
             try_parse(&["--metrics-series-index", "--no-metrics-label-index"]).is_err(),
             "the series index needs the label index"
         );
+    }
+
+    /// `catalog fold --metrics-series-index-max-ratio-ppm` (issue #4146)
+    /// defaults to the catalog's 10,000 ppm, parses beside
+    /// `--metrics-series-index` on a fold and on `--rebuild-key-index`, is
+    /// refused without `--metrics-series-index`, whose build it caps, and
+    /// accepts 1 to 1,000,000 inclusive.
+    #[test]
+    fn catalog_fold_metrics_series_index_max_ratio_ppm_flag() {
+        let try_parse = |extra: &[&str]| {
+            let argv = ["ravel", "catalog", "fold", "--tenant", "acme"]
+                .iter()
+                .chain(extra)
+                .copied()
+                .collect::<Vec<_>>();
+            Cli::try_parse_from(argv).map(|cli| match cli.command {
+                Command::Catalog {
+                    command:
+                        super::CatalogCommand::Fold {
+                            metrics_series_index_max_ratio_ppm,
+                            ..
+                        },
+                } => metrics_series_index_max_ratio_ppm,
+                _ => panic!("expected the catalog fold subcommand"),
+            })
+        };
+        let default = try_parse(&[]).expect("a plain fold parses");
+        assert_eq!(default, 10_000, "the default cap is 10,000 ppm");
+        assert_eq!(
+            default,
+            ravel_catalog::CatalogConfig::default().metrics_series_index_max_ratio_ppm,
+            "the flag's default is the catalog's"
+        );
+        assert_eq!(
+            try_parse(&["--metrics-series-index"]).expect("the switch alone parses"),
+            10_000
+        );
+        assert_eq!(
+            try_parse(&[
+                "--metrics-series-index",
+                "--metrics-series-index-max-ratio-ppm",
+                "50000"
+            ])
+            .expect("the cap beside the switch parses"),
+            50_000
+        );
+        assert_eq!(
+            try_parse(&[
+                "--rebuild-key-index",
+                "--metrics-series-index",
+                "--metrics-series-index-max-ratio-ppm",
+                "50000"
+            ])
+            .expect("the cap beside the repair and the switch parses"),
+            50_000
+        );
+        for extra in [&[][..], &["--rebuild-key-index"][..]] {
+            let mut args = extra.to_vec();
+            args.extend(["--metrics-series-index-max-ratio-ppm", "50000"]);
+            let err = try_parse(&args).expect_err("the cap is refused without the switch");
+            let message = err.to_string();
+            assert!(
+                message.contains("--metrics-series-index-max-ratio-ppm")
+                    && message
+                        .replace("--metrics-series-index-max-ratio-ppm", "")
+                        .contains("--metrics-series-index"),
+                "{extra:?}: the refusal must name both flags, got: {message}"
+            );
+        }
+        for value in ["0", "1000001"] {
+            let err = try_parse(&[
+                "--metrics-series-index",
+                "--metrics-series-index-max-ratio-ppm",
+                value,
+            ])
+            .expect_err("a cap outside 1..=1,000,000 is refused");
+            assert!(
+                err.to_string()
+                    .contains("--metrics-series-index-max-ratio-ppm"),
+                "{value}: the refusal must name the flag, got: {err}"
+            );
+        }
+        for (value, expected) in [("1", 1), ("1000000", 1_000_000)] {
+            assert_eq!(
+                try_parse(&[
+                    "--metrics-series-index",
+                    "--metrics-series-index-max-ratio-ppm",
+                    value,
+                ])
+                .expect("a cap at a bound parses"),
+                expected
+            );
+        }
     }
 
     /// `catalog fold --rebuild-key-index` (ADR-2707 decision 4): `--field`
