@@ -454,6 +454,8 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
             key_index_build_max_pairs: cli.fold_key_index_build_max_pairs,
             metrics_label_index: false,
             metrics_series_index: false,
+            metrics_series_index_max_ratio_ppm: ravel_catalog::CatalogConfig::default()
+                .metrics_series_index_max_ratio_ppm,
         },
         maintain: MaintenanceTaskConfig {
             enabled: matches!(mode, Mode::Maintain),

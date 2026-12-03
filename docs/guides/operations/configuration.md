@@ -2285,6 +2285,18 @@ flag, since it runs no fold. The fold report and `/metrics` count the work
 in `key_index_sections_read`, `key_index_entries_carried`,
 `key_index_build_passes` and `key_index_leaf_gets`.
 
+`--fold-metrics-series-index-max-ratio-ppm PPM` (ravel-server) and
+`--metrics-series-index-max-ratio-ppm PPM` (`ravel-cli catalog fold`,
+also for `--rebuild-key-index`) set the byte cap on the three metrics
+series fields of one part together, in parts per million of the part's
+data bytes. The default is 10,000 (1%); values from 1 to 1,000,000 are
+accepted. A part whose three fields would pass the cap gets none of them
+and is counted in `metrics_series_index_parts_over_cap`. Each flag is
+refused without its series-index switch (`--fold-metrics-series-index`,
+`--metrics-series-index`), and `--mode gateway` refuses the server flag.
+A later fold or rebuild at a lower cap leaves a part's series fields as
+they are until a fold re-encodes that part, which applies its own cap.
+
 The leaf build is on by default. An advancing fold reads
 the sections of the new entries and of the entries still uncovered, but it
 reads them once per pass. It also reads every previous leaf with one GET

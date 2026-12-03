@@ -94,6 +94,13 @@ pub struct FoldTaskConfig {
     /// [`crate::query::build_catalog_for_server`]. It takes effect only with
     /// `build_key_index_leaves` and `metrics_label_index`. Default `false`.
     pub metrics_series_index: bool,
+    /// The byte cap on one metrics part's three series fields together, in
+    /// parts per million of the part's data bytes
+    /// (`--fold-metrics-series-index-max-ratio-ppm`), mapped onto
+    /// `CatalogConfig::metrics_series_index_max_ratio_ppm` by
+    /// [`crate::query::build_catalog_for_server`]. It takes effect only with
+    /// `metrics_series_index`. Default the catalog's, 10,000 ppm (1%).
+    pub metrics_series_index_max_ratio_ppm: u32,
 }
 
 /// Why [`spawn`] refused to start the fold loops. Nothing is spawned.
@@ -127,6 +134,8 @@ impl Default for FoldTaskConfig {
             key_index_build_max_pairs: ravel_catalog::DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS,
             metrics_label_index: true,
             metrics_series_index: false,
+            metrics_series_index_max_ratio_ppm: ravel_catalog::CatalogConfig::default()
+                .metrics_series_index_max_ratio_ppm,
         }
     }
 }

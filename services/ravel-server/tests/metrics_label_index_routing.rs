@@ -64,6 +64,12 @@ const HOLDERS: [u64; 2] = [1, 4];
 /// Pseudo-random samples per series, so the objects' data bytes keep the
 /// leaf within the default 1% byte cap.
 const SAMPLES: usize = 2_000;
+/// The wide fixture's extra label names, each with `WIDE_VALUES` values: every
+/// object also holds one single-sample series per combination, 729 series
+/// over 18 label values, so the part's three series fields pass 1% of its
+/// data bytes while the `label_value` leaf stays under its own 1% cap.
+const WIDE_LABELS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+const WIDE_VALUES: u64 = 3;
 
 /// The key-index router's counters are process-global: every test that runs
 /// a query holds this, so one test's routing never lands in another's delta.
@@ -142,6 +148,7 @@ async fn publish_object(
     base_ts: i64,
     instance: &str,
     holds_target: bool,
+    wide: bool,
 ) -> String {
     let mut label_sets = vec![vec![("instance", instance.to_string())]];
     if holds_target {
@@ -178,6 +185,34 @@ async fn publish_object(
             labels,
             samples,
         });
+    }
+    if wide {
+        for ordinal in 0..WIDE_VALUES.pow(WIDE_LABELS.len() as u32) {
+            let mut labels = vec![Label {
+                name: METRIC_NAME_LABEL.to_string(),
+                value: METRIC.to_string(),
+            }];
+            let mut rest = ordinal;
+            for name in WIDE_LABELS {
+                labels.push(Label {
+                    name: name.to_string(),
+                    value: format!("v{}", rest % WIDE_VALUES),
+                });
+                rest /= WIDE_VALUES;
+            }
+            let labels = LabelSet::new(labels).expect("valid labels");
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            inputs.push(SeriesInput {
+                series_id: SeriesId::compute(tenant, METRIC, &labels).expect("series id"),
+                labels,
+                samples: vec![Sample {
+                    ts_ns: base_ts,
+                    value: (state >> 11) as f64 / (1u64 << 53) as f64,
+                }],
+            });
+        }
     }
     let tenant_hash = tenant.hash();
     let writer_id = Uuid::from_u128(3_865_000 + u128::from(seq));
@@ -338,6 +373,9 @@ fn catalog_from_flags(store: Arc<dyn ObjectStoreBackend>, flags: &[&str]) -> Arc
                 build_key_index_leaves: cli.fold_key_index_leaves,
                 metrics_label_index: !cli.maintenance.no_fold_metrics_label_index,
                 metrics_series_index: cli.maintenance.fold_metrics_series_index,
+                metrics_series_index_max_ratio_ppm: cli
+                    .maintenance
+                    .fold_metrics_series_index_max_ratio_ppm,
                 ..server_catalog_config_base()
             },
         )
@@ -369,11 +407,19 @@ struct Setup {
     /// answers a test compares see the same hours, samples and query
     /// window. `None` reads the clock.
     now: Option<i64>,
+    /// Every sealed object also holds the wide fixture's series
+    /// ([`WIDE_LABELS`]).
+    wide: bool,
+    /// Fold with `--fold-metrics-series-index-max-ratio-ppm` at this value
+    /// beside [`SERIES_INDEX_ON`]; needs `series_index`.
+    series_cap_ppm: Option<u32>,
 }
 
 struct Fixture {
     recorder: Arc<RecordingStore>,
     flags: &'static [&'static str],
+    /// The report of the fold that built the sealed objects' part.
+    fold_report: ravel_catalog::FoldReport,
     app: Router,
     /// The sealed objects' data keys, by `seq`.
     sealed: Vec<String>,
@@ -434,14 +480,21 @@ async fn serve(setup: Setup) -> Fixture {
                 base_ts,
                 &format!("obj{seq}"),
                 HOLDERS.contains(&seq),
+                setup.wide,
             )
             .await,
         );
     }
-    let flags = match (setup.label_index, setup.series_index) {
-        (true, true) => SERIES_INDEX_ON,
-        (true, false) => LABEL_INDEX_ON,
-        (false, _) => LABEL_INDEX_OFF,
+    let flags = match (setup.label_index, setup.series_index, setup.series_cap_ppm) {
+        (true, true, Some(ppm)) => {
+            let mut flags = SERIES_INDEX_ON.to_vec();
+            flags.push("--fold-metrics-series-index-max-ratio-ppm");
+            flags.push(Box::leak(ppm.to_string().into_boxed_str()));
+            Box::leak(flags.into_boxed_slice())
+        }
+        (true, true, None) => SERIES_INDEX_ON,
+        (true, false, _) => LABEL_INDEX_ON,
+        (false, _, _) => LABEL_INDEX_OFF,
     };
     let report = catalog_from_flags(Arc::clone(&store), flags)
         .fold(
@@ -459,7 +512,9 @@ async fn serve(setup: Setup) -> Fixture {
         "every object folds: {report:?}"
     );
     assert_eq!(report.metrics_label_index_parts_over_cap, 0, "{report:?}");
-    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    if !setup.wide {
+        assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    }
     assert_eq!(
         report.key_index_leaves_written > 0,
         setup.label_index,
@@ -479,6 +534,7 @@ async fn serve(setup: Setup) -> Fixture {
                 (now - 2 * NS_PER_MIN).max(i64::from(recent_hour) * NS_PER_HOUR),
                 "recent",
                 setup.recent_holds_target,
+                false,
             )
             .await,
         )
@@ -494,6 +550,7 @@ async fn serve(setup: Setup) -> Fixture {
     Fixture {
         recorder,
         flags,
+        fold_report: report,
         app,
         sealed,
         recent,
@@ -1499,4 +1556,125 @@ async fn promql_query_range_routes_on_a_fold_built_series_index() {
             assert_eq!(on_gets[seq], 0, "non-holder {seq} is never opened");
         }
     }
+}
+
+impl Fixture {
+    /// HEAD's one part: its series refs' count and summed sizes, and whether
+    /// it carries a `label_value` ref.
+    async fn series_refs(&self) -> (usize, u64, bool) {
+        let head_key = format!(
+            "t/{}/catalog/{}/HEAD",
+            TenantId::new(TENANT).hash().to_hex(),
+            Signal::Metrics.key_prefix()
+        );
+        let head = self
+            .recorder
+            .inner
+            .get(&head_key, GetRange::Full)
+            .await
+            .expect("HEAD");
+        let head = ravel_catalog::decode_head(&head.data).expect("decode HEAD");
+        assert_eq!(head.parts.len(), 1);
+        let refs = &head.parts[0].key_index;
+        let series: Vec<_> = refs
+            .iter()
+            .filter(|leaf| {
+                ["series_label", "series_class", "class_objects"].contains(&leaf.field.as_str())
+            })
+            .collect();
+        (
+            series.len(),
+            series.iter().map(|leaf| leaf.size).sum(),
+            refs.iter().any(|leaf| leaf.field == "label_value"),
+        )
+    }
+
+    /// The summed sizes of the store's data objects.
+    async fn data_bytes(&self) -> u64 {
+        ravel_object_store::list_all(&self.recorder.inner, "")
+            .await
+            .expect("list the store")
+            .into_iter()
+            .filter(|meta| meta.key.ends_with(".rseg"))
+            .map(|meta| meta.size)
+            .sum()
+    }
+}
+
+/// Issue #4146: on a tenant whose part's three series fields pass 1% of its
+/// data bytes while its `label_value` leaf stays under its own cap, the fold
+/// at the default cap publishes no series ref and the query prunes nothing
+/// by the series index. With `--fold-metrics-series-index-max-ratio-ppm` at
+/// the smallest value the default arm's over-cap figures show is enough, the
+/// three series refs are published, the query routes on them and prunes the
+/// four non-holders, and its matrix equals the unrouted run's: a reader
+/// applies no cap of its own.
+#[tokio::test]
+async fn a_series_index_published_above_the_default_cap_routes_like_the_unrouted_run() {
+    let _serial = SERIAL.lock().await;
+    let query = format!("{METRIC}{{instance=\"{TARGET}\"}}");
+    let now = Some(now_ns());
+    let wide = Setup {
+        wide: true,
+        now,
+        ..Setup::default()
+    };
+    let off = serve(wide).await;
+    let unrouted = off.query_range(&query).await;
+    let non_holders = OBJECTS - HOLDERS.len() as u64;
+    assert_eq!(non_holders, 4);
+
+    let at_default = serve(Setup {
+        label_index: true,
+        series_index: true,
+        ..wide
+    })
+    .await;
+    let report = &at_default.fold_report;
+    assert_eq!(report.metrics_label_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(report.metrics_series_index_parts_over_cap, 1, "{report:?}");
+    let [over] = report.metrics_series_index_over_cap_parts.as_slice() else {
+        panic!("one over-cap part: {report:?}");
+    };
+    let leaf_bytes = over.leaf_bytes.expect("the byte-cap branch");
+    let data_bytes = at_default.data_bytes().await;
+    assert_eq!(
+        u128::from(over.cap),
+        u128::from(data_bytes) * 10_000 / 1_000_000
+    );
+    assert!(leaf_bytes > over.cap);
+    let (count, _, label_value) = at_default.series_refs().await;
+    assert_eq!((count, label_value), (0, true));
+    let routed = at_default.query_range(&query).await;
+    assert_eq!(stat(&routed, "segmentsPrunedBySeriesIndex"), 0);
+    assert_eq!(matrix(&routed), matrix(&unrouted));
+
+    let ppm = u32::try_from((u128::from(leaf_bytes) * 1_000_000).div_ceil(u128::from(data_bytes)))
+        .expect("fits u32");
+    assert!(ppm > 10_000 && ppm <= 1_000_000, "{ppm}");
+    eprintln!(
+        "D {data_bytes} L {leaf_bytes} default cap {} P {ppm}",
+        over.cap
+    );
+    let raised = serve(Setup {
+        label_index: true,
+        series_index: true,
+        series_cap_ppm: Some(ppm),
+        ..wide
+    })
+    .await;
+    assert!(
+        raised
+            .flags
+            .contains(&"--fold-metrics-series-index-max-ratio-ppm")
+    );
+    let report = &raised.fold_report;
+    assert_eq!(report.metrics_label_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(report.metrics_series_index_parts_over_cap, 0, "{report:?}");
+    assert_eq!(raised.series_refs().await, (3, leaf_bytes, true));
+    let routed = raised.query_range(&query).await;
+    assert_eq!(stat(&routed, "segmentsPrunedBySeriesIndex"), non_holders);
+    let result = matrix(&routed);
+    assert_eq!(result.len(), HOLDERS.len());
+    assert_eq!(result, matrix(&unrouted), "routing changes no answer");
 }
