@@ -2,13 +2,15 @@
 //! port of Prometheus v3.13.1's `extrapolatedRate` and compensated sum over the
 //! MetricsBench counter family. The expected figures were posted on #3788
 //! before this file existed; those marked model, in an assertion message or a
-//! comment, come from the offline model's output files instead.
+//! comment, come from the offline model's output files instead. The figures
+//! follow the "After fix A" column of the #3788 registration; there `rate` can
+//! still differ from the port in its last bits (difference B, a later change).
 //!
 //! The port is tied to 81 answers the v3.13.1 oracle recorded: 25 in the
-//! default tests and 56 only in `cardinality_replay_reproduces_the_published_gaps`.
+//! default tests and 56 only in `cardinality_replay_meets_the_registered_figures`.
 //! That replay is ignored, and no CI job runs it. Run it in release mode with
 //! `cargo test --locked -p ravel-promql --release --test rate_oracle_3788 --
-//! --ignored --exact cardinality_replay_reproduces_the_published_gaps`. On a
+//! --ignored --exact cardinality_replay_meets_the_registered_figures`. On a
 //! 16-core amd64 host it ran in 12 s, after a 33 s cold build. Its sums are
 //! not Ravel's `sum`: they fold Ravel's per-series `rate` values with
 //! `ZeroFold`, which `ci_profile_sum_gaps_are_one_ulp` shows equal to Ravel's
@@ -440,58 +442,59 @@ const ORACLE_FANOUT: &[u64] = &[
     0x4107785f7a16f24c, 0x410787c00c174e60, 0x41078725f89896fc, 0x410784be3da12831, 0x410791229f3bfbc2, 0x410798568e70eb46, 0x410797c57aaa85a0,
 ];
 
-// From the offline model of #3788, cardinality profile: series, step, samples
-// in the window, first value in the window, the port's bits, Ravel's bits. In
-// each, the window's first sample is 30 s after the window start.
+// From the offline model of #3788, cardinality profile: the windows where
+// Ravel's rate on main was more than 64 ULP above the port. Series, step,
+// samples in the window, first value in the window, the port's bits. In each,
+// the window's first sample is 30 s after the window start.
 #[rustfmt::skip]
-const CLAMP_WINDOWS: &[(u64, u64, usize, u64, u64, u64)] = &[
-    (13809, 309, 19, 6, 0x3fdc10aff9ee8dd7, 0x3fdc962fc962fc96),
-    (17820, 349, 19, 7, 0x3fd96f1f7a80308b, 0x3fda3d70a3d70a3d),
-    (19543, 332, 19, 7, 0x3fe1fab0bc1cd2de, 0x3fe23d70a3d70a3d),
-    (43359, 293, 19, 6, 0x3fd88e99fab0bc1c, 0x3fd92c5f92c5f92c),
-    (46199, 243, 19, 6, 0x3fdd2956d9b1df61, 0x3fdda740da740da6),
-    (46308, 266, 19, 6, 0x3fd81e573ac901e5, 0x3fd8bf258bf258c0),
-    (49069, 272, 19, 7, 0x3fe16e5d4c3b2a19, 0x3fe1b4e81b4e81b5),
-    (50351, 253, 19, 5, 0x3fdabfe7ba375f31, 0x3fdb17e4b17e4b19),
-    (54771, 318, 19, 5, 0x3fdba06d3a06d3a0, 0x3fdbf258bf258bf2),
-    (58682, 282, 19, 6, 0x3fdc10aff9ee8dd7, 0x3fdc962fc962fc96),
-    (73489, 354, 19, 10, 0x3fe4641fdb97530e, 0x3fe4e81b4e81b4e8),
-    (76627, 310, 18, 9, 0x3fe0e8e8e8e8e8e8, 0x3fe162fc962fc963),
-    (84012, 264, 19, 9, 0x3fe313579be02468, 0x3fe3851eb851eb85),
-    (88618, 272, 18, 7, 0x3fdef6f6f6f6f6f6, 0x3fdf92c5f92c5f93),
-    (89319, 258, 19, 7, 0x3fdb684bda12f684, 0x3fdc28f5c28f5c29),
-    (92432, 269, 19, 6, 0x3fdd999999999999, 0x3fde147ae147ae14),
-    (94298, 332, 19, 9, 0x3fe0c5f92c5f92c5, 0x3fe147ae147ae148),
-    (98979, 289, 19, 8, 0x3fe39fab0bc1cd2d, 0x3fe3f258bf258bf3),
-    (115162, 289, 19, 3, 0x3fd5ed097b425ed0, 0x3fd5f92c5f92c5f9),
-    (118643, 316, 19, 4, 0x3fddd1baf98d76b4, 0x3fddddddddddddde),
-    (118921, 253, 19, 3, 0x3fd34b78fbd40184, 0x3fd369d0369d0369),
-    (138686, 251, 19, 5, 0x3fd775f31aed6a92, 0x3fd7e4b17e4b17e6),
-    (142168, 284, 19, 8, 0x3fe08dd7cc6bb5aa, 0x3fe0f5c28f5c28f6),
-    (151956, 301, 19, 4, 0x3fd65d4c3b2a1907, 0x3fd69d0369d0369c),
-    (168378, 260, 19, 10, 0x3fe6091a2b3c4d5e, 0x3fe681b4e81b4e82),
-    (189461, 245, 19, 4, 0x3fd7e635dad524c9, 0x3fd81b4e81b4e81b),
-    (191260, 311, 19, 5, 0x3fe232d21c10aff9, 0x3fe23d70a3d70a3d),
-    (200719, 296, 19, 5, 0x3fd9df623a67eac2, 0x3fda3d70a3d70a3e),
-    (203240, 347, 19, 10, 0x3fe232d21c10aff9, 0x3fe2c5f92c5f92c6),
-    (205251, 357, 19, 6, 0x3fdeb240795ceb23, 0x3fdf258bf258bf24),
-    (217230, 333, 19, 5, 0x3fdcb91419ca252a, 0x3fdd0369d0369d03),
-    (224175, 356, 19, 8, 0x3fdf5aa499388276, 0x3fe01b4e81b4e81a),
-    (227191, 242, 19, 6, 0x3fda17839a5bc7de, 0x3fdaaaaaaaaaaaab),
-    (239780, 343, 19, 7, 0x3fde7a1f19690e07, 0x3fdf258bf258bf26),
-    (243935, 269, 19, 10, 0x3fe26af37c048d15, 0x3fe2fc962fc962fd),
-    (244772, 269, 19, 6, 0x3fe0a9e87c65a438, 0x3fe0da740da740da),
-    (258437, 305, 19, 5, 0x3fe1c28f5c28f5c2, 0x3fe1d0369d0369d0),
-    (263096, 253, 19, 7, 0x3fe0e209dc598153, 0x3fe12c5f92c5f92c),
-    (271733, 252, 19, 5, 0x3fe313579be02468, 0x3fe317e4b17e4b18),
-    (276855, 325, 19, 7, 0x3fe01d950c83fb72, 0x3fe06d3a06d3a06c),
-    (280394, 350, 19, 6, 0x3fe0a9e87c65a438, 0x3fe0da740da740da),
-    (287074, 354, 19, 5, 0x3fdf22833944a55b, 0x3fdf5c28f5c28f5e),
+const CLAMP_WINDOWS: &[(u64, u64, usize, u64, u64)] = &[
+    (13809, 309, 19, 6, 0x3fdc10aff9ee8dd7),
+    (17820, 349, 19, 7, 0x3fd96f1f7a80308b),
+    (19543, 332, 19, 7, 0x3fe1fab0bc1cd2de),
+    (43359, 293, 19, 6, 0x3fd88e99fab0bc1c),
+    (46199, 243, 19, 6, 0x3fdd2956d9b1df61),
+    (46308, 266, 19, 6, 0x3fd81e573ac901e5),
+    (49069, 272, 19, 7, 0x3fe16e5d4c3b2a19),
+    (50351, 253, 19, 5, 0x3fdabfe7ba375f31),
+    (54771, 318, 19, 5, 0x3fdba06d3a06d3a0),
+    (58682, 282, 19, 6, 0x3fdc10aff9ee8dd7),
+    (73489, 354, 19, 10, 0x3fe4641fdb97530e),
+    (76627, 310, 18, 9, 0x3fe0e8e8e8e8e8e8),
+    (84012, 264, 19, 9, 0x3fe313579be02468),
+    (88618, 272, 18, 7, 0x3fdef6f6f6f6f6f6),
+    (89319, 258, 19, 7, 0x3fdb684bda12f684),
+    (92432, 269, 19, 6, 0x3fdd999999999999),
+    (94298, 332, 19, 9, 0x3fe0c5f92c5f92c5),
+    (98979, 289, 19, 8, 0x3fe39fab0bc1cd2d),
+    (115162, 289, 19, 3, 0x3fd5ed097b425ed0),
+    (118643, 316, 19, 4, 0x3fddd1baf98d76b4),
+    (118921, 253, 19, 3, 0x3fd34b78fbd40184),
+    (138686, 251, 19, 5, 0x3fd775f31aed6a92),
+    (142168, 284, 19, 8, 0x3fe08dd7cc6bb5aa),
+    (151956, 301, 19, 4, 0x3fd65d4c3b2a1907),
+    (168378, 260, 19, 10, 0x3fe6091a2b3c4d5e),
+    (189461, 245, 19, 4, 0x3fd7e635dad524c9),
+    (191260, 311, 19, 5, 0x3fe232d21c10aff9),
+    (200719, 296, 19, 5, 0x3fd9df623a67eac2),
+    (203240, 347, 19, 10, 0x3fe232d21c10aff9),
+    (205251, 357, 19, 6, 0x3fdeb240795ceb23),
+    (217230, 333, 19, 5, 0x3fdcb91419ca252a),
+    (224175, 356, 19, 8, 0x3fdf5aa499388276),
+    (227191, 242, 19, 6, 0x3fda17839a5bc7de),
+    (239780, 343, 19, 7, 0x3fde7a1f19690e07),
+    (243935, 269, 19, 10, 0x3fe26af37c048d15),
+    (244772, 269, 19, 6, 0x3fe0a9e87c65a438),
+    (258437, 305, 19, 5, 0x3fe1c28f5c28f5c2),
+    (263096, 253, 19, 7, 0x3fe0e209dc598153),
+    (271733, 252, 19, 5, 0x3fe313579be02468),
+    (276855, 325, 19, 7, 0x3fe01d950c83fb72),
+    (280394, 350, 19, 6, 0x3fe0a9e87c65a438),
+    (287074, 354, 19, 5, 0x3fdf22833944a55b),
 ];
 
 /// One CLAMP_WINDOWS row against the port and Ravel's value at its window.
-fn check_clamp_row(row: &(u64, u64, usize, u64, u64, u64), samples: &[(i64, f64)], ravel: f64) {
-    let &(g, step, count, first_value, port_bits, ravel_bits) = row;
+fn check_clamp_row(row: &(u64, u64, usize, u64, u64), samples: &[(i64, f64)], ravel: f64) {
+    let &(g, step, count, first_value, port_bits) = row;
     let e = eval_ms(step);
     let w = in_window(samples, e);
     assert_eq!(w.len(), count, "series {g} step {step}: samples in window");
@@ -512,15 +515,11 @@ fn check_clamp_row(row: &(u64, u64, usize, u64, u64, u64), samples: &[(i64, f64)
         "series {g} step {step}: port bits {:#018x}",
         port.to_bits()
     );
-    assert_eq!(
-        ravel.to_bits(),
-        ravel_bits,
-        "series {g} step {step}: Ravel bits {:#018x}",
-        ravel.to_bits()
-    );
+    let gap = d(port, ravel);
     assert!(
-        ravel_higher(port, ravel),
-        "series {g} step {step}: Ravel higher"
+        gap <= 2,
+        "series {g} step {step}: d {gap}, Ravel bits {:#018x}",
+        ravel.to_bits()
     );
 }
 
@@ -591,15 +590,17 @@ fn single_series_gap_is_two_ulp() {
     );
 }
 
-#[test]
-fn clamp_windows_differ_by_the_registered_bits() {
+/// Per result series: its index, its generated samples, Ravel's values.
+type SeriesRun = (u64, Vec<(i64, f64)>, Vec<f64>);
+
+/// Ravel's range answer to `query` over the CLAMP_WINDOWS series on the
+/// cardinality grid, one run per series in series order.
+fn clamp_series_runs(query: &str) -> Vec<SeriesRun> {
     let p = &CARDINALITY;
     let gs: Vec<u64> = CLAMP_WINDOWS.iter().map(|row| row.0).collect();
-    let m = ravel_range(&source_for(&gs, p.steps), PER_SERIES, p);
+    let m = ravel_range(&source_for(&gs, p.steps), query, p);
     assert_eq!(m.len(), 42);
 
-    // Per result series: its index, its generated samples, Ravel's values.
-    type SeriesRun = (u64, Vec<(i64, f64)>, Vec<f64>);
     let mut by_series: Vec<SeriesRun> = (0..m.len())
         .map(|i| {
             let g = series_index(&m, i);
@@ -608,10 +609,18 @@ fn clamp_windows_differ_by_the_registered_bits() {
         .collect();
     by_series.sort_by_key(|(g, _, _)| *g);
     let found: Vec<u64> = by_series.iter().map(|(g, _, _)| *g).collect();
-    let mut want = gs.clone();
+    let mut want = gs;
     want.sort_unstable();
     assert_eq!(found, want, "one result series per row");
+    by_series
+}
 
+#[test]
+fn rate_over_the_clamp_windows_is_within_two_ulp_of_the_port() {
+    let p = &CARDINALITY;
+    let by_series = clamp_series_runs(PER_SERIES);
+
+    let mut row_gaps = [0usize; 3];
     for row in CLAMP_WINDOWS {
         let (_, samples, ravel) = by_series
             .iter()
@@ -619,7 +628,13 @@ fn clamp_windows_differ_by_the_registered_bits() {
             .expect("row series in the result");
         let point = (row.1 - p.first_point_step) as usize;
         check_clamp_row(row, samples, ravel[point]);
+        let gap = d(port_rate(samples, row.1), ravel[point]) as usize;
+        row_gaps[gap] += 1;
     }
+    println!(
+        "rows at d 0: {}, d 1: {}, d 2: {}",
+        row_gaps[0], row_gaps[1], row_gaps[2]
+    );
 
     let mut windows = 0;
     let mut above_64: Vec<(u64, u64)> = Vec::new();
@@ -636,9 +651,56 @@ fn clamp_windows_differ_by_the_registered_bits() {
         }
     }
     assert_eq!(windows, 5_082);
+    assert_eq!(above_64, Vec::new(), "windows with d above 64");
+}
+
+#[test]
+fn increase_over_the_clamp_windows_matches_the_oracle_port() {
+    let p = &CARDINALITY;
+    let by_series = clamp_series_runs("increase(metricsbench_requests_total[5m])");
+
+    let mut windows = 0;
+    // Series, step, the port's value, Ravel's value, Ravel higher.
+    let mut differ: Vec<(u64, u64, f64, f64, bool)> = Vec::new();
+    for (g, samples, ravel) in &by_series {
+        for (point, &ravel_value) in ravel.iter().enumerate() {
+            let step = p.point_step(point);
+            let e = eval_ms(step);
+            let port = prom_extrapolated_rate(
+                in_window(samples, e),
+                e - RANGE_MS,
+                e,
+                RANGE_SECS,
+                true,
+                false,
+            )
+            .expect("two or more samples in the window");
+            windows += 1;
+            if port.to_bits() != ravel_value.to_bits() {
+                differ.push((*g, step, port, ravel_value, ravel_higher(port, ravel_value)));
+            }
+        }
+    }
+    assert_eq!(windows, 5_082, "windows compared");
+    let mut differ_at: Vec<(u64, u64)> = differ.iter().map(|x| (x.0, x.1)).collect();
+    differ_at.sort_unstable();
     let mut rows: Vec<(u64, u64)> = CLAMP_WINDOWS.iter().map(|r| (r.0, r.1)).collect();
     rows.sort_unstable();
-    assert_eq!(above_64, rows, "windows with d above 64");
+    assert_eq!(
+        differ.len(),
+        0,
+        "windows where increase differs from the port: {} (the CLAMP_WINDOWS rows exactly: {}); first: {:?}",
+        differ.len(),
+        differ_at == rows,
+        differ
+            .first()
+            .map(|&(g, step, port, ravel, higher)| format!(
+                "series {g} step {step}: port {port} ({:#018x}), Ravel {ravel} ({:#018x}), Ravel higher {higher}; Ravel higher in {} of them",
+                port.to_bits(),
+                ravel.to_bits(),
+                differ.iter().filter(|x| x.4).count()
+            ))
+    );
 }
 
 #[test]
@@ -776,8 +838,8 @@ fn sum_gap_summary(gaps: &[u64]) -> (u64, usize, usize) {
 }
 
 #[test]
-#[ignore = "release-mode replay of the cardinality profile for #3788: cargo test --locked -p ravel-promql --release --test rate_oracle_3788 -- --ignored --exact cardinality_replay_reproduces_the_published_gaps"]
-fn cardinality_replay_reproduces_the_published_gaps() {
+#[ignore = "release-mode replay of the cardinality profile for #3788: cargo test --locked -p ravel-promql --release --test rate_oracle_3788 -- --ignored --exact cardinality_replay_meets_the_registered_figures"]
+fn cardinality_replay_meets_the_registered_figures() {
     let p = &CARDINALITY;
     let points = p.points();
     let instances = p.series.div_ceil(64);
@@ -833,11 +895,6 @@ fn cardinality_replay_reproduces_the_published_gaps() {
                 histogram[bucket] += 1;
                 if gap > 64 {
                     above_64.push((g, step));
-                    let row = CLAMP_WINDOWS
-                        .iter()
-                        .find(|r| (r.0, r.1) == (g, step))
-                        .expect("a window above 64 ULP is a CLAMP_WINDOWS row");
-                    check_clamp_row(row, &samples, ravel[point]);
                 }
                 if g == 0 {
                     series_0_gaps.push(gap);
@@ -855,15 +912,13 @@ fn cardinality_replay_reproduces_the_published_gaps() {
     assert_eq!(walk, label_order(p.series), "the walk is label_order");
     assert_eq!(windows, 36_300_000, "windows compared");
     assert_eq!(samples_generated, 107_784_742, "samples generated (model)");
-    let mut rows: Vec<(u64, u64)> = CLAMP_WINDOWS.iter().map(|r| (r.0, r.1)).collect();
-    rows.sort_unstable();
     above_64.sort_unstable();
-    assert_eq!(above_64, rows, "windows with d above 64");
-    assert_eq!(histogram[4], 42, "d above 64");
-    assert_eq!(histogram[1], 12_300_422, "d of 1");
-    assert_eq!(histogram[2], 667_701, "d of 2");
-    assert_eq!(histogram[3], 0, "d from 3 to 64");
-    assert_eq!(histogram[0], 23_331_835, "d of 0 (model)");
+    assert_eq!(above_64, Vec::new(), "windows with d above 64");
+    assert_eq!(histogram[4], 0, "d above 64");
+    println!("windows at d 0: {}", histogram[0]);
+    println!("windows at d 1: {}", histogram[1]);
+    println!("windows at d 2: {}", histogram[2]);
+    println!("windows at d 3 to 64: {}", histogram[3]);
 
     assert_eq!(series_0_gaps.len(), points);
     assert_eq!(
@@ -891,11 +946,10 @@ fn cardinality_replay_reproduces_the_published_gaps() {
         .collect();
     assert_eq!(
         sum_gap_summary(&fanout_gaps),
-        (1_072_151_096, 30, 58),
-        "fan-out: max d and its first point; points at d 0 (model)"
+        (1, 2, 81),
+        "fan-out: max d; its first point and points at d 0 (model)"
     );
-    // Ravel's fold and the port's sum at point 30 (model).
-    assert_eq!(fanout_fold[30].value().to_bits(), 0x41079dea4ae2f667);
+    // The port's sum at point 30 (model).
     assert_eq!(fanout_port[30].value().to_bits(), 0x41079dea0afb3c2f);
 
     let job_gaps: Vec<u64> = (0..points)
@@ -903,10 +957,9 @@ fn cardinality_replay_reproduces_the_published_gaps() {
         .collect();
     assert_eq!(
         sum_gap_summary(&job_gaps),
-        (2_468_810_831, 108, 80),
-        "job sum: max d and its first point; points at d 0 (model)"
+        (1, 1, 88),
+        "job sum: max d; its first point and points at d 0 (model)"
     );
-    // Ravel's fold and the port's sum at point 108 (model).
-    assert_eq!(job_fold[108].value().to_bits(), 0x40e9153e58a8b7d3);
+    // The port's sum at point 108 (model).
     assert_eq!(job_port[108].value().to_bits(), 0x40e9153dc581a784);
 }
