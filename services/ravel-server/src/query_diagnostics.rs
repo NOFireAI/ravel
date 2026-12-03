@@ -1328,16 +1328,16 @@ mod tests {
 
     /// Issue #4819: the exact records a 12-slot ring keeps under two floods.
     ///
-    /// Phase 1: B and C insert four each, then A inserts 1000. A loses only
-    /// its own oldest once it holds the most, after one tie evicted B's
-    /// oldest. Phase 2: A and B alternate 100 rounds. Two-tenant flooding
-    /// takes C from four records to three and no lower.
+    /// Phase 1: B and C insert four each, then A inserts 1000. B loses its
+    /// oldest and A keeps its five newest. Phase 2: A and B alternate 100
+    /// rounds. A ends with its four newest, B with its five newest, and C
+    /// with three of its four.
     ///
-    /// The bound these sets show is derived from [`Ring::evict_one`], not
-    /// guaranteed by it in general: a tenant loses a record only while it
-    /// holds the most, so with `k` active tenants each keeps about
-    /// `capacity / k`. Here every tenant holds at least `12 / 3 - 1` after
-    /// each phase.
+    /// The bound of about `capacity / k` records per tenant, with `k` active
+    /// tenants, is derived from [`Ring::evict_one`] (a tenant loses a record
+    /// only while it holds the most); this test does not pin it in general.
+    /// It pins that each of the three holds at least `12 / 3 - 1` after each
+    /// phase.
     #[test]
     fn k_tenants_keep_about_capacity_over_k_under_a_flood() {
         let (a, b, c) = (tenant("a"), tenant("b"), tenant("c"));
