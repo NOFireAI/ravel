@@ -4740,9 +4740,9 @@ them, and `otherMs` is the wall time outside every stage:
 auditMs + encodeMs == wallMs`, exactly in the integer nanoseconds the
 figures are rendered from (`timings_tile_the_request` in
 `crates/ravel-query/src/http/mod.rs`). The four resolve-split members of
-`stages` sit inside `resolveMs` and are not part of the sum. A stage entered twice, as resolve and
-fetch are when a snapshot is invalidated and the query re-resolves, sums
-both intervals.
+`stages` sit inside `resolveMs` and are not part of the sum. A stage
+entered twice, as resolve and fetch are when a snapshot is invalidated and
+the query re-resolves, sums both intervals.
 
 **What each stage covers.** Each runs from where it is entered until the
 next stage is entered:
@@ -4935,18 +4935,21 @@ future.
 ### Query id and diagnostic record (ADR-4802)
 
 Every `/api/v1/query` and `/api/v1/query_range` request has a query id, and
-every one that passed admission leaves one diagnostic record, whatever its
-end (ADR-4802 decision 1, "What a deadline or a cancellation leaves behind"
-and "The id"). The code is `crates/ravel-query/src/diagnostic.rs`.
+every one that passed admission leaves exactly one diagnostic record, on
+each of the exits listed below (ADR-4802 decision 1, "What a deadline or a
+cancellation leaves behind" and "The id"). The code is
+`crates/ravel-query/src/diagnostic.rs`.
 
 **The id.** 16 bytes. A client may send it in the `X-Ravel-Query-Id`
 request header (the name matches in any case) as 32 hex digits or in the
 36-character `8-4-4-4-12` dashed form, in any case. It is rendered
 everywhere as 32 lowercase hex digits. Any other value, and a missing
 header, gets a freshly minted id (a uuid v4's 16 bytes): a malformed id is
-ignored, never refused with a 400. Every response of the two endpoints
+ignored, never refused with a 400. Every response the two handlers return
 names the id that counts in its `X-Ravel-Query-Id` header, a 400, 401, 503
-or 504 included, and a successful one also in `stats.timings.queryId`.
+or 504 included, and a successful one also in `stats.timings.queryId`. A
+response written before the handler runs, such as the router's 405,
+carries no id.
 ADR-4802 names that field `data.stats.queryId`; it is built inside the
 timings block instead. The Flight SQL side (task SQ0) is to accept only 32
 lowercase hex digits, so a harness that sends its id in that form can use
@@ -4977,15 +4980,16 @@ flight is read:
   held), and its elapsed time is read on the timings clock, not on tokio's.
 - **A client disconnect**, which drops the handler future: the guard's
   `Drop` reads the open stage from one snapshot and records `canceled`.
-  It reads only its own handles, never blocks or awaits, and makes no store
-  call.
+  It reads only its own handles, takes only the request's own short locks,
+  never awaits and makes no store call.
 
 An audit failure keeps `audit` as the stage, unless an engine failure
-already kept one: the first failure's stage wins. A partial-coverage refusal
-runs between stages, so its stage in flight is `null`, and an encode failure
-leaves `encode` open. The ring, the
-`GET /api/v1/query_diagnostics/{queryId}` endpoint and the log line are task
-V1, in `ravel-server`.
+already kept one: the first failure's stage wins. A panic that unwinds
+through the handler future drops the guard too, so it records `canceled`.
+A partial-coverage refusal runs between stages, so its stage in flight is
+`null`, and an encode failure leaves `encode` open. The ring, the
+`GET /api/v1/query_diagnostics/{queryId}` endpoint and the log line are
+task V1, in `ravel-server`.
 
 **Fields**, keys exact:
 
@@ -5012,9 +5016,9 @@ The success path reads the clock no more than it did before the record
 existed; another exit may add one reading for its stage in flight and one
 for its seal. On a record whose `inFlightStage` is `resolve` (an error or a
 deadline inside a resolve), the four resolve parts sum only the resolves
-that returned, so the rest of `resolveMs` belongs to the resolve that did
-not return and is not split: a part reading 0 there means not split, not no
-time.
+that returned. The resolve that did not return sits, unsplit, in the rest
+of `resolveMs`, beside the engine's own work around each catalog call: a
+part reading 0 there means not split, not no time.
 
 **What it never holds, and its size.** No query text, no matcher, no label
 name or value, no tenant name, no error message (a `bad_data` message can
