@@ -331,6 +331,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_endpoint_that_is_not_a_uri_is_an_error_result() {
+        let result = run_flight_statement(&FlightStatement {
+            endpoint: "not a uri".to_string(),
+            token: "uri-test-token".to_string(),
+            sql: "SELECT 1".to_string(),
+            query_id: "0".repeat(32),
+            window: None,
+            timeout: Duration::from_secs(30),
+        })
+        .await;
+        assert_eq!(result.outcome, Outcome::Error, "{result:?}");
+        assert_eq!(result.phase, Phase::GetFlightInfo, "{result:?}");
+        assert_eq!(result.grpc_code, None, "{result:?}");
+        assert_eq!(result.rows, None, "{result:?}");
+        assert!(
+            result
+                .message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("invalid endpoint")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_token_the_client_cannot_send_is_not_echoed() {
         let token = "bad\ntoken-value";
         let result = run_flight_statement(&FlightStatement {
@@ -343,7 +367,16 @@ mod tests {
         })
         .await;
         assert_eq!(result.outcome, Outcome::Error, "{result:?}");
+        // The client's refusal quoted the header value, and the scrub replaced
+        // the token in it.
+        assert!(
+            result
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("<token>")),
+            "{result:?}"
+        );
         let json = serde_json::to_string(&result).unwrap_or_default();
-        assert!(!json.contains("token-value"), "{json}");
+        assert!(!json.is_empty() && !json.contains("token-value"), "{json}");
     }
 }
