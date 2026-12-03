@@ -382,8 +382,9 @@ impl QueryTimings {
     }
 
     /// Closes the open stage and ends the wall clock at one reading, and
-    /// returns the final figures. A second call returns the same figures with
-    /// no further reading.
+    /// returns the final figures. A second call returns the same stage totals
+    /// and phase figures with no further reading; the counts, `timer_reads`
+    /// among them, are read again.
     pub fn seal(&self) -> TimingsSnapshot {
         let mut state = self.lock();
         if let Some((end, phases)) = sealed(&state) {
@@ -916,7 +917,7 @@ mod tests {
 
     /// Issue #4818: the seal freezes the phase figures. An interval and a
     /// compute section still open at the seal count up to its reading, and
-    /// closing them, or adding wait, after it changes no figure that a later
+    /// closing them, or adding wait, after it changes no phase figure that a later
     /// seal or snapshot returns.
     #[test]
     fn a_sealed_block_keeps_its_phase_figures() {
