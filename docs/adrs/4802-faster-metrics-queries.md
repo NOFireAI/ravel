@@ -38,7 +38,8 @@ Both are in the Stage 0 section of #4802.
    mb-3941r-20261201T092735Z-c3ef576ff; #3941 comments 7312711199 and
    7313468170). The server peaked at 5.82 GiB of its 8 GiB cap, and #3818
    (L1 queries refused or killed under 8 GiB) is open. One call per window,
-   so no variance figure exists.
+   so no variance figure exists. (The segment counts were taken with commit
+   tokens: see the Run B additions amendment below.)
 2. **`mb_fanout_total_rate`**, `sum(rate(metricsbench_requests_total[5m]))`
    over 300,000 series and 121 steps: `timeout` at the 120 s client
    deadline in every pass of the M1 run (#4615). On the R6 run it answered
@@ -256,7 +257,8 @@ the server. The record does not depend on which fires first: if a client
 disconnect does not drop the handler (not established; Run A's second
 probe settles it), the server's own deadline still ends the query and
 writes the record. A separate pass, labelled `diagnostic-deadline`, sets
-both to 600 s; its figures go to the sidecar only.
+both to 600 s; its figures go to the sidecar only. (Run B adds a second
+labelled list, `diagnostic-gate`: see the Run B additions amendment below.)
 
 **Read-only read-back.** The kept bucket's HEAD is now the L1 catalog, and
 `--resume-l1-from` refuses a source run already past its L1 fold (`run.sh`
@@ -423,7 +425,8 @@ five per-pass values. Every other statement runs once.
   under fan-out; the range count at 15 s and at 60 s; the instant count;
   the presence count; the distinct-pair statement over HTTP and over
   Flight with and without fan-out), five passes. The overhead step keeps
-  its own five.
+  its own five. (Run B adds labelled lists to both legs that no track
+  reads: see the Run B additions amendment below.)
 
 Both legs fit the limits of owner question 6 (derived, each call at its
 bound, and three probes for each window kind, as the 90 unaligned windows
@@ -568,7 +571,8 @@ segment content hash, reader version and canonical selector, used only
 after the live snapshot is resolved and erasure reapplied, charged to the
 memory budget, compared on repeated and new selectors. Waits at 50 % or
 more: measure queue and compute time per admitted probe before any
-concurrency change. Neither is built before its benchmark.
+concurrency change. Neither is built before its benchmark. (T1's branch
+gains a condition: see the Run B additions amendment below.)
 
 The grid operation is not aimed at the history windows. They match 1 to 2
 series, at most about 11,520 samples a call (derived: 5,760 samples a day
@@ -1048,7 +1052,8 @@ recommended answer to each question (#4802).
 2. **The benchmark deadline rule.** Recommended: harness and server both
    stay at 120 s; the harness fetches the record by id after a timeout; one
    labelled 600 s pass is allowed, sidecar only. The other answer, a server
-   deadline below the client's, changes the server's frozen limit.
+   deadline below the client's, changes the server's frozen limit. (Run B
+   adds one more labelled list: see the Run B additions amendment below.)
 3. **Is the exchange between workers in this epic?** The intent asked to
    prove one distributed SQL aggregate end to end with one exchange among
    workers. Two complete answers:
