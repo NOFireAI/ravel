@@ -239,7 +239,8 @@ already-listed prefix, exactly the ADR-0849 §1 shape):
 
 `SnapshotHead` gains **field 12, additive**: `SnapshotMaterializationRef`
 (key, blake3, size, decl count, covered `part_blake3` list — the
-`SnapshotColumnStatsRef` shape at field 11, one more sibling). Absence
+`SnapshotColumnStatsRef` shape at field 11, one more sibling; that field
+is retired: see the HEAD field 11 amendment below). Absence
 means no materialisations built, and readers must treat absence as
 fall-back-to-scan, never as an error — the same reader rule fields 9 and
 11 already carry. (Field 11 is retired: see the HEAD field 11 amendment
@@ -643,13 +644,13 @@ materialised-plan budget**. How that is computed *before* fetching:
 
 - **The estimate is not an estimate.** The manifest records every state
   object's exact encoded byte size, written at build time when the builder
-  PUT the object (the `SnapshotColumnStatsRef.size` convention — a
+  PUT the object (the `SnapshotColumnStatsRef.size` convention
+  (the message is retired: see the HEAD field 11 amendment below) — a
   recorded fact, not a model). Eligibility sums the recorded sizes of
   exactly the state objects the plan would fetch, plus the recorded sizes
   of any auxiliary objects the encoding references (v1 encodings are
   self-contained; the term exists so a future shared-dictionary encoding
-  cannot slip bytes past the check). (`SnapshotColumnStatsRef` is retired:
-  see the HEAD field 11 amendment below.)
+  cannot slip bytes past the check).
 - **Retries included**: the sum is multiplied by
   `1 + max_state_get_retries` (the store client's configured per-request
   retry ceiling), so the budget bounds worst-case bytes moved, not
@@ -901,6 +902,9 @@ Refs: #913, #849, #850
 ## Amendment (2026-12-04, #4866): HEAD field 11 is retired
 
 <!-- amendment-applies: sections="2a. Objects and binding|6. The 64 MiB budget" pointer="HEAD field 11 amendment" -->
+<!-- amendment-supersedes: phrase="the `SnapshotColumnStatsRef` shape at field 11, one more sibling" pointer="HEAD field 11 amendment" -->
+<!-- amendment-supersedes: phrase="the same reader rule fields 9 and 11 already carry" pointer="HEAD field 11 amendment" -->
+<!-- amendment-supersedes: phrase="the `SnapshotColumnStatsRef.size` convention" pointer="HEAD field 11 amendment" -->
 
 Section 2a describes `SnapshotHead` field 12 by reference to field 11, as
 "the `SnapshotColumnStatsRef` shape at field 11, one more sibling", and
