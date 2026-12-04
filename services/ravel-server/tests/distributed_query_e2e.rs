@@ -620,7 +620,8 @@ fn strip_diagnostics(body: &serde_json::Value) -> serde_json::Value {
 
 /// ADR-4802 V1: `/api/v1/query` on real processes answers a `count_over_time`
 /// through the aggregation pushdown, with its slice served by another process,
-/// and returns the same `data` as a local-only process.
+/// and returns the same `data` as a local-only process outside the per-run
+/// diagnostics.
 ///
 /// W (worker) and C (coordinator) both run `--distributed-query` over one
 /// shared store; L is local-only. The tenant is the first of 64 whose shard 0
@@ -629,7 +630,8 @@ fn strip_diagnostics(body: &serde_json::Value) -> serde_json::Value {
 ///
 /// - `route` is exactly `pushdown` on C: rules out a silent fallback (a slice
 ///   answered UNSUPPORTED and C read the matcher set itself) and a raw fan-out
-///   (no slice asked to push down), both of which still return equal data.
+///   (no slice asked to push down). A raw fan-out still returns equal data, so
+///   the equality below cannot rule it out.
 /// - C's `ravel_distrib_slices_remote_total` rises by exactly 1 and
 ///   `ravel_distrib_slices_fallback_total` by 0 across the asserted query:
 ///   rules out a slice that never left C, since a self-owned slice also takes
