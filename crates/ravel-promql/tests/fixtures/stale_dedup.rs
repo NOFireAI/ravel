@@ -108,9 +108,10 @@ pub const STALE_DEDUP_FIXTURES: &[StaleDedupFixture] = &[
     },
 ];
 
-/// The series served after the duplicate merge: one sample per minute, in
-/// ascending time, the candidate with the greatest `(source, bits)` at each
-/// minute. Markers are kept.
+/// A port of the ADR-0010 duplicate order, the source standing for the write
+/// order: one sample per minute, in ascending time, the candidate with the
+/// greatest `(source, bits)` at each minute. Markers are kept. ravel-query's
+/// `merge_soa_runs` is not called.
 pub fn merged(fixture: &StaleDedupFixture) -> Vec<(i64, f64)> {
     let mut winners: Vec<Candidate> = Vec::new();
     for c in fixture.candidates {
