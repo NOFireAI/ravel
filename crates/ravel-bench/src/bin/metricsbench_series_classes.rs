@@ -13,6 +13,11 @@
 //! comparison. Both modes write one JSON report to `--out`; the analysis
 //! and its fields are [`ravel_bench::metrics_series_classes`].
 //!
+//! A list with no L0 object is a compacted part: its L1 objects are loaded
+//! and numbered in the fold's part order, read from each key, and
+//! `objects_input.l1_loaded` counts them. A list holding an L0 object gives
+//! the same report as before, its L1 objects skipped.
+//!
 //! In objects mode, `--leaf-read-holders PATH` (a `holders.json`
 //! `metricsbench_holders` wrote for the same part) with
 //! `--leaf-read-statements ID[,ID]` adds the report's `leaf_reads` key: for
@@ -22,9 +27,11 @@
 //! (exit 2).
 //!
 //! Exit codes: 0 the report was written; 2 the arguments do not parse; 65
-//! the list names no L0 object; 66 an input is unreadable, a list line does
-//! not parse or names a level other than L0 or L1, an object is missing or
-//! does not decode, or, before any report is written, the holders file is
+//! the list names no object; 66 an input is unreadable, a list line does
+//! not parse or names a level other than L0 or L1, a list with no L0 object
+//! holds a key that is not an L1 part key or two objects in equal part
+//! order, an object is missing or does not decode, leaf reads are asked of a
+//! list with no L0 object, or, before any report is written, the holders file is
 //! unreadable or does not parse, a named id is absent from it, repeated in
 //! it or named twice, a named statement is not one selector of a metric
 //! (not a log metric) with a `label="value"` matcher, the file's
@@ -229,8 +236,8 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            if !listed.iter().any(|object| object.level == "L0") {
-                return fail(65, format!("{} names no L0 object", objects_list.display()));
+            if listed.is_empty() {
+                return fail(65, format!("{} names no object", objects_list.display()));
             }
             let read = |key: &str| {
                 let file = objects_dir.join(key);
