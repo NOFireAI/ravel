@@ -4,13 +4,19 @@
 //! Both tasks take their tenant set from [`ravel_maintain::discover_tenants`],
 //! not from `--tenant-token` and `--maintain-tenant`: a deployment that
 //! authenticates tenants through OIDC or mTLS populates neither flag. This
-//! module narrows the discovered set to an optional flag *restriction*.
+//! module offers two narrowings of the discovered set. The maintenance and
+//! fold tasks use the lifecycle one ([`discover_and_restrict_by_lifecycle`]
+//! and [`restrict_by_lifecycle`], ADR-0066 decision 6): a tenant with a
+//! durable config record is maintained whatever the flags say, and the
+//! merged flag set governs only tenants with no record yet.
+//! [`discover_and_restrict`] narrows the set to an optional flag
+//! *restriction*; the scrub task uses it.
 //!
-//! `restrict: None` means no restriction is configured (every discovered
-//! tenant is maintained); this is distinct from `Some(&[])`, which would mean
-//! "restrict to nothing." Both `--tenant-token` and `--maintain-tenant` are
-//! empty by default, so an unconfigured deployment gets `None` here, never an
-//! empty restriction set.
+//! For [`discover_and_restrict`], `restrict: None` means no restriction is
+//! configured (every discovered tenant is kept); this is distinct from
+//! `Some(&[])`, which would mean "restrict to nothing." Both `--tenant-token`
+//! and `--maintain-tenant` are empty by default, so an unconfigured deployment
+//! gets `None` here, never an empty restriction set.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
