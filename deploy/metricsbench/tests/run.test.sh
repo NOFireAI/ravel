@@ -7494,7 +7494,7 @@ PY
 done
 
 # readback_kept_flight_sql_recreate_false: a recreate-false list holding a
-# flight-sql statement after a list holding none would reach a ravel-server
+# flight-sql statement whose chain head holds none would reach a ravel-server
 # with no Flight SQL listener; passes 2 onwards of a flight list keep one.
 rk_list_file flight-kept '[{"label": "plain", "shape": "single", "statements": [
   {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
