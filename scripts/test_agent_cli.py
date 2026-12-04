@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 _PATH = pathlib.Path(__file__).resolve().parent.parent / "bin" / "agent-cli"
 _LOADER = importlib.machinery.SourceFileLoader("agent_cli", str(_PATH))
@@ -484,6 +485,128 @@ class CiBudgets(unittest.TestCase):
         self.assertIn("FINDING cap job=sql", data["detail"])
         self.assertNotIn("lint", data["detail"])
         self.assertEqual(len(data["findings"]), 1)
+
+
+class WtRemove(unittest.TestCase):
+    # Issue #4895: from a sibling worktree, wt rm NAME resolved NAME against
+    # the working directory and named a path that was no worktree. Every call
+    # here runs from store-wt-other, which holds a plain directory named short.
+    def setUp(self):
+        self._build()
+
+    def _git(self, *args):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+        p = subprocess.run(["git", "-C", str(self.store), *args], env=env,
+                           capture_output=True, text=True, check=True)
+        return p.stdout
+
+    def _build(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
+        self.addCleanup(tmp.cleanup)
+        self.base = pathlib.Path(tmp.name)
+        self.store = self.base / "store"
+        self.store.mkdir()
+        self._git("init", "-q")
+        (self.store / "README").write_text("store\n")
+        self._git("add", "README")
+        self._git("commit", "-q", "-m", "init")
+        self._add("store-wt-short")
+        self._add("store-wt-veryshort")
+        self._add("store-wt-branchy", "-b", "feature-x")
+        self._add("store-wt-other")
+        self.other = self.base / "store-wt-other"
+        (self.other / "short").mkdir()
+        self.all = {self._p(n) for n in ("store", "store-wt-short", "store-wt-veryshort",
+                                         "store-wt-branchy", "store-wt-other")}
+
+    def _add(self, name, *flags):
+        self._git("worktree", "add", "-q", *(flags or ("--detach",)), str(self.base / name))
+
+    def _p(self, name):
+        return str(self.base / name)
+
+    def _listed(self):
+        return {line[len("worktree "):] for line in self._git("worktree", "list", "--porcelain").splitlines()
+                if line.startswith("worktree ")}
+
+    def _wt(self, *argv):
+        cwd_before = os.getcwd()
+        out, err = io.StringIO(), io.StringIO()
+        os.chdir(self.other)
+        try:
+            with mock.patch.object(cli, "ROOT", self.store), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(list(argv))
+        finally:
+            os.chdir(cwd_before)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_a_short_name_from_a_sibling_worktree_removes_that_worktree(self):
+        rc, out, err = self._wt("wt", "rm", "short")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._listed(), self.all - {self._p("store-wt-short")})
+        self.assertFalse((self.base / "store-wt-short").exists())
+        self.assertTrue((self.other / "short").is_dir())
+
+    def test_a_directory_name_and_a_branch_name_resolve(self):
+        rc, _, err = self._wt("wt", "rm", "store-wt-veryshort")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._listed(), self.all - {self._p("store-wt-veryshort")})
+        rc, _, err = self._wt("wt", "rm", "feature-x")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._listed(),
+                         self.all - {self._p("store-wt-veryshort"), self._p("store-wt-branchy")})
+
+    def test_a_path_still_resolves(self):
+        for form in ("absolute", "relative"):
+            with self.subTest(form=form):
+                self._build()
+                arg = self._p("store-wt-short") if form == "absolute" else "../store-wt-short"
+                rc, out, err = self._wt("--json", "wt", "rm", arg)
+                self.assertEqual(rc, 0, out + err)
+                self.assertEqual(json.loads(out), {"removed": self._p("store-wt-short")})
+                self.assertEqual(self._listed(), self.all - {self._p("store-wt-short")})
+                self.assertFalse((self.base / "store-wt-short").exists())
+
+    def test_an_unknown_name_is_refused_naming_what_it_tried(self):
+        rc, out, _ = self._wt("--json", "wt", "rm", "nosuch")
+        self.assertEqual(rc, 64)
+        data = json.loads(out)
+        self.assertEqual(data["code"], 64)
+        self.assertIn(str(self.other / "nosuch"), data["error"])
+        self.assertIn(self._p("store-wt-nosuch"), data["error"])
+        self.assertIn("wt ls", data["error"])
+        self.assertEqual(self._listed(), self.all)
+
+    def test_two_matches_are_refused(self):
+        self._add("store-wt-zz", "-b", "short")
+        rc, _, err = self._wt("wt", "rm", "short")
+        self.assertEqual(rc, 64, err)
+        self.assertIn(self._p("store-wt-short"), err)
+        self.assertIn(self._p("store-wt-zz"), err)
+        self.assertEqual(self._listed(), self.all | {self._p("store-wt-zz")})
+        self.assertTrue((self.base / "store-wt-short").is_dir())
+        self.assertTrue((self.base / "store-wt-zz").is_dir())
+
+    def test_the_primary_is_refused_by_any_name(self):
+        for arg in ("store", str(self.store)):
+            with self.subTest(arg=arg):
+                rc, _, err = self._wt("wt", "rm", arg)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("refusing to remove the primary checkout", err)
+                self.assertEqual(self._listed(), self.all)
+
+    def test_a_failed_remove_names_the_path_and_force_overrides_it(self):
+        (self.base / "store-wt-short" / "untracked").write_text("x\n")
+        rc, _, err = self._wt("wt", "rm", "short")
+        self.assertEqual(rc, 2, err)
+        self.assertIn(f"git worktree remove {self._p('store-wt-short')} failed rc=128: ", err)
+        self.assertIn("--force", err)
+        self.assertEqual(self._listed(), self.all)
+        rc, _, err = self._wt("wt", "rm", "short", "--force")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._listed(), self.all - {self._p("store-wt-short")})
 
 
 TASK_ID = "0123abcd-4567-89ab-cdef-0123456789ab"
