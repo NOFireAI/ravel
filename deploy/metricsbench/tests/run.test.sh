@@ -575,11 +575,12 @@
 #                                       up names ravel-server alone with
 #                                       --no-deps; the overlay command is
 #                                       ravel.yml's item for item but
-#                                       --mode query; createbuckets and
+#                                       --mode query plus the Flight SQL
+#                                       listener; createbuckets and
 #                                       ravel-qualify only with their
 #                                       entrypoint replaced; the
 #                                       Authorization header from a 0600 file;
-#                                       flight-sql recorded skipped
+#                                       flight-sql through the bin, ok
 #                                       the whole bucket listed twice, no
 #                                       prefix, pages, keys and bytes stamped
 #   readback_kept_key_added          a key added under a catalog path after
@@ -673,8 +674,8 @@
 #                                       and SQL window; which lists are
 #                                       uninstrumented
 #   readback_kept_query_id_*         METRICSBENCH_QUERY_ID_SEED fixed: ids
-#                                       sent for instant and range statements
-#                                       alone, each the derivation from seed,
+#                                       sent for instant, range and flight-sql
+#                                       statements alone, each the derivation from seed,
 #                                       label and id; each block kept whole in
 #                                       the sidecar, projected exactly, stamped;
 #                                       the same seed the same ids; a malformed
@@ -708,8 +709,11 @@
 #                                       none, a line naming no record -> 70
 #                                       diagnostics, after-check run
 #   a_timeout_records_the_server_diagnostic_bad_request, _record_other_id,
+#   _record_timings_other_id,
 #   _record_not_envelope, _server_error a 400 one try; a 200 naming another
-#                                       id malformed and a mismatch; a 200
+#                                       id malformed and a mismatch; a found
+#                                       record whose timings name another id
+#                                       a mismatch -> 70; a 200
 #                                       outside the envelope malformed and
 #                                       no-response; 500 ten tries, nine
 #                                       waits, other; each missing -> 70
@@ -730,6 +734,35 @@
 #   readback_kept_stamp_fails_diagnostics
 #                                       the diagnostics stamp not written
 #                                       -> 70 diagnostics, after-check run
+#   readback_kept_flight_sql_step    two flight-sql statements through the
+#                                       bin: exact argv, window on one, the
+#                                       query file the plan's SQL, the token
+#                                       by variable only, ok rows 16, the
+#                                       figures line parsed by id, the
+#                                       listener and 4317 port in the
+#                                       overlay, the bin stamped -> 0
+#   readback_kept_flight_sql_figures_missing_none, _twice, _garbled,
+#   _decode_error                    no figures line (ten reads, nine waits),
+#                                       two, one that does not parse, none
+#                                       after a decode error: missing,
+#                                       duplicated, malformed -> 70
+#                                       diagnostics naming ft/f-one
+#   readback_kept_flight_sql_outcome_timeout, _error_DeadlineExceeded,
+#   _error_FailedPrecondition, _admission, _admission_always, _gfi_error,
+#   _gfi_error_line                  client timeout, server timeout,
+#                                       refused, an admission refusal with
+#                                       and without a line, a GetFlightInfo
+#                                       error (one read, no wait) -> 0; a
+#                                       line after that error unexpected -> 70
+#   readback_kept_flight_sql_no_bin, _target_b, _listen_grpc,
+#   _timeout_range, _exit2, _none_no_bin
+#                                       no bin -> 65 naming the build line;
+#                                       target b -> 64; --listen-grpc in the
+#                                       extra flags -> 65; client_timeout_s
+#                                       86401 -> 64; bin exit 2 -> 70
+#                                       statements-LABEL, after-check run; a
+#                                       list with no flight-sql statement
+#                                       needs no bin, overlay unchanged -> 0
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
@@ -6302,6 +6335,11 @@ RK_TH="t/2f7a"
 # sys/qualification beside another start-up failure instead. A listing with
 # --prefix lists only the keys under it. With STUB_RK_CLOCK_AFTER_UP set,
 # compose up makes the date stub's `date -u +%s` print it from then on.
+# compose logs logs each call as docker-compose-logs ARGS and prints, for each
+# "ID OUTCOME" line of $STUB_STATE.flight-ids, the Flight SQL figures line as
+# the server's text formatter renders it with ANSI codes around the level and
+# each field name (two slices, three operators); STUB_RK_FIGURES=none prints
+# none, twice each line twice, garbled each line with its slices cut short.
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6366,7 +6404,26 @@ case "$1" in
         ;;
       down) rm -f "${STUB_STATE}.services" ;;
       logs)
+        printf 'docker-compose-logs %s\n' "$*" >>"${STUB_LOG}"
         echo "stub log $*"
+        if [ -f "${STUB_STATE}.flight-ids" ] && [ "${STUB_RK_FIGURES:-}" != none ]; then
+          e=$'\033'
+          while read -r fid foutcome; do
+            slices='[{"slice":0,"rows":10,"decoded_bytes":4096,"attempts":1,"outcome":"ok"},{"slice":1,"rows":6,"decoded_bytes":2048,"attempts":2,"outcome":"ok"}]'
+            [ "${STUB_RK_FIGURES:-}" != garbled ] || slices='[{"slice":0,"rows":1'
+            operators='[{"position":0,"name":"ProjectionExec","output_rows":16,"compute_ns":1200},{"position":1,"name":"AggregateExec","output_rows":16,"compute_ns":53000},{"position":2,"name":"RavelScanExec","output_rows":16,"compute_ns":910000}]'
+            n=1
+            [ "${STUB_RK_FIGURES:-}" != twice ] || n=2
+            for ((k = 0; k < n; k++)); do
+              printf 'ravel-server-1  | 2026-12-04T10:00:00.000000000Z %s[2m2026-12-04T10:00:00.123456Z%s[0m %s[32m INFO%s[0m %s[2mravel_sql::flight::figures%s[0m%s[2m:%s[0m flight sql statement figures' \
+                "$e" "$e" "$e" "$e" "$e" "$e" "$e" "$e"
+              for kv in "query_id=${fid}" "outcome=${foutcome}" "wall_ms=42" "slices=${slices}" "operators=${operators}"; do
+                printf ' %s[3m%s%s[0m%s[2m=%s[0m%s' "$e" "${kv%%=*}" "$e" "$e" "$e" "${kv#*=}"
+              done
+              printf '\n'
+            done
+          done <"${STUB_STATE}.flight-ids"
+        fi
         case "${STUB_RK_NOT_READY:-}" in
           "") ;;
           warning)
@@ -6458,7 +6515,8 @@ STUB
 # GET /api/v1/query_diagnostics/ID answers per try the next word
 # of STUB_RK_RECORD_SEQ (default 200; the last word repeats): 200 with the
 # record STUB_RK_RECORD names (default a timeout record), its queryId ID, or
-# ffff...ffff with STUB_RK_RECORD_QID=other; 200bad a 200 whose body names
+# ffff...ffff with STUB_RK_RECORD_QID=other, and its timings.queryId ID, or
+# as the file has it with STUB_RK_RECORD_TIMINGS_QID=keep; 200bad a 200 whose body names
 # the id but is not the {"status":"success","data":...} envelope; 404, 401,
 # 400 or 500; t a transport error (exit 7, 000). Each such call is logged as
 # curl-diag TRY WORD.
@@ -6552,7 +6610,7 @@ else:
                        "phases": {"probe": {"busyMs": 3.0, "unionMs": 2.0, "waitMs": 1.0, "computeMs": None}}},
            "phases": {"probe": {"getRequests": 3}}}
 rec["queryId"] = want
-if isinstance(rec.get("timings"), dict):
+if isinstance(rec.get("timings"), dict) and os.environ.get("STUB_RK_RECORD_TIMINGS_QID") != "keep":
     rec["timings"]["queryId"] = want
 if os.environ.get("STUB_RK_RECORD_QID") == "other":
     rec["queryId"] = "f" * 32
@@ -6647,6 +6705,71 @@ while [ $# -gt 0 ]; do
 done
 STUB
 
+# metricsbench_flight_sql: logs its argv as flight-bin ARGS, token-env set
+# when the variable --bearer-token-env names is non-empty (never the value),
+# and copies the query file to $STUB_STATE.flight-query.ID. STUB_FLIGHT picks
+# the out file (schema metricsbench-flight-sql/1): ok (the default) rows 16;
+# timeout, cut in decode; error:CODE, that grpc_code in do_get; gfi-error,
+# Unavailable in get_flight_info with no DoGet sent; admission,
+# ResourceExhausted in do_get; decode-error, no code in decode; exit2 exits 2
+# and writes nothing. When a DoGet was sent and the mode is not admission, or
+# always with STUB_FLIGHT_LINE=always, it appends "ID OUTCOME" to
+# $STUB_STATE.flight-ids for the docker stub's figures lines.
+cat >"${RK_BIN}/metricsbench_flight_sql" <<'STUB'
+#!/usr/bin/env bash
+printf 'flight-bin %s\n' "$*" >>"${STUB_LOG}"
+out=""
+qid=""
+envname=""
+qfile=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --query-id) qid="$2"; shift 2 ;;
+    --query-file) qfile="$2"; shift 2 ;;
+    --bearer-token-env) envname="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$envname" ] && [ -n "${!envname:-}" ]; then printf 'token-env set\n' >>"${STUB_LOG}"; fi
+[ -z "$qfile" ] || cp "$qfile" "${STUB_STATE}.flight-query.${qid}"
+mode="${STUB_FLIGHT:-ok}"
+if [ "$mode" = exit2 ]; then
+  echo "error: unexpected argument '--stub'" >&2
+  exit 2
+fi
+python3 -I - "$out" "$qid" "$mode" "${STUB_STATE}.flight-ids" "${STUB_FLIGHT_LINE:-}" <<'PY' || exit 70
+import json, sys
+out, qid, mode, ids, line = sys.argv[1:6]
+doc = {"schema": "metricsbench-flight-sql/1", "query_id": qid, "outcome": "error", "phase": "do_get",
+       "do_get_sent": True, "grpc_code": None, "message": None, "rows": None, "batches": None,
+       "endpoints": 1, "client_elapsed_ms": 12.5}
+figures = "error"
+if mode == "ok":
+    doc.update(outcome="ok", phase="done", rows=16, batches=2)
+    figures = "ok"
+elif mode == "timeout":
+    doc.update(outcome="timeout", phase="decode", message="the client's 90 s limit passed")
+    figures = "dropped"
+elif mode.startswith("error:"):
+    doc.update(grpc_code=mode[len("error:"):], message="status: " + mode[len("error:"):])
+elif mode == "gfi-error":
+    doc.update(phase="get_flight_info", do_get_sent=False, grpc_code="Unavailable", message="connection refused",
+               endpoints=None)
+elif mode == "admission":
+    doc.update(grpc_code="ResourceExhausted", message="query admission: too many queries in flight")
+elif mode == "decode-error":
+    doc.update(phase="decode", message="decoding a record batch failed")
+else:
+    sys.exit(2)
+with open(out, "w") as f:
+    json.dump(doc, f)
+if line == "always" or (doc["do_get_sent"] and mode != "admission"):
+    with open(ids, "a") as f:
+        f.write(f"{qid} {figures}\n")
+PY
+STUB
+
 # python3 in RK_DROP_DIR: rkpy record for statement STUB_RK_DROP_IDX records
 # the statement before it instead, so the results hold one id twice, one id
 # never, and as many records as statements.
@@ -6706,7 +6829,8 @@ fi
 exec "$real" "$@"
 STUB
 } >"${RK_SHIM_DIR}/python3"
-chmod +x "${RK_BIN}/docker" "${RK_BIN}/curl" "${RK_BIN}/openssl" "${RK_DROP_DIR}/python3" "${RK_SHIM_DIR}/python3"
+chmod +x "${RK_BIN}/docker" "${RK_BIN}/curl" "${RK_BIN}/openssl" "${RK_BIN}/metricsbench_flight_sql" \
+  "${RK_DROP_DIR}/python3" "${RK_SHIM_DIR}/python3"
 
 # The kept run's output: stamps.json (profile ci, ANCHOR, bucket
 # mbt-ravel) and readback-l1.json with two one-day windows per probe key,
@@ -6758,6 +6882,7 @@ rk_list_file single '[{"label": "one", "shape": "single", "statements": [
 
 # rk_case NAME [ARGS...]: run.sh --readback-kept against the stubs, with
 # TMPDIR a per-case directory so the fanout TLS directory can be looked for.
+# --bin-dir is RK_BIN, for the Flight SQL stub; a --bin-dir in ARGS wins.
 rk_case() {
   local name="$1"
   shift
@@ -6779,8 +6904,338 @@ rk_case() {
     METRICSBENCH_IMDS="http://imds.invalid" METRICSBENCH_SLEEP="${BIN}/stubsleep" \
     bash "${SCRIPT}" --readback-kept --ravel-image "${IMAGE}" --ravel-source-commit "${COMMIT}" \
     --out-dir "${OUT}" --real-s3-bucket-prefix mbt --real-s3-region eu-west-1 \
-    --readback-source "${RK_SRC}" "$@" 2>"${ERR}" >/dev/null || rc=$?
+    --readback-source "${RK_SRC}" --bin-dir "${RK_BIN}" "$@" 2>"${ERR}" >/dev/null || rc=$?
 }
+
+# rk_expect_refused NAME RC: refused with RC before any compose command,
+# HTTP request or Flight SQL call.
+rk_expect_refused() {
+  expect_rc "$1" "$2"
+  if grep -E '^(docker-compose-|curl |flight-bin )' "${LOG}" >/dev/null; then
+    fail "$1: something started: $(grep -E '^(docker-compose-|curl |flight-bin )' "${LOG}")"
+  else
+    pass "$1: nothing started"
+  fi
+}
+
+# rk_assert LABEL [ARGS...] <<'PY': the script on stdin, after RK_PRELUDE,
+# run against the last case's OUT and LOG; ARGS reach it as ARGS. Its
+# stderr is quoted on failure.
+RK_PRELUDE="${TMP}/rk-prelude.py"
+cat >"${RK_PRELUDE}" <<'PY'
+import hashlib, json, os, re, sys
+out, log = sys.argv[1], sys.argv[2]
+ARGS = sys.argv[3:]
+SEED = "0123456789abcdef0123456789abcdef"
+def j(name):
+    with open(os.path.join(out, name)) as f:
+        return json.load(f)
+def jl(name):
+    with open(os.path.join(out, name)) as f:
+        return [json.loads(l) for l in f if l.strip()]
+def recs(label):
+    return {r["id"]: r for r in jl(label + ".results.jsonl")}
+def side(label):
+    return jl(label + ".diagnostics.jsonl")
+def stamped(label):
+    return j("stamps.json")["readback_kept"]["lists"][label]["results"]["records"]
+def lines():
+    with open(log) as f:
+        return f.read().splitlines()
+def derive(seed, label, sid):
+    return hashlib.sha256("\n".join(["ravel-metricsbench-query-id/1", seed, label, sid]).encode()).hexdigest()[:32]
+def between(prefix, word):
+    # The lines equal to word between the first and the last line starting with prefix.
+    ls = lines()
+    at = [i for i, l in enumerate(ls) if l.startswith(prefix)]
+    return sum(1 for l in ls[at[0]:at[-1] + 1] if l == word) if at else None
+def after_flight():
+    # The figures reads and waits after the one flight-bin call, up to the
+    # next statement's curl: (compose logs calls, stubsleep 1 lines).
+    ls = lines()
+    at = [i for i, l in enumerate(ls) if l.startswith("flight-bin ")]
+    assert len(at) == 1, at
+    rest = []
+    for l in ls[at[0] + 1:]:
+        if l.startswith("curl"):
+            break
+        rest.append(l)
+    return sum(1 for l in rest if l.startswith("docker-compose-logs ")), sum(1 for l in rest if l == "stubsleep 1")
+PY
+rk_assert() {
+  local label="$1"
+  shift
+  { cat "${RK_PRELUDE}"; cat; } >"${TMP}/rk-assert.py"
+  if python3 -I "${TMP}/rk-assert.py" "${OUT}" "${LOG}" "$@" 2>"${TMP}/rk-assert.err"; then
+    pass "${label}"
+  else
+    fail "${label}: $(tail -n 3 "${TMP}/rk-assert.err")"
+  fi
+}
+RK_SEED="0123456789abcdef0123456789abcdef"
+
+# --- readback_kept: the Flight SQL step (#4820) ------------------------------
+#
+# The figures line the docker stub prints, as RKPY should parse it.
+RK_FLIGHT_SLICES='[{"slice":0,"rows":10,"decoded_bytes":4096,"attempts":1,"outcome":"ok"},{"slice":1,"rows":6,"decoded_bytes":2048,"attempts":2,"outcome":"ok"}]'
+RK_FLIGHT_OPERATORS='[{"position":0,"name":"ProjectionExec","output_rows":16,"compute_ns":1200},{"position":1,"name":"AggregateExec","output_rows":16,"compute_ns":53000},{"position":2,"name":"RavelScanExec","output_rows":16,"compute_ns":910000}]'
+rk_list_file flight '[{"label": "fl", "shape": "single", "statements": [
+  {"id": "f-range", "kind": "flight-sql", "query": "SELECT count(*) FROM samples WHERE ts >= TIMESTAMP '\''{{START}}'\'' AND ts < TIMESTAMP '\''{{END}}'\''", "range_ms": 1800000, "client_timeout_s": 90},
+  {"id": "f-plain", "kind": "flight-sql", "query": "SELECT 2"}]}]'
+# One flight-sql statement, then an instant one whose curl ends its figures reads.
+rk_list_file flight-tail '[{"label": "ft", "shape": "single", "statements": [
+  {"id": "f-one", "kind": "flight-sql", "query": "SELECT 3"},
+  {"id": "tail", "kind": "promql-instant", "query": "up"}]}]'
+RK_FLIGHT="${TMP}/rk-statements/flight.json"
+RK_FLIGHT_TAIL="${TMP}/rk-statements/flight-tail.json"
+
+# readback_kept_flight_sql_step: each flight-sql statement through the bin
+# with its id and window, its figures line read from the server's log by id.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" rk_case readback_kept_flight_sql_step --statements "${RK_FLIGHT}"
+expect_rc readback_kept_flight_sql_step 0
+rk_assert "readback_kept_flight_sql_step: the bin's exact argv, the window on f-range alone" "${RK_BIN}" <<'PY'
+import datetime
+lst = j("readback-kept.plan.json")["lists"][0]
+base = lst["base_ms"]
+def secs(ms):
+    return f"{ms // 1000}.{ms % 1000:03d}"
+calls = [l.split(" ")[1:] for l in lines() if l.startswith("flight-bin ")]
+assert len(calls) == 2, calls
+for argv, sid, idx, timeout, window in ((calls[0], "f-range", 0, "90", ["--start", secs(base - 1800000), "--end", secs(base)]),
+                                        (calls[1], "f-plain", 1, "120", [])):
+    want = ["--endpoint", "http://127.0.0.1:4317", "--bearer-token-env", "METRICSBENCH_RAVEL_TOKEN",
+            "--query-file", argv[5], "--query-id", derive(SEED, "fl", sid), "--timeout-secs", timeout] + window + \
+        ["--out", argv[-1]]
+    assert argv == want, (argv, want)
+    assert argv[5].endswith(f"/requests-fl/{idx}.sql"), argv[5]
+    assert os.path.realpath(argv[-1]) == os.path.realpath(os.path.join(out, "bodies", "fl", sid + ".json")), argv[-1]
+PY
+rk_assert "readback_kept_flight_sql_step: the query file holds the plan's SQL, START and END templated as for sql-http" "${TMP}/readback_kept_flight_sql_step/state" <<'PY'
+import datetime
+lst = j("readback-kept.plan.json")["lists"][0]
+base = lst["base_ms"]
+def ts(ms):
+    return datetime.datetime.fromtimestamp(ms // 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + f".{ms % 1000:03d}"
+def secs(ms):
+    return f"{ms // 1000}.{ms % 1000:03d}"
+text = f"SELECT count(*) FROM samples WHERE ts >= TIMESTAMP '{ts(base - 1800000)}' AND ts < TIMESTAMP '{ts(base)}'"
+reqs = [st["request"] for st in lst["statements"]]
+assert reqs == [{"method": "FLIGHT", "sql": text, "start": secs(base - 1800000), "end": secs(base)},
+                {"method": "FLIGHT", "sql": "SELECT 2", "start": None, "end": None}], reqs
+for sid, want in (("f-range", text), ("f-plain", "SELECT 2")):
+    with open(f"{ARGS[0]}.flight-query.{derive(SEED, 'fl', sid)}") as f:
+        got = f.read()
+    assert got == want, (sid, got)
+PY
+if [ "$(grep -cx 'token-env set' "${LOG}")" -eq 2 ]; then
+  pass "readback_kept_flight_sql_step: the token variable set for both calls"
+else
+  fail "readback_kept_flight_sql_step: $(grep -cx 'token-env set' "${LOG}") token-env set lines, want 2"
+fi
+expect_no_log "readback_kept_flight_sql_step: the token on no command line" "metricsbench-token"
+expect_no_log "readback_kept_flight_sql_step: no flight-sql statement sent over HTTP" "/api/v1/sql"
+rk_assert "readback_kept_flight_sql_step: both records ok, rows 16, figures-line, equal, the figures parsed by id" "${RK_FLIGHT_SLICES}" "${RK_FLIGHT_OPERATORS}" <<'PY'
+r, st = recs("fl"), stamped("fl")
+assert list(r) == ["f-range", "f-plain"], list(r)
+for sid in r:
+    qid = derive(SEED, "fl", sid)
+    x = r[sid]
+    with open(os.path.join(out, "bodies", "fl", sid + ".json")) as f:
+        flight = json.load(f)
+    assert x["class"] == "ok" and x["result_count"] == 16 and x["rows"] == 16, x
+    assert x["query_id"] == qid and x["query_id_check"] == "equal" and x["query_id_header"] is None, x
+    assert x["diagnostic"]["source"] == "figures-line", x["diagnostic"]
+    want = {"query_id": qid, "outcome": "ok", "wall_ms": 42, "slices": json.loads(ARGS[0]), "operators": json.loads(ARGS[1])}
+    assert x["flight_figures"] == want, x["flight_figures"]
+    assert len(want["slices"]) == 2 and len(want["operators"]) == 3
+    assert x["flight"] == flight and flight["query_id"] == qid, x["flight"]
+    assert st[sid]["flight_figures"] == want and st[sid]["rows"] == 16 and st[sid]["class"] == "ok", st[sid]
+    assert st[sid]["diagnostic"]["source"] == "figures-line", st[sid]
+res = j("stamps.json")["readback_kept"]["lists"]["fl"]["results"]
+assert res["classes"] == {"ok": 2}, res["classes"]
+assert res["diagnostics"] == {"by_source": {"figures-line": 2}, "by_query_id_check": {"equal": 2}}, res["diagnostics"]
+PY
+rk_assert "readback_kept_flight_sql_step: one sidecar line per statement, the stripped line, the out file and the figures" "${RK_FLIGHT_SLICES}" "${RK_FLIGHT_OPERATORS}" <<'PY'
+s = side("fl")
+assert [x["id"] for x in s] == ["f-range", "f-plain"], s
+r = recs("fl")
+for x in s:
+    qid = derive(SEED, "fl", x["id"])
+    assert sorted(x) == ["figures", "figures_line", "flight", "id", "query_id", "source"], sorted(x)
+    assert x["query_id"] == qid and x["source"] == "figures-line" and x["flight"] == r[x["id"]]["flight"], x
+    assert x["figures"] == r[x["id"]]["flight_figures"], x
+    assert "\x1b" not in x["figures_line"], x["figures_line"]
+    assert x["figures_line"].endswith(f"flight sql statement figures query_id={qid} outcome=ok wall_ms=42 slices={ARGS[0]} "
+                                      f"operators={ARGS[1]}"), x["figures_line"]
+d = j("stamps.json")["readback_kept"]["diagnostics"]
+assert d["verdict"] == "passed" and d["instrumented_records"] == 2 and d["sidecar_lines"] == 2, d
+assert d["by_source"] == {"figures-line": 2}, d
+assert j("stamps.json")["readback_kept"]["query_id"]["kinds"] == ["promql-instant", "promql-range", "flight-sql"]
+PY
+rk_assert "readback_kept_flight_sql_step: one figures read per statement and no wait beyond the one between them" <<'PY'
+ls = lines()
+at = [i for i, l in enumerate(ls) if l.startswith("flight-bin ")]
+seg = ls[at[0]:at[1]]
+assert sum(1 for l in seg if l.startswith("docker-compose-logs ")) == 1, seg
+assert sum(1 for l in seg if l == "stubsleep 1") == 1, seg
+reads = [l for l in ls[at[1]:] if l.startswith("docker-compose-logs ")]
+assert reads and reads[0].startswith("docker-compose-logs --timestamps --no-color --since ") and reads[0].endswith(" ravel-server"), reads
+PY
+rk_assert "readback_kept_flight_sql_step: the overlay is ravel.yml's command item for item, --mode query, the listener appended, 4317 published" "${HERE}/../ravel.yml" <<'PY'
+text = open(ARGS[0]).read().splitlines()
+at = text.index("  ravel-server:")
+at = next(i for i in range(at + 1, len(text)) if text[i].rstrip() == "    command:")
+items = []
+for line in text[at + 1:]:
+    if not line.strip() or line.strip().startswith("#"):
+        continue
+    if not line.startswith("      - "):
+        break
+    items.append(line[len("      - "):].strip('"'))
+want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)] + ["--listen-grpc", "0.0.0.0:4317"]
+svc = j("fl.overlay.yml")["services"]["ravel-server"]
+cmd = svc["command"]
+assert cmd == want and "--listen-grpc" not in items, cmd
+assert svc["ports"] == ["127.0.0.1:4317:4317"], svc
+assert cmd.count("--audit-mode") == 1 and cmd[cmd.index("--audit-mode") + 1] == "off", cmd
+PY
+rk_assert "readback_kept_flight_sql_step: the bin stamped with its sha256, the endpoint and the audit mode" "${RK_BIN}/metricsbench_flight_sql" <<'PY'
+f = j("stamps.json")["readback_kept"]["flight_sql"]
+assert sorted(f) == ["audit_mode", "bin", "endpoint", "sha256"], f
+assert os.path.realpath(f["bin"]) == os.path.realpath(ARGS[0]), f
+assert f["sha256"] == hashlib.sha256(open(ARGS[0], "rb").read()).hexdigest(), f
+assert f["endpoint"] == "http://127.0.0.1:4317" and f["audit_mode"] == "off", f
+assert j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged")
+PY
+
+# readback_kept_flight_sql_figures_missing: no figures line for a statement
+# that drained a stream, two, or one that does not parse, each fails step
+# diagnostics at the end.
+for rk_how in none twice garbled decode-error; do
+  rk_name="readback_kept_flight_sql_figures_missing_${rk_how//-/_}"
+  case "$rk_how" in
+    decode-error) rk_want=missing; rk_reads=10; rk_flight=decode-error; rk_figures=none ;;
+    none) rk_want=missing; rk_reads=10; rk_flight=ok; rk_figures=none ;;
+    twice) rk_want=duplicated; rk_reads=1; rk_flight=ok; rk_figures=twice ;;
+    garbled) rk_want=malformed; rk_reads=1; rk_flight=ok; rk_figures=garbled ;;
+  esac
+  METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT="${rk_flight}" STUB_RK_FIGURES="${rk_figures}" \
+    rk_case "${rk_name}" --statements "${RK_FLIGHT_TAIL}"
+  expect_rc "${rk_name}" 70
+  expect_err "${rk_name}: stderr names step diagnostics and ft/f-one" "step diagnostics failed: failed: 1 flight-sql statements with no single parsable figures line"
+  expect_err "${rk_name}: stderr names the statement" "ft/f-one"
+  rk_assert "${rk_name}: source ${rk_want}, ${rk_reads} figures reads, $((rk_reads - 1)) waits between them, failed_step diagnostics, the bucket unchanged" \
+    "${rk_want}" "${rk_reads}" <<'PY'
+x = recs("ft")["f-one"]
+assert x["diagnostic"]["source"] == ARGS[0], x["diagnostic"]
+assert x["flight_figures"] is None and x["query_id_check"] is None and x["query_id"] == derive(SEED, "ft", "f-one"), x
+reads, sleeps = after_flight()
+# One more wait: the one before the tail statement.
+assert (reads, sleeps) == (int(ARGS[1]), int(ARGS[1])), (reads, sleeps)
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+d = st["readback_kept"]["diagnostics"]
+assert d["flight"] == {"ft/f-one": ARGS[0]} and d["verdict"].startswith("failed: 1 flight-sql"), d
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+s = [l for l in side("ft") if l["id"] == "f-one"]
+assert len(s) == 1 and s[0]["source"] == ARGS[0] and s[0]["figures"] is None, s
+assert (s[0]["figures_line"] is not None) == (ARGS[0] == "malformed"), s
+PY
+done
+
+# readback_kept_flight_sql_outcomes: each out file's class, and whether a
+# figures line is expected after it.
+for rk_how in timeout error:DeadlineExceeded error:FailedPrecondition admission admission-always gfi-error; do
+  rk_name="readback_kept_flight_sql_outcome_${rk_how//[:-]/_}"
+  rk_line=""
+  case "$rk_how" in
+    timeout) rk_flight=timeout; rk_want="timeout client figures-line 1" ;;
+    error:DeadlineExceeded) rk_flight="$rk_how"; rk_want="timeout server figures-line 1" ;;
+    error:FailedPrecondition) rk_flight="$rk_how"; rk_want="refused - figures-line 1" ;;
+    admission) rk_flight=admission; rk_want="refused - not-applicable 10" ;;
+    admission-always) rk_flight=admission; rk_line=always; rk_want="refused - figures-line 1" ;;
+    gfi-error) rk_flight=gfi-error; rk_want="error - not-applicable 1" ;;
+  esac
+  METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT="${rk_flight}" STUB_FLIGHT_LINE="${rk_line}" \
+    rk_case "${rk_name}" --statements "${RK_FLIGHT_TAIL}"
+  expect_rc "${rk_name}" 0
+  # shellcheck disable=SC2086 # four words
+  rk_assert "${rk_name}: class, timeout_by, source and figures reads ${rk_want}" ${rk_want} <<'PY'
+cls, by, source, n = ARGS[0], None if ARGS[1] == "-" else ARGS[1], ARGS[2], int(ARGS[3])
+x = recs("ft")["f-one"]
+assert x["class"] == cls and x["timeout_by"] == by, x
+assert x["diagnostic"]["source"] == source, x["diagnostic"]
+assert x["query_id_check"] == ("equal" if source == "figures-line" else None), x
+assert (x["flight_figures"] is not None) == (source == "figures-line"), x
+assert x["error"] == x["flight"]["message"], x
+reads, sleeps = after_flight()
+assert (reads, sleeps) == (n, n), (reads, sleeps)
+d = j("stamps.json")["readback_kept"]["diagnostics"]
+assert d["verdict"] == "passed" and d["flight"] == {}, d
+PY
+done
+STUB_FLIGHT=gfi-error STUB_FLIGHT_LINE=always rk_case readback_kept_flight_sql_outcome_gfi_error_line --statements "${RK_FLIGHT_TAIL}"
+expect_rc readback_kept_flight_sql_outcome_gfi_error_line 70
+rk_assert "readback_kept_flight_sql_outcome_gfi_error_line: a line after a GetFlightInfo refusal is unexpected, failed_step diagnostics" <<'PY'
+x = recs("ft")["f-one"]
+assert x["class"] == "error" and x["diagnostic"]["source"] == "unexpected", x
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["readback_kept"]["diagnostics"]["flight"] == {"ft/f-one": "unexpected"}, st
+PY
+
+# readback_kept_flight_sql_refusals: what stops a flight-sql list before it
+# starts, and a bin that exits outside its contract.
+mkdir -p "${TMP}/rk-empty-bin"
+rk_case readback_kept_flight_sql_no_bin --statements "${RK_FLIGHT}" --bin-dir "${TMP}/rk-empty-bin"
+rk_expect_refused readback_kept_flight_sql_no_bin 65
+expect_err "readback_kept_flight_sql_no_bin: stderr names the bin" "${TMP}/rk-empty-bin/metricsbench_flight_sql"
+expect_err "readback_kept_flight_sql_no_bin: stderr names the build line" "cargo build --release --locked -p ravel-bench --features flight-lane --bin metricsbench_flight_sql"
+rk_list_file flight-b '[{"label": "fb", "shape": "pair", "image_b": "same", "statements": [
+  {"id": "f-b", "kind": "flight-sql", "target": "b", "query": "SELECT 1"}]}]'
+rk_case readback_kept_flight_sql_target_b --statements "${TMP}/rk-statements/flight-b.json"
+rk_expect_refused readback_kept_flight_sql_target_b 64
+expect_err "readback_kept_flight_sql_target_b: stderr names the statement and target a" "(f-b): a flight-sql statement runs against target a"
+RAVEL_SERVER_EXTRA_FLAGS="--listen-grpc 0.0.0.0:4317" rk_case readback_kept_flight_sql_listen_grpc --statements "${RK_FLIGHT}"
+rk_expect_refused readback_kept_flight_sql_listen_grpc 65
+rk_list_file flight-long '[{"label": "fx", "shape": "single", "statements": [
+  {"id": "f-long", "kind": "flight-sql", "query": "SELECT 1", "client_timeout_s": 86401}]}]'
+rk_case readback_kept_flight_sql_timeout_range --statements "${TMP}/rk-statements/flight-long.json"
+rk_expect_refused readback_kept_flight_sql_timeout_range 64
+expect_err "readback_kept_flight_sql_timeout_range: stderr names the bound" "(f-long): a flight-sql statement's client_timeout_s is 1 to 86400"
+STUB_FLIGHT=exit2 rk_case readback_kept_flight_sql_exit2 --statements "${RK_FLIGHT_TAIL}"
+expect_rc readback_kept_flight_sql_exit2 70
+expect_err "readback_kept_flight_sql_exit2: stderr names the step, the exit and the log" "step statements-ft failed: the Flight SQL client exited 2 for f-one; see"
+expect_err "readback_kept_flight_sql_exit2: stderr names the log" "bodies/ft/f-one.flight.log"
+rk_assert "readback_kept_flight_sql_exit2: failed_step statements-ft, the tail not sent, the after-check ran" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "statements-ft" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert "readonly-after" in st["steps_completed"], st["steps_completed"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+assert not any(l.startswith("curl-qid ") for l in lines()), lines()
+with open(os.path.join(out, "bodies", "ft", "f-one.flight.log")) as f:
+    assert "unexpected argument" in f.read()
+PY
+rk_list_file no-flight '[{"label": "one", "shape": "single", "statements": [
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"},
+  {"id": "pairs-sql", "kind": "sql-http", "query": "SELECT 1"}]}]'
+rk_case readback_kept_flight_sql_none_no_bin --statements "${TMP}/rk-statements/no-flight.json" --bin-dir "${TMP}/rk-empty-bin"
+expect_rc readback_kept_flight_sql_none_no_bin 0
+rk_assert "readback_kept_flight_sql_none_no_bin: a list with no flight-sql statement needs no bin, its overlay unchanged" "${HERE}/../ravel.yml" <<'PY'
+text = open(ARGS[0]).read().splitlines()
+at = text.index("  ravel-server:")
+at = next(i for i in range(at + 1, len(text)) if text[i].rstrip() == "    command:")
+items = []
+for line in text[at + 1:]:
+    if not line.strip() or line.strip().startswith("#"):
+        continue
+    if not line.startswith("      - "):
+        break
+    items.append(line[len("      - "):].strip('"'))
+want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)]
+svc = j("one.overlay.yml")["services"]["ravel-server"]
+assert svc["command"] == want and "ports" not in svc, svc
+assert "flight_sql" not in j("stamps.json")["readback_kept"], j("stamps.json")["readback_kept"]
+PY
 
 # readback_kept_changes_no_object: the single shape, equal listings.
 rk_case readback_kept_changes_no_object --statements "${TMP}/rk-statements/single.json"
@@ -6789,8 +7244,8 @@ check "readback_kept_changes_no_object: one record per statement, each id once, 
   '[json.loads(l)["id"] for l in open(os.path.join(out, "one.results.jsonl"))] == ["rate", "count-instant", "series", "pairs-sql", "pairs-flight"]'
 check "readback_kept_changes_no_object: the stamped results name every statement" \
   'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["record_count"] == 5 and sorted(j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]) == sorted(["rate", "count-instant", "series", "pairs-sql", "pairs-flight"])'
-check "readback_kept_changes_no_object: classes ok 4, skipped 1" \
-  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["classes"] == {"ok": 4, "skipped": 1}'
+check "readback_kept_changes_no_object: classes ok 5" \
+  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["classes"] == {"ok": 5}'
 check "readback_kept_changes_no_object: readonly verdict unchanged, before equals after" \
   'j("stamps.json")["readback_kept"]["readonly"]["verdict"].startswith("unchanged") and j("readonly-before.json") == j("readonly-after.json") and j("readonly-before.json")["keys"] == 8'
 check "readback_kept_changes_no_object: the listing is the whole bucket, no prefix, sys/ keys included" \
@@ -6843,11 +7298,13 @@ for line in lines[at + 1:]:
     if not line.startswith("      - "):
         break
     items.append(line[len("      - "):].strip('"'))
-want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)]
+# pairs-flight is a flight-sql statement, so the list's overlay appends the
+# Flight SQL listener.
+want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)] + ["--listen-grpc", "0.0.0.0:4317"]
 got = json.load(open(sys.argv[2]))["services"]["ravel-server"]["command"]
 sys.exit(0 if got == want and "all" in items and len(items) > 40 else 1)
 PY
-  pass "readback_kept_changes_no_object: the overlay command is ravel.yml's item for item, --mode query"
+  pass "readback_kept_changes_no_object: the overlay command is ravel.yml's item for item, --mode query, the Flight SQL listener appended"
 else
   fail "readback_kept_changes_no_object: overlay command differs: $(cat "${OUT}/one.overlay.yml")"
 fi
@@ -6855,12 +7312,17 @@ check "readback_kept_changes_no_object: the overlay environment is the real-S3 o
   'j("one.overlay.yml")["services"]["ravel-server"]["environment"] == {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": "mbt-ravel", "RAVEL_S3_REGION": "eu-west-1"}'
 expect_log "readback_kept_changes_no_object: the Authorization header read from a 0600 file" "curl-auth 600 bearer"
 expect_no_log "readback_kept_changes_no_object: the token on no command line" "metricsbench-token"
-expect_no_log "readback_kept_changes_no_object: the flight-sql statement not sent" "SELECT 1\""
+expect_no_log "readback_kept_changes_no_object: the flight-sql statement not sent over HTTP" "SELECT 1\""
 expect_file readback_kept_changes_no_object bodies/one/series.metrics-before.txt
 expect_file readback_kept_changes_no_object bodies/one/series.metrics-after.txt
 expect_file readback_kept_changes_no_object logs/ravel-server.log
-check "readback_kept_changes_no_object: the flight-sql record skipped with its reason" \
-  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["class"] == "skipped" and j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["reason"] == "needs the Flight SQL step of task B1"'
+check "readback_kept_changes_no_object: the flight-sql record ok through the bin, its figures line read" \
+  'j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["class"] == "ok" and j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["records"]["pairs-flight"]["diagnostic"]["source"] == "figures-line"'
+if [ "$(grep -c '^flight-bin ' "${LOG}")" -eq 1 ]; then
+  pass "readback_kept_changes_no_object: the flight-sql statement sent through the bin once"
+else
+  fail "readback_kept_changes_no_object: $(grep -c '^flight-bin ' "${LOG}") flight-bin calls, want 1"
+fi
 
 # The three readonly legs: the stubs change the bucket once compose stop ran.
 RK_ADDED="${RK_TH}/catalog/metrics/snap/488891.eeee.csnap"
@@ -7003,16 +7465,6 @@ for rk_key in sys/tenancy sys/gc; do
   check "${rk_name}: readonly-before failed" 'j("stamps.json")["failed_step"] == "readonly-before"'
 done
 
-# rk_expect_refused NAME RC: refused with RC before any compose command or
-# HTTP request.
-rk_expect_refused() {
-  expect_rc "$1" "$2"
-  if grep -E '^(docker-compose-|curl )' "${LOG}" >/dev/null; then
-    fail "$1: something started: $(grep -E '^(docker-compose-|curl )' "${LOG}")"
-  else
-    pass "$1: nothing started"
-  fi
-}
 RK_ONE="${TMP}/rk-statements/single.json"
 MB_STAGE1=1 rk_case readback_kept_writer_stage1 --statements "${RK_ONE}"
 rk_expect_refused readback_kept_writer_stage1 65
@@ -7383,49 +7835,7 @@ check "readback_kept_retry_covered: slow covered by long, no retry of long, l-60
 
 # --- readback_kept: query ids, timing blocks and diagnostic records (#4820)
 #
-# rk_assert LABEL [ARGS...] <<'PY': the script on stdin, after RK_PRELUDE,
-# run against the last case's OUT and LOG; ARGS reach it as ARGS. Its
-# stderr is quoted on failure.
-RK_PRELUDE="${TMP}/rk-prelude.py"
-cat >"${RK_PRELUDE}" <<'PY'
-import hashlib, json, os, re, sys
-out, log = sys.argv[1], sys.argv[2]
-ARGS = sys.argv[3:]
-SEED = "0123456789abcdef0123456789abcdef"
-def j(name):
-    with open(os.path.join(out, name)) as f:
-        return json.load(f)
-def jl(name):
-    with open(os.path.join(out, name)) as f:
-        return [json.loads(l) for l in f if l.strip()]
-def recs(label):
-    return {r["id"]: r for r in jl(label + ".results.jsonl")}
-def side(label):
-    return jl(label + ".diagnostics.jsonl")
-def stamped(label):
-    return j("stamps.json")["readback_kept"]["lists"][label]["results"]["records"]
-def lines():
-    with open(log) as f:
-        return f.read().splitlines()
-def derive(seed, label, sid):
-    return hashlib.sha256("\n".join(["ravel-metricsbench-query-id/1", seed, label, sid]).encode()).hexdigest()[:32]
-def between(prefix, word):
-    # The lines equal to word between the first and the last line starting with prefix.
-    ls = lines()
-    at = [i for i, l in enumerate(ls) if l.startswith(prefix)]
-    return sum(1 for l in ls[at[0]:at[-1] + 1] if l == word) if at else None
-PY
-rk_assert() {
-  local label="$1"
-  shift
-  { cat "${RK_PRELUDE}"; cat; } >"${TMP}/rk-assert.py"
-  if python3 -I "${TMP}/rk-assert.py" "${OUT}" "${LOG}" "$@" 2>"${TMP}/rk-assert.err"; then
-    pass "${label}"
-  else
-    fail "${label}: $(tail -n 3 "${TMP}/rk-assert.err")"
-  fi
-}
-RK_SEED="0123456789abcdef0123456789abcdef"
+# rk_assert and RK_SEED are defined beside rk_case.
 mkdir -p "${TMP}/rk-blocks"
 # A full block: two slices, the second unreported with null worker fields,
 # the wire union not yet measured, otherMs a real 0, keys the projection
@@ -7485,9 +7895,14 @@ for sid in ("rate", "count-instant"):
     assert r[sid]["query_id_header"] == r[sid]["query_id"] and r[sid]["query_id_check"] == "equal", r[sid]
     assert r[sid]["diagnostic"] == {"source": "response", "fetch": None, "record_status": None, "ungraded": [],
                                     "ungraded_reason": None}, r[sid]["diagnostic"]
-for sid in ("series", "pairs-sql", "pairs-flight"):
+for sid in ("series", "pairs-sql"):
     assert r[sid]["query_id"] is None and r[sid]["query_id_check"] is None and r[sid]["timings"] is None, r[sid]
     assert r[sid]["diagnostic"]["source"] == "not-instrumented", r[sid]
+# pairs-flight sends its id as metadata through the bin, not in a header.
+x = r["pairs-flight"]
+assert x["query_id"] == derive(SEED, "one", "pairs-flight") and x["query_id_header"] is None and x["timings"] is None, x
+assert x["query_id_check"] == "equal" and x["diagnostic"]["source"] == "figures-line", x
+assert [l for l in lines() if l.startswith("flight-bin ")][0].split(" --query-id ")[1].split(" ")[0] == x["query_id"]
 PY
 rk_assert "readback_kept_query_id_timings: each projection the exact expected dict, nothing absent" "${TMP}/rk-blocks/full.json" <<'PY'
 block = json.load(open(ARGS[0]))
@@ -7508,8 +7923,9 @@ PY
 rk_assert "readback_kept_query_id_timings: the sidecar holds each block whole, one line per instant and range record" "${TMP}/rk-blocks/full.json" <<'PY'
 block = json.load(open(ARGS[0]))
 s = side("one")
-assert [x["id"] for x in s] == ["rate", "count-instant"], s
-for x in s:
+assert [x["id"] for x in s] == ["rate", "count-instant", "pairs-flight"], s
+assert s[2]["source"] == "figures-line" and "timings" not in s[2], s[2]
+for x in s[:2]:
     assert x["timings"] == dict(block, queryId=derive(SEED, "one", x["id"])), x
     assert x["source"] == "response" and x["record"] is None and x["query_id"] == x["query_id_header"] == derive(SEED, "one", x["id"]), x
 PY
@@ -7522,12 +7938,13 @@ assert st["rate"]["diagnostic"] == {"source": "response", "fetch_outcome": None,
                                     "record_status": None, "ungraded": []}, st["rate"]["diagnostic"]
 q = rk["query_id"]
 assert q["seed"] == SEED and q["seed_source"] == "METRICSBENCH_QUERY_ID_SEED", q
-assert q["kinds"] == ["promql-instant", "promql-range"] and "sha256" in q["derivation"], q
+assert q["kinds"] == ["promql-instant", "promql-range", "flight-sql"] and "sha256" in q["derivation"], q
 assert j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["diagnostics"] == {
-    "by_source": {"response": 2, "not-instrumented": 3}, "by_query_id_check": {"equal": 2}}, rk["lists"]["one"]["results"]
+    "by_source": {"response": 2, "not-instrumented": 2, "figures-line": 1}, "by_query_id_check": {"equal": 3}}, rk["lists"]["one"]["results"]
 d = rk["diagnostics"]
-assert d["verdict"] == "passed" and d["instrumented_records"] == 2 and d["sidecar_lines"] == 2, d
-assert d["missing"] == d["absent"] == d["mismatch"] == [], d
+assert d["verdict"] == "passed" and d["instrumented_records"] == 3 and d["sidecar_lines"] == 3, d
+assert "diagnostics" not in j("stamps.json")["steps_completed"], j("stamps.json")["steps_completed"]
+assert d["missing"] == d["absent"] == d["mismatch"] == [] and d["flight"] == {}, d
 PY
 rk_qid_first="$(grep '^curl-qid ' "${LOG}")"
 METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" rk_case readback_kept_query_id_same_seed --statements "${RK_ONE}"
@@ -7582,7 +7999,8 @@ assert r["timings"] == {"queryId": derive(SEED, "one", "count-instant"), "route"
                         "phases": {"probe": {"busyMs": 1500.0, "unionMs": 1200.0, "waitMs": 300.0, "computeMs": 700.0}}}, r["timings"]
 assert "seriesFolded" not in r["timings"] and "samplesFolded" not in r["timings"], r["timings"]
 assert r["diagnostic"]["ungraded"] == ["samplesFolded", "seriesFolded"], r["diagnostic"]
-assert "#4843" in r["diagnostic"]["ungraded_reason"] and "fetch attempt succeeds" in r["diagnostic"]["ungraded_reason"], r["diagnostic"]
+assert "#4843" in r["diagnostic"]["ungraded_reason"] and "read 0" in r["diagnostic"]["ungraded_reason"] and \
+    "read null unless the fold completed" in r["diagnostic"]["ungraded_reason"], r["diagnostic"]
 assert r["timings_absent"] == ["fanout.wireUnionMs", "fanout.slicesOmitted", "fanout.slices"], r["timings_absent"]
 s = stamped("one")["count-instant"]
 assert s["timings"] == r["timings"] and s["diagnostic"] == {"source": "server-record", "fetch_outcome": "found",
@@ -7793,9 +8211,10 @@ assert "readonly-after" in st["steps_completed"] and st["readback_kept"]["readon
 d = st["readback_kept"]["diagnostics"]
 assert d["verdict"].startswith("failed: 1 sidecar problems; first: "), d
 assert d["missing"] == d["absent"] == d["mismatch"] == [], d
-assert d["instrumented_records"] == 2 and d["sidecar_lines"] == {"dup": 3, "drop": 1, "ghost": 3}[ARGS[0]], d
-assert [x["id"] for x in side("one")] == {"dup": ["rate", "count-instant", "count-instant"], "drop": ["rate"],
-                                          "ghost": ["rate", "count-instant", "ghost"]}[ARGS[0]], side("one")
+assert d["instrumented_records"] == 3 and d["sidecar_lines"] == {"dup": 4, "drop": 2, "ghost": 4}[ARGS[0]], d
+assert [x["id"] for x in side("one")] == {"dup": ["rate", "count-instant", "count-instant", "pairs-flight"],
+                                          "drop": ["rate", "pairs-flight"],
+                                          "ghost": ["rate", "count-instant", "ghost", "pairs-flight"]}[ARGS[0]], side("one")
 PY
 done
 
@@ -7827,6 +8246,27 @@ assert len(x) == 1 and x[0]["record"] is None and x[0]["timings"] is None and x[
 st = j("stamps.json")
 d = st["readback_kept"]["diagnostics"]
 assert st["failed_step"] == "diagnostics" and d["missing"] == ["one/count-instant"] and d["mismatch"] == ["one/count-instant"], d
+PY
+# A record found by its id whose timings block names another id.
+python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r["timings"]["queryId"] = "f" * 32; print(json.dumps(r))' \
+  "${TMP}/rk-blocks/record.json" >"${TMP}/rk-blocks/record-timings-other.json"
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200 \
+  STUB_RK_RECORD="${TMP}/rk-blocks/record-timings-other.json" STUB_RK_RECORD_TIMINGS_QID=keep \
+  rk_case a_timeout_records_the_server_diagnostic_record_timings_other_id --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_record_timings_other_id 70
+expect_err "a_timeout_records_the_server_diagnostic_record_timings_other_id: stderr names the mismatch" \
+  "step diagnostics failed: failed: 1 query ids that differ (query_id_check mismatch); first: one/count-instant"
+rk_assert "a_timeout_records_the_server_diagnostic_record_timings_other_id: the record is found, its timings.queryId another id, a mismatch" <<'PY'
+r = recs("one")["count-instant"]
+d = r["diagnostic"]
+assert d["fetch"]["outcome"] == "found" and d["source"] == "server-record" and d["record_status"] == "timeout", d
+assert r["query_id_check"] == "mismatch" and r["query_id_header"] is None, r
+x = [s for s in side("one") if s["id"] == "count-instant"]
+assert len(x) == 1 and x[0]["record"]["queryId"] == r["query_id"] and x[0]["record"]["timings"]["queryId"] == "f" * 32, x
+st = j("stamps.json")
+d = st["readback_kept"]["diagnostics"]
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert d["missing"] == d["absent"] == [] and d["mismatch"] == ["one/count-instant"], d
 PY
 METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200bad \
   rk_case a_timeout_records_the_server_diagnostic_record_not_envelope --statements "${RK_ONE}"
@@ -7868,8 +8308,8 @@ assert r["query_id_check"] == "equal" and r["query_id_header"] == derive(SEED, "
 assert r["timings"] is None and r["timings_absent"] is None, r
 assert not any(l.startswith("curl-diag ") for l in lines()), lines()
 rk = j("stamps.json")["readback_kept"]
-assert rk["lists"]["one"]["results"]["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 3}, rk["lists"]["one"]["results"]
-assert rk["diagnostics"]["verdict"] == "passed" and rk["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 3}, rk["diagnostics"]
+assert rk["lists"]["one"]["results"]["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 2, "figures-line": 1}, rk["lists"]["one"]["results"]
+assert rk["diagnostics"]["verdict"] == "passed" and rk["diagnostics"]["by_source"] == {"response": 1, "error-response": 1, "not-instrumented": 2, "figures-line": 1}, rk["diagnostics"]
 PY
 METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_CONNECT_MATCH=count_over_time \
   rk_case readback_kept_no_response --statements "${RK_ONE}"
@@ -7885,11 +8325,11 @@ x = [s for s in side("one") if s["id"] == "count-instant"]
 assert len(x) == 1 and x[0]["source"] == "no-response" and x[0]["record"] is None, x
 rk = j("stamps.json")["readback_kept"]
 res = rk["lists"]["one"]["results"]
-assert res["diagnostics"] == {"by_source": {"response": 1, "no-response": 1, "not-instrumented": 3},
-                              "by_query_id_check": {"equal": 1, "no-response": 1}}, res["diagnostics"]
+assert res["diagnostics"] == {"by_source": {"response": 1, "no-response": 1, "not-instrumented": 2, "figures-line": 1},
+                              "by_query_id_check": {"equal": 2, "no-response": 1}}, res["diagnostics"]
 assert res["records"]["count-instant"]["diagnostic"]["source"] == "no-response", res["records"]["count-instant"]
 d = rk["diagnostics"]
-assert d["verdict"] == "passed" and d["by_source"] == {"response": 1, "no-response": 1, "not-instrumented": 3}, d
+assert d["verdict"] == "passed" and d["by_source"] == {"response": 1, "no-response": 1, "not-instrumented": 2, "figures-line": 1}, d
 PY
 
 # readback_kept_retry_ids: each sent list's label goes into its ids, so the
@@ -8151,8 +8591,13 @@ rk_shipped_ids "readback_kept_shipped_leg_c: the labels in order, every record i
     "local-600s": [], "fanout-600s": [], "overhead-600s": [], "overhead-aa-600s": []}'
 check "readback_kept_shipped_leg_c: retry_timeout_s 600, no time limit, no droppable list" \
   '[(f["time_limit_s"], f["retry_timeout_s"]) for f in j("readback-kept.plan.json")["files"]] == [(None, 600)] and not any(l["droppable"] for l in j("readback-kept.plan.json")["lists"])'
-check "readback_kept_shipped_leg_c: 66 records, 10 of them flight-sql skipped" \
-  '(lambda v: sum(x["results"]["record_count"] for x in v) == 66 and sum(x["results"]["classes"].get("skipped", 0) for x in v) == 10)(j("stamps.json")["readback_kept"]["lists"].values())'
+check "readback_kept_shipped_leg_c: 66 records, 10 of them flight-sql through the bin, each with its figures line" \
+  '(lambda v: sum(x["results"]["record_count"] for x in v) == 66 and sum(x["results"].get("diagnostics", {"by_source": {}})["by_source"].get("figures-line", 0) for x in v) == 10 and not any("skipped" in x["results"]["classes"] for x in v))(j("stamps.json")["readback_kept"]["lists"].values())'
+if [ "$(grep -c '^flight-bin ' "${LOG}")" = 10 ]; then
+  pass "readback_kept_shipped_leg_c: the bin ran once per flight-sql statement"
+else
+  fail "readback_kept_shipped_leg_c: $(grep -c '^flight-bin ' "${LOG}") flight-bin calls, want 10"
+fi
 check "readback_kept_shipped_leg_c: the rate grid is 121 points 15 s apart ending at the newest sample" \
   '(lambda s: s["range_ms"] // s["step_ms"] + 1 == 121 and s["step_ms"] == 15000 and s["end_offset_ms"] == 0)(j("readback-kept.plan.json")["lists"][0]["statements"][0]) and j("readback-kept.plan.json")["lists"][0]["base_ms"] == j("readback-kept.plan.json")["source"]["newest_ms"]'
 check "readback_kept_shipped_leg_c: the SQL window is the grid's first and last instants" \
