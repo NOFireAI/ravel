@@ -2502,8 +2502,9 @@ their time. It is fed by the
 [diagnostic record](#promql-query-diagnostics) of every `/api/v1/query` and
 `/api/v1/query_range` request that passes admission, on both PromQL listeners.
 The MCP surface and the internal query service run PromQL without a record,
-so they do not feed it. Every mode renders every (stage, outcome) pair on
-every scrape, zeros included.
+so they do not feed it. The family counts every record, also when
+`--query-diagnostics-max-bytes` is `0` and the ring keeps none. Every mode
+renders every (stage, outcome) pair on every scrape, zeros included.
 
 Labels: `mode`, `stage` and `outcome`, plus `le` on the buckets. `stage` is
 one of the seven stages of the record's `timings.stages` (`admission`,
@@ -2517,17 +2518,27 @@ tenant count. Read one tenant's queries through the diagnostics endpoint
 instead.
 
 The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
-0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the shipped
-query deadline, so a stage that ran for the whole deadline lands in
-`le="120"`. Every query observes all eight stages once, a stage it did not
-reach observing 0, so `_count` is the same for every stage of one outcome and
-equals the number of queries that ended that way.
+0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the deadline
+the MetricsBench harness runs with. The server's default deadline is
+660 s (11 minutes, `--gc-max-query-duration` unset), so at the default a
+stage longer than 120 s, such as the stage in flight when a query runs into
+that deadline, counts only in `+Inf`; `_sum` still carries its time.
+
+Every query observes all eight stages once, a stage it did not reach
+observing 0, so `_count` is the same for every stage of one outcome and
+equals the number of queries that ended that way. A stage a query did not
+reach is an observation of 0 in its first bucket, so `le="0.005"` and the low
+quantiles of a stage count the queries that never reached it as well as the
+runs under 5 ms.
 
 The 99th percentile of the fetch stage of queries that timed out:
 
 ```promql
 histogram_quantile(0.99, sum by (le) (rate(ravel_query_stage_seconds_bucket{stage="fetch",outcome="timeout"}[5m])))
 ```
+
+At the default deadline this reads at most 120, because a fetch that ran into
+the deadline counts only in `+Inf`.
 
 | Metric | Labels | HELP text |
 |---|---|---|
