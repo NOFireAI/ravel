@@ -571,7 +571,9 @@ data (ADR-0064 decision 6): a held stale `.csnap`, `.cstat` or `.kidx`
 stays until the hold clears, and its erasure clock is paused. A hold on
 catalog keys does not pause the rewrite, the refold or `.done`, because
 under decision (a) none of them deletes a catalog object, and a stale
-object that HEAD no longer names is not resolved by any new snapshot. The
+object that HEAD no longer names is not resolved by any new snapshot. (A
+hold whose scope also covers the bucket's commit records pauses the rewrite
+and `.done`: see the whole-tenant hold correction below.) The
 catalog sweep counts the unnamed objects it kept because of a hold, per
 tenant and signal, as an operator metric (task W1); `CatalogSweepOutcome`
 has no such count today, only `deleted`, `kept` and the per-kind deletes
@@ -2243,7 +2245,8 @@ of unnamed `snap/` and `idx/` keys the test lists (7); after the hold is
 cleared the next sweep deletes all of them and the gauge reads 0. So a hold
 over catalog keys pauses neither the rewrite, the refold nor `.done`, as
 decision (c) states, and `docs/deletion-and-gc.md` ("paused, overlapping
-legal hold") now states it too.
+legal hold") now states it too. (That holds for a hold scoped to catalog
+keys only: see the whole-tenant hold correction below.)
 
 **What the row does not get.**
 
@@ -2291,5 +2294,48 @@ no task holds them; each is tracked in #4747 comment 7338012236.
   `main`, inverted, in
   `crates/ravel-maintain/tests/erasure_done_before_fold_publish.rs`, so the
   branch may be deleted.
+
+Refs: #4747, #4749
+
+## Correction (2026-12-04, #4747): a whole-tenant hold pauses the rewrite and .done
+
+<!-- amendment-applies: sections="(c) Legal hold over catalog objects|Correction (2026-12-02, #4747): task W2 as landed, and what its row does not get" pointer="whole-tenant hold correction" -->
+
+This section corrects two sentences, read on `main` at 2954fbef1. It changes
+no decision, no code and no persistent format. Decision (c)'s Rule says "A
+hold on catalog keys does not pause the rewrite, the refold or `.done`",
+and the W2 closing correction ends its account of test row (c) with "So a
+hold over catalog keys pauses neither the rewrite, the refold nor
+`.done`". Both are true of a hold scoped to catalog keys only
+(`t/<tenant_hex>/catalog/`), which is the hold test row (c) writes. Neither
+is true of a hold whose scope also covers the bucket's commit records, as
+a whole-tenant scope (`t/<tenant_hex>/`) does. `bucket_is_held`
+(`crates/ravel-maintain/src/erasure_rewrite.rs`) tests the bucket's
+commit, compaction and rewrite record keys against the holds, and
+`LegalHoldCheck::is_protected` (`crates/ravel-maintain/src/legal_hold.rs`)
+matches each hold scope as a key prefix. When a hold covers one of those
+keys, `erasure_rewrite_bucket` returns `ErasureRewriteOutcome::Held`, and
+the completion check marks the bucket unresolved, so the maintain pass
+defers and writes no `.done` until the hold clears. This is the rule of
+ADR-0064 decision 6, that a hold wins over erasure; the two sentences
+stated its catalog half too widely.
+
+Corrected, the two sentences read: a hold scoped to catalog keys only
+pauses neither the erasure rewrite nor the request's `.done`; a hold that
+also covers the bucket's commit records, as a whole-tenant scope does,
+pauses both. This section states nothing about the refold under such a
+hold. Under either hold the catalog sweep keeps the unnamed catalog
+objects the hold covers, so decision (c)'s held count and its gauge are
+unchanged.
+
+The same words replace the wide wording in the gauge's row in
+`docs/guides/observability.md` and in the unreleased changelog fragment
+`changelog.d/4747-6.added.md`, in the change that adds this section. When
+this section was written, the HELP text of
+`ravel_maintain_catalog_objects_held_by_legal_hold` in
+`services/ravel-server/src/metrics.rs` still carried the wide wording; a
+separate change corrects it to the same words (#4747 comment 7395818825).
+`docs/deletion-and-gc.md` ("paused, overlapping legal hold") and the
+maintenance guide's "Catalog objects under a hold" state the narrow form.
 
 Refs: #4747, #4749
