@@ -3,10 +3,9 @@
 //! The maintenance and fold background tasks take their tenant set from
 //! storage, not from CLI flags (`--tenant-token`, `--maintain-tenant`): a
 //! deployment that authenticates tenants through OIDC or mTLS populates
-//! neither flag.
-//! Storage already knows every tenant with data: one
-//! delimited LIST of the `t/` prefix enumerates it directly, with no second
-//! source of truth to drift from what is actually durable (ADR-0048 rejected
+//! neither flag. Storage already knows every tenant with data: one delimited
+//! LIST of the `t/` prefix enumerates it directly, with no second source of
+//! truth to drift from what is actually durable (ADR-0048 rejected
 //! alternative 2).
 //!
 //! The store adapter classifies the tenant prefixes it lists (ADR-2637);
