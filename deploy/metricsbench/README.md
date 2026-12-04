@@ -2498,7 +2498,9 @@ nobody listed is refused like `--max-concurrent-queries`, which writes
 `admission/query/<process_id>.snapshot`, and a listener flag such as
 `--listen-grpc` (cases readback_kept_writer_extra_max_concurrent_queries,
 readback_kept_extra_unknown, readback_kept_extra_no_value,
-readback_kept_listen_grpc_refused). Neither allowed
+readback_kept_listen_grpc_refused, readback_kept_flight_sql_listen_grpc).
+The overlay adds `--listen-grpc` itself, on a list that holds a
+`flight-sql` statement (below, "The Flight SQL step"). Neither allowed
 flag writes to the store (`services/ravel-server/src/config.rs`). The overlay
 writes them into each query process's command, replacing the value
 `ravel.yml` already carries for `--gc-max-query-duration`, so no flag
@@ -2538,7 +2540,10 @@ readback_kept_sys_key_added, readback_kept_admission_key_added,
 readback_kept_tenancy_changed, readback_kept_worker_changed,
 readback_kept_worker_removed). The harness issues no put, copy, sync, rm or
 delete toward the bucket in this mode, and `ravel.yml`'s `--audit-mode off`
-is kept, so no query audit record is written.
+is kept, so no query audit record is written. A plan that holds a
+`flight-sql` statement checks it before anything starts, and refuses with
+exit 65 unless the ravel-server command carries `--audit-mode off` exactly
+once: the audit record is the one store write the Flight SQL path can make.
 
 A check that could not run is a failure, never a pass:
 
@@ -2641,8 +2646,10 @@ steps on the newest 30 window ends), `readback-utc-days` and `readback-30d`
 scrapes around the first statement it writes alone, and its
 `expected_count` refuses, with exit 65 before anything starts, a source
 that expands to another number of statements (case
-readback_kept_utc_days_not_90). `flight-sql` statements are recorded as
-`skipped`: they need the Flight SQL step of task B1.
+readback_kept_utc_days_not_90). `flight-sql` statements run through
+`metricsbench_flight_sql` (below, "The Flight SQL step"); one with target
+`b`, or with a `client_timeout_s` outside 1 to 86,400, exits 64 (cases
+readback_kept_flight_sql_target_b, readback_kept_flight_sql_timeout_range).
 
 - `passes` (1 to 5, default 1): a list with `passes` N above 1 becomes the
   lists `LABEL-p1` to `LABEL-pN`. The later passes keep the first's
@@ -2668,8 +2675,7 @@ readback_kept_utc_days_not_90). `flight-sql` statements are recorded as
 
 Each answer is one record in `<out>/LABEL.results.jsonl`, summarised at
 `readback_kept.lists.LABEL.results.records.ID` in `stamps.json` with its class
-(`ok`, `timeout` by client or server, `refused`, `error`, `skipped` or
-`not-run`). A list whose records miss a statement, repeat one or name one it
+(`ok`, `timeout` by client or server, `refused`, `error` or `not-run`). A list whose records miss a statement, repeat one or name one it
 does not hold fails `results-LABEL` (case readback_kept_dropped_record). Each
 query service's log is in `<out>/logs/SERVICE.log`.
 
@@ -2702,7 +2708,7 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
 - `run-b-leg-c.json`, Run B's leg C on the kept cardinality bucket
   `mbr-4146-876e36-ravel`, on the newest-sample time base over the 1,800 s
   before the newest sample, 66 records plus retries, 10 of them `flight-sql`
-  skipped: `local-p1` to `-p5` (3 each: `rate`, `pairs-sql`,
+  run through the Flight SQL step: `local-p1` to `-p5` (3 each: `rate`, `pairs-sql`,
   `pairs-flight`), `fanout-p1` to `-p5` (6 each: `rate`, `count-15s`,
   `count-60s`, `count-instant`, `presence`, `pairs-flight`; the tracks read
   the counts and presence on the fan-out arm), `diagnostic-deadline` (1: the
@@ -2725,10 +2731,12 @@ a list names an `expected_count` (case readback_kept_utc_days_not_90).
 ADR-4802 decision 1 has the harness send its own query id, because a client
 that gave up has no response to read the server's id from. Only
 `/api/v1/query` and `/api/v1/query_range` read `X-Ravel-Query-Id`, echo it
-and render `data.stats.timings`, so the mode mints, sends and checks an id
-for `promql-instant` and `promql-range` statements alone (`QUERY_ID_KINDS` in
-`run.sh`); every other record carries `query_id` null and diagnostic source
-`not-instrumented` (case readback_kept_query_id_timings).
+and render `data.stats.timings`, so over HTTP the mode mints, sends and
+checks an id for `promql-instant` and `promql-range` statements alone
+(`QUERY_ID_KINDS` in `run.sh`). A `flight-sql` statement is minted an id the
+same way and sends it as `x-ravel-query-id` metadata through the Flight SQL
+step (`ID_KINDS`); every other record carries `query_id` null and diagnostic
+source `not-instrumented` (case readback_kept_query_id_timings).
 
 **The id.** The first 32 hex digits of the sha256 of the UTF-8 of
 `ravel-metricsbench-query-id/1`, the seed, the plan list's label (`LABEL-p2`,
@@ -2775,8 +2783,9 @@ kept in `bodies/LABEL/STATEMENT.headers`.
   `http_status` is null: no block and no fetch; case
   readback_kept_no_response), `server-record` (a timeout whose record was
   found), `missing` (a timeout whose record was not found after the tries)
-  or `not-instrumented` (another kind, an uninstrumented target, `skipped`,
-  `not-run`). Neither `error-response` nor `no-response` fails step
+  or `not-instrumented` (another kind, an uninstrumented target,
+  `not-run`). A `flight-sql` record's sources are its own (below, "The
+  Flight SQL step"). Neither `error-response` nor `no-response` fails step
   `diagnostics`.
 - `timings`: the projection below, or null; `timings_absent`: the projection
   paths the block lacks, as dotted paths such as
@@ -2883,6 +2892,92 @@ statement is never failed mid-list for these, so the remaining lists and the
 override (case a_timeout_records_the_server_diagnostic checks every request
 against that list). The ring is process memory, so by #4845 reading it
 writes nothing to the store; `readonly-after` checks the bucket either way.
+A `flight-sql` statement adds one Flight SQL `GetFlightInfo` and, when that
+answers, one `DoGet` per endpoint, on `127.0.0.1:4317`, from
+`metricsbench_flight_sql` rather than curl.
+
+#### The Flight SQL step
+
+A `flight-sql` statement runs through `metricsbench_flight_sql`, the
+one-statement Flight SQL client in `crates/ravel-bench`, and its
+coordinator figures are read back from ravel-server's log by query id
+(ADR-4802 task B1, #4820).
+
+**Before anything starts.** A plan that holds a `flight-sql` statement
+refuses with exit 65 when `--bin-dir` (default this directory) has no
+executable `metricsbench_flight_sql` (case readback_kept_flight_sql_no_bin),
+or when `ravel.yml`'s ravel-server command does not carry `--audit-mode off`
+exactly once. It stamps `readback_kept.flight_sql` with the bin's path, its
+sha256, the endpoint and the audit mode. A plan with no `flight-sql`
+statement needs no bin (case readback_kept_flight_sql_none_no_bin).
+
+**The listener.** ravel-server's default `--listen-grpc` is
+`127.0.0.1:4317` inside its container, which the host cannot reach. A list
+that holds a `flight-sql` statement has its overlay add `--listen-grpc
+0.0.0.0:4317` to ravel-server's command and publish `127.0.0.1:4317:4317`;
+workers, server b and every other list are unchanged (cases
+readback_kept_flight_sql_step, readback_kept_changes_no_object).
+
+**The call.** Each statement runs, in list order and a second after the one
+before it, as:
+
+```sh
+metricsbench_flight_sql --endpoint http://127.0.0.1:4317 \
+  --bearer-token-env METRICSBENCH_RAVEL_TOKEN \
+  --query-file <out>/requests-LABEL/IDX.sql --query-id ID \
+  --timeout-secs CLIENT_TIMEOUT_S [--start SECS --end SECS] \
+  --out <out>/bodies/LABEL/ID.json 2><out>/bodies/LABEL/ID.flight.log
+```
+
+`ID` is the statement's query id (above, "Query ids, timing blocks and
+diagnostic records"), sent as `x-ravel-query-id` metadata. `--start` and
+`--end` are the window in seconds with millisecond fractions, given only
+when the statement names a `range_ms`. `run.sh` exports
+`METRICSBENCH_RAVEL_TOKEN`, holding the bearer token `ravel.yml` configures,
+before the first list; the bin reads it from there, so the token is on no
+process's argv. A non-zero exit fails step
+`statements-LABEL` with exit 70 (case readback_kept_flight_sql_exit2); an
+exit 0 says only that the out file was written.
+
+**The record.** The out file (schema `metricsbench-flight-sql/1`) is kept
+whole as the record's `flight`, with `rows`, `error_type` (its
+`grpc_code`) and `error` (its `message`). The class: outcome `ok` is `ok`,
+outcome `timeout` is `timeout` by the client, `DeadlineExceeded` is
+`timeout` by the server, `InvalidArgument`, `FailedPrecondition`,
+`ResourceExhausted`, `Unauthenticated` and `PermissionDenied` are
+`refused`, and anything else is `error` (cases
+readback_kept_flight_sql_outcome_*).
+
+**The figures line.** After the bin exits, `run.sh` saves `compose logs
+--timestamps --no-color --since <list start> ravel-server` to
+`<out>/bodies/LABEL/ID.figures.log` and keeps the lines that carry the
+message `flight sql statement figures` and `query_id=ID`, ANSI escapes
+stripped first: `--no-color` drops compose's own colours, not the ones the
+server's log formatter writes between a field name and its `=`. When the out file says a `DoGet` was sent, it reads up to
+10 times 1 s apart until a line appears; otherwise it reads once. The source
+is:
+
+- `figures-line`: exactly one line that parses, names `ID` and does not
+  follow a `GetFlightInfo` failure. The record's `flight_figures` holds its
+  `query_id`, `outcome`, `wall_ms`, `slices` and `operators`, and
+  `query_id_check` is `equal`.
+- `duplicated`: more than one line.
+- `malformed`: one line that does not parse or names another id.
+- `unexpected`: one line after the bin failed in `get_flight_info`, which
+  never planned the statement (case
+  readback_kept_flight_sql_outcome_gfi_error_line).
+- `not-applicable`: no line, and no out file or a failure in `do_get` or
+  `get_flight_info`, where the server may not have run the statement.
+- `missing`: no line after a `DoGet` that drained or broke off in decode.
+
+`missing`, `duplicated`, `malformed` and `unexpected` fail step
+`diagnostics` with exit 70 once the lists ran, each listed in
+`readback_kept.diagnostics.flight` as `LABEL/ID: SOURCE` (cases
+readback_kept_flight_sql_figures_missing_none, `_twice`, `_garbled` and
+`_decode_error`). A statement is never failed mid-list for its line. Each
+`flight-sql` record adds one sidecar line with exactly `id`, `query_id`,
+`source`, `flight`, `figures_line` (the line as read, ANSI stripped, or
+null) and `figures`. The harness computes no track figure from the line.
 
 #### The probe check
 
@@ -2958,6 +3053,17 @@ checks each on the box, in this order, and records the answer on #4802:
     answers a timed-out statement's id with its record; and after a client
     disconnect the record is found within the 10 tries, which the stubs
     cannot show.
+11. The Flight SQL listener: on a list holding a `flight-sql` statement,
+    ravel-server binds `0.0.0.0:4317` from the overlay's `--listen-grpc`,
+    and the host reaches it on `127.0.0.1:4317`, published beside `4318`.
+12. The figures line as compose renders it: `docker compose logs
+    --timestamps --no-color ravel-server` carries one `flight sql statement
+    figures` line per drained statement, with `query_id=ID`, `slices=` and
+    `operators=` that parse once ANSI escapes are stripped.
+13. `metricsbench_flight_sql` in `--bin-dir` is built at the run's pin with
+    `cargo build --release --locked -p ravel-bench --features flight-lane
+    --bin metricsbench_flight_sql`; the sha256 stamped at
+    `readback_kept.flight_sql` is that build's.
 
 ### The falsification run
 

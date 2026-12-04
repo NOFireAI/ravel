@@ -575,11 +575,12 @@
 #                                       up names ravel-server alone with
 #                                       --no-deps; the overlay command is
 #                                       ravel.yml's item for item but
-#                                       --mode query; createbuckets and
+#                                       --mode query plus the Flight SQL
+#                                       listener; createbuckets and
 #                                       ravel-qualify only with their
 #                                       entrypoint replaced; the
 #                                       Authorization header from a 0600 file;
-#                                       flight-sql recorded skipped
+#                                       flight-sql through the bin, ok
 #                                       the whole bucket listed twice, no
 #                                       prefix, pages, keys and bytes stamped
 #   readback_kept_key_added          a key added under a catalog path after
@@ -673,8 +674,8 @@
 #                                       and SQL window; which lists are
 #                                       uninstrumented
 #   readback_kept_query_id_*         METRICSBENCH_QUERY_ID_SEED fixed: ids
-#                                       sent for instant and range statements
-#                                       alone, each the derivation from seed,
+#                                       sent for instant, range and flight-sql
+#                                       statements alone, each the derivation from seed,
 #                                       label and id; each block kept whole in
 #                                       the sidecar, projected exactly, stamped;
 #                                       the same seed the same ids; a malformed
@@ -708,8 +709,11 @@
 #                                       none, a line naming no record -> 70
 #                                       diagnostics, after-check run
 #   a_timeout_records_the_server_diagnostic_bad_request, _record_other_id,
+#   _record_timings_other_id,
 #   _record_not_envelope, _server_error a 400 one try; a 200 naming another
-#                                       id malformed and a mismatch; a 200
+#                                       id malformed and a mismatch; a found
+#                                       record whose timings name another id
+#                                       a mismatch -> 70; a 200
 #                                       outside the envelope malformed and
 #                                       no-response; 500 ten tries, nine
 #                                       waits, other; each missing -> 70

@@ -16,7 +16,8 @@
 #     [--resume-l1-from DIR --resume-source-run RUN_ID]
 #   run.sh --readback-kept --ravel-image REF@sha256:DIGEST --ravel-source-commit SHA
 #     --out-dir DIR --real-s3-bucket-prefix PREFIX --real-s3-region REGION
-#     --readback-source DIR --statements FILE [--statements FILE]... [--collector] [--keep]
+#     --readback-source DIR --statements FILE [--statements FILE]... [--bin-dir DIR]
+#     [--collector] [--keep]
 #
 # The Ravel image comes in one of two forms, and stamps.json says which ran
 # (ravel_image.kind):
@@ -640,6 +641,17 @@
 # diagnostics checks them after the last list. Ids are distinct because plan
 # labels are unique and statement ids are unique within a list; plan exits 3
 # (a 65 refusal) if two were ever equal, which no input can cause. Each
+# flight-sql statement is sent its query id too, through
+# metricsbench_flight_sql from --bin-dir (default this directory; a plan
+# holding one refuses 65 without it, or when ravel.yml's ravel-server command
+# does not carry --audit-mode off exactly once). Its list's overlay adds
+# --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317;
+# the bin reads the bearer token from METRICSBENCH_RAVEL_TOKEN, named on its
+# argv, never the token itself. After it exits the coordinator's "flight sql
+# statement figures" line for that id is read from ravel-server's compose log
+# (up to 10 tries 1 s apart after a DoGet, else once) and kept in the record
+# and the sidecar; a non-zero bin exit fails step statements-LABEL, and a line that is
+# missing, duplicated, malformed or unexpected fails step diagnostics. Each
 # list's results summary reaches stamps.json through standard input, never as
 # one argument, which Linux caps at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
@@ -654,8 +666,10 @@
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
 #       image at all on a run that starts Ravel (neither form)
 #   65  a refused input (see refusals above, and with --readback-kept a
-#       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits),
-#       or an s3s-fs binary whose sha256 is not the pinned one (step
+#       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits, or
+#       a flight-sql statement with no executable metricsbench_flight_sql
+#       in --bin-dir or no single --audit-mode off in ravel.yml's
+#       ravel-server command), or an s3s-fs binary whose sha256 is not the pinned one (step
 #       fetch-s3s-fs); nothing was started
 #   67  --readback-kept: sys/tenancy or sys/gc is absent from the kept
 #       bucket, which a query server would create at start-up; nothing
@@ -669,8 +683,10 @@
 #       failure, and both are stamped in readback_kept.readonly.failures;
 #       and step diagnostics, after the last list, for a timed-out
 #       statement with no record, an instrumented answer with no timing
-#       block, a query id that differs, or a sidecar that disagrees with
-#       the records; and a results, retry, probe-check or diagnostics
+#       block, a query id that differs, a flight-sql statement with no
+#       single parsable figures line, or a sidecar that disagrees with the
+#       records; a list whose Flight SQL client exited non-zero, as
+#       statements-LABEL; and a results, retry, probe-check or diagnostics
 #       stamp that could not be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
@@ -703,7 +719,10 @@
 # below and is checked the same way. RAVEL_IMAGE_B (default the --ravel-image)
 # and RAVEL_SERVER_B_EXTRA_FLAGS are the pair shape's server b.
 # METRICSBENCH_QUERY_ID_SEED (32 lowercase hex digits; default 16 random
-# bytes) is the seed --readback-kept derives its query ids from.
+# bytes) is the seed --readback-kept derives its query ids from. Its
+# flight-sql statements need metricsbench_flight_sql in --bin-dir, built at
+# the run's pin with `cargo build --release --locked -p ravel-bench
+# --features flight-lane --bin metricsbench_flight_sql`.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -4894,7 +4913,8 @@ fi
 required_bins="metricsbench_ingest metricsbench_query metricsbench_report"
 [ "$stage1" -eq 0 ] || required_bins="${required_bins} metricsbench_holders"
 [ "$ravel_only" -eq 0 ] || required_bins="metricsbench_ingest"
-# The read-only mode sends its statements with curl and runs no bin.
+# The read-only mode sends its HTTP statements with curl; its flight-sql
+# statements run metricsbench_flight_sql, checked once the plan is read.
 [ "$readback_kept" -eq 0 ] || required_bins=""
 for bin in $required_bins; do
   [ -x "${bin_dir}/${bin}" ] || refuse "${bin_dir}/${bin} is missing or not executable"
@@ -7965,8 +7985,10 @@ rk_spans() {
 # id sends it in X-Ravel-Query-Id and keeps its response headers in
 # bodies/LABEL/ID.headers; one that timed out on an instrumented target has
 # its server record fetched (rk_fetch_record) after recv_ns, before the next
-# statement's wait. Each record of RKPY QUERY_ID_KINDS adds one line to
-# <out>/LABEL.diagnostics.jsonl.
+# statement's wait. A flight-sql statement runs metricsbench_flight_sql with
+# its id instead, its out file kept as bodies/LABEL/ID.json and its figures
+# line read by rk_flight_figures. Each record of RKPY ID_KINDS adds one line
+# to <out>/LABEL.diagnostics.jsonl.
 rk_send() {
   local label="$1" reqdir="${PYLIB_DIR}/requests-$1" bodies="bodies/$1"
   local results="${out_dir}/$1.results.jsonl" sidecar="${out_dir}/$1.diagnostics.jsonl" code=0 first=1
