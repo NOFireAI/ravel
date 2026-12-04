@@ -79,8 +79,17 @@
 //!    ([`CoordinatorSliceReader`]), which runs the identical worker fragment
 //!    against the identical object store, so a successful local read is
 //!    byte-identical to the remote result it replaces;
-//! 4. otherwise a typed [`SqlError::Execution`] naming the last cause. Never a
-//!    partial merge.
+//! 4. otherwise a typed error, never a partial merge: the last cause itself
+//!    when it is of the budget class (the local read's own refusal), and
+//!    otherwise a [`SqlError::Execution`] naming the last cause.
+//!
+//! A worker's refusal under the byte, request, segment or series cap ends the
+//! sequence at the attempt that received it, typed, with no re-dispatch and no
+//! local read: the slice ticket carries the coordinator's limits, the worker
+//! runs under the lower of those and its own, and a cap refusal is a verdict
+//! on the query rather than a fault of the location (ADR-0071's budget
+//! amendment, decision 5). A worker's memory refusal is not final and takes
+//! the next step, because it depends on that worker's other reservations.
 //!
 //! A step is taken when the previous one fails either at construction
 //! ([`WorkerSliceClient::fetch_slice`] returns `Err`: an unparseable location, a
@@ -136,7 +145,7 @@ use futures::{StreamExt, TryStreamExt};
 use prost::Message as _;
 use ravel_catalog::Snapshot;
 use ravel_query::distrib::partition::{partition_snapshot, should_distribute};
-use ravel_query::{ByteLimit, PhaseAccounting, SegmentFetcher};
+use ravel_query::{ByteLimit, FoldLag, PhaseAccounting, RequestBudgets, SegmentFetcher};
 use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, CostEstimate, QueryAccounting};
 use tonic::Request;
@@ -144,7 +153,8 @@ use tonic::transport::{Channel, ClientTlsConfig};
 
 use crate::config::SqlConfig;
 use crate::dedup::RsegDedupExec;
-use crate::error::SqlError;
+use crate::error::{ErrorClass, SqlError};
+use crate::executor::take_sql_error;
 use crate::flight_ticket::{FlightTicket, SegmentPin, SlicePushdown, TicketKey, TicketSurface};
 use crate::provider::RavelTableProvider;
 use crate::schema::internal_schema;
@@ -241,7 +251,9 @@ impl SliceFallbackCounters {
         self.inner.local_reads.load(Ordering::Relaxed)
     }
 
-    /// Slices that exhausted the whole sequence and failed typed.
+    /// Slices that failed typed: those that exhausted the whole sequence, and
+    /// those a worker refused under a query budget, which end the sequence at
+    /// once.
     pub fn failed(&self) -> u64 {
         self.inner.failed.load(Ordering::Relaxed)
     }
@@ -651,7 +663,7 @@ impl WorkerSliceClient for FlightWorkerSliceClient {
         let validate = expected.clone();
         let batches = futures::stream::once(setup)
             .try_flatten()
-            .map_err(|err| DataFusionError::Internal(err.to_string()))
+            .map_err(slice_error)
             .map(move |item| {
                 let batch = item?;
                 validate_worker_schema(batch.schema().as_ref(), validate.as_ref())?;
@@ -659,6 +671,106 @@ impl WorkerSliceClient for FlightWorkerSliceClient {
             });
         Ok(Box::pin(RecordBatchStreamAdapter::new(expected, batches)))
     }
+}
+
+/// A worker slice fetch's error as the coordinator surfaces it: the typed
+/// [`SqlError`] when the worker refused the slice under a budget
+/// ([`slice_refusal`]), otherwise an internal error carrying `err`'s text.
+fn slice_error(err: FlightError) -> DataFusionError {
+    if let FlightError::Tonic(status) = &err
+        && let Some(refusal) = slice_refusal(status)
+    {
+        return DataFusionError::from(refusal);
+    }
+    DataFusionError::Internal(err.to_string())
+}
+
+/// The budget refusal a worker's `status` carries, rebuilt as the
+/// [`SqlError`] the worker raised, or `None` for any other status.
+///
+/// A worker reports a budget refusal as `FAILED_PRECONDITION` with
+/// [`SqlError::client_message`] as the message (`status_from_sql`), which for
+/// these variants is their `Display`. Each cap's text is parsed back exactly,
+/// every number in full, so a message that merely resembles one stays
+/// untyped. A request-budget text is accepted only without a fold-lag or
+/// table suffix, which the scan's per-fetch check never renders. A memory
+/// refusal keeps the worker's text: the pool's detail as
+/// [`SqlError::ResourcesExhausted`], and a fetch-memory refusal as
+/// [`SqlError::Shared`] of the budget class.
+fn slice_refusal(status: &tonic::Status) -> Option<SqlError> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    let message = status.message();
+    if let Some(rest) = message.strip_prefix("query scanned too many bytes: ") {
+        let (scanned, max) = count_pair(rest, " exceeds max ")?;
+        return Some(SqlError::TooManyBytesScanned { scanned, max });
+    }
+    if let Some(rest) = message.strip_prefix("query issued ") {
+        let (requests, max) = count_pair(rest, " S3 requests, exceeding the budget of ")?;
+        return Some(SqlError::RequestBudgetExceeded {
+            requests,
+            max,
+            fold_lag: FoldLag::Healthy,
+            table: None,
+        });
+    }
+    if let Some(rest) = message.strip_prefix("query fans out over too many segments: ") {
+        let (count, max) = count_pair(rest, " exceeds max ")?;
+        return Some(SqlError::TooManySegments {
+            count: usize::try_from(count).ok()?,
+            max: usize::try_from(max).ok()?,
+        });
+    }
+    if let Some(rest) = message.strip_prefix("query matches too many series: ") {
+        let (count, max) = count_pair(rest, " exceeds max ")?;
+        return Some(SqlError::TooManySeries {
+            count: usize::try_from(count).ok()?,
+            max: usize::try_from(max).ok()?,
+        });
+    }
+    if let Some(detail) = message.strip_prefix("query memory budget exhausted: ") {
+        return Some(SqlError::ResourcesExhausted(detail.to_string()));
+    }
+    if message.starts_with("segment fetch failed: fetch memory exhausted: ") {
+        return Some(SqlError::Shared {
+            class: ErrorClass::BudgetExceeded,
+            message: message.to_string(),
+        });
+    }
+    None
+}
+
+/// `text` as `{a}{separator}{b}` with both numbers written exactly as `u64`
+/// renders them, and nothing after `b`.
+fn count_pair(text: &str, separator: &str) -> Option<(u64, u64)> {
+    let (a, b) = text.split_once(separator)?;
+    Some((exact_count(a)?, exact_count(b)?))
+}
+
+fn exact_count(text: &str) -> Option<u64> {
+    let n: u64 = text.parse().ok()?;
+    (n.to_string() == text).then_some(n)
+}
+
+/// True when a remote attempt failed with a worker's refusal under the byte,
+/// request, segment or series cap: the slice asks for more than the query's
+/// limits allow wherever it runs, so the fallback sequence ends there. A
+/// memory refusal is not one: it depends on the worker's other reservations
+/// at that moment, so another location may serve the slice.
+fn is_final_refusal(err: &DataFusionError) -> bool {
+    let DataFusionError::External(inner) = err else {
+        return false;
+    };
+    matches!(
+        inner.downcast_ref::<SqlError>(),
+        Some(
+            SqlError::TooManyBytesScanned { .. }
+                | SqlError::RequestBudgetExceeded { .. }
+                | SqlError::TooManySegments { .. }
+                | SqlError::TooManySeries { .. }
+        )
+    )
 }
 
 /// Verify a worker's slice stream carries the internal scan schema the
@@ -994,6 +1106,9 @@ impl ExecutionPlan for DistributedScanExec {
                     }
                     Err(err) => err,
                 };
+            if is_final_refusal(&cause) {
+                return Err(refused(&counters, &figures, &ticket, cause));
+            }
 
             // Step 2: EXACTLY ONE re-dispatch, to another worker. The counter
             // moves here, where a second remote fetch is actually sent, not on
@@ -1018,6 +1133,9 @@ impl ExecutionPlan for DistributedScanExec {
                         ));
                     }
                     Err(err) => cause = err,
+                }
+                if is_final_refusal(&cause) {
+                    return Err(refused(&counters, &figures, &ticket, cause));
                 }
             }
 
@@ -1057,6 +1175,15 @@ impl ExecutionPlan for DistributedScanExec {
             // each attempt is probed before the partition emits anything.
             counters.record_failure();
             figures.failed();
+            // The local read's error passes through its merge, which can wrap
+            // it, so the cause is recovered before its class is read.
+            let cause = match take_sql_error(cause) {
+                Ok(sql) if sql.class() == ErrorClass::BudgetExceeded => {
+                    return Err(DataFusionError::from(sql));
+                }
+                Ok(sql) => DataFusionError::from(sql),
+                Err(other) => other,
+            };
             Err(DataFusionError::from(SqlError::Execution(format!(
                 "distributed slice {} of {} could not be read on any worker \
                  or on the coordinator: {cause}",
@@ -1078,6 +1205,25 @@ impl ExecutionPlan for DistributedScanExec {
 /// One slice's batches, in the internal scan schema: what each step of the
 /// fallback sequence yields and what the partition ultimately emits.
 type SliceStream = BoxStream<'static, DFResult<RecordBatch>>;
+
+/// Record a slice that a remote attempt's final refusal ([`is_final_refusal`])
+/// ended, and hand the refusal back unchanged.
+fn refused(
+    counters: &SliceFallbackCounters,
+    figures: &SliceMetrics,
+    ticket: &FlightTicket,
+    cause: DataFusionError,
+) -> DataFusionError {
+    counters.record_failure();
+    figures.failed();
+    tracing::debug!(
+        slice_index = ticket.slice_index,
+        slice_count = ticket.slice_count,
+        error = %cause,
+        "distributed slice refused under a query budget; not re-dispatched"
+    );
+    cause
+}
 
 /// Open `location`'s slice stream AND pull its first batch, so an attempt is
 /// only accepted once it has actually produced something.
@@ -1244,6 +1390,11 @@ pub fn distributed_samples_plan(
 /// reject a slice ticket that outlived the snapshot's protection horizon with
 /// the same deadline check the whole-set path uses.
 ///
+/// `budgets` is copied into every slice ticket: the coordinator passes its
+/// effective byte, request and segment limits
+/// (`SqlExecutor::plan_distributed_slices_for`), and `None` mints a ticket
+/// that leaves the worker on its own limits.
+///
 /// Returns `None` (run local) when distribution is not worthwhile: the cost
 /// gate says no ([`should_distribute`]), no workers are advertised, or the
 /// snapshot partitions into a single slice (nothing to fan out).
@@ -1252,6 +1403,7 @@ pub fn plan_distributed_slices(
     estimate: &CostEstimate,
     config: &DistributedFlightConfig,
     template: &FlightTicket,
+    budgets: Option<RequestBudgets>,
 ) -> Option<Vec<WorkerSlice>> {
     if !should_distribute(&config.thresholds, estimate) {
         return None;
@@ -1305,8 +1457,11 @@ pub fn plan_distributed_slices(
                     // is never distributed (`plan_distributed_slices_for`), so
                     // a slice pins no Parquet table even if the template does.
                     parquet_tables: Vec::new(),
-                    // A worker slice runs under the worker's own ceilings.
-                    budgets: None,
+                    // The coordinator's effective byte, request and segment
+                    // limits, or `None`; the worker runs the slice under the
+                    // lower of these and its own (ADR-0071, SQL slice
+                    // amendment).
+                    budgets,
                     signal_groups: Vec::new(),
                 };
                 WorkerSlice { location, ticket }
@@ -1384,5 +1539,134 @@ mod schema_validation_tests {
         );
         validate_worker_schema(&actual, expected.as_ref())
             .expect("metadata-only differences are ignored");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod slice_refusal_tests {
+    use super::*;
+    use ravel_query::FetchError;
+    use tonic::{Code, Status};
+
+    use crate::error::MSG_EXECUTION;
+
+    /// The status a worker's `fragment_stream` sends for `err`.
+    fn worker_status(err: &SqlError) -> Status {
+        Status::new(Code::FailedPrecondition, err.client_message())
+    }
+
+    fn refusal_of(err: &SqlError) -> SqlError {
+        slice_refusal(&worker_status(err))
+            .unwrap_or_else(|| panic!("{err} maps back to a typed error"))
+    }
+
+    /// Each cap's refusal, as a worker sends it, maps back to the same variant
+    /// with the same figures; a memory refusal keeps the worker's text and its
+    /// class; anything else stays untyped.
+    #[test]
+    fn a_budget_refusal_status_maps_back_to_its_typed_error() {
+        match refusal_of(&SqlError::TooManyBytesScanned {
+            scanned: 4_097,
+            max: 4_096,
+        }) {
+            SqlError::TooManyBytesScanned { scanned, max } => {
+                assert_eq!((scanned, max), (4_097, 4_096));
+            }
+            other => panic!("bytes: got {other:?}"),
+        }
+        match refusal_of(&SqlError::RequestBudgetExceeded {
+            requests: 31,
+            max: 30,
+            fold_lag: FoldLag::Healthy,
+            table: None,
+        }) {
+            SqlError::RequestBudgetExceeded {
+                requests,
+                max,
+                fold_lag,
+                table,
+            } => {
+                assert_eq!((requests, max), (31, 30));
+                assert_eq!(fold_lag.to_string(), FoldLag::Healthy.to_string());
+                assert_eq!(table, None);
+            }
+            other => panic!("requests: got {other:?}"),
+        }
+        match refusal_of(&SqlError::TooManySegments { count: 78, max: 77 }) {
+            SqlError::TooManySegments { count, max } => assert_eq!((count, max), (78, 77)),
+            other => panic!("segments: got {other:?}"),
+        }
+        match refusal_of(&SqlError::TooManySeries {
+            count: 1_001,
+            max: 1_000,
+        }) {
+            SqlError::TooManySeries { count, max } => assert_eq!((count, max), (1_001, 1_000)),
+            other => panic!("series: got {other:?}"),
+        }
+        let detail = "requested 64 bytes, 960 of 1024 byte limit already reserved";
+        match refusal_of(&SqlError::ResourcesExhausted(detail.to_string())) {
+            SqlError::ResourcesExhausted(got) => assert_eq!(got, detail),
+            other => panic!("memory: got {other:?}"),
+        }
+        let fetch = SqlError::Fetch(FetchError::FetchMemoryExhausted {
+            requested: 64,
+            reserved: 960,
+            limit: 1_024,
+            cause: ravel_memory::ExhaustionCause::Accounted,
+        });
+        let typed = refusal_of(&fetch);
+        assert_eq!(typed.class(), ErrorClass::BudgetExceeded);
+        assert_eq!(typed.client_message(), fetch.client_message());
+
+        let bytes = SqlError::TooManyBytesScanned {
+            scanned: 4_097,
+            max: 4_096,
+        };
+        let untyped = [
+            Status::new(Code::Unavailable, bytes.client_message()),
+            Status::new(Code::FailedPrecondition, MSG_EXECUTION),
+            Status::resource_exhausted("fleet query concurrency ceiling reached; retry"),
+            Status::new(
+                Code::FailedPrecondition,
+                format!("{} (refused on table samples)", bytes.client_message()),
+            ),
+            Status::new(
+                Code::FailedPrecondition,
+                format!("{}0x", bytes.client_message()),
+            ),
+        ];
+        for status in untyped {
+            assert!(slice_refusal(&status).is_none(), "{status:?} stays untyped");
+        }
+
+        assert_only_a_cap_refusal_is_final();
+    }
+
+    /// Only a cap refusal ends the fallback sequence.
+    fn assert_only_a_cap_refusal_is_final() {
+        let finals = [
+            SqlError::TooManyBytesScanned { scanned: 2, max: 1 },
+            SqlError::RequestBudgetExceeded {
+                requests: 2,
+                max: 1,
+                fold_lag: FoldLag::Healthy,
+                table: None,
+            },
+            SqlError::TooManySegments { count: 2, max: 1 },
+            SqlError::TooManySeries { count: 2, max: 1 },
+        ];
+        for err in finals {
+            let text = err.to_string();
+            assert!(is_final_refusal(&DataFusionError::from(err)), "{text}");
+        }
+        let not_final = [
+            DataFusionError::from(SqlError::ResourcesExhausted("pool".to_string())),
+            DataFusionError::from(SqlError::Execution("boom".to_string())),
+            DataFusionError::Internal("connection refused".to_string()),
+        ];
+        for err in not_final {
+            assert!(!is_final_refusal(&err), "{err}");
+        }
     }
 }

@@ -363,7 +363,7 @@ async fn distributed_slice_do_get_excludes_what_the_resolve_saw_pending() {
         },
         shared_ticket_key: None,
     };
-    let plan = ravel_sql::plan_distributed_slices(&snapshot, &estimate, &config, &template)
+    let plan = ravel_sql::plan_distributed_slices(&snapshot, &estimate, &config, &template, None)
         .expect("the two-shard snapshot distributes");
     assert_eq!(plan.len(), 2, "one slice per shard-major group");
 

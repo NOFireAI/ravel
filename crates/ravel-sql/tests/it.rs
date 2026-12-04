@@ -66,6 +66,8 @@ mod flight_differential;
 mod flight_distributed;
 #[path = "flight_erasure.rs"]
 mod flight_erasure;
+#[path = "flight_slice_budget.rs"]
+mod flight_slice_budget;
 #[path = "flight_tenancy.rs"]
 mod flight_tenancy;
 #[path = "group_by_null_dictionary_entry.rs"]

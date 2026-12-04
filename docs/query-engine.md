@@ -2117,6 +2117,26 @@ the retryable 503. The remote's message text selects only which cap is
 reported, and a message matching no known cap falls back to 503 rather than
 naming a cap that may not be the one that was hit.
 
+On the Flight SQL lane (`DistributedScanExec`, ADR-0071's SQL slice
+amendment), each slice ticket carries the coordinator's effective byte,
+request and segment limits; Flight carries no request budget, so these are the
+coordinator's configured ceilings. The worker runs the slice under
+`min(ticket, own)` for bytes and requests, each checked once per completed
+fetch against the store bytes and store requests that slice's own fetches
+charged (a fresh accounting handle per slice). The segment limit is carried
+and clamped but checked only by the coordinator's resolve, over the whole
+snapshot. The worker's own per-partition `max_series` applies to the slice
+and counts every series of a segment, because a slice carries no matchers.
+The coordinator adds each worker batch's decoded in-memory size
+(`RecordBatch::get_array_memory_size`, not wire or store bytes) to the query's
+scan accounting and refuses once that total, summed over all slices, passes
+the byte limit. Nothing sums store requests across slices, so the request
+limit binds each slice alone. The sample cap stays on the coordinator's dedup,
+and the slice's memory comes from the worker's own query pool. A worker's
+refusal under one of these caps reaches the client with the worker's status
+and message, and the slice is neither re-dispatched nor read on the
+coordinator (see "The metrics SQL lane's failure sequence").
+
 ### Process-wide memory budget (ADR-1170)
 
 `ravel-server` in `all`, `query` and `maintain` mode derives one process-wide
@@ -3624,8 +3644,13 @@ be assigned to a location whose process is gone. Each metrics slice therefore
 runs the same three steps the queryfrag lane runs
 (`DistributedScanExec::execute`): the
 assigned worker, EXACTLY ONE re-dispatch to another location in the endpoint
-list, a coordinator-local read of the same slice ticket, then a typed
-`SqlError::Execution` naming the last cause. Never a partial merge.
+list, a coordinator-local read of the same slice ticket, then a typed error.
+A worker's refusal under the byte, request, segment or series cap ends the
+slice at once, typed as the worker's own refusal, with no re-dispatch and no
+local read; a worker's memory refusal takes the next step like any other
+failed attempt. When every step fails, a last cause of the budget class (such
+as the local read's own refusal under the byte limit) surfaces as itself, and
+any other as `SqlError::Execution` naming it. Never a partial merge.
 
 The local step runs `RavelTableProvider::worker_fragment` over the ticket's
 pinned segments -- the same plan `SqlExecutor::worker_fragment_stream` serves a

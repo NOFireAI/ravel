@@ -4373,6 +4373,11 @@ impl SqlExecutor {
     /// catalog term, so this recomputed estimate makes the identical
     /// distribute/local decision `get_flight_info` made when it minted the
     /// ticket -- the coordinator does not re-run `Catalog::resolve` at `DoGet`.
+    ///
+    /// Every slice ticket carries this executor's effective byte, request and
+    /// segment limits: `template.budgets` clamped against its configured
+    /// ceilings, each field present. Flight carries no request budget, so for
+    /// a client statement these are the configured ceilings.
     #[cfg(feature = "flight-sql")]
     pub fn plan_distributed_slices_for(
         &self,
@@ -4389,7 +4394,20 @@ impl SqlExecutor {
             return None;
         }
         let estimate = estimate_metrics_cost(snapshot, 0);
-        crate::distributed::plan_distributed_slices(snapshot, &estimate, config, template)
+        let effective = self.effective_config(template.budgets.as_ref());
+        let engine = &effective.engine;
+        let budgets = RequestBudgets {
+            max_bytes_scanned: Some(engine.max_bytes_scanned),
+            max_store_requests: Some(engine.max_s3_requests),
+            max_segments: Some(engine.max_segments),
+        };
+        crate::distributed::plan_distributed_slices(
+            snapshot,
+            &estimate,
+            config,
+            template,
+            Some(budgets),
+        )
     }
 
     /// Execute the worker-side scan fragment for one distributed slice
@@ -4408,11 +4426,22 @@ impl SqlExecutor {
     /// `target_partitions` follows the segment count so the fragment's internal
     /// merge fans out over the slice's segments exactly as the local scan does;
     /// the coordinator re-merges and deduplicates above the union of slices.
+    ///
+    /// `budgets` are the slice ticket's limits. The scan runs under them
+    /// clamped against this executor's ceilings, so its byte and request
+    /// limits are the lower of the ticket's and this worker's own, checked
+    /// per completed fetch against `accounting`. `max_segments` is clamped
+    /// with the rest, but nothing on this path checks it: the coordinator's
+    /// resolve already checked the whole snapshot's sealed segments, a slice
+    /// holds a subset of them, and a slice ticket does not say which of its
+    /// segments are sealed. The query memory pool and the session stay on
+    /// this executor's own configuration.
     #[cfg(feature = "flight-sql")]
     pub async fn worker_fragment_stream(
         &self,
         tenant_hash: TenantHash,
         snapshot: Snapshot,
+        budgets: Option<&RequestBudgets>,
         accounting: &QueryAccounting,
     ) -> Result<PinnedStream, SqlError> {
         let (pool, breach) = self.config.query_pool_at(
@@ -4430,7 +4459,7 @@ impl SqlExecutor {
             snapshot,
             tenant_hash,
             self.fetcher.clone(),
-            self.config.clone(),
+            self.effective_config(budgets).into_owned(),
             PhaseAccounting::pooled_over(accounting),
         ));
         let plan = provider
