@@ -645,15 +645,19 @@
 # metricsbench_flight_sql from --bin-dir (default this directory; a plan
 # holding one refuses 65 without it, or when ravel.yml's ravel-server command
 # does not carry --audit-mode off exactly once). Its list's overlay adds
-# --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317;
-# the bin reads the bearer token from METRICSBENCH_RAVEL_TOKEN, named on its
-# argv, never the token itself. After it exits the coordinator's "flight sql
-# statement figures" line for that id is read from ravel-server's compose log
-# (up to 10 tries 1 s apart after a DoGet, else once) and kept in the record
-# and the sidecar; a non-zero bin exit fails step statements-LABEL, and a line that is
-# missing, duplicated, malformed or unexpected fails step diagnostics. Each
-# list's results summary reaches stamps.json through standard input, never as
-# one argument, which Linux caps at 131,072 bytes.
+# --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317
+# when the list's processes are created, so plan refuses 64 a recreate-false
+# list holding one after a list holding none. The bin reads the bearer token
+# from METRICSBENCH_RAVEL_TOKEN, named on its argv, never the token itself.
+# After it exits the coordinator's "flight sql statement figures" line for
+# that id is read from ravel-server's compose log (up to 10 tries 1 s apart
+# after a DoGet, else once) and kept in the record and the sidecar; a
+# non-zero bin exit, or an exit 0 with no out file, fails step
+# statements-LABEL, and a line that is missing, duplicated, malformed or
+# unexpected, or a last read whose compose logs exited non-zero (source
+# unread), fails step diagnostics. Each list's results summary reaches
+# stamps.json through standard input, never as one argument, which Linux caps
+# at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -664,7 +668,9 @@
 #   0   every step passed
 #   64  usage error, including --ravel-image-id with a digest-pinned
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
-#       image at all on a run that starts Ravel (neither form)
+#       image at all on a run that starts Ravel (neither form), and with
+#       --readback-kept a recreate-false list holding a flight-sql
+#       statement after a list holding none
 #   65  a refused input (see refusals above, and with --readback-kept a
 #       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits, or
 #       a flight-sql statement with no executable metricsbench_flight_sql
@@ -684,9 +690,10 @@
 #       and step diagnostics, after the last list, for a timed-out
 #       statement with no record, an instrumented answer with no timing
 #       block, a query id that differs, a flight-sql statement with no
-#       single parsable figures line, or a sidecar that disagrees with the
-#       records; a list whose Flight SQL client exited non-zero, as
-#       statements-LABEL; and a results, retry, probe-check or diagnostics
+#       single parsable figures line or whose last figures read failed
+#       (unread), or a sidecar that disagrees with the records; a list
+#       whose Flight SQL client exited non-zero, or exited 0 with no out
+#       file, as statements-LABEL; and a results, retry, probe-check or diagnostics
 #       stamp that could not be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
@@ -3647,6 +3654,11 @@ def add_list(doc, labels, entry, prev, where):
             usage(f"{where}: recreate false keeps the previous list's processes, so it needs the same shape, "
                   "server_deadline_s, collector and image_b as the list before it, and that list may be neither "
                   "a retry pass nor droppable unless this one is too")
+        flight = [any(st["kind"] == "flight-sql" for st in x["statements"]) for x in (prev, entry)]
+        if flight == [False, True]:
+            usage(f"{where}: recreate false keeps the previous list's processes, and {entry['label']} holds a "
+                  "flight-sql statement while the list before it holds none: the kept ravel-server has no Flight "
+                  "SQL listener, because the overlay adds it only when a list's processes are created")
     doc["lists"].append(entry)
 
 
@@ -4078,6 +4090,16 @@ def flight_source(flight, found, qid):
     return "missing", None
 
 
+def figures_unread(path):
+    # True when the last figures read's compose logs exited non-zero (any
+    # content but 0 counts as that); an absent file means no read ran.
+    try:
+        with open(path) as f:
+            return f.read().strip() != "0"
+    except FileNotFoundError:
+        return False
+
+
 def flight_sent(args):
     # 1 when the out file says a DoGet was sent, else 0 (no file included).
     doc = read_json(args[0])
@@ -4136,13 +4158,17 @@ def record(args):
                 "http_status": int(http) if http.isdigit() and int(http) > 0 else None,
                 "body": body_rel if os.path.isfile(body_path) else None})
     if st["kind"] == "flight-sql":
-        # TRIES_REL is the compose log the figures line was read from.
+        # TRIES_REL is the compose log the figures line was read from, and
+        # PREFIX.figures.exit beside it the exit of the read that wrote it.
         flight = read_json(body_path)
         flight = flight if isinstance(flight, dict) else None
         rec.update(flight_class(flight))
         qid = st["query_id"]
-        lines = figures_lines(os.path.join(out_dir, tries_rel), qid) if tries_rel != "-" else []
-        source, figures = flight_source(flight, lines, qid)
+        if tries_rel != "-" and figures_unread(os.path.join(out_dir, tries_rel[:-len(".log")] + ".exit")):
+            lines, source, figures = [], "unread", None
+        else:
+            lines = figures_lines(os.path.join(out_dir, tries_rel), qid) if tries_rel != "-" else []
+            source, figures = flight_source(flight, lines, qid)
         rec.update({"query_id": qid, "query_id_check": "equal" if source == "figures-line" else None,
                     "flight_figures": figures, "flight": flight, "diagnostic": diagnostic(source)})
         with open(sidecar, "a") as f:
@@ -4241,9 +4267,9 @@ def results_check(args):
 
 def diagnostics_check(args):
     # Every record of ID_KINDS has exactly one sidecar line, every sidecar
-    # line a record; no source missing or absent, no id mismatch, and every
+    # line a record; no source missing or absent, no id mismatch, every
     # flight-sql statement that needed a figures line has exactly one that
-    # parses.
+    # parses, and none's last figures read failed (source unread).
     plan_path, out_dir = args
     by_source, missing, absent, mismatch, problems, flight = {}, [], [], [], [], {}
     count = lines = 0
@@ -4263,7 +4289,7 @@ def diagnostics_check(args):
                     problems.append((name, f"{name} has {n} sidecar lines"))
                 count += src != "not-instrumented"
             if r.get("kind") == "flight-sql":
-                if src in ("missing", "duplicated", "malformed", "unexpected"):
+                if src in ("missing", "duplicated", "malformed", "unexpected", "unread"):
                     flight[name] = src
             elif src == "missing":
                 missing.append(name)
@@ -4278,7 +4304,7 @@ def diagnostics_check(args):
         (len(absent), "instrumented answers with no timing block (source absent)"),
         (len(mismatch), "query ids that differ (query_id_check mismatch)"),
         (len(flight), "flight-sql statements with no single parsable figures line (source missing, duplicated, "
-                      "malformed or unexpected)"),
+                      "malformed, unexpected or unread)"),
         (len(problems), "sidecar problems")) if n]
     first = (missing + absent + mismatch + list(flight) + [p[0] for p in problems])[:5]
     verdict = "passed" if not parts else \
@@ -8026,6 +8052,9 @@ rk_send() {
       recv_ns="$(date +%s%N)"
       [ "$cexit" -eq 0 ] ||
         fail_step "statements-${label}" "the Flight SQL client exited ${cexit} for ${id}; see ${out_dir}/${bodies}/${id}.flight.log"
+      # Exit 0 is the bin's promise that its out file was written.
+      [ -f "${out_dir}/${bodies}/${id}.json" ] ||
+        fail_step "statements-${label}" "the Flight SQL client exited 0 for ${id} but wrote no out file ${out_dir}/${bodies}/${id}.json; see ${out_dir}/${bodies}/${id}.flight.log"
       http=0
     else
       send_ns="$(date +%s%N)"
@@ -8087,7 +8116,10 @@ rk_fetch_record() {
 # "flight sql statement figures" line for QUERY_ID (RKPY figures_count). After
 # a DoGet the bin sent (do_get_sent in <out>/PREFIX.json) that is up to
 # RK_RECORD_TRIES reads one second apart, since the line follows the stream's
-# end; otherwise one read, with no wait. RKPY record classifies what it found.
+# end; otherwise one read, with no wait. A read whose compose logs exits
+# non-zero counts as no line and is not searched. Each read's exit replaces
+# <out>/PREFIX.figures.exit, so it holds the last one's. RKPY record
+# classifies what it found, as unread when that exit is not 0.
 rk_flight_figures() {
   local label="$1" qid="$2" prefix="${out_dir}/$3" try tries=1 sent n code=0
   sent="$(rkpy flight-sent "${prefix}.json")" || code=$?
@@ -8097,8 +8129,12 @@ rk_flight_figures() {
     [ "$try" -eq 1 ] || "$SLEEP" 1
     code=0
     compose logs --timestamps --no-color --since "$RK_LIST_SINCE" ravel-server >"${prefix}.figures.log" 2>&1 || code=$?
-    [ "$code" -eq 0 ] || say "statements ${label}: reading ravel-server's log for ${qid} exited ${code}"
-    code=0
+    printf '%s\n' "$code" >"${prefix}.figures.exit" ||
+      fail_step "statements-${label}" "the figures read's exit for ${qid} could not be written to ${prefix}.figures.exit"
+    if [ "$code" -ne 0 ]; then
+      say "statements ${label}: reading ravel-server's log for ${qid} exited ${code}; that read counts as no line"
+      continue
+    fi
     n="$(rkpy figures-count "${prefix}.figures.log" "$qid")" || code=$?
     [ "$code" -eq 0 ] || fail_step "statements-${label}" "the figures lines for ${qid} could not be counted (exit ${code})"
     [ "$n" -eq 0 ] || return 0

@@ -2544,6 +2544,11 @@ is kept, so no query audit record is written. A plan that holds a
 `flight-sql` statement checks it before anything starts, and refuses with
 exit 65 unless the ravel-server command carries `--audit-mode off` exactly
 once: the audit record is the one store write the Flight SQL path can make.
+Cases readback_kept_flight_sql_audit_mode_on, `_audit_mode_absent` and
+`_audit_mode_twice` run a copy of `run.sh` whose `ravel.yml` carries
+`--audit-mode on`, no `--audit-mode`, or the pair twice. The overlay checks
+the same flag again as it writes each list's command, a second line that the
+plan check makes unreachable through `run.sh`.
 
 A check that could not run is a failure, never a pass:
 
@@ -2619,7 +2624,11 @@ the list says `recreate: false`, which keeps the previous list's processes and
 needs the same shape, deadline, collector setting and `image_b`. The first
 list, one that differs in any of the four, one after a retry list, and one
 that is not droppable after a droppable one (which may not have run) exit 64
-before anything starts (cases readback_kept_recreate_*).
+before anything starts (cases readback_kept_recreate_*). So does one that
+holds a `flight-sql` statement after a list that holds none, since the
+ravel-server it keeps has no Flight SQL listener; later passes of a list that
+holds one keep its listener (cases readback_kept_flight_sql_recreate_false,
+readback_kept_flight_sql_recreate_passes; "The Flight SQL step" below).
 
 #### Statement lists
 
@@ -2907,8 +2916,12 @@ coordinator figures are read back from ravel-server's log by query id
 refuses with exit 65 when `--bin-dir` (default this directory) has no
 executable `metricsbench_flight_sql` (case readback_kept_flight_sql_no_bin),
 or when `ravel.yml`'s ravel-server command does not carry `--audit-mode off`
-exactly once. It stamps `readback_kept.flight_sql` with the bin's path, its
-sha256, the endpoint and the audit mode. A plan with no `flight-sql`
+exactly once (cases readback_kept_flight_sql_audit_mode_on,
+`_audit_mode_absent` and `_audit_mode_twice`). The overlay checks the same
+flag again as it writes each list's command, a second line that the plan
+check makes unreachable through `run.sh`. A plan that holds a `flight-sql`
+statement stamps `readback_kept.flight_sql` with the bin's path, its sha256,
+the endpoint and the audit mode. A plan with no `flight-sql`
 statement needs no bin (case readback_kept_flight_sql_none_no_bin).
 
 **The listener.** ravel-server's default `--listen-grpc` is
@@ -2916,7 +2929,16 @@ statement needs no bin (case readback_kept_flight_sql_none_no_bin).
 that holds a `flight-sql` statement has its overlay add `--listen-grpc
 0.0.0.0:4317` to ravel-server's command and publish `127.0.0.1:4317:4317`;
 workers, server b and every other list are unchanged (cases
-readback_kept_flight_sql_step, readback_kept_changes_no_object).
+readback_kept_flight_sql_step, readback_kept_changes_no_object). The overlay
+is applied only when a list's processes are created, so a list with
+`recreate: false` that holds a `flight-sql` statement after a list that holds
+none exits 64 before anything starts, naming the list: the ravel-server it
+keeps has no Flight SQL listener (case
+readback_kept_flight_sql_recreate_false). Passes 2 onwards of a list that
+holds one keep pass 1's processes and listener (case
+readback_kept_flight_sql_recreate_passes), and a recreate-false list that
+holds none after one that holds some is accepted, the listener it keeps
+unused (case readback_kept_flight_sql_recreate_after_flight).
 
 **The call.** Each statement runs, in list order and a second after the one
 before it, as:
@@ -2924,11 +2946,14 @@ before it, as:
 ```sh
 metricsbench_flight_sql --endpoint http://127.0.0.1:4317 \
   --bearer-token-env METRICSBENCH_RAVEL_TOKEN \
-  --query-file <out>/requests-LABEL/IDX.sql --query-id ID \
+  --query-file <tmp>/requests-LABEL/IDX.sql --query-id ID \
   --timeout-secs CLIENT_TIMEOUT_S [--start SECS --end SECS] \
   --out <out>/bodies/LABEL/ID.json 2><out>/bodies/LABEL/ID.flight.log
 ```
 
+`<tmp>/requests-LABEL/IDX.sql` is a file in `run.sh`'s temporary directory,
+removed on exit; the statement's SQL is kept as `request.sql` in the
+out-dir's `readback-kept.plan.json` (case readback_kept_flight_sql_step).
 `ID` is the statement's query id (above, "Query ids, timing blocks and
 diagnostic records"), sent as `x-ravel-query-id` metadata. `--start` and
 `--end` are the window in seconds with millisecond fractions, given only
@@ -2937,7 +2962,10 @@ when the statement names a `range_ms`. `run.sh` exports
 before the first list; the bin reads it from there, so the token is on no
 process's argv. A non-zero exit fails step
 `statements-LABEL` with exit 70 (case readback_kept_flight_sql_exit2); an
-exit 0 says only that the out file was written.
+exit 0 says only that the out file was written. An exit 0 that leaves
+`<out>/bodies/LABEL/ID.json` not a regular file fails the same step at once,
+naming the exit, the out file and the log, and the list's later statements
+are not sent (case readback_kept_flight_sql_noout).
 
 **The record.** The out file (schema `metricsbench-flight-sql/1`) is kept
 whole as the record's `flight`, with `rows`, `error_type` (its
@@ -2954,8 +2982,10 @@ readback_kept_flight_sql_outcome_*).
 message `flight sql statement figures` and `query_id=ID`, ANSI escapes
 stripped first: `--no-color` drops compose's own colours, not the ones the
 server's log formatter writes between a field name and its `=`. When the out file says a `DoGet` was sent, it reads up to
-10 times 1 s apart until a line appears; otherwise it reads once. The source
-is:
+10 times 1 s apart until a line appears; otherwise it reads once. A read
+whose `compose logs` exits non-zero counts as no line and is not searched;
+the last read's exit is kept in `<out>/bodies/LABEL/ID.figures.exit`. The
+source is:
 
 - `figures-line`: exactly one line that parses, names `ID` and does not
   follow a `GetFlightInfo` failure. The record's `flight_figures` holds its
@@ -2966,15 +2996,22 @@ is:
 - `unexpected`: one line after the bin failed in `get_flight_info`, which
   never planned the statement (case
   readback_kept_flight_sql_outcome_gfi_error_line).
-- `not-applicable`: no line, and no out file or a failure in `do_get` or
+- `not-applicable`: no line, and a failure in `do_get` or
   `get_flight_info`, where the server may not have run the statement.
 - `missing`: no line after a `DoGet` that drained or broke off in decode.
+- `unread`: the last read's `compose logs` exited non-zero, whatever the
+  out file says; `flight_figures` and `query_id_check` are null (cases
+  readback_kept_flight_sql_figures_unread_gfi, one read after a
+  `GetFlightInfo` failure, and `_figures_unread_ok`, ten reads after a
+  `DoGet`). A read that failed and was followed by one that succeeded is not
+  unread (case readback_kept_flight_sql_figures_read_retried).
 
-`missing`, `duplicated`, `malformed` and `unexpected` fail step
+`missing`, `duplicated`, `malformed`, `unexpected` and `unread` fail step
 `diagnostics` with exit 70 once the lists ran, each listed in
 `readback_kept.diagnostics.flight` as `LABEL/ID: SOURCE` (cases
 readback_kept_flight_sql_figures_missing_none, `_twice`, `_garbled` and
-`_decode_error`). A statement is never failed mid-list for its line. Each
+`_decode_error`, readback_kept_flight_sql_figures_unread_gfi and
+`_figures_unread_ok`). A statement is never failed mid-list for its line. Each
 `flight-sql` record adds one sidecar line with exactly `id`, `query_id`,
 `source`, `flight`, `figures_line` (the line as read, ANSI stripped, or
 null) and `figures`. The harness computes no track figure from the line.
