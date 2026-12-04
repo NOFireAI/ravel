@@ -276,6 +276,18 @@ async fn start_server_with(
 ) -> ravel_server::Running {
     let mut tokens = HashMap::new();
     tokens.insert(TOKEN.to_string(), TenantId::new(TENANT));
+    start_server_with_tokens(store, distrib, query_concurrency_limit, shard_count, tokens).await
+}
+
+/// [`start_server_with`] with the bearer-token-to-tenant map supplied by the
+/// caller instead of the single [`TOKEN`] for [`TENANT`].
+async fn start_server_with_tokens(
+    store: Arc<dyn ObjectStoreBackend>,
+    distrib: Option<DistribSettings>,
+    query_concurrency_limit: ravel_query::QueryConcurrencyLimit,
+    shard_count: u32,
+    tokens: HashMap<String, TenantId>,
+) -> ravel_server::Running {
     let tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
@@ -534,6 +546,244 @@ fn metric_value(metrics: &str, name: &str) -> f64 {
         }
     }
     0.0
+}
+
+/// Every query-worker heartbeat record in `store` as `(process_id,
+/// fragment_endpoint)`, once at least `want` are listed. Fails after 30 s.
+async fn wait_for_worker_records(
+    store: &dyn ObjectStoreBackend,
+    want: usize,
+) -> Vec<(uuid::Uuid, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut records = Vec::new();
+        for meta in store
+            .list(ravel_fleet::query_workers::QUERY_WORKERS_PREFIX, None)
+            .await
+            .expect("list query workers")
+            .objects
+        {
+            let got = store
+                .get(&meta.key, GetRange::Full)
+                .await
+                .expect("get worker record");
+            let record: serde_json::Value =
+                serde_json::from_slice(got.data.as_ref()).expect("record is JSON");
+            let process_id = record["process_id"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .expect("record carries a uuid process_id");
+            let endpoint = record["fragment_endpoint"]
+                .as_str()
+                .expect("record carries a fragment_endpoint")
+                .to_string();
+            records.push((process_id, endpoint));
+        }
+        if records.len() >= want {
+            return records;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{want} query-worker records were never listed; found {records:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An instant `/api/v1/query` for `query` at `time` (whole seconds), as `token`.
+async fn instant_query(base: &str, token: &str, query: &str, time: i64) -> serde_json::Value {
+    let response = reqwest::Client::new()
+        .get(format!("{base}/api/v1/query"))
+        .header("authorization", format!("Bearer {token}"))
+        .query(&[("query", query.to_string()), ("time", time.to_string())])
+        .send()
+        .await
+        .expect("query request completes");
+    assert_eq!(response.status(), 200, "{query} must succeed on {base}");
+    response.json().await.expect("response body is JSON")
+}
+
+/// `data` without `stats.phases` and `stats.timings`, the per-run diagnostics
+/// `distributed_query_http_equals_local_http` excludes for the reasons its
+/// comment gives, and nothing else.
+fn strip_diagnostics(body: &serde_json::Value) -> serde_json::Value {
+    let mut data = body["data"].clone();
+    let stats = data["stats"].as_object_mut().expect("stats is an object");
+    stats
+        .remove("phases")
+        .expect("stats carries the per-phase cost split");
+    stats
+        .remove("timings")
+        .expect("stats carries the stage timings");
+    data
+}
+
+/// ADR-4802 V1: `/api/v1/query` on real processes answers a `count_over_time`
+/// through the aggregation pushdown, with its slice served by another process,
+/// and returns the same `data` as a local-only process.
+///
+/// W (worker) and C (coordinator) both run `--distributed-query` over one
+/// shared store; L is local-only. The tenant is the first of 64 whose shard 0
+/// rendezvous-maps to W under the live set {C, W}, so the slice of the one
+/// published segment is owned by W whatever the two random process ids are.
+///
+/// - `route` is exactly `pushdown` on C: rules out a silent fallback (a slice
+///   answered UNSUPPORTED and C read the matcher set itself) and a raw fan-out
+///   (no slice asked to push down), both of which still return equal data.
+/// - C's `ravel_distrib_slices_remote_total` rises by exactly 1 and
+///   `ravel_distrib_slices_fallback_total` by 0 across the asserted query:
+///   rules out a slice that never left C, since a self-owned slice also takes
+///   the pushdown and reports the same route.
+/// - C's `data` equals L's outside `stats.phases` and `stats.timings`, and the
+///   one series' value is "2" on both: rules out a pushed answer that differs
+///   from the local one, or an equality of two empty results.
+///
+/// C reads its live set at startup and then every heartbeat interval, so a
+/// query sent before that read sees no W and runs the slice on C. Such attempts
+/// are discarded until the first one whose counters show the remote hop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pushdown_http_equals_local_http_and_reports_its_route() {
+    use ravel_fleet::worker_set;
+
+    const TENANTS: usize = 64;
+    const QUERY: &str = "count_over_time(m[15m])";
+    const REMOTE: &str = "ravel_distrib_slices_remote_total";
+    const FALLBACK: &str = "ravel_distrib_slices_fallback_total";
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tokens: HashMap<String, TenantId> = (0..TENANTS)
+        .map(|i| (format!("tok-{i}"), TenantId::new(format!("pd-{i}"))))
+        .collect();
+    let start = |distrib: Option<DistribSettings>| {
+        start_server_with_tokens(
+            Arc::clone(&store),
+            distrib,
+            ravel_query::QueryConcurrencyLimit::Unlimited,
+            1,
+            tokens.clone(),
+        )
+    };
+
+    let worker = start(Some(always_distribute_settings())).await;
+    let worker_records = wait_for_worker_records(store.as_ref(), 1).await;
+    assert_eq!(worker_records.len(), 1, "only W runs: {worker_records:?}");
+    let (w_id, w_endpoint) = worker_records[0].clone();
+    assert_eq!(
+        w_endpoint,
+        worker
+            .fragment_addr
+            .expect("the dedicated fragment listener binds")
+            .to_string(),
+        "W's record advertises W's fragment listener"
+    );
+
+    let coordinator = start(Some(always_distribute_settings())).await;
+    let records = wait_for_worker_records(store.as_ref(), 2).await;
+    assert_eq!(records.len(), 2, "one record per process: {records:?}");
+    let (c_id, c_endpoint) = records
+        .iter()
+        .find(|(id, _)| *id != w_id)
+        .cloned()
+        .expect("C's record is listed");
+    assert_eq!(
+        c_endpoint,
+        coordinator
+            .fragment_addr
+            .expect("the dedicated fragment listener binds")
+            .to_string(),
+        "C's record advertises C's fragment listener"
+    );
+    let local = start(None).await;
+
+    let live = [c_id, w_id];
+    let index = (0..TENANTS)
+        .find(|i| {
+            let tenant = TenantId::new(format!("pd-{i}"));
+            let unit = worker_set::unit_key(&tenant.hash(), Signal::Metrics, 0);
+            worker_set::owner(&unit, &live) == Some(w_id)
+        })
+        .expect("one of 64 tenants rendezvous-maps to W");
+    let tenant = TenantId::new(format!("pd-{index}"));
+    let token = format!("tok-{index}");
+
+    let now = now_ns();
+    publish_segment(store.as_ref(), &tenant, now - 10 * NS_PER_MIN).await;
+    let time = now / NS_PER_SEC;
+
+    let c_base = format!("http://{}", coordinator.http_addr);
+    let l_base = format!("http://{}", local.http_addr);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut attempts = 0u32;
+    let (distributed_body, remote, fallback) = loop {
+        attempts += 1;
+        let before = scrape_metrics(&c_base).await;
+        let body = instant_query(&c_base, &token, QUERY, time).await;
+        let after = scrape_metrics(&c_base).await;
+        let remote = (
+            metric_value(&before, REMOTE) as u64,
+            metric_value(&after, REMOTE) as u64,
+        );
+        let fallback = (
+            metric_value(&before, FALLBACK) as u64,
+            metric_value(&after, FALLBACK) as u64,
+        );
+        if remote.1 == remote.0 + 1 && fallback.1 == fallback.0 {
+            break (body, remote, fallback);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no query's slice was served by W after {attempts} attempts: last {REMOTE} {} -> {}, \
+             {FALLBACK} {} -> {}, route {}",
+            remote.0,
+            remote.1,
+            fallback.0,
+            fallback.1,
+            body["data"]["stats"]["timings"]["route"]
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let local_body = instant_query(&l_base, &token, QUERY, time).await;
+    eprintln!(
+        "tenant pd-{index}, attempts {attempts}, {REMOTE} {} -> {}, {FALLBACK} {} -> {}, \
+         routes C={} L={}, value {}",
+        remote.0,
+        remote.1,
+        fallback.0,
+        fallback.1,
+        distributed_body["data"]["stats"]["timings"]["route"],
+        local_body["data"]["stats"]["timings"]["route"],
+        distributed_body["data"]["result"][0]["value"][1]
+    );
+
+    assert_eq!(remote.1, remote.0 + 1, "W served the one slice");
+    assert_eq!(fallback.1, fallback.0, "no slice fell back to C");
+    assert_eq!(distributed_body["status"], "success", "{distributed_body}");
+    assert_eq!(local_body["status"], "success", "{local_body}");
+    assert_eq!(
+        distributed_body["data"]["stats"]["timings"]["route"], "pushdown",
+        "C answers through the pushdown: {distributed_body}"
+    );
+    assert_eq!(
+        local_body["data"]["stats"]["timings"]["route"], "local",
+        "L has no distribution: {local_body}"
+    );
+    assert_eq!(
+        strip_diagnostics(&distributed_body),
+        strip_diagnostics(&local_body),
+        "pushed `data` must equal local outside the per-run diagnostics:\n  \
+         distributed={distributed_body}\n  local={local_body}"
+    );
+    for body in [&distributed_body, &local_body] {
+        let result = body["data"]["result"]
+            .as_array()
+            .expect("result is an array");
+        assert_eq!(result.len(), 1, "exactly one series: {body}");
+        assert_eq!(result[0]["value"][1], "2", "both samples counted: {body}");
+    }
+
+    coordinator.shutdown().await.expect("C shuts down");
+    worker.shutdown().await.expect("W shuts down");
+    local.shutdown().await.expect("L shuts down");
 }
 
 /// The internal `SeriesFetch` surface authorizes a `Pinned` fetch only with a
