@@ -49,6 +49,10 @@ use ravel_catalog::{
 };
 use ravel_codec::key_idx::Key8;
 
+use ravel_bench::metrics_series_classes::{
+    OBJECTS_L1_ORDER_NOTE, OBJECTS_ORDER_NOTE, listed_part_order,
+};
+
 const SEED: u64 = 4146;
 
 /// T1's parameters: about 410 series on one sender (not a multiple of the
@@ -2941,4 +2945,1031 @@ fn diff_model_reads_route_across_chunks() {
         form.get_requests,
         form.passes.iter().map(|p| p.get_requests).sum::<u64>()
     );
+}
+
+/// The blake3 hex of a run's pretty JSON document.
+fn run_digest(run: &ravel_bench::metrics_series_classes::SeriesClassRun) -> String {
+    let pretty = serde_json::to_string_pretty(run).expect("json");
+    blake3::hash(pretty.as_bytes()).to_hex().to_string()
+}
+
+/// P1: on lists holding an L0 object, objects mode writes the document the
+/// base wrote; the three digests were taken on the base before the L1 order
+/// existed.
+#[test]
+fn objects_documents_on_lists_with_l0_match_the_base() {
+    let tenant = ravel_types::TenantId::new("series-classes-paths");
+    let fixtures = [
+        (
+            "fixture L",
+            fixture_l(),
+            "00c2e9186b04dcfbab2e91c3bcbf41573c52ab3b650f08506ec94199a6056bb3",
+        ),
+        (
+            "4x2x8x50",
+            generated_fixture(&tenant, 4, 2, 8, 50, 0),
+            "7ecee4945ba1bebe67ec58ef76bf4d6a1853a3fced2401094a80a22815ac00a7",
+        ),
+        (
+            "3x2x4x20 with an L1 line",
+            generated_fixture(&tenant, 3, 2, 4, 20, 1),
+            "355af80206e0b4c5dd21c9e82017d457722030d44689cfb05922ab040c54b846",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (name, fixture, expected) in &fixtures {
+        let run = run_objects(&fixture.list, fixture.read())
+            .unwrap_or_else(|e| panic!("{name}: objects mode: {e}"));
+        let digest = run_digest(&run);
+        eprintln!("P1 {name}: {digest}");
+        got.push((*name, digest, *expected));
+    }
+    for (name, digest, expected) in got {
+        assert_eq!(digest, expected, "{name}");
+    }
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes `list` as `catalog list --json` lines at `path`.
+fn write_list(path: &std::path::Path, list: &[ListedObject]) {
+    let mut lines = String::new();
+    for listed in list {
+        lines.push_str(&serde_json::to_string(listed).expect("json"));
+        lines.push('\n');
+    }
+    std::fs::write(path, lines).expect("write list");
+}
+
+/// The bin's objects mode on the list at `list` and the objects of
+/// `fixture`, writing `out`.
+fn run_bin_list(
+    fixture: &PartFixture,
+    list: &std::path::Path,
+    out: &std::path::Path,
+    extra: &[&std::ffi::OsStr],
+) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"))
+        .arg("objects")
+        .arg("--objects-list")
+        .arg(list)
+        .arg("--objects-dir")
+        .arg(fixture.objects_dir())
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .expect("run the bin")
+}
+
+/// The ingest hour of fixtures K and F: the first hour of a UTC day.
+const L1_HOUR: u32 = 498_000;
+
+const NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+
+/// One L1 object of a fixture: its key fields and its series.
+struct L1Spec {
+    hour: u32,
+    shard: u32,
+    input_set_hash16: &'static str,
+    part: u32,
+    content16: &'static str,
+    series: Vec<(ravel_types::SeriesId, ravel_types::LabelSet)>,
+}
+
+fn l1_key(tenant: &ravel_types::TenantId, spec: &L1Spec) -> String {
+    ravel_commit::keys::l1_part_key(
+        &tenant.hash(),
+        ravel_types::Signal::Metrics,
+        spec.shard,
+        spec.hour,
+        spec.input_set_hash16,
+        spec.part,
+        spec.content16,
+    )
+    .expect("l1 key")
+}
+
+/// Writes `specs` as RSEG v5 objects at their L1 keys and lists them as L1
+/// objects in the order given.
+fn write_l1_fixture(tenant: &ravel_types::TenantId, specs: Vec<L1Spec>) -> PartFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut list = Vec::new();
+    for spec in specs {
+        let key = l1_key(tenant, &spec);
+        let raw = spec
+            .series
+            .into_iter()
+            .map(|(id, labels)| {
+                (
+                    id,
+                    labels,
+                    vec![ravel_types::Sample {
+                        ts_ns: 1,
+                        value: 1.0,
+                    }],
+                )
+            })
+            .collect();
+        let path = dir.path().join("objects").join(&key);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, build_segment_v5(raw).bytes.as_ref()).expect("write object");
+        list.push(ListedObject {
+            key,
+            level: "L1".to_string(),
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+        });
+    }
+    write_list(&dir.path().join("list.jsonl"), &list);
+    PartFixture { dir, list }
+}
+
+const K_TENANT: &str = "series-classes-l1-order";
+
+/// Fixture K's five specs `ka` to `ke`, in list order.
+fn k_specs(tenant: &ravel_types::TenantId) -> Vec<L1Spec> {
+    let s = |n: u64| labelled(tenant, "k", &[("i", n.to_string())]);
+    let h = L1_HOUR;
+    vec![
+        L1Spec {
+            hour: h,
+            shard: 0,
+            input_set_hash16: "0200000000000000",
+            part: 0,
+            content16: "dddd000000000000",
+            series: vec![s(1), s(2)],
+        },
+        L1Spec {
+            hour: h + 1,
+            shard: 0,
+            input_set_hash16: "0100000000000000",
+            part: 0,
+            content16: "ffff000000000000",
+            series: vec![s(2), s(3)],
+        },
+        L1Spec {
+            hour: h,
+            shard: 0,
+            input_set_hash16: "0100000000000000",
+            part: 0,
+            content16: "bbbb000000000000",
+            series: vec![s(1), s(4), s(5)],
+        },
+        L1Spec {
+            hour: h,
+            shard: 1,
+            input_set_hash16: "0200000000000000",
+            part: 0,
+            content16: "eeee000000000000",
+            series: vec![s(6), s(7)],
+        },
+        L1Spec {
+            hour: h,
+            shard: 0,
+            input_set_hash16: "0100000000000000",
+            part: 1,
+            content16: "aaaa000000000000",
+            series: vec![s(4), s(8), s(1)],
+        },
+    ]
+}
+
+/// Fixture K: five L1 objects listed as `ka`, `kb`, `kc`, `kd`, `ke`; its
+/// fold order is `kc`, `ke`, `ka`, `kd`, `kb`. Returns the keys in list order.
+fn fixture_k() -> (PartFixture, Vec<String>) {
+    let tenant = ravel_types::TenantId::new(K_TENANT);
+    let fixture = write_l1_fixture(&tenant, k_specs(&tenant));
+    let keys = fixture.list.iter().map(|o| o.key.clone()).collect();
+    (fixture, keys)
+}
+
+/// Fixture F: a compacted and folded L1 part, its objects in a tempdir and
+/// listed by key descending.
+struct FoldedL1 {
+    fixture: PartFixture,
+    /// The part's entries' L1 keys, in part order.
+    expected: Vec<String>,
+    /// The fold's own figures for the part.
+    fold: SeriesIndexOverCapPart,
+    /// Entries per `(hour, shard)`.
+    parts_per_bucket: BTreeMap<(u32, u32), usize>,
+}
+
+/// The cap that makes some fixture F bucket publish two or more parts.
+const F_MAX_L1_PART_BYTES: u64 = 1_500;
+
+/// Series per shard of fixture F.
+const F_SERIES_PER_SHARD: usize = 96;
+
+/// Builds fixture F: per shard [`F_SERIES_PER_SHARD`] series, in id order
+/// half in the first hour only, a quarter in the second only and a quarter in
+/// both, writing 10 to 50 samples a flush; three L0 flushes per `(shard,
+/// hour)` bucket written as `build_bucket_of` writes them, each bucket
+/// compacted at [`F_MAX_L1_PART_BYTES`], then folded with the series index on
+/// at a cap ratio of 1 ppm. The first hour's three buckets in part order end
+/// past ordinal 128, so a numbering with the hour taken as 0 moves objects
+/// across the one-byte ordinal boundary.
+async fn fixture_f() -> FoldedL1 {
+    use ravel_object_store::ObjectStoreBackend;
+    use ravel_segment::{
+        IngestBounds, SegmentIdentity, SegmentWriter, SeriesInputV3, SeriesValues, VERSION_V7,
+    };
+
+    let tenant = ravel_types::TenantId::new("series-classes-l1-fold");
+    let tenant_hash = tenant.hash();
+    let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+    let hours = [L1_HOUR, L1_HOUR + 1];
+    let now_ns = i64::from(L1_HOUR + 1) * NS_PER_HOUR + 3 * NS_PER_HOUR;
+
+    let mut by_shard: [Vec<(ravel_types::SeriesId, ravel_types::LabelSet)>; 2] =
+        [Vec::new(), Vec::new()];
+    let mut n = 0u64;
+    while by_shard.iter().any(|s| s.len() < F_SERIES_PER_SHARD) {
+        let series = labelled(&tenant, &format!("f{}", n % 3), &[("i", n.to_string())]);
+        let shard = ravel_types::shard_for(&series.0, 2) as usize;
+        if by_shard[shard].len() < F_SERIES_PER_SHARD {
+            by_shard[shard].push(series);
+        }
+        n += 1;
+    }
+    for list in &mut by_shard {
+        list.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+    }
+
+    for shard in 0..2u32 {
+        for (h, &hour) in hours.iter().enumerate() {
+            let hour_start = i64::from(hour) * NS_PER_HOUR;
+            let held: Vec<(usize, &(ravel_types::SeriesId, ravel_types::LabelSet))> = by_shard
+                [shard as usize]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| if h == 0 { i % 4 != 2 } else { i % 4 >= 2 })
+                .collect();
+            for seq in 1..=3u64 {
+                let inputs: Vec<SeriesInputV3> = held
+                    .iter()
+                    .map(|&(i, (id, labels))| SeriesInputV3 {
+                        series_id: *id,
+                        labels: labels.clone(),
+                        values: SeriesValues::Scalar(
+                            (0..10 * (1 + i as u64 % 5))
+                                .map(|k| {
+                                    let step = (seq - 1) * 60 + k;
+                                    ravel_types::Sample {
+                                        ts_ns: hour_start + step as i64 * 15_000_000_000,
+                                        value: (splitmix(
+                                            u64::from(shard) << 40
+                                                | (h as u64) << 32
+                                                | (i as u64) << 16
+                                                | step,
+                                        ) % 100_000)
+                                            as f64
+                                            / 7.0,
+                                    }
+                                })
+                                .collect(),
+                        ),
+                    })
+                    .collect();
+                let writer_id = uuid::Uuid::from_u128(
+                    u128::from(shard) * 1_000 + (h as u128) * 100 + u128::from(seq),
+                );
+                let created = hour_start + 50 * 60 * 1_000_000_000 + seq as i64;
+                let written = SegmentWriter::write_histograms(
+                    inputs,
+                    SegmentIdentity {
+                        tenant_hash: tenant_hash.0,
+                        shard,
+                        writer_id: writer_id.to_string(),
+                        writer_epoch: 1,
+                        writer_seq: seq,
+                    },
+                    IngestBounds {
+                        min_ingest_ts_ns: hour_start,
+                        max_ingest_ts_ns: created,
+                    },
+                )
+                .expect("write L0");
+                let rec = ravel_commit::record::build(ravel_commit::record::NewCommitRecord {
+                    tenant_hash,
+                    signal: ravel_types::Signal::Metrics,
+                    shard,
+                    writer_id,
+                    writer_epoch: 1,
+                    writer_seq: seq,
+                    object_size: written.bytes.len() as u64,
+                    content_hash: written.summary.blake3,
+                    sample_count: written.summary.sample_count,
+                    series_count: written.summary.series_count,
+                    min_event_ts_ns: written.summary.min_event_ts_ns,
+                    max_event_ts_ns: written.summary.max_event_ts_ns,
+                    min_ingest_ts_ns: hour_start,
+                    max_ingest_ts_ns: created,
+                    segment_format_version: u32::from(VERSION_V7),
+                    created_unix_ns: created,
+                    ingest_hour_bucket: hour,
+                })
+                .expect("commit record");
+                let commit_key =
+                    ravel_commit::keys::commit_key_for_record(&rec).expect("commit key");
+                for (key, bytes) in [
+                    (rec.object_key.clone(), written.bytes.clone()),
+                    (
+                        commit_key,
+                        bytes::Bytes::from(ravel_commit::record::encode(&rec)),
+                    ),
+                ] {
+                    store
+                        .put(
+                            &key,
+                            bytes,
+                            ravel_object_store::PutOptions::create_if_absent(),
+                        )
+                        .await
+                        .expect("put L0");
+                }
+            }
+        }
+    }
+
+    let compactor = ravel_maintain::CompactorConfig {
+        max_l1_part_bytes: F_MAX_L1_PART_BYTES,
+        ..ravel_maintain::CompactorConfig::default()
+    };
+    for shard in 0..2u32 {
+        for &hour in &hours {
+            let outcome = ravel_maintain::compact_bucket(
+                store.as_ref(),
+                &ravel_maintain::FixedClock::new(now_ns),
+                &compactor,
+                &ravel_maintain::Bucket::new(
+                    tenant_hash,
+                    ravel_types::Signal::Metrics,
+                    shard,
+                    hour,
+                ),
+            )
+            .await
+            .expect("compact_bucket");
+            assert!(
+                matches!(
+                    outcome,
+                    ravel_maintain::CompactionOutcome::Compacted {
+                        publish: ravel_maintain::PublishOutcome::Published,
+                        ..
+                    }
+                ),
+                "precondition: shard {shard} hour {hour} compacts and publishes: {outcome:?}"
+            );
+        }
+    }
+
+    let backend: std::sync::Arc<dyn ObjectStoreBackend> = store.clone();
+    let catalog = ravel_catalog::Catalog::new(
+        std::sync::Arc::clone(&backend),
+        ravel_catalog::CatalogConfig {
+            shard_count: 2,
+            build_key_index_leaves: true,
+            metrics_label_index: true,
+            metrics_series_index: true,
+            metrics_series_index_max_ratio_ppm: 1,
+            ..ravel_catalog::CatalogConfig::default()
+        },
+    )
+    .expect("catalog");
+    let report = catalog
+        .fold_with_seal_through(
+            &tenant_hash,
+            ravel_types::Signal::Metrics,
+            uuid::Uuid::from_u128(4146),
+            now_ns,
+            &[],
+            None,
+            &ravel_catalog::RefoldRequest::new(),
+            Some(L1_HOUR + 1),
+        )
+        .await
+        .expect("fold");
+    let mut over_cap = report.metrics_series_index_over_cap_parts;
+    assert_eq!(over_cap.len(), 1, "precondition: exactly one over-cap part");
+    let fold = over_cap.remove(0);
+
+    let get = |key: String| {
+        let backend = std::sync::Arc::clone(&backend);
+        async move {
+            backend
+                .get(&key, ravel_object_store::GetRange::Full)
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"))
+                .data
+        }
+    };
+    let head = ravel_catalog::decode_head(
+        &get(format!(
+            "t/{}/catalog/{}/HEAD",
+            tenant_hash.to_hex(),
+            ravel_types::Signal::Metrics.key_prefix()
+        ))
+        .await,
+    )
+    .expect("HEAD");
+    let part_ref = head
+        .parts
+        .iter()
+        .find(|p| hex(&p.blake3) == fold.part_blake3)
+        .expect("the over-cap part is in HEAD");
+    let part = ravel_catalog::decode_part(
+        &get(part_ref.key.clone()).await,
+        &ravel_catalog::PartLimits::default(),
+    )
+    .expect("part");
+    assert!(
+        part.entries.iter().all(|e| e.level == 1),
+        "precondition: every entry is L1"
+    );
+    let mut parts_per_bucket: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for e in &part.entries {
+        *parts_per_bucket
+            .entry((e.ingest_hour_bucket, e.shard))
+            .or_default() += 1;
+    }
+    eprintln!(
+        "fixture F: {} entries, parts per (hour, shard) {parts_per_bucket:?}, series per \
+         entry {:?}",
+        part.entries.len(),
+        part.entries
+            .iter()
+            .map(|e| e.series_count)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        parts_per_bucket
+            .keys()
+            .map(|(h, _)| *h)
+            .collect::<BTreeSet<_>>(),
+        hours.into_iter().collect::<BTreeSet<_>>(),
+        "precondition: two hours"
+    );
+    assert_eq!(
+        parts_per_bucket
+            .keys()
+            .map(|(_, s)| *s)
+            .collect::<BTreeSet<_>>(),
+        [0u32, 1].into_iter().collect::<BTreeSet<_>>(),
+        "precondition: two shards"
+    );
+    assert!(
+        parts_per_bucket.values().any(|&n| n >= 2),
+        "precondition: a bucket with two or more parts: {parts_per_bucket:?}"
+    );
+    let expected: Vec<String> = part
+        .entries
+        .iter()
+        .map(|e| {
+            ravel_commit::keys::l1_part_key(
+                &tenant_hash,
+                ravel_types::Signal::Metrics,
+                e.shard,
+                e.ingest_hour_bucket,
+                &hex(&e.writer_id[..8]),
+                u32::try_from(e.writer_epoch).expect("part index"),
+                &hex(&e.content_hash[..8]),
+            )
+            .expect("l1 key")
+        })
+        .collect();
+    let mut as_strings = expected.clone();
+    as_strings.sort();
+    assert_ne!(
+        expected, as_strings,
+        "precondition: part order is not key order"
+    );
+
+    let snapshot = catalog
+        .resolve(
+            &tenant_hash,
+            ravel_types::Signal::Metrics,
+            ravel_types::TimeRange {
+                start_ns: i64::from(L1_HOUR) * NS_PER_HOUR,
+                end_ns: i64::from(L1_HOUR + 2) * NS_PER_HOUR,
+            },
+            &[],
+            now_ns,
+        )
+        .await
+        .expect("resolve");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut list = Vec::new();
+    let mut hour_zero = Vec::new();
+    for segment in snapshot.segments {
+        assert!(
+            matches!(segment.level, ravel_catalog::SegmentLevel::L1 { .. }),
+            "precondition: {} resolves as L1",
+            segment.data_object_key
+        );
+        let key = segment.data_object_key;
+        let bytes = get(key.clone()).await;
+        let path = dir.path().join("objects").join(&key);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, &bytes).expect("write object");
+        let parsed = ravel_commit::keys::parse_l1_part_key(&key).expect("l1 key");
+        let mut writer_id = [0u8; 16];
+        writer_id[..8].copy_from_slice(
+            &u64::from_str_radix(&parsed.input_set_hash16, 16)
+                .expect("hash16")
+                .to_be_bytes(),
+        );
+        hour_zero.push(ObjectSeries {
+            key: key.clone(),
+            order: ObjectOrder {
+                ingest_hour_bucket: 0,
+                shard: parsed.shard,
+                writer_id,
+                epoch: u64::from(parsed.part_index),
+                seq: 0,
+            },
+            series: object_series(&bytes).expect("object series"),
+        });
+        list.push(ListedObject {
+            key,
+            level: "L1".to_string(),
+            min_event_ts_ns: segment.min_event_ts_ns,
+            max_event_ts_ns: segment.max_event_ts_ns,
+        });
+    }
+    let mut listed_keys: Vec<&str> = list.iter().map(|o| o.key.as_str()).collect();
+    listed_keys.sort_unstable();
+    assert_eq!(
+        listed_keys,
+        as_strings.iter().map(String::as_str).collect::<Vec<_>>(),
+        "precondition: resolve lists exactly the part's entries"
+    );
+    let hour_zero = analyze(hour_zero).expect("hour-0 analysis");
+    assert_ne!(
+        Some(hour_zero.today.class_objects.bytes),
+        fold.field_bytes
+            .as_ref()
+            .and_then(|b| b.get(METRICS_CLASS_OBJECTS_FIELD))
+            .copied(),
+        "precondition: numbering with the hour taken as 0 changes class_objects bytes"
+    );
+    list.sort_by(|a, b| b.key.cmp(&a.key));
+    write_list(&dir.path().join("list.jsonl"), &list);
+    FoldedL1 {
+        fixture: PartFixture { dir, list },
+        expected,
+        fold,
+        parts_per_bucket,
+    }
+}
+
+/// A1: on a compacted and folded L1 part, objects mode numbers the objects
+/// in the fold's part order and its report equals the fold's own figures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn objects_mode_orders_l1_objects_as_the_fold_does() {
+    let f = fixture_f().await;
+    let n = f.expected.len() as u64;
+    eprintln!(
+        "fixture F: {n} entries, parts per (hour, shard) {:?}, fold {:?}",
+        f.parts_per_bucket, f.fold
+    );
+    let run = run_objects(&f.fixture.list, f.fixture.read()).expect("objects mode");
+    let keys: Vec<&str> = run
+        .report
+        .per_object
+        .iter()
+        .map(|o| o.key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        f.expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "per_object keys in the fold's part order"
+    );
+    assert!(
+        matches_fold(&run.report, &f.fold),
+        "the report equals the fold's figures"
+    );
+    assert_eq!(
+        serde_json::to_value(&run.objects_input).expect("json"),
+        serde_json::json!({
+            "listed": n,
+            "l0_loaded": 0,
+            "skipped_not_l0": 0,
+            "l1_loaded": n,
+        })
+    );
+    assert_eq!(run.order_basis, OBJECTS_L1_ORDER_NOTE);
+}
+
+/// The bin on `list` written in `first` and then `second` order: both exit
+/// 0 and write byte-equal documents. Returns the document.
+fn bin_documents_agree(
+    name: &str,
+    fixture: &PartFixture,
+    first: &[ListedObject],
+    second: &[ListedObject],
+) -> serde_json::Value {
+    let mut documents = Vec::new();
+    for (tag, list) in [("first", first), ("second", second)] {
+        let list_path = fixture.dir.path().join(format!("{tag}.jsonl"));
+        write_list(&list_path, list);
+        let out = fixture.dir.path().join(format!("{tag}.json"));
+        let output = run_bin_list(fixture, &list_path, &out, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{name} {tag}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        documents.push(std::fs::read(&out).expect("read out"));
+    }
+    assert!(
+        documents[0] == documents[1],
+        "{name}: the --out files differ"
+    );
+    serde_json::from_slice(&documents[0]).expect("json")
+}
+
+fn document_keys(document: &serde_json::Value) -> Vec<String> {
+    document
+        .pointer("/report/per_object")
+        .and_then(serde_json::Value::as_array)
+        .expect("per_object")
+        .iter()
+        .map(|o| o["key"].as_str().expect("key").to_string())
+        .collect()
+}
+
+/// A2: the bin orders an L1 list as the fold does whatever the list order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bin_orders_an_l1_list_as_the_fold_does() {
+    // Fixture K.
+    let (k, keys) = fixture_k();
+    let fold_order: Vec<ListedObject> = [2usize, 4, 0, 3, 1]
+        .iter()
+        .map(|&i| k.list[i].clone())
+        .collect();
+    let mut descending = k.list.clone();
+    descending.sort_by(|a, b| b.key.cmp(&a.key));
+    let document = bin_documents_agree("K", &k, &fold_order, &descending);
+    assert_eq!(
+        document_keys(&document),
+        [2usize, 4, 0, 3, 1]
+            .iter()
+            .map(|&i| keys[i].clone())
+            .collect::<Vec<_>>(),
+        "K: per_object keys in fold order"
+    );
+    assert_eq!(
+        document.pointer("/objects_input/l1_loaded"),
+        Some(&serde_json::json!(5))
+    );
+
+    // Fixture F.
+    let f = fixture_f().await;
+    let n = f.expected.len();
+    let fold_order: Vec<ListedObject> = f
+        .expected
+        .iter()
+        .map(|key| {
+            f.fixture
+                .list
+                .iter()
+                .find(|o| &o.key == key)
+                .expect("listed")
+                .clone()
+        })
+        .collect();
+    let document = bin_documents_agree("F", &f.fixture, &fold_order, &f.fixture.list);
+    assert_eq!(document_keys(&document), f.expected, "F: per_object keys");
+    let field_bytes = f.fold.field_bytes.as_ref().expect("fold field bytes");
+    for (name, field) in [
+        ("series_label", METRICS_SERIES_LABEL_FIELD),
+        ("series_class", METRICS_SERIES_CLASS_FIELD),
+        ("class_objects", METRICS_CLASS_OBJECTS_FIELD),
+    ] {
+        assert_eq!(
+            document.pointer(&format!("/report/today/{name}/bytes")),
+            Some(&serde_json::json!(field_bytes[field])),
+            "F: {name} bytes"
+        );
+        assert_eq!(
+            document.pointer(&format!("/report/today/{name}/pairs")),
+            Some(&serde_json::json!(f.fold.field_pairs[field])),
+            "F: {name} pairs"
+        );
+    }
+    assert_eq!(
+        document.pointer("/objects_input/l1_loaded"),
+        Some(&serde_json::json!(n))
+    );
+}
+
+/// The order of a fixture K object: input-set hash prefix `prefix` followed
+/// by seven zero bytes, part index `part`.
+fn l1_order(hour: u32, shard: u32, prefix: u8, part: u64) -> ObjectOrder {
+    let mut writer_id = [0u8; 16];
+    writer_id[0] = prefix;
+    ObjectOrder {
+        ingest_hour_bucket: hour,
+        shard,
+        writer_id,
+        epoch: part,
+        seq: 0,
+    }
+}
+
+/// `fixture`'s reads, each counted in `reads`.
+fn counted_read<'a>(
+    fixture: &'a PartFixture,
+    reads: &'a mut u64,
+) -> impl FnMut(&str) -> Result<Vec<u8>, String> + 'a {
+    let mut read = fixture.read();
+    move |key| {
+        *reads += 1;
+        read(key)
+    }
+}
+
+/// The bin on `list`, written beside `fixture`'s objects as `name.jsonl`,
+/// exits 66 with `expected` on stderr and writes no report.
+fn assert_bin_refuses_list(
+    fixture: &PartFixture,
+    name: &str,
+    list: &[ListedObject],
+    expected: &str,
+) {
+    let list_path = fixture.dir.path().join(format!("{name}.jsonl"));
+    write_list(&list_path, list);
+    let out = fixture.dir.path().join(format!("{name}.json"));
+    let output = run_bin_list(fixture, &list_path, &out, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(66), "{name}: {stderr}");
+    assert!(
+        stderr.contains(expected),
+        "{name}: want {expected:?} in {stderr}"
+    );
+    assert!(!out.exists(), "{name}: a report was written");
+}
+
+/// A3: an L1 object's order comes from its key's hour, shard, input-set
+/// hash prefix and part index; a key that does not parse and two objects in
+/// equal order are refused before any read, and a list holding an L0
+/// object is handled as before.
+#[test]
+fn l1_keys_order_by_hour_shard_hash_and_part() {
+    let (k, keys) = fixture_k();
+    let h = L1_HOUR;
+    assert_eq!(
+        listed_part_order(&k.list).expect("part order"),
+        vec![
+            (l1_order(h, 0, 1, 0), 2),
+            (l1_order(h, 0, 1, 1), 4),
+            (l1_order(h, 0, 2, 0), 0),
+            (l1_order(h, 1, 2, 0), 3),
+            (l1_order(h + 1, 0, 1, 0), 1),
+        ],
+        "K: kc, ke, ka, kd, kb"
+    );
+    let run = run_objects(&k.list, k.read()).expect("objects mode");
+    assert_eq!(
+        run.report
+            .per_object
+            .iter()
+            .map(|o| o.key.clone())
+            .collect::<Vec<_>>(),
+        [2usize, 4, 0, 3, 1]
+            .iter()
+            .map(|&i| keys[i].clone())
+            .collect::<Vec<_>>(),
+        "K: per_object keys"
+    );
+    assert_eq!(
+        serde_json::to_value(&run.objects_input).expect("json"),
+        serde_json::json!({
+            "listed": 5,
+            "l0_loaded": 0,
+            "skipped_not_l0": 0,
+            "l1_loaded": 5,
+        })
+    );
+    assert_eq!(run.order_basis, OBJECTS_L1_ORDER_NOTE);
+
+    // kf shares ke's order: hour, shard, hash prefix and part index.
+    let tenant = ravel_types::TenantId::new(K_TENANT);
+    let mut specs = k_specs(&tenant);
+    specs.push(L1Spec {
+        hour: h,
+        shard: 0,
+        input_set_hash16: "0100000000000000",
+        part: 1,
+        content16: "cccc000000000000",
+        series: vec![labelled(&tenant, "k", &[("i", "9".to_string())])],
+    });
+    let with_kf = write_l1_fixture(&tenant, specs);
+    let (ke, kf) = (&with_kf.list[4].key, &with_kf.list[5].key);
+    let expected = format!(
+        "object {kf}: its part order equals that of {ke}; the two cannot be numbered as the \
+         fold numbers them"
+    );
+    let mut reads = 0;
+    let err = run_objects(&with_kf.list, counted_read(&with_kf, &mut reads))
+        .expect_err("equal orders are refused");
+    assert_eq!(err.to_string(), expected);
+    assert_eq!(reads, 0, "equal orders: no object read");
+    assert_bin_refuses_list(&with_kf, "equal-orders", &with_kf.list, &expected);
+
+    // An L1 line whose key is not an L1 part key.
+    let mut bad_key = k.list.clone();
+    bad_key.push(ListedObject {
+        key: "t/elsewhere/l1-0".to_string(),
+        level: "L1".to_string(),
+        min_event_ts_ns: 0,
+        max_event_ts_ns: 0,
+    });
+    let mut reads = 0;
+    let err = run_objects(&bad_key, counted_read(&k, &mut reads))
+        .expect_err("an unparsable L1 key is refused");
+    assert!(
+        err.to_string().starts_with("object t/elsewhere/l1-0: "),
+        "{err}"
+    );
+    assert_eq!(reads, 0, "unparsable key: no object read");
+    assert_bin_refuses_list(&k, "bad-key", &bad_key, "object t/elsewhere/l1-0: ");
+
+    // An L2 line is refused as before.
+    let mut l2 = k.list.clone();
+    l2.push(ListedObject {
+        key: keys[0].clone(),
+        level: "L2".to_string(),
+        min_event_ts_ns: 0,
+        max_event_ts_ns: 0,
+    });
+    let expected = format!("object {}: unknown level `L2`", keys[0]);
+    let mut reads = 0;
+    let err = run_objects(&l2, counted_read(&k, &mut reads)).expect_err("L2 is refused");
+    assert_eq!(err.to_string(), expected);
+    assert_eq!(reads, 0, "L2: no object read");
+    assert_bin_refuses_list(&k, "l2", &l2, &expected);
+
+    // K beside one L0 object: the L0 object alone is loaded, as before.
+    let mut mixed = write_fixture(
+        &tenant,
+        vec![ObjectSpec {
+            shard: 0,
+            writer: 1,
+            seq: 1,
+            series: vec![labelled(&tenant, "k", &[("i", "1".to_string())])],
+        }],
+        0,
+    );
+    let l0_key = mixed.list[0].key.clone();
+    for listed in &k.list {
+        let to = mixed.objects_dir().join(&listed.key);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("mkdir");
+        std::fs::copy(k.objects_dir().join(&listed.key), &to).expect("copy object");
+    }
+    mixed.list.extend(k.list.iter().cloned());
+    let run = run_objects(&mixed.list, mixed.read()).expect("objects mode on K and L0");
+    assert_eq!(
+        run.report
+            .per_object
+            .iter()
+            .map(|o| o.key.clone())
+            .collect::<Vec<_>>(),
+        vec![l0_key],
+        "K and L0: the L0 object alone"
+    );
+    assert_eq!(
+        serde_json::to_value(&run.objects_input).expect("json"),
+        serde_json::json!({
+            "listed": 6,
+            "l0_loaded": 1,
+            "skipped_not_l0": 5,
+        })
+    );
+    assert_eq!(run.order_basis, OBJECTS_ORDER_NOTE);
+
+    // An empty list names no object.
+    let empty = k.dir.path().join("empty.jsonl");
+    std::fs::write(&empty, "").expect("write empty list");
+    let out = k.dir.path().join("empty.json");
+    let output = run_bin_list(&k, &empty, &out, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(65), "{stderr}");
+    assert!(stderr.contains("names no object"), "{stderr}");
+    assert!(!out.exists(), "empty list: a report was written");
+}
+
+/// Fixture L's nine objects at L1 keys of hour [`L1_HOUR`]: input-set hash
+/// prefix `0101010101010101` on shard 0 and `0202020202020202` on shard 1,
+/// part index the object's seq, each with fixture L's event range. Returns
+/// fixture L and the relabelling.
+fn fixture_l_as_l1() -> (PartFixture, PartFixture) {
+    let l = fixture_l();
+    let tenant = ravel_types::TenantId::new("series-classes-leaf-reads");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut list = Vec::new();
+    for listed in &l.list {
+        let parsed = ravel_commit::keys::parse_data_key(&listed.key).expect("data key");
+        let key = ravel_commit::keys::l1_part_key(
+            &tenant.hash(),
+            ravel_types::Signal::Metrics,
+            parsed.shard,
+            L1_HOUR,
+            if parsed.shard == 0 {
+                "0101010101010101"
+            } else {
+                "0202020202020202"
+            },
+            u32::try_from(parsed.seq).expect("part index"),
+            &format!("{:016x}", parsed.seq),
+        )
+        .expect("l1 key");
+        let to = dir.path().join("objects").join(&key);
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("mkdir");
+        std::fs::copy(l.objects_dir().join(&listed.key), &to).expect("copy object");
+        list.push(ListedObject {
+            key,
+            level: "L1".to_string(),
+            min_event_ts_ns: listed.min_event_ts_ns,
+            max_event_ts_ns: listed.max_event_ts_ns,
+        });
+    }
+    write_list(&dir.path().join("list.jsonl"), &list);
+    (l, PartFixture { dir, list })
+}
+
+/// A4: fixture L relabelled as L1 objects gives fixture L's report, with
+/// each object at the ordinal of the L0 object it was copied from.
+#[test]
+fn an_l1_relabelling_of_fixture_l_gives_its_report() {
+    let (l, l1) = fixture_l_as_l1();
+    let to_l0: BTreeMap<&str, &str> = l1
+        .list
+        .iter()
+        .zip(&l.list)
+        .map(|(a, b)| (a.key.as_str(), b.key.as_str()))
+        .collect();
+    let base = run_objects(&l.list, l.read()).expect("fixture L");
+    let relabelled = run_objects(&l1.list, l1.read()).expect("L1 relabelling");
+    assert_eq!(
+        relabelled
+            .report
+            .per_object
+            .iter()
+            .map(|o| to_l0[o.key.as_str()])
+            .collect::<Vec<_>>(),
+        base.report
+            .per_object
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect::<Vec<_>>(),
+        "each L1 object at its L0 object's ordinal"
+    );
+    let mut report = serde_json::to_value(&relabelled.report).expect("json");
+    let per_object = report["per_object"].as_array_mut().expect("per_object");
+    assert_eq!(per_object.len(), 9);
+    for (object, base_object) in per_object.iter_mut().zip(&base.report.per_object) {
+        object["key"] = serde_json::json!(base_object.key);
+    }
+    assert_eq!(
+        serde_json::to_string_pretty(&report).expect("json"),
+        serde_json::to_string_pretty(&base.report).expect("json"),
+        "the relabelled report is fixture L's"
+    );
+}
+
+/// A5: the streaming and whole-load paths agree on an L1 list, in the
+/// library and in the bin.
+#[test]
+fn objects_paths_agree_on_an_l1_list() {
+    let (k, _) = fixture_k();
+    assert_paths_agree("K", &k, &KeyIndexLeafLimits::default());
+    assert_bin_paths_agree("K", &k);
+}
+
+/// A6: leaf reads refuse a list with no L0 object before any read.
+#[test]
+fn leaf_reads_refuse_a_list_with_no_l0_object() {
+    let (_, l1) = fixture_l_as_l1();
+    let document = holders_json_with(0, 9, &[q_single_named(5)]);
+    let statements =
+        leaf_read_statements(&document, &["q_single".to_string()]).expect("statements");
+    let expected = "leaf reads need L0 objects; the objects list has 9 L1 objects and no L0 object";
+    let mut reads = 0;
+    let err = run_objects_reads(
+        &l1.list,
+        counted_read(&l1, &mut reads),
+        &KeyIndexLeafLimits::default(),
+        &statements,
+    )
+    .expect_err("leaf reads on an L1 list are refused");
+    assert_eq!(err.to_string(), format!("leaf reads: {expected}"));
+    assert_eq!(reads, 0, "no object read");
+    assert_bin_refuses_holders(&l1, &document, expected);
 }

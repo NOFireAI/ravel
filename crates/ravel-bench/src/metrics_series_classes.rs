@@ -16,6 +16,15 @@
 //! holds every object's series list and every `class_objects` entry at
 //! once, for comparison; both give the same report.
 //!
+//! A list holding an L0 object is analysed as before: its L0 objects in
+//! (shard, writer id, epoch, seq) order with the hour taken as 0, its L1
+//! objects skipped. A list with no L0 object is a compacted part: its L1
+//! objects are all loaded and numbered in the fold's part order, each
+//! ordered by the ingest hour, shard, input-set hash prefix and part index
+//! its key carries ([`listed_part_order`]). Before any object is read, such
+//! a list is refused when a key is not an L1 part key or when two objects
+//! have equal orders, and leaf reads refuse it outright.
+//!
 //! Given named statements of a `holders.json` written for the same part
 //! (the bin's `--leaf-read-holders` and `--leaf-read-statements`),
 //! [`run_objects_reads`] adds what reading the index costs each statement
@@ -64,7 +73,7 @@ use ravel_catalog::{
     split_key_index_entries, split_key_index_postings, verify_key_index_leaf,
 };
 use ravel_codec::key_idx::{Key8, KeyType, key8_i64, key8_id16};
-use ravel_commit::keys::parse_data_key;
+use ravel_commit::keys::{parse_data_key, parse_l1_part_key};
 use ravel_ingest::{Clock, IngestConfig, IngestPoint, IngestRouter, PendingAckBudget, WriteMode};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
@@ -3327,6 +3336,40 @@ pub struct ObjectsInput {
     /// Listed L1 objects, skipped: an L1 object has no writer order. A level
     /// other than L0 or L1 is refused.
     pub skipped_not_l0: u64,
+    /// L1 objects loaded from a list holding no L0 object; absent when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub l1_loaded: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl ObjectsInput {
+    /// The input of a run over `listed` that loaded `loaded` objects.
+    fn of(listed: &[ListedObject], loaded: usize) -> Self {
+        let loaded = loaded as u64;
+        let l1 = listed.iter().filter(|o| o.level == "L1").count() as u64;
+        if has_l0(listed) {
+            ObjectsInput {
+                listed: listed.len() as u64,
+                l0_loaded: loaded,
+                skipped_not_l0: l1,
+                l1_loaded: 0,
+            }
+        } else {
+            ObjectsInput {
+                listed: listed.len() as u64,
+                l0_loaded: 0,
+                skipped_not_l0: 0,
+                l1_loaded: loaded,
+            }
+        }
+    }
+}
+
+fn has_l0(listed: &[ListedObject]) -> bool {
+    listed.iter().any(|o| o.level == "L0")
 }
 
 impl SeriesClassRun {
@@ -3393,103 +3436,140 @@ pub async fn run_synthetic(config: &SyntheticConfig) -> Result<SeriesClassRun, S
     })
 }
 
-/// Loads the L0 objects of a downloaded part: `listed` as `catalog list
-/// --json` prints them, `read(key)` their bytes. The ingest hour is unknown,
-/// so every object's order takes hour 0.
-pub fn load_listed_objects(
-    listed: &[crate::metrics_holders::ListedObject],
-    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<ObjectSeries>, ObjectsInput), SeriesClassError> {
-    let mut objects = Vec::new();
-    let mut skipped_not_l0 = 0u64;
-    for listed_object in listed {
-        let key = &listed_object.key;
-        let fail = |detail: String| SeriesClassError::Object {
-            key: key.clone(),
-            detail,
-        };
-        match listed_object.level.as_str() {
-            "L0" => {}
-            "L1" => {
-                skipped_not_l0 += 1;
-                continue;
-            }
-            other => return Err(fail(format!("unknown level `{other}`"))),
-        }
-        let parsed = parse_data_key(key).map_err(|e| fail(e.to_string()))?;
-        let bytes = read(key).map_err(fail)?;
-        let series = object_series(&bytes).map_err(fail)?;
-        objects.push(ObjectSeries {
-            key: key.clone(),
-            order: ObjectOrder {
-                ingest_hour_bucket: 0,
-                shard: parsed.shard,
-                writer_id: *parsed.writer_id.as_bytes(),
-                epoch: parsed.epoch,
-                seq: parsed.seq,
-            },
-            series,
-        });
-    }
-    let input = ObjectsInput {
-        listed: listed.len() as u64,
-        l0_loaded: objects.len() as u64,
-        skipped_not_l0,
+/// The order of every object an objects-mode run over `listed` loads, with
+/// its index in `listed`, in part order (by [`ObjectOrder`], then key). No
+/// object is read.
+///
+/// A list holding an L0 line gives each L0 object its order from its data
+/// key with the hour taken as 0 and leaves its L1 lines out. A list with no
+/// L0 line gives each L1 object the order the fold gives its entry, read
+/// from its key: the ingest hour, the shard, the input-set hash prefix (8
+/// bytes, then 8 zero bytes) as the writer id, the part index as the epoch,
+/// and seq 0.
+///
+/// Refused, in this order: a level other than L0 or L1 on any line; for a
+/// list with no L0 line, the first key in list order that is not an L1 part
+/// key; then, for such a list, the first pair of objects in part order whose
+/// orders are equal.
+pub fn listed_part_order(
+    listed: &[ListedObject],
+) -> Result<Vec<(ObjectOrder, usize)>, SeriesClassError> {
+    let fail = |key: &str, detail: String| SeriesClassError::Object {
+        key: key.to_string(),
+        detail,
     };
-    Ok((objects, input))
-}
-
-/// The [`PartSeries`] [`part_series`] builds from [`load_listed_objects`]'s
-/// objects, read one object at a time. A first pass over `listed` applies
-/// the same level handling (L1 skipped and counted, any other level
-/// refused) and parses every L0 key; the objects are then read in part
-/// order, each decoded by [`object_series`] and dropped before the next is
-/// read, so only one object's bytes and series list exist at once. Each
-/// series' ordinal list is allocated at its exact holder count after the
-/// last object. A refused level or an unparsable key is reported before any
-/// object is read, and a read or decode error names the first failing
-/// object in part order, where [`load_listed_objects`] names the first in
-/// list order; the bin's exit code for both (66) is the same.
-pub fn load_part_series(
-    listed: &[crate::metrics_holders::ListedObject],
-    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<(PartSeries, ObjectsInput), SeriesClassError> {
-    let mut order: Vec<(ObjectOrder, &str)> = Vec::new();
-    let mut skipped_not_l0 = 0u64;
     for listed_object in listed {
-        let key = &listed_object.key;
-        let fail = |detail: String| SeriesClassError::Object {
-            key: key.clone(),
-            detail,
-        };
         match listed_object.level.as_str() {
-            "L0" => {}
-            "L1" => {
-                skipped_not_l0 += 1;
+            "L0" | "L1" => {}
+            other => {
+                return Err(fail(&listed_object.key, format!("unknown level `{other}`")));
+            }
+        }
+    }
+    let l0 = has_l0(listed);
+    let mut order: Vec<(ObjectOrder, usize)> = Vec::new();
+    for (index, listed_object) in listed.iter().enumerate() {
+        let key = listed_object.key.as_str();
+        let object_order = if l0 {
+            if listed_object.level != "L0" {
                 continue;
             }
-            other => return Err(fail(format!("unknown level `{other}`"))),
-        }
-        let parsed = parse_data_key(key).map_err(|e| fail(e.to_string()))?;
-        order.push((
+            let parsed = parse_data_key(key).map_err(|e| fail(key, e.to_string()))?;
             ObjectOrder {
                 ingest_hour_bucket: 0,
                 shard: parsed.shard,
                 writer_id: *parsed.writer_id.as_bytes(),
                 epoch: parsed.epoch,
                 seq: parsed.seq,
-            },
-            key.as_str(),
+            }
+        } else {
+            let parsed = parse_l1_part_key(key).map_err(|e| fail(key, e.to_string()))?;
+            let prefix = u64::from_str_radix(&parsed.input_set_hash16, 16)
+                .map_err(|e| fail(key, format!("input set hash: {e}")))?;
+            let mut writer_id = [0u8; 16];
+            writer_id[..8].copy_from_slice(&prefix.to_be_bytes());
+            ObjectOrder {
+                ingest_hour_bucket: parsed.ingest_hour_bucket,
+                shard: parsed.shard,
+                writer_id,
+                epoch: u64::from(parsed.part_index),
+                seq: 0,
+            }
+        };
+        order.push((object_order, index));
+    }
+    order.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| listed[a.1].key.cmp(&listed[b.1].key))
+    });
+    if !l0 && let Some(pair) = order.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(fail(
+            &listed[pair[1].1].key,
+            format!(
+                "its part order equals that of {}; the two cannot be numbered as the fold \
+                 numbers them",
+                listed[pair[0].1].key
+            ),
         ));
     }
-    order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    Ok(order)
+}
+
+/// Loads the objects of a downloaded part that [`listed_part_order`] orders:
+/// `listed` as `catalog list --json` prints them, `read(key)` their bytes,
+/// read in list order.
+pub fn load_listed_objects(
+    listed: &[crate::metrics_holders::ListedObject],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<ObjectSeries>, ObjectsInput), SeriesClassError> {
+    let mut order_of: Vec<Option<ObjectOrder>> = vec![None; listed.len()];
+    for (object_order, index) in listed_part_order(listed)? {
+        order_of[index] = Some(object_order);
+    }
+    let mut objects = Vec::new();
+    for (listed_object, object_order) in listed.iter().zip(order_of) {
+        let Some(order) = object_order else {
+            continue;
+        };
+        let key = &listed_object.key;
+        let fail = |detail: String| SeriesClassError::Object {
+            key: key.clone(),
+            detail,
+        };
+        let bytes = read(key).map_err(fail)?;
+        let series = object_series(&bytes).map_err(fail)?;
+        objects.push(ObjectSeries {
+            key: key.clone(),
+            order,
+            series,
+        });
+    }
+    let input = ObjectsInput::of(listed, objects.len());
+    Ok((objects, input))
+}
+
+/// The [`PartSeries`] [`part_series`] builds from [`load_listed_objects`]'s
+/// objects, read one object at a time. [`listed_part_order`] gives the part
+/// order and its refusals before any object is read; the objects are then
+/// read in part order, each decoded by [`object_series`] and dropped before
+/// the next is read, so only one object's bytes and series list exist at
+/// once. Each series' ordinal list is allocated at its exact holder count
+/// after the last object. A read or decode error names the first failing
+/// object in part order, where [`load_listed_objects`] names the first in
+/// list order; the bin's exit code for both (66) is the same.
+pub fn load_part_series(
+    listed: &[crate::metrics_holders::ListedObject],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(PartSeries, ObjectsInput), SeriesClassError> {
+    let order = listed_part_order(listed)?;
 
     // Per series: its holder count and the union of its pair sets.
     let mut acc: HashMap<u64, (u64, Vec<Key8>)> = HashMap::new();
     let mut objects = Vec::with_capacity(order.len());
-    for (object_order, key) in &order {
+    for (object_order, index) in &order {
+        let key = listed[*index].key.as_str();
         let fail = |detail: String| SeriesClassError::Object {
-            key: (*key).to_string(),
+            key: key.to_string(),
             detail,
         };
         let mut series = {
@@ -3508,7 +3588,7 @@ pub fn load_part_series(
         }
         skeys.shrink_to_fit();
         objects.push(PartObject {
-            key: (*key).to_string(),
+            key: key.to_string(),
             shard: object_order.shard,
             skeys,
         });
@@ -3539,11 +3619,7 @@ pub fn load_part_series(
         .map(|(skey, _)| skey)
         .zip(holders)
         .collect();
-    let input = ObjectsInput {
-        listed: listed.len() as u64,
-        l0_loaded: objects.len() as u64,
-        skipped_not_l0,
-    };
+    let input = ObjectsInput::of(listed, objects.len());
     Ok((PartSeries { objects, series }, input))
 }
 
@@ -3629,22 +3705,32 @@ pub fn run_objects_at(
         mode: "objects".to_string(),
         synthetic: None,
         objects_input: Some(input),
-        order_basis: OBJECTS_ORDER_NOTE.to_string(),
+        order_basis: objects_order_basis(listed).to_string(),
         timing_note: TIMING_NOTE.to_string(),
         report,
         leaf_reads: None,
     })
 }
 
+/// The `order_basis` of an objects-mode run over `listed`.
+fn objects_order_basis(listed: &[ListedObject]) -> &'static str {
+    if has_l0(listed) {
+        OBJECTS_ORDER_NOTE
+    } else {
+        OBJECTS_L1_ORDER_NOTE
+    }
+}
+
 /// [`run_objects_at`] on the [`ObjectsPath::Streaming`] path
 /// ([`load_part_series`], then [`analyze_part_reads`]) with the leaf reads
 /// of `statements`, which `leaf_reads` carries; the rest of the run is the
-/// one [`run_objects_at`] gives. Before any object is read, a statement
-/// whose holders.json `objects_l0` or `objects_l1` differs from `listed`'s
-/// L0 or L1 count is [`SeriesClassError::LeafRead`]: the file belongs to
-/// another part. When no listed object is L1, a statement whose
-/// `named_in_window` differs from its `resolved_objects` is refused the same
-/// way.
+/// one [`run_objects_at`] gives. Before any object is read, a list with no
+/// L0 object is [`SeriesClassError::LeafRead`]: leaf reads are modelled on
+/// L0 objects only. Then a statement whose holders.json `objects_l0` or
+/// `objects_l1` differs from `listed`'s L0 or L1 count is refused the same
+/// way: the file belongs to another part. When no listed object is L1, a
+/// statement whose `named_in_window` differs from its `resolved_objects` is
+/// refused the same way.
 pub fn run_objects_reads(
     listed: &[ListedObject],
     read: impl FnMut(&str) -> Result<Vec<u8>, String>,
@@ -3653,6 +3739,11 @@ pub fn run_objects_reads(
 ) -> Result<SeriesClassRun, SeriesClassError> {
     let level_count = |level: &str| listed.iter().filter(|o| o.level == level).count() as u64;
     let (l0, l1) = (level_count("L0"), level_count("L1"));
+    if !has_l0(listed) {
+        return Err(SeriesClassError::LeafRead(format!(
+            "leaf reads need L0 objects; the objects list has {l1} L1 objects and no L0 object"
+        )));
+    }
     for statement in statements {
         if statement.holders_json_objects_l0 != l0 {
             return Err(SeriesClassError::LeafRead(format!(
@@ -3695,6 +3786,15 @@ pub const OBJECTS_ORDER_NOTE: &str = "objects mode: the ingest hour of a downloa
      objects are skipped (objects_input.skipped_not_l0), so ordinals run over the L0 objects \
      only, and where the part holds L1 entries the ordinal-derived figures can differ from the \
      fold's, which numbers L1 and L0 entries together";
+
+/// The note an objects-mode report over a list with no L0 object carries on
+/// its part order.
+pub const OBJECTS_L1_ORDER_NOTE: &str = "objects mode, L1 list: the part order is the fold's \
+     (ingest hour, shard, writer id, epoch, seq); each L1 object's hour, shard, input-set hash \
+     prefix (8 bytes, as the writer id) and part index (as the epoch) come from its key and its \
+     seq is 0; this matches the fold's order unless two of its records of one hour and shard \
+     share that prefix, and objects whose orders are equal are refused; a list holding an L0 \
+     object is ordered as OBJECTS_ORDER_NOTE says";
 
 /// The note a synthetic report carries on its part order.
 pub const SYNTHETIC_ORDER_NOTE: &str = "synthetic mode: the part order is (ingest hour, shard, \
