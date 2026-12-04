@@ -9995,7 +9995,7 @@ mod tests {
         let no_route = log.lines_with(&[NO_ROUTE_LINE]);
         assert_eq!(no_route.len(), 2, "{no_route:?}");
         let kept = log.lines_with(&[NO_ROUTE_LINE, "completed erasure request's .dreq is kept"]);
-        assert_eq!(kept.len(), 1, "{no_route:?}");
+        assert_eq!(kept.len(), 1, "{kept:?}");
         assert!(
             kept[0].contains("WARN")
                 && kept[0].contains("hours={0}")
@@ -10006,7 +10006,7 @@ mod tests {
         );
         let blocked =
             log.lines_with(&[NO_ROUTE_LINE, "no .done is written until an operator fold"]);
-        assert_eq!(blocked.len(), 1, "{no_route:?}");
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
         assert!(
             blocked[0].contains("hours={1}"),
             "the completion line names hour 1 alone: {}",
