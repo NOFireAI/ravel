@@ -681,8 +681,8 @@ pub struct ServerConfig {
     /// rather than a hardcoded default, and validates the sourced ceiling.
     pub gc: ravel_maintain::GcConfigValues,
     /// The query engine's enforced deadline (`EngineConfig::deadline`),
-    /// resolved from `--gc-max-query-duration` (11m derived when unset), ADR-0050 section
-    /// 4, EC4. `main` validates this exact value `<=` stored
+    /// resolved from `--gc-max-query-duration` (11m derived when unset),
+    /// ADR-0050 section 4, EC4. `main` validates this exact value `<=` stored
     /// `sys/gc.max_query_duration` before building this config; [`start`] then
     /// builds the real `QueryEngine` with it, so the deadline validated is the
     /// deadline enforced. Distinct from `sys/gc.max_query_duration` (the GC
