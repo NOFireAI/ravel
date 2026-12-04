@@ -645,15 +645,19 @@
 # metricsbench_flight_sql from --bin-dir (default this directory; a plan
 # holding one refuses 65 without it, or when ravel.yml's ravel-server command
 # does not carry --audit-mode off exactly once). Its list's overlay adds
-# --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317;
-# the bin reads the bearer token from METRICSBENCH_RAVEL_TOKEN, named on its
-# argv, never the token itself. After it exits the coordinator's "flight sql
-# statement figures" line for that id is read from ravel-server's compose log
-# (up to 10 tries 1 s apart after a DoGet, else once) and kept in the record
-# and the sidecar; a non-zero bin exit fails step statements-LABEL, and a line that is
-# missing, duplicated, malformed or unexpected fails step diagnostics. Each
-# list's results summary reaches stamps.json through standard input, never as
-# one argument, which Linux caps at 131,072 bytes.
+# --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317
+# when the list's processes are created, so plan refuses 64 a recreate-false
+# list holding one after a list holding none. The bin reads the bearer token
+# from METRICSBENCH_RAVEL_TOKEN, named on its argv, never the token itself.
+# After it exits the coordinator's "flight sql statement figures" line for
+# that id is read from ravel-server's compose log (up to 10 tries 1 s apart
+# after a DoGet, else once) and kept in the record and the sidecar; a
+# non-zero bin exit, or an exit 0 with no out file, fails step
+# statements-LABEL, and a line that is missing, duplicated, malformed or
+# unexpected, or a last read whose compose logs exited non-zero (source
+# unread), fails step diagnostics. Each list's results summary reaches
+# stamps.json through standard input, never as one argument, which Linux caps
+# at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
 #
 # The stack is always torn down with `docker compose ... down -v` (after its
@@ -664,7 +668,9 @@
 #   0   every step passed
 #   64  usage error, including --ravel-image-id with a digest-pinned
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
-#       image at all on a run that starts Ravel (neither form)
+#       image at all on a run that starts Ravel (neither form), and with
+#       --readback-kept a recreate-false list holding a flight-sql
+#       statement after a list holding none
 #   65  a refused input (see refusals above, and with --readback-kept a
 #       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits, or
 #       a flight-sql statement with no executable metricsbench_flight_sql
@@ -684,9 +690,10 @@
 #       and step diagnostics, after the last list, for a timed-out
 #       statement with no record, an instrumented answer with no timing
 #       block, a query id that differs, a flight-sql statement with no
-#       single parsable figures line, or a sidecar that disagrees with the
-#       records; a list whose Flight SQL client exited non-zero, as
-#       statements-LABEL; and a results, retry, probe-check or diagnostics
+#       single parsable figures line or whose last figures read failed
+#       (unread), or a sidecar that disagrees with the records; a list
+#       whose Flight SQL client exited non-zero, or exited 0 with no out
+#       file, as statements-LABEL; and a results, retry, probe-check or diagnostics
 #       stamp that could not be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
