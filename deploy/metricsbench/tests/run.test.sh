@@ -704,6 +704,25 @@
 #                                       -> 65, nothing started
 #   readback_kept_listen_grpc_refused   --listen-grpc ADDR -> 65, nothing
 #                                       started
+#   readback_kept_b_read_permits, _eq --cpu-gate-read-permits 2, then =3, in
+#                                       RAVEL_SERVER_B_EXTRA_FLAGS -> 0;
+#                                       server b's command is ravel.yml's,
+#                                       --mode query, then the pair once;
+#                                       server a's carries none; stamped
+#   readback_kept_read_permits_server_a
+#                                       the same in RAVEL_SERVER_EXTRA_FLAGS
+#                                       -> 65, nothing started
+#   readback_kept_b_read_permits_bad_0, _bad_word, _bad_lead_zero, _missing
+#                                       0, two, 02 or no value -> 65 naming
+#                                       the flag and the variable
+#   readback_kept_30d_targets, _single
+#                                       readback-30d targets a and b on a
+#                                       pair -> 0, a then b per probe with
+#                                       one request; targets b on a single
+#                                       list -> 64, nothing started
+#   readback_kept_shipped_gate       diagnostic-gate.json -> 0: every label
+#                                       and id in order, 106 records, the
+#                                       permits pair on server b alone
 #   readback_kept_sidecar_dup, _drop, _ghost
 #                                       a record with two sidecar lines or
 #                                       none, a line naming no record -> 70
@@ -8359,10 +8378,66 @@ expect_err "readback_kept_diagnostics_flag_refused: stderr names the flag" "--re
 RAVEL_SERVER_B_EXTRA_FLAGS="--query-diagnostics-max-bytes 0" rk_case readback_kept_diagnostics_flag_refused_b --statements "${RK_ONE}"
 rk_expect_refused readback_kept_diagnostics_flag_refused_b 65
 expect_err "readback_kept_diagnostics_flag_refused_b: stderr names the flag in server b's variable" "--readback-kept with --query-diagnostics-max-bytes in RAVEL_SERVER_B_EXTRA_FLAGS"
+expect_err "readback_kept_diagnostics_flag_refused_b: and the three flags server b takes" \
+  "a query process there takes only --otlp-trace-endpoint URL, --gc-max-query-duration DURATION and --cpu-gate-read-permits N, so"
 # readback_kept_listen_grpc_refused: a listener flag is outside the allow-list.
 RAVEL_SERVER_EXTRA_FLAGS="--listen-grpc 0.0.0.0:4317" rk_case readback_kept_listen_grpc_refused --statements "${RK_ONE}"
 rk_expect_refused readback_kept_listen_grpc_refused 65
 expect_err "readback_kept_listen_grpc_refused: stderr names the flag" "--readback-kept with --listen-grpc in RAVEL_SERVER_EXTRA_FLAGS"
+
+# readback_kept_b_read_permits: server b of a pair takes the read gate's
+# permits, in either form, and server a never sees them.
+for rk_form in space eq; do
+  if [ "${rk_form}" = space ]; then
+    rk_name=readback_kept_b_read_permits rk_n=2 rk_flags="--cpu-gate-read-permits 2"
+  else
+    rk_name=readback_kept_b_read_permits_eq rk_n=3 rk_flags="--cpu-gate-read-permits=3"
+  fi
+  RAVEL_SERVER_B_EXTRA_FLAGS="${rk_flags}" rk_case "${rk_name}" --statements "${TMP}/rk-statements/ab.json"
+  expect_rc "${rk_name}" 0
+  rk_assert "${rk_name}: server b's command is ravel.yml's, --mode query, then the pair once; server a's has none; stamped; unchanged" \
+    "${HERE}/../ravel.yml" "${rk_flags}" "${rk_n}" <<'PY'
+text = open(ARGS[0]).read().splitlines()
+at = text.index("  ravel-server:")
+at = next(i for i in range(at + 1, len(text)) if text[i].rstrip() == "    command:")
+items = []
+for line in text[at + 1:]:
+    if not line.strip() or line.strip().startswith("#"):
+        continue
+    if not line.startswith("      - "):
+        break
+    items.append(line[len("      - "):].strip('"'))
+assert "--cpu-gate-read-permits" not in items and "all" in items, items
+want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumerate(items)] + ["--cpu-gate-read-permits", ARGS[2]]
+svc = j("ab.overlay.yml")["services"]
+b, a = svc["ravel-server-b"]["command"], svc["ravel-server"]["command"]
+assert b == want, b
+assert "--cpu-gate-read-permits" not in a and not any(v.startswith("--cpu-gate-read-permits") for v in a), a
+rk = j("stamps.json")["readback_kept"]
+assert rk["server_b_extra_flags"] == ARGS[1], rk["server_b_extra_flags"]
+assert rk["server_extra_flags"] == "", rk["server_extra_flags"]
+assert rk["readonly"]["verdict"].startswith("unchanged"), rk["readonly"]
+PY
+done
+# readback_kept_read_permits_server_a: server a and the fanout workers keep
+# the two flags; the permits flag there is refused like any other word.
+RAVEL_SERVER_EXTRA_FLAGS="--cpu-gate-read-permits 2" rk_case readback_kept_read_permits_server_a --statements "${TMP}/rk-statements/ab.json"
+rk_expect_refused readback_kept_read_permits_server_a 65
+expect_err "readback_kept_read_permits_server_a: stderr names the flag in server a's variable" "--readback-kept with --cpu-gate-read-permits in RAVEL_SERVER_EXTRA_FLAGS"
+expect_err "readback_kept_read_permits_server_a: and the two flags server a takes" "a query process there takes only --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, so"
+# readback_kept_b_read_permits_bad_*: N is digits from 1, no sign or leading
+# zero, and present.
+for rk_bad in bad_0 bad_word bad_lead_zero missing; do
+  case "${rk_bad}" in
+    bad_0) rk_flags="--cpu-gate-read-permits 0" rk_want="--readback-kept with --cpu-gate-read-permits 0 in RAVEL_SERVER_B_EXTRA_FLAGS:" ;;
+    bad_word) rk_flags="--cpu-gate-read-permits two" rk_want="--readback-kept with --cpu-gate-read-permits two in RAVEL_SERVER_B_EXTRA_FLAGS:" ;;
+    bad_lead_zero) rk_flags="--cpu-gate-read-permits 02" rk_want="--readback-kept with --cpu-gate-read-permits 02 in RAVEL_SERVER_B_EXTRA_FLAGS:" ;;
+    missing) rk_flags="--cpu-gate-read-permits" rk_want="--readback-kept with --cpu-gate-read-permits in RAVEL_SERVER_B_EXTRA_FLAGS and no value" ;;
+  esac
+  RAVEL_SERVER_B_EXTRA_FLAGS="${rk_flags}" rk_case "readback_kept_b_read_permits_${rk_bad}" --statements "${TMP}/rk-statements/ab.json"
+  rk_expect_refused "readback_kept_b_read_permits_${rk_bad}" 65
+  expect_err "readback_kept_b_read_permits_${rk_bad}: stderr names the flag, its value and the variable" "${rk_want}"
+done
 
 # The sidecar's exactly-once rule: one line per record of the instrumented
 # kinds and no line without a record, or step diagnostics fails once the
@@ -8747,6 +8822,78 @@ check "readback_kept_shipped_leg_h: multistep is one 1d-step range of 30 steps p
   'all(s["kind"] == "promql-range" and s["step_ms"] == 86400000 and s["range_ms"] == 29 * 86400000 and s["end_offset_ms"] == 30 * 86400000 for s in j("readback-kept.plan.json")["lists"][10]["statements"])'
 check "readback_kept_shipped_leg_h: 30d unaligned ends at the newest window end, aligned on the UTC midnight before it" \
   'all(s["end_offset_ms"] == 30 * 86400000 for s in j("readback-kept.plan.json")["lists"][6]["statements"]) and all((j("readback-kept.plan.json")["source"]["anchor_ms"] + s["end_offset_ms"]) % 86400000 == 0 and 0 < 30 * 86400000 - s["end_offset_ms"] < 86400000 for s in j("readback-kept.plan.json")["lists"][9]["statements"])'
+# readback_kept_30d_targets: readback-30d on both servers of a pair, a then b
+# per probe in the probe file's order, one request each; target b needs the
+# pair shape.
+printf '{"bucket": "mbr-3941d-7a92b7-ravel", "description": "test 30d targets", "lists": %s}\n' \
+  '[{"label": "t30", "shape": "pair", "image_b": "same", "statements": [
+    {"expand": "readback-30d", "aligned": false, "targets": ["a", "b"], "id_prefix": "t30"}]}]' \
+  >"${TMP}/rk-statements/h-30d-targets.json"
+printf '{"bucket": "mbr-3941d-7a92b7-ravel", "description": "test 30d target b on one server", "lists": %s}\n' \
+  '[{"label": "t30", "shape": "single", "statements": [
+    {"expand": "readback-30d", "aligned": false, "targets": ["b"], "id_prefix": "t30"}]}]' \
+  >"${TMP}/rk-statements/h-30d-target-b-single.json"
+rk_case readback_kept_30d_targets --statements "${TMP}/rk-statements/h-30d-targets.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
+expect_rc readback_kept_30d_targets 0
+rk_assert "readback_kept_30d_targets: ids a then b per probe, each pair one request on its own target, b sent to 4319" <<'PY'
+P = ("samples-0", "samples-1", "histogram-samples")
+r = jl("t30.results.jsonl")
+assert [x["id"] for x in r] == [f"t30-{k}-{t}" for k in P for t in ("a", "b")], [x["id"] for x in r]
+assert [x["target"] for x in r] == ["a", "b"] * 3, [x["target"] for x in r]
+sts = j("readback-kept.plan.json")["lists"][0]["statements"]
+assert [(s["id"], s["target"]) for s in sts] == [(x["id"], x["target"]) for x in r], sts
+for a, b in zip(sts[0::2], sts[1::2]):
+    assert a["request"] == b["request"] and a["query"] == b["query"], (a, b)
+    assert a["end_offset_ms"] == b["end_offset_ms"] == 30 * 86400000 and a["query"].endswith("[2592000000ms])"), a
+assert len({s["query"] for s in sts}) == 3, sts
+assert sum(1 for l in lines() if l.startswith("curl http://127.0.0.1:4319/api/v1/query ")) == 3, lines()
+assert sum(1 for l in lines() if l.startswith("curl http://127.0.0.1:4318/api/v1/query ")) == 3, lines()
+PY
+rk_case readback_kept_30d_targets_single --statements "${TMP}/rk-statements/h-30d-target-b-single.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
+rk_expect_refused readback_kept_30d_targets_single 64
+expect_err "readback_kept_30d_targets_single: stderr names the rule" "target b needs shape pair"
+
+# readback_kept_shipped_gate: the read-gate pair, server b with two read
+# permits, in an invocation of its own.
+RAVEL_SERVER_B_EXTRA_FLAGS="--cpu-gate-read-permits 2" rk_case readback_kept_shipped_gate \
+  --statements "${RK_SHIPPED}/diagnostic-gate.json" --real-s3-bucket-prefix mbr-3941d-7a92b7
+expect_rc readback_kept_shipped_gate 0
+rk_shipped_ids "readback_kept_shipped_gate: the labels in order, every record id in order, the retry lists empty" \
+  '{**{f"diagnostic-gate-p{p}": [f"gate-samples-0-{i:02d}-{t}" for i in range(10) for t in (("a", "b") if i % 2 == 0 else ("b", "a"))] for p in range(1, 6)},
+    "diagnostic-gate-30d": [f"gate-30d-{k}-{t}" for k in P for t in ("a", "b")],
+    "diagnostic-gate-600s": [], "diagnostic-gate-30d-600s": []}'
+rk_assert "readback_kept_shipped_gate: limits, list flags, scrapes, the permits on server b alone, 106 records" <<'PY'
+plan = j("readback-kept.plan.json")
+assert [(f["time_limit_s"], f["retry_timeout_s"]) for f in plan["files"]] == [(1500, 600)], plan["files"]
+lists = [l for l in plan["lists"] if l["retry_of"] is None]
+labels = [f"diagnostic-gate-p{p}" for p in range(1, 6)] + ["diagnostic-gate-30d"]
+assert [l["label"] for l in lists] == labels, [l["label"] for l in lists]
+for l in lists:
+    got = (l["shape"], l["image_b"], l["droppable"], l["collector"], l["uninstrumented"], l["time_limit_s"])
+    assert got == ("pair", "same", True, False, [], 1500), (l["label"], got)
+assert [l["recreate"] for l in lists] == [True, False, False, False, False, False], [l["recreate"] for l in lists]
+for l in lists[:5]:
+    assert [s["scrape_metrics"] for s in l["statements"]] == [True] + [False] * 19, l["label"]
+assert not any(s["scrape_metrics"] for s in lists[5]["statements"]), lists[5]["statements"]
+scrapes = [l for l in lines() if l.startswith("curl ") and "/metrics" in l]
+assert scrapes == ["curl http://127.0.0.1:4318/metrics "] * 10, scrapes
+for l in labels[:5]:
+    got = sorted(f for f in os.listdir(os.path.join(out, "bodies", l)) if f.endswith(".txt"))
+    assert got == ["gate-samples-0-00-a.metrics-after.txt", "gate-samples-0-00-a.metrics-before.txt"], (l, got)
+assert sorted(f for f in os.listdir(out) if f.endswith(".overlay.yml")) == ["diagnostic-gate-p1.overlay.yml"], os.listdir(out)
+svc = j("diagnostic-gate-p1.overlay.yml")["services"]
+b, a = svc["ravel-server-b"]["command"], svc["ravel-server"]["command"]
+assert b.count("--cpu-gate-read-permits") == 1 and b[b.index("--cpu-gate-read-permits") + 1] == "2", b
+assert "--cpu-gate-read-permits" not in a and a == b[:-2], (a, b)
+assert svc["ravel-server-b"]["image"] == j("stamps.json")["ravel_image"]["reference"], svc
+rk = j("stamps.json")["readback_kept"]
+assert rk["server_b_extra_flags"] == "--cpu-gate-read-permits 2" and rk["server_extra_flags"] == "", rk
+assert all(rk["lists"][l]["recreated"].startswith("no:") for l in labels[1:]), {l: rk["lists"][l]["recreated"] for l in labels}
+c = {l: v["results"]["record_count"] for l, v in rk["lists"].items()}
+assert c == {**{l: 20 for l in labels[:5]}, "diagnostic-gate-30d": 6, "diagnostic-gate-600s": 0, "diagnostic-gate-30d-600s": 0}, c
+assert sum(c.values()) == 106, c
+PY
+
 # utc-days names expected_count 90: a source whose windows span 31 days
 # gives 93 and is refused before anything starts.
 RK_SRC="${RK_SRC_H_GAP}"

@@ -597,9 +597,12 @@
 # --passes, --reps, --rss-band, the folded-catalog and objects bands,
 # --anchor-ms, --profile). RAVEL_SERVER_EXTRA_FLAGS and
 # RAVEL_SERVER_B_EXTRA_FLAGS take only --otlp-trace-endpoint URL and
-# --gc-max-query-duration DURATION, as `flag value` or `flag=value`, and
-# anything else in them is refused 65 naming the word; the overlay writes
-# them into the command, replacing ravel.yml's value. A list that does not
+# --gc-max-query-duration DURATION, and RAVEL_SERVER_B_EXTRA_FLAGS also
+# --cpu-gate-read-permits N (N from 1, no leading zero), each as `flag value`
+# or `flag=value`, and anything else in them is refused 65 naming the word;
+# the overlay writes them into the command, replacing ravel.yml's value.
+# RAVEL_SERVER_B_EXTRA_FLAGS reaches the server b of every pair list of the
+# invocation. A list that does not
 # parse is 64. Steps: image,
 # readonly-before, then per list (tls for the first fanout list, collector
 # once; the list's services recreated with --no-deps and waited for unless it
@@ -3170,7 +3173,7 @@ EXPANSIONS = {
     "readback-series-listing": {"id"} | EXPAND_COMMON,
     "readback-multistep": {"id_prefix"} | EXPAND_COMMON,
     "readback-utc-days": {"id_prefix"} | EXPAND_COMMON,
-    "readback-30d": {"id_prefix", "aligned"} | EXPAND_COMMON,
+    "readback-30d": {"id_prefix", "aligned", "targets"} | EXPAND_COMMON,
 }
 MAX_PASSES = 5
 NOT_RUN = "not run, time limit"
@@ -3341,6 +3344,14 @@ def expand(e, ctx, where):
     return out
 
 
+def expand_targets(e, where):
+    targets = e.get("targets", ["a"])
+    if not isinstance(targets, list) or not targets or any(t not in ("a", "b") for t in targets) \
+            or len(set(targets)) != len(targets):
+        usage(f"{where}: targets is a list of distinct a and b")
+    return targets
+
+
 def expand_kind(e, kind, ctx, where):
     probes, names = ctx["probes"]()
     src, base = ctx["source"], ctx["base"]
@@ -3356,10 +3367,7 @@ def expand_kind(e, kind, ctx, where):
         first = e.get("first")
         if first is not None and (not is_int(first) or first < 1):
             usage(f"{where}: first is a positive integer")
-        targets = e.get("targets", ["a"])
-        if not isinstance(targets, list) or not targets or any(t not in ("a", "b") for t in targets) \
-                or len(set(targets)) != len(targets):
-            usage(f"{where}: targets is a list of distinct a and b")
+        targets = expand_targets(e, where)
         prefix = e.get("id_prefix", "w")
         for key in keys:
             sel = probes[key]["selector"]
@@ -3383,6 +3391,7 @@ def expand_kind(e, kind, ctx, where):
                      query='{__name__=~"' + alt.replace("\\", "\\\\").replace('"', '\\"') + '"}',
                      end_offset_ms=hi - base, range_ms=hi - lo)]
     prefix = e.get("id_prefix", kind.split("-", 1)[1])
+    targets = expand_targets(e, where) if kind == "readback-30d" else ["a"]
     for key in keys:
         sel = probes[key]["selector"]
         if kind == "readback-multistep":
@@ -3406,8 +3415,10 @@ def expand_kind(e, kind, ctx, where):
             if not isinstance(aligned, bool):
                 usage(f"{where}: readback-30d needs aligned true or false")
             end = hi // DAY_MS * DAY_MS if aligned else hi
-            out.append(dict(common, id=f"{prefix}-{slug(key)}", kind="promql-instant", target="a",
-                            query=f"count_over_time({sel}[{30 * DAY_MS}ms])", end_offset_ms=end - base))
+            for t in targets:
+                sid = f"{prefix}-{slug(key)}" + (f"-{t}" if len(targets) > 1 else "")
+                out.append(dict(common, id=sid, kind="promql-instant", target=t,
+                                query=f"count_over_time({sel}[{30 * DAY_MS}ms])", end_offset_ms=end - base))
     return out
 
 
@@ -4610,35 +4621,47 @@ collector=0
 readback_source=""
 statement_files=()
 # The caller's values, before the stamps section resets the first for the
-# Stage 1 steps: --readback-kept allows only two query flags in either.
+# Stage 1 steps: --readback-kept allows only two query flags in the first and
+# three in the second (rk_allow_extra_flags).
 caller_extra_flags="${RAVEL_SERVER_EXTRA_FLAGS:-}"
 caller_b_extra_flags="${RAVEL_SERVER_B_EXTRA_FLAGS:-}"
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 # rk_allow_extra_flags VAR VALUE: --readback-kept lets a query process take
-# --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, each with
-# one value as `flag value` or `flag=value`, and refuses every other word.
+# --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, and server b
+# (RAVEL_SERVER_B_EXTRA_FLAGS) also --cpu-gate-read-permits N, each with one
+# value as `flag value` or `flag=value`, and refuses every other word. The
+# permits flag sizes an in-process gate and writes nothing.
 rk_allow_extra_flags() {
-  local var="$1" words=() i=0 w v
+  local var="$1" words=() i=0 w f v takes="--otlp-trace-endpoint URL and --gc-max-query-duration DURATION"
+  [ "$var" != RAVEL_SERVER_B_EXTRA_FLAGS ] ||
+    takes="--otlp-trace-endpoint URL, --gc-max-query-duration DURATION and --cpu-gate-read-permits N"
   read -r -a words <<<"$2"
   while [ "$i" -lt "${#words[@]}" ]; do
     w="${words[$i]}"
-    case "$w" in
-      --otlp-trace-endpoint=* | --gc-max-query-duration=*)
-        v="${w#*=}"
-        i=$((i + 1))
-        ;;
-      --otlp-trace-endpoint | --gc-max-query-duration)
-        v="${words[$((i + 1))]:-}"
-        i=$((i + 2))
-        ;;
-      *) refuse "--readback-kept with ${w} in ${var}: a query process there takes only --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, so nothing else can make it write to, or point it away from, the kept bucket" ;;
+    f="${w%%=*}"
+    case "$f" in
+      --otlp-trace-endpoint | --gc-max-query-duration) ;;
+      --cpu-gate-read-permits) [ "$var" = RAVEL_SERVER_B_EXTRA_FLAGS ] || f="" ;;
+      *) f="" ;;
     esac
+    [ -n "$f" ] ||
+      refuse "--readback-kept with ${w} in ${var}: a query process there takes only ${takes}, so nothing else can make it write to, or point it away from, the kept bucket"
+    if [ "$f" = "$w" ]; then
+      v="${words[$((i + 1))]:-}"
+      i=$((i + 2))
+    else
+      v="${w#*=}"
+      i=$((i + 1))
+    fi
     case "$v" in
-      "" | -*) refuse "--readback-kept with ${w%%=*} in ${var} and no value: it takes exactly one" ;;
-      *[\"\'\\\$]*) refuse "--readback-kept with ${w%%=*} ${v} in ${var}: a quote, backslash or dollar sign would let compose split or substitute the value" ;;
+      "" | -*) refuse "--readback-kept with ${f} in ${var} and no value: it takes exactly one" ;;
+      *[\"\'\\\$]*) refuse "--readback-kept with ${f} ${v} in ${var}: a quote, backslash or dollar sign would let compose split or substitute the value" ;;
     esac
+    if [ "$f" = --cpu-gate-read-permits ] && ! [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+      refuse "--readback-kept with ${f} ${v} in ${var}: it takes a count of at least 1, digits with no sign or leading zero"
+    fi
   done
 }
 
