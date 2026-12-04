@@ -49,7 +49,9 @@ of the same query on one process, over any corpus and any slice partition.
   query reads one consistent view of the data.
 - Workers fetch, decode, matcher-prune and apply erasure predicates, and
   send each series of each segment back as its own frame, unmerged.
-  They do not aggregate and they do not evaluate.
+  They do not aggregate and they do not evaluate. A Flight SQL metrics
+  slice applies no matcher: its worker scans every series of its segments,
+  and the coordinator applies the statement's filters.
 - The coordinator k-way merges every slice under the existing total order.
   Then it runs the unchanged PromQL evaluator, or the unchanged
   single-partition SQL aggregation.
