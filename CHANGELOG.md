@@ -6,6 +6,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Upgrade: `rate` and `increase` can give lower values on a new or reset
+counter (#3788).** On a counter in its first minutes, or after a reset that
+follows a missed scrape, they now give what Prometheus 2.53 and later give.
+The new values are lower, never higher. The old value was up to about 13
+percent higher with five samples in the window, and up to 40 percent higher
+with two. A rule that compares such a value with a threshold can fire later,
+or not fire, in the series' first windows. No flag restores the old values.
+See the entry under Fixed.
+
 ## [0.37.0] - 2026-11-28
 
 **0.37.0 writes a sum and a zero count on the declared-column stamps of logs,
