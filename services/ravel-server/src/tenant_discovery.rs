@@ -1,14 +1,10 @@
 //! Shared storage-derived tenant discovery for the maintenance and fold
 //! background tasks (ADR-0048 decision 3).
 //!
-//! Both tasks used to learn their tenant set only from `--tenant-token` and
-//! `--maintain-tenant`, so a deployment authenticating tenants through OIDC
-//! or mTLS -- which populates neither flag -- silently ran neither task for
-//! any of them (the `--maintain-tenant` startup warning only fires when the
-//! merged list is entirely empty, so a
-//! stale non-empty list is still silent for a newly onboarded tenant). This
-//! module replaces the flag-derived set with [`ravel_maintain::discover_tenants`]
-//! and narrows it to an optional flag *restriction* instead.
+//! Both tasks take their tenant set from [`ravel_maintain::discover_tenants`],
+//! not from `--tenant-token` and `--maintain-tenant`: a deployment that
+//! authenticates tenants through OIDC or mTLS populates neither flag. This
+//! module narrows the discovered set to an optional flag *restriction*.
 //!
 //! `restrict: None` means no restriction is configured (every discovered
 //! tenant is maintained); this is distinct from `Some(&[])`, which would mean
