@@ -1287,7 +1287,9 @@ holds on the bucket's records only (`bucket_is_held`,
 `crates/ravel-maintain/src/erasure_rewrite.rs` near 674). This amendment
 does not restate the deferral cause that bullet names for a held request;
 ADR-4747, "Contradictions found, reported and not fixed", item 1, reports
-it (#1129).
+it (#1129). (The sentence on the rewrite, the refold and `.done` holds for
+a hold scoped to catalog keys only: see the legal-hold scope correction
+below.)
 
 **Section 7, point 4.** For a tenant with erasure obligations, the
 recommended catalog lock scope is `catalog/<signal>/HEAD` alone, with the
@@ -1298,3 +1300,44 @@ slice-bound amendment above). A lock with `R` past the
 deadline stays a modifier the operator budgets, with the bound its
 posture states, not an unsupported configuration (ADR-4747 decision (b),
 owner question 2).
+
+## Correction (2026-12-04, #4882): which legal holds pause the rewrite and .done
+
+<!-- amendment-applies: sections="Amendment (2026-12-01, #4747): completion waits for the catalog HEAD" pointer="legal-hold scope correction" -->
+
+This section corrects one sentence of the catalog completion amendment
+above, read on `main` at 51e22b130. It changes no decision, no code and no
+persistent format. That amendment's "Section 6, the legal-hold bullet"
+says that the hold does not pause the rewrite, the refold or `.done`. That
+is true of a hold scoped to catalog keys only (`t/<tenant_hex>/catalog/`).
+It is not true of a hold that covers a bucket's commit records, and a
+whole-tenant scope covers both the catalog keys and the commit records.
+
+A legal hold scope is a key prefix (`LegalHoldCheck::is_protected`,
+`crates/ravel-maintain/src/legal_hold.rs`). A bucket's commit records sit
+under `t/<tenant_hex>/<signal>/c/<shard>/` (`keys::commit_shard_prefix`,
+`crates/ravel-commit/src/keys.rs`). A whole-tenant scope
+(`t/<tenant_hex>/`), a signal scope (`t/<tenant_hex>/<signal>/`) and a
+shard hold (`shard_hold_scopes`, which returns the shard's `l0/`,
+commit-record and `l1/` prefixes) all cover them. `bucket_is_held`
+(`crates/ravel-maintain/src/erasure_rewrite.rs`) tests a bucket's commit,
+compaction and rewrite record keys against the holds. When one is held,
+`erasure_rewrite_bucket` returns `ErasureRewriteOutcome::Held`, and
+`served_set_answer` marks the bucket unresolved and returns
+`ServedSetEnd::NotJudged`, so the maintain pass defers and writes no
+`.done` (`services/ravel-server/src/maintain.rs`). For that bucket the
+completion check adds no refold hour: `gate_head_chains` is the only place
+a completion adds one, and a bucket that ends `NotJudged` reaches it on
+neither completion path.
+
+As ADR-4747's correction "gauge wording, signal and shard holds, the
+refold" states it: a hold that covers a bucket's commit records, as a
+whole-tenant, signal or shard scope does, pauses the erasure rewrite of
+that bucket and the request's `.done`; a hold scoped to catalog keys only
+pauses neither of them, nor the refold. For a pending request in a bucket
+held that way, the completion check adds no refold hour until the hold
+clears. Either hold keeps the held stale
+catalog objects out of the catalog sweep, as the bullet says. This is
+section 6's rule that a legal hold wins over erasure.
+
+Refs: #4882, #4747
