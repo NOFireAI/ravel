@@ -5101,12 +5101,13 @@ fragment endpoint that answered; a slice the coordinator ran itself,
 self-mapped or as the fallback after its remote attempts failed, has
 `worker` `local` and `firstFrameMs` `null`, because it has no wire; an
 `error` or `abandoned` entry keeps both `null`; `wireUnionMs` covers the
-remote slices and is `null` when none went remote. The federation fetcher is
-not covered: it sets neither, and what it fetches from a remote cluster
-records no `fanout` entry. A server built before ravel-server set them reads
-`null` for all three in its responses and records. The worker figures are
-present for every worker that sends the report. The first-frame reading is not counted
-in `timerReads`: the decoder holds the clock, not the `QueryTimings`.
+slices another process answered and is `null` when none was. The federation
+fetcher is not covered: it sets neither, and what it fetches from a remote
+cluster records no `fanout` entry. A server built before ravel-server set
+them reads `null` for all three in its responses and records. The worker
+figures are present for every worker that sends the report. The first-frame
+reading is not counted in `timerReads`: the decoder holds the clock, not the
+`QueryTimings`.
 
 Nothing in an entry is charged to a budget, read by `fold_slice` or used to
 compute an answer (`an_older_worker_is_reported_not_reported` pins that a
@@ -5279,12 +5280,13 @@ aborts the process. `ravel-server` installs its own sink, the ring and the
 log line of `services/ravel-server/src/query_diagnostics.rs`, on the two
 PromQL `AppState`s it builds in the `all` and `query` modes: the one the
 public HTTP listener serves and, when an mTLS client listener is
-configured, the one that listener serves. ADR-4802 puts the record on the guard that folds
-usage; that guard is consumed before audit and encode, inside a service
-future the handler outlives, so the record lives on a sibling guard the
-handler owns. The metadata endpoints (labels, label values, series) and the
-untraced `promql_instant`/`promql_range`, which `ravel-server`'s
-`QueryService` and the MCP backend call, own no guard and leave no record.
+configured, the one that listener serves. ADR-4802 puts the record on the
+guard that folds usage; that guard is consumed before audit and encode,
+inside a service future the handler outlives, so the record lives on a
+sibling guard the handler owns. The metadata endpoints (labels, label
+values, series) and the untraced `promql_instant`/`promql_range`, which
+`ravel-server`'s `QueryService` and the MCP backend call, own no guard and
+leave no record.
 
 ### I/O dependency shape
 
