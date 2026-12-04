@@ -671,6 +671,34 @@ async fn metrics_render_the_unknown_section_hold_apart_from_out_of_window() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// The held catalog object gauge's HELP line says which legal holds pause an
+/// erasure: a hold scoped to catalog keys only pauses neither the rewrite, the
+/// refold nor the request's `.done`, and a hold that also covers the bucket's
+/// commit records pauses the rewrite and the `.done`. Exactly this line, once.
+#[tokio::test]
+async fn the_catalog_hold_gauge_help_says_which_holds_pause_an_erasure() {
+    let running = start_test_server(Mode::Maintain, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    let help = "# HELP ravel_maintain_catalog_objects_held_by_legal_hold Catalog objects \
+                (snapshot parts and index objects under the catalog's snap/ and idx/ \
+                prefixes) that the catalog HEAD does not name, older than the protection \
+                horizon, that the catalog sweep kept because of a legal hold, by signal, \
+                summed over the (tenant, signal) pairs swept in this process's most recent \
+                completed maintenance cycle: sum across maintain replicas for the fleet. A \
+                pair with no catalog HEAD adds 0. A pair whose sweep failed, or whose tick \
+                did not reach the sweep (a failed legal-hold refresh), adds nothing that \
+                cycle. A hold scoped to catalog keys only pauses neither the erasure \
+                rewrite, the refold nor the request's .done; a hold that also covers the \
+                bucket's commit records, as a whole-tenant scope does, pauses the rewrite \
+                and the .done. The sweep's INFO line gives the figure per tenant.";
+    assert_eq!(
+        body.lines().filter(|line| *line == help).count(),
+        1,
+        "the gauge's HELP line, exactly and once:\n{body}"
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// Bodies a versioned, locked, compliant bucket answers the control plane's
 /// three server-side GETs with.
 fn fake_bucket_body(subresource: &str) -> &'static str {

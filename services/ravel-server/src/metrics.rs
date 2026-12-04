@@ -7233,9 +7233,11 @@ fn render_maintain_safety_family(
          (tenant, signal) pairs swept in this process's most recent completed maintenance \
          cycle: sum across maintain replicas for the fleet. A pair with no catalog HEAD adds \
          0. A pair whose sweep failed, or whose tick did not reach the sweep (a failed \
-         legal-hold refresh), adds nothing that cycle. A hold over catalog keys pauses \
-         neither the erasure rewrite nor the request's .done. The sweep's INFO line gives \
-         the figure per tenant.",
+         legal-hold refresh), adds nothing that cycle. A hold scoped to catalog keys only \
+         pauses neither the erasure rewrite, the refold nor the request's .done; a hold \
+         that also covers the bucket's commit records, as a whole-tenant scope does, \
+         pauses the rewrite and the .done. The sweep's INFO line gives the figure per \
+         tenant.",
         "gauge",
     );
     for signal in &snapshot.signals {
