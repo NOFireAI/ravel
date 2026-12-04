@@ -1,9 +1,9 @@
 //! Acceptance coverage for the ADR-0071 distributed read fan-out wiring in
 //! `ravel-server`.
 //!
-//! Two properties are proven against real `ravel_server::start`ed servers over
-//! a shared `MemoryStore`, so the whole CLI -> config -> engine -> HTTP chain
-//! runs, not just an in-memory struct:
+//! The properties below are proven against real `ravel_server::start`ed
+//! servers over a shared `MemoryStore`, so the whole CLI -> config -> engine
+//! -> HTTP chain runs, not just an in-memory struct:
 //!
 //! 1. `distributed_query_http_equals_local_http`: a query served by a
 //!    `--distributed-query` process (its cost gate forced open with
@@ -32,6 +32,18 @@
 //!    distinct workload class (`--max-inflight-fragments`) and never draws
 //!    from the client cap. This is the ADR-0071 deliverable-2 no-deadlock
 //!    property driven through the real wiring, not a semaphore unit test.
+//!
+//! 4. `pushdown_http_equals_local_http_and_reports_its_route`: on real
+//!    processes, a `count_over_time` on `/api/v1/query` is answered through
+//!    the aggregation pushdown with its slice served by another process, and
+//!    returns the same data as a local-only process outside the per-run
+//!    diagnostics.
+//!
+//! 5. `a_remote_slice_reports_its_first_frame_and_worker`: the one slice
+//!    another process served is reported in `stats.timings.fanout` with that
+//!    process's fragment endpoint as its `worker` and a `firstFrameMs` within
+//!    its `wallMs`, with a `wireUnionMs` within the query's `wallMs`, and the
+//!    query's diagnostic record carries the same `fanout`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -446,17 +458,6 @@ async fn distributed_query_http_equals_local_http() {
     // accounting nor the query's budgets (ADR-0071 pinned-record amendment), so
     // the distributed query's pooled accounting equals the local query's, that
     // one extra GET not included.
-    let strip_diagnostics = |body: &serde_json::Value| -> serde_json::Value {
-        let mut data = body["data"].clone();
-        let stats = data["stats"].as_object_mut().expect("stats is an object");
-        stats
-            .remove("phases")
-            .expect("stats carries the per-phase cost split");
-        stats
-            .remove("timings")
-            .expect("stats carries the stage timings");
-        data
-    };
     assert_eq!(
         strip_diagnostics(&distributed_body),
         strip_diagnostics(&local_body),
@@ -647,12 +648,232 @@ fn strip_diagnostics(body: &serde_json::Value) -> serde_json::Value {
 /// anything of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pushdown_http_equals_local_http_and_reports_its_route() {
+    let PushdownSetup {
+        worker,
+        coordinator,
+        local,
+        w_endpoint: _,
+        index,
+        token,
+        ready_index,
+        ready_attempts,
+        time,
+        c_base,
+        l_base,
+    } = pushdown_setup().await;
+
+    let before = scrape_metrics(&c_base).await;
+    let distributed_body = instant_query(&c_base, &token, PUSHDOWN_QUERY, time).await;
+    let after = scrape_metrics(&c_base).await;
+    let remote = (
+        metric_value(&before, REMOTE) as u64,
+        metric_value(&after, REMOTE) as u64,
+    );
+    let fallback = (
+        metric_value(&before, FALLBACK) as u64,
+        metric_value(&after, FALLBACK) as u64,
+    );
+    let local_body = instant_query(&l_base, &token, PUSHDOWN_QUERY, time).await;
+    eprintln!(
+        "tenant pd-{index}, readiness tenant pd-{ready_index}, readiness attempts \
+         {ready_attempts}, {REMOTE} {} -> {}, {FALLBACK} {} -> {}, routes C={} L={}, value {}",
+        remote.0,
+        remote.1,
+        fallback.0,
+        fallback.1,
+        distributed_body["data"]["stats"]["timings"]["route"],
+        local_body["data"]["stats"]["timings"]["route"],
+        distributed_body["data"]["result"][0]["value"][1]
+    );
+
+    assert_eq!(remote.1, remote.0 + 1, "W served the one slice");
+    assert_eq!(fallback.1, fallback.0, "no slice fell back to C");
+    assert_eq!(distributed_body["status"], "success", "{distributed_body}");
+    assert_eq!(local_body["status"], "success", "{local_body}");
+    assert_eq!(
+        distributed_body["data"]["stats"]["timings"]["route"], "pushdown",
+        "C answers through the pushdown: {distributed_body}"
+    );
+    assert_eq!(
+        local_body["data"]["stats"]["timings"]["route"], "local",
+        "L has no distribution: {local_body}"
+    );
+    assert_eq!(
+        strip_diagnostics(&distributed_body),
+        strip_diagnostics(&local_body),
+        "pushed `data` must equal local outside the per-run diagnostics:\n  \
+         distributed={distributed_body}\n  local={local_body}"
+    );
+    for body in [&distributed_body, &local_body] {
+        let result = body["data"]["result"]
+            .as_array()
+            .expect("result is an array");
+        assert_eq!(result.len(), 1, "exactly one series: {body}");
+        assert_eq!(result[0]["value"][1], "2", "both samples counted: {body}");
+    }
+
+    coordinator.shutdown().await.expect("C shuts down");
+    worker.shutdown().await.expect("W shuts down");
+    local.shutdown().await.expect("L shuts down");
+}
+
+/// ADR-4802 V1, issue #4819: on real processes, the one slice of a query that
+/// another process served reports, in `stats.timings.fanout`, the worker that
+/// answered it and its time to first frame, and the query reports its
+/// `wireUnionMs`.
+///
+/// Runs on [`pushdown_setup`]'s topology. The asserted tenant is queried once
+/// on C, and C's `ravel_distrib_slices_remote_total` rising by exactly 1 and
+/// `ravel_distrib_slices_fallback_total` by 0 across that query is what proves
+/// its one slice entry is the remote hop. That entry's `worker` is W's
+/// `fragment_endpoint` as W's heartbeat record states it, and its
+/// `firstFrameMs` lies within its `wallMs`; `wireUnionMs` lies within the
+/// query's `wallMs`. The diagnostic record C keeps for the query carries the
+/// same `fanout`, and L, which distributes nothing, renders no `fanout`.
+/// The clocks are real, so only these relations are asserted; the distrib
+/// unit test `the_transport_stamps_first_frame_and_worker` pins the figures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_slice_reports_its_first_frame_and_worker() {
+    let PushdownSetup {
+        worker,
+        coordinator,
+        local,
+        w_endpoint,
+        index,
+        token,
+        time,
+        c_base,
+        l_base,
+        ..
+    } = pushdown_setup().await;
+
+    let before = scrape_metrics(&c_base).await;
+    let body = instant_query(&c_base, &token, PUSHDOWN_QUERY, time).await;
+    let after = scrape_metrics(&c_base).await;
+    assert_eq!(
+        metric_value(&after, REMOTE) as u64,
+        metric_value(&before, REMOTE) as u64 + 1,
+        "W served the asserted tenant's one slice: {body}"
+    );
+    assert_eq!(
+        metric_value(&after, FALLBACK) as u64,
+        metric_value(&before, FALLBACK) as u64,
+        "no slice fell back to C: {body}"
+    );
+    assert_eq!(body["status"], "success", "{body}");
+
+    let timings = &body["data"]["stats"]["timings"];
+    let fanout = &timings["fanout"];
+    let slices = fanout["slices"]
+        .as_array()
+        .expect("fanout lists its slices");
+    eprintln!(
+        "tenant pd-{index}, W {w_endpoint}, slices {}, wireUnionMs {}, wallMs {}",
+        fanout["slices"], fanout["wireUnionMs"], timings["wallMs"]
+    );
+    assert_eq!(slices.len(), 1, "one segment, one slice: {fanout}");
+    let slice = &slices[0];
+    assert_eq!(
+        slice["worker"],
+        w_endpoint.as_str(),
+        "the entry names the worker that answered: {slice}"
+    );
+    let first_frame_ms = slice["firstFrameMs"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("a remote slice carries firstFrameMs: {slice}"));
+    let slice_wall_ms = slice["wallMs"].as_f64().expect("wallMs is a number");
+    assert!(
+        (0.0..=slice_wall_ms).contains(&first_frame_ms),
+        "the first frame arrives within the slice's wall: {slice}"
+    );
+    assert_eq!(slice["reported"], true, "W sent its slice report: {slice}");
+    let wire_union_ms = fanout["wireUnionMs"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("a stamped slice yields wireUnionMs: {fanout}"));
+    let query_wall_ms = timings["wallMs"].as_f64().expect("wallMs is a number");
+    assert!(
+        wire_union_ms <= query_wall_ms,
+        "the wire union lies within the query's wall: {timings}"
+    );
+
+    let query_id = timings["queryId"].as_str().expect("timings carry queryId");
+    let record: serde_json::Value = reqwest::Client::new()
+        .get(format!("{c_base}/api/v1/query_diagnostics/{query_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("diagnostics request completes")
+        .json()
+        .await
+        .expect("diagnostics body is JSON");
+    assert_eq!(
+        record["data"]["timings"]["fanout"], *fanout,
+        "the record keeps the response's fanout: {record}"
+    );
+
+    let local_body = instant_query(&l_base, &token, PUSHDOWN_QUERY, time).await;
+    assert_eq!(local_body["status"], "success", "{local_body}");
+    let local_timings = local_body["data"]["stats"]["timings"]
+        .as_object()
+        .expect("L reports its timings");
+    assert!(
+        !local_timings.contains_key("fanout"),
+        "L dispatched no slice: {local_body}"
+    );
+
+    coordinator.shutdown().await.expect("C shuts down");
+    worker.shutdown().await.expect("W shuts down");
+    local.shutdown().await.expect("L shuts down");
+}
+
+/// The query both pushdown tests send: one series' sample count, which every
+/// slice answers through the aggregation pushdown.
+const PUSHDOWN_QUERY: &str = "count_over_time(m[15m])";
+/// The coordinator's counter of slices another process served.
+const REMOTE: &str = "ravel_distrib_slices_remote_total";
+/// The coordinator's counter of slices it read itself after a remote attempt
+/// failed.
+const FALLBACK: &str = "ravel_distrib_slices_fallback_total";
+
+/// What [`pushdown_setup`] leaves running and chose.
+struct PushdownSetup {
+    /// W, the `--distributed-query` process that owns the asserted tenant's
+    /// slice.
+    worker: ravel_server::Running,
+    /// C, the `--distributed-query` process the tenants are queried on.
+    coordinator: ravel_server::Running,
+    /// L, the local-only process.
+    local: ravel_server::Running,
+    /// W's `fragment_endpoint` as its heartbeat record states it.
+    w_endpoint: String,
+    /// The asserted tenant is `pd-{index}`.
+    index: usize,
+    /// The asserted tenant's bearer token.
+    token: String,
+    /// The readiness tenant is `pd-{ready_index}`.
+    ready_index: usize,
+    /// Queries of the readiness tenant sent before one showed the remote hop.
+    ready_attempts: u32,
+    /// The query time, in whole seconds.
+    time: i64,
+    /// C's HTTP base URL.
+    c_base: String,
+    /// L's HTTP base URL.
+    l_base: String,
+}
+
+/// Three servers over one shared store: W and C run `--distributed-query`, L
+/// is local-only, with tokens `tok-0` to `tok-63` for tenants `pd-0` to
+/// `pd-63`. The asserted tenant is the first whose shard 0 rendezvous-maps to
+/// W under the live set {C, W}; the readiness tenant is the next such. Each
+/// has one published segment. C reads its live set at startup and then every
+/// heartbeat interval, so the readiness tenant is queried on C, bounded, until
+/// one of its queries shows the remote hop. The asserted tenant is never
+/// queried here, so it reaches C and L cold.
+async fn pushdown_setup() -> PushdownSetup {
     use ravel_fleet::worker_set;
 
     const TENANTS: usize = 64;
-    const QUERY: &str = "count_over_time(m[15m])";
-    const REMOTE: &str = "ravel_distrib_slices_remote_total";
-    const FALLBACK: &str = "ravel_distrib_slices_fallback_total";
 
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tokens: HashMap<String, TenantId> = (0..TENANTS)
@@ -728,7 +949,7 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
     loop {
         ready_attempts += 1;
         let before = scrape_metrics(&c_base).await;
-        let body = instant_query(&c_base, &ready_token, QUERY, time).await;
+        let body = instant_query(&c_base, &ready_token, PUSHDOWN_QUERY, time).await;
         let after = scrape_metrics(&c_base).await;
         let remote = (
             metric_value(&before, REMOTE) as u64,
@@ -754,59 +975,19 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    let before = scrape_metrics(&c_base).await;
-    let distributed_body = instant_query(&c_base, &token, QUERY, time).await;
-    let after = scrape_metrics(&c_base).await;
-    let remote = (
-        metric_value(&before, REMOTE) as u64,
-        metric_value(&after, REMOTE) as u64,
-    );
-    let fallback = (
-        metric_value(&before, FALLBACK) as u64,
-        metric_value(&after, FALLBACK) as u64,
-    );
-    let local_body = instant_query(&l_base, &token, QUERY, time).await;
-    eprintln!(
-        "tenant pd-{index}, readiness tenant pd-{ready_index}, readiness attempts \
-         {ready_attempts}, {REMOTE} {} -> {}, {FALLBACK} {} -> {}, routes C={} L={}, value {}",
-        remote.0,
-        remote.1,
-        fallback.0,
-        fallback.1,
-        distributed_body["data"]["stats"]["timings"]["route"],
-        local_body["data"]["stats"]["timings"]["route"],
-        distributed_body["data"]["result"][0]["value"][1]
-    );
-
-    assert_eq!(remote.1, remote.0 + 1, "W served the one slice");
-    assert_eq!(fallback.1, fallback.0, "no slice fell back to C");
-    assert_eq!(distributed_body["status"], "success", "{distributed_body}");
-    assert_eq!(local_body["status"], "success", "{local_body}");
-    assert_eq!(
-        distributed_body["data"]["stats"]["timings"]["route"], "pushdown",
-        "C answers through the pushdown: {distributed_body}"
-    );
-    assert_eq!(
-        local_body["data"]["stats"]["timings"]["route"], "local",
-        "L has no distribution: {local_body}"
-    );
-    assert_eq!(
-        strip_diagnostics(&distributed_body),
-        strip_diagnostics(&local_body),
-        "pushed `data` must equal local outside the per-run diagnostics:\n  \
-         distributed={distributed_body}\n  local={local_body}"
-    );
-    for body in [&distributed_body, &local_body] {
-        let result = body["data"]["result"]
-            .as_array()
-            .expect("result is an array");
-        assert_eq!(result.len(), 1, "exactly one series: {body}");
-        assert_eq!(result[0]["value"][1], "2", "both samples counted: {body}");
+    PushdownSetup {
+        worker,
+        coordinator,
+        local,
+        w_endpoint,
+        index,
+        token,
+        ready_index,
+        ready_attempts,
+        time,
+        c_base,
+        l_base,
     }
-
-    coordinator.shutdown().await.expect("C shuts down");
-    worker.shutdown().await.expect("W shuts down");
-    local.shutdown().await.expect("L shuts down");
 }
 
 /// The internal `SeriesFetch` surface authorizes a `Pinned` fetch only with a

@@ -2527,8 +2527,10 @@ stage longer than 120 s, such as the stage in flight when a query runs into
 that deadline, counts only in `+Inf`; `_sum` still carries its time.
 
 Every query observes all eight stages once, a stage it did not reach
-observing 0, so `_count` is the same for every stage of one outcome and
-equals the number of queries that ended that way. A stage a query did not
+observing 0, so once each record is fully applied `_count` is the same for
+every stage of one outcome and equals the number of queries that ended that
+way. Each stage's bucket and sum are separate relaxed atomic adds, so a
+scrape taken while one record is being applied may see it part-way. A stage a query did not
 reach is an observation of 0 in its first bucket, so `le="0.005"` and the low
 quantiles of a stage count the queries that never reached it as well as the
 runs under 5 ms.
