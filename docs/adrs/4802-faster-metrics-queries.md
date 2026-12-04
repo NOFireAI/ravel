@@ -1823,7 +1823,7 @@ threshold, changes no band and changes no format. Documents are read on
 
 ADR-0118 is accepted: its status line reads "Accepted (2026-12-04)", and
 pull request #4791 merged it. Five places above call it a draft, or #4791
-not merged: the paragraph under the title, the leg H bullet of Decision 2,
+not merged: the "Builds on" paragraph, the leg H bullet of Decision 2,
 Decision 5, and two paragraphs of the task decomposition. They describe the
 state when this ADR was written, as the Run B additions amendment says.
 What they say of task M1 stands: its statements are in leg H, and its
@@ -1832,14 +1832,15 @@ predictions are posted on #118 as comment 7396828893.
 Decision 2's pre-registered row "30-day unaligned window, wall" expects 36
 to 56 s, from "301 to 468 ms per opened segment in readback-l1.json, times
 120". Those per-segment figures divide each baseline call's wall by a
-segment count that includes the four commit-token objects the baseline's
-read-back sent (the Run B additions amendment, "The segment counts in
-Context"). With the four objects left out of every count but that of the
-newest window of each probe, the same calls give 344 to 468 ms per
-segment, and 120 segments give 41 to 56 s (#4802 comment 7393205953, "The
-30-day wall row: 41 to 56 s"; the per-segment range is derived from the
-baseline's per-call figures in #118 comment 7396828893). This section moves
-neither the row's expected range nor its miss band, an answer outside 25
-to 70 s, which holds both ranges.
+segment count that includes the four commit-token objects, one for each
+token the baseline's read-back sent (the Run B additions amendment, "The
+segment counts in Context"). With the four objects left out of every count
+but that of the newest window of each probe, the same calls give 344 to
+468 ms per segment, and 120 segments give 41 to 56 s (#4802 comment
+7393205953, "The 30-day wall row: 41 to 56 s"; the per-segment range is
+derived from the baseline's per-call figures in #118 comment 7396828893).
+This section moves neither the row's expected range nor its miss band, an
+answer outside 25 to 70 s. Both ranges lie inside 25 to 70 s, so neither is
+a miss.
 
 Refs: #4802, #118, #4791
