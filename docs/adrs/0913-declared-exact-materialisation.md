@@ -648,8 +648,8 @@ materialised-plan budget**. How that is computed *before* fetching:
   exactly the state objects the plan would fetch, plus the recorded sizes
   of any auxiliary objects the encoding references (v1 encodings are
   self-contained; the term exists so a future shared-dictionary encoding
-  cannot slip bytes past the check). (That message is retired: see the
-  HEAD field 11 amendment below.)
+  cannot slip bytes past the check). (`SnapshotColumnStatsRef` is retired:
+  see the HEAD field 11 amendment below.)
 - **Retries included**: the sum is multiplied by
   `1 + max_state_get_retries` (the store client's configured per-request
   retry ceiling), so the budget bounds worst-case bytes moved, not
@@ -910,9 +910,9 @@ Section 6 names its size convention after the same message, "the
 ADR was accepted, by ADR-1413 decision 6 (#1600): the fold no longer
 writes the whole-object column statistics that field named, and
 `proto/ravel/catalog.proto` declares `reserved 11;` in `SnapshotHead`,
-never to be reused. The message `SnapshotColumnStatsRef` is gone from the
-schema, so the generated `SnapshotHead` has no field 11 to read. The
-catalog sweep ignores a HEAD's field-11 bytes
+never to be reused. The generated `SnapshotHead` has no field 11 to read,
+since the field is reserved, and the message `SnapshotColumnStatsRef` is
+gone from the schema. The catalog sweep ignores a HEAD's field-11 bytes
 (`catalog_sweep_no_longer_spares_stale_field_eleven_column_stats` in
 `crates/ravel-maintain/src/sweep.rs`), and a query given a HEAD that
 carries only field 11 gets no statistics and scans
@@ -920,12 +920,12 @@ carries only field 11 gets no statistics and scans
 `crates/ravel-catalog/src/catalog.rs`). ADR-0118 reported this as its
 contradiction 11 and fixed nothing. Code is read on `main` at e64513925.
 
-Section 2a's paragraph reads as follows from here on. Field 12 holds a
-`SnapshotMaterializationRef` with the contents 2a lists: key, blake3, size,
-declaration count and the covered `part_blake3` list. That list is the
-retired message's shape, with a declaration count where it held a segment
-count, so the reference to field 11 adds nothing to it. Absence of field
-12 means no materialisations are built, and readers treat it as
+Section 2a's paragraph reads as follows from here on. Field 12 is to hold
+a `SnapshotMaterializationRef` with the contents 2a lists: key, blake3,
+size, declaration count and the covered `part_blake3` list. That list is
+the retired message's shape, with a declaration count where it held a
+segment count, so the reference to field 11 adds nothing to it. Absence of
+field 12 means no materialisations are built, and readers must treat it as
 fall-back-to-scan, never as an error: field 9 (`postings`) carries that
 rule, and its comment in the schema says readers must never treat its
 absence as an error. ADR-0913's claim on field 12 is unchanged: the schema
