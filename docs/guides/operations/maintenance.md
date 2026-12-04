@@ -3019,7 +3019,7 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
 
 A hold whose scope reaches only catalog keys (`t/<tenant_hex>/catalog/`) does
 not hold up an erasure: the rewrite, the refold and the request's `.done` go
-ahead, and only the catalog sweep keeps the objects. A hold that also covers a
+ahead, and only the catalog sweep keeps the objects. A hold that covers a
 bucket's commit records, as a whole-tenant, signal or shard scope does, holds
 up that bucket's rewrite, and the request stays pending with no `.done` until
 the hold is cleared. On `/metrics`, the gauge
