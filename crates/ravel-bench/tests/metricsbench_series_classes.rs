@@ -3939,7 +3939,8 @@ fn an_l1_relabelling_of_fixture_l_gives_its_report() {
     }
     assert_eq!(
         serde_json::to_string_pretty(&report).expect("json"),
-        serde_json::to_string_pretty(&base.report).expect("json"),
+        serde_json::to_string_pretty(&serde_json::to_value(&base.report).expect("json"))
+            .expect("json"),
         "the relabelled report is fixture L's"
     );
 }
