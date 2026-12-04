@@ -1244,6 +1244,10 @@ elif op == "summary":
                 e["restart_count"] = max(e["restart_count"], restarts)
                 if label is not None and (killed or restarts > 0) and label not in e["lists"]:
                     e["lists"].append(label)
+        for e in by_id.values():
+            if e["oom_killed"]:
+                containers.setdefault(e["container"], {"service": None, "samples": 0, "peak_bytes": None,
+                                                       "final_bytes": None, "oom_killed": None})["oom_killed"] = True
         apart = [e for i, e in by_id.items() if i in apart_ids and (e["oom_killed"] or e["restart_count"] > 0)]
         oom = [e["container"] for i, e in by_id.items() if i not in apart_ids and e["oom_killed"]]
     band_rows = []
