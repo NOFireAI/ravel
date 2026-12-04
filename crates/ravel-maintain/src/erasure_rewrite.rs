@@ -669,12 +669,13 @@ fn bucket_prefix_for_error(bucket: &Bucket) -> String {
 /// Every object key in a bucket's listing that legal hold might name: the L0
 /// commit records and any existing compaction or rewrite record. It does not
 /// test the tombstone slot: both callers, `erasure_rewrite_bucket` and
-/// `served_set_answer`, return before it for a tombstoned bucket. A rewrite pass
-/// must check all of them before its first GET of segment/part bytes, not
-/// just the live record's own key, because [`crate::legal_hold::LegalHoldCheck`]
-/// holds by *prefix* (ADR tenant/shard scoping) rather than by a specific
-/// live-record key, and a superseded-but-still-listed key is exactly the kind
-/// of leftover a hold is meant to still catch during the hold window.
+/// `served_set_answer`, return before it for a tombstoned bucket. A rewrite
+/// pass must check all of those keys before its first GET of segment/part
+/// bytes, not just the live record's own key, because
+/// [`crate::legal_hold::LegalHoldCheck`] holds by *prefix* (ADR tenant/shard
+/// scoping) rather than by a specific live-record key, and a
+/// superseded-but-still-listed key is exactly the kind of leftover a hold is
+/// meant to still catch during the hold window.
 fn bucket_is_held(listing: &BucketListing, lease: &dyn LeaseCheck) -> bool {
     listing.commit_keys.iter().any(|k| lease.is_protected(k))
         || listing
