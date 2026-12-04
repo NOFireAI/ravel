@@ -1334,8 +1334,9 @@ As ADR-4747's correction "gauge wording, signal and shard holds, the
 refold" states it: a hold that covers a bucket's commit records, as a
 whole-tenant, signal or shard scope does, pauses the erasure rewrite of
 that bucket and the request's `.done`; a hold scoped to catalog keys only
-pauses neither of them, nor the refold. For that bucket no erasure refold
-is requested until the hold clears. Either hold keeps the held stale
+pauses neither of them, nor the refold. For a pending request in a bucket
+held that way, the completion check adds no refold hour until the hold
+clears. Either hold keeps the held stale
 catalog objects out of the catalog sweep, as the bullet says. This is
 section 6's rule that a legal hold wins over erasure.
 
