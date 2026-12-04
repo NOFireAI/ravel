@@ -2938,7 +2938,7 @@ readback_kept_flight_sql_recreate_false). Passes 2 onwards of a list that
 holds one keep pass 1's processes and listener (case
 readback_kept_flight_sql_recreate_passes), and a recreate-false list that
 holds none after one that holds some is accepted, the listener it keeps
-unused.
+unused (case readback_kept_flight_sql_recreate_after_flight).
 
 **The call.** Each statement runs, in list order and a second after the one
 before it, as:

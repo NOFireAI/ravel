@@ -768,11 +768,13 @@
 #                                       --audit-mode on, absent or twice -> 65
 #                                       naming the audit write, nothing
 #                                       started
-#   readback_kept_flight_sql_recreate_false, _recreate_passes
-#                                       a recreate-false flight list after a
+#   readback_kept_flight_sql_recreate_false, _recreate_passes,
+#   _recreate_after_flight              a recreate-false flight list after a
 #                                       list with none -> 64 naming it and the
 #                                       listener; passes 2 of a flight list
-#                                       -> 0, both figures-line, one compose up
+#                                       -> 0, both figures-line, one compose up;
+#                                       a recreate-false list with none after a
+#                                       flight list -> 0, one compose up
 #   readback_kept_flight_sql_figures_unread_gfi, _figures_unread_ok,
 #   _figures_read_retried            every figures read exits 1 after a
 #                                       GetFlightInfo error (one read) or a
@@ -7334,6 +7336,22 @@ assert len(ups) == 1 and "--force-recreate" in ups[0], ups
 assert os.path.exists(os.path.join(out, "fp-p1.overlay.yml")) and not os.path.exists(os.path.join(out, "fp-p2.overlay.yml"))
 lists = j("stamps.json")["readback_kept"]["lists"]
 assert lists["fp-p2"]["recreated"] == "no: recreate false keeps the previous list's processes", lists["fp-p2"]
+assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
+PY
+rk_list_file flight-then-plain '[{"label": "fa", "shape": "single", "statements": [
+  {"id": "f-first", "kind": "flight-sql", "query": "SELECT 5"}]},
+ {"label": "pl", "shape": "single", "recreate": false, "statements": [
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]}]'
+rk_case readback_kept_flight_sql_recreate_after_flight --statements "${TMP}/rk-statements/flight-then-plain.json"
+expect_rc readback_kept_flight_sql_recreate_after_flight 0
+rk_assert "readback_kept_flight_sql_recreate_after_flight: a recreate-false list with none after a flight list runs on the kept processes" <<'PY'
+assert recs("fa")["f-first"]["diagnostic"]["source"] == "figures-line", recs("fa")
+assert "count-instant" in recs("pl"), recs("pl")
+ups = [l for l in lines() if l.startswith("docker-compose-up ")]
+assert len(ups) == 1, ups
+assert not os.path.exists(os.path.join(out, "pl.overlay.yml"))
+lists = j("stamps.json")["readback_kept"]["lists"]
+assert lists["pl"]["recreated"] == "no: recreate false keeps the previous list's processes", lists["pl"]
 assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
 PY
 
