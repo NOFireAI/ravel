@@ -763,6 +763,26 @@
 #                                       statements-LABEL, after-check run; a
 #                                       list with no flight-sql statement
 #                                       needs no bin, overlay unchanged -> 0
+#   readback_kept_flight_sql_audit_mode_on, _audit_mode_absent,
+#   _audit_mode_twice                run.sh copied, its ravel.yml's
+#                                       --audit-mode on, absent or twice -> 65
+#                                       naming the audit write, nothing
+#                                       started
+#   readback_kept_flight_sql_recreate_false, _recreate_passes
+#                                       a recreate-false flight list after a
+#                                       list with none -> 64 naming it and the
+#                                       listener; passes 2 of a flight list
+#                                       -> 0, both figures-line, one compose up
+#   readback_kept_flight_sql_figures_unread_gfi, _figures_unread_ok,
+#   _figures_read_retried            every figures read exits 1 after a
+#                                       GetFlightInfo error (one read) or a
+#                                       DoGet (ten reads, nine waits): source
+#                                       unread, exit file 1 -> 70 diagnostics;
+#                                       only the first read exits 1: two
+#                                       reads, figures-line, exit file 0 -> 0
+#   readback_kept_flight_sql_noout   the bin exits 0 with no out file -> 70
+#                                       statements-LABEL, tail not sent,
+#                                       after-check run
 #
 # Every JSON field is asserted by parsing it with python3 -I, not by grep.
 #
@@ -6340,6 +6360,9 @@ RK_TH="t/2f7a"
 # the server's text formatter renders it with ANSI codes around the level and
 # each field name (two slices, three operators); STUB_RK_FIGURES=none prints
 # none, twice each line twice, garbled each line with its slices cut short.
+# STUB_RK_LOGS_FAIL=all makes every compose logs call exit 1 after printing;
+# STUB_RK_LOGS_FAIL=first only the first one after the Flight SQL stub ran
+# (it removes that stub's $STUB_STATE.flight-ran marker).
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6431,6 +6454,10 @@ case "$1" in
             echo "Error: binding 0.0.0.0:4318: address in use"
             ;;
           *) echo "Error: store backend is not qualified (sys/qualification); refusing to start" ;;
+        esac
+        case "${STUB_RK_LOGS_FAIL:-}" in
+          all) exit 1 ;;
+          first) [ ! -f "${STUB_STATE}.flight-ran" ] || { rm -f "${STUB_STATE}.flight-ran"; exit 1; } ;;
         esac
         ;;
       run)
@@ -6712,9 +6739,10 @@ STUB
 # timeout, cut in decode; error:CODE, that grpc_code in do_get; gfi-error,
 # Unavailable in get_flight_info with no DoGet sent; admission,
 # ResourceExhausted in do_get; decode-error, no code in decode; exit2 exits 2
-# and writes nothing. When a DoGet was sent and the mode is not admission, or
-# always with STUB_FLIGHT_LINE=always, it appends "ID OUTCOME" to
-# $STUB_STATE.flight-ids for the docker stub's figures lines.
+# and writes nothing; noout exits 0 and writes nothing. When a DoGet was sent
+# and the mode is not admission, or always with STUB_FLIGHT_LINE=always, it
+# appends "ID OUTCOME" to $STUB_STATE.flight-ids for the docker stub's
+# figures lines. Every call creates $STUB_STATE.flight-ran.
 cat >"${RK_BIN}/metricsbench_flight_sql" <<'STUB'
 #!/usr/bin/env bash
 printf 'flight-bin %s\n' "$*" >>"${STUB_LOG}"
@@ -6733,11 +6761,13 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$envname" ] && [ -n "${!envname:-}" ]; then printf 'token-env set\n' >>"${STUB_LOG}"; fi
 [ -z "$qfile" ] || cp "$qfile" "${STUB_STATE}.flight-query.${qid}"
+: >"${STUB_STATE}.flight-ran"
 mode="${STUB_FLIGHT:-ok}"
 if [ "$mode" = exit2 ]; then
   echo "error: unexpected argument '--stub'" >&2
   exit 2
 fi
+[ "$mode" != noout ] || exit 0
 python3 -I - "$out" "$qid" "$mode" "${STUB_STATE}.flight-ids" "${STUB_FLIGHT_LINE:-}" <<'PY' || exit 70
 import json, sys
 out, qid, mode, ids, line = sys.argv[1:6]
@@ -7235,6 +7265,132 @@ want = ["query" if i > 0 and items[i - 1] == "--mode" else v for i, v in enumera
 svc = j("one.overlay.yml")["services"]["ravel-server"]
 assert svc["command"] == want and "ports" not in svc, svc
 assert "flight_sql" not in j("stamps.json")["readback_kept"], j("stamps.json")["readback_kept"]
+PY
+
+# readback_kept_flight_sql_audit_mode_on, _absent, _twice: run.sh copied with
+# the workload it reads from two levels up, its ravel.yml's ravel-server
+# command carrying --audit-mode on, no --audit-mode, or the pair twice. SCRIPT
+# points at the copy for these three cases only.
+RK_SCRIPT_SAVED="${SCRIPT}"
+for rk_how in on absent twice; do
+  rk_name="readback_kept_flight_sql_audit_mode_${rk_how}"
+  rk_copy="${TMP}/${rk_name}"
+  mkdir -p "${rk_copy}/deploy" "${rk_copy}/benchmarks"
+  cp -R "$(cd "${HERE}/.." && pwd)" "${rk_copy}/deploy/metricsbench"
+  cp -R "$(cd "${HERE}/../../../benchmarks/metrics" && pwd)" "${rk_copy}/benchmarks/metrics"
+  rk_code=0
+  python3 -I - "${rk_copy}/deploy/metricsbench/ravel.yml" "${rk_how}" <<'PY' || rk_code=$?
+import sys
+p, how = sys.argv[1:3]
+with open(p) as f:
+    lines = f.read().split("\n")
+at = [i for i, l in enumerate(lines) if l == '      - "--audit-mode"']
+assert len(at) == 1 and lines[at[0] + 1] == '      - "off"', at
+i = at[0]
+if how == "on":
+    lines[i + 1] = '      - "on"'
+elif how == "absent":
+    del lines[i:i + 2]
+else:
+    lines[i + 2:i + 2] = lines[i:i + 2]
+with open(p, "w") as f:
+    f.write("\n".join(lines))
+PY
+  [ "${rk_code}" -eq 0 ] || fail "${rk_name}: the copy's ravel.yml could not be edited (exit ${rk_code})"
+  SCRIPT="${rk_copy}/deploy/metricsbench/run.sh"
+  rk_case "${rk_name}" --statements "${RK_FLIGHT}"
+  SCRIPT="${RK_SCRIPT_SAVED}"
+  rk_expect_refused "${rk_name}" 65
+  expect_err "${rk_name}: stderr names the copy's ravel.yml" \
+    "${rk_copy}/deploy/metricsbench/ravel.yml's ravel-server command carries no single --audit-mode off"
+  expect_err "${rk_name}: stderr names the audit write" \
+    "the query audit record is the one store write the Flight SQL path can make"
+done
+
+# readback_kept_flight_sql_recreate_false: a recreate-false list holding a
+# flight-sql statement after a list holding none would reach a ravel-server
+# with no Flight SQL listener; passes 2 onwards of a flight list keep one.
+rk_list_file flight-kept '[{"label": "plain", "shape": "single", "statements": [
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+ {"label": "fl2", "shape": "single", "recreate": false, "statements": [
+  {"id": "f-kept", "kind": "flight-sql", "query": "SELECT 1"}]}]'
+rk_case readback_kept_flight_sql_recreate_false --statements "${TMP}/rk-statements/flight-kept.json"
+rk_expect_refused readback_kept_flight_sql_recreate_false 64
+expect_err "readback_kept_flight_sql_recreate_false: stderr names fl2" \
+  "list fl2: recreate false keeps the previous list's processes, and fl2 holds a flight-sql statement while the list before it holds none"
+expect_err "readback_kept_flight_sql_recreate_false: stderr names the listener" \
+  "the kept ravel-server has no Flight SQL listener, because the overlay adds it only when a list's processes are created"
+rk_list_file flight-passes '[{"label": "fp", "shape": "single", "passes": 2, "statements": [
+  {"id": "f-pass", "kind": "flight-sql", "query": "SELECT 4"}]}]'
+rk_case readback_kept_flight_sql_recreate_passes --statements "${TMP}/rk-statements/flight-passes.json"
+expect_rc readback_kept_flight_sql_recreate_passes 0
+rk_assert "readback_kept_flight_sql_recreate_passes: both passes ok and figures-line, the second's overlay not applied" <<'PY'
+for label in ("fp-p1", "fp-p2"):
+    x = recs(label)["f-pass"]
+    assert x["class"] == "ok" and x["diagnostic"]["source"] == "figures-line", (label, x)
+assert sum(1 for l in lines() if l.startswith("flight-bin ")) == 2, lines()
+ups = [l for l in lines() if l.startswith("docker-compose-up ")]
+assert len(ups) == 1 and "--force-recreate" in ups[0], ups
+assert os.path.exists(os.path.join(out, "fp-p1.overlay.yml")) and not os.path.exists(os.path.join(out, "fp-p2.overlay.yml"))
+lists = j("stamps.json")["readback_kept"]["lists"]
+assert lists["fp-p2"]["recreated"] == "no: recreate false keeps the previous list's processes", lists["fp-p2"]
+assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
+PY
+
+# readback_kept_flight_sql_figures_unread: a compose logs read that exits
+# non-zero counts as no line; when the last read failed the source is unread
+# and step diagnostics fails at the end. A failed read retried after a DoGet
+# that then succeeds is read.
+for rk_how in gfi ok retried; do
+  case "$rk_how" in
+    gfi) rk_name=readback_kept_flight_sql_figures_unread_gfi; rk_flight=gfi-error; rk_fail=all; rk_want="70 unread 1 1" ;;
+    ok) rk_name=readback_kept_flight_sql_figures_unread_ok; rk_flight=ok; rk_fail=all; rk_want="70 unread 10 1" ;;
+    retried) rk_name=readback_kept_flight_sql_figures_read_retried; rk_flight=ok; rk_fail=first; rk_want="0 figures-line 2 0" ;;
+  esac
+  METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT="${rk_flight}" STUB_RK_LOGS_FAIL="${rk_fail}" \
+    rk_case "${rk_name}" --statements "${RK_FLIGHT_TAIL}"
+  expect_rc "${rk_name}" "${rk_want%% *}"
+  # shellcheck disable=SC2086 # four words
+  rk_assert "${rk_name}: exit, source, figures reads and the exit file ${rk_want}" ${rk_want} <<'PY'
+code, source, n, last = int(ARGS[0]), ARGS[1], int(ARGS[2]), ARGS[3]
+x = recs("ft")["f-one"]
+assert x["diagnostic"]["source"] == source, x["diagnostic"]
+assert (x["flight_figures"] is not None) == (source == "figures-line"), x
+assert x["query_id_check"] == ("equal" if source == "figures-line" else None), x
+reads, sleeps = after_flight()
+# One more wait: the one before the tail statement.
+assert (reads, sleeps) == (n, n), (reads, sleeps)
+with open(os.path.join(out, "bodies", "ft", "f-one.figures.exit")) as f:
+    assert f.read() == last + "\n"
+s = [l for l in side("ft") if l["id"] == "f-one"]
+assert len(s) == 1 and s[0]["source"] == source, s
+assert (s[0]["figures_line"] is not None) == (source == "figures-line"), s
+st = j("stamps.json")
+d = st["readback_kept"]["diagnostics"]
+if code == 70:
+    assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+    assert d["flight"] == {"ft/f-one": "unread"}, d
+    assert d["verdict"].startswith("failed: 1 flight-sql") and \
+        "(source missing, duplicated, malformed, unexpected or unread)" in d["verdict"], d["verdict"]
+else:
+    assert st.get("failed_step") is None and d["verdict"] == "passed" and d["flight"] == {}, d
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+PY
+done
+
+# readback_kept_flight_sql_noout: the bin exits 0 and writes no out file.
+STUB_FLIGHT=noout rk_case readback_kept_flight_sql_noout --statements "${RK_FLIGHT_TAIL}"
+expect_rc readback_kept_flight_sql_noout 70
+expect_err "readback_kept_flight_sql_noout: stderr names the step and the exit" "step statements-ft failed: the Flight SQL client exited 0 for f-one but wrote no out file"
+expect_err "readback_kept_flight_sql_noout: stderr names the out file" "bodies/ft/f-one.json"
+expect_err "readback_kept_flight_sql_noout: stderr names the log" "bodies/ft/f-one.flight.log"
+rk_assert "readback_kept_flight_sql_noout: failed_step statements-ft, the tail not sent, the after-check ran" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "statements-ft" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert "readonly-after" in st["steps_completed"], st["steps_completed"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+assert not any(l.startswith("curl-qid ") for l in lines()), lines()
+assert not os.path.exists(os.path.join(out, "bodies", "ft", "f-one.json"))
 PY
 
 # readback_kept_changes_no_object: the single shape, equal listings.
