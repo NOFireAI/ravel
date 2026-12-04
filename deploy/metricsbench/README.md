@@ -2656,8 +2656,11 @@ readback_kept_pair_b_oom). A recreate removes the previous list's containers,
 so the inspect step `memory` runs after the last list never sees them; it
 reads every list's inspect beside its own and tells containers apart by `Id`,
 and an OOM kill in a list a later list recreated over still exits 75 (case
-readback_kept_oom_before_recreate). A service with no container, an inspect
-that exits non-zero or does not parse, or a row with no `State` fails step
+readback_kept_oom_before_recreate). In this mode a container's `oom_killed`
+under `containers` in `memory-summary.json` is true when any of those
+inspects shows the kill, not only the final one (the same case). A service
+with no container, an inspect that exits non-zero or does not parse, or a
+row with no `State` fails step
 `containers-LABEL` with exit 70, naming the service; `readonly-after` still
 runs (case readback_kept_containers_unread).
 
@@ -3105,9 +3108,12 @@ readback_kept_flight_sql_list_no_doget): each such statement's source is
 per-statement check says so. One such statement beside one that sent a
 `DoGet` passes (case readback_kept_flight_sql_list_one_early), and a list
 recorded not-run counts nothing (case readback_kept_flight_sql_list_not_run).
-The rule reads the out file's `do_get_sent`, not the figures line: the server
-logs the line only for a `DoGet` it ran, so a `DoGet` it refused at
-admission has none and still shows the listener and the call reached it
+The rule reads each list's own records. A retry list is a list of its own,
+so a list whose `flight-sql` statements all timed out before a `DoGet` still
+fails, even when its retry list sent one for them later. The rule reads the
+out file's `do_get_sent`, not the figures line: the server logs the line
+only for a `DoGet` it ran, so a `DoGet` it refused at admission has none and
+still shows the listener and the call reached it
 (case readback_kept_flight_sql_outcome_admission).
 `readback_kept.diagnostics.flight_lists` stamps, for each list with at least
 one such statement, `{"statements": K, "do_get_sent": N}`. A statement is
