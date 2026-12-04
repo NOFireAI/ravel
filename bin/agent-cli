@@ -1444,6 +1444,25 @@ def primary_path():
     return str(Path(common.strip()).parent)
 
 
+def resolve_worktree(name, prim):
+    """The path of the one worktree NAME names: by its path, by the path wt new
+    NAME creates, by its directory name, or by its branch."""
+    as_path = Path(name).resolve()
+    as_new = prim.parent / f"{prim.name}-wt-{name}"
+    found = {}
+    for r in worktrees():
+        p = Path(r["path"]).resolve()
+        if p in (as_path, as_new.resolve()) or p.name == name or r.get("branch") == name:
+            found[str(p)] = r["path"]
+    if not found:
+        raise CliError(f"wt rm {name}: no worktree at {as_path} or {as_new}, and none with that "
+                       f"directory name or branch; wt ls lists the worktrees", 64)
+    if len(found) > 1:
+        raise CliError(f"wt rm {name}: matches {len(found)} worktrees: {', '.join(sorted(found))}; "
+                       f"pass the path", 64)
+    return next(iter(found.values()))
+
+
 def cmd_wt(a):
     o = Out(a.json)
     if a.action == "ls":
@@ -1474,12 +1493,15 @@ def cmd_wt(a):
         return 0
     if a.action == "rm":
         if not a.name:
-            raise CliError("wt rm needs PATH", 64)
-        path = str(Path(a.name).resolve())
-        if path == primary_path():
+            raise CliError("wt rm needs NAME or PATH", 64)
+        prim = Path(primary_path())
+        path = resolve_worktree(a.name, prim)
+        if Path(path).resolve() == prim.resolve():
             raise CliError("refusing to remove the primary checkout", 1)
         cmd = ["git", "worktree", "remove"] + (["--force"] if a.force else []) + [path]
-        run(cmd, check=True)
+        rc, out, err = run(cmd)
+        if rc != 0:
+            raise CliError(f"git worktree remove {path} failed rc={rc}: {last_line(err or out)}")
         o.data = {"removed": path}
         o.text(f"removed {path}")
         o.emit()
@@ -1731,9 +1753,11 @@ def build_parser():
                                   "named for the primary checkout path, or for that path plus a dash suffix, "
                                   "which is how its worktrees are named)")
 
-    sp = add("wt", cmd_wt, "worktrees: ls [--dirty] | new NAME [--ref R] [--branch B] | rm PATH [--force]",
+    sp = add("wt", cmd_wt, "worktrees: ls [--dirty] | new NAME [--ref R] [--branch B] | rm NAME|PATH [--force]",
              "new creates <primary>-wt-NAME from a fresh origin/main (detached unless --branch). "
-             "rm refuses the primary checkout.")
+             "rm takes a path, a worktree's directory name, the NAME given to new, or its branch, "
+             "matched against git worktree list, and refuses a name that matches none or more "
+             "than one. rm refuses the primary checkout.")
     sp.add_argument("action", choices=["ls", "new", "rm"])
     sp.add_argument("name", nargs="?")
     sp.add_argument("--ref", default="origin/main")
