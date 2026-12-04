@@ -3333,8 +3333,10 @@ pub struct SyntheticSummary {
 pub struct ObjectsInput {
     pub listed: u64,
     pub l0_loaded: u64,
-    /// Listed L1 objects, skipped: an L1 object has no writer order. A level
-    /// other than L0 or L1 is refused.
+    /// Listed L1 objects skipped in a list holding an L0 object: an L0 key
+    /// carries no ingest hour, so the two levels cannot be put in one part
+    /// order. Zero for a list with no L0 object, whose L1 objects are loaded.
+    /// A level other than L0 or L1 is refused.
     pub skipped_not_l0: u64,
     /// L1 objects loaded from a list holding no L0 object; absent when zero.
     #[serde(skip_serializing_if = "is_zero")]
