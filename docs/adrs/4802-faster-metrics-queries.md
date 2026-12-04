@@ -10,7 +10,8 @@ cost accounting and its tracing spans), ADR-0060 (trace export), ADR-0927
 SQL aggregation) and ADR-1689 (the slice capability). It shares one
 measurement with the draft ADR-0118 (pull request #4791, not merged) and
 leaves selective search to ADR-4146. It closes #4803, #4804 and the budget
-part of #4805 as defect fixes, on their own evidence.
+part of #4805 as defect fixes, on their own evidence. (ADR-0118 has since
+been accepted: see the ADR-0118 and wall-row amendment below.)
 
 Migration classes touched (ADR-0066 decision 4): none. No stored byte
 changes. The schemas touched are a wire protocol between query processes
@@ -373,7 +374,8 @@ one kept bucket each.
   at L1. The unaligned one-day windows are the 90 above; the others are
   added. If #4791 is still open, nothing here waits for it: this
   run cites the draft by pull request number, and the draft's task finds
-  its figures in this run's output.
+  its figures in this run's output. (ADR-0118 has since been accepted: see
+  the ADR-0118 and wall-row amendment below.)
 - **Leg C, cardinality bucket `mbr-4146-876e36-ravel`.** The rate query
   local at the frozen limits; the same under the existing fetch-only
   fan-out with two workers; one local pass at the 600 s deadline. Then the
@@ -503,7 +505,7 @@ file and field that holds each and the script that asserts it
 | Instrument overhead on `mb_single_gauge_instant`: Run B image against Run A image | C | inside that statement's own A/A band (ADR-0927, band 3) | outside it | predicted |
 | 30-day unaligned window, segments opened | H | 120 | below 100 or above 120 | predicted; pull request #4791, decision (g) |
 | 30-day unaligned window, probe bytes from cache | H | 190 to 260 MB | outside 150 to 300 MB | predicted; pull request #4791, decision (g) |
-| 30-day unaligned window, wall | H | 36 to 56 s, or a refusal or kill recorded as the outcome (#3818) | an answer outside 25 to 70 s | predicted; 301 to 468 ms per opened segment in readback-l1.json, times 120, assuming linear scaling |
+| 30-day unaligned window, wall | H | 36 to 56 s, or a refusal or kill recorded as the outcome (#3818) | an answer outside 25 to 70 s | predicted; 301 to 468 ms per opened segment in readback-l1.json, times 120, assuming linear scaling (with the four commit-token objects counted as segments: see the ADR-0118 and wall-row amendment below) |
 | Rate query, local, frozen limits | C | `timeout` in every pass | any answer | predicted; #4615, where it timed out before and after the fold; the fold state is stamped |
 | Distinct pairs per populated minute | C | 16 | any other value | predicted; 4 `method` by 4 `status` values in workload.json |
 
@@ -858,7 +860,8 @@ off the phase list, so a new phase such as a rollup read gets time with no
 further change. And Run B carries the draft's statements. It does not
 decide any rollup, the series index's form, a build-side filter for joins,
 or which of a rollup and the grid operation answers a statement both
-could; the later of the two to ship states that.
+could; the later of the two to ship states that. (ADR-0118 has since been
+accepted: see the ADR-0118 and wall-row amendment below.)
 
 ### 6. Benchmark and release rules
 
@@ -1262,7 +1265,8 @@ risk and rides alone. Stacked pull requests keep one behaviour change per
 pull request inside one fleet task. Gate tiers and disk floors are set
 when each spec is written: the draft ADR-0118's dry runs give 40 GB for
 `ravel-promql` and `ravel-query` and 60 GB for `ravel-server`; `ravel-sql`
-and `ravel-bench` were not read. Capacity: Q1 and every task that names
+and `ravel-bench` were not read. (ADR-0118 has since been accepted: see
+the ADR-0118 and wall-row amendment below.) Capacity: Q1 and every task that names
 `ravel-query` or `ravel-server` needs an amd64 executor with at least
 14 GB of memory. Machine tasks need a measurement box. (Task Q2 is cut into
 five tasks: see the as-landed amendment below.)
@@ -1309,7 +1313,8 @@ tasks holding eleven pull requests. It ends at wave 8; V2 and the SQL
 chain S1b, S4, S5, V3 set waves 9 to 11. Uncombined it would be eleven
 waves in that crate alone. Q7 could stack onto Q6 to make six. D1 owns the
 `deploy/metricsbench` files that the draft ADR-0118's task M1 also
-predicts; whichever is dispatched second builds on the first.
+predicts; whichever is dispatched second builds on the first. (ADR-0118
+has since been accepted: see the ADR-0118 and wall-row amendment below.)
 
 **Measurement runs:** three box runs complete Stage 0 (Run A; Run B legs H
 and C). Up to three more accept the tracks that start.
@@ -1806,3 +1811,35 @@ window bodies). Run B's segment figures are banded from Run A's
 per-window values.
 
 Refs: #4802, #3788, #4817, #4821, #4861
+
+## Amendment (2026-12-04, #4802): ADR-0118 accepted, and the 30-day wall row's segment basis
+
+<!-- amendment-applies: sections="2. The measurement that completes Stage 0|5. Selective search and long history|Task decomposition" pointer="ADR-0118 and wall-row amendment" -->
+
+This section points the text above at two facts that the Run B additions
+amendment states without a pointer at the places they change. It moves no
+threshold, changes no band and changes no format. Documents are read on
+`main` at e64513925.
+
+ADR-0118 is accepted: its status line reads "Accepted (2026-12-04)", and
+pull request #4791 merged it. Five places above call it a draft, or #4791
+not merged: the paragraph under the title, the leg H bullet of Decision 2,
+Decision 5, and two paragraphs of the task decomposition. They describe the
+state when this ADR was written, as the Run B additions amendment says.
+What they say of task M1 stands: its statements are in leg H, and its
+predictions are posted on #118 as comment 7396828893.
+
+Decision 2's pre-registered row "30-day unaligned window, wall" expects 36
+to 56 s, from "301 to 468 ms per opened segment in readback-l1.json, times
+120". Those per-segment figures divide each baseline call's wall by a
+segment count that includes the four commit-token objects the baseline's
+read-back sent (the Run B additions amendment, "The segment counts in
+Context"). With the four objects left out of every count but that of the
+newest window of each probe, the same calls give 344 to 468 ms per
+segment, and 120 segments give 41 to 56 s (#4802 comment 7393205953, "The
+30-day wall row: 41 to 56 s"; the per-segment range is derived from the
+baseline's per-call figures in #118 comment 7396828893). This section moves
+neither the row's expected range nor its miss band, an answer outside 25
+to 70 s, which holds both ranges.
+
+Refs: #4802, #118, #4791
