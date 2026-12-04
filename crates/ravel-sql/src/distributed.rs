@@ -87,9 +87,11 @@
 //! sequence at the attempt that received it, typed, with no re-dispatch and no
 //! local read: the slice ticket carries the coordinator's limits, the worker
 //! runs under the lower of those and its own, and a cap refusal is a verdict
-//! on the query rather than a fault of the location (ADR-0071's budget
-//! amendment, decision 5). A worker's memory refusal is not final and takes
-//! the next step, because it depends on that worker's other reservations.
+//! on the query under that worker's limits rather than a fault of the
+//! location (ADR-0071's budget amendment, decision 5). It stays final when
+//! another location's own limits are higher. A worker's memory refusal is
+//! not final and takes the next step, because it depends on that worker's
+//! other reservations.
 //!
 //! A step is taken when the previous one fails either at construction
 //! ([`WorkerSliceClient::fetch_slice`] returns `Err`: an unparseable location, a
@@ -754,8 +756,9 @@ fn exact_count(text: &str) -> Option<u64> {
 }
 
 /// True when a remote attempt failed with a worker's refusal under the byte,
-/// request, segment or series cap: the slice asks for more than the query's
-/// limits allow wherever it runs, so the fallback sequence ends there. A
+/// request, segment or series cap: the slice asks for more than that worker's
+/// limits allow, the ticket's clamped by the worker's own, so the fallback
+/// sequence ends there, even when another location's own limits are higher. A
 /// memory refusal is not one: it depends on the worker's other reservations
 /// at that moment, so another location may serve the slice.
 fn is_final_refusal(err: &DataFusionError) -> bool {
