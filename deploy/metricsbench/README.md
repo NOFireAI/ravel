@@ -2493,8 +2493,8 @@ not parse exits 64 (case readback_kept_list_unparsable).
 `RAVEL_SERVER_B_EXTRA_FLAGS` (server b) are an allow-list here: they take
 only `--otlp-trace-endpoint URL` and `--gc-max-query-duration DURATION`, as
 `flag value` or `flag=value`. Each variable reaches its processes in every
-list of the invocation, so `--cpu-gate-read-permits` is refused in both with exit 65,
-naming the variable and the two flags (cases
+list of the invocation, so `--cpu-gate-read-permits` is refused in both
+with exit 65, naming the variable and the two flags (cases
 readback_kept_read_permits_variable_a, readback_kept_read_permits_variable_b):
 the read-gate pair (`diagnostic-gate.json`, below) sets its server b's
 permits per list, with the list field `server_b_read_permits` (below,
@@ -2650,8 +2650,9 @@ source's first sample, or `newest`, its newest), `probe_check`, `passes`,
 `statements`. `server_b_read_permits` (pair shape only, default absent) is a
 positive integer that the overlay writes as `--cpu-gate-read-permits N` into
 that list's `ravel-server-b` command alone, after the variable's flags;
-ravel-server, the workers and every other list's server b keep `ravel.yml`'s
-command. The flag only sizes the server's in-process read gate
+ravel-server, the workers and the server b of a list without the field get
+no `--cpu-gate-read-permits` (case readback_kept_shipped_leg_c too). The
+flag only sizes the server's in-process read gate
 (`services/ravel-server/src/config.rs`) and writes nothing. The field on
 another shape, or a value that is not an integer of at least 1 (`0`,
 `true`, `"2"`), exits 64 naming the list before anything starts, and
