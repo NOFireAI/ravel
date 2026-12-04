@@ -5881,11 +5881,19 @@ ONLY rows, so a defect in any of those would affect both sides equally.
 Staleness markers are dropped before segmenting, as the matrix selection
 drops them by the `STALE_NAN_BITS` bit pattern (in
 `Evaluator::eval_matrix_selector` for instant queries and in
-`Evaluator::eval_range_matrix_reduction` for range queries). The order of
-that drop relative to the cross-segment dedup (ADR-0103's amendment requires
-the marker to be filtered after `merge_soa_runs` picks the winner at a
-timestamp) is not exercised: no fixture in the test file has two samples at
-one timestamp. Five of the eight windows are not aligned to hours:
+`Evaluator::eval_range_matrix_reduction` for range queries). ADR-0103's
+amendment requires the marker to be dropped after `merge_soa_runs` picks the
+winner at a timestamp. `staleness_marker_dropped_after_cross_source_dedup`
+checks that hour statistics taken in that order equal the evaluator, on two
+fixtures (`tests/fixtures/stale_dedup.rs`) in which sources A and B, B written
+later, both hold samples at some timestamps. The test merges them with its own
+port of the ADR-0010 order, so B wins each shared timestamp whatever the value
+bits, gives the merged series to `Evaluator::instant` with its markers, and
+drops the markers from the hour segments only after that merge. Every EXACT and
+EXACT UNDER CONDITION float row then agrees with the evaluator on every window.
+`merge_soa_runs` is in `ravel-query` and is not called here, and the matrix
+selection keeps every sample at a shared timestamp (ADR-1103), so the evaluator
+is given the merged series. Five of the eight windows are not aligned to hours:
 `(34m,167m]`, `(25m,50m]`, `(35m,95m]`, `(85m,95m]` and `(70m,130m]`. Their
 partial edge hours are summarised from the window's raw samples with the
 same statistic, so an accelerated read of such a window still reads its edge
@@ -5901,6 +5909,11 @@ hours raw. The float fixtures are:
 - `two_resets_one_hour`: two counter resets inside `(0m,60m]`.
 - `reset_at_window_start`: a reset across the 60m boundary as the first pair
   of `(0m,180m]`, and a second reset inside `(60m,120m]`.
+- `stale_dedup_marker_wins`: B's marker wins 50m over A's `-2.5`, whose bit
+  pattern is above the marker's, and 100m over A's `7.0`.
+- `stale_dedup_marker_loses`: A's marker loses 50m to B's `5.0`, whose bit
+  pattern is below the marker's, 100m to B's `-0.0` and 140m to B's NaN
+  payload `0x7ff800000000beef`.
 
 The native-histogram fixtures are of two kinds. The exponential-schema
 fixtures are:
@@ -6030,6 +6043,11 @@ that each one disagrees with the evaluator on a named fixture and window:
   `hour_segments`): every EXACT scalar row has a test named
   `<function>_rejects_counted_staleness_marker`, and `rate`/`increase` share
   `rate_rejects_counted_staleness_marker`.
+- On the two-source fixtures, four wrong orders: the markers dropped before
+  the merge, the markers kept after it, the merge decided by value bits alone,
+  and a timestamp dropped whenever either source holds a marker
+  (`stale_dedup_rejects_*`). Each disagrees with the evaluator on a named
+  fixture and window.
 - (a), reassociating a floating-point sum across hours, in two forms. The
   telescoped hour sum adds each hour's own delta and the gap from the
   previous hour (`delta_rejects_telescoped_hour_sum`,
