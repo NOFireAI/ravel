@@ -1431,3 +1431,43 @@ through `.kidx` leaves, and anything lossy.
 - Which ingest hour a sample is filed under at the exact boundary
   `event_ts = ingest_ts - max_ingest_lag`, which moves the "at most 27
   ingest hours" bound by one.
+
+## Amendment (2026-12-04, #4868): four statements overtaken after acceptance
+
+<!-- amendment-applies: sections="The baseline|(b) Eligibility|(e) Erasure and legal hold|(g) Cost, as predictions|Open owner questions|Test plan|Task decomposition" pointer="post-acceptance amendment" -->
+
+This section records four statements above that the tree or a later
+measurement no longer bears out, and one condition that has since been
+met. Issue #4868 lists them. It changes no decision, no band, no owner
+answer and no format. Code and documents are read on `main` at e64513925.
+
+### The rate row's bits
+
+Decision (b)'s copy of the matrix row for `rate` gives evaluator
+`0x3f56c38a61fb357a` and combined `0x3f56c38a61fb357b`, and test-plan row
+(b), `two_resets_in_one_hour_send_that_hour_raw`, gives the `rate`
+evaluator as `0x3f56c38a61fb357a`. The matrix in `docs/query-engine.md`
+now reads evaluator `0x3f56c38a61fb357b` and combined
+`0x3f56c38a61fb357c` for that row, and
+`rate_condition_fails_on_two_resets_in_one_hour` in
+`crates/ravel-promql/tests/exact_hour_statistics.rs` asserts those two
+values. The matrix and its test hold the current bits; the copy above
+holds the earlier pair.
+
+### Rule 4's HEAD read
+
+Rule 4 of decision (e) says the completion check reads HEAD "once per
+bucket call in the per-call form the server uses today". The server no
+longer calls the per-call form. The erasure pass (`erasure_rewrite_pass`
+in `services/ravel-server/src/maintain.rs`) builds one
+`SnapshotReachability` after its last gather and judges every gathered
+bucket through it with `judge_erasure_completion`. The invariant evidence,
+`served_after_completion` in the same file, builds one per call and judges
+each bucket through `bucket_erasure_completion_with_reach`. The per-call
+form, `bucket_erasure_completion` in
+`crates/ravel-maintain/src/erasure_rewrite.rs`, which builds a fresh cache
+for each bucket, has no caller in `services/ravel-server`. ADR-4747's
+first 2026-12-02 correction records the same ("The pass's HEAD cache").
+So the server reads HEAD for this check through one cache per pass and
+one per call, not one per bucket call. Rule 4's added manifest GET per
+HEAD read, and test row (e), which covers both forms, are unchanged.
