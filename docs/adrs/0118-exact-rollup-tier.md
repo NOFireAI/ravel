@@ -1496,3 +1496,42 @@ end, and the newest window of each probe unchanged), inside the row's
 range. Its 30-day row with rollups predicts 29 to 60, the edges of one
 one-day window; without tokens that edge range is 25 to 56, and its miss,
 above 60, is unchanged. No band moves.
+
+### The 30-day wall at the raw tier
+
+Decision (g) gives no raw-tier wall for the 30-day unaligned window; it
+predicts only the wall with rollups, 5 to 25 s. Owner question 1's
+approved answer schedules R1 to R7 when M1 shows a 30-day window at L1
+above 25 s or above 300 MB of probe bytes from cache, and names the wall
+arm the expected trigger without a figure. Run A gives one, as a
+prediction: no 30-day window has been run at L1. Across Run A's 180
+one-day windows the wall is about 413 ms times the segments opened, and a
+segment's catalog decode runs for about 0.44 s on the blocking pool
+(#4802 comment 7393205953). The comment's figure for the 30-day row is 41
+to 56 s: about 120 segments at the baseline's 344 to 468 ms per segment
+with the four token objects left out of each count (derived in #118
+comment 7396828893). ADR-4802's pre-registered row for the same window,
+36 to 56 s, divides by counts that include the token objects (its section
+"What Run B adds after Run A"). M1's predictions, posted on #118 as
+comment 7396828893, take Run A's figure, derive about 46.7 to 48.3 s from
+the segment groups in Run A's window bodies, and expect the wall arm to
+fire. The trigger is still read from M1's measurement.
+
+The baseline's row "What bounds the windows", probing about 30 segment
+catalogs from cache, and owner question 1's same evidence: Run A puts the
+window's time in those catalog decodes, run one after another. The read
+gate has one permit on the 2-CPU server (its default is
+`max(1, cores - 1)` in `services/ravel-server/src/config.rs`), so a
+window's decodes queue behind each other (the same comment). Issue #4861,
+open, records this as a finding about the read gate, not a settled cause.
+
+### R6's held count
+
+Task R6's row adds rollups to the catalog sweep's held count "once
+ADR-4747's server half adds that count". That count has landed in #4823:
+the server publishes `ravel_maintain_catalog_objects_held_by_legal_hold`
+(`services/ravel-server/src/maintain.rs`), as rule 6 of decision (e)
+already says. The condition is met; adding rollups to that count is still
+R6's work.
+
+Refs: #4868, #118, #4802, #4823, #4861
