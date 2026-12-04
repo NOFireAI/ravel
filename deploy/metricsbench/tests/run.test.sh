@@ -644,7 +644,21 @@
 #                                       both workers, the added
 #                                       sys/query/workers/ keys stamped
 #   readback_kept_pair               server b on RAVEL_IMAGE_B, port 4319,
-#                                       the same environment
+#                                       the same environment; both containers
+#                                       inspected at the list's end, kept
+#                                       whole and stamped; nothing apart
+#   readback_kept_pair_b_oom, _pair_a_oom
+#                                       server b OOM-killed: said, stamped,
+#                                       in server_b_apart, not oom_killed ->
+#                                       0; server a killed -> 75 memory
+#   readback_kept_oom_before_recreate
+#                                       a kill in list one, whose container
+#                                       list two's recreate removed: one's
+#                                       inspect shows it, the final one does
+#                                       not -> 75 memory naming server a
+#   readback_kept_containers_unread  a list's inspect exits 1 -> 70
+#                                       containers-LABEL naming the service,
+#                                       nothing stamped, after-check run
 #   readback_kept_dropped_record     one id recorded twice, one never -> 70
 #   readback_kept_probe_check        the windows' counts sum to the source's
 #                                       -> 0; four per window -> 70
@@ -771,7 +785,14 @@
 #                                       by variable only, ok rows 16, the
 #                                       figures line parsed by id, the
 #                                       listener and 4317 port in the
-#                                       overlay, the bin stamped -> 0
+#                                       overlay, the bin stamped,
+#                                       flight_lists fl 2 of 2 -> 0
+#   readback_kept_flight_sql_list_no_doget, _list_one_early, _list_not_run
+#                                       both statements end in GetFlightInfo
+#                                       -> 70 diagnostics naming the list
+#                                       and its counts; only the first does
+#                                       -> 0, 2 of 1; a droppable flight list
+#                                       recorded not-run counts nothing -> 0
 #   readback_kept_flight_sql_figures_missing_none, _twice, _garbled,
 #   _decode_error                    no figures line (ten reads, nine waits),
 #                                       two, one that does not parse, none
@@ -782,9 +803,12 @@
 #   _error_FailedPrecondition, _admission, _admission_always, _gfi_error,
 #   _gfi_error_line                  client timeout, server timeout,
 #                                       refused, an admission refusal with
-#                                       and without a line, a GetFlightInfo
-#                                       error (one read, no wait) -> 0; a
-#                                       line after that error unexpected -> 70
+#                                       and without a line, each with a DoGet
+#                                       sent (flight_lists 1 of 1) -> 0; a
+#                                       GetFlightInfo error alone in its list
+#                                       (one read, no wait) -> 70 diagnostics,
+#                                       1 of 0; a line after that error
+#                                       unexpected -> 70
 #   readback_kept_flight_sql_no_bin, _target_b, _listen_grpc,
 #   _timeout_range, _exit2, _none_no_bin
 #                                       no bin -> 65 naming the build line;
@@ -801,11 +825,18 @@
 #                                       started
 #   readback_kept_flight_sql_recreate_false, _recreate_passes,
 #   _recreate_after_flight              a recreate-false flight list after a
-#                                       list with none -> 64 naming it and the
-#                                       listener; passes 2 of a flight list
+#                                       head with none -> 64 naming it, the
+#                                       head and the listener; passes 2 of a
+#                                       flight list
 #                                       -> 0, both figures-line, one compose up;
 #                                       a recreate-false list with none after a
 #                                       flight list -> 0, one compose up
+#   readback_kept_flight_sql_recreate_two_back, _recreate_head_plain
+#                                       flight, plain, flight chained on the
+#                                       first's processes -> 0, one compose
+#                                       up, the third figures-line; flight,
+#                                       then a plain head, then a kept flight
+#                                       list -> 64 naming it and the head
 #   readback_kept_flight_sql_figures_unread_gfi, _figures_unread_ok,
 #   _figures_read_retried            every figures read exits 1 after a
 #                                       GetFlightInfo error (one read) or a

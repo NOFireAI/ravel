@@ -606,7 +606,18 @@
 # readonly-before, then per list (tls for the first fanout list, collector
 # once; the list's services recreated with --no-deps and waited for unless it
 # says recreate false; sampler once; list-LABEL), stop, memory,
-# readonly-after. A server that does not become ready fails step ready.
+# readonly-after. At each list's end, before list-LABEL, the list's
+# containers (compose ps -a -q per service) are inspected, the output kept
+# whole at <out>/containers/LABEL.inspect.json and each service's id, status,
+# exit code, OOM kill and restart count stamped at
+# readback_kept.lists.LABEL.containers; a service with no container, an
+# inspect that exits non-zero or does not parse, or a row with no State fails
+# step containers-LABEL. Step memory reads every list's inspect beside the
+# final one and tells containers apart by Id, so a kill in a list whose
+# containers a later recreate removed still counts. An OOM kill or restart of
+# a pair list's ravel-server-b is said in one line, recorded apart in
+# memory-summary.json's server_b_apart and fails nothing; any other OOM kill
+# exits 75. A server that does not become ready fails step ready.
 # readonly-before and readonly-after list the whole bucket, no prefix and
 # every page, with each key's size and ETag, and read the metrics HEAD with
 # ravel-cli catalog inspect, through compose run --rm --no-deps with the
@@ -649,7 +660,8 @@
 # does not carry --audit-mode off exactly once). Its list's overlay adds
 # --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317
 # when the list's processes are created, so plan refuses 64 a recreate-false
-# list holding one after a list holding none. The bin reads the bearer token
+# list holding one when the head of its chain, the last list before it whose
+# recreate is true, holds none. The bin reads the bearer token
 # from METRICSBENCH_RAVEL_TOKEN, named on its argv, never the token itself.
 # After it exits the coordinator's "flight sql statement figures" line for
 # that id is read from ravel-server's compose log (up to 10 tries 1 s apart
@@ -657,7 +669,10 @@
 # non-zero bin exit, or an exit 0 with no out file, fails step
 # statements-LABEL, and a line that is missing, duplicated, malformed or
 # unexpected, or a last read whose compose logs exited non-zero (source
-# unread), fails step diagnostics. Each list's results summary reaches
+# unread), fails step diagnostics. So does a list whose flight-sql statements
+# that ran all ended before a DoGet was sent (do_get_sent in the out file;
+# readback_kept.diagnostics.flight_lists has each list's two counts), since
+# such a list measured nothing. Each list's results summary reaches
 # stamps.json through standard input, never as one argument, which Linux caps
 # at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
@@ -672,7 +687,7 @@
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
 #       image at all on a run that starts Ravel (neither form), and with
 #       --readback-kept a recreate-false list holding a flight-sql
-#       statement after a list holding none
+#       statement when the head of its chain holds none
 #   65  a refused input (see refusals above, and with --readback-kept a
 #       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits, or
 #       a flight-sql statement with no executable metricsbench_flight_sql
@@ -693,15 +708,20 @@
 #       statement with no record, an instrumented answer with no timing
 #       block, a query id that differs, a flight-sql statement with no
 #       single parsable figures line or whose last figures read failed
-#       (unread), or a sidecar that disagrees with the records; a list
+#       (unread), a list whose flight-sql statements all ended before a
+#       DoGet, or a sidecar that disagrees with the records; a list
 #       whose Flight SQL client exited non-zero, or exited 0 with no out
-#       file, as statements-LABEL; and a results, retry, probe-check or diagnostics
-#       stamp that could not be written, as that step
+#       file, as statements-LABEL; a list's containers that could not be
+#       named, inspected or read, as containers-LABEL; and a results,
+#       retry, probe-check, diagnostics or containers stamp that could not
+#       be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
 #   75  a --rss-band was violated or a container was OOM-killed, and no
-#       later step failed
+#       later step failed. With --readback-kept, a kill any list's inspect
+#       or the final one shows counts, except one of a pair list's
+#       ravel-server-b, which is recorded apart (server_b_apart)
 #   130, 143  --readback-kept interrupted by INT or TERM, with the bucket
 #       found unchanged afterwards
 #

@@ -2612,7 +2612,13 @@ A list's `shape` picks the query processes:
   the `--ravel-image`), and `same` on the `--ravel-image` whatever
   `RAVEL_IMAGE_B` says (case readback_kept_image_b); `image_b` on another
   shape exits 64 (case readback_kept_image_b_single). A statement's `target`
-  `b` sends it there. On a
+  `b` sends it there. Server b runs the image under comparison, so an OOM
+  kill or a restart of its container that any list's inspect shows fails
+  nothing: `run.sh` says it in one line and `memory-summary.json` records it
+  apart in `server_b_apart` (`id`, `container`, `lists`, `oom_killed`,
+  `restart_count`; `[]` when none), out of `oom_killed`. A kill of server a
+  still exits 75 (cases readback_kept_pair_b_oom, readback_kept_pair_a_oom).
+  On a
   collector list server a alone carries `--otlp-trace-endpoint` and
   `RUST_LOG=info,ravel_query=debug,ravel_catalog=debug`, and the two differ
   by exactly those (case readback_kept_collector_ok).
@@ -2633,10 +2639,27 @@ needs the same shape, deadline, collector setting, `image_b` and
 list, and one
 that is not droppable after a droppable one (which may not have run) exit 64
 before anything starts (cases readback_kept_recreate_*). So does one that
-holds a `flight-sql` statement after a list that holds none, since the
-ravel-server it keeps has no Flight SQL listener; later passes of a list that
-holds one keep its listener (cases readback_kept_flight_sql_recreate_false,
+holds a `flight-sql` statement when the head of its chain, the last list
+before it whose `recreate` is true, holds none, since the ravel-server it
+keeps has no Flight SQL listener; later passes of a list that holds one keep
+its listener (cases readback_kept_flight_sql_recreate_false,
+readback_kept_flight_sql_recreate_head_plain,
 readback_kept_flight_sql_recreate_passes; "The Flight SQL step" below).
+
+At each list's end, after its results and probe checks and before
+`list-LABEL`, the list's containers (`compose ps -a -q SERVICE` for each of
+its services) are inspected. The output is kept whole at
+`<out>/containers/LABEL.inspect.json`, and
+`readback_kept.lists.LABEL.containers` stamps each service's `id`, `status`,
+`exit_code`, `oom_killed` and `restart_count` (cases readback_kept_pair,
+readback_kept_pair_b_oom). A recreate removes the previous list's containers,
+so the inspect step `memory` runs after the last list never sees them; it
+reads every list's inspect beside its own and tells containers apart by `Id`,
+and an OOM kill in a list a later list recreated over still exits 75 (case
+readback_kept_oom_before_recreate). A service with no container, an inspect
+that exits non-zero or does not parse, or a row with no `State` fails step
+`containers-LABEL` with exit 70, naming the service; `readonly-after` still
+runs (case readback_kept_containers_unread).
 
 #### Statement lists
 
@@ -2988,9 +3011,15 @@ workers, server b and every other list are unchanged (cases
 readback_kept_flight_sql_step, readback_kept_changes_no_object). The overlay
 is applied only when a list's processes are created, so a list with
 `recreate: false` that holds a `flight-sql` statement after a list that holds
-none exits 64 before anything starts, naming the list: the ravel-server it
-keeps has no Flight SQL listener (case
-readback_kept_flight_sql_recreate_false). Passes 2 onwards of a list that
+none exits 64 before anything starts, naming the list and the head of its
+chain: the ravel-server it keeps has no Flight SQL listener (case
+readback_kept_flight_sql_recreate_false). The kept processes are those of
+the head of the chain, the last list before it whose `recreate` is true, so
+the check is against that list and not the one just before: a flight list
+kept after a plain list that itself kept a flight head runs on that head's
+listener (case readback_kept_flight_sql_recreate_two_back), and one kept
+after a plain head is refused even with a flight list earlier in the file
+(case readback_kept_flight_sql_recreate_head_plain). Passes 2 onwards of a list that
 holds one keep pass 1's processes and listener (case
 readback_kept_flight_sql_recreate_passes), and a recreate-false list that
 holds none after one that holds some is accepted, the listener it keeps
@@ -3067,7 +3096,22 @@ source is:
 `readback_kept.diagnostics.flight` as `LABEL/ID: SOURCE` (cases
 readback_kept_flight_sql_figures_missing_none, `_twice`, `_garbled` and
 `_decode_error`, readback_kept_flight_sql_figures_unread_gfi and
-`_figures_unread_ok`). A statement is never failed mid-list for its line. Each
+`_figures_unread_ok`). A list whose `flight-sql` statements that ran (any
+class but `not-run`) all ended before a `DoGet` was sent fails step
+`diagnostics` too, naming the list and its counts (cases
+readback_kept_flight_sql_outcome_gfi_error,
+readback_kept_flight_sql_list_no_doget): each such statement's source is
+`not-applicable`, which passes, so the list measured nothing and no
+per-statement check says so. One such statement beside one that sent a
+`DoGet` passes (case readback_kept_flight_sql_list_one_early), and a list
+recorded not-run counts nothing (case readback_kept_flight_sql_list_not_run).
+The rule reads the out file's `do_get_sent`, not the figures line: the server
+logs the line only for a `DoGet` it ran, so a `DoGet` it refused at
+admission has none and still shows the listener and the call reached it
+(case readback_kept_flight_sql_outcome_admission).
+`readback_kept.diagnostics.flight_lists` stamps, for each list with at least
+one such statement, `{"statements": K, "do_get_sent": N}`. A statement is
+never failed mid-list for its line. Each
 `flight-sql` record adds one sidecar line with exactly `id`, `query_id`,
 `source`, `flight`, `figures_line` (the line as read, ANSI stripped, or
 null) and `figures`. The harness computes no track figure from the line.
@@ -3186,9 +3230,9 @@ deploy/metricsbench/run.sh --profile history --bin-dir target/release \
 | 64 | Usage error (cases h, p, s2 to s7, u17 to u19, u24 to u27, v3, v4). |
 | 65 | A refused input, or an s3s-fs binary whose sha256 is not the pin; nothing was started (cases c, h, p, n2, n3, n4). With `--readback-kept`, a `METRICSBENCH_QUERY_ID_SEED` that is not 32 lowercase hex digits is one (case readback_kept_query_id_bad_seed). |
 | 67 | `--readback-kept` only: `sys/tenancy` or `sys/gc` is absent from the kept bucket, and a query server would create it; nothing was started (cases readback_kept_absent_tenancy, readback_kept_absent_gc). |
-| 70 | A step failed; its name is in the message and in `stamps.json` as `failed_step` (cases b, e2, i, k, n6, r, u1, u2, u2a, u2b, u3, u4, u12, u14, u15a, u15b, u22, v2, v6, v7). A step among 15 to 18 that fails after a failed `memory` step exits 70 naming that step rather than 75, with `memory` in `deferred_failures` (case e2). After a failed ingest verification (a row's read-back failed or a row stalled) the run queries as a diagnostic, records the failure, and exits 70 naming step ingest, even when a later step failed too; the first later step to fail ends the run, except `memory`, after which steps 15 to 18 still run, so an `--rss-band` breach reaches `failed_after_ingest` only when every step before `memory` passed and no step after it failed, while `memory-summary.json` records it either way (cases q, q2, q3, q4); such a run whose Ravel row has a `row_failure` lists `memory` in `failed_after_ingest` after the four are skipped (case e4); steps 15 to 18 still run when the Ravel row replayed, and a failure there is listed in `failed_after_ingest` (cases u5, u6, u13), and are skipped when it did not (cases u7, u8); a failed `objects` band check after a failed ingest is listed the same way (case v5). With `--readback-kept`, step `diagnostics` fails after the last list for a timed-out statement with no record, an instrumented answer with no block, a query id that differs, or a sidecar that disagrees with the records (cases a_timeout_records_the_server_diagnostic_not_found, readback_kept_uninstrumented_undeclared, readback_kept_query_id_mismatch, readback_kept_sidecar_dup, readback_kept_sidecar_drop, readback_kept_sidecar_ghost), and a list's results, retry or probe-check stamp, or the diagnostics stamp, that could not be written fails `results-LABEL`, `retry-LABEL`, `probe-check` or `diagnostics` (cases readback_kept_stamp_fails, readback_kept_stamp_fails_diagnostics). |
+| 70 | A step failed; its name is in the message and in `stamps.json` as `failed_step` (cases b, e2, i, k, n6, r, u1, u2, u2a, u2b, u3, u4, u12, u14, u15a, u15b, u22, v2, v6, v7). A step among 15 to 18 that fails after a failed `memory` step exits 70 naming that step rather than 75, with `memory` in `deferred_failures` (case e2). After a failed ingest verification (a row's read-back failed or a row stalled) the run queries as a diagnostic, records the failure, and exits 70 naming step ingest, even when a later step failed too; the first later step to fail ends the run, except `memory`, after which steps 15 to 18 still run, so an `--rss-band` breach reaches `failed_after_ingest` only when every step before `memory` passed and no step after it failed, while `memory-summary.json` records it either way (cases q, q2, q3, q4); such a run whose Ravel row has a `row_failure` lists `memory` in `failed_after_ingest` after the four are skipped (case e4); steps 15 to 18 still run when the Ravel row replayed, and a failure there is listed in `failed_after_ingest` (cases u5, u6, u13), and are skipped when it did not (cases u7, u8); a failed `objects` band check after a failed ingest is listed the same way (case v5). With `--readback-kept`, step `diagnostics` fails after the last list for a timed-out statement with no record, an instrumented answer with no block, a query id that differs, or a sidecar that disagrees with the records (cases a_timeout_records_the_server_diagnostic_not_found, readback_kept_uninstrumented_undeclared, readback_kept_query_id_mismatch, readback_kept_sidecar_dup, readback_kept_sidecar_drop, readback_kept_sidecar_ghost), and for a list whose `flight-sql` statements all ended before a `DoGet` (cases readback_kept_flight_sql_outcome_gfi_error, readback_kept_flight_sql_list_no_doget); a list's containers that could not be named, inspected or read fail `containers-LABEL` (case readback_kept_containers_unread); and a list's results, retry or probe-check stamp, or the diagnostics stamp, that could not be written fails `results-LABEL`, `retry-LABEL`, `probe-check` or `diagnostics` (cases readback_kept_stamp_fails, readback_kept_stamp_fails_diagnostics). |
 | 71 | `--readback-kept` only: `readonly-after` could not run or complete, so the bucket was not checked; the verdict is stamped `not checked: REASON` (cases readback_kept_list_*_after, readback_kept_inspect_fail_after, readback_kept_failed_list_not_checked). A bucket that differs is 70 naming `readonly-after`, replacing an earlier failure (case readback_kept_failed_list_key_added). |
-| 75 | An `--rss-band` was violated or a container was OOM-killed, and no later step failed. In a full run steps 15 to 18 run first and `stamps.json` lists `memory` in `deferred_failures` (cases d, e); the diagnostic mode exits at once (case e3). |
+| 75 | An `--rss-band` was violated or a container was OOM-killed, and no later step failed. In a full run steps 15 to 18 run first and `stamps.json` lists `memory` in `deferred_failures` (cases d, e); the diagnostic mode exits at once (case e3). With `--readback-kept`, a kill that any list's inspect or the final one shows counts, except one of a pair list's `ravel-server-b`, which `memory-summary.json` records in `server_b_apart` (cases readback_kept_pair_a_oom, readback_kept_oom_before_recreate, readback_kept_pair_b_oom). |
 | 130, 143 | `--readback-kept` only: interrupted by INT or TERM, and `readonly-after` then found the bucket as it was (case readback_kept_term). |
 
 ## Verify the pins
