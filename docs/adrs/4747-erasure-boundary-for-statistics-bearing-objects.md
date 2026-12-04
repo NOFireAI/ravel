@@ -2335,7 +2335,64 @@ this section was written, the HELP text of
 `ravel_maintain_catalog_objects_held_by_legal_hold` in
 `services/ravel-server/src/metrics.rs` still carried the wide wording; a
 separate change corrects it to the same words (#4747 comment 7395818825).
+(That change used other words: see the gauge wording correction below.)
 `docs/deletion-and-gc.md` ("paused, overlapping legal hold") and the
 maintenance guide's "Catalog objects under a hold" state the narrow form.
+
+Refs: #4747, #4749
+
+## Correction (2026-12-04, #4747): gauge wording, signal and shard holds, the refold
+
+<!-- amendment-applies: sections="Correction (2026-12-04, #4747): a whole-tenant hold pauses the rewrite and .done" pointer="gauge wording correction" -->
+
+This section follows the earlier correction of the same date, the one
+headed "a whole-tenant hold pauses the rewrite and .done". It changes no
+decision, no code and no persistent format. It records three points.
+
+1. The gauge's HELP text and its guide row landed with other words. The
+   earlier section says a separate change corrects the HELP text of
+   `ravel_maintain_catalog_objects_held_by_legal_hold` to the same words
+   as the guide row. That change put a longer sentence into both the HELP
+   text (`services/ravel-server/src/metrics.rs`) and the row in
+   `docs/guides/observability.md`: "A hold scoped to catalog keys only
+   pauses neither the erasure rewrite, the refold nor the request's
+   `.done`; a hold that also covers the bucket's commit records, as a
+   whole-tenant scope does, pauses the rewrite and the `.done`." (The
+   HELP text has the same words without code marks.) The unreleased
+   changelog fragment `changelog.d/4747-6.added.md` keeps the wording of
+   the earlier section. In that sentence the whole-tenant example is the
+   right one: it speaks of a hold that covers catalog keys and commit
+   records both, and only a whole-tenant scope does both.
+
+2. The general rule names three scopes, not one. A legal hold scope is a
+   key prefix (`LegalHoldCheck::is_protected`,
+   `crates/ravel-maintain/src/legal_hold.rs`). A bucket's commit records
+   sit under `t/<tenant_hex>/<signal>/c/<shard>/`
+   (`keys::commit_shard_prefix`, `crates/ravel-commit/src/keys.rs`). A
+   whole-tenant scope (`t/<tenant_hex>/`), a signal scope
+   (`t/<tenant_hex>/<signal>/`) and a shard hold (`shard_hold_scopes`,
+   which returns the shard's `l0/`, commit-record and `l1/` prefixes) all
+   cover them. Catalog keys sit under `t/<tenant_hex>/catalog/<signal>/`
+   (`docs/catalog-and-mvcc.md`), a sibling of every signal directory, so a
+   signal or shard scope covers no catalog key. Stated without "also", the
+   rule reads: a hold that covers a bucket's commit records, as a
+   whole-tenant, signal or shard scope does, pauses the erasure rewrite of
+   that bucket and the request's `.done`; a hold scoped to catalog keys
+   only pauses neither of them, nor the refold.
+
+3. For a bucket held that way, the completion check asks for no refold
+   hour. `served_set_answer` (`crates/ravel-maintain/src/erasure_rewrite.rs`)
+   marks the held bucket unresolved and returns `ServedSetEnd::NotJudged`.
+   `gather_erasure_completion` turns that into empty head chains,
+   `judge_erasure_completion` returns before `gate_head_chains` when no
+   chain is gated, and `gate_head_chains` is the only place a completion
+   adds a refold hour (`refold_hours.insert`, for a chain the HEAD still
+   names). The other completion path,
+   `bucket_erasure_completion_with_reach`, gates chains only when
+   `served_set_answer` ends with `ServedSetEnd::ListsRewrite`, and a held
+   bucket ends with `NotJudged`. So the completion check adds no refold
+   hour for a pending request in that bucket until the hold clears. The
+   earlier section said nothing about the refold under such a hold; this
+   is what the code does.
 
 Refs: #4747, #4749
