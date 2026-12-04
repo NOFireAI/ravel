@@ -626,8 +626,7 @@ fn extrapolate(
     }
     let mut factor = (sampled_interval + duration_to_start + duration_to_end) / sampled_interval;
     if is_rate {
-        factor /=
-            (w.range_ns() / 1_000_000_000) as f64 + (w.range_ns() % 1_000_000_000) as f64 / 1e9;
+        factor /= range_seconds(w.range_ns());
     }
     result *= factor;
     Some(result)
@@ -655,6 +654,9 @@ fn histogram_factor(first_ns: i64, last_ns: i64, n: usize, w: Window, is_rate: b
     }
     let mut factor = extrapolate_to / sampled_interval;
     if is_rate {
+        // Ravel's `histogram_extrapolated_rate` still divides by `ns_to_seconds`,
+        // which can differ by 1 ULP from v3.13.1 for a range with a fraction
+        // of a second (#4852); this mirror follows Ravel.
         factor /= ns_to_seconds(w.range_ns());
     }
     factor
@@ -666,6 +668,12 @@ fn ns_to_seconds(ns: i64) -> f64 {
     } else {
         ns as f64 / 1_000_000_000.0
     }
+}
+
+/// The range in seconds as v3.13.1's `Duration.Seconds()` computes it: whole
+/// seconds plus the remaining nanoseconds over 1e9 (#3788).
+fn range_seconds(ns: i64) -> f64 {
+    (ns / 1_000_000_000) as f64 + (ns % 1_000_000_000) as f64 / 1e9
 }
 
 fn bits(v: Option<f64>) -> Option<u64> {

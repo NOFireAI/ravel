@@ -967,13 +967,27 @@ mod tests {
     fn range_seconds_departs_from_one_rounding_at_788_lengths() {
         // Of the range lengths from 1 ms to 1 h, the two conversions part at
         // exactly 788, from 1,118 ms to 31,952 ms, each by 1 ULP (#3788).
+        // It also pins the spread #3788 registered per whole second of the
+        // length (162 at 1 s, 85 at each of 2 s and 3 s, 42 at each of 4 s to
+        // 7 s, 20 at each of 8 s to 15 s, 8 at each of 16 s to 31 s, none at
+        // any other) and the split: ns_to_seconds is higher at 396 lengths and
+        // lower at 392. Both values are positive, so bit order is value order.
         let mut departs = Vec::new();
+        let mut per_second = std::collections::BTreeMap::new();
+        let mut above = 0_usize;
+        let mut below = 0_usize;
         for range_ms in 1_i64..=3_600_000 {
             let one = ns_to_seconds(ms(range_ms)).to_bits();
             let two = range_seconds(ms(range_ms)).to_bits();
             if one != two {
                 assert_eq!(one.abs_diff(two), 1, "{range_ms} ms");
                 departs.push(range_ms);
+                *per_second.entry(range_ms / 1000).or_insert(0_usize) += 1;
+                if one > two {
+                    above += 1;
+                } else {
+                    below += 1;
+                }
             }
             if range_ms % 1000 == 0 {
                 assert_eq!(one, two, "whole-second {range_ms} ms");
@@ -982,6 +996,16 @@ mod tests {
         assert_eq!(departs.len(), 788);
         assert_eq!(departs.first(), Some(&1_118));
         assert_eq!(departs.last(), Some(&31_952));
+        let mut expected = std::collections::BTreeMap::new();
+        expected.insert(1_i64, 162_usize);
+        for (seconds, count) in [(2_i64..=3, 85), (4..=7, 42), (8..=15, 20), (16..=31, 8)] {
+            for second in seconds {
+                expected.insert(second, count);
+            }
+        }
+        assert_eq!(per_second, expected);
+        assert_eq!(above, 396);
+        assert_eq!(below, 392);
     }
 
     #[test]
