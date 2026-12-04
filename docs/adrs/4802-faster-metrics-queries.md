@@ -257,7 +257,7 @@ the server. The record does not depend on which fires first: if a client
 disconnect does not drop the handler (not established; Run A's second
 probe settles it), the server's own deadline still ends the query and
 writes the record. A separate pass, labelled `diagnostic-deadline`, sets
-both to 600 s; its figures go to the sidecar only. (Run B adds a second
+both to 600 s; its figures go to the sidecar only. (Run B adds another
 labelled list, `diagnostic-gate`: see the Run B additions amendment below.)
 
 **Read-only read-back.** The kept bucket's HEAD is now the L1 catalog, and
@@ -1053,7 +1053,7 @@ recommended answer to each question (#4802).
    stay at 120 s; the harness fetches the record by id after a timeout; one
    labelled 600 s pass is allowed, sidecar only. The other answer, a server
    deadline below the client's, changes the server's frozen limit. (Run B
-   adds one more labelled list: see the Run B additions amendment below.)
+   adds labelled lists: see the Run B additions amendment below.)
 3. **Is the exchange between workers in this epic?** The intent asked to
    prove one distributed SQL aggregate end to end with one exchange among
    workers. Two complete answers:
@@ -1632,7 +1632,7 @@ no decision, no rule threshold and no format.
 
 Refs: #4802, #4843
 
-## Amendment (2026-12-03, #4802): what Run B adds after Run A
+## Amendment (2026-12-04, #4802): what Run B adds after Run A
 
 <!-- amendment-applies: sections="The two priced queries|1. The instrument|2. The measurement that completes Stage 0|Open owner questions" pointer="Run B additions amendment" -->
 
@@ -1650,7 +1650,8 @@ each addition before the run. Code is read on `main` at f74a0f38f.
 T1's branch compares shares of probe `busyMs`. In the probe phase
 `computeMs` is a read-gate job's own run and `waitMs` is the rest of the
 call, the permit wait included (`run_gate_job` in
-`crates/ravel-query/src/fetcher.rs`). On a 2-CPU server the read gate has
+`crates/ravel-query/src/fetcher.rs`), plus any wait for a GET permit on a
+probe GET (`store_get`, same file). On a 2-CPU server the read gate has
 one permit (its default is `max(1, cores - 1)`), so a window's N catalog
 decodes queue behind each other, and the wait share is high by arithmetic
 while decoding fills the wall: Run A predicts `waitMs` over `busyMs` near
@@ -1670,7 +1671,7 @@ its benchmark. The cache benchmark is not designed here.
 ### The read-gate pair on leg H
 
 Decision 1 names one labelled pass, `diagnostic-deadline` at 600 s, and
-owner question 2 allows that one. Run B adds a second labelled list, on
+owner question 2 allows that one. Run B adds another labelled list, on
 leg H, that varies only the read gate's permits.
 
 - **Shape.** The harness's pair shape. Server a runs as in every other
@@ -1702,9 +1703,10 @@ leg H, that varies only the read gate's permits.
   decodes at once hold more memory, and Run A's container already peaked
   at 6,704,443,949 B of its 8 GiB limit with one permit (comment
   7392623597). The pre-registration says so, as Decision 2's 30-day wall
-  row does ("a refusal or kill recorded as the outcome"). The kit counts a
-  restart or an out-of-memory kill of server b apart from server a's, so
-  that it cannot fail a state row of the lists a track reads.
+  row does ("a refusal or kill recorded as the outcome"). Run B's kit must
+  count a restart or an out-of-memory kill of server b apart from server
+  a's, so that it cannot fail a state row of the lists a track reads; Run
+  A's kit counted the query servers together.
 - **Not added: a pass that changes the CPU count.** The compose file pins
   `cpus: "2.0"`. Another CPU count changes the default permits with it, so
   two variables would move. Scaling over resources belongs to the scaling
@@ -1738,7 +1740,7 @@ Each item is labelled, and no track reads any of them.
   other points, with the port of Prometheus 3.13.1's `extrapolatedRate`;
   no Prometheus runs in Run B. The reading's own pre-registration goes on
   #3788.
-- **The draft ADR-0118's task M1** (pull request #4791). Its statements
+- **ADR-0118's task M1** (pull request #4791). Its statements
   are already in leg H by Decision 2, so nothing is added to the run. M1's
   predictions go on #118 before the run, and Run B's pre-registration
   cites them.
@@ -1750,7 +1752,8 @@ Each item is labelled, and no track reads any of them.
 - **The four decodes at process start.** No new statement. Run A found
   that each new process decodes four segments before its first statement,
   from a source not yet identified (comment 7393205953), so its first
-  fresh window found 4 of its 29 segments already in the cache. A reading
+  fresh window found 4 of its 29 segments already in the cache (Run A's
+  window bodies). A reading
   of the code, with no machine, names what in a query-mode server resolves
   the catalog and opens those segments, and the answer goes into the
   pre-registration's definition of `fresh-process`. The readout adds one
@@ -1779,8 +1782,9 @@ resolved set holds a part of the token's replacement
 (`crates/ravel-catalog/src/catalog.rs`). On the compacted catalog that
 adds each token's L0 object to every window but the newest of each probe.
 Without tokens, as Run A's read-only mode sends its statements, the same
-windows open 25 to 56 segments, median 27: 4 fewer in 87 of the 90
-windows and the same number in the other 3 (comment 7393205953). Run B's
-segment figures are banded from Run A's per-window values.
+windows open 25 to 56 segments: 4 fewer in 87 of the 90 windows and the
+same number in the other 3 (comment 7393205953), median 27 (Run A's
+window bodies). Run B's segment figures are banded from Run A's
+per-window values.
 
 Refs: #4802, #3788, #4817, #4821, #4861
