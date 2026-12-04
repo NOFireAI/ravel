@@ -1,5 +1,5 @@
 {
-  "description": "Run B of #4802, leg H's read-gate pair, diagnostic and never a benchmark figure. Server a runs with the default read-gate permits and server b on the same image at the same limits with --cpu-gate-read-permits 2, so the pair varies only the permits. Run it in an invocation of its own with RAVEL_SERVER_B_EXTRA_FLAGS=\"--cpu-gate-read-permits 2\": the variable reaches the server b of every pair list of the invocation. No list has the collector, because on a collector list server a alone carries the trace endpoint and a debug RUST_LOG. Both lists are droppable after time_limit_s, and every statement that times out at 120 s gets one 600 s pass after the lists.",
+  "description": "Run B of #4802, leg H's read-gate pair, diagnostic and never a benchmark figure. Server a runs with the default read-gate permits and server b on the same image at the same limits with --cpu-gate-read-permits 2, so the pair varies only the permits. Each list sets the permits itself with server_b_read_permits 2, which reaches that list's server b alone, so the file runs with any other file and needs no RAVEL_SERVER_B_EXTRA_FLAGS. No list has the collector, because on a collector list server a alone carries the trace endpoint and a debug RUST_LOG. Both lists are droppable after time_limit_s, and every statement that times out at 120 s gets one 600 s pass after the lists.",
   "bucket": "mbr-3941d-7a92b7-ravel",
   "probes": "history-probes.json",
   "time_limit_s": 1500,
@@ -10,6 +10,7 @@
       "description": "The ten one-day windows of Run A's A/A pair (the first 10 of samples.0) on servers a and b, alternating which server answers first, five passes on the same processes; two /metrics scrapes of server a around each pass's first statement, which server a answers.",
       "shape": "pair",
       "image_b": "same",
+      "server_b_read_permits": 2,
       "passes": 5,
       "droppable": true,
       "statements": [
@@ -21,6 +22,7 @@
       "description": "Per probe, count_over_time over 30 days ending at the newest window end, on server a then server b, one pass on the processes of diagnostic-gate-p5.",
       "shape": "pair",
       "image_b": "same",
+      "server_b_read_permits": 2,
       "recreate": false,
       "droppable": true,
       "statements": [

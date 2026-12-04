@@ -2492,19 +2492,13 @@ not parse exits 64 (case readback_kept_list_unparsable).
 `RAVEL_SERVER_EXTRA_FLAGS` (server a and the fanout workers) and
 `RAVEL_SERVER_B_EXTRA_FLAGS` (server b) are an allow-list here: they take
 only `--otlp-trace-endpoint URL` and `--gc-max-query-duration DURATION`, as
-`flag value` or `flag=value`. `RAVEL_SERVER_B_EXTRA_FLAGS` also takes
-`--cpu-gate-read-permits N`, N a count of at least 1 with no sign or leading
-zero, for the read-gate pair (`diagnostic-gate.json`, below); server a and
-the fanout workers keep the two, so in `RAVEL_SERVER_EXTRA_FLAGS` it is
-refused like any other word, and a bad or missing N is refused with exit 65
-naming the flag and the variable (cases readback_kept_b_read_permits,
-readback_kept_read_permits_server_a, readback_kept_b_read_permits_bad_0,
-readback_kept_b_read_permits_bad_word,
-readback_kept_b_read_permits_bad_lead_zero,
-readback_kept_b_read_permits_missing). `RAVEL_SERVER_B_EXTRA_FLAGS` is read
-once per invocation and reaches the server b of every pair list of it, leg
-C's `overhead` and `overhead-aa` lists included, so the read-gate pair runs
-in an invocation of its own. Any other word is refused with exit 65 before
+`flag value` or `flag=value`. Each variable reaches its processes in every
+list of the invocation, so `--cpu-gate-read-permits` is refused in both
+with exit 65, naming the variable and the two flags (cases
+readback_kept_read_permits_variable_a, readback_kept_read_permits_variable_b):
+the read-gate pair (`diagnostic-gate.json`, below) sets its server b's
+permits per list, with the list field `server_b_read_permits` (below,
+"Statement lists"). Any other word is refused with exit 65 before
 anything starts, naming the word, whether or not it would write: a flag
 nobody listed is refused like `--max-concurrent-queries`, which writes
 `admission/query/<process_id>.snapshot`, and a listener flag such as
@@ -2513,8 +2507,7 @@ readback_kept_extra_unknown, readback_kept_extra_no_value,
 readback_kept_listen_grpc_refused, readback_kept_flight_sql_listen_grpc).
 The overlay adds `--listen-grpc` itself, on a list that holds a
 `flight-sql` statement (below, "The Flight SQL step"). No allowed flag
-writes to the store, and `--cpu-gate-read-permits` only sizes the server's
-in-process read gate (`services/ravel-server/src/config.rs`). The overlay
+writes to the store. The overlay
 writes them into each query process's command, replacing the value
 `ravel.yml` already carries for `--gc-max-query-duration`, so no flag
 reaches the server twice; a list's `server_deadline_s` and `--collector`'s
@@ -2634,8 +2627,10 @@ A list's `shape` picks the query processes:
 
 Each list's services are recreated with `--no-deps` and waited for, unless
 the list says `recreate: false`, which keeps the previous list's processes and
-needs the same shape, deadline, collector setting and `image_b`. The first
-list, one that differs in any of the four, one after a retry list, and one
+needs the same shape, deadline, collector setting, `image_b` and
+`server_b_read_permits`. The first list, one that differs in any of the five
+(case readback_kept_read_permits_recreate for the last), one after a retry
+list, and one
 that is not droppable after a droppable one (which may not have run) exit 64
 before anything starts (cases readback_kept_recreate_*). So does one that
 holds a `flight-sql` statement after a list that holds none, since the
@@ -2651,7 +2646,21 @@ an optional `probes` file name (default `history-probes.json` beside it),
 has `label`, `description`, `shape`, `server_deadline_s` (null for
 `ravel.yml`'s 120 s), `collector`, `recreate`, `time_base` (`anchor`, the
 source's first sample, or `newest`, its newest), `probe_check`, `passes`,
-`image_b`, `droppable`, `uninstrumented` and `statements`. `uninstrumented`
+`image_b`, `server_b_read_permits`, `droppable`, `uninstrumented` and
+`statements`. `server_b_read_permits` (pair shape only, default absent) is a
+positive integer that the overlay writes as `--cpu-gate-read-permits N` into
+that list's `ravel-server-b` command alone, after the variable's flags;
+ravel-server, the workers and the server b of a list without the field get
+no `--cpu-gate-read-permits` (case readback_kept_shipped_leg_c too). The
+flag only sizes the server's in-process read gate
+(`services/ravel-server/src/config.rs`) and writes nothing. The field on
+another shape, or a value that is not an integer of at least 1 (`0`,
+`true`, `"2"`), exits 64 naming the list before anything starts, and
+`readback_kept.lists.LABEL.server_b_read_permits` stamps it, null when
+absent (cases readback_kept_b_read_permits,
+readback_kept_read_permits_other_pair, readback_kept_read_permits_bad_single,
+readback_kept_read_permits_bad_zero, readback_kept_read_permits_bad_true,
+readback_kept_read_permits_bad_string). `uninstrumented`
 (default `[]`) lists the distinct targets, `a` and, on the pair shape only,
 `b`, whose image predates the query id and timing block, so nothing is
 expected back from them (below, "Query ids, timing blocks and diagnostic
@@ -2755,15 +2764,20 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
   a benchmark figure (ADR-4802's amendment of 2026-12-04, "The read-gate
   pair on leg H", and its "Label"). Both lists are pairs with server b on
   the `--ravel-image`, no collector, so the two servers differ only in
-  server b's `--cpu-gate-read-permits 2`, which the file needs in
-  `RAVEL_SERVER_B_EXTRA_FLAGS` in an invocation of its own (above):
+  server b's `--cpu-gate-read-permits 2`, which each list sets itself with
+  `server_b_read_permits` 2, so the file needs no variable and runs beside
+  any other file without reaching its lists (above, "Statement lists"):
   `diagnostic-gate-p1` to `-p5` (20 each: the 10 windows of `aa-pair` on
   servers a and b, alternating which answers first, two `/metrics` scrapes
   of server a around each pass's first statement) and `diagnostic-gate-30d`
   (6: the three unaligned 30-day windows, server a then server b per
   probe, on the processes of `-p5`), all droppable after `time_limit_s`
   1,500 (25 minutes after `readonly-before` started), with
-  `retry_timeout_s` 600 (case readback_kept_shipped_gate).
+  `retry_timeout_s` 600 (case readback_kept_shipped_gate). `run.sh` checks
+  each droppable list against its own file's `time_limit_s`, timed from the
+  invocation's `readonly-before`, so the ADR's ordering, the pair dropped
+  before any of leg H's four droppable lists, is held by where the Run B
+  kit runs this file, not by `run.sh`.
 
 A source with another window count is refused before anything starts where
 a list names an `expected_count` (case readback_kept_utc_days_not_90).
