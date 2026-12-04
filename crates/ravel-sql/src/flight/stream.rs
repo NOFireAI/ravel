@@ -421,7 +421,7 @@ pub(super) async fn fragment_stream(
     let accounting = QueryAccounting::new();
     let stream = tokio::time::timeout(
         budget,
-        executor.worker_fragment_stream(tenant, snapshot, &accounting),
+        executor.worker_fragment_stream(tenant, snapshot, ticket.budgets.as_ref(), &accounting),
     )
     .await
     .unwrap_or_else(|_| {

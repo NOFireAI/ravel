@@ -997,7 +997,7 @@ async fn multi_endpoint_tickets_partition_pinned_snapshot() {
     // drive. Each slice ticket carries the coordinator's resolved tenant.
     let config = two_worker_config();
     let template = slice_template(tenant.hash(), SQL, &snapshot);
-    let slices = plan_distributed_slices(&snapshot, &estimate, &config, &template)
+    let slices = plan_distributed_slices(&snapshot, &estimate, &config, &template, None)
         .expect("the two-shard snapshot distributes");
     assert_eq!(slices.len(), 2, "one slice per shard-major group");
 
@@ -1123,7 +1123,7 @@ async fn single_client_endpoint_even_when_distributed() {
         .expect("resolve");
     let config = two_worker_config();
     let template = slice_template(tenant.hash(), SQL, &snapshot);
-    let slices = plan_distributed_slices(&snapshot, &estimate, &config, &template)
+    let slices = plan_distributed_slices(&snapshot, &estimate, &config, &template, None)
         .expect("the snapshot distributes");
     assert!(
         slices.len() > 1,
