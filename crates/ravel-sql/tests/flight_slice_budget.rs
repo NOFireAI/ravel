@@ -369,7 +369,7 @@ fn distrib_config(locations: Vec<String>) -> DistributedFlightConfig {
 fn with_engine(engine: impl FnOnce(EngineConfig) -> EngineConfig) -> SqlConfig {
     let config = SqlConfig::default();
     SqlConfig {
-        engine: engine(config.engine.clone()),
+        engine: engine(config.engine),
         ..config
     }
 }
