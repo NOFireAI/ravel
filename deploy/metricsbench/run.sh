@@ -3105,7 +3105,6 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 KINDS = ("promql-instant", "promql-range", "promql-series", "sql-http", "flight-sql")
 SHAPES = {"single": ["ravel-server"], "pair": ["ravel-server", "ravel-server-b"],
           "fanout": ["ravel-server", "ravel-worker-1", "ravel-worker-2"]}
-FLIGHT_SKIP = "needs the Flight SQL step of task B1"
 STATEMENT_FIELDS = {"id", "kind", "target", "query", "end_offset_ms", "range_ms", "step_ms",
                     "client_timeout_s", "scrape_metrics"}
 LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector", "recreate",
@@ -3113,6 +3112,15 @@ LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector"
 # ADR-4802 decision 1: only the query and query_range handlers read and echo
 # X-Ravel-Query-Id and render data.stats.timings.
 QUERY_ID_KINDS = ("promql-instant", "promql-range")
+# The Flight SQL step sends the id as x-ravel-query-id metadata and reads it
+# back from the coordinator's figures line, not from a response.
+ID_KINDS = QUERY_ID_KINDS + ("flight-sql",)
+FLIGHT_LISTEN = "0.0.0.0:4317"
+FLIGHT_PORTS = ["127.0.0.1:4317:4317"]
+FLIGHT_FIGURES = "flight sql statement figures"
+FLIGHT_REFUSED = ("InvalidArgument", "FailedPrecondition", "ResourceExhausted", "Unauthenticated",
+                  "PermissionDenied")
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 QUERY_ID_DOMAIN = "ravel-metricsbench-query-id/1"
 QUERY_ID_DERIVATION = (f"the first 32 hex digits of sha256 over the UTF-8 of {QUERY_ID_DOMAIN}, the seed, the plan "
                        "list's label and the statement id, joined by newlines")
@@ -3392,6 +3400,9 @@ def normalize(s, shape, where):
         usage(f"{where}: target is a or b")
     if target == "b" and shape != "pair":
         usage(f"{where}: target b needs shape pair")
+    if target == "b" and kind == "flight-sql":
+        usage(f"{where}: a flight-sql statement runs against target a: the overlay publishes the Flight SQL "
+              "listener on ravel-server alone")
     if not isinstance(query, str) or not query:
         usage(f"{where}: query is a non-empty string")
     st = {"id": sid, "kind": kind, "target": target, "query": query}
@@ -3400,6 +3411,8 @@ def normalize(s, shape, where):
         if not is_int(v) or (f == "client_timeout_s" and v < 1):
             usage(f"{where}: {f} is an integer" + (" of at least 1" if f == "client_timeout_s" else ""))
         st[f] = v
+    if kind == "flight-sql" and not 1 <= st["client_timeout_s"] <= 86400:
+        usage(f"{where}: a flight-sql statement's client_timeout_s is 1 to 86400")
     sm = s.get("scrape_metrics", False)
     if not isinstance(sm, bool):
         usage(f"{where}: scrape_metrics is true or false")
@@ -3433,6 +3446,11 @@ def request(st, base):
         return {"method": "GET", "path": "/api/v1/series",
                 "params": [["match[]", q], ["start", seconds(start)], ["end", seconds(at)]]}
     text = q.replace("{{START}}", sql_ts(start)).replace("{{END}}", sql_ts(at))
+    if kind == "flight-sql":
+        # metricsbench_flight_sql --start/--end: the same window sql-http names.
+        ranged = "range_ms" in st
+        return {"method": "FLIGHT", "sql": text, "start": seconds(start) if ranged else None,
+                "end": seconds(at) if ranged else None}
     body = {"query": text}
     if "range_ms" in st:
         # services/ravel-server/src/sql.rs SqlBody: the window defaults to the
@@ -3588,14 +3606,14 @@ def plan(args):
     seen = {}
     for lst in doc["lists"]:
         for st in lst["statements"]:
-            if st["kind"] not in QUERY_ID_KINDS:
+            if st["kind"] not in ID_KINDS:
                 continue
             qid = derive_query_id(seed, lst["label"], st["id"])
             if qid in seen:
                 raise Bad(3, f"the query id of {lst['label']}/{st['id']} repeats {seen[qid]}'s")
             seen[qid] = f"{lst['label']}/{st['id']}"
             st["query_id"] = qid
-    doc["query_id"] = {"seed": seed, "derivation": QUERY_ID_DERIVATION, "kinds": list(QUERY_ID_KINDS)}
+    doc["query_id"] = {"seed": seed, "derivation": QUERY_ID_DERIVATION, "kinds": list(ID_KINDS)}
     dump(out_path, doc)
 
 
@@ -3748,6 +3766,7 @@ def overlay(args):
     env = {"RAVEL_S3_AUTH": "instance-role", "RAVEL_S3_BUCKET": bucket, "RAVEL_S3_REGION": region}
     use_collector = collector == "1" and lst["collector"]
     fanout = lst["shape"] == "fanout"
+    flight = any(st["kind"] == "flight-sql" for st in lst["statements"])
     if fanout:
         volumes.append(f"{tls_dir}:{FRAGMENT_DIR}:ro")
     services = {}
@@ -3770,7 +3789,17 @@ def overlay(args):
                     "--fragment-tls-cert", f"{FRAGMENT_DIR}/fragment.crt",
                     "--fragment-tls-key", f"{FRAGMENT_DIR}/fragment.key",
                     "--fragment-tls-ca", f"{FRAGMENT_DIR}/ca.crt"]
+        if name == "ravel-server" and flight:
+            # The default --listen-grpc is 127.0.0.1:4317 inside the
+            # container, which the host cannot reach.
+            set_flag(cmd, "--listen-grpc", FLIGHT_LISTEN)
+            at = [i for i, v in enumerate(cmd) if v == "--audit-mode"]
+            if len(at) != 1 or at[0] + 1 >= len(cmd) or cmd[at[0] + 1] != "off":
+                raise Bad(3, "the overlay's ravel-server command carries no single --audit-mode off, and the query "
+                             "audit record is the one store write the Flight SQL path can make")
         svc = {"command": cmd, "environment": dict(env), "volumes": list(volumes)}
+        if name == "ravel-server" and flight:
+            svc["ports"] = list(FLIGHT_PORTS)
         if name == "ravel-server" and use_collector:
             # Only the server whose spans are exported logs at debug.
             svc["environment"]["RUST_LOG"] = QUERY_RUST_LOG
@@ -3943,6 +3972,116 @@ def sidecar_line(rec, timings, found):
             "timings": timings, "record": found, "query_id_header": rec["query_id_header"]}
 
 
+def flight_sidecar_line(rec, line):
+    return {"id": rec["id"], "query_id": rec["query_id"], "source": rec["diagnostic"]["source"],
+            "flight": rec.get("flight"), "figures_line": line, "figures": rec.get("flight_figures")}
+
+
+def figures_lines(path, qid):
+    """The lines of a compose log naming the figures message and query_id=QID,
+    their ANSI escapes stripped (the formatter colours between key and =)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    found = []
+    for raw in text.splitlines():
+        line = ANSI_RE.sub("", raw).rstrip("\r")
+        if FLIGHT_FIGURES in line and f"query_id={qid}" in line:
+            found.append(line)
+    return found
+
+
+def figures_parse(line):
+    """stream.rs's figures fields (query_id, outcome, wall_ms, slices,
+    operators, each Display-rendered, the last two compact JSON); None when
+    the line does not parse."""
+    head, sep, operators = line.partition(" operators=")
+    head, sep2, slices = head.partition(" slices=")
+    if not sep or not sep2:
+        return None
+
+    def word(key):
+        m = re.search(r"(?:^|\s)" + key + r"=(\S+)", head)
+        return m.group(1) if m else None
+
+    qid, outcome, wall = word("query_id"), word("outcome"), word("wall_ms")
+    if qid is None or outcome is None or wall is None or not wall.isdigit():
+        return None
+    try:
+        slices, operators = json.loads(slices), json.loads(operators)
+    except ValueError:
+        return None
+    if not isinstance(slices, list) or not isinstance(operators, list):
+        return None
+    return {"query_id": qid, "outcome": outcome, "wall_ms": int(wall), "slices": slices, "operators": operators}
+
+
+def flight_class(flight):
+    # The bin's out file: outcome ok or timeout is the client's own reading;
+    # otherwise the gRPC status the server answered with decides.
+    msg = flight.get("message") if flight else None
+    code = flight.get("grpc_code") if flight else None
+    rows = flight.get("rows") if flight else None
+    rec = {"error_type": code, "error": msg, "timeout_by": None, "rows": rows}
+    outcome = flight.get("outcome") if flight else None
+    if outcome == "ok":
+        rec.update({"class": "ok", "result_count": rows})
+    elif outcome == "timeout":
+        rec.update({"class": "timeout", "timeout_by": "client"})
+    elif code == "DeadlineExceeded":
+        rec.update({"class": "timeout", "timeout_by": "server"})
+    elif code in FLIGHT_REFUSED:
+        rec["class"] = "refused"
+    else:
+        rec["class"] = "error"
+    return rec
+
+
+def flight_source(flight, found, qid):
+    # A DoGet that drained or broke off in decode must have left exactly one
+    # line; one that failed in do_get may not, and a GetFlightInfo failure
+    # never planned the statement.
+    phase = flight.get("phase") if flight else None
+    if len(found) > 1:
+        return "duplicated", None
+    if found:
+        figures = figures_parse(found[0])
+        if figures is None or figures["query_id"] != qid:
+            return "malformed", None
+        if phase == "get_flight_info":
+            return "unexpected", None
+        return "figures-line", figures
+    if flight is None or phase in ("do_get", "get_flight_info"):
+        return "not-applicable", None
+    return "missing", None
+
+
+def flight_sent(args):
+    # 1 when the out file says a DoGet was sent, else 0 (no file included).
+    doc = read_json(args[0])
+    print("1" if isinstance(doc, dict) and doc.get("do_get_sent") is True else "0")
+
+
+def figures_count(args):
+    print(len(figures_lines(args[0], args[1])))
+
+
+def has_flight(args):
+    print("1" if any(st["kind"] == "flight-sql" for lst in load(args[0])["lists"] for st in lst["statements"])
+          else "0")
+
+
+def audit_off(args):
+    with open(args[0]) as f:
+        cmd = server_command(f.read())
+    at = [i for i, v in enumerate(cmd) if v == "--audit-mode"]
+    if len(at) != 1 or at[0] + 1 >= len(cmd) or cmd[at[0] + 1] != "off":
+        refused(f"{args[0]}'s ravel-server command carries no single --audit-mode off; the query audit record is "
+                "the one store write the Flight SQL path can make, and the read-only mode allows none")
+
+
 def instrumented(lst, st):
     return st["kind"] in QUERY_ID_KINDS and st["target"] not in lst.get("uninstrumented", [])
 
@@ -3971,16 +4110,26 @@ def record(args):
            "query_id_check": None, "diagnostic": diagnostic("not-instrumented"), "timings": None,
            "timings_absent": None}
     block = found = None
+    body_path = os.path.join(out_dir, body_rel)
+    rec.update({"send_ns": int(send_ns), "recv_ns": int(recv_ns),
+                "elapsed_ms": round((int(recv_ns) - int(send_ns)) / 1e6, 3),
+                "http_status": int(http) if http.isdigit() and int(http) > 0 else None,
+                "body": body_rel if os.path.isfile(body_path) else None})
     if st["kind"] == "flight-sql":
-        rec.update({"send_ns": None, "recv_ns": None, "http_status": None, "class": "skipped",
-                    "reason": FLIGHT_SKIP, "body": None})
+        # TRIES_REL is the compose log the figures line was read from.
+        flight = read_json(body_path)
+        flight = flight if isinstance(flight, dict) else None
+        rec.update(flight_class(flight))
+        qid = st["query_id"]
+        lines = figures_lines(os.path.join(out_dir, tries_rel), qid) if tries_rel != "-" else []
+        source, figures = flight_source(flight, lines, qid)
+        rec.update({"query_id": qid, "query_id_check": "equal" if source == "figures-line" else None,
+                    "flight_figures": figures, "flight": flight, "diagnostic": diagnostic(source)})
+        with open(sidecar, "a") as f:
+            line = flight_sidecar_line(rec, lines[0] if len(lines) == 1 else None)
+            f.write(json.dumps(line, sort_keys=True) + "\n")
     else:
-        body_path = os.path.join(out_dir, body_rel)
-        rec.update({"send_ns": int(send_ns), "recv_ns": int(recv_ns),
-                    "elapsed_ms": round((int(recv_ns) - int(send_ns)) / 1e6, 3),
-                    "http_status": int(http) if http.isdigit() and int(http) > 0 else None,
-                    "curl_exit": int(curl_exit),
-                    "body": body_rel if os.path.isfile(body_path) else None})
+        rec["curl_exit"] = int(curl_exit)
         rec.update(classify(st, int(curl_exit), int(http) if http.isdigit() else 0, body_path))
     if st["kind"] in QUERY_ID_KINDS:
         qid = st["query_id"]
@@ -4053,7 +4202,7 @@ def results_check(args):
         if r.get("query_id") is not None:
             by_check[r.get("query_id_check")] = by_check.get(r.get("query_id_check"), 0) + 1
     keep = ("class", "http_status", "send_ns", "recv_ns", "elapsed_ms", "timeout_by", "reason", "body",
-            "query_id", "query_id_check", "timings")
+            "query_id", "query_id_check", "timings", "flight_figures", "rows")
 
     def short(r):
         # The fetch's tries and the ungraded reason stay in results.jsonl and
@@ -4071,27 +4220,32 @@ def results_check(args):
 
 
 def diagnostics_check(args):
-    # Every record of QUERY_ID_KINDS has exactly one sidecar line, every
-    # sidecar line a record; no source missing or absent, no id mismatch.
+    # Every record of ID_KINDS has exactly one sidecar line, every sidecar
+    # line a record; no source missing or absent, no id mismatch, and every
+    # flight-sql statement that needed a figures line has exactly one that
+    # parses.
     plan_path, out_dir = args
-    by_source, missing, absent, mismatch, problems = {}, [], [], [], []
+    by_source, missing, absent, mismatch, problems, flight = {}, [], [], [], [], {}
     count = lines = 0
     for lst in load(plan_path)["lists"]:
         label = lst["label"]
         recs = read_records(os.path.join(out_dir, f"{label}.results.jsonl"))
         side = [s.get("id") for s in read_records(os.path.join(out_dir, f"{label}.diagnostics.jsonl"))]
         lines += len(side)
-        kinds = {r.get("id") for r in recs if r.get("kind") in QUERY_ID_KINDS}
+        kinds = {r.get("id") for r in recs if r.get("kind") in ID_KINDS}
         for r in recs:
             name = f"{label}/{r.get('id')}"
             src = (r.get("diagnostic") or {}).get("source")
             by_source[src] = by_source.get(src, 0) + 1
-            if r.get("kind") in QUERY_ID_KINDS:
+            if r.get("kind") in ID_KINDS:
                 n = side.count(r.get("id"))
                 if n != 1:
                     problems.append((name, f"{name} has {n} sidecar lines"))
                 count += src != "not-instrumented"
-            if src == "missing":
+            if r.get("kind") == "flight-sql":
+                if src in ("missing", "duplicated", "malformed", "unexpected"):
+                    flight[name] = src
+            elif src == "missing":
                 missing.append(name)
             elif src == "absent":
                 absent.append(name)
@@ -4103,13 +4257,16 @@ def diagnostics_check(args):
         (len(missing), "timed-out statements with no server record (source missing)"),
         (len(absent), "instrumented answers with no timing block (source absent)"),
         (len(mismatch), "query ids that differ (query_id_check mismatch)"),
+        (len(flight), "flight-sql statements with no single parsable figures line (source missing, duplicated, "
+                      "malformed or unexpected)"),
         (len(problems), "sidecar problems")) if n]
-    first = (missing + absent + mismatch + [p[0] for p in problems])[:5]
+    first = (missing + absent + mismatch + list(flight) + [p[0] for p in problems])[:5]
     verdict = "passed" if not parts else \
         f"failed: {'; '.join(parts)}; first: {', '.join(first)}" + \
         (f"; {problems[0][1]}" if problems else "")
     print(json.dumps({"verdict": verdict, "instrumented_records": count, "sidecar_lines": lines,
-                      "by_source": by_source, "missing": missing, "absent": absent, "mismatch": mismatch}))
+                      "by_source": by_source, "missing": missing, "absent": absent, "mismatch": mismatch,
+                      "flight": flight}))
     if parts:
         sys.exit(3)
 
@@ -4300,8 +4457,12 @@ def not_run(args):
                    "reason": NOT_RUN, "send_ns": None, "recv_ns": None, "http_status": None, "body": None,
                    "query_id": None, "query_id_header": None, "query_id_check": None,
                    "diagnostic": diagnostic("not-instrumented"), "timings": None, "timings_absent": None}
+            if st["kind"] == "flight-sql":
+                rec.update({"flight_figures": None, "flight": None, "rows": None})
             f.write(json.dumps(rec, sort_keys=True) + "\n")
-            if st["kind"] in QUERY_ID_KINDS:
+            if st["kind"] == "flight-sql":
+                side.write(json.dumps(flight_sidecar_line(rec, None), sort_keys=True) + "\n")
+            elif st["kind"] in QUERY_ID_KINDS:
                 side.write(json.dumps(sidecar_line(rec, None, None), sort_keys=True) + "\n")
 
 
@@ -4310,7 +4471,13 @@ def requests(args):
     for i, st in enumerate(find_list(load(plan_path), label)["statements"]):
         r = st["request"]
         argv = []
-        if r["method"] == "GET":
+        if r["method"] == "FLIGHT":
+            # IDX.sql for --query-file, IDX.args the bin's window flags.
+            with open(os.path.join(req_dir, f"{i}.sql"), "w") as f:
+                f.write(r["sql"])
+            if r["start"] is not None:
+                argv += ["--start", r["start"], "--end", r["end"]]
+        elif r["method"] == "GET":
             argv.append("-G")
             for k, v in r["params"]:
                 argv += ["--data-urlencode", f"{k}={v}"]
@@ -4321,9 +4488,8 @@ def requests(args):
             argv += ["-H", "Content-Type: application/json", "--data-binary", f"@{body}"]
         with open(os.path.join(req_dir, f"{i}.args"), "wb") as f:
             f.write(b"".join(a.encode() + b"\0" for a in argv))
-        skip = FLIGHT_SKIP if st["kind"] == "flight-sql" else "-"
         print("\t".join([str(i), st["id"], st["kind"], st["target"], str(st["client_timeout_s"]),
-                         "1" if st["scrape_metrics"] else "0", r["path"], skip, st.get("query_id") or "-"]))
+                         "1" if st["scrape_metrics"] else "0", r.get("path", "-"), st.get("query_id") or "-"]))
 
 
 def void(args):
@@ -4336,7 +4502,9 @@ def void(args):
 OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "results-check": results_check,
        "probe-check": probe_check, "listing": listing, "compare": compare, "inspect": inspect,
        "head-compare": head_compare, "overlay": overlay, "void": void, "retry-select": retry_select,
-       "not-run": not_run, "needs-record": needs_record, "diagnostics-check": diagnostics_check}
+       "not-run": not_run, "needs-record": needs_record, "diagnostics-check": diagnostics_check,
+       "flight-sent": flight_sent, "figures-count": figures_count, "has-flight": has_flight,
+       "audit-off": audit_off}
 
 op, args = sys.argv[1], sys.argv[2:]
 if op not in OPS:
@@ -4388,6 +4556,10 @@ resume_dir=""
 resume_run=""
 bands=()
 readback_kept=0
+# 1 when the read-only plan holds a flight-sql statement, sent to the
+# listener RKPY overlay publishes on the host (RKPY FLIGHT_PORTS).
+rk_flight=0
+RK_FLIGHT_ENDPOINT="http://127.0.0.1:4317"
 collector=0
 readback_source=""
 statement_files=()
@@ -4829,6 +5001,18 @@ if [ "$readback_kept" -eq 1 ]; then
   ravel_image_b="${RAVEL_IMAGE_B:-$ravel_image}"
   [[ "$ravel_image_b" =~ @sha256:[0-9a-f]{64}$ ]] ||
     refuse "RAVEL_IMAGE_B '${ravel_image_b}' carries no @sha256: digest"
+  # A flight-sql statement runs through metricsbench_flight_sql against a
+  # server that writes no query audit record.
+  code=0
+  rk_flight="$(rkpy has-flight "$rk_plan")" || code=$?
+  [ "$code" -eq 0 ] || refuse "whether the plan holds a flight-sql statement could not be told (exit ${code})"
+  if [ "$rk_flight" = 1 ]; then
+    [ -f "${bin_dir}/metricsbench_flight_sql" ] && [ -x "${bin_dir}/metricsbench_flight_sql" ] ||
+      refuse "${bin_dir}/metricsbench_flight_sql is missing or not executable; the flight-sql statements run through it. Build it at the run's pin with cargo build --release --locked -p ravel-bench --features flight-lane --bin metricsbench_flight_sql"
+    code=0
+    line="$(rkpy audit-off "${here}/ravel.yml")" || code=$?
+    [ "$code" -eq 0 ] || refuse "${line:-the --audit-mode of the ravel-server command could not be read (exit ${code})}"
+  fi
 fi
 
 host_arch="$(uname -m)"
@@ -5096,7 +5280,8 @@ print(json.dumps({
     "readonly": {"before": None, "after": None, "listing": {"before": None, "after": None},
                  "head_before": None, "head_after": None, "verdict": None, "failures": None,
                  "exceptions": {"sys_query_workers": None,
-                                "query_audit": "none written: ravel.yml passes --audit-mode off to every query process"}},
+                                "query_audit": "none written: ravel.yml passes --audit-mode off to every query process, "
+                                               "and the Flight SQL path writes no other object"}},
     "lists": {l["label"]: {"shape": l["shape"], "services": l["services"], "server_deadline_s": l["server_deadline_s"],
                            "collector": l["collector"], "uninstrumented": l["uninstrumented"],
                            "statements": len(l["statements"]), "results": None}
@@ -5110,6 +5295,16 @@ print(json.dumps({
     "$rk_seed_source" >"${PYLIB_DIR}/readback-kept.stamp.json" || rk_stamp_code=$?
   [ "$rk_stamp_code" -ne 0 ] || stamp_stdin readback_kept <"${PYLIB_DIR}/readback-kept.stamp.json" || rk_stamp_code=$?
   [ "$rk_stamp_code" -eq 0 ] || refuse "cannot stamp readback_kept"
+  if [ "$rk_flight" = 1 ]; then
+    python3 -I -c '
+import hashlib, json, sys
+with open(sys.argv[1], "rb") as f:
+    digest = hashlib.sha256(f.read()).hexdigest()
+print(json.dumps({"bin": sys.argv[1], "sha256": digest, "endpoint": sys.argv[2], "audit_mode": "off"}))' \
+      "${bin_dir}/metricsbench_flight_sql" "$RK_FLIGHT_ENDPOINT" >"${PYLIB_DIR}/readback-kept.flight.json" || rk_stamp_code=$?
+    [ "$rk_stamp_code" -ne 0 ] || stamp_stdin readback_kept.flight_sql <"${PYLIB_DIR}/readback-kept.flight.json" || rk_stamp_code=$?
+    [ "$rk_stamp_code" -eq 0 ] || refuse "cannot stamp readback_kept.flight_sql"
+  fi
 fi
 stamp_set steps_completed '[]'
 stamp_set failed_after_ingest '[]'
@@ -7774,20 +7969,14 @@ rk_spans() {
 rk_send() {
   local label="$1" reqdir="${PYLIB_DIR}/requests-$1" bodies="bodies/$1"
   local results="${out_dir}/$1.results.jsonl" sidecar="${out_dir}/$1.diagnostics.jsonl" code=0 first=1
-  local idx id kind target timeout scrape api_path skip qid base cexit http send_ns recv_ns a headers_rel tries_rel
+  local idx id kind target timeout scrape api_path qid base cexit http send_ns recv_ns a headers_rel tries_rel
   local req_args=() qid_args=()
   mkdir -p "$reqdir" "${out_dir}/${bodies}"
   : >"$results"
   : >"$sidecar"
   rkpy requests "$rk_plan" "$label" "$reqdir" >"${reqdir}/index.tsv" || code=$?
   [ "$code" -eq 0 ] || fail_step "statements-${label}" "the list's requests could not be written (exit ${code})"
-  # shellcheck disable=SC2034 # kind is a column of the index, read to reach the ones after it
-  while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path skip qid; do
-    if [ "$skip" != "-" ]; then
-      rkpy record "$rk_plan" "$label" "$idx" 0 0 0 0 "" "$out_dir" "$results" - - "$sidecar" ||
-        fail_step "statements-${label}" "recording ${id} failed"
-      continue
-    fi
+  while IFS=$'\t' read -r -u 3 idx id kind target timeout scrape api_path qid; do
     [ "$first" -eq 1 ] || "$SLEEP" 1
     first=0
     base="$RAVEL_BASE"
@@ -7805,13 +7994,31 @@ rk_send() {
         say "statements ${label}: /metrics before ${id} was not read"
     fi
     cexit=0
-    send_ns="$(date +%s%N)"
-    http="$(curl -sS --max-time "$timeout" -H "@${RK_AUTH_FILE}" ${qid_args[@]+"${qid_args[@]}"} -o "${out_dir}/${bodies}/${id}.json" \
-      -w '%{http_code}' "${req_args[@]}" "${base}${api_path}" 2>"${out_dir}/${bodies}/${id}.curl.log")" || cexit=$?
-    recv_ns="$(date +%s%N)"
+    if [ "$kind" = flight-sql ]; then
+      # IDX.args holds the window flags; target a only (RKPY normalize).
+      send_ns="$(date +%s%N)"
+      "${bin_dir}/metricsbench_flight_sql" --endpoint "$RK_FLIGHT_ENDPOINT" --bearer-token-env "$RAVEL_TOKEN_ENV" \
+        --query-file "${reqdir}/${idx}.sql" --query-id "$qid" --timeout-secs "$timeout" ${req_args[@]+"${req_args[@]}"} \
+        --out "${out_dir}/${bodies}/${id}.json" 2>"${out_dir}/${bodies}/${id}.flight.log" || cexit=$?
+      recv_ns="$(date +%s%N)"
+      [ "$cexit" -eq 0 ] ||
+        fail_step "statements-${label}" "the Flight SQL client exited ${cexit} for ${id}; see ${out_dir}/${bodies}/${id}.flight.log"
+      http=0
+    else
+      send_ns="$(date +%s%N)"
+      http="$(curl -sS --max-time "$timeout" -H "@${RK_AUTH_FILE}" ${qid_args[@]+"${qid_args[@]}"} -o "${out_dir}/${bodies}/${id}.json" \
+        -w '%{http_code}' "${req_args[@]}" "${base}${api_path}" 2>"${out_dir}/${bodies}/${id}.curl.log")" || cexit=$?
+      recv_ns="$(date +%s%N)"
+    fi
     if [ "$scrape" = 1 ]; then
       curl -sS --max-time 10 -o "${out_dir}/${bodies}/${id}.metrics-after.txt" "${base}/metrics" 2>/dev/null ||
         say "statements ${label}: /metrics after ${id} was not read"
+    fi
+    if [ "$kind" = flight-sql ]; then
+      rk_flight_figures "$label" "$qid" "${bodies}/${id}"
+      rkpy record "$rk_plan" "$label" "$idx" 0 0 "$send_ns" "$recv_ns" "${bodies}/${id}.json" \
+        "$out_dir" "$results" - "${bodies}/${id}.figures.log" "$sidecar" || fail_step "statements-${label}" "recording ${id} failed"
+      continue
     fi
     tries_rel="-"
     code=0
@@ -7848,6 +8055,30 @@ rk_fetch_record() {
       -w '%{http_code}' "${base}/api/v1/query_diagnostics/${qid}" 2>>"${prefix}.diagnostic.curl.log")" || cexit=$?
     printf '%s %s %s\n' "$try" "${http:-000}" "$cexit" >>"${prefix}.diagnostic.tries"
     case "$http" in 200 | 400 | 401) return 0 ;; esac
+  done
+  return 0
+}
+
+# rk_flight_figures LABEL QUERY_ID PREFIX: ravel-server's compose log since the
+# list started, into <out>/PREFIX.figures.log, until it holds the coordinator's
+# "flight sql statement figures" line for QUERY_ID (RKPY figures_count). After
+# a DoGet the bin sent (do_get_sent in <out>/PREFIX.json) that is up to
+# RK_RECORD_TRIES reads one second apart, since the line follows the stream's
+# end; otherwise one read, with no wait. RKPY record classifies what it found.
+rk_flight_figures() {
+  local label="$1" qid="$2" prefix="${out_dir}/$3" try tries=1 sent n code=0
+  sent="$(rkpy flight-sent "${prefix}.json")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "statements-${label}" "whether the Flight SQL client sent a DoGet for ${qid} could not be told (exit ${code})"
+  [ "$sent" != 1 ] || tries="$RK_RECORD_TRIES"
+  for ((try = 1; try <= tries; try++)); do
+    [ "$try" -eq 1 ] || "$SLEEP" 1
+    code=0
+    compose logs --timestamps --no-color --since "$RK_LIST_SINCE" ravel-server >"${prefix}.figures.log" 2>&1 || code=$?
+    [ "$code" -eq 0 ] || say "statements ${label}: reading ravel-server's log for ${qid} exited ${code}"
+    code=0
+    n="$(rkpy figures-count "${prefix}.figures.log" "$qid")" || code=$?
+    [ "$code" -eq 0 ] || fail_step "statements-${label}" "the figures lines for ${qid} could not be counted (exit ${code})"
+    [ "$n" -eq 0 ] || return 0
   done
   return 0
 }
@@ -8015,6 +8246,9 @@ run_readback_kept() {
   RK_AUTH_FILE="${PYLIB_DIR}/authorization.header"
   (umask 077 && printf 'Authorization: Bearer %s\n' "$RAVEL_TOKEN_VALUE" >"$RK_AUTH_FILE") ||
     fail_step setup "cannot write the Authorization header file"
+  # metricsbench_flight_sql reads the token from the variable it is named by,
+  # so the token is on no process's argv.
+  [ "$rk_flight" != 1 ] || export "${RAVEL_TOKEN_ENV}=${RAVEL_TOKEN_VALUE}"
   rk_readonly_before
   lists="$(rkpy lists "$rk_plan")" || fail_step setup "the plan's lists could not be read"
   while IFS=$'\t' read -r -u 3 label shape deadline list_collector recreate probe_check count time_limit retry services; do
