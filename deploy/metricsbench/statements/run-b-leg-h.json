@@ -2,7 +2,7 @@
   "description": "Run B of #4802, leg H, in ADR-4802 Decision 2's order: the series listing that primes the processes, then the statements with pre-registered rows (the 90 one-day windows primed, five passes, and the three unaligned 30-day windows), then the droppable ones (the 90 windows fresh-process, the 90 aligned one-day windows, the three aligned 30-day windows and the three multi-step range queries). A droppable list that starts after time_limit_s is recorded not run, time limit. Every statement that times out at 120 s gets one 600 s pass after the lists. Run B runs on --ravel-image.",
   "bucket": "mbr-3941d-7a92b7-ravel",
   "probes": "history-probes.json",
-  "time_limit_s": 21600,
+  "time_limit_s": 8580,
   "retry_timeout_s": 600,
   "lists": [
     {
@@ -10,7 +10,7 @@
       "description": "The read-back's series listing (metrics_ingest.rs READBACK_QUERY_SERIES, 4836-4843) on fresh processes, priming them as the baseline ran.",
       "shape": "single",
       "statements": [
-        {"expand": "readback-series-listing", "id": "series"}
+        {"expand": "readback-series-listing", "id": "series", "scrape_metrics": "first"}
       ]
     },
     {
@@ -21,7 +21,7 @@
       "passes": 5,
       "probe_check": true,
       "statements": [
-        {"expand": "readback-windows", "expected_count": 90}
+        {"expand": "readback-windows", "expected_count": 90, "scrape_metrics": "first"}
       ]
     },
     {
