@@ -606,7 +606,18 @@
 # readonly-before, then per list (tls for the first fanout list, collector
 # once; the list's services recreated with --no-deps and waited for unless it
 # says recreate false; sampler once; list-LABEL), stop, memory,
-# readonly-after. A server that does not become ready fails step ready.
+# readonly-after. At each list's end, before list-LABEL, the list's
+# containers (compose ps -a -q per service) are inspected, the output kept
+# whole at <out>/containers/LABEL.inspect.json and each service's id, status,
+# exit code, OOM kill and restart count stamped at
+# readback_kept.lists.LABEL.containers; a service with no container, an
+# inspect that exits non-zero or does not parse, or a row with no State fails
+# step containers-LABEL. Step memory reads every list's inspect beside the
+# final one and tells containers apart by Id, so a kill in a list whose
+# containers a later recreate removed still counts. An OOM kill or restart of
+# a pair list's ravel-server-b is said in one line, recorded apart in
+# memory-summary.json's server_b_apart and fails nothing; any other OOM kill
+# exits 75. A server that does not become ready fails step ready.
 # readonly-before and readonly-after list the whole bucket, no prefix and
 # every page, with each key's size and ETag, and read the metrics HEAD with
 # ravel-cli catalog inspect, through compose run --rm --no-deps with the
@@ -649,7 +660,8 @@
 # does not carry --audit-mode off exactly once). Its list's overlay adds
 # --listen-grpc 0.0.0.0:4317 to ravel-server and publishes 127.0.0.1:4317
 # when the list's processes are created, so plan refuses 64 a recreate-false
-# list holding one after a list holding none. The bin reads the bearer token
+# list holding one when the head of its chain, the last list before it whose
+# recreate is true, holds none. The bin reads the bearer token
 # from METRICSBENCH_RAVEL_TOKEN, named on its argv, never the token itself.
 # After it exits the coordinator's "flight sql statement figures" line for
 # that id is read from ravel-server's compose log (up to 10 tries 1 s apart
@@ -657,7 +669,10 @@
 # non-zero bin exit, or an exit 0 with no out file, fails step
 # statements-LABEL, and a line that is missing, duplicated, malformed or
 # unexpected, or a last read whose compose logs exited non-zero (source
-# unread), fails step diagnostics. Each list's results summary reaches
+# unread), fails step diagnostics. So does a list whose flight-sql statements
+# that ran all ended before a DoGet was sent (do_get_sent in the out file;
+# readback_kept.diagnostics.flight_lists has each list's two counts), since
+# such a list measured nothing. Each list's results summary reaches
 # stamps.json through standard input, never as one argument, which Linux caps
 # at 131,072 bytes.
 # README.md, "Read-only kept-bucket runs", has the list format.
@@ -672,7 +687,7 @@
 #       --ravel-image (both forms) or with no --ravel-image, and no Ravel
 #       image at all on a run that starts Ravel (neither form), and with
 #       --readback-kept a recreate-false list holding a flight-sql
-#       statement after a list holding none
+#       statement when the head of its chain holds none
 #   65  a refused input (see refusals above, and with --readback-kept a
 #       METRICSBENCH_QUERY_ID_SEED that is not 32 lowercase hex digits, or
 #       a flight-sql statement with no executable metricsbench_flight_sql
@@ -693,15 +708,20 @@
 #       statement with no record, an instrumented answer with no timing
 #       block, a query id that differs, a flight-sql statement with no
 #       single parsable figures line or whose last figures read failed
-#       (unread), or a sidecar that disagrees with the records; a list
+#       (unread), a list whose flight-sql statements all ended before a
+#       DoGet, or a sidecar that disagrees with the records; a list
 #       whose Flight SQL client exited non-zero, or exited 0 with no out
-#       file, as statements-LABEL; and a results, retry, probe-check or diagnostics
-#       stamp that could not be written, as that step
+#       file, as statements-LABEL; a list's containers that could not be
+#       named, inspected or read, as containers-LABEL; and a results,
+#       retry, probe-check, diagnostics or containers stamp that could not
+#       be written, as that step
 #   71  --readback-kept: readonly-after could not run or complete (a
 #       listing or HEAD read failed, did not parse or was cut short); the
 #       verdict is stamped "not checked: REASON"
 #   75  a --rss-band was violated or a container was OOM-killed, and no
-#       later step failed
+#       later step failed. With --readback-kept, a kill any list's inspect
+#       or the final one shows counts, except one of a pair list's
+#       ravel-server-b, which is recorded apart (server_b_apart)
 #   130, 143  --readback-kept interrupted by INT or TERM, with the bucket
 #       found unchanged afterwards
 #
@@ -1162,8 +1182,15 @@ elif op == "summary":
     # memory.jsonl, docker inspect JSON of every compose container, the
     # summary path, the sample interval, then each band as NAME:MIN:MAX.
     # Exit 0 clean, 3 when a band is violated or a container was OOM-killed.
+    # The read-only mode puts --readback-kept PLAN DIR before the bands: each
+    # list's own inspect (DIR/LABEL.inspect.json) is read too, since a later
+    # recreate removes the list's containers before the final inspect, and a
+    # pair list's server b is recorded apart in server_b_apart.
     samples_path, inspect_path, out_path, interval = args[:4]
     bands = args[4:]
+    kept = None
+    if bands[:1] == ["--readback-kept"]:
+        kept, bands = bands[1:3], bands[3:]
     containers = {}
     count = 0
     if os.path.exists(samples_path):
@@ -1189,8 +1216,36 @@ elif op == "summary":
                                          "final_bytes": None, "oom_killed": None})
         c["service"] = ((row.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service")
         c["oom_killed"] = bool((row.get("State") or {}).get("OOMKilled"))
-        if c["oom_killed"]:
+        if c["oom_killed"] and kept is None:
             oom.append(name)
+    apart = []
+    if kept is not None:
+        try:
+            plan_lists = load(kept[0])["lists"]
+        except (OSError, ValueError, KeyError, TypeError):
+            plan_lists = []
+        records = [(lst["label"], lst.get("shape"), inspect_rows(os.path.join(kept[1], f"{lst['label']}.inspect.json")))
+                   for lst in plan_lists]
+        records.append((None, None, inspect_rows(inspect_path)))
+        by_id, apart_ids = {}, set()
+        for label, shape, rows in records:
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("Id"):
+                    continue
+                st = row.get("State") or {}
+                service = ((row.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service")
+                if shape == "pair" and service == "ravel-server-b":
+                    apart_ids.add(row["Id"])
+                e = by_id.setdefault(row["Id"], {"id": row["Id"], "container": (row.get("Name") or "").lstrip("/"),
+                                                 "lists": [], "oom_killed": False, "restart_count": 0})
+                killed = bool(st.get("OOMKilled"))
+                restarts = row.get("RestartCount") if whole(row.get("RestartCount")) else 0
+                e["oom_killed"] = e["oom_killed"] or killed
+                e["restart_count"] = max(e["restart_count"], restarts)
+                if label is not None and (killed or restarts > 0) and label not in e["lists"]:
+                    e["lists"].append(label)
+        apart = [e for i, e in by_id.items() if i in apart_ids and (e["oom_killed"] or e["restart_count"] > 0)]
+        oom = [e["container"] for i, e in by_id.items() if i not in apart_ids and e["oom_killed"]]
     band_rows = []
     for spec in bands:
         name, lo, hi = spec.rsplit(":", 2)
@@ -1211,9 +1266,12 @@ elif op == "summary":
         verdict = "oom_killed"
     elif violated:
         verdict = "band_violated"
-    dump(out_path, {"sample_interval_secs": float(interval), "samples": count,
-                    "containers": containers, "oom_killed": oom, "bands": band_rows,
-                    "verdict": verdict})
+    doc = {"sample_interval_secs": float(interval), "samples": count,
+           "containers": containers, "oom_killed": oom, "bands": band_rows,
+           "verdict": verdict}
+    if kept is not None:
+        doc["server_b_apart"] = apart
+    dump(out_path, doc)
     for b in violated:
         print(f"--rss-band {b['container']}:{b['min_bytes']}:{b['max_bytes']} {b['verdict']} "
               f"(peak {b['peak_bytes']})")
@@ -3673,11 +3731,14 @@ def add_list(doc, labels, entry, prev, where):
                   "server_deadline_s, collector and image_b as the list before it and the same "
                   "server_b_read_permits, and that list may be neither a retry pass nor droppable unless this "
                   "one is too")
-        flight = [any(st["kind"] == "flight-sql" for st in x["statements"]) for x in (prev, entry)]
+        # The kept processes, and so the listener, are the chain head's: the
+        # last list before this one that created its processes.
+        head = next(x for x in reversed(doc["lists"]) if x["recreate"])
+        flight = [any(st["kind"] == "flight-sql" for st in x["statements"]) for x in (head, entry)]
         if flight == [False, True]:
-            usage(f"{where}: recreate false keeps the previous list's processes, and {entry['label']} holds a "
-                  "flight-sql statement while the list before it holds none: the kept ravel-server has no Flight "
-                  "SQL listener, because the overlay adds it only when a list's processes are created")
+            usage(f"{where}: recreate false keeps the processes list {head['label']} created, and {entry['label']} "
+                  f"holds a flight-sql statement while {head['label']} holds none: the kept ravel-server has no "
+                  "Flight SQL listener, because the overlay adds it only when a list's processes are created")
     doc["lists"].append(entry)
 
 
@@ -4136,6 +4197,37 @@ def has_flight(args):
           else "0")
 
 
+def containers(args):
+    # A list's containers as its end-of-list inspect read them: the stamp
+    # goes to OUT_JSON, and a pair list's server b that was OOM-killed or
+    # restarted gets one line on stdout.
+    inspect_path, out_path, label, shape = args[:4]
+    ids = dict(a.split("=", 1) for a in args[4:])
+    rows = read_json(inspect_path)
+    if not isinstance(rows, list):
+        raise Bad(3, f"the inspect of {' and '.join(ids)} did not parse as a list ({inspect_path})")
+    stamp, line = {}, ""
+    for svc, cid in ids.items():
+        row = next((r for r in rows if isinstance(r, dict) and isinstance(r.get("Id"), str)
+                    and (r["Id"] == cid or r["Id"].startswith(cid))), None)
+        st = row.get("State") if row is not None else None
+        if not isinstance(st, dict):
+            raise Bad(3, f"the inspect of {svc}'s container {cid} holds no "
+                         + ("row" if row is None else "State") + f" ({inspect_path})")
+        stamp[svc] = {"id": row["Id"], "status": st.get("Status"), "exit_code": st.get("ExitCode"),
+                      "oom_killed": st.get("OOMKilled") is True, "restart_count": row.get("RestartCount") or 0}
+        c = stamp[svc]
+        if shape == "pair" and svc == "ravel-server-b" and (c["oom_killed"] or c["restart_count"] > 0):
+            what = " and ".join(([("OOM-killed")] if c["oom_killed"] else [])
+                                + ([f"restarted {c['restart_count']} times"] if c["restart_count"] > 0 else []))
+            name = str(row.get("Name") or cid).lstrip("/")
+            line = f"list {label}: server b {name} was {what}, recorded apart in memory-summary.json"
+    with open(out_path, "w") as f:
+        json.dump(stamp, f)
+    if line:
+        print(line)
+
+
 def audit_off(args):
     with open(args[0]) as f:
         cmd = server_command(f.read())
@@ -4290,9 +4382,12 @@ def diagnostics_check(args):
     # Every record of ID_KINDS has exactly one sidecar line, every sidecar
     # line a record; no source missing or absent, no id mismatch, every
     # flight-sql statement that needed a figures line has exactly one that
-    # parses, and none's last figures read failed (source unread).
+    # parses, and none's last figures read failed (source unread). A list
+    # whose run flight-sql statements all ended before a DoGet fails too: its
+    # figures lines were never due, so the checks above cannot see it.
     plan_path, out_dir = args
     by_source, missing, absent, mismatch, problems, flight = {}, [], [], [], [], {}
+    flight_lists = {}
     count = lines = 0
     for lst in load(plan_path)["lists"]:
         label = lst["label"]
@@ -4320,6 +4415,11 @@ def diagnostics_check(args):
                 mismatch.append(name)
         for sid in sorted(set(side) - kinds, key=str):
             problems.append((f"{label}/{sid}", f"{label}'s sidecar line {sid} names no record"))
+        ran = [r for r in recs if r.get("kind") == "flight-sql" and r.get("class") != "not-run"]
+        if ran:
+            flight_lists[label] = {"statements": len(ran), "do_get_sent": sum(
+                isinstance(r.get("flight"), dict) and r["flight"].get("do_get_sent") is True for r in ran)}
+    no_doget = [label for label, v in flight_lists.items() if v["do_get_sent"] == 0]
     parts = [f"{n} {what}" for n, what in (
         (len(missing), "timed-out statements with no server record (source missing)"),
         (len(absent), "instrumented answers with no timing block (source absent)"),
@@ -4327,13 +4427,16 @@ def diagnostics_check(args):
         (len(flight), "flight-sql statements with no single parsable figures line (source missing, duplicated, "
                       "malformed, unexpected or unread)"),
         (len(problems), "sidecar problems")) if n]
-    first = (missing + absent + mismatch + list(flight) + [p[0] for p in problems])[:5]
+    if no_doget:
+        parts.append(f"{len(no_doget)} lists whose flight-sql statements all ended before a DoGet (" + "; ".join(
+            f"{label}: {flight_lists[label]['statements']} statements, 0 sent a DoGet" for label in no_doget) + ")")
+    first = (missing + absent + mismatch + list(flight) + [p[0] for p in problems] + no_doget)[:5]
     verdict = "passed" if not parts else \
         f"failed: {'; '.join(parts)}; first: {', '.join(first)}" + \
         (f"; {problems[0][1]}" if problems else "")
     print(json.dumps({"verdict": verdict, "instrumented_records": count, "sidecar_lines": lines,
                       "by_source": by_source, "missing": missing, "absent": absent, "mismatch": mismatch,
-                      "flight": flight}))
+                      "flight": flight, "flight_lists": flight_lists}))
     if parts:
         sys.exit(3)
 
@@ -4571,7 +4674,7 @@ OPS = {"plan": plan, "lists": lists, "requests": requests, "record": record, "re
        "head-compare": head_compare, "overlay": overlay, "void": void, "retry-select": retry_select,
        "not-run": not_run, "needs-record": needs_record, "diagnostics-check": diagnostics_check,
        "flight-sent": flight_sent, "figures-count": figures_count, "has-flight": has_flight,
-       "audit-off": audit_off}
+       "audit-off": audit_off, "containers": containers}
 
 op, args = sys.argv[1], sys.argv[2:]
 if op not in OPS:
@@ -5505,8 +5608,10 @@ memory_summary() {
   else
     printf '[]\n' >"${out_dir}/containers-inspect.json"
   fi
+  local kept=()
+  [ "$readback_kept" -eq 0 ] || kept=(--readback-kept "${rk_plan:-}" "${out_dir}/containers")
   py summary "${out_dir}/memory.jsonl" "${out_dir}/containers-inspect.json" \
-    "${out_dir}/memory-summary.json" "$SAMPLE_INTERVAL" ${bands[@]+"${bands[@]}"} \
+    "${out_dir}/memory-summary.json" "$SAMPLE_INTERVAL" ${kept[@]+"${kept[@]}"} ${bands[@]+"${bands[@]}"} \
     >"${out_dir}/memory-verdict.txt" || code=$?
   return "$code"
 }
@@ -8200,6 +8305,42 @@ rk_diagnostics() {
   esac
 }
 
+# rk_containers LABEL SHAPE: inspect the list's containers at its end, before
+# a later list's recreate removes them. The inspect is kept whole at
+# <out>/containers/LABEL.inspect.json, each service's state stamped at
+# readback_kept.lists.LABEL.containers; the memory step reads every one.
+rk_containers() {
+  local label="$1" shape="$2" svc cid ids="" pairs=() line code=0 file="${out_dir}/containers/$1.inspect.json"
+  [ -n "$RK_SERVICES" ] || return 0
+  mkdir -p "${out_dir}/containers"
+  for svc in $RK_SERVICES; do
+    cid="$(compose ps -a -q "$svc" 2>/dev/null)" || cid=""
+    [ -n "$cid" ] || fail_step "containers-${label}" "compose ps -a -q ${svc} named no container"
+    case "$cid" in
+      *[[:space:]]*) fail_step "containers-${label}" "compose ps -a -q ${svc} named more than one container" ;;
+    esac
+    ids="${ids} ${cid}"
+    pairs+=("${svc}=${cid}")
+  done
+  # shellcheck disable=SC2086 # one container id per word
+  "$DOCKER" inspect $ids >"$file" 2>>"${out_dir}/containers/inspect.log" || code=$?
+  if [ "$code" -ne 0 ]; then
+    if [ "${#pairs[@]}" -eq 1 ]; then
+      line="${pairs[0]%%=*}'s container"
+    else
+      line="${pairs[*]%%=*}"
+      line="${line% *} and ${line##* }'s containers"
+    fi
+    fail_step "containers-${label}" "docker inspect of ${line} exited ${code}"
+  fi
+  line="$(rkpy containers "$file" "${PYLIB_DIR}/containers.json" "$label" "$shape" "${pairs[@]}")" || code=$?
+  [ "$code" -eq 0 ] || fail_step "containers-${label}" "${line:-the inspect could not be read (exit ${code})}"
+  stamp_stdin "readback_kept.lists.${label}.containers" <"${PYLIB_DIR}/containers.json" || code=$?
+  [ "$code" -eq 0 ] ||
+    fail_step "containers-${label}" "the containers could not be stamped at readback_kept.lists.${label}.containers (exit ${code})"
+  [ -z "$line" ] || say "$line"
+}
+
 # rk_list LABEL SHAPE DEADLINE COLLECTOR RECREATE PROBE_CHECK COUNT SERVICES
 rk_list() {
   local label="$1" shape="$2" deadline="$3" list_collector="$4" recreate="$5" probe_check="$6"
@@ -8287,6 +8428,7 @@ rk_list() {
     [ "${spans_after%% *}" -gt "${spans_before%% *}" ] ||
       fail_step "spans-${label}" "the collector list ${label} ended with no new line in collector/spans.jsonl"
   fi
+  rk_containers "$label" "$shape"
   rk_service_logs "end"
   step_done "list-${label}"
   say "list ${label}: ${count} statements, $(py get "$STAMPS" "readback_kept.lists.${label}.results.classes"), diagnostics $(py get "$STAMPS" "readback_kept.lists.${label}.results.diagnostics")"
