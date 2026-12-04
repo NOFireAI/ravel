@@ -1786,6 +1786,16 @@ pub struct RoutingSliceFetcher {
     first_frame_clock: Arc<OnceLock<Arc<dyn MonotonicClock>>>,
 }
 
+/// Fill a [`RoutingSliceFetcher::with_first_frame_clock_cell`] cell with
+/// `engine`'s monotonic clock: the cell must hold the clock the engine's query
+/// timings read. A cell already filled keeps its first clock.
+pub(crate) fn fill_first_frame_clock(
+    cell: &OnceLock<Arc<dyn MonotonicClock>>,
+    engine: &ravel_query::QueryEngine,
+) {
+    let _ = cell.set(engine.monotonic_clock());
+}
+
 impl RoutingSliceFetcher {
     /// `client_tls` is the configuration every remote dial uses; there is no
     /// plaintext dial (ADR-1689 decision 4).
@@ -6566,13 +6576,22 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
     const STEP_NS: u64 = 1_000;
 
     /// A monotonic clock that reads [`STEP_NS`] more at each read, starting
-    /// at [`STEP_NS`], and counts its reads.
+    /// at its origin plus [`STEP_NS`], and counts its reads. The default
+    /// origin is 0.
     #[derive(Default)]
     struct StepClock {
+        origin: u64,
         reads: AtomicU64,
     }
 
     impl StepClock {
+        fn with_origin(origin: u64) -> StepClock {
+            StepClock {
+                origin,
+                reads: AtomicU64::new(0),
+            }
+        }
+
         fn reads(&self) -> u64 {
             self.reads.load(Ordering::Relaxed)
         }
@@ -6580,7 +6599,7 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
 
     impl MonotonicClock for StepClock {
         fn now_nanos(&self) -> u64 {
-            (self.reads.fetch_add(1, Ordering::Relaxed) + 1) * STEP_NS
+            self.origin + (self.reads.fetch_add(1, Ordering::Relaxed) + 1) * STEP_NS
         }
     }
 
@@ -6700,6 +6719,132 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
         assert!(!fell_back);
         assert_eq!(response.timing.worker.as_deref(), Some(endpoint.as_str()));
         assert_eq!(response.timing.first_frame_ns, None);
+    }
+
+    /// The origin of the coordinator engine's clock in
+    /// [`the_first_frame_clock_is_the_coordinator_engines`], far from any
+    /// other clock's.
+    const ENGINE_ORIGIN_NS: u64 = 1_000_000_000_000;
+
+    /// Issue #4819: the cell `lib.rs` fills holds the clock the coordinator
+    /// engine's query timings read, so a slice's first-frame stamp and its
+    /// start share one origin. Another engine's clock, with another origin,
+    /// is never read, and a second fill keeps the first clock.
+    #[tokio::test]
+    async fn the_first_frame_clock_is_the_coordinator_engines() {
+        const ANSWERED: Spend = Spend {
+            get_requests: 2,
+            get_bytes: 2_048,
+            raw_f64_pages: 1,
+            raw_f64_bytes: 8_192,
+        };
+        let (store, now, request, _local_only) = one_slice_corpus("engine-clock-tenant").await;
+        let engine_over = |clock: &Arc<StepClock>| {
+            let catalog = Arc::new(
+                Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"),
+            );
+            ravel_query::QueryEngine::new(
+                catalog,
+                Arc::clone(&store),
+                ravel_query::EngineConfig::default(),
+            )
+            .with_monotonic_clock(Arc::clone(clock) as Arc<dyn MonotonicClock>)
+        };
+        let engine_clock = Arc::new(StepClock::with_origin(ENGINE_ORIGIN_NS));
+        let engine = engine_over(&engine_clock);
+        let other_clock = Arc::new(StepClock::default());
+        let other_engine = engine_over(&other_clock);
+
+        let cell = Arc::new(OnceLock::new());
+        fill_first_frame_clock(&cell, &engine);
+        fill_first_frame_clock(&cell, &other_engine);
+        let fetcher = coordinator_over(Arc::clone(&store), now).with_first_frame_clock_cell(cell);
+        let (endpoint, _tries, _keep) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::Summary).await;
+
+        // The slice's start, read as `QueryTrace::start` reads it.
+        let start_ns = engine.monotonic_clock().now_nanos();
+        let (result, _label, _fell_back) = fetcher
+            .dispatch(
+                vec![Owner::Remote(endpoint.clone())],
+                request,
+                &AtomicU64::new(0),
+                None,
+            )
+            .await;
+        let response = result.expect("the remote owner answers");
+        assert_eq!(start_ns, ENGINE_ORIGIN_NS + STEP_NS);
+        assert_eq!(
+            response.timing.first_frame_ns,
+            Some(ENGINE_ORIGIN_NS + 2 * STEP_NS),
+            "the stamp is the coordinator engine's next reading"
+        );
+        assert_eq!(
+            response
+                .timing
+                .first_frame_ns
+                .and_then(|first| first.checked_sub(start_ns)),
+            Some(STEP_NS),
+            "the stamp and the start share one origin"
+        );
+        assert_eq!(engine_clock.reads(), 2, "the start and the stamp");
+        assert_eq!(
+            other_clock.reads(),
+            0,
+            "another engine's clock is never read"
+        );
+        assert_eq!(response.timing.worker.as_deref(), Some(endpoint.as_str()));
+    }
+
+    /// Issue #4819: a slice whose primary loses its stream and whose next
+    /// owner answers the re-dispatch names that next owner as its worker,
+    /// and is stamped at the next owner's first frame.
+    #[tokio::test]
+    async fn a_redispatched_slice_names_the_owner_that_answered() {
+        const ANSWERED: Spend = Spend {
+            get_requests: 2,
+            get_bytes: 2_048,
+            raw_f64_pages: 1,
+            raw_f64_bytes: 8_192,
+        };
+        let (store, now, request, _local_only) = one_slice_corpus("redispatch-worker-tenant").await;
+        let (endpoint_a, tries_a, _keep_a) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::BreakOnly).await;
+        let (endpoint_b, tries_b, _keep_b) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::Summary).await;
+        let (clock, cell) = step_clock_cell();
+        let fetcher = coordinator_over(store, now).with_first_frame_clock_cell(cell);
+        let (result, label, fell_back) = fetcher
+            .dispatch(
+                vec![
+                    Owner::Remote(endpoint_a.clone()),
+                    Owner::Remote(endpoint_b.clone()),
+                ],
+                request,
+                &AtomicU64::new(0),
+                None,
+            )
+            .await;
+        let response = result.expect("the re-dispatched owner answers");
+        assert!(!fell_back);
+        assert_eq!(tries_a.load(Ordering::Relaxed), 1);
+        assert_eq!(tries_b.load(Ordering::Relaxed), 1);
+        assert_eq!(label, endpoint_b);
+        assert_eq!(
+            response.timing.worker.as_deref(),
+            Some(endpoint_b.as_str()),
+            "the re-dispatch target answered, not the primary"
+        );
+        assert_eq!(
+            clock.reads(),
+            1,
+            "only the answering stream carried a frame"
+        );
+        assert_eq!(
+            response.timing.first_frame_ns,
+            Some(STEP_NS),
+            "the primary's broken stream carried no frame"
+        );
     }
 
     /// One tenant with one published segment, the pinned request for it, and

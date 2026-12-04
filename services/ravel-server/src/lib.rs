@@ -3874,8 +3874,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             process_memory_budget.clone(),
             cpu_gates.read.clone(),
         );
-        // The clock this engine's query timings read; a later set is a no-op.
-        let _ = distrib_first_frame_clock.set(app_state.engine.monotonic_clock());
+        // The clock this engine's query timings read; a later fill is a no-op.
+        distrib::fill_first_frame_clock(&distrib_first_frame_clock, &app_state.engine);
         // `build_app_state` installs `NoopQueryAuditSink` internally; override
         // with the process-wide pipeline (ADR-0062 decision 2b) so PromQL
         // instant/range queries, labels, label_values, and series all reach

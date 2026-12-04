@@ -41,9 +41,9 @@
 //!
 //! 5. `a_remote_slice_reports_its_first_frame_and_worker`: the one slice
 //!    another process served is reported in `stats.timings.fanout` with that
-//!    process's fragment endpoint as its `worker` and a `firstFrameMs` within
-//!    its `wallMs`, with a `wireUnionMs` within the query's `wallMs`, and the
-//!    query's diagnostic record carries the same `fanout`.
+//!    process's fragment endpoint as its `worker` and a `firstFrameMs` above 0
+//!    and at most its `wallMs`, with a `wireUnionMs` within the query's
+//!    `wallMs`, and the query's diagnostic record carries the same `fanout`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -727,9 +727,10 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
 /// `ravel_distrib_slices_fallback_total` by 0 across that query is what proves
 /// its one slice entry is the remote hop. That entry's `worker` is W's
 /// `fragment_endpoint` as W's heartbeat record states it, and its
-/// `firstFrameMs` lies within its `wallMs`; `wireUnionMs` lies within the
-/// query's `wallMs`. The diagnostic record C keeps for the query carries the
-/// same `fanout`, and L, which distributes nothing, renders no `fanout`.
+/// `firstFrameMs` lies above 0 and at most its `wallMs`; `wireUnionMs` lies
+/// within the query's `wallMs`. The diagnostic record C keeps for the query
+/// carries the same `fanout`, and L, which distributes nothing, renders no
+/// `fanout`.
 /// The clocks are real, so only these relations are asserted; the distrib
 /// unit test `the_transport_stamps_first_frame_and_worker` pins the figures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -783,8 +784,8 @@ async fn a_remote_slice_reports_its_first_frame_and_worker() {
         .unwrap_or_else(|| panic!("a remote slice carries firstFrameMs: {slice}"));
     let slice_wall_ms = slice["wallMs"].as_f64().expect("wallMs is a number");
     assert!(
-        (0.0..=slice_wall_ms).contains(&first_frame_ms),
-        "the first frame arrives within the slice's wall: {slice}"
+        first_frame_ms > 0.0 && first_frame_ms <= slice_wall_ms,
+        "the first frame arrives after the slice starts and within its wall: {slice}"
     );
     assert_eq!(slice["reported"], true, "W sent its slice report: {slice}");
     let wire_union_ms = fanout["wireUnionMs"]
