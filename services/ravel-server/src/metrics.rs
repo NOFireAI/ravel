@@ -123,7 +123,8 @@ use ravel_types::{Signal, TenantHash};
 
 use crate::config::Mode;
 use crate::query_diagnostics::{
-    PromqlOutcome, PromqlStage, QUERY_STAGE_BUCKET_COUNT, stage_bucket, stage_bucket_le,
+    PROMQL_OUTCOME_COUNT, PROMQL_STAGE_COUNT, PromqlOutcome, PromqlStage, QUERY_STAGE_BUCKET_COUNT,
+    stage_bucket, stage_bucket_le,
 };
 
 /// How a query reached the engine, the `workload_class` label on the
@@ -9438,7 +9439,8 @@ fn render_sql_ddl_family(out: &mut String, mode: Mode, snapshot: &DdlCostSnapsho
 
 /// `ravel_query_stage_seconds` (issue #4819, ADR-4802 decision 1): every
 /// (stage, outcome) pair, zeros included, as cumulative buckets, `_sum` in
-/// seconds and `_count`.
+/// seconds and `_count`. [`metrics_handler`] calls it only in the modes
+/// [`Mode::installs_query_audit_pipeline`] names.
 pub(crate) fn render_query_stage_family(
     out: &mut String,
     mode: Mode,
@@ -9541,8 +9543,8 @@ pub struct QueryAccountingMetrics {
 /// nothing.
 #[derive(Debug)]
 struct QueryStageHistograms {
-    buckets: [[[AtomicU64; QUERY_STAGE_BUCKET_COUNT]; 8]; 4],
-    sum_nanos: [[AtomicU64; 8]; 4],
+    buckets: [[[AtomicU64; QUERY_STAGE_BUCKET_COUNT]; PROMQL_STAGE_COUNT]; PROMQL_OUTCOME_COUNT],
+    sum_nanos: [[AtomicU64; PROMQL_STAGE_COUNT]; PROMQL_OUTCOME_COUNT],
 }
 
 impl QueryStageHistograms {
@@ -9561,8 +9563,8 @@ impl QueryStageHistograms {
 /// count per bucket and the nanosecond sum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryStageSnapshot {
-    pub buckets: [[[u64; QUERY_STAGE_BUCKET_COUNT]; 8]; 4],
-    pub sum_nanos: [[u64; 8]; 4],
+    pub buckets: [[[u64; QUERY_STAGE_BUCKET_COUNT]; PROMQL_STAGE_COUNT]; PROMQL_OUTCOME_COUNT],
+    pub sum_nanos: [[u64; PROMQL_STAGE_COUNT]; PROMQL_OUTCOME_COUNT],
 }
 
 impl QueryAccountingMetrics {
@@ -9583,7 +9585,7 @@ impl QueryAccountingMetrics {
     /// Observe one PromQL query's eight stage times, in nanoseconds in
     /// [`PromqlStage::ALL`] order, under `outcome`. Called once per
     /// diagnostic record by [`crate::query_diagnostics::QueryDiagnostics`].
-    pub fn observe_promql_stages(&self, outcome: PromqlOutcome, nanos: &[u64; 8]) {
+    pub fn observe_promql_stages(&self, outcome: PromqlOutcome, nanos: &[u64; PROMQL_STAGE_COUNT]) {
         let (Some(buckets), Some(sums)) = (
             self.stages.buckets.get(outcome.index()),
             self.stages.sum_nanos.get(outcome.index()),
@@ -11300,11 +11302,14 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         state.mode,
         &state.query_accounting.ddl_snapshot(),
     );
-    render_query_stage_family(
-        &mut body,
-        state.mode,
-        &state.query_accounting.query_stage_snapshot(),
-    );
+    // Only the modes that install the PromQL diagnostic sink can move the family.
+    if state.mode.installs_query_audit_pipeline() {
+        render_query_stage_family(
+            &mut body,
+            state.mode,
+            &state.query_accounting.query_stage_snapshot(),
+        );
+    }
     // Appended after `render` rather than threaded through it: the CPU gate
     // and runtime figures are read here, at scrape time, like every other
     // family, and `render`'s positional signature is shared by every render

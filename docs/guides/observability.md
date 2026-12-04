@@ -51,7 +51,7 @@ split more than one family:
 | `phase` | The logs ingest histograms `ravel_ingest_flush_phase_seconds` and `ravel_ingest_strict_ack_seconds`, in every build. The [SQL DDL families](#sql-ddl-statements-and-their-store-cost-ravel_sql_ddl_), in a build with the `sql` feature. |
 | `kind` | DDL statements by leading keyword. The maintenance merge-memory gauge into its transient and total high-water marks. |
 | `outcome` | DDL statements by how they ended. The alert-tick counter by how one evaluation tick ended. The IPCrypt values counter by `encrypted` or `unparsed`. The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) by how the query ended: `ok`, `error`, `timeout` or `canceled`. |
-| `stage` | The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) only, by stage: `admission`, `resolve`, `fetch`, `fold`, `evaluate`, `audit`, `encode` or `other`. |
+| `stage` | The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) only, by stage: `admission`, `resolve`, `fetch`, `fold`, `evaluate`, `audit`, `encode` or `other`. The histogram renders only in `--mode all` and `--mode query` processes. |
 | `variant` | The IPCrypt values counter only, by `deterministic` or `prefix`. |
 | `reason` | The admission-rejection counter, the scrub counters, the alert retention-skip counter, the superseded-inputs-held counter, the compaction inputs-skipped counter, the ingest rerouted-flushes counter, the fragment capability reject counter, and the SQL slice capability reject counter. |
 | `cache`, `tier` | The read-cache family across its two caches and, when a disk tier is configured, its two tiers. The [caching guide](caching.md) documents both. `cache` alone also splits `ravel_catalog_decoded_cache_reserved_bytes` into its `part` and `postings` decoded-output caches. |
@@ -2503,8 +2503,10 @@ their time. It is fed by the
 `/api/v1/query_range` request that passes admission, on both PromQL listeners.
 The MCP surface and the internal query service run PromQL without a record,
 so they do not feed it. The family counts every record, also when
-`--query-diagnostics-max-bytes` is `0` and the ring keeps none. Every mode
-renders every (stage, outcome) pair on every scrape, zeros included.
+`--query-diagnostics-max-bytes` is `0` and the ring keeps none. A process in
+`--mode all` or `--mode query` renders every (stage, outcome) pair on every
+scrape, zeros included; a `gateway` or `maintain` process, which serves no
+PromQL query, renders none of the family.
 
 Labels: `mode`, `stage` and `outcome`, plus `le` on the buckets. `stage` is
 one of the seven stages of the record's `timings.stages` (`admission`,
@@ -2513,9 +2515,9 @@ one of the seven stages of the record's `timings.stages` (`admission`,
 series of one outcome add up to the wall time of those queries. `outcome` is
 the record's status: `ok`, `error`, `timeout` or `canceled`. There is no
 `tenant_hash` label: the family is already 8 stages by 4 outcomes by 15
-series, 480 sample lines, and a tenant label would multiply that by the
-tenant count. Read one tenant's queries through the diagnostics endpoint
-instead.
+series, 480 sample lines in each process that renders it, and a tenant label
+would multiply that by the tenant count. Read one tenant's queries through the
+diagnostics endpoint instead.
 
 The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the deadline

@@ -247,6 +247,13 @@ impl PromqlOutcome {
     }
 }
 
+/// The number of [`PromqlStage`] values, the size of every per-stage array.
+pub const PROMQL_STAGE_COUNT: usize = PromqlStage::ALL.len();
+
+/// The number of [`PromqlOutcome`] values, the size of every per-outcome
+/// array.
+pub const PROMQL_OUTCOME_COUNT: usize = PromqlOutcome::ALL.len();
+
 /// Fractional milliseconds as whole nanoseconds, rounded; a negative or
 /// non-finite value reads 0.
 pub(crate) fn stage_ms_to_nanos(ms: f64) -> u64 {
@@ -275,8 +282,8 @@ pub(crate) fn stage_bucket_le(index: usize) -> String {
 
 /// The eight stage figures of a record's JSON in nanoseconds, in
 /// [`PromqlStage::ALL`] order; `None` when any is missing or not a number.
-pub(crate) fn stage_nanos(record: &Value) -> Option<[u64; 8]> {
-    let mut nanos = [0u64; 8];
+pub(crate) fn stage_nanos(record: &Value) -> Option<[u64; PROMQL_STAGE_COUNT]> {
+    let mut nanos = [0u64; PROMQL_STAGE_COUNT];
     for (slot, stage) in nanos.iter_mut().zip(PromqlStage::ALL) {
         let mut value = Some(record);
         for key in stage.json_path() {
@@ -461,6 +468,7 @@ impl LogLimiter {
 /// [`QueryDiagnosticSink`].
 pub struct QueryDiagnostics {
     ring: Mutex<Ring>,
+    capacity: usize,
     slow_threshold: Duration,
     limiter: LogLimiter,
     stage_metrics: Option<Arc<QueryAccountingMetrics>>,
@@ -477,8 +485,10 @@ impl QueryDiagnostics {
         config: QueryDiagnosticsConfig,
         clock: Arc<dyn MonotonicClock>,
     ) -> QueryDiagnostics {
+        let capacity = capacity_for(config.max_bytes);
         QueryDiagnostics {
-            ring: Mutex::new(Ring::with_capacity(capacity_for(config.max_bytes))),
+            ring: Mutex::new(Ring::with_capacity(capacity)),
+            capacity,
             slow_threshold: config.slow_threshold,
             limiter: LogLimiter::new(clock),
             stage_metrics: None,
@@ -498,7 +508,7 @@ impl QueryDiagnostics {
 
     /// The ring's size in records.
     pub fn capacity(&self) -> usize {
-        self.ring.lock().capacity
+        self.capacity
     }
 
     /// The serialized record `tenant`'s query `id` left, if this process
@@ -539,7 +549,7 @@ impl QueryDiagnosticSink for QueryDiagnostics {
         } else {
             None
         };
-        if admitted.is_none() && self.capacity() == 0 {
+        if admitted.is_none() && self.capacity == 0 {
             return;
         }
         let body = serde_json::to_vec(&json).ok();
