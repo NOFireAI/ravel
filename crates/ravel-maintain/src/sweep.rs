@@ -4565,10 +4565,9 @@ pub struct ErasureRequestSweepOutcome {
     /// the HEAD gate holds as named adds one: a group held for an unreadable
     /// HEAD or marker, for the pinned-query window (its unnamed-since marker
     /// missing, written for another record or not yet aged, or a sibling under
-    /// the same marker still named), for a lease or legal hold, or stopped at
-    /// delete time adds none. Derived afresh on every pass, never remembered.
-    /// Empty when
-    /// there is no candidate and when the observation's hold re-read failed.
+    /// the same marker still named), or for a lease or legal hold adds none.
+    /// Derived afresh on every pass, never remembered. Empty when there is no
+    /// candidate and when the observation's hold re-read failed.
     /// The server's maintain loop sends these hours to its refold queue.
     pub refold_hours: BTreeSet<u32>,
 }
