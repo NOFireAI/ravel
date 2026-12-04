@@ -666,9 +666,10 @@ fn bucket_prefix_for_error(bucket: &Bucket) -> String {
     .unwrap_or_else(|_| "<unreconstructable bucket prefix>".to_string())
 }
 
-/// Every object key in a bucket's listing that legal hold might name: the raw
-/// L0 commits, any existing compaction/rewrite record, and (for symmetry with
-/// a held bucket already rewritten once) the tombstone slot. A rewrite pass
+/// Every object key in a bucket's listing that legal hold might name: the L0
+/// commit records and any existing compaction or rewrite record. It does not
+/// test the tombstone slot: both callers, `erasure_rewrite_bucket` and
+/// `served_set_answer`, return before it for a tombstoned bucket. A rewrite pass
 /// must check all of them before its first GET of segment/part bytes, not
 /// just the live record's own key, because [`crate::legal_hold::LegalHoldCheck`]
 /// holds by *prefix* (ADR tenant/shard scoping) rather than by a specific

@@ -4153,10 +4153,11 @@ pub struct CatalogSweepOutcome {
     /// Unreferenced catalog objects deleted (or, under `dry_run`, that would
     /// have been): the sum of the five per-kind counts below.
     pub deleted: usize,
-    /// Objects left in place: named by the current HEAD, younger than the
-    /// protection horizon, lease-protected, or spared because there was no
-    /// present HEAD to anchor the sweep (the no-anchor case, in which every
-    /// listed object is kept).
+    /// Objects left in place: named by the first or the fresh HEAD read,
+    /// younger than the protection horizon, lease-protected, held by the
+    /// delete batch's hold re-read or kept because that re-read failed, or
+    /// spared because a HEAD read found no present HEAD to anchor the sweep
+    /// (the no-anchor case, in which every object not yet counted is kept).
     pub kept: usize,
     /// Of `deleted`, snapshot parts (`.csnap`).
     pub deleted_csnap: usize,
@@ -4560,9 +4561,13 @@ pub struct ErasureRequestSweepOutcome {
     /// names none of the chain's inputs, which ends that reason for the
     /// hold; the `.dreq` still waits for a deleting pass to write and age the
     /// chain's unnamed-since marker. A candidate kept only because a chain
-    /// could not be walked to the end adds no hour of its own, and a group
-    /// held for an unreadable HEAD, the pinned-query window or a legal hold
-    /// adds none. Derived afresh on every pass, never remembered. Empty when
+    /// could not be walked to the end adds no hour of its own. Only a group
+    /// the HEAD gate holds as named adds one: a group held for an unreadable
+    /// HEAD or marker, for the pinned-query window (its unnamed-since marker
+    /// missing, written for another record or not yet aged, or a sibling under
+    /// the same marker still named), for a lease or legal hold, or stopped at
+    /// delete time adds none. Derived afresh on every pass, never remembered.
+    /// Empty when
     /// there is no candidate and when the observation's hold re-read failed.
     /// The server's maintain loop sends these hours to its refold queue.
     pub refold_hours: BTreeSet<u32>,
