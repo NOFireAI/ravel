@@ -2515,9 +2515,9 @@ one of the seven stages of the record's `timings.stages` (`admission`,
 series of one outcome add up to the wall time of those queries. `outcome` is
 the record's status: `ok`, `error`, `timeout` or `canceled`. There is no
 `tenant_hash` label: the family is already 8 stages by 4 outcomes by 15
-series, 480 sample lines in each process that renders it, and a tenant label would multiply that by the
-tenant count. Read one tenant's queries through the diagnostics endpoint
-instead.
+series, 480 sample lines in each process that renders it, and a tenant label
+would multiply that by the tenant count. Read one tenant's queries through the
+diagnostics endpoint instead.
 
 The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the deadline
