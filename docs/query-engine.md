@@ -5094,10 +5094,18 @@ passes its clock to each slice's decoder. `firstFrameMs` subtracts the
 slice's start from that reading, so the clock must be the one the request's
 `QueryTimings` reads, the coordinator engine's monotonic clock: a stamp read
 on any other clock is off by the gap between the two. `SliceTiming::worker`
-is the transport's to set. ravel-server's `RoutingSliceFetcher` sets neither
-yet (task V1), so on a shipped server `firstFrameMs`, `worker` and
-`wireUnionMs` read `null` until it does; the worker figures are present for
-every worker that sends the report. The first-frame reading is not counted
+is the transport's to set. On ravel-server's `RoutingSliceFetcher` lane, the
+PromQL fan-out of a `--distributed-query` process, a remote slice carries
+`firstFrameMs`, stamped on the coordinator engine's clock, and `worker`, the
+fragment endpoint that answered; a slice the coordinator ran itself,
+self-mapped or as the fallback after its remote attempts failed, has
+`worker` `local` and `firstFrameMs` `null`, because it has no wire; an
+`error` or `abandoned` entry keeps both `null`; `wireUnionMs` covers the
+remote slices and is `null` when none went remote. The federation fetcher is
+not covered: it sets neither, and what it fetches from a remote cluster
+records no `fanout` entry. A server built before ravel-server set them reads
+`null` for all three in its responses and records. The worker figures are
+present for every worker that sends the report. The first-frame reading is not counted
 in `timerReads`: the decoder holds the clock, not the `QueryTimings`.
 
 Nothing in an entry is charged to a budget, read by `fold_slice` or used to
@@ -5195,9 +5203,11 @@ An audit failure keeps `audit` as the stage, unless an engine failure
 already kept one: the first failure's stage wins. A panic that unwinds
 through the handler future drops the guard too, so it records `canceled`.
 A partial-coverage refusal runs between stages, so its stage in flight is
-`null`, and an encode failure leaves `encode` open. The ring, the
-`GET /api/v1/query_diagnostics/{queryId}` endpoint and the log line are
-task V1, in `ravel-server`.
+`null`, and an encode failure leaves `encode` open. `ravel-server` keeps the
+record in a ring, serves it through
+`GET /api/v1/query_diagnostics/{query_id}` and logs it
+(docs/guides/observability.md, section "PromQL query diagnostics";
+docs/reference/http-api.md for the route).
 
 **Fields**, keys exact:
 
@@ -5265,8 +5275,11 @@ on `AppState` (`AppState::with_diagnostic_sink`); `AppState::new` installs
 `NoopQueryDiagnosticSink`, which keeps nothing. A sink's `record` must not
 block and must not panic: it runs on the request's exit path, including the
 guard's `Drop`, and a panic there while the guard drops during an unwind
-aborts the process. `ravel-server` fills the
-seam (task V1). ADR-4802 puts the record on the guard that folds
+aborts the process. `ravel-server` installs its own sink, the ring and the
+log line of `services/ravel-server/src/query_diagnostics.rs`, on the two
+PromQL `AppState`s it builds in the `all` and `query` modes: the one the
+public HTTP listener serves and, when an mTLS client listener is
+configured, the one that listener serves. ADR-4802 puts the record on the guard that folds
 usage; that guard is consumed before audit and encode, inside a service
 future the handler outlives, so the record lives on a sibling guard the
 handler owns. The metadata endpoints (labels, label values, series) and the
