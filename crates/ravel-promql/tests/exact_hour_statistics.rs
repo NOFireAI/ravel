@@ -1334,6 +1334,325 @@ fn deriv_raw_only_summed_hour_moments_differ() {
     assert_eq!(slope.to_bits(), 0xbf4b_aa15_7caa_4526);
 }
 
+// ---- Cross-source duplicates and staleness markers (ADR-0118) ---------------
+
+#[path = "fixtures/stale_dedup.rs"]
+mod stale_dedup;
+
+use stale_dedup::{
+    Candidate, SOURCE_A, SOURCE_B, STALE_DEDUP_EXPECTED, STALE_DEDUP_FIXTURES, StaleDedupFixture,
+    merged,
+};
+
+/// Every float row, in the declaration order of [`Float`].
+const FLOAT_ROWS: [Float; 13] = [
+    Float::Count,
+    Float::Min,
+    Float::Max,
+    Float::Last,
+    Float::Present,
+    Float::Absent,
+    Float::Resets,
+    Float::Changes,
+    Float::Irate,
+    Float::Idelta,
+    Float::Delta,
+    Float::Rate,
+    Float::Increase,
+];
+
+const STALE_DEDUP_WINDOWS: [&str; 2] = ["(0m,180m]", "(25m,50m]"];
+
+fn row_name(f: Float) -> String {
+    let query = f.query(WINDOWS[0]);
+    query[..query.find('(').expect("function call")].to_string()
+}
+
+fn stale_dedup_fixture(name: &str) -> &'static StaleDedupFixture {
+    STALE_DEDUP_FIXTURES
+        .iter()
+        .find(|f| f.name == name)
+        .expect("known stale_dedup fixture")
+}
+
+fn merged_fixture(sd: &StaleDedupFixture) -> Fixture {
+    Fixture {
+        name: sd.name,
+        samples: merged(sd),
+    }
+}
+
+/// One sample per minute, the candidate with the greatest `key` at each.
+fn merge_by<K: Ord>(
+    candidates: impl IntoIterator<Item = Candidate>,
+    key: impl Fn(&Candidate) -> K,
+) -> Vec<(i64, f64)> {
+    let mut winners: Vec<Candidate> = Vec::new();
+    for c in candidates {
+        match winners.iter_mut().find(|w| w.minute == c.minute) {
+            Some(w) if key(&c) > key(w) => *w = c,
+            Some(_) => {}
+            None => winners.push(c),
+        }
+    }
+    winners.sort_by_key(|c| c.minute);
+    winners
+        .iter()
+        .map(|c| (c.minute * MIN_NS, f64::from_bits(c.bits)))
+        .collect()
+}
+
+/// W1: each source's markers removed before the merge.
+fn merge_markers_dropped_first(sd: &StaleDedupFixture) -> Vec<(i64, f64)> {
+    merge_by(
+        sd.candidates
+            .iter()
+            .copied()
+            .filter(|c| c.bits != STALE_BITS),
+        |c| (c.source, c.bits),
+    )
+}
+
+/// W3: the greatest value bit pattern wins, the source ignored.
+fn merge_by_value_bits(sd: &StaleDedupFixture) -> Vec<(i64, f64)> {
+    merge_by(sd.candidates.iter().copied(), |c| c.bits)
+}
+
+/// W4: a minute where either source holds a marker is dropped.
+fn merge_marker_dominates(sd: &StaleDedupFixture) -> Vec<(i64, f64)> {
+    let marked: Vec<i64> = sd
+        .candidates
+        .iter()
+        .filter(|c| c.bits == STALE_BITS)
+        .map(|c| c.minute)
+        .collect();
+    merge_by(
+        sd.candidates
+            .iter()
+            .copied()
+            .filter(|c| !marked.contains(&c.minute)),
+        |c| (c.source, c.bits),
+    )
+}
+
+/// Asserts that the documented order (merge, then drop markers) agrees with
+/// the evaluator on the merged series and that the wrong series, segmented
+/// under `stale`, disagrees. Returns `(evaluator, wrong)`.
+fn stale_dedup_rejects(
+    f: Float,
+    fx: &str,
+    w: &str,
+    wrong_merge: fn(&StaleDedupFixture) -> Vec<(i64, f64)>,
+    stale: Stale,
+) -> (Option<u64>, Option<u64>) {
+    let sd = stale_dedup_fixture(fx);
+    let fx = merged_fixture(sd);
+    let w = window(w);
+    let expected = bits(eval_float(&fx.samples, &f.query(w), w));
+    let exact = bits(combined(f, &fx, w, Stale::Drop, Combine::Exact));
+    let wrong_fx = Fixture {
+        name: sd.name,
+        samples: wrong_merge(sd),
+    };
+    let wrong = bits(combined(f, &wrong_fx, w, stale, Combine::Exact));
+    assert_eq!(
+        exact, expected,
+        "{f:?} on {} over {}: documented order must agree",
+        fx.name, w.label
+    );
+    assert_ne!(
+        wrong, expected,
+        "{f:?} on {} over {}: the wrong order agrees ({wrong:x?})",
+        fx.name, w.label
+    );
+    (expected, wrong)
+}
+
+#[test]
+fn staleness_marker_dropped_after_cross_source_dedup() {
+    for sd in STALE_DEDUP_FIXTURES {
+        let fx = merged_fixture(sd);
+        for &w in WINDOWS {
+            assert!(
+                one_reset_per_hour(&fx, w),
+                "{} over {}: more than one reset in an hour",
+                fx.name,
+                w.label
+            );
+            for f in FLOAT_ROWS {
+                let expected = bits(eval_float(&fx.samples, &f.query(w), w));
+                let got = bits(combined(f, &fx, w, Stale::Drop, Combine::Exact));
+                assert_eq!(
+                    got, expected,
+                    "{f:?} on {} over {}: combined {got:x?}, evaluator {expected:x?}",
+                    fx.name, w.label
+                );
+            }
+        }
+    }
+    for &(name, label, row, want) in STALE_DEDUP_EXPECTED {
+        let fx = merged_fixture(stale_dedup_fixture(name));
+        let w = window(label);
+        let f = *FLOAT_ROWS
+            .iter()
+            .find(|f| row_name(**f) == row)
+            .expect("known float row");
+        let got = bits(eval_float(&fx.samples, &f.query(w), w));
+        assert_eq!(
+            got, want,
+            "{row} on {name} over {label}: evaluator {got:x?}, pinned {want:x?}"
+        );
+    }
+    assert_eq!(STALE_DEDUP_EXPECTED.len(), 52);
+    for sd in STALE_DEDUP_FIXTURES {
+        for label in STALE_DEDUP_WINDOWS {
+            for f in FLOAT_ROWS {
+                let row = row_name(f);
+                let pinned = STALE_DEDUP_EXPECTED
+                    .iter()
+                    .filter(|e| e.0 == sd.name && e.1 == label && e.2 == row)
+                    .count();
+                assert_eq!(pinned, 1, "{row} on {} over {label}", sd.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_dedup_rejects_marker_dropped_before_the_merge() {
+    // A's -2.5 at 50m loses to B's marker, but survives when the marker is
+    // removed before the merge.
+    let fx = "stale_dedup_marker_wins";
+    let w1 = merge_markers_dropped_first;
+    let count = stale_dedup_rejects(Float::Count, fx, "(0m,180m]", w1, Stale::Drop);
+    assert_eq!(
+        count,
+        (Some(0x402e_0000_0000_0000), Some(0x4031_0000_0000_0000))
+    );
+    let last = stale_dedup_rejects(Float::Last, fx, "(25m,50m]", w1, Stale::Drop);
+    assert_eq!(
+        last,
+        (Some(0x4010_0000_0000_0000), Some(0xc004_0000_0000_0000))
+    );
+}
+
+#[test]
+fn stale_dedup_rejects_counted_marker() {
+    let fx = "stale_dedup_marker_wins";
+    let count = stale_dedup_rejects(Float::Count, fx, "(0m,180m]", merged, Stale::Keep);
+    assert_eq!(
+        count,
+        (Some(0x402e_0000_0000_0000), Some(0x4031_0000_0000_0000))
+    );
+    let last = stale_dedup_rejects(Float::Last, fx, "(25m,50m]", merged, Stale::Keep);
+    assert_eq!(last, (Some(0x4010_0000_0000_0000), Some(STALE_BITS)));
+}
+
+#[test]
+fn stale_dedup_rejects_value_bits_merge() {
+    // At 50m the greatest bit pattern is A's -2.5 in one fixture and A's
+    // marker in the other; the source picks B in both.
+    let w3 = merge_by_value_bits;
+    let wins = stale_dedup_rejects(
+        Float::Last,
+        "stale_dedup_marker_wins",
+        "(25m,50m]",
+        w3,
+        Stale::Drop,
+    );
+    assert_eq!(
+        wins,
+        (Some(0x4010_0000_0000_0000), Some(0xc004_0000_0000_0000))
+    );
+    let loses = stale_dedup_rejects(
+        Float::Last,
+        "stale_dedup_marker_loses",
+        "(25m,50m]",
+        w3,
+        Stale::Drop,
+    );
+    assert_eq!(
+        loses,
+        (Some(0x4014_0000_0000_0000), Some(0x4010_0000_0000_0000))
+    );
+}
+
+#[test]
+fn stale_dedup_rejects_marker_dominating_merge() {
+    // B's 5.0, -0.0 and NaN payload beat A's markers and are live samples.
+    let fx = "stale_dedup_marker_loses";
+    let w4 = merge_marker_dominates;
+    let count = stale_dedup_rejects(Float::Count, fx, "(0m,180m]", w4, Stale::Drop);
+    assert_eq!(
+        count,
+        (Some(0x4031_0000_0000_0000), Some(0x402c_0000_0000_0000))
+    );
+    let min = stale_dedup_rejects(Float::Min, fx, "(0m,180m]", w4, Stale::Drop);
+    assert_eq!(
+        min,
+        (Some(0x8000_0000_0000_0000), Some(0x3ff0_0000_0000_0000))
+    );
+}
+
+#[test]
+fn stale_dedup_instant_selection_matches_the_merge() {
+    fn greatest_bits(sd: &StaleDedupFixture, minute: i64) -> u64 {
+        sd.candidates
+            .iter()
+            .filter(|c| c.minute == minute)
+            .map(|c| c.bits)
+            .max()
+            .expect("a candidate at the minute")
+    }
+    fn merged_winner(sd: &StaleDedupFixture, minute: i64) -> u64 {
+        merged(sd)
+            .iter()
+            .find(|s| s.0 == minute * MIN_NS)
+            .map(|s| s.1.to_bits())
+            .expect("a merged sample at the minute")
+    }
+    // At 50m the source decides against the bits, so the evaluator's
+    // greatest-bits rule cannot stand in for the merge there.
+    for sd in STALE_DEDUP_FIXTURES {
+        assert_ne!(greatest_bits(sd, 50), merged_winner(sd, 50), "{}", sd.name);
+    }
+    let cases = [
+        ("stale_dedup_marker_wins", 100, None),
+        (
+            "stale_dedup_marker_loses",
+            100,
+            Some(0x8000_0000_0000_0000_u64),
+        ),
+        ("stale_dedup_marker_loses", 140, Some(0x7ff8_0000_0000_beef)),
+    ];
+    for (name, minute, want) in cases {
+        let sd = stale_dedup_fixture(name);
+        let winner = merged_winner(sd, minute);
+        assert_eq!(greatest_bits(sd, minute), winner, "{name} at {minute}m");
+        // B listed first: the stable sort leaves A's sample last at each
+        // shared minute.
+        let samples: Vec<(i64, f64)> = [SOURCE_B, SOURCE_A]
+            .iter()
+            .flat_map(|&source| sd.candidates.iter().filter(move |c| c.source == source))
+            .map(|c| (c.minute * MIN_NS, f64::from_bits(c.bits)))
+            .collect();
+        let source = TestSource::new()
+            .with_series(&[("__name__", "m")], &samples)
+            .expect("valid series");
+        let result = Evaluator::new()
+            .instant(&source, "m", minute * 60_000)
+            .expect("evaluates");
+        assert!(result.len() <= 1, "{name} at {minute}m: one series");
+        let got = result.first().map(|s| s.value.to_bits());
+        assert_eq!(got, want, "{name} at {minute}m: evaluator {got:x?}");
+        assert_eq!(
+            got,
+            (winner != STALE_BITS).then_some(winner),
+            "{name} at {minute}m: merged winner {winner:x}"
+        );
+    }
+}
+
 // ---- Native histograms --------------------------------------------------------
 
 fn hist(scale: i32, first_index: i32, counts: &[f64], sum: f64) -> FloatHistogram {
