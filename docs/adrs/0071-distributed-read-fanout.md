@@ -1972,7 +1972,9 @@ fetch. Worker-side matchers and pruning for SQL slices are separate work
   filling it changes no version.
 - Decision 3: the worker runs the slice under `min(ticket, own)` for bytes and
   requests (`SqlExecutor::worker_fragment_stream`), checked once per completed
-  fetch against that slice's own store bytes and requests. The segment limit
+  fetch against that slice's own store bytes and requests. Unlike the wire
+  value 0 of decision 3, a bounded 0 on the ticket is a real limit of zero:
+  the ticket spells "no limit" as unlimited. The segment limit
   is carried and clamped, and only the coordinator's resolve checks it: a
   slice holds a subset of the already-admitted snapshot and its ticket does
   not say which of its segments are sealed. The worker's own per-partition
@@ -1982,7 +1984,8 @@ fetch. Worker-side matchers and pruning for SQL slices are separate work
   cap arrives as `FAILED_PRECONDITION` with the refusal's own text, and the
   coordinator parses it back into the typed error. That refusal ends the
   slice: no re-dispatch to another worker and no coordinator-local read, and
-  the client receives the worker's status and message. A worker's memory
+  the client receives the worker's status and message. It ends the slice
+  even when another location's own limits would serve it. A worker's memory
   refusal is parsed back too but is not final: it keeps the re-dispatch and
   local-read steps, as decision 5 keeps a fetch-memory refusal retryable. Any
   other status stays an untyped failed attempt. When every step fails and the
