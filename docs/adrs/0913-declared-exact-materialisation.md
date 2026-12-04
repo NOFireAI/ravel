@@ -242,7 +242,8 @@ already-listed prefix, exactly the ADR-0849 §1 shape):
 `SnapshotColumnStatsRef` shape at field 11, one more sibling). Absence
 means no materialisations built, and readers must treat absence as
 fall-back-to-scan, never as an error — the same reader rule fields 9 and
-11 already carry.
+11 already carry. (Field 11 is retired: see the HEAD field 11 amendment
+below.)
 
 **Why per-part states (a deviation in grain, not in discipline).**
 ADR-0850 keys `.cstat` records by the L0 five-field identity tuple and
@@ -647,7 +648,8 @@ materialised-plan budget**. How that is computed *before* fetching:
   exactly the state objects the plan would fetch, plus the recorded sizes
   of any auxiliary objects the encoding references (v1 encodings are
   self-contained; the term exists so a future shared-dictionary encoding
-  cannot slip bytes past the check).
+  cannot slip bytes past the check). (That message is retired: see the
+  HEAD field 11 amendment below.)
 - **Retries included**: the sum is multiplied by
   `1 + max_state_get_retries` (the store client's configured per-request
   retry ceiling), so the budget bounds worst-case bytes moved, not
@@ -895,3 +897,41 @@ projection-proportional scanning (decision 5's accepted floor) plus
 ADR-0849's pruning, not pre-aggregation.
 
 Refs: #913, #849, #850
+
+## Amendment (2026-12-04, #4866): HEAD field 11 is retired
+
+<!-- amendment-applies: sections="2a. Objects and binding|6. The 64 MiB budget" pointer="HEAD field 11 amendment" -->
+
+Section 2a describes `SnapshotHead` field 12 by reference to field 11, as
+"the `SnapshotColumnStatsRef` shape at field 11, one more sibling", and
+says that fields 9 and 11 already carry the reader rule for absence.
+Section 6 names its size convention after the same message, "the
+`SnapshotColumnStatsRef.size` convention". Field 11 was retired after this
+ADR was accepted, by ADR-1413 decision 6 (#1600): the fold no longer
+writes the whole-object column statistics that field named, and
+`proto/ravel/catalog.proto` declares `reserved 11;` in `SnapshotHead`,
+never to be reused. The message `SnapshotColumnStatsRef` is gone from the
+schema, so the generated `SnapshotHead` has no field 11 to read. The
+catalog sweep ignores a HEAD's field-11 bytes
+(`catalog_sweep_no_longer_spares_stale_field_eleven_column_stats` in
+`crates/ravel-maintain/src/sweep.rs`), and a query given a HEAD that
+carries only field 11 gets no statistics and scans
+(`head_with_only_field_eleven_yields_no_statistics_and_scans` in
+`crates/ravel-catalog/src/catalog.rs`). ADR-0118 reported this as its
+contradiction 11 and fixed nothing. Code is read on `main` at e64513925.
+
+Section 2a's paragraph reads as follows from here on. Field 12 holds a
+`SnapshotMaterializationRef` with the contents 2a lists: key, blake3, size,
+declaration count and the covered `part_blake3` list. That list is the
+retired message's shape, with a declaration count where it held a segment
+count, so the reference to field 11 adds nothing to it. Absence of field
+12 means no materialisations are built, and readers treat it as
+fall-back-to-scan, never as an error: field 9 (`postings`) carries that
+rule, and its comment in the schema says readers must never treat its
+absence as an error. ADR-0913's claim on field 12 is unchanged: the schema
+leaves field 12 unused and names ADR-0913 as its holder. In section 6,
+`SnapshotColumnStatsPartRef`, the reference that replaced the whole-object
+forms at `SnapshotPartRef.column_stats` (field 7), carries the same `size`
+field, its field 3. This section changes no field number and no proto.
+
+Refs: #4866, #1600, #118
