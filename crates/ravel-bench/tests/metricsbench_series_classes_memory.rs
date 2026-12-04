@@ -1,10 +1,9 @@
-//! Peak resident memory of objects mode of `metricsbench_series_classes` on
-//! each analysis path (issue #4146).
+//! Peak resident memory of objects mode of `metricsbench_series_classes`
+//! (issue #4146).
 //!
-//! Each path runs in its own child process (this test binary started again
-//! with this test's name), which reports its `VmHWM`: glibc keeps freed heap
-//! for reuse, so a second path measured in the same process would show
-//! almost no growth whatever it allocated.
+//! The analysis runs in a child process (this test binary started again
+//! with this test's name), which reports its `VmHWM`, so the parent's
+//! fixture build is not counted.
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -13,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ravel_bench::metrics_holders::ListedObject;
-use ravel_bench::metrics_series_classes::{ObjectsPath, run_objects_at};
+use ravel_bench::metrics_series_classes::run_objects_at;
 use ravel_bench::segment_support::build_segment_v5;
 use ravel_catalog::{KeyIndexLeafEntry, KeyIndexLeafLimits, encoded_entry_len};
 use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
@@ -215,11 +214,7 @@ fn write_fixture(dir: &Path) -> (u64, u64) {
 }
 
 fn child(path: &str, dir: &Path, ceiling: u64) {
-    let path = match path {
-        "streaming" => ObjectsPath::Streaming,
-        "whole" => ObjectsPath::WholeLoad,
-        other => panic!("unknown path {other}"),
-    };
+    assert_eq!(path, "streaming", "unknown path {path}");
     let listed = read_list(dir);
     let objects_dir = dir.join("objects");
     let run = run_objects_at(
@@ -228,7 +223,6 @@ fn child(path: &str, dir: &Path, ceiling: u64) {
         &KeyIndexLeafLimits {
             max_body_bytes: ceiling,
         },
-        path,
     )
     .expect("objects mode");
     let hwm = vm_hwm_kb();
@@ -281,9 +275,8 @@ fn run_child(path: &str, dir: &Path, ceiling: u64) -> (u64, u64, u64, u64) {
 
 /// M: on a fixture of about 5.9 million holder pairs (24,000 series, each
 /// in 247 of its shard's 250 objects, 4 label pairs each, nearly every
-/// series its own class), objects mode on the streaming path peaks at no
-/// more than 32 B per holder pair plus 96 MiB of resident memory, and the
-/// whole-load path peaks above that bound.
+/// series its own class), objects mode peaks at no more than 32 B per
+/// holder pair plus 96 MiB of resident memory.
 #[test]
 fn streaming_objects_mode_peaks_under_32_bytes_per_holder_pair() {
     if let Ok(path) = std::env::var(PATH_VAR) {
@@ -305,31 +298,21 @@ fn streaming_objects_mode_peaks_under_32_bytes_per_holder_pair() {
 
     let (streaming_kb, streaming_pairs, streaming_leaves, classes) =
         run_child("streaming", dir.path(), ceiling);
-    let (whole_kb, whole_pairs, whole_leaves, whole_classes) =
-        run_child("whole", dir.path(), ceiling);
     eprintln!(
         "M: {pairs} holder pairs, {classes} classes, ceiling {ceiling} B, class_objects \
-         leaves {streaming_leaves}; VmHWM streaming {streaming_kb} kB ({:.1} B per pair), \
-         whole load {whole_kb} kB ({:.1} B per pair); bound {bound_kb} kB; fixture built in \
-         {:.1} s, total {:.1} s",
+         leaves {streaming_leaves}; VmHWM {streaming_kb} kB ({:.1} B per pair); bound \
+         {bound_kb} kB; fixture built in {:.1} s, total {:.1} s",
         streaming_kb as f64 * 1024.0 / pairs as f64,
-        whole_kb as f64 * 1024.0 / pairs as f64,
         built.as_secs_f64(),
         started.elapsed().as_secs_f64()
     );
-    assert_eq!(streaming_pairs, pairs, "streaming holder pairs");
-    assert_eq!(whole_pairs, pairs, "whole-load holder pairs");
-    assert_eq!(whole_classes, classes, "class counts");
+    assert_eq!(streaming_pairs, pairs, "holder pairs");
     assert!(
-        streaming_leaves >= 8 && whole_leaves == streaming_leaves,
-        "class_objects leaves: streaming {streaming_leaves}, whole {whole_leaves}"
+        streaming_leaves >= 8,
+        "class_objects leaves {streaming_leaves}"
     );
     assert!(
         streaming_kb <= bound_kb,
-        "streaming VmHWM {streaming_kb} kB over the {bound_kb} kB bound"
-    );
-    assert!(
-        whole_kb > bound_kb,
-        "whole-load VmHWM {whole_kb} kB not above the {bound_kb} kB bound"
+        "VmHWM {streaming_kb} kB over the {bound_kb} kB bound"
     );
 }

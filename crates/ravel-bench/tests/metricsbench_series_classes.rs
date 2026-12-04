@@ -25,9 +25,9 @@ use ravel_codec::key_idx::{KeyType, key8_i64};
 use proptest::prelude::*;
 use ravel_bench::metrics_holders::ListedObject;
 use ravel_bench::metrics_series_classes::{
-    ObjectsPath, TodayLeaves, class_lists, class_postings_field, encode_posting_field_at,
-    load_listed_objects, load_part_series, object_series, run_objects_at, series_postings_field,
-    today_fields_at, today_fields_windowed, windowed_entry_slices,
+    TodayLeaves, class_lists, class_postings_field, encode_posting_field_at, load_listed_objects,
+    load_part_series, object_series, run_objects_at, series_postings_field, today_fields_at,
+    today_fields_windowed, windowed_entry_slices,
 };
 use ravel_bench::segment_support::build_segment_v5;
 use ravel_catalog::{
@@ -958,40 +958,29 @@ fn generated_fixture(
     write_fixture(tenant, objects, l1_lines)
 }
 
-/// D1's checks on one fixture at `limits`: the two paths' runs serialize
-/// identically, the streaming load equals the whole load's part, and
-/// today's fields and candidates (b) and (c) encode to the same leaves.
-/// Returns the streaming fields and (b)'s and (c)'s leaf counts.
+/// The digests (`run_digest`) of D1's and A5's runs, which pin each
+/// fixture's whole report document. F1 is P1's 3x2x4x20 fixture.
+const F1_DIGEST: &str = "355af80206e0b4c5dd21c9e82017d457722030d44689cfb05922ab040c54b846";
+const F2_DIGEST: &str = "4278be680bd064982ba4328ec285779b363b7ca1f07645a85293169b23d07fc7";
+const F3_DIGEST: &str = "d65d01d8852618882f91204c4098d4dc22341d8f3b291619e17d4ef7df57a6ae";
+const K_DIGEST: &str = "4cb10240a92c5ab0841f3e632e7023ee45910fc0312b68ffbad0533996c2f882";
+
+/// D1's checks on one fixture at `limits`: the run's document has the
+/// digest `expected`, the streaming load equals the whole load's part, and
+/// today's fields and candidates (b) and (c) encode to the same leaves
+/// through the windowed and the whole-list encoders. Returns the streaming
+/// fields and (b)'s and (c)'s leaf counts.
 fn assert_paths_agree(
     name: &str,
     fixture: &PartFixture,
     limits: &KeyIndexLeafLimits,
+    expected: &str,
 ) -> (TodayLeaves, usize, usize) {
-    let streaming = run_objects_at(
-        &fixture.list,
-        fixture.read(),
-        limits,
-        ObjectsPath::Streaming,
-    )
-    .unwrap_or_else(|e| panic!("{name}: streaming run: {e}"));
-    let whole = run_objects_at(
-        &fixture.list,
-        fixture.read(),
-        limits,
-        ObjectsPath::WholeLoad,
-    )
-    .unwrap_or_else(|e| panic!("{name}: whole-load run: {e}"));
-    let streaming = serde_json::to_string_pretty(&streaming).expect("json");
-    let whole = serde_json::to_string_pretty(&whole).expect("json");
-    if let Some((line, (s, w))) = streaming
-        .lines()
-        .zip(whole.lines())
-        .enumerate()
-        .find(|(_, (s, w))| s != w)
-    {
-        panic!("{name}: the two paths' runs differ at line {line}: streaming {s:?}, whole {w:?}");
-    }
-    assert_eq!(streaming, whole, "{name}: the two paths' runs");
+    let run = run_objects_at(&fixture.list, fixture.read(), limits)
+        .unwrap_or_else(|e| panic!("{name}: streaming run: {e}"));
+    let digest = run_digest(&run);
+    eprintln!("D1 {name}: {digest}");
+    assert_eq!(digest, expected, "{name}: the run's document");
 
     let (part, _) = load_part_series(&fixture.list, fixture.read()).expect("streaming load");
     let (objects, _) = load_listed_objects(&fixture.list, fixture.read()).expect("whole load");
@@ -1041,56 +1030,41 @@ fn assert_paths_agree(
     (windowed, b.leaves.len(), c.leaves.len())
 }
 
-/// The bin with and without `--old-path` writes the same report, stdout and
-/// stderr.
-fn assert_bin_paths_agree(name: &str, fixture: &PartFixture) {
-    let run = |old_path: bool| {
-        let out = fixture
-            .dir
-            .path()
-            .join(if old_path { "old.json" } else { "new.json" });
-        let mut command =
-            std::process::Command::new(env!("CARGO_BIN_EXE_metricsbench_series_classes"));
-        command
-            .arg("objects")
-            .arg("--objects-list")
-            .arg(fixture.list_file())
-            .arg("--objects-dir")
-            .arg(fixture.objects_dir())
-            .arg("--out")
-            .arg(&out);
-        if old_path {
-            command.arg("--old-path");
-        }
-        let output = command.output().expect("run the bin");
-        assert!(
-            output.status.success(),
-            "{name}: old_path {old_path}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        (
-            std::fs::read(&out).expect("read out"),
-            output.stdout,
-            output.stderr,
-        )
-    };
-    let (new_out, new_stdout, new_stderr) = run(false);
-    let (old_out, old_stdout, old_stderr) = run(true);
-    assert!(new_out == old_out, "{name}: --out files differ");
-    assert_eq!(
-        String::from_utf8_lossy(&new_stdout),
-        String::from_utf8_lossy(&old_stdout),
-        "{name}: stdout"
+/// F1's stderr: the bin's notice that it skipped the list's L1 line.
+const F1_STDERR: &str = "metricsbench_series_classes: skipped 1 listed L1 objects; ordinals \
+                         run over the 24 L0 objects only (see order_basis)\n";
+
+/// The bin writes the library's run to `--out` byte for byte (its pretty
+/// JSON and a newline), prints one summary line, and writes `stderr`.
+fn assert_bin_writes_the_run(name: &str, fixture: &PartFixture, stderr: &str) {
+    let out = fixture.dir.path().join("bin.json");
+    let output = run_bin(fixture, &out, &[]);
+    assert!(
+        output.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = run_objects(&fixture.list, fixture.read()).expect("library run");
+    let expected = serde_json::to_string_pretty(&run).expect("json") + "\n";
+    assert!(
+        std::fs::read(&out).expect("read out") == expected.as_bytes(),
+        "{name}: --out is the library's run"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{name}: stdout {stdout:?}");
+    assert!(
+        stdout.starts_with("metricsbench_series_classes: objects mode, "),
+        "{name}: stdout {stdout:?}"
     );
     assert_eq!(
-        String::from_utf8_lossy(&new_stderr),
-        String::from_utf8_lossy(&old_stderr),
+        String::from_utf8_lossy(&output.stderr),
+        stderr,
         "{name}: stderr"
     );
 }
 
-/// D1: the streaming objects path and the whole-load path give the same
-/// run, the same part, and byte-identical leaves, on three fixtures: F1
+/// D1: objects mode writes the pinned document, the two loaders give the
+/// same part, and the two encoders byte-identical leaves, on three fixtures: F1
 /// several shards and writers with an L1 line; F2 one skey under two label
 /// sets and one skey twice in an object; F3 a lowered body ceiling at which
 /// `class_objects` takes at least 8 leaves and one leaf ends exactly at the
@@ -1104,8 +1078,8 @@ fn objects_paths_write_identical_reports() {
     let f1 = generated_fixture(&tenant, 3, 2, 4, 20, 1);
     let (_, l0) = load_part_series(&f1.list, f1.read()).expect("F1 load");
     assert_eq!((l0.l0_loaded, l0.skipped_not_l0), (24, 1));
-    assert_paths_agree("F1", &f1, &default_limits);
-    assert_bin_paths_agree("F1", &f1);
+    assert_paths_agree("F1", &f1, &default_limits, F1_DIGEST);
+    assert_bin_writes_the_run("F1", &f1, F1_STDERR);
 
     // F2.
     let x_a = labelled(&tenant, "x", &[("k", "a".to_string())]);
@@ -1140,8 +1114,8 @@ fn objects_paths_write_identical_reports() {
         ],
         0,
     );
-    assert_paths_agree("F2", &f2, &default_limits);
-    assert_bin_paths_agree("F2", &f2);
+    assert_paths_agree("F2", &f2, &default_limits, F2_DIGEST);
+    assert_bin_writes_the_run("F2", &f2, "");
     // The fixture holds the cases it names.
     let (part, _) = load_part_series(&f2.list, f2.read()).expect("F2 load");
     let skey = |id: &ravel_types::SeriesId| {
@@ -1209,7 +1183,7 @@ fn objects_paths_write_identical_reports() {
                 && entries[s.entries.end - 1].key8 != entries[s.entries.end].key8),
         "F3: a leaf ends exactly at the {ceiling}-byte ceiling on a class boundary"
     );
-    let (windowed, b_leaves, c_leaves) = assert_paths_agree("F3", &f3, &limits);
+    let (windowed, b_leaves, c_leaves) = assert_paths_agree("F3", &f3, &limits, F3_DIGEST);
     eprintln!(
         "F3: ceiling {ceiling} B, {} class_objects entries, leaves: class_objects {}, (b) \
          {b_leaves}, (c) {c_leaves}",
@@ -2423,13 +2397,7 @@ fn leaf_reads_leave_the_report_unchanged() {
     let statements = l_statements();
     let limits = KeyIndexLeafLimits::default();
     let plain = serde_json::to_string_pretty(
-        &run_objects_at(
-            &fixture.list,
-            fixture.read(),
-            &limits,
-            ObjectsPath::Streaming,
-        )
-        .expect("plain"),
+        &run_objects_at(&fixture.list, fixture.read(), &limits).expect("plain"),
     )
     .expect("json");
     let with =
@@ -2514,7 +2482,7 @@ fn leaf_reads_leave_the_report_unchanged() {
 }
 
 /// R5: the leaf-read flags' refusals: clap's exit 2 for a flag without its
-/// partner or beside --old-path, exit 66 naming the file or the id for a bad
+/// partner or for the removed --old-path, exit 66 naming the file or the id for a bad
 /// holders file or statement, and no report in either case.
 #[test]
 fn the_bin_refuses_bad_leaf_read_inputs() {
@@ -2593,16 +2561,10 @@ fn the_bin_refuses_bad_leaf_read_inputs() {
             String::new(),
         ),
         (
-            "with --old-path",
-            vec![
-                "--leaf-read-holders".as_ref(),
-                holders.as_os_str(),
-                "--leaf-read-statements".as_ref(),
-                "q_single".as_ref(),
-                "--old-path".as_ref(),
-            ],
+            "the removed --old-path alone",
+            vec!["--old-path".as_ref()],
             2,
-            String::new(),
+            "--old-path".to_string(),
         ),
         (
             "a missing holders file",
@@ -3942,13 +3904,13 @@ fn an_l1_relabelling_of_fixture_l_gives_its_report() {
     );
 }
 
-/// A5: the streaming and whole-load paths agree on an L1 list, in the
+/// A5: on an L1 list objects mode writes the pinned document, in the
 /// library and in the bin.
 #[test]
 fn objects_paths_agree_on_an_l1_list() {
     let (k, _) = fixture_k();
-    assert_paths_agree("K", &k, &KeyIndexLeafLimits::default());
-    assert_bin_paths_agree("K", &k);
+    assert_paths_agree("K", &k, &KeyIndexLeafLimits::default(), K_DIGEST);
+    assert_bin_writes_the_run("K", &k, "");
 }
 
 /// A6: leaf reads refuse a list with no L0 object before any read.

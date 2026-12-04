@@ -8,9 +8,7 @@
 //! holds the JSON lines `ravel-cli catalog list --json` prints and
 //! `--objects-dir/<key>` each object, the `metricsbench_holders` download
 //! format; it reads one object at a time and encodes `class_objects` one
-//! leaf at a time, and `--old-path` runs the earlier analysis, which holds
-//! every object's series and every `class_objects` entry at once, for
-//! comparison. Both modes write one JSON report to `--out`; the analysis
+//! leaf at a time. Both modes write one JSON report to `--out`; the analysis
 //! and its fields are [`ravel_bench::metrics_series_classes`].
 //!
 //! A list with no L0 object is a compacted part: its L1 objects are loaded
@@ -22,9 +20,8 @@
 //! `metricsbench_holders` wrote for the same part) with
 //! `--leaf-read-statements ID[,ID]` adds the report's `leaf_reads` key: for
 //! each named statement, what reading the index costs per candidate and
-//! pass, and where each candidate routes it. Each flag requires the other,
-//! and either one beside `--old-path` is refused by the argument parser
-//! (exit 2).
+//! pass, and where each candidate routes it. Each flag requires the other;
+//! one without the other is refused by the argument parser (exit 2).
 //!
 //! Exit codes: 0 the report was written; 2 the arguments do not parse; 65
 //! the list names no object; 66 an input is unreadable, a list line does
@@ -50,8 +47,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ravel_bench::metrics_holders::ListedObject;
 use ravel_bench::metrics_series_classes::{
-    ObjectsPath, SeriesClassRun, SyntheticConfig, run_objects, run_objects_at, run_objects_reads,
-    run_synthetic,
+    SeriesClassRun, SyntheticConfig, run_objects, run_objects_reads, run_synthetic,
 };
 use ravel_catalog::KeyIndexLeafLimits;
 
@@ -100,27 +96,16 @@ enum Mode {
         objects_dir: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        /// Run the earlier analysis, which holds every object's series and
-        /// every class_objects entry at once; kept only for comparison with
-        /// the default, which reads one object at a time and writes the same
-        /// report.
-        #[arg(long)]
-        old_path: bool,
         /// The holders.json metricsbench_holders wrote for the same part,
         /// whose statements give each named statement's promql and fetch
         /// window; requires --leaf-read-statements.
-        #[arg(long, requires = "leaf_read_statements", conflicts_with = "old_path")]
+        #[arg(long, requires = "leaf_read_statements")]
         leaf_read_holders: Option<PathBuf>,
         /// Statement ids of the holders file to report leaf reads for, in
         /// this order: what reading the index costs per candidate and pass,
         /// and where each candidate routes the statement (report key
         /// leaf_reads); requires --leaf-read-holders.
-        #[arg(
-            long,
-            value_delimiter = ',',
-            requires = "leaf_read_holders",
-            conflicts_with = "old_path"
-        )]
+        #[arg(long, value_delimiter = ',', requires = "leaf_read_holders")]
         leaf_read_statements: Option<Vec<String>>,
     },
 }
@@ -200,7 +185,6 @@ fn main() -> ExitCode {
             objects_list,
             objects_dir,
             out,
-            old_path,
             leaf_read_holders,
             leaf_read_statements,
         } => {
@@ -243,14 +227,7 @@ fn main() -> ExitCode {
                 let file = objects_dir.join(key);
                 fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))
             };
-            let ran = if old_path {
-                run_objects_at(
-                    &listed,
-                    read,
-                    &KeyIndexLeafLimits::default(),
-                    ObjectsPath::WholeLoad,
-                )
-            } else if let Some(statements) = &statements {
+            let ran = if let Some(statements) = &statements {
                 run_objects_reads(&listed, read, &KeyIndexLeafLimits::default(), statements)
             } else {
                 run_objects(&listed, read)
