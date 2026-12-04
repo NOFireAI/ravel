@@ -624,25 +624,27 @@ fn strip_diagnostics(body: &serde_json::Value) -> serde_json::Value {
 /// diagnostics.
 ///
 /// W (worker) and C (coordinator) both run `--distributed-query` over one
-/// shared store; L is local-only. The tenant is the first of 64 whose shard 0
-/// rendezvous-maps to W under the live set {C, W}, so the slice of the one
-/// published segment is owned by W whatever the two random process ids are.
+/// shared store; L is local-only. The asserted tenant is the first of 64 whose
+/// shard 0 rendezvous-maps to W under the live set {C, W}, so the slice of its
+/// one published segment is owned by W whatever the two random process ids are.
 ///
 /// - `route` is exactly `pushdown` on C: rules out a silent fallback (a slice
 ///   answered UNSUPPORTED and C read the matcher set itself) and a raw fan-out
 ///   (no slice asked to push down). A raw fan-out still returns equal data, so
 ///   the equality below cannot rule it out.
 /// - C's `ravel_distrib_slices_remote_total` rises by exactly 1 and
-///   `ravel_distrib_slices_fallback_total` by 0 across the asserted query:
-///   rules out a slice that never left C, since a self-owned slice also takes
-///   the pushdown and reports the same route.
+///   `ravel_distrib_slices_fallback_total` by 0 across the asserted tenant's
+///   one query on C: rules out a slice that never left C, since a self-owned
+///   slice also takes the pushdown and reports the same route.
 /// - C's `data` equals L's outside `stats.phases` and `stats.timings`, and the
 ///   one series' value is "2" on both: rules out a pushed answer that differs
 ///   from the local one, or an equality of two empty results.
 ///
 /// C reads its live set at startup and then every heartbeat interval, so a
-/// query sent before that read sees no W and runs the slice on C. Such attempts
-/// are discarded until the first one whose counters show the remote hop.
+/// readiness tenant, the next of the 64 whose shard 0 W also owns, is queried,
+/// bounded, until one of its queries shows the remote hop. The asserted tenant
+/// is then queried once on C and once on L, so neither side's caches hold
+/// anything of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pushdown_http_equals_local_http_and_reports_its_route() {
     use ravel_fleet::worker_set;
@@ -698,28 +700,35 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
     let local = start(None).await;
 
     let live = [c_id, w_id];
+    let owned_by_w = |i: &usize| {
+        let tenant = TenantId::new(format!("pd-{i}"));
+        let unit = worker_set::unit_key(&tenant.hash(), Signal::Metrics, 0);
+        worker_set::owner(&unit, &live) == Some(w_id)
+    };
     let index = (0..TENANTS)
-        .find(|i| {
-            let tenant = TenantId::new(format!("pd-{i}"));
-            let unit = worker_set::unit_key(&tenant.hash(), Signal::Metrics, 0);
-            worker_set::owner(&unit, &live) == Some(w_id)
-        })
+        .find(owned_by_w)
         .expect("one of 64 tenants rendezvous-maps to W");
+    let ready_index = (index + 1..TENANTS)
+        .find(owned_by_w)
+        .expect("a second of 64 tenants rendezvous-maps to W");
     let tenant = TenantId::new(format!("pd-{index}"));
     let token = format!("tok-{index}");
+    let ready_tenant = TenantId::new(format!("pd-{ready_index}"));
+    let ready_token = format!("tok-{ready_index}");
 
     let now = now_ns();
     publish_segment(store.as_ref(), &tenant, now - 10 * NS_PER_MIN).await;
+    publish_segment(store.as_ref(), &ready_tenant, now - 10 * NS_PER_MIN).await;
     let time = now / NS_PER_SEC;
 
     let c_base = format!("http://{}", coordinator.http_addr);
     let l_base = format!("http://{}", local.http_addr);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut attempts = 0u32;
-    let (distributed_body, remote, fallback) = loop {
-        attempts += 1;
+    let mut ready_attempts = 0u32;
+    loop {
+        ready_attempts += 1;
         let before = scrape_metrics(&c_base).await;
-        let body = instant_query(&c_base, &token, QUERY, time).await;
+        let body = instant_query(&c_base, &ready_token, QUERY, time).await;
         let after = scrape_metrics(&c_base).await;
         let remote = (
             metric_value(&before, REMOTE) as u64,
@@ -730,12 +739,12 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
             metric_value(&after, FALLBACK) as u64,
         );
         if remote.1 == remote.0 + 1 && fallback.1 == fallback.0 {
-            break (body, remote, fallback);
+            break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no query's slice was served by W after {attempts} attempts: last {REMOTE} {} -> {}, \
-             {FALLBACK} {} -> {}, route {}",
+            "no query of readiness tenant pd-{ready_index} had its slice served by W after \
+             {ready_attempts} attempts: last {REMOTE} {} -> {}, {FALLBACK} {} -> {}, route {}",
             remote.0,
             remote.1,
             fallback.0,
@@ -743,11 +752,23 @@ async fn pushdown_http_equals_local_http_and_reports_its_route() {
             body["data"]["stats"]["timings"]["route"]
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    }
+
+    let before = scrape_metrics(&c_base).await;
+    let distributed_body = instant_query(&c_base, &token, QUERY, time).await;
+    let after = scrape_metrics(&c_base).await;
+    let remote = (
+        metric_value(&before, REMOTE) as u64,
+        metric_value(&after, REMOTE) as u64,
+    );
+    let fallback = (
+        metric_value(&before, FALLBACK) as u64,
+        metric_value(&after, FALLBACK) as u64,
+    );
     let local_body = instant_query(&l_base, &token, QUERY, time).await;
     eprintln!(
-        "tenant pd-{index}, attempts {attempts}, {REMOTE} {} -> {}, {FALLBACK} {} -> {}, \
-         routes C={} L={}, value {}",
+        "tenant pd-{index}, readiness tenant pd-{ready_index}, readiness attempts \
+         {ready_attempts}, {REMOTE} {} -> {}, {FALLBACK} {} -> {}, routes C={} L={}, value {}",
         remote.0,
         remote.1,
         fallback.0,
