@@ -1657,7 +1657,10 @@ probe GET (`store_get`, same file). On a 2-CPU server the read gate has
 one permit (its default is `max(1, cores - 1)`), so a window's N catalog
 decodes queue behind each other, and the wait share is high by arithmetic
 while decoding fills the wall: Run A predicts `waitMs` over `busyMs` near
-(N - 1)/(N + 1) (comment 7393205953), 0.93 for 29 segments. As written,
+(N - 1)/(N + 1) (comment 7393205953), 0.93 for 29 segments. Run A's
+counts carry no commit tokens, and its primed window w-samples-0-00
+opened 29: the gate's counters there give 185,756 ms of wait in 198,653
+ms, 0.935 (the same comment). As written,
 the branch would then name only the wait measurement and never the cache
 benchmark, although decode time is what the window is made of.
 
@@ -1691,7 +1694,10 @@ leg H, that varies only the read gate's permits.
   56 s for a 30-day window, the range comment 7393205953 gives for Run B:
   Decision 2's 30-day wall row, 36 to 56 s, counts the four token objects
   as opened segments), against the 250 of 360 min Decision 2 plans
-  for leg H.
+  for leg H. That is a median-basis figure. On Decision 2's basis, 13.5 s
+  a window and 120 s a 30-day call, it is about 35 min, and 60 min more if
+  every 30-day call times out and takes a 600 s pass. The drop rule above
+  bounds it.
 - **Label.** `diagnostic-gate`. Its figures go to the diagnostics sidecar
   and to a diagnostic section of the readout. They judge no track and are
   never reported as benchmark figures: server b is outside the frozen flag
@@ -1725,7 +1731,10 @@ leg H, that varies only the read gate's permits.
   can make a query process write or point it at another bucket. A permit
   count can do neither. Task 4802-B1d adds `--cpu-gate-read-permits` to
   that list for the pair's server b, with its test case, and carries the
-  statement files. If 4802-B1d has not merged when Run B's pin is taken,
+  statement files. It also makes `run.sh` record an out-of-memory kill of
+  the pair's server b without failing the run: today its memory step
+  fails the run on a kill of any container, and that would void the lists
+  a track reads. If 4802-B1d has not merged when Run B's pin is taken,
   Run B does not wait: the pair and the token read below are left out, the
   pre-registration says so, and the pair becomes a follow-up that needs its
   own machine.
@@ -1750,7 +1759,9 @@ Each item is labelled, and no track reads any of them.
 - **ADR-0118's task M1** (pull request #4791). Its statements
   are already in leg H by Decision 2, so nothing is added to the run. M1's
   predictions go on #118 before the run, and Run B's pre-registration
-  cites them.
+  cites them. ADR-0118 was accepted on 2026-12-04, so the text above
+  that calls it a draft, or #4791 not merged, describes the state when
+  this ADR was written.
 - **Peak live memory in a window.** No new statement. The readout reports
   each primed window's `peakReservedBytes` beside the sampler's container
   peak and the allocator's figures from the `/metrics` scrapes, and says
