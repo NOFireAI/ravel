@@ -1471,3 +1471,28 @@ first 2026-12-02 correction records the same ("The pass's HEAD cache").
 So the server reads HEAD for this check through one cache per pass and
 one per call, not one per bucket call. Rule 4's added manifest GET per
 HEAD read, and test row (e), which covers both forms, are unchanged.
+
+### The baseline's segment counts
+
+The baseline's row "Segments opened per call", "29 to 60, median 31 over
+the 90", was counted by a read-back that sent one `min_commit_token` per
+shard, four in all, on every call (#4802 comment 7393205953). The resolve
+adds a token's segment even when its event range does not overlap the
+window, and leaves it out once the resolved set holds a part of the
+token's replacement (`crates/ravel-catalog/src/catalog.rs`). On this
+compacted catalog that adds each token's L0 object to every window but the
+newest of each probe. Without tokens the same 90 windows open 25 to 56
+segments: 4 fewer in 87 windows and the same number in the other 3 (the
+same comment; Run A's readout, #4802 comment 7392623597, gives 25 and 56
+as the minimum and maximum in both regimes), median 27 (Run A's window
+bodies, run mb-4802a-20261203T202358Z-25ae97b1e). M1's predictions say
+Run B sends no tokens (#118 comment 7396828893). ADR-4802 records the
+same for its own Context in its section "The segment counts in Context".
+
+Decision (g)'s one-day row predicts 0.8 to 1.0 times L1, where L1 is the
+token-bearing count of the same call. Without tokens and with no rollup,
+the same calls open 0.86 to 1.0 times that count (25 of 29 at the low
+end, and the newest window of each probe unchanged), inside the row's
+range. Its 30-day row with rollups predicts 29 to 60, the edges of one
+one-day window; without tokens that edge range is 25 to 56, and its miss,
+above 60, is unchanged. No band moves.
