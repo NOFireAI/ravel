@@ -6395,7 +6395,16 @@ RK_TH="t/2f7a"
 # none, twice each line twice, garbled each line with its slices cut short.
 # STUB_RK_LOGS_FAIL=all makes every compose logs call exit 1 after printing;
 # STUB_RK_LOGS_FAIL=first only the first one after the Flight SQL stub ran
-# (it removes that stub's $STUB_STATE.flight-ran marker).
+# (it removes that stub's $STUB_STATE.flight-ran marker). docker inspect
+# answers one row per id, its Id the id it was given (id-SERVICE), running,
+# exit 0, not OOM-killed; compose ps -a -q SERVICE prints that id once
+# compose up named the service ($STUB_STATE.ever), running or not since.
+# STUB_RK_OOM_SERVICE=SERVICE makes inspect report that service's container
+# exited, ExitCode 137, OOMKilled true for its lifetime only: the first
+# compose up naming it sets $STUB_STATE.oom, a compose rm naming it clears
+# that marker and sets $STUB_STATE.oom-done, so the recreated container
+# reads running, exit 0, not killed. STUB_RK_INSPECT_LIST_FAIL=1 makes an
+# inspect of a list's containers (one before compose stop) exit 1.
 cat >"${RK_BIN}/docker" <<'STUB'
 #!/usr/bin/env bash
 printf 'docker %s\n' "$*" >>"${STUB_LOG}"
@@ -6419,12 +6428,20 @@ case "$1" in
   inspect)
     shift
     if [ "$1" = --format ]; then echo "${STUB_RK_WORKER_STATE:-running}"; exit 0; fi
+    if [ "${STUB_RK_INSPECT_LIST_FAIL:-}" = 1 ] && [ "$phase" = before ]; then
+      echo "Error response from daemon: stub inspect refused" >&2
+      exit 1
+    fi
     printf '['
     sep=""
     for id in "$@"; do
       s="${id#id-}"
-      printf '%s{"Name":"/metricsbench-%s-1","Image":"sha256:%s","State":{"Status":"running","ExitCode":0,"OOMKilled":false},"Config":{"Image":"stub/%s","Labels":{"com.docker.compose.service":"%s"}}}' \
-        "$sep" "$s" "$s" "$s" "$s"
+      state='"Status":"running","ExitCode":0,"OOMKilled":false'
+      if [ -n "${STUB_RK_OOM_SERVICE:-}" ] && [ "$s" = "${STUB_RK_OOM_SERVICE}" ] && [ -f "${STUB_STATE}.oom" ]; then
+        state='"Status":"exited","ExitCode":137,"OOMKilled":true'
+      fi
+      printf '%s{"Id":"%s","Name":"/metricsbench-%s-1","Image":"sha256:%s","State":{%s},"Config":{"Image":"stub/%s","Labels":{"com.docker.compose.service":"%s"}}}' \
+        "$sep" "$id" "$s" "$s" "$state" "$s" "$s"
       sep=","
     done
     printf ']\n'
@@ -6436,7 +6453,11 @@ case "$1" in
     shift
     case "$sub" in
       ps)
-        [ "$1" != -a ] || exit 0
+        if [ "$1" = -a ]; then
+          [ "${2:-}" != -q ] || [ -z "${3:-}" ] || [ ! -f "${STUB_STATE}.ever" ] ||
+            ! grep -qxF -- "$3" "${STUB_STATE}.ever" || echo "id-$3"
+          exit 0
+        fi
         [ "$1" != -q ] || ! services | grep -qxF -- "$2" || echo "id-$2"
         ;;
       up)
@@ -6445,13 +6466,31 @@ case "$1" in
         [ "${STUB_RK_SIGNAL_AT:-}" != up ] || kill -"${STUB_RK_SIGNAL:-TERM}" "$PPID"
         [ -z "${STUB_RK_CLOCK_AFTER_UP:-}" ] || echo "${STUB_RK_CLOCK_AFTER_UP}" >"${STUB_STATE}.clock"
         for a in "$@"; do
-          case "$a" in -*) ;; *) services | grep -qxF -- "$a" || echo "$a" >>"${STUB_STATE}.services" ;; esac
+          case "$a" in
+            -*) ;;
+            *)
+              services | grep -qxF -- "$a" || echo "$a" >>"${STUB_STATE}.services"
+              echo "$a" >>"${STUB_STATE}.ever"
+              if [ "$a" = "${STUB_RK_OOM_SERVICE:-}" ] && [ ! -f "${STUB_STATE}.oom-done" ]; then
+                : >"${STUB_STATE}.oom"
+              fi
+              ;;
+          esac
         done
         ;;
       rm)
         printf 'docker-compose-rm %s\n' "$*" >>"${STUB_LOG}"
         for a in "$@"; do
-          case "$a" in -*) ;; *) services | grep -vxF -- "$a" >"${STUB_STATE}.tmp"; mv "${STUB_STATE}.tmp" "${STUB_STATE}.services" ;; esac
+          case "$a" in
+            -*) ;;
+            *)
+              services | grep -vxF -- "$a" >"${STUB_STATE}.tmp"; mv "${STUB_STATE}.tmp" "${STUB_STATE}.services"
+              if [ "$a" = "${STUB_RK_OOM_SERVICE:-}" ] && [ -f "${STUB_STATE}.oom" ]; then
+                rm -f "${STUB_STATE}.oom"
+                : >"${STUB_STATE}.oom-done"
+              fi
+              ;;
+          esac
         done
         ;;
       stop)
@@ -6776,6 +6815,9 @@ STUB
 # and the mode is not admission, or always with STUB_FLIGHT_LINE=always, it
 # appends "ID OUTCOME" to $STUB_STATE.flight-ids for the docker stub's
 # figures lines. Every call creates $STUB_STATE.flight-ran.
+# STUB_FLIGHT_FIRST=MODE gives the case's first call MODE (marked by
+# $STUB_STATE.flight-first) and every later call STUB_FLIGHT's mode, ok by
+# default.
 cat >"${RK_BIN}/metricsbench_flight_sql" <<'STUB'
 #!/usr/bin/env bash
 printf 'flight-bin %s\n' "$*" >>"${STUB_LOG}"
@@ -6796,6 +6838,10 @@ if [ -n "$envname" ] && [ -n "${!envname:-}" ]; then printf 'token-env set\n' >>
 [ -z "$qfile" ] || cp "$qfile" "${STUB_STATE}.flight-query.${qid}"
 : >"${STUB_STATE}.flight-ran"
 mode="${STUB_FLIGHT:-ok}"
+if [ -n "${STUB_FLIGHT_FIRST:-}" ] && [ ! -f "${STUB_STATE}.flight-first" ]; then
+  : >"${STUB_STATE}.flight-first"
+  mode="${STUB_FLIGHT_FIRST}"
+fi
 if [ "$mode" = exit2 ]; then
   echo "error: unexpected argument '--stub'" >&2
   exit 2
@@ -7133,6 +7179,7 @@ for x in s:
 d = j("stamps.json")["readback_kept"]["diagnostics"]
 assert d["verdict"] == "passed" and d["instrumented_records"] == 2 and d["sidecar_lines"] == 2, d
 assert d["by_source"] == {"figures-line": 2}, d
+assert d["flight_lists"] == {"fl": {"statements": 2, "do_get_sent": 2}}, d["flight_lists"]
 assert j("stamps.json")["readback_kept"]["query_id"]["kinds"] == ["promql-instant", "promql-range", "flight-sql"]
 PY
 rk_assert "readback_kept_flight_sql_step: one figures read per statement and no wait beyond the one between them" <<'PY'
@@ -7208,7 +7255,7 @@ done
 
 # readback_kept_flight_sql_outcomes: each out file's class, and whether a
 # figures line is expected after it.
-for rk_how in timeout error:DeadlineExceeded error:FailedPrecondition admission admission-always gfi-error; do
+for rk_how in timeout error:DeadlineExceeded error:FailedPrecondition admission admission-always; do
   rk_name="readback_kept_flight_sql_outcome_${rk_how//[:-]/_}"
   rk_line=""
   case "$rk_how" in
@@ -7217,7 +7264,6 @@ for rk_how in timeout error:DeadlineExceeded error:FailedPrecondition admission 
     error:FailedPrecondition) rk_flight="$rk_how"; rk_want="refused - figures-line 1" ;;
     admission) rk_flight=admission; rk_want="refused - not-applicable 10" ;;
     admission-always) rk_flight=admission; rk_line=always; rk_want="refused - figures-line 1" ;;
-    gfi-error) rk_flight=gfi-error; rk_want="error - not-applicable 1" ;;
   esac
   METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT="${rk_flight}" STUB_FLIGHT_LINE="${rk_line}" \
     rk_case "${rk_name}" --statements "${RK_FLIGHT_TAIL}"
@@ -7235,8 +7281,84 @@ reads, sleeps = after_flight()
 assert (reads, sleeps) == (n, n), (reads, sleeps)
 d = j("stamps.json")["readback_kept"]["diagnostics"]
 assert d["verdict"] == "passed" and d["flight"] == {}, d
+assert d["flight_lists"] == {"ft": {"statements": 1, "do_get_sent": 1}}, d["flight_lists"]
 PY
 done
+# readback_kept_flight_sql_outcome_gfi_error: a GetFlightInfo error on the
+# list's one flight-sql statement leaves no statement of it that sent a DoGet,
+# which fails step diagnostics at the end.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT=gfi-error \
+  rk_case readback_kept_flight_sql_outcome_gfi_error --statements "${RK_FLIGHT_TAIL}"
+expect_rc readback_kept_flight_sql_outcome_gfi_error 70
+expect_err "readback_kept_flight_sql_outcome_gfi_error: stderr names step diagnostics and the list" \
+  "step diagnostics failed: failed: 1 lists whose flight-sql statements all ended before a DoGet (ft: 1 statements, 0 sent a DoGet)"
+rk_assert "readback_kept_flight_sql_outcome_gfi_error: class error, source not-applicable, one read and no wait, failed_step diagnostics, flight_lists ft 1 of 0" <<'PY'
+x = recs("ft")["f-one"]
+assert x["class"] == "error" and x["timeout_by"] is None, x
+assert x["diagnostic"]["source"] == "not-applicable", x["diagnostic"]
+assert x["query_id_check"] is None and x["flight_figures"] is None, x
+assert x["error"] == x["flight"]["message"] and x["flight"]["do_get_sent"] is False, x
+reads, sleeps = after_flight()
+assert (reads, sleeps) == (1, 1), (reads, sleeps)
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+d = st["readback_kept"]["diagnostics"]
+assert d["flight"] == {} and d["flight_lists"] == {"ft": {"statements": 1, "do_get_sent": 0}}, d
+assert d["verdict"] == "failed: 1 lists whose flight-sql statements all ended before a DoGet " \
+    "(ft: 1 statements, 0 sent a DoGet); first: ft", d["verdict"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+PY
+
+# readback_kept_flight_sql_list_no_doget, _list_one_early: the list rule
+# counts the statements that sent a DoGet; a list where none did fails step
+# diagnostics, one where any did passes.
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT=gfi-error \
+  rk_case readback_kept_flight_sql_list_no_doget --statements "${RK_FLIGHT}"
+expect_rc readback_kept_flight_sql_list_no_doget 70
+expect_err "readback_kept_flight_sql_list_no_doget: stderr names the list and its counts" "fl: 2 statements, 0 sent a DoGet"
+rk_assert "readback_kept_flight_sql_list_no_doget: failed_step diagnostics, flight_lists fl 2 of 0, both not-applicable, the bucket unchanged" <<'PY'
+r = recs("fl")
+assert [(sid, x["class"], x["diagnostic"]["source"]) for sid, x in r.items()] == \
+    [("f-range", "error", "not-applicable"), ("f-plain", "error", "not-applicable")], r
+st = j("stamps.json")
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+d = st["readback_kept"]["diagnostics"]
+assert d["flight_lists"] == {"fl": {"statements": 2, "do_get_sent": 0}}, d
+assert d["flight"] == {} and d["verdict"] == "failed: 1 lists whose flight-sql statements all ended before a " \
+    "DoGet (fl: 2 statements, 0 sent a DoGet); first: fl", d["verdict"]
+assert "readonly-after" in st["steps_completed"], st["steps_completed"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+PY
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_FLIGHT_FIRST=gfi-error \
+  rk_case readback_kept_flight_sql_list_one_early --statements "${RK_FLIGHT}"
+expect_rc readback_kept_flight_sql_list_one_early 0
+rk_assert "readback_kept_flight_sql_list_one_early: f-range ended before a DoGet, f-plain sent one, flight_lists fl 2 of 1, passed" <<'PY'
+r = recs("fl")
+assert [(sid, x["class"], x["flight"]["do_get_sent"], x["diagnostic"]["source"]) for sid, x in r.items()] == \
+    [("f-range", "error", False, "not-applicable"), ("f-plain", "ok", True, "figures-line")], r
+st = j("stamps.json")
+assert st.get("failed_step") is None, st.get("failed_step")
+d = st["readback_kept"]["diagnostics"]
+assert d["verdict"] == "passed" and d["flight_lists"] == {"fl": {"statements": 2, "do_get_sent": 1}}, d
+PY
+
+# readback_kept_flight_sql_list_not_run: a droppable list holding a
+# flight-sql statement recorded not run has no flight_lists entry.
+printf '%s\n' '{"bucket": "mbt-ravel", "time_limit_s": 60, "lists": [
+  {"label": "first", "shape": "single", "statements": [{"id": "f-first", "kind": "flight-sql", "query": "SELECT 6"}]},
+  {"label": "later", "shape": "single", "droppable": true, "statements": [
+    {"id": "f-late", "kind": "flight-sql", "query": "SELECT 7"},
+    {"id": "q1", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]}]}' \
+  >"${TMP}/rk-statements/flight-droppable.json"
+STUB_CLOCK=1000000 STUB_RK_CLOCK_AFTER_UP=1000061 \
+  rk_case readback_kept_flight_sql_list_not_run --statements "${TMP}/rk-statements/flight-droppable.json"
+expect_rc readback_kept_flight_sql_list_not_run 0
+rk_assert "readback_kept_flight_sql_list_not_run: later recorded not run, flight_lists names first alone, passed" <<'PY'
+assert [(sid, x["class"]) for sid, x in recs("later").items()] == [("f-late", "not-run"), ("q1", "not-run")], recs("later")
+assert sum(1 for l in lines() if l.startswith("flight-bin ")) == 1, lines()
+d = j("stamps.json")["readback_kept"]["diagnostics"]
+assert d["verdict"] == "passed" and d["flight_lists"] == {"first": {"statements": 1, "do_get_sent": 1}}, d
+PY
 STUB_FLIGHT=gfi-error STUB_FLIGHT_LINE=always rk_case readback_kept_flight_sql_outcome_gfi_error_line --statements "${RK_FLIGHT_TAIL}"
 expect_rc readback_kept_flight_sql_outcome_gfi_error_line 70
 rk_assert "readback_kept_flight_sql_outcome_gfi_error_line: a line after a GetFlightInfo refusal is unexpected, failed_step diagnostics" <<'PY'
@@ -7349,8 +7471,8 @@ rk_list_file flight-kept '[{"label": "plain", "shape": "single", "statements": [
   {"id": "f-kept", "kind": "flight-sql", "query": "SELECT 1"}]}]'
 rk_case readback_kept_flight_sql_recreate_false --statements "${TMP}/rk-statements/flight-kept.json"
 rk_expect_refused readback_kept_flight_sql_recreate_false 64
-expect_err "readback_kept_flight_sql_recreate_false: stderr names fl2" \
-  "list fl2: recreate false keeps the previous list's processes, and fl2 holds a flight-sql statement while the list before it holds none"
+expect_err "readback_kept_flight_sql_recreate_false: stderr names fl2 and plain" \
+  "list fl2: recreate false keeps the processes list plain created, and fl2 holds a flight-sql statement while plain holds none"
 expect_err "readback_kept_flight_sql_recreate_false: stderr names the listener" \
   "the kept ravel-server has no Flight SQL listener, because the overlay adds it only when a list's processes are created"
 rk_list_file flight-passes '[{"label": "fp", "shape": "single", "passes": 2, "statements": [
@@ -7385,6 +7507,38 @@ lists = j("stamps.json")["readback_kept"]["lists"]
 assert lists["pl"]["recreated"] == "no: recreate false keeps the previous list's processes", lists["pl"]
 assert j("stamps.json")["readback_kept"]["diagnostics"]["verdict"] == "passed"
 PY
+# readback_kept_flight_sql_recreate_two_back, _recreate_head_plain: the
+# listener belongs to the list that created the kept processes, the head of
+# the recreate-false chain, not to the list just before.
+rk_list_file flight-plain-flight '[{"label": "fa", "shape": "single", "statements": [
+  {"id": "f-first", "kind": "flight-sql", "query": "SELECT 5"}]},
+ {"label": "pl", "shape": "single", "recreate": false, "statements": [
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+ {"label": "fb", "shape": "single", "recreate": false, "statements": [
+  {"id": "f-again", "kind": "flight-sql", "query": "SELECT 8"}]}]'
+rk_case readback_kept_flight_sql_recreate_two_back --statements "${TMP}/rk-statements/flight-plain-flight.json"
+expect_rc readback_kept_flight_sql_recreate_two_back 0
+rk_assert "readback_kept_flight_sql_recreate_two_back: fb runs on fa's processes, one compose up, figures-line, no fb overlay" <<'PY'
+assert recs("fb")["f-again"]["class"] == "ok" and recs("fb")["f-again"]["diagnostic"]["source"] == "figures-line", recs("fb")
+ups = [l for l in lines() if l.startswith("docker-compose-up ")]
+assert len(ups) == 1, ups
+assert not os.path.exists(os.path.join(out, "fb.overlay.yml")) and not os.path.exists(os.path.join(out, "pl.overlay.yml"))
+lists = j("stamps.json")["readback_kept"]["lists"]
+assert lists["fb"]["recreated"] == "no: recreate false keeps the previous list's processes", lists["fb"]
+d = j("stamps.json")["readback_kept"]["diagnostics"]
+assert d["verdict"] == "passed", d
+assert d["flight_lists"] == {"fa": {"statements": 1, "do_get_sent": 1}, "fb": {"statements": 1, "do_get_sent": 1}}, d
+PY
+rk_list_file flight-head-plain '[{"label": "fa", "shape": "single", "statements": [
+  {"id": "f-first", "kind": "flight-sql", "query": "SELECT 5"}]},
+ {"label": "pb", "shape": "single", "statements": [
+  {"id": "count-instant", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+ {"label": "fc", "shape": "single", "recreate": false, "statements": [
+  {"id": "f-again", "kind": "flight-sql", "query": "SELECT 8"}]}]'
+rk_case readback_kept_flight_sql_recreate_head_plain --statements "${TMP}/rk-statements/flight-head-plain.json"
+rk_expect_refused readback_kept_flight_sql_recreate_head_plain 64
+expect_err "readback_kept_flight_sql_recreate_head_plain: stderr names fc and pb" \
+  "list fc: recreate false keeps the processes list pb created, and fc holds a flight-sql statement while pb holds none: the kept ravel-server has no Flight SQL listener"
 
 # readback_kept_flight_sql_figures_unread: a compose logs read that exits
 # non-zero counts as no line; when the last read failed the source is unread
@@ -7805,6 +7959,78 @@ expect_log "readback_kept_pair: statement on-b sent to server b" "curl http://12
 expect_log "readback_kept_pair: image b inspected" "docker image inspect ${RK_IMAGE_B}"
 check "readback_kept_pair: server b's entrypoint the binary alone" \
   'j("ab.overlay.yml")["services"]["ravel-server-b"]["entrypoint"] == "/usr/local/bin/ravel-server"'
+rk_assert "readback_kept_pair: each container inspected at the list's end, kept whole and stamped" <<'PY'
+want = {"ravel-server": {"id": "id-ravel-server", "status": "running", "exit_code": 0, "oom_killed": False, "restart_count": 0},
+        "ravel-server-b": {"id": "id-ravel-server-b", "status": "running", "exit_code": 0, "oom_killed": False, "restart_count": 0}}
+assert j("stamps.json")["readback_kept"]["lists"]["ab"]["containers"] == want, j("stamps.json")["readback_kept"]["lists"]["ab"]
+assert [r["Id"] for r in j("containers/ab.inspect.json")] == ["id-ravel-server", "id-ravel-server-b"]
+m = j("memory-summary.json")
+assert m["oom_killed"] == [] and m["server_b_apart"] == [] and m["verdict"] == "ok", m
+PY
+
+# readback_kept_pair_b_oom, _pair_a_oom: an OOM kill of a pair list's server
+# b is recorded apart and fails nothing; one of server a exits 75.
+RAVEL_IMAGE_B="${RK_IMAGE_B}" STUB_RK_OOM_SERVICE=ravel-server-b \
+  rk_case readback_kept_pair_b_oom --statements "${TMP}/rk-statements/ab.json"
+expect_rc readback_kept_pair_b_oom 0
+expect_err "readback_kept_pair_b_oom: run.sh says the kill was recorded apart" \
+  "list ab: server b metricsbench-ravel-server-b-1 was OOM-killed, recorded apart in memory-summary.json"
+rk_assert "readback_kept_pair_b_oom: b's record killed, server_b_apart names it, oom_killed empty, memory passed" <<'PY'
+st = j("stamps.json")
+want = {"ravel-server": {"id": "id-ravel-server", "status": "running", "exit_code": 0, "oom_killed": False, "restart_count": 0},
+        "ravel-server-b": {"id": "id-ravel-server-b", "status": "exited", "exit_code": 137, "oom_killed": True, "restart_count": 0}}
+assert st["readback_kept"]["lists"]["ab"]["containers"] == want, st["readback_kept"]["lists"]["ab"]
+assert st.get("failed_step") is None and "memory" in st["steps_completed"], (st.get("failed_step"), st["steps_completed"])
+m = j("memory-summary.json")
+assert m["oom_killed"] == [] and m["verdict"] == "ok", m
+assert m["server_b_apart"] == [{"id": "id-ravel-server-b", "container": "metricsbench-ravel-server-b-1", "lists": ["ab"],
+                                "oom_killed": True, "restart_count": 0}], m["server_b_apart"]
+PY
+RAVEL_IMAGE_B="${RK_IMAGE_B}" STUB_RK_OOM_SERVICE=ravel-server \
+  rk_case readback_kept_pair_a_oom --statements "${TMP}/rk-statements/ab.json"
+expect_rc readback_kept_pair_a_oom 75
+rk_assert "readback_kept_pair_a_oom: failed_step memory, oom_killed names server a, nothing apart" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "memory", st.get("failed_step")
+assert st["readback_kept"]["lists"]["ab"]["containers"]["ravel-server"]["oom_killed"] is True, st["readback_kept"]["lists"]["ab"]
+m = j("memory-summary.json")
+assert m["oom_killed"] == ["metricsbench-ravel-server-1"] and m["server_b_apart"] == [] and m["verdict"] == "oom_killed", m
+PY
+
+# readback_kept_oom_before_recreate: a kill in a list whose containers the
+# next list's recreate removes is seen through that list's own inspect.
+rk_list_file one-two '[{"label": "one", "shape": "single", "statements": [
+  {"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]},
+ {"label": "two", "shape": "single", "statements": [
+  {"id": "q", "kind": "promql-instant", "query": "count_over_time(m[5m])"}]}]'
+STUB_RK_OOM_SERVICE=ravel-server rk_case readback_kept_oom_before_recreate --statements "${TMP}/rk-statements/one-two.json"
+expect_rc readback_kept_oom_before_recreate 75
+rk_assert "readback_kept_oom_before_recreate: one's record killed, two's not, the final inspect not, oom_killed names server a" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "memory", st.get("failed_step")
+lists = st["readback_kept"]["lists"]
+assert lists["one"]["containers"] == {"ravel-server": {"id": "id-ravel-server", "status": "exited", "exit_code": 137,
+                                                       "oom_killed": True, "restart_count": 0}}, lists["one"]
+assert lists["two"]["containers"] == {"ravel-server": {"id": "id-ravel-server", "status": "running", "exit_code": 0,
+                                                       "oom_killed": False, "restart_count": 0}}, lists["two"]
+assert [r["State"]["OOMKilled"] for r in j("containers-inspect.json")] == [False], j("containers-inspect.json")
+assert sum(1 for l in lines() if l.startswith("docker-compose-rm ")) == 1, lines()
+m = j("memory-summary.json")
+assert m["oom_killed"] == ["metricsbench-ravel-server-1"] and m["server_b_apart"] == [] and m["verdict"] == "oom_killed", m
+PY
+
+# readback_kept_containers_unread: a list's inspect that exits non-zero
+# fails step containers-LABEL; the after-check still runs.
+STUB_RK_INSPECT_LIST_FAIL=1 rk_case readback_kept_containers_unread --statements "${TMP}/rk-statements/single.json"
+expect_rc readback_kept_containers_unread 70
+expect_err "readback_kept_containers_unread: stderr names the step and the service" "step containers-one failed: docker inspect of ravel-server's container exited 1"
+rk_assert "readback_kept_containers_unread: failed_step containers-one, nothing stamped, the after-check ran, the bucket unchanged" <<'PY'
+st = j("stamps.json")
+assert st["failed_step"] == "containers-one" and st["exit_code"] == 70, (st.get("failed_step"), st.get("exit_code"))
+assert "containers" not in st["readback_kept"]["lists"]["one"], st["readback_kept"]["lists"]["one"]
+assert "list-one" not in st["steps_completed"] and "readonly-after" in st["steps_completed"], st["steps_completed"]
+assert st["readback_kept"]["readonly"]["verdict"].startswith("unchanged"), st["readback_kept"]["readonly"]
+PY
 
 # The two allowed flags, in both forms, reach the overlay command once each.
 RAVEL_SERVER_EXTRA_FLAGS="--gc-max-query-duration 45s --otlp-trace-endpoint=http://collector.example:4317" \
