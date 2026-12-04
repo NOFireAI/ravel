@@ -420,7 +420,9 @@ five per-pass values. Every other statement runs once.
   these last four may be dropped, when the leg would otherwise pass its
   time limit, from the end of that list backwards. Each dropped statement
   is recorded in the readout as "not run, time limit", so every
-  pre-registered figure is still present exactly once.
+  pre-registered figure is still present exactly once. (Run B's labelled
+  lists on this leg are droppable too, and are dropped before these: see
+  the Run B additions amendment below.)
 - Leg C: each of the nine statements above (the rate query local and
   under fan-out; the range count at 15 s and at 60 s; the instant count;
   the presence count; the distinct-pair statement over HTTP and over
@@ -1682,11 +1684,14 @@ leg H, that varies only the read gate's permits.
   passes. Then the three unaligned 30-day windows, one pass on each
   server.
 - **Place.** Its own statement file, after every list of
-  `deploy/metricsbench/statements/run-b-leg-h.json`, and droppable. The
+  `deploy/metricsbench/statements/run-b-leg-h.json`, and droppable: it is
+  dropped before any of the four lists Decision 2 lets leg H drop. The
   order Decision 2 fixes is unchanged, and the lists that carry rows run
-  first. About 20 min (derived from Run A's 11.1 s median window and the
-  41 to 56 s predicted for a 30-day window), against the 250 of 360 min
-  Decision 2 plans for leg H.
+  first. About 20 min (derived from Run A's 11.1 s median window and 41 to
+  56 s for a 30-day window, the range comment 7393205953 gives for Run B:
+  Decision 2's 30-day wall row, 36 to 56 s, counts the four token objects
+  as opened segments), against the 250 of 360 min Decision 2 plans
+  for leg H.
 - **Label.** `diagnostic-gate`. Its figures go to the diagnostics sidecar
   and to a diagnostic section of the readout. They judge no track and are
   never reported as benchmark figures: server b is outside the frozen flag
@@ -1705,8 +1710,10 @@ leg H, that varies only the read gate's permits.
   7392623597). The pre-registration says so, as Decision 2's 30-day wall
   row does ("a refusal or kill recorded as the outcome"). Run B's kit must
   count a restart or an out-of-memory kill of server b apart from server
-  a's, so that it cannot fail a state row of the lists a track reads; Run
-  A's kit counted the query servers together.
+  a's, so that it cannot fail a state row of the lists a track reads. Run
+  A's kit recorded each container apart, but `run.sh`'s memory step fails
+  the run on an out-of-memory kill of any container, and the kit's restart
+  and kill rows took the query servers together.
 - **Not added: a pass that changes the CPU count.** The compose file pins
   `cpus: "2.0"`. Another CPU count changes the default permits with it, so
   two variables would move. Scaling over resources belongs to the scaling
