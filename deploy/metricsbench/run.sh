@@ -597,12 +597,11 @@
 # --passes, --reps, --rss-band, the folded-catalog and objects bands,
 # --anchor-ms, --profile). RAVEL_SERVER_EXTRA_FLAGS and
 # RAVEL_SERVER_B_EXTRA_FLAGS take only --otlp-trace-endpoint URL and
-# --gc-max-query-duration DURATION, and RAVEL_SERVER_B_EXTRA_FLAGS also
-# --cpu-gate-read-permits N (N from 1, no leading zero), each as `flag value`
-# or `flag=value`, and anything else in them is refused 65 naming the word;
-# the overlay writes them into the command, replacing ravel.yml's value.
-# RAVEL_SERVER_B_EXTRA_FLAGS reaches the server b of every pair list of the
-# invocation. A list that does not
+# --gc-max-query-duration DURATION, each as `flag value` or `flag=value`, and
+# anything else in them is refused 65 naming the word; the overlay writes them
+# into the command, replacing ravel.yml's value. A pair list's
+# server_b_read_permits N sets --cpu-gate-read-permits N on that list's server
+# b alone. A list that does not
 # parse is 64. Steps: image,
 # readonly-before, then per list (tls for the first fanout list, collector
 # once; the list's services recreated with --no-deps and waited for unless it
@@ -3137,7 +3136,8 @@ SHAPES = {"single": ["ravel-server"], "pair": ["ravel-server", "ravel-server-b"]
 STATEMENT_FIELDS = {"id", "kind", "target", "query", "end_offset_ms", "range_ms", "step_ms",
                     "client_timeout_s", "scrape_metrics"}
 LIST_FIELDS = {"label", "description", "shape", "server_deadline_s", "collector", "recreate",
-               "time_base", "probe_check", "statements", "passes", "image_b", "droppable", "uninstrumented"}
+               "time_base", "probe_check", "statements", "passes", "image_b", "droppable", "uninstrumented",
+               "server_b_read_permits"}
 # ADR-4802 decision 1: only the query and query_range handlers read and echo
 # X-Ravel-Query-Id and render data.stats.timings.
 QUERY_ID_KINDS = ("promql-instant", "promql-range")
@@ -3587,6 +3587,12 @@ def plan(args):
                 image_b = "b" if image_b is None else image_b
                 if image_b not in ("same", "b"):
                     usage(f"{where}: image_b is same (server b on --ravel-image) or b (on RAVEL_IMAGE_B)")
+            read_permits = lst.get("server_b_read_permits")
+            if read_permits is not None:
+                if shape != "pair":
+                    usage(f"{where}: server_b_read_permits belongs to the pair shape")
+                if not is_int(read_permits) or read_permits < 1:
+                    usage(f"{where}: server_b_read_permits is a positive integer, server b's --cpu-gate-read-permits")
             uninstrumented = lst.get("uninstrumented", [])
             if not isinstance(uninstrumented, list) or any(t not in ("a", "b") for t in uninstrumented) \
                     or len(set(uninstrumented)) != len(uninstrumented):
@@ -3625,7 +3631,7 @@ def plan(args):
                          "pass": p if passes > 1 else None, "file": path, "description": lst.get("description"),
                          "shape": shape, "services": SHAPES[shape], "server_deadline_s": deadline,
                          "time_base": time_base, "base_ms": base, "image_b": image_b,
-                         "uninstrumented": list(uninstrumented),
+                         "server_b_read_permits": read_permits, "uninstrumented": list(uninstrumented),
                          **dict(flags, recreate=flags["recreate"] if p == 1 else False,
                                 probe_check=flags["probe_check"] and p == 1),
                          "time_limit_s": limits["time_limit_s"] if flags["droppable"] else None,
@@ -3660,11 +3666,13 @@ def add_list(doc, labels, entry, prev, where):
     labels.add(entry["label"])
     if not entry["recreate"]:
         same = prev is not None and prev["retry_of"] is None and (entry["droppable"] or not prev["droppable"]) and \
-            all(prev[k] == entry[k] for k in ("shape", "server_deadline_s", "collector", "image_b"))
+            all(prev[k] == entry[k] for k in ("shape", "server_deadline_s", "collector", "image_b",
+                                              "server_b_read_permits"))
         if not same:
             usage(f"{where}: recreate false keeps the previous list's processes, so it needs the same shape, "
-                  "server_deadline_s, collector and image_b as the list before it, and that list may be neither "
-                  "a retry pass nor droppable unless this one is too")
+                  "server_deadline_s, collector and image_b as the list before it and the same "
+                  "server_b_read_permits, and that list may be neither a retry pass nor droppable unless this "
+                  "one is too")
         flight = [any(st["kind"] == "flight-sql" for st in x["statements"]) for x in (prev, entry)]
         if flight == [False, True]:
             usage(f"{where}: recreate false keeps the previous list's processes, and {entry['label']} holds a "
@@ -3818,6 +3826,8 @@ def overlay(args):
         # endpoint win over them.
         for flag, value in extra_pairs(extra_b if name == "ravel-server-b" else extra):
             set_flag(cmd, flag, value)
+        if name == "ravel-server-b" and lst["server_b_read_permits"] is not None:
+            set_flag(cmd, "--cpu-gate-read-permits", str(lst["server_b_read_permits"]))
         if lst["server_deadline_s"] is not None:
             set_flag(cmd, "--gc-max-query-duration", f"{lst['server_deadline_s']}s")
         if name == "ravel-server" and use_collector:
@@ -4621,33 +4631,37 @@ collector=0
 readback_source=""
 statement_files=()
 # The caller's values, before the stamps section resets the first for the
-# Stage 1 steps: --readback-kept allows only two query flags in the first and
-# three in the second (rk_allow_extra_flags).
+# Stage 1 steps: --readback-kept allows only two query flags in each
+# (rk_allow_extra_flags).
 caller_extra_flags="${RAVEL_SERVER_EXTRA_FLAGS:-}"
 caller_b_extra_flags="${RAVEL_SERVER_B_EXTRA_FLAGS:-}"
 
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
 # rk_allow_extra_flags VAR VALUE: --readback-kept lets a query process take
-# --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, and server b
-# (RAVEL_SERVER_B_EXTRA_FLAGS) also --cpu-gate-read-permits N, each with one
+# --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, each with one
 # value as `flag value` or `flag=value`, and refuses every other word. The
-# permits flag sizes an in-process gate and writes nothing.
+# read-gate pair's --cpu-gate-read-permits comes from its list's
+# server_b_read_permits, so it reaches no other list's server b.
 rk_allow_extra_flags() {
-  local var="$1" words=() i=0 w f v takes="--otlp-trace-endpoint URL and --gc-max-query-duration DURATION"
-  [ "$var" != RAVEL_SERVER_B_EXTRA_FLAGS ] ||
-    takes="--otlp-trace-endpoint URL, --gc-max-query-duration DURATION and --cpu-gate-read-permits N"
+  local var="$1" words=() i=0 w f v why
   read -r -a words <<<"$2"
   while [ "$i" -lt "${#words[@]}" ]; do
     w="${words[$i]}"
     f="${w%%=*}"
     case "$f" in
       --otlp-trace-endpoint | --gc-max-query-duration) ;;
-      --cpu-gate-read-permits) [ "$var" = RAVEL_SERVER_B_EXTRA_FLAGS ] || f="" ;;
-      *) f="" ;;
+      --cpu-gate-read-permits)
+        why="and the read-gate pair sets its permits in its statement file, as a pair list's server_b_read_permits"
+        f=""
+        ;;
+      *)
+        why="so nothing else can make it write to, or point it away from, the kept bucket"
+        f=""
+        ;;
     esac
     [ -n "$f" ] ||
-      refuse "--readback-kept with ${w} in ${var}: a query process there takes only ${takes}, so nothing else can make it write to, or point it away from, the kept bucket"
+      refuse "--readback-kept with ${w} in ${var}: a query process there takes only --otlp-trace-endpoint URL and --gc-max-query-duration DURATION, ${why}"
     if [ "$f" = "$w" ]; then
       v="${words[$((i + 1))]:-}"
       i=$((i + 2))
@@ -4659,9 +4673,6 @@ rk_allow_extra_flags() {
       "" | -*) refuse "--readback-kept with ${f} in ${var} and no value: it takes exactly one" ;;
       *[\"\'\\\$]*) refuse "--readback-kept with ${f} ${v} in ${var}: a quote, backslash or dollar sign would let compose split or substitute the value" ;;
     esac
-    if [ "$f" = --cpu-gate-read-permits ] && ! [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
-      refuse "--readback-kept with ${f} ${v} in ${var}: it takes a count of at least 1, digits with no sign or leading zero"
-    fi
   done
 }
 
@@ -5354,6 +5365,7 @@ print(json.dumps({
                                                "and the Flight SQL path writes no other object"}},
     "lists": {l["label"]: {"shape": l["shape"], "services": l["services"], "server_deadline_s": l["server_deadline_s"],
                            "collector": l["collector"], "uninstrumented": l["uninstrumented"],
+                           "server_b_read_permits": l["server_b_read_permits"],
                            "statements": len(l["statements"]), "results": None}
               for l in plan["lists"]},
     "probe_check": None, "void_lists": [], "tls": None, "memory_sample_interval_s": None,
