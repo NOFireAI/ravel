@@ -243,6 +243,77 @@ async fn metrics_ingest_family_present_only_in_ingest_modes() {
     }
 }
 
+/// `ravel_query_stage_seconds` (issue #4819) renders only in `Mode::All` and
+/// `Mode::Query`, the modes that install the PromQL diagnostic sink; there it
+/// renders once, every (stage, outcome) pair with 15 samples each.
+#[tokio::test]
+async fn the_query_stage_family_renders_only_in_query_modes() {
+    for (mode, label, expected) in [
+        (Mode::All, "all", true),
+        (Mode::Query, "query", true),
+        (Mode::Gateway, "gateway", false),
+        (Mode::Maintain, "maintain", false),
+    ] {
+        let running = start_test_server(mode, u64::MAX, false).await;
+        let base = format!("http://{}", running.http_addr);
+        let client = reqwest::Client::new();
+
+        let body = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .expect("metrics request completes")
+            .text()
+            .await
+            .expect("metrics body is text");
+
+        let headers = usize::from(expected);
+        let samples = if expected { 8 * 4 * 15 } else { 0 };
+        let type_lines = body
+            .lines()
+            .filter(|line| *line == "# TYPE ravel_query_stage_seconds histogram")
+            .count();
+        assert_eq!(
+            type_lines, headers,
+            "mode {label}: TYPE lines of ravel_query_stage_seconds"
+        );
+        let help_lines = body
+            .lines()
+            .filter(|line| line.starts_with("# HELP ravel_query_stage_seconds "))
+            .count();
+        assert_eq!(
+            help_lines, headers,
+            "mode {label}: HELP lines of ravel_query_stage_seconds"
+        );
+        let sample_lines = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_query_stage_seconds"))
+            .count();
+        assert_eq!(
+            sample_lines, samples,
+            "mode {label}: sample lines of ravel_query_stage_seconds"
+        );
+        let stage_lines: Vec<&str> = body
+            .lines()
+            .filter(|line| line.contains("{stage=\"") || line.contains(",stage=\""))
+            .collect();
+        assert_eq!(
+            stage_lines.len(),
+            samples,
+            "mode {label}: lines carrying the stage label key"
+        );
+        let mode_label = format!("mode=\"{label}\"");
+        for line in &stage_lines {
+            assert!(
+                line.contains(&mode_label),
+                "mode {label}: a stage line lacks {mode_label}: {line}"
+            );
+        }
+
+        running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
 /// The queued-flush cap (issue #1740) is only operable if the two figures it
 /// moves are readable on the surface an operator actually scrapes.
 /// `--max-queued-flushes`' help tells an operator to watch
