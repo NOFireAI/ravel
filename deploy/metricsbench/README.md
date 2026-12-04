@@ -3010,9 +3010,9 @@ that holds a `flight-sql` statement has its overlay add `--listen-grpc
 workers, server b and every other list are unchanged (cases
 readback_kept_flight_sql_step, readback_kept_changes_no_object). The overlay
 is applied only when a list's processes are created, so a list with
-`recreate: false` that holds a `flight-sql` statement after a list that holds
-none exits 64 before anything starts, naming the list and the head of its
-chain: the ravel-server it keeps has no Flight SQL listener (case
+`recreate: false` that holds a `flight-sql` statement when the head of its
+chain holds none exits 64 before anything starts, naming the list and that
+head: the ravel-server it keeps has no Flight SQL listener (case
 readback_kept_flight_sql_recreate_false). The kept processes are those of
 the head of the chain, the last list before it whose `recreate` is true, so
 the check is against that list and not the one just before: a flight list
