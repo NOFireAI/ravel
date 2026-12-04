@@ -2731,7 +2731,16 @@ for the real history read-back's 90 windows, 30 one-day windows on each of
   the processes `prime` primed, the probe check on `-p1`), `30d-unaligned`
   (3), then the droppable `windows-fresh` (90, recreated), `utc-days` (90,
   `expected_count` 90), `30d-aligned` (3) and `multistep` (3), with
-  `time_limit_s` 21,600 and `retry_timeout_s` 600 (case
+  `time_limit_s` 8,580 and `retry_timeout_s` 600. The limit counts from
+  `readonly-before`: with the box's run cap at 310 min after boot and
+  run.sh starting at worst 57 min after boot, the last droppable list has
+  to start by 143 min to leave its own worst 42 min, 60 min of 600 s
+  retries and 5 min of after-check. `/metrics` is scraped on server a around
+  `prime`'s `series` and around `w-samples-0-00` of each of
+  `windows-primed-p1` to `-p5` (`scrape_metrics` `"first"`): prime's
+  before-scrape gives a new process's gate jobs by site and store GETs
+  between readiness and its first statement, and each primed pair gives the
+  allocator's figures beside that pass's peak reserved memory (case
   readback_kept_shipped_leg_h).
 - `run-b-leg-c.json`, Run B's leg C on the kept cardinality bucket
   `mbr-4146-876e36-ravel`, on the newest-sample time base over the 1,800 s
