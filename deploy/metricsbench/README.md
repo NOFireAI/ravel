@@ -2759,11 +2759,12 @@ kept in `bodies/LABEL/STATEMENT.headers`.
 - `query_id_header`: the `x-ravel-query-id` of the last header block, or null.
 - `query_id_check`: `equal` (the header names the id, and the block's
   `queryId` is absent or names it too), `mismatch` (the header, the block's
-  `queryId` or a fetched record's `queryId` names another id), `not-echoed`
-  (a response without the header), `no-response` (no HTTP response), or null
-  with no id (cases readback_kept_query_id_mismatch,
-  readback_kept_query_id_block_mismatch,
+  `queryId`, a fetched record's `queryId` or that record's `timings.queryId`
+  names another id), `not-echoed` (a response without the header),
+  `no-response` (no HTTP response), or null with no id (cases
+  readback_kept_query_id_mismatch, readback_kept_query_id_block_mismatch,
   a_timeout_records_the_server_diagnostic_record_other_id,
+  a_timeout_records_the_server_diagnostic_record_timings_other_id,
   readback_kept_no_response).
 - `diagnostic`: `source`, `fetch`, `record_status`, `ungraded` and
   `ungraded_reason`. The source is `response` (an answer on an instrumented
@@ -2827,10 +2828,11 @@ is refused like any flag outside the allow-list, in either server's
 variable (cases readback_kept_diagnostics_flag_refused,
 readback_kept_diagnostics_flag_refused_b).
 
-**#4843.** A record whose status is not `ok` reads 0 for `seriesFolded` and
-`samplesFolded`, because the server writes those counts only when a fetch
-attempt succeeds. On `server-record` with a status other than `ok` the two
-are left out of the projection, `ungraded` is
+**#4843.** A record whose status is not `ok` has no gradable `seriesFolded`
+or `samplesFolded`: builds before the #4843 fix read 0 for them on such a
+record, and builds after it read null unless the fold completed. On
+`server-record` with a status other than `ok` the harness leaves the two out
+of the projection either way, `ungraded` is
 `["samplesFolded", "seriesFolded"]` and `ungraded_reason` says why. The
 record itself is kept whole and unchanged in the sidecar (case
 a_timeout_records_the_server_diagnostic).
@@ -2863,7 +2865,8 @@ stamped the same way.
 list's records are checked against its sidecar and the result stamped at
 `readback_kept.diagnostics` (`verdict`, `instrumented_records`,
 `sidecar_lines`, `by_source`, and `missing`, `absent` and `mismatch` as
-`LABEL/ID` lists). A record of those kinds with no sidecar line or more than
+`LABEL/ID` lists). The step records its result there alone and adds no
+`steps_completed` entry (case readback_kept_query_id_timings). A record of those kinds with no sidecar line or more than
 one, a sidecar line that names no record, a source `missing` or `absent`, or
 a `query_id_check` of `mismatch` fails step `diagnostics` with exit 70,
 naming the first five `LABEL/ID`; `readonly-after` still runs (cases

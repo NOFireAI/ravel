@@ -6511,7 +6511,8 @@ STUB
 # GET /api/v1/query_diagnostics/ID answers per try the next word
 # of STUB_RK_RECORD_SEQ (default 200; the last word repeats): 200 with the
 # record STUB_RK_RECORD names (default a timeout record), its queryId ID, or
-# ffff...ffff with STUB_RK_RECORD_QID=other; 200bad a 200 whose body names
+# ffff...ffff with STUB_RK_RECORD_QID=other, and its timings.queryId ID, or
+# as the file has it with STUB_RK_RECORD_TIMINGS_QID=keep; 200bad a 200 whose body names
 # the id but is not the {"status":"success","data":...} envelope; 404, 401,
 # 400 or 500; t a transport error (exit 7, 000). Each such call is logged as
 # curl-diag TRY WORD.
@@ -6605,7 +6606,7 @@ else:
                        "phases": {"probe": {"busyMs": 3.0, "unionMs": 2.0, "waitMs": 1.0, "computeMs": None}}},
            "phases": {"probe": {"getRequests": 3}}}
 rec["queryId"] = want
-if isinstance(rec.get("timings"), dict):
+if isinstance(rec.get("timings"), dict) and os.environ.get("STUB_RK_RECORD_TIMINGS_QID") != "keep":
     rec["timings"]["queryId"] = want
 if os.environ.get("STUB_RK_RECORD_QID") == "other":
     rec["queryId"] = "f" * 32
@@ -7938,6 +7939,7 @@ assert j("stamps.json")["readback_kept"]["lists"]["one"]["results"]["diagnostics
     "by_source": {"response": 2, "not-instrumented": 2, "figures-line": 1}, "by_query_id_check": {"equal": 3}}, rk["lists"]["one"]["results"]
 d = rk["diagnostics"]
 assert d["verdict"] == "passed" and d["instrumented_records"] == 3 and d["sidecar_lines"] == 3, d
+assert "diagnostics" not in j("stamps.json")["steps_completed"], j("stamps.json")["steps_completed"]
 assert d["missing"] == d["absent"] == d["mismatch"] == [] and d["flight"] == {}, d
 PY
 rk_qid_first="$(grep '^curl-qid ' "${LOG}")"
@@ -7993,7 +7995,8 @@ assert r["timings"] == {"queryId": derive(SEED, "one", "count-instant"), "route"
                         "phases": {"probe": {"busyMs": 1500.0, "unionMs": 1200.0, "waitMs": 300.0, "computeMs": 700.0}}}, r["timings"]
 assert "seriesFolded" not in r["timings"] and "samplesFolded" not in r["timings"], r["timings"]
 assert r["diagnostic"]["ungraded"] == ["samplesFolded", "seriesFolded"], r["diagnostic"]
-assert "#4843" in r["diagnostic"]["ungraded_reason"] and "fetch attempt succeeds" in r["diagnostic"]["ungraded_reason"], r["diagnostic"]
+assert "#4843" in r["diagnostic"]["ungraded_reason"] and "read 0" in r["diagnostic"]["ungraded_reason"] and \
+    "read null unless the fold completed" in r["diagnostic"]["ungraded_reason"], r["diagnostic"]
 assert r["timings_absent"] == ["fanout.wireUnionMs", "fanout.slicesOmitted", "fanout.slices"], r["timings_absent"]
 s = stamped("one")["count-instant"]
 assert s["timings"] == r["timings"] and s["diagnostic"] == {"source": "server-record", "fetch_outcome": "found",
@@ -8239,6 +8242,27 @@ assert len(x) == 1 and x[0]["record"] is None and x[0]["timings"] is None and x[
 st = j("stamps.json")
 d = st["readback_kept"]["diagnostics"]
 assert st["failed_step"] == "diagnostics" and d["missing"] == ["one/count-instant"] and d["mismatch"] == ["one/count-instant"], d
+PY
+# A record found by its id whose timings block names another id.
+python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r["timings"]["queryId"] = "f" * 32; print(json.dumps(r))' \
+  "${TMP}/rk-blocks/record.json" >"${TMP}/rk-blocks/record-timings-other.json"
+METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200 \
+  STUB_RK_RECORD="${TMP}/rk-blocks/record-timings-other.json" STUB_RK_RECORD_TIMINGS_QID=keep \
+  rk_case a_timeout_records_the_server_diagnostic_record_timings_other_id --statements "${RK_ONE}"
+expect_rc a_timeout_records_the_server_diagnostic_record_timings_other_id 70
+expect_err "a_timeout_records_the_server_diagnostic_record_timings_other_id: stderr names the mismatch" \
+  "step diagnostics failed: failed: 1 query ids that differ (query_id_check mismatch); first: one/count-instant"
+rk_assert "a_timeout_records_the_server_diagnostic_record_timings_other_id: the record is found, its timings.queryId another id, a mismatch" <<'PY'
+r = recs("one")["count-instant"]
+d = r["diagnostic"]
+assert d["fetch"]["outcome"] == "found" and d["source"] == "server-record" and d["record_status"] == "timeout", d
+assert r["query_id_check"] == "mismatch" and r["query_id_header"] is None, r
+x = [s for s in side("one") if s["id"] == "count-instant"]
+assert len(x) == 1 and x[0]["record"]["queryId"] == r["query_id"] and x[0]["record"]["timings"]["queryId"] == "f" * 32, x
+st = j("stamps.json")
+d = st["readback_kept"]["diagnostics"]
+assert st["failed_step"] == "diagnostics" and st["exit_code"] == 70, (st["failed_step"], st["exit_code"])
+assert d["missing"] == d["absent"] == [] and d["mismatch"] == ["one/count-instant"], d
 PY
 METRICSBENCH_QUERY_ID_SEED="${RK_SEED}" STUB_RK_TIMEOUT_MATCH=count_over_time STUB_RK_RECORD_SEQ=200bad \
   rk_case a_timeout_records_the_server_diagnostic_record_not_envelope --statements "${RK_ONE}"

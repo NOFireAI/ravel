@@ -3134,9 +3134,9 @@ TIMING_FIELDS = (("queryId",), ("route",), ("wallMs",), ("otherMs",), ("seriesFo
                  ("phases", "probe", "computeMs"),
                  ("fanout", "wireUnionMs"), ("fanout", "slicesOmitted"), ("fanout", "slices"))
 UNGRADED_COUNTS = ["samplesFolded", "seriesFolded"]
-UNGRADED_REASON = ("the server writes seriesFolded and samplesFolded only when a fetch attempt succeeds, so a "
-                   "record that did not end ok reads 0 for them (#4843); they are left out of this projection and "
-                   "kept as returned in the sidecar's record")
+UNGRADED_REASON = ("a record that did not end ok has no gradable seriesFolded or samplesFolded (#4843): builds "
+                   "before the fix read 0 for them, builds after it read null unless the fold completed; they are "
+                   "left out of this projection either way and kept as returned in the sidecar's record")
 FILE_FIELDS = {"description", "bucket", "probes", "lists", "time_limit_s", "retry_timeout_s"}
 EXPAND_COMMON = {"client_timeout_s", "scrape_metrics", "expected_count"}
 EXPANSIONS = {
@@ -3951,11 +3951,12 @@ def fetch_result(tries_path, body_path, qid):
     return {"outcome": outcome, "tries": tries}, found, named
 
 
-def id_check(qid, responded, header, block, record_qid):
+def id_check(qid, responded, header, block, record_qid, found):
     if qid is None:
         return None
     block_qid = block.get("queryId") if block is not None else None
-    if any(v is not None and v != qid for v in (header, block_qid, record_qid)):
+    found_qid = found["timings"].get("queryId") if found is not None and isinstance(found.get("timings"), dict) else None
+    if any(v is not None and v != qid for v in (header, block_qid, record_qid, found_qid)):
         return "mismatch"
     if not responded:
         return "no-response"
@@ -4161,7 +4162,7 @@ def record(args):
             for k in ungraded:
                 (proj or {}).pop(k, None)
         rec.update({"query_id": qid, "query_id_header": header,
-                    "query_id_check": id_check(qid, rec["http_status"] is not None, header, block, record_qid),
+                    "query_id_check": id_check(qid, rec["http_status"] is not None, header, block, record_qid, found),
                     "diagnostic": diagnostic(source, fetch, record_status, ungraded, reason),
                     "timings": proj, "timings_absent": absent})
         with open(sidecar, "a") as f:
