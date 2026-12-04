@@ -59,7 +59,8 @@ to the crates that already use it). Workers execute the existing fetch path
 over only the listed segments: suffix-GET footers, verify identity, prune by
 matchers, fetch and decode selected pages, apply erasure predicates,
 pre-merge per slice, and stream series runs back with f64 values as raw bit
-patterns. The coordinator k-way merges all slices under the existing total
+patterns. (A metrics SQL slice applies no matcher and no time bound; see the
+SQL slice amendment below.) The coordinator k-way merges all slices under the existing total
 order and then runs the unchanged PromQL evaluator or the unchanged
 single-partition SQL aggregation. Aggregation and evaluation do not move in
 v1; results are byte-identical to local execution, and a differential test
@@ -231,7 +232,9 @@ local execution (as of ADR-0096 a native-histogram or run-merged scalar query
 is served over the wire rather than falling back, so it no longer double-fetches;
 a version-skew fallback still pays both, with both folded into its reported
 cost), and instantaneous rate is capped by
-`max_parallel_slices` times the per-worker GET semaphore. Initial gate
+`max_parallel_slices` times the per-worker GET semaphore. (A metrics SQL
+slice's bytes are neither matcher-pruned nor window-clipped; see the SQL slice
+amendment below.) Initial gate
 thresholds (distribute above 256 MiB estimated store bytes or 64 segments)
 are set from the crossover benchmark before defaults freeze, and every later
 optimization (straggler hedging, slice rebalancing, limit hints) requires a
@@ -249,7 +252,8 @@ config. Workers self-register by heartbeat and drain by staleness. New
 `ravel_distrib_*` metrics (slices dispatched, re-dispatched, failed,
 fragment admissions, bytes streamed) and a `stats.fragments[]` block in the
 query stats JSON, with per-slice tracing spans nested under the existing
-phase spans.
+phase spans. (Those nested spans do not exist on either lane; see the SQL
+slice amendment below.)
 
 ## Rejected alternatives
 
@@ -1934,3 +1938,78 @@ cap means the query does, and no per-slice share returns. A raw pinned slice
 is unchanged.
 
 Refs: #4804, #4802
+
+## Amendment (2026-12-04, #4805): what a SQL slice prunes, its budgets and its spans
+
+<!-- amendment-applies: sections="Decision|Performance|Operational model" pointer="SQL slice amendment" -->
+
+Three statements in the sections named above describe the PromQL lane, or
+neither lane, and not the Flight SQL lane as built. This amendment records
+what the SQL lane does and decides how its slices are budgeted.
+
+### 1. A metrics SQL slice applies no matcher and no time bound
+
+A worker serving a Flight SQL slice scans every series of its pinned segments.
+`RavelTableProvider::worker_fragment` (`crates/ravel-sql/src/provider.rs`)
+hands `build_merge` an empty matcher list and no series set, and the
+`RsegScanExec` that `build_merge` builds takes no time bound. The coordinator
+applies every filter above its own plan: the provider reports every filter
+`Inexact` (`supports_filters_pushdown`), and the distributed branch of its
+`scan` pushes no filter to the workers. The bytes a SQL slice streams to the
+coordinator are therefore neither matcher-pruned nor window-clipped, unlike
+the Decision's and the Performance section's description of a worker's
+fetch. Worker-side matchers and pruning for SQL slices are separate work
+(ADR-4802, track T7).
+
+### 2. SQL slices follow the budget amendment's decisions 1, 3 and 5
+
+- Decision 1: every slice ticket carries the coordinator's effective byte,
+  request and segment limits, whole, with no per-slice share
+  (`SqlExecutor::plan_distributed_slices_for`). They are the request's budgets
+  clamped against the coordinator's ceilings; Flight carries no request
+  budget, so for a Flight SQL statement they are the coordinator's configured
+  ceilings. The ticket's budgets block has existed since ticket version 8, so
+  filling it changes no version.
+- Decision 3: the worker runs the slice under `min(ticket, own)` for bytes and
+  requests (`SqlExecutor::worker_fragment_stream`), checked once per completed
+  fetch against that slice's own store bytes and requests. The segment limit
+  is carried and clamped, and only the coordinator's resolve checks it: a
+  slice holds a subset of the already-admitted snapshot and its ticket does
+  not say which of its segments are sealed. The worker's own per-partition
+  `max_series` applies and counts every series of a segment, since the slice
+  has no matchers (section 1).
+- Decision 5: a worker's refusal under the byte, request, segment or series
+  cap arrives as `FAILED_PRECONDITION` with the refusal's own text, and the
+  coordinator parses it back into the typed error. That refusal ends the
+  slice: no re-dispatch to another worker and no coordinator-local read, and
+  the client receives the worker's status and message. A worker's memory
+  refusal is parsed back too but is not final: it keeps the re-dispatch and
+  local-read steps, as decision 5 keeps a fetch-memory refusal retryable. Any
+  other status stays an untyped failed attempt. When every step fails and the
+  last cause is of the budget class, such as the coordinator's own local read
+  refusing under the byte limit, that cause reaches the client instead of the
+  generic execution failure.
+
+The SQL lane differs from decision 2 in two ways. The coordinator folds each
+worker batch's decoded in-memory size (`RecordBatch::get_array_memory_size`)
+against the byte limit, summed over all slices, not the store bytes the
+workers fetched. And nothing sums store requests across slices, so the
+request limit binds each slice alone.
+
+### 3. Per-slice spans nested under the phase spans do not exist
+
+The Operational model's per-slice tracing spans nested under the existing
+phase spans were never built on either lane. On the PromQL lane the queryfrag
+request's `trace_context` is sent empty at all four production sites
+(`crates/ravel-query/src/distrib/mod.rs`, three sites, and
+`crates/ravel-query/src/distrib/federation.rs`) and nothing reads it. On the
+SQL lane the worker's span, `flight_sql_slice_fragment`
+(`crates/ravel-sql/src/flight/service.rs`, `slice_do_get`), is opened in the
+worker's process with no propagated parent: a slice `DoGet` carries no
+metadata. Per-slice figures come instead, on the PromQL lane, from the
+worker's slice report in the fragment summary, rendered per slice under
+`timings.fanout` (docs/query-engine.md, "The worker's slice report
+(ADR-4802)"), and on the SQL lane from the Flight SQL statement figures log
+line (docs/guides/observability.md, "Flight SQL statement figures").
+
+Refs: #4805, #4802

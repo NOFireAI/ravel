@@ -541,8 +541,10 @@ pub enum SqlError {
     /// from the original error *before* it is behind the `Arc`, so a
     /// `TooManySamples` or `ResourcesExhausted` that happens to cross a
     /// `Shared` boundary still keeps its own class and text instead of
-    /// collapsing into a generic execution failure. Never constructed
-    /// outside `classify_shared`.
+    /// collapsing into a generic execution failure. Constructed only by
+    /// `classify_shared`, and by `slice_refusal` (crate::distributed) for a
+    /// worker's fetch memory refusal, with class `BudgetExceeded` and the
+    /// worker's message.
     #[error("{message}")]
     Shared { class: ErrorClass, message: String },
 }

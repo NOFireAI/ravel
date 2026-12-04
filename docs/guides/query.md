@@ -1398,7 +1398,9 @@ A 422 is one of these:
   `limitk`/`limit_ratio` operators).
 - A query budget exceeded: segments/series/samples, bytes scanned,
   object-store requests, the catalog-list window ceiling, or the SQL memory
-  pool.
+  pool. A Flight SQL statement served by the distributed fan-out reports a
+  worker's refusal under the bytes, requests, segments or series budget
+  with the same status and message the worker sent.
 - A process memory budget refusal of a segment fetch or a catalog decode, on
   PromQL and SQL alike. The message is the budget's own, naming either the
   bytes requested against the ledger's limit or the host's available memory
