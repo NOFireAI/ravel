@@ -3197,7 +3197,7 @@ async fn fixture_f() -> FoldedL1 {
         n += 1;
     }
     for list in &mut by_shard {
-        list.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        list.sort_by_key(|a| a.0.0);
     }
 
     for shard in 0..2u32 {
@@ -3278,10 +3278,7 @@ async fn fixture_f() -> FoldedL1 {
                     ravel_commit::keys::commit_key_for_record(&rec).expect("commit key");
                 for (key, bytes) in [
                     (rec.object_key.clone(), written.bytes.clone()),
-                    (
-                        commit_key,
-                        bytes::Bytes::from(ravel_commit::record::encode(&rec)),
-                    ),
+                    (commit_key, ravel_commit::record::encode(&rec)),
                 ] {
                     store
                         .put(
