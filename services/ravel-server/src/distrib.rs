@@ -63,6 +63,7 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use ravel_catalog::Catalog;
+use ravel_cpu_gate::MonotonicClock;
 use ravel_fleet::query_workers::{QueryWorkerRecord, QueryWorkers};
 use ravel_fleet::worker_set;
 use ravel_ingest::Clock;
@@ -1775,6 +1776,14 @@ pub struct RoutingSliceFetcher {
     /// across the cap without moving hundreds of megabytes over the wire.
     max_slice_bytes: u64,
     metrics: Arc<FragmentMetrics>,
+    /// The clock each remote slice's decoder stamps its first accepted frame
+    /// on (ADR-4802, `SliceTiming::first_frame_ns`). The coordinator subtracts
+    /// the slice's start, read on the query's timings clock, from that stamp,
+    /// so `lib.rs` fills this with the coordinator engine's own monotonic
+    /// clock once the engine is built: every `QueryEngine` counts from its own
+    /// construction, so another engine's clock would shift every stamp. Empty,
+    /// the default, no slice is stamped.
+    first_frame_clock: Arc<OnceLock<Arc<dyn MonotonicClock>>>,
 }
 
 impl RoutingSliceFetcher {
@@ -1799,7 +1808,21 @@ impl RoutingSliceFetcher {
             max_slice_frames: codec::MAX_SLICE_RESPONSE_FRAMES,
             max_slice_bytes: codec::MAX_SLICE_RESPONSE_BYTES,
             metrics,
+            first_frame_clock: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Stamp each remote slice's first frame on the clock `cell` holds, read
+    /// at dispatch time, so the cell may be filled after this fetcher is
+    /// built. It must hold the clock the query's timings read: the
+    /// coordinator engine's [`ravel_query::QueryEngine::monotonic_clock`].
+    #[must_use]
+    pub fn with_first_frame_clock_cell(
+        mut self,
+        cell: Arc<OnceLock<Arc<dyn MonotonicClock>>>,
+    ) -> Self {
+        self.first_frame_clock = cell;
+        self
     }
 
     /// Lower this coordinator's per-slice frame cap. Test-only: a real process
@@ -2175,6 +2198,9 @@ impl RoutingSliceFetcher {
         let mut decoder = SliceStreamDecoder::new(&self.local.engine)
             .with_max_frames(self.max_slice_frames)
             .with_max_bytes(self.max_slice_bytes);
+        if let Some(clock) = self.first_frame_clock.get() {
+            decoder = decoder.with_first_frame_clock(Arc::clone(clock));
+        }
         let mut stream = response.into_inner();
         let outcome = loop {
             let next = stream
@@ -2306,6 +2332,10 @@ impl RoutingSliceFetcher {
     ///
     /// Returns the slice result, the endpoint label for its `fragments[]` stats
     /// entry, and whether it fell back to local after a failed remote attempt.
+    /// An `Ok` result names in `timing.worker` who answered it: the remote
+    /// endpoint whose attempt was kept, or `local` when this coordinator ran
+    /// the slice, the fallback included, whose `fragments[]` label still names
+    /// the primary.
     async fn dispatch(
         &self,
         ranked: Vec<Owner>,
@@ -2318,8 +2348,8 @@ impl RoutingSliceFetcher {
             None | Some(Owner::SelfLocal) => {
                 self.metrics.record_slice_local();
                 return (
-                    self.local.run_local(request).await,
-                    "local".to_string(),
+                    answered_by(self.local.run_local(request).await, LOCAL_WORKER),
+                    LOCAL_WORKER.to_string(),
                     false,
                 );
             }
@@ -2337,7 +2367,7 @@ impl RoutingSliceFetcher {
         {
             Attempt::Keep(result) => {
                 self.metrics.record_slice_remote();
-                return (*result, primary, false);
+                return (answered_by(*result, &primary), primary, false);
             }
             // The primary failed re-dispatchably: quarantine it at its current
             // live-view stamp so later queries route past it without re-paying
@@ -2364,7 +2394,11 @@ impl RoutingSliceFetcher {
             match self.try_remote(next, &request, wire_bytes, deadline).await {
                 Attempt::Keep(result) => {
                     self.metrics.record_slice_remote();
-                    return (carried.fold_into(*result), next.clone(), false);
+                    return (
+                        answered_by(carried.fold_into(*result), next),
+                        next.clone(),
+                        false,
+                    );
                 }
                 // The re-dispatch target also failed re-dispatchably: quarantine
                 // it too, so a subsequent query skips both corpses.
@@ -2382,11 +2416,30 @@ impl RoutingSliceFetcher {
         // the remote result; only if local also fails does the slice fail typed.
         self.metrics.record_slice_fallback();
         (
-            carried.fold_into(self.local.run_local(request).await),
+            answered_by(
+                carried.fold_into(self.local.run_local(request).await),
+                LOCAL_WORKER,
+            ),
             primary,
             true,
         )
     }
+}
+
+/// The worker name of a slice this coordinator ran itself, in both its
+/// `fragments[]` label and its `timing.worker`.
+const LOCAL_WORKER: &str = "local";
+
+/// `result` with `worker` named as the slice's answering worker when it is
+/// `Ok`. An `Err` carries no response to name it on.
+fn answered_by(
+    result: Result<SliceResponse, DistribError>,
+    worker: &str,
+) -> Result<SliceResponse, DistribError> {
+    result.map(|mut response| {
+        response.timing.worker = Some(worker.to_string());
+        response
+    })
 }
 
 /// The rendezvous unit `(tenant_hash, signal, shard)` for a slice: the tenant
@@ -6507,6 +6560,146 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
             Arc::new(FragmentMetrics::new()),
             test_client_tls(),
         )
+    }
+
+    /// What [`StepClock`] adds at each read.
+    const STEP_NS: u64 = 1_000;
+
+    /// A monotonic clock that reads [`STEP_NS`] more at each read, starting
+    /// at [`STEP_NS`], and counts its reads.
+    #[derive(Default)]
+    struct StepClock {
+        reads: AtomicU64,
+    }
+
+    impl StepClock {
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl MonotonicClock for StepClock {
+        fn now_nanos(&self) -> u64 {
+            (self.reads.fetch_add(1, Ordering::Relaxed) + 1) * STEP_NS
+        }
+    }
+
+    /// A [`StepClock`] and a first-frame clock cell already holding it.
+    fn step_clock_cell() -> (Arc<StepClock>, Arc<OnceLock<Arc<dyn MonotonicClock>>>) {
+        let clock = Arc::new(StepClock::default());
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        (clock, cell)
+    }
+
+    /// Issue #4819: the routing fetcher stamps a remote slice's first frame on
+    /// the clock its cell holds and names the worker that answered. A slice
+    /// the coordinator answers itself, self-mapped or as the fallback after
+    /// its remote owners failed, names `local` and carries no stamp, because
+    /// it has no wire; an empty cell leaves the stamp off a remote answer.
+    #[tokio::test]
+    async fn the_transport_stamps_first_frame_and_worker() {
+        const ANSWERED: Spend = Spend {
+            get_requests: 2,
+            get_bytes: 2_048,
+            raw_f64_pages: 1,
+            raw_f64_bytes: 8_192,
+        };
+        let (store, now, request, _local_only) = one_slice_corpus("first-frame-tenant").await;
+
+        // A remote owner answers: one frame, its summary, so the decoder
+        // reads the clock once, at that frame, and nothing else on the path
+        // reads this clock.
+        let (endpoint, tries, _keep) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::Summary).await;
+        let (clock, cell) = step_clock_cell();
+        let fetcher = coordinator_over(Arc::clone(&store), now).with_first_frame_clock_cell(cell);
+        let (result, label, fell_back) = fetcher
+            .dispatch(
+                vec![Owner::Remote(endpoint.clone())],
+                request.clone(),
+                &AtomicU64::new(0),
+                None,
+            )
+            .await;
+        let response = result.expect("the remote owner answers");
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        assert!(!fell_back);
+        assert_eq!(label, endpoint);
+        assert_eq!(response.status, pb::status::Code::Ok);
+        assert_eq!(
+            response.timing.worker.as_deref(),
+            Some(endpoint.as_str()),
+            "a remote answer names the endpoint that answered"
+        );
+        assert_eq!(clock.reads(), 1, "the path reads the clock once");
+        assert_eq!(
+            response.timing.first_frame_ns,
+            Some(STEP_NS),
+            "the stamp is the clock's first reading, taken at the first frame"
+        );
+
+        // Self-mapped: no owners, the coordinator runs the slice itself.
+        let (clock, cell) = step_clock_cell();
+        let fetcher = coordinator_over(Arc::clone(&store), now).with_first_frame_clock_cell(cell);
+        let (result, label, fell_back) = fetcher
+            .dispatch(Vec::new(), request.clone(), &AtomicU64::new(0), None)
+            .await;
+        let response = result.expect("the self-mapped slice runs local");
+        assert!(!fell_back);
+        assert_eq!(label, "local");
+        assert_eq!(response.timing.worker.as_deref(), Some("local"));
+        assert_eq!(response.timing.first_frame_ns, None);
+        assert_eq!(clock.reads(), 0, "a local slice reads no first-frame clock");
+
+        // Both remote owners lose their stream before any frame: the
+        // coordinator-local fallback answers.
+        let (endpoint_a, tries_a, _keep_a) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::BreakOnly).await;
+        let (endpoint_b, tries_b, _keep_b) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::BreakOnly).await;
+        let (clock, cell) = step_clock_cell();
+        let fetcher = coordinator_over(Arc::clone(&store), now).with_first_frame_clock_cell(cell);
+        let (result, label, fell_back) = fetcher
+            .dispatch(
+                vec![Owner::Remote(endpoint_a.clone()), Owner::Remote(endpoint_b)],
+                request.clone(),
+                &AtomicU64::new(0),
+                None,
+            )
+            .await;
+        let response = result.expect("the local fallback answers");
+        assert_eq!(tries_a.load(Ordering::Relaxed), 1);
+        assert_eq!(tries_b.load(Ordering::Relaxed), 1);
+        assert!(fell_back);
+        assert_eq!(
+            label, endpoint_a,
+            "the fragments[] label keeps naming the primary on fallback"
+        );
+        assert_eq!(
+            response.timing.worker.as_deref(),
+            Some("local"),
+            "the fallback was answered by this coordinator, not the primary"
+        );
+        assert_eq!(response.timing.first_frame_ns, None);
+        assert_eq!(clock.reads(), 0, "neither broken stream carried a frame");
+
+        // The cell left empty: the worker is still named, the stamp is not.
+        let (endpoint, _tries, _keep) =
+            spawn_scripted(ANSWERED, pb::status::Code::Ok, Ending::Summary).await;
+        let fetcher = coordinator_over(store, now);
+        let (result, _label, fell_back) = fetcher
+            .dispatch(
+                vec![Owner::Remote(endpoint.clone())],
+                request,
+                &AtomicU64::new(0),
+                None,
+            )
+            .await;
+        let response = result.expect("the remote owner answers");
+        assert!(!fell_back);
+        assert_eq!(response.timing.worker.as_deref(), Some(endpoint.as_str()));
+        assert_eq!(response.timing.first_frame_ns, None);
     }
 
     /// One tenant with one published segment, the pinned request for it, and

@@ -3541,6 +3541,12 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let distributed: Option<Arc<ravel_query::distrib::Distributed>>;
     let distrib_self_id: Arc<std::sync::OnceLock<uuid::Uuid>> =
         Arc::new(std::sync::OnceLock::new());
+    // The coordinator engine's monotonic clock, which the router stamps each
+    // remote slice's first frame on (ADR-4802). Filled right after
+    // `build_app_state` builds that engine, before any listener serves.
+    let distrib_first_frame_clock: Arc<
+        std::sync::OnceLock<Arc<dyn ravel_cpu_gate::MonotonicClock>>,
+    > = Arc::new(std::sync::OnceLock::new());
     let distrib_live_workers: Arc<
         parking_lot::RwLock<Arc<Vec<ravel_fleet::query_workers::QueryWorkerRecord>>>,
     > = Arc::new(parking_lot::RwLock::new(Arc::new(Vec::new())));
@@ -3585,14 +3591,17 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         // verify the fixed `ravel-fragment` server name, and present this
         // process's own fragment certificate as client identity (issue #1690).
         // The SQL lane dials slices with the same configuration.
-        let fetcher = Arc::new(distrib::RoutingSliceFetcher::new(
-            distrib_self_id.clone(),
-            distrib_live_workers.clone(),
-            fragment_keys,
-            service.clone(),
-            metrics.clone(),
-            distrib::fragment_client_tls(&settings.fragment_listener),
-        ));
+        let fetcher = Arc::new(
+            distrib::RoutingSliceFetcher::new(
+                distrib_self_id.clone(),
+                distrib_live_workers.clone(),
+                fragment_keys,
+                service.clone(),
+                metrics.clone(),
+                distrib::fragment_client_tls(&settings.fragment_listener),
+            )
+            .with_first_frame_clock_cell(distrib_first_frame_clock.clone()),
+        );
         distributed = Some(Arc::new(ravel_query::distrib::Distributed::new(
             fetcher,
             settings.thresholds,
@@ -3865,6 +3874,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             process_memory_budget.clone(),
             cpu_gates.read.clone(),
         );
+        // The clock this engine's query timings read; a later set is a no-op.
+        let _ = distrib_first_frame_clock.set(app_state.engine.monotonic_clock());
         // `build_app_state` installs `NoopQueryAuditSink` internally; override
         // with the process-wide pipeline (ADR-0062 decision 2b) so PromQL
         // instant/range queries, labels, label_values, and series all reach
