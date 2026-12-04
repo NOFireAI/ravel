@@ -8048,6 +8048,7 @@ assert [r["State"]["OOMKilled"] for r in j("containers-inspect.json")] == [False
 assert sum(1 for l in lines() if l.startswith("docker-compose-rm ")) == 1, lines()
 m = j("memory-summary.json")
 assert m["oom_killed"] == ["metricsbench-ravel-server-1"] and m["server_b_apart"] == [] and m["verdict"] == "oom_killed", m
+assert m["containers"]["metricsbench-ravel-server-1"]["oom_killed"] is True, m["containers"]
 PY
 
 # readback_kept_containers_unread: a list's inspect that exits non-zero
