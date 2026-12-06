@@ -18,14 +18,14 @@ use std::sync::Arc;
 
 use ravel_types::logstream::AttrValue;
 
-use crate::block::{DecodedBlock, StrColumn};
+use crate::block::{DecodedBlock, I64Column, StrColumn};
 use crate::columnar_batch::{
     Bitmap, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, attr_field_type,
 };
 use crate::dict_values::DictValues;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
-use crate::reader::{decode_canonical_attrs_into, i64_at};
+use crate::reader::decode_canonical_attrs_into;
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
     COL_SPAN_ID, COL_STREAM_REF, COL_TRACE_ID, COL_TS, FieldType,
@@ -234,245 +234,448 @@ impl ColBuild {
     }
 }
 
-/// The output columns, indexed by name and type.
-#[derive(Default)]
-struct Columns {
-    cols: Vec<ColBuild>,
-    by_name: HashMap<String, [Option<usize>; 5]>,
+/// A block row position as a gather takes it: `usize` from a whole-object
+/// scan, `u32` from the ranged view.
+pub(crate) trait BlockRow: Copy {
+    fn at(self) -> usize;
 }
 
-impl Columns {
-    fn index(&mut self, name: &str, ty: FieldType, rows: usize) -> usize {
-        let t = match ty {
-            FieldType::Str => 0,
-            FieldType::I64 => 1,
-            FieldType::F64 => 2,
-            FieldType::Bool => 3,
-            FieldType::Bytes => 4,
-        };
-        if let Some(Some(i)) = self.by_name.get(name).map(|slots| slots[t]) {
+impl BlockRow for usize {
+    fn at(self) -> usize {
+        self
+    }
+}
+
+impl BlockRow for u32 {
+    fn at(self) -> usize {
+        self as usize
+    }
+}
+
+fn type_slot(ty: FieldType) -> usize {
+    match ty {
+        FieldType::Str => 0,
+        FieldType::I64 => 1,
+        FieldType::F64 => 2,
+        FieldType::Bool => 3,
+        FieldType::Bytes => 4,
+    }
+}
+
+/// The decoded column one FIELD_DIR entry's cells come from.
+#[derive(Clone, Copy)]
+enum EntryCells<'b> {
+    Str(&'b StrColumn),
+    I64(&'b I64Column),
+    F64(&'b [Option<u64>]),
+    Bool(&'b [Option<bool>]),
+}
+
+/// A FIELD_DIR entry the block holds a column for.
+struct EntryPlan<'b> {
+    name: &'b str,
+    ty: FieldType,
+    /// The output column a first occurrence of this entry's `(name, type)`
+    /// fills, as an index into [`BlockPlan::template`].
+    col: usize,
+    cells: EntryCells<'b>,
+}
+
+/// Everything a gather over one decoded block needs that does not depend on
+/// which rows it gathers: the resolved fixed columns, the FIELD_DIR entries
+/// the block holds a column for, and the object's `(name, type)` columns.
+/// Built once per block and shared by every gather over it.
+pub(crate) struct BlockPlan<'b> {
+    stream_dir: &'b StreamDir,
+    stream_ref: Option<&'b I64Column>,
+    ts: Option<&'b I64Column>,
+    observed: Option<&'b I64Column>,
+    severity: Option<&'b I64Column>,
+    flags: Option<&'b I64Column>,
+    severity_text: Option<&'b StrColumn>,
+    body: Option<&'b StrColumn>,
+    trace: Option<&'b [Option<Vec<u8>>]>,
+    span: Option<&'b [Option<Vec<u8>>]>,
+    attrs_raw: Option<&'b StrColumn>,
+    /// One entry per distinct FIELD_DIR `(name, type)`, in first-entry order.
+    template: Vec<(&'b str, FieldType)>,
+    /// Index into `template` by name and [`type_slot`].
+    by_name: HashMap<&'b str, [Option<usize>; 5]>,
+    /// The FIELD_DIR entries `block` holds a column for, in directory order.
+    entries: Vec<EntryPlan<'b>>,
+}
+
+/// One gather's output.
+pub(crate) struct Gathered {
+    pub(crate) batch: ColumnarLogBatch,
+    /// The object's stream ref of each batch stream, parallel to
+    /// `batch.stream_ids`.
+    pub(crate) stream_refs: Vec<u32>,
+    /// Rows whose `attrs_raw` holds a pair whose `(name, type)` has no
+    /// FIELD_DIR entry.
+    pub(crate) overflow_rows: usize,
+}
+
+/// The output columns of one gather. A column is created when a row first
+/// gives it a value, so a gather over a few rows of a wide object pays for
+/// the columns those rows use, not for every FIELD_DIR entry.
+struct CallColumns {
+    /// Index into `cols` per [`BlockPlan::template`] entry, `usize::MAX`
+    /// until created.
+    slot: Vec<usize>,
+    /// Index into `cols` per `(name, type)` with no FIELD_DIR entry.
+    extra: HashMap<String, [Option<usize>; 5]>,
+    cols: Vec<ColBuild>,
+}
+
+impl CallColumns {
+    fn template_col(&mut self, template: &[(&str, FieldType)], t: usize, rows: usize) -> usize {
+        if self.slot[t] == usize::MAX {
+            let (name, ty) = template[t];
+            self.slot[t] = self.cols.len();
+            self.cols.push(ColBuild::new(name.to_string(), ty, rows));
+        }
+        self.slot[t]
+    }
+
+    fn extra_col(&mut self, name: &str, ty: FieldType, rows: usize) -> usize {
+        if let Some(Some(i)) = self.extra.get(name).map(|slots| slots[type_slot(ty)]) {
             return i;
         }
         let i = self.cols.len();
         self.cols.push(ColBuild::new(name.to_string(), ty, rows));
-        self.by_name.entry(name.to_string()).or_insert([None; 5])[t] = Some(i);
+        self.extra.entry(name.to_string()).or_insert([None; 5])[type_slot(ty)] = Some(i);
         i
+    }
+
+    /// Whether the column of template entry `t` already took output row
+    /// `row`'s cell.
+    fn taken(&self, t: usize, row: usize) -> bool {
+        let i = self.slot[t];
+        i != usize::MAX && self.cols[i].taken == row + 1
     }
 }
 
-/// The batch holding block rows `rows` of `block`, in that order, as
-/// [`ColumnarLogBatch::from_records`] would build it from the records
-/// `rebuild_record` yields for them (see the module docs for the one
-/// difference, the dictionary shape). `block` must be a decode of every
-/// column: a fixed column it lacks is a `Corrupted` error, as it is for
-/// `rebuild_record`.
-pub(crate) fn gather_rows(
-    stream_dir: &StreamDir,
-    field_dir: &FieldDir,
-    block: &DecodedBlock,
-    rows: &[usize],
-) -> Result<ColumnarLogBatch, LogSegError> {
-    let n = rows.len();
-    let mut out = ColumnarLogBatch::new();
-    out.num_rows = n;
-
-    // Stream identity: each used STREAM_DIR entry once, in id order.
-    let entries = stream_dir.entries();
-    let mut srefs: Vec<u32> = Vec::with_capacity(n);
-    for &row in rows {
-        let sref = u32::try_from(i64_at(block, COL_STREAM_REF, row)?)
-            .map_err(|_| LogSegError::Corrupted("stream_ref range".into()))?;
-        if entries.get(sref as usize).is_none() {
-            return Err(LogSegError::Corrupted("stream_ref out of range".into()));
-        }
-        srefs.push(sref);
-    }
-    let mut used: Vec<u32> = srefs.clone();
-    used.sort_unstable();
-    used.dedup();
-    used.sort_by_key(|&s| entries[s as usize].stream_id);
-    let mut local = HashMap::with_capacity(used.len());
-    for (i, &s) in used.iter().enumerate() {
-        local.insert(s, i as u32);
-        out.stream_ids.push(entries[s as usize].stream_id);
-        out.stream_attrs.push(entries[s as usize].blob.clone());
-    }
-    out.stream_refs = srefs.iter().map(|s| local[s]).collect();
-
-    let ts = block.i64_column(COL_TS);
-    let observed = block.i64_column(COL_OBSERVED_TS);
-    let severity = block.i64_column(COL_SEVERITY_NUM);
-    let flags = block.i64_column(COL_FLAGS);
-    let fixed = |col: Option<&crate::block::I64Column>, id: u32, row: usize| {
-        col.and_then(|c| c.get(row))
-            .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {id}")))
-    };
-    let severity_text = block.str_column(COL_SEVERITY_TEXT);
-    let body = block.str_column(COL_BODY);
-    let trace = block.fixed_col(COL_TRACE_ID);
-    let span = block.fixed_col(COL_SPAN_ID);
-    out.ts_ns.reserve(n);
-    out.observed_ts_ns.reserve(n);
-    out.severity_num.reserve(n);
-    out.flags.reserve(n);
-    for &row in rows {
-        out.ts_ns.push(fixed(ts, COL_TS, row)?);
-        out.observed_ts_ns
-            .push(fixed(observed, COL_OBSERVED_TS, row)?);
-        out.severity_num
-            .push(fixed(severity, COL_SEVERITY_NUM, row)? as u8);
-        out.flags.push(fixed(flags, COL_FLAGS, row)? as u32);
-        for (col, dst) in [
-            (severity_text, &mut out.severity_text),
-            (body, &mut out.body),
-        ] {
-            let bytes = col.and_then(|c| c.cell(row)).unwrap_or_default();
-            std::str::from_utf8(bytes)
-                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
-            dst.try_push(bytes)?;
-        }
-        for (col, width, what, buf, validity) in [
-            (
-                trace,
-                16,
-                "trace_id width",
-                &mut out.trace_id,
-                &mut out.trace_id_validity,
-            ),
-            (
-                span,
-                8,
-                "span_id width",
-                &mut out.span_id,
-                &mut out.span_id_validity,
-            ),
-        ] {
-            match col.and_then(|c| c.get(row)).and_then(Option::as_ref) {
-                Some(id) if id.len() == width => {
-                    buf.extend_from_slice(id);
-                    validity.push(true);
+impl<'b> BlockPlan<'b> {
+    /// The plan for gathers over `block`, which must be a decode of every
+    /// column: a fixed column it lacks is a `Corrupted` error at the first
+    /// gathered row, as it is for `rebuild_record`.
+    pub(crate) fn new(
+        stream_dir: &'b StreamDir,
+        field_dir: &'b FieldDir,
+        block: &'b DecodedBlock,
+    ) -> Self {
+        let mut template = Vec::new();
+        let mut by_name: HashMap<&'b str, [Option<usize>; 5]> = HashMap::new();
+        let mut entries = Vec::new();
+        for e in field_dir.entries() {
+            let slots = by_name.entry(e.name.as_str()).or_insert([None; 5]);
+            let col = *slots[type_slot(e.ty)].get_or_insert_with(|| {
+                template.push((e.name.as_str(), e.ty));
+                template.len() - 1
+            });
+            let cells = match e.ty {
+                FieldType::Str | FieldType::Bytes => {
+                    block.str_column(e.column_id).map(EntryCells::Str)
                 }
-                Some(_) => return Err(LogSegError::Corrupted(what.into())),
-                None => validity.push(false),
+                FieldType::I64 => block.i64_column(e.column_id).map(EntryCells::I64),
+                FieldType::F64 => block.f64_col(e.column_id).map(EntryCells::F64),
+                FieldType::Bool => block.bool_col(e.column_id).map(EntryCells::Bool),
+            };
+            if let Some(cells) = cells {
+                entries.push(EntryPlan {
+                    name: e.name.as_str(),
+                    ty: e.ty,
+                    col,
+                    cells,
+                });
             }
         }
+        BlockPlan {
+            stream_dir,
+            stream_ref: block.i64_column(COL_STREAM_REF),
+            ts: block.i64_column(COL_TS),
+            observed: block.i64_column(COL_OBSERVED_TS),
+            severity: block.i64_column(COL_SEVERITY_NUM),
+            flags: block.i64_column(COL_FLAGS),
+            severity_text: block.str_column(COL_SEVERITY_TEXT),
+            body: block.str_column(COL_BODY),
+            trace: block.fixed_col(COL_TRACE_ID),
+            span: block.fixed_col(COL_SPAN_ID),
+            attrs_raw: block.str_column(COL_ATTRS_RAW),
+            template,
+            by_name,
+            entries,
+        }
     }
 
-    // Dynamic attributes, in the order `rebuild_record` lists them: FIELD_DIR
-    // columns in directory order, then the row's `attrs_raw` pairs. The first
-    // occurrence of a `(name, type)` takes the column cell; a later one in the
-    // same row is a residual.
-    let mut columns = Columns::default();
-    let fd: Vec<usize> = field_dir
-        .entries()
-        .iter()
-        .map(|e| columns.index(&e.name, e.ty, n))
-        .collect();
-    out.residual_attrs = vec![Vec::new(); n];
-    let attrs_raw = block.str_column(COL_ATTRS_RAW);
-    let mut raw_pairs: Vec<(String, AttrValue)> = Vec::new();
-    for (out_row, &row) in rows.iter().enumerate() {
-        for (e, &ci) in field_dir.entries().iter().zip(&fd) {
-            let col = &mut columns.cols[ci];
-            let first = col.taken != out_row + 1;
-            match e.ty {
-                FieldType::Str | FieldType::Bytes => {
-                    let Some(sc) = block.str_column(e.column_id) else {
-                        continue;
-                    };
-                    match sc {
+    /// The batch holding block rows `rows`, in that order, as
+    /// [`ColumnarLogBatch::from_records`] would build it from the records
+    /// `rebuild_record` yields for them (see the module docs for the one
+    /// difference, the dictionary shape).
+    pub(crate) fn gather<R: BlockRow>(&self, rows: &[R]) -> Result<Gathered, LogSegError> {
+        let n = rows.len();
+        let mut out = ColumnarLogBatch::new();
+        out.num_rows = n;
+        let stream_refs = self.gather_streams(rows, &mut out)?;
+        self.gather_fixed(rows, &mut out)?;
+        let overflow_rows = self.gather_dynamic(rows, &mut out)?;
+        Ok(Gathered {
+            batch: out,
+            stream_refs,
+            overflow_rows,
+        })
+    }
+
+    /// Stream identity: each used STREAM_DIR entry once, in id order. Returns
+    /// the object's stream ref of each batch stream.
+    fn gather_streams<R: BlockRow>(
+        &self,
+        rows: &[R],
+        out: &mut ColumnarLogBatch,
+    ) -> Result<Vec<u32>, LogSegError> {
+        let entries = self.stream_dir.entries();
+        let mut srefs: Vec<u32> = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let sref = self
+                .stream_ref
+                .and_then(|c| c.get(row.at()))
+                .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {COL_STREAM_REF}")))?;
+            let sref = u32::try_from(sref)
+                .map_err(|_| LogSegError::Corrupted("stream_ref range".into()))?;
+            if entries.get(sref as usize).is_none() {
+                return Err(LogSegError::Corrupted("stream_ref out of range".into()));
+            }
+            srefs.push(sref);
+        }
+        let mut used: Vec<u32> = srefs.clone();
+        used.sort_unstable();
+        used.dedup();
+        used.sort_by_key(|&s| entries[s as usize].stream_id);
+        // (object ref, batch ref), by object ref.
+        let mut local: Vec<(u32, u32)> = used
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as u32))
+            .collect();
+        local.sort_unstable_by_key(|&(s, _)| s);
+        for &s in &used {
+            out.stream_ids.push(entries[s as usize].stream_id);
+            out.stream_attrs.push(entries[s as usize].blob.clone());
+        }
+        out.stream_refs.reserve(srefs.len());
+        for s in srefs {
+            let i = local
+                .binary_search_by_key(&s, |&(o, _)| o)
+                .map_err(|_| LogSegError::Corrupted("stream_ref lost".into()))?;
+            out.stream_refs.push(local[i].1);
+        }
+        Ok(used)
+    }
+
+    fn gather_fixed<R: BlockRow>(
+        &self,
+        rows: &[R],
+        out: &mut ColumnarLogBatch,
+    ) -> Result<(), LogSegError> {
+        let n = rows.len();
+        let fixed = |col: Option<&I64Column>, id: u32, row: usize| {
+            col.and_then(|c| c.get(row))
+                .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {id}")))
+        };
+        out.ts_ns.reserve(n);
+        out.observed_ts_ns.reserve(n);
+        out.severity_num.reserve(n);
+        out.flags.reserve(n);
+        for &row in rows {
+            let row = row.at();
+            out.ts_ns.push(fixed(self.ts, COL_TS, row)?);
+            out.observed_ts_ns
+                .push(fixed(self.observed, COL_OBSERVED_TS, row)?);
+            out.severity_num
+                .push(fixed(self.severity, COL_SEVERITY_NUM, row)? as u8);
+            out.flags.push(fixed(self.flags, COL_FLAGS, row)? as u32);
+            for (col, dst) in [
+                (self.severity_text, &mut out.severity_text),
+                (self.body, &mut out.body),
+            ] {
+                let bytes = col.and_then(|c| c.cell(row)).unwrap_or_default();
+                std::str::from_utf8(bytes)
+                    .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+                dst.try_push(bytes)?;
+            }
+            for (col, width, what, buf, validity) in [
+                (
+                    self.trace,
+                    16,
+                    "trace_id width",
+                    &mut out.trace_id,
+                    &mut out.trace_id_validity,
+                ),
+                (
+                    self.span,
+                    8,
+                    "span_id width",
+                    &mut out.span_id,
+                    &mut out.span_id_validity,
+                ),
+            ] {
+                match col.and_then(|c| c.get(row)).and_then(Option::as_ref) {
+                    Some(id) if id.len() == width => {
+                        buf.extend_from_slice(id);
+                        validity.push(true);
+                    }
+                    Some(_) => return Err(LogSegError::Corrupted(what.into())),
+                    None => validity.push(false),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Dynamic attributes, in the order `rebuild_record` lists them: FIELD_DIR
+    /// columns in directory order, then the row's `attrs_raw` pairs. The first
+    /// occurrence of a `(name, type)` takes the column cell; a later one in the
+    /// same row is a residual. Returns how many rows hold an `attrs_raw` pair
+    /// with no FIELD_DIR entry.
+    fn gather_dynamic<R: BlockRow>(
+        &self,
+        rows: &[R],
+        out: &mut ColumnarLogBatch,
+    ) -> Result<usize, LogSegError> {
+        let n = rows.len();
+        let mut columns = CallColumns {
+            slot: vec![usize::MAX; self.template.len()],
+            extra: HashMap::new(),
+            cols: Vec::new(),
+        };
+        let template = self.template.as_slice();
+        out.residual_attrs = vec![Vec::new(); n];
+        let mut raw_pairs: Vec<(String, AttrValue)> = Vec::new();
+        let mut overflow_rows = 0usize;
+        for (out_row, &row) in rows.iter().enumerate() {
+            let row = row.at();
+            for e in &self.entries {
+                let first = !columns.taken(e.col, out_row);
+                match e.cells {
+                    EntryCells::Str(sc) => match sc {
                         StrColumn::Dict(d) => {
                             let Some(key) = d.key(row) else { continue };
                             if first {
-                                col.push_key(out_row, d.values(), key as usize)?;
+                                let ci = columns.template_col(template, e.col, n);
+                                columns.cols[ci].push_key(out_row, d.values(), key as usize)?;
                             } else {
                                 let bytes = d.values().entry(key as usize).ok_or_else(|| {
                                     LogSegError::Corrupted("dictionary key out of range".into())
                                 })?;
                                 if let Some(v) = byte_value(e.ty, bytes) {
-                                    out.residual_attrs[out_row].push((e.name.clone(), v));
+                                    out.residual_attrs[out_row].push((e.name.to_string(), v));
                                 }
                             }
                         }
                         StrColumn::Plain(_) => {
                             let Some(bytes) = sc.cell(row) else { continue };
                             if first {
-                                col.push_bytes(out_row, bytes)?;
-                            } else {
-                                if let Some(v) = byte_value(e.ty, bytes) {
-                                    out.residual_attrs[out_row].push((e.name.clone(), v));
-                                }
+                                let ci = columns.template_col(template, e.col, n);
+                                columns.cols[ci].push_bytes(out_row, bytes)?;
+                            } else if let Some(v) = byte_value(e.ty, bytes) {
+                                out.residual_attrs[out_row].push((e.name.to_string(), v));
                             }
+                        }
+                    },
+                    EntryCells::I64(_) | EntryCells::F64(_) | EntryCells::Bool(_) => {
+                        let value = match e.cells {
+                            EntryCells::I64(c) => c.get(row).map(AttrValue::I64),
+                            EntryCells::F64(c) => c
+                                .get(row)
+                                .copied()
+                                .flatten()
+                                .map(|bits| AttrValue::F64(f64::from_bits(bits))),
+                            EntryCells::Bool(c) => {
+                                c.get(row).copied().flatten().map(AttrValue::Bool)
+                            }
+                            EntryCells::Str(_) => None,
+                        };
+                        let Some(value) = value else { continue };
+                        if first {
+                            let ci = columns.template_col(template, e.col, n);
+                            columns.cols[ci].push_value(out_row, &value)?;
+                        } else {
+                            out.residual_attrs[out_row].push((e.name.to_string(), value));
                         }
                     }
                 }
-                FieldType::I64 | FieldType::F64 | FieldType::Bool => {
-                    let value = match e.ty {
-                        FieldType::I64 => block
-                            .i64_column(e.column_id)
-                            .and_then(|c| c.get(row))
-                            .map(AttrValue::I64),
-                        FieldType::F64 => block
-                            .f64_col(e.column_id)
-                            .and_then(|c| c.get(row).copied().flatten())
-                            .map(|bits| AttrValue::F64(f64::from_bits(bits))),
-                        _ => block
-                            .bool_col(e.column_id)
-                            .and_then(|c| c.get(row).copied().flatten())
-                            .map(AttrValue::Bool),
-                    };
-                    let Some(value) = value else { continue };
-                    if first {
-                        col.push_value(out_row, &value)?;
-                    } else {
-                        out.residual_attrs[out_row].push((e.name.clone(), value));
+            }
+            let Some(raw) = self.attrs_raw.and_then(|c| c.cell(row)) else {
+                continue;
+            };
+            raw_pairs.clear();
+            decode_canonical_attrs_into(raw, &mut raw_pairs)?;
+            let mut overflowed = false;
+            for (name, value) in raw_pairs.drain(..) {
+                let ty = attr_field_type(&value);
+                let ci = match self
+                    .by_name
+                    .get(name.as_str())
+                    .and_then(|slots| slots[type_slot(ty)])
+                {
+                    Some(t) => columns.template_col(template, t, n),
+                    None => {
+                        overflowed = true;
+                        columns.extra_col(&name, ty, n)
                     }
+                };
+                let col = &mut columns.cols[ci];
+                if col.taken == out_row + 1 {
+                    out.residual_attrs[out_row].push((name, value));
+                } else {
+                    col.push_value(out_row, &value)?;
                 }
             }
+            overflow_rows += usize::from(overflowed);
         }
-        let Some(raw) = attrs_raw.and_then(|c| c.cell(row)) else {
-            continue;
-        };
-        raw_pairs.clear();
-        decode_canonical_attrs_into(raw, &mut raw_pairs)?;
-        for (name, value) in raw_pairs.drain(..) {
-            let ci = columns.index(&name, attr_field_type(&value), n);
-            let col = &mut columns.cols[ci];
-            if col.taken == out_row + 1 {
-                out.residual_attrs[out_row].push((name, value));
-            } else {
-                col.push_value(out_row, &value)?;
-            }
-        }
-    }
 
-    // Columns in `(name, type)` order, as `from_records` lists them; a column
-    // no kept row has a cell in is left out, since the writer would give it a
-    // FIELD_DIR entry.
-    let mut cols = columns.cols;
-    cols.retain(|c| !c.cells.is_empty());
-    cols.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
-    });
-    let any_dict = cols.iter().any(|c| c.dict.is_some());
-    for mut c in cols {
-        c.validity.pad_to(n);
-        if any_dict {
-            out.dyn_col_dicts.push(c.dict.map(|d| StrColumnDict {
-                distinct: d.distinct,
-                ids: d.ids,
-            }));
-        }
-        out.dyn_columns.push(DynColumn {
-            name: c.name,
-            field_type: c.ty,
-            cells: c.cells,
-            validity: c.validity,
+        // Columns in `(name, type)` order, as `from_records` lists them; a
+        // column no kept row has a cell in is left out, since the writer would
+        // give it a FIELD_DIR entry.
+        let mut cols = columns.cols;
+        cols.retain(|c| !c.cells.is_empty());
+        cols.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
         });
+        let any_dict = cols.iter().any(|c| c.dict.is_some());
+        for mut c in cols {
+            c.validity.pad_to(n);
+            if any_dict {
+                out.dyn_col_dicts.push(c.dict.map(|d| StrColumnDict {
+                    distinct: d.distinct,
+                    ids: d.ids,
+                }));
+            }
+            out.dyn_columns.push(DynColumn {
+                name: c.name,
+                field_type: c.ty,
+                cells: c.cells,
+                validity: c.validity,
+            });
+        }
+        Ok(overflow_rows)
     }
-    Ok(out)
+}
+
+/// The batch holding block rows `rows` of `block`, in that order (see
+/// [`BlockPlan::gather`]).
+pub(crate) fn gather_rows(
+    stream_dir: &StreamDir,
+    field_dir: &FieldDir,
+    block: &DecodedBlock,
+    rows: &[usize],
+) -> Result<ColumnarLogBatch, LogSegError> {
+    BlockPlan::new(stream_dir, field_dir, block)
+        .gather(rows)
+        .map(|g| g.batch)
 }
 
 /// The attribute value a `Str` or `Bytes` column's stored bytes rebuild to;

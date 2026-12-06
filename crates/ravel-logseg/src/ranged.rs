@@ -20,12 +20,16 @@
 //! decoded through a selective fetch is byte-for-byte the record a whole-object
 //! scan would produce (the differential proptests in `ravel-maintain` gate this).
 
+use std::ops::Range;
+
 use ravel_types::logstream::LogStreamId;
 
 use crate::block::DecodedBlock;
+use crate::columnar_batch::ColumnarLogBatch;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
 use crate::footer::{LogFooter, kind};
+use crate::gather::BlockPlan;
 use crate::page_dir::PageDir;
 use crate::reader::{
     DictCache, MAX_BLOCKS, MAX_FIELDS, MAX_STREAMS, column_plans, decode_v4_block, i64_at,
@@ -828,6 +832,173 @@ impl<'r> StreamBlockRows<'r> {
             .saturating_add(row_index)
             .saturating_add(ts_index)
             .saturating_add(ref_index)
+    }
+
+    /// Every row of the view, consumed or not. The view's row `i` is the row
+    /// [`Self::block_rows`]`[i]` of the block; [`Self::gather`],
+    /// [`Self::gatherer`] and [`Self::stream_runs`] index rows this way and
+    /// ignore how far the [`Iterator`] has advanced.
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The block row index of each of the view's rows, ascending. A row the
+    /// view's stream filter left out has no entry.
+    pub fn block_rows(&self) -> &[u32] {
+        &self.rows
+    }
+
+    /// The object-local stream ref of the view's row `i` (the space of
+    /// [`Self::peek_stream_ref`]), or `None` past [`Self::row_count`].
+    pub fn row_stream_ref(&self, i: usize) -> Option<u32> {
+        if i >= self.rows.len() {
+            return None;
+        }
+        match &self.refs {
+            RowRefs::One(stream_ref) => Some(*stream_ref),
+            RowRefs::PerRow(refs) => refs.get(i).copied(),
+        }
+    }
+
+    /// The view's maximal runs of consecutive rows of one stream, in row
+    /// order, as `(stream ref, range of view rows)`. The runs cover every
+    /// row of the view exactly once.
+    pub fn stream_runs(&self) -> StreamRuns<'_> {
+        StreamRuns {
+            refs: &self.refs,
+            len: self.rows.len(),
+            pos: 0,
+        }
+    }
+
+    /// A gatherer over this view's block: the per-block part of a gather,
+    /// built once, for any number of [`RangedGatherer::gather`] calls (one
+    /// per stream run, say).
+    pub fn gatherer(&self) -> RangedGatherer<'_> {
+        RangedGatherer {
+            rows: &self.rows,
+            plan: BlockPlan::new(
+                &self.reader.stream_dir,
+                &self.reader.field_dir,
+                &self.block,
+            ),
+        }
+    }
+
+    /// The view's rows `range` as a [`ColumnarLogBatch`], with no
+    /// [`LogRecord`] built; see [`RangedGatherer::gather`]. Builds the
+    /// per-block part on every call: a caller gathering several ranges of
+    /// one block holds a [`Self::gatherer`] instead.
+    pub fn gather(&self, range: Range<usize>) -> Result<GatheredRows, LogSegError> {
+        self.gatherer().gather(range)
+    }
+}
+
+/// The iterator [`StreamBlockRows::stream_runs`] returns.
+pub struct StreamRuns<'v> {
+    refs: &'v RowRefs,
+    len: usize,
+    pos: usize,
+}
+
+impl Iterator for StreamRuns<'_> {
+    type Item = (u32, Range<usize>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.pos;
+        if start >= self.len {
+            return None;
+        }
+        match self.refs {
+            RowRefs::One(stream_ref) => {
+                self.pos = self.len;
+                Some((*stream_ref, start..self.len))
+            }
+            RowRefs::PerRow(refs) => {
+                let stream_ref = *refs.get(start)?;
+                let run = refs[start..self.len]
+                    .iter()
+                    .take_while(|&&r| r == stream_ref)
+                    .count();
+                self.pos = start + run;
+                Some((stream_ref, start..self.pos))
+            }
+        }
+    }
+}
+
+/// The per-block part of a gather over one [`StreamBlockRows`]: the block's
+/// resolved columns and the object's FIELD_DIR index, built once by
+/// [`StreamBlockRows::gatherer`] and reused by every [`Self::gather`].
+pub struct RangedGatherer<'v> {
+    rows: &'v [u32],
+    plan: BlockPlan<'v>,
+}
+
+impl RangedGatherer<'_> {
+    /// The view's rows `range` (indexes into
+    /// [`StreamBlockRows::block_rows`]) as a [`ColumnarLogBatch`], in the
+    /// view's order, with no [`LogRecord`] built.
+    ///
+    /// The batch equals [`ColumnarLogBatch::from_records`] over the records
+    /// the view yields for those rows through `rebuild_record`, except that a
+    /// dynamic `Str` or `Bytes` column the block holds in dictionary form
+    /// carries a [`crate::StrColumnDict`] in `dyn_col_dicts`, narrowed to the
+    /// entries the rows reference, as [`crate::RowBlock::gather`] does. A row
+    /// the view's stream filter left out is never gathered.
+    ///
+    /// Refused with [`LogSegError::LimitExceeded`] for a range past
+    /// [`StreamBlockRows::row_count`].
+    pub fn gather(&self, range: Range<usize>) -> Result<GatheredRows, LogSegError> {
+        let rows = self.rows.get(range.clone()).ok_or_else(|| {
+            LogSegError::LimitExceeded(format!(
+                "gather range {range:?} past {} view rows",
+                self.rows.len()
+            ))
+        })?;
+        let gathered = self.plan.gather(rows)?;
+        Ok(GatheredRows {
+            batch: gathered.batch,
+            block_rows: rows.to_vec(),
+            batch_stream_refs: gathered.stream_refs,
+            overflow_rows: gathered.overflow_rows,
+        })
+    }
+}
+
+/// Rows of a [`StreamBlockRows`] gathered by [`RangedGatherer::gather`], with
+/// what a caller needs to order and place them without decoding again. Row
+/// `i`'s timestamp is `batch.ts_ns[i]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatheredRows {
+    /// The rows, in the view's order.
+    pub batch: ColumnarLogBatch,
+    /// The block row index of each batch row, ascending: the row's place in
+    /// the block, from which the caller computes its place in the object.
+    pub block_rows: Vec<u32>,
+    /// The object-local stream ref of each batch stream, parallel to
+    /// `batch.stream_ids`: row `i` belongs to stream ref
+    /// `batch_stream_refs[batch.stream_refs[i]]` ([`Self::stream_ref`]).
+    pub batch_stream_refs: Vec<u32>,
+    /// How many rows carry a residual attribute in `attrs_raw` whose
+    /// `(name, type)` has no column in the object's FIELD_DIR (the object's
+    /// dynamic column cap overflowed). A residual that only repeats a
+    /// `(name, type)` the object has a column for is not counted.
+    pub overflow_rows: usize,
+}
+
+impl GatheredRows {
+    /// The object-local stream ref of batch row `row`, or `None` past the
+    /// batch.
+    pub fn stream_ref(&self, row: usize) -> Option<u32> {
+        let local = *self.batch.stream_refs.get(row)?;
+        self.batch_stream_refs.get(local as usize).copied()
+    }
+
+    /// Whether any row carries a residual attribute with no column in the
+    /// object ([`Self::overflow_rows`] is not zero).
+    pub fn has_overflow(&self) -> bool {
+        self.overflow_rows != 0
     }
 }
 
