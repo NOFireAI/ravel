@@ -3,13 +3,24 @@
 //!
 //! # The order
 //!
-//! The RLOG merge ([`crate::rlog`]) pushes each stream's rows ordered by
-//! `(ts.div_euclid(W), input_index)`, each input's rows in their stored order
-//! within a coarse bucket: a stable sort of the inputs' slices, concatenated
-//! in canonical `(writer_id, writer_epoch, writer_seq)` order
-//! ([`crate::read::load_inputs`]), by `ts.div_euclid(W)`. `W` is the widest
-//! sort-descriptor bucket width among the inputs, 1 ns when none has one, in
-//! which case the order is `(ts, input_index)`.
+//! Within one reservation batch, the RLOG merge ([`crate::rlog`]) pushes each
+//! stream's rows ordered by `(ts.div_euclid(W), input_index)`, each input's
+//! rows in their stored order within a coarse bucket: a stable sort of the
+//! batch inputs' slices, concatenated in canonical `(writer_id, writer_epoch,
+//! writer_seq)` order ([`crate::read::load_inputs`]), by `ts.div_euclid(W)`.
+//! `W` is the widest sort-descriptor bucket width among the inputs, 1 ns when
+//! none has one, in which case the order is `(ts, input_index)`.
+//!
+//! The merge cuts a stream into several batches only when `W > 1` and some
+//! coarse bucket's summed cursor reservations exceed
+//! `merge_cursor_budget_bytes`; it then cuts the inputs greedily in canonical
+//! order and emits the batches one after another, so a later batch's early
+//! buckets follow an earlier batch's late ones. This module has no notion of
+//! batches: given all of a stream's fragments it emits one global sort, which
+//! is the merge's order only for a single-batch stream. A caller must either
+//! hand it one batch's fragments at a time, in batch order, or refuse a
+//! batched stream to the k-way route as it does on
+//! [`ScatterOrderError::OverBudget`].
 //!
 //! This module reproduces that order from a stream's *fragments*: slices of
 //! one input's rows for one stream, each stored in that input's order. A row's
@@ -80,6 +91,9 @@ pub struct OrderKey {
 /// Rows must be strictly increasing in [`OrderKey`]: coarse bucket
 /// non-decreasing and row ordinal strictly increasing. The iterator checks
 /// this when it opens the fragment.
+///
+/// Every `quantum_ns` argument must be positive, as [`ScatterOrderIter::new`]
+/// enforces; the provided methods panic on zero.
 pub trait StreamFragment {
     /// The input's position in canonical `(writer_id, writer_epoch,
     /// writer_seq)` order.
@@ -885,12 +899,13 @@ mod tests {
         let secs = start.elapsed().as_secs_f64();
         let stats = it.stats();
         assert_eq!(stats.rows_emitted, 1_000_000);
+        assert_eq!(stats.runs, runs);
+        assert_eq!(runs, 695_070);
+        assert_eq!(stats.fast_path_rows, 7_059);
+        assert_eq!(stats.merge_path_rows, 992_941);
+        assert_eq!(stats.overlap_depth, 7);
         println!(
-            "rows={} runs={runs} fast={} merge={} depth={} secs={secs:.4} rows_per_sec={:.0}",
-            stats.rows_emitted,
-            stats.fast_path_rows,
-            stats.merge_path_rows,
-            stats.overlap_depth,
+            "secs={secs:.4} rows_per_sec={:.0}",
             stats.rows_emitted as f64 / secs
         );
     }
