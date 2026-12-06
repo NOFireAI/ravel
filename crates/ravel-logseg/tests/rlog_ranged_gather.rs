@@ -217,6 +217,10 @@ struct Seen {
     runs: usize,
     multi_stream_blocks: usize,
     dict_columns: usize,
+    /// Window gathers of a dictionary column whose block holds more than
+    /// four distinct values per window row, the calls that map dictionary
+    /// entries sparsely.
+    sparse_dict_calls: usize,
     residual_rows: usize,
     overflow_rows: usize,
 }
@@ -253,8 +257,8 @@ fn assert_gather(
 }
 
 /// For every block of `object`: the gather of the whole view and of every
-/// stream run equals the rebuilt records, through one gatherer per block, and
-/// the convenience `gather` agrees with it.
+/// stream run and of every one- and three-row window equals the rebuilt records,
+/// through one gatherer per block, and the convenience `gather` agrees with it.
 fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
     let reader = range_reader(object);
     let columned = columned(object);
@@ -265,15 +269,23 @@ fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
         let block_rows = v.block_rows().to_vec();
         let refs: Vec<u32> = (0..n).map(|i| v.row_stream_ref(i).expect("ref")).collect();
         let runs: Vec<(u32, Range<usize>)> = v.stream_runs().collect();
-        let (whole, per_run, convenience) = {
+        let windows: Vec<Range<usize>> = [1, 3]
+            .into_iter()
+            .flat_map(|len| (0..=n.saturating_sub(len)).map(move |i| i..(i + len).min(n)))
+            .collect();
+        let (whole, per_run, per_window, convenience) = {
             let g = v.gatherer();
             let whole = g.gather(0..n).expect("gather whole");
             let per_run: Vec<GatheredRows> = runs
                 .iter()
                 .map(|(_, r)| g.gather(r.clone()).expect("gather run"))
                 .collect();
+            let per_window: Vec<GatheredRows> = windows
+                .iter()
+                .map(|r| g.gather(r.clone()).expect("gather window"))
+                .collect();
             let convenience = v.gather(0..n).expect("gather");
-            (whole, per_run, convenience)
+            (whole, per_run, per_window, convenience)
         };
         let rebuilt: Vec<LogRecord> = v.by_ref().collect::<Result<_, _>>().expect("rebuild");
         prop_assert_eq!(rebuilt.len(), n);
@@ -284,10 +296,35 @@ fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
             assert_gather(got, r, &rebuilt, &block_rows, &refs, &columned, &label)?;
             prop_assert_eq!(got.batch_stream_refs.len(), 1, "a run is one stream");
         }
+        for (r, got) in windows.iter().zip(&per_window) {
+            assert_gather(got, r, &rebuilt, &block_rows, &refs, &columned, &label)?;
+        }
         seen.blocks += 1;
         seen.runs += runs.len();
         seen.multi_stream_blocks += usize::from(runs.len() > 1);
         seen.dict_columns += whole.batch.dyn_col_dicts.iter().flatten().count();
+        let whole_distinct = |name: &str| {
+            whole
+                .batch
+                .dyn_columns
+                .iter()
+                .zip(&whole.batch.dyn_col_dicts)
+                .find(|(c, _)| c.name == name)
+                .and_then(|(_, d)| d.as_ref())
+                .map_or(0, |d| d.distinct.len())
+        };
+        seen.sparse_dict_calls += per_window
+            .iter()
+            .filter(|got| {
+                got.batch
+                    .dyn_columns
+                    .iter()
+                    .zip(&got.batch.dyn_col_dicts)
+                    .any(|(c, d)| {
+                        d.is_some() && whole_distinct(&c.name) > 4 * got.batch.num_rows
+                    })
+            })
+            .count();
         seen.residual_rows += whole
             .batch
             .residual_attrs
@@ -319,7 +356,10 @@ fn corpus(n: usize, streams: u32, seed: u64) -> Vec<LogRecord> {
             let r = next();
             let s = (r % u64::from(streams)) as u32;
             let ts = T0 + ((r >> 8) % (3 * HOUR as u64)) as i64;
-            let mut attrs = Vec::new();
+            let mut attrs = vec![(
+                "c.host".to_string(),
+                AttrValue::Str(format!("host-{}", (r >> 50) % 24)),
+            )];
             if r & (1 << 30) != 0 {
                 attrs.push((
                     "a.region".to_string(),
@@ -423,6 +463,7 @@ fn ranged_gather_equals_from_records_of_rebuilt_rows() {
             total.runs += seen.runs;
             total.multi_stream_blocks += seen.multi_stream_blocks;
             total.dict_columns += seen.dict_columns;
+            total.sparse_dict_calls += seen.sparse_dict_calls;
             total.residual_rows += seen.residual_rows;
             objects += 1;
         }
@@ -431,6 +472,10 @@ fn ranged_gather_equals_from_records_of_rebuilt_rows() {
     assert!(total.multi_stream_blocks > 0, "no block interleaved streams");
     assert!(total.runs > total.blocks, "no block held more than one run");
     assert!(total.dict_columns > 0, "no gathered column was dictionary-shaped");
+    assert!(
+        total.sparse_dict_calls > 0,
+        "no window gathered from a dictionary much larger than itself"
+    );
     assert!(total.residual_rows > 0, "no gathered row had a residual");
 }
 
@@ -683,8 +728,22 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
             .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
             .unwrap_or_else(|_| "n/a".into())
     };
+    let shape = v.gather(0..n).expect("gather");
+    let dicts: Vec<(String, usize)> = shape
+        .batch
+        .dyn_columns
+        .iter()
+        .zip(&shape.batch.dyn_col_dicts)
+        .filter_map(|(c, d)| d.as_ref().map(|d| (c.name.clone(), d.distinct.len())))
+        .collect();
+    println!(
+        "probe block: {n} rows, {} runs, {} dynamic columns, dictionary columns (name, distinct) {dicts:?}",
+        runs.len(),
+        shape.batch.dyn_columns.len()
+    );
     const REPS: usize = 6;
     let mut whole_ns = Vec::new();
+    let mut gather_ns = Vec::new();
     let mut per_run_ns = Vec::new();
     for rep in 0..REPS * 2 {
         let whole_first = rep % 2 == 0;
@@ -693,6 +752,7 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
         let rows_out = if whole_first {
             let g = v.gatherer();
             let whole = g.gather(0..n).expect("gather");
+            gather_ns.push(t.elapsed().as_nanos() as f64);
             let mut rows = 0;
             for r in &runs {
                 rows += whole.batch.slice(r.clone()).expect("slice").num_rows;
@@ -724,13 +784,21 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
         v.sort_by(|a, b| a.total_cmp(b));
         v[v.len() / 2]
     };
-    let (w, p) = (median(&mut whole_ns), median(&mut per_run_ns));
+    let (w, g, p) = (
+        median(&mut whole_ns),
+        median(&mut gather_ns),
+        median(&mut per_run_ns),
+    );
     println!(
-        "probe median whole+slice {:.1} ns/row, per-run {:.1} ns/row, per-run/whole {:.2}",
+        "probe median whole+slice {:.1} ns/row (gather {:.1}, slices {:.1}), per-run {:.1} ns/row {:.1} ns/run, per-run/whole+slice {:.2}",
         w / n as f64,
+        g / n as f64,
+        (w - g) / n as f64,
         p / n as f64,
+        p / runs.len() as f64,
         p / w
     );
     assert_eq!(whole_ns.len(), REPS);
+    assert_eq!(gather_ns.len(), REPS);
     assert_eq!(per_run_ns.len(), REPS);
 }

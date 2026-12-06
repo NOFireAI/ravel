@@ -36,8 +36,8 @@ use crate::stream_dir::StreamDir;
 /// reads through, the batch id each referenced entry took, and the ids.
 struct DictBuild {
     source: Arc<DictValues>,
-    /// Batch id per source entry, `u32::MAX` until a kept row references it.
-    remap: Vec<u32>,
+    /// Batch id per referenced source entry.
+    remap: Remap,
     distinct: Vec<Vec<u8>>,
     ids: Vec<u32>,
     /// Interner for values that reach this column from another source (an
@@ -46,9 +46,48 @@ struct DictBuild {
     extra: Option<HashMap<Vec<u8>, u32>>,
 }
 
+/// Batch id per source entry. A call gathering few rows against a large
+/// dictionary maps only the entries it references, so its setup does not
+/// scale with the dictionary.
+enum Remap {
+    /// `u32::MAX` until a kept row references the entry.
+    Dense(Vec<u32>),
+    Sparse(HashMap<usize, u32>),
+}
+
+impl Remap {
+    fn new(entries: usize, rows: usize) -> Self {
+        if entries <= rows.saturating_mul(4) {
+            Remap::Dense(vec![u32::MAX; entries])
+        } else {
+            Remap::Sparse(HashMap::new())
+        }
+    }
+
+    fn get(&self, key: usize) -> Option<u32> {
+        match self {
+            Remap::Dense(v) => v.get(key).copied().filter(|&id| id != u32::MAX),
+            Remap::Sparse(m) => m.get(&key).copied(),
+        }
+    }
+
+    fn set(&mut self, key: usize, id: u32) {
+        match self {
+            Remap::Dense(v) => {
+                if let Some(slot) = v.get_mut(key) {
+                    *slot = id;
+                }
+            }
+            Remap::Sparse(m) => {
+                m.insert(key, id);
+            }
+        }
+    }
+}
+
 impl DictBuild {
-    fn new(source: Arc<DictValues>) -> Self {
-        let remap = vec![u32::MAX; source.len()];
+    fn new(source: Arc<DictValues>, rows: usize) -> Self {
+        let remap = Remap::new(source.len(), rows);
         DictBuild {
             source,
             remap,
@@ -73,12 +112,8 @@ impl DictBuild {
     /// entry; a non-UTF-8 entry is `None`, an absent cell, as
     /// `rebuild_record` treats it.
     fn key(&mut self, key: usize, utf8: bool) -> Result<Option<u32>, LogSegError> {
-        let slot = *self
-            .remap
-            .get(key)
-            .ok_or_else(|| LogSegError::Corrupted(format!("dictionary key {key} out of range")))?;
-        if slot != u32::MAX {
-            return Ok(Some(slot));
+        if let Some(id) = self.remap.get(key) {
+            return Ok(Some(id));
         }
         let bytes = self
             .source
@@ -92,7 +127,7 @@ impl DictBuild {
             Some(&id) => id,
             None => self.intern_new(&bytes)?,
         };
-        self.remap[key] = id;
+        self.remap.set(key, id);
         Ok(Some(id))
     }
 
@@ -124,6 +159,8 @@ struct ColBuild {
     /// The output row (plus one) whose cell this column last took, so a
     /// later same-`(name, type)` attribute of that row becomes a residual.
     taken: usize,
+    /// Output rows of the call.
+    rows: usize,
 }
 
 impl ColBuild {
@@ -135,6 +172,7 @@ impl ColBuild {
             validity: Bitmap::with_capacity(rows),
             dict: None,
             taken: 0,
+            rows,
         }
     }
 
@@ -183,7 +221,7 @@ impl ColBuild {
             .as_ref()
             .is_some_and(|d| Arc::ptr_eq(&d.source, source));
         if self.dict.is_none() && self.cells.is_empty() {
-            self.dict = Some(DictBuild::new(Arc::clone(source)));
+            self.dict = Some(DictBuild::new(Arc::clone(source), self.rows));
         } else if !same {
             let bytes = source.entry(key).ok_or_else(|| {
                 LogSegError::Corrupted(format!("dictionary key {key} out of range"))
