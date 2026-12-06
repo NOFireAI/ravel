@@ -462,6 +462,8 @@ only reachable through it.
   POSTINGS rebuild — ADR-0049 decision 6), for a term D1 already reduces to
   O(1) records per cursor. The remaining row-form cost sits in the writer
   buffer, which is already bounded by `l1_part_memory_target_bytes`.
+  (Reopened for eligible unkeyed buckets with no separate encoder; see the
+  scatter route amendment below.)
 - **C-only (admission without D1).** Rejected as primary: its win is
   data-dependent. If `EventTime` is unordered within a `CounterID` run,
   `D = 617` and 617 × 80 MB ≈ 49 GB still OOMs. Admission is worth its ~100
@@ -678,3 +680,29 @@ the target above the 256 MiB stored cap made the cap the binding target and
 the probe ran from the first 256 MiB of payload.
 
 ---
+
+## Amendment (2026-12-06): the scatter route amendment, alternative E without a second encoder (ADR-3853, #4937)
+
+<!-- amendment-applies: sections="Rejected alternatives" pointer="scatter route amendment" -->
+
+Alternative E was rejected because a columnar gather-merge needed a
+bespoke encode path, forking the writer ADR-0032 shares between L0 and L1
+(FIELD_DIR rebuild under the column cap, `attrs_raw` overflow, Bloom
+sizing, POSTINGS rebuild). ADR-3853's scatter route amendment reopens the
+idea for unkeyed buckets in a form that answers that objection: each L0
+input is decoded once into columnar fragments through `RowBlock::gather`
+(PR #4931), and each output range is encoded once through the existing
+`RlogWriter::push_columnar`, so the only encoder is the shared writer and
+FIELD_DIR, overflow, Bloom, POSTINGS, SKIP_IDX and KEY_IDX stay in it.
+`push_columnar` reproduced six real published L1 parts byte for byte
+(measured, #3853 comment 7461107692). The part-cut estimate and the
+declared-column stats are computed by the merge's part builder from each
+`LogRecord` today, not by the writer, so the scatter route must reproduce
+both from columnar rows; ADR-3853's amendment states that obligation.
+
+The objection stands for anything that would encode outside the shared
+writer. Byte parity on a real hour, both routes over the same L0 inputs, is
+a precondition for enabling the route by default. Keyed and mixed buckets
+keep the merge this ADR and ADR-3853 describe. The scratch the route needs
+is ADR-3853 D2's scratch directory, not the in-bucket temporary objects
+alternative A weighed, so the key layout is unchanged.

@@ -124,8 +124,9 @@ millions of GETs; a loud refusal is better than that until the fix lands.
 
 After this ADR's merge ships, the same plan routes instead: a plan that is
 resident over all inputs runs the single-level merge as today; any other
-plan (fetch-per-pass or cursor over all inputs) runs the two-level merge.
-The refusal remains for a two-level plan that cannot run: a group size
+plan (fetch-per-pass or cursor over all inputs) runs the two-level merge
+(an eligible unkeyed bucket may take a one-pass scatter route instead; see
+the scatter route amendment below). The refusal remains for a two-level plan that cannot run: a group size
 under 2, a level-2 plan that is neither resident nor fetch-per-pass at one
 level-1 worker (D4's constraint (b) fails at `W1 = 1`), or scratch headroom
 below the unit's need (D2). The error names which of the three.
@@ -234,7 +235,10 @@ The scratch directory is a new config input: `--scratch-dir` on
 `ravel-cli maintain compact-bucket` and `compact-tenant`, and a field on
 the operator's maintain Deployment that mounts an ephemeral volume
 (Consequences). With no directory configured, the two-level route refuses
-(D0); the single-level merge is unaffected.
+(D0); the single-level merge is unaffected. The scatter route keeps a
+second kind of scratch in the same directory, private columnar extents
+rather than RLOG runs, under the same lock and wipe rules (see the scatter
+route amendment below).
 
 Why local scratch rather than transient objects or memory is in Rejected
 alternatives.
@@ -1445,3 +1449,205 @@ that is level 1's, level 1 drops by about 7.5 us/record, about 15% of its
 No command-line flag sets the field yet, so no production caller changes
 behaviour. The A/B measurement and any change of the default are
 follow-ups on #4901.
+
+## Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)
+
+<!-- amendment-applies: sections="D0. Refuse or route|D2. Scratch runs" pointer="scatter route amendment" -->
+
+D0 routes every plan that is not resident over all inputs to the two-level
+merge, and D2 gives that merge one kind of scratch, RLOG runs. On a real
+shard-hour the two-level merge decodes and encodes every row twice, once
+per level, and costs more than a same-node budget allows. This amendment
+adds a second route for eligible buckets: each L0 row is decoded once into
+columnar fragments on local scratch and encoded once into the published
+part. It is the route of the #3853 phase 4 plan (#3853 comment 7462992289,
+"Phase 4 plan adopted"). None of it is built yet; the plan's tasks T4a
+(scratch extent codec), T4b (ordering iterator) and T5 (the route and its
+fallback in `crates/ravel-maintain/src/rlog.rs`) build it, and it stays off
+until the gates under "Activation" pass.
+
+Every figure below is marked measured, with the #3853 comment it comes
+from, or predicted.
+
+### Why: the measured evidence
+
+- **Nothing can be copied.** A census of a real sealed shard-hour
+  (`sustain-b32`, shard 0, hour 499044: 12,405 inputs, 114,276,494 rows,
+  1,221 streams) found 0 copyable rows in the current L0 block layout, and
+  at most 1.4% (1.57M rows) even with per-stream chunks cut at 60 s windows
+  (measured, #3853 comment 7461435549; the rerun in comment 7462827829
+  confirms 0). So the route copies nothing: it decodes and re-encodes
+  every row.
+- **The order has to be restored.** Read in canonical order, 34,453,824
+  rows (30.1%) are out of order within their stream, all 1,221 streams have
+  at least one such row (measured, comment 7461435549), and a row sits up
+  to 6 inputs behind the earliest input carrying a larger ts in its stream
+  (measured, comment 7462827829, which corrects the earlier lower bound
+  of 3). So the route re-sorts; it cannot assume in-order input.
+- **What a row costs on real parts.** Re-encoding six published L1 parts
+  (2,522,308 records, one repetition, n2d-standard-8) cost 28.67 us/record
+  to decode through `rebuild_record`, 23.25 us/record to encode through the
+  row path (`push`, what compaction does today) and 16.84 us/record through
+  `push_columnar` (15.50 encode plus 1.34 batch build). Every arm
+  reproduced every part byte for byte (measured, comment 7461107692).
+- **What the two-level merge costs.** The 0.37.0 release compacted one
+  real shard-hour (114,022,374 rows, 12,052 inputs) at 52.7 us/row on an
+  n2d-standard-32 (level 1 24.6, level 2 27.8; measured, comment
+  7455624886) and at 64.1 us/row on an n2d-standard-8 (level 1 31.8,
+  level 2 31.8; measured, comment 7455939326). Each level pays roughly one
+  decode and one encode.
+
+The plan's maintenance budget is 20.8 us/row (predicted, an engineering
+target: 4.5 for L0 decode and gather, 2.0 for ordering and scratch, 13.5
+for the final encode, 0.8 for catalog and publish; comment 7462992289).
+
+### S1. The route
+
+For an eligible bucket (S2) that D0 would send to the two-level merge, and
+with the knob of S6 on, the unit runs these steps instead of levels 1
+and 2:
+
+1. **Scatter.** Each L0 input is read and decoded once, in canonical order.
+   Its decoded blocks are turned into per-stream columnar fragments with
+   `RowBlock::gather` (`crates/ravel-logseg/src/reader.rs`, PR #4931),
+   which builds a `ColumnarLogBatch` from a decoded block without a
+   `LogRecord` per row.
+2. **Spill.** The fragments are written to private extents in the unit's
+   scratch directory (S4).
+3. **Order.** For each output range, the stream's fragments are read back
+   and restored to the exact order `(ts, canonical input ordinal, source
+   row ordinal)`. Duplicates are kept: two rows with equal content are two
+   records, as everywhere else in compaction.
+4. **Encode.** Each range is encoded once through the existing
+   `RlogWriter::push_columnar` (`crates/ravel-logseg/src/writer.rs`) and
+   published by the existing part sink and compaction record path.
+
+Step 3's order is the order the existing merger already pushes for an
+unkeyed bucket: `(ts, input_index)` with each input's rows in their stored
+order (the module documentation of `crates/ravel-maintain/src/rlog.rs`),
+and the writer stores `(stream_ref, ts)` with ties kept in push order
+(`crates/ravel-logseg/src/writer.rs`, the stable `sort_by` on the row
+path). So the published parts keep the RLOG v5 layout, the same part-cut
+estimator, the same range boundaries (`rlog_range_records`) and the same
+part-index windows per range. At identical settings, a scatter build
+publishes the same part keys and bytes as the existing merger. T5's
+acceptance is that equality, asserted on fixtures and on a real hour (S6).
+The part-cut estimator sees the same records in the same order; S3 states
+what that requires of a builder that has no `LogRecord`.
+
+### S2. Eligibility and fallback
+
+- **Eligible:** a bucket whose inputs all carry the same clustering
+  descriptor and that descriptor is unkeyed (no input carries key
+  columns), so the merge width is 1 ns and the output order is
+  `(stream_ref, ts)`.
+- **Not eligible:** a keyed bucket, and a mixed bucket whose inputs carry
+  different descriptors. They take the existing two-level route, as does
+  every bucket while the knob is off. A plan resident over all inputs keeps
+  the single-level merge whatever the bucket.
+- **Ordering budget.** Step 3 holds, for one stream at a time, the
+  fragments of every input whose ts span overlaps the rows being emitted.
+  A range whose overlap would exceed the route's ordering budget is built
+  by the existing two-level route instead. The range cut and each range's
+  part-index window do not depend on the route (the range workers
+  amendment above), so a fallback range publishes the same parts as a
+  scatter range would. How T5 obtains that range's runs is its own
+  choice; this amendment fixes only that the fallback is the existing,
+  tested code.
+- **Counted.** The unit reports how many rows each route built, so the
+  fallback share is a figure, not an inference.
+
+The fallback share has a bound in the plan: at 64.1 us/row for fallback
+rows (measured, P0c, comment 7455939326) against the 20.8 us/row budget,
+at most 2.8% of rows can fall back before the weighted cost passes 22
+us/row (predicted, comment 7462992289: `(1 - f) x 20.8 + f x 64.1 <= 22`
+gives `f <= 1.2 / 43.3`, about 2.8%).
+
+### S3. Why ADR-0979's objection to alternative E no longer applies
+
+ADR-0979 rejected a columnar gather-merge (its alternative E) because it
+needed a bespoke encode path that would fork the one writer ADR-0032
+shares between L0 and L1: FIELD_DIR rebuild under the 1,000-column cap,
+`attrs_raw` overflow, Bloom sizing and the POSTINGS rebuild. The scatter
+route has no separate encoder. Its only encoder is `push_columnar` on the
+same `RlogWriter`, so field assignment, overflow, Bloom, POSTINGS,
+SKIP_IDX and KEY_IDX stay in the shared writer. What the route adds is the
+read side (gather into fragments) and the ordering of fragments, neither of
+which writes a published byte.
+
+Two per-part figures are not the writer's today: the merge's part builder
+computes the part-cut estimate (`estimate_record`) and accumulates the
+declared-column stats stamped into the compaction record
+(`DeclaredStatAccum::observe_record`) from each `LogRecord` it pushes, in
+`crates/ravel-maintain/src/rlog.rs`. The scatter route has no `LogRecord`,
+so it computes both from columnar rows and must reproduce them exactly:
+a different estimate moves a part cut, and a different stamp changes the
+compaction record. T5 either shares one implementation between the two
+builders or asserts equality per part, and the differential in S6
+compares the compaction record as well as the parts.
+
+The objection's premise is checked by measurement, not assumed: the
+writer-path A/B reproduced six real published parts byte for byte through
+`push_columnar` (comment 7461107692). Those were L1 parts re-encoded, not
+an hour built from L0. So real-hour byte parity, both routes over the same
+real L0 hour, is a precondition for turning the route on by default (S6).
+
+### S4. Scratch extents
+
+The fragments live in extents under the unit's directory in `scratch_dir`:
+
+- **Private and disposable.** No extent is published, listed by the
+  catalog or read by another process. An extent starts with a magic and a
+  format byte; that pair identifies the codec and refuses a foreign or
+  stale file with a typed error. It is not a versioned contract: the
+  process wipes the directory at start and holds its lock while it runs
+  (D2), so a process reads only extents it wrote itself, and the format
+  byte may change in any release without an ADR. The RLOG layout, the proto schemas and the key
+  layout are untouched, so no RLOG version bump is needed.
+- **Owned by the unit.** Extents follow D2's rules and ADR-0065's two-level
+  merge amendment: the process's exclusive lock on `scratch_dir`, the wipe
+  at process start and at unit end whatever the outcome, and removal of
+  every unit directory the process did not create.
+- **Admitted and enforced.** Before its first block GET the unit reserves
+  a route-specific amount of scratch, sized from the route's measured peak
+  live bytes (what the extents hold at once), not from its cumulative
+  write traffic. The two differ: the two-level merge wrote 18.3 GB of runs
+  over its life on a 6.89 GB hour, 2.7 times the input (measured, comment
+  7455624886), while D2 reserves 1.3 times the inputs. The scatter factor
+  is set from the offline differential's measured peak (S6), not predicted
+  here. Every extent write checks the unit's live scratch bytes against
+  that reservation and refuses with a typed error before it would pass
+  it, so the route does not depend on the volume running out of space to
+  stop.
+- **Rebuilt, never recovered.** A crash or restart loses the extents, and
+  the unit starts again from the immutable L0 objects in object storage
+  (GCS on the benchmark). No durability and no recovery path reads an
+  extent.
+
+### S5. Memory
+
+The target working set for one unit on the scatter route is 8-12 GiB
+(predicted, not measured). Its terms are the largest stream's ordering
+window (S2), the input reads in prefetch, the in-flight part encoders and
+the spill buffers that batch fragment writes. For scale, the two-level
+merge peaked at 16.5 GiB on 32 vCPU and 17.5 GiB on 8 vCPU (measured,
+comments 7455624886 and 7455939326). The route charges its memory to the
+same `MergeMemoryTracker` and the same unit ceiling `U` as the other
+routes, and a range whose ordering window cannot fit falls back (S2)
+rather than running over the ceiling.
+
+### S6. Activation
+
+The route sits behind a compactor knob, off by default; T5 names it. It
+stays off by default until both of these pass:
+
+- **The offline differential.** Both routes compact the same real hour at
+  identical settings and publish identical part bytes and keys. This run
+  also measures the peak live scratch bytes S4 sizes from and the
+  fallback share S2 bounds.
+- **The four-cycle co-located run.** Four consecutive hourly cycles at the
+  benchmark rate with ingest and maintenance on one node, scored as the
+  plan's task T7 states (comment 7462992289).
+
+Until then no production caller changes behaviour, and D0 to D6 describe
+what runs.
