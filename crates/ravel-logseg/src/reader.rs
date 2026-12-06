@@ -1615,6 +1615,7 @@ impl BlockScan {
             field_dir: Arc::clone(&self.field_dir),
             block,
             rows,
+            projected: !strict,
         }))
     }
 
@@ -1811,6 +1812,9 @@ pub struct RowBlock {
     block: DecodedBlock,
     /// Block row positions of the surviving rows, ascending.
     rows: Vec<usize>,
+    /// Whether the scan decoded a column subset, so [`Self::gather`] would
+    /// read a skipped column as absent.
+    projected: bool,
 }
 
 impl std::fmt::Debug for RowBlock {
@@ -1839,6 +1843,36 @@ impl RowBlock {
     /// Block row positions of the surviving rows, ascending.
     pub fn rows(&self) -> &[usize] {
         &self.rows
+    }
+
+    /// The surviving rows `range` (indexes into [`Self::rows`]) as a
+    /// [`ColumnarLogBatch`], in order, built without a [`LogRecord`] per row.
+    ///
+    /// The batch equals [`ColumnarLogBatch::from_records`] over the records
+    /// [`BlockScan::next_block`] would return for those rows, except that a
+    /// dynamic `Str` or `Bytes` column the block holds in dictionary form
+    /// carries a [`StrColumnDict`](crate::StrColumnDict) in
+    /// `dyn_col_dicts`, narrowed to the entries the rows reference. Holds
+    /// only the streams and dynamic columns the rows use.
+    ///
+    /// Refused with [`LogSegError::LimitExceeded`] on a block from a scan
+    /// that decoded a column subset, and for a range past [`Self::len`].
+    pub fn gather(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Result<crate::ColumnarLogBatch, LogSegError> {
+        if self.projected {
+            return Err(LogSegError::LimitExceeded(
+                "gather needs a block decoded with every column".into(),
+            ));
+        }
+        let rows = self.rows.get(range.clone()).ok_or_else(|| {
+            LogSegError::LimitExceeded(format!(
+                "gather range {range:?} past {} surviving rows",
+                self.rows.len()
+            ))
+        })?;
+        crate::gather::gather_rows(&self.stream_dir, &self.field_dir, &self.block, rows)
     }
 
     /// How many rows survived the exact filter.
