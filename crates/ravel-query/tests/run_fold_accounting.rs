@@ -46,7 +46,7 @@ use ravel_segment::{
     VERSION_V7, decode_catalog_v5, open_from_full,
 };
 use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId, TimeRange};
-use tikv_jemalloc_ctl::{Access, AsName, epoch, stats};
+use tikv_jemalloc_ctl::{Access, AsName, epoch, stats, thread};
 use uuid::Uuid;
 
 #[global_allocator]
@@ -87,6 +87,22 @@ fn now_ns() -> i64 {
 fn allocated() -> u64 {
     epoch::advance().expect("jemalloc epoch");
     stats::allocated::read().expect("jemalloc stats.allocated") as u64
+}
+
+/// The bytes `f` left allocated, from jemalloc's counters of what this
+/// thread allocated and freed. `stats.allocated` is process-wide: another
+/// thread's frees, or its thread cache returning to the arena, move it inside
+/// the window, so it cannot size one allocation exactly.
+fn thread_net<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let allocated = thread::allocatedp::read().expect("jemalloc thread.allocatedp");
+    let deallocated = thread::deallocatedp::read().expect("jemalloc thread.deallocatedp");
+    let (a0, d0) = (allocated.get(), deallocated.get());
+    let out = f();
+    let net = allocated
+        .get()
+        .saturating_sub(a0)
+        .saturating_sub(deallocated.get().saturating_sub(d0));
+    (out, net)
 }
 
 fn series_labels(i: usize) -> (SeriesId, LabelSet) {
@@ -278,20 +294,17 @@ fn observe(charged: u64) {
 }
 
 /// The R5 allocator self-check: jemalloc is the global allocator when a
-/// 1 MiB allocation moves `stats.allocated` by 1 MiB.
+/// 1 MiB allocation moves this thread's jemalloc counters by 1 MiB.
 fn jemalloc_check(lines: &mut Vec<String>) {
-    let before = allocated();
-    let held: Vec<u8> = Vec::with_capacity(MIB as usize);
-    let after = allocated();
+    let (held, delta) = thread_net(|| Vec::<u8>::with_capacity(MIB as usize));
     std::hint::black_box(&held);
     drop(held);
-    let delta = after.saturating_sub(before);
     let line = format!("R5 jemalloc_check delta={delta}");
     println!("{line}");
     lines.push(line);
     assert!(
         (MIB..2 * MIB).contains(&delta),
-        "a {MIB}-byte Vec moved stats.allocated by {delta} B: jemalloc is not measuring"
+        "a {MIB}-byte Vec moved thread.allocated by {delta} B: jemalloc is not measuring"
     );
 }
 
@@ -308,9 +321,7 @@ fn table_formula_check() {
         ),
         ("prefix_ids", run_fold_support::prefix_ids_table),
     ] {
-        let before = allocated();
-        let table = build(SERIES);
-        let measured = allocated().saturating_sub(before);
+        let (table, measured) = thread_net(|| build(SERIES));
         let formula = table.formula_bytes();
         let error = i128::from(formula) - i128::from(measured);
         println!(
