@@ -202,9 +202,11 @@ impl PartSettings {
                 .iter()
                 .map(|(n, t)| format!("{n}:{t:?}"))
                 .collect::<Vec<_>>(),
-            self.sort_descriptor
-                .as_ref()
-                .map(|d| d.key_columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>()),
+            self.sort_descriptor.as_ref().map(|d| d
+                .key_columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()),
             self.clustering_generation,
         )
     }
@@ -238,8 +240,8 @@ fn recover_settings(
         .and_then(WriteVersion::new)
         .map_err(|e| format!("trailer version: {e}"))?;
 
-    let bloom = section_bytes(bytes, footer, kind::BLOOM)?
-        .ok_or_else(|| "no BLOOM section".to_string())?;
+    let bloom =
+        section_bytes(bytes, footer, kind::BLOOM)?.ok_or_else(|| "no BLOOM section".to_string())?;
     let bloom = RlogBloomSection::parse(&bloom, field_dir).map_err(|e| format!("BLOOM: {e}"))?;
     let covered: HashSet<u32> = bloom.covered().iter().copied().collect();
     let (token_blooms, bloom_scope) = if covered.is_empty() {
@@ -254,7 +256,12 @@ fn recover_settings(
         if uncovered.is_empty() {
             (true, BloomScope::All)
         } else {
-            (true, BloomScope::Undeclared { declared: uncovered })
+            (
+                true,
+                BloomScope::Undeclared {
+                    declared: uncovered,
+                },
+            )
         }
     };
 
@@ -761,8 +768,13 @@ fn print_table(doc: &Value) {
     let _ = writeln!(
         out,
         "parts {}  records {}  bytes {}  repetitions {}  decode {:.3} us/record",
-        doc["parts"], doc["footer_records"], doc["bytes"], doc["repetitions"],
-        doc["decode_thread_cpu_us_per_record"].as_f64().unwrap_or(0.0)
+        doc["parts"],
+        doc["footer_records"],
+        doc["bytes"],
+        doc["repetitions"],
+        doc["decode_thread_cpu_us_per_record"]
+            .as_f64()
+            .unwrap_or(0.0)
     );
     let _ = writeln!(
         out,
@@ -831,15 +843,32 @@ struct FixtureShape {
 
 fn fixture_records(index: usize, records: usize) -> Vec<LogRecord> {
     const WORDS: [&str; 16] = [
-        "request", "completed", "failed", "retrying", "upstream", "timeout", "cache", "miss",
-        "user", "session", "query", "rows", "worker", "queue", "lease", "flushed",
+        "request",
+        "completed",
+        "failed",
+        "retrying",
+        "upstream",
+        "timeout",
+        "cache",
+        "miss",
+        "user",
+        "session",
+        "query",
+        "rows",
+        "worker",
+        "queue",
+        "lease",
+        "flushed",
     ];
     const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
     let mut rng = StdRng::seed_from_u64(0x3853 ^ index as u64);
     let streams: Vec<(ravel_types::logstream::LogStreamId, Vec<u8>)> = (0..40)
         .map(|s| {
             let res = vec![
-                ("app".to_string(), AttrValue::Str(format!("app-{:02}", s / 8))),
+                (
+                    "app".to_string(),
+                    AttrValue::Str(format!("app-{:02}", s / 8)),
+                ),
                 ("pod".to_string(), AttrValue::Str(format!("pod-{s:03}"))),
             ];
             (
@@ -1084,7 +1113,10 @@ fn main() {
         serde_json::to_string_pretty(&doc).expect("serialize report")
     );
     print_table(&doc);
-    if results.iter().any(|r| r.samples[Arm::Row.index()].len() < args.repetitions) {
+    if results
+        .iter()
+        .any(|r| r.samples[Arm::Row.index()].len() < args.repetitions)
+    {
         eprintln!(
             "a part did not reproduce under the row arm: the recovered writer settings are wrong (zstd level, page choice or targets?)"
         );
@@ -1132,7 +1164,11 @@ mod tests {
         assert_eq!(results.len(), n);
         let row: Vec<&Mismatch> = mismatches.iter().filter(|m| m.arm == Arm::Row).collect();
         assert!(row.is_empty(), "row arm mismatches: {row:?}");
-        assert!(results.iter().all(|r| r.samples[Arm::Row.index()].len() == 1));
+        assert!(
+            results
+                .iter()
+                .all(|r| r.samples[Arm::Row.index()].len() == 1)
+        );
     }
 
     #[test]
@@ -1182,7 +1218,10 @@ mod tests {
             .expect("finish_compacted");
         let footer = footer::open(&original).expect("footer");
         let s = recover_settings(&original, &footer, &f, &[]).expect("recover");
-        assert_eq!(s.key_index_fields, vec![("request_id".into(), KeyType::Str)]);
+        assert_eq!(
+            s.key_index_fields,
+            vec![("request_id".into(), KeyType::Str)]
+        );
         assert_eq!(s.clustering_generation, 4);
         let (results, mismatches) = measure(vec![("synthetic".into(), original)]);
         assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
