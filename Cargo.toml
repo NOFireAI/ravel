@@ -191,6 +191,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 # observability
 tracing = "0.1"
+# Named directly only where a `Subscriber` impl must spell a tracing-core type
+# that `tracing` does not re-export (`span::Current`); the lockfile already
+# carries it through `tracing`.
+tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Query-path OTLP trace export (ADR-0060), used only by ravel-tracing-export.
 # opentelemetry and opentelemetry_sdk pin the 0.32 line already fixed by

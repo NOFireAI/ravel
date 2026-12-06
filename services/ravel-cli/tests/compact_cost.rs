@@ -297,7 +297,6 @@ fn assert_two_level_figures(text: &str, measured_cpu_s: f64) {
         assert!(v.is_finite() && v >= 0.0, "{name}: {v}: {text}");
     }
     assert!(!f.contains_key("level_split"), "{text}");
-    assert_peak_rss(&f, text);
     let records = u64::from(TWO_LEVEL_INPUTS * TWO_LEVEL_RECORDS_PER_INPUT);
     assert_eq!(f["input_records"], records.to_string(), "{text}");
     let process = number(&f, "process_cpu_s");

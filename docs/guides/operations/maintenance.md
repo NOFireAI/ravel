@@ -538,9 +538,9 @@ this order, and a figure that does not apply prints `null`:
 | `cpu_us_per_input_record` | `process_cpu_s` times 1,000,000 divided by `input_records`; `null` when there are no input records. |
 | `peak_rss_bytes` | The process's peak resident set (`VmHWM` in `/proc/self/status`) in bytes. It is the peak over the process's lifetime, not over the call alone, and `null` off Linux. |
 | `plan_wall_s`, `plan_cpu_s` | From the `compaction merge started` event to the `rlog merge read mode` event. |
-| `level1_wall_s`, `level1_cpu_s`, `level1_cpu_us_per_record` | From the read-mode event to the event whose message begins `rlog two-level merge`. |
-| `level2_wall_s`, `level2_cpu_s`, `level2_cpu_us_per_record` | From the two-level event to the `compaction merge ended` event. |
-| `publish_wall_s`, `publish_cpu_s` | From the merge-ended event to the end of the call. |
+| `level1_wall_s`, `level1_cpu_s`, `level1_cpu_us_per_record` | From the read-mode event to the compactor's two-level event. The match is on that event's whole message, `rlog two-level merge` followed by its ADR reference in parentheses, not on the prefix alone. |
+| `level2_wall_s`, `level2_cpu_s`, `level2_cpu_us_per_record` | From the two-level event to the `compaction merge ended` event. The compactor publishes the compaction record before that event, so the publish is counted here. |
+| `publish_wall_s`, `publish_cpu_s` | From the merge-ended event to the end of the call: the command's own work after the merge, not the compaction publish. |
 
 The window CPU figures are process CPU, read at each event. The two
 per-record level figures divide the level's CPU by `input_records`, in

@@ -145,6 +145,8 @@ tracing-subscriber = { workspace = true }
 # scoped dispatcher that records the compactor's merge events for the CPU
 # split (issue #4905). Workspace pin, already in the lock.
 tracing = { workspace = true }
+# `span::Current`, for the meter's `Subscriber::current_span` (issue #4905).
+tracing-core = { workspace = true }
 # Process CPU time for the same report, through
 # `rustix::time::clock_gettime(ClockId::ProcessCPUTime)` as ravel-bench reads
 # it. Workspace pin, already in the lock.
