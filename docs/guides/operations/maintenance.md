@@ -1207,8 +1207,7 @@ requests list_pages=1 get=4 bytes_read=900 cache_hits=0
 --hour <h>` runs the RLOG copy census over one logs bucket: how much of it a
 block-copy path could carry to L1 unchanged, and why the rest could not. It
 is read-only: LIST and GET requests, no claim and no write. The census
-definitions are in `crates/ravel-maintain/src/rlog_copy_census.rs` and
-`benchmarks/rlog-compaction/README.md`, "Copy census".
+definitions are in `benchmarks/rlog-compaction/README.md`, "Copy census".
 
 The command takes the inputs a compactor would plan from. It lists the
 bucket, drops the late commit records (object-store timestamp at or past
