@@ -248,6 +248,19 @@ this document's.
 | `gather` arm `parts_byte_identical`, `gathered_records` | every part; equal to `input_footer_records` | any difference (the tool exits non-zero) |
 | `encode_sections.unattributed_pct` | 0 to 5 % | outside (the tool exits non-zero) |
 | `threads_arm.records`, `threads_arm.parts_byte_identical` | `input_footer_records`; every part | any difference (the tool exits non-zero) |
+| `threads_arm.records_per_wall_s` at `--threads N` over the same figure at `--threads 1`, on an 8-vCPU host (4 physical cores) | 0.6 N to 0.95 N for N up to 4; 3.0 to 5.5 for N = 6 or 8 (predicted: SMT siblings add less than a core each) | outside the band |
+| `threads_arm.encode_thread_cpu_us_per_record` at `--threads N` over the `columnar` arm's median | 1.0 to 1.15 for N up to 4; 1.1 to 1.6 for N = 6 or 8 (predicted) | outside the band |
+| `zstd1` variation: encode CPU over the `columnar` arm; `bytes_vs_original_pct` | 0.90 to 1.00; +1 % to +6 % (predicted; the fixture measured 0.97 and +2.15 %) | outside either band |
+| `no_token_blooms` variation: encode CPU over the `columnar` arm; `bytes_vs_original_pct` | 0.45 to 0.80; -3 % to -10 % (predicted; the fixture measured 0.46 and -6.24 %) | outside either band |
+| `postings_original` variation: encode CPU over the `columnar` arm; parts whose bytes differ | 0.97 to 1.03; none unless the capped-field retry added a field for that part | outside the band, or a differing part with no retry field |
+
+The threads and variation rows were added on 2026-12-06 while two 20-part
+production runs at `--threads 1` were in progress and before any of their
+output was read; those runs test the variation rows, and the threads rows
+wait for a run at N above 1. The `zstd1` and `no_token_blooms` predictions
+also draw on a node-wide `perf` sample of a real level-2 merge taken the
+same day (issue #3853), in which zstd compression was about 3 % of busy CPU
+and bloom building with its hashing about a quarter.
 
 The fixture below measured the gather ratio at 0.79, above the band. The
 prediction rests on production parts carrying more and longer attributes per
