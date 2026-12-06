@@ -350,12 +350,17 @@ fn refuse_geometry(
 /// [`CompactorConfig::max_compaction_lifetime_ns`]: the `reason` label of
 /// `ravel_maintain_compaction_deadline_abandoned_total`. Each check applies
 /// the predicate publish applies (more than the lifetime elapsed since the
-/// run's start), earlier, so the work after it is never paid for.
+/// run's start), earlier, so the work after it is never paid for; the
+/// after-plan estimate check applies the wall-time model instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeadlineAbandonReason {
     /// After the input records were loaded, before the claim and every
     /// catalog or block read.
     AfterPlan,
+    /// After a two-level RLOG merge settled its worker counts, before level
+    /// 1, when the elapsed time plus [`estimate_unit_levels_secs`] at those
+    /// counts passes the lifetime. Only with admission on.
+    EstimateAfterPlan,
     /// After a two-level RLOG merge's level 1, before level 2 reads a run.
     BetweenLevels,
     /// Before an RLOG output part's PUT.
@@ -363,8 +368,9 @@ pub enum DeadlineAbandonReason {
 }
 
 impl DeadlineAbandonReason {
-    pub const ALL: [DeadlineAbandonReason; 3] = [
+    pub const ALL: [DeadlineAbandonReason; 4] = [
         DeadlineAbandonReason::AfterPlan,
+        DeadlineAbandonReason::EstimateAfterPlan,
         DeadlineAbandonReason::BetweenLevels,
         DeadlineAbandonReason::BeforePartPut,
     ];
@@ -373,6 +379,7 @@ impl DeadlineAbandonReason {
     pub fn name(self) -> &'static str {
         match self {
             DeadlineAbandonReason::AfterPlan => "after_plan",
+            DeadlineAbandonReason::EstimateAfterPlan => "estimate_after_plan",
             DeadlineAbandonReason::BetweenLevels => "between_levels",
             DeadlineAbandonReason::BeforePartPut => "before_part_put",
         }
@@ -383,6 +390,7 @@ impl DeadlineAbandonReason {
     fn checkpoint(self) -> &'static str {
         match self {
             DeadlineAbandonReason::AfterPlan => "deadline_after_plan",
+            DeadlineAbandonReason::EstimateAfterPlan => "estimate_after_plan",
             DeadlineAbandonReason::BetweenLevels => "deadline_between_levels",
             DeadlineAbandonReason::BeforePartPut => "deadline_before_part_put",
         }
@@ -391,6 +399,7 @@ impl DeadlineAbandonReason {
     fn counter(self) -> &'static AtomicU64 {
         match self {
             DeadlineAbandonReason::AfterPlan => &DEADLINE_ABANDONED_AFTER_PLAN,
+            DeadlineAbandonReason::EstimateAfterPlan => &DEADLINE_ABANDONED_ESTIMATE_AFTER_PLAN,
             DeadlineAbandonReason::BetweenLevels => &DEADLINE_ABANDONED_BETWEEN_LEVELS,
             DeadlineAbandonReason::BeforePartPut => &DEADLINE_ABANDONED_BEFORE_PART_PUT,
         }
@@ -398,6 +407,7 @@ impl DeadlineAbandonReason {
 }
 
 static DEADLINE_ABANDONED_AFTER_PLAN: AtomicU64 = AtomicU64::new(0);
+static DEADLINE_ABANDONED_ESTIMATE_AFTER_PLAN: AtomicU64 = AtomicU64::new(0);
 static DEADLINE_ABANDONED_BETWEEN_LEVELS: AtomicU64 = AtomicU64::new(0);
 static DEADLINE_ABANDONED_BEFORE_PART_PUT: AtomicU64 = AtomicU64::new(0);
 
@@ -411,11 +421,13 @@ pub fn compaction_deadline_abandoned_total(reason: DeadlineAbandonReason) -> u64
 /// `ravel_maintain_compaction_admission_deferred_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdmissionDeferReason {
-    /// Every slot of [`CompactorConfig::unit_concurrency`] is held by a
-    /// running unit.
+    /// The unit fits the limit at some grant, but the running units already
+    /// number [`CompactorConfig::unit_concurrency`], or leave less of the
+    /// merge budget than the largest-`k` grant it fits at.
     NoSlots,
-    /// With the slots left, this unit's estimate or a running unit's
-    /// re-estimate passes the safety fraction of the lifetime.
+    /// The unit's estimate passes the limit even with the whole budget and
+    /// every core (`k = 1`), and other units are running; it starts alone
+    /// once none is.
     Estimate,
 }
 
@@ -449,43 +461,123 @@ pub fn compaction_admission_deferred_total(reason: AdmissionDeferReason) -> u64 
     reason.counter().load(Ordering::Relaxed)
 }
 
-/// The one-unit RLOG merge cost, in core-microseconds per input row: 7,308
-/// core-seconds for 114,022,374 rows on 8 vCPU, 25.0 min wall (issue #4927).
-/// The same bucket on 32 vCPU measured 52.7 (6,014 core-seconds, 24.5 min).
-pub const UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW: f64 = 64.1;
-/// The RLOG merge cost with four units sharing 8 vCPU: measured 80 to 82
-/// core-microseconds per row (issue #4927); the midpoint.
-pub const UNIT_ESTIMATE_FOUR_UNIT_US_PER_ROW: f64 = 81.0;
-/// The cores one RLOG merge keeps busy however many it is given: 7,308
-/// core-seconds over 1,500 s of wall on 8 vCPU. The 32 vCPU run (24.5 min)
-/// gained nothing from its extra cores.
-pub const UNIT_ESTIMATE_PARALLEL_CORES: f64 = 4.87;
+static ADMISSION_GRANTED_UNITS: AtomicU64 = AtomicU64::new(0);
+static ADMISSION_GRANTED_CEILING_BYTES: AtomicU64 = AtomicU64::new(0);
+static ADMISSION_GRANTED_BYTES_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// The `k` of the last grant admission made: the unit got `1 / k` of the
+/// merge budget and of the cores. 0 before the first admission.
+pub fn compaction_admission_granted_units() -> u64 {
+    ADMISSION_GRANTED_UNITS.load(Ordering::Relaxed)
+}
+
+/// The resident ceiling of the last grant admission made, `budget / k`
+/// bytes. 0 before the first admission.
+pub fn compaction_admission_granted_ceiling_bytes() -> u64 {
+    ADMISSION_GRANTED_CEILING_BYTES.load(Ordering::Relaxed)
+}
+
+/// The resident ceilings the units admitted and still running hold, summed.
+/// Admission keeps it at or under the merge budget.
+pub fn compaction_admission_granted_bytes() -> u64 {
+    ADMISSION_GRANTED_BYTES_HELD.load(Ordering::Relaxed)
+}
+
+/// Wall seconds of the two-level merge's plan per input row: 98 s for
+/// 114,022,374 rows (run A, issue #3853).
+pub const UNIT_MODEL_PLAN_WALL_US_PER_ROW: f64 = 0.86;
+/// Level-1 CPU per input row, in core-microseconds: the midpoint of run A's
+/// 24.6 (2,804 core-s for 114,022,374 rows) and run B's 31.8 (3,628 core-s).
+pub const UNIT_MODEL_LEVEL1_CORE_US_PER_ROW: f64 = 28.2;
+/// Level-2 CPU per input row, in core-microseconds: the midpoint of run A's
+/// 27.8 (3,167 core-s) and run B's 31.8 (3,623 core-s).
+pub const UNIT_MODEL_LEVEL2_CORE_US_PER_ROW: f64 = 29.8;
+/// The busy cores one level worker keeps: run A's level 2 measured 0.86
+/// (3,167 core-s over 926 s, 4 workers) and run B's level 1 0.96 (3,628
+/// core-s over 631 s, 6 workers); about their midpoint.
+pub const UNIT_MODEL_BUSY_CORES_PER_WORKER: f64 = 0.9;
+/// The lower end of the band measured / predicted wall time is held to over
+/// runs A to F ([`estimate_unit_wall_secs`]).
+pub const UNIT_MODEL_BAND_LOW: f64 = 0.60;
+/// The upper end of that band, the under-prediction admission depends on.
+pub const UNIT_MODEL_BAND_HIGH: f64 = 1.45;
 /// The default share of `max_compaction_lifetime` a unit's estimate may
-/// reach at admission: 0.6, 2,160 s of the default hour.
+/// reach at admission: 0.6, 2,160 s of the default hour. An estimate there
+/// at the band's upper end, 1.45, measures 3,132 s, inside the hour.
 pub const DEFAULT_ADMISSION_SAFETY_FRACTION: f64 = 0.6;
 
-/// The predicted wall seconds of one RLOG merge of `rows` input rows, given
-/// `core_share` cores while `concurrent_units` merges run (this one
-/// included):
+/// Seconds one merge level of `rows` rows takes on `workers` workers capped
+/// at `core_share` cores.
+fn level_secs(rows: u64, core_us_per_row: f64, workers: usize, core_share: usize) -> f64 {
+    let cores = (workers.max(1) as f64 * UNIT_MODEL_BUSY_CORES_PER_WORKER)
+        .min(core_share.max(1) as f64);
+    rows as f64 * core_us_per_row / cores / 1e6
+}
+
+/// The predicted wall seconds of a two-level RLOG merge's two levels,
+/// without its plan: `rows x c1 / min(W1 x e, share) + rows x c2 /
+/// min(W2 x e, share)`. See [`estimate_unit_wall_secs`].
+pub fn estimate_unit_levels_secs(
+    rows: u64,
+    level1_workers: usize,
+    level2_workers: usize,
+    core_share: usize,
+) -> f64 {
+    level_secs(
+        rows,
+        UNIT_MODEL_LEVEL1_CORE_US_PER_ROW,
+        level1_workers,
+        core_share,
+    ) + level_secs(
+        rows,
+        UNIT_MODEL_LEVEL2_CORE_US_PER_ROW,
+        level2_workers,
+        core_share,
+    )
+}
+
+/// The predicted wall seconds of one two-level RLOG merge of `rows` input
+/// rows run with `level1_workers` (`W1`) and `level2_workers` (`W2`) on a
+/// `core_share` of the cores (issue #4927):
 ///
-/// `rows * r(k) / min(core_share, 4.87) / 1e6`, with
-/// `r(k) = 64.1 + (81 - 64.1) * (min(k, 4) - 1) / 3` core-microseconds per
-/// row.
+/// `rows x p + rows x c1 / min(W1 x e, share) + rows x c2 / min(W2 x e,
+/// share)`, with `p` = [`UNIT_MODEL_PLAN_WALL_US_PER_ROW`], `c1` =
+/// [`UNIT_MODEL_LEVEL1_CORE_US_PER_ROW`], `c2` =
+/// [`UNIT_MODEL_LEVEL2_CORE_US_PER_ROW`] and `e` =
+/// [`UNIT_MODEL_BUSY_CORES_PER_WORKER`].
 ///
-/// k = 1 and k = 4 are measured; k = 2 and 3 are interpolated, predicted.
-/// Against the three calibration runs it gives 1,501 s for the 25.0 min one
-/// (ratio 1.00), 1,501 s for the 24.5 min one (0.98), and a predicted
-/// 79 min for one of four units of about 117M rows each at 2 cores, which
-/// measured 85 to 90 min (1.08 to 1.14). The band the model is held to is
-/// measured over predicted in 0.95 to 1.15; the safety fraction absorbs the
-/// upper end.
-pub fn estimate_unit_wall_secs(rows: u64, core_share: usize, concurrent_units: usize) -> f64 {
-    let k = concurrent_units.clamp(1, 4) as f64;
-    let us_per_row = UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW
-        + (UNIT_ESTIMATE_FOUR_UNIT_US_PER_ROW - UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW) * (k - 1.0)
-            / 3.0;
-    let cores = (core_share.max(1) as f64).min(UNIT_ESTIMATE_PARALLEL_CORES);
-    rows as f64 * us_per_row / cores / 1e6
+/// A level's wall time is set by its worker count, and `W2` by memory: the
+/// unit's resident ceiling against level 2's per-worker read side. Against
+/// the issue #3853 runs (ravel-server 0.37.0, real logs data, one
+/// shard-hour per unit; a worker count marked * was not reported and is
+/// the value taken):
+///
+/// | run | node, units at once | rows | W1 | W2 | share | predicted s | measured s | measured / predicted |
+/// |---|---|---|---|---|---|---|---|---|
+/// | A | n2d-standard-32, 1 | 114,022,374 | 7 | 4 | 32 | 1,552 | 1,470 | 0.95 |
+/// | B | n2d-standard-8, 1 | 114,022,374 | 6 | 5 | 8 | 1,449 | 1,500 | 1.04 |
+/// | C | n2d-standard-32, 4 | 92,000,000 | 4 | 1 | 8 | 3,846 | 3,929 to 4,119 | 1.02 to 1.07 |
+/// | D | n2d-standard-8, 4 | 117,000,000 | 2* | 2 | 2 | 3,871 | 5,100 to 5,400 | 1.32 to 1.40 |
+/// | E | n2d-standard-16, 4 | 117,000,000 | 4* | 1 | 4 | 4,891 | over 5,220 | over 1.07 |
+/// | F | n2d-standard-32, 2 processes | 114,000,000 to 119,000,000 | 7* | 4* | 32 | 1,552 to 1,620 | 1,038 to 1,074 | 0.64 to 0.69 |
+///
+/// D's W1 is at most its share; E's W1 is its share, the count that
+/// predicts least; F's counts are run A's, the same whole-budget
+/// derivation on the same node. The model is held to measured / predicted
+/// in [`UNIT_MODEL_BAND_LOW`] to [`UNIT_MODEL_BAND_HIGH`] (0.60 to 1.45). C,
+/// D and E predict past the 3,600 s lifetime; A, B and F predict under the
+/// default admission limit of 2,160 s. The model has no term for units
+/// contending for shared hardware threads, which is where D under-predicts.
+/// Any shape outside A to F is predicted, not measured. A unit that will
+/// merge in one level is priced as if it took two, an over-estimate.
+pub fn estimate_unit_wall_secs(
+    rows: u64,
+    level1_workers: usize,
+    level2_workers: usize,
+    core_share: usize,
+) -> f64 {
+    rows as f64 * UNIT_MODEL_PLAN_WALL_US_PER_ROW / 1e6
+        + estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share)
 }
 
 /// Per-process pacing of compaction units (issue #4927): the clock the
@@ -513,6 +605,7 @@ struct UnitAdmission {
     safety_fraction: f64,
     cores: Option<usize>,
     running: Mutex<RunningUnits>,
+    learned: Mutex<std::collections::VecDeque<LearnedUnit>>,
 }
 
 #[derive(Debug, Default)]
@@ -524,10 +617,23 @@ struct RunningUnits {
 #[derive(Debug, Clone, Copy)]
 struct RunningUnit {
     id: u64,
-    rows: u64,
-    slots: usize,
-    core_share: usize,
+    grant: UnitGrant,
 }
+
+/// What a run of a bucket measured that admission prices a later attempt of
+/// the same bucket with: the two-level merge's [`crate::rlog::Level1Shape`],
+/// known after its plan, and its largest stream estimate, known after level
+/// 1.
+#[derive(Debug, Clone)]
+struct LearnedUnit {
+    bucket: Bucket,
+    shape: Option<crate::rlog::Level1Shape>,
+    stream_estimate: Option<u64>,
+}
+
+/// The buckets [`UnitAdmission::learned`] remembers; the oldest is dropped
+/// past it.
+const LEARNED_UNITS_CAP: usize = 256;
 
 impl UnitPacing {
     /// Deadline checks only: every unit is admitted as before.
@@ -538,16 +644,19 @@ impl UnitPacing {
         }
     }
 
-    /// Turn admission on. A unit is admitted only when its estimate
-    /// ([`estimate_unit_wall_secs`]) and every running unit's re-estimate
-    /// stay at or under `safety_fraction` of the lifetime; otherwise it is
-    /// deferred to a later tick. `cores` overrides the usable cores, which
-    /// default to the host's available parallelism.
+    /// Turn admission on. A unit is admitted at the largest `k` up to
+    /// [`CompactorConfig::unit_concurrency`] whose grant (`1 / k` of the
+    /// merge budget and of the cores) keeps its estimate
+    /// ([`estimate_unit_wall_secs`]) at or under `safety_fraction` of the
+    /// lifetime and fits in the budget the running units leave; otherwise
+    /// it is deferred to a later tick. `cores` overrides the usable cores,
+    /// which default to the host's available parallelism.
     pub fn with_admission(mut self, safety_fraction: f64, cores: Option<usize>) -> Self {
         self.admission = Some(UnitAdmission {
             safety_fraction,
             cores,
             running: Mutex::new(RunningUnits::default()),
+            learned: Mutex::new(std::collections::VecDeque::new()),
         });
         self
     }
@@ -574,10 +683,141 @@ impl UnitPacing {
             .as_ref()
             .map_or(0, |a| lock_running(&a.running).units.len())
     }
+
+    /// The resident ceiling of each RLOG unit running under admission now.
+    pub fn granted_ceilings(&self) -> Vec<u64> {
+        self.admission.as_ref().map_or_else(Vec::new, |a| {
+            lock_running(&a.running)
+                .units
+                .iter()
+                .map(|u| u.grant.ceiling)
+                .collect()
+        })
+    }
 }
 
 fn lock_running(running: &Mutex<RunningUnits>) -> MutexGuard<'_, RunningUnits> {
     running.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_learned(
+    learned: &Mutex<std::collections::VecDeque<LearnedUnit>>,
+) -> MutexGuard<'_, std::collections::VecDeque<LearnedUnit>> {
+    learned.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Update `bucket`'s [`LearnedUnit`] with `update`, adding it when absent.
+fn learn(admission: &UnitAdmission, bucket: &Bucket, update: impl FnOnce(&mut LearnedUnit)) {
+    let mut learned = lock_learned(&admission.learned);
+    if let Some(entry) = learned.iter_mut().find(|l| l.bucket == *bucket) {
+        update(entry);
+        return;
+    }
+    let mut entry = LearnedUnit {
+        bucket: *bucket,
+        shape: None,
+        stream_estimate: None,
+    };
+    update(&mut entry);
+    if learned.len() >= LEARNED_UNITS_CAP {
+        learned.pop_front();
+    }
+    learned.push_back(entry);
+}
+
+fn learned_unit(admission: &UnitAdmission, bucket: &Bucket) -> Option<LearnedUnit> {
+    lock_learned(&admission.learned)
+        .iter()
+        .find(|l| l.bucket == *bucket)
+        .cloned()
+}
+
+/// The pacing's admission and the run's deadline, when both are installed.
+fn run_admission(config: &CompactorConfig) -> Option<(&UnitAdmission, &RunDeadline)> {
+    let deadline = config.run_deadline.as_ref()?;
+    let admission = config.unit_pacing.as_ref()?.admission.as_ref()?;
+    Some((admission, deadline))
+}
+
+/// Record the largest level-2 stream estimate a two-level merge measured
+/// after level 1, for admission of a later attempt of the same bucket.
+pub(crate) fn note_stream_estimate(config: &CompactorConfig, stream_estimate: u64) {
+    if let Some((admission, deadline)) = run_admission(config) {
+        learn(admission, &deadline.bucket, |l| {
+            l.stream_estimate = Some(stream_estimate);
+        });
+    }
+}
+
+/// The after-plan estimate check of a two-level RLOG merge (issue #4927),
+/// with admission on: once the merge has settled `level1_workers` and its
+/// predicted `level2_workers` on `core_share` cores, and before level 1
+/// reads a block, the elapsed time plus [`estimate_unit_levels_secs`] over
+/// `rows` is compared against the lifetime. Past it, the run stops with the
+/// same abandoned outcome a deadline check gives and counts
+/// `estimate_after_plan`. `shape`, the shape the merge derived its counts
+/// from, is kept for admission of a later attempt; with a stream estimate a
+/// previous attempt measured, `W2` is lowered to what level 2 would
+/// re-derive from it.
+pub(crate) fn check_unit_estimate_after_plan(
+    config: &CompactorConfig,
+    shape: Option<crate::rlog::Level1Shape>,
+    rows: u64,
+    level1_workers: usize,
+    level2_workers: usize,
+    core_share: usize,
+) -> Result<()> {
+    let Some((admission, deadline)) = run_admission(config) else {
+        return Ok(());
+    };
+    let mut stream_estimate = None;
+    learn(admission, &deadline.bucket, |l| {
+        if shape.is_some() {
+            l.shape.clone_from(&shape);
+        }
+        stream_estimate = l.stream_estimate;
+    });
+    let level2_workers = match (&shape, stream_estimate, config.level2_workers) {
+        (Some(shape), Some(estimate), None) => crate::rlog::level2_workers_for_stream_estimate(
+            shape,
+            level1_workers,
+            core_share,
+            Some(estimate),
+            level2_workers,
+        ),
+        _ => level2_workers,
+    };
+    let now_ns = deadline.clock.now_ns();
+    let elapsed_ns = now_ns.saturating_sub(deadline.start_ns);
+    let remaining_secs =
+        estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share);
+    let finish_secs = elapsed_ns as f64 / 1e9 + remaining_secs;
+    let lifetime_secs = deadline.lifetime_ns as f64 / 1e9;
+    if finish_secs <= lifetime_secs {
+        return Ok(());
+    }
+    let reason = DeadlineAbandonReason::EstimateAfterPlan;
+    reason.counter().fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        signal = ?deadline.bucket.signal,
+        shard = deadline.bucket.shard,
+        ingest_hour_bucket = deadline.bucket.ingest_hour_bucket,
+        reason = reason.name(),
+        rows,
+        level1_workers,
+        level2_workers,
+        core_share,
+        elapsed_ns,
+        remaining_secs,
+        max_compaction_lifetime_ns = deadline.lifetime_ns,
+        "compaction abandoned after its plan: at the worker counts the merge \
+         settled, its estimated wall time passes max_compaction_lifetime; \
+         nothing merged, the L0 inputs stay live and the bucket is retried on \
+         a later tick"
+    );
+    Err(MaintainError::ClaimLost {
+        at: reason.checkpoint(),
+    })
 }
 
 /// The deadline a run's in-merge checks compare against; set per run on the
@@ -653,15 +893,43 @@ pub(crate) fn check_run_deadline(
     })
 }
 
+/// What admission gives one unit: `1 / units` of the merge budget as its
+/// resident ceiling and of the cores as its share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnitGrant {
+    /// `k`: the unit runs as if `k` units shared the process.
+    units: usize,
+    /// `budget / k`.
+    ceiling: u64,
+    /// `cores / k`, at least 1.
+    core_share: usize,
+}
+
+fn grant_for(budget: u64, cores: usize, units: usize) -> UnitGrant {
+    let units = units.max(1);
+    UnitGrant {
+        units,
+        ceiling: budget / units as u64,
+        core_share: (cores / units).max(1),
+    }
+}
+
+/// One unit's estimate under one grant, with the worker counts it priced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UnitEstimate {
+    secs: f64,
+    level1_workers: usize,
+    level2_workers: usize,
+}
+
 /// What admission decided for one unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AdmissionDecision {
-    /// Run now with `slots` of the `unit_concurrency` slots. `forced` is a
-    /// unit that fits at no share but runs because nothing else does.
+    /// Run now under `grant`. `forced` is a unit that fits at no grant but
+    /// runs because nothing else does.
     Admit {
-        slots: usize,
-        core_share: usize,
-        estimate_secs: f64,
+        grant: UnitGrant,
+        estimate: UnitEstimate,
         forced: bool,
     },
     Defer {
@@ -670,69 +938,91 @@ enum AdmissionDecision {
     },
 }
 
-/// The core share of a unit holding `slots` of `total` slots, on the same
-/// rounding [`CompactorConfig::unit_core_share`] applies to the run config
-/// the admitted unit gets.
-fn slots_core_share(cores: usize, total: usize, slots: usize) -> usize {
-    (cores / total.div_ceil(slots.max(1)).max(1)).max(1)
-}
-
-/// The admission rule, over the units already running: the fewest slots at
-/// which this unit's estimate and every running unit's re-estimate, at the
-/// new unit count, stay at or under `limit_secs`.
+/// The admission rule, over the units already running: of `k` from
+/// `max_units` down to 1, the first whose grant keeps `estimate` at or under
+/// `limit_secs` is the one the unit fits at; it is admitted when that grant's
+/// ceiling fits in the budget the running units leave and fewer than
+/// `max_units` run, and deferred otherwise. A unit that fits at no `k` runs
+/// alone at `k = 1`. A running unit keeps the grant it was admitted with, so
+/// the granted ceilings never sum past `budget`.
 fn decide_admission(
     running: &[RunningUnit],
-    total_slots: usize,
+    max_units: usize,
     cores: usize,
-    rows: u64,
+    budget: u64,
     limit_secs: f64,
+    estimate: impl Fn(&UnitGrant) -> UnitEstimate,
 ) -> AdmissionDecision {
-    let total = total_slots.max(1);
-    let used: usize = running.iter().map(|u| u.slots).sum();
-    let free = total.saturating_sub(used);
-    let k = running.len() + 1;
-    if free == 0 {
+    let max_units = max_units.max(1);
+    let held = running
+        .iter()
+        .fold(0u64, |a, u| a.saturating_add(u.grant.ceiling));
+    let left = budget.saturating_sub(held);
+    if running.len() >= max_units {
         return AdmissionDecision::Defer {
             reason: AdmissionDeferReason::NoSlots,
-            estimate_secs: estimate_unit_wall_secs(rows, slots_core_share(cores, total, 1), k),
+            estimate_secs: estimate(&grant_for(budget, cores, max_units)).secs,
         };
     }
-    let running_worst = running
-        .iter()
-        .map(|u| estimate_unit_wall_secs(u.rows, u.core_share, k))
-        .fold(0.0_f64, f64::max);
-    if running_worst <= limit_secs {
-        for slots in 1..=free {
-            let core_share = slots_core_share(cores, total, slots);
-            let estimate_secs = estimate_unit_wall_secs(rows, core_share, k);
-            if estimate_secs <= limit_secs {
+    for units in (1..=max_units).rev() {
+        let grant = grant_for(budget, cores, units);
+        let unit = estimate(&grant);
+        if unit.secs <= limit_secs {
+            if grant.ceiling <= left {
                 return AdmissionDecision::Admit {
-                    slots,
-                    core_share,
-                    estimate_secs,
+                    grant,
+                    estimate: unit,
                     forced: false,
                 };
             }
+            return AdmissionDecision::Defer {
+                reason: AdmissionDeferReason::NoSlots,
+                estimate_secs: unit.secs,
+            };
         }
     }
-    let core_share = slots_core_share(cores, total, free);
-    let estimate_secs = estimate_unit_wall_secs(rows, core_share, k);
+    let grant = grant_for(budget, cores, 1);
+    let unit = estimate(&grant);
     if running.is_empty() {
         return AdmissionDecision::Admit {
-            slots: free,
-            core_share,
-            estimate_secs,
+            grant,
+            estimate: unit,
             forced: true,
         };
     }
     AdmissionDecision::Defer {
         reason: AdmissionDeferReason::Estimate,
-        estimate_secs: estimate_secs.max(running_worst),
+        estimate_secs: unit.secs,
+    }
+}
+
+/// One unit's estimate under `grant`: the worker counts the two-level merge
+/// would derive for `shape` there ([`crate::rlog::predicted_level_workers`]),
+/// priced by [`estimate_unit_wall_secs`].
+fn unit_estimate(
+    config: &CompactorConfig,
+    shape: &crate::rlog::Level1Shape,
+    stream_estimate: Option<u64>,
+    rows: u64,
+    grant: &UnitGrant,
+) -> UnitEstimate {
+    let (level1_workers, level2_workers) = crate::rlog::predicted_level_workers(
+        shape,
+        grant.ceiling,
+        grant.core_share,
+        stream_estimate,
+        config.level1_workers,
+        config.level2_workers,
+    );
+    UnitEstimate {
+        secs: estimate_unit_wall_secs(rows, level1_workers, level2_workers, grant.core_share),
+        level1_workers,
+        level2_workers,
     }
 }
 
 /// A unit's place among the running units; released on drop, so an error
-/// return, a panic or a dropped future frees its slots.
+/// return, a panic or a dropped future frees its grant.
 struct AdmissionTicket {
     pacing: Arc<UnitPacing>,
     id: u64,
@@ -741,22 +1031,25 @@ struct AdmissionTicket {
 impl Drop for AdmissionTicket {
     fn drop(&mut self) {
         if let Some(admission) = self.pacing.admission.as_ref() {
-            lock_running(&admission.running)
-                .units
-                .retain(|u| u.id != self.id);
+            let mut running = lock_running(&admission.running);
+            if let Some(at) = running.units.iter().position(|u| u.id == self.id) {
+                let unit = running.units.swap_remove(at);
+                ADMISSION_GRANTED_BYTES_HELD.fetch_sub(unit.grant.ceiling, Ordering::Relaxed);
+            }
         }
     }
 }
 
-/// Admit or defer one RLOG unit of `rows` input rows. `Ok(None)` is a unit
-/// admission does not apply to (pacing or admission off, or a signal the
-/// estimate is not calibrated for); `Err` carries the deferred outcome.
+/// Admit or defer one RLOG unit whose inputs have `object_sizes` stored
+/// bytes and `input_records` rows. `Ok(None)` is a unit admission does not
+/// apply to (pacing or admission off, or a signal the estimate is not
+/// calibrated for); `Err` carries the deferred outcome.
 fn admit_unit(
     config: &CompactorConfig,
     bucket: &Bucket,
-    inputs: usize,
-    rows: u64,
-) -> std::result::Result<Option<(AdmissionTicket, usize)>, CompactionOutcome> {
+    object_sizes: &[u64],
+    input_records: &[u64],
+) -> std::result::Result<Option<(AdmissionTicket, UnitGrant)>, CompactionOutcome> {
     let Some(pacing) = config.unit_pacing.as_ref() else {
         return Ok(None);
     };
@@ -769,25 +1062,36 @@ fn admit_unit(
     let cores = admission.cores.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     });
-    let total = config.unit_concurrency.max(1);
+    let rows = input_records
+        .iter()
+        .fold(0u64, |a, r| a.saturating_add(*r));
+    let inputs = object_sizes.len();
+    let learned = learned_unit(admission, bucket);
+    let shape = learned
+        .as_ref()
+        .and_then(|l| l.shape.clone())
+        .unwrap_or_else(|| crate::rlog::listing_level1_shape(config, object_sizes, input_records));
+    let stream_estimate = learned.and_then(|l| l.stream_estimate);
+    let max_units = config.unit_concurrency.max(1);
+    let budget = config.merge_cursor_budget_bytes;
     let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
     let mut running = lock_running(&admission.running);
-    match decide_admission(&running.units, total, cores, rows, limit_secs) {
+    let decision = decide_admission(&running.units, max_units, cores, budget, limit_secs, |g| {
+        unit_estimate(config, &shape, stream_estimate, rows, g)
+    });
+    match decision {
         AdmissionDecision::Admit {
-            slots,
-            core_share,
-            estimate_secs,
+            grant,
+            estimate,
             forced,
         } => {
             let id = running.next_id;
             running.next_id = running.next_id.wrapping_add(1);
-            running.units.push(RunningUnit {
-                id,
-                rows,
-                slots,
-                core_share,
-            });
-            let concurrent_units = running.units.len();
+            running.units.push(RunningUnit { id, grant });
+            ADMISSION_GRANTED_BYTES_HELD.fetch_add(grant.ceiling, Ordering::Relaxed);
+            ADMISSION_GRANTED_UNITS.store(grant.units as u64, Ordering::Relaxed);
+            ADMISSION_GRANTED_CEILING_BYTES.store(grant.ceiling, Ordering::Relaxed);
+            let running_units = running.units.len();
             drop(running);
             if forced {
                 tracing::warn!(
@@ -796,12 +1100,18 @@ fn admit_unit(
                     ingest_hour_bucket = bucket.ingest_hour_bucket,
                     inputs,
                     rows,
-                    core_share,
-                    estimate_secs,
+                    granted_units = grant.units,
+                    granted_ceiling_bytes = grant.ceiling,
+                    core_share = grant.core_share,
+                    level1_workers = estimate.level1_workers,
+                    level2_workers = estimate.level2_workers,
+                    stream_estimate_known = stream_estimate.is_some(),
+                    estimate_secs = estimate.secs,
                     limit_secs,
                     "compaction admitted a unit whose estimate passes the admission limit \
-                     even alone, because no other unit is running; the deadline checks \
-                     abandon it if it runs past max_compaction_lifetime"
+                     even with the whole merge budget, because no other unit is running; \
+                     the after-plan and deadline checks abandon it if it cannot publish \
+                     inside max_compaction_lifetime"
                 );
             } else {
                 tracing::debug!(
@@ -809,10 +1119,14 @@ fn admit_unit(
                     shard = bucket.shard,
                     ingest_hour_bucket = bucket.ingest_hour_bucket,
                     rows,
-                    slots,
-                    core_share,
-                    concurrent_units,
-                    estimate_secs,
+                    granted_units = grant.units,
+                    granted_ceiling_bytes = grant.ceiling,
+                    core_share = grant.core_share,
+                    level1_workers = estimate.level1_workers,
+                    level2_workers = estimate.level2_workers,
+                    stream_estimate_known = stream_estimate.is_some(),
+                    running_units,
+                    estimate_secs = estimate.secs,
                     limit_secs,
                     "compaction admitted a unit"
                 );
@@ -822,7 +1136,7 @@ fn admit_unit(
                     pacing: Arc::clone(pacing),
                     id,
                 },
-                slots,
+                grant,
             )))
         }
         AdmissionDecision::Defer {
@@ -840,11 +1154,12 @@ fn admit_unit(
                 inputs,
                 rows,
                 running_units,
+                stream_estimate_known = stream_estimate.is_some(),
                 estimate_secs,
                 limit_secs,
-                "compaction deferred a unit to a later tick: running it now would \
-                 push a unit's estimated wall time past the admission limit; \
-                 nothing read or written"
+                "compaction deferred a unit to a later tick: the grant it fits the \
+                 admission limit at is not free, or it fits at none while other \
+                 units run; nothing read or written"
             );
             Err(CompactionOutcome::Compacted {
                 parts: 0,
@@ -1271,19 +1586,17 @@ async fn compact_bucket_scoped(
             None,
         ));
     }
-    // Admission (issue #4927): a unit whose run would push its own or a
-    // running unit's estimate past the safety fraction of the lifetime is
-    // deferred to a later tick, before the claim. The ticket holds its slots
-    // until this function returns.
-    let rows = inputs
-        .iter()
-        .map(|i| i.record.sample_count)
-        .fold(0u64, u64::saturating_add);
-    let (_admission_ticket, admitted_slots) = match admit_unit(config, bucket, inputs.len(), rows) {
-        Ok(Some((ticket, slots))) => (Some(ticket), Some(slots)),
-        Ok(None) => (None, None),
-        Err(deferred) => return Ok((ClaimedCompaction::Ran(deferred), None)),
-    };
+    // Admission (issue #4927): a unit runs under the grant admission gives
+    // it, or is deferred to a later tick, before the claim. The ticket holds
+    // its grant until this function returns.
+    let object_sizes: Vec<u64> = inputs.iter().map(|i| i.record.object_size).collect();
+    let input_records: Vec<u64> = inputs.iter().map(|i| i.record.sample_count).collect();
+    let (_admission_ticket, granted) =
+        match admit_unit(config, bucket, &object_sizes, &input_records) {
+            Ok(Some((ticket, grant))) => (Some(ticket), Some(grant)),
+            Ok(None) => (None, None),
+            Err(deferred) => return Ok((ClaimedCompaction::Ran(deferred), None)),
+        };
 
     // ADR-4233 decision 3: the part version is fixed here, before the claim,
     // with `compaction-record` as a ceiling on the version 1 record this run
@@ -1335,16 +1648,12 @@ async fn compact_bucket_scoped(
         }),
         ..config.clone()
     };
-    // A unit admitted with more than one slot gets that many slots' share of
-    // the cores and of the resident ceiling.
-    if let Some(slots) = admitted_slots.filter(|&slots| slots > 1) {
-        run_config.unit_concurrency = config.unit_concurrency.max(1).div_ceil(slots);
-        run_config.merge_resident_ceiling_bytes = Some(
-            config
-                .merge_resident_ceiling()
-                .saturating_mul(slots as u64)
-                .min(config.merge_cursor_budget_bytes),
-        );
+    // An admitted unit runs on its grant: `1 / k` of the merge budget as its
+    // resident ceiling and of the cores as its share, for the `k` admission
+    // granted, not the configured maximum.
+    if let Some(grant) = granted {
+        run_config.unit_concurrency = grant.units;
+        run_config.merge_resident_ceiling_bytes = Some(grant.ceiling);
     }
 
     // Everything up to here is signal-generic (seal, tombstone, already-done,
