@@ -2669,6 +2669,17 @@ pub struct CompactorConfig {
     /// a statement that needs them scans that part. A BOOL stamp carries
     /// neither either way (ADR-4628, BOOL zero count amendment).
     pub emit_declared_stat_aggregates: bool,
+    /// Per-process unit pacing (issue #4927): the clock the in-merge deadline
+    /// checks read and, when on, the admission rule that defers a unit whose
+    /// run would push an estimate past a safety fraction of
+    /// [`Self::max_compaction_lifetime_ns`]. Shared through the `Arc` by every
+    /// unit the process runs. `None` (the default) runs only the deadline
+    /// check after the plan, on the run's own clock, and admits every unit.
+    pub unit_pacing: Option<Arc<crate::compact::UnitPacing>>,
+    /// The deadline of the run in flight; set per run on a clone from
+    /// [`Self::unit_pacing`], like [`Self::claim_guard`]. Callers leave it
+    /// `None`.
+    pub run_deadline: Option<crate::compact::RunDeadline>,
 }
 
 impl Default for CompactorConfig {
@@ -2727,6 +2738,8 @@ impl Default for CompactorConfig {
             compat_policy: None,
             compat_run: None,
             emit_declared_stat_aggregates: true,
+            unit_pacing: None,
+            run_deadline: None,
         }
     }
 }
