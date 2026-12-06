@@ -1197,6 +1197,16 @@ is its BLOOM scope, which its caller sets with `RlogWriter::with_bloom_scope`:
 The covered list is exactly that set, ascending, and no filter holds a key of
 a column outside it.
 
+A writer built with `RlogWriter::without_token_blooms` writes an empty covered
+list instead, whatever its scope, and no filter holds any key: every block
+carries the minimum filter with no bit set. No `BloomScope` produces that
+list, and only the scratch runs of a two-level merge use it (ADR-3853 D2);
+published objects always cover their scope. An empty covered list is valid:
+a reader finds no covered column and scans. If such an object were ever read
+back as a compaction input, its scope would recover as described under
+"Compaction (L0 → L1)": as `Text` when it carries a string attribute column,
+since it covers none of them, and as `All` when it carries none.
+
 Inserted keys are hashed as
 `h = blake3(seed_le(8) || column_id_le(4) || token)`, reading three 64-bit
 values from disjoint bytes of the digest:
