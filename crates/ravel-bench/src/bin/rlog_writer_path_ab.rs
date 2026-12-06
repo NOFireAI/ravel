@@ -14,8 +14,8 @@
 //! Each encode is timed with the thread CPU clock of the encoding thread and
 //! with wall time; the batch build of the two columnar arms is timed on its
 //! own. Repetitions run interleaved across the arms, the arm order rotating per
-//! repetition. Every encode must reproduce the original part byte for byte; a
-//! mismatch names the first differing section. A part the row arm does not
+//! repetition. The first encode of every arm must reproduce the original part
+//! byte for byte; a mismatch names the first differing section. A part the row arm does not
 //! reproduce means the recovered settings are wrong, and the run stops there.
 //!
 //! The settings are recovered from the part itself where the bytes carry
@@ -33,8 +33,9 @@
 //! `MemoryStore`.
 //!
 //! Measurement only. One JSON document goes to stdout, a table to stderr. The
-//! exit status is non-zero on any byte mismatch and unless every arm
-//! processed exactly the record count the parts' footers sum to.
+//! exit status is non-zero on any byte mismatch and unless every input part
+//! was measured and every arm processed exactly the record count the input
+//! parts' footers sum to.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -336,49 +337,69 @@ fn high_cardinality_fields(records: &[LogRecord], cap: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Decode.
 
-/// One part, decoded, with the settings that reproduce it under the row arm.
+/// One part, decoded.
 struct DecodedPart {
     name: String,
     original: Vec<u8>,
-    footer_records: u64,
+    footer: LogFooter,
     records: Vec<LogRecord>,
-    settings: PartSettings,
 }
 
-type Decoder<'a> = &'a dyn Fn(&str, Vec<u8>, &WriterFlags) -> Result<DecodedPart, String>;
+/// The settings that reproduce a part under the row arm, and the fields the
+/// capped-field retry added to the indexed fields (empty when it did not run).
+struct RecoveredSettings {
+    settings: PartSettings,
+    capped_retry: Vec<String>,
+}
 
-/// Decodes every record of `bytes` and recovers its settings. Retries once
-/// with the high-cardinality fields indexed when the first settings leave
-/// POSTINGS short of a capped field.
-fn decode_part(name: &str, bytes: Vec<u8>, flags: &WriterFlags) -> Result<DecodedPart, String> {
+type Decoder<'a> = &'a dyn Fn(&str, Vec<u8>) -> Result<DecodedPart, String>;
+type Recoverer<'a> = &'a dyn Fn(&DecodedPart, &WriterFlags) -> Result<RecoveredSettings, String>;
+
+/// Reads the footer of `bytes` and decodes every record.
+fn decode_part(name: &str, bytes: Vec<u8>) -> Result<DecodedPart, String> {
     let footer = footer::open(&bytes).map_err(|e| format!("{name}: footer: {e}"))?;
     let read_cfg = RlogConfig::default();
     let reader = RlogReader::new(&bytes, &read_cfg).map_err(|e| format!("{name}: open: {e}"))?;
     let (records, _) = reader
         .scan(&Predicate::And(Vec::new()))
         .map_err(|e| format!("{name}: scan: {e}"))?;
+    Ok(DecodedPart {
+        name: name.to_string(),
+        original: bytes,
+        footer,
+        records,
+    })
+}
+
+/// Recovers the settings of a decoded part. When the part has POSTINGS, a
+/// probe row encode checks them, and a POSTINGS difference retries once with
+/// every high-cardinality attribute indexed, since a capped field's entry
+/// carries no column id a probe can see.
+fn part_settings(part: &DecodedPart, flags: &WriterFlags) -> Result<RecoveredSettings, String> {
+    let name = &part.name;
+    let (bytes, footer) = (&part.original, &part.footer);
     let mut settings =
-        recover_settings(&bytes, &footer, flags, &[]).map_err(|e| format!("{name}: {e}"))?;
+        recover_settings(bytes, footer, flags, &[]).map_err(|e| format!("{name}: {e}"))?;
+    let mut capped_retry = Vec::new();
     if footer.section(kind::POSTINGS).is_some() {
         let probe = settings.finish({
             let mut w = settings.writer();
-            for r in records.iter().cloned() {
+            for r in part.records.iter().cloned() {
                 w.push(r).map_err(|e| format!("{name}: push: {e}"))?;
             }
             w
         })?;
-        if first_difference(&bytes, &probe).as_deref() == Some("POSTINGS") {
-            let extra = high_cardinality_fields(&records, read_cfg.postings_max_distinct);
-            settings = recover_settings(&bytes, &footer, flags, &extra)
+        if first_difference(bytes, &probe).as_deref() == Some("POSTINGS") {
+            let extra =
+                high_cardinality_fields(&part.records, RlogConfig::default().postings_max_distinct);
+            settings = recover_settings(bytes, footer, flags, &extra)
                 .map_err(|e| format!("{name}: {e}"))?;
+            capped_retry = extra;
         }
     }
-    Ok(DecodedPart {
-        name: name.to_string(),
-        original: bytes,
-        footer_records: footer.record_count,
-        records,
+    Ok(RecoveredSettings {
         settings,
+        capped_retry,
     })
 }
 
@@ -479,8 +500,11 @@ struct PartResult {
     records: u64,
     bytes: u64,
     decode_cpu_s: f64,
+    /// Thread CPU of settings recovery, including the POSTINGS probe encode.
+    settings_cpu_s: f64,
     samples: [Vec<Sample>; 3],
     settings: String,
+    capped_retry: Vec<String>,
 }
 
 /// A part some arm did not reproduce.
@@ -523,21 +547,37 @@ fn encode(settings: &PartSettings, input: Input) -> Result<Vec<u8>, String> {
     settings.finish(w)
 }
 
-/// Decodes one part and encodes it `repetitions` times under every arm, the
-/// arm order rotating per repetition. `cpu` is the thread CPU clock in
-/// seconds. Returns the samples and the arms that did not reproduce the part;
-/// `Err` when the part cannot be decoded or encoded at all.
+/// The steps `measure_part` times: decode, settings recovery, and the thread
+/// CPU clock in seconds.
+#[derive(Clone, Copy)]
+struct Steps<'a> {
+    decode: Decoder<'a>,
+    recover: Recoverer<'a>,
+    cpu: &'a dyn Fn() -> f64,
+}
+
+/// Decodes one part, recovers its settings, and encodes it `repetitions`
+/// times under every arm, the arm order rotating per repetition. The decode
+/// and the settings recovery are timed in separate windows. Returns the
+/// samples and the arms that did not reproduce the part; `Err` when the part
+/// cannot be decoded or encoded at all.
 fn measure_part(
     name: &str,
     bytes: Vec<u8>,
     flags: &WriterFlags,
     repetitions: usize,
-    decode: Decoder<'_>,
-    cpu: &dyn Fn() -> f64,
+    steps: Steps<'_>,
 ) -> Result<(PartResult, Vec<Mismatch>), String> {
+    let cpu = steps.cpu;
     let d0 = cpu();
-    let part = decode(name, bytes, flags)?;
+    let part = (steps.decode)(name, bytes)?;
     let decode_cpu_s = cpu() - d0;
+    let s0 = cpu();
+    let RecoveredSettings {
+        settings,
+        capped_retry,
+    } = (steps.recover)(&part, flags)?;
+    let settings_cpu_s = cpu() - s0;
 
     let mut samples: [Vec<Sample>; 3] = Default::default();
     let mut mismatches: Vec<Mismatch> = Vec::new();
@@ -549,7 +589,7 @@ fn measure_part(
             let build_cpu_s = if arm == Arm::Row { 0.0 } else { cpu() - b0 };
             let w0 = Instant::now();
             let c0 = cpu();
-            let out = encode(&part.settings, input).map_err(|e| format!("{name}: {e}"))?;
+            let out = encode(&settings, input).map_err(|e| format!("{name}: {e}"))?;
             let encode_cpu_s = cpu() - c0;
             let encode_wall_s = w0.elapsed().as_secs_f64();
             samples[arm.index()].push(Sample {
@@ -574,12 +614,18 @@ fn measure_part(
     Ok((
         PartResult {
             name: part.name,
-            footer_records: part.footer_records,
+            footer_records: part.footer.record_count,
             records: part.records.len() as u64,
             bytes: part.original.len() as u64,
             decode_cpu_s,
+            settings_cpu_s,
             samples,
-            settings: part.settings.summary(),
+            settings: if capped_retry.is_empty() {
+                settings.summary()
+            } else {
+                format!("{} capped_retry={capped_retry:?}", settings.summary())
+            },
+            capped_retry,
         },
         mismatches,
     ))
@@ -629,14 +675,36 @@ fn arm_records(parts: &[PartResult]) -> [u64; 3] {
     out
 }
 
+/// What the input held before any part was measured: every part read from
+/// --parts-dir or published by the fixture compaction, and the sum of their
+/// footer record counts.
+#[derive(Clone, Copy, Debug)]
+struct InputTotals {
+    parts: usize,
+    footer_records: u64,
+}
+
+fn input_totals(parts: &[(String, Vec<u8>)]) -> Result<InputTotals, String> {
+    let mut footer_records = 0u64;
+    for (name, bytes) in parts {
+        footer_records += footer::open(bytes)
+            .map_err(|e| format!("{name}: footer: {e}"))?
+            .record_count;
+    }
+    Ok(InputTotals {
+        parts: parts.len(),
+        footer_records,
+    })
+}
+
 /// One failure per arm whose processed records differ from `expected`, the
-/// sum of the parts' footer record counts.
+/// sum of the input parts' footer record counts.
 fn check_counts(expected: u64, processed: &[u64; 3]) -> Vec<String> {
     ARMS.iter()
         .filter(|arm| processed[arm.index()] != expected)
         .map(|arm| {
             format!(
-                "arm {}: processed {} records, the parts' footers sum to {expected}",
+                "arm {}: processed {} records, the input parts' footers sum to {expected}",
                 arm.name(),
                 processed[arm.index()]
             )
@@ -662,6 +730,7 @@ fn per_record_us(parts: &[PartResult], arm: Arm, records: u64, f: fn(&Sample) ->
 fn report(
     parts: &[PartResult],
     mismatches: &[Mismatch],
+    totals: InputTotals,
     input: Value,
     flags: &WriterFlags,
     repetitions: usize,
@@ -670,10 +739,17 @@ fn report(
     let decoded_records: u64 = parts.iter().map(|p| p.records).sum();
     let bytes: u64 = parts.iter().map(|p| p.bytes).sum();
     let processed = arm_records(parts);
-    let mut failures = check_counts(footer_records, &processed);
+    let mut failures = check_counts(totals.footer_records, &processed);
+    if parts.len() != totals.parts {
+        failures.push(format!(
+            "measured {} of the {} input parts",
+            parts.len(),
+            totals.parts
+        ));
+    }
     if decoded_records != footer_records {
         failures.push(format!(
-            "decoded {decoded_records} records, the parts' footers sum to {footer_records}"
+            "decoded {decoded_records} records, the measured parts' footers sum to {footer_records}"
         ));
     }
     for m in mismatches {
@@ -733,16 +809,20 @@ fn report(
         },
         "recovered_settings": settings.iter().map(|(s, n)| json!({"settings": s, "parts": n})).collect::<Vec<_>>(),
         "repetitions": repetitions,
+        "input_parts": totals.parts,
+        "input_footer_records": totals.footer_records,
         "parts": parts.len(),
         "footer_records": footer_records,
         "bytes": bytes,
         "decode_thread_cpu_us_per_record": parts.iter().map(|p| p.decode_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
+        "settings_recovery_thread_cpu_us_per_record": parts.iter().map(|p| p.settings_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
         "arms": arms,
         "part_detail": parts.iter().map(|p| json!({
             "part": p.name,
             "footer_records": p.footer_records,
             "records": p.records,
             "bytes": p.bytes,
+            "capped_retry": p.capped_retry,
         })).collect::<Vec<_>>(),
         "failures": failures,
     });
@@ -767,12 +847,16 @@ fn print_table(doc: &Value) {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "parts {}  records {}  bytes {}  repetitions {}  decode {:.3} us/record",
+        "parts {}/{}  records {}  bytes {}  repetitions {}  decode {:.3} us/record  settings {:.3} us/record",
         doc["parts"],
+        doc["input_parts"],
         doc["footer_records"],
         doc["bytes"],
         doc["repetitions"],
         doc["decode_thread_cpu_us_per_record"]
+            .as_f64()
+            .unwrap_or(0.0),
+        doc["settings_recovery_thread_cpu_us_per_record"]
             .as_f64()
             .unwrap_or(0.0)
     );
@@ -1051,13 +1135,12 @@ fn run(
     parts: Vec<(String, Vec<u8>)>,
     flags: &WriterFlags,
     repetitions: usize,
-    decode: Decoder<'_>,
-    cpu: &dyn Fn() -> f64,
+    steps: Steps<'_>,
 ) -> Result<(Vec<PartResult>, Vec<Mismatch>), String> {
     let mut results = Vec::with_capacity(parts.len());
     let mut mismatches = Vec::new();
     for (name, bytes) in parts {
-        let (r, m) = measure_part(&name, bytes, flags, repetitions, decode, cpu)?;
+        let (r, m) = measure_part(&name, bytes, flags, repetitions, steps)?;
         results.push(r);
         let stop = m.iter().any(|m| m.arm == Arm::Row);
         mismatches.extend(m);
@@ -1066,6 +1149,29 @@ fn run(
         }
     }
     Ok((results, mismatches))
+}
+
+const PRODUCTION_STEPS: Steps<'static> = Steps {
+    decode: &decode_part,
+    recover: &part_settings,
+    cpu: &thread_cpu_s,
+};
+
+/// Why the run stopped at `part`, naming the capped-field retry when it ran,
+/// since a retry that indexes a field the original did not leaves POSTINGS
+/// different.
+fn row_stop_message(part: &PartResult) -> String {
+    if part.capped_retry.is_empty() {
+        format!(
+            "part {} did not reproduce under the row arm: the recovered writer settings are wrong (zstd level, page choice or targets?)",
+            part.name
+        )
+    } else {
+        format!(
+            "part {} did not reproduce under the row arm after the POSTINGS capped-field retry indexed {:?}: one of those fields may not be indexed in the original, or the zstd level, page choice or targets are wrong",
+            part.name, part.capped_retry
+        )
+    }
 }
 
 fn main() {
@@ -1102,24 +1208,33 @@ fn main() {
         eprintln!("input: {e}");
         std::process::exit(2);
     });
-    let (results, mismatches) = run(parts, &flags, args.repetitions, &decode_part, &thread_cpu_s)
+    let totals = input_totals(&parts).unwrap_or_else(|e| {
+        eprintln!("input: {e}");
+        std::process::exit(2);
+    });
+    let (results, mismatches) = run(parts, &flags, args.repetitions, PRODUCTION_STEPS)
         .unwrap_or_else(|e| {
             eprintln!("measure: {e}");
             std::process::exit(1);
         });
-    let (doc, failures) = report(&results, &mismatches, input, &flags, args.repetitions);
+    let (doc, failures) = report(
+        &results,
+        &mismatches,
+        totals,
+        input,
+        &flags,
+        args.repetitions,
+    );
     println!(
         "{}",
         serde_json::to_string_pretty(&doc).expect("serialize report")
     );
     print_table(&doc);
-    if results
+    if let Some(r) = results
         .iter()
-        .any(|r| r.samples[Arm::Row.index()].len() < args.repetitions)
+        .find(|r| r.samples[Arm::Row.index()].len() < args.repetitions)
     {
-        eprintln!(
-            "a part did not reproduce under the row arm: the recovered writer settings are wrong (zstd level, page choice or targets?)"
-        );
+        eprintln!("{}", row_stop_message(r));
     }
     if !failures.is_empty() {
         std::process::exit(1);
@@ -1153,7 +1268,7 @@ mod tests {
     }
 
     fn measure(parts: Vec<(String, Vec<u8>)>) -> (Vec<PartResult>, Vec<Mismatch>) {
-        run(parts, &flags(), 1, &decode_part, &thread_cpu_s).expect("run")
+        run(parts, &flags(), 1, PRODUCTION_STEPS).expect("run")
     }
 
     #[test]
@@ -1180,11 +1295,9 @@ mod tests {
         }
     }
 
-    /// A part written with every setting the footer and sections carry set
-    /// away from its default reproduces under the row arm from recovered
-    /// settings alone.
-    #[test]
-    fn recovered_settings_reproduce_a_non_default_part() {
+    /// A 3,000-record part written with every setting the footer and
+    /// sections carry set away from its default, POSTINGS included.
+    fn non_default_part() -> Vec<u8> {
         let records = fixture_records(0, 3_000);
         let f = flags();
         let descriptor = SortDescriptor {
@@ -1213,9 +1326,17 @@ mod tests {
         for r in records {
             w.push(r).expect("push");
         }
-        let original = w
-            .finish_compacted(1, vec![5; 32], 2)
-            .expect("finish_compacted");
+        w.finish_compacted(1, vec![5; 32], 2)
+            .expect("finish_compacted")
+    }
+
+    /// A part written with every setting the footer and sections carry set
+    /// away from its default reproduces under the row arm from recovered
+    /// settings alone.
+    #[test]
+    fn recovered_settings_reproduce_a_non_default_part() {
+        let f = flags();
+        let original = non_default_part();
         let footer = footer::open(&original).expect("footer");
         let s = recover_settings(&original, &footer, &f, &[]).expect("recover");
         assert_eq!(
@@ -1229,13 +1350,92 @@ mod tests {
     }
 
     #[test]
-    fn record_count_check_fails_when_a_part_is_dropped() {
-        let (mut results, _) = measure(small_fixture());
-        let expected: u64 = results.iter().map(|r| r.footer_records).sum();
-        assert!(check_counts(expected, &arm_records(&results)).is_empty());
-        results.pop();
-        let failures = check_counts(expected, &arm_records(&results));
-        assert_eq!(failures.len(), 3, "{failures:?}");
+    fn record_count_check_passes_on_a_complete_run() {
+        let parts = small_fixture();
+        let totals = input_totals(&parts).expect("totals");
+        let (results, mismatches) = measure(parts);
+        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &flags(), 1);
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    /// A zstd level the parts were not written with makes the row arm miss
+    /// the first part, so the run stops there. Every arm's record count is
+    /// then short of the input's footer sum, which only a comparison against
+    /// the whole input can see.
+    #[test]
+    fn record_count_check_fails_when_the_run_stops_early() {
+        let parts = small_fixture();
+        let n = parts.len();
+        let totals = input_totals(&parts).expect("totals");
+        let wrong = WriterFlags {
+            zstd_level: 19,
+            ..flags()
+        };
+        let (results, mismatches) = run(parts, &wrong, 1, PRODUCTION_STEPS).expect("run");
+        assert_eq!(results.len(), 1, "the run did not stop at the first part");
+        assert!(mismatches.iter().any(|m| m.arm == Arm::Row));
+        let first = results[0].footer_records;
+        assert!(first < totals.footer_records);
+        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &wrong, 1);
+        for arm in ARMS {
+            let want = format!(
+                "arm {}: processed {first} records, the input parts' footers sum to {}",
+                arm.name(),
+                totals.footer_records
+            );
+            assert!(failures.contains(&want), "missing {want:?} in {failures:?}");
+        }
+        let want = format!("measured 1 of the {n} input parts");
+        assert!(failures.contains(&want), "missing {want:?} in {failures:?}");
+    }
+
+    /// A part indexed on one capped field whose records carry a second,
+    /// unindexed, high-cardinality attribute: the capped-field retry indexes
+    /// both, the row arm misses, and the stop message names the retry.
+    #[test]
+    fn capped_retry_is_named_when_the_row_arm_misses() {
+        let cap = RlogConfig::default().postings_max_distinct;
+        let records: Vec<LogRecord> = fixture_records(0, cap + 500)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                r.attrs
+                    .push(("req".into(), AttrValue::Str(format!("r{i}"))));
+                r.attrs
+                    .push(("sess".into(), AttrValue::Str(format!("s{i}"))));
+                r
+            })
+            .collect();
+        let f = flags();
+        let mut w = RlogWriter::new(
+            f.rlog_config(),
+            ObjectIdentity {
+                tenant_hash: [7; 16],
+                shard: 0,
+                writer_id: [9; 16],
+                writer_epoch: 0,
+                writer_seq: 0,
+            },
+        )
+        .with_indexed_fields(vec!["req".into()]);
+        for r in records {
+            w.push(r).expect("push");
+        }
+        let original = w.finish_compacted(1, vec![5; 32], 0).expect("finish");
+        let (results, mismatches) = measure(vec![("capped".into(), original)]);
+        assert!(
+            mismatches.iter().any(|m| m.arm == Arm::Row),
+            "{mismatches:?}"
+        );
+        assert_eq!(
+            results[0].capped_retry,
+            vec!["req".to_string(), "sess".to_string()]
+        );
+        let msg = row_stop_message(&results[0]);
+        assert!(
+            msg.contains("capped-field retry") && msg.contains("\"sess\""),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1269,17 +1469,59 @@ mod tests {
 
     const DECODE_COST_S: f64 = 1_000.0;
 
-    fn costly_decode(name: &str, bytes: Vec<u8>, f: &WriterFlags) -> Result<DecodedPart, String> {
-        let part = decode_part(name, bytes, f)?;
+    const SETTINGS_COST_S: f64 = 100_000.0;
+
+    fn costly_decode(name: &str, bytes: Vec<u8>) -> Result<DecodedPart, String> {
+        let part = decode_part(name, bytes)?;
         VIRTUAL_S.with(|v| v.set(v.get() + DECODE_COST_S));
         Ok(part)
+    }
+
+    fn costly_settings(part: &DecodedPart, f: &WriterFlags) -> Result<RecoveredSettings, String> {
+        let s = part_settings(part, f)?;
+        VIRTUAL_S.with(|v| v.set(v.get() + SETTINGS_COST_S));
+        Ok(s)
+    }
+
+    /// The settings recovery, which runs a probe row encode when the part
+    /// has POSTINGS, is timed in its own window and not in the decode figure.
+    #[test]
+    fn decode_figure_excludes_settings_recovery() {
+        let bytes = non_default_part();
+        assert!(
+            footer::open(&bytes)
+                .expect("footer")
+                .section(kind::POSTINGS)
+                .is_some()
+        );
+        let steps = Steps {
+            decode: &costly_decode,
+            recover: &costly_settings,
+            cpu: &virtual_cpu,
+        };
+        let (r, mismatches) = measure_part("p", bytes, &flags(), 1, steps).expect("measure");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        assert!(
+            r.decode_cpu_s >= DECODE_COST_S && r.decode_cpu_s < SETTINGS_COST_S,
+            "decode {}",
+            r.decode_cpu_s
+        );
+        assert!(
+            r.settings_cpu_s >= SETTINGS_COST_S && r.settings_cpu_s < SETTINGS_COST_S + 1.0,
+            "settings {}",
+            r.settings_cpu_s
+        );
     }
 
     #[test]
     fn encode_figure_excludes_decode() {
         let (_, bytes) = small_fixture().remove(0);
-        let (r, mismatches) =
-            measure_part("p", bytes, &flags(), 3, &costly_decode, &virtual_cpu).expect("measure");
+        let steps = Steps {
+            decode: &costly_decode,
+            recover: &part_settings,
+            cpu: &virtual_cpu,
+        };
+        let (r, mismatches) = measure_part("p", bytes, &flags(), 3, steps).expect("measure");
         assert!(mismatches.is_empty(), "{mismatches:?}");
         assert!(r.decode_cpu_s >= DECODE_COST_S, "decode {}", r.decode_cpu_s);
         for arm in ARMS {
