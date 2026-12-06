@@ -55,8 +55,8 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
-| `--no-maintain-unit-admission` | admission on | Turns off the admission rule that defers a logs or audit compaction unit to the next tick when its estimated wall time would not fit the compaction lifetime. Every unit then starts at once, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
-| `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with a measured estimate ratio below the band's top. Values outside (0, 1] are refused at startup. |
+| `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
+| `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
 | `--maintain-scratch-dir` | unset | The local directory the two-level RLOG merge writes its level-1 runs under. Set it to compact a log bucket whose cursor merge would decode more than 16 rows per input record and more than 10 million rows in all; without it that bucket is refused and counted under `ravel_maintain_compaction_refused_total{reason="geometry"}`. The directory is a cache: each unit's runs are wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first two-level merge locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 1.3 times the stored input bytes of the largest bucket it merges: a unit is admitted only when that much is free, and is otherwise refused under `reason="scratch_headroom"`. |
 | `--maintain-scratch-max-bytes` | unset | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
@@ -897,8 +897,9 @@ large logs unit can merge for most of that hour and then throw the work away.
 Two mechanisms stop that. Neither changes the lifetime.
 
 **Deadline checks.** Besides the check at publish, a run checks its own
-start time against the lifetime at three earlier points. Each abandons the
-run the same way publish does: nothing is published, the claim is released,
+start time against the lifetime at three earlier points, and with unit
+admission on, a two-level merge also checks its estimated finish once, after
+its plan. Each abandons the run the same way publish does: nothing is published, the claim is released,
 the L0 inputs stay live, and the next tick retries the bucket. Each counts
 under its own reason in `ravel_maintain_compaction_deadline_abandoned_total`
 and logs a warn line with the bucket, the elapsed time and the lifetime.
@@ -906,6 +907,7 @@ and logs a warn line with the bucket, the elapsed time and the lifetime.
 | `reason` | Where | What it saves |
 |---|---|---|
 | `after_plan` | after the input listing and plan, before any block GET | every block fetch and part PUT |
+| `estimate_after_plan` | in a two-level merge with admission on, once its worker counts are settled and before level 1, when the elapsed time plus the estimate below passes the lifetime | level 1, level 2 and every part PUT |
 | `between_levels` | in a two-level merge, after level 1 and before level 2 reads its runs | the level-2 merge and every part PUT |
 | `before_part_put` | before each part PUT | the remaining part PUTs |
 
@@ -913,62 +915,115 @@ The `after_plan` check runs in every compaction, including
 `maintain compact-bucket` and `compact-tenant`. The two in-merge checks run
 only in `ravel-server --mode maintain`, which installs the shared wall clock
 they read. An in-merge abandon logs a "cancelled at a claim checkpoint" line
-naming the checkpoint (`deadline_between_levels` or
+naming the checkpoint (`estimate_after_plan`, `deadline_between_levels` or
 `deadline_before_part_put`) as well.
 
-**Unit admission.** Before a logs or audit unit starts merging, the server
-estimates its wall time from the plan and defers the unit to the next tick
-when the estimate does not fit. It never refuses a unit: a deferred unit
-counts as compacted with nothing published for that tick, its claim is not
-taken, and it is planned again on the next tick. The estimate is
+**Unit admission.** Before a logs or audit unit starts merging,
+`ravel-server --mode maintain` decides how much of the process it gets. It
+never refuses a unit: a deferred unit counts as compacted with nothing
+published for that tick, its claim is not taken, and it is planned again on
+the next tick.
+
+A two-level merge's wall time is set by its level worker counts, not by the
+cores it is given, and its level-2 worker count `W2` is set by memory: the
+unit's resident ceiling divided by level 2's per-worker read side, which the
+largest stream estimate dominates on real logs data. Admission therefore
+sizes the unit, not only the queue. With `m` = `--maintain-unit-concurrency`
+and the 20 GiB merge cursor budget, a unit admitted at `k` (1 <= k <= m)
+merges with a resident ceiling of `budget / k` and a core share of
+`cores / k`. Admission picks the largest `k` at which the unit's estimate stays
+at or under `--maintain-unit-admission-fraction` of the lifetime (0.6 of
+1 h, 2,160 s, by default):
+
+- The unit fits at that `k` and its ceiling fits in the budget the running
+  units leave: it starts. A running unit keeps the grant it started with,
+  so the granted ceilings never sum past the budget.
+- The unit fits at that `k` but the running units already number `m`, or
+  leave less of the budget than `budget / k`: it is deferred with
+  `reason="no_slots"`.
+- The unit fits at no `k`, even with the whole budget: it starts alone at
+  `k = 1` once nothing else runs, with a warn line, and is deferred with
+  `reason="estimate"` until then.
+
+Units that fit at `k = m` all start at once with `budget / m` and
+`cores / m`, as without admission. With admission off every unit runs that
+way.
+
+The estimate is
 
 ```text
-wall_secs = rows * r(k) / min(core_share, 4.87) / 1e6
-r(k)      = 64.1 + (81.0 - 64.1) * (min(k, 4) - 1) / 3   microseconds per row
+wall_secs = rows * p + rows * c1 / min(W1 * e, share) + rows * c2 / min(W2 * e, share)
+p  = 0.86   wall microseconds of plan per row    (run A: 98 s / 114,022,374 rows)
+c1 = 28.2   level-1 core-microseconds per row    (midpoint of A 24.6 and B 31.8)
+c2 = 29.8   level-2 core-microseconds per row    (midpoint of A 27.8 and B 31.8)
+e  = 0.9    busy cores per level worker          (A level 2 0.86, B level 1 0.96)
 ```
 
-where `rows` is the summed record count of the planned inputs, `k` is the
-number of units running at once including this one, and `core_share` is the
-usable cores divided by the unit's share of `--maintain-unit-concurrency`
-slots. 4.87 is the parallel speedup one unit reached on 8 vCPU; more cores do
-not shorten a unit further. The calibration runs, all on one 114,022,374-row
-logs bucket:
+where `rows` is the summed record count of the planned inputs and `share`
+is the unit's core share. `W1` and `W2` are the worker counts the merge would
+run with at that grant: `W1` from the merge's own joint derivation over a
+shape built from the listing (the largest input's stored size stands in for
+its decoded cost, so `W1` is at or above the merge's), and `W2` from the
+resident ceiling over `max(runs * 2 * block, stream estimate) + in-flight
+GETs + part target`. The stream estimate is only known after a level 1 has
+run, so admission uses one a previous attempt of the same bucket measured,
+and otherwise prices `W2` at 1, the conservative end. With `W2` at 1 a large
+unit fits at no `k` and runs alone with the whole budget.
 
-| Run | Measured | Per row | Estimate | Ratio |
-|---|---|---|---|---|
-| 8 vCPU, one unit | 25.0 min, 7,308 core-s | 64.1 us | 25.0 min | 1.00 |
-| 32 vCPU, one unit | 24.5 min, 6,014 core-s | 52.7 us | 25.0 min | 0.98 |
-| 8 vCPU, 4 units (117M rows each) | 85-90 min | 80-82 us | 79 min | 1.08-1.14 |
+Right after a two-level merge's plan, when its real `W1` and predicted `W2`
+are known, the unit is checked again: when the elapsed time plus the two
+levels' estimate passes the lifetime, the run stops before level 1 with the
+`estimate_after_plan` reason above. The merge's shape is kept, so the next
+attempt of that bucket is admitted on it.
 
-The `r(2)` and `r(3)` figures are predicted by the straight line between the
-one-unit and four-unit runs, not measured. The measured runs land between
-0.95 and 1.15 of the estimate, so a unit is admitted only when its estimate,
-and the re-estimate of every unit already running at the new `k`, stays at
-or under `--maintain-unit-admission-fraction` of the lifetime: 0.6 of 1 h,
-2,160 s, by default. At the band's top, 2,160 s * 1.15 = 41.4 min, leaving
-time for listing and publish.
+The calibration runs (ravel-server 0.37.0, real logs data, one
+shard-hour per unit; a count marked * was not reported and is the value
+taken):
 
-An admitted unit takes the fewest of the process's
-`--maintain-unit-concurrency` slots that make every estimate fit, and its
-merge runs with that many slots' share of the cores and of the merge memory
-ceiling. With nothing running, a unit is admitted with every slot even when
-its estimate does not fit, with a warn line, since waiting would not make it
-faster. Otherwise a deferral counts under
-`ravel_maintain_compaction_admission_deferred_total` with `reason="no_slots"`
-when every slot is taken, or `reason="estimate"` when slots are free but no
-count of them fits, and logs a warn line with `estimate_secs` and
-`limit_secs`.
+| Run | Node, units at once | Rows | W1 | W2 | Share | Predicted | Measured | Measured / predicted |
+|---|---|---|---|---|---|---|---|---|
+| A | n2d-standard-32, 1 | 114,022,374 | 7 | 4 | 32 | 1,552 s | 1,470 s | 0.95 |
+| B | n2d-standard-8, 1 | 114,022,374 | 6 | 5 | 8 | 1,449 s | 1,500 s | 1.04 |
+| C | n2d-standard-32, 4 | 92,000,000 | 4 | 1 | 8 | 3,846 s | 3,929 to 4,119 s, abandoned | 1.02 to 1.07 |
+| D | n2d-standard-8, 4 | 117,000,000 | 2* | 2 | 2 | 3,871 s | 5,100 to 5,400 s, abandoned | 1.32 to 1.40 |
+| E | n2d-standard-16, 4 | 117,000,000 | 4* | 1 | 4 | 4,891 s | not finished after 5,220 s | over 1.07 |
+| F | n2d-standard-32, 2 processes | 114M to 119M | 7* | 4* | 32 | 1,552 to 1,620 s | 1,038 to 1,074 s | 0.64 to 0.69 |
 
-On an 8-core node with the default four slots, four 117M-row units no
-longer start together (79 min each, predicted): two start
-with two slots each, at about 2,040 s each (predicted), and the other two
-start on a later tick.
+The model is held to measured / predicted between 0.60 and 1.45. Admission
+depends on the upper end: an estimate at the 2,160 s limit that runs 1.45
+times longer ends at 3,132 s, inside the hour. The model has no term for
+units contending for shared hardware threads, which is where run D runs
+long. A unit that merges in one level is priced as if it took two.
 
-Admission counts units in one process only. It does not apply to metrics or
-spans compaction or to the `maintain` commands. A large unit can wait behind
-a stream of small ones that keep slots busy; the deadline checks still bound
-what that costs. Turn admission off with `--no-maintain-unit-admission` to
-compare against the old behavior.
+Run C under the rule, with the stream estimate its abandoned attempt
+measured (predicted): at `k = 4` each unit gets W2 1 and 3,846 s; at
+`k = 3`, W2 2 and 2,179 s, past the limit; at `k = 2`, 10 GiB, W1 8, W2 3
+and 1,455 s. Two units start, two wait for a tick after those end, and the
+last publishes about 2,955 s after the first started. Without a known
+stream estimate each unit runs alone with the whole budget (W2 6, 756 s)
+and the last of the four publishes at about 3,456 s on a 300 s tick. On
+an 8-core node (run D's shape) `k = 2` predicts 2,309 s, so the four units
+run one at a time with the whole budget, 1,205 s each (predicted), and the
+last ends about 5,705 s after the first started: no unit is abandoned, but
+four such units take longer than an hour.
+
+Admission is visible in three gauges:
+`ravel_maintain_compaction_admission_granted_units` (the last `k`
+granted), `ravel_maintain_compaction_admission_granted_ceiling_bytes` (that
+grant's ceiling) and `ravel_maintain_compaction_admission_granted_bytes`
+(the ceilings the running units hold, at or under the budget). Deferrals
+count under `ravel_maintain_compaction_admission_deferred_total`, with a
+warn line giving `estimate_secs` and `limit_secs`.
+
+Limits: admission counts units in one process only, and only logs and
+query-audit units; metrics and spans compaction and the `maintain`
+commands keep `budget / m`. A large unit that fits at no `k` waits until no
+other unit runs, so a stream of small units can hold it back; the deadline
+checks still bound what that costs. A unit the model says cannot finish
+even alone is admitted and, when it merges in two levels, stopped after its plan on every tick until
+the lifetime or the unit changes. Every shape outside runs A to F is
+predicted, not measured. Turn admission off with
+`--no-maintain-unit-admission` to compare against the old behavior.
 
 ### Compaction claim metrics
 
