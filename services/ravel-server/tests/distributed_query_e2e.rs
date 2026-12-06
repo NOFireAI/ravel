@@ -3947,6 +3947,9 @@ mod sql_slices {
             .fragment_addr
             .expect("the dedicated fragment listener binds");
         let worker_grpc = worker.grpc_addr.expect("gRPC binds in All mode");
+        // The coordinator reads membership once at start and then only every
+        // heartbeat interval, so the worker's record must already be listed.
+        super::wait_for_worker_records(shared.as_ref(), 1).await;
         let coordinator_store = Arc::new(DataStore {
             inner: shared.clone(),
             data_keys,
