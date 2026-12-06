@@ -27,15 +27,17 @@ use alert_history::{
 
 /// Watch it fail: make the `UnsupportedVersion` arm in
 /// `AlertEvaluator::fold_commit_entries` skip a newer version as it skips an
-/// older one. Ticks then evaluate, the refusal counter stays 0 and the poll
-/// runs out.
+/// older one. Ticks then evaluate, `history_unavailable` stays 0, the poll
+/// runs out and the refusal counter reads 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_version_alert_object_refuses_the_tick() {
     let store = Arc::new(MemoryStore::new());
     seed_alert_object_at_version(store.as_ref(), NEWER_VERSION).await;
     let running = start_server(Arc::clone(&store)).await;
 
-    let body = scrape_until_positive(&running, REFUSED).await;
+    // Wait on the tick outcome, not the refusal: the fold counts the refusal
+    // mid-tick, and `run_tick` records the outcome only after the tick body.
+    let body = scrape_until_positive(&running, HISTORY_UNAVAILABLE).await;
 
     let refused = sample(&body, REFUSED).expect("refusal counter rendered");
     assert!(
