@@ -308,6 +308,21 @@ Report row-level L0 compaction backlog per (shard, hour) from the commit and com
 | `--tenant` |  |  |  |
 | `--to-hour` |  |  | Last ingest hour to report, inclusive |
 
+### maintain copy-census
+
+Run the RLOG copy census over one sealed, not yet compacted logs bucket (read-only: LIST and GET only). The inputs are the on-time commit records' data objects, in the compactor's canonical order. Refuses an unsealed hour, one with no on-time commit record, and one whose listing holds a tombstone, a compaction record or a rewrite record
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--hour` |  |  | The bucket's ingest hour, in hours since the unix epoch |
+| `--json` |  |  | Emit the report as JSON |
+| `--min-block-rows` |  | `1024` | A block with fewer rows is not copyable (rule f) |
+| `--now-ns` |  |  | The clock the seal check uses, in unix nanoseconds. Defaults to the wall clock |
+| `--shard` |  |  | The bucket's shard |
+| `--signal` |  |  | Only `logs` has RLOG buckets; any other signal is refused |
+| `--tenant` |  |  |  |
+| `--what-if` |  |  | Also read every input's BLOCKS section and report the what-if tables and `stream_order`; without it both are null |
+
 ### maintain audit-versions
 
 Audit live on-object format versions for a tenant (metrics, logs and spans), and classify each recorded format floor; exits nonzero on a contradicted one
