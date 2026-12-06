@@ -44,7 +44,6 @@ use crate::rlog_bloom::encode_rlog_bloom_section;
 use crate::rlog_codec::{MAX_DICT_ENTRIES, encode_dict_ids, encode_dict_page};
 use crate::skip_index::{Level0Entry, SkipIndex};
 use crate::stream_dir::{BorrowedStreamEntry, StreamDir};
-use crate::tokenizer::for_each_token;
 
 /// Writer configuration and format constants (docs/log-segment-format.md).
 #[derive(Clone, Copy, Debug)]
@@ -968,12 +967,8 @@ impl RlogWriter {
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
             if self.token_blooms {
                 for row in block_rows {
-                    insert_text(&mut builder, COL_BODY, row.body.as_bytes());
-                    insert_text(
-                        &mut builder,
-                        COL_SEVERITY_TEXT,
-                        row.severity_text.as_bytes(),
-                    );
+                    builder.insert_text_str(COL_BODY, &row.body, EXACT_BLOOM_MAX);
+                    builder.insert_text_str(COL_SEVERITY_TEXT, &row.severity_text, EXACT_BLOOM_MAX);
                     for (cid, v) in &row.columns {
                         if let ColumnValue::Str(bytes) = v
                             && bloom_skip.binary_search(cid).is_err()
@@ -3262,12 +3257,7 @@ fn row_estimate(row: &ResolvedRow) -> usize {
 /// Inserts a text value's word tokens (and its exact bytes when short) into the
 /// bloom, all scoped to `column_id`.
 fn insert_text(builder: &mut BloomBuilder, column_id: u32, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        for_each_token(s, |tok| builder.insert(column_id, tok));
-    }
-    if bytes.len() <= EXACT_BLOOM_MAX {
-        builder.insert(column_id, bytes);
-    }
+    builder.insert_text(column_id, bytes, EXACT_BLOOM_MAX);
 }
 
 /// The order an object's distinct `(name, type)` pairs take dynamic column ids
