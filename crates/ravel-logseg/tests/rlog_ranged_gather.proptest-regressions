@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0acd57a311f10c36078ff7c8b20e41465628ed3dd9030a9444a205edc2ca2155 # shrinks to records = [LogRecord { stream_id: LogStreamId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), stream_attrs: [2, 7, 104, 111, 115, 116, 46, 105, 100, 2, 0, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 48, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1699999200000000000, observed_ts_ns: 1699999200000000000, severity_num: 0, severity_text: "", body: "", trace_id: None, span_id: None, flags: 0, attrs: [("a", I64(1936159)), ("z.x", List([Bool(true)]))] }, LogRecord { stream_id: LogStreamId([0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 185]), stream_attrs: [2, 7, 104, 111, 115, 116, 46, 105, 100, 2, 10, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 53, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1700008871564537675, observed_ts_ns: 1700008871564537675, severity_num: 5, severity_text: "", body: "     ", trace_id: Some([78, 3, 217, 148, 121, 58, 194, 15, 151, 205, 231, 102, 206, 204, 253, 139]), span_id: None, flags: 5, attrs: [("z.y", Bool(false))] }], block_target = 13, group_target = 1, estimated = true, low_cap = true
