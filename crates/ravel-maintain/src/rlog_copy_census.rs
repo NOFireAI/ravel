@@ -1666,6 +1666,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clustering_generation_difference_is_descriptor() {
+        let s = streams_by_id(2);
+        let mut w = RlogWriter::new(
+            RlogConfig::default(),
+            ObjectIdentity {
+                tenant_hash: [7; 16],
+                shard: 0,
+                writer_id: [1; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        )
+        .with_sort_descriptor(None, 2);
+        for r in rows(s[0], 0..1100) {
+            w.push(r).expect("push");
+        }
+        let regenerated = w.finish().expect("finish");
+        let store = MemoryStore::new();
+        let (keys, _) = bucket(&store, vec![regenerated, plain(rows(s[1], 0..1100), 2)]).await;
+        let c = census(&store, &keys, &params(1024)).await.expect("census");
+        // The output takes generation 2 from the first input, so only the
+        // generation-0 input's block fails (b).
+        let d = c.classification.reason(Reason::Descriptor);
+        assert_eq!(d.blocks, 1);
+        assert_eq!(d.rows, 1100);
+        assert_eq!(c.classification.copyable.rows, 1100);
+        only(&c, Reason::Descriptor);
+    }
+
+    #[tokio::test]
     async fn type_conflict_on_one_name_is_conflict_tier() {
         let s = streams_by_id(2);
         let a: Vec<_> = (0..1100)
