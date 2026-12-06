@@ -2518,3 +2518,684 @@ mod tests {
         assert!(warnings[0].contains("first refusal"), "{}", warnings[0]);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod pacing_tests {
+    //! Issue #4927: the deadline checks that end a unit once it can no longer
+    //! publish inside `max_compaction_lifetime`, and the admission rule that
+    //! defers a unit whose run would push an estimate past the safety
+    //! fraction of it.
+
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use ravel_commit::keys;
+    use ravel_commit::record::{self, NewCommitRecord};
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_logseg::{LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+    use ravel_object_store::fault::{
+        FaultPlan, FaultStore, GateHandle, Occurrence, Op, Sequence, SequenceStep,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{ObjectStoreBackend, PutOptions};
+    use ravel_types::logstream::{AttrValue, LogStreamId, log_stream_id};
+    use ravel_types::{TenantHash, TenantId};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::FixedClock;
+    use crate::build::OUTPUT_FORMAT_VERSION;
+    use crate::request_ledger::{RequestLedger, RunRequestReport};
+
+    const SHARD: u32 = 7;
+    const HOUR: u32 = 495_000;
+    const NS_PER_HOUR: i64 = 3_600_000_000_000;
+    const EPOCH: u64 = 10;
+    /// The key fragment of every L1 part and of nothing else this crate PUTs.
+    const PART_KEY: &str = "/l1/";
+
+    fn tenant_hash() -> TenantHash {
+        TenantId::new("pacing").hash()
+    }
+
+    fn logs_bucket(shard: u32) -> Bucket {
+        Bucket::new(tenant_hash(), Signal::Logs, shard, HOUR)
+    }
+
+    /// Past the seal margin for [`HOUR`] under default config.
+    fn sealed_now_ns() -> i64 {
+        (i64::from(HOUR) + 1) * NS_PER_HOUR + 2 * NS_PER_HOUR
+    }
+
+    /// A clock at `base_ns` until `trip` holds for the run's ledger, then
+    /// past the lifetime: the deadline is crossed at the first check after
+    /// the run reaches the state `trip` names.
+    struct TripClock {
+        base_ns: i64,
+        past_ns: i64,
+        ledger: RequestLedger,
+        trip: fn(&RunRequestReport) -> bool,
+    }
+
+    impl Clock for TripClock {
+        fn now_ns(&self) -> i64 {
+            if (self.trip)(&self.ledger.report()) {
+                self.past_ns
+            } else {
+                self.base_ns
+            }
+        }
+    }
+
+    fn record(stream: u32, ts: i64, body: &str) -> LogRecord {
+        let res = vec![(
+            "service.name".to_string(),
+            AttrValue::Str(format!("svc{stream}")),
+        )];
+        LogRecord {
+            stream_id: log_stream_id(&res, "scope", "1", &[]),
+            stream_attrs: stream_attrs_bytes(&res, "scope", "1", &[]),
+            ts_ns: ts,
+            observed_ts_ns: ts,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: body.into(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: vec![("k".to_string(), AttrValue::I64(ts))],
+        }
+    }
+
+    /// Seed one L0 input as writer `writer`, exactly as the ingest log shard
+    /// would: the object, then its commit record.
+    async fn seed_input(
+        store: &dyn ObjectStoreBackend,
+        shard: u32,
+        writer: u32,
+        records: &[LogRecord],
+        cfg: RlogConfig,
+    ) {
+        let th = tenant_hash();
+        let writer_id = Uuid::from_u128(u128::from(writer) + 1);
+        let seq = u64::from(writer) + 1;
+        let identity = ObjectIdentity {
+            tenant_hash: th.0,
+            shard,
+            writer_id: writer_id.into_bytes(),
+            writer_epoch: EPOCH,
+            writer_seq: seq,
+        };
+        let mut w = RlogWriter::new(cfg, identity);
+        for r in records {
+            w.push(r.clone()).expect("push");
+        }
+        let bytes = Bytes::from(w.finish().expect("finish L0"));
+        let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
+        let data_key = keys::data_key(
+            &th,
+            Signal::Logs,
+            shard,
+            writer_id,
+            EPOCH,
+            seq,
+            &content_hash,
+        )
+        .expect("data key");
+        store
+            .put(&data_key, bytes.clone(), PutOptions::default())
+            .await
+            .expect("put data");
+        let streams: BTreeSet<LogStreamId> = records.iter().map(|r| r.stream_id).collect();
+        let created = i64::from(HOUR) * NS_PER_HOUR + (seq as i64) * 1_000_000;
+        let rec = record::build(NewCommitRecord {
+            tenant_hash: th,
+            signal: Signal::Logs,
+            shard,
+            writer_id,
+            writer_epoch: EPOCH,
+            writer_seq: seq,
+            object_size: bytes.len() as u64,
+            content_hash,
+            sample_count: records.len() as u64,
+            series_count: streams.len() as u64,
+            min_event_ts_ns: records.iter().map(|r| r.ts_ns).min().expect("records"),
+            max_event_ts_ns: records.iter().map(|r| r.ts_ns).max().expect("records"),
+            min_ingest_ts_ns: created,
+            max_ingest_ts_ns: created,
+            segment_format_version: OUTPUT_FORMAT_VERSION,
+            created_unix_ns: created,
+            ingest_hour_bucket: HOUR,
+        })
+        .expect("build commit record");
+        let commit_key = keys::commit_key_for_record(&rec).expect("commit key");
+        store
+            .put(&commit_key, record::encode(&rec), PutOptions::default())
+            .await
+            .expect("put commit");
+    }
+
+    /// `inputs` inputs of `rows` records each, over `streams` streams.
+    async fn seed_bucket(
+        store: &dyn ObjectStoreBackend,
+        shard: u32,
+        inputs: u32,
+        rows: u32,
+        streams: u32,
+    ) {
+        for i in 0..inputs {
+            let records: Vec<LogRecord> = (0..rows)
+                .map(|k| {
+                    record(
+                        k % streams,
+                        1_000 + i64::from(k) * 10 + i64::from(i % 3),
+                        &format!("in{i} k{k}"),
+                    )
+                })
+                .collect();
+            seed_input(store, shard, i, &records, RlogConfig::default()).await;
+        }
+    }
+
+    /// The ADR-3853 two-level fixture: 60 inputs of 40 streams, one record
+    /// per stream, each input one block carrying all 40 streams.
+    async fn seed_two_level(store: &dyn ObjectStoreBackend) {
+        let cfg = RlogConfig {
+            block_target_records: 40,
+            group_target_blocks: 1024,
+            ..RlogConfig::default()
+        };
+        for i in 0..60u32 {
+            let records: Vec<LogRecord> = (0..40u32)
+                .map(|s| record(s, 1_000 + i64::from(i % 3), &format!("in{i} s{s}")))
+                .collect();
+            seed_input(store, SHARD, i, &records, cfg).await;
+        }
+    }
+
+    fn two_level_config(ceiling: u64, scratch_dir: std::path::PathBuf) -> CompactorConfig {
+        CompactorConfig {
+            rlog_l1_part_memory_target_bytes: Some(4096),
+            merge_resident_ceiling_bytes: Some(ceiling),
+            rlog_run_memory_target_bytes: 8192,
+            rlog_run_block_target_records: 40,
+            scratch_dir: Some(scratch_dir),
+            geometry_floor_decoded_rows: 0,
+            ..CompactorConfig::default()
+        }
+    }
+
+    fn fresh_scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ravel-maintain-pacing-{}-{name}",
+            std::process::id()
+        ));
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("clear {}: {e}", dir.display()),
+        }
+        dir
+    }
+
+    /// A store that counts every part PUT in sequence 0.
+    fn counting_store() -> FaultStore<MemoryStore> {
+        FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_sequence(
+                Sequence::new(Op::Put)
+                    .with_key_contains(PART_KEY)
+                    .with_steps(vec![SequenceStep::Passthrough; 10_000]),
+            ),
+        )
+    }
+
+    /// The two-level fixture's unit ceiling: under it the single-level plan
+    /// is a cursor merge D0 refuses, and the two-level checks pass.
+    const TWO_LEVEL_CEILING: u64 = 512 << 10;
+
+    const ABANDONED: CompactionOutcome = CompactionOutcome::Compacted {
+        parts: 0,
+        publish: PublishOutcome::Abandoned,
+    };
+
+    /// Compact the logs bucket at `shard` under `config` with a [`TripClock`]
+    /// that crosses the lifetime once `trip` holds, installed both as the
+    /// run's clock and as the pacing clock. Returns the outcome and the run's
+    /// ledger report.
+    async fn compact_tripped(
+        store: &dyn ObjectStoreBackend,
+        config: CompactorConfig,
+        trip: fn(&RunRequestReport) -> bool,
+    ) -> (CompactionOutcome, RunRequestReport) {
+        let ledger = RequestLedger::new();
+        let clock = Arc::new(TripClock {
+            base_ns: sealed_now_ns(),
+            past_ns: sealed_now_ns() + config.max_compaction_lifetime_ns + 1,
+            ledger: ledger.clone(),
+            trip,
+        });
+        let config = CompactorConfig {
+            request_ledger: Some(ledger.clone()),
+            unit_pacing: Some(Arc::new(UnitPacing::new(clock.clone()))),
+            ..config
+        };
+        let outcome = compact_bucket(store, clock.as_ref(), &config, &logs_bucket(SHARD))
+            .await
+            .expect("compact");
+        (outcome, ledger.report())
+    }
+
+    fn never(_: &RunRequestReport) -> bool {
+        false
+    }
+
+    fn records_read(report: &RunRequestReport) -> bool {
+        report.record_read.requests > 0
+    }
+
+    fn blocks_read(report: &RunRequestReport) -> bool {
+        report.block_read.requests > 0
+    }
+
+    fn level1_written(report: &RunRequestReport) -> bool {
+        report.scratch_writes > 0
+    }
+
+    /// The clock crosses the lifetime once the input records are read: the
+    /// run stops at the check after the plan, so it reads no catalog and
+    /// PUTs no part, and counts `after_plan`. A publish-only check would PUT
+    /// every part first; the control run shows this fixture PUTs parts.
+    #[tokio::test]
+    async fn deadline_crossed_after_the_plan_puts_no_part() {
+        let control = counting_store();
+        seed_bucket(&control, SHARD, 3, 50, 4).await;
+        let (outcome, _) = compact_tripped(&control, CompactorConfig::default(), never).await;
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(control.sequence_progress(0) > 0, "the control PUTs parts");
+
+        let store = counting_store();
+        seed_bucket(&store, SHARD, 3, 50, 4).await;
+        let before = compaction_deadline_abandoned_total(DeadlineAbandonReason::AfterPlan);
+        let (outcome, report) =
+            compact_tripped(&store, CompactorConfig::default(), records_read).await;
+        assert_eq!(outcome, ABANDONED);
+        assert_eq!(store.sequence_progress(0), 0, "part PUTs");
+        assert_eq!(report.part_put.requests, 0);
+        assert_eq!(report.catalog_read.requests, 0, "no catalog read");
+        assert_eq!(report.block_read.requests, 0, "no block read");
+        assert_eq!(
+            compaction_deadline_abandoned_total(DeadlineAbandonReason::AfterPlan) - before,
+            1
+        );
+    }
+
+    /// The clock crosses the lifetime once the merge has read a block: the
+    /// check before the part PUT stops the run with no part PUT and counts
+    /// `before_part_put`.
+    #[tokio::test]
+    async fn deadline_crossed_mid_merge_puts_no_part() {
+        let store = counting_store();
+        seed_bucket(&store, SHARD, 3, 50, 4).await;
+        let before = compaction_deadline_abandoned_total(DeadlineAbandonReason::BeforePartPut);
+        let (outcome, report) =
+            compact_tripped(&store, CompactorConfig::default(), blocks_read).await;
+        assert_eq!(outcome, ABANDONED);
+        assert!(report.block_read.requests > 0, "the merge ran");
+        assert_eq!(store.sequence_progress(0), 0, "part PUTs");
+        assert_eq!(report.part_put.requests, 0);
+        assert_eq!(
+            compaction_deadline_abandoned_total(DeadlineAbandonReason::BeforePartPut) - before,
+            1
+        );
+    }
+
+    /// The clock crosses the lifetime once level 1 has written a run: the
+    /// check between the levels stops the run before level 2 reads a run
+    /// back or PUTs a part, and counts `between_levels`. Without that check
+    /// the part PUT check would still stop it, but only after level 2 read
+    /// the runs (`scratch_read_bytes` > 0).
+    #[tokio::test]
+    async fn deadline_crossed_between_levels_runs_no_level_two() {
+        let dir = fresh_scratch("control");
+        let control = counting_store();
+        seed_two_level(&control).await;
+        let (outcome, report) = compact_tripped(
+            &control,
+            two_level_config(TWO_LEVEL_CEILING, dir.clone()),
+            never,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(report.scratch_writes > 0, "two levels: {report:?}");
+        assert!(report.scratch_read_bytes > 0, "level 2 read the runs");
+
+        let dir = fresh_scratch("between");
+        let store = counting_store();
+        seed_two_level(&store).await;
+        let before = compaction_deadline_abandoned_total(DeadlineAbandonReason::BetweenLevels);
+        let (outcome, report) = compact_tripped(
+            &store,
+            two_level_config(TWO_LEVEL_CEILING, dir.clone()),
+            level1_written,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(outcome, ABANDONED);
+        assert!(report.scratch_writes > 0, "level 1 ran");
+        assert_eq!(report.scratch_read_bytes, 0, "level 2 read no run");
+        assert_eq!(store.sequence_progress(0), 0, "part PUTs");
+        assert_eq!(report.part_put.requests, 0);
+        assert_eq!(
+            compaction_deadline_abandoned_total(DeadlineAbandonReason::BetweenLevels) - before,
+            1
+        );
+    }
+
+    /// The model's figures against the issue #4927 calibration runs, each
+    /// inside the 0.95 to 1.15 band of measured over predicted.
+    #[test]
+    fn estimate_reproduces_the_calibration_runs() {
+        let in_band = |measured_secs: f64, predicted_secs: f64| {
+            let ratio = measured_secs / predicted_secs;
+            assert!((0.95..=1.15).contains(&ratio), "{ratio}");
+        };
+        // 8 vCPU, one unit: 25.0 min.
+        let one = estimate_unit_wall_secs(114_022_374, 8, 1);
+        assert!((one - 1_500.8).abs() < 1.0, "{one}");
+        in_band(25.0 * 60.0, one);
+        // 32 vCPU, one unit: 24.5 min, the same prediction.
+        assert_eq!(
+            estimate_unit_wall_secs(114_022_374, 32, 1).to_bits(),
+            one.to_bits()
+        );
+        in_band(24.5 * 60.0, one);
+        // 8 vCPU, four units at 2 cores each: 85 to 90 min.
+        let four = estimate_unit_wall_secs(117_000_000, 2, 4);
+        assert!((four - 4_738.5).abs() < 1.0, "{four}");
+        in_band(85.0 * 60.0, four);
+        in_band(90.0 * 60.0, four);
+        // Past four units the rate stops rising.
+        assert_eq!(
+            estimate_unit_wall_secs(117_000_000, 2, 9).to_bits(),
+            four.to_bits()
+        );
+    }
+
+    /// The issue's node: 8 cores, `--maintain-unit-concurrency 4`, units of
+    /// 117M rows, the default hour at 0.6. Four units at one slot each
+    /// predict 4,738 s, past the whole lifetime; admission runs two at two
+    /// slots each (4 cores, a predicted 2,040 s each) and defers the rest.
+    #[test]
+    fn admission_on_the_issue_node_runs_two_units_of_two_slots() {
+        let limit = 3_600.0 * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let rows = 117_000_000;
+        assert!(estimate_unit_wall_secs(rows, 2, 4) > 3_600.0);
+        let first = decide_admission(&[], 4, 8, rows, limit);
+        let AdmissionDecision::Admit {
+            slots: 2,
+            core_share: 4,
+            forced: false,
+            ..
+        } = first
+        else {
+            panic!("{first:?}");
+        };
+        let running = [RunningUnit {
+            id: 0,
+            rows,
+            slots: 2,
+            core_share: 4,
+        }];
+        let second = decide_admission(&running, 4, 8, rows, limit);
+        let AdmissionDecision::Admit {
+            slots: 2,
+            core_share: 4,
+            estimate_secs,
+            forced: false,
+        } = second
+        else {
+            panic!("{second:?}");
+        };
+        assert!(estimate_secs <= limit, "{estimate_secs}");
+        let running = [
+            running[0],
+            RunningUnit {
+                id: 1,
+                ..running[0]
+            },
+        ];
+        assert!(matches!(
+            decide_admission(&running, 4, 8, rows, limit),
+            AdmissionDecision::Defer {
+                reason: AdmissionDeferReason::NoSlots,
+                ..
+            }
+        ));
+        // A small unit that fits in the last free slot is still deferred
+        // when it would push a running unit past the limit: 130M rows at 4
+        // cores predict 2,083 s alone and 2,266 s beside a second unit.
+        let running = [RunningUnit {
+            id: 0,
+            rows: 130_000_000,
+            slots: 3,
+            core_share: 4,
+        }];
+        assert!(estimate_unit_wall_secs(130_000_000, 4, 1) <= limit);
+        let small = decide_admission(&running, 4, 8, 1_000, limit);
+        assert!(
+            matches!(
+                small,
+                AdmissionDecision::Defer {
+                    reason: AdmissionDeferReason::Estimate,
+                    ..
+                }
+            ),
+            "{small:?}"
+        );
+        // A unit too big even for the whole node runs when nothing else does.
+        assert!(matches!(
+            decide_admission(&[], 4, 8, 1_000_000_000, limit),
+            AdmissionDecision::Admit {
+                slots: 4,
+                forced: true,
+                ..
+            }
+        ));
+    }
+
+    /// The lifetime at which the admission fixtures' limit is 25 ms at the
+    /// default fraction: two units of 1,000 rows at 4 cores fit (17.4 ms
+    /// each), a third has no slot, and one at 2 cores does not fit
+    /// (32.1 ms).
+    const ADMISSION_LIFETIME_NS: i64 = 41_666_667;
+
+    async fn admission_fixture(rows_per_input: u32) -> (Arc<FaultStore<MemoryStore>>, GateHandle) {
+        let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        for shard in 1..=4 {
+            seed_bucket(store.as_ref(), shard, 2, rows_per_input, 4).await;
+        }
+        // Holds every part PUT, so a unit that reached its first one stays
+        // admitted until the test starts releasing them.
+        let gate = store.hold(Op::Put, Some(PART_KEY.to_string()), Occurrence::Always);
+        (store, gate)
+    }
+
+    fn admission_config(pacing: &Arc<UnitPacing>) -> CompactorConfig {
+        CompactorConfig {
+            max_compaction_lifetime_ns: ADMISSION_LIFETIME_NS,
+            unit_concurrency: 4,
+            unit_pacing: Some(Arc::clone(pacing)),
+            ..CompactorConfig::default()
+        }
+    }
+
+    type UnitTask = tokio::task::JoinHandle<CompactionOutcome>;
+
+    fn spawn_units(
+        store: &Arc<FaultStore<MemoryStore>>,
+        clock: &FixedClock,
+        config: &CompactorConfig,
+        shards: &[u32],
+    ) -> Vec<(u32, UnitTask)> {
+        shards
+            .iter()
+            .map(|&shard| {
+                let store = Arc::clone(store);
+                let clock = clock.clone();
+                let config = config.clone();
+                let task = tokio::spawn(async move {
+                    compact_bucket(store.as_ref(), &clock, &config, &logs_bucket(shard))
+                        .await
+                        .expect("compact")
+                });
+                (shard, task)
+            })
+            .collect()
+    }
+
+    /// Wait, bounded, until exactly `n` of `tasks` have finished.
+    async fn wait_finished(tasks: &[(u32, UnitTask)], n: usize) {
+        for _ in 0..1_000 {
+            if tasks.iter().filter(|(_, t)| t.is_finished()).count() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(tasks.iter().filter(|(_, t)| t.is_finished()).count(), n);
+    }
+
+    /// Release every held part PUT from now on, until the returned task is
+    /// aborted.
+    fn release_all(gate: &GateHandle) -> tokio::task::JoinHandle<()> {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            loop {
+                for id in gate.held() {
+                    gate.release(id);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+    }
+
+    async fn compacted(store: &dyn ObjectStoreBackend, shard: u32) -> bool {
+        let listing = list_bucket_with_ledger(store, &logs_bucket(shard), None)
+            .await
+            .expect("list");
+        !listing.compaction_record_keys.is_empty()
+    }
+
+    /// Four units that together would pass the limit: two start, two are
+    /// deferred with the non-terminal abandoned outcome the maintain loop
+    /// retries, and on the next tick both run and publish. A rule that
+    /// refused instead of deferring fails the outcome and the second tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_defers_units_that_would_overrun_and_runs_them_later() {
+        let (store, gate) = admission_fixture(500).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = admission_config(&pacing);
+        let before = compaction_admission_deferred_total(AdmissionDeferReason::NoSlots);
+
+        let tasks = spawn_units(&store, &clock, &config, &[1, 2, 3, 4]);
+        gate.wait_until_held(2).await;
+        wait_finished(&tasks, 2).await;
+        assert_eq!(pacing.admitted_units(), 2, "two units started");
+        let releaser = release_all(&gate);
+        let mut deferred = Vec::new();
+        for (shard, task) in tasks {
+            match task.await.expect("join") {
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                } => {}
+                outcome => {
+                    assert_eq!(outcome, ABANDONED, "shard {shard}");
+                    deferred.push(shard);
+                }
+            }
+        }
+        assert_eq!(deferred.len(), 2, "{deferred:?}");
+        assert!(
+            compaction_admission_deferred_total(AdmissionDeferReason::NoSlots) - before >= 2,
+            "deferrals counted"
+        );
+        for &shard in &deferred {
+            assert!(!compacted(store.as_ref(), shard).await, "shard {shard}");
+        }
+        assert_eq!(pacing.admitted_units(), 0, "every ticket released");
+
+        // The next tick: the deferred units now find their slots free.
+        for (shard, task) in spawn_units(&store, &clock, &config, &deferred) {
+            assert!(
+                matches!(
+                    task.await.expect("join"),
+                    CompactionOutcome::Compacted {
+                        publish: PublishOutcome::Published,
+                        ..
+                    }
+                ),
+                "shard {shard}"
+            );
+        }
+        for shard in 1..=4 {
+            assert!(compacted(store.as_ref(), shard).await, "shard {shard}");
+        }
+        releaser.abort();
+    }
+
+    /// Four units that fit together all start at once, as without admission.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_starts_every_unit_that_fits() {
+        let (store, gate) = admission_fixture(50).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = admission_config(&pacing);
+
+        let tasks = spawn_units(&store, &clock, &config, &[1, 2, 3, 4]);
+        gate.wait_until_held(4).await;
+        assert_eq!(pacing.admitted_units(), 4, "all four started");
+        let releaser = release_all(&gate);
+        for (shard, task) in tasks {
+            assert!(
+                matches!(
+                    task.await.expect("join"),
+                    CompactionOutcome::Compacted {
+                        publish: PublishOutcome::Published,
+                        ..
+                    }
+                ),
+                "shard {shard}"
+            );
+        }
+        releaser.abort();
+    }
+}
