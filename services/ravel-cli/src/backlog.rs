@@ -2,9 +2,13 @@
 //! read from the commit and compaction records under a tenant signal's `c/`
 //! prefix. Read-only: it issues LIST and GET requests and nothing else.
 //!
-//! An hour counts as sealed once a compactor may plan it from raw L0
-//! ([`Bucket::is_plannable`] under the late-commit fence, ADR-4561): its
-//! late-commit cutoff plus the settle allowance has passed. The compaction
+//! An hour counts as sealed once its late-commit cutoff plus the settle
+//! allowance has passed ([`Bucket::is_plannable`] under the late-commit fence,
+//! ADR-4561). Sealed is necessary for a compactor to take an hour, not
+//! sufficient: the compactor's listing gate also refuses an hour whose listing
+//! holds a retention tombstone, any compaction record or any rewrite record,
+//! so the unnamed on-time rows of such an hour are stranded, not eligible. The
+//! compaction
 //! records that supersede inputs are the ones
 //! [`select_authoritative_compaction_records`] keeps, the rule the resolver,
 //! the sweep and the migrate census use.
@@ -57,7 +61,6 @@ pub struct BacklogOptions {
 pub struct BacklogRequests {
     pub list_pages: u64,
     pub get: u64,
-    pub head: u64,
     pub bytes_read: u64,
     /// Records whose counts came from `--cache-file` instead of a GET.
     pub cache_hits: u64,
@@ -86,10 +89,17 @@ pub struct BucketBacklog {
     /// Inputs a winning compaction record names whose commit record is no
     /// longer listed (the superseded-input sweep removed it).
     pub superseded_inputs_unlisted: u64,
-    /// On-time rows of a sealed hour that no winning record names.
+    /// On-time rows no winning record names, in a sealed hour whose listing
+    /// holds no tombstone, compaction record or rewrite record: the rows a
+    /// compactor takes on its next pass over the hour.
     pub eligible_outstanding_rows: u64,
-    /// On-time rows of an hour not yet sealed that no winning record names.
+    /// On-time rows no winning record names, in an hour not yet sealed whose
+    /// listing holds no tombstone, compaction record or rewrite record.
     pub unsealed_rows: u64,
+    /// On-time rows no winning record names, in an untombstoned hour whose
+    /// listing holds a compaction record (winning or not) or a rewrite record.
+    /// No compactor takes them, sealed or not.
+    pub stranded_rows: u64,
     pub sealed: bool,
     /// When the hour became plannable, in unix nanoseconds; `None` before.
     pub plannable_since_ns: Option<i64>,
@@ -109,12 +119,14 @@ pub struct BucketBacklog {
 pub struct ShardBacklog {
     pub shard: u32,
     pub eligible_outstanding_rows: u64,
+    pub stranded_rows: u64,
     /// The earliest hour of the shard with eligible outstanding rows.
     pub oldest_eligible_hour: Option<u32>,
     pub oldest_eligible_age_s: Option<i64>,
 }
 
-/// Sums over every reported bucket.
+/// Every count field is a sum over the reported buckets (`buckets` counts
+/// them); `oldest_eligible_age_s` is a maximum over the shards.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BacklogTotals {
     pub buckets: u64,
@@ -126,6 +138,7 @@ pub struct BacklogTotals {
     pub superseded_rows: u64,
     pub eligible_outstanding_rows: u64,
     pub unsealed_rows: u64,
+    pub stranded_rows: u64,
     /// The largest per-shard `oldest_eligible_age_s`.
     pub oldest_eligible_age_s: Option<i64>,
 }
@@ -507,6 +520,11 @@ pub async fn backlog(
             tombstoned: keys_of.tombstoned,
             ..BucketBacklog::default()
         };
+        // The two listing conditions of ravel_maintain's private
+        // `compact::listing_gate` after its tombstone check: any compaction
+        // record (AlreadyCompacted) or any rewrite record (RewritePresent)
+        // ends the bucket before planning.
+        let gated = !keys_of.compactions.is_empty() || keys_of.rewrites > 0;
         let mut listed: HashSet<&str> = HashSet::with_capacity(keys_of.commits.len());
         for (key, last_modified_ms) in &keys_of.commits {
             listed.insert(key.as_str());
@@ -528,7 +546,9 @@ pub async fn backlog(
             if is_named || keys_of.tombstoned {
                 continue;
             }
-            if sealed {
+            if gated {
+                row.stranded_rows += rows;
+            } else if sealed {
                 row.eligible_outstanding_rows += rows;
             } else {
                 row.unsealed_rows += rows;
@@ -553,6 +573,7 @@ pub async fn backlog(
             ..ShardBacklog::default()
         });
         shard.eligible_outstanding_rows += row.eligible_outstanding_rows;
+        shard.stranded_rows += row.stranded_rows;
         // Buckets are in (shard, hour) order, so the first eligible hour seen
         // is the shard's oldest.
         if row.eligible_outstanding_rows > 0 && shard.oldest_eligible_hour.is_none() {
@@ -569,6 +590,7 @@ pub async fn backlog(
         totals.superseded_rows += row.superseded_rows;
         totals.eligible_outstanding_rows += row.eligible_outstanding_rows;
         totals.unsealed_rows += row.unsealed_rows;
+        totals.stranded_rows += row.stranded_rows;
     }
     report.totals.oldest_eligible_age_s = shards
         .values()
@@ -622,7 +644,8 @@ pub fn print_report(report: &BacklogReport, json: bool) -> anyhow::Result<()> {
     for b in &report.buckets {
         println!(
             "shard={} hour={} sealed={} committed_rows={} late_rows={} superseded_rows={} \
-             eligible_outstanding_rows={} unsealed_rows={} oldest_eligible_age_s={}",
+             eligible_outstanding_rows={} unsealed_rows={} stranded_rows={} \
+             oldest_eligible_age_s={}",
             b.shard,
             b.hour,
             b.sealed,
@@ -631,15 +654,18 @@ pub fn print_report(report: &BacklogReport, json: bool) -> anyhow::Result<()> {
             b.superseded_rows,
             b.eligible_outstanding_rows,
             b.unsealed_rows,
+            b.stranded_rows,
             b.oldest_eligible_age_s
                 .map_or_else(|| "-".to_string(), |age| age.to_string()),
         );
     }
     for s in &report.shards {
         println!(
-            "shard={} eligible_outstanding_rows={} oldest_eligible_hour={} oldest_eligible_age_s={}",
+            "shard={} eligible_outstanding_rows={} stranded_rows={} oldest_eligible_hour={} \
+             oldest_eligible_age_s={}",
             s.shard,
             s.eligible_outstanding_rows,
+            s.stranded_rows,
             s.oldest_eligible_hour
                 .map_or_else(|| "-".to_string(), |hour| hour.to_string()),
             s.oldest_eligible_age_s
@@ -649,18 +675,19 @@ pub fn print_report(report: &BacklogReport, json: bool) -> anyhow::Result<()> {
     let t = &report.totals;
     println!(
         "total buckets={} committed_rows={} late_rows={} superseded_rows={} \
-         eligible_outstanding_rows={} unsealed_rows={}",
+         eligible_outstanding_rows={} unsealed_rows={} stranded_rows={}",
         t.buckets,
         t.committed_rows,
         t.late_rows,
         t.superseded_rows,
         t.eligible_outstanding_rows,
-        t.unsealed_rows
+        t.unsealed_rows,
+        t.stranded_rows
     );
     let r = &report.requests;
     println!(
-        "requests list_pages={} get={} head={} bytes_read={} cache_hits={}",
-        r.list_pages, r.get, r.head, r.bytes_read, r.cache_hits
+        "requests list_pages={} get={} bytes_read={} cache_hits={}",
+        r.list_pages, r.get, r.bytes_read, r.cache_hits
     );
     Ok(())
 }
