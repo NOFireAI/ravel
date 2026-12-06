@@ -41,6 +41,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -54,7 +55,7 @@ use ravel_logseg::key_index::{self, KeyType};
 use ravel_logseg::postings::PostingsSection;
 use ravel_logseg::rlog_bloom::RlogBloomSection;
 use ravel_logseg::{
-    AttrValue, BloomScope, ColumnarLogBatch, FieldType, LogRecord, ObjectIdentity, PageChoice,
+    AttrValue, BloomScope, ColumnSelection, ColumnarLogBatch, FieldType, LogRecord, ObjectIdentity, PageChoice,
     Predicate, RlogConfig, RlogReader, RlogWriter, SortDescriptor, WriteVersion, read_section,
     stream_attrs_bytes,
 };
@@ -103,6 +104,9 @@ struct Args {
     /// Records per block the parts were written with.
     #[arg(long, default_value_t = RlogConfig::default().block_target_records)]
     block_target_records: usize,
+    /// Parts the thread-count arm encodes in parallel under the columnar arm.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
 }
 
 fn parse_page_choice(s: &str) -> Result<PageChoice, String> {
@@ -354,6 +358,8 @@ struct RecoveredSettings {
 
 type Decoder<'a> = &'a dyn Fn(&str, Vec<u8>) -> Result<DecodedPart, String>;
 type Recoverer<'a> = &'a dyn Fn(&DecodedPart, &WriterFlags) -> Result<RecoveredSettings, String>;
+type Gatherer<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<ColumnarLogBatch>, String>;
+type Encoder<'a> = &'a dyn Fn(&PartSettings, Input) -> Result<Vec<u8>, String>;
 
 /// Reads the footer of `bytes` and decodes every record.
 fn decode_part(name: &str, bytes: Vec<u8>) -> Result<DecodedPart, String> {
@@ -369,6 +375,30 @@ fn decode_part(name: &str, bytes: Vec<u8>) -> Result<DecodedPart, String> {
         footer,
         records,
     })
+}
+
+/// Decodes every block of `bytes` to a `RowBlock` and gathers each whole
+/// block into a `ColumnarLogBatch`, rebuilding no `LogRecord`.
+fn gather_part(bytes: &[u8]) -> Result<Vec<ColumnarLogBatch>, String> {
+    let read_cfg = RlogConfig::default();
+    let reader = RlogReader::new(bytes, &read_cfg).map_err(|e| format!("open: {e}"))?;
+    let mut scan = reader
+        .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+        .map_err(|e| format!("scan_blocks: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(block) = scan
+        .next_row_block(bytes)
+        .map_err(|e| format!("next_row_block: {e}"))?
+    {
+        if !block.is_empty() {
+            out.push(
+                block
+                    .gather(0..block.len())
+                    .map_err(|e| format!("gather: {e}"))?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Recovers the settings of a decoded part. When the part has POSTINGS, a
@@ -458,9 +488,12 @@ enum Arm {
     Row,
     Columnar,
     ColumnarDict,
+    Gather,
 }
 
-const ARMS: [Arm; 3] = [Arm::Row, Arm::Columnar, Arm::ColumnarDict];
+const ARM_COUNT: usize = 4;
+
+const ARMS: [Arm; ARM_COUNT] = [Arm::Row, Arm::Columnar, Arm::ColumnarDict, Arm::Gather];
 
 impl Arm {
     fn name(self) -> &'static str {
@@ -468,6 +501,7 @@ impl Arm {
             Arm::Row => "row",
             Arm::Columnar => "columnar",
             Arm::ColumnarDict => "columnar_dict",
+            Arm::Gather => "gather",
         }
     }
 
@@ -476,8 +510,81 @@ impl Arm {
             Arm::Row => 0,
             Arm::Columnar => 1,
             Arm::ColumnarDict => 2,
+            Arm::Gather => 3,
         }
     }
+}
+
+/// Columnar encodes whose settings differ from the part's on purpose, so
+/// their output differs from the original by design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variation {
+    /// zstd level 1 instead of the part's level.
+    Zstd1,
+    /// Token blooms off (`without_token_blooms`).
+    NoTokenBlooms,
+    /// The indexed fields the POSTINGS probe sees, without the fields the
+    /// capped-field retry added.
+    PostingsOriginal,
+}
+
+const VARIATIONS: [Variation; 3] = [
+    Variation::Zstd1,
+    Variation::NoTokenBlooms,
+    Variation::PostingsOriginal,
+];
+
+impl Variation {
+    fn name(self) -> &'static str {
+        match self {
+            Variation::Zstd1 => "zstd1",
+            Variation::NoTokenBlooms => "no_token_blooms",
+            Variation::PostingsOriginal => "postings_original",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Variation::Zstd1 => 0,
+            Variation::NoTokenBlooms => 1,
+            Variation::PostingsOriginal => 2,
+        }
+    }
+
+    /// The settings of this variation of `settings`. `uncapped` is the part's
+    /// settings recovered without the capped-field retry.
+    fn settings(self, settings: &PartSettings, uncapped: &PartSettings) -> PartSettings {
+        let mut s = settings.clone();
+        match self {
+            Variation::Zstd1 => s.cfg.zstd_level = 1,
+            Variation::NoTokenBlooms => s.token_blooms = false,
+            Variation::PostingsOriginal => s.indexed_fields = uncapped.indexed_fields.clone(),
+        }
+        s
+    }
+}
+
+/// One encode of one part under one variation.
+#[derive(Clone, Copy, Debug, Default)]
+struct VariationSample {
+    encode_cpu_s: f64,
+    bytes: u64,
+}
+
+/// One columnar encode split by section, with the page zstd replayed apart.
+#[cfg(feature = "stage-timing")]
+#[derive(Clone, Copy, Debug)]
+struct SectionSample {
+    /// Wall time of writer construction, `push_columnar` and
+    /// `finish_compacted_with_sections`.
+    encode_wall_s: f64,
+    sections: ravel_logseg::writer::EncodeSections,
+    /// Wall time to recompress the part's row-group dictionary pages
+    /// (`DictPage`, `DictIds`) at the part's level.
+    replay_dict_s: f64,
+    /// The same for every other page at or above the compression floor.
+    replay_other_s: f64,
+    identical: bool,
 }
 
 /// One encode of one part under one arm.
@@ -499,11 +606,23 @@ struct PartResult {
     footer_records: u64,
     records: u64,
     bytes: u64,
+    /// Thread CPU of the `rebuild_record` decode (`RlogReader::scan`).
     decode_cpu_s: f64,
+    /// Thread CPU of the block decode to `RowBlock` plus `gather`.
+    decode_gather_cpu_s: f64,
+    /// Rows the gather decode produced.
+    gathered_records: u64,
     /// Thread CPU of settings recovery, including the POSTINGS probe encode.
     settings_cpu_s: f64,
-    samples: [Vec<Sample>; 3],
+    samples: [Vec<Sample>; ARM_COUNT],
+    /// Indexed `[variation][repetition]`.
+    variations: [Vec<VariationSample>; 3],
+    /// Whether the `postings_original` settings differ from the part's.
+    postings_original_differs: bool,
+    #[cfg(feature = "stage-timing")]
+    sections: Vec<SectionSample>,
     settings: String,
+    part_settings: PartSettings,
     capped_retry: Vec<String>,
 }
 
@@ -518,10 +637,16 @@ struct Mismatch {
 enum Input {
     Rows(Vec<LogRecord>),
     Batch(Box<ColumnarLogBatch>),
+    Batches(Vec<ColumnarLogBatch>),
 }
 
-fn build_input(arm: Arm, records: &[LogRecord]) -> Result<Input, String> {
+fn build_input(
+    arm: Arm,
+    records: &[LogRecord],
+    gathered: &[ColumnarLogBatch],
+) -> Result<Input, String> {
     match arm {
+        Arm::Gather => Ok(Input::Batches(gathered.to_vec())),
         Arm::Row => Ok(Input::Rows(records.to_vec())),
         Arm::Columnar => ColumnarLogBatch::try_from_records(records)
             .map(|b| Input::Batch(Box::new(b)))
@@ -543,16 +668,98 @@ fn encode(settings: &PartSettings, input: Input) -> Result<Vec<u8>, String> {
         Input::Batch(batch) => w
             .push_columnar(*batch)
             .map_err(|e| format!("push_columnar: {e}"))?,
+        Input::Batches(batches) => {
+            for b in batches {
+                w.push_columnar(b)
+                    .map_err(|e| format!("push_columnar: {e}"))?;
+            }
+        }
     }
     settings.finish(w)
 }
 
-/// The steps `measure_part` times: decode, settings recovery, and the thread
-/// CPU clock in seconds.
+/// One columnar encode closed with `finish_compacted_with_sections`: the
+/// bytes, the wall time of writer construction, push and finish, and the
+/// writer's section split of it.
+#[cfg(feature = "stage-timing")]
+fn encode_with_sections(
+    settings: &PartSettings,
+    batch: ColumnarLogBatch,
+) -> Result<(Vec<u8>, f64, ravel_logseg::writer::EncodeSections), String> {
+    let w0 = Instant::now();
+    let mut w = settings.writer();
+    w.push_columnar(batch)
+        .map_err(|e| format!("push_columnar: {e}"))?;
+    let (bytes, _, sections) = w
+        .finish_compacted_with_sections(
+            settings.level,
+            settings.input_set_hash.clone(),
+            settings.part_index,
+        )
+        .map_err(|e| format!("encode: {e}"))?;
+    Ok((bytes, w0.elapsed().as_secs_f64(), sections))
+}
+
+/// Wall time to zstd-compress, at `level`, the encoded form of every page of
+/// `bytes` at or above the compression floor: `(row-group dictionary pages,
+/// every other page)`. The writer's page sealing ran this compression inside
+/// its page sections, so the breakdown moves it to the zstd row. It is a lower
+/// bound: a page the writer compressed and then did not store (a per-block
+/// page a row-group dictionary replaced, an unchosen candidate) is not in
+/// PAGE_DIR.
+#[cfg(feature = "stage-timing")]
+fn replay_page_zstd(bytes: &[u8], footer: &LogFooter, level: i32) -> Result<(f64, f64), String> {
+    use ravel_logseg::encoding::Enc;
+    use ravel_logseg::page::{COMP_ZSTD, COMPRESSION_FLOOR};
+    let blocks =
+        section_bytes(bytes, footer, kind::BLOCKS)?.ok_or_else(|| "no BLOCKS".to_string())?;
+    let read_cfg = RlogConfig::default();
+    let reader = RlogReader::new(bytes, &read_cfg).map_err(|e| format!("open: {e}"))?;
+    let dirs = reader.directories();
+    let (mut dict_s, mut other_s) = (0.0, 0.0);
+    for group in &dirs.page_dir().groups {
+        for chunk in &group.chunks {
+            let offsets = chunk
+                .page_offsets()
+                .ok_or_else(|| "PAGE_DIR offsets overflow".to_string())?;
+            for (page, at) in chunk.pages.iter().zip(offsets) {
+                if page.uncomp_len < COMPRESSION_FLOOR as u64 {
+                    continue;
+                }
+                let stored = blocks
+                    .get(at as usize..(at + page.len) as usize)
+                    .ok_or_else(|| format!("page at {at} past BLOCKS"))?;
+                let encoded = if page.comp == COMP_ZSTD {
+                    zstd::bulk::decompress(stored, page.uncomp_len as usize)
+                        .map_err(|e| format!("page at {at}: {e}"))?
+                } else {
+                    stored.to_vec()
+                };
+                let t = Instant::now();
+                let z = zstd::bulk::compress(&encoded, level)
+                    .map_err(|e| format!("page at {at}: {e}"))?;
+                let s = t.elapsed().as_secs_f64();
+                std::hint::black_box(z);
+                if matches!(page.enc, Enc::DictPage | Enc::DictIds) {
+                    dict_s += s;
+                } else {
+                    other_s += s;
+                }
+            }
+        }
+    }
+    Ok((dict_s, other_s))
+}
+
+/// The steps `measure_part` times: the `rebuild_record` decode, the gather
+/// decode, settings recovery, the encode, and the thread CPU clock in
+/// seconds.
 #[derive(Clone, Copy)]
 struct Steps<'a> {
     decode: Decoder<'a>,
+    gather: Gatherer<'a>,
     recover: Recoverer<'a>,
+    encode: Encoder<'a>,
     cpu: &'a dyn Fn() -> f64,
 }
 
@@ -572,24 +779,42 @@ fn measure_part(
     let d0 = cpu();
     let part = (steps.decode)(name, bytes)?;
     let decode_cpu_s = cpu() - d0;
+    let g0 = cpu();
+    let gathered = (steps.gather)(&part.original).map_err(|e| format!("{name}: {e}"))?;
+    let decode_gather_cpu_s = cpu() - g0;
+    let gathered_records: u64 = gathered.iter().map(|b| b.num_rows as u64).sum();
     let s0 = cpu();
     let RecoveredSettings {
         settings,
         capped_retry,
     } = (steps.recover)(&part, flags)?;
     let settings_cpu_s = cpu() - s0;
+    let uncapped = if capped_retry.is_empty() {
+        settings.clone()
+    } else {
+        recover_settings(&part.original, &part.footer, flags, &[])
+            .map_err(|e| format!("{name}: {e}"))?
+    };
 
-    let mut samples: [Vec<Sample>; 3] = Default::default();
+    let mut samples: [Vec<Sample>; ARM_COUNT] = Default::default();
+    let mut variations: [Vec<VariationSample>; 3] = Default::default();
+    #[cfg(feature = "stage-timing")]
+    let mut sections: Vec<SectionSample> = Vec::new();
     let mut mismatches: Vec<Mismatch> = Vec::new();
     for rep in 0..repetitions {
         for k in 0..ARMS.len() {
             let arm = ARMS[(rep + k) % ARMS.len()];
             let b0 = cpu();
-            let input = build_input(arm, &part.records).map_err(|e| format!("{name}: {e}"))?;
-            let build_cpu_s = if arm == Arm::Row { 0.0 } else { cpu() - b0 };
+            let input = build_input(arm, &part.records, &gathered)
+                .map_err(|e| format!("{name}: {e}"))?;
+            let build_cpu_s = if matches!(arm, Arm::Row | Arm::Gather) {
+                0.0
+            } else {
+                cpu() - b0
+            };
             let w0 = Instant::now();
             let c0 = cpu();
-            let out = encode(&settings, input).map_err(|e| format!("{name}: {e}"))?;
+            let out = (steps.encode)(&settings, input).map_err(|e| format!("{name}: {e}"))?;
             let encode_cpu_s = cpu() - c0;
             let encode_wall_s = w0.elapsed().as_secs_f64();
             samples[arm.index()].push(Sample {
@@ -607,6 +832,35 @@ fn measure_part(
                 });
             }
         }
+        for v in VARIATIONS {
+            let vs = v.settings(&settings, &uncapped);
+            let input = build_input(Arm::Columnar, &part.records, &gathered)
+                .map_err(|e| format!("{name}: {e}"))?;
+            let c0 = cpu();
+            let out = (steps.encode)(&vs, input).map_err(|e| format!("{name}: {e}"))?;
+            let encode_cpu_s = cpu() - c0;
+            variations[v.index()].push(VariationSample {
+                encode_cpu_s,
+                bytes: out.len() as u64,
+            });
+        }
+        #[cfg(feature = "stage-timing")]
+        {
+            let batch = ColumnarLogBatch::try_from_records(&part.records)
+                .map_err(|e| format!("{name}: batch: {e}"))?;
+            let (out, encode_wall_s, s) =
+                encode_with_sections(&settings, batch).map_err(|e| format!("{name}: {e}"))?;
+            let (replay_dict_s, replay_other_s) =
+                replay_page_zstd(&part.original, &part.footer, settings.cfg.zstd_level)
+                    .map_err(|e| format!("{name}: {e}"))?;
+            sections.push(SectionSample {
+                encode_wall_s,
+                sections: s,
+                replay_dict_s,
+                replay_other_s,
+                identical: out == part.original,
+            });
+        }
         if rep == 0 && mismatches.iter().any(|m| m.arm == Arm::Row) {
             break;
         }
@@ -618,13 +872,20 @@ fn measure_part(
             records: part.records.len() as u64,
             bytes: part.original.len() as u64,
             decode_cpu_s,
+            decode_gather_cpu_s,
+            gathered_records,
             settings_cpu_s,
             samples,
+            variations,
+            postings_original_differs: uncapped.indexed_fields != settings.indexed_fields,
+            #[cfg(feature = "stage-timing")]
+            sections,
             settings: if capped_retry.is_empty() {
                 settings.summary()
             } else {
                 format!("{} capped_retry={capped_retry:?}", settings.summary())
             },
+            part_settings: settings,
             capped_retry,
         },
         mismatches,
@@ -634,6 +895,85 @@ fn measure_part(
 fn thread_cpu_s() -> f64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+/// The thread-count arm over every measured part.
+#[derive(Clone, Copy, Debug, Default)]
+struct ThreadsResult {
+    threads: usize,
+    parts: usize,
+    records: u64,
+    /// Summed per round: from every worker holding its batch to every worker
+    /// done encoding.
+    wall_s: f64,
+    /// Summed over the workers' encode windows.
+    encode_cpu_s: f64,
+    parts_byte_identical: usize,
+}
+
+/// Encodes the parts under the columnar arm, `threads` at a time. Each round
+/// decodes and builds its parts' batches untimed, one worker per part, then
+/// releases every worker at once; the round's wall time runs from that
+/// release until the last worker finishes, and each worker times its own
+/// encode with its thread CPU clock.
+fn threads_arm(
+    work: &[(&str, &[u8], &PartSettings)],
+    threads: usize,
+) -> Result<ThreadsResult, String> {
+    let mut r = ThreadsResult {
+        threads,
+        ..ThreadsResult::default()
+    };
+    for round in work.chunks(threads.max(1)) {
+        let barrier = Barrier::new(round.len() + 1);
+        let (wall_s, outcomes) = std::thread::scope(|s| {
+            let handles: Vec<_> = round
+                .iter()
+                .map(|&(name, bytes, settings)| {
+                    let barrier = &barrier;
+                    s.spawn(move || -> Result<(u64, f64, bool), String> {
+                        let prepared = decode_part(name, bytes.to_vec()).and_then(|p| {
+                            ColumnarLogBatch::try_from_records(&p.records)
+                                .map(|b| (b, p.records.len() as u64))
+                                .map_err(|e| format!("{name}: batch: {e}"))
+                        });
+                        barrier.wait();
+                        let out = prepared.and_then(|(batch, records)| {
+                            let c0 = thread_cpu_s();
+                            let out = encode(settings, Input::Batch(Box::new(batch)));
+                            let cpu_s = thread_cpu_s() - c0;
+                            out.map(|o| (records, cpu_s, o.as_slice() == bytes))
+                                .map_err(|e| format!("{name}: {e}"))
+                        });
+                        barrier.wait();
+                        out
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let t0 = Instant::now();
+            barrier.wait();
+            let wall_s = t0.elapsed().as_secs_f64();
+            let outcomes: Vec<Result<(u64, f64, bool), String>> = handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| "threads arm worker panicked".to_string())
+                        .and_then(|o| o)
+                })
+                .collect();
+            (wall_s, outcomes)
+        });
+        r.wall_s += wall_s;
+        for o in outcomes {
+            let (records, cpu_s, identical) = o?;
+            r.parts += 1;
+            r.records += records;
+            r.encode_cpu_s += cpu_s;
+            r.parts_byte_identical += usize::from(identical);
+        }
+    }
+    Ok(r)
 }
 
 // ---------------------------------------------------------------------------
@@ -663,8 +1003,8 @@ fn spread(mut values: Vec<f64>) -> Value {
 
 /// Records each arm encoded in its first repetition, summed over the parts
 /// that reached it.
-fn arm_records(parts: &[PartResult]) -> [u64; 3] {
-    let mut out = [0u64; 3];
+fn arm_records(parts: &[PartResult]) -> [u64; ARM_COUNT] {
+    let mut out = [0u64; ARM_COUNT];
     for p in parts {
         for arm in ARMS {
             if !p.samples[arm.index()].is_empty() {
@@ -699,7 +1039,7 @@ fn input_totals(parts: &[(String, Vec<u8>)]) -> Result<InputTotals, String> {
 
 /// One failure per arm whose processed records differ from `expected`, the
 /// sum of the input parts' footer record counts.
-fn check_counts(expected: u64, processed: &[u64; 3]) -> Vec<String> {
+fn check_counts(expected: u64, processed: &[u64; ARM_COUNT]) -> Vec<String> {
     ARMS.iter()
         .filter(|arm| processed[arm.index()] != expected)
         .map(|arm| {
@@ -727,6 +1067,212 @@ fn per_record_us(parts: &[PartResult], arm: Arm, records: u64, f: fn(&Sample) ->
     spread(totals)
 }
 
+fn variations_report(parts: &[PartResult]) -> Value {
+    VARIATIONS
+        .iter()
+        .map(|&v| {
+            let i = v.index();
+            let reached: Vec<&PartResult> = parts
+                .iter()
+                .filter(|p| !p.variations[i].is_empty())
+                .collect();
+            let records: u64 = reached.iter().map(|p| p.records).sum();
+            let original_bytes: u64 = reached.iter().map(|p| p.bytes).sum();
+            let bytes: u64 = reached.iter().map(|p| p.variations[i][0].bytes).sum();
+            let reps = reached
+                .iter()
+                .map(|p| p.variations[i].len())
+                .min()
+                .unwrap_or(0);
+            let cpu: Vec<f64> = (0..reps)
+                .map(|rep| {
+                    let s: f64 = reached
+                        .iter()
+                        .map(|p| p.variations[i][rep].encode_cpu_s)
+                        .sum();
+                    s * 1e6 / records.max(1) as f64
+                })
+                .collect();
+            json!({
+                "variation": v.name(),
+                "definition": match v {
+                    Variation::Zstd1 => "columnar arm with zstd level 1",
+                    Variation::NoTokenBlooms => "columnar arm with without_token_blooms",
+                    Variation::PostingsOriginal => "columnar arm indexing only the fields the POSTINGS probe sees, without the capped-field retry's additions",
+                },
+                "parts": reached.len(),
+                "records": records,
+                "bytes": bytes,
+                "original_bytes": original_bytes,
+                "bytes_vs_original_pct": (bytes as f64 / original_bytes.max(1) as f64 - 1.0) * 100.0,
+                "parts_with_settings_unlike_the_part": match v {
+                    Variation::PostingsOriginal => reached.iter().filter(|p| p.postings_original_differs).count(),
+                    _ => reached.len(),
+                },
+                "encode_thread_cpu_us_per_record": spread(cpu),
+            })
+        })
+        .collect()
+}
+
+/// The largest share of the measured encode the breakdown may leave
+/// unattributed.
+#[cfg(feature = "stage-timing")]
+const MAX_UNATTRIBUTED_PCT: f64 = 5.0;
+
+/// The columnar encode split into the breakdown rows, summed over every part
+/// and repetition, with the failures it shows: a sample that did not
+/// reproduce the part, sections summing to more than the measured encode,
+/// or an unattributed remainder above `MAX_UNATTRIBUTED_PCT`.
+#[cfg(feature = "stage-timing")]
+fn encode_sections_report(parts: &[PartResult]) -> (Value, Vec<String>) {
+    let mut failures = Vec::new();
+    let mut sum = ravel_logseg::writer::EncodeSections::default();
+    let (mut wall_s, mut replay_dict_s, mut replay_other_s) = (0.0, 0.0, 0.0);
+    let (mut records, mut samples, mut identical) = (0u64, 0usize, 0usize);
+    for p in parts {
+        for s in &p.sections {
+            let x = &s.sections;
+            sum.sort_group_ns += x.sort_group_ns;
+            sum.column_build_ns += x.column_build_ns;
+            sum.page_encode_ns += x.page_encode_ns;
+            sum.group_layout_ns += x.group_layout_ns;
+            sum.section_zstd_ns += x.section_zstd_ns;
+            sum.bloom_ns += x.bloom_ns;
+            sum.postings_ns += x.postings_ns;
+            sum.skip_key_idx_ns += x.skip_key_idx_ns;
+            sum.framing_ns += x.framing_ns;
+            wall_s += s.encode_wall_s;
+            replay_dict_s += s.replay_dict_s;
+            replay_other_s += s.replay_other_s;
+            records += p.records;
+            samples += 1;
+            identical += usize::from(s.identical);
+        }
+    }
+    let ns = |v: u64| v as f64 * 1e-9;
+    let replay_s = replay_dict_s + replay_other_s;
+    let attributed_s = ns(sum.sort_group_ns
+        + sum.column_build_ns
+        + sum.page_encode_ns
+        + sum.group_layout_ns
+        + sum.section_zstd_ns
+        + sum.bloom_ns
+        + sum.postings_ns
+        + sum.skip_key_idx_ns
+        + sum.framing_ns);
+    let rows: [(&str, f64); 9] = [
+        ("sort_and_grouping", ns(sum.sort_group_ns)),
+        ("string_and_dictionary_column_build", ns(sum.column_build_ns)),
+        (
+            "page_encoding_and_page_choice",
+            ns(sum.page_encode_ns + sum.group_layout_ns) - replay_s,
+        ),
+        ("zstd", ns(sum.section_zstd_ns) + replay_s),
+        ("bloom_staging_and_build", ns(sum.bloom_ns)),
+        ("postings", ns(sum.postings_ns)),
+        ("skip_idx_and_key_idx", ns(sum.skip_key_idx_ns)),
+        ("section_framing", ns(sum.framing_ns)),
+        ("unattributed", wall_s - attributed_s),
+    ];
+    let per_record = |s: f64| s * 1e6 / records.max(1) as f64;
+    let share = |s: f64| {
+        if wall_s > 0.0 {
+            s / wall_s * 100.0
+        } else {
+            0.0
+        }
+    };
+    let unattributed_pct = share(wall_s - attributed_s);
+    if samples == 0 {
+        failures.push("encode sections: no samples".to_string());
+    }
+    if identical != samples {
+        failures.push(format!(
+            "encode sections: {} of {samples} encodes differ from the original",
+            samples - identical
+        ));
+    }
+    if attributed_s > wall_s {
+        failures.push(format!(
+            "encode sections sum to {:.1} % of the measured encode, more than all of it",
+            share(attributed_s)
+        ));
+    }
+    if unattributed_pct > MAX_UNATTRIBUTED_PCT {
+        failures.push(format!(
+            "encode sections leave {unattributed_pct:.1} % of the measured encode unattributed, above {MAX_UNATTRIBUTED_PCT} %"
+        ));
+    }
+    let doc = json!({
+        "available": true,
+        "clock": "wall",
+        "samples": samples,
+        "records": records,
+        "parts_byte_identical_samples": identical,
+        "encode_wall_us_per_record": per_record(wall_s),
+        "attributed_pct": share(attributed_s),
+        "unattributed_pct": unattributed_pct,
+        "rows": rows.iter().map(|&(name, s)| json!({
+            "section": name,
+            "us_per_record": per_record(s),
+            "share_pct": share(s),
+        })).collect::<Vec<_>>(),
+        "writer_sections_us_per_record": {
+            "sort_group": per_record(ns(sum.sort_group_ns)),
+            "column_build": per_record(ns(sum.column_build_ns)),
+            "page_encode": per_record(ns(sum.page_encode_ns)),
+            "group_layout": per_record(ns(sum.group_layout_ns)),
+            "section_zstd": per_record(ns(sum.section_zstd_ns)),
+            "bloom": per_record(ns(sum.bloom_ns)),
+            "postings": per_record(ns(sum.postings_ns)),
+            "skip_key_idx": per_record(ns(sum.skip_key_idx_ns)),
+            "framing": per_record(ns(sum.framing_ns)),
+        },
+        "page_zstd_replay_us_per_record": {
+            "row_group_dictionary_pages": per_record(replay_dict_s),
+            "other_pages": per_record(replay_other_s),
+            "bound": "lower",
+        },
+    });
+    (doc, failures)
+}
+
+#[cfg(not(feature = "stage-timing"))]
+fn encode_sections_report(_parts: &[PartResult]) -> (Value, Vec<String>) {
+    (
+        json!({"available": false, "reason": "built without --features stage-timing"}),
+        Vec::new(),
+    )
+}
+
+fn threads_report(t: &ThreadsResult, expected_records: u64) -> (Value, Vec<String>) {
+    let mut failures = Vec::new();
+    if t.records != expected_records {
+        failures.push(format!(
+            "threads arm: processed {} records, the input parts' footers sum to {expected_records}",
+            t.records
+        ));
+    }
+    if t.parts_byte_identical != t.parts {
+        failures.push(format!(
+            "threads arm: {} of {} parts differ from the original",
+            t.parts - t.parts_byte_identical,
+            t.parts
+        ));
+    }
+    let doc = json!({
+        "threads": t.threads,
+        "parts": t.parts,
+        "records": t.records,
+        "wall_s": t.wall_s,
+        "records_per_wall_s": if t.wall_s > 0.0 { t.records as f64 / t.wall_s } else { 0.0 },
+        "encode_thread_cpu_us_per_record": t.encode_cpu_s * 1e6 / t.records.max(1) as f64,
+        "parts_byte_identical": t.parts_byte_identical,
+    });
+    (doc, failures)
+}
+
 fn report(
     parts: &[PartResult],
     mismatches: &[Mismatch],
@@ -734,6 +1280,7 @@ fn report(
     input: Value,
     flags: &WriterFlags,
     repetitions: usize,
+    threads: Option<&ThreadsResult>,
 ) -> (Value, Vec<String>) {
     let footer_records: u64 = parts.iter().map(|p| p.footer_records).sum();
     let decoded_records: u64 = parts.iter().map(|p| p.records).sum();
@@ -752,6 +1299,19 @@ fn report(
             "decoded {decoded_records} records, the measured parts' footers sum to {footer_records}"
         ));
     }
+    let gathered_records: u64 = parts.iter().map(|p| p.gathered_records).sum();
+    if gathered_records != footer_records {
+        failures.push(format!(
+            "gather decode produced {gathered_records} rows, the measured parts' footers sum to {footer_records}"
+        ));
+    }
+    let (sections, section_failures) = encode_sections_report(parts);
+    failures.extend(section_failures);
+    let threads = threads.map(|t| {
+        let (doc, f) = threads_report(t, totals.footer_records);
+        failures.extend(f);
+        doc
+    });
     for m in mismatches {
         failures.push(format!(
             "part {}: arm {} differs from the original, first in {}",
@@ -783,6 +1343,7 @@ fn report(
                     Arm::Row => "RlogWriter::push",
                     Arm::Columnar => "ColumnarLogBatch::try_from_records + RlogWriter::push_columnar",
                     Arm::ColumnarDict => "ColumnarLogBatch::try_from_records + with_dictionaries + RlogWriter::push_columnar",
+                    Arm::Gather => "BlockScan::next_row_block + RowBlock::gather per block + RlogWriter::push_columnar per batch",
                 },
                 "parts": reached,
                 "records": records,
@@ -795,6 +1356,8 @@ fn report(
             })
         })
         .collect();
+    let decode_rebuild_us =
+        parts.iter().map(|p| p.decode_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64;
     let doc = json!({
         "tool": "rlog_writer_path_ab",
         "issue": 3853,
@@ -814,9 +1377,15 @@ fn report(
         "parts": parts.len(),
         "footer_records": footer_records,
         "bytes": bytes,
-        "decode_thread_cpu_us_per_record": parts.iter().map(|p| p.decode_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
+        "decode_thread_cpu_us_per_record": decode_rebuild_us,
+        "decode_rebuild_us_per_record": decode_rebuild_us,
+        "decode_gather_us_per_record": parts.iter().map(|p| p.decode_gather_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
+        "gathered_records": gathered_records,
         "settings_recovery_thread_cpu_us_per_record": parts.iter().map(|p| p.settings_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
         "arms": arms,
+        "variations": variations_report(parts),
+        "encode_sections": sections,
+        "threads_arm": threads,
         "part_detail": parts.iter().map(|p| json!({
             "part": p.name,
             "footer_records": p.footer_records,
@@ -880,6 +1449,56 @@ fn print_table(doc: &Value) {
             m(&a["encode_wall_us_per_record"]),
             m(&a["batch_build_thread_cpu_us_per_record"]),
             m(&a["encode_plus_build_thread_cpu_us_per_record"]),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "decode rebuild {:.3} us/record  decode gather {:.3} us/record",
+        doc["decode_rebuild_us_per_record"].as_f64().unwrap_or(0.0),
+        doc["decode_gather_us_per_record"].as_f64().unwrap_or(0.0)
+    );
+    for v in doc["variations"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "variation {:<18} enc cpu {:>8.3} us/record  bytes {} ({:+.2} % vs original)",
+            v["variation"].as_str().unwrap_or(""),
+            m(&v["encode_thread_cpu_us_per_record"]),
+            v["bytes"],
+            v["bytes_vs_original_pct"].as_f64().unwrap_or(f64::NAN),
+        );
+    }
+    let sections = &doc["encode_sections"];
+    if sections["available"].as_bool() == Some(true) {
+        let _ = writeln!(
+            out,
+            "encode sections (wall, {:.3} us/record):",
+            sections["encode_wall_us_per_record"]
+                .as_f64()
+                .unwrap_or(f64::NAN)
+        );
+        for r in sections["rows"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "  {:<36} {:>8.3} us/record {:>6.1} %",
+                r["section"].as_str().unwrap_or(""),
+                r["us_per_record"].as_f64().unwrap_or(f64::NAN),
+                r["share_pct"].as_f64().unwrap_or(f64::NAN),
+            );
+        }
+    }
+    let t = &doc["threads_arm"];
+    if !t.is_null() {
+        let _ = writeln!(
+            out,
+            "threads {}: {} records, {:.0} records/wall s, {:.3} us/record encode cpu, {}/{} parts identical",
+            t["threads"],
+            t["records"],
+            t["records_per_wall_s"].as_f64().unwrap_or(f64::NAN),
+            t["encode_thread_cpu_us_per_record"]
+                .as_f64()
+                .unwrap_or(f64::NAN),
+            t["parts_byte_identical"],
+            t["parts"],
         );
     }
     for f in doc["failures"].as_array().into_iter().flatten() {
@@ -1153,9 +1772,26 @@ fn run(
 
 const PRODUCTION_STEPS: Steps<'static> = Steps {
     decode: &decode_part,
+    gather: &gather_part,
     recover: &part_settings,
+    encode: &encode,
     cpu: &thread_cpu_s,
 };
+
+/// Runs the thread-count arm over the measured parts, `results` being the
+/// prefix of `parts` that `run` measured.
+fn run_threads(
+    parts: &[(String, Vec<u8>)],
+    results: &[PartResult],
+    threads: usize,
+) -> Result<ThreadsResult, String> {
+    let work: Vec<(&str, &[u8], &PartSettings)> = parts
+        .iter()
+        .zip(results)
+        .map(|((name, bytes), r)| (name.as_str(), bytes.as_slice(), &r.part_settings))
+        .collect();
+    threads_arm(&work, threads)
+}
 
 /// Why the run stopped at `part`, naming the capped-field retry when it ran,
 /// since a retry that indexes a field the original did not leaves POSTINGS
@@ -1176,8 +1812,8 @@ fn row_stop_message(part: &PartResult) -> String {
 
 fn main() {
     let args = Args::parse();
-    if args.repetitions == 0 {
-        eprintln!("--repetitions must be at least 1");
+    if args.repetitions == 0 || args.threads == 0 {
+        eprintln!("--repetitions and --threads must be at least 1");
         std::process::exit(2);
     }
     let flags = WriterFlags::from_args(&args);
@@ -1212,11 +1848,15 @@ fn main() {
         eprintln!("input: {e}");
         std::process::exit(2);
     });
-    let (results, mismatches) = run(parts, &flags, args.repetitions, PRODUCTION_STEPS)
+    let (results, mismatches) = run(parts.clone(), &flags, args.repetitions, PRODUCTION_STEPS)
         .unwrap_or_else(|e| {
             eprintln!("measure: {e}");
             std::process::exit(1);
         });
+    let threads = run_threads(&parts, &results, args.threads).unwrap_or_else(|e| {
+        eprintln!("threads arm: {e}");
+        std::process::exit(1);
+    });
     let (doc, failures) = report(
         &results,
         &mismatches,
@@ -1224,6 +1864,7 @@ fn main() {
         input,
         &flags,
         args.repetitions,
+        Some(&threads),
     );
     println!(
         "{}",
@@ -1290,7 +1931,7 @@ mod tests {
     fn columnar_arms_reproduce_published_parts_exactly() {
         let (results, mismatches) = measure(small_fixture());
         assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
-        for arm in [Arm::Columnar, Arm::ColumnarDict] {
+        for arm in [Arm::Columnar, Arm::ColumnarDict, Arm::Gather] {
             assert!(results.iter().all(|r| r.samples[arm.index()].len() == 1));
         }
     }
@@ -1354,7 +1995,15 @@ mod tests {
         let parts = small_fixture();
         let totals = input_totals(&parts).expect("totals");
         let (results, mismatches) = measure(parts);
-        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &flags(), 1);
+        let (_, failures) = report(
+            &results,
+            &mismatches,
+            totals,
+            Value::Null,
+            &flags(),
+            1,
+            None,
+        );
         assert!(failures.is_empty(), "{failures:?}");
     }
 
@@ -1376,7 +2025,7 @@ mod tests {
         assert!(mismatches.iter().any(|m| m.arm == Arm::Row));
         let first = results[0].footer_records;
         assert!(first < totals.footer_records);
-        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &wrong, 1);
+        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &wrong, 1, None);
         for arm in ARMS {
             let want = format!(
                 "arm {}: processed {first} records, the input parts' footers sum to {}",
@@ -1496,7 +2145,9 @@ mod tests {
         );
         let steps = Steps {
             decode: &costly_decode,
+            gather: &gather_part,
             recover: &costly_settings,
+            encode: &encode,
             cpu: &virtual_cpu,
         };
         let (r, mismatches) = measure_part("p", bytes, &flags(), 1, steps).expect("measure");
@@ -1518,7 +2169,9 @@ mod tests {
         let (_, bytes) = small_fixture().remove(0);
         let steps = Steps {
             decode: &costly_decode,
+            gather: &gather_part,
             recover: &part_settings,
+            encode: &encode,
             cpu: &virtual_cpu,
         };
         let (r, mismatches) = measure_part("p", bytes, &flags(), 3, steps).expect("measure");
@@ -1534,6 +2187,188 @@ mod tests {
                     s.encode_cpu_s
                 );
                 assert!(s.build_cpu_s < 1.0);
+            }
+        }
+    }
+
+    /// The gather decode builds batches with no `LogRecord`, covers every
+    /// row of every part, and `push_columnar` of those batches reproduces the
+    /// part byte for byte.
+    #[test]
+    fn gather_arm_reproduces_the_original_bytes() {
+        let parts = small_fixture();
+        for (name, bytes) in &parts {
+            let footer = footer::open(bytes).expect("footer");
+            let batches = gather_part(bytes).expect("gather");
+            assert!(batches.len() > 1, "{name}: one batch per block");
+            let rows: u64 = batches.iter().map(|b| b.num_rows as u64).sum();
+            assert_eq!(rows, footer.record_count, "{name}");
+            let settings = recover_settings(bytes, &footer, &flags(), &[]).expect("recover");
+            let out = encode(&settings, Input::Batches(batches)).expect("encode");
+            assert_eq!(first_difference(bytes, &out), None, "{name}");
+        }
+        let (results, mismatches) = measure(parts);
+        assert!(
+            !mismatches.iter().any(|m| m.arm == Arm::Gather),
+            "{mismatches:?}"
+        );
+        for r in &results {
+            assert_eq!(r.samples[Arm::Gather.index()].len(), 1);
+            assert_eq!(r.gathered_records, r.footer_records);
+        }
+    }
+
+    const GATHER_COST_S: f64 = 10_000.0;
+
+    const ENCODE_COST_S: f64 = 1_000_000.0;
+
+    fn costly_gather(bytes: &[u8]) -> Result<Vec<ColumnarLogBatch>, String> {
+        let batches = gather_part(bytes)?;
+        VIRTUAL_S.with(|v| v.set(v.get() + GATHER_COST_S));
+        Ok(batches)
+    }
+
+    fn costly_encode(settings: &PartSettings, input: Input) -> Result<Vec<u8>, String> {
+        let out = encode(settings, input)?;
+        VIRTUAL_S.with(|v| v.set(v.get() + ENCODE_COST_S));
+        Ok(out)
+    }
+
+    /// The gather decode figure holds the block decode and gather alone: not
+    /// the encode of the gathered batches, nor the `rebuild_record` decode.
+    #[test]
+    fn gather_decode_figure_excludes_the_encode() {
+        let (_, bytes) = small_fixture().remove(0);
+        let steps = Steps {
+            decode: &costly_decode,
+            gather: &costly_gather,
+            recover: &part_settings,
+            encode: &costly_encode,
+            cpu: &virtual_cpu,
+        };
+        let (r, mismatches) = measure_part("p", bytes, &flags(), 1, steps).expect("measure");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        assert!(
+            r.decode_gather_cpu_s >= GATHER_COST_S && r.decode_gather_cpu_s < GATHER_COST_S + 1.0,
+            "gather decode {}",
+            r.decode_gather_cpu_s
+        );
+        assert!(
+            r.decode_cpu_s >= DECODE_COST_S && r.decode_cpu_s < DECODE_COST_S + 1.0,
+            "rebuild decode {}",
+            r.decode_cpu_s
+        );
+        let gather = &r.samples[Arm::Gather.index()][0];
+        assert!(
+            gather.encode_cpu_s >= ENCODE_COST_S && gather.build_cpu_s == 0.0,
+            "{gather:?}"
+        );
+    }
+
+    /// Every variation runs on every part; zstd level 1 changes the bytes.
+    #[test]
+    fn variation_arms_run_and_zstd1_changes_the_bytes() {
+        let (results, mismatches) = measure(small_fixture());
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        for r in &results {
+            for v in VARIATIONS {
+                let s = &r.variations[v.index()];
+                assert_eq!(s.len(), 1, "{} {}", r.name, v.name());
+                assert!(s[0].bytes > 0 && s[0].encode_cpu_s > 0.0);
+            }
+            assert_ne!(
+                r.variations[Variation::Zstd1.index()][0].bytes,
+                r.bytes,
+                "{}",
+                r.name
+            );
+            assert_ne!(
+                r.variations[Variation::NoTokenBlooms.index()][0].bytes,
+                r.bytes,
+                "{}",
+                r.name
+            );
+        }
+    }
+
+    /// On a part where the capped-field retry ran, `postings_original`
+    /// indexes fewer fields than the columnar arm.
+    #[test]
+    fn postings_original_drops_the_capped_retry_fields() {
+        let part = non_default_part();
+        let footer = footer::open(&part).expect("footer");
+        let retried = recover_settings(&part, &footer, &flags(), &["request_id".into()])
+            .expect("recover");
+        let uncapped = recover_settings(&part, &footer, &flags(), &[]).expect("recover");
+        let v = Variation::PostingsOriginal.settings(&retried, &uncapped);
+        assert!(retried.indexed_fields.contains(&"request_id".to_string()));
+        assert!(!v.indexed_fields.contains(&"request_id".to_string()));
+        assert_eq!(v.indexed_fields, uncapped.indexed_fields);
+    }
+
+    /// The thread-count arm encodes every record of every part exactly once,
+    /// reproducing each part, and the report fails a short count.
+    #[test]
+    fn threads_arm_processes_every_record_once() {
+        let parts = small_fixture();
+        let totals = input_totals(&parts).expect("totals");
+        let (results, mismatches) = measure(parts.clone());
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        for threads in [1, 3] {
+            let t = run_threads(&parts, &results, threads).expect("threads");
+            assert_eq!(t.records, totals.footer_records, "threads {threads}");
+            assert_eq!(t.parts, parts.len());
+            assert_eq!(t.parts_byte_identical, parts.len());
+            assert!(t.wall_s > 0.0 && t.encode_cpu_s > 0.0);
+            let (_, failures) = report(
+                &results,
+                &mismatches,
+                totals,
+                Value::Null,
+                &flags(),
+                1,
+                Some(&t),
+            );
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+        let short = ThreadsResult {
+            records: totals.footer_records - 1,
+            ..run_threads(&parts, &results, 2).expect("threads")
+        };
+        let (_, failures) = threads_report(&short, totals.footer_records);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+    }
+
+    /// The breakdown rows sum to the measured encode within
+    /// `MAX_UNATTRIBUTED_PCT`, no section is charged twice (the attributed
+    /// sum never exceeds the encode), and every row is non-negative.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn section_shares_sum_to_the_encode() {
+        let parts = small_fixture();
+        let (results, mismatches) = run(parts, &flags(), 3, PRODUCTION_STEPS).expect("run");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        let (doc, failures) = encode_sections_report(&results);
+        assert!(failures.is_empty(), "{failures:?} {doc}");
+        let unattributed = doc["unattributed_pct"].as_f64().expect("unattributed");
+        assert!(
+            (0.0..=MAX_UNATTRIBUTED_PCT).contains(&unattributed),
+            "unattributed {unattributed} %"
+        );
+        let rows = doc["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 9);
+        let total: f64 = rows
+            .iter()
+            .map(|r| r["share_pct"].as_f64().expect("share"))
+            .sum();
+        assert!((total - 100.0).abs() < 1e-6, "rows sum to {total} %");
+        for r in rows {
+            assert!(r["us_per_record"].as_f64().expect("us") >= 0.0, "{r}");
+        }
+        for r in &results {
+            for s in &r.sections {
+                assert!(s.identical, "{}", r.name);
+                assert!(s.sections.bloom_ns > 0 && s.sections.page_encode_ns > 0);
             }
         }
     }
