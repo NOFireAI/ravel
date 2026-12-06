@@ -493,17 +493,17 @@ struct Mismatch {
 
 enum Input {
     Rows(Vec<LogRecord>),
-    Batch(ColumnarLogBatch),
+    Batch(Box<ColumnarLogBatch>),
 }
 
 fn build_input(arm: Arm, records: &[LogRecord]) -> Result<Input, String> {
     match arm {
         Arm::Row => Ok(Input::Rows(records.to_vec())),
         Arm::Columnar => ColumnarLogBatch::try_from_records(records)
-            .map(Input::Batch)
+            .map(|b| Input::Batch(Box::new(b)))
             .map_err(|e| format!("batch: {e}")),
         Arm::ColumnarDict => ColumnarLogBatch::try_from_records(records)
-            .map(|b| Input::Batch(b.with_dictionaries()))
+            .map(|b| Input::Batch(Box::new(b.with_dictionaries())))
             .map_err(|e| format!("batch: {e}")),
     }
 }
@@ -517,7 +517,7 @@ fn encode(settings: &PartSettings, input: Input) -> Result<Vec<u8>, String> {
             }
         }
         Input::Batch(batch) => w
-            .push_columnar(batch)
+            .push_columnar(*batch)
             .map_err(|e| format!("push_columnar: {e}"))?,
     }
     settings.finish(w)
