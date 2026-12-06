@@ -2773,6 +2773,518 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
+    // -----------------------------------------------------------------------
+    // Reading by chunk entries.
+
+    type Frag = (StreamKey, u32, Vec<u64>, ColumnarLogBatch);
+
+    fn build_reader(
+        unit: &Path,
+        cfg: ExtentConfig,
+        ranges: Vec<Range<u32>>,
+        frags: &[Frag],
+    ) -> ExtentReader {
+        let mut w = writer(unit, ranges, cfg);
+        for (s, input, src, b) in frags {
+            w.push(*s, *input, src, b).expect("push");
+        }
+        w.finish().expect("finish")
+    }
+
+    /// `got` holds exactly `want`'s fragments, in `want`'s order, bit for
+    /// bit.
+    fn same(got: &[ScratchFragment], want: &[ScratchFragment]) {
+        assert_eq!(got.len(), want.len());
+        for (k, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                (g.stream, g.input_ordinal, &g.source_rows),
+                (w.stream, w.input_ordinal, &w.source_rows),
+                "fragment {k}"
+            );
+            assert_eq!(
+                encoded(&g.source_rows, &g.batch),
+                encoded(&w.source_rows, &w.batch),
+                "fragment {k}"
+            );
+        }
+    }
+
+    /// A deterministic shuffle of `0..n`.
+    fn permutation(n: usize, seed: u64) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..n).collect();
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for i in (1..n).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        v
+    }
+
+    /// Four ranges: one with 36 chunks over four streams, one with a single
+    /// chunk, an empty one, and one with 27 chunks. Pushed input-major, so
+    /// file order is not directory order.
+    fn generated() -> (Vec<Range<u32>>, Vec<Frag>) {
+        let ranges = vec![0..4, 4..5, 5..8, 8..12];
+        let mut frags = Vec::new();
+        for input in 0..3u32 {
+            for s in [0u32, 1, 2, 3, 8, 9, 11] {
+                for part in 0..3u64 {
+                    let rows = 3 + (s as usize + part as usize) % 5;
+                    let base = 10_000 * i64::from(input) + 1_000 * part as i64;
+                    let b = batch_of(&mixed_records(stream(s), rows, base));
+                    let src = (0..rows as u64).map(|r| part * 100 + r).collect();
+                    frags.push((stream(s), input, src, b));
+                }
+            }
+        }
+        let b = batch_of(&mixed_records(stream(4), 6, 0));
+        frags.push((stream(4), 1, (0..6).collect(), b));
+        (ranges, frags)
+    }
+
+    /// Several flushes, several extents and a spilled directory.
+    fn generated_config() -> ExtentConfig {
+        let mut cfg = config(Some(1), 2048);
+        cfg.extent_target_bytes = 8192;
+        cfg.directory_memory_budget_bytes = 10 * size_of::<ChunkEntry>();
+        cfg
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn read_entries_returns_the_fragments_of_the_entries_given_in_their_order() {
+        assert_send_sync::<ExtentReader>();
+        let unit = unit_dir();
+        let (ranges, frags) = generated();
+        let r = build_reader(&unit, generated_config(), ranges.clone(), &frags);
+        let twin = build_reader(&unit, generated_config(), ranges.clone(), &frags);
+        assert!(r.counters().directory_spills > 0);
+        assert!(r.lock().extents.len() > 1);
+        let mut counts = Vec::new();
+        for i in 0..ranges.len() {
+            let entries = r.entries(i).expect("entries");
+            counts.push(entries.len());
+            assert_eq!(twin.entries(i).expect("twin entries"), {
+                // Entries differ only by their writer.
+                let mut e = entries.clone();
+                let tw = twin.lock().writer;
+                e.iter_mut().for_each(|e| e.writer = tw);
+                e
+            });
+            let t0 = twin.counters();
+            let whole = twin.read_range(i).expect("read_range");
+            let t1 = twin.counters();
+
+            // Every entry, in entry order: read_range's fragments, at
+            // read_range's cost.
+            let c0 = r.counters();
+            let got = r.read_entries(&entries).expect("entry order");
+            let c1 = r.counters();
+            same(&got, &whole);
+            let stored: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
+            assert_eq!(c1.bytes_read - c0.bytes_read, stored);
+            assert_eq!(t1.bytes_read - t0.bytes_read, stored);
+            assert_eq!(c1.read_calls - c0.read_calls, t1.read_calls - t0.read_calls);
+            assert_eq!(c1.fragments_read - c0.fragments_read, entries.len() as u64);
+
+            // A permutation: the fragments in that order.
+            let order = permutation(entries.len(), i as u64 + 7);
+            if entries.len() > 2 {
+                assert_ne!(order, (0..entries.len()).collect::<Vec<_>>());
+            }
+            let given: Vec<_> = order.iter().map(|&k| entries[k]).collect();
+            let want: Vec<_> = order.iter().map(|&k| whole[k].clone()).collect();
+            same(&r.read_entries(&given).expect("permuted"), &want);
+
+            // A subset, reversed: exactly those.
+            let pick: Vec<usize> = (0..entries.len()).filter(|k| k % 3 == 1).rev().collect();
+            let given: Vec<_> = pick.iter().map(|&k| entries[k]).collect();
+            let want: Vec<_> = pick.iter().map(|&k| whole[k].clone()).collect();
+            let c0 = r.counters();
+            same(&r.read_entries(&given).expect("subset"), &want);
+            let read = r.counters().bytes_read - c0.bytes_read;
+            assert_eq!(read, given.iter().map(|e| u64::from(e.len)).sum::<u64>());
+
+            // Reading by entries consumes nothing.
+            same(&r.read_entries(&entries).expect("again"), &whole);
+        }
+        assert_eq!(counts, [36, 1, 0, 27]);
+        assert!(r.read_entries(&[]).expect("no entries").is_empty());
+        drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    #[test]
+    fn threads_share_one_reader_and_each_gets_its_own_entries() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 64;
+        let unit = unit_dir();
+        let (ranges, frags) = generated();
+        let r = build_reader(&unit, generated_config(), ranges.clone(), &frags);
+        let twin = build_reader(&unit, generated_config(), ranges, &frags);
+        let mut entries = r.entries(0).expect("entries");
+        entries.extend(r.entries(3).expect("entries"));
+        let mut want = twin.read_range(0).expect("read");
+        want.extend(twin.read_range(3).expect("read"));
+        let stored: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
+        let barrier = std::sync::Barrier::new(THREADS);
+        let c0 = r.counters();
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let (r, entries, want, barrier) = (&r, &entries, &want, &barrier);
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        // Entry k goes to thread (k + round) % THREADS, so
+                        // the threads' subsets interleave in every extent.
+                        let mine: Vec<usize> = (0..entries.len())
+                            .filter(|k| (k + round) % THREADS == t)
+                            .rev()
+                            .collect();
+                        let given: Vec<_> = mine.iter().map(|&k| entries[k]).collect();
+                        let expected: Vec<_> = mine.iter().map(|&k| want[k].clone()).collect();
+                        barrier.wait();
+                        same(&r.read_entries(&given).expect("read"), &expected);
+                    }
+                });
+            }
+        });
+        let c1 = r.counters();
+        assert_eq!(
+            c1.fragments_read - c0.fragments_read,
+            (ROUNDS * entries.len()) as u64
+        );
+        assert_eq!(c1.bytes_read - c0.bytes_read, ROUNDS as u64 * stored);
+        drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Six raw fragments of three streams in one range, one flush, one
+    /// extent; each body is a run of 'a', so a flipped body byte still
+    /// decodes.
+    fn six_raw_fragments() -> Vec<Frag> {
+        let mut frags = Vec::new();
+        for s in 0..3u32 {
+            for input in 0..2u32 {
+                let recs: Vec<_> = (0..4)
+                    .map(|i| record(stream(s), 100 + i, "aaaaaaaaaaaaaaaa", vec![]))
+                    .collect();
+                let src = (0..4).map(|r| r + u64::from(input) * 100).collect();
+                frags.push((stream(s), input, src, batch_of(&recs)));
+            }
+        }
+        frags
+    }
+
+    #[test]
+    fn damage_is_a_typed_error_for_the_entries_that_cover_it_only() {
+        #[derive(Debug, Clone, Copy)]
+        enum Damage {
+            Payload,
+            Header,
+            Truncated,
+        }
+        for damage in [Damage::Payload, Damage::Header, Damage::Truncated] {
+            let unit = unit_dir();
+            let frags = six_raw_fragments();
+            let cfg = config(None, 1 << 20);
+            let twin = build_reader(&unit, cfg.clone(), one_range(0..10), &frags);
+            let want = twin.read_range(0).expect("twin");
+            let mut w = writer(&unit, one_range(0..10), cfg);
+            for (s, input, src, b) in &frags {
+                w.push(*s, *input, src, b).expect("push");
+            }
+            let path = extent_path(w.dir().expect("dir"), 0);
+            let r = w.finish().expect("finish");
+            let entries = r.entries(0).expect("entries");
+            assert_eq!(entries.len(), 6);
+            assert_eq!(r.lock().extents.len(), 1);
+            // The frame at the end of the file, for truncation; the second
+            // in directory order otherwise.
+            let last = (0..6)
+                .max_by_key(|&k| entries[k].offset)
+                .expect("a last frame");
+            let victim = match damage {
+                Damage::Truncated => last,
+                _ => 1,
+            };
+            let e = entries[victim];
+            match damage {
+                Damage::Payload => {
+                    let bytes = std::fs::read(&path).expect("extent");
+                    let frame = &bytes[e.offset as usize..(e.offset + u64::from(e.len)) as usize];
+                    let at = frame
+                        .windows(4)
+                        .position(|w| w == b"aaaa")
+                        .expect("body bytes");
+                    assert!(at >= FRAME_HEADER_BYTES);
+                    patch(&path, e.offset + at as u64, |_| b'b');
+                }
+                // The payload length, which a raw frame's body does not
+                // need: only the crc catches it.
+                Damage::Header => patch(&path, e.offset + 9, |b| b ^ 0x01),
+                Damage::Truncated => {
+                    let file = File::options().write(true).open(&path).expect("open");
+                    file.set_len(e.offset + u64::from(e.len) / 2)
+                        .expect("truncate");
+                }
+            }
+            match r.read_entries(&[e]) {
+                Err(ExtentError::Corrupt { offset, .. }) => assert_eq!(offset, e.offset),
+                other => panic!("{damage:?}: expected Corrupt, got {other:?}"),
+            }
+            assert!(
+                matches!(r.read_entries(&entries), Err(ExtentError::Corrupt { .. })),
+                "{damage:?}: the whole range covers the damage"
+            );
+            let others: Vec<usize> = (0..6).filter(|&k| k != victim).rev().collect();
+            let given: Vec<_> = others.iter().map(|&k| entries[k]).collect();
+            let expected: Vec<_> = others.iter().map(|&k| want[k].clone()).collect();
+            same(&r.read_entries(&given).expect("undamaged"), &expected);
+            drop((r, twin));
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn entries_the_reader_did_not_list_are_refused() {
+        let unit = unit_dir();
+        let frags = six_raw_fragments();
+        let cfg = config(None, 1 << 20);
+        let r = build_reader(&unit, cfg.clone(), vec![0..2, 2..10], &frags);
+        let other = build_reader(&unit, cfg, vec![0..2, 2..10], &frags);
+        let entries = r.entries(0).expect("entries");
+        let foreign = other.entries(0).expect("entries");
+        assert_eq!(entries.len(), 4);
+        // Identical but for the writer: same frames, same bytes.
+        assert_eq!(
+            (foreign[0].offset, foreign[0].len, foreign[0].crc),
+            (entries[0].offset, entries[0].len, entries[0].crc)
+        );
+        let refused = |given: &[ChunkEntry], what: &str| {
+            let before = r.counters();
+            match r.read_entries(given) {
+                Err(ExtentError::UnknownEntry { .. }) => {}
+                other => panic!("{what}: expected UnknownEntry, got {other:?}"),
+            }
+            let after = r.counters();
+            assert_eq!(
+                (after.read_calls, after.bytes_read),
+                (before.read_calls, before.bytes_read),
+                "{what}: nothing is read"
+            );
+        };
+        refused(&[foreign[0]], "another reader's entry");
+        let e = entries[1];
+        let forged: [(&str, ChunkEntry); 9] = [
+            (
+                "offset + 1",
+                ChunkEntry {
+                    offset: e.offset + 1,
+                    ..e
+                },
+            ),
+            (
+                "offset - 1",
+                ChunkEntry {
+                    offset: e.offset - 1,
+                    ..e
+                },
+            ),
+            (
+                "len + 1",
+                ChunkEntry {
+                    len: e.len + 1,
+                    ..e
+                },
+            ),
+            (
+                "len - 1",
+                ChunkEntry {
+                    len: e.len - 1,
+                    ..e
+                },
+            ),
+            (
+                "another chunk's offset",
+                ChunkEntry {
+                    offset: entries[2].offset,
+                    ..e
+                },
+            ),
+            (
+                "extent + 1",
+                ChunkEntry {
+                    extent: e.extent + 1,
+                    ..e
+                },
+            ),
+            (
+                "crc",
+                ChunkEntry {
+                    crc: e.crc ^ 1,
+                    ..e
+                },
+            ),
+            (
+                "rows",
+                ChunkEntry {
+                    rows: e.rows + 1,
+                    ..e
+                },
+            ),
+            (
+                "outside every range",
+                ChunkEntry {
+                    stream: stream(100),
+                    ..e
+                },
+            ),
+        ];
+        for (what, bad) in forged {
+            refused(&[bad], what);
+            refused(&[entries[0], bad], what);
+        }
+        // An entry of a released range is the range's error.
+        r.release_range(0).expect("release");
+        assert!(matches!(
+            r.read_entries(&[e]),
+            Err(ExtentError::Range {
+                range: 0,
+                why: "released"
+            })
+        ));
+        drop((r, other));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    #[test]
+    fn a_released_range_reads_as_an_error_and_gives_its_bytes_back() {
+        // Three ranges of about 512 KiB each, written range by range in one
+        // flush: [range 0][range 1][range 2] in one extent.
+        let ranges = vec![0..10, 10..20, 20..30];
+        let mut frags = Vec::new();
+        for range in 0..3u32 {
+            for s in 0..4u32 {
+                for input in 0..8u32 {
+                    let recs: Vec<_> = (0..16)
+                        .map(|i| {
+                            let body: String = (0..1000)
+                                .map(|k| char::from(b'a' + ((k * 7 + i * 3 + s) % 26) as u8))
+                                .collect();
+                            record(stream(range * 10 + s), 100 + i64::from(i), &body, vec![])
+                        })
+                        .collect();
+                    let src = (0..16).map(|r| r + u64::from(input) * 100).collect();
+                    frags.push((stream(range * 10 + s), input, src, batch_of(&recs)));
+                }
+            }
+        }
+        let unit = unit_dir();
+        let cfg = config(None, 1 << 30);
+        let twin = build_reader(&unit, cfg.clone(), ranges.clone(), &frags);
+        let want: Vec<_> = (0..3).map(|i| twin.read_range(i).expect("twin")).collect();
+        let mut w = writer(&unit, ranges, cfg);
+        for (s, input, src, b) in &frags {
+            w.push(*s, *input, src, b).expect("push");
+        }
+        let path = extent_path(w.dir().expect("dir"), 0);
+        let r = w.finish().expect("finish");
+        let entries: Vec<Vec<ChunkEntry>> =
+            (0..3).map(|i| r.entries(i).expect("entries")).collect();
+        let bytes: Vec<u64> = entries
+            .iter()
+            .map(|es| es.iter().map(|e| u64::from(e.len)).sum())
+            .collect();
+        let end = |i: usize| {
+            entries[i]
+                .iter()
+                .map(|e| e.offset + u64::from(e.len))
+                .max()
+                .expect("frames")
+        };
+        assert!(end(0) < end(1) && end(1) < end(2));
+        let c = r.counters();
+        assert_eq!(r.lock().extents.len(), 1);
+        assert_eq!(c.write_calls, 1);
+        assert_eq!(bytes.iter().sum::<u64>(), c.bytes_written);
+        assert_eq!(c.live_bytes, c.bytes_written);
+        assert!(bytes[1] > 400 << 10, "{bytes:?}");
+        let blocks = || {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).expect("extent").blocks() * 512
+        };
+        let allocated = blocks();
+
+        // The middle range: off the counter, unreadable, neighbours intact.
+        r.release_range(1).expect("release");
+        let c1 = r.counters();
+        assert_eq!(c.live_bytes - c1.live_bytes, bytes[1]);
+        assert_eq!(c1.peak_live_bytes, c.peak_live_bytes);
+        let released = |res: Result<Vec<ScratchFragment>>| {
+            matches!(
+                res,
+                Err(ExtentError::Range {
+                    range: 1,
+                    why: "released"
+                })
+            )
+        };
+        assert!(released(r.read_entries(&entries[1][..1])));
+        assert!(released(r.read_range(1)));
+        assert!(matches!(
+            r.entries(1),
+            Err(ExtentError::Range {
+                range: 1,
+                why: "released"
+            })
+        ));
+        same(&r.read_entries(&entries[0]).expect("range 0"), &want[0]);
+        same(&r.read_entries(&entries[2]).expect("range 2"), &want[2]);
+        let punch_failed = r.lock().punch_failed;
+        eprintln!(
+            "hole punch: {} of {} bytes allocated after releasing {} (punch failed: {punch_failed})",
+            blocks(),
+            allocated,
+            bytes[1]
+        );
+        if cfg!(target_os = "linux") && !punch_failed {
+            // Whole file-system blocks inside the range's frames are freed.
+            assert!(
+                allocated - blocks() >= bytes[1] - (128 << 10),
+                "{} of {allocated} allocated after punching {}",
+                blocks(),
+                bytes[1]
+            );
+        }
+        assert_eq!(std::fs::metadata(&path).expect("extent").len(), end(2));
+        // Releasing again changes nothing.
+        let c2 = r.counters();
+        r.release_range(1).expect("again");
+        assert_eq!(r.counters(), c2);
+        assert_eq!(c2.live_bytes, c1.live_bytes);
+
+        // The tail range: the extent is truncated to range 0's end.
+        r.release_range(2).expect("release");
+        assert_eq!(std::fs::metadata(&path).expect("extent").len(), end(0));
+        assert_eq!(r.counters().live_bytes, bytes[0]);
+        same(&r.read_entries(&entries[0]).expect("range 0"), &want[0]);
+
+        // The last range using the extent: it is deleted.
+        r.release_range(0).expect("release");
+        assert!(!path.exists());
+        assert_eq!(r.counters().live_bytes, 0);
+        assert_eq!(r.counters().peak_live_bytes, c.bytes_written);
+        assert!(matches!(
+            r.release_range(3),
+            Err(ExtentError::Range { range: 3, .. })
+        ));
+        drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
     mod prop {
         use super::*;
         use proptest::prelude::*;
@@ -2828,31 +3340,7 @@ mod tests {
                 zstd in any::<bool>(),
                 budget in 1usize..4096,
             ) {
-                let mut built = Vec::new();
-                for (s, input, rows, dict) in fragments {
-                    let mut ts = i64::MIN / 2;
-                    let mut src = 0u64;
-                    let mut ordinals = Vec::new();
-                    let recs: Vec<_> = rows
-                        .into_iter()
-                        .map(|(dts, dsrc, body, trace, span, flags, attrs)| {
-                            ts += dts.abs();
-                            src += dsrc;
-                            ordinals.push(src);
-                            let mut r = record(stream(s), ts, &body, attrs);
-                            r.trace_id = trace;
-                            r.span_id = span;
-                            r.flags = flags;
-                            r.observed_ts_ns = ts.wrapping_mul(3);
-                            r
-                        })
-                        .collect();
-                    let mut b = batch_of(&recs);
-                    if dict {
-                        b = b.with_dictionaries();
-                    }
-                    built.push((stream(s), input, ordinals, b));
-                }
+                let built = build(fragments);
                 let ranges = vec![0..2, 2..6];
                 let (out, _) = round_trip_all(
                     config(zstd.then_some(1), budget),
@@ -2871,6 +3359,82 @@ mod tests {
                     }
                 }
             }
+
+            /// Over generated extents (several flushes and extents, spilled
+            /// directories or not, empty ranges and duplicate fragments
+            /// included), read_entries over a range's entries returns
+            /// read_range's fragments in entry order, in a permuted order and
+            /// for a subset.
+            #[test]
+            fn read_entries_agrees_with_read_range(
+                fragments in proptest::collection::vec(
+                    (0u32..8, 0u32..3, proptest::collection::vec(row(), 1..6), any::<bool>()),
+                    0..24,
+                ),
+                zstd in any::<bool>(),
+                budget in 1usize..4096,
+                spill in any::<bool>(),
+                seed in any::<u64>(),
+                mask in any::<u64>(),
+            ) {
+                let built = build(fragments);
+                let ranges = vec![0..2, 2..4, 4..6, 6..8];
+                let mut cfg = config(zstd.then_some(1), budget);
+                cfg.extent_target_bytes = 4096;
+                if spill {
+                    cfg.directory_memory_budget_bytes = 4 * size_of::<ChunkEntry>();
+                }
+                let unit = unit_dir();
+                let r = build_reader(&unit, cfg.clone(), ranges.clone(), &built);
+                let twin = build_reader(&unit, cfg, ranges.clone(), &built);
+                for i in 0..ranges.len() {
+                    let entries = r.entries(i).expect("entries");
+                    let whole = twin.read_range(i).expect("read_range");
+                    prop_assert_eq!(whole.len(), entries.len());
+                    same(&r.read_entries(&entries).expect("entry order"), &whole);
+                    let order = permutation(entries.len(), seed ^ i as u64);
+                    let given: Vec<_> = order.iter().map(|&k| entries[k]).collect();
+                    let want: Vec<_> = order.iter().map(|&k| whole[k].clone()).collect();
+                    same(&r.read_entries(&given).expect("permuted"), &want);
+                    let pick: Vec<usize> =
+                        (0..entries.len()).filter(|k| mask >> (k % 64) & 1 == 1).collect();
+                    let given: Vec<_> = pick.iter().map(|&k| entries[k]).collect();
+                    let want: Vec<_> = pick.iter().map(|&k| whole[k].clone()).collect();
+                    same(&r.read_entries(&given).expect("subset"), &want);
+                }
+                drop((r, twin));
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+        }
+
+        /// Fragments from generated rows: stream, input, rows, dictionaries.
+        fn build(fragments: Vec<(u32, u32, Vec<Row>, bool)>) -> Vec<Frag> {
+            let mut built = Vec::new();
+            for (s, input, rows, dict) in fragments {
+                let mut ts = i64::MIN / 2;
+                let mut src = 0u64;
+                let mut ordinals = Vec::new();
+                let recs: Vec<_> = rows
+                    .into_iter()
+                    .map(|(dts, dsrc, body, trace, span, flags, attrs)| {
+                        ts += dts.abs();
+                        src += dsrc;
+                        ordinals.push(src);
+                        let mut r = record(stream(s), ts, &body, attrs);
+                        r.trace_id = trace;
+                        r.span_id = span;
+                        r.flags = flags;
+                        r.observed_ts_ns = ts.wrapping_mul(3);
+                        r
+                    })
+                    .collect();
+                let mut b = batch_of(&recs);
+                if dict {
+                    b = b.with_dictionaries();
+                }
+                built.push((stream(s), input, ordinals, b));
+            }
+            built
         }
     }
 }
