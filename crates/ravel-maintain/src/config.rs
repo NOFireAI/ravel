@@ -2368,6 +2368,13 @@ pub struct CompactorConfig {
     /// [`crate::error::MaintainError::InvalidRlogRunBlockTarget`]. Default
     /// [`crate::rlog::RUN_BLOCK_TARGET_RECORDS`].
     pub rlog_run_block_target_records: usize,
+    /// Whether a two-level RLOG merge's scratch runs carry token blooms
+    /// (ADR-3853 D2, run token bloom amendment). Level 2 never prunes a run
+    /// with its BLOOM, so `false` writes each run with an empty covered list
+    /// and no token inserted; published parts keep their covered set in both
+    /// states. Default `true`, which keeps the runs' bytes unchanged. No
+    /// command-line flag sets it yet.
+    pub rlog_run_token_blooms: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2685,6 +2692,7 @@ impl Default for CompactorConfig {
             scratch_max_bytes: None,
             rlog_run_memory_target_bytes: RLOG_RUN_MEMORY_TARGET_BYTES,
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
+            rlog_run_token_blooms: true,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,

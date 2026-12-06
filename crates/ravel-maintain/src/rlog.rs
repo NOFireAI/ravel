@@ -1083,6 +1083,10 @@ struct PartWriterSettings {
     sort_descriptor: Option<SortDescriptor>,
     clustering_generation: u64,
     bloom_scope: BloomScope,
+    /// `false` only for a two-level merge's scratch runs under
+    /// [`CompactorConfig::rlog_run_token_blooms`]: BLOOM then covers nothing,
+    /// whatever `bloom_scope` says.
+    token_blooms: bool,
     group_target_blocks: usize,
     block_target_records: usize,
     /// The trailer version, fixed for the run (ADR-4233 decision 3).
@@ -1425,6 +1429,7 @@ async fn merge_catalogs_with_geometry(
         sort_descriptor: clustering.sort_descriptor.clone(),
         clustering_generation: clustering.clustering_generation,
         bloom_scope,
+        token_blooms: true,
         group_target_blocks: RlogConfig::default().group_target_blocks,
         block_target_records: RlogConfig::default().block_target_records,
         write_version: crate::compat_policy::rlog_write_version(config)?,
@@ -4147,6 +4152,7 @@ async fn merge_in_unit(
         sort_descriptor: output.writer.sort_descriptor.clone(),
         clustering_generation: output.writer.clustering_generation,
         bloom_scope: output.writer.bloom_scope.clone(),
+        token_blooms: config.rlog_run_token_blooms,
         group_target_blocks: RUN_GROUP_TARGET_BLOCKS,
         block_target_records: config.rlog_run_block_target_records,
         write_version: output.writer.write_version,
@@ -6916,7 +6922,8 @@ impl PartBuilder {
     /// `writer`: for a published part the compaction level (ADR-2135 decision
     /// 4), [`L1_PAGE_CHOICE`] and the two defaults, for a scratch run the
     /// ADR-3853 D2 run settings. The writer sorts the part by the merge's
-    /// output descriptor and limits BLOOM to its bloom scope.
+    /// output descriptor and limits BLOOM to its bloom scope, or, for a run
+    /// written without token blooms, to no column.
     fn build_writer(
         identity: &ObjectIdentity,
         indexed_fields: &[String],
@@ -6937,6 +6944,9 @@ impl PartBuilder {
             .with_key_index_fields(key_index_fields.to_vec())
             .with_sort_descriptor(writer.sort_descriptor.clone(), writer.clustering_generation)
             .with_bloom_scope(writer.bloom_scope.clone());
+        if !writer.token_blooms {
+            w = w.without_token_blooms();
+        }
         for r in records {
             w.push(r)?;
         }
@@ -20955,10 +20965,11 @@ mod tests {
         }
 
         /// A unit's scratch store that records, after each write it stores,
-        /// the payload bytes stored so far.
+        /// the payload bytes stored so far, and every stored object.
         struct RecordingScratch {
             inner: Arc<ScratchStore>,
             stored: Arc<std::sync::Mutex<Vec<u64>>>,
+            objects: Arc<std::sync::Mutex<Vec<(String, Bytes)>>>,
         }
 
         #[async_trait]
@@ -20970,7 +20981,11 @@ mod tests {
                 opts: PutOptions,
             ) -> std::result::Result<PutOutcome, StoreError> {
                 let len = data.len() as u64;
-                let out = self.inner.put(key, data, opts).await?;
+                let out = self.inner.put(key, data.clone(), opts).await?;
+                self.objects
+                    .lock()
+                    .expect("objects")
+                    .push((key.to_string(), data));
                 let mut stored = self.stored.lock().expect("stored");
                 let so_far = stored.last().copied().unwrap_or(0) + len;
                 stored.push(so_far);
@@ -21081,6 +21096,7 @@ mod tests {
                     Arc::new(RecordingScratch {
                         inner,
                         stored: Arc::clone(&recorded),
+                        objects: Arc::default(),
                     }) as Arc<dyn ObjectStoreBackend>
                 }));
             });
@@ -22349,6 +22365,193 @@ mod tests {
                 "transient {} is more than one decoded block",
                 t.peak_transient_bytes()
             );
+        }
+
+        /// The two-level fixture with two string attributes on every record,
+        /// written under a bloom scope that leaves `note` uncovered, so the
+        /// covered list a merge inherits names one attribute column and omits
+        /// another.
+        async fn seed_bloom_scoped(store: &dyn ObjectStoreBackend) -> Vec<String> {
+            let mut keys = Vec::new();
+            for (i, input) in two_level_inputs().into_iter().enumerate() {
+                let records: Vec<LogRecord> = input
+                    .records
+                    .into_iter()
+                    .map(|mut r| {
+                        let region = format!("region-{}", r.ts_ns % 3);
+                        let note = format!("note {}", r.body);
+                        r.attrs.push(("region".into(), AttrValue::Str(region)));
+                        r.attrs.push(("note".into(), AttrValue::Str(note)));
+                        r
+                    })
+                    .collect();
+                let writer_id = Uuid::from_u128(i as u128 + 1);
+                let seq = i as u64 + 1;
+                let identity = ObjectIdentity {
+                    tenant_hash: tenant_hash().0,
+                    shard: SHARD,
+                    writer_id: writer_id.into_bytes(),
+                    writer_epoch: EPOCH,
+                    writer_seq: seq,
+                };
+                let w =
+                    RlogWriter::new(input.cfg, identity).with_bloom_scope(BloomScope::Undeclared {
+                        declared: vec!["note".into()],
+                    });
+                let bytes = seed_l0_writer(store, writer_id, seq, &records, w).await;
+                keys.push(seeded_data_key(writer_id, seq, &bytes));
+            }
+            keys
+        }
+
+        /// An RLOG object's BLOOM covered list, mapped to column names through
+        /// its FIELD_DIR (the fixed columns by their own names), and each
+        /// filter's count of set bits, walked from the section layout.
+        fn bloom_of(object: &[u8]) -> (Vec<String>, Vec<u32>) {
+            use ravel_logseg::varint::get_uvarint;
+            let cfg = RlogConfig::default();
+            let ftr = footer::open(object).expect("open");
+            let fd_raw = read_section(
+                object,
+                ftr.section(kind::FIELD_DIR).expect("FIELD_DIR"),
+                &cfg,
+            )
+            .expect("FIELD_DIR");
+            let fd = FieldDir::decode(&fd_raw, MAX_FIELDS).expect("decode FIELD_DIR");
+            let raw = read_section(object, ftr.section(kind::BLOOM).expect("BLOOM"), &cfg)
+                .expect("BLOOM");
+            let section =
+                ravel_logseg::rlog_bloom::RlogBloomSection::parse(&raw, &fd).expect("parse BLOOM");
+            let names = section
+                .covered()
+                .iter()
+                .map(|&cid| match cid {
+                    ravel_logseg::record::COL_BODY => "body".to_string(),
+                    ravel_logseg::record::COL_SEVERITY_TEXT => "severity_text".to_string(),
+                    _ => fd
+                        .entries()
+                        .iter()
+                        .find(|e| e.column_id == cid)
+                        .expect("covered id in FIELD_DIR")
+                        .name
+                        .clone(),
+                })
+                .collect();
+            for i in 0..section.len() {
+                section.entry(i).expect("entry");
+            }
+            let u32_at = |pos: &mut usize| {
+                let v = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().expect("4 bytes"));
+                *pos += 4;
+                v
+            };
+            let mut pos = 0usize;
+            for _ in 0..u32_at(&mut pos) {
+                get_uvarint(&raw, &mut pos).expect("covered id");
+            }
+            u32_at(&mut pos);
+            let mut set = Vec::new();
+            for _ in 0..u32_at(&mut pos) {
+                let len =
+                    usize::try_from(get_uvarint(&raw, &mut pos).expect("entry len")).expect("len");
+                u32_at(&mut pos);
+                let entry = &raw[pos..pos + len];
+                pos += len;
+                let mut at = 0usize;
+                get_uvarint(entry, &mut at).expect("m_bits");
+                set.push(entry[at + 1 + 8..].iter().map(|b| b.count_ones()).sum());
+            }
+            assert_eq!(pos, raw.len());
+            (names, set)
+        }
+
+        /// One two-level compaction of [`seed_bloom_scoped`] with
+        /// `rlog_run_token_blooms` at `token_blooms`: the published part keys
+        /// and output, each published part's covered names, and every run
+        /// object written to scratch.
+        async fn two_level_bloom_run(
+            token_blooms: bool,
+        ) -> (
+            (Vec<String>, Output),
+            Vec<Vec<String>>,
+            Vec<(String, Bytes)>,
+        ) {
+            let probe = ProbeStore::new();
+            let keys = seed_bloom_scoped(&probe).await;
+            let per_input = level1_per_input(&probe, &keys).await;
+            let dir = fresh_scratch(&format!("run-blooms-{token_blooms}"));
+            let config = CompactorConfig {
+                rlog_run_token_blooms: token_blooms,
+                ..two_level_config(
+                    group_ceiling(per_input, TWO_LEVEL_RUN_TARGET, 12),
+                    TWO_LEVEL_RUN_TARGET,
+                    Some(dir.clone()),
+                )
+            };
+            let objects: Arc<std::sync::Mutex<Vec<(String, Bytes)>>> = Arc::default();
+            let recorded = Arc::clone(&objects);
+            SCRATCH_STORE_WRAP.with(|w| {
+                *w.borrow_mut() = Some(Box::new(move |inner| {
+                    Arc::new(RecordingScratch {
+                        inner,
+                        stored: Arc::default(),
+                        objects: Arc::clone(&recorded),
+                    }) as Arc<dyn ObjectStoreBackend>
+                }));
+            });
+            let store = ProbeStore::new();
+            seed_bloom_scoped(&store).await;
+            let (outcome, run) = compact_logged(&store, &config).await;
+            SCRATCH_STORE_WRAP.with(|w| *w.borrow_mut() = None);
+            assert!(matches!(
+                outcome.expect("two-level compact"),
+                CompactionOutcome::Compacted { .. }
+            ));
+            assert!(run.report.level1_groups > 1, "{:?}", run.report);
+            let out = published(&store).await;
+            let covered = out.1.parts.iter().map(|p| bloom_of(p).0).collect();
+            let runs = objects.lock().expect("objects").clone();
+            assert_eq!(scratch_entries(&dir), Vec::<std::path::PathBuf>::new());
+            (out, covered, runs)
+        }
+
+        /// ADR-3853 D2, run token bloom amendment: with
+        /// `rlog_run_token_blooms` off, every level-1 run is a valid object
+        /// whose BLOOM covers no column and whose filters hold no key, and
+        /// the published parts are the same keys and bytes as with it on,
+        /// each covering the inputs' scope (`note` declared, so uncovered).
+        /// With it on, the same runs cover that scope and their filters hold
+        /// keys.
+        #[tokio::test]
+        async fn runs_without_token_blooms_publish_the_same_parts() {
+            let scope = ["severity_text", "body", "region"]
+                .map(String::from)
+                .to_vec();
+            let (on, on_covered, on_runs) = two_level_bloom_run(true).await;
+            let (off, off_covered, off_runs) = two_level_bloom_run(false).await;
+
+            assert!(!on.0.is_empty());
+            assert_eq!(off.0, on.0, "part keys");
+            assert!(off.1.hashes == on.1.hashes, "content hashes differ");
+            assert!(off.1.parts == on.1.parts, "part bytes differ");
+            for covered in on_covered.iter().chain(&off_covered) {
+                assert_eq!(covered, &scope);
+            }
+
+            assert!(!off_runs.is_empty());
+            assert_eq!(off_runs.len(), on_runs.len());
+            for (key, object) in &off_runs {
+                let (covered, set) = bloom_of(object);
+                assert!(covered.is_empty(), "{key}: {covered:?}");
+                assert!(!set.is_empty(), "{key}");
+                assert!(set.iter().all(|&n| n == 0), "{key}: {set:?}");
+                assert!(field_dir_len(object) > 0, "{key}");
+            }
+            for (key, object) in &on_runs {
+                let (covered, set) = bloom_of(object);
+                assert_eq!(covered, scope, "{key}");
+                assert!(set.iter().all(|&n| n > 0), "{key}: {set:?}");
+            }
         }
     }
 }

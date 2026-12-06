@@ -379,3 +379,91 @@ fn bloom_raw_of_unchecked(object: &[u8]) -> Vec<u8> {
         .expect("BLOOM");
     object[desc.offset as usize..(desc.offset + desc.len) as usize].to_vec()
 }
+
+/// Each BLOOM entry's `m_bits` and the number of set bits in its filter,
+/// walked straight from the section layout.
+fn filter_bits(section: &[u8]) -> Vec<(u64, u32)> {
+    use crate::varint::get_uvarint;
+    let u32_at = |pos: &mut usize| {
+        let v = u32::from_le_bytes(section[*pos..*pos + 4].try_into().expect("4 bytes"));
+        *pos += 4;
+        v
+    };
+    let mut pos = 0usize;
+    let covered = u32_at(&mut pos);
+    for _ in 0..covered {
+        get_uvarint(section, &mut pos).expect("covered id");
+    }
+    u32_at(&mut pos);
+    let count = u32_at(&mut pos);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let len = get_uvarint(section, &mut pos).expect("entry len") as usize;
+        u32_at(&mut pos);
+        let entry = &section[pos..pos + len];
+        pos += len;
+        let mut at = 0usize;
+        let m_bits = get_uvarint(entry, &mut at).expect("m_bits");
+        let bits = &entry[at + 1 + 8..];
+        assert_eq!(bits.len() as u64, m_bits / 8);
+        out.push((m_bits, bits.iter().map(|b| b.count_ones()).sum()));
+    }
+    assert_eq!(pos, section.len());
+    out
+}
+
+fn all_rows(object: &[u8]) -> Vec<LogRecord> {
+    let cfg = RlogConfig::default();
+    let reader = RlogReader::new(object, &cfg).expect("reader");
+    let (rows, _) = reader
+        .scan(&Predicate::TsRange {
+            min_ns: i64::MIN,
+            max_ns: i64::MAX,
+        })
+        .expect("scan");
+    rows
+}
+
+/// `without_token_blooms` writes a valid version-5 BLOOM: an empty covered
+/// list the parser accepts, and one 512-bit filter per block with no bit set,
+/// on the row path and on the columnar path. Every record reads back
+/// unchanged, and a word predicate that a live bloom would prune scans the
+/// block instead. The same records under the default writer cover `body` and
+/// set bits, so the zero counts are the setting's doing.
+#[test]
+fn without_token_blooms_writes_empty_covered_list_and_empty_filters() {
+    let row_path = {
+        let mut w = RlogWriter::new(RlogConfig::default(), identity()).without_token_blooms();
+        for r in records() {
+            w.push(r).expect("push");
+        }
+        w.finish().expect("finish")
+    };
+    let columnar_path = {
+        let mut w = RlogWriter::new(RlogConfig::default(), identity()).without_token_blooms();
+        w.push_columnar(crate::ColumnarLogBatch::from_records(&records()).with_dictionaries())
+            .expect("push_columnar");
+        w.finish().expect("finish")
+    };
+    for object in [&row_path, &columnar_path] {
+        let raw = bloom_raw_of(object);
+        let section = RlogBloomSection::parse(&raw, &field_dir_of(object)).expect("parse BLOOM");
+        assert!(section.covered().is_empty());
+        assert_eq!(section.len(), 1);
+        section.entry(0).expect("entry");
+        assert_eq!(filter_bits(&raw), [(512, 0)]);
+        assert_eq!(all_rows(object), records());
+        let rows = scan_unpruned(object, &has_word(FieldSel::Body, "beta"));
+        assert_eq!(bodies(&rows), ["request beta"]);
+    }
+
+    let mut w = RlogWriter::new(RlogConfig::default(), identity());
+    for r in records() {
+        w.push(r).expect("push");
+    }
+    let default = w.finish().expect("finish");
+    let raw = bloom_raw_of(&default);
+    let section = RlogBloomSection::parse(&raw, &field_dir_of(&default)).expect("parse BLOOM");
+    assert!(section.covers(COL_BODY));
+    assert!(filter_bits(&raw).iter().all(|&(_, set)| set > 0));
+}
