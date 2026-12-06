@@ -42,6 +42,16 @@ fn agents_config() -> AgentsConfig {
     }
 }
 
+/// [`agents_config`] with no interval sweep, for a test that pins the HEAD
+/// GETs its requests issue: a sweep pass reads agent HEADs on its own timer,
+/// so it would land between whichever requests are in flight when it fires.
+fn unswept_agents_config() -> AgentsConfig {
+    AgentsConfig {
+        sweep_interval_ms: 0,
+        ..agents_config()
+    }
+}
+
 fn principals(entries: [(&str, bool, bool); 3]) -> Arc<dyn ravel_query::http::TenantResolver> {
     let mut tokens = HashMap::new();
     for (token, agents, agents_worker) in entries {
@@ -796,7 +806,7 @@ async fn resolve_after_a_lost_send_ack_returns_the_same_operation() {
     let faults = Arc::new(FaultStore::new(MemoryStore::new(), plan));
     let running = start_server(
         faults.clone(),
-        agents_config(),
+        unswept_agents_config(),
         ravel_query::QueryConcurrencyLimit::Unlimited,
     )
     .await;
@@ -1029,7 +1039,7 @@ async fn a_not_found_blip_under_a_handle_is_outcome_unknown_not_agent_gone() {
     let faults = Arc::new(FaultStore::new(MemoryStore::new(), plan));
     let running = start_server(
         faults.clone(),
-        agents_config(),
+        unswept_agents_config(),
         ravel_query::QueryConcurrencyLimit::Unlimited,
     )
     .await;
@@ -1162,7 +1172,7 @@ async fn hot_routes_read_one_page_of_a_deep_history() {
     });
     let running = start_server(
         spy.clone(),
-        agents_config(),
+        unswept_agents_config(),
         ravel_query::QueryConcurrencyLimit::Unlimited,
     )
     .await;
