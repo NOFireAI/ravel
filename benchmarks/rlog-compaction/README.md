@@ -195,8 +195,12 @@ Other knobs: `--streams`, `--min-streams-per-object`,
   `output_dynamic_columns`, `output_overflow_columns`,
   `inputs_at_column_cap`, `store_cost` (requests and response body bytes
   for the `catalog`, `exact` and `what_if` phases),
-  `overlap_cross_check_mismatches` and `what_if` (`chunk_windows` and
-  `relaxed_order`).
+  `overlap_cross_check_mismatches`, `what_if` (`chunk_windows` and
+  `relaxed_order`) and `stream_order` (`rows`, `out_of_order_rows`,
+  `out_of_order_row_share`, `streams`, `streams_out_of_order`,
+  `max_stream_out_of_order_rows`, `max_displacement_inputs` and
+  `footer_out_of_order_inputs`, a count of inputs). `stream_order` comes
+  from the same decode as `what_if`.
 - `checks`: `realism_band_records_per_s_per_core`, `realism` (pass, the
   miss, or why the band was not applied) and `failures`.
 
@@ -343,6 +347,49 @@ Relaxed `(slice, stream, ts)` order over 230 slices:
 The relaxed order would let most rows be copied, but a one-stream read would
 then touch about 217 blocks and over 200 MB instead of one or two blocks and
 about 1 MB.
+
+### Stream order
+
+The what-if decode also walks the inputs in canonical order, `(writer_id,
+writer_epoch, writer_seq)`, the order the compactor loads them in and the
+order the merge breaks a ts tie by (issue #4928). For each global stream it
+keeps the largest ts seen so far.
+
+- **Out-of-order row.** A row whose ts is strictly below its stream's
+  running maximum. An equal ts is in order: the merge keeps input order on a
+  tie.
+- **Displacement.** For an out-of-order row, its input's position less the
+  position of the first input that reached the stream's maximum.
+  `max_displacement_inputs` is the largest over the bucket.
+- **Footer-flagged inputs.** Inputs whose footer `min_ts` is below the
+  largest footer `max_ts` of an earlier input. This uses footer bounds only,
+  so it can flag an input with no out-of-order row (its streams differ from
+  the earlier input's); it is a cheaper bound, not the row count.
+
+This is not rule (a). Rule (a) asks whether key ranges of two inputs
+interleave at all; stream order asks whether a later input carries a row
+older than one an earlier input already carried for the same stream.
+
+Fixture results, release build of the bin at commit a938f44 (the census code
+is unchanged after it), default 230 inputs. Both runs passed every check,
+including the realism band:
+
+| | seed 3819 (default) | seed 4928 (held out) |
+|---|---|---|
+| blocks / rows | 454 / 2,739,830 | 457 / 2,762,038 |
+| stored bytes | 334,305,475 | 345,771,880 |
+| streams | 2,477 | 2,477 |
+| out-of-order rows | 0 (0.00%) | 0 (0.00%) |
+| streams out of order | 0 | 0 |
+| max per stream, max displacement | 0, 0 | 0, 0 |
+| footer-flagged inputs | 0 | 0 |
+
+In canonical order the fixture's inputs have disjoint, ascending footer ts
+ranges (230 relaxed-order slices for 230 inputs, 0 footer-flagged inputs), so
+no row can be out of order: the fixture cannot say how often production writers deliver a
+stream out of order. `ravel-cli maintain copy-census --what-if` reports the
+same table for a real bucket (see the operations guide, "Measuring the copy
+census of one log bucket").
 
 ## Results
 

@@ -2878,7 +2878,8 @@ enum MaintainCommand {
     /// Run the RLOG copy census over one sealed, not yet compacted logs
     /// bucket (read-only: LIST and GET only). The inputs are the on-time
     /// commit records' data objects, in the compactor's canonical order.
-    /// Refuses an unsealed hour and one that already has a compaction
+    /// Refuses an unsealed hour, one with no on-time commit record, and one
+    /// whose listing holds a tombstone, a compaction record or a rewrite
     /// record.
     CopyCensus {
         #[arg(long)]

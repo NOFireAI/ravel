@@ -1201,6 +1201,58 @@ requests list_pages=1 get=4 bytes_read=900 cache_hits=0
 `--json` prints the same report as one JSON object with `buckets`, `shards`,
 `totals` and `requests`.
 
+### Measuring the copy census of one log bucket
+
+`ravel-cli maintain copy-census --tenant <t> --signal logs --shard <s>
+--hour <h>` runs the RLOG copy census over one logs bucket: how much of it a
+block-copy path could carry to L1 unchanged, and why the rest could not. It
+is read-only: LIST and GET requests, no claim and no write. The census
+definitions are in `crates/ravel-maintain/src/rlog_copy_census.rs` and
+`benchmarks/rlog-compaction/README.md`, "Copy census".
+
+The command takes the inputs a compactor would plan from. It lists the
+bucket, drops the late commit records (object-store timestamp at or past
+the late-commit cutoff), reads the remaining commit records, and puts them
+in canonical order, `(writer_id, writer_epoch, writer_seq)`, the order the
+compactor loads them in. Each record names its data object, and the census
+reads the objects in that order. Object key order is not canonical order: a
+writer epoch is not zero-padded in the key, so epoch 10 lists before
+epoch 9.
+
+It refuses a bucket a compactor would not plan, before reading any data
+object:
+
+- a signal other than `logs`;
+- an hour that is not sealed at the command's clock (`--now-ns`, default
+  the wall clock), or at the store's own clock when the store reports one
+  after the listing;
+- an hour whose listing holds a retention tombstone, a compaction record or
+  a rewrite record;
+- an hour with no on-time commit record.
+
+`--min-block-rows N` (default 1024) is the census's minimum-rows rule.
+Without `--what-if` the command classifies blocks only, and `what_if` and
+`stream_order` are null. With it, the command also reads every input's
+BLOCKS section and reports the what-if tables and the stream-order table:
+
+| Field | Counts |
+|---|---|
+| `stream_order.rows` | Rows decoded, over every input. |
+| `stream_order.out_of_order_rows` | Rows whose ts is strictly below the largest ts an earlier input (in canonical order) carried for the same stream. An equal ts is in order. |
+| `stream_order.streams`, `streams_out_of_order` | Streams in the bucket, and those with at least one out-of-order row. |
+| `stream_order.max_stream_out_of_order_rows` | The most out-of-order rows in one stream. |
+| `stream_order.max_displacement_inputs` | The largest distance, in inputs, from an out-of-order row's input back to the first input that reached its stream's maximum. |
+| `stream_order.footer_out_of_order_inputs` | Positions of inputs whose footer `min_ts` is below the largest footer `max_ts` of an earlier input. Footer bounds only: it can list an input that has no out-of-order row. |
+
+The report also carries `commit_records`, `late_commit_records_excluded`,
+`inputs` and `copy_census` (the classification totals and reasons).
+`requests` splits the cost by phase: `list` and `record_read` (the commit
+records) count calls and response body bytes, and `census_catalog`,
+`census_exact` and `census_what_if` count the census's GETs and their body
+bytes. LIST pages report 0 bytes, and a retry inside the store client is
+not counted. `--json` prints the report as one JSON object; without it the
+command prints one line per section.
+
 ### A log object compaction cannot rewrite
 
 The RLOG writer refuses a `stream_attrs` blob the reader cannot decode (a
