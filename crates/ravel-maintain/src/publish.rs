@@ -271,6 +271,7 @@ async fn publish_compaction_record(
             elapsed_ns = now.saturating_sub(start_ns),
             "compaction run exceeded max_compaction_lifetime; abandoning without publish"
         );
+        crate::compact::note_publish_deadline(config);
         return Ok(PublishOutcome::Abandoned);
     }
 

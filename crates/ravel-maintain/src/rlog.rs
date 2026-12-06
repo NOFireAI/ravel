@@ -4275,6 +4275,10 @@ async fn merge_in_unit(
             grouped.len()
         )));
     }
+    crate::compact::check_compaction_deadline(
+        config,
+        crate::compact::CompactionDeadlineReason::BetweenLevels,
+    )?;
     grouped.sort_unstable_by_key(|(index, _)| *index);
     let run_keys: Vec<String> = grouped.into_iter().flat_map(|(_, keys)| keys).collect();
 
@@ -8390,6 +8394,10 @@ async fn finalize_part(
         part,
         put_already_existed: false,
     };
+    crate::compact::check_compaction_deadline(
+        config,
+        crate::compact::CompactionDeadlineReason::PartPut,
+    )?;
     // Nothing awaits between this check and the PUT: once a range worker
     // fails, no other worker starts a part PUT (ADR-3853 D5 amendment).
     if let Some(stop) = stop.filter(|s| s.is_stopped()) {

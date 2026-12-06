@@ -2669,6 +2669,22 @@ pub struct CompactorConfig {
     /// a statement that needs them scans that part. A BOOL stamp carries
     /// neither either way (ADR-4628, BOOL zero count amendment).
     pub emit_declared_stat_aggregates: bool,
+    /// The clock a compaction run's in-merge deadline checks read (issue
+    /// #4927): before each final part PUT and between a two-level merge's
+    /// levels. The merge has no other handle on a clock, so `None` (the
+    /// default) leaves only the check after the plan and the one at publish;
+    /// ravel-server installs its wall clock.
+    pub deadline_clock: Option<crate::compact::DeadlineClock>,
+    /// The admission rule that defers an RLOG compaction whose predicted wall
+    /// time, beside the units already running, would pass a safety fraction
+    /// of [`Self::max_compaction_lifetime_ns`] (issue #4927). Shared by every
+    /// unit of one maintenance loop. `None` (the default) admits every run;
+    /// ravel-server installs one unless `--maintain-compaction-admission` is
+    /// off.
+    pub compaction_admission: Option<std::sync::Arc<crate::compact::CompactionAdmission>>,
+    /// The deadline of the run in flight; armed per run on a clone, like
+    /// [`Self::claim_guard`]. Callers leave it `None`.
+    pub compaction_deadline: Option<crate::compact::CompactionDeadline>,
 }
 
 impl Default for CompactorConfig {
@@ -2727,6 +2743,9 @@ impl Default for CompactorConfig {
             compat_policy: None,
             compat_run: None,
             emit_declared_stat_aggregates: true,
+            deadline_clock: None,
+            compaction_admission: None,
+            compaction_deadline: None,
         }
     }
 }

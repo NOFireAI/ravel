@@ -346,6 +346,445 @@ fn refuse_geometry(
     }
 }
 
+/// Where a compaction run found itself past `max_compaction_lifetime` and
+/// stopped without publishing (issue #4927): the `reason` label of
+/// `ravel_maintain_compaction_deadline_abandoned_total`. Every reason ends the
+/// run with [`PublishOutcome::Abandoned`]; they differ in how much work was
+/// spent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompactionDeadlineReason {
+    /// After the plan, before any catalog read or part PUT.
+    Plan,
+    /// Between a two-level RLOG merge's level 1 and level 2: level 1's
+    /// scratch runs were written, no final part was.
+    BetweenLevels,
+    /// Before a final part PUT; the parts already PUT are orphans the sweep
+    /// removes.
+    PartPut,
+    /// At publish, after every part was PUT: the check that predates the
+    /// others.
+    Publish,
+}
+
+impl CompactionDeadlineReason {
+    pub const ALL: [CompactionDeadlineReason; 4] = [
+        CompactionDeadlineReason::Plan,
+        CompactionDeadlineReason::BetweenLevels,
+        CompactionDeadlineReason::PartPut,
+        CompactionDeadlineReason::Publish,
+    ];
+
+    /// The `reason` label value.
+    pub fn name(self) -> &'static str {
+        match self {
+            CompactionDeadlineReason::Plan => "plan",
+            CompactionDeadlineReason::BetweenLevels => "between_levels",
+            CompactionDeadlineReason::PartPut => "part_put",
+            CompactionDeadlineReason::Publish => "publish",
+        }
+    }
+
+    /// The `at` the in-merge checks unwind with, so the run stops the way a
+    /// lost claim stops it.
+    fn unwind_label(self) -> &'static str {
+        match self {
+            CompactionDeadlineReason::Plan => "compaction_deadline_plan",
+            CompactionDeadlineReason::BetweenLevels => "compaction_deadline_between_levels",
+            CompactionDeadlineReason::PartPut => "compaction_deadline_part_put",
+            CompactionDeadlineReason::Publish => "compaction_deadline_publish",
+        }
+    }
+
+    fn counter(self) -> &'static AtomicU64 {
+        match self {
+            CompactionDeadlineReason::Plan => &COMPACTIONS_DEADLINE_PLAN,
+            CompactionDeadlineReason::BetweenLevels => &COMPACTIONS_DEADLINE_BETWEEN_LEVELS,
+            CompactionDeadlineReason::PartPut => &COMPACTIONS_DEADLINE_PART_PUT,
+            CompactionDeadlineReason::Publish => &COMPACTIONS_DEADLINE_PUBLISH,
+        }
+    }
+}
+
+static COMPACTIONS_DEADLINE_PLAN: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_DEADLINE_BETWEEN_LEVELS: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_DEADLINE_PART_PUT: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_DEADLINE_PUBLISH: AtomicU64 = AtomicU64::new(0);
+
+/// Compaction runs this process abandoned at their deadline, at `reason`,
+/// since it started.
+pub fn compaction_deadline_abandoned_total(reason: CompactionDeadlineReason) -> u64 {
+    reason.counter().load(Ordering::Relaxed)
+}
+
+/// Why the admission rule deferred an RLOG compaction to a later tick (issue
+/// #4927): the `reason` label of `ravel_maintain_compaction_deferred_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompactionDeferredReason {
+    /// Every core share is held by units already running.
+    NoFreeShare,
+    /// The unit's own prediction is over the limit at every share still free.
+    OverLimit,
+    /// Starting it would push a running unit's prediction over the limit.
+    RunningOverLimit,
+}
+
+impl CompactionDeferredReason {
+    pub const ALL: [CompactionDeferredReason; 3] = [
+        CompactionDeferredReason::NoFreeShare,
+        CompactionDeferredReason::OverLimit,
+        CompactionDeferredReason::RunningOverLimit,
+    ];
+
+    /// The `reason` label value.
+    pub fn name(self) -> &'static str {
+        match self {
+            CompactionDeferredReason::NoFreeShare => "no_free_share",
+            CompactionDeferredReason::OverLimit => "over_limit",
+            CompactionDeferredReason::RunningOverLimit => "running_over_limit",
+        }
+    }
+
+    fn counter(self) -> &'static AtomicU64 {
+        match self {
+            CompactionDeferredReason::NoFreeShare => &COMPACTIONS_DEFERRED_NO_FREE_SHARE,
+            CompactionDeferredReason::OverLimit => &COMPACTIONS_DEFERRED_OVER_LIMIT,
+            CompactionDeferredReason::RunningOverLimit => &COMPACTIONS_DEFERRED_RUNNING_OVER_LIMIT,
+        }
+    }
+}
+
+static COMPACTIONS_DEFERRED_NO_FREE_SHARE: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_DEFERRED_OVER_LIMIT: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_DEFERRED_RUNNING_OVER_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Compactions this process deferred for `reason` since it started.
+pub fn compaction_deferred_total(reason: CompactionDeferredReason) -> u64 {
+    reason.counter().load(Ordering::Relaxed)
+}
+
+/// The two pacing families in the Prometheus text format, with HELP and TYPE
+/// lines, every reason present (zero included). ravel-server's /metrics
+/// endpoint is the intended caller.
+pub fn render_compaction_pacing_metrics() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push_str(
+        "# HELP ravel_maintain_compaction_deadline_abandoned_total Compaction runs \
+         abandoned without publishing because they passed max_compaction_lifetime, \
+         by where the check fired.\n\
+         # TYPE ravel_maintain_compaction_deadline_abandoned_total counter\n",
+    );
+    for reason in CompactionDeadlineReason::ALL {
+        let _ = writeln!(
+            out,
+            "ravel_maintain_compaction_deadline_abandoned_total{{reason=\"{}\"}} {}",
+            reason.name(),
+            compaction_deadline_abandoned_total(reason)
+        );
+    }
+    out.push_str(
+        "# HELP ravel_maintain_compaction_deferred_total RLOG compactions deferred to \
+         a later tick because their predicted wall time beside the running units \
+         would pass the admission limit, by reason.\n\
+         # TYPE ravel_maintain_compaction_deferred_total counter\n",
+    );
+    for reason in CompactionDeferredReason::ALL {
+        let _ = writeln!(
+            out,
+            "ravel_maintain_compaction_deferred_total{{reason=\"{}\"}} {}",
+            reason.name(),
+            compaction_deferred_total(reason)
+        );
+    }
+    out
+}
+
+/// The clock a run's in-merge deadline checks read
+/// ([`CompactorConfig::deadline_clock`]). Shared, because the merge outlives
+/// the borrow of the caller's clock.
+#[derive(Clone)]
+pub struct DeadlineClock(pub std::sync::Arc<dyn Clock>);
+
+impl std::fmt::Debug for DeadlineClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeadlineClock")
+    }
+}
+
+/// One compaction run's deadline, armed after the plan
+/// ([`CompactorConfig::compaction_deadline`]). Elapsed time is read in the
+/// deadline clock's own frame from the moment of arming, against what was
+/// left of `max_compaction_lifetime` then, so a caller whose run clock is
+/// not the deadline clock still gets a deadline of the right length.
+#[derive(Debug, Clone)]
+pub struct CompactionDeadline {
+    clock: Option<DeadlineClock>,
+    armed_at_ns: i64,
+    remaining_ns: i64,
+    crossed: std::sync::Arc<Mutex<Option<CompactionDeadlineReason>>>,
+}
+
+impl CompactionDeadline {
+    fn arm(clock: Option<DeadlineClock>, remaining_ns: i64) -> Self {
+        let armed_at_ns = clock.as_ref().map_or(0, |c| c.0.now_ns());
+        CompactionDeadline {
+            clock,
+            armed_at_ns,
+            remaining_ns,
+            crossed: std::sync::Arc::default(),
+        }
+    }
+
+    /// `Err(ClaimLost)` once the deadline has passed, recording `at` as the
+    /// first place it was seen; a no-op with no deadline clock installed.
+    fn check(&self, at: CompactionDeadlineReason) -> Result<()> {
+        let Some(clock) = &self.clock else {
+            return Ok(());
+        };
+        if clock.0.now_ns().saturating_sub(self.armed_at_ns) <= self.remaining_ns {
+            return Ok(());
+        }
+        self.record(at);
+        Err(MaintainError::ClaimLost {
+            at: at.unwind_label(),
+        })
+    }
+
+    fn record(&self, at: CompactionDeadlineReason) {
+        let mut crossed = self.crossed.lock().unwrap_or_else(PoisonError::into_inner);
+        crossed.get_or_insert(at);
+    }
+
+    fn crossed(&self) -> Option<CompactionDeadlineReason> {
+        *self.crossed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The in-merge deadline check at `at`: `Err(ClaimLost)`, which the rewrite
+/// primitive turns into an abandoned run, once the run's deadline has passed.
+pub(crate) fn check_compaction_deadline(
+    config: &CompactorConfig,
+    at: CompactionDeadlineReason,
+) -> Result<()> {
+    match &config.compaction_deadline {
+        Some(deadline) => deadline.check(at),
+        None => Ok(()),
+    }
+}
+
+/// Note that the publish-time check abandoned this run, for the run's
+/// deadline line and counter.
+pub(crate) fn note_publish_deadline(config: &CompactorConfig) {
+    if let Some(deadline) = &config.compaction_deadline {
+        deadline.record(CompactionDeadlineReason::Publish);
+    }
+}
+
+/// Core-nanoseconds one RLOG input row costs a unit running alone. Measured:
+/// 7,308 core-s for 114,022,374 rows on 8 vCPU (64.1 us/row, 25.0 min wall).
+pub const RLOG_CORE_NS_PER_ROW_ALONE: u64 = 64_100;
+/// Core-nanoseconds one RLOG input row costs a unit with others running.
+/// Measured at four units on 8 vCPU (80-82 us/row, the upper end taken); the
+/// same figure at two and three units is predicted, not measured.
+pub const RLOG_CORE_NS_PER_ROW_SHARED: u64 = 82_000;
+/// The most cores one RLOG unit is predicted to keep busy, whatever its share:
+/// derived from 6,014 core-s over 24.5 min on 32 vCPU (4.09 cores), so
+/// predicted above 4 cores.
+pub const RLOG_EFFECTIVE_CORES_CAP: usize = 4;
+/// The admission limit as thousandths of `max_compaction_lifetime`: 0.6, so
+/// 36 min at the 1 h default.
+pub const DEFAULT_ADMISSION_SAFETY_PERMILLE: u32 = 600;
+
+/// Predicted wall time of an RLOG compaction unit over `rows` input rows on a
+/// core share of `core_share`, with `concurrent_units` units running at once
+/// (itself included):
+///
+/// `rows * ns_per_row(concurrent_units) / min(core_share, 4)`
+///
+/// with 64.1 us/row alone and 82 us/row shared. Checked against the three
+/// measurements it was fitted to, the prediction is 22% over the 8 vCPU
+/// single-unit wall (30.5 min against 25.0), 24% over the 32 vCPU one (30.5
+/// against 24.5), and 6% to 11% under the 8 vCPU four-unit one (80 min
+/// against 85-90): the band is -11% to +25% of measured. A unit predicted at
+/// the 36 min limit is therefore predicted to measure at most about 40.4 min,
+/// inside the 1 h lifetime.
+pub fn predicted_rlog_unit_wall_ns(rows: u64, core_share: usize, concurrent_units: usize) -> u64 {
+    let ns_per_row = if concurrent_units <= 1 {
+        RLOG_CORE_NS_PER_ROW_ALONE
+    } else {
+        RLOG_CORE_NS_PER_ROW_SHARED
+    };
+    let cores = core_share.clamp(1, RLOG_EFFECTIVE_CORES_CAP) as u128;
+    let wall = u128::from(rows) * u128::from(ns_per_row) / cores;
+    u64::try_from(wall).unwrap_or(u64::MAX)
+}
+
+/// The admission rule for RLOG compaction units (issue #4927), shared by every
+/// unit of one maintenance loop ([`CompactorConfig::compaction_admission`]).
+///
+/// The loop's `unit_concurrency` units each own one core share,
+/// `cores / unit_concurrency`. A unit about to start takes the fewest free
+/// shares at which its [`predicted_rlog_unit_wall_ns`], beside the units
+/// already running, stays within the limit (a safety fraction of
+/// `max_compaction_lifetime`), and only if no running unit's own prediction
+/// passes the limit once it starts. A unit that takes `s` shares runs with
+/// `unit_concurrency` set to `ceil(unit_concurrency / s)` and its resident
+/// ceiling multiplied by `s`, so one share is today's configuration. A unit
+/// that fits nowhere starts on every share when nothing else is running and
+/// is otherwise deferred: the run returns
+/// [`CompactionOutcome::NotSealed`], which the maintenance pass retries on
+/// the next tick. Nothing is refused.
+#[derive(Debug)]
+pub struct CompactionAdmission {
+    cores: usize,
+    shares: usize,
+    limit_ns: u64,
+    book: Mutex<AdmissionBook>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionBook {
+    next_id: u64,
+    units: Vec<AdmittedUnit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdmittedUnit {
+    id: u64,
+    rows: u64,
+    core_share: usize,
+    shares: usize,
+}
+
+/// What [`CompactionAdmission`] decided for one unit.
+enum AdmissionDecision {
+    Admit {
+        ticket: AdmissionTicket,
+        shares: usize,
+        estimate_ns: u64,
+    },
+    Defer {
+        reason: CompactionDeferredReason,
+        estimate_ns: u64,
+    },
+}
+
+/// A started unit's hold on its shares, released when the run ends however it
+/// ends.
+struct AdmissionTicket {
+    admission: std::sync::Arc<CompactionAdmission>,
+    id: u64,
+}
+
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        let mut book = self.admission.lock_book();
+        book.units.retain(|unit| unit.id != self.id);
+    }
+}
+
+impl CompactionAdmission {
+    /// A rule over `cores` usable cores divided into `shares` core shares (the
+    /// loop's unit concurrency, 0 read as 1), with a limit of
+    /// `safety_permille` thousandths of `max_compaction_lifetime_ns`.
+    pub fn new(
+        cores: usize,
+        shares: usize,
+        max_compaction_lifetime_ns: i64,
+        safety_permille: u32,
+    ) -> Self {
+        let lifetime = u128::try_from(max_compaction_lifetime_ns).unwrap_or(0);
+        let limit = lifetime * u128::from(safety_permille.min(1000)) / 1000;
+        CompactionAdmission {
+            cores: cores.max(1),
+            shares: shares.max(1),
+            limit_ns: u64::try_from(limit).unwrap_or(u64::MAX),
+            book: Mutex::default(),
+        }
+    }
+
+    /// The predicted wall time a unit may reach and still start.
+    pub fn limit_ns(&self) -> u64 {
+        self.limit_ns
+    }
+
+    /// Units started under this rule and not yet ended.
+    pub fn running_units(&self) -> usize {
+        self.lock_book().units.len()
+    }
+
+    fn lock_book(&self) -> MutexGuard<'_, AdmissionBook> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The core share of a unit holding `held` of the shares, as the merge
+    /// computes it from the `unit_concurrency` the unit runs with.
+    fn core_share(&self, held: usize) -> usize {
+        (self.cores / self.shares.div_ceil(held.max(1))).max(1)
+    }
+
+    fn admit(self: &std::sync::Arc<Self>, rows: u64) -> AdmissionDecision {
+        let mut book = self.lock_book();
+        let concurrent = book.units.len() + 1;
+        let held: usize = book.units.iter().map(|unit| unit.shares).sum();
+        let free = self.shares.saturating_sub(held);
+        let estimate_at = |shares: usize| {
+            predicted_rlog_unit_wall_ns(rows, self.core_share(shares), concurrent)
+        };
+        if free == 0 {
+            return AdmissionDecision::Defer {
+                reason: CompactionDeferredReason::NoFreeShare,
+                estimate_ns: estimate_at(1),
+            };
+        }
+        if book.units.iter().any(|unit| {
+            predicted_rlog_unit_wall_ns(unit.rows, unit.core_share, concurrent) > self.limit_ns
+        }) {
+            return AdmissionDecision::Defer {
+                reason: CompactionDeferredReason::RunningOverLimit,
+                estimate_ns: estimate_at(free),
+            };
+        }
+        let fitting = (1..=free).find(|&shares| estimate_at(shares) <= self.limit_ns);
+        let shares = match fitting {
+            Some(shares) => shares,
+            None if book.units.is_empty() => free,
+            None => {
+                return AdmissionDecision::Defer {
+                    reason: CompactionDeferredReason::OverLimit,
+                    estimate_ns: estimate_at(free),
+                };
+            }
+        };
+        let id = book.next_id;
+        book.next_id += 1;
+        book.units.push(AdmittedUnit {
+            id,
+            rows,
+            core_share: self.core_share(shares),
+            shares,
+        });
+        AdmissionDecision::Admit {
+            ticket: AdmissionTicket {
+                admission: std::sync::Arc::clone(self),
+                id,
+            },
+            shares,
+            estimate_ns: estimate_at(shares),
+        }
+    }
+}
+
+/// Whether a bucket's compaction merges through the RLOG codec, the only one
+/// the admission model is fitted to.
+fn merges_rlog(bucket: &Bucket) -> bool {
+    match bucket.signal {
+        Signal::Logs => true,
+        Signal::Audit => bucket.shard == crate::query_audit::QUERY_AUDIT_SHARD,
+        _ => false,
+    }
+}
+
 /// Gauge seam for `ravel_maintain_compactions_in_flight`: bucket merges this
 /// process has started and not yet finished. A merge starts once the bucket
 /// passed every gate and, for a run that takes a claim, its claim is held,
@@ -744,6 +1183,57 @@ async fn compact_bucket_scoped(
         ));
     }
 
+    // Issue #4927: an RLOG unit predicted to run past the admission limit
+    // beside the units already running waits for a later tick, before the
+    // claim and before any read that scales with the bucket.
+    let (_admission_ticket, admitted_shares) = match &config.compaction_admission {
+        Some(admission) if merges_rlog(bucket) => {
+            let rows = inputs
+                .iter()
+                .fold(0u64, |sum, input| sum.saturating_add(input.record.sample_count));
+            match admission.admit(rows) {
+                AdmissionDecision::Admit {
+                    ticket,
+                    shares,
+                    estimate_ns,
+                } => {
+                    tracing::debug!(
+                        signal = ?bucket.signal,
+                        shard = bucket.shard,
+                        ingest_hour_bucket = bucket.ingest_hour_bucket,
+                        rows,
+                        shares,
+                        predicted_wall_ns = estimate_ns,
+                        limit_ns = admission.limit_ns(),
+                        "compaction admitted"
+                    );
+                    (Some(ticket), shares)
+                }
+                AdmissionDecision::Defer {
+                    reason,
+                    estimate_ns,
+                } => {
+                    reason.counter().fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        signal = ?bucket.signal,
+                        shard = bucket.shard,
+                        ingest_hour_bucket = bucket.ingest_hour_bucket,
+                        rows,
+                        reason = reason.name(),
+                        predicted_wall_ns = estimate_ns,
+                        limit_ns = admission.limit_ns(),
+                        running_units = admission.running_units(),
+                        "compaction deferred to a later tick: its predicted wall time \
+                         beside the running units would pass the admission limit \
+                         (issue #4927)"
+                    );
+                    return Ok((ClaimedCompaction::Ran(CompactionOutcome::NotSealed), None));
+                }
+            }
+        }
+        _ => (None, 1),
+    };
+
     // ADR-4233 decision 3: the part version is fixed here, before the claim,
     // with `compaction-record` as a ceiling on the version 1 record this run
     // writes.
@@ -782,10 +1272,23 @@ async fn compact_bucket_scoped(
     // The guard rides on this run's OWN config clone, never on the caller's:
     // two buckets compacted concurrently under one base config each get their
     // own, so a checkpoint can only ever renew its own bucket's claim.
+    // Issue #4927: the run checks its deadline here, after the plan, and arms
+    // the in-merge checks with what is left of it.
+    let elapsed_ns = clock.now_ns().saturating_sub(start_ns);
+    let deadline = CompactionDeadline::arm(
+        config.deadline_clock.clone(),
+        config.max_compaction_lifetime_ns.saturating_sub(elapsed_ns),
+    );
+    let past_deadline = elapsed_ns > config.max_compaction_lifetime_ns;
     let run_config = CompactorConfig {
         claim_guard: guard.clone().or_else(|| config.claim_guard.clone()),
         request_ledger: Some(ledger.clone()),
         compat_run: compat_run.or_else(|| config.compat_run.clone()),
+        compaction_deadline: Some(deadline.clone()),
+        unit_concurrency: config.unit_concurrency.max(1).div_ceil(admitted_shares),
+        merge_resident_ceiling_bytes: config
+            .merge_resident_ceiling_bytes
+            .map(|ceiling| ceiling.saturating_mul(admitted_shares as u64)),
         ..config.clone()
     };
 
@@ -797,6 +1300,13 @@ async fn compact_bucket_scoped(
     let planned = &listing;
     let in_flight = MergeInFlight::start(bucket, ledger)?;
     let outcome = match bucket.signal {
+        _ if past_deadline => {
+            deadline.record(CompactionDeadlineReason::Plan);
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: PublishOutcome::Abandoned,
+            })
+        }
         Signal::Metrics => {
             run_pipeline::<RsegCodec>(store, clock, &run_config, bucket, inputs, start_ns, planned)
                 .await
@@ -837,6 +1347,18 @@ async fn compact_bucket_scoped(
         None => false,
     };
     in_flight.end(merge_end_outcome(&outcome, cancelled, run_config.dry_run));
+    if let Some(reason) = deadline.crossed() {
+        reason.counter().fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            reason = reason.name(),
+            max_compaction_lifetime_ns = config.max_compaction_lifetime_ns,
+            "compaction run passed max_compaction_lifetime; abandoned without \
+             publishing (issue #4927)"
+        );
+    }
     let outcome = match outcome {
         Err(MaintainError::InputOutOfWindow {
             object_key,
