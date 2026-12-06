@@ -2104,6 +2104,148 @@ mod tests {
         assert_eq!(w.relaxed.relaxed.blocks_median, 1);
     }
 
+    async fn stream_order_of(objects: Vec<Vec<u8>>) -> StreamOrder {
+        let store = MemoryStore::new();
+        let (keys, _) = bucket(&store, objects).await;
+        stream_order_at(&store, &keys).await
+    }
+
+    async fn stream_order_at(store: &MemoryStore, keys: &[String]) -> StreamOrder {
+        let c = census(
+            store,
+            keys,
+            &CensusParams {
+                what_if: true,
+                ..params(1)
+            },
+        )
+        .await
+        .expect("census");
+        c.what_if.expect("what_if").stream_order
+    }
+
+    #[tokio::test]
+    async fn stream_order_in_order_inputs_have_none_out_of_order() {
+        let s = streams_by_id(2);
+        let mut a = rows(s[0], 0..100);
+        a.extend(rows(s[1], 0..100));
+        let mut b = rows(s[0], 100..200);
+        b.extend(rows(s[1], 100..200));
+        let o = stream_order_of(vec![plain(a, 1), plain(b, 2)]).await;
+        assert_eq!(
+            o,
+            StreamOrder {
+                rows: 400,
+                streams: 2,
+                ..StreamOrder::default()
+            }
+        );
+        assert_eq!(o.out_of_order_row_share(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn stream_order_counts_rows_below_an_earlier_inputs_maximum() {
+        // s0 reaches 999 in input 0; input 1 holds only s1; input 2 brings 30
+        // s0 rows at 900..930, two inputs after the maximum was set.
+        let s = streams_by_id(2);
+        let o = stream_order_of(vec![
+            plain(rows(s[0], 0..1000), 1),
+            plain(rows(s[1], 2000..3000), 2),
+            plain(rows(s[0], 900..930), 3),
+        ])
+        .await;
+        assert_eq!(o.rows, 2030);
+        assert_eq!(o.out_of_order_rows, 30);
+        assert_eq!(o.out_of_order_row_share(), 30.0 / 2030.0);
+        assert_eq!(o.streams, 2);
+        assert_eq!(o.streams_out_of_order, 1);
+        assert_eq!(o.max_stream_out_of_order_rows, 30);
+        assert_eq!(o.max_displacement_inputs, 2);
+        assert_eq!(o.footer_out_of_order_inputs, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn stream_order_equal_ts_across_inputs_is_in_order() {
+        // Input 0 ends at ts 100 and input 1 starts at ts 100.
+        let s = streams_by_id(1);
+        let o = stream_order_of(vec![
+            plain(rows(s[0], 0..=100), 1),
+            plain(rows(s[0], 100..200), 2),
+        ])
+        .await;
+        assert_eq!(o.rows, 201);
+        assert_eq!(o.out_of_order_rows, 0);
+        assert_eq!(o.max_displacement_inputs, 0);
+        assert!(o.footer_out_of_order_inputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_order_counts_only_the_disordered_stream() {
+        let s = streams_by_id(2);
+        let mut a = rows(s[0], 0..100);
+        a.extend(rows(s[1], 0..100));
+        let mut b = rows(s[0], 50..60);
+        b.extend(rows(s[1], 100..200));
+        let o = stream_order_of(vec![plain(a, 1), plain(b, 2)]).await;
+        assert_eq!(o.out_of_order_rows, 10);
+        assert_eq!(o.streams, 2);
+        assert_eq!(o.streams_out_of_order, 1);
+        assert_eq!(o.max_stream_out_of_order_rows, 10);
+        assert_eq!(o.max_displacement_inputs, 1);
+    }
+
+    #[tokio::test]
+    async fn stream_order_keys_the_maximum_by_global_stream() {
+        // Input 0 holds s0 (local ref 0) late and s1 (local ref 1) early;
+        // input 1 holds only s1, at local ref 0, after s1's maximum but before
+        // s0's. Keyed by identity nothing is out of order.
+        let s = streams_by_id(2);
+        let mut a = rows(s[0], 5000..5100);
+        a.extend(rows(s[1], 0..100));
+        let o = stream_order_of(vec![plain(a, 1), plain(rows(s[1], 200..300), 2)]).await;
+        assert_eq!(o.rows, 300);
+        assert_eq!(o.out_of_order_rows, 0);
+        assert_eq!(o.streams, 2);
+        // The footers do meet: input 1's min 200 is below input 0's max 5099.
+        assert_eq!(o.footer_out_of_order_inputs, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn stream_order_walks_inputs_in_the_order_given() {
+        // Stored under in/0000 (ts 0..100) and in/0001 (ts 500..600), given in
+        // the reverse order: in/0001 is read first, so all of in/0000's rows
+        // fall below the maximum.
+        let s = streams_by_id(1);
+        let store = MemoryStore::new();
+        let (keys, _) = bucket(
+            &store,
+            vec![plain(rows(s[0], 0..100), 1), plain(rows(s[0], 500..600), 2)],
+        )
+        .await;
+        let given = vec![keys[1].clone(), keys[0].clone()];
+        let o = stream_order_at(&store, &given).await;
+        assert_eq!(o.out_of_order_rows, 100);
+        assert_eq!(o.max_displacement_inputs, 1);
+        assert_eq!(o.footer_out_of_order_inputs, vec![1]);
+        let in_key_order = stream_order_at(&store, &keys).await;
+        assert_eq!(in_key_order.out_of_order_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn stream_order_footer_check_flags_exactly_the_overlapping_input() {
+        // Rows are in order per stream, but input 1's s1 starts below input
+        // 0's s0 maximum, so its footer range meets input 0's.
+        let s = streams_by_id(2);
+        let o = stream_order_of(vec![
+            plain(rows(s[0], 0..100), 1),
+            plain(rows(s[1], 50..150), 2),
+            plain(rows(s[0], 200..300), 3),
+        ])
+        .await;
+        assert_eq!(o.out_of_order_rows, 0);
+        assert_eq!(o.footer_out_of_order_inputs, vec![1]);
+    }
+
     #[test]
     fn nearest_rank_percentiles() {
         let v: Vec<u64> = (1..=100).collect();
