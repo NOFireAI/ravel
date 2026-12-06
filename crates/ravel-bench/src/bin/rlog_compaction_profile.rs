@@ -1805,7 +1805,7 @@ fn stream_order_json(o: &StreamOrder) -> Value {
         "streams_out_of_order": o.streams_out_of_order,
         "max_stream_out_of_order_rows": o.max_stream_out_of_order_rows,
         "max_displacement_inputs": o.max_displacement_inputs,
-        "footer_out_of_order_inputs": o.footer_out_of_order_inputs.len(),
+        "footer_out_of_order_input_count": o.footer_out_of_order_inputs.len(),
     })
 }
 
@@ -2428,7 +2428,7 @@ fn print_census(out: &mut String, cc: &Value) {
             f(&so["streams"]),
             f(&so["max_stream_out_of_order_rows"]),
             f(&so["max_displacement_inputs"]),
-            f(&so["footer_out_of_order_inputs"]),
+            f(&so["footer_out_of_order_input_count"]),
         );
     }
     let w = &cc["what_if"];
