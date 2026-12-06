@@ -7,21 +7,23 @@
 //! own with thread CPU time and wall time on one thread:
 //!
 //! 1. slice: cut each stream's run out of the input batch (the fragment);
-//! 2. push: [`ExtentWriter::push`] every fragment, then finish;
-//! 3. read: [`ExtentReader::read_range`] for each of the 16 ranges;
-//! 4. order: [`ScatterOrderIter`] per stream over the fragments read back;
+//! 2. push: `ExtentWriter::push` every fragment, then finish;
+//! 3. read: `ExtentReader::read_range` for each of the 16 ranges;
+//! 4. order: `ScatterOrderIter` per stream over the fragments read back;
 //! 5. assemble: encoder batches of 8,192 rows per stream with slice and
-//!    append, plus an alternative (5b) that copies row ranges into the growing
-//!    batch through the batch's public fields, with no intermediate slice.
+//!    append (a run covering a whole fragment is appended without a slice),
+//!    plus an alternative (5b) that copies row ranges into the growing batch
+//!    through the batch's public fields, with no intermediate slice.
 //!
 //! Two arms alternate: raw frames and zstd level 1 frames. The probe asserts
 //! its own counts, so a run that did less work than the table claims fails.
 //!
-//! Ignored by default. Run it in release, binary invoked directly:
+//! Ignored by default. Build it in release, then run the test executable
+//! cargo prints, so compile time stays out of the numbers:
 //!
 //! ```sh
 //! cargo test --release -p ravel-maintain --test scratch_chain_probe --no-run
-//! target/release/deps/scratch_chain_probe-<hash> --ignored --nocapture
+//! <executable> --ignored --nocapture
 //! ```
 //!
 //! `RAVEL_SCRATCH_PROBE_INPUTS` (default 200) sets the input count,
@@ -338,8 +340,9 @@ fn present_before(validity: &ravel_logseg::columnar_batch::Bitmap, row: usize) -
 
 /// Copies rows `rows` of `src` onto the end of `dst` through the batch's
 /// public fields, with no intermediate batch: the per-row stand-in for a
-/// range append the public API lacks. Produces what
-/// `dst.append(&src.slice(rows))` produces for batches without dictionaries.
+/// range append the public API lacks. Refuses dictionary-shaped batches. The
+/// verifying pass checks it produces what `dst.append(&src.slice(rows))`
+/// produces, on this fixture's batches only.
 fn append_rows(
     dst: &mut ColumnarLogBatch,
     src: &ColumnarLogBatch,
@@ -920,5 +923,165 @@ fn scratch_chain_probe() {
     );
     for (a, level) in arms.iter().enumerate() {
         assert_eq!(results[a].len(), reps, "{} repetitions", arm_name(*level));
+    }
+    attribute(&fx);
+}
+
+/// Splits per-fragment fixed costs the chain pays into parts the public API
+/// can isolate, each over the same fragments, CPU time, median of 5 passes.
+/// The zstd lines compress a stand-in (the fragment's body bytes): the real
+/// payload encoder is private.
+fn attribute(fx: &Fixture) {
+    let inputs = &fx.inputs[..fx.inputs.len().min(40)];
+    let frags: Vec<ColumnarLogBatch> = inputs
+        .iter()
+        .flat_map(|i| {
+            i.runs
+                .iter()
+                .map(|(_, r)| i.batch.slice(r.clone()).expect("slice"))
+        })
+        .collect();
+    let n = frags.len() as f64;
+    let rows: usize = frags.iter().map(|f| f.num_rows).sum();
+    let stand_in: Vec<Vec<u8>> = frags.iter().map(|f| f.body.data().to_vec()).collect();
+    let compressed: Vec<Vec<u8>> = stand_in
+        .iter()
+        .map(|b| zstd::bulk::compress(b, 1).expect("compress"))
+        .collect();
+    let stand_in_bytes: usize = stand_in.iter().map(Vec::len).sum();
+
+    let time = |f: &mut dyn FnMut() -> usize| -> f64 {
+        let mut v: Vec<f64> = (0..5)
+            .map(|_| {
+                let t = thread_cpu_ns();
+                std::hint::black_box(f());
+                (thread_cpu_ns() - t) as f64
+            })
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v[2] / n
+    };
+    let mut lines: Vec<(&str, f64)> = Vec::new();
+    lines.push((
+        "slice run out of the 9,400-row input (stage 1)",
+        time(&mut || {
+            inputs
+                .iter()
+                .flat_map(|i| i.runs.iter().map(move |(_, r)| (i, r)))
+                .map(|(i, r)| i.batch.slice(r.clone()).expect("slice").num_rows)
+                .sum()
+        }),
+    ));
+    // Slice cost by where the run starts in the input: the optional-column
+    // slot lookups count present bits from row 0, so a late run pays more.
+    for (name, tenth) in [
+        ("slice, runs starting in the input's first tenth", 0),
+        ("slice, runs starting in the input's last tenth", 9),
+    ] {
+        let lo = ROWS_PER_INPUT * tenth / 10;
+        let hi = ROWS_PER_INPUT * (tenth + 1) / 10;
+        let picked: Vec<(&Input, &Range<usize>)> = inputs
+            .iter()
+            .flat_map(|i| i.runs.iter().map(move |(_, r)| (i, r)))
+            .filter(|(_, r)| (lo..hi).contains(&r.start))
+            .collect();
+        let scale = n / picked.len() as f64;
+        let ns = time(&mut || {
+            picked
+                .iter()
+                .map(|(i, r)| i.batch.slice((*r).clone()).expect("slice").num_rows)
+                .sum()
+        });
+        lines.push((name, ns * scale));
+    }
+    lines.push((
+        "slice same rows out of a one-stream batch",
+        time(&mut || {
+            frags
+                .iter()
+                .map(|f| f.slice(0..f.num_rows).expect("slice").num_rows)
+                .sum()
+        }),
+    ));
+    lines.push((
+        "ColumnarLogBatch::validate on the fragment",
+        time(&mut || {
+            frags
+                .iter()
+                .map(|f| usize::from(f.validate().is_ok()))
+                .sum()
+        }),
+    ));
+    lines.push((
+        "append fragment into an empty batch",
+        time(&mut || {
+            frags
+                .iter()
+                .map(|f| {
+                    let mut b = ColumnarLogBatch::new();
+                    b.append(f).expect("append");
+                    b.num_rows
+                })
+                .sum()
+        }),
+    ));
+    lines.push((
+        "zstd::bulk::compress level 1 (new context)",
+        time(&mut || {
+            stand_in
+                .iter()
+                .map(|b| zstd::bulk::compress(b, 1).expect("compress").len())
+                .sum()
+        }),
+    ));
+    let mut compressor = zstd::bulk::Compressor::new(1).expect("compressor");
+    lines.push((
+        "zstd Compressor level 1, one context reused",
+        time(&mut || {
+            stand_in
+                .iter()
+                .map(|b| compressor.compress(b).expect("compress").len())
+                .sum()
+        }),
+    ));
+    lines.push((
+        "zstd::bulk::decompress (new context)",
+        time(&mut || {
+            compressed
+                .iter()
+                .zip(&stand_in)
+                .map(|(z, b)| {
+                    zstd::bulk::decompress(z, b.len())
+                        .expect("decompress")
+                        .len()
+                })
+                .sum()
+        }),
+    ));
+    let mut decompressor = zstd::bulk::Decompressor::new().expect("decompressor");
+    lines.push((
+        "zstd Decompressor, one context reused",
+        time(&mut || {
+            compressed
+                .iter()
+                .zip(&stand_in)
+                .map(|(z, b)| {
+                    decompressor
+                        .decompress(z, b.len())
+                        .expect("decompress")
+                        .len()
+                })
+                .sum()
+        }),
+    ));
+    println!();
+    println!(
+        "attribution: {} fragments, {:.2} rows/fragment, zstd stand-in {:.0} bytes/fragment (body bytes)",
+        frags.len(),
+        rows as f64 / n,
+        stand_in_bytes as f64 / n
+    );
+    for (name, ns) in lines {
+        println!("attribution: {name:48} {ns:9.1} ns/fragment");
     }
 }
