@@ -2200,7 +2200,10 @@ mod tests {
         for (name, bytes) in &parts {
             let footer = footer::open(bytes).expect("footer");
             let batches = gather_part(bytes).expect("gather");
-            assert!(batches.len() > 1, "{name}: one batch per block");
+            let read_cfg = RlogConfig::default();
+            let reader = RlogReader::new(bytes, &read_cfg).expect("open");
+            let blocks = reader.directories().page_dir().block_count();
+            assert_eq!(batches.len() as u64, blocks, "{name}: one batch per block");
             let rows: u64 = batches.iter().map(|b| b.num_rows as u64).sum();
             assert_eq!(rows, footer.record_count, "{name}");
             let settings = recover_settings(bytes, &footer, &flags(), &[]).expect("recover");
