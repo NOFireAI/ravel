@@ -174,7 +174,9 @@ pub async fn scan_and_compact(
             // Admission deferred the unit (issue #4927): the hour is not
             // done, so the cursor stays below it, and the later hours wait
             // with it for a later pass, which tries this one first.
-            CompactionOutcome::Compacted { .. } if crate::compact::unit_deferred(config, &bucket) => {
+            CompactionOutcome::Compacted { .. }
+                if crate::compact::unit_deferred(config, &bucket) =>
+            {
                 break;
             }
             CompactionOutcome::Compacted { .. } => {

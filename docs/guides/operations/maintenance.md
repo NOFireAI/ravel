@@ -900,9 +900,11 @@ Two mechanisms stop that. Neither changes the lifetime.
 start time against the lifetime at three earlier points, and with unit
 admission on, a two-level merge also checks its estimated finish once, after
 its plan. Each abandons the run the same way publish does: nothing is published, the claim is released,
-the L0 inputs stay live, and the next tick retries the bucket. Each counts
-under its own reason in `ravel_maintain_compaction_deadline_abandoned_total`
-and logs a warn line with the bucket, the elapsed time and the lifetime.
+the L0 inputs stay live, and the next tick retries the bucket. An abandoned
+run counts once in `ravel_maintain_compaction_deadline_abandoned_total`,
+under the reason of the first check that stopped it, and logs one warn line
+with the bucket, the elapsed time and the lifetime, however many of its
+level-2 workers reach a check past the deadline.
 
 | `reason` | Where | What it saves |
 |---|---|---|
@@ -923,6 +925,24 @@ naming the checkpoint (`estimate_after_plan`, `deadline_between_levels` or
 never refuses a unit: a deferred unit counts as compacted with nothing
 published for that tick, its claim is not taken, and it is planned again on
 the next tick.
+
+A deferral also ends that tick's pass over the unit's shard: no later hour
+of the same tenant, signal and shard is listed or read, for compaction or
+retention, and the next tick tries the deferred hour first, so the oldest
+plannable hour stays first. The first deferral of a unit costs its input
+listing and its commit records: one bucket LIST (more pages for a large
+hour) and one GET per commit record. While it stays deferred, each later
+tick prices it from the inputs that deferral read, before any request, and
+defers it again with nothing read; the shard's pass then costs its hour
+listing and the tenant config GET retention makes, however many hours wait
+behind it. In the test that pins this, a shard with six pending two-input
+hours costs one bucket LIST and two record GETs on the tick that first
+defers, and no bucket LIST or record GET on the next, where every hour was
+listed and read on every tick before. The warn line says which case it was:
+"its listing and commit records were read, nothing claimed, written or
+merged", or "nothing read". If the learned shapes the deferral is kept with
+(256 buckets per process) have dropped the unit, the tick reads it first
+and then defers it.
 
 A two-level merge's wall time is set by its level worker counts, not by the
 cores it is given, and its level-2 worker count `W2` is set by memory: the
@@ -1012,8 +1032,9 @@ Admission is visible in three gauges:
 granted), `ravel_maintain_compaction_admission_granted_ceiling_bytes` (that
 grant's ceiling) and `ravel_maintain_compaction_admission_granted_bytes`
 (the ceilings the running units hold, at or under the budget). Deferrals
-count under `ravel_maintain_compaction_admission_deferred_total`, with a
-warn line giving `estimate_secs` and `limit_secs`.
+count under `ravel_maintain_compaction_admission_deferred_total`, once per
+deferred unit per tick, with a warn line giving `estimate_secs` and
+`limit_secs`.
 
 Limits: admission counts units in one process only, and only logs and
 query-audit units; metrics and spans compaction and the `maintain`

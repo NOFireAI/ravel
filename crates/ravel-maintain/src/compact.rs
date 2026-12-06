@@ -4162,7 +4162,10 @@ mod pacing_tests {
             self.note("list_delimited", prefix);
             self.inner.list_delimited(prefix).await
         }
-        async fn delete(&self, key: &str) -> std::result::Result<(), ravel_object_store::StoreError> {
+        async fn delete(
+            &self,
+            key: &str,
+        ) -> std::result::Result<(), ravel_object_store::StoreError> {
             self.note("delete", key);
             self.inner.delete(key).await
         }
@@ -4362,16 +4365,16 @@ mod pacing_tests {
 
         maintain_pass(&store, &clock, &config, &mut memo).await;
         let deferred_after_reads = by_phase(store.take());
-        assert_eq!(deferrals(), (1, 0), "one deferral, after the reads");
+        let deferred_after_reads_lines = deferrals();
 
         maintain_pass(&store, &clock, &config, &mut memo).await;
         let deferred_before_reads = by_phase(store.take());
-        assert_eq!(deferrals(), (0, 1), "one deferral, before the reads");
+        let deferred_before_reads_lines = deferrals();
 
         drop(slot);
         let report = maintain_pass(&store, &clock, &config, &mut memo).await;
         let free = by_phase(store.take());
-        assert_eq!(deferrals(), (0, 0));
+        let free_lines = deferrals();
 
         let hours = PENDING_HOURS as usize;
         let mut first_only = vec![0; hours];
@@ -4416,6 +4419,15 @@ mod pacing_tests {
             },
             "every hour listed, read, merged and published"
         );
+        assert_eq!(
+            (
+                deferred_after_reads_lines,
+                deferred_before_reads_lines,
+                free_lines
+            ),
+            ((1, 0), (0, 1), (0, 0)),
+            "one deferral per deferred pass, the second before the reads"
+        );
         for h in 0..PENDING_HOURS {
             assert!(compacted_at(&store, HOUR + h).await, "hour {h}");
         }
@@ -4446,10 +4458,16 @@ mod pacing_tests {
         let slot = take_the_slot(&pacing, &config);
         store.take();
 
-        let report =
-            crate::scan::scan_and_compact(&store, &clock, &config, tenant_hash(), Signal::Logs, SHARD)
-                .await
-                .expect("deferred pass");
+        let report = crate::scan::scan_and_compact(
+            &store,
+            &clock,
+            &config,
+            tenant_hash(),
+            Signal::Logs,
+            SHARD,
+        )
+        .await
+        .expect("deferred pass");
         let deferred = by_phase(store.take());
         assert_eq!((report.compacted, report.cursor_advanced_to), (0, None));
         let hours = PENDING_HOURS as usize;
@@ -4472,10 +4490,16 @@ mod pacing_tests {
         }
 
         drop(slot);
-        let report =
-            crate::scan::scan_and_compact(&store, &clock, &config, tenant_hash(), Signal::Logs, SHARD)
-                .await
-                .expect("free pass");
+        let report = crate::scan::scan_and_compact(
+            &store,
+            &clock,
+            &config,
+            tenant_hash(),
+            Signal::Logs,
+            SHARD,
+        )
+        .await
+        .expect("free pass");
         let first_record_put = store
             .take()
             .into_iter()
