@@ -141,6 +141,14 @@ tokio = { workspace = true }
 # Library tracing (the RLOG merge's read-mode line, among others) to stderr
 # (issue #3854). Workspace pin, already a dependency of ravel-server.
 tracing-subscriber = { workspace = true }
+# `maintain compact-bucket`/`compact-tenant` run their compaction under a
+# scoped dispatcher that records the compactor's merge events for the CPU
+# split (issue #4905). Workspace pin, already in the lock.
+tracing = { workspace = true }
+# Process CPU time for the same report, through
+# `rustix::time::clock_gettime(ClockId::ProcessCPUTime)` as ravel-bench reads
+# it. Workspace pin, already in the lock.
+rustix = { workspace = true, features = ["time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }

@@ -1626,7 +1626,8 @@ async fn a_held_and_a_failed_bucket_in_one_walk() {
 }
 
 /// A clean run's summary, exactly, in order: `held_reader_bound: 0` is printed
-/// once, between `geometry_unsupported` and `parts (wrote)`.
+/// once, between `geometry_unsupported` and `parts (wrote)`. The measured cost
+/// figures (tests/compact_cost.rs) are masked.
 #[tokio::test]
 async fn a_clean_run_prints_the_exact_summary() {
     let (result, text) = compact_tenant_text(seed_tenant().await).await;
@@ -1639,10 +1640,15 @@ async fn a_clean_run_prints_the_exact_summary() {
         .lines()
         .skip(start)
         .map(|l| {
-            if l.starts_with("wall_time_ms: ") {
-                "wall_time_ms: _".to_string()
-            } else {
-                l.to_string()
+            let measured = [
+                "wall_time_ms",
+                "process_cpu_s",
+                "cpu_us_per_input_record",
+                "peak_rss_bytes",
+            ];
+            match l.split_once(": ") {
+                Some((name, _)) if measured.contains(&name) => format!("{name}: _"),
+                _ => l.to_string(),
             }
         })
         .collect();
@@ -1663,6 +1669,22 @@ async fn a_clean_run_prints_the_exact_summary() {
             "parts (wrote): 2",
             "part_put_retries: 0",
             "wall_time_ms: _",
+            "process_cpu_s: _",
+            "input_records: 16",
+            "cpu_us_per_input_record: _",
+            "peak_rss_bytes: _",
+            "plan_wall_s: null",
+            "plan_cpu_s: null",
+            "level1_wall_s: null",
+            "level1_cpu_s: null",
+            "level1_cpu_us_per_record: null",
+            "level2_wall_s: null",
+            "level2_cpu_s: null",
+            "level2_cpu_us_per_record: null",
+            "publish_wall_s: null",
+            "publish_cpu_s: null",
+            "level_split: null (2 bucket merges ran in this call; a later bucket's work would \
+             fall inside the publish window, so the split covers a call with one merge)",
             "failed: 0",
             "bucket_concurrency: 1",
         ],
