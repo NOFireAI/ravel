@@ -69,6 +69,7 @@ pub mod retention;
 pub mod rewrite;
 pub mod rlog;
 pub mod rlog_copy_census;
+pub mod rlog_scatter_order;
 pub mod rlog_scratch_extent;
 pub mod rspan_codec;
 pub mod scan;
