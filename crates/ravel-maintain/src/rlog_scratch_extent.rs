@@ -15,8 +15,9 @@
 //! extent and the unit rebuilds from object storage. The layout below is
 //! private to one process, unversioned on the wire and never published, so
 //! it is not one of the frozen formats. Every frame still starts with
-//! [`MAGIC`] and [`FORMAT`], so a file left by a different build is refused
-//! as [`ExtentError::StaleFormat`] rather than misread.
+//! [`MAGIC`] and [`FORMAT`], so a frame whose magic or format byte is not
+//! this build's is refused as [`ExtentError::StaleFormat`] rather than
+//! misread.
 //!
 //! # Frame
 //!
@@ -24,8 +25,9 @@
 //! (`MAGIC`, `FORMAT`, a kind byte, a flags byte whose bit 0 marks a zstd
 //! body, one reserved zero byte, and the uncompressed payload length as a
 //! little-endian `u32`) followed by the body. The crc32c of the whole frame,
-//! header included, lives in the in-memory chunk directory, never in the
-//! file, so a reader checks the bytes it got against what the writer wrote.
+//! header included, lives in the chunk directory (in memory, or in its own
+//! spill file), not in the extent, so a reader checks the bytes it got
+//! against what the writer wrote.
 //!
 //! # Fragment payload
 //!
@@ -44,8 +46,8 @@
 //! Why this and not the RLOG block codec or Arrow IPC: a fragment holds
 //! about 8 rows, so per-column page headers, dictionaries and bloom filters
 //! would outweigh the rows, and the round trip must reproduce the batch
-//! exactly (dictionary shape, residuals, nested originals), which a block
-//! rebuild does not promise. A fragment is written once and read once, so a
+//! exactly (dictionary shape, residuals, nested originals), which the tests
+//! here pin field by field. A fragment is written once and read once, so a
 //! format with no index beyond the chunk directory costs nothing. zstd level
 //! 1 per frame is optional; a frame keeps the raw body when compression does
 //! not make it smaller.
@@ -56,15 +58,15 @@
 //! range's pending buffer and issues one `write_all` per flush, when the
 //! pending bytes reach [`ExtentConfig::buffer_budget_bytes`] or at
 //! [`ExtentWriter::finish`]. Each flush lays its frames out range by range,
-//! so one range's frames in one extent are a contiguous region and the
-//! reader fetches that region with one read. Every append is charged to the
+//! so one range's frames from one flush are contiguous, and the reader
+//! fetches each contiguous run of a range's frames with one read and never
+//! reads another range's frames. Every append is charged to the
 //! unit's [`ScratchAllowance`] first; a refused charge is
 //! [`ExtentError::ReservationExhausted`] with nothing written.
 //!
-//! All I/O here is blocking; the route runs it on the blocking pool, as the
-//! two-level merge runs its scratch filesystem work.
+//! All I/O here is blocking; an async caller runs it on the blocking pool.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
@@ -100,9 +102,9 @@ const EXTENT_DIR_PREFIX: &str = "scatter-extents-";
 const DIRECTORY_FILE: &str = "directory.spill";
 
 /// The unit's hold on its scratch directory: [`Self::charge`] admits a write
-/// of `bytes` or refuses it, before it is issued. It mirrors the two-level
-/// merge's per-unit cap (`ScratchCap::charge` in `rlog.rs`), which the route
-/// adapts to this trait.
+/// of `bytes` or refuses it, before it is issued. It has the shape of the
+/// two-level merge's per-unit cap (`ScratchCap::charge` in `rlog.rs`), so
+/// that cap can implement it.
 pub trait ScratchAllowance: Send + Sync {
     /// Whether the unit may write `bytes` more; a refusal charges nothing.
     fn charge(&self, bytes: u64) -> bool;
@@ -190,6 +192,10 @@ pub enum ExtentError {
         /// Why it cannot be read.
         why: &'static str,
     },
+    /// An earlier append failed part way, so the writer's extents no longer
+    /// match its directory; the unit rebuilds from object storage.
+    #[error("scratch extent writer failed earlier; its extents are incomplete")]
+    WriterFailed,
     /// A filesystem call failed.
     #[error("scratch {what} {path:?}: {source}")]
     Io {
@@ -219,7 +225,8 @@ fn io_err<'a>(
 #[derive(Clone, Debug)]
 pub struct ExtentConfig {
     /// Flush the pending frames once they hold at least this many bytes.
-    /// Pending frames and the flush buffer together hold up to twice this.
+    /// Pending frames and the flush buffer together hold about twice this
+    /// (one frame more than the budget, copied once).
     pub buffer_budget_bytes: usize,
     /// Start a new extent file when a flush would take the current one past
     /// this many bytes (an extent never splits a flush).
@@ -394,6 +401,8 @@ pub struct ExtentWriter {
     in_memory_entries: usize,
     spill: Option<Extent>,
     counters: ExtentCounters,
+    /// An append failed after the directory took its entries.
+    failed: bool,
 }
 
 impl std::fmt::Debug for ExtentWriter {
@@ -449,6 +458,7 @@ impl ExtentWriter {
             in_memory_entries: 0,
             spill: None,
             counters: ExtentCounters::default(),
+            failed: false,
         })
     }
 
@@ -479,6 +489,9 @@ impl ExtentWriter {
         source_rows: &[u64],
         batch: &ColumnarLogBatch,
     ) -> Result<()> {
+        if self.failed {
+            return Err(ExtentError::WriterFailed);
+        }
         let invalid = |why: String| Err(ExtentError::InvalidFragment(why));
         let n = batch.num_rows;
         if n == 0 {
@@ -584,6 +597,9 @@ impl ExtentWriter {
     /// Append every pending frame to the current extent in one write call,
     /// range by range, after charging the allowance.
     pub fn flush(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(ExtentError::WriterFailed);
+        }
         if self.pending_bytes == 0 {
             return Ok(());
         }
@@ -643,10 +659,10 @@ impl ExtentWriter {
             pending.bytes.clear();
         }
         let extent = &mut self.extents[extent_id];
-        extent
-            .file
-            .write_all(&self.flush_buf)
-            .map_err(io_err("append extent", &extent_path))?;
+        if let Err(e) = extent.file.write_all(&self.flush_buf) {
+            self.failed = true;
+            return Err(io_err("append extent", &extent_path)(e));
+        }
         extent.len += total;
         self.counters.wrote(total);
         self.pending_bytes = 0;
@@ -708,10 +724,10 @@ impl ExtentWriter {
             });
         }
         if let Some(spill) = self.spill.as_mut() {
-            spill
-                .file
-                .write_all(&self.flush_buf)
-                .map_err(io_err("append directory spill", &path))?;
+            if let Err(e) = spill.file.write_all(&self.flush_buf) {
+                self.failed = true;
+                return Err(io_err("append directory spill", &path)(e));
+            }
             spill.len += total;
         }
         for (range, segment) in segments {
@@ -882,19 +898,23 @@ impl ExtentReader {
         let entries = self.entries(range)?;
         self.read[range] = true;
 
-        let mut regions: HashMap<u32, (u64, u64)> = HashMap::new();
-        for e in &entries {
+        // A region is a run of the range's frames contiguous in one extent:
+        // one flush's share of the range. It is read with one call.
+        let mut by_position: Vec<usize> = (0..entries.len()).collect();
+        by_position.sort_by_key(|&i| (entries[i].extent, entries[i].offset));
+        let mut regions: Vec<(u32, u64, u64)> = Vec::new();
+        let mut region_of = vec![0usize; entries.len()];
+        for &i in &by_position {
+            let e = &entries[i];
             let end = e.offset + u64::from(e.len);
-            regions
-                .entry(e.extent)
-                .and_modify(|(lo, hi)| {
-                    *lo = (*lo).min(e.offset);
-                    *hi = (*hi).max(end);
-                })
-                .or_insert((e.offset, end));
+            match regions.last_mut() {
+                Some((extent, _, hi)) if *extent == e.extent && *hi == e.offset => *hi = end,
+                _ => regions.push((e.extent, e.offset, end)),
+            }
+            region_of[i] = regions.len() - 1;
         }
-        let mut loaded: HashMap<u32, (u64, Vec<u8>)> = HashMap::with_capacity(regions.len());
-        for (&extent, &(lo, hi)) in &regions {
+        let mut loaded: Vec<Vec<u8>> = Vec::with_capacity(regions.len());
+        for &(extent, lo, hi) in &regions {
             let Some(Some((file, _))) = self.extents.get(extent as usize) else {
                 return Err(ExtentError::Range {
                     range,
@@ -905,30 +925,27 @@ impl ExtentReader {
             read_at(&file.file, &file.path, lo, &mut buf)?;
             self.counters.read_calls += 1;
             self.counters.bytes_read += hi - lo;
-            loaded.insert(extent, (lo, buf));
+            loaded.push(buf);
         }
 
         let mut out = Vec::with_capacity(entries.len());
-        for e in &entries {
-            let (path, (lo, region)) =
-                match (self.extents.get(e.extent as usize), loaded.get(&e.extent)) {
-                    (Some(Some((file, _))), Some(region)) => (&file.path, region),
-                    _ => {
-                        return Err(ExtentError::Range {
-                            range,
-                            why: "an extent it uses is gone",
-                        });
-                    }
-                };
+        for (e, &region) in entries.iter().zip(&region_of) {
+            let (_, lo, _) = regions[region];
+            let Some(Some((file, _))) = self.extents.get(e.extent as usize) else {
+                return Err(ExtentError::Range {
+                    range,
+                    why: "an extent it uses is gone",
+                });
+            };
+            let path = &file.path;
             let start = (e.offset - lo) as usize;
-            let frame =
-                region
-                    .get(start..start + e.len as usize)
-                    .ok_or_else(|| ExtentError::Corrupt {
-                        path: path.clone(),
-                        offset: e.offset,
-                        why: "frame past the region read".into(),
-                    })?;
+            let frame = loaded[region]
+                .get(start..start + e.len as usize)
+                .ok_or_else(|| ExtentError::Corrupt {
+                    path: path.clone(),
+                    offset: e.offset,
+                    why: "frame past the region read".into(),
+                })?;
             let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset)?;
             let corrupt = |why: String| ExtentError::Corrupt {
                 path: path.clone(),
@@ -1982,8 +1999,16 @@ mod tests {
             assert_eq!(r.read_range(i).expect("read").len(), 2_500);
         }
         let c = r.counters();
-        // One read per (range, extent): everything sits in one extent.
-        assert_eq!(c.read_calls, ranges.len() as u64);
+        // A flush lays its frames out range by range, so in file order the
+        // frames sort by (flush, range), with fragment `s` in flush
+        // `s / per_flush` and range `s / 2_500`. One read per run of a
+        // range's frames there; every byte is read once.
+        let mut layout: Vec<(usize, usize)> = (0..FRAGMENTS as usize)
+            .map(|s| (s / per_flush, s / 2_500))
+            .collect();
+        layout.sort();
+        let runs = 1 + layout.windows(2).filter(|w| w[0].1 != w[1].1).count();
+        assert_eq!(c.read_calls, runs as u64);
         assert_eq!(c.bytes_read, c.bytes_written);
         assert_eq!(c.live_bytes, 0);
         drop(r);
@@ -2158,6 +2183,9 @@ mod tests {
             live = now;
         }
         assert_eq!(live, 0);
+        // Each range reads only its own runs: every byte written, extents
+        // and spilled directory, is read exactly once.
+        assert_eq!(r.counters().bytes_read, c.bytes_written);
         assert!(matches!(
             r.read_range(0),
             Err(ExtentError::Range { range: 0, .. })
@@ -2166,6 +2194,37 @@ mod tests {
             r.read_range(3),
             Err(ExtentError::Range { range: 3, .. })
         ));
+        drop(r);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Input-major pushes put every range's frames into every flush of one
+    /// extent; a range still reads only its own runs.
+    #[test]
+    fn ranges_interleaved_in_one_extent_read_only_their_own_bytes() {
+        let unit = unit_dir();
+        let ranges = vec![0..30, 30..60, 60..90];
+        let mut w = writer(&unit, ranges.clone(), config(None, 4096));
+        for input in 0..3u32 {
+            for s in 0..90 {
+                let (src, b) = eight_row_fragment(stream(s));
+                let src: Vec<u64> = src.iter().map(|r| r + u64::from(input) * 8).collect();
+                w.push(stream(s), input, &src, &b).expect("push");
+            }
+        }
+        let mut r = w.finish().expect("finish");
+        let written = r.counters();
+        assert_eq!(r.extents.len(), 1);
+        assert!(written.write_calls > 3, "{written:?}");
+        for (i, range) in ranges.iter().enumerate() {
+            let before = r.counters().bytes_read;
+            let got = r.read_range(i).expect("read");
+            assert_eq!(got.len(), 90);
+            assert!(got.iter().all(|f| range.contains(&f.stream.ordinal)));
+            // Every frame has one length and each range holds a third of them.
+            assert_eq!(r.counters().bytes_read - before, written.bytes_written / 3);
+        }
+        assert_eq!(r.counters().bytes_read, written.bytes_written);
         drop(r);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
