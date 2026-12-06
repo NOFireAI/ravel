@@ -238,6 +238,108 @@ pub struct WriteStats {
     pub bloom_blocks: u32,
 }
 
+/// Wall time of one columnar encode, split by section
+/// ([`RlogWriter::finish_compacted_with_sections`]). Every instant between the
+/// columnar build's entry and its footer write is charged to exactly one
+/// field, so the fields sum to that window. What sits outside it (writer
+/// construction, `push_columnar`'s validation, the routing in `build`) is in
+/// no field. The row path fills nothing.
+#[cfg(feature = "stage-timing")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeSections {
+    /// Stream directory merge, the per-row gather of the fixed columns out of
+    /// the batches, the clustering key values, the row sort, and the block
+    /// cut.
+    pub sort_group_ns: u64,
+    /// Dynamic column assignment, `attrs_raw`, the dictionary fast path, each
+    /// block's row materialization and stamp (KEY_IDX key collection
+    /// included), and the release of the per-row arrays.
+    pub column_build_ns: u64,
+    /// Each block's page staging, page choice and sealing, the sealing's zstd
+    /// included.
+    pub page_encode_ns: u64,
+    /// `BlocksBuilder`: the row-group dictionary decision (its pages' sealing
+    /// and zstd included) and page placement.
+    pub group_layout_ns: u64,
+    /// zstd of the whole-read sections: STREAM_DIR, FIELD_DIR, SKIP_IDX and
+    /// PAGE_DIR.
+    pub section_zstd_ns: u64,
+    /// Each block's bloom build and the BLOOM section encode.
+    pub bloom_ns: u64,
+    /// The POSTINGS term pass, its field table, and the section encode with
+    /// its own zstd.
+    pub postings_ns: u64,
+    /// SKIP_IDX build and encode, KEY_IDX encode and placement.
+    pub skip_key_idx_ns: u64,
+    /// Per-block footer and stream-range bookkeeping, STREAM_DIR, FIELD_DIR
+    /// and PAGE_DIR encode, section placement, and the footer and trailer.
+    pub framing_ns: u64,
+}
+
+/// The section a [`SectionClock`] lap is charged to.
+#[derive(Clone, Copy, Debug)]
+enum Section {
+    SortGroup,
+    ColumnBuild,
+    PageEncode,
+    GroupLayout,
+    Zstd,
+    Bloom,
+    Postings,
+    SkipKeyIdx,
+    Framing,
+}
+
+/// A running clock that charges the time since its previous lap to the named
+/// section, so no instant is charged twice.
+#[cfg(feature = "stage-timing")]
+struct SectionClock {
+    last: std::time::Instant,
+    sections: EncodeSections,
+}
+
+#[cfg(feature = "stage-timing")]
+impl SectionClock {
+    fn start() -> Self {
+        SectionClock {
+            last: std::time::Instant::now(),
+            sections: EncodeSections::default(),
+        }
+    }
+
+    fn lap(&mut self, section: Section) {
+        let now = std::time::Instant::now();
+        let ns = u64::try_from(now.duration_since(self.last).as_nanos()).unwrap_or(u64::MAX);
+        self.last = now;
+        let s = &mut self.sections;
+        let slot = match section {
+            Section::SortGroup => &mut s.sort_group_ns,
+            Section::ColumnBuild => &mut s.column_build_ns,
+            Section::PageEncode => &mut s.page_encode_ns,
+            Section::GroupLayout => &mut s.group_layout_ns,
+            Section::Zstd => &mut s.section_zstd_ns,
+            Section::Bloom => &mut s.bloom_ns,
+            Section::Postings => &mut s.postings_ns,
+            Section::SkipKeyIdx => &mut s.skip_key_idx_ns,
+            Section::Framing => &mut s.framing_ns,
+        };
+        *slot = slot.saturating_add(ns);
+    }
+}
+
+/// Without `stage-timing` the clock reads no time and holds nothing.
+#[cfg(not(feature = "stage-timing"))]
+struct SectionClock;
+
+#[cfg(not(feature = "stage-timing"))]
+impl SectionClock {
+    fn start() -> Self {
+        SectionClock
+    }
+
+    fn lap(&mut self, _section: Section) {}
+}
+
 /// The maximum byte length of a string value inserted into the bloom by exact
 /// value (docs/log-segment-format.md "BLOOM"): longer values are tokenized only.
 const EXACT_BLOOM_MAX: usize = 64;
@@ -466,6 +568,20 @@ impl RlogWriter {
         layout: Layout,
         encoder: BlockEncoder<'_>,
     ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+        self.build_sections(level, input_set_hash, part_index, layout, encoder)
+            .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// [`RlogWriter::build`], with the section clock of a columnar build (one
+    /// that was never lapped for a row build).
+    fn build_sections(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+        layout: Layout,
+        encoder: BlockEncoder<'_>,
+    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
         // A config whose dynamic-column budget could assign an id past the
         // decoder's cap writes objects that cannot be read back. Refuse it here,
         // before any column is assigned, against the same shared cap the decoder
@@ -489,6 +605,7 @@ impl RlogWriter {
             );
         }
         self.build_object(level, input_set_hash, part_index, layout, cluster, encoder)
+            .map(|(bytes, stats)| (bytes, stats, SectionClock::start()))
     }
 
     /// Produces the whole object as an L1 compacted part, stamping the caller's
@@ -531,6 +648,27 @@ impl RlogWriter {
             layout,
             BlockEncoder::Inline,
         )
+    }
+
+    /// Like [`RlogWriter::finish_compacted_with_stats`], plus the wall time of
+    /// a columnar encode split by section ([`EncodeSections`]). A row-major
+    /// writer returns every section at zero.
+    #[cfg(feature = "stage-timing")]
+    pub fn finish_compacted_with_sections(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeSections), LogSegError> {
+        let layout = self.layout();
+        self.build_sections(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            BlockEncoder::Inline,
+        )
+        .map(|(bytes, stats, clock)| (bytes, stats, clock.sections))
     }
 
     /// The shared object-building pipeline behind [`RlogWriter::finish`] and
@@ -1247,7 +1385,8 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
+        let mut clock = SectionClock::start();
         let batches = &self.batches;
         let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
         if total_rows == 0 {
@@ -1320,6 +1459,7 @@ impl RlogWriter {
             None => Vec::new(),
             Some(order) => columnar_key_values(order, batches, &bases, total_rows),
         };
+        clock.lap(Section::SortGroup);
 
         let indexed_names: std::collections::HashSet<&str> =
             self.indexed_fields.iter().map(String::as_str).collect();
@@ -1422,6 +1562,8 @@ impl RlogWriter {
             }
         }
 
+        clock.lap(Section::ColumnBuild);
+
         // Per-global-row fixed columns and derived data, built column by column
         // (no per-row struct, no per-attribute column_of probe).
         let mut g_ts: Vec<i64> = Vec::with_capacity(total_rows);
@@ -1488,6 +1630,8 @@ impl RlogWriter {
                 g_stream_ref.push(batch_remap[local_ref]);
             }
         }
+
+        clock.lap(Section::SortGroup);
 
         // Per (batch, dyn column) constants the per-row loop below would
         // otherwise re-derive per cell: the in-budget dynamic column the
@@ -1638,6 +1782,8 @@ impl RlogWriter {
                 }
             }
         }
+        clock.lap(Section::ColumnBuild);
+
         // Sort rows exactly as the row path sorts ResolvedRows; `sort_by` is
         // stable, so ties keep the appended order. A clustered order compares
         // resolved key values, never the dictionary ids above, which follow
@@ -1726,6 +1872,7 @@ impl RlogWriter {
         let mut blk_stat: Vec<(u32, ColumnValue)> = Vec::new();
         let mut blk_stat_ends: Vec<u32> = Vec::new();
         let mut row_keys: Vec<(u32, Key8)> = Vec::new();
+        clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
             let block_rows = &perm[span.clone()];
@@ -1938,7 +2085,9 @@ impl RlogWriter {
                 stat_values: &stat_v,
                 str_dicts: &str_dicts_v,
             };
+            clock.lap(Section::ColumnBuild);
             let out = encoder.columnar(&input, self.cfg.zstd_level, self.cfg.page_choice)?;
+            clock.lap(Section::PageEncode);
 
             // POSTINGS over each row's merged-view indexed terms, in its own
             // pass ahead of the timed bloom region below and never inside it,
@@ -1968,6 +2117,8 @@ impl RlogWriter {
                     }
                 }
             }
+
+            clock.lap(Section::Postings);
 
             // Bloom over body, severity_text, and string columns.
             #[cfg(feature = "stage-timing")]
@@ -2026,6 +2177,7 @@ impl RlogWriter {
                     u64::try_from(bloom_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 bloom_blocks += 1;
             }
+            clock.lap(Section::Bloom);
 
             for &g in block_rows {
                 min_ts = min_ts.min(g_ts[g]);
@@ -2039,7 +2191,9 @@ impl RlogWriter {
                 *col_blocks.entry(*cid).or_insert(0) += 1;
             }
 
+            clock.lap(Section::Framing);
             blocks.push(out);
+            clock.lap(Section::GroupLayout);
         }
 
         // Everything per row is read for the last time in or before the loop
@@ -2072,6 +2226,7 @@ impl RlogWriter {
         drop(blk_indexed_ends);
         drop(blk_stat);
         drop(blk_stat_ends);
+        clock.lap(Section::ColumnBuild);
 
         // STREAM_DIR, encoded directly from the blobs `streams` already
         // borrows from the batches (ADR-2467 decision 5): no owned
@@ -2118,8 +2273,11 @@ impl RlogWriter {
             .collect();
         let field_dir = sorted_field_dir(field_entries);
 
+        clock.lap(Section::Framing);
         let (blocks_bytes, l0, page_dir) = blocks.finish_checked()?;
+        clock.lap(Section::GroupLayout);
         let skip = SkipIndex::build(l0);
+        clock.lap(Section::SkipKeyIdx);
 
         let postings_capped_fields = postings_capped.len() as u32;
         let mut postings_fields: BTreeMap<u32, FieldTerms> = BTreeMap::new();
@@ -2141,6 +2299,7 @@ impl RlogWriter {
         // Last read of the postings accumulators.
         drop(postings_terms);
         drop(postings_capped);
+        clock.lap(Section::Postings);
 
         // Assemble sections as BLOCKS, KEY_IDX, POSTINGS, BLOOM, SKIP_IDX,
         // PAGE_DIR, STREAM_DIR, FIELD_DIR, so that one tail probe reaches every
@@ -2148,25 +2307,30 @@ impl RlogWriter {
         let mut object = Vec::new();
         let mut sections: Vec<SectionDesc> = Vec::new();
 
-        let stream_dir_stored = compress(
-            &StreamDir::encode_borrowed(&stream_dir_entries),
-            self.cfg.zstd_level,
-        )?;
+        let stream_dir_raw = StreamDir::encode_borrowed(&stream_dir_entries);
         drop(stream_dir_entries);
-        let field_dir_stored = compress(&field_dir.encode(), self.cfg.zstd_level)?;
+        let field_dir_raw = field_dir.encode();
         drop(field_dir);
+        clock.lap(Section::Framing);
+        let stream_dir_stored = compress(&stream_dir_raw, self.cfg.zstd_level)?;
+        drop(stream_dir_raw);
+        let field_dir_stored = compress(&field_dir_raw, self.cfg.zstd_level)?;
+        drop(field_dir_raw);
+        clock.lap(Section::Zstd);
         push_section(
             &mut object,
             &mut sections,
             kind::BLOCKS,
             &Stored::raw(blocks_bytes),
         );
+        clock.lap(Section::Framing);
         push_key_idx(
             &mut object,
             &mut sections,
             key_plan,
             self.key_idx_bucket_cap,
         )?;
+        clock.lap(Section::SkipKeyIdx);
         let mut postings_bytes_len: u64 = 0;
         if !indexed_column_ids.is_empty() {
             let postings_bytes = encode_postings_section(
@@ -2175,37 +2339,49 @@ impl RlogWriter {
                 self.cfg.zstd_level,
             )?;
             postings_bytes_len = postings_bytes.len() as u64;
+            clock.lap(Section::Postings);
             push_section(
                 &mut object,
                 &mut sections,
                 kind::POSTINGS,
                 &Stored::raw(postings_bytes),
             );
+            clock.lap(Section::Framing);
         }
+        let bloom_bytes = encode_rlog_bloom_section(&bloom_covered, &bloom_entries);
+        drop(bloom_entries);
+        clock.lap(Section::Bloom);
         push_section(
             &mut object,
             &mut sections,
             kind::BLOOM,
-            &Stored::raw(encode_rlog_bloom_section(&bloom_covered, &bloom_entries)),
+            &Stored::raw(bloom_bytes),
         );
-        drop(bloom_entries);
-        push_section(
-            &mut object,
-            &mut sections,
-            kind::SKIP_IDX,
-            &compress(&skip.encode(), self.cfg.zstd_level)?,
-        );
+        clock.lap(Section::Framing);
+        let skip_raw = skip.encode();
         drop(skip);
+        clock.lap(Section::SkipKeyIdx);
+        let skip_stored = compress(&skip_raw, self.cfg.zstd_level)?;
+        drop(skip_raw);
+        clock.lap(Section::Zstd);
+        push_section(&mut object, &mut sections, kind::SKIP_IDX, &skip_stored);
+        drop(skip_stored);
         // PAGE_DIR is mandatory (ADR-0699 decision 2). Compressed as a whole
         // section under the section crc, like SKIP_IDX: it is read whole on
         // every open.
+        let page_dir_raw = page_dir.encode();
+        drop(page_dir);
+        clock.lap(Section::Framing);
+        let page_dir_stored = compress(&page_dir_raw, self.cfg.zstd_level)?;
+        drop(page_dir_raw);
+        clock.lap(Section::Zstd);
         push_section(
             &mut object,
             &mut sections,
             kind::PAGE_DIR,
-            &compress(&page_dir.encode(), self.cfg.zstd_level)?,
+            &page_dir_stored,
         );
-        drop(page_dir);
+        drop(page_dir_stored);
         push_section(
             &mut object,
             &mut sections,
@@ -2243,6 +2419,7 @@ impl RlogWriter {
             unknown_section_kinds: Vec::new(),
         };
         write_footer_and_trailer_versioned(&mut object, &footer, self.write_version.number());
+        clock.lap(Section::Framing);
         Ok((
             object,
             WriteStats {
@@ -2258,6 +2435,7 @@ impl RlogWriter {
                 #[cfg(feature = "stage-timing")]
                 bloom_blocks,
             },
+            clock,
         ))
     }
 }
