@@ -310,6 +310,17 @@ impl MaintainClaimsArg {
     }
 }
 
+/// The `--maintain-compaction-admission` values (issue #4927).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum MaintainCompactionAdmissionArg {
+    /// Defer an RLOG compaction predicted to run past the admission limit
+    /// beside the running ones. The default.
+    #[default]
+    On,
+    /// Start every compaction the loop reaches.
+    Off,
+}
+
 /// The `--late-commit-fence` values (ADR-4561 R7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum LateCommitFenceArg {
@@ -2075,6 +2086,22 @@ pub struct MaintenanceArgs {
     /// every listed commit record once the bucket seals.
     #[arg(long = "late-commit-fence", value_enum, default_value_t = LateCommitFenceArg::On)]
     pub late_commit_fence: LateCommitFenceArg,
+
+    /// Whether the maintenance loop defers an RLOG compaction whose predicted
+    /// wall time, beside the compactions already running, would pass 0.6 of
+    /// the compaction lifetime (issue #4927). With `on`, the default, such a
+    /// compaction waits for a later tick, logs a warning with its prediction
+    /// and the limit, and counts under
+    /// `ravel_maintain_compaction_deferred_total`; a compaction too large to
+    /// fit even alone starts when nothing else runs, on every core share.
+    /// `off` starts every compaction as before. The deadline checks that
+    /// abandon a run past its lifetime apply either way.
+    #[arg(
+        long = "maintain-compaction-admission",
+        value_enum,
+        default_value_t = MaintainCompactionAdmissionArg::On
+    )]
+    pub maintain_compaction_admission: MaintainCompactionAdmissionArg,
 }
 
 /// Retention windows: the defaults, per-tenant overrides, and the alert and
@@ -9652,6 +9679,22 @@ impl Cli {
         config.merge_resident_ceiling_bytes =
             Some(config.merge_cursor_budget_bytes / self.maintain_unit_concurrency.max(1) as u64);
         config.unit_concurrency = self.maintain_unit_concurrency.max(1);
+        // Issue #4927: the in-merge deadline checks read the wall clock, and
+        // the units share one admission rule over this host's cores.
+        config.deadline_clock = Some(ravel_maintain::compact::DeadlineClock(
+            std::sync::Arc::new(crate::maintain::WallClock),
+        ));
+        if self.maintenance.maintain_compaction_admission == MaintainCompactionAdmissionArg::On {
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            config.compaction_admission = Some(std::sync::Arc::new(
+                ravel_maintain::compact::CompactionAdmission::new(
+                    cores,
+                    config.unit_concurrency,
+                    config.max_compaction_lifetime_ns,
+                    ravel_maintain::compact::DEFAULT_ADMISSION_SAFETY_PERMILLE,
+                ),
+            ));
+        }
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -19137,6 +19180,24 @@ mod tests {
             );
             assert_eq!(config.merge_resident_ceiling(), expected, "{args:?}");
         }
+    }
+
+    /// Issue #4927: the maintain config carries a deadline clock for the
+    /// in-merge checks whatever the flag says, and an admission rule whose
+    /// limit is 0.6 of the 1 h compaction lifetime (2,160 s) unless
+    /// `--maintain-compaction-admission off`. Leaving either field at the
+    /// library default fails the first assertion on it.
+    #[test]
+    fn compaction_admission_flag_reaches_the_compactor_config() {
+        let on = compactor(&[]).expect("resolve");
+        assert!(on.deadline_clock.is_some());
+        let admission = on.compaction_admission.expect("admission on by default");
+        assert_eq!(admission.limit_ns(), 2_160_000_000_000);
+        assert_eq!(admission.running_units(), 0);
+
+        let off = compactor(&["--maintain-compaction-admission", "off"]).expect("resolve");
+        assert!(off.deadline_clock.is_some());
+        assert!(off.compaction_admission.is_none());
     }
 
     /// The two-level merge flags (ADR-3853) reach `CompactorConfig`
