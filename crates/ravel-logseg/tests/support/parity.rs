@@ -206,7 +206,6 @@ pub fn write_rows(s: &Settings, records: &[LogRecord]) -> Built {
     finish(w)
 }
 
-
 /// The name of a footer section kind.
 pub fn kind_name(k: u32) -> String {
     match k {
@@ -261,7 +260,6 @@ pub fn first_differing_section(row: &[u8], col: &[u8]) -> String {
     "footer".into()
 }
 
-
 /// `(footer block_count, PAGE_DIR row groups)` of a finished object.
 pub fn footer_shape(object: &[u8]) -> Result<(u64, usize), String> {
     let ftr = open(object).map_err(|e| format!("open: {e}"))?;
@@ -273,7 +271,6 @@ pub fn footer_shape(object: &[u8]) -> Result<(u64, usize), String> {
     let dir = PageDir::decode(&bytes).map_err(|e| format!("decode PAGE_DIR: {e}"))?;
     Ok((ftr.block_count, dir.groups.len()))
 }
-
 
 pub fn rec(stream: usize, ts_ns: i64, body: String, attrs: Vec<(String, AttrValue)>) -> LogRecord {
     LogRecord {
@@ -392,4 +389,3 @@ pub fn blocks_and_groups(object: &[u8]) -> (usize, usize) {
     let dir = PageDir::decode(&section(kind::PAGE_DIR)).expect("PAGE_DIR");
     (skip.l0.len(), dir.groups.len())
 }
-

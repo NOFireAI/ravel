@@ -1359,10 +1359,9 @@ impl ColumnarLogBatch {
     /// column one side lacks is null over that side's rows. Dictionaries
     /// merge entry by entry: each of `other`'s entries is looked up once in
     /// this batch's dictionary and added when missing, and its ids are
-    /// rewritten through that mapping. A column dictionary-shaped on one
-    /// side only interns the other side's cells, so it stays
-    /// dictionary-shaped; a dictionary on a column that is not `Str` or
-    /// `Bytes` is dropped unless both sides carry one.
+    /// rewritten through that mapping. A `Str` or `Bytes` column
+    /// dictionary-shaped on one side only interns the other side's cells,
+    /// so it stays dictionary-shaped.
     ///
     /// `other` must pass [`Self::validate`] and is refused with its error
     /// otherwise, before anything changes, as is a merged string column past

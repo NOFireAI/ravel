@@ -233,7 +233,13 @@ struct Columns {
 
 impl Columns {
     fn index(&mut self, name: &str, ty: FieldType, rows: usize) -> usize {
-        let t = usize::from(ty.to_u8()).min(4);
+        let t = match ty {
+            FieldType::Str => 0,
+            FieldType::I64 => 1,
+            FieldType::F64 => 2,
+            FieldType::Bool => 3,
+            FieldType::Bytes => 4,
+        };
         if let Some(Some(i)) = self.by_name.get(name).map(|slots| slots[t]) {
             return i;
         }
