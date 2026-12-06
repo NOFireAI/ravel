@@ -94,7 +94,8 @@
 //!   maximum ts. A row is out of order when its ts is strictly below its
 //!   stream's maximum; an equal ts is in order, since the merge resolves a tie
 //!   by input order. A row's displacement is its input's position less the
-//!   position of the first input that reached the maximum it falls below. The
+//!   position of the earliest input that carried a larger ts for its stream,
+//!   which is how far back an ordered merge has to reach for that row. The
 //!   table reports the out-of-order rows and their share of all rows, the
 //!   streams with at least one, the most any one stream has, and the largest
 //!   displacement. Its footer-level check reads only footer bounds: an input
@@ -325,7 +326,8 @@ pub struct StreamOrder {
     /// The largest number of out-of-order rows of one stream.
     pub max_stream_out_of_order_rows: u64,
     /// The largest number of inputs between an out-of-order row's input and
-    /// the input that set the maximum it falls below.
+    /// the earliest input that carried a larger ts for its stream: how far
+    /// back an ordered merge has to reach for that row.
     pub max_displacement_inputs: u64,
     /// Positions, in the order given, of the inputs whose footer min ts is
     /// strictly below the largest footer max ts of the earlier inputs.
@@ -1408,28 +1410,33 @@ fn what_if(
 /// stored order, keeping a running maximum ts per global stream.
 fn stream_order(cats: &[Input], blocks: &[Blk], rows: &[Vec<(u32, i64)>]) -> StreamOrder {
     let mut out = StreamOrder::default();
-    // Global stream -> (maximum ts so far, the first input to reach it).
-    let mut max: HashMap<u32, (i64, usize)> = HashMap::new();
+    // Global stream -> its running-maximum checkpoints, ascending in both
+    // input and ts: (an input, the stream's maximum ts after that input).
+    // The input of the first checkpoint whose maximum exceeds a row's ts is
+    // the earliest input carrying a larger ts for that stream.
+    let mut max: HashMap<u32, Vec<(usize, i64)>> = HashMap::new();
     let mut late: HashMap<u32, u64> = HashMap::new();
     for (b, r) in blocks.iter().zip(rows.iter()) {
         for &(g, t) in r {
             out.rows += 1;
-            match max.get_mut(&g) {
-                Some((m, at)) if t < *m => {
+            let marks = max.entry(g).or_default();
+            match marks.last().copied() {
+                Some((_, m)) if t < m => {
                     out.out_of_order_rows += 1;
                     *late.entry(g).or_insert(0) += 1;
-                    let back = b.input.saturating_sub(*at) as u64;
-                    out.max_displacement_inputs = out.max_displacement_inputs.max(back);
-                }
-                Some((m, at)) => {
-                    if t > *m {
-                        *m = t;
-                        *at = b.input;
+                    let first = marks.partition_point(|&(_, m)| m <= t);
+                    if let Some(&(at, _)) = marks.get(first) {
+                        let back = b.input.saturating_sub(at) as u64;
+                        out.max_displacement_inputs = out.max_displacement_inputs.max(back);
                     }
                 }
-                None => {
-                    max.insert(g, (t, b.input));
+                Some((_, m)) if t == m => {}
+                Some((at, _)) if at == b.input => {
+                    if let Some(last) = marks.last_mut() {
+                        last.1 = t;
+                    }
                 }
+                _ => marks.push((b.input, t)),
             }
         }
     }
@@ -2162,6 +2169,31 @@ mod tests {
         assert_eq!(o.max_stream_out_of_order_rows, 30);
         assert_eq!(o.max_displacement_inputs, 2);
         assert_eq!(o.footer_out_of_order_inputs, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn stream_order_displacement_reaches_the_earliest_larger_input() {
+        // Input 1 raises s0's maximum to 199 after input 0 reached 99; input 2
+        // brings s0 rows at 50..60. Input 0 already carried rows above 50, so
+        // an ordered merge reaches back 2 inputs, not 1.
+        let s = streams_by_id(1);
+        let o = stream_order_of(vec![
+            plain(rows(s[0], 0..100), 1),
+            plain(rows(s[0], 100..200), 2),
+            plain(rows(s[0], 50..60), 3),
+        ])
+        .await;
+        assert_eq!(o.out_of_order_rows, 10);
+        assert_eq!(o.max_displacement_inputs, 2);
+        // A row above input 0's maximum but below input 1's reaches back 1.
+        let o = stream_order_of(vec![
+            plain(rows(s[0], 0..100), 1),
+            plain(rows(s[0], 100..200), 2),
+            plain(rows(s[0], 150..160), 3),
+        ])
+        .await;
+        assert_eq!(o.out_of_order_rows, 10);
+        assert_eq!(o.max_displacement_inputs, 1);
     }
 
     #[tokio::test]
