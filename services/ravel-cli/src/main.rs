@@ -312,6 +312,7 @@ fn command_is_write(command: &Command) -> bool {
             // writes or deletes.
             MaintainCommand::Status { .. }
             | MaintainCommand::Backlog { .. }
+            | MaintainCommand::CopyCensus { .. }
             | MaintainCommand::AuditVersions { .. }
             | MaintainCommand::VerifyCustody { .. } => false,
         },
@@ -2874,6 +2875,39 @@ enum MaintainCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Run the RLOG copy census over one sealed, not yet compacted logs
+    /// bucket (read-only: LIST and GET only). The inputs are the on-time
+    /// commit records' data objects, in the compactor's canonical order.
+    /// Refuses an unsealed hour, one with no on-time commit record, and one
+    /// whose listing holds a tombstone, a compaction record or a rewrite
+    /// record.
+    CopyCensus {
+        #[arg(long)]
+        tenant: String,
+        /// Only `logs` has RLOG buckets; any other signal is refused.
+        #[arg(long, value_enum)]
+        signal: SignalArg,
+        /// The bucket's shard.
+        #[arg(long)]
+        shard: u32,
+        /// The bucket's ingest hour, in hours since the unix epoch.
+        #[arg(long)]
+        hour: u32,
+        /// A block with fewer rows is not copyable (rule f).
+        #[arg(long, value_name = "N", default_value_t = 1024)]
+        min_block_rows: u32,
+        /// Also read every input's BLOCKS section and report the what-if
+        /// tables and `stream_order`; without it both are null.
+        #[arg(long)]
+        what_if: bool,
+        /// The clock the seal check uses, in unix nanoseconds. Defaults to
+        /// the wall clock.
+        #[arg(long)]
+        now_ns: Option<i64>,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Audit live on-object format versions for a tenant (metrics, logs and spans), and
     /// classify each recorded format floor; exits nonzero on a contradicted one.
     AuditVersions {
@@ -4162,6 +4196,44 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             .await?;
             let report = ravel_cli::backlog::backlog(backend, &opts).await?;
             ravel_cli::backlog::print_report(&report, json)
+        }
+        Command::Maintain {
+            command:
+                MaintainCommand::CopyCensus {
+                    tenant,
+                    signal,
+                    shard,
+                    hour,
+                    min_block_rows,
+                    what_if,
+                    now_ns,
+                    json,
+                },
+        } => {
+            let now_ns = match now_ns {
+                Some(now_ns) => now_ns,
+                None => ravel_cli::now_ns()?,
+            };
+            let opts = ravel_cli::copy_census::CopyCensusOptions {
+                tenant,
+                signal,
+                shard,
+                hour,
+                min_block_rows,
+                what_if,
+                now_ns,
+            };
+            let backend = store::build_store(&cli.store)?;
+            store::require_tenant_data_present(
+                cli.store.selection(),
+                backend.as_ref(),
+                "maintain copy-census",
+                &opts.tenant,
+                &TenantId::new(&opts.tenant).hash(),
+            )
+            .await?;
+            let report = ravel_cli::copy_census::copy_census(backend, &opts).await?;
+            ravel_cli::copy_census::print_report(&report, json)
         }
         Command::Maintain {
             command: MaintainCommand::AuditVersions { tenant, shards },
