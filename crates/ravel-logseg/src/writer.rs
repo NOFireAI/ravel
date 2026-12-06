@@ -146,6 +146,8 @@ pub struct RlogWriter {
     sort_descriptor: Option<SortDescriptor>,
     clustering_generation: u64,
     bloom_scope: BloomScope,
+    /// Cleared by [`RlogWriter::without_token_blooms`].
+    token_blooms: bool,
     /// The trailer version ([`RlogWriter::with_write_version`]);
     /// [`WriteVersion::CURRENT`] by default.
     write_version: WriteVersion,
@@ -263,6 +265,7 @@ impl RlogWriter {
             sort_descriptor: None,
             clustering_generation: 0,
             bloom_scope: BloomScope::All,
+            token_blooms: true,
             write_version: WriteVersion::CURRENT,
             #[cfg(feature = "test-support")]
             unchecked_stream_attrs: false,
@@ -335,6 +338,16 @@ impl RlogWriter {
     /// [`BloomScope::All`], covers every string column.
     pub fn with_bloom_scope(mut self, scope: BloomScope) -> Self {
         self.bloom_scope = scope;
+        self
+    }
+
+    /// Writes BLOOM with an empty covered-column list and one minimum (512-bit,
+    /// empty) filter per block, staging and hashing no token, whatever the
+    /// bloom scope. A reader then scans every column instead of pruning on it.
+    /// For objects nothing prunes with, such as a two-level merge's scratch
+    /// runs (ADR-3853 D2); tenant configuration has no value that selects it.
+    pub fn without_token_blooms(mut self) -> Self {
+        self.token_blooms = false;
         self
     }
 
@@ -707,7 +720,8 @@ impl RlogWriter {
             .filter(|(name, _, _)| indexed_names.contains(name.as_str()))
             .map(|(_, _, cid)| *cid)
             .collect();
-        let (bloom_covered, bloom_skip) = bloom_coverage(&columns, &self.bloom_scope);
+        let (bloom_covered, bloom_skip) =
+            bloom_coverage(&columns, &self.bloom_scope, self.token_blooms);
 
         // Tracked names (indexed union numstat), interned once into a flat table
         // so a record's tracked occurrences key by a small slot index instead of
@@ -952,18 +966,20 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            for row in block_rows {
-                insert_text(&mut builder, COL_BODY, row.body.as_bytes());
-                insert_text(
-                    &mut builder,
-                    COL_SEVERITY_TEXT,
-                    row.severity_text.as_bytes(),
-                );
-                for (cid, v) in &row.columns {
-                    if let ColumnValue::Str(bytes) = v
-                        && bloom_skip.binary_search(cid).is_err()
-                    {
-                        insert_text(&mut builder, *cid, bytes);
+            if self.token_blooms {
+                for row in block_rows {
+                    insert_text(&mut builder, COL_BODY, row.body.as_bytes());
+                    insert_text(
+                        &mut builder,
+                        COL_SEVERITY_TEXT,
+                        row.severity_text.as_bytes(),
+                    );
+                    for (cid, v) in &row.columns {
+                        if let ColumnValue::Str(bytes) = v
+                            && bloom_skip.binary_search(cid).is_err()
+                        {
+                            insert_text(&mut builder, *cid, bytes);
+                        }
                     }
                 }
             }
@@ -1377,7 +1393,8 @@ impl RlogWriter {
             .filter(|(name, _, _)| indexed_names.contains(name.as_str()))
             .map(|(_, _, cid)| *cid)
             .collect();
-        let (bloom_covered, bloom_skip) = bloom_coverage(&columns, &self.bloom_scope);
+        let (bloom_covered, bloom_skip) =
+            bloom_coverage(&columns, &self.bloom_scope, self.token_blooms);
 
         // Tracked names (indexed union numstat), interned once into a flat table
         // so a row's tracked occurrences key by a small slot index instead of a
@@ -1956,47 +1973,49 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            for &g in block_rows {
-                insert_text(&mut builder, COL_BODY, g_body[g]);
-                insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
-            }
-            // String-column bloom from the value pages. Bloom bit setting is
-            // idempotent, so plan-major insertion sets the same bits the per-row
-            // path did. Dict-path Str columns are tokenized per distinct value
-            // below instead (their page is empty here).
-            for (pos, p) in plans.iter().enumerate() {
-                if plan_uses_dict[plan_of_cid[&p.column_id]]
-                    || !matches!(p.ty, FieldType::Str)
-                    || bloom_skip.binary_search(&p.column_id).is_ok()
-                {
-                    continue;
+            if self.token_blooms {
+                for &g in block_rows {
+                    insert_text(&mut builder, COL_BODY, g_body[g]);
+                    insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
                 }
-                for cell in &values_v[pos] {
-                    if let Some(ColumnValue::Str(bytes)) = cell {
-                        insert_text(&mut builder, p.column_id, bytes);
+                // String-column bloom from the value pages. Bloom bit setting is
+                // idempotent, so plan-major insertion sets the same bits the per-row
+                // path did. Dict-path Str columns are tokenized per distinct value
+                // below instead (their page is empty here).
+                for (pos, p) in plans.iter().enumerate() {
+                    if plan_uses_dict[plan_of_cid[&p.column_id]]
+                        || !matches!(p.ty, FieldType::Str)
+                        || bloom_skip.binary_search(&p.column_id).is_ok()
+                    {
+                        continue;
+                    }
+                    for cell in &values_v[pos] {
+                        if let Some(ColumnValue::Str(bytes)) = cell {
+                            insert_text(&mut builder, p.column_id, bytes);
+                        }
                     }
                 }
-            }
-            // Dict-path Str columns: tokenize each distinct value present in the
-            // block exactly once. Bloom bit setting is idempotent, so these set
-            // the same bits the per-row path would, at per-distinct cost.
-            for p in &plans {
-                let plan_idx = plan_of_cid[&p.column_id];
-                if !(plan_uses_dict[plan_idx] && matches!(p.ty, FieldType::Str))
-                    || bloom_skip.binary_search(&p.column_id).is_ok()
-                {
-                    continue;
-                }
-                let mut seen: FastSet<u32> = FastSet::default();
-                for &g in block_rows {
-                    if let Some(gid) = col_dict_ids[plan_idx][g]
-                        && seen.insert(gid)
+                // Dict-path Str columns: tokenize each distinct value present in the
+                // block exactly once. Bloom bit setting is idempotent, so these set
+                // the same bits the per-row path would, at per-distinct cost.
+                for p in &plans {
+                    let plan_idx = plan_of_cid[&p.column_id];
+                    if !(plan_uses_dict[plan_idx] && matches!(p.ty, FieldType::Str))
+                        || bloom_skip.binary_search(&p.column_id).is_ok()
                     {
-                        insert_text(
-                            &mut builder,
-                            p.column_id,
-                            &global_dict[plan_idx][gid as usize],
-                        );
+                        continue;
+                    }
+                    let mut seen: FastSet<u32> = FastSet::default();
+                    for &g in block_rows {
+                        if let Some(gid) = col_dict_ids[plan_idx][g]
+                            && seen.insert(gid)
+                        {
+                            insert_text(
+                                &mut builder,
+                                p.column_id,
+                                &global_dict[plan_idx][gid as usize],
+                            );
+                        }
                     }
                 }
             }
@@ -3286,11 +3305,16 @@ fn sorted_field_dir(mut entries: Vec<FieldEntry>) -> FieldDir {
 
 /// The BLOOM coverage of one object under `scope`: `severity_text`, `body`, and
 /// the dynamic Str columns the scope keeps, ascending; and the dynamic Str
-/// column ids left out, ascending, which no filter may hold a key for.
+/// column ids left out, ascending, which no filter may hold a key for. Without
+/// `token_blooms` both lists are empty: the caller inserts no key at all.
 fn bloom_coverage(
     columns: &[(String, FieldType, u32)],
     scope: &BloomScope,
+    token_blooms: bool,
 ) -> (Vec<u32>, Vec<u32>) {
+    if !token_blooms {
+        return (Vec::new(), Vec::new());
+    }
     let mut covered = vec![COL_SEVERITY_TEXT, COL_BODY];
     let mut skipped = Vec::new();
     for (name, ty, cid) in columns {

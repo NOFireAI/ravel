@@ -174,7 +174,8 @@ all existing `RlogConfig` fields (`crates/ravel-logseg/src/writer.rs:92-109`).
 One block per row group matters: a loc names a whole row group (ADR-0699)
 and a fetch-per-pass pass at level 2 refetches the group per pass, 32x the
 bytes it uses at the default. A group's run is one or more run parts, cut by
-the run memory target the same way L1 parts are cut.
+the run memory target the same way L1 parts are cut. A run may be written
+without token blooms (see the run token bloom amendment below).
 
 Runs are also written at a 1,024-record block target (#4107), the existing
 `block_target_records` field, transient like the settings above and set by
@@ -1395,3 +1396,52 @@ reserved but 3 workers kept, the assertion that `W2` is 2 fails (measured
 configures 3 on the same unit, whose `need` fits `U / 3`, and asserts the
 `LevelTwoFit` refusal at `U / 3` with no part published; before this
 correction it compacted.
+
+## Amendment (2026-12-06): the run token bloom amendment, runs may omit token blooms (#4901)
+
+<!-- amendment-applies: sections="D2. Scratch runs" pointer="run token bloom amendment" -->
+
+D2 writes a run with the published parts' bloom scope, so every run block
+stages, hashes and inserts the same tokens a published block does. Level 2
+reads none of them. The published parts' scope is recovered from an L0
+input before level 1 starts (`read_bloom_scope` in
+`merge_catalogs_with_geometry`, `crates/ravel-maintain/src/rlog.rs:1423`,
+ahead of the `two_level_merge` call at
+`crates/ravel-maintain/src/rlog.rs:1517`), level 2 decodes every run block
+it merges and evaluates no predicate against it, and the published writer
+rebuilds every BLOOM from the merged records (docs/log-segment-format.md,
+"Compaction (L0 → L1)"). No query reads a run (D2).
+
+So a run may be written without token blooms. `CompactorConfig` gains
+`rlog_run_token_blooms`. At `true`, the default, runs are written as D2
+states. At `false`, each run's BLOOM has an empty covered-column list and
+one minimum filter (512 bits, none set) per block, and the writer stages
+and hashes no token. That is a valid version-5 object: the BLOOM parser
+accepts a covered count of 0, and a reader scans every column of such an
+object instead of pruning on it
+(`without_token_blooms_writes_empty_covered_list_and_empty_filters` in
+`crates/ravel-logseg/src/bloom_coverage_tests.rs`). No format change and no
+format ADR is needed.
+
+The setting is the writer builder `RlogWriter::without_token_blooms`, not a
+`BloomScope` value, so neither a tenant's configured scope nor the scope
+`read_bloom_scope` recovers from an input can select it. Published parts
+keep their covered set in both states: `token_blooms` is fixed at `true`
+for the published writer (`crates/ravel-maintain/src/rlog.rs:1432`) and
+taken from the config only for the run writer
+(`crates/ravel-maintain/src/rlog.rs:4155`).
+`runs_without_token_blooms_publish_the_same_parts` in
+`crates/ravel-maintain/src/rlog.rs` compacts one two-level fixture both
+ways and asserts the same part keys and bytes, the inputs' covered set on
+every published part, and an empty covered list with no set bit on every
+run at `false`. Runs still carry KEY_IDX; only BLOOM changes.
+
+Expected effect, predicted and not measured (benchmarks/rlog-compaction/
+profile-4141.md, "Follow-up" item 2): the bloom-staging leaves hold 81
+sampled core-s over both levels' encode, about 15 us/record. If half of
+that is level 1's, level 1 drops by about 7.5 us/record, about 15% of its
+50.6 us/record.
+
+No command-line flag sets the field yet, so no production caller changes
+behaviour. The A/B measurement and any change of the default are
+follow-ups on #4901.
