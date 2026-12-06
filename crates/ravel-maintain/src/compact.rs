@@ -3254,7 +3254,8 @@ mod pacing_tests {
     /// table states: each prediction on the right side of the lifetime (C,
     /// D and E past it; A, B and F under the 2,160 s default limit) and in
     /// the band of its measurement. An estimate that ignores `W2` (level 2
-    /// priced at `W1`) predicts C at 1,562 s and fails C's lifetime check.
+    /// priced at `W1`) predicts A at 1,148 s and C at 1,562 s, under the
+    /// lifetime, and fails here.
     #[test]
     fn model_reproduces_runs_a_to_f() {
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
