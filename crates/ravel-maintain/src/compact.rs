@@ -605,7 +605,8 @@ pub const DEFAULT_ADMISSION_SAFETY_PERMILLE: u32 = 600;
 /// measurements it was fitted to, the prediction is 22% over the 8 vCPU
 /// single-unit wall (30.5 min against 25.0), 24% over the 32 vCPU one (30.5
 /// against 24.5), and 6% to 11% under the 8 vCPU four-unit one (80 min
-/// against 85-90): the band is -11% to +25% of measured. A unit predicted at
+/// against 85-90, about 117M rows per unit): the band is -11% to +25% of
+/// measured. A unit predicted at
 /// the 36 min limit is therefore predicted to measure at most about 40.4 min,
 /// inside the 1 h lifetime.
 pub fn predicted_rlog_unit_wall_ns(rows: u64, core_share: usize, concurrent_units: usize) -> u64 {
@@ -782,6 +783,143 @@ fn merges_rlog(bucket: &Bucket) -> bool {
         Signal::Logs => true,
         Signal::Audit => bucket.shard == crate::query_audit::QUERY_AUDIT_SHARD,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    const NS_PER_S: f64 = 1e9;
+    const LIFETIME_NS: i64 = 3_600_000_000_000;
+    /// The measured single-unit shard-hour.
+    const MEASURED_ROWS: u64 = 114_022_374;
+    /// The four-unit shard-hours, about 117M rows each.
+    const FOUR_UNIT_ROWS: u64 = 117_000_000;
+
+    fn ratio(predicted_ns: u64, measured_s: f64) -> f64 {
+        predicted_ns as f64 / NS_PER_S / measured_s
+    }
+
+    /// The model against the three measurements it is fitted to: every
+    /// prediction lands in the stated band, -11% to +25% of measured.
+    #[test]
+    fn the_model_reproduces_its_measurements_inside_the_band() {
+        let alone_8 = predicted_rlog_unit_wall_ns(MEASURED_ROWS, 8, 1);
+        assert_eq!(alone_8, 1_827_208_543_350);
+        let r = ratio(alone_8, 25.0 * 60.0);
+        assert!((1.21..=1.22).contains(&r), "8 vCPU alone: {r}");
+
+        let alone_32 = predicted_rlog_unit_wall_ns(MEASURED_ROWS, 32, 1);
+        assert_eq!(alone_32, alone_8, "the 4-core cap binds");
+        let r = ratio(alone_32, 24.5 * 60.0);
+        assert!((1.24..=1.25).contains(&r), "32 vCPU alone: {r}");
+
+        let four = predicted_rlog_unit_wall_ns(FOUR_UNIT_ROWS, 2, 4);
+        assert_eq!(four, 4_797_000_000_000);
+        for measured_min in [85.0, 90.0] {
+            let r = ratio(four, measured_min * 60.0);
+            assert!((0.88..=0.95).contains(&r), "four units at {measured_min}: {r}");
+        }
+    }
+
+    /// The default limit is 0.6 of the 1 h lifetime, and a unit predicted at
+    /// it measures at most about 40.4 min if the model is 11% low, the band's
+    /// low edge.
+    #[test]
+    fn the_default_limit_is_six_tenths_of_the_lifetime() {
+        let rule = CompactionAdmission::new(8, 4, LIFETIME_NS, DEFAULT_ADMISSION_SAFETY_PERMILLE);
+        assert_eq!(rule.limit_ns(), 2_160_000_000_000);
+        let worst_min = rule.limit_ns() as f64 / NS_PER_S / 60.0 / 0.89;
+        assert!(worst_min < 40.5 && worst_min > 40.3, "{worst_min}");
+    }
+
+    fn admitted(decision: AdmissionDecision) -> (AdmissionTicket, usize) {
+        match decision {
+            AdmissionDecision::Admit { ticket, shares, .. } => (ticket, shares),
+            AdmissionDecision::Defer { reason, estimate_ns } => {
+                panic!("deferred: {} at {estimate_ns}", reason.name())
+            }
+        }
+    }
+
+    fn deferred(decision: AdmissionDecision) -> CompactionDeferredReason {
+        match decision {
+            AdmissionDecision::Defer { reason, .. } => reason,
+            AdmissionDecision::Admit { shares, .. } => panic!("admitted on {shares} shares"),
+        }
+    }
+
+    fn rule() -> Arc<CompactionAdmission> {
+        Arc::new(CompactionAdmission::new(
+            8,
+            4,
+            LIFETIME_NS,
+            DEFAULT_ADMISSION_SAFETY_PERMILLE,
+        ))
+    }
+
+    /// Small units start on one share each, today's configuration, until the
+    /// shares run out; a fifth is deferred for want of a share and starts once
+    /// one ends.
+    #[test]
+    fn small_units_take_one_share_each() {
+        let rule = rule();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let (ticket, shares) = admitted(rule.admit(1_000_000));
+            assert_eq!(shares, 1);
+            held.push(ticket);
+        }
+        assert_eq!(
+            deferred(rule.admit(1_000_000)),
+            CompactionDeferredReason::NoFreeShare
+        );
+        held.pop();
+        assert_eq!(rule.running_units(), 3);
+        let (_ticket, shares) = admitted(rule.admit(1_000_000));
+        assert_eq!(shares, 1);
+    }
+
+    /// The measured shard-hour alone is predicted at 61 min on one share
+    /// (2 cores) and 30.5 min on two (4 cores): it starts on two.
+    #[test]
+    fn a_large_unit_takes_the_fewest_shares_that_fit() {
+        let rule = rule();
+        let (_ticket, shares) = admitted(rule.admit(MEASURED_ROWS));
+        assert_eq!(shares, 2);
+    }
+
+    /// A unit that fits nowhere starts on every share when nothing runs, and
+    /// is deferred, not refused, when something does.
+    #[test]
+    fn a_unit_over_the_limit_runs_alone_or_waits() {
+        let rule = rule();
+        let (ticket, shares) = admitted(rule.admit(u64::MAX / 1_000_000));
+        assert_eq!(shares, 4);
+        drop(ticket);
+
+        let (_small, _) = admitted(rule.admit(1_000_000));
+        assert_eq!(
+            deferred(rule.admit(FOUR_UNIT_ROWS)),
+            CompactionDeferredReason::OverLimit
+        );
+    }
+
+    /// A running unit that fits alone but would pass the limit with one more
+    /// unit beside it (82 us/row shared, 40 min on 4 cores) keeps the next
+    /// unit waiting, however small.
+    #[test]
+    fn a_running_unit_near_the_limit_holds_the_next_one() {
+        let rule = rule();
+        let (_big, shares) = admitted(rule.admit(FOUR_UNIT_ROWS));
+        assert_eq!(shares, 2);
+        assert_eq!(
+            deferred(rule.admit(1)),
+            CompactionDeferredReason::RunningOverLimit
+        );
     }
 }
 

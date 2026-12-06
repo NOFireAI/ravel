@@ -258,7 +258,9 @@ async fn crossing_between_the_levels_runs_no_level2() {
             ledger: ledger.clone(),
             crossed: |r| r.scratch_write_bytes > 0,
         }))),
-        ..two_level(18 * per_input, per_input, &dir)
+        rlog_run_block_target_records: 40,
+        level1_workers: None,
+        ..two_level(8192 + 12 * per_input + per_input / 2, 8192, &dir)
     };
     let before = compaction_deadline_abandoned_total(CompactionDeadlineReason::BetweenLevels);
 
@@ -276,7 +278,7 @@ async fn crossing_between_the_levels_runs_no_level2() {
     );
     let report = ledger.report();
     assert!(report.scratch_write_bytes > 0, "level 1 ran: {report:?}");
-    assert_eq!(report.level1_groups, 20, "{report:?}");
+    assert_eq!(report.level1_groups, 5, "{report:?}");
     assert_eq!(report.level2_passes, 0, "{report:?}");
     assert_eq!(report.part_put.requests, 0, "{report:?}");
     assert_eq!(report.publish.requests, 0, "{report:?}");
