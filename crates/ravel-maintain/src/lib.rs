@@ -68,6 +68,7 @@ pub mod request_ledger;
 pub mod retention;
 pub mod rewrite;
 pub mod rlog;
+pub mod rlog_copy_census;
 pub mod rspan_codec;
 pub mod scan;
 pub mod scrub;
