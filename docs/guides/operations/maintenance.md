@@ -525,6 +525,38 @@ that bucket's line. The worker counts are the ones the merge ran with, after
 any cap, not the flags' values, and `level2_ranges` is the number of ranges
 level 2 cut. A refused bucket's outcome names the reason.
 
+### Compaction cost report
+
+Both commands print the call's cost after the `wall_time_ms: <n>` line, on
+every outcome. `compact-tenant` prints it before `failed:`. The lines come in
+this order, and a figure that does not apply prints `null`:
+
+| Line | Meaning |
+|---|---|
+| `process_cpu_s` | CPU seconds the whole `ravel-cli` process used during the call, summed over every thread. |
+| `input_records` | Records the call's RLOG merges read, summed from each merge's `rlog merge read mode` event. A metrics or spans compaction prints 0. |
+| `cpu_us_per_input_record` | `process_cpu_s` times 1,000,000 divided by `input_records`; `null` when there are no input records. |
+| `peak_rss_bytes` | The process's peak resident set (`VmHWM` in `/proc/self/status`) in bytes. It is the peak over the process's lifetime, not over the call alone, and `null` off Linux. |
+| `plan_wall_s`, `plan_cpu_s` | From the `compaction merge started` event to the `rlog merge read mode` event. |
+| `level1_wall_s`, `level1_cpu_s`, `level1_cpu_us_per_record` | From the read-mode event to the event whose message begins `rlog two-level merge`. |
+| `level2_wall_s`, `level2_cpu_s`, `level2_cpu_us_per_record` | From the two-level event to the `compaction merge ended` event. |
+| `publish_wall_s`, `publish_cpu_s` | From the merge-ended event to the end of the call. |
+
+The window CPU figures are process CPU, read at each event. The two
+per-record level figures divide the level's CPU by `input_records`, in
+microseconds. The split is cut only when exactly one bucket merge ran in the
+call and it took the two-level merge. Otherwise the ten window lines print
+`null` and one more line says why, as `level_split: null (<reason>)`:
+
+- `no bucket merge ran`: the call merged nothing.
+- `the merge ran single-level`: the one merge never emitted the two-level
+  event.
+- `<n> bucket merges ran concurrently in this call; their windows overlap`:
+  `compact-tenant` ran merges at once, so no window belongs to one bucket.
+- `<n> bucket merges ran in this call; a later bucket's work would fall
+  inside the publish window`: the merges ran one after another. Run
+  `compact-bucket`, or narrow `compact-tenant` to one bucket, for the split.
+
 ### L1 segment size
 
 Two targets decide where the compactor closes one L1 segment and starts the

@@ -26,8 +26,10 @@ use ravel_object_store::conformance::NoncurrentVersionSource;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
 use ravel_types::{Signal, TenantHash, TenantId};
 use tokio::task::JoinSet;
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
+use crate::compact_cost::CostMeter;
 pub use crate::load::DeclaredStatAggregates;
 use crate::store::{DefaultedMemoryEmptyWalk, StoreSelection, require_tenant_data_present};
 
@@ -773,8 +775,58 @@ pub async fn compact_with_part_split_targets_to(
 /// `clock`, and the memory split target derived from
 /// `host_memory_total_bytes` instead of the detected host memory. The
 /// store-selection header still prints to stdout.
+///
+/// The report ends with `wall_time_ms` and the call's cost figures
+/// ([`crate::compact_cost::CallCost::write_lines`]), on every outcome.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_to(
+    out: &mut dyn Write,
+    store: Arc<dyn ObjectStoreBackend>,
+    selection: StoreSelection,
+    tenant: &str,
+    signal: SignalArg,
+    shard: u32,
+    hour: u32,
+    dry_run: bool,
+    max_flush_lifetime_ns: Option<i64>,
+    l1_part_memory_target_bytes: Option<u64>,
+    max_l1_part_bytes: Option<u64>,
+    rlog_zstd_level: Option<i32>,
+    host_memory_total_bytes: Option<u64>,
+    clock: FixedClock,
+    claims: &ClaimOptions,
+    scratch: &ScratchOptions,
+) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    let meter = CostMeter::start();
+    compact_bucket_report(
+        out,
+        store,
+        selection,
+        tenant,
+        signal,
+        shard,
+        hour,
+        dry_run,
+        max_flush_lifetime_ns,
+        l1_part_memory_target_bytes,
+        max_l1_part_bytes,
+        rlog_zstd_level,
+        host_memory_total_bytes,
+        clock,
+        claims,
+        scratch,
+    )
+    .with_subscriber(meter.dispatch())
+    .await?;
+    writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
+    meter.finish().write_lines(out)?;
+    Ok(())
+}
+
+/// [`compact_to`]'s compaction and its report up to the outcome lines.
+#[allow(clippy::too_many_arguments)]
+async fn compact_bucket_report(
     out: &mut dyn Write,
     store: Arc<dyn ObjectStoreBackend>,
     selection: StoreSelection,
@@ -1344,6 +1396,7 @@ pub async fn compact_tenant_to(
     scratch: &ScratchOptions,
 ) -> anyhow::Result<CompactTenantReport> {
     let started = std::time::Instant::now();
+    let meter = CostMeter::start();
     let tenant_hash = TenantId::new(tenant).hash();
     let sig = signal.to_signal();
     let now_hour = u32::try_from(now_ns / ravel_maintain::config::NS_PER_HOUR)
@@ -1479,6 +1532,7 @@ pub async fn compact_tenant_to(
             )
         },
     )
+    .with_subscriber(meter.dispatch())
     .await?;
 
     let verb = if dry_run { "would write" } else { "wrote" };
@@ -1496,6 +1550,7 @@ pub async fn compact_tenant_to(
     writeln!(out, "parts ({verb}): {}", report.parts_written)?;
     writeln!(out, "part_put_retries: {}", report.part_put_retries)?;
     writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
+    meter.finish().write_lines(out)?;
     writeln!(out, "failed: {failed}")?;
     writeln!(out, "bucket_concurrency: {bucket_concurrency}")?;
     // The counters above are printed first even on the refusal path: an
@@ -1904,18 +1959,23 @@ where
             let store = Arc::clone(store);
             let config = per_bucket_config(base, concurrency);
             let ledger = config.request_ledger.clone();
-            let handle = set.spawn(async move {
-                // The walk's frozen clock decides sealing; the claim participant
-                // on `config` reads its own clock, live for the binary (see
-                // `install_claims` and `ClaimOptions::clock`).
-                let clock = FixedClock::new(now_ns);
-                let bucket = Bucket::new(tenant_hash, signal, shard, hour);
-                let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
-                    .await
-                    .map(|outcome| (outcome, two_level_figures(&config)))
-                    .map_err(BucketError::classify);
-                (idx, shard, hour, result)
-            });
+            // The bucket logs to the walk's dispatcher, which carries the
+            // compact-tenant cost meter.
+            let handle = set.spawn(
+                async move {
+                    // The walk's frozen clock decides sealing; the claim participant
+                    // on `config` reads its own clock, live for the binary (see
+                    // `install_claims` and `ClaimOptions::clock`).
+                    let clock = FixedClock::new(now_ns);
+                    let bucket = Bucket::new(tenant_hash, signal, shard, hour);
+                    let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
+                        .await
+                        .map(|outcome| (outcome, two_level_figures(&config)))
+                        .map_err(BucketError::classify);
+                    (idx, shard, hour, result)
+                }
+                .with_current_subscriber(),
+            );
             (handle.id(), ledger)
         };
 

@@ -9,6 +9,7 @@ pub mod agents;
 pub mod backlog;
 pub mod catalog;
 pub mod cli_profiling;
+pub mod compact_cost;
 pub mod compat;
 pub mod erase;
 pub mod export;
