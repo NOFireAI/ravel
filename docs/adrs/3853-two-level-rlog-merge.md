@@ -126,10 +126,11 @@ After this ADR's merge ships, the same plan routes instead: a plan that is
 resident over all inputs runs the single-level merge as today; any other
 plan (fetch-per-pass or cursor over all inputs) runs the two-level merge
 (an eligible unkeyed bucket may take a one-pass scatter route instead; see
-the scatter route amendment below). The refusal remains for a two-level plan that cannot run: a group size
-under 2, a level-2 plan that is neither resident nor fetch-per-pass at one
-level-1 worker (D4's constraint (b) fails at `W1 = 1`), or scratch headroom
-below the unit's need (D2). The error names which of the three.
+the scatter route amendment below). The refusal remains for a two-level
+plan that cannot run: a group size under 2, a level-2 plan that is
+neither resident nor fetch-per-pass at one level-1 worker (D4's
+constraint (b) fails at `W1 = 1`), or scratch headroom below the unit's
+need (D2). The error names which of the three.
 
 A cursor plan predicting at most 10 million decoded rows is neither refused
 nor routed, whatever its ratio (see the D0 floor amendment below).
@@ -1543,12 +1544,14 @@ what that requires of a builder that has no `LogRecord`.
 
 ### S2. Eligibility and fallback
 
-- **Eligible:** a bucket whose inputs all carry the same clustering
-  descriptor and that descriptor is unkeyed (no input carries key
-  columns), so the merge width is 1 ns and the output order is
-  `(stream_ref, ts)`.
-- **Not eligible:** a keyed bucket, and a mixed bucket whose inputs carry
-  different descriptors. They take the existing two-level route, as does
+- **Eligible:** a bucket in which no input carries a sort descriptor. A
+  descriptor always names 1 to `MAX_SORT_KEY_COLUMNS` key columns and a
+  bucket width of one hour or more (`SortDescriptor` and
+  `SortBucketWidth` in `crates/ravel-logseg/src/footer.rs`), so only a
+  bucket with no descriptor at all has no key columns, a merge width `W`
+  of 1 ns and the output order `(stream_ref, ts)`.
+- **Not eligible:** a bucket in which any input carries a sort
+  descriptor, whether every input carries one or only some do. They take the existing two-level route, as does
   every bucket while the knob is off. A plan resident over all inputs keeps
   the single-level merge whatever the bucket.
 - **Ordering budget.** Step 3 holds, for one stream at a time, the
@@ -1632,15 +1635,32 @@ The fragments live in extents under the unit's directory in `scratch_dir`:
 
 ### S5. Memory
 
-The target working set for one unit on the scatter route is 8-12 GiB
-(predicted, not measured). Its terms are the largest stream's ordering
-window (S2), the input reads in prefetch, the in-flight part encoders and
-the spill buffers that batch fragment writes. For scale, the two-level
-merge peaked at 16.5 GiB on 32 vCPU and 17.5 GiB on 8 vCPU (measured,
-comments 7455624886 and 7455939326). The route charges its memory to the
-same `MergeMemoryTracker` and the same unit ceiling `U` as the other
-routes, and a range whose ordering window cannot fit falls back (S2)
-rather than running over the ceiling.
+Two figures govern the route's memory, and they are different kinds of
+bytes.
+
+- **Process RSS target: 8-12 GiB for one unit** (predicted, not
+  measured). This is resident set size, the same kind of figure as the
+  two-level merge's measured peaks of 16.5 GiB on 32 vCPU and 17.5 GiB on
+  8 vCPU (comments 7455624886 and 7455939326). It covers everything the
+  process holds while the unit runs: the largest stream's ordering window
+  (S2), the input reads in prefetch, the in-flight part encoders, the
+  spill buffers that batch fragment writes, and allocator and runtime
+  overhead. It is a target, not a bound the route enforces: it is not
+  charged to the tracker and not compared with `U`.
+- **Tracked bytes, bounded by `U`.** The route charges to the same
+  `MergeMemoryTracker` and the same unit ceiling `U` as the other routes
+  only the categories that tracker already accounts: fetched block bytes
+  (the input reads in prefetch), decoded residency (the ordering window's
+  fragments held for the stream being emitted), and the writer's buffer
+  estimate (each in-flight part encoder). Spill buffers and allocator
+  overhead are not tracked; the tracker reads no RSS (ADR-0065 decision
+  4's acceptance test). A range
+  whose tracked ordering window would pass `U` falls back (S2) rather
+  than running over the ceiling.
+
+The two are separate on purpose: at the server defaults `U` is 5,368 MB
+(the D4 derivation table), below the RSS target, so a route that charged
+its whole working set to `U` would never admit there.
 
 ### S6. Activation
 

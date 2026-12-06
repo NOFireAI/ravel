@@ -344,7 +344,9 @@ over the runs in today's order. Its band table replaces the missed row.
 ADR-3853's scatter route amendment adds a second route for the buckets
 whose plan is not resident over all inputs, for unkeyed buckets only and
 behind a knob that is off by default. Like this ADR it reads each input
-once, and in place of stream-range passes for those buckets each L0 block is
+once for the rows it builds itself (a range whose ordering window does
+not fit is built by the two-level route, which reads the inputs again for
+that range), and in place of stream-range passes for those buckets each L0 block is
 decoded once, into per-stream columnar fragments on local scratch, and
 each output range is restored to this ADR's record order and encoded once.
 The published parts keep the bytes and keys this ADR's Decision pins.
