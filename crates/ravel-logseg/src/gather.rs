@@ -478,7 +478,9 @@ impl<'b> BlockPlan<'b> {
             let sref = self
                 .stream_ref
                 .and_then(|c| c.get(row.at()))
-                .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {COL_STREAM_REF}")))?;
+                .ok_or_else(|| {
+                    LogSegError::Corrupted(format!("missing i64 col {COL_STREAM_REF}"))
+                })?;
             let sref = u32::try_from(sref)
                 .map_err(|_| LogSegError::Corrupted("stream_ref range".into()))?;
             if entries.get(sref as usize).is_none() {

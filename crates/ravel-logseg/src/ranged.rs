@@ -877,11 +877,7 @@ impl<'r> StreamBlockRows<'r> {
     pub fn gatherer(&self) -> RangedGatherer<'_> {
         RangedGatherer {
             rows: &self.rows,
-            plan: BlockPlan::new(
-                &self.reader.stream_dir,
-                &self.reader.field_dir,
-                &self.block,
-            ),
+            plan: BlockPlan::new(&self.reader.stream_dir, &self.reader.field_dir, &self.block),
         }
     }
 

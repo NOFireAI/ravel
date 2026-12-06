@@ -42,7 +42,10 @@ fn sid(n: u32) -> LogStreamId {
 fn stream_blob(n: u32) -> Vec<u8> {
     stream_attrs_bytes(
         &[
-            ("service.name".to_string(), AttrValue::Str(format!("svc-{n}"))),
+            (
+                "service.name".to_string(),
+                AttrValue::Str(format!("svc-{n}")),
+            ),
             ("host.id".to_string(), AttrValue::I64(i64::from(n % 7))),
         ],
         "scope",
@@ -251,7 +254,13 @@ fn assert_gather(
         .iter()
         .filter(|r| overflows(r, columned))
         .count();
-    prop_assert_eq!(got.overflow_rows, oracle, "{}: overflow rows {:?}", what, range);
+    prop_assert_eq!(
+        got.overflow_rows,
+        oracle,
+        "{}: overflow rows {:?}",
+        what,
+        range
+    );
     prop_assert_eq!(got.has_overflow(), oracle > 0, "{}", what);
     Ok(())
 }
@@ -290,7 +299,15 @@ fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
         let rebuilt: Vec<LogRecord> = v.by_ref().collect::<Result<_, _>>().expect("rebuild");
         prop_assert_eq!(rebuilt.len(), n);
         let label = format!("{what}, block {b}");
-        assert_gather(&whole, &(0..n), &rebuilt, &block_rows, &refs, &columned, &label)?;
+        assert_gather(
+            &whole,
+            &(0..n),
+            &rebuilt,
+            &block_rows,
+            &refs,
+            &columned,
+            &label,
+        )?;
         prop_assert_eq!(&convenience, &whole, "{}", label);
         for ((_, r), got) in runs.iter().zip(&per_run) {
             assert_gather(got, r, &rebuilt, &block_rows, &refs, &columned, &label)?;
@@ -320,9 +337,7 @@ fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
                     .dyn_columns
                     .iter()
                     .zip(&got.batch.dyn_col_dicts)
-                    .any(|(c, d)| {
-                        d.is_some() && whole_distinct(&c.name) > 4 * got.batch.num_rows
-                    })
+                    .any(|(c, d)| d.is_some() && whole_distinct(&c.name) > 4 * got.batch.num_rows)
             })
             .count();
         seen.residual_rows += whole
@@ -398,7 +413,10 @@ fn corpus(n: usize, streams: u32, seed: u64) -> Vec<LogRecord> {
                         ("k".to_string(), AttrValue::I64(i as i64 % 3)),
                         (
                             "l".to_string(),
-                            AttrValue::List(vec![AttrValue::Str("t".into()), AttrValue::Bool(true)]),
+                            AttrValue::List(vec![
+                                AttrValue::Str("t".into()),
+                                AttrValue::Bool(true),
+                            ]),
                         ),
                     ]),
                 ));
@@ -435,7 +453,7 @@ fn corpus(n: usize, streams: u32, seed: u64) -> Vec<LogRecord> {
                     t[..8].copy_from_slice(&ts.to_be_bytes());
                     t
                 }),
-                span_id: (r & (1 << 56) != 0).then(|| (r as u64).to_le_bytes()),
+                span_id: (r & (1 << 56) != 0).then(|| r.to_le_bytes()),
                 flags: s,
                 attrs,
             }
@@ -457,7 +475,10 @@ fn ranged_gather_equals_from_records_of_rebuilt_rows() {
             if shape.3 < RlogConfig::default().max_dynamic_columns {
                 assert!(seen.overflow_rows > 0, "{what}: the cap left no overflow");
             } else {
-                assert_eq!(seen.overflow_rows, 0, "{what}: overflow with no cap pressure");
+                assert_eq!(
+                    seen.overflow_rows, 0,
+                    "{what}: overflow with no cap pressure"
+                );
             }
             total.blocks += seen.blocks;
             total.runs += seen.runs;
@@ -469,9 +490,15 @@ fn ranged_gather_equals_from_records_of_rebuilt_rows() {
         }
     }
     assert_eq!(objects, write_versions().len() * shapes().len());
-    assert!(total.multi_stream_blocks > 0, "no block interleaved streams");
+    assert!(
+        total.multi_stream_blocks > 0,
+        "no block interleaved streams"
+    );
     assert!(total.runs > total.blocks, "no block held more than one run");
-    assert!(total.dict_columns > 0, "no gathered column was dictionary-shaped");
+    assert!(
+        total.dict_columns > 0,
+        "no gathered column was dictionary-shaped"
+    );
     assert!(
         total.sparse_dict_calls > 0,
         "no window gathered from a dictionary much larger than itself"
@@ -482,7 +509,11 @@ fn ranged_gather_equals_from_records_of_rebuilt_rows() {
 #[test]
 fn ranged_gather_honours_the_row_filter() {
     let records = corpus(500, 9, 0x9E37_79B9_7F4A_7C15);
-    let object = write_object(&records, (64, 2, PageChoice::Exhaustive, 1000), WriteVersion::CURRENT);
+    let object = write_object(
+        &records,
+        (64, 2, PageChoice::Exhaustive, 1000),
+        WriteVersion::CURRENT,
+    );
     let reader = range_reader(&object);
     let columned = columned(&object);
     let wanted = |r: u32| r % 3 != 1;
@@ -514,8 +545,16 @@ fn ranged_gather_honours_the_row_filter() {
             assert!(wanted(got.stream_ref(i).expect("ref")), "block {b} row {i}");
         }
         let what = format!("filtered block {b}");
-        assert_gather(&got, &(0..n), &rebuilt, &block_rows, &refs, &columned, &what)
-            .expect("filtered gather");
+        assert_gather(
+            &got,
+            &(0..n),
+            &rebuilt,
+            &block_rows,
+            &refs,
+            &columned,
+            &what,
+        )
+        .expect("filtered gather");
         for (r, g) in &per_run {
             assert_gather(g, r, &rebuilt, &block_rows, &refs, &columned, &what)
                 .expect("filtered run");
@@ -527,7 +566,11 @@ fn ranged_gather_honours_the_row_filter() {
 #[test]
 fn overflow_flag_is_set_exactly_for_ranges_holding_an_overflow_row() {
     let records = corpus(400, 5, 0x2545_F491_4F6C_DD1D);
-    let object = write_object(&records, (64, 2, PageChoice::Exhaustive, 4), WriteVersion::CURRENT);
+    let object = write_object(
+        &records,
+        (64, 2, PageChoice::Exhaustive, 4),
+        WriteVersion::CURRENT,
+    );
     let reader = range_reader(&object);
     let columned = columned(&object);
     assert!(columned.contains(&("a.region".to_string(), FieldType::Str.to_u8())));
@@ -591,7 +634,11 @@ fn assert_runs_tile(v: &StreamBlockRows<'_>, what: &str) {
 #[test]
 fn stream_runs_cover_every_row_once_in_order() {
     let records = corpus(600, 7, 0x1234_5678_9ABC_DEF1);
-    let object = write_object(&records, (97, 2, PageChoice::Exhaustive, 1000), WriteVersion::CURRENT);
+    let object = write_object(
+        &records,
+        (97, 2, PageChoice::Exhaustive, 1000),
+        WriteVersion::CURRENT,
+    );
     let reader = range_reader(&object);
     let mut runs = 0usize;
     for (b, loc) in block_locs(&reader) {
@@ -619,13 +666,20 @@ fn stream_runs_cover_every_row_once_in_order() {
             assert!(got.iter().all(|(s, _)| *s == stream_ref));
         }
     }
-    assert!(runs > block_locs(&reader).len(), "no block held several runs");
+    assert!(
+        runs > block_locs(&reader).len(),
+        "no block held several runs"
+    );
 }
 
 #[test]
 fn a_range_past_the_view_is_refused() {
     let records = corpus(50, 3, 7);
-    let object = write_object(&records, (4096, 32, PageChoice::Exhaustive, 1000), WriteVersion::CURRENT);
+    let object = write_object(
+        &records,
+        (4096, 32, PageChoice::Exhaustive, 1000),
+        WriteVersion::CURRENT,
+    );
     let reader = range_reader(&object);
     let (b, loc) = block_locs(&reader).into_iter().next().expect("a block");
     let v = view(&reader, &object, b, &loc, |_| true);
@@ -713,7 +767,11 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
         r.stream_id = sid(s);
         r.stream_attrs = stream_blob(s);
     }
-    let object = write_object(&records, (16_384, 32, PageChoice::Exhaustive, 1000), WriteVersion::CURRENT);
+    let object = write_object(
+        &records,
+        (16_384, 32, PageChoice::Exhaustive, 1000),
+        WriteVersion::CURRENT,
+    );
     let reader = range_reader(&object);
     let locs = block_locs(&reader);
     assert_eq!(locs.len(), 1, "the probe object is one block");
@@ -768,7 +826,11 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
         };
         let ns = t.elapsed().as_nanos() as f64;
         assert_eq!(rows_out, n, "every row gathered once");
-        let arm = if whole_first { "whole+slice" } else { "per-run" };
+        let arm = if whole_first {
+            "whole+slice"
+        } else {
+            "per-run"
+        };
         println!(
             "probe rep {rep:2} {arm:11} {:9.1} ns/row {:9.1} ns/run  load {load}",
             ns / n as f64,
