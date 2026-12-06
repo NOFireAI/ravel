@@ -352,3 +352,253 @@ pub fn print_report(report: &Value, json: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use ravel_commit::{keys, record};
+    use ravel_logseg::record::stream_attrs_bytes;
+    use ravel_logseg::{AttrValue, LogRecord, LogStreamId, ObjectIdentity, RlogConfig, RlogWriter};
+    use ravel_maintain::config::{LATE_COMMIT_SETTLE_NS, NS_PER_HOUR};
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::TenantHash;
+    use ravel_types::logstream::log_stream_id;
+    use uuid::Uuid;
+
+    const TENANT: &str = "copy-census-tenant";
+    const HOUR: u32 = 490_000;
+    const SHARD: u32 = 0;
+    const WRITER: &str = "6f1c1f9e-0d2a-4c55-9a43-1b6f2d1e7a10";
+
+    fn tenant_hash() -> TenantHash {
+        TenantId::new(TENANT).hash()
+    }
+
+    fn plannable_at() -> i64 {
+        Bucket::new(tenant_hash(), Signal::Logs, SHARD, HOUR)
+            .late_commit_cutoff_ns(&CompactorConfig::default())
+            + LATE_COMMIT_SETTLE_NS
+    }
+
+    fn stream(n: u32) -> (LogStreamId, Vec<u8>) {
+        let res = vec![(
+            "service.name".to_string(),
+            AttrValue::Str(format!("svc{n}")),
+        )];
+        (
+            log_stream_id(&res, "scope", "1", &[]),
+            stream_attrs_bytes(&res, "scope", "1", &[]),
+        )
+    }
+
+    /// `(stream, ts offset into the hour)` rows as one RLOG object.
+    fn rlog(epoch: u64, rows: &[(u32, std::ops::Range<i64>)]) -> Vec<u8> {
+        let mut w = RlogWriter::new(
+            RlogConfig::default(),
+            ObjectIdentity {
+                tenant_hash: tenant_hash().0,
+                shard: SHARD,
+                writer_id: *Uuid::parse_str(WRITER).unwrap().as_bytes(),
+                writer_epoch: epoch,
+                writer_seq: 1,
+            },
+        );
+        for (s, range) in rows {
+            let (stream_id, stream_attrs) = stream(*s);
+            for off in range.clone() {
+                let ts = i64::from(HOUR) * NS_PER_HOUR + off;
+                w.push(LogRecord {
+                    stream_id,
+                    stream_attrs: stream_attrs.clone(),
+                    ts_ns: ts,
+                    observed_ts_ns: ts,
+                    severity_num: 9,
+                    severity_text: "INFO".into(),
+                    body: format!("line {off}"),
+                    trace_id: None,
+                    span_id: None,
+                    flags: 0,
+                    attrs: vec![],
+                })
+                .unwrap();
+            }
+        }
+        w.finish().unwrap()
+    }
+
+    /// Writes one input, its data object and its on-time commit record, at
+    /// `writer_epoch` `epoch`, and returns its data key.
+    async fn input(store: &MemoryStore, epoch: u64, rows: &[(u32, std::ops::Range<i64>)]) -> String {
+        let data = rlog(epoch, rows);
+        let rec = record::build(record::NewCommitRecord {
+            tenant_hash: tenant_hash(),
+            signal: Signal::Logs,
+            shard: SHARD,
+            writer_id: Uuid::parse_str(WRITER).unwrap(),
+            writer_epoch: epoch,
+            writer_seq: 1,
+            object_size: data.len() as u64,
+            content_hash: [epoch as u8; 32],
+            sample_count: rows.iter().map(|(_, r)| r.clone().count() as u64).sum(),
+            series_count: rows.len() as u64,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+            segment_format_version: 1,
+            created_unix_ns: i64::from(HOUR) * NS_PER_HOUR + 1,
+            ingest_hour_bucket: HOUR,
+        })
+        .unwrap();
+        let data_key = keys::reconstruct_data_key(&rec).unwrap();
+        store.set_clock_ms(u64::from(HOUR) * 3_600_000 + 1_000);
+        store
+            .put(&data_key, Bytes::from(data), PutOptions::default())
+            .await
+            .unwrap();
+        store
+            .put(
+                &keys::commit_key_for_record(&rec).unwrap(),
+                record::encode(&rec),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        data_key
+    }
+
+    /// Canonical order reads epoch 9 before epoch 10; the data keys sort the
+    /// other way, since the epoch is not zero-padded. In canonical order all
+    /// 100 of epoch 10's stream-0 rows fall below epoch 9's stream-0 maximum
+    /// and stream 1 is in order; in key order stream 0 is in order and 50 of
+    /// stream 1's rows are not.
+    async fn fixture() -> Arc<MemoryStore> {
+        let store = MemoryStore::new();
+        let nine = input(&store, 9, &[(0, 500..600), (1, 0..50)]).await;
+        let ten = input(&store, 10, &[(0, 0..100), (1, 50..80)]).await;
+        assert!(ten < nine, "fixture premise: key order differs from canonical");
+        Arc::new(store)
+    }
+
+    fn options(now_ns: i64) -> CopyCensusOptions {
+        CopyCensusOptions {
+            tenant: TENANT.to_string(),
+            signal: SignalArg::Logs,
+            shard: SHARD,
+            hour: HOUR,
+            min_block_rows: 1,
+            what_if: true,
+            now_ns,
+        }
+    }
+
+    fn refusal(err: &anyhow::Error) -> CopyCensusRefusal {
+        err.downcast_ref::<CopyCensusRefusal>()
+            .cloned()
+            .unwrap_or_else(|| panic!("not a refusal: {err:#}"))
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unsealed_hour() {
+        let store = fixture().await;
+        let err = copy_census(store, &options(plannable_at() - 1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refusal(&err),
+                CopyCensusRefusal::NotSealed { shard: SHARD, hour: HOUR, now_ns, .. }
+                    if now_ns == plannable_at() - 1
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_hour_with_a_compaction_record() {
+        let store = fixture().await;
+        let key = keys::compaction_record_key(
+            &tenant_hash(),
+            Signal::Logs,
+            SHARD,
+            HOUR,
+            "00112233aabbccdd",
+        )
+        .unwrap();
+        store
+            .put(&key, Bytes::from_static(b"x"), PutOptions::default())
+            .await
+            .unwrap();
+        let err = copy_census(store, &options(plannable_at()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal(&err),
+            CopyCensusRefusal::AlreadyCompacted {
+                shard: SHARD,
+                hour: HOUR,
+                count: 1,
+                first: key,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_signal_other_than_logs() {
+        let store = fixture().await;
+        let mut opts = options(plannable_at());
+        opts.signal = SignalArg::Metrics;
+        let err = copy_census(store, &opts).await.unwrap_err();
+        assert_eq!(refusal(&err), CopyCensusRefusal::NotLogs("metrics"));
+    }
+
+    #[tokio::test]
+    async fn reports_stream_order_in_canonical_order() {
+        let store = fixture().await;
+        let report = copy_census(store, &options(plannable_at())).await.unwrap();
+        assert_eq!(
+            report["stream_order"],
+            json!({
+                "rows": 280,
+                "out_of_order_rows": 100,
+                "out_of_order_row_share": 100.0 / 280.0,
+                "streams": 2,
+                "streams_out_of_order": 1,
+                "max_stream_out_of_order_rows": 100,
+                "max_displacement_inputs": 1,
+                "footer_out_of_order_inputs": [1],
+            })
+        );
+        assert_eq!(report["inputs"], 2);
+        assert_eq!(report["copy_census"]["classified_rows"], 280);
+        assert_eq!(report["what_if"]["chunk_windows"][0]["total_rows"], 280);
+        let r = &report["requests"];
+        assert_eq!(r["list"]["requests"], 1);
+        assert_eq!(r["record_read"]["requests"], 2);
+        assert_eq!(r["census_catalog"]["requests"], 2);
+        // One block per input, and the inputs' key ranges meet: exact mode
+        // reads the ts and stream_ref pages of both blocks.
+        assert_eq!(r["census_exact"]["requests"], 4);
+        assert_eq!(r["census_what_if"]["requests"], 2);
+        assert_eq!(
+            r["census_what_if"]["bytes"],
+            report["copy_census"]["blocks_section_bytes"]
+        );
+        print_report(&report, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_what_if_stream_order_is_null() {
+        let store = fixture().await;
+        let mut opts = options(plannable_at());
+        opts.what_if = false;
+        let report = copy_census(store, &opts).await.unwrap();
+        assert!(report["stream_order"].is_null());
+        assert!(report["what_if"].is_null());
+        assert_eq!(report["requests"]["census_what_if"]["requests"], 0);
+        assert_eq!(report["copy_census"]["classified_rows"], 280);
+    }
+}
