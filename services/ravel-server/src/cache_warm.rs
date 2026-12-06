@@ -2112,20 +2112,41 @@ mod tests {
         );
     }
 
-    /// Installs `subscriber` as this thread's default, after installing an
-    /// always-on process-global default once. While a single dispatcher is
-    /// registered, tracing-core computes a new callsite's interest from the
-    /// registering thread's default alone and caches it process-wide, so a
-    /// sibling test thread with no subscriber that first reaches a warn! can
-    /// leave it disabled for this thread's capture too (#4451).
+    /// Installs `subscriber` as this thread's default. While a single
+    /// dispatcher is registered, tracing-core computes a new callsite's
+    /// interest from the registering thread's default alone and caches it
+    /// process-wide, so a sibling test thread with no subscriber that first
+    /// reaches a warn! can leave it disabled for this thread's capture too
+    /// (#4451). A second dispatcher kept alive for the process forces
+    /// interest to be computed per dispatch; it enables no callsite, so other
+    /// tests' level filters still apply (unlike a global default).
     fn capture_on_this_thread(
         subscriber: impl tracing::Subscriber + Send + Sync + 'static,
     ) -> tracing::subscriber::DefaultGuard {
-        static GLOBAL: std::sync::Once = std::sync::Once::new();
-        GLOBAL.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        });
+        static KEEP_TWO_DISPATCHERS: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        KEEP_TWO_DISPATCHERS
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         tracing::subscriber::set_default(subscriber)
+    }
+
+    fn warn_probe() {
+        tracing::warn!(probe = "interest", "capture helper probe");
+    }
+
+    #[test]
+    fn a_warn_first_reached_on_a_bare_thread_still_reaches_the_capture() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnEventCapture(captured.clone()));
+        let _guard = capture_on_this_thread(subscriber);
+        std::thread::spawn(warn_probe).join().unwrap();
+        warn_probe();
+        assert_eq!(
+            captured.lock().len(),
+            1,
+            "the capture missed a warn! whose callsite a thread with no subscriber registered first"
+        );
     }
 
     /// Records every field of every WARN event as one combined string (`"
