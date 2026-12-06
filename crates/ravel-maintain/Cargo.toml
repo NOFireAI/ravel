@@ -86,6 +86,9 @@ stats_alloc = "0.1.10"
 # `HeapStats::max_bytes` is a running maximum kept inside the allocator,
 # which stats_alloc does not track, without `unsafe` in this crate.
 dhat = "0.3.3"
+# Thread CPU time for the scatter scratch chain probe (issue #4944), the clock
+# ravel-bench reads the same way.
+rustix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true
