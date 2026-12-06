@@ -311,6 +311,7 @@ fn command_is_write(command: &Command) -> bool {
             // `verify-custody` re-verifies the content-addressed chain; none
             // writes or deletes.
             MaintainCommand::Status { .. }
+            | MaintainCommand::Backlog { .. }
             | MaintainCommand::AuditVersions { .. }
             | MaintainCommand::VerifyCustody { .. } => false,
         },
@@ -2839,6 +2840,40 @@ enum MaintainCommand {
         #[arg(long)]
         hour: u32,
     },
+    /// Report row-level L0 compaction backlog per (shard, hour) from the
+    /// commit and compaction records (read-only: LIST and GET only). An hour
+    /// is sealed once a compactor may plan it: past its late-commit cutoff
+    /// plus the 60 s settle allowance (ADR-4561).
+    Backlog {
+        #[arg(long)]
+        tenant: String,
+        /// The signal to report. Defaults to logs; an empty report names the
+        /// signal it looked at.
+        #[arg(long, value_enum)]
+        signal: Option<SignalArg>,
+        /// First ingest hour to report, inclusive. With neither hour flag,
+        /// every hour that has an L0 commit record is reported.
+        #[arg(long)]
+        from_hour: Option<u32>,
+        /// Last ingest hour to report, inclusive.
+        #[arg(long)]
+        to_hour: Option<u32>,
+        /// The clock the report is evaluated at, in unix nanoseconds.
+        /// Defaults to the wall clock.
+        #[arg(long)]
+        now_ns: Option<i64>,
+        /// A local JSON file mapping each record key to the counts read from
+        /// it. Records are immutable, so a repeat run GETs only records not
+        /// in the file; keys no longer listed are dropped from it.
+        #[arg(long, value_name = "PATH")]
+        cache_file: Option<std::path::PathBuf>,
+        /// Record GETs kept in flight at once.
+        #[arg(long, default_value_t = ravel_cli::backlog::DEFAULT_GET_CONCURRENCY)]
+        get_concurrency: usize,
+        /// Emit the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Audit live on-object format versions for a tenant (metrics, logs and spans), and
     /// classify each recorded format floor; exits nonzero on a contradicted one.
     AuditVersions {
@@ -4088,6 +4123,45 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 hour,
             )
             .await
+        }
+        Command::Maintain {
+            command:
+                MaintainCommand::Backlog {
+                    tenant,
+                    signal,
+                    from_hour,
+                    to_hour,
+                    now_ns,
+                    cache_file,
+                    get_concurrency,
+                    json,
+                },
+        } => {
+            let now_ns = match now_ns {
+                Some(now_ns) => now_ns,
+                None => ravel_cli::now_ns()?,
+            };
+            let opts = ravel_cli::backlog::BacklogOptions {
+                tenant,
+                signal: signal.unwrap_or(SignalArg::Logs),
+                signal_defaulted: signal.is_none(),
+                from_hour,
+                to_hour,
+                now_ns,
+                cache_file,
+                get_concurrency,
+            };
+            let backend = store::build_store(&cli.store)?;
+            store::require_tenant_data_present(
+                cli.store.selection(),
+                backend.as_ref(),
+                "maintain backlog",
+                &opts.tenant,
+                &TenantId::new(&opts.tenant).hash(),
+            )
+            .await?;
+            let report = ravel_cli::backlog::backlog(backend, &opts).await?;
+            ravel_cli::backlog::print_report(&report, json)
         }
         Command::Maintain {
             command: MaintainCommand::AuditVersions { tenant, shards },
