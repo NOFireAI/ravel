@@ -12,13 +12,18 @@ For every input part it:
 1. Reads the footer and decodes every record (`RlogReader::scan` with an
    empty `And` predicate). The decode is timed on its own and reported as
    `decode_thread_cpu_us_per_record`; it is never part of an arm's figure.
-2. Recovers the writer settings the part was written with. From the bytes:
+2. Recovers the writer settings the part was written with, in a window
+   timed apart from the decode and reported as
+   `settings_recovery_thread_cpu_us_per_record`. When the part has a
+   POSTINGS section that window holds one full probe row encode as well as
+   the section reads. From the bytes:
    identity, level, input set hash and part index, sort descriptor and
    clustering generation (footer); write version (trailer); bloom scope and
    whether token blooms were on (BLOOM's covered column list); indexed fields
-   (POSTINGS, with a retry that adds fields above the POSTINGS distinct cap
-   when the first try leaves POSTINGS different); KEY_IDX fields (KEY_IDX
-   header). An RLOG object does not record the zstd level, the page choice,
+   (POSTINGS, with a retry that adds every attribute above the POSTINGS
+   distinct cap when the probe encode leaves POSTINGS different; the fields
+   it added are listed per part as `capped_retry`, and if the row arm then
+   misses, the stop message names them); KEY_IDX fields (KEY_IDX header). An RLOG object does not record the zstd level, the page choice,
    the blocks per row group or the records per block, so those come from
    flags whose defaults are the compactor's: `--zstd-level 3`
    (`DEFAULT_RLOG_ZSTD_LEVEL`), `--page-choice estimated` (the L1 page
@@ -48,9 +53,12 @@ Per arm, the JSON document on stdout carries the parts and records encoded,
 the bytes, the parts reproduced byte for byte, and for each figure the median,
 min, max and spread `(max - min) / median` over the repetitions of the summed
 per-repetition CPU divided by records. stderr gets the same as a table. The
-exit status is non-zero unless every arm encoded exactly the record count the
-parts' footers sum to, the decode saw that same count, and every encode was
-byte identical.
+input part count and the footer record sum of every input part are taken
+before any part is measured (`input_parts`, `input_footer_records`). The exit
+status is non-zero unless every input part was measured, every arm encoded
+exactly the record count the input parts' footers sum to, the decode saw the
+footer count of the parts it read, and the first encode of every arm on every
+part was byte identical. Repetitions after the first are not compared.
 
 ## Commands
 
@@ -88,7 +96,30 @@ objects (default 24) of `--fixture-records` records each (default 4,000;
 `--fixture-part-memory-target-bytes` (default 8 MiB) so the bucket closes
 several parts. The parts measured are the ones that compaction published.
 
+## Pre-registered expectation for the `--parts-dir` run
+
+Written before the production run that issue #3853 gates on. The figure that
+decides the scatter route is the encode-only thread CPU saving of the
+`columnar` arm against the `row` arm, `(row - columnar) / row` of the
+`encode_thread_cpu_us_per_record` medians.
+
+| Figure | Expected | Counts as a miss |
+|---|---|---|
+| `(row - columnar) / row`, encode only | 10 % to 35 % (predicted; the fixture measured 21 %) | below 10 % or above 35 % |
+| Same, encode plus batch build | 5 % to 30 % (predicted; the fixture measured 16 %) | below 5 % or above 30 % |
+| Spread of each arm's encode median | under 5 % | 5 % or more: rerun on a quieter host before reading the deltas |
+| `parts` / `input_parts`, every arm's `parts_byte_identical` | all equal | any difference (the tool exits non-zero) |
+| Every arm's `records` | equal to `input_footer_records` | any difference (the tool exits non-zero) |
+
+A miss is investigated before the figure is used: first that the parts and
+flags are the ones stamped, then which phase moved. The pre-registration
+comment on issue #3853 that carries this table is linked here when it is
+posted: (pending).
+
 ## Fixture result (measured 2026-12-06)
+
+This run was not pre-registered. It is the template for the stamp and a check
+that the tool works, not a result for the #3853 decision.
 
 | What | Value |
 |---|---|
@@ -99,8 +130,8 @@ several parts. The parts measured are the ones that compaction published.
 | Command | `rlog_writer_path_ab --fixture --repetitions 7` |
 | Input | 8 L1 segments, 96,000 records, 2,796,575 bytes |
 | Recovered settings | write version 5, no indexed fields, no KEY_IDX fields, no sort descriptor, generation 0, token blooms on with `BloomScope::All` (all 8 parts) |
-| Decode | 0.441 us/record thread CPU (not in any arm figure) |
-| Exit | 0; every arm 96,000 records, 8/8 parts byte identical |
+| Decode | 0.441 us/record thread CPU (not in any arm figure). Measured before settings recovery got its own window; the parts carry no POSTINGS, so no probe encode ran inside it |
+| Exit | 0; every arm 96,000 records, 8/8 parts' first encode byte identical |
 
 Encode thread CPU per record, 7 repetitions:
 
