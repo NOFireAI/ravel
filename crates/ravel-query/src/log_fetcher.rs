@@ -15977,15 +15977,14 @@ mod fetch_run_corruption_gate_tests {
     /// verified after `fetch_peeked` returns, not only inside this call's own
     /// fetch closure.
     ///
-    /// The run is polled once, which stops it in the tail block's
-    /// `spawn_blocking` disk peek after its RAM peek missed; the tail block is
-    /// then admitted to RAM only (the disk tier declines every entry), so the
-    /// resumed peek misses and the RAM recheck serves the corrupted bytes. An
-    /// attempt whose disk peek finished inside that one poll went on to lead
-    /// the tail block's flight with an empty RAM tier and fetch the block from
-    /// the store; it is still pending then, parked in the disk-tier admission,
-    /// so the guard detects it by the tail key's flight still being in flight
-    /// or a store request already made, and rebuilds it.
+    /// The tail block's disk peek is gated by `block_peek_for_test`, so it is
+    /// pending by construction rather than by `spawn_blocking` scheduling: the
+    /// run is polled once and stops in that gated peek, after its RAM peek
+    /// missed. The tail block is then admitted to RAM only (the disk tier
+    /// declines every entry) and the peek released, so the resumed peek misses
+    /// and the RAM recheck serves the corrupted bytes. Without the gate the
+    /// peek could finish inside the first poll, leading the tail flight and
+    /// fetching the block from the store instead (#4473).
     ///
     /// FLIP: removing the `verify_block_crc` after the non-lead block's
     /// `fetch_peeked` returns the corrupted tail block as `Ok`, and the test
@@ -16026,59 +16025,68 @@ mod fetch_run_corruption_gate_tests {
         };
         let seg = seg_ref(object.len() as u64);
 
-        let mut attempts = 0;
-        let (result, requests) = loop {
-            attempts += 1;
-            assert!(
-                attempts <= 20,
-                "the tail block's disk peek finished inside the first poll every time"
-            );
-            let store = MemoryStore::new();
-            store
-                .put(KEY, object.clone(), PutOptions::default())
-                .await
-                .expect("put");
-            let tmp = tempfile::TempDir::new().expect("tempdir");
-            let tiered = Arc::new(TieredCache::new(
-                Cache::with_corruption(limits),
-                DiskCache::new(tmp.path().to_path_buf(), disk_declines_all),
-            ));
-            let ram_metrics = tiered.ram_metrics();
-            tiered.insert(lead_key, lead_block.clone());
-            let fetcher = BlockRangeFetcher::new(Arc::new(store)).with_cache(tiered.clone());
-            let acc = QueryAccounting::new();
-            let misses_before = ram_metrics.snapshot().misses;
-            let pin = EtagPin::default();
+        let store = MemoryStore::new();
+        store
+            .put(KEY, object.clone(), PutOptions::default())
+            .await
+            .expect("put");
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tiered = Arc::new(TieredCache::new(
+            Cache::with_corruption(limits),
+            DiskCache::new(tmp.path().to_path_buf(), disk_declines_all),
+        ));
+        tiered.insert(lead_key, lead_block.clone());
+        let fetcher = BlockRangeFetcher::new(Arc::new(store)).with_cache(tiered.clone());
+        let acc = QueryAccounting::new();
+        let pin = EtagPin::default();
 
-            let mut fetch = Box::pin(fetcher.fetch_run(
-                &seg,
-                TENANT,
-                &pin,
-                run,
-                vec![lead, tail],
-                QueryPhase::Scan,
-                &acc,
-            ));
-            let first = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(fetch.as_mut(), cx))
-            })
-            .await;
-            if first.is_ready()
-                || tiered.is_in_flight(&tail_key)
-                || acc.snapshot().total_s3_requests() > 0
-            {
-                continue;
-            }
-            assert_eq!(
-                ram_metrics.snapshot().misses,
-                misses_before,
-                "the poll stopped in the tail block's uncounted disk re-peek"
-            );
-            tiered.insert(tail_key, tail_block.clone());
-            assert_eq!(tiered.disk_len(), 0, "the disk tier declined both blocks");
-            let result = fetch.await;
-            break (result, acc.snapshot().total_s3_requests());
-        };
+        // Gate the tail block's disk peek so it is pending by construction, not
+        // by `spawn_blocking` scheduling: the next `get_uncounted` of `tail_key`
+        // parks before touching disk until released. On the coverage runner the
+        // ungated peek finished inside the first poll every time, so the run led
+        // the tail flight and fetched from the store instead of stopping in the
+        // peek (#4473).
+        let mut disk_peek = tiered.disk_for_test().block_peek_for_test(tail_key);
+
+        let mut fetch = Box::pin(fetcher.fetch_run(
+            &seg,
+            TENANT,
+            &pin,
+            run,
+            vec![lead, tail],
+            QueryPhase::Scan,
+            &acc,
+        ));
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(fetch.as_mut(), cx))
+        })
+        .await;
+        assert!(
+            first.is_pending(),
+            "the run waits on the tail block's gated disk peek"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(60), disk_peek.entered())
+            .await
+            .expect("the tail block's disk peek reaches its gate");
+        assert!(
+            !tiered.is_in_flight(&tail_key),
+            "the run is parked on the tail block's disk peek, not any flight yet"
+        );
+        assert_eq!(
+            acc.snapshot().total_s3_requests(),
+            0,
+            "no store request before the tail peek resolves"
+        );
+
+        // Admit the tail to RAM while its disk peek is parked: the released peek
+        // misses (the disk tier declined it), and `fetch_peeked`'s RAM recheck
+        // serves these corrupted bytes, which the non-lead branch verifies after
+        // the call returns.
+        tiered.insert(tail_key, tail_block.clone());
+        assert_eq!(tiered.disk_len(), 0, "the disk tier declined both blocks");
+        disk_peek.release();
+        let result = fetch.await;
+        let requests = acc.snapshot().total_s3_requests();
 
         let Err(err) = result else {
             panic!("a corrupted late RAM serve of a non-lead block must be refused");
