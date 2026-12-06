@@ -838,43 +838,24 @@ fn scratch_chain_probe() {
     let mut medians_cpu: Vec<[f64; 8]> = Vec::new();
     for (a, level) in arms.iter().enumerate() {
         let mut med = [0f64; 8];
-        let lines: Vec<(&str, Box<dyn Fn(&RepResult, bool) -> u64>)> = {
-            let mut l: Vec<(&str, Box<dyn Fn(&RepResult, bool) -> u64>)> = Vec::new();
-            for (i, name) in STAGES.iter().enumerate() {
-                l.push((
-                    name,
-                    Box::new(move |r: &RepResult, cpu: bool| {
-                        if cpu {
-                            r.stages[i].cpu_ns
-                        } else {
-                            r.stages[i].wall_ns
-                        }
-                    }),
-                ));
-            }
-            l.push((
-                "total 2-5",
-                Box::new(|r: &RepResult, cpu: bool| {
-                    r.stages[1..5]
-                        .iter()
-                        .map(|s| if cpu { s.cpu_ns } else { s.wall_ns })
-                        .sum()
-                }),
-            ));
-            l.push((
-                "total 1-5",
-                Box::new(|r: &RepResult, cpu: bool| {
-                    r.stages[..5]
-                        .iter()
-                        .map(|s| if cpu { s.cpu_ns } else { s.wall_ns })
-                        .sum()
-                }),
-            ));
-            l
-        };
-        for (k, (name, get)) in lines.iter().enumerate() {
+        // Rows 0-5 are the stages, 6 is stages 2-5 summed, 7 stages 1-5.
+        let lines: Vec<(&str, Range<usize>)> = STAGES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (*name, i..i + 1))
+            .chain([("total 2-5", 1..5), ("total 1-5", 0..5)])
+            .collect();
+        for (k, (name, stages)) in lines.iter().enumerate() {
             for cpu in [true, false] {
-                let ns: Vec<f64> = results[a].iter().map(|r| get(r, cpu) as f64).collect();
+                let ns: Vec<f64> = results[a]
+                    .iter()
+                    .map(|r| {
+                        r.stages[stages.clone()]
+                            .iter()
+                            .map(|s| if cpu { s.cpu_ns } else { s.wall_ns })
+                            .sum::<u64>() as f64
+                    })
+                    .collect();
                 let (lo, mid, hi) = min_med_max(ns);
                 if cpu {
                     med[k] = mid;
