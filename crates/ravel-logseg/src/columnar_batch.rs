@@ -22,6 +22,7 @@
 //! its typed form.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ravel_types::logstream::{AttrValue, LogStreamId};
 
@@ -1240,6 +1241,523 @@ impl ColumnarLogBatch {
         }
         self.dyn_col_dicts = dicts;
         self
+    }
+
+    /// Rows `range` of this batch as a batch of their own, in order.
+    ///
+    /// The slice holds only the streams and dynamic columns its rows use
+    /// (the writer gives every stream a batch lists a STREAM_DIR entry and
+    /// every dynamic column a FIELD_DIR entry, rows or not), each in this
+    /// batch's relative order. A column's dictionary keeps the entries the
+    /// slice's cells reference, in their order. A range past `num_rows` is
+    /// refused with [`LogSegError::LimitExceeded`]; a malformed batch is
+    /// refused with [`LogSegError::MalformedColumnarBatch`] where a buffer
+    /// is too short for the slice.
+    pub fn slice(&self, range: Range<usize>) -> Result<ColumnarLogBatch, LogSegError> {
+        if range.start > range.end || range.end > self.num_rows {
+            return Err(LogSegError::LimitExceeded(format!(
+                "slice {range:?} of a batch of {} rows",
+                self.num_rows
+            )));
+        }
+        let mut out = ColumnarLogBatch::new();
+        out.num_rows = range.len();
+        out.ts_ns = rows_of(&self.ts_ns, &range, "ts_ns")?.to_vec();
+        out.observed_ts_ns = rows_of(&self.observed_ts_ns, &range, "observed_ts_ns")?.to_vec();
+        out.severity_num = rows_of(&self.severity_num, &range, "severity_num")?.to_vec();
+        out.flags = rows_of(&self.flags, &range, "flags")?.to_vec();
+        out.severity_text
+            .extend_from(&self.severity_text, range.clone())?;
+        out.body.extend_from(&self.body, range.clone())?;
+        for (src, validity, width, dst, dst_validity, what) in [
+            (
+                &self.trace_id,
+                &self.trace_id_validity,
+                16,
+                &mut out.trace_id,
+                &mut out.trace_id_validity,
+                "trace_id",
+            ),
+            (
+                &self.span_id,
+                &self.span_id_validity,
+                8,
+                &mut out.span_id,
+                &mut out.span_id_validity,
+                "span_id",
+            ),
+        ] {
+            let slots = validity.present_slots(&range);
+            *dst = rows_of(src, &(slots.start * width..slots.end * width), what)?.to_vec();
+            dst_validity.extend_from(validity, range.clone());
+        }
+        out.residual_attrs = rows_of(&self.residual_attrs, &range, "residual_attrs")?.to_vec();
+
+        let refs = rows_of(&self.stream_refs, &range, "stream_refs")?;
+        let mut remap: Vec<Option<u32>> = vec![None; self.stream_ids.len()];
+        for &r in refs {
+            let slot = remap.get_mut(r as usize).ok_or_else(|| {
+                malformed(format!(
+                    "stream_refs entry {r} past {} stream ids",
+                    self.stream_ids.len()
+                ))
+            })?;
+            *slot = Some(0);
+        }
+        let mut next = 0u32;
+        for (i, slot) in remap.iter_mut().enumerate() {
+            if slot.is_some() {
+                *slot = Some(next);
+                next += 1;
+                out.stream_ids.push(self.stream_ids[i]);
+                out.stream_attrs.push(
+                    self.stream_attrs
+                        .get(i)
+                        .cloned()
+                        .ok_or_else(|| malformed(format!("stream {i} has no stream_attrs blob")))?,
+                );
+            }
+        }
+        out.stream_refs = refs
+            .iter()
+            .map(|&r| remap[r as usize].unwrap_or(0))
+            .collect();
+
+        let mut dicts: Vec<Option<StrColumnDict>> = Vec::new();
+        for (ci, c) in self.dyn_columns.iter().enumerate() {
+            let slots = c.validity.present_slots(&range);
+            if slots.is_empty() {
+                continue;
+            }
+            let mut cells = DynCells::new(c.field_type);
+            cells.extend_from(&c.cells, slots.clone())?;
+            let mut validity = Bitmap::with_capacity(range.len());
+            validity.extend_from(&c.validity, range.clone());
+            out.dyn_columns.push(DynColumn {
+                name: c.name.clone(),
+                field_type: c.field_type,
+                cells,
+                validity,
+            });
+            let dict = match self.dyn_col_dicts.get(ci).and_then(Option::as_ref) {
+                Some(d) => Some(d.narrowed(slots)?),
+                None => None,
+            };
+            dicts.push(dict);
+        }
+        if dicts.iter().any(Option::is_some) {
+            out.dyn_col_dicts = dicts;
+        }
+        Ok(out)
+    }
+
+    /// Appends `other`'s rows after this batch's.
+    ///
+    /// Streams union by id; a stream `other` lists with a different blob
+    /// than this batch is refused with [`LogSegError::InconsistentStreamAttrs`]
+    /// before anything changes. Dynamic columns union by `(name, type)`: a
+    /// column one side lacks is null over that side's rows. Dictionaries
+    /// merge entry by entry: each of `other`'s entries is looked up once in
+    /// this batch's dictionary and added when missing, and its ids are
+    /// rewritten through that mapping. A `Str` or `Bytes` column
+    /// dictionary-shaped on one side only interns the other side's cells,
+    /// so it stays dictionary-shaped.
+    ///
+    /// `other` must pass [`Self::validate`] and is refused with its error
+    /// otherwise, before anything changes, as is a merged string column past
+    /// [`VAR_BYTES_MAX`] bytes. This batch is expected to pass it too: a
+    /// malformed one is refused where a buffer is too short, possibly after
+    /// some columns were extended.
+    pub fn append(&mut self, other: &ColumnarLogBatch) -> Result<(), LogSegError> {
+        other.validate()?;
+        let n = self.num_rows;
+        let total = n
+            .checked_add(other.num_rows)
+            .ok_or_else(|| LogSegError::LimitExceeded("batch row count overflows".into()))?;
+
+        // Every refusal that depends on both sides, before anything changes.
+        let mut stream_of: HashMap<LogStreamId, u32> = HashMap::new();
+        for (i, id) in self.stream_ids.iter().enumerate() {
+            stream_of.insert(*id, i as u32);
+        }
+        for (id, blob) in other.stream_ids.iter().zip(&other.stream_attrs) {
+            if let Some(&i) = stream_of.get(id)
+                && self.stream_attrs.get(i as usize) != Some(blob)
+            {
+                return Err(LogSegError::InconsistentStreamAttrs(format!(
+                    "stream {} carries two different stream_attrs blobs",
+                    id.to_hex()
+                )));
+            }
+        }
+        let fits =
+            |a: &VarBytes, b: &VarBytes| a.data.len().saturating_add(b.data.len()) <= a.limit;
+        for (name, a, b) in [
+            ("severity_text", &self.severity_text, &other.severity_text),
+            ("body", &self.body, &other.body),
+        ] {
+            if !fits(a, b) {
+                return Err(LogSegError::LimitExceeded(format!(
+                    "appending would take {name} past its byte limit"
+                )));
+            }
+        }
+        let mut column_of: HashMap<(String, u8), usize> = HashMap::new();
+        for (i, c) in self.dyn_columns.iter().enumerate() {
+            column_of.insert((c.name.clone(), c.field_type.to_u8()), i);
+        }
+        for oc in &other.dyn_columns {
+            let Some(&si) = column_of.get(&(oc.name.clone(), oc.field_type.to_u8())) else {
+                continue;
+            };
+            let sc = &self.dyn_columns[si];
+            let over = match (&sc.cells, &oc.cells) {
+                (DynCells::Str(a), DynCells::Str(b)) => !fits(a, b),
+                (DynCells::Bytes(a), DynCells::Bytes(b)) => !fits(&a.values, &b.values),
+                _ => false,
+            };
+            if over {
+                return Err(LogSegError::LimitExceeded(format!(
+                    "appending would take dyn column {:?} past its byte limit",
+                    oc.name
+                )));
+            }
+        }
+
+        // Fixed columns.
+        self.ts_ns.extend_from_slice(&other.ts_ns);
+        self.observed_ts_ns.extend_from_slice(&other.observed_ts_ns);
+        self.severity_num.extend_from_slice(&other.severity_num);
+        self.flags.extend_from_slice(&other.flags);
+        self.severity_text
+            .extend_from(&other.severity_text, 0..other.num_rows)?;
+        self.body.extend_from(&other.body, 0..other.num_rows)?;
+        self.trace_id.extend_from_slice(&other.trace_id);
+        self.trace_id_validity.pad_to(n);
+        self.trace_id_validity
+            .extend_from(&other.trace_id_validity, 0..other.num_rows);
+        self.span_id.extend_from_slice(&other.span_id);
+        self.span_id_validity.pad_to(n);
+        self.span_id_validity
+            .extend_from(&other.span_id_validity, 0..other.num_rows);
+        self.residual_attrs.extend_from_slice(&other.residual_attrs);
+
+        // Streams.
+        let mut remap = Vec::with_capacity(other.stream_ids.len());
+        for (id, blob) in other.stream_ids.iter().zip(&other.stream_attrs) {
+            let r = match stream_of.get(id) {
+                Some(&r) => r,
+                None => {
+                    let r = u32::try_from(self.stream_ids.len()).map_err(|_| {
+                        LogSegError::LimitExceeded("more than u32::MAX streams".into())
+                    })?;
+                    self.stream_ids.push(*id);
+                    self.stream_attrs.push(blob.clone());
+                    stream_of.insert(*id, r);
+                    r
+                }
+            };
+            remap.push(r);
+        }
+        self.stream_refs
+            .extend(other.stream_refs.iter().map(|&r| remap[r as usize]));
+
+        // Dynamic columns and their dictionaries.
+        let dicts_on = !self.dyn_col_dicts.is_empty() || !other.dyn_col_dicts.is_empty();
+        if dicts_on {
+            self.dyn_col_dicts.resize(self.dyn_columns.len(), None);
+        }
+        for (oj, oc) in other.dyn_columns.iter().enumerate() {
+            let si = match column_of.get(&(oc.name.clone(), oc.field_type.to_u8())) {
+                Some(&si) => si,
+                None => {
+                    let mut validity = Bitmap::with_capacity(total);
+                    validity.pad_to(n);
+                    self.dyn_columns.push(DynColumn {
+                        name: oc.name.clone(),
+                        field_type: oc.field_type,
+                        cells: DynCells::new(oc.field_type),
+                        validity,
+                    });
+                    if dicts_on {
+                        self.dyn_col_dicts.push(None);
+                    }
+                    let si = self.dyn_columns.len() - 1;
+                    column_of.insert((oc.name.clone(), oc.field_type.to_u8()), si);
+                    si
+                }
+            };
+            if dicts_on {
+                let od = other.dyn_col_dicts.get(oj).and_then(Option::as_ref);
+                let sc = &self.dyn_columns[si];
+                let merged = match (self.dyn_col_dicts[si].take(), od) {
+                    (Some(mut sd), Some(od)) => {
+                        sd.merge(od)?;
+                        Some(sd)
+                    }
+                    (Some(mut sd), None) => sd.intern_cells(&oc.cells)?.then_some(sd),
+                    (None, Some(od)) if sc.cells.is_empty() => Some(od.clone()),
+                    (None, Some(od)) => {
+                        let mut sd = StrColumnDict {
+                            distinct: Vec::new(),
+                            ids: Vec::new(),
+                        };
+                        if sd.intern_cells(&sc.cells)? {
+                            sd.merge(od)?;
+                            Some(sd)
+                        } else {
+                            None
+                        }
+                    }
+                    (None, None) => None,
+                };
+                self.dyn_col_dicts[si] = merged;
+            }
+            let sc = &mut self.dyn_columns[si];
+            sc.cells.extend_from(&oc.cells, 0..oc.cells.len())?;
+            sc.validity.pad_to(n);
+            sc.validity.extend_from(&oc.validity, 0..other.num_rows);
+        }
+        for c in &mut self.dyn_columns {
+            c.validity.pad_to(total);
+        }
+        if dicts_on && self.dyn_col_dicts.iter().all(Option::is_none) {
+            self.dyn_col_dicts.clear();
+        }
+        self.num_rows = total;
+        Ok(())
+    }
+}
+
+fn malformed(message: String) -> LogSegError {
+    LogSegError::MalformedColumnarBatch(message)
+}
+
+/// `values[range]`, or a typed refusal naming the buffer when it is short.
+fn rows_of<'a, T>(
+    values: &'a [T],
+    range: &Range<usize>,
+    what: &str,
+) -> Result<&'a [T], LogSegError> {
+    values.get(range.clone()).ok_or_else(|| {
+        malformed(format!(
+            "{what} holds {} entries, too few for rows {range:?}",
+            values.len()
+        ))
+    })
+}
+
+impl Bitmap {
+    /// The present-slot range rows `range` occupy: the present rows before
+    /// `range.start` up to those before `range.end`.
+    fn present_slots(&self, range: &Range<usize>) -> Range<usize> {
+        self.count_present_before(range.start)..self.count_present_before(range.end)
+    }
+
+    fn count_present_before(&self, row: usize) -> usize {
+        let row = row.min(self.len);
+        let full = row / 8;
+        let mut n: usize = self.bits[..full]
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum();
+        if !row.is_multiple_of(8) {
+            n += (self.bits[full] & ((1u8 << (row % 8)) - 1)).count_ones() as usize;
+        }
+        n
+    }
+
+    /// Appends rows `range` of `src`.
+    fn extend_from(&mut self, src: &Bitmap, range: Range<usize>) {
+        for row in range {
+            self.push(src.get(row));
+        }
+    }
+}
+
+impl VarBytes {
+    /// Appends values `range` of `src`, rebasing their offsets.
+    fn extend_from(&mut self, src: &VarBytes, range: Range<usize>) -> Result<(), LogSegError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let bounds = src
+            .offsets
+            .get(range.start..=range.end)
+            .ok_or_else(|| malformed(format!("{} values, too few for {range:?}", src.len())))?;
+        let (start, end) = (bounds[0] as usize, bounds[bounds.len() - 1] as usize);
+        let bytes = src
+            .data
+            .get(start..end)
+            .ok_or_else(|| malformed("value offsets past the value bytes".into()))?;
+        let base = self.data.len();
+        base.checked_add(bytes.len())
+            .filter(|&e| e <= self.limit)
+            .and_then(|e| u32::try_from(e).ok())
+            .ok_or_else(|| {
+                LogSegError::LimitExceeded(format!(
+                    "{} bytes would take a column holding {base} bytes past its limit of {} bytes",
+                    bytes.len(),
+                    self.limit
+                ))
+            })?;
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.data.extend_from_slice(bytes);
+        for &o in &bounds[1..] {
+            let rebased = (o as usize)
+                .checked_sub(start)
+                .ok_or_else(|| malformed("value offsets are not monotonic".into()))?;
+            self.offsets.push((base + rebased) as u32);
+        }
+        Ok(())
+    }
+}
+
+impl DynCells {
+    /// Appends cells `slots` of `src`, which must be the same variant.
+    fn extend_from(&mut self, src: &DynCells, slots: Range<usize>) -> Result<(), LogSegError> {
+        let short = || malformed(format!("{} cells, too few for {slots:?}", src.len()));
+        match (&mut *self, src) {
+            (DynCells::Str(d), DynCells::Str(s)) => d.extend_from(s, slots)?,
+            (DynCells::Bytes(d), DynCells::Bytes(s)) => {
+                let base = d.values.len();
+                d.values.extend_from(&s.values, slots.clone())?;
+                let from = s
+                    .nested
+                    .partition_point(|(slot, _)| (*slot as usize) < slots.start);
+                for (slot, value) in &s.nested[from..] {
+                    let slot = *slot as usize;
+                    if slot >= slots.end {
+                        break;
+                    }
+                    let at = u32::try_from(base + slot - slots.start).map_err(|_| {
+                        LogSegError::LimitExceeded("more than u32::MAX cells".into())
+                    })?;
+                    d.nested.push((at, value.clone()));
+                }
+            }
+            (DynCells::I64(d), DynCells::I64(s)) => {
+                d.extend_from_slice(s.get(slots.clone()).ok_or_else(short)?)
+            }
+            (DynCells::F64(d), DynCells::F64(s)) => {
+                d.extend_from_slice(s.get(slots.clone()).ok_or_else(short)?)
+            }
+            (DynCells::Bool(d), DynCells::Bool(s)) => {
+                d.extend_from_slice(s.get(slots.clone()).ok_or_else(short)?)
+            }
+            (d, s) => {
+                return Err(malformed(format!(
+                    "{:?} cells cannot be appended to a {:?} column",
+                    s.field_type(),
+                    d.field_type(),
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StrColumnDict {
+    /// The dictionary of cells `slots`: the entries their ids reference, in
+    /// this dictionary's order.
+    fn narrowed(&self, slots: Range<usize>) -> Result<StrColumnDict, LogSegError> {
+        let ids = self.ids.get(slots.clone()).ok_or_else(|| {
+            malformed(format!(
+                "{} dictionary ids, too few for {slots:?}",
+                self.ids.len()
+            ))
+        })?;
+        let mut remap: Vec<u32> = vec![u32::MAX; self.distinct.len()];
+        for &id in ids {
+            *remap
+                .get_mut(id as usize)
+                .ok_or_else(|| malformed(format!("dictionary id {id} past its entries")))? = 0;
+        }
+        let mut distinct = Vec::new();
+        for (i, slot) in remap.iter_mut().enumerate() {
+            if *slot != u32::MAX {
+                *slot = distinct.len() as u32;
+                distinct.push(self.distinct[i].clone());
+            }
+        }
+        Ok(StrColumnDict {
+            distinct,
+            ids: ids.iter().map(|&id| remap[id as usize]).collect(),
+        })
+    }
+
+    /// Appends `other`'s ids, rewritten into this dictionary: each of
+    /// `other`'s entries is looked up here once and added when missing.
+    fn merge(&mut self, other: &StrColumnDict) -> Result<(), LogSegError> {
+        if self.distinct.len().saturating_add(other.distinct.len()) > u32::MAX as usize {
+            return Err(LogSegError::LimitExceeded(
+                "merged dictionary past u32::MAX entries".into(),
+            ));
+        }
+        let mut added: Vec<usize> = Vec::new();
+        let remap: Vec<u32> = {
+            let mut index: HashMap<&[u8], u32> = HashMap::with_capacity(self.distinct.len());
+            for (i, v) in self.distinct.iter().enumerate() {
+                index.entry(v.as_slice()).or_insert(i as u32);
+            }
+            let mut next = self.distinct.len() as u32;
+            other
+                .distinct
+                .iter()
+                .enumerate()
+                .map(|(j, v)| {
+                    *index.entry(v.as_slice()).or_insert_with(|| {
+                        added.push(j);
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect()
+        };
+        for j in added {
+            self.distinct.push(other.distinct[j].clone());
+        }
+        for &id in &other.ids {
+            let mapped = remap
+                .get(id as usize)
+                .ok_or_else(|| malformed(format!("dictionary id {id} past its entries")))?;
+            self.ids.push(*mapped);
+        }
+        Ok(())
+    }
+
+    /// Appends one id per cell of `cells`, adding each value not yet an
+    /// entry. Returns false, changing nothing, for cells that are not
+    /// `Str` or `Bytes`.
+    fn intern_cells(&mut self, cells: &DynCells) -> Result<bool, LogSegError> {
+        if !matches!(cells, DynCells::Str(_) | DynCells::Bytes(_)) {
+            return Ok(false);
+        }
+        let mut index: HashMap<Vec<u8>, u32> = self
+            .distinct
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, v)| (v.clone(), i as u32))
+            .collect();
+        for slot in 0..cells.len() {
+            let bytes = cells.bytes_at(slot).unwrap_or_default();
+            let id = match index.get(bytes) {
+                Some(&id) => id,
+                None => {
+                    let id = u32::try_from(self.distinct.len()).map_err(|_| {
+                        LogSegError::LimitExceeded("dictionary past u32::MAX entries".into())
+                    })?;
+                    self.distinct.push(bytes.to_vec());
+                    index.insert(bytes.to_vec(), id);
+                    id
+                }
+            };
+            self.ids.push(id);
+        }
+        Ok(true)
     }
 }
 
