@@ -68,8 +68,13 @@ For every input part it:
    - `postings_original`: the indexed fields the POSTINGS probe sees, without
      the fields the capped-field retry added. Against `columnar` it shows
      whether the retry's extra fields add encode cost. A part where the retry
-     did not run gets the same settings as `columnar`;
-     `parts_with_settings_unlike_the_part` counts the parts where it ran.
+     did not run gets the same settings as `columnar`.
+
+   For each variation, `parts_with_settings_unlike_the_part` counts the parts
+   whose settings it changes: `zstd1` on a part already at level 1,
+   `no_token_blooms` on a part without token blooms and `postings_original`
+   on a part the retry did not touch encode with the part's own settings and
+   are not counted.
 7. With `--features stage-timing`, in every repetition, encodes the part
    once more under the `columnar` arm, closed with
    `RlogWriter::finish_compacted_with_sections`, and reports the encode's
@@ -85,15 +90,16 @@ For every input part it:
    | `postings` | the POSTINGS term pass, field table and section encode (its own zstd included) |
    | `skip_idx_and_key_idx` | SKIP_IDX build and encode, KEY_IDX encode and placement |
    | `section_framing` | per-block bookkeeping, directory encodes, section placement, footer and trailer |
-   | `unattributed` | the measured encode less every section: writer construction, `push_columnar` validation, routing |
+   | `unattributed` | the measured encode less every section: writer construction, `push_columnar` validation, routing, and the drop of the input batch after the footer write |
 
    The writer charges every instant between its columnar build's entry and
    its footer write to exactly one section (a lap clock), so the sections
    cannot sum past the encode unless a section is charged twice. The run
    fails when they do, when `unattributed` is above 5 % of the measured
-   encode, or when this encode does not reproduce the part. Page zstd runs
-   inside page sealing, which ravel-logseg does not time apart, so the tool
-   replays it: it recompresses, at the part's level, the encoded form of
+   encode, when any other row is negative (the page zstd replay below taking
+   longer than the page sections it is subtracted from), or when this encode
+   does not reproduce the part. Page zstd runs inside page sealing, which
+   ravel-logseg does not time apart, so the tool replays it: it recompresses, at the part's level, the encoded form of
    every page in PAGE_DIR at or above the 512-byte compression floor, and
    moves that time from the page row to the `zstd` row
    (`page_zstd_replay_us_per_record`). The replay is a lower bound on the

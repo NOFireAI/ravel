@@ -562,6 +562,16 @@ impl Variation {
         }
         s
     }
+
+    /// Whether this variation changes the setting it varies on `settings`.
+    fn differs(self, settings: &PartSettings, uncapped: &PartSettings) -> bool {
+        let v = self.settings(settings, uncapped);
+        match self {
+            Variation::Zstd1 => v.cfg.zstd_level != settings.cfg.zstd_level,
+            Variation::NoTokenBlooms => v.token_blooms != settings.token_blooms,
+            Variation::PostingsOriginal => v.indexed_fields != settings.indexed_fields,
+        }
+    }
 }
 
 /// One encode of one part under one variation.
@@ -576,7 +586,8 @@ struct VariationSample {
 #[derive(Clone, Copy, Debug)]
 struct SectionSample {
     /// Wall time of writer construction, `push_columnar` and
-    /// `finish_compacted_with_sections`.
+    /// `finish_compacted_with_sections`, including the drop of the input
+    /// batch the finish consumes.
     encode_wall_s: f64,
     sections: ravel_logseg::writer::EncodeSections,
     /// Wall time to recompress the part's row-group dictionary pages
@@ -617,8 +628,8 @@ struct PartResult {
     samples: [Vec<Sample>; ARM_COUNT],
     /// Indexed `[variation][repetition]`.
     variations: [Vec<VariationSample>; 3],
-    /// Whether the `postings_original` settings differ from the part's.
-    postings_original_differs: bool,
+    /// Indexed by variation: whether its settings differ from the part's.
+    variation_differs: [bool; 3],
     #[cfg(feature = "stage-timing")]
     sections: Vec<SectionSample>,
     settings: String,
@@ -877,7 +888,7 @@ fn measure_part(
             settings_cpu_s,
             samples,
             variations,
-            postings_original_differs: uncapped.indexed_fields != settings.indexed_fields,
+            variation_differs: VARIATIONS.map(|v| v.differs(&settings, &uncapped)),
             #[cfg(feature = "stage-timing")]
             sections,
             settings: if capped_retry.is_empty() {
@@ -1105,10 +1116,7 @@ fn variations_report(parts: &[PartResult]) -> Value {
                 "bytes": bytes,
                 "original_bytes": original_bytes,
                 "bytes_vs_original_pct": (bytes as f64 / original_bytes.max(1) as f64 - 1.0) * 100.0,
-                "parts_with_settings_unlike_the_part": match v {
-                    Variation::PostingsOriginal => reached.iter().filter(|p| p.postings_original_differs).count(),
-                    _ => reached.len(),
-                },
+                "parts_with_settings_unlike_the_part": reached.iter().filter(|p| p.variation_differs[i]).count(),
                 "encode_thread_cpu_us_per_record": spread(cpu),
             })
         })
@@ -1123,7 +1131,8 @@ const MAX_UNATTRIBUTED_PCT: f64 = 5.0;
 /// The columnar encode split into the breakdown rows, summed over every part
 /// and repetition, with the failures it shows: a sample that did not
 /// reproduce the part, sections summing to more than the measured encode,
-/// or an unattributed remainder above `MAX_UNATTRIBUTED_PCT`.
+/// an unattributed remainder above `MAX_UNATTRIBUTED_PCT`, or a negative
+/// row (the page zstd replay exceeding the page sections it is taken from).
 #[cfg(feature = "stage-timing")]
 fn encode_sections_report(parts: &[PartResult]) -> (Value, Vec<String>) {
     let mut failures = Vec::new();
@@ -1206,6 +1215,15 @@ fn encode_sections_report(parts: &[PartResult]) -> (Value, Vec<String>) {
         failures.push(format!(
             "encode sections leave {unattributed_pct:.1} % of the measured encode unattributed, above {MAX_UNATTRIBUTED_PCT} %"
         ));
+    }
+    // A negative `unattributed` row is the attributed-sum failure above.
+    for &(name, s) in &rows[..rows.len() - 1] {
+        if s < 0.0 {
+            failures.push(format!(
+                "encode section row {name} is negative: {:.3} us per record",
+                per_record(s)
+            ));
+        }
     }
     let doc = json!({
         "available": true,
@@ -2295,6 +2313,58 @@ mod tests {
                 r.name
             );
         }
+    }
+
+    /// `parts_with_settings_unlike_the_part` counts only the parts where the
+    /// variation changes the part's settings: none for `zstd1` when the parts
+    /// are taken as level 1, and none for `no_token_blooms` on a part without
+    /// token blooms.
+    #[test]
+    fn variation_count_skips_parts_the_variation_leaves_unchanged() {
+        let parts = small_fixture();
+        let n = parts.len();
+        let count = |results: &[PartResult], v: Variation| {
+            variations_report(results)[v.index()]["parts_with_settings_unlike_the_part"]
+                .as_u64()
+                .expect("count")
+        };
+        let (results, _) = measure(parts.clone());
+        assert_ne!(flags().zstd_level, 1);
+        assert_eq!(count(&results, Variation::Zstd1), n as u64);
+        assert_eq!(count(&results, Variation::NoTokenBlooms), n as u64);
+        let level1 = WriterFlags {
+            zstd_level: 1,
+            ..flags()
+        };
+        let (results, _) = run(parts, &level1, 1, PRODUCTION_STEPS).expect("run");
+        assert!(!results.is_empty());
+        assert_eq!(count(&results, Variation::Zstd1), 0);
+        assert_eq!(
+            count(&results, Variation::NoTokenBlooms),
+            results.len() as u64
+        );
+        let mut no_blooms = results[0].part_settings.clone();
+        no_blooms.token_blooms = false;
+        assert!(!Variation::NoTokenBlooms.differs(&no_blooms, &no_blooms));
+        assert!(Variation::NoTokenBlooms.differs(&results[0].part_settings, &no_blooms));
+    }
+
+    /// A page zstd replay longer than the page sections it is taken from
+    /// leaves the page row negative, and the report fails it.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn negative_section_row_fails_the_report() {
+        let (mut results, mismatches) = measure(small_fixture());
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        let (_, failures) = encode_sections_report(&results);
+        assert!(failures.is_empty(), "{failures:?}");
+        results[0].sections[0].replay_dict_s += 1e3;
+        let (doc, failures) = encode_sections_report(&results);
+        assert_eq!(failures.len(), 1, "{failures:?} {doc}");
+        assert!(
+            failures[0].contains("page_encoding_and_page_choice"),
+            "{failures:?}"
+        );
     }
 
     /// On a part where the capped-field retry ran, `postings_original`
