@@ -46,14 +46,14 @@ use ravel_logseg::{
     AttrValue, LogRecord, ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader,
     RlogWriter, stream_attrs_bytes,
 };
+use ravel_maintain::rlog_copy_census::{
+    self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, Tally,
+};
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
     RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket, detect_host_memory_total_bytes,
     host_memory_budget_bytes, merge_memory_budget_bytes, validate_rlog_level2_settings,
     validate_rlog_run_block_target_records, validate_rlog_zstd_level,
-};
-use ravel_maintain::rlog_copy_census::{
-    self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, Tally,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -2604,7 +2604,11 @@ fn check_copy_census(doc: &Value, enabled: bool) -> Vec<String> {
         }
     }
     let pairs = [
-        ("classified_rows", &cc["classified_rows"], &doc["run"]["records_in"]),
+        (
+            "classified_rows",
+            &cc["classified_rows"],
+            &doc["run"]["records_in"],
+        ),
         (
             "classified_bytes",
             &cc["classified_bytes"],

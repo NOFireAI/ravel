@@ -736,7 +736,8 @@ fn block_layout(c: &Input) -> Result<BlockLayout> {
     let mut bytes = vec![0u64; n];
     let mut cols: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut dict_sharing = Vec::new();
-    let bad = || MaintainError::Invariant(format!("{}: PAGE_DIR names a block past SKIP_IDX", c.key));
+    let bad =
+        || MaintainError::Invariant(format!("{}: PAGE_DIR names a block past SKIP_IDX", c.key));
     for g in &c.page_dir.groups {
         for chunk in &g.chunks {
             let mut members: Vec<u32> = Vec::new();
@@ -1059,9 +1060,13 @@ async fn exact_rows(
                     c.key
                 )));
             };
-            let (data, _) =
-                get_counted(store, &c.key, GetRange::Range(start, end), &mut out.exact_cost)
-                    .await?;
+            let (data, _) = get_counted(
+                store,
+                &c.key,
+                GetRange::Range(start, end),
+                &mut out.exact_cost,
+            )
+            .await?;
             stored.push(Some(data));
         } else {
             stored.push(None);
@@ -1230,9 +1235,7 @@ fn brute_overlap(
                 return false;
             };
             let (lo, hi) = ((s, b.ga, t1), (s, b.gb, t2));
-            let own = per_input
-                .get(b.input)
-                .map_or(0, |v| count(v, &lo, &hi));
+            let own = per_input.get(b.input).map_or(0, |v| count(v, &lo, &hi));
             count(&all, &lo, &hi) > own
         })
         .collect()
@@ -1533,10 +1536,7 @@ mod tests {
     }
 
     /// Writes each object under `in/<n>` and returns the keys and bytes.
-    async fn bucket(
-        store: &MemoryStore,
-        objects: Vec<Vec<u8>>,
-    ) -> (Vec<String>, Vec<Vec<u8>>) {
+    async fn bucket(store: &MemoryStore, objects: Vec<Vec<u8>>) -> (Vec<String>, Vec<Vec<u8>>) {
         let mut keys = Vec::new();
         for (i, o) in objects.iter().enumerate() {
             let key = format!("in/{i:04}");
@@ -1702,7 +1702,13 @@ mod tests {
             .map(|t| record(s[0], t, vec![("status".into(), AttrValue::I64(t))]))
             .collect();
         let b: Vec<_> = (0..1100)
-            .map(|t| record(s[1], t, vec![("status".into(), AttrValue::Str("ok".into()))]))
+            .map(|t| {
+                record(
+                    s[1],
+                    t,
+                    vec![("status".into(), AttrValue::Str("ok".into()))],
+                )
+            })
             .collect();
         let store = MemoryStore::new();
         let (keys, _) = bucket(&store, vec![plain(a, 1), plain(b, 2)]).await;
@@ -1746,7 +1752,7 @@ mod tests {
         let mut b = rows(s[1], 0..900);
         b.extend(rows(s[2], 1600..2000));
         let objects = vec![
-            encode(small_blocks.clone(), 1, a),
+            encode(small_blocks, 1, a),
             encode(small_blocks, 2, b),
             plain(rows(s[3], 0..50), 3),
         ];
@@ -1787,7 +1793,10 @@ mod tests {
         let store = MemoryStore::new();
         let (keys, _) = bucket(
             &store,
-            vec![plain(rows(s[0], 0..=100), 1), plain(rows(s[0], 100..200), 2)],
+            vec![
+                plain(rows(s[0], 0..=100), 1),
+                plain(rows(s[0], 100..200), 2),
+            ],
         )
         .await;
         let c = census(&store, &keys, &params(1)).await.expect("census");
@@ -1875,7 +1884,9 @@ mod tests {
             (0..1100)
                 .map(|t| {
                     let v = AttrValue::Str(
-                        blake3::hash(&(t % 300i64).to_le_bytes()).to_hex().to_string(),
+                        blake3::hash(&(t % 300i64).to_le_bytes())
+                            .to_hex()
+                            .to_string(),
                     );
                     record(st, t, vec![("k".into(), v)])
                 })
@@ -1925,13 +1936,13 @@ mod tests {
         for i in 0..5u64 {
             let mut recs = Vec::new();
             for (k, st) in s.iter().take(6).enumerate() {
-                if (k as u64 + i) % 3 == 0 {
+                if (k as u64 + i).is_multiple_of(3) {
                     continue;
                 }
                 let base = (i as i64) * 400 + (k as i64) * 37;
                 recs.extend(rows(*st, (0..300).map(|j| base + j * 3)));
             }
-            objects.push(encode(small_blocks.clone(), i + 1, recs));
+            objects.push(encode(small_blocks, i + 1, recs));
         }
         objects.push(plain(rows(s[6], 0..2000), 6));
         let store = MemoryStore::new();
@@ -1982,7 +1993,10 @@ mod tests {
         let as_written = &w.chunk_windows[0];
         assert_eq!(as_written.chunks, 3);
         assert_eq!(as_written.total_rows, 700);
-        assert_eq!(as_written.copyable_rows, vec![(64, 700), (256, 600), (1024, 0), (4096, 0)]);
+        assert_eq!(
+            as_written.copyable_rows,
+            vec![(64, 700), (256, 600), (1024, 0), (4096, 0)]
+        );
         // A 60 s window joins both s0 inputs into one chunk.
         let w60 = &w.chunk_windows[3];
         assert_eq!(w60.window_ns, Some(60 * sec));
