@@ -1608,6 +1608,11 @@ mod tests {
         assert_eq!(ov.rows, 9000);
         assert_eq!(ov.bytes, c.classification.total.bytes);
         only(&c, Reason::Overlap);
+        // Each block's stream range strictly contains the other input's middle
+        // stream, so metadata decides every block without exact-mode reads.
+        assert_eq!(c.metadata_decided_blocks, c.classification.total.blocks);
+        assert_eq!(c.exact_blocks, 0);
+        assert_eq!(c.exact_cost, PhaseCost::default());
     }
 
     #[tokio::test]
@@ -1945,6 +1950,9 @@ mod tests {
         let v: Vec<u64> = (1..=100).collect();
         assert_eq!(nearest_rank(&v, 50), 50);
         assert_eq!(nearest_rank(&v, 99), 99);
+        assert_eq!(nearest_rank(&[10, 20, 30], 50), 20);
+        let ten: Vec<u64> = (1..=10).collect();
+        assert_eq!(nearest_rank(&ten, 99), 10);
         assert_eq!(nearest_rank(&[7], 99), 7);
         assert_eq!(nearest_rank(&[], 50), 0);
     }
