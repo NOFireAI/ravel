@@ -1,0 +1,476 @@
+//! Gathering decoded block rows into a [`ColumnarLogBatch`] without building a
+//! [`LogRecord`](crate::LogRecord) per row (issue #3853, phase 3).
+//!
+//! The batch a gather yields equals
+//! [`ColumnarLogBatch::from_records`] over the records
+//! `rebuild_record` would build for the same rows, except that a dynamic
+//! `Str`/`Bytes` column the block holds in dictionary form arrives with a
+//! [`StrColumnDict`] in [`ColumnarLogBatch::dyn_col_dicts`]. Each STREAM_DIR
+//! blob is cloned once per batch, not once per row, and a FIELD_DIR column
+//! name is cloned per output column and per residual attribute, not per
+//! cell.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ravel_types::logstream::AttrValue;
+
+use crate::block::{DecodedBlock, StrColumn};
+use crate::columnar_batch::{
+    Bitmap, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, attr_field_type,
+};
+use crate::dict_values::DictValues;
+use crate::error::LogSegError;
+use crate::field_dir::FieldDir;
+use crate::reader::{decode_canonical_attrs_into, i64_at};
+use crate::record::{
+    COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
+    COL_SPAN_ID, COL_STREAM_REF, COL_TRACE_ID, COL_TS, FieldType,
+};
+use crate::stream_dir::StreamDir;
+
+/// A dictionary-shaped column under construction: the block dictionary it
+/// reads through, the batch id each referenced entry took, and the ids.
+struct DictBuild {
+    source: Arc<DictValues>,
+    /// Batch id per source entry, `u32::MAX` until a kept row references it.
+    remap: Vec<u32>,
+    distinct: Vec<Vec<u8>>,
+    ids: Vec<u32>,
+    /// Interner for values that reach this column from another source (an
+    /// `attrs_raw` cell, or a second FIELD_DIR column of the same name and
+    /// type); built on first use.
+    extra: Option<HashMap<Vec<u8>, u32>>,
+}
+
+impl DictBuild {
+    fn new(source: Arc<DictValues>) -> Self {
+        let remap = vec![u32::MAX; source.len()];
+        DictBuild {
+            source,
+            remap,
+            distinct: Vec::new(),
+            ids: Vec::new(),
+            extra: None,
+        }
+    }
+
+    fn intern_new(&mut self, bytes: &[u8]) -> Result<u32, LogSegError> {
+        let id = u32::try_from(self.distinct.len())
+            .map_err(|_| LogSegError::LimitExceeded("dictionary past u32::MAX entries".into()))?;
+        self.distinct.push(bytes.to_vec());
+        if let Some(extra) = &mut self.extra {
+            extra.insert(bytes.to_vec(), id);
+        }
+        Ok(id)
+    }
+
+    /// The batch id of source entry `key`, assigning one on first reference.
+    /// Under `utf8` the entry is checked to be UTF-8 then, once per entry.
+    fn key(&mut self, key: usize, utf8: bool) -> Result<u32, LogSegError> {
+        let slot = *self
+            .remap
+            .get(key)
+            .ok_or_else(|| LogSegError::Corrupted(format!("dictionary key {key} out of range")))?;
+        if slot != u32::MAX {
+            return Ok(slot);
+        }
+        let bytes = self
+            .source
+            .entry(key)
+            .ok_or_else(|| LogSegError::Corrupted(format!("dictionary key {key} out of range")))?
+            .to_vec();
+        if utf8 {
+            std::str::from_utf8(&bytes)
+                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+        }
+        let id = match self.extra.as_ref().and_then(|m| m.get(&bytes)) {
+            Some(&id) => id,
+            None => self.intern_new(&bytes)?,
+        };
+        self.remap[key] = id;
+        Ok(id)
+    }
+
+    /// The batch id of `bytes` arriving from a source other than `source`.
+    fn value(&mut self, bytes: &[u8]) -> Result<u32, LogSegError> {
+        if self.extra.is_none() {
+            let map = self
+                .distinct
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.clone(), i as u32))
+                .collect();
+            self.extra = Some(map);
+        }
+        if let Some(&id) = self.extra.as_ref().and_then(|m| m.get(bytes)) {
+            return Ok(id);
+        }
+        self.intern_new(bytes)
+    }
+}
+
+/// One output dynamic column under construction.
+struct ColBuild {
+    name: String,
+    ty: FieldType,
+    cells: DynCells,
+    validity: Bitmap,
+    dict: Option<DictBuild>,
+    /// The output row (plus one) whose cell this column last took, so a
+    /// later same-`(name, type)` attribute of that row becomes a residual.
+    taken: usize,
+}
+
+impl ColBuild {
+    fn new(name: String, ty: FieldType, rows: usize) -> Self {
+        ColBuild {
+            name,
+            ty,
+            cells: DynCells::new(ty),
+            validity: Bitmap::with_capacity(rows),
+            dict: None,
+            taken: 0,
+        }
+    }
+
+    fn mark(&mut self, row: usize) {
+        self.validity.pad_to(row);
+        self.validity.push(true);
+        self.taken = row + 1;
+    }
+
+    /// Takes `bytes` as this column's cell for output row `row`.
+    fn push_bytes(&mut self, row: usize, bytes: &[u8]) -> Result<(), LogSegError> {
+        match &mut self.cells {
+            DynCells::Str(v) => {
+                std::str::from_utf8(bytes)
+                    .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+                v.try_push(bytes)?;
+            }
+            DynCells::Bytes(b) => b.values.try_push(bytes)?,
+            other => {
+                return Err(LogSegError::Corrupted(format!(
+                    "a byte value cannot be a cell of a {:?} column",
+                    other.field_type()
+                )));
+            }
+        }
+        if let Some(d) = &mut self.dict {
+            let id = d.value(bytes)?;
+            d.ids.push(id);
+        }
+        self.mark(row);
+        Ok(())
+    }
+
+    /// Takes source dictionary entry `key` of `source` as the cell for `row`.
+    fn push_key(
+        &mut self,
+        row: usize,
+        source: &Arc<DictValues>,
+        key: usize,
+    ) -> Result<(), LogSegError> {
+        let same = self
+            .dict
+            .as_ref()
+            .is_some_and(|d| Arc::ptr_eq(&d.source, source));
+        if self.dict.is_none() && self.cells.is_empty() {
+            self.dict = Some(DictBuild::new(Arc::clone(source)));
+        } else if !same {
+            let bytes = source.entry(key).ok_or_else(|| {
+                LogSegError::Corrupted(format!("dictionary key {key} out of range"))
+            })?;
+            return self.push_bytes(row, bytes);
+        }
+        let Some(d) = &mut self.dict else {
+            return Err(LogSegError::Corrupted("dictionary column lost".into()));
+        };
+        let utf8 = matches!(self.cells, DynCells::Str(_));
+        let id = d.key(key, utf8)?;
+        let bytes = d
+            .distinct
+            .get(id as usize)
+            .ok_or_else(|| LogSegError::Corrupted("dictionary id out of range".into()))?;
+        match &mut self.cells {
+            DynCells::Str(v) => v.try_push(bytes)?,
+            DynCells::Bytes(b) => b.values.try_push(bytes)?,
+            other => {
+                return Err(LogSegError::Corrupted(format!(
+                    "a byte value cannot be a cell of a {:?} column",
+                    other.field_type()
+                )));
+            }
+        }
+        d.ids.push(id);
+        self.mark(row);
+        Ok(())
+    }
+
+    fn push_value(&mut self, row: usize, value: &AttrValue) -> Result<(), LogSegError> {
+        if self.dict.is_some() {
+            if let AttrValue::Str(s) = value {
+                return self.push_bytes(row, s.as_bytes());
+            }
+            if let AttrValue::Bytes(b) = value {
+                return self.push_bytes(row, b);
+            }
+            // A List or Map keeps its original beside the canonical bytes,
+            // which only the plain shape carries.
+            self.dict = None;
+        }
+        self.cells.push_value(value)?;
+        self.mark(row);
+        Ok(())
+    }
+}
+
+/// The output columns, indexed by name and type.
+#[derive(Default)]
+struct Columns {
+    cols: Vec<ColBuild>,
+    by_name: HashMap<String, [Option<usize>; 5]>,
+}
+
+impl Columns {
+    fn index(&mut self, name: &str, ty: FieldType, rows: usize) -> usize {
+        let t = match ty {
+            FieldType::Str => 0,
+            FieldType::I64 => 1,
+            FieldType::F64 => 2,
+            FieldType::Bool => 3,
+            FieldType::Bytes => 4,
+        };
+        if let Some(Some(i)) = self.by_name.get(name).map(|slots| slots[t]) {
+            return i;
+        }
+        let i = self.cols.len();
+        self.cols.push(ColBuild::new(name.to_string(), ty, rows));
+        self.by_name.entry(name.to_string()).or_insert([None; 5])[t] = Some(i);
+        i
+    }
+}
+
+/// The batch holding block rows `rows` of `block`, in that order, as
+/// [`ColumnarLogBatch::from_records`] would build it from the records
+/// `rebuild_record` yields for them (see the module docs for the one
+/// difference, the dictionary shape). `block` must be a decode of every
+/// column: a fixed column it lacks is a `Corrupted` error, as it is for
+/// `rebuild_record`.
+pub(crate) fn gather_rows(
+    stream_dir: &StreamDir,
+    field_dir: &FieldDir,
+    block: &DecodedBlock,
+    rows: &[usize],
+) -> Result<ColumnarLogBatch, LogSegError> {
+    let n = rows.len();
+    let mut out = ColumnarLogBatch::new();
+    out.num_rows = n;
+
+    // Stream identity: each used STREAM_DIR entry once, in id order.
+    let entries = stream_dir.entries();
+    let mut srefs: Vec<u32> = Vec::with_capacity(n);
+    for &row in rows {
+        let sref = u32::try_from(i64_at(block, COL_STREAM_REF, row)?)
+            .map_err(|_| LogSegError::Corrupted("stream_ref range".into()))?;
+        if entries.get(sref as usize).is_none() {
+            return Err(LogSegError::Corrupted("stream_ref out of range".into()));
+        }
+        srefs.push(sref);
+    }
+    let mut used: Vec<u32> = srefs.clone();
+    used.sort_unstable();
+    used.dedup();
+    used.sort_by_key(|&s| entries[s as usize].stream_id);
+    let mut local = HashMap::with_capacity(used.len());
+    for (i, &s) in used.iter().enumerate() {
+        local.insert(s, i as u32);
+        out.stream_ids.push(entries[s as usize].stream_id);
+        out.stream_attrs.push(entries[s as usize].blob.clone());
+    }
+    out.stream_refs = srefs.iter().map(|s| local[s]).collect();
+
+    let ts = block.i64_column(COL_TS);
+    let observed = block.i64_column(COL_OBSERVED_TS);
+    let severity = block.i64_column(COL_SEVERITY_NUM);
+    let flags = block.i64_column(COL_FLAGS);
+    let fixed = |col: Option<&crate::block::I64Column>, id: u32, row: usize| {
+        col.and_then(|c| c.get(row))
+            .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {id}")))
+    };
+    let severity_text = block.str_column(COL_SEVERITY_TEXT);
+    let body = block.str_column(COL_BODY);
+    let trace = block.fixed_col(COL_TRACE_ID);
+    let span = block.fixed_col(COL_SPAN_ID);
+    out.ts_ns.reserve(n);
+    out.observed_ts_ns.reserve(n);
+    out.severity_num.reserve(n);
+    out.flags.reserve(n);
+    for &row in rows {
+        out.ts_ns.push(fixed(ts, COL_TS, row)?);
+        out.observed_ts_ns
+            .push(fixed(observed, COL_OBSERVED_TS, row)?);
+        out.severity_num
+            .push(fixed(severity, COL_SEVERITY_NUM, row)? as u8);
+        out.flags.push(fixed(flags, COL_FLAGS, row)? as u32);
+        for (col, dst) in [
+            (severity_text, &mut out.severity_text),
+            (body, &mut out.body),
+        ] {
+            let bytes = col.and_then(|c| c.cell(row)).unwrap_or_default();
+            std::str::from_utf8(bytes)
+                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+            dst.try_push(bytes)?;
+        }
+        for (col, width, what, buf, validity) in [
+            (
+                trace,
+                16,
+                "trace_id width",
+                &mut out.trace_id,
+                &mut out.trace_id_validity,
+            ),
+            (
+                span,
+                8,
+                "span_id width",
+                &mut out.span_id,
+                &mut out.span_id_validity,
+            ),
+        ] {
+            match col.and_then(|c| c.get(row)).and_then(Option::as_ref) {
+                Some(id) if id.len() == width => {
+                    buf.extend_from_slice(id);
+                    validity.push(true);
+                }
+                Some(_) => return Err(LogSegError::Corrupted(what.into())),
+                None => validity.push(false),
+            }
+        }
+    }
+
+    // Dynamic attributes, in the order `rebuild_record` lists them: FIELD_DIR
+    // columns in directory order, then the row's `attrs_raw` pairs. The first
+    // occurrence of a `(name, type)` takes the column cell; a later one in the
+    // same row is a residual.
+    let mut columns = Columns::default();
+    let fd: Vec<usize> = field_dir
+        .entries()
+        .iter()
+        .map(|e| columns.index(&e.name, e.ty, n))
+        .collect();
+    out.residual_attrs = vec![Vec::new(); n];
+    let attrs_raw = block.str_column(COL_ATTRS_RAW);
+    let mut raw_pairs: Vec<(String, AttrValue)> = Vec::new();
+    for (out_row, &row) in rows.iter().enumerate() {
+        for (e, &ci) in field_dir.entries().iter().zip(&fd) {
+            let col = &mut columns.cols[ci];
+            let first = col.taken != out_row + 1;
+            match e.ty {
+                FieldType::Str | FieldType::Bytes => {
+                    let Some(sc) = block.str_column(e.column_id) else {
+                        continue;
+                    };
+                    match sc {
+                        StrColumn::Dict(d) => {
+                            let Some(key) = d.key(row) else { continue };
+                            if first {
+                                col.push_key(out_row, d.values(), key as usize)?;
+                            } else {
+                                let bytes = d.values().entry(key as usize).ok_or_else(|| {
+                                    LogSegError::Corrupted("dictionary key out of range".into())
+                                })?;
+                                out.residual_attrs[out_row]
+                                    .push((e.name.clone(), byte_value(e.ty, bytes)?));
+                            }
+                        }
+                        StrColumn::Plain(_) => {
+                            let Some(bytes) = sc.cell(row) else { continue };
+                            if first {
+                                col.push_bytes(out_row, bytes)?;
+                            } else {
+                                out.residual_attrs[out_row]
+                                    .push((e.name.clone(), byte_value(e.ty, bytes)?));
+                            }
+                        }
+                    }
+                }
+                FieldType::I64 | FieldType::F64 | FieldType::Bool => {
+                    let value = match e.ty {
+                        FieldType::I64 => block
+                            .i64_column(e.column_id)
+                            .and_then(|c| c.get(row))
+                            .map(AttrValue::I64),
+                        FieldType::F64 => block
+                            .f64_col(e.column_id)
+                            .and_then(|c| c.get(row).copied().flatten())
+                            .map(|bits| AttrValue::F64(f64::from_bits(bits))),
+                        _ => block
+                            .bool_col(e.column_id)
+                            .and_then(|c| c.get(row).copied().flatten())
+                            .map(AttrValue::Bool),
+                    };
+                    let Some(value) = value else { continue };
+                    if first {
+                        col.push_value(out_row, &value)?;
+                    } else {
+                        out.residual_attrs[out_row].push((e.name.clone(), value));
+                    }
+                }
+            }
+        }
+        let Some(raw) = attrs_raw.and_then(|c| c.cell(row)) else {
+            continue;
+        };
+        raw_pairs.clear();
+        decode_canonical_attrs_into(raw, &mut raw_pairs)?;
+        for (name, value) in raw_pairs.drain(..) {
+            let ci = columns.index(&name, attr_field_type(&value), n);
+            let col = &mut columns.cols[ci];
+            if col.taken == out_row + 1 {
+                out.residual_attrs[out_row].push((name, value));
+            } else {
+                col.push_value(out_row, &value)?;
+            }
+        }
+    }
+
+    // Columns in `(name, type)` order, as `from_records` lists them; a column
+    // no kept row has a cell in is left out, since the writer would give it a
+    // FIELD_DIR entry.
+    let mut cols = columns.cols;
+    cols.retain(|c| !c.cells.is_empty());
+    cols.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
+    });
+    let any_dict = cols.iter().any(|c| c.dict.is_some());
+    for mut c in cols {
+        c.validity.pad_to(n);
+        if any_dict {
+            out.dyn_col_dicts.push(c.dict.map(|d| StrColumnDict {
+                distinct: d.distinct,
+                ids: d.ids,
+            }));
+        }
+        out.dyn_columns.push(DynColumn {
+            name: c.name,
+            field_type: c.ty,
+            cells: c.cells,
+            validity: c.validity,
+        });
+    }
+    Ok(out)
+}
+
+/// The attribute value a `Str` or `Bytes` column's stored bytes rebuild to.
+fn byte_value(ty: FieldType, bytes: &[u8]) -> Result<AttrValue, LogSegError> {
+    Ok(match ty {
+        FieldType::Str => AttrValue::Str(
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?,
+        ),
+        _ => AttrValue::Bytes(bytes.to_vec()),
+    })
+}
