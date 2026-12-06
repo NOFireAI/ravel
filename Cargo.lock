@@ -4822,6 +4822,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
  "uuid",
  "zstd",

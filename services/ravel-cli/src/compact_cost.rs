@@ -125,7 +125,10 @@ impl Window {
 /// One two-level merge's windows: plan (merge started to the read-mode event:
 /// input catalog load and bucket plan), level 1 (to the two-level event; it
 /// includes the run catalog load and the level-2 plan), level 2 (to merge
-/// ended) and publish (merge ended to the end of the call). Every record
+/// ended) and publish (merge ended to the end of the call). The compactor
+/// publishes its compaction record before it emits merge ended, so that
+/// publish is inside `level2`, and `publish` is only the call's tail after the
+/// merge; the cut matches `rlog_compaction_profile`'s. Every record
 /// passes through both levels, so each level's CPU per record divides by the
 /// merge's input records.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,6 +438,9 @@ impl Subscriber for Forward {
     fn clone_span(&self, id: &span::Id) -> span::Id {
         self.prev.clone_span(id)
     }
+    fn current_span(&self) -> tracing_core::span::Current {
+        self.prev.current_span()
+    }
     fn try_close(&self, id: span::Id) -> bool {
         self.prev.try_close(id)
     }
@@ -642,6 +648,27 @@ mod tests {
         let cost = meter.finish();
         assert_eq!(cost.input_records, 42);
         assert_eq!(cost.split, Err("the merge ran single-level".to_string()));
+    }
+
+    /// `Span::current()` under the meter names the span the work entered,
+    /// as it does under the binary's own subscriber, so a `record` on it
+    /// still lands.
+    #[test]
+    fn the_meter_forwards_the_current_span() {
+        let prev = Dispatch::new(tracing_subscriber::registry());
+        tracing::dispatcher::with_default(&prev, || {
+            let meter = CostMeter::start();
+            tracing::dispatcher::with_default(&meter.dispatch(), || {
+                let span = tracing::info_span!("compaction");
+                let _entered = span.enter();
+                let current = tracing::Span::current();
+                assert!(
+                    !current.is_none(),
+                    "Span::current() is none under the meter"
+                );
+                assert_eq!(current.id(), span.id());
+            });
+        });
     }
 
     fn emit_as_maintain(message: &str, input_records: Option<u64>) {
