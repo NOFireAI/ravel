@@ -516,6 +516,12 @@ struct LoadLedger {
     failed_requests: u64,
 }
 
+/// Post one scrape at the wall-clock instant it is stamped with, every
+/// interval. A Remote Write request is acknowledged only after its flush
+/// commits (docs/consistency-model.md), which takes longer than a smoke
+/// interval, so each scrape's requests run on their own task: awaiting them
+/// here would stamp every later scrape further behind the clock and leave the
+/// live windows, which end at the walk's t0, without rows.
 async fn run_load(
     workload: &'static WorkloadFile,
     profile: &'static Profile,
@@ -532,6 +538,7 @@ async fn run_load(
     let interval_ms = i64::try_from(load.scrape_interval_ms)?;
     let mut buf = Vec::new();
     let mut step = 0u64;
+    let mut posts = tokio::task::JoinSet::new();
     while !stop.load(Ordering::SeqCst) {
         sleep_until_ns((base_ms + i64::try_from(step)? * interval_ms) * 1_000_000).await;
         if stop.load(Ordering::SeqCst) {
@@ -555,43 +562,82 @@ async fn run_load(
             }
         }
         let generated = points.len() as u64;
-        let mut accepted = 0u64;
-        let mut failed = 0u64;
-        for chunk in points.chunks(load.series_per_body) {
-            let body = encode_rw1_points(chunk).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let sent = client
-                .post(&url)
-                .header("content-type", "application/x-protobuf")
-                .header("content-encoding", "snappy")
-                .header("x-prometheus-remote-write-version", "0.1.0")
-                .header("authorization", format!("Bearer {TOKEN}"))
-                .body(body)
-                .send()
-                .await;
-            match sent {
-                Ok(response) if response.status().is_success() => accepted += chunk.len() as u64,
-                Ok(response) => {
-                    failed += 1;
-                    let code = response.status();
-                    let text = response.text().await.unwrap_or_default();
-                    println!(
-                        "load: step {step}: HTTP {code}: {}",
-                        text.chars().take(200).collect::<String>()
-                    );
-                }
-                Err(err) => {
-                    failed += 1;
-                    println!("load: step {step}: {err}");
-                }
-            }
-        }
-        if let Ok(mut ledger) = ledger.lock() {
-            ledger.steps.push((wall_now_ns(), generated, accepted));
-            ledger.failed_requests += failed;
+        let bodies = points
+            .chunks(load.series_per_body)
+            .map(|chunk| {
+                encode_rw1_points(chunk)
+                    .map(|body| (chunk.len() as u64, body))
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        posts.spawn(post_step(
+            client.clone(),
+            url.clone(),
+            step,
+            generated,
+            bodies,
+            Arc::clone(&ledger),
+        ));
+        while let Some(done) = posts.try_join_next() {
+            done.context("load post task")?;
         }
         step += 1;
     }
+    while let Some(done) = posts.join_next().await {
+        done.context("load post task")?;
+    }
     Ok(())
+}
+
+/// One scrape's requests, concurrently, recorded in the ledger once all are
+/// answered.
+async fn post_step(
+    client: reqwest::Client,
+    url: String,
+    step: u64,
+    generated: u64,
+    bodies: Vec<(u64, Vec<u8>)>,
+    ledger: Arc<Mutex<LoadLedger>>,
+) {
+    let mut requests = tokio::task::JoinSet::new();
+    for (points, body) in bodies {
+        let request = client
+            .post(&url)
+            .header("content-type", "application/x-protobuf")
+            .header("content-encoding", "snappy")
+            .header("x-prometheus-remote-write-version", "0.1.0")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(body);
+        requests.spawn(async move { (points, request.send().await) });
+    }
+    let mut accepted = 0u64;
+    let mut failed = 0u64;
+    while let Some(done) = requests.join_next().await {
+        match done {
+            Ok((points, Ok(response))) if response.status().is_success() => accepted += points,
+            Ok((_, Ok(response))) => {
+                failed += 1;
+                let code = response.status();
+                let text = response.text().await.unwrap_or_default();
+                println!(
+                    "load: step {step}: HTTP {code}: {}",
+                    text.chars().take(200).collect::<String>()
+                );
+            }
+            Ok((_, Err(err))) => {
+                failed += 1;
+                println!("load: step {step}: {err}");
+            }
+            Err(err) => {
+                failed += 1;
+                println!("load: step {step}: request task: {err}");
+            }
+        }
+    }
+    if let Ok(mut ledger) = ledger.lock() {
+        ledger.steps.push((wall_now_ns(), generated, accepted));
+        ledger.failed_requests += failed;
+    }
 }
 
 // --- sampler -------------------------------------------------------------
