@@ -167,11 +167,33 @@ const TESTS: [(&str, fn()); 2] = [
     ),
 ];
 
+/// Flags libtest accepts that change nothing here: output capture and display
+/// (nextest runs each test with `--nocapture`), and `--include-ignored`, since
+/// this binary has no ignored tests.
+const IGNORED_FLAGS: [&str; 5] = [
+    "--nocapture",
+    "--include-ignored",
+    "--show-output",
+    "--quiet",
+    "-q",
+];
+
+/// Flags that take a value which changes nothing here, in `--flag value` or
+/// `--flag=value` form. `--format` only affects `--list`, whose output is the
+/// terse form nextest asks for.
+const IGNORED_VALUE_FLAGS: [&str; 3] = ["--format", "--color", "--test-threads"];
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(101);
+}
+
 /// The subset of libtest's command line that `cargo test` and nextest use:
 /// `--list` (nextest lists with `--format terse`, then again with `--ignored`),
-/// name filters with `--exact` and `--skip`, and `--ignored` to run only
-/// ignored tests, of which this binary has none. A failing test panics, which
-/// exits the process non-zero.
+/// name filters with `--exact` and `--skip`, `--ignored` to run only ignored
+/// tests, of which this binary has none, and the flags above. Any other flag
+/// is refused, so an argument this parser does not know never turns into a
+/// name filter that selects nothing and passes.
 fn main() {
     let mut list = false;
     let mut exact = false;
@@ -180,16 +202,34 @@ fn main() {
     let mut skips = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--list" => list = true,
-            "--exact" => exact = true,
-            "--ignored" => ignored_only = true,
-            "--skip" => skips.extend(args.next()),
-            "--format" | "--color" | "--test-threads" | "--logfile" | "-Z" => {
-                args.next();
+        if !arg.starts_with('-') {
+            filters.push(arg);
+            continue;
+        }
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let takes_value = flag == "--skip" || IGNORED_VALUE_FLAGS.contains(&flag);
+        if !takes_value {
+            if inline_value.is_some() {
+                usage_error(&format!("flag {flag} takes no value: {arg}"));
             }
-            _ if arg.starts_with('-') => {}
-            _ => filters.push(arg),
+            match flag {
+                "--list" => list = true,
+                "--exact" => exact = true,
+                "--ignored" => ignored_only = true,
+                _ if IGNORED_FLAGS.contains(&flag) => {}
+                _ => usage_error(&format!("unrecognized argument {arg}")),
+            }
+            continue;
+        }
+        let value = match inline_value.or_else(|| args.next()) {
+            Some(value) => value,
+            None => usage_error(&format!("flag {flag} needs a value")),
+        };
+        if flag == "--skip" {
+            skips.push(value);
         }
     }
     let matches = |name: &str, pattern: &String| {
@@ -212,13 +252,29 @@ fn main() {
         return;
     }
     println!("\nrunning {} tests", selected.len());
+    let mut failed = Vec::new();
     for (name, test) in &selected {
-        test();
-        println!("test {name} ... ok");
+        if std::panic::catch_unwind(test).is_ok() {
+            println!("test {name} ... ok");
+        } else {
+            println!("test {name} ... FAILED");
+            failed.push(*name);
+        }
+    }
+    if !failed.is_empty() {
+        println!("\nfailures:");
+        for name in &failed {
+            println!("    {name}");
+        }
     }
     println!(
-        "\ntest result: ok. {} passed; 0 failed; 0 ignored; 0 measured; {} filtered out\n",
-        selected.len(),
+        "\ntest result: {}. {} passed; {} failed; 0 ignored; 0 measured; {} filtered out\n",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        selected.len() - failed.len(),
+        failed.len(),
         TESTS.len() - selected.len()
     );
+    if !failed.is_empty() {
+        std::process::exit(101);
+    }
 }
