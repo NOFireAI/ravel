@@ -9681,9 +9681,9 @@ impl Cli {
         config.unit_concurrency = self.maintain_unit_concurrency.max(1);
         // Issue #4927: the in-merge deadline checks read the wall clock, and
         // the units share one admission rule over this host's cores.
-        config.deadline_clock = Some(ravel_maintain::compact::DeadlineClock(
-            std::sync::Arc::new(crate::maintain::WallClock),
-        ));
+        config.deadline_clock = Some(ravel_maintain::compact::DeadlineClock(std::sync::Arc::new(
+            crate::maintain::WallClock,
+        )));
         if self.maintenance.maintain_compaction_admission == MaintainCompactionAdmissionArg::On {
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
             config.compaction_admission = Some(std::sync::Arc::new(

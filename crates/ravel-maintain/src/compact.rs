@@ -729,9 +729,8 @@ impl CompactionAdmission {
         let concurrent = book.units.len() + 1;
         let held: usize = book.units.iter().map(|unit| unit.shares).sum();
         let free = self.shares.saturating_sub(held);
-        let estimate_at = |shares: usize| {
-            predicted_rlog_unit_wall_ns(rows, self.core_share(shares), concurrent)
-        };
+        let estimate_at =
+            |shares: usize| predicted_rlog_unit_wall_ns(rows, self.core_share(shares), concurrent);
         if free == 0 {
             return AdmissionDecision::Defer {
                 reason: CompactionDeferredReason::NoFreeShare,
@@ -821,7 +820,10 @@ mod admission_tests {
         assert_eq!(four, 4_797_000_000_000);
         for measured_min in [85.0, 90.0] {
             let r = ratio(four, measured_min * 60.0);
-            assert!((0.88..=0.95).contains(&r), "four units at {measured_min}: {r}");
+            assert!(
+                (0.88..=0.95).contains(&r),
+                "four units at {measured_min}: {r}"
+            );
         }
     }
 
@@ -839,7 +841,10 @@ mod admission_tests {
     fn admitted(decision: AdmissionDecision) -> (AdmissionTicket, usize) {
         match decision {
             AdmissionDecision::Admit { ticket, shares, .. } => (ticket, shares),
-            AdmissionDecision::Defer { reason, estimate_ns } => {
+            AdmissionDecision::Defer {
+                reason,
+                estimate_ns,
+            } => {
                 panic!("deferred: {} at {estimate_ns}", reason.name())
             }
         }
@@ -1326,9 +1331,9 @@ async fn compact_bucket_scoped(
     // claim and before any read that scales with the bucket.
     let (_admission_ticket, admitted_shares) = match &config.compaction_admission {
         Some(admission) if merges_rlog(bucket) => {
-            let rows = inputs
-                .iter()
-                .fold(0u64, |sum, input| sum.saturating_add(input.record.sample_count));
+            let rows = inputs.iter().fold(0u64, |sum, input| {
+                sum.saturating_add(input.record.sample_count)
+            });
             match admission.admit(rows) {
                 AdmissionDecision::Admit {
                     ticket,

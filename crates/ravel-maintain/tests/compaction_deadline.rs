@@ -60,11 +60,7 @@ struct PastAfterFirstRead {
 
 impl Clock for PastAfterFirstRead {
     fn now_ns(&self) -> i64 {
-        if self
-            .reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            == 0
-        {
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             self.start_ns
         } else {
             self.start_ns + DEFAULT_MAX_COMPACTION_LIFETIME_NS + 1
@@ -141,14 +137,10 @@ async fn sixty_inputs_per_input_bytes(scratch: &std::path::Path) -> u64 {
         level1_workers: Some(1),
         ..two_level(1 << 20, (1 << 20) - 1, scratch)
     };
-    let refused = ravel_maintain::compact_bucket(
-        &probe,
-        &FixedClock::new(sealed_now_ns()),
-        &config,
-        &b,
-    )
-    .await
-    .expect("a refusal is an outcome");
+    let refused =
+        ravel_maintain::compact_bucket(&probe, &FixedClock::new(sealed_now_ns()), &config, &b)
+            .await
+            .expect("a refusal is an outcome");
     match refused {
         CompactionOutcome::TwoLevelUnsupported {
             check:
@@ -398,13 +390,8 @@ async fn admission_fixture(admission: CompactionAdmission) -> (MaintainReport, M
         let config = config.clone();
         tokio::spawn(async move {
             let b = Bucket::new(tenant_hash(), Signal::Logs, SHARD, ADMISSION_HOURS[0]);
-            ravel_maintain::compact_bucket(
-                &*store,
-                &FixedClock::new(sealed_now_ns()),
-                &config,
-                &b,
-            )
-            .await
+            ravel_maintain::compact_bucket(&*store, &FixedClock::new(sealed_now_ns()), &config, &b)
+                .await
         })
     };
     gate.wait_until_held(1).await;
@@ -418,7 +405,10 @@ async fn admission_fixture(admission: CompactionAdmission) -> (MaintainReport, M
     }
     let a = unit_a.await.expect("unit A joined").expect("unit A ran");
     assert!(
-        matches!(a, CompactionOutcome::Compacted { .. } | CompactionOutcome::AlreadyCompacted),
+        matches!(
+            a,
+            CompactionOutcome::Compacted { .. } | CompactionOutcome::AlreadyCompacted
+        ),
         "{a:?}"
     );
     assert_eq!(admission.running_units(), 0, "every admission released");
