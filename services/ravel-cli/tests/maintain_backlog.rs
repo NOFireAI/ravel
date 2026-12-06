@@ -207,14 +207,43 @@ fn only_bucket(report: &BacklogReport) -> &BucketBacklog {
     &report.buckets[0]
 }
 
+/// The split identity, for every untombstoned bucket: on-time committed rows
+/// are on-time superseded + eligible outstanding + unsealed + stranded. No
+/// fixture here has a compaction record name a late record, so every
+/// superseded row is on time.
+fn assert_split(report: &BacklogReport) {
+    for b in report.buckets.iter().filter(|b| !b.tombstoned) {
+        assert_eq!(
+            b.committed_rows,
+            b.superseded_rows + b.eligible_outstanding_rows + b.unsealed_rows + b.stranded_rows,
+            "split identity: {b:#?}"
+        );
+    }
+}
+
+/// A rewrite record key in `hour`; the report lists it and never reads it.
+fn rewrite_key(shard: u32, hour: u32) -> String {
+    keys::rewrite_record_key(
+        &tenant_hash(),
+        Signal::Logs,
+        shard,
+        hour,
+        "00000000000000aa",
+    )
+    .unwrap()
+}
+
 /// A sealed hour whose winner names two of three inputs: committed 23,
-/// superseded 12, eligible outstanding 11, with the cold run's requests.
+/// superseded 12, and the third record's 11 rows stranded, because the
+/// compactor's listing gate refuses an hour that holds a compaction record.
+/// The cold run's requests are pinned too.
 #[tokio::test]
 async fn sealed_hour_counts_rows_the_winner_names() {
     let mut fixture = Fixture::new(MemoryStore::new());
     partial_hour(&mut fixture).await;
     let since = plannable_at(HOUR);
     let report = fixture.run(since + 90 * 1_000_000_000).await;
+    assert_split(&report);
 
     let expected = BucketBacklog {
         shard: 0,
@@ -227,25 +256,29 @@ async fn sealed_hour_counts_rows_the_winner_names() {
         winning_compaction_records: 1,
         superseded_rows: 12,
         superseded_inputs_unlisted: 0,
-        eligible_outstanding_rows: 11,
+        eligible_outstanding_rows: 0,
         unsealed_rows: 0,
+        stranded_rows: 11,
         sealed: true,
         plannable_since_ns: Some(since),
-        oldest_eligible_age_s: Some(90),
+        oldest_eligible_age_s: None,
         rewrite_records: 0,
         tombstoned: false,
     };
     assert_eq!(only_bucket(&report), &expected);
     assert_eq!(report.totals.committed_rows, 23);
     assert_eq!(report.totals.superseded_rows, 12);
-    assert_eq!(report.totals.eligible_outstanding_rows, 11);
-    assert_eq!(report.totals.oldest_eligible_age_s, Some(90));
+    assert_eq!(report.totals.eligible_outstanding_rows, 0);
+    assert_eq!(report.totals.stranded_rows, 11);
+    assert_eq!(report.totals.oldest_eligible_age_s, None);
+    // A shard whose only outstanding rows are stranded has no eligible hour.
     assert_eq!(report.shards.len(), 1);
-    assert_eq!(report.shards[0].oldest_eligible_hour, Some(HOUR));
-    assert_eq!(report.shards[0].oldest_eligible_age_s, Some(90));
+    assert_eq!(report.shards[0].eligible_outstanding_rows, 0);
+    assert_eq!(report.shards[0].stranded_rows, 11);
+    assert_eq!(report.shards[0].oldest_eligible_hour, None);
+    assert_eq!(report.shards[0].oldest_eligible_age_s, None);
     assert_eq!(report.requests.list_pages, 1);
     assert_eq!(report.requests.get, 4);
-    assert_eq!(report.requests.head, 0);
     assert_eq!(report.requests.cache_hits, 0);
     assert_eq!(report.requests.bytes_read, fixture.bytes_written);
     assert_eq!(report.notice, None);
@@ -258,11 +291,13 @@ async fn paginated_listing_gives_the_same_counts() {
     let mut fixture = Fixture::new(MemoryStore::with_page_size(2));
     partial_hour(&mut fixture).await;
     let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert_eq!(bucket.committed_rows, 23);
     assert_eq!(bucket.superseded_rows, 12);
-    assert_eq!(bucket.eligible_outstanding_rows, 11);
-    assert_eq!(bucket.oldest_eligible_age_s, Some(0));
+    assert_eq!(bucket.eligible_outstanding_rows, 0);
+    assert_eq!(bucket.stranded_rows, 11);
+    assert_eq!(bucket.oldest_eligible_age_s, None);
     assert_eq!(report.requests.list_pages, 3);
     assert_eq!(report.requests.get, 4);
 }
@@ -276,12 +311,86 @@ async fn superseding_chain_counts_rows_once() {
     let (v1_key, _) = compaction_bytes(0, HOUR, &[1, 2], None);
     fixture.compaction(0, HOUR, &[1, 2], Some(&v1_key)).await;
     let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert_eq!(bucket.compaction_records, 2);
     assert_eq!(bucket.winning_compaction_records, 1);
     assert_eq!(bucket.committed_rows, 23);
     assert_eq!(bucket.superseded_rows, 12);
-    assert_eq!(bucket.eligible_outstanding_rows, 11);
+    assert_eq!(bucket.eligible_outstanding_rows, 0);
+    assert_eq!(bucket.stranded_rows, 11);
+}
+
+/// A sealed hour with commit records and no compaction or rewrite record:
+/// every on-time row is eligible and none is stranded.
+#[tokio::test]
+async fn sealed_hour_without_records_is_all_eligible() {
+    let mut fixture = Fixture::new(MemoryStore::new());
+    fixture.commit(0, HOUR, 1, 5).await;
+    fixture.commit(0, HOUR, 2, 7).await;
+    fixture.commit(0, HOUR, 3, 11).await;
+    let since = plannable_at(HOUR);
+    let report = fixture.run(since + 30 * 1_000_000_000).await;
+    assert_split(&report);
+    let bucket = only_bucket(&report);
+    assert_eq!(bucket.committed_rows, 23);
+    assert_eq!(bucket.superseded_rows, 0);
+    assert_eq!(bucket.eligible_outstanding_rows, 23);
+    assert_eq!(bucket.stranded_rows, 0);
+    assert_eq!(bucket.oldest_eligible_age_s, Some(30));
+    assert_eq!(report.shards[0].oldest_eligible_hour, Some(HOUR));
+    assert_eq!(report.totals.stranded_rows, 0);
+}
+
+/// A sealed hour holding only a rewrite record: the compactor's listing gate
+/// returns RewritePresent, so its unnamed on-time rows are stranded, and the
+/// shard has no eligible hour.
+#[tokio::test]
+async fn rewrite_record_strands_unnamed_rows() {
+    let mut fixture = Fixture::new(MemoryStore::new());
+    fixture.commit(0, HOUR, 1, 5).await;
+    fixture.commit(0, HOUR, 2, 7).await;
+    fixture
+        .put(
+            (rewrite_key(0, HOUR), Bytes::from_static(b"unread")),
+            on_time_ms(HOUR) + 7_200_000,
+        )
+        .await;
+    let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
+    let bucket = only_bucket(&report);
+    assert_eq!(bucket.rewrite_records, 1);
+    assert_eq!(bucket.compaction_records, 0);
+    assert_eq!(bucket.committed_rows, 12);
+    assert_eq!(bucket.superseded_rows, 0);
+    assert_eq!(bucket.eligible_outstanding_rows, 0);
+    assert_eq!(bucket.stranded_rows, 12);
+    assert_eq!(bucket.oldest_eligible_age_s, None);
+    assert_eq!(report.shards[0].oldest_eligible_hour, None);
+    assert_eq!(report.totals.stranded_rows, 12);
+    assert_eq!(report.requests.get, 2);
+}
+
+/// Two overlapping compaction records: the winner rule keeps one, and a row
+/// only the loser names is stranded, not superseded and not eligible.
+#[tokio::test]
+async fn row_named_only_by_a_losing_record_is_stranded() {
+    let mut fixture = Fixture::new(MemoryStore::new());
+    fixture.commit(0, HOUR, 1, 5).await;
+    fixture.commit(0, HOUR, 2, 7).await;
+    fixture.commit(0, HOUR, 3, 11).await;
+    fixture.commit(0, HOUR, 4, 13).await;
+    fixture.compaction(0, HOUR, &[1, 2, 3], None).await;
+    fixture.compaction(0, HOUR, &[3, 4], None).await;
+    let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
+    let bucket = only_bucket(&report);
+    assert_eq!(bucket.compaction_records, 2);
+    assert_eq!(bucket.winning_compaction_records, 1);
+    assert_eq!(bucket.committed_rows, 36);
+    assert_eq!(bucket.superseded_rows, 23);
+    assert_eq!(bucket.eligible_outstanding_rows, 0);
+    assert_eq!(bucket.stranded_rows, 13);
 }
 
 /// A version 2 record whose inputs differ from its predecessor's is refused
@@ -314,6 +423,7 @@ async fn late_record_is_not_eligible() {
         .put(commit_bytes(0, HOUR, 2, 7), cutoff_ms(HOUR))
         .await;
     let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert_eq!(bucket.commit_records, 2);
     assert_eq!(bucket.committed_rows, 5);
@@ -334,6 +444,7 @@ async fn unsealed_hour_is_not_eligible() {
     let since = plannable_at(HOUR);
 
     let report = fixture.run(since - 1).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert!(!bucket.sealed);
     assert_eq!(bucket.plannable_since_ns, None);
@@ -345,6 +456,7 @@ async fn unsealed_hour_is_not_eligible() {
     assert_eq!(report.totals.oldest_eligible_age_s, None);
 
     let report = fixture.run(since).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert!(bucket.sealed);
     assert_eq!(bucket.plannable_since_ns, Some(since));
@@ -364,6 +476,7 @@ async fn shards_report_their_own_oldest_eligible_hour() {
     fixture.commit(1, HOUR + 1, 4, 13).await;
     let now = plannable_at(HOUR + 1) + 10 * 1_000_000_000;
     let report = fixture.run(now).await;
+    assert_split(&report);
 
     assert_eq!(report.buckets.len(), 4);
     assert_eq!(report.shards.len(), 2);
@@ -394,6 +507,7 @@ async fn hour_range_selects_buckets() {
     let now = plannable_at(HOUR + 2);
 
     let report = fixture.run(now).await;
+    assert_split(&report);
     let hours: Vec<u32> = report.buckets.iter().map(|b| b.hour).collect();
     assert_eq!(hours, vec![HOUR, HOUR + 2]);
 
@@ -401,6 +515,7 @@ async fn hour_range_selects_buckets() {
     opts.from_hour = Some(HOUR + 1);
     opts.to_hour = Some(HOUR + 1);
     let report = fixture.run_with(opts).await;
+    assert_split(&report);
     let bucket = only_bucket(&report);
     assert_eq!(bucket.hour, HOUR + 1);
     assert_eq!(bucket.compaction_records, 1);
@@ -413,6 +528,7 @@ async fn hour_range_selects_buckets() {
 async fn empty_default_signal_says_what_it_chose() {
     let fixture = Fixture::new(MemoryStore::new());
     let report = fixture.run(plannable_at(HOUR)).await;
+    assert_split(&report);
     assert!(report.buckets.is_empty());
     assert_eq!(report.signal, "logs");
     assert_eq!(report.signal_source, "default");
@@ -435,15 +551,16 @@ async fn cache_file_gets_only_new_records() {
     opts.cache_file = Some(cache.clone());
 
     let cold = fixture.run_with(opts.clone()).await;
+    assert_split(&cold);
     assert_eq!(cold.requests.list_pages, 1);
     assert_eq!(cold.requests.get, 4);
     assert_eq!(cold.requests.cache_hits, 0);
     assert_eq!(cold.requests.bytes_read, fixture.bytes_written);
 
     let warm = fixture.run_with(opts.clone()).await;
+    assert_split(&warm);
     assert_eq!(warm.requests.list_pages, 1);
     assert_eq!(warm.requests.get, 0);
-    assert_eq!(warm.requests.head, 0);
     assert_eq!(warm.requests.bytes_read, 0);
     assert_eq!(warm.requests.cache_hits, 4);
     assert_eq!(warm.buckets, cold.buckets);
@@ -452,16 +569,20 @@ async fn cache_file_gets_only_new_records() {
     let new_len = new_bytes.len() as u64;
     fixture.put((new_key, new_bytes), on_time_ms(HOUR)).await;
     let grown = fixture.run_with(opts.clone()).await;
+    assert_split(&grown);
     assert_eq!(grown.requests.list_pages, 1);
     assert_eq!(grown.requests.get, 1);
     assert_eq!(grown.requests.bytes_read, new_len);
     assert_eq!(grown.requests.cache_hits, 4);
     assert_eq!(only_bucket(&grown).committed_rows, 36);
-    assert_eq!(only_bucket(&grown).eligible_outstanding_rows, 24);
+    assert_eq!(only_bucket(&grown).eligible_outstanding_rows, 0);
+    assert_eq!(only_bucket(&grown).stranded_rows, 24);
+    assert_split(&grown);
 
     let (swept, _) = commit_bytes(0, HOUR, 1, 5);
     fixture.store.delete(&swept).await.unwrap();
     let after_sweep = fixture.run_with(opts).await;
+    assert_split(&after_sweep);
     assert_eq!(after_sweep.requests.get, 0);
     assert_eq!(after_sweep.requests.cache_hits, 4);
     assert_eq!(only_bucket(&after_sweep).superseded_inputs_unlisted, 1);
@@ -556,12 +677,19 @@ async fn binary_json_carries_every_field() {
             "plannable_since_ns",
             "oldest_eligible_age_s",
             "unsealed_rows",
+            "stranded_rows",
         ],
     );
     require_fields(
         &report["shards"][0],
         "shard",
-        &["shard", "oldest_eligible_hour", "oldest_eligible_age_s"],
+        &[
+            "shard",
+            "eligible_outstanding_rows",
+            "stranded_rows",
+            "oldest_eligible_hour",
+            "oldest_eligible_age_s",
+        ],
     );
     require_fields(
         &report["totals"],
@@ -573,18 +701,25 @@ async fn binary_json_carries_every_field() {
             "superseded_rows",
             "eligible_outstanding_rows",
             "unsealed_rows",
+            "stranded_rows",
             "oldest_eligible_age_s",
         ],
     );
     require_fields(
         &report["requests"],
         "requests",
-        &["list_pages", "get", "head", "bytes_read"],
+        &["list_pages", "get", "bytes_read", "cache_hits"],
     );
     assert_eq!(bucket["committed_rows"], 23);
     assert_eq!(bucket["superseded_rows"], 12);
-    assert_eq!(bucket["eligible_outstanding_rows"], 11);
-    assert_eq!(bucket["oldest_eligible_age_s"], 90);
+    assert_eq!(bucket["eligible_outstanding_rows"], 0);
+    assert_eq!(bucket["stranded_rows"], 11);
+    assert_eq!(bucket["oldest_eligible_age_s"], Value::Null);
+    assert_eq!(report["totals"]["stranded_rows"], 11);
+    assert_eq!(report["shards"][0]["stranded_rows"], 11);
     assert_eq!(report["requests"]["get"], 4);
-    assert_eq!(report["requests"]["head"], 0);
+    assert!(
+        report["requests"].get("head").is_none(),
+        "the command issues no HEAD, so requests carries no head field"
+    );
 }
