@@ -47,7 +47,8 @@ use ravel_logseg::{
     RlogWriter, stream_attrs_bytes,
 };
 use ravel_maintain::rlog_copy_census::{
-    self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, Tally,
+    self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, StreamOrder,
+    Tally,
 };
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
@@ -1796,8 +1797,25 @@ fn window_label(w: Option<i64>) -> String {
     }
 }
 
+fn stream_order_json(o: &StreamOrder) -> Value {
+    json!({
+        "rows": o.rows,
+        "out_of_order_rows": o.out_of_order_rows,
+        "out_of_order_row_share": o.out_of_order_row_share(),
+        "streams": o.streams,
+        "streams_out_of_order": o.streams_out_of_order,
+        "max_stream_out_of_order_rows": o.max_stream_out_of_order_rows,
+        "max_displacement_inputs": o.max_displacement_inputs,
+        "footer_out_of_order_inputs": o.footer_out_of_order_inputs.len(),
+    })
+}
+
 fn census_json(c: &CopyCensus, params: &CensusParams, wall_s: f64, blocks_bytes: u64) -> Value {
     let cl = &c.classification;
+    let stream_order = c
+        .what_if
+        .as_ref()
+        .map(|w| stream_order_json(&w.stream_order));
     let what_if = c.what_if.as_ref().map(|w| {
         json!({
             "chunk_windows": w.chunk_windows.iter().map(|cw| json!({
@@ -1849,6 +1867,7 @@ fn census_json(c: &CopyCensus, params: &CensusParams, wall_s: f64, blocks_bytes:
         },
         "overlap_cross_check_mismatches": c.overlap_cross_check_mismatches,
         "what_if": what_if,
+        "stream_order": stream_order,
     })
 }
 
@@ -2396,6 +2415,21 @@ fn print_census(out: &mut String, cc: &Value) {
             "  store {phase}: {} requests {} bytes",
             f(&c["requests"]),
             f(&c["bytes"])
+        );
+    }
+    let so = &cc["stream_order"];
+    if !so.is_null() {
+        let _ = writeln!(
+            out,
+            "  stream order: out-of-order rows {} ({}) of {}, streams {} of {}, max per stream {}, max displacement {} inputs, footer-flagged inputs {}",
+            f(&so["out_of_order_rows"]),
+            pct(&so["out_of_order_row_share"]),
+            f(&so["rows"]),
+            f(&so["streams_out_of_order"]),
+            f(&so["streams"]),
+            f(&so["max_stream_out_of_order_rows"]),
+            f(&so["max_displacement_inputs"]),
+            f(&so["footer_out_of_order_inputs"]),
         );
     }
     let w = &cc["what_if"];
