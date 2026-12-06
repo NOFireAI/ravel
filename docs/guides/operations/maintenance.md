@@ -1108,29 +1108,40 @@ whose object-store timestamp is at or past the cutoff is late.
 | `late_rows` | Rows of late commit records. Compaction never takes them as inputs, so they are never eligible. |
 | `compaction_records` | Compaction records listed in the hour, winners and losers. `winning_compaction_records` counts the winners. |
 | `superseded_rows` | Rows of listed commit records a winning compaction record names, each record counted once however many records in a chain name it. A winner that names two of three records supersedes those two only. |
-| `eligible_outstanding_rows` | On-time rows no winner names, in a sealed hour that holds no retention tombstone: what the next compaction of the hour would rewrite. |
-| `unsealed_rows` | On-time rows no winner names, in an hour that is not sealed yet. They become eligible when it seals. |
+| `eligible_outstanding_rows` | On-time rows no winner names, in a sealed hour whose listing holds no retention tombstone, no compaction record and no rewrite record: the rows a compactor takes on its next pass over the hour. |
+| `unsealed_rows` | On-time rows no winner names, in an hour that is not sealed yet and whose listing holds no tombstone, compaction record or rewrite record. They become eligible when it seals. |
+| `stranded_rows` | On-time rows no winner names, in an untombstoned hour whose listing holds a compaction record (winning or losing) or a rewrite record, sealed or not. The compactor refuses such an hour before planning it (`AlreadyCompacted` for a compaction record, `RewritePresent` for a rewrite record), so no compactor takes these rows. |
 | `sealed` | Whether the hour is plannable at the report's clock. |
 | `plannable_since_ns` | When the hour became plannable; `null` before then. |
-| `oldest_eligible_age_s` | Seconds since `plannable_since_ns` when the hour has eligible rows, else `null`. |
+| `oldest_eligible_age_s` | Seconds since `plannable_since_ns` when the hour has eligible rows, else `null`. Stranded rows do not set it. |
 
-For an on-time record, `committed_rows` splits exactly into the on-time part
-of `superseded_rows` plus `eligible_outstanding_rows` or `unsealed_rows`
-(neither, in a tombstoned hour). `superseded_inputs_unlisted` counts the
+Sealed is necessary for a compactor to take an hour, not sufficient: it also
+refuses an hour whose listing holds a tombstone, a compaction record or a
+rewrite record. So in an untombstoned hour, `committed_rows` equals the
+on-time part of `superseded_rows` plus `eligible_outstanding_rows` plus
+`unsealed_rows` plus `stranded_rows`; in a tombstoned hour the last three
+are 0. A row only a losing compaction record names is stranded, and so is
+an input a compaction run left out of its record (see
+[A log object compaction cannot rewrite](#a-log-object-compaction-cannot-rewrite)).
+`superseded_inputs_unlisted` counts the
 records a winner names that are no longer listed, which is normal once the
-sweeper has deleted them. Rewrite records (`rewrite_records`) are counted and
-cover nothing.
+sweeper has deleted them. Rewrite records (`rewrite_records`) are counted;
+they supersede no rows, and their presence strands the hour's unnamed rows.
 
-The `shards` list gives each shard's eligible rows, its oldest hour with
-eligible rows and that hour's age; `totals` sums every field and carries the
-largest shard age. `requests` reports what the run cost: `list_pages`,
-`get`, `head` and `bytes_read` (record bytes as returned by the GETs, no
-retries), plus `cache_hits`.
+The `shards` list gives each shard's eligible and stranded rows, its oldest
+hour with eligible rows and that hour's age. `totals` carries `buckets`, the
+number of reported buckets, and sums `commit_records`, `committed_rows`,
+`late_commit_records`, `late_rows`, `compaction_records`, `superseded_rows`,
+`eligible_outstanding_rows`, `unsealed_rows` and `stranded_rows` over them;
+its `oldest_eligible_age_s` is the largest shard age, not a sum. `requests`
+reports what the run cost: `list_pages`, `get` and `bytes_read` (record bytes
+as returned by the GETs, no retries), plus `cache_hits`.
 
 Records are immutable, so `--cache-file PATH` keeps a local JSON file of the
 counts read from each record key. A repeat run GETs only records not in the
-file, and rewrites the file with exactly the keys it listed, so a swept
-record drops out. On an unchanged bucket the second run costs its LIST pages
+file, and rewrites the file with the commit and compaction record keys of
+the buckets it reported, which lie inside the hour range. A swept record
+drops out, and so does every key outside the range of that run. On an unchanged bucket the second run costs its LIST pages
 and no GET.
 
 This differs from `ravel_maintain_l0_records_pending`. That gauge counts L0
@@ -1141,17 +1152,18 @@ the compactor would compact this tick, and for an unsealed bucket. `maintain bac
 whatever the threshold, and splits them by state.
 
 Three commit records of 5, 7 and 11 rows, one compaction record naming the
-first two, 90 s after the hour sealed:
+first two, 90 s after the hour sealed. The third record is stranded: the
+compaction record makes the compactor skip the hour.
 
 ```sh
 ravel-cli maintain backlog --tenant acme
 ```
 
 ```text
-shard=0 hour=490000 sealed=true committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=11 unsealed_rows=0 oldest_eligible_age_s=90
-shard=0 eligible_outstanding_rows=11 oldest_eligible_hour=490000 oldest_eligible_age_s=90
-total buckets=1 committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=11 unsealed_rows=0
-requests list_pages=1 get=4 head=0 bytes_read=900 cache_hits=0
+shard=0 hour=490000 sealed=true committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=0 unsealed_rows=0 stranded_rows=11 oldest_eligible_age_s=-
+shard=0 eligible_outstanding_rows=0 stranded_rows=11 oldest_eligible_hour=- oldest_eligible_age_s=-
+total buckets=1 committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=0 unsealed_rows=0 stranded_rows=11
+requests list_pages=1 get=4 bytes_read=900 cache_hits=0
 ```
 
 `--json` prints the same report as one JSON object with `buckets`, `shards`,
