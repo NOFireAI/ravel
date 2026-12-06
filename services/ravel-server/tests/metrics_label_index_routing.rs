@@ -1205,14 +1205,22 @@ async fn the_cumulative_segment_check_counts_segments_resolved_before_the_route(
         ..ravel_query::EngineConfig::default()
     };
     let tenant = TenantId::new(TENANT);
-    let off = serve(Setup::default()).await;
+    // The log object must fall inside both fixtures' query windows, which
+    // end at `now`, however long the fixtures take to build.
+    let now = now_ns();
+    let off = serve(Setup {
+        now: Some(now),
+        ..Setup::default()
+    })
+    .await;
     let on = serve(Setup {
         label_index: true,
+        now: Some(now),
         ..Setup::default()
     })
     .await;
     for fixture in [&off, &on] {
-        publish_log_object(fixture.recorder.as_ref(), &tenant, now_ns() - NS_PER_MIN).await;
+        publish_log_object(fixture.recorder.as_ref(), &tenant, now - NS_PER_MIN).await;
         let (code, value) = fixture
             .query_range_under(&query, capped(OBJECTS as usize))
             .await;
