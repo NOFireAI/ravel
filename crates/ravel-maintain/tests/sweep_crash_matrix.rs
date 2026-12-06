@@ -21,7 +21,7 @@ use prost::Message;
 use ravel_commit::{erasure, keys, signal};
 use ravel_maintain::{
     Bucket, Clock, CompactionOutcome, CompactorConfig, ErasureRewriteOutcome, FixedClock,
-    MaintainMemo, NoLeases, PendingErasureRequest, PublishOutcome, compact_bucket,
+    MaintainMemo, NoLeases, PendingErasureRequest, PublishOutcome, RequestLedger, compact_bucket,
     erasure_rewrite_bucket, sweep_orphans, sweep_shard, sweep_shard_zoned, sweep_superseded,
 };
 use ravel_object_store::fault::{
@@ -1611,16 +1611,40 @@ async fn sweep_unreferenced_result(
 // content-addressed parts). These tests pin both halves, and the decisive
 // interleaving the first attempt lost data on.
 
+/// Fixed at `start_ns` until the run's ledger shows a part PUT, then past
+/// the lifetime.
+struct PastLifetimeAfterFirstPart {
+    start_ns: i64,
+    lifetime_ns: i64,
+    ledger: RequestLedger,
+}
+
+impl Clock for PastLifetimeAfterFirstPart {
+    fn now_ns(&self) -> i64 {
+        if self.ledger.report().part_put.requests > 0 {
+            self.start_ns + self.lifetime_ns + 1
+        } else {
+            self.start_ns
+        }
+    }
+}
+
 /// Seed two compactable L0 inputs, then run a compaction that builds and PUTs
 /// its L1 parts but abandons past `max_compaction_lifetime` without publishing. The bucket is left with record-less `l1/` parts and no
 /// compaction record. Returns the bucket.
 async fn seed_and_abandon(store: &dyn ObjectStoreBackend, clock: &dyn Clock, sig: Sig) -> Bucket {
     let bucket = seed_two(store, sig).await;
     let mut config = cfg();
-    // Any elapsed time (>= 0, and a FixedClock gives exactly 0) exceeds this,
-    // so publish_record returns Abandoned after the parts are already PUT.
-    config.max_compaction_lifetime_ns = -1;
-    let outcome = compact_bucket(store, clock, &config, &bucket)
+    let ledger = RequestLedger::new();
+    config.request_ledger = Some(ledger.clone());
+    // The lifetime passes only once a part is PUT: the run's earlier deadline
+    // checks pass, and publish_record returns Abandoned after the parts exist.
+    let clock = PastLifetimeAfterFirstPart {
+        start_ns: clock.now_ns(),
+        lifetime_ns: config.max_compaction_lifetime_ns,
+        ledger,
+    };
+    let outcome = compact_bucket(store, &clock, &config, &bucket)
         .await
         .expect("compact");
     assert!(
