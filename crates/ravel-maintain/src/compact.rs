@@ -588,6 +588,7 @@ pub struct RunDeadline {
     clock: Arc<dyn Clock>,
     start_ns: i64,
     lifetime_ns: i64,
+    bucket: Bucket,
 }
 
 impl std::fmt::Debug for RunDeadline {
@@ -595,6 +596,7 @@ impl std::fmt::Debug for RunDeadline {
         f.debug_struct("RunDeadline")
             .field("start_ns", &self.start_ns)
             .field("lifetime_ns", &self.lifetime_ns)
+            .field("bucket", &self.bucket)
             .finish_non_exhaustive()
     }
 }
@@ -609,13 +611,13 @@ fn count_deadline_abandon(
     reason: DeadlineAbandonReason,
     elapsed_ns: i64,
     lifetime_ns: i64,
-    bucket: Option<&Bucket>,
+    bucket: &Bucket,
 ) {
     reason.counter().fetch_add(1, Ordering::Relaxed);
     tracing::warn!(
-        signal = ?bucket.map(|b| b.signal),
-        shard = bucket.map(|b| b.shard),
-        ingest_hour_bucket = bucket.map(|b| b.ingest_hour_bucket),
+        signal = ?bucket.signal,
+        shard = bucket.shard,
+        ingest_hour_bucket = bucket.ingest_hour_bucket,
         reason = reason.name(),
         elapsed_ns,
         max_compaction_lifetime_ns = lifetime_ns,
@@ -644,7 +646,7 @@ pub(crate) fn check_run_deadline(
         reason,
         now_ns.saturating_sub(deadline.start_ns),
         deadline.lifetime_ns,
-        None,
+        &deadline.bucket,
     );
     Err(MaintainError::ClaimLost {
         at: reason.checkpoint(),
@@ -1259,7 +1261,7 @@ async fn compact_bucket_scoped(
             DeadlineAbandonReason::AfterPlan,
             planned_ns.saturating_sub(start_ns),
             config.max_compaction_lifetime_ns,
-            Some(bucket),
+            bucket,
         );
         return Ok((
             ClaimedCompaction::Ran(CompactionOutcome::Compacted {
@@ -1329,6 +1331,7 @@ async fn compact_bucket_scoped(
             clock: Arc::clone(&pacing.clock),
             start_ns,
             lifetime_ns: config.max_compaction_lifetime_ns,
+            bucket: *bucket,
         }),
         ..config.clone()
     };

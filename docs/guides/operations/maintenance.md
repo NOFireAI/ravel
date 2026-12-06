@@ -55,6 +55,8 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
+| `--no-maintain-unit-admission` | admission on | Turns off the admission rule that defers a logs or audit compaction unit to the next tick when its estimated wall time would not fit the compaction lifetime. Every unit then starts at once, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
+| `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with a measured estimate ratio below the band's top. Values outside (0, 1] are refused at startup. |
 | `--maintain-scratch-dir` | unset | The local directory the two-level RLOG merge writes its level-1 runs under. Set it to compact a log bucket whose cursor merge would decode more than 16 rows per input record and more than 10 million rows in all; without it that bucket is refused and counted under `ravel_maintain_compaction_refused_total{reason="geometry"}`. The directory is a cache: each unit's runs are wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first two-level merge locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 1.3 times the stored input bytes of the largest bucket it merges: a unit is admitted only when that much is free, and is otherwise refused under `reason="scratch_headroom"`. |
 | `--maintain-scratch-max-bytes` | unset | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
@@ -885,6 +887,88 @@ when a claim is in the way:
 accepts the same `--no-claim`. Its `--dry-run` also takes no claims, but it is
 not compaction's plan report. It skips the walk and runs only the read-only
 re-audit (see [Re-encoding compaction parts](#re-encoding-compaction-parts)).
+
+### Compaction lifetime: deadline checks and unit admission
+
+A compaction run that is still unpublished `max_compaction_lifetime` (1 h,
+compiled in) after it started is abandoned at publish, because garbage
+collection may already treat its parts as unreferenced. On a small node a
+large logs unit can merge for most of that hour and then throw the work away.
+Two mechanisms stop that. Neither changes the lifetime.
+
+**Deadline checks.** Besides the check at publish, a run checks its own
+start time against the lifetime at three earlier points. Each abandons the
+run the same way publish does: nothing is published, the claim is released,
+the L0 inputs stay live, and the next tick retries the bucket. Each counts
+under its own reason in `ravel_maintain_compaction_deadline_abandoned_total`
+and logs a warn line with the bucket, the elapsed time and the lifetime.
+
+| `reason` | Where | What it saves |
+|---|---|---|
+| `after_plan` | after the input listing and plan, before any block GET | every block fetch and part PUT |
+| `between_levels` | in a two-level merge, after level 1 and before level 2 reads its runs | the level-2 merge and every part PUT |
+| `before_part_put` | before each part PUT | the remaining part PUTs |
+
+The `after_plan` check runs in every compaction, including
+`maintain compact-bucket` and `compact-tenant`. The two in-merge checks run
+only in `ravel-server --mode maintain`, which installs the shared wall clock
+they read. An in-merge abandon logs a "cancelled at a claim checkpoint" line
+naming the checkpoint (`deadline_between_levels` or
+`deadline_before_part_put`) as well.
+
+**Unit admission.** Before a logs or audit unit starts merging, the server
+estimates its wall time from the plan and defers the unit to the next tick
+when the estimate does not fit. It never refuses a unit: a deferred unit
+counts as compacted with nothing published for that tick, its claim is not
+taken, and it is planned again on the next tick. The estimate is
+
+```text
+wall_secs = rows * r(k) / min(core_share, 4.87) / 1e6
+r(k)      = 64.1 + (81.0 - 64.1) * (min(k, 4) - 1) / 3   microseconds per row
+```
+
+where `rows` is the summed record count of the planned inputs, `k` is the
+number of units running at once including this one, and `core_share` is the
+usable cores divided by the unit's share of `--maintain-unit-concurrency`
+slots. 4.87 is the parallel speedup one unit reached on 8 vCPU; more cores do
+not shorten a unit further. The calibration runs, all on one 114,022,374-row
+logs bucket:
+
+| Run | Measured | Per row | Estimate | Ratio |
+|---|---|---|---|---|
+| 8 vCPU, one unit | 25.0 min, 7,308 core-s | 64.1 us | 25.0 min | 1.00 |
+| 32 vCPU, one unit | 24.5 min, 6,014 core-s | 52.7 us | 25.0 min | 0.98 |
+| 8 vCPU, 4 units (117M rows each) | 85-90 min | 80-82 us | 79 min | 1.08-1.14 |
+
+The `r(2)` and `r(3)` figures are predicted by the straight line between the
+one-unit and four-unit runs, not measured. The measured runs land between
+0.95 and 1.15 of the estimate, so a unit is admitted only when its estimate,
+and the re-estimate of every unit already running at the new `k`, stays at
+or under `--maintain-unit-admission-fraction` of the lifetime: 0.6 of 1 h,
+2,160 s, by default. At the band's top, 2,160 s * 1.15 = 41.4 min, leaving
+time for listing and publish.
+
+An admitted unit takes the fewest of the process's
+`--maintain-unit-concurrency` slots that make every estimate fit, and its
+merge runs with that many slots' share of the cores and of the merge memory
+ceiling. With nothing running, a unit is admitted with every slot even when
+its estimate does not fit, with a warn line, since waiting would not make it
+faster. Otherwise a deferral counts under
+`ravel_maintain_compaction_admission_deferred_total` with `reason="no_slots"`
+when every slot is taken, or `reason="estimate"` when slots are free but no
+count of them fits, and logs a warn line with `estimate_secs` and
+`limit_secs`.
+
+On the 8-core node in issue #4927 with the default four slots, four
+117M-row units no longer start together (79 min each, predicted): two start
+with two slots each, at about 2,040 s each (predicted), and the other two
+start on a later tick.
+
+Admission counts units in one process only. It does not apply to metrics or
+spans compaction or to the `maintain` commands. A large unit can wait behind
+a stream of small ones that keep slots busy; the deadline checks still bound
+what that costs. Turn admission off with `--no-maintain-unit-admission` to
+compare against the old behavior.
 
 ### Compaction claim metrics
 
