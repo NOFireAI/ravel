@@ -6,8 +6,11 @@
 //! carried as one [`ColumnarLogBatch`], and later reads them back one output
 //! stream range at a time. [`ExtentWriter`] buffers fragments per range and
 //! appends them, many per write call, to large extent files under the unit's
-//! scratch directory; [`ExtentReader`] reads one range's fragments back,
-//! verifying each frame's crc32c.
+//! scratch directory; [`ExtentReader`] reads them back, verifying each
+//! frame's crc32c, either one whole range at a time or by any set of a
+//! range's chunk entries ([`ExtentReader::read_entries`]), so a stream too
+//! large to hold at once can be loaded in windows chosen from the entries'
+//! first and last keys, by several threads sharing one reader.
 //!
 //! # Not durable, not published
 //!
@@ -66,14 +69,14 @@
 //!
 //! All I/O here is blocking; an async caller runs it on the blocking pool.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ravel_logseg::columnar_batch::{
     Bitmap, BytesCells, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, VarBytes,
@@ -183,13 +186,24 @@ pub enum ExtentError {
     /// The writer's configuration or ranges are unusable.
     #[error("scratch extent configuration refused: {0}")]
     InvalidConfig(String),
-    /// A range index past the reader's ranges, or one already read (its
-    /// extents may be gone).
+    /// A range index past the reader's ranges, or one already read or
+    /// released (its bytes may be gone).
     #[error("scratch range {range}: {why}")]
     Range {
         /// The range index.
         range: usize,
         /// Why it cannot be read.
+        why: &'static str,
+    },
+    /// A chunk entry this reader did not list: another writer's, or one whose
+    /// stream, keys, extent, offset, length or crc match none of its chunks.
+    #[error("scratch chunk entry at extent {extent} offset {offset} is not this reader's: {why}")]
+    UnknownEntry {
+        /// The entry's extent.
+        extent: u32,
+        /// The entry's offset.
+        offset: u64,
+        /// Why it is refused.
         why: &'static str,
     },
     /// An earlier append failed after its bytes were charged, so the
@@ -292,6 +306,9 @@ pub struct ChunkEntry {
     pub len: u32,
     /// The crc32c of the whole frame.
     pub crc: u32,
+    /// The writer that wrote the frame, so a reader refuses an entry of
+    /// another writer's extents.
+    writer: u64,
 }
 
 impl ChunkEntry {
@@ -330,15 +347,21 @@ pub struct ExtentCounters {
     pub bytes_written: u64,
     /// Directory spills.
     pub directory_spills: u64,
-    /// Fragments read back.
+    /// Fragments read back, by [`ExtentReader::read_range`] and
+    /// [`ExtentReader::read_entries`].
     pub fragments_read: u64,
-    /// Positioned reads issued.
+    /// Positioned reads issued, extent regions and directory spill segments.
     pub read_calls: u64,
     /// Bytes those reads returned, as stored.
     pub bytes_read: u64,
-    /// Scratch bytes on disk now: written less what the reader has deleted.
+    /// Scratch bytes still held: written, less the frames of every released
+    /// range and the directory spill file once deleted. A range's frames
+    /// leave this figure when it is released, whether or not the platform
+    /// gave their file space back at once.
     pub live_bytes: u64,
-    /// The most `live_bytes` has been.
+    /// The most `live_bytes` has been. Writes add to `live_bytes` and a
+    /// release takes its range's bytes off at once, so a released range does
+    /// not count toward a peak reached after its release.
     pub peak_live_bytes: u64,
 }
 
@@ -359,14 +382,44 @@ struct SpillSegment {
     crc: u32,
 }
 
+/// One range's frames in one extent.
+#[derive(Clone, Copy, Debug, Default)]
+struct ExtentShare {
+    /// The bytes of the range's frames there.
+    bytes: u64,
+    /// The end offset of its last frame there.
+    end: u64,
+}
+
 /// One range's share of the chunk directory.
 #[derive(Debug, Default)]
 struct RangeDirectory {
     entries: Vec<ChunkEntry>,
     spilled: Vec<SpillSegment>,
-    extents: BTreeSet<u32>,
+    extents: BTreeMap<u32, ExtentShare>,
     /// Reader side: `spilled` is decoded into `entries`, which are sorted.
     sorted: bool,
+}
+
+impl RangeDirectory {
+    /// Whether `e` is one of the range's entries; they must be sorted.
+    fn holds(&self, e: &ChunkEntry) -> bool {
+        let key = e.order_key();
+        let from = self.entries.partition_point(|x| x.order_key() < key);
+        self.entries[from..]
+            .iter()
+            .take_while(|x| x.order_key() == key)
+            .any(|x| x == e)
+    }
+}
+
+/// The index of the range holding stream ordinal `ordinal`.
+fn range_index(ranges: &[Range<u32>], ordinal: u32) -> Option<usize> {
+    let i = ranges.partition_point(|r| r.end <= ordinal);
+    ranges
+        .get(i)
+        .is_some_and(|r| r.contains(&ordinal))
+        .then_some(i)
 }
 
 /// One range's frames not yet written.
@@ -392,6 +445,8 @@ struct Extent {
 pub struct ExtentWriter {
     /// The writer's own subdirectory; `None` once handed to a reader.
     dir: Option<PathBuf>,
+    /// Unique among the process's writers; stamped on every entry.
+    id: u64,
     config: ExtentConfig,
     ranges: Vec<Range<u32>>,
     allowance: Arc<dyn ScratchAllowance>,
@@ -449,6 +504,7 @@ impl ExtentWriter {
         let n = ranges.len();
         Ok(ExtentWriter {
             dir: Some(dir),
+            id: seq,
             config,
             ranges,
             allowance,
@@ -578,6 +634,7 @@ impl ExtentWriter {
             offset: rel as u64,
             len,
             crc,
+            writer: self.id,
         });
         self.pending_bytes += len as usize;
         self.counters.fragments_written += 1;
@@ -590,11 +647,7 @@ impl ExtentWriter {
     }
 
     fn range_of(&self, ordinal: u32) -> Option<usize> {
-        let i = self.ranges.partition_point(|r| r.end <= ordinal);
-        self.ranges
-            .get(i)
-            .is_some_and(|r| r.contains(&ordinal))
-            .then_some(i)
+        range_index(&self.ranges, ordinal)
     }
 
     /// Append every pending frame to the current extent in one write call,
@@ -659,7 +712,9 @@ impl ExtentWriter {
             }
             let at = base + self.flush_buf.len() as u64;
             let directory = &mut self.directory[range];
-            directory.extents.insert(extent_u32);
+            let share = directory.extents.entry(extent_u32).or_default();
+            share.bytes += pending.bytes.len() as u64;
+            share.end = at + pending.bytes.len() as u64;
             for mut entry in pending.entries.drain(..) {
                 entry.extent = extent_u32;
                 entry.offset += at;
@@ -764,7 +819,7 @@ impl ExtentWriter {
         let dir = self.dir.take();
         let mut extent_refs = vec![0usize; self.extents.len()];
         for directory in &self.directory {
-            for &e in &directory.extents {
+            for &e in directory.extents.keys() {
                 if let Some(refs) = extent_refs.get_mut(e as usize) {
                     *refs += 1;
                 }
@@ -778,18 +833,29 @@ impl ExtentWriter {
         let extents = std::mem::take(&mut self.extents)
             .into_iter()
             .zip(extent_refs)
-            .map(|(extent, refs)| Some((extent, refs)))
+            .map(|(Extent { path, file, len }, refs)| {
+                Some(ExtentSlot {
+                    file: Arc::new(ExtentFile { path, file }),
+                    refs,
+                    len,
+                })
+            })
             .collect();
         let ranges = std::mem::take(&mut self.ranges);
-        let read = vec![false; ranges.len()];
+        let n = ranges.len();
         Ok(ExtentReader {
             dir,
             ranges,
-            directory: std::mem::take(&mut self.directory),
-            extents,
-            spill: self.spill.take().map(|s| (s, spill_refs)),
-            read,
-            counters: self.counters,
+            state: Mutex::new(ReaderState {
+                writer: self.id,
+                directory: std::mem::take(&mut self.directory),
+                extents,
+                spill: self.spill.take().map(|s| (s, spill_refs)),
+                read: vec![false; n],
+                released: vec![false; n],
+                counters: self.counters,
+                punch_failed: false,
+            }),
         })
     }
 }
@@ -814,20 +880,55 @@ fn remove_extent_dir(dir: &Path) {
     }
 }
 
-/// Reads one stream range's fragments back from the extents an
-/// [`ExtentWriter`] finished. Each range is read once: once every range
-/// using an extent has been read, the extent is deleted. Dropping the reader
-/// removes the writer's subdirectory.
+/// An extent file as the reader holds it. Reads in flight hold it too, so a
+/// release that deletes the file never closes it under one of them.
+#[derive(Debug)]
+struct ExtentFile {
+    path: PathBuf,
+    file: File,
+}
+
+/// A live extent.
+#[derive(Debug)]
+struct ExtentSlot {
+    file: Arc<ExtentFile>,
+    /// Unreleased ranges with frames in it.
+    refs: usize,
+    /// Its length on disk: written, less any tail truncated away.
+    len: u64,
+}
+
+/// What the reader's methods change, behind its one lock.
+#[derive(Debug)]
+struct ReaderState {
+    /// The writer whose entries this reader accepts.
+    writer: u64,
+    directory: Vec<RangeDirectory>,
+    /// `None` once deleted.
+    extents: Vec<Option<ExtentSlot>>,
+    /// The directory spill file with the count of ranges whose spilled
+    /// segments are not yet decoded.
+    spill: Option<(Extent, usize)>,
+    /// [`ExtentReader::read_range`] was called on the range.
+    read: Vec<bool>,
+    /// The range's frames are released.
+    released: Vec<bool>,
+    counters: ExtentCounters,
+    /// A hole punch failed, so the reader tries no more.
+    punch_failed: bool,
+}
+
+/// Reads fragments back from the extents an [`ExtentWriter`] finished: a
+/// whole range with [`Self::read_range`], or any of a range's chunks with
+/// [`Self::read_entries`]. Every method takes a shared borrow and the reader
+/// is `Sync`, so several threads may read one reader at once. Frames are
+/// fetched with positioned reads, which share no file cursor. A range is
+/// given back with [`Self::release_range`] (which [`Self::read_range`] does
+/// itself); dropping the reader removes the writer's subdirectory.
 pub struct ExtentReader {
     dir: Option<PathBuf>,
     ranges: Vec<Range<u32>>,
-    directory: Vec<RangeDirectory>,
-    /// Each extent with the count of unread ranges that use it; `None` once
-    /// deleted.
-    extents: Vec<Option<(Extent, usize)>>,
-    spill: Option<(Extent, usize)>,
-    read: Vec<bool>,
-    counters: ExtentCounters,
+    state: Mutex<ReaderState>,
 }
 
 impl std::fmt::Debug for ExtentReader {
@@ -835,7 +936,7 @@ impl std::fmt::Debug for ExtentReader {
         f.debug_struct("ExtentReader")
             .field("dir", &self.dir)
             .field("ranges", &self.ranges)
-            .field("counters", &self.counters)
+            .field("counters", &self.counters())
             .finish_non_exhaustive()
     }
 }
@@ -848,37 +949,288 @@ impl ExtentReader {
 
     /// The counters, the writer's included.
     pub fn counters(&self) -> ExtentCounters {
-        self.counters
+        self.lock().counters
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ReaderState> {
+        // Every update under the lock leaves the state consistent before
+        // anything that can panic, so a poisoned lock is still usable.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The chunk directory entries of range `range`, in directory order:
     /// stream, input, first key. The first call reads the range's spilled
     /// segments, verifying each, and keeps the decoded entries, so each
-    /// segment is read once. A range already read is an error.
-    pub fn entries(&mut self, range: usize) -> Result<Vec<ChunkEntry>> {
-        match self.read.get(range) {
-            None => {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "past the reader's ranges",
-                });
+    /// segment is read once. A range already read by [`Self::read_range`],
+    /// or released, is an error.
+    ///
+    /// It takes a shared borrow: the decoded entries are kept behind the
+    /// reader's lock.
+    pub fn entries(&self, range: usize) -> Result<Vec<ChunkEntry>> {
+        let mut state = self.lock();
+        state.check_readable(range)?;
+        state.load_spilled(range)?;
+        Ok(state.directory[range].entries.clone())
+    }
+
+    /// Range `range`'s fragments, in directory order, each frame checked
+    /// (magic and format, crc32c, kind, body, and the decoded rows against
+    /// the entry). One read per extent region the range occupies. A range
+    /// is read once; on success it is released as by
+    /// [`Self::release_range`].
+    pub fn read_range(&self, range: usize) -> Result<Vec<ScratchFragment>> {
+        let (entries, files) = {
+            let mut state = self.lock();
+            state.check_readable(range)?;
+            state.load_spilled(range)?;
+            state.read[range] = true;
+            let entries = state.directory[range].entries.clone();
+            let files = entries
+                .iter()
+                .map(|e| state.file_of(range, e))
+                .collect::<Result<Vec<_>>>()?;
+            (entries, files)
+        };
+        let out = self.read_frames(&entries, &files)?;
+        self.lock().release(range);
+        Ok(out)
+    }
+
+    /// The fragments of `entries`, in the order given, each frame checked
+    /// exactly as [`Self::read_range`] checks it: magic and format, crc32c
+    /// against the entry, kind, body, and the decoded rows against the
+    /// entry's row count, stream and first and last keys.
+    ///
+    /// `entries` is any set of entries [`Self::entries`] returned for ranges
+    /// neither read by [`Self::read_range`] nor released: any subset, in any
+    /// order, an entry given twice read once and returned twice. An entry
+    /// this reader did not list (another writer's, or one whose stream,
+    /// keys, extent, offset, length or crc match none of its range's chunks)
+    /// is [`ExtentError::UnknownEntry`], and then nothing is read. A frame
+    /// that fails a check is [`ExtentError::Corrupt`] or
+    /// [`ExtentError::StaleFormat`] for the whole call.
+    ///
+    /// It takes a shared borrow, so threads may call it on one reader at
+    /// once. Frames are fetched with positioned reads, one per run of the
+    /// given entries contiguous in one extent; the lock is held to check the
+    /// entries and to add to the counters, never across a frame read.
+    ///
+    /// Memory: the call holds the given entries' frames, as stored, and their
+    /// decoded fragments, plus one file handle per entry. Once the ranges are
+    /// listed by [`Self::entries`] it reads no other chunk and allocates
+    /// nothing in proportion to the rest of a range, so a caller bounds a
+    /// window by the entries it passes. (A range not yet listed has its
+    /// spilled directory decoded on first touch, as [`Self::entries`] would.)
+    pub fn read_entries(&self, entries: &[ChunkEntry]) -> Result<Vec<ScratchFragment>> {
+        let files = {
+            let mut state = self.lock();
+            let mut files = Vec::with_capacity(entries.len());
+            for e in entries {
+                let unknown = |why| ExtentError::UnknownEntry {
+                    extent: e.extent,
+                    offset: e.offset,
+                    why,
+                };
+                if e.writer != state.writer {
+                    return Err(unknown("another writer's entry"));
+                }
+                let Some(range) = range_index(&self.ranges, e.stream.ordinal) else {
+                    return Err(unknown("its stream is in none of the reader's ranges"));
+                };
+                state.check_readable(range)?;
+                state.load_spilled(range)?;
+                if !state.directory[range].holds(e) {
+                    return Err(unknown(
+                        "no chunk of its range has this stream, keys, extent, offset, length and crc",
+                    ));
+                }
+                files.push(state.file_of(range, e)?);
             }
-            Some(true) => {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "already read",
-                });
-            }
-            Some(false) => {}
-        }
-        self.load_spilled(range)?;
-        let Some(directory) = self.directory.get(range) else {
+            files
+        };
+        self.read_frames(entries, &files)
+    }
+
+    /// Tell the reader range `range` is consumed, so its scratch can go. Its
+    /// frames come off [`ExtentCounters::live_bytes`] at once, and a later
+    /// [`Self::entries`], [`Self::read_range`] or [`Self::read_entries`] on
+    /// it is [`ExtentError::Range`]. Releasing a range again, including one
+    /// [`Self::read_range`] read, does nothing. Call it once every read of
+    /// the range has returned: a read still in flight may otherwise fail
+    /// with [`ExtentError::Corrupt`].
+    ///
+    /// File space, on every platform: an extent no unreleased range uses is
+    /// deleted, and an extent still in use is truncated to the end of the
+    /// last unreleased range's frames in it, so a released range at an
+    /// extent's tail gives its space back. On Linux the range's frames are
+    /// also punched out with `fallocate(FALLOC_FL_PUNCH_HOLE |
+    /// FALLOC_FL_KEEP_SIZE)`, which frees the whole file-system blocks they
+    /// cover. That is best effort: it covers the frames whose entries are in
+    /// memory (all of them once [`Self::entries`] has listed the range), and
+    /// a file system that refuses it keeps those blocks until the extent is
+    /// truncated or deleted; after one refusal the reader stops trying.
+    /// Other platforms punch no holes. A failed delete or truncation is
+    /// logged and leaves the bytes to the removal of the writer's
+    /// subdirectory.
+    pub fn release_range(&self, range: usize) -> Result<()> {
+        let mut state = self.lock();
+        if range >= state.released.len() {
             return Err(ExtentError::Range {
                 range,
                 why: "past the reader's ranges",
             });
+        }
+        state.release(range);
+        Ok(())
+    }
+
+    /// Read and check the frames of `entries`, `files[i]` holding
+    /// `entries[i]`, and return their fragments in the order given.
+    fn read_frames(
+        &self,
+        entries: &[ChunkEntry],
+        files: &[Arc<ExtentFile>],
+    ) -> Result<Vec<ScratchFragment>> {
+        let mut calls = 0u64;
+        let mut bytes = 0u64;
+        let out = decode_frames(entries, files, &mut calls, &mut bytes);
+        let mut state = self.lock();
+        state.counters.read_calls += calls;
+        state.counters.bytes_read += bytes;
+        if let Ok(out) = &out {
+            state.counters.fragments_read += out.len() as u64;
+        }
+        out
+    }
+}
+
+/// Fetch the frames of `entries`, one positioned read per run of them
+/// contiguous in one extent, check each, and decode them in the order
+/// given. `calls` and `bytes` count the reads issued, failed calls aside.
+fn decode_frames(
+    entries: &[ChunkEntry],
+    files: &[Arc<ExtentFile>],
+    calls: &mut u64,
+    bytes: &mut u64,
+) -> Result<Vec<ScratchFragment>> {
+    // A region is a run of the given frames contiguous in one extent. Real
+    // frames never partly overlap, so a frame starting inside a region is
+    // the same frame given twice.
+    let mut by_position: Vec<usize> = (0..entries.len()).collect();
+    by_position.sort_by_key(|&i| (entries[i].extent, entries[i].offset));
+    // (extent, start, end, an entry in it)
+    let mut regions: Vec<(u32, u64, u64, usize)> = Vec::new();
+    let mut region_of = vec![0usize; entries.len()];
+    for &i in &by_position {
+        let e = &entries[i];
+        let end = e.offset.saturating_add(u64::from(e.len));
+        match regions.last_mut() {
+            Some((extent, lo, hi, _))
+                if *extent == e.extent && *lo <= e.offset && e.offset <= *hi =>
+            {
+                *hi = (*hi).max(end);
+            }
+            _ => regions.push((e.extent, e.offset, end, i)),
+        }
+        region_of[i] = regions.len() - 1;
+    }
+    let mut loaded: Vec<Vec<u8>> = Vec::with_capacity(regions.len());
+    for &(_, lo, hi, i) in &regions {
+        let file = &files[i];
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        read_at(&file.file, &file.path, lo, &mut buf)?;
+        *calls += 1;
+        *bytes += hi - lo;
+        loaded.push(buf);
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for ((e, &region), file) in entries.iter().zip(&region_of).zip(files) {
+        let (_, lo, _, _) = regions[region];
+        let path = &file.path;
+        let start = (e.offset - lo) as usize;
+        let frame = loaded[region]
+            .get(start..start + e.len as usize)
+            .ok_or_else(|| ExtentError::Corrupt {
+                path: path.clone(),
+                offset: e.offset,
+                why: "frame past the region read".into(),
+            })?;
+        let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset)?;
+        let corrupt = |why: String| ExtentError::Corrupt {
+            path: path.clone(),
+            offset: e.offset,
+            why,
         };
-        Ok(directory.entries.clone())
+        let (source_rows, batch) = decode_payload(&payload).map_err(corrupt)?;
+        check_decoded(e, &source_rows, &batch).map_err(corrupt)?;
+        out.push(ScratchFragment {
+            stream: e.stream,
+            input_ordinal: e.input_ordinal,
+            source_rows,
+            batch,
+        });
+    }
+    Ok(out)
+}
+
+/// The runs of `entries`' frames in extent `extent`, each contiguous, as
+/// `(start, end)`.
+fn runs_in(entries: &[ChunkEntry], extent: u32) -> Vec<(u64, u64)> {
+    let mut frames: Vec<(u64, u64)> = entries
+        .iter()
+        .filter(|e| e.extent == extent)
+        .map(|e| (e.offset, e.offset.saturating_add(u64::from(e.len))))
+        .collect();
+    frames.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (lo, hi) in frames {
+        match runs.last_mut() {
+            Some((_, end)) if lo <= *end => *end = (*end).max(hi),
+            _ => runs.push((lo, hi)),
+        }
+    }
+    runs
+}
+
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    use rustix::fs::{FallocateFlags, fallocate};
+    fallocate(
+        file,
+        FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+        offset,
+        len,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+impl ReaderState {
+    /// Whether range `range` may still be listed or read.
+    fn check_readable(&self, range: usize) -> Result<()> {
+        let why = match (self.read.get(range), self.released.get(range)) {
+            (Some(false), Some(false)) => return Ok(()),
+            (Some(true), _) => "already read",
+            (Some(false), Some(true)) => "released",
+            _ => "past the reader's ranges",
+        };
+        Err(ExtentError::Range { range, why })
+    }
+
+    /// The extent file holding `e`, a frame of range `range`.
+    fn file_of(&self, range: usize, e: &ChunkEntry) -> Result<Arc<ExtentFile>> {
+        match self.extents.get(e.extent as usize) {
+            Some(Some(slot)) => Ok(Arc::clone(&slot.file)),
+            _ => Err(ExtentError::Range {
+                range,
+                why: "an extent it uses is gone",
+            }),
+        }
     }
 
     /// Decode range `range`'s spilled directory segments into its in-memory
@@ -914,10 +1266,12 @@ impl ExtentReader {
                     &spill.path,
                     segment.offset,
                 )?;
-                decode_entries(&payload, &mut decoded).map_err(|why| ExtentError::Corrupt {
-                    path: spill.path.clone(),
-                    offset: segment.offset,
-                    why,
+                decode_entries(&payload, self.writer, &mut decoded).map_err(|why| {
+                    ExtentError::Corrupt {
+                        path: spill.path.clone(),
+                        offset: segment.offset,
+                        why,
+                    }
                 })?;
             }
         }
@@ -945,132 +1299,97 @@ impl ExtentReader {
         }
     }
 
-    /// Range `range`'s fragments, in directory order, each frame's crc
-    /// verified. One read per extent region the range occupies. A range is
-    /// read once; its extents are deleted once no unread range uses them.
-    pub fn read_range(&mut self, range: usize) -> Result<Vec<ScratchFragment>> {
-        match self.read.get(range) {
-            None => {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "past the reader's ranges",
-                });
-            }
-            Some(true) => {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "already read",
-                });
-            }
-            Some(false) => {}
-        }
-        self.load_spilled(range)?;
-        self.read[range] = true;
-        let entries = match self.directory.get_mut(range) {
-            Some(directory) => std::mem::take(&mut directory.entries),
-            None => Vec::new(),
-        };
-
-        // A region is a run of the range's frames contiguous in one extent:
-        // one flush's share of the range. It is read with one call.
-        let mut by_position: Vec<usize> = (0..entries.len()).collect();
-        by_position.sort_by_key(|&i| (entries[i].extent, entries[i].offset));
-        let mut regions: Vec<(u32, u64, u64)> = Vec::new();
-        let mut region_of = vec![0usize; entries.len()];
-        for &i in &by_position {
-            let e = &entries[i];
-            let end = e.offset + u64::from(e.len);
-            match regions.last_mut() {
-                Some((extent, _, hi)) if *extent == e.extent && *hi == e.offset => *hi = end,
-                _ => regions.push((e.extent, e.offset, end)),
-            }
-            region_of[i] = regions.len() - 1;
-        }
-        let mut loaded: Vec<Vec<u8>> = Vec::with_capacity(regions.len());
-        for &(extent, lo, hi) in &regions {
-            let Some(Some((file, _))) = self.extents.get(extent as usize) else {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "an extent it uses is gone",
-                });
-            };
-            let mut buf = vec![0u8; (hi - lo) as usize];
-            read_at(&file.file, &file.path, lo, &mut buf)?;
-            self.counters.read_calls += 1;
-            self.counters.bytes_read += hi - lo;
-            loaded.push(buf);
-        }
-
-        let mut out = Vec::with_capacity(entries.len());
-        for (e, &region) in entries.iter().zip(&region_of) {
-            let (_, lo, _) = regions[region];
-            let Some(Some((file, _))) = self.extents.get(e.extent as usize) else {
-                return Err(ExtentError::Range {
-                    range,
-                    why: "an extent it uses is gone",
-                });
-            };
-            let path = &file.path;
-            let start = (e.offset - lo) as usize;
-            let frame = loaded[region]
-                .get(start..start + e.len as usize)
-                .ok_or_else(|| ExtentError::Corrupt {
-                    path: path.clone(),
-                    offset: e.offset,
-                    why: "frame past the region read".into(),
-                })?;
-            let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset)?;
-            let corrupt = |why: String| ExtentError::Corrupt {
-                path: path.clone(),
-                offset: e.offset,
-                why,
-            };
-            let (source_rows, batch) = decode_payload(&payload).map_err(corrupt)?;
-            check_decoded(e, &source_rows, &batch).map_err(corrupt)?;
-            out.push(ScratchFragment {
-                stream: e.stream,
-                input_ordinal: e.input_ordinal,
-                source_rows,
-                batch,
-            });
-        }
-        self.counters.fragments_read += out.len() as u64;
-        self.release(range);
-        Ok(out)
-    }
-
-    /// Drop range `range`'s hold on its extents and spilled directory,
-    /// deleting each one no unread range uses.
+    /// Release range `range`: take its frames off the live counter, drop its
+    /// holds on its extents and on the spill file, and give back what file
+    /// space the platform allows (see [`ExtentReader::release_range`]).
     fn release(&mut self, range: usize) {
-        let Some(directory) = self.directory.get_mut(range) else {
+        let Some(released) = self.released.get_mut(range) else {
             return;
         };
-        directory.entries = Vec::new();
-        let used = std::mem::take(&mut directory.extents);
-        for extent in used {
-            if let Some(slot) = self.extents.get_mut(extent as usize) {
-                let done = slot.as_mut().is_some_and(|(_, refs)| {
-                    *refs = refs.saturating_sub(1);
-                    *refs == 0
-                });
-                if done && let Some((file, _)) = slot.take() {
-                    delete_file(file, &mut self.counters);
+        if std::mem::replace(released, true) {
+            return;
+        }
+        let directory = &mut self.directory[range];
+        let entries = std::mem::take(&mut directory.entries);
+        let shares = std::mem::take(&mut directory.extents);
+        let undecoded_spill = !std::mem::take(&mut directory.spilled).is_empty();
+        if undecoded_spill {
+            self.release_spill();
+        }
+        for (extent, share) in shares {
+            self.counters.live_bytes = self.counters.live_bytes.saturating_sub(share.bytes);
+            // The end of the last unreleased range's frames in this extent.
+            let tail = self
+                .directory
+                .iter()
+                .zip(&self.released)
+                .filter(|(_, released)| !**released)
+                .filter_map(|(d, _)| d.extents.get(&extent))
+                .map(|s| s.end)
+                .max();
+            let Some(slot) = self.extents.get_mut(extent as usize) else {
+                continue;
+            };
+            let Some(live) = slot.as_mut() else {
+                continue;
+            };
+            live.refs = live.refs.saturating_sub(1);
+            if live.refs == 0 {
+                if let Some(gone) = slot.take() {
+                    remove_scratch_file(&gone.file.path);
+                }
+                continue;
+            }
+            if !self.punch_failed {
+                for (lo, hi) in runs_in(&entries, extent) {
+                    if let Err(e) = punch_hole(&live.file.file, lo, hi - lo) {
+                        tracing::debug!(
+                            path = %live.file.path.display(),
+                            error = %e,
+                            "scatter scratch hole punch refused; released frames stay until truncation or delete"
+                        );
+                        self.punch_failed = true;
+                        break;
+                    }
+                }
+            }
+            let tail = tail.unwrap_or(0);
+            if tail < live.len {
+                match live.file.file.set_len(tail) {
+                    Ok(()) => live.len = tail,
+                    Err(e) => tracing::warn!(
+                        path = %live.file.path.display(),
+                        error = %e,
+                        "scatter scratch extent truncation failed; it goes with the unit's directory"
+                    ),
                 }
             }
         }
     }
 }
 
+/// Remove a scratch file, logging a failure.
+fn remove_scratch_file(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "scatter scratch file delete failed; it goes with the unit's directory"
+            );
+            false
+        }
+    }
+}
+
+/// Delete the directory spill file; its bytes leave the live counter once
+/// it is gone.
 fn delete_file(extent: Extent, counters: &mut ExtentCounters) {
     let Extent { path, file, len } = extent;
     drop(file);
-    match std::fs::remove_file(&path) {
-        Ok(()) => counters.live_bytes = counters.live_bytes.saturating_sub(len),
-        Err(e) => tracing::warn!(
-            path = %path.display(),
-            error = %e,
-            "scatter scratch extent delete failed; it goes with the unit's directory"
-        ),
+    if remove_scratch_file(&path) {
+        counters.live_bytes = counters.live_bytes.saturating_sub(len);
     }
 }
 
@@ -1676,7 +1995,8 @@ fn decode_payload(buf: &[u8]) -> DecResult<(Vec<u64>, ColumnarLogBatch)> {
     Ok((source_rows, b))
 }
 
-fn decode_entries(buf: &[u8], out: &mut Vec<ChunkEntry>) -> DecResult<()> {
+/// Decode a spilled directory segment of writer `writer`'s entries.
+fn decode_entries(buf: &[u8], writer: u64, out: &mut Vec<ChunkEntry>) -> DecResult<()> {
     let mut d = Dec { buf, pos: 0 };
     let n = d.count(30)?;
     out.reserve(n);
@@ -1703,6 +2023,7 @@ fn decode_entries(buf: &[u8], out: &mut Vec<ChunkEntry>) -> DecResult<()> {
             offset: d.uvar()?,
             len: d.u32var()?,
             crc: u32::from_le_bytes(d.array()?),
+            writer,
         });
     }
     if d.remaining() != 0 {
@@ -1716,7 +2037,7 @@ fn decode_entries(buf: &[u8], out: &mut Vec<ChunkEntry>) -> DecResult<()> {
 mod tests {
     use super::*;
     use ravel_logseg::LogRecord;
-    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
     fn one_range(r: Range<u32>) -> Vec<Range<u32>> {
         vec![r]
@@ -1865,7 +2186,7 @@ mod tests {
         for (s, input, src, b) in fragments {
             w.push(*s, *input, src, b).expect("push");
         }
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let out = (0..ranges.len())
             .map(|i| r.read_range(i).expect("read"))
             .collect();
@@ -2030,7 +2351,7 @@ mod tests {
             let (src, b) = eight_row_fragment(stream(s));
             w.push(stream(s), 0, &src, &b).expect("push");
         }
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let mut lens = BTreeSet::new();
         for i in 0..ranges.len() {
             lens.extend(
@@ -2109,7 +2430,7 @@ mod tests {
         w.push(stream(3), i0, &s0, &b0).expect("push");
         w.push(stream(3), i1, &s1, &b1).expect("push");
         let dir = w.dir().expect("dir").to_path_buf();
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let entries = r.entries(0).expect("entries");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].input_ordinal, 1);
@@ -2121,7 +2442,7 @@ mod tests {
     #[test]
     fn a_corrupted_byte_in_a_cached_region_frame_is_a_typed_error() {
         let unit = unit_dir();
-        let (mut r, path, entries) = two_frame_reader(&unit, None);
+        let (r, path, entries) = two_frame_reader(&unit, None);
         let second = entries[1];
         let bytes = std::fs::read(&path).expect("extent");
         let frame =
@@ -2154,7 +2475,7 @@ mod tests {
             // Every byte past the magic and format of the first frame.
             for i in 5..first.len as u64 {
                 let unit = unit_dir();
-                let (mut r, path, entries) = two_frame_reader(&unit, zstd);
+                let (r, path, entries) = two_frame_reader(&unit, zstd);
                 let e = entries[0];
                 patch(&path, e.offset + i, |b| b ^ 0x01);
                 match r.read_range(0) {
@@ -2171,7 +2492,7 @@ mod tests {
     fn a_wrong_magic_or_format_byte_is_stale() {
         for (at, what) in [(0u64, "magic"), (4, "format")] {
             let unit = unit_dir();
-            let (mut r, path, entries) = two_frame_reader(&unit, None);
+            let (r, path, entries) = two_frame_reader(&unit, None);
             patch(&path, entries[1].offset + at, |b| b.wrapping_add(1));
             match r.read_range(0) {
                 Err(ExtentError::StaleFormat { offset, .. }) => {
@@ -2195,7 +2516,7 @@ mod tests {
             w.push(stream(s), 0, &src, &b).expect("push");
         }
         let dir = w.dir().expect("dir").to_path_buf();
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         assert_eq!(r.counters().directory_spills, 4);
         patch(&dir.join(DIRECTORY_FILE), 4, |_| FORMAT + 1);
         match r.read_range(0) {
@@ -2225,10 +2546,14 @@ mod tests {
                 all.push((stream(s), input, src, b));
             }
         }
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let c = r.counters();
         assert!(c.directory_spills > 1, "{c:?}");
-        assert!(r.extents.len() > 1, "{} extents", r.extents.len());
+        assert!(
+            r.lock().extents.len() > 1,
+            "{} extents",
+            r.lock().extents.len()
+        );
         assert_eq!(c.peak_live_bytes, c.bytes_written);
         let mut live = c.live_bytes;
         for (i, range) in ranges.iter().enumerate() {
@@ -2286,9 +2611,9 @@ mod tests {
                 w.push(stream(s), input, &src, &b).expect("push");
             }
         }
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let written = r.counters();
-        assert_eq!(r.extents.len(), 1);
+        assert_eq!(r.lock().extents.len(), 1);
         assert!(written.write_calls > 3, "{written:?}");
         for (i, range) in ranges.iter().enumerate() {
             let before = r.counters().bytes_read;
@@ -2400,7 +2725,7 @@ mod tests {
         let mut w = writer(&unit, one_range(0..10), config(None, 1));
         let (src, b) = eight_row_fragment(stream(7));
         w.push(stream(7), 1, &src, &b).expect("push");
-        let mut r = w.finish().expect("finish");
+        let r = w.finish().expect("finish");
         let got = r.read_range(0).expect("read");
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].stream, got[0].input_ordinal), (stream(7), 1));
