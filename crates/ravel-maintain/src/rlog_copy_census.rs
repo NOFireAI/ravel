@@ -1642,6 +1642,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn column_past_output_cap_is_cap_tier() {
+        let s = streams_by_id(2);
+        let attr = |name: &str| vec![(name.to_string(), AttrValue::Str("v".into()))];
+        let a: Vec<_> = (0..1100).map(|t| record(s[0], t, attr("a"))).collect();
+        let b: Vec<_> = (0..1100).map(|t| record(s[1], t, attr("z"))).collect();
+        let store = MemoryStore::new();
+        let (keys, _) = bucket(&store, vec![plain(a, 1), plain(b, 2)]).await;
+        let capped = CensusParams {
+            max_dynamic_columns: 1,
+            ..params(1024)
+        };
+        let c = census(&store, &keys, &capped).await.expect("census");
+        let cap = c.classification.reason(Reason::ColumnCap);
+        assert_eq!(cap.blocks, 1);
+        assert_eq!(cap.rows, 1100);
+        assert_eq!(c.classification.copyable.rows, 1100);
+        only(&c, Reason::ColumnCap);
+        // Without the cap "z" gets output id 11 and the block keeps 10.
+        let c = census(&store, &keys, &params(1024)).await.expect("census");
+        assert_eq!(c.classification.reason(Reason::ColumnRenumber).rows, 1100);
+        only(&c, Reason::ColumnRenumber);
+    }
+
+    #[tokio::test]
     async fn type_conflict_on_one_name_is_conflict_tier() {
         let s = streams_by_id(2);
         let a: Vec<_> = (0..1100)
