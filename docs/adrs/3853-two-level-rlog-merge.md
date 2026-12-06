@@ -1515,9 +1515,15 @@ and 2:
 2. **Spill.** The fragments are written to private extents in the unit's
    scratch directory (S4).
 3. **Order.** For each output range, the stream's fragments are read back
-   and restored to the exact order `(ts, canonical input ordinal, source
-   row ordinal)`. Duplicates are kept: two rows with equal content are two
-   records, as everywhere else in compaction.
+   and restored to the order the existing merge emits: the head-pick key
+   `(ts.div_euclid(W), canonical input ordinal)`
+   (`crates/ravel-maintain/src/rlog.rs`), then each input's stored row
+   order. `W` is the merge width. An eligible bucket has `W` = 1 ns (S2),
+   so for it the order is `(ts, canonical input ordinal, source row
+   ordinal)`. A route that ordered a bucket with a wider `W` by exact `ts`
+   would not reproduce the merge's bytes, which is one reason keyed buckets
+   are not eligible. Duplicates are kept: two rows with equal content are
+   two records, as everywhere else in compaction.
 4. **Encode.** Each range is encoded once through the existing
    `RlogWriter::push_columnar` (`crates/ravel-logseg/src/writer.rs`) and
    published by the existing part sink and compaction record path.
