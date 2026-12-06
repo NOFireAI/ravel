@@ -2112,6 +2112,22 @@ mod tests {
         );
     }
 
+    /// Installs `subscriber` as this thread's default, after installing an
+    /// always-on process-global default once. While a single dispatcher is
+    /// registered, tracing-core computes a new callsite's interest from the
+    /// registering thread's default alone and caches it process-wide, so a
+    /// sibling test thread with no subscriber that first reaches a warn! can
+    /// leave it disabled for this thread's capture too (#4451).
+    fn capture_on_this_thread(
+        subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    ) -> tracing::subscriber::DefaultGuard {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
+        tracing::subscriber::set_default(subscriber)
+    }
+
     /// Records every field of every WARN event as one combined string (`"
     /// name=value"` per field), so a test can prove a specific warn! did or
     /// did not fire and inspect its structured fields (e.g.
@@ -2202,7 +2218,7 @@ mod tests {
 
         let captured: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let subscriber = tracing_subscriber::registry().with(WarnEventCapture(captured.clone()));
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
 
         let before = instrumented.metrics().snapshot();
         let (warmed, _) = warm_logs(&catalog, &fetcher, tenant, now).await;
@@ -2271,7 +2287,7 @@ mod tests {
 
         let captured: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let subscriber = tracing_subscriber::registry().with(WarnEventCapture(captured.clone()));
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
 
         let warmed_a = warm_metrics(&catalog, &fetcher, tenant_a, now).await;
         let warmed_b = warm_metrics(&catalog, &fetcher, tenant_b, now).await;
@@ -2339,7 +2355,7 @@ mod tests {
 
         let captured: Arc<parking_lot::Mutex<Vec<String>>> = Arc::default();
         let subscriber = tracing_subscriber::registry().with(WarnEventCapture(captured.clone()));
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
 
         let warmed_metrics = warm_metrics(&catalog, &metrics_fetcher, tenant, now).await;
         let (warmed_logs, _) = warm_logs(&catalog, &logs_fetcher, tenant, now).await;
@@ -3110,7 +3126,7 @@ mod tests {
             most_recent_parts(&catalog_for(store.clone()), tenant, Signal::Logs, now).await;
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache_within(
             deadline,
             store.clone(),
@@ -3399,7 +3415,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             dyn_store.clone(),
             catalog_for(dyn_store),
@@ -3524,7 +3540,7 @@ mod tests {
         let gate = crate::cpu_gates::CpuGates::new(Default::default()).read;
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache_within(
             Duration::from_secs(30),
             store.clone(),
@@ -3734,7 +3750,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache_within(
             deadline,
             dyn_store.clone(),
@@ -4104,7 +4120,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache_within(
             Duration::from_secs(1),
             dyn_store.clone(),
@@ -4185,7 +4201,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             store.clone(),
             catalog_for(store),
@@ -4258,7 +4274,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             store.clone(),
             catalog_for(store),
@@ -4344,7 +4360,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             store.clone(),
             catalog_for(store),
@@ -4417,7 +4433,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         let progress = WarmProgress::default();
         warm_cache_inner(
             store.clone(),
@@ -4509,7 +4525,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(WarnEventCapture(warns.clone()))
             .with(events.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             store.clone(),
             catalog_for(store),
@@ -4586,7 +4602,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(WarnEventCapture(warns.clone()))
             .with(events.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache(
             store.clone(),
             catalog_for(store),
@@ -4656,7 +4672,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(WarnEventCapture(warns.clone()))
             .with(events.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         // A one-byte ceiling: no part's probe fits, so no read starts.
         warm_cache(
             dyn_store.clone(),
@@ -4749,7 +4765,7 @@ mod tests {
         )));
         let capture = EventCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = capture_on_this_thread(subscriber);
         warm_cache_within(
             Duration::from_secs(30),
             dyn_store.clone(),
