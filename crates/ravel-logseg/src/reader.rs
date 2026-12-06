@@ -10812,4 +10812,105 @@ mod tests {
             }
         }
     }
+
+    /// A non-UTF-8 cell in a dynamic `Str` column is an absent attribute to
+    /// `rebuild_record`, and the gather leaves the same cell absent rather
+    /// than refusing the block, in plain and dictionary form; a later
+    /// same-named `attrs_raw` pair of that row then takes the column cell. A
+    /// non-UTF-8 cell that would be a residual is left out the same way.
+    #[test]
+    fn gather_leaves_a_non_utf8_str_cell_absent_as_rebuild_does() {
+        let mut recs: Vec<LogRecord> = (0..3).map(|i| rec(1, 10 + i, "body")).collect();
+        for (r, v) in recs.iter_mut().zip(["a", "b", "c"]) {
+            r.attrs.push(("j".into(), AttrValue::Str("x".into())));
+            r.attrs.push(("k".into(), AttrValue::Str(v.into())));
+        }
+        recs[1]
+            .attrs
+            .push(("k".into(), AttrValue::Str("dup".into())));
+        let obj = build(RlogConfig::default(), recs);
+        let reader = RlogReader::new(&obj, &RlogConfig::default()).expect("open object");
+        let entry = |name: &str| {
+            reader
+                .field_dir
+                .column(name, FieldType::Str)
+                .expect("column")
+                .clone()
+        };
+        let k = entry("k").column_id;
+        // `k` twice: the first entry reads the `j` column, so the second, the
+        // corrupt one, is a residual of every row.
+        let twice = FieldDir::new(vec![
+            crate::field_dir::FieldEntry {
+                name: "k".into(),
+                ..entry("j")
+            },
+            entry("k"),
+        ]);
+        let bad = vec![0xff, 0xfe];
+        let shapes = [
+            StrColumn::Plain(Arc::new(
+                crate::block::PlainColumn::from_cells(&[
+                    Some(b"a".to_vec()),
+                    Some(bad.clone()),
+                    Some(b"c".to_vec()),
+                ])
+                .expect("plain column"),
+            )),
+            StrColumn::dict_for_test(&[b"a".to_vec(), bad.clone(), b"c".to_vec()], &[0, 1, 2])
+                .expect("dict column"),
+        ];
+        for (shape, col) in shapes.into_iter().enumerate() {
+            let mut scan = reader
+                .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+                .expect("scan");
+            scan.next_block_columnar(&obj).expect("decode");
+            let mut block = scan.current.take().expect("decoded");
+            *block.str_column_mut(k).expect("k decoded") = col;
+            let rows = [0, 1, 2];
+            let rebuilt: Vec<LogRecord> = rows
+                .iter()
+                .map(|&r| rebuild_record(&reader.stream_dir, &reader.field_dir, &block, r))
+                .collect::<Result<_, _>>()
+                .expect("rebuild");
+            let str_attr = |n: &str, v: &str| (n.to_string(), AttrValue::Str(v.into()));
+            assert_eq!(
+                rebuilt[1].attrs,
+                vec![str_attr("j", "x"), str_attr("k", "dup")],
+                "shape {shape}"
+            );
+            for fd in [&reader.field_dir, &twice] {
+                let rebuilt: Vec<LogRecord> = rows
+                    .iter()
+                    .map(|&r| rebuild_record(&reader.stream_dir, fd, &block, r))
+                    .collect::<Result<_, _>>()
+                    .expect("rebuild");
+                let mut got = crate::gather::gather_rows(&reader.stream_dir, fd, &block, &rows)
+                    .expect("gather");
+                got.dyn_col_dicts.clear();
+                assert_eq!(
+                    got,
+                    crate::ColumnarLogBatch::from_records(&rebuilt),
+                    "shape {shape}"
+                );
+            }
+            let residuals: Vec<_> = rows
+                .iter()
+                .map(|&r| {
+                    rebuild_record(&reader.stream_dir, &twice, &block, r)
+                        .expect("rebuild")
+                        .attrs
+                })
+                .collect();
+            assert_eq!(
+                residuals,
+                vec![
+                    vec![str_attr("k", "x"), str_attr("k", "a")],
+                    vec![str_attr("k", "x"), str_attr("k", "dup")],
+                    vec![str_attr("k", "x"), str_attr("k", "c")],
+                ],
+                "shape {shape}"
+            );
+        }
+    }
 }

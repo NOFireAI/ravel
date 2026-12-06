@@ -1862,6 +1862,20 @@ impl PlainColumn {
 }
 
 impl StrColumn {
+    /// A per-block dictionary column over `entries`, one id per row, every
+    /// row present, built as the decode builds one. Test constructor.
+    #[cfg(test)]
+    pub(crate) fn dict_for_test(entries: &[Vec<u8>], ids: &[u32]) -> Result<Self, LogSegError> {
+        let values = Arc::new(DictValues::from_entries(entries)?);
+        let present = vec![true; ids.len()];
+        Ok(StrColumn::Dict(DictColumn::new(
+            values,
+            &present,
+            ids.to_vec(),
+            false,
+        )?))
+    }
+
     /// The bytes at block row `row`, or `None` when the row is absent (or out of
     /// range). Both shapes read identically here, which is what lets the storage
     /// shape stay invisible above [`DecodedBlock`].

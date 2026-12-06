@@ -9,6 +9,9 @@
 //! blob is cloned once per batch, not once per row, and a FIELD_DIR column
 //! name is cloned per output column and per residual attribute, not per
 //! cell.
+//!
+//! A non-UTF-8 cell in a dynamic `Str` column is an absent attribute here, as
+//! it is to `rebuild_record`, whether it would be a column cell or a residual.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,30 +69,31 @@ impl DictBuild {
     }
 
     /// The batch id of source entry `key`, assigning one on first reference.
-    /// Under `utf8` the entry is checked to be UTF-8 then, once per entry.
-    fn key(&mut self, key: usize, utf8: bool) -> Result<u32, LogSegError> {
+    /// Under `utf8` the entry is checked to be UTF-8 then, once per valid
+    /// entry; a non-UTF-8 entry is `None`, an absent cell, as
+    /// `rebuild_record` treats it.
+    fn key(&mut self, key: usize, utf8: bool) -> Result<Option<u32>, LogSegError> {
         let slot = *self
             .remap
             .get(key)
             .ok_or_else(|| LogSegError::Corrupted(format!("dictionary key {key} out of range")))?;
         if slot != u32::MAX {
-            return Ok(slot);
+            return Ok(Some(slot));
         }
         let bytes = self
             .source
             .entry(key)
             .ok_or_else(|| LogSegError::Corrupted(format!("dictionary key {key} out of range")))?
             .to_vec();
-        if utf8 {
-            std::str::from_utf8(&bytes)
-                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+        if utf8 && std::str::from_utf8(&bytes).is_err() {
+            return Ok(None);
         }
         let id = match self.extra.as_ref().and_then(|m| m.get(&bytes)) {
             Some(&id) => id,
             None => self.intern_new(&bytes)?,
         };
         self.remap[key] = id;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// The batch id of `bytes` arriving from a source other than `source`.
@@ -140,12 +144,15 @@ impl ColBuild {
         self.taken = row + 1;
     }
 
-    /// Takes `bytes` as this column's cell for output row `row`.
+    /// Takes `bytes` as this column's cell for output row `row`. Non-UTF-8
+    /// bytes in a `Str` column leave the cell absent, as `rebuild_record`
+    /// leaves the attribute out of the record.
     fn push_bytes(&mut self, row: usize, bytes: &[u8]) -> Result<(), LogSegError> {
         match &mut self.cells {
             DynCells::Str(v) => {
-                std::str::from_utf8(bytes)
-                    .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?;
+                if std::str::from_utf8(bytes).is_err() {
+                    return Ok(());
+                }
                 v.try_push(bytes)?;
             }
             DynCells::Bytes(b) => b.values.try_push(bytes)?,
@@ -187,7 +194,9 @@ impl ColBuild {
             return Err(LogSegError::Corrupted("dictionary column lost".into()));
         };
         let utf8 = matches!(self.cells, DynCells::Str(_));
-        let id = d.key(key, utf8)?;
+        let Some(id) = d.key(key, utf8)? else {
+            return Ok(());
+        };
         let bytes = d
             .distinct
             .get(id as usize)
@@ -380,8 +389,9 @@ pub(crate) fn gather_rows(
                                 let bytes = d.values().entry(key as usize).ok_or_else(|| {
                                     LogSegError::Corrupted("dictionary key out of range".into())
                                 })?;
-                                out.residual_attrs[out_row]
-                                    .push((e.name.clone(), byte_value(e.ty, bytes)?));
+                                if let Some(v) = byte_value(e.ty, bytes) {
+                                    out.residual_attrs[out_row].push((e.name.clone(), v));
+                                }
                             }
                         }
                         StrColumn::Plain(_) => {
@@ -389,8 +399,9 @@ pub(crate) fn gather_rows(
                             if first {
                                 col.push_bytes(out_row, bytes)?;
                             } else {
-                                out.residual_attrs[out_row]
-                                    .push((e.name.clone(), byte_value(e.ty, bytes)?));
+                                if let Some(v) = byte_value(e.ty, bytes) {
+                                    out.residual_attrs[out_row].push((e.name.clone(), v));
+                                }
                             }
                         }
                     }
@@ -464,13 +475,12 @@ pub(crate) fn gather_rows(
     Ok(out)
 }
 
-/// The attribute value a `Str` or `Bytes` column's stored bytes rebuild to.
-fn byte_value(ty: FieldType, bytes: &[u8]) -> Result<AttrValue, LogSegError> {
-    Ok(match ty {
-        FieldType::Str => AttrValue::Str(
-            String::from_utf8(bytes.to_vec())
-                .map_err(|_| LogSegError::Corrupted("value not utf-8".into()))?,
-        ),
-        _ => AttrValue::Bytes(bytes.to_vec()),
-    })
+/// The attribute value a `Str` or `Bytes` column's stored bytes rebuild to;
+/// `None` for non-UTF-8 bytes in a `Str` column, which `rebuild_record`
+/// leaves out of the record.
+fn byte_value(ty: FieldType, bytes: &[u8]) -> Option<AttrValue> {
+    match ty {
+        FieldType::Str => String::from_utf8(bytes.to_vec()).ok().map(AttrValue::Str),
+        _ => Some(AttrValue::Bytes(bytes.to_vec())),
+    }
 }
