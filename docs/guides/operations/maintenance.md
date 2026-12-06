@@ -1080,6 +1080,83 @@ window, so a new rewrite covers the L1 segments. If you have no record of a
 completed request's matchers, keep the fence on for that tenant: its late
 buckets stay uncompacted, which costs read performance, not correctness.
 
+### Measuring the compaction backlog
+
+`ravel-cli maintain backlog --tenant <t>` reports, for each (shard, ingest
+hour) of one tenant and signal, how many rows compaction has rewritten and how
+many it still owes. It is read-only: one LIST walk of the signal's commit
+prefix and one GET per commit or compaction record, with no claim, no write
+and no HEAD request. `--signal` defaults to `logs`; a report that finds
+nothing says which signal it looked at and whether that was the default.
+Without `--from-hour`/`--to-hour` it reports every hour that has an L0 commit
+record; with them it reports every hour in the range that holds any record.
+`--now-ns` evaluates the report at a fixed clock instead of the wall clock.
+
+Rows are the `sample_count` each commit record carries, so a count is in
+rows, never in records. A compaction record covers the commit records it
+names, and only the records the winner rule keeps count: the same
+`select_authoritative_compaction_records` selection the catalog fold and
+`maintain migrate` use, so a superseded version 1 record and a losing
+overlapping record cover nothing. An hour is sealed once a compactor may plan
+it under the late-commit fence: past its late-commit cutoff (end of hour plus
+the seal margin) plus the 60 s settle allowance. A commit record
+whose object-store timestamp is at or past the cutoff is late.
+
+| Field | Counts |
+|---|---|
+| `committed_rows` | Rows of on-time commit records. Late records are not in it. |
+| `late_rows` | Rows of late commit records. Compaction never takes them as inputs, so they are never eligible. |
+| `compaction_records` | Compaction records listed in the hour, winners and losers. `winning_compaction_records` counts the winners. |
+| `superseded_rows` | Rows of listed commit records a winning compaction record names, each record counted once however many records in a chain name it. A winner that names two of three records supersedes those two only. |
+| `eligible_outstanding_rows` | On-time rows no winner names, in a sealed hour that holds no retention tombstone: what the next compaction of the hour would rewrite. |
+| `unsealed_rows` | On-time rows no winner names, in an hour that is not sealed yet. They become eligible when it seals. |
+| `sealed` | Whether the hour is plannable at the report's clock. |
+| `plannable_since_ns` | When the hour became plannable; `null` before then. |
+| `oldest_eligible_age_s` | Seconds since `plannable_since_ns` when the hour has eligible rows, else `null`. |
+
+For an on-time record, `committed_rows` splits exactly into the on-time part
+of `superseded_rows` plus `eligible_outstanding_rows` or `unsealed_rows`
+(neither, in a tombstoned hour). `superseded_inputs_unlisted` counts the
+records a winner names that are no longer listed, which is normal once the
+sweeper has deleted them. Rewrite records (`rewrite_records`) are counted and
+cover nothing.
+
+The `shards` list gives each shard's eligible rows, its oldest hour with
+eligible rows and that hour's age; `totals` sums every field and carries the
+largest shard age. `requests` reports what the run cost: `list_pages`,
+`get`, `head` and `bytes_read` (record bytes as returned by the GETs, no
+retries), plus `cache_hits`.
+
+Records are immutable, so `--cache-file PATH` keeps a local JSON file of the
+counts read from each record key. A repeat run GETs only records not in the
+file, and rewrites the file with exactly the keys it listed, so a swept
+record drops out. On an unchanged bucket the second run costs its LIST pages
+and no GET.
+
+This differs from `ravel_maintain_l0_records_pending`. That gauge counts L0
+commit records, not rows, and only in sealed buckets the compactor left
+because they hold fewer than `min_compaction_inputs` records, summed over
+every tenant and shard one maintenance process owns. It is zero for a bucket
+the compactor would compact this tick, and for an unsealed bucket. `maintain backlog` counts rows for one tenant in every hour,
+whatever the threshold, and splits them by state.
+
+Three commit records of 5, 7 and 11 rows, one compaction record naming the
+first two, 90 s after the hour sealed:
+
+```sh
+ravel-cli maintain backlog --tenant acme
+```
+
+```text
+shard=0 hour=490000 sealed=true committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=11 unsealed_rows=0 oldest_eligible_age_s=90
+shard=0 eligible_outstanding_rows=11 oldest_eligible_hour=490000 oldest_eligible_age_s=90
+total buckets=1 committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=11 unsealed_rows=0
+requests list_pages=1 get=4 head=0 bytes_read=900 cache_hits=0
+```
+
+`--json` prints the same report as one JSON object with `buckets`, `shards`,
+`totals` and `requests`.
+
 ### A log object compaction cannot rewrite
 
 The RLOG writer refuses a `stream_attrs` blob the reader cannot decode (a
@@ -3226,6 +3303,7 @@ list is in [the generated CLI reference](../../reference/ravel-cli-flags.md).
 | `maintain compact-tenant` | Compacts every sealed bucket of one tenant and signal across shards. See [compaction](#compaction). |
 | `maintain sweep --tenant <t> --signal <s> --shard <n> [--dry-run]` | One sweep pass (orphan collection, superseded inputs, unreferenced L1) over a shard. It prints the orphans quarantined, the orphan copies to quarantine that were refused, the quarantined objects reaped, the superseded records and data deleted, the superseded deletes refused, the superseded objects held because HEAD names them or cannot be read, the chain groups a legal hold kept, the unreferenced parts deleted, whether the pass covered the whole shard, and a line when the orphan breaker tripped or was overridden. It also prints the superseded objects held on the pinned-query window, the unnamed-since markers written, reset and retired, and what the orphan-marker reap did. It sweeps on the protection horizon, grace and maximum flush lifetime stored in `sys/gc`, holds a candidate HEAD no longer names until its unnamed-since marker is older than the stored maximum query duration plus HEAD cache TTL plus four times its clock-skew allowance, and refuses when the stored horizon does not cover its clock-skew allowance or is below its maximum compaction lifetime plus four times that allowance. `--dry-run` reports the eligible set and deletes nothing, and writes no marker. |
 | `maintain status --tenant <t> --signal <s> --shard <n> --hour <n>` | Reports one bucket's state: sealed, tombstoned, compacted, L0 record count, superseded-input count, L1 segments present, unreferenced count. Read-only. |
+| `maintain backlog --tenant <t> [--signal <s>] [--json]` | Reports row-level compaction backlog per shard and hour: committed, late, superseded, eligible and unsealed rows, with the request cost. Read-only. See [measuring the compaction backlog](#measuring-the-compaction-backlog). |
 | `maintain audit-versions --tenant <t> [--shards <n>]` | Audits live on-object format versions and classifies each format floor. Exits nonzero on any anomaly or contradicted floor. |
 | `maintain migrate` | Raises a format floor. See [format migration](#format-migration). |
 | `maintain verify-custody --tenant <t> [--shards <n>]` | Re-verifies the content-addressed chain at rest: every live data object's key-embedded hash against its actual content hash, and every surviving compaction record's referenced inputs. An input the sweeper already legitimately reclaimed past its protection horizon is reported separately, not as an anomaly. Read-only; exits nonzero on any anomaly. |

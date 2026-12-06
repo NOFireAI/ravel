@@ -293,6 +293,21 @@ Report a bucket's maintenance state (read-only; no --dry-run needed)
 | `--signal` |  |  |  |
 | `--tenant` |  |  |  |
 
+### maintain backlog
+
+Report row-level L0 compaction backlog per (shard, hour) from the commit and compaction records (read-only: LIST and GET only). An hour is sealed once a compactor may plan it: past its late-commit cutoff plus the 60 s settle allowance (ADR-4561)
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--cache-file` |  |  | A local JSON file mapping each record key to the counts read from it. Records are immutable, so a repeat run GETs only records not in the file; keys no longer listed are dropped from it |
+| `--from-hour` |  |  | First ingest hour to report, inclusive. With neither hour flag, every hour that has an L0 commit record is reported |
+| `--get-concurrency` |  | `32` | Record GETs kept in flight at once |
+| `--json` |  |  | Emit the report as JSON |
+| `--now-ns` |  |  | The clock the report is evaluated at, in unix nanoseconds. Defaults to the wall clock |
+| `--signal` |  |  | The signal to report. Defaults to logs; an empty report names the signal it looked at |
+| `--tenant` |  |  |  |
+| `--to-hour` |  |  | Last ingest hour to report, inclusive |
+
 ### maintain audit-versions
 
 Audit live on-object format versions for a tenant (metrics, logs and spans), and classify each recorded format floor; exits nonzero on a contradicted one

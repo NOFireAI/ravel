@@ -6,6 +6,7 @@
 //! impossible to construct without a persistent S3 backend).
 
 pub mod agents;
+pub mod backlog;
 pub mod catalog;
 pub mod cli_profiling;
 pub mod compat;
