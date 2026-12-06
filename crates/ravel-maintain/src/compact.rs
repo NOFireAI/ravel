@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ravel_cpu_gate::ReadSite;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
@@ -343,6 +343,506 @@ fn refuse_geometry(
         blocks,
         records,
         predicted_decoded_rows,
+    }
+}
+
+/// Where a run stopped because it could no longer publish inside
+/// [`CompactorConfig::max_compaction_lifetime_ns`]: the `reason` label of
+/// `ravel_maintain_compaction_deadline_abandoned_total`. Each check applies
+/// the predicate publish applies (more than the lifetime elapsed since the
+/// run's start), earlier, so the work after it is never paid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeadlineAbandonReason {
+    /// After the input records were loaded, before the claim and every
+    /// catalog or block read.
+    AfterPlan,
+    /// After a two-level RLOG merge's level 1, before level 2 reads a run.
+    BetweenLevels,
+    /// Before an RLOG output part's PUT.
+    BeforePartPut,
+}
+
+impl DeadlineAbandonReason {
+    pub const ALL: [DeadlineAbandonReason; 3] = [
+        DeadlineAbandonReason::AfterPlan,
+        DeadlineAbandonReason::BetweenLevels,
+        DeadlineAbandonReason::BeforePartPut,
+    ];
+
+    /// The `reason` label value.
+    pub fn name(self) -> &'static str {
+        match self {
+            DeadlineAbandonReason::AfterPlan => "after_plan",
+            DeadlineAbandonReason::BetweenLevels => "between_levels",
+            DeadlineAbandonReason::BeforePartPut => "before_part_put",
+        }
+    }
+
+    /// The checkpoint name the in-merge checks unwind with, as
+    /// [`MaintainError::ClaimLost`]'s `at`.
+    fn checkpoint(self) -> &'static str {
+        match self {
+            DeadlineAbandonReason::AfterPlan => "deadline_after_plan",
+            DeadlineAbandonReason::BetweenLevels => "deadline_between_levels",
+            DeadlineAbandonReason::BeforePartPut => "deadline_before_part_put",
+        }
+    }
+
+    fn counter(self) -> &'static AtomicU64 {
+        match self {
+            DeadlineAbandonReason::AfterPlan => &DEADLINE_ABANDONED_AFTER_PLAN,
+            DeadlineAbandonReason::BetweenLevels => &DEADLINE_ABANDONED_BETWEEN_LEVELS,
+            DeadlineAbandonReason::BeforePartPut => &DEADLINE_ABANDONED_BEFORE_PART_PUT,
+        }
+    }
+}
+
+static DEADLINE_ABANDONED_AFTER_PLAN: AtomicU64 = AtomicU64::new(0);
+static DEADLINE_ABANDONED_BETWEEN_LEVELS: AtomicU64 = AtomicU64::new(0);
+static DEADLINE_ABANDONED_BEFORE_PART_PUT: AtomicU64 = AtomicU64::new(0);
+
+/// Compaction runs this process abandoned at `reason`'s deadline check since
+/// it started.
+pub fn compaction_deadline_abandoned_total(reason: DeadlineAbandonReason) -> u64 {
+    reason.counter().load(Ordering::Relaxed)
+}
+
+/// Why admission deferred a unit to a later tick: the `reason` label of
+/// `ravel_maintain_compaction_admission_deferred_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdmissionDeferReason {
+    /// Every slot of [`CompactorConfig::unit_concurrency`] is held by a
+    /// running unit.
+    NoSlots,
+    /// With the slots left, this unit's estimate or a running unit's
+    /// re-estimate passes the safety fraction of the lifetime.
+    Estimate,
+}
+
+impl AdmissionDeferReason {
+    pub const ALL: [AdmissionDeferReason; 2] = [
+        AdmissionDeferReason::NoSlots,
+        AdmissionDeferReason::Estimate,
+    ];
+
+    /// The `reason` label value.
+    pub fn name(self) -> &'static str {
+        match self {
+            AdmissionDeferReason::NoSlots => "no_slots",
+            AdmissionDeferReason::Estimate => "estimate",
+        }
+    }
+
+    fn counter(self) -> &'static AtomicU64 {
+        match self {
+            AdmissionDeferReason::NoSlots => &ADMISSION_DEFERRED_NO_SLOTS,
+            AdmissionDeferReason::Estimate => &ADMISSION_DEFERRED_ESTIMATE,
+        }
+    }
+}
+
+static ADMISSION_DEFERRED_NO_SLOTS: AtomicU64 = AtomicU64::new(0);
+static ADMISSION_DEFERRED_ESTIMATE: AtomicU64 = AtomicU64::new(0);
+
+/// Units this process deferred to a later tick for `reason` since it started.
+pub fn compaction_admission_deferred_total(reason: AdmissionDeferReason) -> u64 {
+    reason.counter().load(Ordering::Relaxed)
+}
+
+/// The one-unit RLOG merge cost, in core-microseconds per input row: 7,308
+/// core-seconds for 114,022,374 rows on 8 vCPU, 25.0 min wall (issue #4927).
+/// The same bucket on 32 vCPU measured 52.7 (6,014 core-seconds, 24.5 min).
+pub const UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW: f64 = 64.1;
+/// The RLOG merge cost with four units sharing 8 vCPU: measured 80 to 82
+/// core-microseconds per row (issue #4927); the midpoint.
+pub const UNIT_ESTIMATE_FOUR_UNIT_US_PER_ROW: f64 = 81.0;
+/// The cores one RLOG merge keeps busy however many it is given: 7,308
+/// core-seconds over 1,500 s of wall on 8 vCPU. The 32 vCPU run (24.5 min)
+/// gained nothing from its extra cores.
+pub const UNIT_ESTIMATE_PARALLEL_CORES: f64 = 4.87;
+/// The default share of `max_compaction_lifetime` a unit's estimate may
+/// reach at admission: 0.6, 2,160 s of the default hour.
+pub const DEFAULT_ADMISSION_SAFETY_FRACTION: f64 = 0.6;
+
+/// The predicted wall seconds of one RLOG merge of `rows` input rows, given
+/// `core_share` cores while `concurrent_units` merges run (this one
+/// included):
+///
+/// `rows * r(k) / min(core_share, 4.87) / 1e6`, with
+/// `r(k) = 64.1 + (81 - 64.1) * (min(k, 4) - 1) / 3` core-microseconds per
+/// row.
+///
+/// k = 1 and k = 4 are measured; k = 2 and 3 are interpolated, predicted.
+/// Against the three calibration runs it gives 1,501 s for the 25.0 min one
+/// (ratio 1.00), 1,501 s for the 24.5 min one (0.98), and a predicted
+/// 79 min for one of four units of about 117M rows each at 2 cores, which
+/// measured 85 to 90 min (1.08 to 1.14). The band the model is held to is
+/// measured over predicted in 0.95 to 1.15; the safety fraction absorbs the
+/// upper end.
+pub fn estimate_unit_wall_secs(rows: u64, core_share: usize, concurrent_units: usize) -> f64 {
+    let k = concurrent_units.clamp(1, 4) as f64;
+    let us_per_row = UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW
+        + (UNIT_ESTIMATE_FOUR_UNIT_US_PER_ROW - UNIT_ESTIMATE_ONE_UNIT_US_PER_ROW) * (k - 1.0)
+            / 3.0;
+    let cores = (core_share.max(1) as f64).min(UNIT_ESTIMATE_PARALLEL_CORES);
+    rows as f64 * us_per_row / cores / 1e6
+}
+
+/// Per-process pacing of compaction units (issue #4927): the clock the
+/// in-merge deadline checks read, and, when on, the admission rule. One
+/// instance is shared, through an `Arc` on [`CompactorConfig::unit_pacing`],
+/// by every unit the process runs, so admission sees all of them.
+///
+/// The clock must be the one the runs are driven with: the deadline is
+/// measured from the run's start on that clock.
+pub struct UnitPacing {
+    clock: Arc<dyn Clock>,
+    admission: Option<UnitAdmission>,
+}
+
+impl std::fmt::Debug for UnitPacing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnitPacing")
+            .field("admission", &self.admission)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct UnitAdmission {
+    safety_fraction: f64,
+    cores: Option<usize>,
+    running: Mutex<RunningUnits>,
+}
+
+#[derive(Debug, Default)]
+struct RunningUnits {
+    next_id: u64,
+    units: Vec<RunningUnit>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RunningUnit {
+    id: u64,
+    rows: u64,
+    slots: usize,
+    core_share: usize,
+}
+
+impl UnitPacing {
+    /// Deadline checks only: every unit is admitted as before.
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        UnitPacing {
+            clock,
+            admission: None,
+        }
+    }
+
+    /// Turn admission on. A unit is admitted only when its estimate
+    /// ([`estimate_unit_wall_secs`]) and every running unit's re-estimate
+    /// stay at or under `safety_fraction` of the lifetime; otherwise it is
+    /// deferred to a later tick. `cores` overrides the usable cores, which
+    /// default to the host's available parallelism.
+    pub fn with_admission(mut self, safety_fraction: f64, cores: Option<usize>) -> Self {
+        self.admission = Some(UnitAdmission {
+            safety_fraction,
+            cores,
+            running: Mutex::new(RunningUnits::default()),
+        });
+        self
+    }
+
+    /// The clock the deadline checks read.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Whether admission is on.
+    pub fn admission_enabled(&self) -> bool {
+        self.admission.is_some()
+    }
+
+    /// RLOG units running under admission now.
+    pub fn admitted_units(&self) -> usize {
+        self.admission
+            .as_ref()
+            .map_or(0, |a| lock_running(&a.running).units.len())
+    }
+}
+
+fn lock_running(running: &Mutex<RunningUnits>) -> MutexGuard<'_, RunningUnits> {
+    running.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The deadline a run's in-merge checks compare against; set per run on the
+/// run's config clone, like [`CompactorConfig::claim_guard`]. Callers leave
+/// [`CompactorConfig::run_deadline`] `None`.
+#[derive(Clone)]
+pub struct RunDeadline {
+    clock: Arc<dyn Clock>,
+    start_ns: i64,
+    lifetime_ns: i64,
+}
+
+impl std::fmt::Debug for RunDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunDeadline")
+            .field("start_ns", &self.start_ns)
+            .field("lifetime_ns", &self.lifetime_ns)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether more than the lifetime has elapsed since `start_ns`: exactly the
+/// predicate [`crate::publish`] abandons on.
+fn past_deadline(now_ns: i64, start_ns: i64, lifetime_ns: i64) -> bool {
+    now_ns.saturating_sub(start_ns) > lifetime_ns
+}
+
+fn count_deadline_abandon(
+    reason: DeadlineAbandonReason,
+    elapsed_ns: i64,
+    lifetime_ns: i64,
+    bucket: Option<&Bucket>,
+) {
+    reason.counter().fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        signal = ?bucket.map(|b| b.signal),
+        shard = bucket.map(|b| b.shard),
+        ingest_hour_bucket = bucket.map(|b| b.ingest_hour_bucket),
+        reason = reason.name(),
+        elapsed_ns,
+        max_compaction_lifetime_ns = lifetime_ns,
+        "compaction abandoned: the run can no longer publish inside \
+         max_compaction_lifetime; nothing further read or written, the L0 \
+         inputs stay live and the bucket is retried on a later tick"
+    );
+}
+
+/// The in-merge deadline check: `Err(ClaimLost)` with the stage's checkpoint
+/// name once the run's lifetime has elapsed, which unwinds to the same
+/// abandoned outcome a lost claim does. A no-op on a config with no
+/// [`CompactorConfig::run_deadline`].
+pub(crate) fn check_run_deadline(
+    config: &CompactorConfig,
+    reason: DeadlineAbandonReason,
+) -> Result<()> {
+    let Some(deadline) = config.run_deadline.as_ref() else {
+        return Ok(());
+    };
+    let now_ns = deadline.clock.now_ns();
+    if !past_deadline(now_ns, deadline.start_ns, deadline.lifetime_ns) {
+        return Ok(());
+    }
+    count_deadline_abandon(
+        reason,
+        now_ns.saturating_sub(deadline.start_ns),
+        deadline.lifetime_ns,
+        None,
+    );
+    Err(MaintainError::ClaimLost {
+        at: reason.checkpoint(),
+    })
+}
+
+/// What admission decided for one unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AdmissionDecision {
+    /// Run now with `slots` of the `unit_concurrency` slots. `forced` is a
+    /// unit that fits at no share but runs because nothing else does.
+    Admit {
+        slots: usize,
+        core_share: usize,
+        estimate_secs: f64,
+        forced: bool,
+    },
+    Defer {
+        reason: AdmissionDeferReason,
+        estimate_secs: f64,
+    },
+}
+
+/// The core share of a unit holding `slots` of `total` slots, on the same
+/// rounding [`CompactorConfig::unit_core_share`] applies to the run config
+/// the admitted unit gets.
+fn slots_core_share(cores: usize, total: usize, slots: usize) -> usize {
+    (cores / total.div_ceil(slots.max(1)).max(1)).max(1)
+}
+
+/// The admission rule, over the units already running: the fewest slots at
+/// which this unit's estimate and every running unit's re-estimate, at the
+/// new unit count, stay at or under `limit_secs`.
+fn decide_admission(
+    running: &[RunningUnit],
+    total_slots: usize,
+    cores: usize,
+    rows: u64,
+    limit_secs: f64,
+) -> AdmissionDecision {
+    let total = total_slots.max(1);
+    let used: usize = running.iter().map(|u| u.slots).sum();
+    let free = total.saturating_sub(used);
+    let k = running.len() + 1;
+    if free == 0 {
+        return AdmissionDecision::Defer {
+            reason: AdmissionDeferReason::NoSlots,
+            estimate_secs: estimate_unit_wall_secs(rows, slots_core_share(cores, total, 1), k),
+        };
+    }
+    let running_worst = running
+        .iter()
+        .map(|u| estimate_unit_wall_secs(u.rows, u.core_share, k))
+        .fold(0.0_f64, f64::max);
+    if running_worst <= limit_secs {
+        for slots in 1..=free {
+            let core_share = slots_core_share(cores, total, slots);
+            let estimate_secs = estimate_unit_wall_secs(rows, core_share, k);
+            if estimate_secs <= limit_secs {
+                return AdmissionDecision::Admit {
+                    slots,
+                    core_share,
+                    estimate_secs,
+                    forced: false,
+                };
+            }
+        }
+    }
+    let core_share = slots_core_share(cores, total, free);
+    let estimate_secs = estimate_unit_wall_secs(rows, core_share, k);
+    if running.is_empty() {
+        return AdmissionDecision::Admit {
+            slots: free,
+            core_share,
+            estimate_secs,
+            forced: true,
+        };
+    }
+    AdmissionDecision::Defer {
+        reason: AdmissionDeferReason::Estimate,
+        estimate_secs: estimate_secs.max(running_worst),
+    }
+}
+
+/// A unit's place among the running units; released on drop, so an error
+/// return, a panic or a dropped future frees its slots.
+struct AdmissionTicket {
+    pacing: Arc<UnitPacing>,
+    id: u64,
+}
+
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        if let Some(admission) = self.pacing.admission.as_ref() {
+            lock_running(&admission.running)
+                .units
+                .retain(|u| u.id != self.id);
+        }
+    }
+}
+
+/// Admit or defer one RLOG unit of `rows` input rows. `Ok(None)` is a unit
+/// admission does not apply to (pacing or admission off, or a signal the
+/// estimate is not calibrated for); `Err` carries the deferred outcome.
+fn admit_unit(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    inputs: usize,
+    rows: u64,
+) -> std::result::Result<Option<(AdmissionTicket, usize)>, CompactionOutcome> {
+    let Some(pacing) = config.unit_pacing.as_ref() else {
+        return Ok(None);
+    };
+    let Some(admission) = pacing.admission.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(bucket.signal, Signal::Logs | Signal::Audit) {
+        return Ok(None);
+    }
+    let cores = admission.cores.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    let total = config.unit_concurrency.max(1);
+    let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
+    let mut running = lock_running(&admission.running);
+    match decide_admission(&running.units, total, cores, rows, limit_secs) {
+        AdmissionDecision::Admit {
+            slots,
+            core_share,
+            estimate_secs,
+            forced,
+        } => {
+            let id = running.next_id;
+            running.next_id = running.next_id.wrapping_add(1);
+            running.units.push(RunningUnit {
+                id,
+                rows,
+                slots,
+                core_share,
+            });
+            let concurrent_units = running.units.len();
+            drop(running);
+            if forced {
+                tracing::warn!(
+                    signal = ?bucket.signal,
+                    shard = bucket.shard,
+                    ingest_hour_bucket = bucket.ingest_hour_bucket,
+                    inputs,
+                    rows,
+                    core_share,
+                    estimate_secs,
+                    limit_secs,
+                    "compaction admitted a unit whose estimate passes the admission limit \
+                     even alone, because no other unit is running; the deadline checks \
+                     abandon it if it runs past max_compaction_lifetime"
+                );
+            } else {
+                tracing::debug!(
+                    signal = ?bucket.signal,
+                    shard = bucket.shard,
+                    ingest_hour_bucket = bucket.ingest_hour_bucket,
+                    rows,
+                    slots,
+                    core_share,
+                    concurrent_units,
+                    estimate_secs,
+                    limit_secs,
+                    "compaction admitted a unit"
+                );
+            }
+            Ok(Some((
+                AdmissionTicket {
+                    pacing: Arc::clone(pacing),
+                    id,
+                },
+                slots,
+            )))
+        }
+        AdmissionDecision::Defer {
+            reason,
+            estimate_secs,
+        } => {
+            let running_units = running.units.len();
+            drop(running);
+            reason.counter().fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                signal = ?bucket.signal,
+                shard = bucket.shard,
+                ingest_hour_bucket = bucket.ingest_hour_bucket,
+                reason = reason.name(),
+                inputs,
+                rows,
+                running_units,
+                estimate_secs,
+                limit_secs,
+                "compaction deferred a unit to a later tick: running it now would \
+                 push a unit's estimated wall time past the admission limit; \
+                 nothing read or written"
+            );
+            Err(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: PublishOutcome::Abandoned,
+            })
+        }
     }
 }
 
@@ -744,6 +1244,39 @@ async fn compact_bucket_scoped(
         ));
     }
 
+    // Deadline check after the plan (issue #4927): a run already past its
+    // lifetime can never publish, so it stops before the claim and every
+    // catalog, block or part request.
+    let planned_ns = clock.now_ns();
+    if past_deadline(planned_ns, start_ns, config.max_compaction_lifetime_ns) {
+        count_deadline_abandon(
+            DeadlineAbandonReason::AfterPlan,
+            planned_ns.saturating_sub(start_ns),
+            config.max_compaction_lifetime_ns,
+            Some(bucket),
+        );
+        return Ok((
+            ClaimedCompaction::Ran(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: PublishOutcome::Abandoned,
+            }),
+            None,
+        ));
+    }
+    // Admission (issue #4927): a unit whose run would push its own or a
+    // running unit's estimate past the safety fraction of the lifetime is
+    // deferred to a later tick, before the claim. The ticket holds its slots
+    // until this function returns.
+    let rows = inputs
+        .iter()
+        .map(|i| i.record.sample_count)
+        .fold(0u64, u64::saturating_add);
+    let (_admission_ticket, admitted_slots) = match admit_unit(config, bucket, inputs.len(), rows) {
+        Ok(Some((ticket, slots))) => (Some(ticket), Some(slots)),
+        Ok(None) => (None, None),
+        Err(deferred) => return Ok((ClaimedCompaction::Ran(deferred), None)),
+    };
+
     // ADR-4233 decision 3: the part version is fixed here, before the claim,
     // with `compaction-record` as a ceiling on the version 1 record this run
     // writes.
@@ -782,12 +1315,28 @@ async fn compact_bucket_scoped(
     // The guard rides on this run's OWN config clone, never on the caller's:
     // two buckets compacted concurrently under one base config each get their
     // own, so a checkpoint can only ever renew its own bucket's claim.
-    let run_config = CompactorConfig {
+    let mut run_config = CompactorConfig {
         claim_guard: guard.clone().or_else(|| config.claim_guard.clone()),
         request_ledger: Some(ledger.clone()),
         compat_run: compat_run.or_else(|| config.compat_run.clone()),
+        run_deadline: config.unit_pacing.as_ref().map(|pacing| RunDeadline {
+            clock: Arc::clone(&pacing.clock),
+            start_ns,
+            lifetime_ns: config.max_compaction_lifetime_ns,
+        }),
         ..config.clone()
     };
+    // A unit admitted with more than one slot gets that many slots' share of
+    // the cores and of the resident ceiling.
+    if let Some(slots) = admitted_slots.filter(|&slots| slots > 1) {
+        run_config.unit_concurrency = config.unit_concurrency.max(1).div_ceil(slots);
+        run_config.merge_resident_ceiling_bytes = Some(
+            config
+                .merge_resident_ceiling()
+                .saturating_mul(slots as u64)
+                .min(config.merge_cursor_budget_bytes),
+        );
+    }
 
     // Everything up to here is signal-generic (seal, tombstone, already-done,
     // and input-count gates on the bucket listing). The plan-build step is the

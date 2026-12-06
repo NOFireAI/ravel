@@ -4277,6 +4277,10 @@ async fn merge_in_unit(
     }
     grouped.sort_unstable_by_key(|(index, _)| *index);
     let run_keys: Vec<String> = grouped.into_iter().flat_map(|(_, keys)| keys).collect();
+    crate::compact::check_run_deadline(
+        config,
+        crate::compact::DeadlineAbandonReason::BetweenLevels,
+    )?;
 
     let mut runs: Vec<RlogInputCatalog> = Vec::with_capacity(run_keys.len());
     for key in run_keys {
@@ -8396,6 +8400,10 @@ async fn finalize_part(
         return Err(stop.halted());
     }
     if !dry_run {
+        crate::compact::check_run_deadline(
+            config,
+            crate::compact::DeadlineAbandonReason::BeforePartPut,
+        )?;
         // A retry re-checks the stop token too: no retry attempt starts after
         // a sibling worker failed.
         let halted = || stop.filter(|s| s.is_stopped()).map(LevelStop::halted);
