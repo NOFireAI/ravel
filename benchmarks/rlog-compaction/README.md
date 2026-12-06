@@ -199,7 +199,8 @@ Other knobs: `--streams`, `--min-streams-per-object`,
   `relaxed_order`) and `stream_order` (`rows`, `out_of_order_rows`,
   `out_of_order_row_share`, `streams`, `streams_out_of_order`,
   `max_stream_out_of_order_rows`, `max_displacement_inputs` and
-  `footer_out_of_order_inputs`, a count of inputs). `stream_order` comes
+  `footer_out_of_order_input_count`, a count of inputs where the CLI's
+  `footer_out_of_order_inputs` lists their positions). `stream_order` comes
   from the same decode as `what_if`.
 - `checks`: `realism_band_records_per_s_per_core`, `realism` (pass, the
   miss, or why the band was not applied) and `failures`.
@@ -359,7 +360,8 @@ keeps the largest ts seen so far.
   running maximum. An equal ts is in order: the merge keeps input order on a
   tie.
 - **Displacement.** For an out-of-order row, its input's position less the
-  position of the first input that reached the stream's maximum.
+  position of the earliest input that carried a larger ts for the stream:
+  how far back an ordered merge has to reach for that row.
   `max_displacement_inputs` is the largest over the bucket.
 - **Footer-flagged inputs.** Inputs whose footer `min_ts` is below the
   largest footer `max_ts` of an earlier input. This uses footer bounds only,
@@ -370,8 +372,9 @@ This is not rule (a). Rule (a) asks whether key ranges of two inputs
 interleave at all; stream order asks whether a later input carries a row
 older than one an earlier input already carried for the same stream.
 
-Fixture results, release build of the bin at commit a938f44 (the census code
-is unchanged after it), default 230 inputs. Both runs passed every check,
+Fixture results, release build of the bin from pull request #4933 (issue
+#4928), default 230 inputs. No row is out of order, so the displacement
+figure does not depend on how far back it measures. Both runs passed every check,
 including the realism band:
 
 | | seed 3819 (default) | seed 4928 (held out) |
