@@ -18779,6 +18779,98 @@ mod tests {
             }
         }
 
+        /// A pacing clock at the sealed time until the unit's level 2 has read
+        /// a run back, then past the lifetime. The first `hold` reads past it
+        /// wait, bounded, until `hold` have arrived, so every level-2 worker
+        /// is inside its part PUT check at once.
+        struct Level2ReadClock {
+            ledger: RequestLedger,
+            lifetime_ns: i64,
+            hold: usize,
+            arrived: std::sync::Mutex<usize>,
+            all_arrived: std::sync::Condvar,
+        }
+
+        impl Clock for Level2ReadClock {
+            fn now_ns(&self) -> i64 {
+                if self.ledger.report().scratch_read_bytes == 0 {
+                    return sealed_now_ns();
+                }
+                let mut arrived = self
+                    .arrived
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *arrived += 1;
+                if *arrived <= self.hold {
+                    self.all_arrived.notify_all();
+                    let _ = self
+                        .all_arrived
+                        .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| {
+                            *n < self.hold
+                        })
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                sealed_now_ns() + self.lifetime_ns + 1
+            }
+        }
+
+        /// Issue #4927: a two-level unit whose derived level-2 workers, 4 under
+        /// 4 cores ([`an_outlier_input_block_moves_no_level2_worker_count`]),
+        /// all reach the check before their part PUT past the lifetime counts
+        /// `before_part_put` once and logs one abandon line, not one per
+        /// worker.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+        async fn a_deadline_every_level2_worker_reaches_counts_the_unit_once() {
+            let probe = ProbeStore::new();
+            let keys = seed_inputs(&probe, &two_level_inputs()).await;
+            let per_input = level1_per_input(&probe, &keys).await;
+            let ceiling = 2 * group_ceiling(per_input, TWO_LEVEL_RUN_TARGET, 11);
+            let store = ProbeStore::new();
+            seed_inputs(&store, &two_level_inputs()).await;
+            let dir = fresh_scratch("deadline-level2-once");
+            let ledger = RequestLedger::new();
+            let base = two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, Some(dir.clone()));
+            let clock = Arc::new(Level2ReadClock {
+                ledger: ledger.clone(),
+                lifetime_ns: base.max_compaction_lifetime_ns,
+                hold: 4,
+                arrived: std::sync::Mutex::new(0),
+                all_arrived: std::sync::Condvar::new(),
+            });
+            let config = CompactorConfig {
+                rlog_range_records: RANGE_QUANTUM,
+                request_ledger: Some(ledger.clone()),
+                unit_pacing: Some(Arc::new(crate::compact::UnitPacing::new(clock))),
+                ..base
+            };
+            let reason = crate::compact::DeadlineAbandonReason::BeforePartPut;
+            let before = crate::compact::compaction_deadline_abandoned_total(reason);
+            USABLE_CORES_OVERRIDE.with(|c| c.set(Some(4)));
+            let (outcome, log) = compact_captured(&store, &config, false).await;
+            USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+            let counted = crate::compact::compaction_deadline_abandoned_total(reason) - before;
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(CompactionOutcome::Compacted {
+                        parts: 0,
+                        publish: crate::PublishOutcome::Abandoned,
+                    })
+                ),
+                "{outcome:?}"
+            );
+            let r = ledger.report();
+            assert_eq!(r.level2_workers, 4, "{r:?}");
+            assert!(r.scratch_read_bytes > 0, "level 2 ran: {r:?}");
+            assert_eq!(r.part_put.requests, 0, "{r:?}");
+            let lines = log
+                .lines()
+                .filter(|l| l.contains("compaction abandoned") && l.contains("before_part_put"))
+                .count();
+            assert_eq!((counted, lines), (1, 1), "{log}");
+        }
+
         /// The part indexes of every L1 part object on `store`, published or
         /// not, ascending.
         async fn l1_part_indexes(store: &dyn ObjectStoreBackend) -> Vec<u32> {

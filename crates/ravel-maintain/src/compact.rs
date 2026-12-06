@@ -629,6 +629,9 @@ struct LearnedUnit {
     bucket: Bucket,
     shape: Option<crate::rlog::Level1Shape>,
     stream_estimate: Option<u64>,
+    /// The inputs of an attempt admission deferred, until a later attempt
+    /// reads the bucket again.
+    deferred: Option<UnitInputs>,
 }
 
 /// The buckets [`UnitAdmission::learned`] remembers; the oldest is dropped
@@ -717,6 +720,7 @@ fn learn(admission: &UnitAdmission, bucket: &Bucket, update: impl FnOnce(&mut Le
         bucket: *bucket,
         shape: None,
         stream_estimate: None,
+        deferred: None,
     };
     update(&mut entry);
     if learned.len() >= LEARNED_UNITS_CAP {
@@ -797,6 +801,11 @@ pub(crate) fn check_unit_estimate_after_plan(
         return Ok(());
     }
     let reason = DeadlineAbandonReason::EstimateAfterPlan;
+    if !deadline.first_abandon() {
+        return Err(MaintainError::ClaimLost {
+            at: reason.checkpoint(),
+        });
+    }
     reason.counter().fetch_add(1, Ordering::Relaxed);
     tracing::warn!(
         signal = ?deadline.bucket.signal,
@@ -829,6 +838,17 @@ pub struct RunDeadline {
     start_ns: i64,
     lifetime_ns: i64,
     bucket: Bucket,
+    /// Set by the first check that abandons the run, shared by every clone
+    /// the run's workers hold: the unit counts and logs one abandon however
+    /// many of its workers reach a check past the deadline.
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RunDeadline {
+    /// Whether this is the run's first abandon; every later call is not.
+    fn first_abandon(&self) -> bool {
+        !self.abandoned.swap(true, Ordering::AcqRel)
+    }
 }
 
 impl std::fmt::Debug for RunDeadline {
@@ -882,12 +902,14 @@ pub(crate) fn check_run_deadline(
     if !past_deadline(now_ns, deadline.start_ns, deadline.lifetime_ns) {
         return Ok(());
     }
-    count_deadline_abandon(
-        reason,
-        now_ns.saturating_sub(deadline.start_ns),
-        deadline.lifetime_ns,
-        &deadline.bucket,
-    );
+    if deadline.first_abandon() {
+        count_deadline_abandon(
+            reason,
+            now_ns.saturating_sub(deadline.start_ns),
+            deadline.lifetime_ns,
+            &deadline.bucket,
+        );
+    }
     Err(MaintainError::ClaimLost {
         at: reason.checkpoint(),
     })
@@ -1047,6 +1069,172 @@ impl Drop for AdmissionTicket {
     }
 }
 
+/// What admission prices a unit by, from its bucket listing and commit
+/// records: their input count, their rows and the [`crate::rlog::Level1Shape`]
+/// [`crate::rlog::listing_level1_shape`] derives from them.
+#[derive(Debug, Clone)]
+struct UnitInputs {
+    inputs: usize,
+    rows: u64,
+    shape: crate::rlog::Level1Shape,
+}
+
+/// The pacing and its admission when admission applies to `bucket`: on, and
+/// a signal the estimate is calibrated for.
+fn unit_admission<'a>(
+    config: &'a CompactorConfig,
+    bucket: &Bucket,
+) -> Option<(&'a Arc<UnitPacing>, &'a UnitAdmission)> {
+    let pacing = config.unit_pacing.as_ref()?;
+    let admission = pacing.admission.as_ref()?;
+    if !matches!(bucket.signal, Signal::Logs | Signal::Audit) {
+        return None;
+    }
+    Some((pacing, admission))
+}
+
+/// Admission's decision for `unit` against the units running now, with the
+/// running set still locked so an admit registers under the same lock, and
+/// the limit and whether a stream estimate priced it.
+fn decide_unit<'a>(
+    config: &CompactorConfig,
+    admission: &'a UnitAdmission,
+    bucket: &Bucket,
+    unit: &UnitInputs,
+) -> (MutexGuard<'a, RunningUnits>, AdmissionDecision, f64, bool) {
+    let cores = admission.cores.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    let learned = learned_unit(admission, bucket);
+    let shape = learned
+        .as_ref()
+        .and_then(|l| l.shape.clone())
+        .unwrap_or_else(|| unit.shape.clone());
+    let stream_estimate = learned.and_then(|l| l.stream_estimate);
+    let max_units = config.unit_concurrency.max(1);
+    let budget = config.merge_cursor_budget_bytes;
+    let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
+    let running = lock_running(&admission.running);
+    let decision = decide_admission(&running.units, max_units, cores, budget, limit_secs, |g| {
+        unit_estimate(config, &shape, stream_estimate, unit.rows, g)
+    });
+    (running, decision, limit_secs, stream_estimate.is_some())
+}
+
+/// Count and log one deferral of `unit`, keep its inputs for the pre-read
+/// check of its next attempt ([`defer_before_reads`]), and return the
+/// deferred outcome. `read` is whether this attempt read the bucket's
+/// listing and commit records before admission decided.
+#[allow(clippy::too_many_arguments)]
+fn defer_unit(
+    admission: &UnitAdmission,
+    bucket: &Bucket,
+    unit: UnitInputs,
+    reason: AdmissionDeferReason,
+    running_units: usize,
+    stream_estimate_known: bool,
+    estimate_secs: f64,
+    limit_secs: f64,
+    read: bool,
+) -> CompactionOutcome {
+    reason.counter().fetch_add(1, Ordering::Relaxed);
+    if read {
+        tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            reason = reason.name(),
+            inputs = unit.inputs,
+            rows = unit.rows,
+            running_units,
+            stream_estimate_known,
+            estimate_secs,
+            limit_secs,
+            "compaction deferred a unit to a later tick: the grant it fits the \
+             admission limit at is not free, or it fits at none while other \
+             units run; its listing and commit records were read, nothing \
+             claimed, written or merged"
+        );
+    } else {
+        tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            reason = reason.name(),
+            inputs = unit.inputs,
+            rows = unit.rows,
+            running_units,
+            stream_estimate_known,
+            estimate_secs,
+            limit_secs,
+            "compaction deferred a unit to a later tick before reading it: \
+             priced from the inputs its last deferral read, the grant it fits \
+             the admission limit at is still not free, or it fits at none \
+             while other units run; nothing read"
+        );
+    }
+    learn(admission, bucket, |l| l.deferred = Some(unit));
+    CompactionOutcome::Compacted {
+        parts: 0,
+        publish: PublishOutcome::Abandoned,
+    }
+}
+
+/// Forget that `bucket`'s last attempt was deferred, when admission
+/// remembers it; a bucket admission never deferred gets no entry.
+fn clear_deferral(admission: &UnitAdmission, bucket: &Bucket) {
+    if let Some(entry) = lock_learned(&admission.learned)
+        .iter_mut()
+        .find(|l| l.bucket == *bucket)
+    {
+        entry.deferred = None;
+    }
+}
+
+/// Admission before a unit's reads (issue #4927): a unit admission deferred
+/// on an earlier attempt is priced again from the inputs that attempt read,
+/// and while its grant is still not free it is deferred again before its
+/// bucket is listed. `None` lets the unit read its inputs and be admitted on
+/// them by [`admit_unit`]; a unit admission has not deferred always reads.
+fn defer_before_reads(config: &CompactorConfig, bucket: &Bucket) -> Option<CompactionOutcome> {
+    let (_, admission) = unit_admission(config, bucket)?;
+    let unit = learned_unit(admission, bucket)?.deferred?;
+    let (running, decision, limit_secs, stream_estimate_known) =
+        decide_unit(config, admission, bucket, &unit);
+    let running_units = running.units.len();
+    drop(running);
+    match decision {
+        AdmissionDecision::Admit { .. } => {
+            clear_deferral(admission, bucket);
+            None
+        }
+        AdmissionDecision::Defer {
+            reason,
+            estimate_secs,
+        } => Some(defer_unit(
+            admission,
+            bucket,
+            unit,
+            reason,
+            running_units,
+            stream_estimate_known,
+            estimate_secs,
+            limit_secs,
+            false,
+        )),
+    }
+}
+
+/// Whether admission deferred `bucket`'s unit on its last attempt. The scan
+/// loops read it after a compaction returns the abandoned outcome a deferral
+/// shares with a deadline abandon, and stop the shard's pass on it: a later
+/// hour of the shard would be listed and read only to be deferred too.
+pub(crate) fn unit_deferred(config: &CompactorConfig, bucket: &Bucket) -> bool {
+    unit_admission(config, bucket)
+        .and_then(|(_, admission)| learned_unit(admission, bucket))
+        .is_some_and(|l| l.deferred.is_some())
+}
+
 /// Admit or defer one RLOG unit whose inputs have `object_sizes` stored
 /// bytes and `input_records` rows. `Ok(None)` is a unit admission does not
 /// apply to (pacing or admission off, or a signal the estimate is not
@@ -1057,33 +1245,16 @@ fn admit_unit(
     object_sizes: &[u64],
     input_records: &[u64],
 ) -> std::result::Result<Option<(AdmissionTicket, UnitGrant)>, CompactionOutcome> {
-    let Some(pacing) = config.unit_pacing.as_ref() else {
+    let Some((pacing, admission)) = unit_admission(config, bucket) else {
         return Ok(None);
     };
-    let Some(admission) = pacing.admission.as_ref() else {
-        return Ok(None);
+    let unit = UnitInputs {
+        inputs: object_sizes.len(),
+        rows: input_records.iter().fold(0u64, |a, r| a.saturating_add(*r)),
+        shape: crate::rlog::listing_level1_shape(config, object_sizes, input_records),
     };
-    if !matches!(bucket.signal, Signal::Logs | Signal::Audit) {
-        return Ok(None);
-    }
-    let cores = admission.cores.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-    });
-    let rows = input_records.iter().fold(0u64, |a, r| a.saturating_add(*r));
-    let inputs = object_sizes.len();
-    let learned = learned_unit(admission, bucket);
-    let shape = learned
-        .as_ref()
-        .and_then(|l| l.shape.clone())
-        .unwrap_or_else(|| crate::rlog::listing_level1_shape(config, object_sizes, input_records));
-    let stream_estimate = learned.and_then(|l| l.stream_estimate);
-    let max_units = config.unit_concurrency.max(1);
-    let budget = config.merge_cursor_budget_bytes;
-    let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
-    let mut running = lock_running(&admission.running);
-    let decision = decide_admission(&running.units, max_units, cores, budget, limit_secs, |g| {
-        unit_estimate(config, &shape, stream_estimate, rows, g)
-    });
+    let (mut running, decision, limit_secs, stream_estimate_known) =
+        decide_unit(config, admission, bucket, &unit);
     match decision {
         AdmissionDecision::Admit {
             grant,
@@ -1098,6 +1269,8 @@ fn admit_unit(
             ADMISSION_GRANTED_CEILING_BYTES.store(grant.ceiling, Ordering::Relaxed);
             let running_units = running.units.len();
             drop(running);
+            clear_deferral(admission, bucket);
+            let UnitInputs { inputs, rows, .. } = unit;
             if forced {
                 tracing::warn!(
                     signal = ?bucket.signal,
@@ -1110,7 +1283,7 @@ fn admit_unit(
                     core_share = grant.core_share,
                     level1_workers = estimate.level1_workers,
                     level2_workers = estimate.level2_workers,
-                    stream_estimate_known = stream_estimate.is_some(),
+                    stream_estimate_known,
                     estimate_secs = estimate.secs,
                     limit_secs,
                     "compaction admitted a unit whose estimate passes the admission limit \
@@ -1129,7 +1302,7 @@ fn admit_unit(
                     core_share = grant.core_share,
                     level1_workers = estimate.level1_workers,
                     level2_workers = estimate.level2_workers,
-                    stream_estimate_known = stream_estimate.is_some(),
+                    stream_estimate_known,
                     running_units,
                     estimate_secs = estimate.secs,
                     limit_secs,
@@ -1150,26 +1323,17 @@ fn admit_unit(
         } => {
             let running_units = running.units.len();
             drop(running);
-            reason.counter().fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                signal = ?bucket.signal,
-                shard = bucket.shard,
-                ingest_hour_bucket = bucket.ingest_hour_bucket,
-                reason = reason.name(),
-                inputs,
-                rows,
+            Err(defer_unit(
+                admission,
+                bucket,
+                unit,
+                reason,
                 running_units,
-                stream_estimate_known = stream_estimate.is_some(),
+                stream_estimate_known,
                 estimate_secs,
                 limit_secs,
-                "compaction deferred a unit to a later tick: the grant it fits the \
-                 admission limit at is not free, or it fits at none while other \
-                 units run; nothing read or written"
-            );
-            Err(CompactionOutcome::Compacted {
-                parts: 0,
-                publish: PublishOutcome::Abandoned,
-            })
+                true,
+            ))
         }
     }
 }
@@ -1517,6 +1681,9 @@ async fn compact_bucket_scoped(
     if !crate::late_commit::may_list_to_plan(bucket, start_ns, config) {
         return Ok((ClaimedCompaction::Ran(CompactionOutcome::NotSealed), None));
     }
+    if let Some(deferred) = defer_before_reads(config, bucket) {
+        return Ok((ClaimedCompaction::Ran(deferred), None));
+    }
 
     let mut listing =
         list_bucket_with_ledger(store, bucket, config.request_ledger.as_ref()).await?;
@@ -1650,6 +1817,7 @@ async fn compact_bucket_scoped(
             start_ns,
             lifetime_ns: config.max_compaction_lifetime_ns,
             bucket: *bucket,
+            abandoned: Arc::default(),
         }),
         ..config.clone()
     };
@@ -2782,7 +2950,7 @@ mod tests {
 
     /// A `tracing` writer into a shared buffer.
     #[derive(Clone, Default)]
-    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct Captured(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Captured {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2937,6 +3105,18 @@ mod pacing_tests {
         records: &[LogRecord],
         cfg: RlogConfig,
     ) {
+        seed_input_at(store, shard, HOUR, writer, records, cfg).await;
+    }
+
+    /// [`seed_input`] into ingest hour `hour`.
+    async fn seed_input_at(
+        store: &dyn ObjectStoreBackend,
+        shard: u32,
+        hour: u32,
+        writer: u32,
+        records: &[LogRecord],
+        cfg: RlogConfig,
+    ) {
         let th = tenant_hash();
         let writer_id = Uuid::from_u128(u128::from(writer) + 1);
         let seq = u64::from(writer) + 1;
@@ -2968,7 +3148,7 @@ mod pacing_tests {
             .await
             .expect("put data");
         let streams: BTreeSet<LogStreamId> = records.iter().map(|r| r.stream_id).collect();
-        let created = i64::from(HOUR) * NS_PER_HOUR + (seq as i64) * 1_000_000;
+        let created = i64::from(hour) * NS_PER_HOUR + (seq as i64) * 1_000_000;
         let rec = record::build(NewCommitRecord {
             tenant_hash: th,
             signal: Signal::Logs,
@@ -2986,7 +3166,7 @@ mod pacing_tests {
             max_ingest_ts_ns: created,
             segment_format_version: OUTPUT_FORMAT_VERSION,
             created_unix_ns: created,
-            ingest_hour_bucket: HOUR,
+            ingest_hour_bucket: hour,
         })
         .expect("build commit record");
         let commit_key = keys::commit_key_for_record(&rec).expect("commit key");
@@ -3907,5 +4087,411 @@ mod pacing_tests {
             );
         }
         releaser.abort();
+    }
+
+    /// A [`MemoryStore`] that records every request it serves, in order, as
+    /// `(operation, key or prefix)`.
+    #[derive(Default)]
+    struct RecordingStore {
+        inner: MemoryStore,
+        log: std::sync::Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl RecordingStore {
+        fn note(&self, op: &'static str, key: &str) {
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((op, key.to_string()));
+        }
+
+        /// The requests recorded since the last call.
+        fn take(&self) -> Vec<(&'static str, String)> {
+            std::mem::take(
+                &mut *self
+                    .log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreBackend for RecordingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> std::result::Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError>
+        {
+            self.note("put", key);
+            self.inner.put(key, data, opts).await
+        }
+        async fn get(
+            &self,
+            key: &str,
+            range: ravel_object_store::GetRange,
+        ) -> std::result::Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError>
+        {
+            self.note("get", key);
+            self.inner.get(key, range).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> std::result::Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError>
+        {
+            self.note("head", key);
+            self.inner.head(key).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<ravel_object_store::PageToken>,
+        ) -> std::result::Result<ravel_object_store::ListPage, ravel_object_store::StoreError>
+        {
+            self.note("list", prefix);
+            self.inner.list(prefix, page).await
+        }
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError>
+        {
+            self.note("list_delimited", prefix);
+            self.inner.list_delimited(prefix).await
+        }
+        async fn delete(&self, key: &str) -> std::result::Result<(), ravel_object_store::StoreError> {
+            self.note("delete", key);
+            self.inner.delete(key).await
+        }
+        fn capabilities(&self) -> ravel_object_store::Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// The pending hours of the deferral fixtures.
+    const PENDING_HOURS: u32 = 6;
+
+    /// Two inputs of 50 rows in each of [`PENDING_HOURS`] hours from [`HOUR`].
+    async fn seed_pending_hours(store: &dyn ObjectStoreBackend) {
+        for h in 0..PENDING_HOURS {
+            for i in 0..2u32 {
+                let records: Vec<LogRecord> = (0..50u32)
+                    .map(|k| record(k % 4, 1_000 + i64::from(k), &format!("h{h} in{i} k{k}")))
+                    .collect();
+                seed_input_at(
+                    store,
+                    SHARD,
+                    HOUR + h,
+                    h * 10 + i,
+                    &records,
+                    RlogConfig::default(),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Past the seal margin for the last pending hour.
+    fn pending_sealed_now_ns() -> i64 {
+        (i64::from(HOUR + PENDING_HOURS) + 2) * NS_PER_HOUR
+    }
+
+    /// One pass's requests, by phase. Per-hour figures are indexed from
+    /// [`HOUR`].
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct PassRequests {
+        /// The tenant config GET of the retention window.
+        config_gets: u64,
+        /// The advisory cursor's GETs and PUTs.
+        cursor_requests: u64,
+        /// The LIST of the shard's hours.
+        hour_lists: u64,
+        /// Each hour's bucket LIST.
+        bucket_lists: Vec<u64>,
+        /// Each hour's commit and compaction record GETs.
+        record_gets: Vec<u64>,
+        /// Catalog and block GETs of L0 objects.
+        object_gets: u64,
+        /// L1 part PUTs.
+        part_puts: u64,
+        /// Each hour's compaction record PUTs.
+        record_puts: Vec<u64>,
+        /// Every other request.
+        other: Vec<(&'static str, String)>,
+    }
+
+    fn by_phase(requests: Vec<(&'static str, String)>) -> PassRequests {
+        let prefixes: Vec<String> = (0..PENDING_HOURS)
+            .map(|h| {
+                keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR + h)
+                    .expect("hour prefix")
+            })
+            .collect();
+        let hours = PENDING_HOURS as usize;
+        let mut out = PassRequests {
+            bucket_lists: vec![0; hours],
+            record_gets: vec![0; hours],
+            record_puts: vec![0; hours],
+            ..PassRequests::default()
+        };
+        for (op, key) in requests {
+            let hour = prefixes.iter().position(|p| key.starts_with(p.as_str()));
+            match (op, hour) {
+                ("get", None) if key.ends_with("/config") => out.config_gets += 1,
+                (_, None) if key.ends_with("/cursor") => out.cursor_requests += 1,
+                ("list_delimited", None) => out.hour_lists += 1,
+                ("list", Some(h)) if key == prefixes[h] => out.bucket_lists[h] += 1,
+                ("get", Some(h)) => out.record_gets[h] += 1,
+                ("put", Some(h)) => out.record_puts[h] += 1,
+                ("get", None) if key.contains("/l0/") => out.object_gets += 1,
+                ("put", None) if key.contains(PART_KEY) => out.part_puts += 1,
+                _ => out.other.push((op, key)),
+            }
+        }
+        out
+    }
+
+    /// Admission on at one unit, as one process with `unit_concurrency` 1.
+    fn one_slot_config(pacing: &Arc<UnitPacing>) -> CompactorConfig {
+        CompactorConfig {
+            unit_concurrency: 1,
+            unit_pacing: Some(Arc::clone(pacing)),
+            ..CompactorConfig::default()
+        }
+    }
+
+    /// Take the only slot of `pacing`'s admission, as a unit of another shard
+    /// would, until the returned ticket drops.
+    fn take_the_slot(pacing: &Arc<UnitPacing>, config: &CompactorConfig) -> AdmissionTicket {
+        let admission = pacing.admission.as_ref().expect("admission");
+        let mut running = lock_running(&admission.running);
+        let id = running.next_id;
+        running.next_id += 1;
+        running.units.push(RunningUnit {
+            id,
+            grant: grant_for(config.merge_cursor_budget_bytes, 8, 1),
+        });
+        AdmissionTicket {
+            pacing: Arc::clone(pacing),
+            id,
+        }
+    }
+
+    async fn maintain_pass(
+        store: &dyn ObjectStoreBackend,
+        clock: &FixedClock,
+        config: &CompactorConfig,
+        memo: &mut crate::scan::MaintainMemo,
+    ) -> crate::scan::MaintainReport {
+        let retention = crate::config::RetentionConfig::from_policy(
+            crate::config::RetentionPolicy {
+                default: None,
+                tenants: Vec::new(),
+            },
+            config,
+            0,
+        )
+        .expect("retention");
+        crate::scan::scan_and_maintain_with_memo(
+            memo,
+            store,
+            clock,
+            config,
+            &retention,
+            &crate::sweep::NoLeases,
+            tenant_hash(),
+            Signal::Logs,
+            SHARD,
+        )
+        .await
+        .expect("maintain pass")
+    }
+
+    /// Issue #4927: once admission defers a unit of a shard, the rest of the
+    /// shard's maintain pass lists and reads nothing. With the only slot
+    /// taken, the first of 6 pending hours reads its listing and its 2 commit
+    /// records and is deferred, and the 5 later hours are neither listed nor
+    /// read; on the next pass, still without a slot, the deferred hour is
+    /// deferred again before its LIST, so the shard reads nothing. Once the
+    /// slot is free, every hour is listed, read and compacted.
+    #[tokio::test]
+    async fn a_deferred_unit_stops_its_shards_maintain_pass() {
+        let store = RecordingStore::default();
+        seed_pending_hours(&store).await;
+        let clock = FixedClock::new(pending_sealed_now_ns());
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        let log = super::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        // With one dispatcher registered, a callsite's interest is cached
+        // from whichever thread reaches it first; a second, process-wide
+        // one keeps interest computed across every live dispatcher instead.
+        static KEEP_TWO_DISPATCHERS: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        KEEP_TWO_DISPATCHERS
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // The deferral warnings of this pass, by whether it read the hour.
+        let deferrals = || {
+            let bytes = std::mem::take(&mut *log.0.lock().expect("log lock"));
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let after_reads = text
+                .lines()
+                .filter(|l| l.contains("deferred a unit to a later tick:"))
+                .count();
+            let before_reads = text
+                .lines()
+                .filter(|l| l.contains("deferred a unit to a later tick before reading it"))
+                .count();
+            (after_reads, before_reads)
+        };
+        let slot = take_the_slot(&pacing, &config);
+        store.take();
+
+        maintain_pass(&store, &clock, &config, &mut memo).await;
+        let deferred_after_reads = by_phase(store.take());
+        assert_eq!(deferrals(), (1, 0), "one deferral, after the reads");
+
+        maintain_pass(&store, &clock, &config, &mut memo).await;
+        let deferred_before_reads = by_phase(store.take());
+        assert_eq!(deferrals(), (0, 1), "one deferral, before the reads");
+
+        drop(slot);
+        let report = maintain_pass(&store, &clock, &config, &mut memo).await;
+        let free = by_phase(store.take());
+        assert_eq!(deferrals(), (0, 0));
+
+        let hours = PENDING_HOURS as usize;
+        let mut first_only = vec![0; hours];
+        first_only[0] = 1;
+        assert_eq!(
+            deferred_after_reads,
+            PassRequests {
+                config_gets: 1,
+                hour_lists: 1,
+                bucket_lists: first_only.clone(),
+                record_gets: first_only.iter().map(|n| 2 * n).collect(),
+                record_puts: vec![0; hours],
+                ..PassRequests::default()
+            },
+            "the first hour's LIST and 2 record GETs, nothing of the 5 later hours"
+        );
+        assert_eq!(
+            deferred_before_reads,
+            PassRequests {
+                config_gets: 1,
+                hour_lists: 1,
+                bucket_lists: vec![0; hours],
+                record_gets: vec![0; hours],
+                record_puts: vec![0; hours],
+                ..PassRequests::default()
+            },
+            "the tenant config GET and the shard's hour LIST only"
+        );
+        assert_eq!(report.compacted, hours);
+        assert_eq!(
+            free,
+            PassRequests {
+                config_gets: 1,
+                cursor_requests: 0,
+                hour_lists: 1,
+                bucket_lists: vec![2; hours],
+                record_gets: vec![2; hours],
+                object_gets: 4 * u64::from(PENDING_HOURS),
+                part_puts: u64::from(PENDING_HOURS),
+                record_puts: vec![1; hours],
+                other: Vec::new(),
+            },
+            "every hour listed, read, merged and published"
+        );
+        for h in 0..PENDING_HOURS {
+            assert!(compacted_at(&store, HOUR + h).await, "hour {h}");
+        }
+    }
+
+    async fn compacted_at(store: &dyn ObjectStoreBackend, hour: u32) -> bool {
+        let bucket = Bucket::new(tenant_hash(), Signal::Logs, SHARD, hour);
+        let listing = list_bucket_with_ledger(store, &bucket, None)
+            .await
+            .expect("list");
+        !listing.compaction_record_keys.is_empty()
+    }
+
+    /// Issue #4927, through the cursor loop: a deferred hour is not done, so
+    /// the advisory cursor stays below it and the later hours wait with it.
+    /// When the slot frees, the older, deferred hour is the first one the
+    /// next pass lists and compacts, and the cursor then passes every hour.
+    #[tokio::test]
+    async fn the_deferred_older_hour_runs_first_when_the_slot_frees() {
+        let store = RecordingStore::default();
+        seed_pending_hours(&store).await;
+        let clock = FixedClock::new(pending_sealed_now_ns());
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let slot = take_the_slot(&pacing, &config);
+        store.take();
+
+        let report =
+            crate::scan::scan_and_compact(&store, &clock, &config, tenant_hash(), Signal::Logs, SHARD)
+                .await
+                .expect("deferred pass");
+        let deferred = by_phase(store.take());
+        assert_eq!((report.compacted, report.cursor_advanced_to), (0, None));
+        let hours = PENDING_HOURS as usize;
+        let mut first_only = vec![0; hours];
+        first_only[0] = 1;
+        assert_eq!(
+            deferred,
+            PassRequests {
+                cursor_requests: 1,
+                hour_lists: 1,
+                bucket_lists: first_only.clone(),
+                record_gets: first_only.iter().map(|n| 2 * n).collect(),
+                record_puts: vec![0; hours],
+                ..PassRequests::default()
+            },
+            "the cursor GET, and the oldest hour's LIST and 2 record GETs, nothing of the 5 later hours"
+        );
+        for h in 0..PENDING_HOURS {
+            assert!(!compacted_at(&store, HOUR + h).await, "hour {h}");
+        }
+
+        drop(slot);
+        let report =
+            crate::scan::scan_and_compact(&store, &clock, &config, tenant_hash(), Signal::Logs, SHARD)
+                .await
+                .expect("free pass");
+        let first_record_put = store
+            .take()
+            .into_iter()
+            .find(|(op, key)| *op == "put" && key.contains(".cmt") && !key.contains(PART_KEY));
+        let oldest = keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR)
+            .expect("hour prefix");
+        assert!(
+            first_record_put
+                .as_ref()
+                .is_some_and(|(_, key)| key.starts_with(&oldest)),
+            "{first_record_put:?}"
+        );
+        assert_eq!(report.compacted, PENDING_HOURS as usize);
+        assert_eq!(report.cursor_advanced_to, Some(HOUR + PENDING_HOURS - 1));
+        for h in 0..PENDING_HOURS {
+            assert!(compacted_at(&store, HOUR + h).await, "hour {h}");
+        }
     }
 }

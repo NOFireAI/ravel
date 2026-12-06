@@ -171,6 +171,12 @@ pub async fn scan_and_compact(
                 report.geometry_unsupported += 1;
                 first_held.get_or_insert(hour);
             }
+            // Admission deferred the unit (issue #4927): the hour is not
+            // done, so the cursor stays below it, and the later hours wait
+            // with it for a later pass, which tries this one first.
+            CompactionOutcome::Compacted { .. } if crate::compact::unit_deferred(config, &bucket) => {
+                break;
+            }
             CompactionOutcome::Compacted { .. } => {
                 report.compacted += 1;
                 if first_held.is_none() {
@@ -2170,6 +2176,7 @@ pub async fn scan_and_maintain_with_memo(
     let mut reach = SnapshotReachability::new().with_read_gate(config.read_gate.clone());
 
     let mut report = MaintainReport::default();
+    let mut shard_deferred = false;
     for hour in hours {
         let key: BucketKey = (tenant_hash, signal, shard, hour);
 
@@ -2202,6 +2209,12 @@ pub async fn scan_and_maintain_with_memo(
             // pending population it is documented to be, and sawtooth it to
             // near zero on every tick between interior re-verifies.
             report.l0_records_pending += memo.l0_records_pending(&key);
+            continue;
+        }
+        // Admission deferred an earlier hour's unit in this pass (issue
+        // #4927): this hour is neither listed nor read, for retention or
+        // compaction, and a later pass tries the deferred hour first.
+        if shard_deferred {
             continue;
         }
 
@@ -2247,6 +2260,10 @@ pub async fn scan_and_maintain_with_memo(
                 )
                 .await?
             };
+        shard_deferred = matches!(
+            compaction,
+            Some(ClaimedCompaction::Ran(CompactionOutcome::Compacted { .. }))
+        ) && crate::compact::unit_deferred(config, &bucket);
         report.lag_bound_gets += bound_read.gets;
         if let Some(keeps) = bound_read.learned {
             memo.rewrites_keep_nominal_bound.insert(key, keeps);
