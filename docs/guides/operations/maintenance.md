@@ -1238,9 +1238,9 @@ BLOCKS section and reports the what-if tables and the stream-order table:
 |---|---|
 | `stream_order.rows` | Rows decoded, over every input. |
 | `stream_order.out_of_order_rows` | Rows whose ts is strictly below the largest ts an earlier input (in canonical order) carried for the same stream. An equal ts is in order. |
-| `stream_order.streams`, `streams_out_of_order` | Streams in the bucket, and those with at least one out-of-order row. |
+| `stream_order.streams`, `streams_out_of_order` | Streams with at least one decoded row, and those with at least one out-of-order row. |
 | `stream_order.max_stream_out_of_order_rows` | The most out-of-order rows in one stream. |
-| `stream_order.max_displacement_inputs` | The largest distance, in inputs, from an out-of-order row's input back to the first input that reached its stream's maximum. |
+| `stream_order.max_displacement_inputs` | The largest distance, in inputs, from an out-of-order row's input back to the earliest input that carried a larger ts for its stream: how far back an ordered merge has to reach for that row. |
 | `stream_order.footer_out_of_order_inputs` | Positions of inputs whose footer `min_ts` is below the largest footer `max_ts` of an earlier input. Footer bounds only: it can list an input that has no out-of-order row. |
 
 The report also carries `commit_records`, `late_commit_records_excluded`,
