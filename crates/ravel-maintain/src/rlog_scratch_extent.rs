@@ -192,8 +192,9 @@ pub enum ExtentError {
         /// Why it cannot be read.
         why: &'static str,
     },
-    /// An earlier append failed part way, so the writer's extents no longer
-    /// match its directory; the unit rebuilds from object storage.
+    /// An earlier append failed after its bytes were charged, so the
+    /// writer's extents may no longer match its directory and a retry would
+    /// charge those bytes again; the unit rebuilds from object storage.
     #[error("scratch extent writer failed earlier; its extents are incomplete")]
     WriterFailed,
     /// A filesystem call failed.
@@ -364,6 +365,8 @@ struct RangeDirectory {
     entries: Vec<ChunkEntry>,
     spilled: Vec<SpillSegment>,
     extents: BTreeSet<u32>,
+    /// Reader side: `spilled` is decoded into `entries`, which are sorted.
+    sorted: bool,
 }
 
 /// One range's frames not yet written.
@@ -401,7 +404,7 @@ pub struct ExtentWriter {
     in_memory_entries: usize,
     spill: Option<Extent>,
     counters: ExtentCounters,
-    /// An append failed after the directory took its entries.
+    /// An append failed after the allowance was charged for it.
     failed: bool,
 }
 
@@ -615,24 +618,32 @@ impl ExtentWriter {
             self.extents.len() - 1
         };
         let extent_path = dir.join(format!("extent-{extent_id:06}"));
+        let Ok(extent_u32) = u32::try_from(extent_id) else {
+            return Err(ExtentError::InvalidConfig(
+                "more than u32::MAX extents".into(),
+            ));
+        };
         if !self.allowance.charge(total) {
             return Err(ExtentError::ReservationExhausted {
                 bytes: total,
                 path: extent_path,
             });
         }
-        let Ok(extent_u32) = u32::try_from(extent_id) else {
-            return Err(ExtentError::InvalidConfig(
-                "more than u32::MAX extents".into(),
-            ));
-        };
+        // The charge is not refunded, so any failure past it fails the
+        // writer: a retry would charge the same pending bytes again.
         if roll {
-            let file = File::options()
+            let file = match File::options()
                 .append(true)
                 .create_new(true)
                 .read(true)
                 .open(&extent_path)
-                .map_err(io_err("create extent", &extent_path))?;
+            {
+                Ok(file) => file,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(io_err("create extent", &extent_path)(e));
+                }
+            };
             self.extents.push(Extent {
                 path: extent_path.clone(),
                 file,
@@ -711,12 +722,18 @@ impl ExtentWriter {
             return Err(ExtentError::ReservationExhausted { bytes: total, path });
         }
         if self.spill.is_none() {
-            let file = File::options()
+            let file = match File::options()
                 .append(true)
                 .create_new(true)
                 .read(true)
                 .open(&path)
-                .map_err(io_err("create directory spill", &path))?;
+            {
+                Ok(file) => file,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(io_err("create directory spill", &path)(e));
+                }
+            };
             self.spill = Some(Extent {
                 path: path.clone(),
                 file,
@@ -835,16 +852,50 @@ impl ExtentReader {
     }
 
     /// The chunk directory entries of range `range`, in directory order:
-    /// stream, input, first key. Reads spilled segments, verifying each.
+    /// stream, input, first key. The first call reads the range's spilled
+    /// segments, verifying each, and keeps the decoded entries, so each
+    /// segment is read once. A range already read is an error.
     pub fn entries(&mut self, range: usize) -> Result<Vec<ChunkEntry>> {
+        match self.read.get(range) {
+            None => {
+                return Err(ExtentError::Range {
+                    range,
+                    why: "past the reader's ranges",
+                });
+            }
+            Some(true) => {
+                return Err(ExtentError::Range {
+                    range,
+                    why: "already read",
+                });
+            }
+            Some(false) => {}
+        }
+        self.load_spilled(range)?;
         let Some(directory) = self.directory.get(range) else {
             return Err(ExtentError::Range {
                 range,
                 why: "past the reader's ranges",
             });
         };
-        let mut entries = Vec::new();
-        if !directory.spilled.is_empty() {
+        Ok(directory.entries.clone())
+    }
+
+    /// Decode range `range`'s spilled directory segments into its in-memory
+    /// entries, sort them, and drop the range's hold on the spill file.
+    fn load_spilled(&mut self, range: usize) -> Result<()> {
+        let Some(directory) = self.directory.get(range) else {
+            return Err(ExtentError::Range {
+                range,
+                why: "past the reader's ranges",
+            });
+        };
+        if directory.sorted {
+            return Ok(());
+        }
+        let mut decoded = Vec::new();
+        let spilled = !directory.spilled.is_empty();
+        if spilled {
             let Some((spill, _)) = &self.spill else {
                 return Err(ExtentError::Range {
                     range,
@@ -852,11 +903,10 @@ impl ExtentReader {
                 });
             };
             for segment in &directory.spilled {
-                let counters = &mut self.counters;
                 let mut frame = vec![0u8; segment.len as usize];
                 read_at(&spill.file, &spill.path, segment.offset, &mut frame)?;
-                counters.read_calls += 1;
-                counters.bytes_read += u64::from(segment.len);
+                self.counters.read_calls += 1;
+                self.counters.bytes_read += u64::from(segment.len);
                 let payload = check_frame(
                     &frame,
                     segment.crc,
@@ -864,16 +914,35 @@ impl ExtentReader {
                     &spill.path,
                     segment.offset,
                 )?;
-                decode_entries(&payload, &mut entries).map_err(|why| ExtentError::Corrupt {
+                decode_entries(&payload, &mut decoded).map_err(|why| ExtentError::Corrupt {
                     path: spill.path.clone(),
                     offset: segment.offset,
                     why,
                 })?;
             }
         }
-        entries.extend_from_slice(&directory.entries);
-        entries.sort_by_key(ChunkEntry::order_key);
-        Ok(entries)
+        let directory = &mut self.directory[range];
+        decoded.append(&mut directory.entries);
+        decoded.sort_by_key(ChunkEntry::order_key);
+        directory.entries = decoded;
+        directory.spilled = Vec::new();
+        directory.sorted = true;
+        if spilled {
+            self.release_spill();
+        }
+        Ok(())
+    }
+
+    /// Drop one range's hold on the spill file, deleting it once no range
+    /// holds it.
+    fn release_spill(&mut self) {
+        let done = self.spill.as_mut().is_some_and(|(_, refs)| {
+            *refs = refs.saturating_sub(1);
+            *refs == 0
+        });
+        if done && let Some((file, _)) = self.spill.take() {
+            delete_file(file, &mut self.counters);
+        }
     }
 
     /// Range `range`'s fragments, in directory order, each frame's crc
@@ -895,8 +964,12 @@ impl ExtentReader {
             }
             Some(false) => {}
         }
-        let entries = self.entries(range)?;
+        self.load_spilled(range)?;
         self.read[range] = true;
+        let entries = match self.directory.get_mut(range) {
+            Some(directory) => std::mem::take(&mut directory.entries),
+            None => Vec::new(),
+        };
 
         // A region is a run of the range's frames contiguous in one extent:
         // one flush's share of the range. It is read with one call.
@@ -973,7 +1046,6 @@ impl ExtentReader {
             return;
         };
         directory.entries = Vec::new();
-        let spilled = !std::mem::take(&mut directory.spilled).is_empty();
         let used = std::mem::take(&mut directory.extents);
         for extent in used {
             if let Some(slot) = self.extents.get_mut(extent as usize) {
@@ -984,15 +1056,6 @@ impl ExtentReader {
                 if done && let Some((file, _)) = slot.take() {
                     delete_file(file, &mut self.counters);
                 }
-            }
-        }
-        if spilled {
-            let done = self.spill.as_mut().is_some_and(|(_, refs)| {
-                *refs = refs.saturating_sub(1);
-                *refs == 0
-            });
-            if done && let Some((file, _)) = self.spill.take() {
-                delete_file(file, &mut self.counters);
             }
         }
     }
@@ -2169,8 +2232,19 @@ mod tests {
         assert_eq!(c.peak_live_bytes, c.bytes_written);
         let mut live = c.live_bytes;
         for (i, range) in ranges.iter().enumerate() {
+            // Planning with entries first reads the spilled segments once;
+            // read_range reuses what entries decoded.
+            let planned = r.entries(i).expect("entries");
             let got = r.read_range(i).expect("read");
             let want = expected_order(&all, range);
+            assert_eq!(planned.len(), want.len());
+            assert!(matches!(
+                r.entries(i),
+                Err(ExtentError::Range {
+                    why: "already read",
+                    ..
+                })
+            ));
             assert_eq!(got.len(), want.len());
             for (g, (s, input, src, b)) in got.iter().zip(&want) {
                 assert_eq!(
@@ -2250,6 +2324,60 @@ mod tests {
         assert_eq!(w.counters().bytes_written, 0);
         let files: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
         assert!(files.is_empty(), "{files:?}");
+        drop(w);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// A charge is never refunded, so a failed extent create after it
+    /// fails the writer instead of charging the same bytes on a retry.
+    #[test]
+    fn a_failed_extent_create_after_the_charge_fails_the_writer() {
+        let unit = unit_dir();
+        let (src, b) = eight_row_fragment(stream(0));
+        let allowance = Arc::new(ByteAllowance::new(1 << 20));
+        let mut w =
+            ExtentWriter::create(&unit, one_range(0..1), config(None, 1), allowance.clone())
+                .expect("writer");
+        let dir = w.dir().expect("dir").to_path_buf();
+        std::fs::write(extent_path(&dir, 0), b"").expect("squat extent");
+        match w.push(stream(0), 0, &src, &b) {
+            Err(ExtentError::Io { what, .. }) => assert_eq!(what, "create extent"),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        let charged = allowance.used();
+        assert!(charged > 0);
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::WriterFailed)
+        ));
+        assert!(matches!(w.flush(), Err(ExtentError::WriterFailed)));
+        assert_eq!(allowance.used(), charged);
+        assert_eq!(w.counters().write_calls, 0);
+        drop(w);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    #[test]
+    fn a_failed_spill_create_after_the_charge_fails_the_writer() {
+        let unit = unit_dir();
+        let (src, b) = eight_row_fragment(stream(0));
+        let mut cfg = config(None, 1);
+        cfg.directory_memory_budget_bytes = 0;
+        let allowance = Arc::new(ByteAllowance::new(1 << 20));
+        let mut w =
+            ExtentWriter::create(&unit, one_range(0..1), cfg, allowance.clone()).expect("writer");
+        let dir = w.dir().expect("dir").to_path_buf();
+        std::fs::write(dir.join(DIRECTORY_FILE), b"").expect("squat spill");
+        match w.push(stream(0), 0, &src, &b) {
+            Err(ExtentError::Io { what, .. }) => assert_eq!(what, "create directory spill"),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        let charged = allowance.used();
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::WriterFailed)
+        ));
+        assert_eq!(allowance.used(), charged);
         drop(w);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
