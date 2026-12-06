@@ -528,6 +528,17 @@ fn parse_cache_bulk_share(value: &str) -> Result<f64, String> {
     }
 }
 
+/// Parses `--maintain-unit-admission-fraction`: a fraction above 0 and at
+/// most 1, which refuses `NaN` too, since every comparison with it is false.
+fn parse_maintain_unit_admission_fraction(value: &str) -> Result<f64, String> {
+    let fraction: f64 = value.parse().map_err(|err| format!("{err}"))?;
+    if fraction > 0.0 && fraction <= 1.0 {
+        Ok(fraction)
+    } else {
+        Err("must be above 0 and at most 1".to_string())
+    }
+}
+
 /// Parses `--ingest-hold-queued-flushes` (ADR-3718, flush-backlog hold
 /// amendment): a flush count of at least 1, since a bound of 0 would read any
 /// one queued flush as congestion.
@@ -1206,6 +1217,29 @@ pub struct Cli {
     /// mitigation). Clamped to at least 1.
     #[arg(long, default_value_t = 4)]
     pub maintain_unit_concurrency: usize,
+
+    /// Turn off RLOG compaction unit admission (issue #4927). Admission
+    /// estimates each logs or audit compaction unit's wall time from its
+    /// planned row count and the units already running, and defers a unit
+    /// to the next maintain tick when starting it would put an estimate past
+    /// `--maintain-unit-admission-fraction` of `max_compaction_lifetime`. It
+    /// never refuses a unit. With this flag every unit starts at once, as
+    /// before. The lifetime deadline checks stay on either way.
+    #[arg(long = "no-maintain-unit-admission", action = clap::ArgAction::SetFalse)]
+    pub maintain_unit_admission: bool,
+
+    /// The share of `max_compaction_lifetime` an admitted unit's estimated
+    /// wall time may reach (issue #4927). The estimate's calibration band is
+    /// 0.95 to 1.15 of measured, so the default 0.6 keeps a unit at the top
+    /// of the band inside the lifetime with room for listing and publish.
+    /// Values outside (0, 1] and `NaN` are refused at startup.
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        default_value_t = ravel_maintain::compact::DEFAULT_ADMISSION_SAFETY_FRACTION,
+        value_parser = parse_maintain_unit_admission_fraction
+    )]
+    pub maintain_unit_admission_fraction: f64,
 
     /// Consecutive failed ticks an owned `(tenant, signal, shard)` unit must
     /// accrue, with no intervening success, before it counts toward
@@ -9652,6 +9686,15 @@ impl Cli {
         config.merge_resident_ceiling_bytes =
             Some(config.merge_cursor_budget_bytes / self.maintain_unit_concurrency.max(1) as u64);
         config.unit_concurrency = self.maintain_unit_concurrency.max(1);
+        // One pacing for the whole process: admission counts every running
+        // unit against the same cores, and the deadline checks run on the
+        // wall clock the claim lease is measured on.
+        let pacing = ravel_maintain::compact::UnitPacing::new(Arc::new(crate::maintain::WallClock));
+        config.unit_pacing = Some(Arc::new(if self.maintain_unit_admission {
+            pacing.with_admission(self.maintain_unit_admission_fraction, None)
+        } else {
+            pacing
+        }));
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -19136,6 +19179,41 @@ mod tests {
                 "{args:?}"
             );
             assert_eq!(config.merge_resident_ceiling(), expected, "{args:?}");
+        }
+    }
+
+    /// The compactor always carries a unit pacing, so the lifetime deadline
+    /// checks run in every process; admission is on at the 0.6 fraction by
+    /// default, takes `--maintain-unit-admission-fraction`, and
+    /// `--no-maintain-unit-admission` turns admission off while keeping the
+    /// pacing. A fraction of 0, above 1, or `NaN` is refused; 1 is accepted.
+    ///
+    /// Non-vacuity: dropping the install in `resolve_compactor_config` fails
+    /// the first `unit_pacing` expect; ignoring the opt-out flag fails the
+    /// `admission_enabled` false assertion.
+    #[test]
+    fn compactor_installs_unit_pacing_with_admission_on_by_default() {
+        let fraction = |args: &[&str]| {
+            let config = compactor(args).expect("resolve");
+            let pacing = config.unit_pacing.expect("unit pacing installed");
+            pacing.admission_safety_fraction().map(f64::to_bits)
+        };
+        assert_eq!(fraction(&[]), Some(0.6f64.to_bits()));
+        assert_eq!(
+            fraction(&["--maintain-unit-admission-fraction", "0.5"]),
+            Some(0.5f64.to_bits())
+        );
+        assert_eq!(
+            fraction(&["--maintain-unit-admission-fraction", "1"]),
+            Some(1.0f64.to_bits())
+        );
+        let off = compactor(&["--no-maintain-unit-admission"]).expect("resolve");
+        let pacing = off.unit_pacing.expect("pacing kept without admission");
+        assert!(!pacing.admission_enabled());
+        for bad in ["0", "1.5", "-0.1", "NaN"] {
+            let parsed =
+                Cli::try_parse_from(["ravel-server", "--maintain-unit-admission-fraction", bad]);
+            assert!(parsed.is_err(), "{bad} accepted");
         }
     }
 

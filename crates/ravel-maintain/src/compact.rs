@@ -562,6 +562,12 @@ impl UnitPacing {
         self.admission.is_some()
     }
 
+    /// The share of the lifetime an admitted estimate may reach, when
+    /// admission is on.
+    pub fn admission_safety_fraction(&self) -> Option<f64> {
+        self.admission.as_ref().map(|a| a.safety_fraction)
+    }
+
     /// RLOG units running under admission now.
     pub fn admitted_units(&self) -> usize {
         self.admission
