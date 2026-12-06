@@ -46,6 +46,9 @@ use ravel_logseg::{
     AttrValue, LogRecord, ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader,
     RlogWriter, stream_attrs_bytes,
 };
+use ravel_maintain::rlog_copy_census::{
+    self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, Tally,
+};
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
     RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket, detect_host_memory_total_bytes,
@@ -253,6 +256,13 @@ struct Args {
     /// `CompactorConfig::rlog_range_records` (`ravel-cli --range-records`).
     #[arg(long)]
     range_records: Option<u64>,
+    /// Before compacting, run the copy census (issue #4902) over the bucket's
+    /// inputs and report it under `copy_census`.
+    #[arg(long)]
+    copy_census: bool,
+    /// The copy census's minimum rows for a copyable block (rule f).
+    #[arg(long, default_value_t = 1_024)]
+    census_min_rows: u32,
 }
 
 impl Args {
@@ -596,6 +606,21 @@ fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
         .collect()
 }
 
+fn data_key_of(obj: &L0Object, writer_id: Uuid, epoch: u64) -> String {
+    let th = TenantId::new(TENANT).hash();
+    let content_hash: [u8; 32] = *blake3::hash(&obj.bytes).as_bytes();
+    keys::data_key(
+        &th,
+        Signal::Logs,
+        SHARD,
+        writer_id,
+        epoch,
+        obj.seq,
+        &content_hash,
+    )
+    .expect("data key")
+}
+
 async fn seed_objects(
     store: &dyn ObjectStoreBackend,
     objects: &[L0Object],
@@ -605,16 +630,7 @@ async fn seed_objects(
     let th = TenantId::new(TENANT).hash();
     for obj in objects {
         let content_hash: [u8; 32] = *blake3::hash(&obj.bytes).as_bytes();
-        let data_key = keys::data_key(
-            &th,
-            Signal::Logs,
-            SHARD,
-            writer_id,
-            epoch,
-            obj.seq,
-            &content_hash,
-        )
-        .expect("data key");
+        let data_key = data_key_of(obj, writer_id, epoch);
         store
             .put(&data_key, obj.bytes.clone(), PutOptions::default())
             .await
@@ -1708,6 +1724,132 @@ struct Compacted {
     input_set_hash: Vec<u8>,
     identity: ObjectIdentity,
     zstd_level: i32,
+    census: Value,
+}
+
+/// Runs the copy census over the seeded inputs in sequence order, the order
+/// the compactor lists them in, and renders it with the inputs' BLOCKS section
+/// lengths read from the objects' own footers.
+async fn copy_census(
+    args: &Args,
+    store: &dyn ObjectStoreBackend,
+    objects: &[L0Object],
+    writer_id: Uuid,
+) -> Value {
+    let keys: Vec<String> = objects
+        .iter()
+        .map(|o| data_key_of(o, writer_id, 1))
+        .collect();
+    let params = CensusParams {
+        min_block_rows: args.census_min_rows,
+        what_if: true,
+        ..CensusParams::default()
+    };
+    let t0 = Instant::now();
+    let c = rlog_copy_census::census(store, &keys, &params)
+        .await
+        .expect("copy census");
+    let wall_s = t0.elapsed().as_secs_f64();
+    let blocks_bytes: u64 = objects
+        .iter()
+        .map(|o| {
+            ravel_logseg::footer::open(&o.bytes)
+                .expect("input footer")
+                .section(ravel_logseg::footer::kind::BLOCKS)
+                .expect("BLOCKS section")
+                .len
+        })
+        .sum();
+    census_json(&c, &params, wall_s, blocks_bytes)
+}
+
+fn tally_json(t: &Tally) -> Value {
+    json!({"blocks": t.blocks, "rows": t.rows, "bytes": t.bytes})
+}
+
+fn cost_json(c: &PhaseCost) -> Value {
+    json!({"requests": c.requests, "bytes": c.bytes})
+}
+
+fn reasons_json(c: &Classification) -> Value {
+    Value::Object(
+        Reason::ALL
+            .iter()
+            .map(|r| (r.label().to_string(), tally_json(&c.reason(*r))))
+            .collect(),
+    )
+}
+
+fn read_cost_json(r: &ReadCost) -> Value {
+    json!({
+        "blocks_median": r.blocks_median,
+        "blocks_p99": r.blocks_p99,
+        "bytes_median": r.bytes_median,
+        "bytes_p99": r.bytes_p99,
+    })
+}
+
+fn window_label(w: Option<i64>) -> String {
+    match w {
+        None => "as_written".to_string(),
+        Some(ns) => format!("{}s", ns / 1_000_000_000),
+    }
+}
+
+fn census_json(c: &CopyCensus, params: &CensusParams, wall_s: f64, blocks_bytes: u64) -> Value {
+    let cl = &c.classification;
+    let what_if = c.what_if.as_ref().map(|w| {
+        json!({
+            "chunk_windows": w.chunk_windows.iter().map(|cw| json!({
+                "window": window_label(cw.window_ns),
+                "chunks": cw.chunks,
+                "copyable_row_share_by_min_rows": Value::Object(
+                    cw.copyable_rows
+                        .iter()
+                        .map(|(m, _)| (m.to_string(), json!(cw.share(*m))))
+                        .collect(),
+                ),
+            })).collect::<Vec<_>>(),
+            "relaxed_order": {
+                "slices": w.relaxed.slices,
+                "copyable_row_share": w.relaxed.classification.copyable_row_share(),
+                "copyable_byte_share": w.relaxed.classification.copyable_byte_share(),
+                "reasons": reasons_json(&w.relaxed.classification),
+                "streams": w.relaxed.streams,
+                "one_stream_read_today": read_cost_json(&w.relaxed.today),
+                "one_stream_read_relaxed": read_cost_json(&w.relaxed.relaxed),
+                "read_bytes_basis": "stored bytes; re-encoded blocks predicted at the bucket's mean stored bytes per row, kept blocks their own",
+            },
+        })
+    });
+    json!({
+        "issue": 4902,
+        "min_block_rows": params.min_block_rows,
+        "output_block_records": params.output_block_records,
+        "wall_s": wall_s,
+        "inputs": c.inputs,
+        "classified_blocks": cl.total.blocks,
+        "classified_rows": cl.total.rows,
+        "classified_bytes": cl.total.bytes,
+        "inputs_blocks_section_bytes": blocks_bytes,
+        "copyable": tally_json(&cl.copyable),
+        "copyable_row_share": cl.copyable_row_share(),
+        "copyable_byte_share": cl.copyable_byte_share(),
+        "reasons": reasons_json(cl),
+        "metadata_decided_blocks": c.metadata_decided_blocks,
+        "exact_blocks": c.exact_blocks,
+        "exact_decoded_blocks": c.exact_decoded_blocks,
+        "output_dynamic_columns": c.output_dynamic_columns,
+        "output_overflow_columns": c.output_overflow_columns,
+        "inputs_at_column_cap": c.inputs_at_column_cap,
+        "store_cost": {
+            "catalog": cost_json(&c.catalog_cost),
+            "exact": cost_json(&c.exact_cost),
+            "what_if": cost_json(&c.what_if_cost),
+        },
+        "overlap_cross_check_mismatches": c.overlap_cross_check_mismatches,
+        "what_if": what_if,
+    })
 }
 
 async fn run(
@@ -1720,6 +1862,12 @@ async fn run(
     let seed_start = Instant::now();
     seed_objects(store.as_ref(), objects, writer_id, 1).await;
     let seed_s = seed_start.elapsed().as_secs_f64();
+    // Before the store is armed, so its requests stay out of the timeline.
+    let census = if args.copy_census {
+        copy_census(args, store.as_ref(), objects, writer_id).await
+    } else {
+        Value::Null
+    };
 
     let th = TenantId::new(TENANT).hash();
     let bucket = Bucket::new(th, Signal::Logs, SHARD, HOUR);
@@ -1971,6 +2119,7 @@ async fn run(
             writer_seq: 0,
         },
         zstd_level: config.rlog_zstd_level,
+        census,
     }
 }
 
@@ -2196,7 +2345,107 @@ fn print_table(doc: &Value) {
             f(&ab["parts_byte_identical_to_published"])
         );
     }
+    print_census(&mut out, &doc["copy_census"]);
     eprint!("{out}");
+}
+
+fn pct(v: &Value) -> String {
+    v.as_f64()
+        .map_or_else(|| "-".to_string(), |x| format!("{:.2}%", x * 100.0))
+}
+
+fn print_census(out: &mut String, cc: &Value) {
+    if cc.is_null() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "copy census (issue #4902, min rows {}): copyable rows {} bytes {} of {} rows {} bytes in {} blocks; exact-mode blocks {} ({} decoded), cross-check mismatches {}",
+        f(&cc["min_block_rows"]),
+        pct(&cc["copyable_row_share"]),
+        pct(&cc["copyable_byte_share"]),
+        f(&cc["classified_rows"]),
+        f(&cc["classified_bytes"]),
+        f(&cc["classified_blocks"]),
+        f(&cc["exact_blocks"]),
+        f(&cc["exact_decoded_blocks"]),
+        f(&cc["overlap_cross_check_mismatches"]),
+    );
+    let _ = writeln!(
+        out,
+        "  {:<16} {:>8} {:>12} {:>14}",
+        "class", "blocks", "rows", "bytes"
+    );
+    let row = |out: &mut String, name: &str, t: &Value| {
+        let _ = writeln!(
+            out,
+            "  {:<16} {:>8} {:>12} {:>14}",
+            name,
+            f(&t["blocks"]),
+            f(&t["rows"]),
+            f(&t["bytes"])
+        );
+    };
+    row(out, "copyable", &cc["copyable"]);
+    for (name, t) in cc["reasons"].as_object().into_iter().flatten() {
+        row(out, name, t);
+    }
+    for (phase, c) in cc["store_cost"].as_object().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  store {phase}: {} requests {} bytes",
+            f(&c["requests"]),
+            f(&c["bytes"])
+        );
+    }
+    let w = &cc["what_if"];
+    if w.is_null() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  what-if per-stream chunks, copyable row share by min chunk rows:"
+    );
+    let _ = writeln!(
+        out,
+        "  {:<12} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "window", "chunks", "64", "256", "1024", "4096"
+    );
+    for cw in w["chunk_windows"].as_array().into_iter().flatten() {
+        let s = &cw["copyable_row_share_by_min_rows"];
+        let _ = writeln!(
+            out,
+            "  {:<12} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            f(&cw["window"]),
+            f(&cw["chunks"]),
+            pct(&s["64"]),
+            pct(&s["256"]),
+            pct(&s["1024"]),
+            pct(&s["4096"])
+        );
+    }
+    let r = &w["relaxed_order"];
+    let _ = writeln!(
+        out,
+        "  what-if relaxed order: {} slices, copyable rows {} bytes {}",
+        f(&r["slices"]),
+        pct(&r["copyable_row_share"]),
+        pct(&r["copyable_byte_share"])
+    );
+    for (label, key) in [
+        ("today", "one_stream_read_today"),
+        ("relaxed", "one_stream_read_relaxed"),
+    ] {
+        let c = &r[key];
+        let _ = writeln!(
+            out,
+            "  one-stream read {label:<8} blocks median {} p99 {}, bytes median {} p99 {}",
+            f(&c["blocks_median"]),
+            f(&c["blocks_p99"]),
+            f(&c["bytes_median"]),
+            f(&c["bytes_p99"])
+        );
+    }
 }
 
 fn main() {
@@ -2255,11 +2504,13 @@ fn main() {
         "shape": shape,
         "run": compacted.report,
         "page_choice_ab": page_choice_ab,
+        "copy_census": compacted.census,
     });
     let profiled = cfg!(feature = "profiling")
         && std::env::var_os(ravel_bench::profiling::PROFILE_ENV).is_some_and(|p| !p.is_empty());
     let mut failures = check_figures(&doc, args.inputs, args.page_choice_ab, profiled);
     failures.extend(check_two_level(&doc, &args));
+    failures.extend(check_copy_census(&doc, args.copy_census));
     let rate = doc["run"][RATE_KEY].as_f64().unwrap_or(f64::NAN);
     let realism = if args.inputs == REALISM_INPUTS {
         match check_realism(rate) {
@@ -2328,6 +2579,71 @@ const RUN_FIGURES: [&str; 10] = [
 /// Every figure the run is meant to report must be present exactly once and
 /// non-null. Presence is counted on the serialized output, so a key emitted
 /// at two places in `run` fails as surely as a missing one.
+/// With `--copy-census`: `classified_rows` and `classified_bytes` each appear
+/// exactly once, the rows equal `records_in` and the bytes equal the inputs'
+/// BLOCKS section lengths read from their footers; the copyable and per-reason
+/// tallies sum to them; and the all-rows overlap cross-check found no
+/// disagreement.
+fn check_copy_census(doc: &Value, enabled: bool) -> Vec<String> {
+    let cc = &doc["copy_census"];
+    if !enabled {
+        return Vec::new();
+    }
+    if cc.is_null() {
+        return vec!["copy census: --copy-census set but no copy_census reported".to_string()];
+    }
+    let mut failures = Vec::new();
+    let text = serde_json::to_string(cc).unwrap_or_default();
+    for key in ["classified_rows", "classified_bytes"] {
+        let count = text.matches(&format!("\"{key}\":")).count();
+        if count != 1 || cc[key].as_u64().is_none() {
+            failures.push(format!(
+                "copy census {key}: reported {count} times, value {}",
+                cc[key]
+            ));
+        }
+    }
+    let pairs = [
+        (
+            "classified_rows",
+            &cc["classified_rows"],
+            &doc["run"]["records_in"],
+        ),
+        (
+            "classified_bytes",
+            &cc["classified_bytes"],
+            &cc["inputs_blocks_section_bytes"],
+        ),
+    ];
+    for (name, got, want) in pairs {
+        if got.as_u64().is_none() || got.as_u64() != want.as_u64() {
+            failures.push(format!("copy census {name} {got} != {want}"));
+        }
+    }
+    for (field, total) in [("rows", "classified_rows"), ("bytes", "classified_bytes")] {
+        let reasons: u64 = cc["reasons"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(|t| t[field].as_u64())
+            .sum();
+        let sum = reasons + cc["copyable"][field].as_u64().unwrap_or(0);
+        if Some(sum) != cc[total].as_u64() {
+            failures.push(format!(
+                "copy census {field}: copyable plus reasons {sum} != {total} {}",
+                cc[total]
+            ));
+        }
+    }
+    if cc["overlap_cross_check_mismatches"].as_u64() != Some(0) {
+        failures.push(format!(
+            "copy census overlap cross-check mismatches {}",
+            cc["overlap_cross_check_mismatches"]
+        ));
+    }
+    failures
+}
+
 fn check_figures(doc: &Value, inputs: usize, page_choice_ab: bool, profiled: bool) -> Vec<String> {
     let mut failures = Vec::new();
     let run = &doc["run"];
@@ -2953,6 +3269,70 @@ mod tests {
                 "config rlog_run_block_target_records 1024, want 8192",
                 "two-level event level2_workers \"2\", want 1",
             ]
+        );
+    }
+
+    fn census_doc() -> Value {
+        json!({
+            "run": {"records_in": 100},
+            "copy_census": {
+                "classified_rows": 100,
+                "classified_bytes": 900,
+                "inputs_blocks_section_bytes": 900,
+                "copyable": {"blocks": 1, "rows": 60, "bytes": 500},
+                "reasons": {
+                    "overlap": {"blocks": 1, "rows": 40, "bytes": 400},
+                    "min_rows": {"blocks": 0, "rows": 0, "bytes": 0},
+                },
+                "overlap_cross_check_mismatches": 0,
+            },
+        })
+    }
+
+    #[test]
+    fn check_copy_census_passes_exact_totals() {
+        assert_eq!(check_copy_census(&census_doc(), true), Vec::<String>::new());
+        assert_eq!(
+            check_copy_census(&json!({"copy_census": null}), false),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn check_copy_census_refuses_totals_off_by_one() {
+        let mut doc = census_doc();
+        doc["copy_census"]["classified_rows"] = json!(101);
+        assert_eq!(
+            check_copy_census(&doc, true),
+            [
+                "copy census classified_rows 101 != 100",
+                "copy census rows: copyable plus reasons 100 != classified_rows 101",
+            ]
+        );
+        let mut doc = census_doc();
+        doc["copy_census"]["inputs_blocks_section_bytes"] = json!(901);
+        assert_eq!(
+            check_copy_census(&doc, true),
+            ["copy census classified_bytes 900 != 901"]
+        );
+        let mut doc = census_doc();
+        doc["copy_census"]["overlap_cross_check_mismatches"] = json!(1);
+        assert_eq!(
+            check_copy_census(&doc, true),
+            ["copy census overlap cross-check mismatches 1"]
+        );
+        assert_eq!(
+            check_copy_census(&json!({"copy_census": null}), true),
+            ["copy census: --copy-census set but no copy_census reported"]
+        );
+        let mut doc = census_doc();
+        doc["copy_census"]
+            .as_object_mut()
+            .expect("object")
+            .remove("classified_bytes");
+        assert_eq!(
+            check_copy_census(&doc, true)[0],
+            "copy census classified_bytes: reported 0 times, value null"
         );
     }
 }

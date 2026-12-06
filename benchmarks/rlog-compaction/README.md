@@ -38,6 +38,12 @@ L0 -> L1 compaction goes. It changes no library behaviour.
    names. The report splits the call's wall time and process CPU into
    level 1 and level 2 at the compactor's events, and gives each level's
    CPU per input record.
+8. With `--copy-census` (issue #4902), it runs
+   `ravel_maintain::rlog_copy_census::census` over the bucket after
+   generation and before the compaction call. The census counts the input
+   rows and stored bytes that could reach L1 as whole copied blocks, gives
+   each other block its first failing reason, and adds two what-if tables.
+   It reads the store and writes nothing. See "Copy census".
 
 One JSON document goes to stdout. A human-readable table goes to stderr.
 
@@ -77,6 +83,8 @@ $B --zstd-level 3           # L1 parts at zstd level 3
 $B --zstd-level 1
 $B --page-choice-ab         # plus the Exhaustive / Estimated re-encode
 $B --inputs 60              # smaller bucket; the realism band is not applied
+$B --copy-census            # plus the copy census (minimum block rows 1024)
+$B --copy-census --census-min-rows 4096
 ```
 
 To take the two-level merge, give it a scratch directory and a resident
@@ -177,6 +185,18 @@ Other knobs: `--streams`, `--min-streams-per-object`,
 - `page_choice_ab`: null, or two rows (Exhaustive, then Estimated). Each row
   has `bytes`, `l1_l0_ratio`, `encode_thread_cpu_s`, `encode_wall_s`,
   `decode_thread_cpu_s` and `parts_byte_identical_to_published`.
+- `copy_census`: null without `--copy-census`. Otherwise: `inputs`,
+  `min_block_rows`, `output_block_records`, `wall_s`, the totals
+  `classified_blocks`, `classified_rows` and `classified_bytes`,
+  `inputs_blocks_section_bytes` (the inputs' BLOCKS section lengths, read by
+  the bin from each footer), `copyable` and `reasons` (blocks, rows and
+  bytes each), `copyable_row_share`, `copyable_byte_share`,
+  `metadata_decided_blocks`, `exact_blocks`, `exact_decoded_blocks`,
+  `output_dynamic_columns`, `output_overflow_columns`,
+  `inputs_at_column_cap`, `store_cost` (requests and response body bytes
+  for the `catalog`, `exact` and `what_if` phases),
+  `overlap_cross_check_mismatches` and `what_if` (`chunk_windows` and
+  `relaxed_order`).
 - `checks`: `realism_band_records_per_s_per_core`, `realism` (pass, the
   miss, or why the band was not applied) and `failures`.
 
@@ -213,7 +233,116 @@ The bin exits 1, after printing the document, when any of these is true:
     there, or, for the worker counts, differs from the event's or is
     missing there.
 
-`realism_band_refuses_outside_8k_to_70k` checks the band's edges.
+- With `--copy-census` (`check_copy_census`), any of these:
+  - `classified_rows` or `classified_bytes` is not reported exactly once
+    with a value;
+  - `classified_rows` differs from `run.records_in`, or `classified_bytes`
+    from `inputs_blocks_section_bytes`;
+  - copyable plus every reason does not sum to the total, for rows or for
+    bytes;
+  - `overlap_cross_check_mismatches` is not 0.
+
+`realism_band_refuses_outside_8k_to_70k` checks the band's edges, and
+`check_copy_census_refuses_totals_off_by_one` the census checks.
+
+## Copy census
+
+The census (`crates/ravel-maintain/src/rlog_copy_census.rs`, issue #4902)
+asks how much of a bucket a block-copy path could carry to L1 unchanged. The
+module doc is normative for the definitions; in short:
+
+- **Global key.** A row's key is `(stream identity, ts)`. Each input's
+  local `stream_ref` maps to the stream's ordinal in the sorted union of
+  every input's STREAM_DIR. A block's key range is closed, from its first
+  stream's min ts to its last stream's max ts.
+- **(a) overlap.** A row of another input has a key inside the block's
+  range; a shared boundary key counts. SKIP_IDX bounds and STREAM_DIR
+  block spans decide it where they can. Exact mode reads only the `ts` and
+  `stream_ref` pages of the blocks they leave open.
+- **(b) descriptor.** The input's sort descriptor or clustering generation
+  differs from the output's, which comes from the first input carrying the
+  highest generation.
+- **(c) column ids.** Output dynamic column ids are assigned as the writer
+  assigns them over the whole bucket. A block is in the conflict tier when
+  a name it uses has two types in the bucket, and in the renumber tier when
+  a column it uses gets another output id.
+- **(d) column cap.** A `(name, type)` the block uses falls past the
+  output's dynamic-column cap.
+- **(e) shared dictionary.** The block shares a row-group dictionary page,
+  directly or through a chain, with a block failing another reason.
+- **(f) minimum rows.** The block holds fewer than `--census-min-rows`
+  rows (default 1024).
+
+A failing block counts under its first reason in the order a, b, c, d, e,
+f. A block's bytes are its pages' stored lengths, with each dictionary page
+charged to the lowest block using it, so the bytes sum to the BLOCKS
+section lengths, which the bin checks. The shares count rows and bytes, not
+blocks.
+
+The what-if tables decode every block's `(stream, ts)` columns.
+`chunk_windows` cuts each stream into chunks by flush window (each input's
+own, then 2 s, 10 s and 60 s windows by footer `min_ts`). A chunk is
+copyable when it holds at least the minimum rows and meets no other window's
+chunk of the same stream. `relaxed_order` groups inputs whose footer ts
+ranges meet into slices, orders L1 by `(slice, stream, ts)`, and reports the
+copyable share under that order plus the blocks and stored bytes a
+one-stream read over the bucket touches (median and p99 over streams),
+today versus relaxed.
+
+### Census results
+
+Host: x86_64, 16 vCPU, 32,132,612 KiB memory, kernel 7.0.0-1011-aws. Binary
+built with `cargo build --release` at commit 6075930; later commits change
+only formatting, tests and docs in the census and the bin. Both runs
+passed every check, including the realism band, with census wall 0.68 s
+(seed 3819) and 0.79 s (seed 4902).
+
+| | seed 3819 (default) | seed 4902 (held out) |
+|---|---|---|
+| blocks / rows | 454 / 2,739,830 | 452 / 2,759,353 |
+| stored bytes | 334,305,475 | 341,253,300 |
+| copyable rows / bytes | 0.00% / 0.00% | 0.00% / 0.00% |
+| overlap (a) | 454 blocks, all rows | 452 blocks, all rows |
+| (b) to (f) | 0 | 0 |
+| decided by metadata / exact mode | 454 / 0 | 452 / 0 |
+| output dynamic columns, overflow | 57, 0 | 57, 0 |
+| catalog phase | 230 GETs, 30,146,560 B | 230 GETs, 30,146,560 B |
+| exact phase | 0 GETs | 0 GETs |
+| what-if phase | 230 GETs, 334,305,475 B | 230 GETs, 341,253,300 B |
+
+Every block overlaps. Each input carries at least 2,200 of the bucket's
+2,477 streams over its own time range, so the stream-major key ranges of all
+inputs interleave. SKIP_IDX and STREAM_DIR metadata settle every block, and
+no block reaches exact mode.
+
+Per-stream chunks, copyable row share by minimum chunk rows:
+
+| seed | window | chunks | 64 | 256 | 1024 | 4096 |
+|---|---|---|---|---|---|---|
+| 3819 | as written | 538,035 | 0.00% | 0.00% | 0.00% | 0.00% |
+| 3819 | 2 s | 200,485 | 0.00% | 0.00% | 0.00% | 0.00% |
+| 3819 | 10 s | 42,089 | 74.35% | 0.00% | 0.00% | 0.00% |
+| 3819 | 60 s | 7,431 | 100.00% | 99.57% | 0.00% | 0.00% |
+| 4902 | as written | 539,155 | 0.00% | 0.00% | 0.00% | 0.00% |
+| 4902 | 2 s | 200,340 | 0.00% | 0.00% | 0.00% | 0.00% |
+| 4902 | 10 s | 41,966 | 74.12% | 0.00% | 0.00% | 0.00% |
+| 4902 | 60 s | 7,431 | 100.00% | 98.00% | 0.00% | 0.00% |
+
+Relaxed `(slice, stream, ts)` order over 230 slices:
+
+| | seed 3819 | seed 4902 |
+|---|---|---|
+| copyable rows / bytes | 83.62% / 83.53% | 89.05% / 89.01% |
+| min rows (f) | 40 blocks, 22,709 rows | 26 blocks, 15,455 rows |
+| shared dictionary (e) | 52 blocks, 425,984 rows | 35 blocks, 286,720 rows |
+| one-stream read today, blocks median / p99 | 1 / 2 | 1 / 2 |
+| one-stream read today, bytes median / p99 | 999,562 / 1,999,124 | 1,013,116 / 2,026,233 |
+| one-stream read relaxed, blocks median / p99 | 217 / 225 | 218 / 225 |
+| one-stream read relaxed, bytes median / p99 | 211,208,152 / 223,151,054 | 216,966,450 / 228,885,941 |
+
+The relaxed order would let most rows be copied, but a one-stream read would
+then touch about 217 blocks and over 200 MB instead of one or two blocks and
+about 1 MB.
 
 ## Results
 
