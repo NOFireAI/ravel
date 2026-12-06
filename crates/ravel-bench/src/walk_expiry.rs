@@ -222,6 +222,14 @@ pub struct Load {
 }
 
 impl Load {
+    /// The rate the load is configured for, points a second: every active
+    /// series once per scrape interval. Measured from the ledger instead, a
+    /// load that falls behind its schedule would lower both sides of the
+    /// ingest-rate stamp together.
+    pub fn nominal_rate_per_s(&self) -> f64 {
+        self.active_series as f64 * 1000.0 / self.scrape_interval_ms.max(1) as f64
+    }
+
     pub fn max_rows(&self, statement: Statement) -> u32 {
         match statement {
             Statement::S1 => self.s1_max_rows,
@@ -1079,8 +1087,8 @@ pub fn median(values: &[f64]) -> Option<f64> {
 /// Everything a run is stamped with. [`void_reasons`] judges it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Stamps {
-    /// Accepted samples a second, nominal and per rate window over the walk
-    /// phase.
+    /// Samples a second: the configured rate, and the accepted rate per rate
+    /// window over the walk phase.
     pub ingest_rate_nominal_per_s: f64,
     pub ingest_rate_windows_per_s: Vec<f64>,
     pub ingest_failed_requests: u64,
@@ -1110,6 +1118,34 @@ pub fn sha_in_path(path: &str) -> Option<&str> {
     path.split(['/', '\\', '-', '_', '.']).find(|part| {
         part.len() == 40 && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+/// The ingest-rate stamps over the walk span `[start_ns, end_ns)`: the
+/// configured rate, and the accepted points a second in each whole `window_s`
+/// window of the span. `steps` is the load ledger, one
+/// `(answered_at_ns, generated, accepted)` entry per scrape.
+pub fn ingest_rates(
+    load: &Load,
+    steps: &[(i64, u64, u64)],
+    start_ns: i64,
+    end_ns: i64,
+    window_s: u64,
+) -> (f64, Vec<f64>) {
+    let window_ns = i64::try_from(window_s)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000_000);
+    let mut windows = Vec::new();
+    let mut start = start_ns;
+    while window_ns > 0 && start.saturating_add(window_ns) <= end_ns {
+        let accepted: u64 = steps
+            .iter()
+            .filter(|(at, _, _)| *at >= start && *at < start + window_ns)
+            .map(|(_, _, a)| *a)
+            .sum();
+        windows.push(accepted as f64 / (window_ns as f64 / 1e9));
+        start += window_ns;
+    }
+    (load.nominal_rate_per_s(), windows)
 }
 
 /// Every reason the stamps void the run. Empty means the stamps hold.
@@ -1606,6 +1642,74 @@ mod tests {
                 "{rule}: {reasons:?}"
             );
         }
+    }
+
+    /// A load ledger over `[0, span_s)`: one scrape of `active_series` points
+    /// answered every `every_ms`, every point accepted.
+    fn ledger(load: &Load, every_ms: i64, span_s: i64) -> Vec<(i64, u64, u64)> {
+        let n = load.active_series;
+        (0..)
+            .map(|k| k * every_ms * 1_000_000)
+            .take_while(|at| *at < span_s * 1_000_000_000)
+            .map(|at| (at, n, n))
+            .collect()
+    }
+
+    fn rate_reasons(config: &ProfileConfig, every_ms: i64) -> Vec<String> {
+        let span_s = 6 * i64::try_from(config.stamps.rate_window_s).expect("small");
+        let (nominal, windows) = ingest_rates(
+            &config.load,
+            &ledger(&config.load, every_ms, span_s),
+            0,
+            span_s * 1_000_000_000,
+            config.stamps.rate_window_s,
+        );
+        assert_eq!(windows.len(), 6);
+        let stamps = Stamps {
+            ingest_rate_nominal_per_s: nominal,
+            ingest_rate_windows_per_s: windows,
+            ..Stamps::default()
+        };
+        void_reasons(&stamps, &config.stamps)
+            .into_iter()
+            .filter(|r| r.starts_with("ingest rate"))
+            .collect()
+    }
+
+    #[test]
+    fn the_ingest_rate_stamp_measures_against_the_configured_rate() {
+        let file = load_bands(BANDS_TOML).expect("loads");
+        for config in [&file.production, &file.smoke] {
+            let interval = i64::try_from(config.load.scrape_interval_ms).expect("small");
+            assert_eq!(
+                rate_reasons(config, interval),
+                Vec::<String>::new(),
+                "a load on its scrape schedule holds"
+            );
+            // One scrape per 2.2 s flush against 1 s scrapes was issue #4427:
+            // about 90/s against 200/s configured.
+            let reasons = rate_reasons(config, interval * 22 / 10);
+            assert_eq!(
+                reasons.len(),
+                6,
+                "tolerance {}: every window voids: {reasons:?}",
+                config.stamps.ingest_rate_tolerance
+            );
+        }
+        let smoke = &file.smoke;
+        assert_eq!(
+            (smoke.load.active_series, smoke.load.scrape_interval_ms),
+            (200, 1000)
+        );
+        let (nominal, windows) = ingest_rates(
+            &smoke.load,
+            &ledger(&smoke.load, 2200, 20),
+            0,
+            20_000_000_000,
+            10,
+        );
+        assert_eq!(nominal.to_bits(), 200.0_f64.to_bits());
+        assert_eq!(windows, vec![100.0, 100.0]);
     }
 
     #[test]
