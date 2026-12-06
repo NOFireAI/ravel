@@ -509,8 +509,8 @@ pub const DEFAULT_ADMISSION_SAFETY_FRACTION: f64 = 0.6;
 /// Seconds one merge level of `rows` rows takes on `workers` workers capped
 /// at `core_share` cores.
 fn level_secs(rows: u64, core_us_per_row: f64, workers: usize, core_share: usize) -> f64 {
-    let cores = (workers.max(1) as f64 * UNIT_MODEL_BUSY_CORES_PER_WORKER)
-        .min(core_share.max(1) as f64);
+    let cores =
+        (workers.max(1) as f64 * UNIT_MODEL_BUSY_CORES_PER_WORKER).min(core_share.max(1) as f64);
     rows as f64 * core_us_per_row / cores / 1e6
 }
 
@@ -1069,9 +1069,7 @@ fn admit_unit(
     let cores = admission.cores.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     });
-    let rows = input_records
-        .iter()
-        .fold(0u64, |a, r| a.saturating_add(*r));
+    let rows = input_records.iter().fold(0u64, |a, r| a.saturating_add(*r));
     let inputs = object_sizes.len();
     let learned = learned_unit(admission, bucket);
     let shape = learned
@@ -3247,7 +3245,10 @@ mod pacing_tests {
     }
 
     fn close(actual: f64, expected: f64) {
-        assert!((actual - expected).abs() < 0.1, "{actual} against {expected}");
+        assert!(
+            (actual - expected).abs() < 0.1,
+            "{actual} against {expected}"
+        );
     }
 
     /// Runs A to F of issue #3853 with the exact inputs the doc comment's
@@ -3380,25 +3381,26 @@ mod pacing_tests {
         let admit = estimate_at(shape, known_stream_estimate, rows);
         let actual = estimate_at(shape, Some(actual_stream_estimate), rows);
         let mut runs: Vec<Option<SimRun>> = vec![None; units];
-        let mut running: Vec<(usize, RunningUnit)> = Vec::new();
+        let mut running: Vec<(f64, RunningUnit)> = Vec::new();
         let mut now = 0.0;
         for _ in 0..1_000 {
-            running.retain(|(i, _)| runs[*i].is_some_and(|r| r.end > now));
-            for i in 0..units {
-                if runs[i].is_some() {
+            running.retain(|(end, _)| *end > now);
+            for (i, run) in runs.iter_mut().enumerate() {
+                if run.is_some() {
                     continue;
                 }
                 let held: Vec<RunningUnit> = running.iter().map(|(_, u)| *u).collect();
                 if let AdmissionDecision::Admit { grant, .. } =
                     decide_admission(&held, max_units, cores, BUDGET, limit, &admit)
                 {
-                    runs[i] = Some(SimRun {
+                    let end = now + actual(&grant).secs;
+                    *run = Some(SimRun {
                         start: now,
-                        end: now + actual(&grant).secs,
+                        end,
                         grant,
                     });
                     running.push((
-                        i,
+                        end,
                         RunningUnit {
                             id: i as u64,
                             grant,
@@ -3413,7 +3415,9 @@ mod pacing_tests {
             }
             now += tick;
         }
-        runs.into_iter().map(|r| r.expect("every unit ran")).collect()
+        runs.into_iter()
+            .map(|r| r.expect("every unit ran"))
+            .collect()
     }
 
     /// Run C as an admission fixture: four units of 92 million rows on 32
@@ -3686,7 +3690,12 @@ mod pacing_tests {
                 .admission
                 .as_ref()
                 .and_then(|a| learned_unit(a, &logs_bucket(SHARD)));
-            (outcome, ledger.report(), store.sequence_progress(0), learned)
+            (
+                outcome,
+                ledger.report(),
+                store.sequence_progress(0),
+                learned,
+            )
         };
         let (outcome, report, _, learned) = run(NS_PER_HOUR, "estimate-control").await;
         assert!(
