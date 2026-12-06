@@ -165,19 +165,33 @@ fn writer(s: &Settings) -> RlogWriter {
         .with_bloom_scope(s.bloom_scope.clone())
 }
 
-/// The `WriteStats` fields present in every feature set (the `stage-timing`
-/// fields are wall-clock and differ between any two builds).
+/// Every `WriteStats` field, named so a field added later fails to compile
+/// here until it is compared. The `stage-timing` fields are wall-clock and
+/// differ between any two builds, so they are named and dropped.
 type StatsKey = (u32, u64, u32, u64, u32, u32, u32);
 
 fn stats_key(s: &WriteStats) -> StatsKey {
+    let WriteStats {
+        postings_capped_fields,
+        postings_bytes,
+        postings_indexed_fields,
+        postings_distinct_total,
+        postings_distinct_max,
+        dynamic_columns_used,
+        dynamic_columns_overflowed,
+        #[cfg(feature = "stage-timing")]
+            bloom_total_ns: _,
+        #[cfg(feature = "stage-timing")]
+            bloom_blocks: _,
+    } = *s;
     (
-        s.postings_capped_fields,
-        s.postings_bytes,
-        s.postings_indexed_fields,
-        s.postings_distinct_total,
-        s.postings_distinct_max,
-        s.dynamic_columns_used,
-        s.dynamic_columns_overflowed,
+        postings_capped_fields,
+        postings_bytes,
+        postings_indexed_fields,
+        postings_distinct_total,
+        postings_distinct_max,
+        dynamic_columns_used,
+        dynamic_columns_overflowed,
     )
 }
 
@@ -270,9 +284,35 @@ fn first_differing_section(row: &[u8], col: &[u8]) -> String {
     "footer".into()
 }
 
+/// How a parity case ended when both paths agreed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Both paths built an object and every shape's bytes were compared; the
+    /// object's footer `block_count` and its PAGE_DIR row-group count.
+    Compared { blocks: u64, groups: usize },
+    /// Both paths failed with the same error.
+    BothFailed,
+}
+
+/// `(footer block_count, PAGE_DIR row groups)` of a finished object.
+fn footer_shape(object: &[u8]) -> Result<(u64, usize), String> {
+    let ftr = open(object).map_err(|e| format!("open: {e}"))?;
+    let desc = ftr
+        .section(kind::PAGE_DIR)
+        .ok_or_else(|| "no PAGE_DIR section".to_string())?;
+    let bytes = read_section(object, desc, &RlogConfig::default())
+        .map_err(|e| format!("read PAGE_DIR: {e}"))?;
+    let dir = PageDir::decode(&bytes).map_err(|e| format!("decode PAGE_DIR: {e}"))?;
+    Ok((ftr.block_count, dir.groups.len()))
+}
+
 /// Asserts the columnar path builds the row path's object (or fails with the
 /// same error) for `records` cut into batches at each of `shapes`.
-fn assert_parity(s: &Settings, records: &[LogRecord], shapes: &[&[usize]]) -> Result<(), String> {
+fn assert_parity(
+    s: &Settings,
+    records: &[LogRecord],
+    shapes: &[&[usize]],
+) -> Result<Outcome, String> {
     let row = write_rows(s, records);
     for cuts in shapes {
         let col = write_columnar(s, records, cuts);
@@ -309,7 +349,13 @@ fn assert_parity(s: &Settings, records: &[LogRecord], shapes: &[&[usize]]) -> Re
             }
         }
     }
-    Ok(())
+    match &row {
+        Ok((bytes, _)) => {
+            let (blocks, groups) = footer_shape(bytes)?;
+            Ok(Outcome::Compared { blocks, groups })
+        }
+        Err(_) => Ok(Outcome::BothFailed),
+    }
 }
 
 fn rec(stream: usize, ts_ns: i64, body: String, attrs: Vec<(String, AttrValue)>) -> LogRecord {
@@ -478,20 +524,113 @@ fn every_compactor_setting_builds_identical_objects() {
     assert_eq!(shape(RlogConfig::default().group_target_blocks).1, 1);
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+/// Records per random case, at most. With the small block targets below this
+/// gives objects of many blocks and many row groups.
+const RECORD_MAX: usize = 200;
 
-    /// Random records under a random point of the cross, as one batch, two
-    /// batches cut at a random row, and an empty batch followed by all rows.
-    #[test]
-    fn random_records_under_random_settings_build_identical_objects(
-        records in arb_records(40),
-        pick in any::<prop::sample::Index>(),
-        cut in any::<prop::sample::Index>(),
-    ) {
-        let cross = settings_cross();
-        let s = &cross[pick.index(cross.len())];
-        let cut = cut.index(records.len() + 1);
-        prop_assert_eq!(assert_parity(s, &records, &[&[], &[cut], &[0]]), Ok(()));
+/// Random cases. Each builds one row object and three columnar ones.
+const CASES: u32 = 512;
+
+/// Block targets the random cases draw from: small ones that cut a
+/// `RECORD_MAX`-record object into many blocks, and the compactor's real
+/// values. The writer refuses none of them; its smallest effective target is
+/// one record per block (zero behaves as one).
+const BLOCK_TARGETS: [usize; 6] = [1, 2, 3, 7, 1024, 8192];
+
+/// Row-group targets the random cases draw from, ending with the default.
+/// Zero behaves as one block per group, so one is the smallest.
+const GROUP_TARGETS: [usize; 4] = [1, 2, 3, 32];
+
+/// What the random cases reached, tallied across the run.
+#[derive(Debug, Default)]
+struct Tally {
+    compared: u32,
+    both_failed: u32,
+    max_blocks: u64,
+    max_groups: usize,
+    partial_last_block: u32,
+    partial_last_group: u32,
+}
+
+/// Random records under a random point of the cross with a random block and
+/// row-group target, as one batch, two batches cut at a random row, and an
+/// empty batch followed by all rows. At least 90% of cases must reach the byte
+/// comparison, and the run must include objects with several blocks, several
+/// row groups, a short last block and a short last group.
+#[test]
+fn random_records_under_random_settings_build_identical_objects() {
+    use proptest::test_runner::{Config, FileFailurePersistence, TestCaseError, TestRunner};
+    use std::cell::RefCell;
+
+    let cross = settings_cross();
+    let tally = RefCell::new(Tally::default());
+    let mut runner = TestRunner::new(Config {
+        cases: CASES,
+        source_file: Some(file!()),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..Config::default()
+    });
+    let strategy = (
+        arb_records(RECORD_MAX),
+        any::<prop::sample::Index>(),
+        prop::sample::select(BLOCK_TARGETS.to_vec()),
+        prop::sample::select(GROUP_TARGETS.to_vec()),
+        any::<prop::sample::Index>(),
+    );
+    let run = runner.run(
+        &strategy,
+        |(records, pick, block_target, group_target, cut)| {
+            let s = Settings {
+                block_target_records: block_target,
+                group_target_blocks: group_target,
+                ..cross[pick.index(cross.len())].clone()
+            };
+            let cut = cut.index(records.len() + 1);
+            let outcome =
+                assert_parity(&s, &records, &[&[], &[cut], &[0]]).map_err(TestCaseError::fail)?;
+            let mut t = tally.borrow_mut();
+            match outcome {
+                Outcome::Compared { blocks, groups } => {
+                    t.compared += 1;
+                    t.max_blocks = t.max_blocks.max(blocks);
+                    t.max_groups = t.max_groups.max(groups);
+                    if blocks > 1 && records.len() % block_target != 0 {
+                        t.partial_last_block += 1;
+                    }
+                    if groups > 1 && blocks % group_target as u64 != 0 {
+                        t.partial_last_group += 1;
+                    }
+                }
+                Outcome::BothFailed => t.both_failed += 1,
+            }
+            Ok(())
+        },
+    );
+    if let Err(e) = run {
+        panic!("{e}");
     }
+    let t = tally.into_inner();
+    let total = t.compared + t.both_failed;
+    assert_eq!(total, CASES, "{t:?}");
+    assert!(
+        u64::from(t.compared) * 10 >= u64::from(total) * 9,
+        "only {} of {total} cases reached the byte comparison: {t:?}",
+        t.compared
+    );
+    assert!(t.max_blocks > 1, "no case had more than one block: {t:?}");
+    assert!(
+        t.max_groups > 1,
+        "no case had more than one row group: {t:?}"
+    );
+    assert!(
+        t.partial_last_block > 0,
+        "no case had a short last block: {t:?}"
+    );
+    assert!(
+        t.partial_last_group > 0,
+        "no case had a short last group: {t:?}"
+    );
+    println!("random parity tally: {t:?}");
 }
