@@ -511,7 +511,8 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
 /// Points generated and accepted, one entry per scrape.
 #[derive(Default)]
 struct LoadLedger {
-    /// `(posted_at_ns, generated, accepted)`.
+    /// `(answered_at_ns, generated, accepted)`: stamped when the scrape's last
+    /// request is answered.
     steps: Vec<(i64, u64, u64)>,
     failed_requests: u64,
 }
@@ -1039,26 +1040,13 @@ fn build_stamps(
     let Ok(sampler) = sampler.lock() else {
         bail!("sampler state poisoned");
     };
-    let window_ns = to_ns(config.stamps.rate_window_s);
-    let in_walks: Vec<&(i64, u64, u64)> = ledger
-        .steps
-        .iter()
-        .filter(|(at, _, _)| *at >= walk_start_ns && *at < walk_end_ns)
-        .collect();
-    let span_ns = (walk_end_ns - walk_start_ns).max(1);
-    let generated: u64 = in_walks.iter().map(|(_, g, _)| *g).sum();
-    let nominal = generated as f64 / (span_ns as f64 / 1e9);
-    let mut windows = Vec::new();
-    let mut start = walk_start_ns;
-    while start + window_ns <= walk_end_ns {
-        let accepted: u64 = in_walks
-            .iter()
-            .filter(|(at, _, _)| *at >= start && *at < start + window_ns)
-            .map(|(_, _, a)| *a)
-            .sum();
-        windows.push(accepted as f64 / (window_ns as f64 / 1e9));
-        start += window_ns;
-    }
+    let (nominal, windows) = we::ingest_rates(
+        &config.load,
+        &ledger.steps,
+        walk_start_ns,
+        walk_end_ns,
+        config.stamps.rate_window_s,
+    );
     let intervals: Vec<f64> = sampler
         .listings
         .iter()

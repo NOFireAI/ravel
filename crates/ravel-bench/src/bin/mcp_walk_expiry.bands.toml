@@ -168,7 +168,10 @@ phase_c_after_s = 55
 max_run_s = 240
 
 [smoke.stamps]
-ingest_rate_tolerance = 1.0
+# A 10 s window counts whole flushes of acknowledgements, so a load on
+# schedule measured 179.4-239.8/s against 200/s over 11 runs (8 concurrent).
+# 0.45 still voids a load at half the configured rate.
+ingest_rate_tolerance = 0.45
 rate_window_s = 10
 listing_window_s = 20
 listing_every_s = 10
