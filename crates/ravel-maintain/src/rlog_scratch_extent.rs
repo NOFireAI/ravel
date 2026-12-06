@@ -953,8 +953,8 @@ impl ExtentReader {
     }
 
     fn lock(&self) -> MutexGuard<'_, ReaderState> {
-        // Every update under the lock leaves the state consistent before
-        // anything that can panic, so a poisoned lock is still usable.
+        // Nothing under the lock is durable and every frame read is checked,
+        // so a poisoned lock is used as it is.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -2908,8 +2908,27 @@ mod tests {
             let read = r.counters().bytes_read - c0.bytes_read;
             assert_eq!(read, given.iter().map(|e| u64::from(e.len)).sum::<u64>());
 
+            // An entry given twice is read once and returned twice.
+            if let Some(&e) = entries.last() {
+                let c0 = r.counters();
+                let twice = r.read_entries(&[e, e]).expect("twice");
+                let c1 = r.counters();
+                let last = whole.last().expect("a fragment").clone();
+                same(&twice, &[last.clone(), last]);
+                assert_eq!(
+                    (c1.read_calls - c0.read_calls, c1.bytes_read - c0.bytes_read),
+                    (1, u64::from(e.len))
+                );
+            }
+
             // Reading by entries consumes nothing.
             same(&r.read_entries(&entries).expect("again"), &whole);
+
+            // read_range released the twin's range; releasing it again
+            // changes nothing.
+            let t2 = twin.counters();
+            twin.release_range(i).expect("release after read_range");
+            assert_eq!(twin.counters(), t2);
         }
         assert_eq!(counts, [36, 1, 0, 27]);
         assert!(r.read_entries(&[]).expect("no entries").is_empty());

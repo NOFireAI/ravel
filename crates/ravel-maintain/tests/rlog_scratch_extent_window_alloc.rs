@@ -40,7 +40,7 @@ fn reader(unit: &Path, fragments: u32) -> ExtentReader {
     };
     let mut w = ExtentWriter::create(
         unit,
-        vec![0..1],
+        std::iter::once(0..1).collect(),
         config,
         Arc::new(ByteAllowance::new(u64::MAX)),
     )
