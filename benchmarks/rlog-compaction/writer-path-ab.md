@@ -113,8 +113,9 @@ decides the scatter route is the encode-only thread CPU saving of the
 
 A miss is investigated before the figure is used: first that the parts and
 flags are the ones stamped, then which phase moved. The pre-registration
-comment on issue #3853 that carries this table is linked here when it is
-posted: (pending).
+comment on issue #3853 that carries this table is https://github.com/NOFireAI/ravel/issues/3853#issuecomment-7461513071. It was posted
+after a first 6-part, one-repetition production run, so that run is not a
+pre-registered result; the next full run is.
 
 ## Fixture result (measured 2026-12-06)
 
