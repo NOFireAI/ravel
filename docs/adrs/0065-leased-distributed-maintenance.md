@@ -681,12 +681,17 @@ order and encoded once into the published part. It changes decision 4 in
 three places for that route:
 
 - **Peak.** The route holds no decoded block per input and no level-1 run.
-  Its peak is the largest stream's ordering window, the input reads in
-  prefetch, the in-flight part encoders and the spill buffers, with a
-  target of 8-12 GiB for one unit (predicted, not measured; ADR-3853's
-  amendment has the terms). It is charged to the same `MergeMemoryTracker`
-  and unit ceiling, and a range whose ordering window does not fit is
-  built by the two-level route instead, which counts its rows.
+  Its process RSS target is 8-12 GiB for one unit (predicted, not
+  measured), covering the largest stream's ordering window, the input
+  reads in prefetch, the in-flight part encoders, the spill buffers and
+  allocator overhead; that figure is not charged to the tracker. What is
+  charged to the same `MergeMemoryTracker` and unit ceiling is the subset
+  in the tracker's existing categories: fetched block bytes for the
+  prefetched reads, decoded residency for the ordering window, and the
+  writer's buffer estimate for each in-flight encoder (ADR-3853's
+  amendment, S5, has both figures). A range whose tracked ordering window
+  does not fit is built by the two-level route instead, which counts its
+  rows.
 - **Scratch.** The extents follow the two-level merge amendment's rules
   above: the process's exclusive lock on `scratch_dir`, the wipe at start
   and at unit end, and removal of unit directories the process did not
