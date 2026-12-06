@@ -86,6 +86,13 @@ pub struct IngestHoldGate {
     /// exited.
     #[cfg(any(test, feature = "ingest-hold-test-support"))]
     detector_exited: AtomicBool,
+    /// Test-only: requests currently parked in [`Self::hold`], having read
+    /// the flag as congested at entry. A test waits until this reads at
+    /// least one before it clears the flag, so a spawned request is provably
+    /// held rather than racing a fixed sleep against the request reaching the
+    /// gate.
+    #[cfg(any(test, feature = "ingest-hold-test-support"))]
+    holds_in_progress: AtomicU64,
     admitted_total: AtomicU64,
     refused_total: AtomicU64,
     held_buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
@@ -109,6 +116,8 @@ impl IngestHoldGate {
             forced: std::sync::atomic::AtomicU8::new(0),
             #[cfg(any(test, feature = "ingest-hold-test-support"))]
             detector_exited: AtomicBool::new(false),
+            #[cfg(any(test, feature = "ingest-hold-test-support"))]
+            holds_in_progress: AtomicU64::new(0),
             admitted_total: AtomicU64::new(0),
             refused_total: AtomicU64::new(0),
             held_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -152,19 +161,24 @@ impl IngestHoldGate {
         if !self.should_hold() {
             return HoldVerdict::NotHeld;
         }
+        #[cfg(any(test, feature = "ingest-hold-test-support"))]
+        self.holds_in_progress.fetch_add(1, Ordering::Relaxed);
         let started = tokio::time::Instant::now();
-        loop {
+        let verdict = loop {
             let waited = started.elapsed();
             if waited >= self.max_wait {
                 self.record(HoldOutcome::Refused, waited);
-                return HoldVerdict::Refused;
+                break HoldVerdict::Refused;
             }
             tokio::time::sleep(HOLD_STEP.min(self.max_wait - waited)).await;
             if !self.is_congested() {
                 self.record(HoldOutcome::Admitted, started.elapsed());
-                return HoldVerdict::Admitted;
+                break HoldVerdict::Admitted;
             }
-        }
+        };
+        #[cfg(any(test, feature = "ingest-hold-test-support"))]
+        self.holds_in_progress.fetch_sub(1, Ordering::Relaxed);
+        verdict
     }
 
     fn record(&self, outcome: HoldOutcome, held: Duration) {
@@ -213,6 +227,15 @@ impl IngestHoldGate {
     #[cfg(any(test, feature = "ingest-hold-test-support"))]
     pub fn detector_exited_for_test(&self) -> bool {
         self.detector_exited.load(Ordering::SeqCst)
+    }
+
+    /// Test-only seam: requests currently parked in [`Self::hold`]. A test
+    /// forces congestion, spawns a request, waits until this reads at least
+    /// one (the request is provably held), then clears, so the admit is
+    /// never raced by a request that reached the gate after the clear.
+    #[cfg(any(test, feature = "ingest-hold-test-support"))]
+    pub fn holds_in_progress_for_test(&self) -> u64 {
+        self.holds_in_progress.load(Ordering::Relaxed)
     }
 }
 

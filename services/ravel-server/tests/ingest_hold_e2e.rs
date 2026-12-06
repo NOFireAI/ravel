@@ -372,17 +372,44 @@ async fn forced_congestion_refuses_an_http_export_at_the_max_wait_and_releases_i
     running.shutdown().await.expect("graceful shutdown");
 }
 
-/// Forced congested, then cleared 100 ms later: the held export is admitted
-/// and succeeds, counted as one admitted hold. The three families are
-/// checked for their HELP and TYPE lines before any sample is read, and the
-/// congested gauge follows the force.
+/// Spins until a request is provably parked in the ingest hold, with a
+/// bounded deadline so a hold that is never entered fails as an assertion
+/// rather than hanging the test. The `holds_in_progress_for_test` seam reads
+/// above zero only after a request observed the congested flag at the gate,
+/// so a caller that waits on it clears the flag against a known-held request
+/// instead of racing a fixed sleep against the request reaching the gate.
+async fn wait_until_one_request_is_held(gate: &ravel_server::ingest_hold::IngestHoldGate) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while gate.holds_in_progress_for_test() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no export entered the hold within the deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Forced congested, then cleared once the export is provably held: it is
+/// admitted and succeeds, counted as one admitted hold. The three families
+/// are checked for their HELP and TYPE lines before any sample is read, and
+/// the congested gauge follows the force.
+///
+/// The clear waits on `holds_in_progress_for_test` rather than a fixed sleep:
+/// a loaded box can delay the spawned request past a sleep-timed clear, so it
+/// reaches the gate after the flag is already down, takes the not-held fast
+/// path, and succeeds with the admitted counter never incremented (#4532).
+/// Waiting until the request is parked makes the admit deterministic. The
+/// `ADMITTED == 1` and `HELD_COUNT == 1` assertions are the timing-free proof
+/// the hold path ran: a `hold` that took the not-held path here would leave
+/// both at 0 with the request still 200, and one that counted the admit as a
+/// refusal would leave `REFUSED == 1`.
 #[tokio::test]
 async fn congestion_cleared_during_the_hold_admits_the_export() {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let running = start_test_server(
         store,
         IngestConcurrencyLimit::Unlimited,
-        Duration::from_secs(1),
+        Duration::from_secs(10),
     )
     .await;
     let base = format!("http://{}", running.http_addr);
@@ -407,29 +434,20 @@ async fn congestion_cleared_during_the_hold_admits_the_export() {
 
     let held_client = client.clone();
     let held_base = base.clone();
-    let sent = Instant::now();
     let held_request = tokio::spawn(async move {
-        let response = post_export(
+        post_export(
             &held_client,
             &held_base,
             metrics_export_request("cleared", now_ns()).encode_to_vec(),
         )
         .send()
-        .await;
-        (response, sent.elapsed())
+        .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until_one_request_is_held(&running.ingest_hold).await;
     running.ingest_hold.force_for_test(Some(false));
 
-    let (response, elapsed) = held_request.await.expect("task does not panic");
+    let response = held_request.await.expect("task does not panic");
     assert_eq!(response.expect("request completes").status(), 200);
-    // hygiene-allow: wall-clock -- a lower bound, not a band: the clear is
-    // forced 100 ms after the send and a loaded box only delays the answer.
-    // The server answers on real sockets, so paused time cannot drive it.
-    assert!(
-        elapsed >= Duration::from_millis(100),
-        "held until the clear, answered after {elapsed:?}"
-    );
 
     let body = scrape_metrics(&client, &base).await;
     assert_eq!(sample(&body, CONGESTED), 0);
