@@ -1561,7 +1561,7 @@ impl Bitmap {
             .iter()
             .map(|b| b.count_ones() as usize)
             .sum();
-        if row % 8 != 0 {
+        if !row.is_multiple_of(8) {
             n += (self.bits[full] & ((1u8 << (row % 8)) - 1)).count_ones() as usize;
         }
         n
