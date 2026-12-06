@@ -1,0 +1,1298 @@
+//! Row versus columnar RLOG writer encode CPU over published L1 parts (issue
+//! #3853, phase 3, task T1b).
+//!
+//! Takes RLOG L1 parts, decodes every record of each, and re-encodes the part
+//! three ways with the writer settings the compactor used:
+//!
+//! - `row`: `RlogWriter::push` of the decoded `LogRecord`s, which is how the
+//!   compactor encodes a part today;
+//! - `columnar`: `RlogWriter::push_columnar` of a `ColumnarLogBatch` built from
+//!   the decoded rows (`ColumnarLogBatch::try_from_records`);
+//! - `columnar_dict`: the same batch with every Str/Bytes column carrying its
+//!   dictionary shape (`ColumnarLogBatch::with_dictionaries`).
+//!
+//! Each encode is timed with the thread CPU clock of the encoding thread and
+//! with wall time; the batch build of the two columnar arms is timed on its
+//! own. Repetitions run interleaved across the arms, the arm order rotating per
+//! repetition. Every encode must reproduce the original part byte for byte; a
+//! mismatch names the first differing section. A part the row arm does not
+//! reproduce means the recovered settings are wrong, and the run stops there.
+//!
+//! The settings are recovered from the part itself where the bytes carry
+//! them: identity, level, input set hash, part index, sort descriptor and
+//! clustering generation from the footer; the write version from the trailer;
+//! the bloom scope from BLOOM's covered column list; the indexed fields from
+//! POSTINGS; the KEY_IDX fields from the KEY_IDX header. The zstd level, page
+//! choice, blocks per row group and records per block are not recorded in an
+//! RLOG object, so they come from flags whose defaults are the values the
+//! compactor writes a published part with.
+//!
+//! Input is `--parts-dir DIR` (a directory of `.rseg` part objects copied from
+//! a bucket) or `--fixture`, which builds a small synthetic L0 bucket with
+//! ravel-logseg and compacts it with `ravel_maintain::compact_bucket` on a
+//! `MemoryStore`.
+//!
+//! Measurement only. One JSON document goes to stdout, a table to stderr. The
+//! exit status is non-zero on any byte mismatch and unless every arm
+//! processed exactly the record count the parts' footers sum to.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use bytes::Bytes;
+use clap::Parser;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use ravel_commit::keys;
+use ravel_commit::record::{self, NewCommitRecord};
+use ravel_logseg::footer::{self, LogFooter, kind};
+use ravel_logseg::key_index::{self, KeyType};
+use ravel_logseg::postings::PostingsSection;
+use ravel_logseg::rlog_bloom::RlogBloomSection;
+use ravel_logseg::{
+    AttrValue, BloomScope, ColumnarLogBatch, FieldType, LogRecord, ObjectIdentity, PageChoice,
+    Predicate, RlogConfig, RlogReader, RlogWriter, SortDescriptor, WriteVersion, read_section,
+    stream_attrs_bytes,
+};
+use ravel_maintain::{Bucket, CompactionOutcome, CompactorConfig, FixedClock, compact_bucket};
+use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
+use ravel_types::logstream::log_stream_id;
+use ravel_types::{Signal, TenantId};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Parser, Debug)]
+#[command(about = "Row versus columnar RLOG writer encode CPU over L1 parts (issue #3853)")]
+struct Args {
+    /// Directory of RLOG L1 part objects (`.rseg` files) copied from a bucket.
+    #[arg(long, conflicts_with = "fixture")]
+    parts_dir: Option<PathBuf>,
+    /// Build a small synthetic L0 bucket and compact it instead of reading
+    /// --parts-dir.
+    #[arg(long)]
+    fixture: bool,
+    /// L0 objects in the --fixture bucket.
+    #[arg(long, default_value_t = 24)]
+    fixture_inputs: usize,
+    /// Records per L0 object in the --fixture bucket.
+    #[arg(long, default_value_t = 4_000)]
+    fixture_records: usize,
+    /// `CompactorConfig::rlog_l1_part_memory_target_bytes` for the --fixture
+    /// compaction, so a small bucket closes more than one part.
+    #[arg(long, default_value_t = 8 << 20)]
+    fixture_part_memory_target_bytes: u64,
+    /// Encodes per part and arm, interleaved across the arms.
+    #[arg(long, default_value_t = 5)]
+    repetitions: usize,
+    /// The zstd level the parts were written with. An RLOG object does not
+    /// record it; the default is the compactor's.
+    #[arg(long, default_value_t = ravel_maintain::config::DEFAULT_RLOG_ZSTD_LEVEL)]
+    zstd_level: i32,
+    /// The page choice the parts were written with: `estimated` (the
+    /// compactor's) or `exhaustive`.
+    #[arg(long, default_value = "estimated", value_parser = parse_page_choice)]
+    page_choice: PageChoice,
+    /// Blocks per row group the parts were written with.
+    #[arg(long, default_value_t = RlogConfig::default().group_target_blocks)]
+    group_target_blocks: usize,
+    /// Records per block the parts were written with.
+    #[arg(long, default_value_t = RlogConfig::default().block_target_records)]
+    block_target_records: usize,
+}
+
+fn parse_page_choice(s: &str) -> Result<PageChoice, String> {
+    match s {
+        "estimated" => Ok(PageChoice::Estimated),
+        "exhaustive" => Ok(PageChoice::Exhaustive),
+        other => Err(format!(
+            "page choice {other:?}, want estimated or exhaustive"
+        )),
+    }
+}
+
+/// The writer settings an RLOG object does not record.
+#[derive(Clone, Copy, Debug)]
+struct WriterFlags {
+    zstd_level: i32,
+    page_choice: PageChoice,
+    group_target_blocks: usize,
+    block_target_records: usize,
+}
+
+impl WriterFlags {
+    fn from_args(args: &Args) -> Self {
+        WriterFlags {
+            zstd_level: args.zstd_level,
+            page_choice: args.page_choice,
+            group_target_blocks: args.group_target_blocks,
+            block_target_records: args.block_target_records,
+        }
+    }
+
+    fn rlog_config(&self) -> RlogConfig {
+        RlogConfig {
+            zstd_level: self.zstd_level,
+            page_choice: self.page_choice,
+            group_target_blocks: self.group_target_blocks,
+            block_target_records: self.block_target_records,
+            ..RlogConfig::default()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings recovered from a part.
+
+/// Everything `build_writer` in ravel-maintain's rlog.rs sets on the writer of
+/// a published part, plus the compaction identity `finish_compacted` stamps.
+#[derive(Clone, Debug)]
+struct PartSettings {
+    cfg: RlogConfig,
+    identity: ObjectIdentity,
+    level: u32,
+    input_set_hash: Vec<u8>,
+    part_index: u32,
+    write_version: WriteVersion,
+    indexed_fields: Vec<String>,
+    key_index_fields: Vec<(String, KeyType)>,
+    sort_descriptor: Option<SortDescriptor>,
+    clustering_generation: u64,
+    bloom_scope: BloomScope,
+    token_blooms: bool,
+}
+
+impl PartSettings {
+    fn writer(&self) -> RlogWriter {
+        let mut w = RlogWriter::new(self.cfg, self.identity)
+            .with_write_version(self.write_version)
+            .with_indexed_fields(self.indexed_fields.clone())
+            .with_key_index_fields(self.key_index_fields.clone())
+            .with_sort_descriptor(self.sort_descriptor.clone(), self.clustering_generation)
+            .with_bloom_scope(self.bloom_scope.clone());
+        if !self.token_blooms {
+            w = w.without_token_blooms();
+        }
+        w
+    }
+
+    fn finish(&self, w: RlogWriter) -> Result<Vec<u8>, String> {
+        w.finish_compacted(self.level, self.input_set_hash.clone(), self.part_index)
+            .map_err(|e| format!("encode: {e}"))
+    }
+
+    /// The part of the settings that does not vary per part, for the report.
+    fn summary(&self) -> String {
+        let scope = match (&self.bloom_scope, self.token_blooms) {
+            (_, false) => "none".to_string(),
+            (BloomScope::All, true) => "all".to_string(),
+            (BloomScope::Undeclared { declared }, true) => {
+                format!("undeclared(-{})", declared.len())
+            }
+            (BloomScope::Text, true) => "text".to_string(),
+        };
+        format!(
+            "write_version={} indexed={:?} key_idx={:?} sort={:?} generation={} bloom={scope}",
+            self.write_version.number(),
+            self.indexed_fields,
+            self.key_index_fields
+                .iter()
+                .map(|(n, t)| format!("{n}:{t:?}"))
+                .collect::<Vec<_>>(),
+            self.sort_descriptor.as_ref().map(|d| d
+                .key_columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()),
+            self.clustering_generation,
+        )
+    }
+}
+
+fn section_bytes(bytes: &[u8], footer: &LogFooter, k: u32) -> Result<Option<Vec<u8>>, String> {
+    let read_cfg = RlogConfig::default();
+    match footer.section(k) {
+        None => Ok(None),
+        Some(desc) => read_section(bytes, desc, &read_cfg)
+            .map(Some)
+            .map_err(|e| format!("section {}: {e}", section_name(k))),
+    }
+}
+
+/// Recovers the writer settings of `bytes`. `extra_indexed` names fields to
+/// index beyond the ones POSTINGS shows an uncapped dictionary for: a capped
+/// field's entry carries no column id a probe can see.
+fn recover_settings(
+    bytes: &[u8],
+    footer: &LogFooter,
+    flags: &WriterFlags,
+    extra_indexed: &[String],
+) -> Result<PartSettings, String> {
+    let read_cfg = RlogConfig::default();
+    let reader = RlogReader::new(bytes, &read_cfg).map_err(|e| format!("open: {e}"))?;
+    let dirs = reader.directories();
+    let field_dir = dirs.field_dir();
+
+    let write_version = footer::trailer_version(bytes)
+        .and_then(WriteVersion::new)
+        .map_err(|e| format!("trailer version: {e}"))?;
+
+    let bloom =
+        section_bytes(bytes, footer, kind::BLOOM)?.ok_or_else(|| "no BLOOM section".to_string())?;
+    let bloom = RlogBloomSection::parse(&bloom, field_dir).map_err(|e| format!("BLOOM: {e}"))?;
+    let covered: HashSet<u32> = bloom.covered().iter().copied().collect();
+    let (token_blooms, bloom_scope) = if covered.is_empty() {
+        (false, BloomScope::All)
+    } else {
+        let uncovered: Vec<String> = field_dir
+            .entries()
+            .iter()
+            .filter(|e| e.ty == FieldType::Str && !covered.contains(&e.column_id))
+            .map(|e| e.name.clone())
+            .collect();
+        if uncovered.is_empty() {
+            (true, BloomScope::All)
+        } else {
+            (
+                true,
+                BloomScope::Undeclared {
+                    declared: uncovered,
+                },
+            )
+        }
+    };
+
+    let mut indexed_fields: Vec<String> = Vec::new();
+    if let Some(postings) = section_bytes(bytes, footer, kind::POSTINGS)? {
+        let section = PostingsSection::parse(&postings).map_err(|e| format!("POSTINGS: {e}"))?;
+        for e in field_dir.entries() {
+            let probed = section
+                .probe(e.column_id, b"")
+                .map_err(|err| format!("POSTINGS probe: {err}"))?;
+            if probed.is_some() && !indexed_fields.contains(&e.name) {
+                indexed_fields.push(e.name.clone());
+            }
+        }
+    }
+    for name in extra_indexed {
+        if !indexed_fields.contains(name) {
+            indexed_fields.push(name.clone());
+        }
+    }
+
+    let key_index_fields = key_index::key_index_fields(footer, |r| {
+        bytes
+            .get(r.start as usize..r.end as usize)
+            .ok_or_else(|| ravel_logseg::LogSegError::Corrupted("KEY_IDX range".into()))
+    })
+    .map_err(|e| format!("KEY_IDX: {e}"))?;
+
+    Ok(PartSettings {
+        cfg: flags.rlog_config(),
+        identity: ObjectIdentity {
+            tenant_hash: footer.tenant_hash,
+            shard: footer.shard,
+            writer_id: footer.writer_id,
+            writer_epoch: footer.writer_epoch,
+            writer_seq: footer.writer_seq,
+        },
+        level: footer.level,
+        input_set_hash: footer.input_set_hash.clone(),
+        part_index: footer.part_index,
+        write_version,
+        indexed_fields,
+        key_index_fields,
+        sort_descriptor: footer.sort_descriptor.clone(),
+        clustering_generation: footer.clustering_generation,
+        bloom_scope,
+        token_blooms,
+    })
+}
+
+/// Attribute names with more distinct values in `records` than the writer's
+/// POSTINGS cap: the only fields whose POSTINGS entry can be a capped one.
+fn high_cardinality_fields(records: &[LogRecord], cap: usize) -> Vec<String> {
+    let mut distinct: HashMap<&str, HashSet<String>> = HashMap::new();
+    for r in records {
+        for (name, value) in &r.attrs {
+            let set = distinct.entry(name.as_str()).or_default();
+            if set.len() <= cap {
+                set.insert(format!("{value:?}"));
+            }
+        }
+    }
+    let mut out: Vec<String> = distinct
+        .into_iter()
+        .filter(|(_, v)| v.len() > cap)
+        .map(|(k, _)| k.to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Decode.
+
+/// One part, decoded, with the settings that reproduce it under the row arm.
+struct DecodedPart {
+    name: String,
+    original: Vec<u8>,
+    footer_records: u64,
+    records: Vec<LogRecord>,
+    settings: PartSettings,
+}
+
+type Decoder<'a> = &'a dyn Fn(&str, Vec<u8>, &WriterFlags) -> Result<DecodedPart, String>;
+
+/// Decodes every record of `bytes` and recovers its settings. Retries once
+/// with the high-cardinality fields indexed when the first settings leave
+/// POSTINGS short of a capped field.
+fn decode_part(name: &str, bytes: Vec<u8>, flags: &WriterFlags) -> Result<DecodedPart, String> {
+    let footer = footer::open(&bytes).map_err(|e| format!("{name}: footer: {e}"))?;
+    let read_cfg = RlogConfig::default();
+    let reader = RlogReader::new(&bytes, &read_cfg).map_err(|e| format!("{name}: open: {e}"))?;
+    let (records, _) = reader
+        .scan(&Predicate::And(Vec::new()))
+        .map_err(|e| format!("{name}: scan: {e}"))?;
+    let mut settings =
+        recover_settings(&bytes, &footer, flags, &[]).map_err(|e| format!("{name}: {e}"))?;
+    if footer.section(kind::POSTINGS).is_some() {
+        let probe = settings.finish({
+            let mut w = settings.writer();
+            for r in records.iter().cloned() {
+                w.push(r).map_err(|e| format!("{name}: push: {e}"))?;
+            }
+            w
+        })?;
+        if first_difference(&bytes, &probe).as_deref() == Some("POSTINGS") {
+            let extra = high_cardinality_fields(&records, read_cfg.postings_max_distinct);
+            settings = recover_settings(&bytes, &footer, flags, &extra)
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(DecodedPart {
+        name: name.to_string(),
+        original: bytes,
+        footer_records: footer.record_count,
+        records,
+        settings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Byte comparison.
+
+fn section_name(k: u32) -> String {
+    match k {
+        kind::STREAM_DIR => "STREAM_DIR".into(),
+        kind::FIELD_DIR => "FIELD_DIR".into(),
+        kind::BLOCKS => "BLOCKS".into(),
+        kind::SKIP_IDX => "SKIP_IDX".into(),
+        kind::BLOOM => "BLOOM".into(),
+        kind::POSTINGS => "POSTINGS".into(),
+        kind::PAGE_DIR => "PAGE_DIR".into(),
+        kind::KEY_IDX => "KEY_IDX".into(),
+        other => format!("kind {other}"),
+    }
+}
+
+/// `None` when `encoded` equals `original` byte for byte; otherwise the first
+/// section, in the original's section order, whose stored bytes differ, or
+/// `footer` when every section matches.
+fn first_difference(original: &[u8], encoded: &[u8]) -> Option<String> {
+    if original == encoded {
+        return None;
+    }
+    let (Ok(a), Ok(b)) = (footer::open(original), footer::open(encoded)) else {
+        return Some("footer (does not open)".into());
+    };
+    let stored = |bytes: &[u8], f: &LogFooter, k: u32| -> Option<Vec<u8>> {
+        let d = f.section(k)?;
+        bytes
+            .get(d.offset as usize..(d.offset + d.len) as usize)
+            .map(<[u8]>::to_vec)
+    };
+    let mut kinds: Vec<u32> = a.sections.iter().map(|s| s.kind).collect();
+    for s in &b.sections {
+        if !kinds.contains(&s.kind) {
+            kinds.push(s.kind);
+        }
+    }
+    for k in kinds {
+        if stored(original, &a, k) != stored(encoded, &b, k) {
+            return Some(section_name(k));
+        }
+    }
+    Some("footer".into())
+}
+
+// ---------------------------------------------------------------------------
+// Arms and measurement.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    Row,
+    Columnar,
+    ColumnarDict,
+}
+
+const ARMS: [Arm; 3] = [Arm::Row, Arm::Columnar, Arm::ColumnarDict];
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Arm::Row => "row",
+            Arm::Columnar => "columnar",
+            Arm::ColumnarDict => "columnar_dict",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Arm::Row => 0,
+            Arm::Columnar => 1,
+            Arm::ColumnarDict => 2,
+        }
+    }
+}
+
+/// One encode of one part under one arm.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sample {
+    /// Thread CPU of writer construction, push and finish.
+    encode_cpu_s: f64,
+    encode_wall_s: f64,
+    /// Thread CPU of building the arm's input from the decoded rows: zero for
+    /// the row arm (a clone, untimed), the `ColumnarLogBatch` build for the
+    /// columnar arms.
+    build_cpu_s: f64,
+}
+
+/// What one part contributed: its decode and every sample, indexed
+/// `[arm][repetition]`.
+struct PartResult {
+    name: String,
+    footer_records: u64,
+    records: u64,
+    bytes: u64,
+    decode_cpu_s: f64,
+    samples: [Vec<Sample>; 3],
+    settings: String,
+}
+
+/// A part some arm did not reproduce.
+#[derive(Debug)]
+struct Mismatch {
+    part: String,
+    arm: Arm,
+    section: String,
+}
+
+enum Input {
+    Rows(Vec<LogRecord>),
+    Batch(Box<ColumnarLogBatch>),
+}
+
+fn build_input(arm: Arm, records: &[LogRecord]) -> Result<Input, String> {
+    match arm {
+        Arm::Row => Ok(Input::Rows(records.to_vec())),
+        Arm::Columnar => ColumnarLogBatch::try_from_records(records)
+            .map(|b| Input::Batch(Box::new(b)))
+            .map_err(|e| format!("batch: {e}")),
+        Arm::ColumnarDict => ColumnarLogBatch::try_from_records(records)
+            .map(|b| Input::Batch(Box::new(b.with_dictionaries())))
+            .map_err(|e| format!("batch: {e}")),
+    }
+}
+
+fn encode(settings: &PartSettings, input: Input) -> Result<Vec<u8>, String> {
+    let mut w = settings.writer();
+    match input {
+        Input::Rows(records) => {
+            for r in records {
+                w.push(r).map_err(|e| format!("push: {e}"))?;
+            }
+        }
+        Input::Batch(batch) => w
+            .push_columnar(*batch)
+            .map_err(|e| format!("push_columnar: {e}"))?,
+    }
+    settings.finish(w)
+}
+
+/// Decodes one part and encodes it `repetitions` times under every arm, the
+/// arm order rotating per repetition. `cpu` is the thread CPU clock in
+/// seconds. Returns the samples and the arms that did not reproduce the part;
+/// `Err` when the part cannot be decoded or encoded at all.
+fn measure_part(
+    name: &str,
+    bytes: Vec<u8>,
+    flags: &WriterFlags,
+    repetitions: usize,
+    decode: Decoder<'_>,
+    cpu: &dyn Fn() -> f64,
+) -> Result<(PartResult, Vec<Mismatch>), String> {
+    let d0 = cpu();
+    let part = decode(name, bytes, flags)?;
+    let decode_cpu_s = cpu() - d0;
+
+    let mut samples: [Vec<Sample>; 3] = Default::default();
+    let mut mismatches: Vec<Mismatch> = Vec::new();
+    for rep in 0..repetitions {
+        for k in 0..ARMS.len() {
+            let arm = ARMS[(rep + k) % ARMS.len()];
+            let b0 = cpu();
+            let input = build_input(arm, &part.records).map_err(|e| format!("{name}: {e}"))?;
+            let build_cpu_s = if arm == Arm::Row { 0.0 } else { cpu() - b0 };
+            let w0 = Instant::now();
+            let c0 = cpu();
+            let out = encode(&part.settings, input).map_err(|e| format!("{name}: {e}"))?;
+            let encode_cpu_s = cpu() - c0;
+            let encode_wall_s = w0.elapsed().as_secs_f64();
+            samples[arm.index()].push(Sample {
+                encode_cpu_s,
+                encode_wall_s,
+                build_cpu_s,
+            });
+            if rep == 0
+                && let Some(section) = first_difference(&part.original, &out)
+            {
+                mismatches.push(Mismatch {
+                    part: name.to_string(),
+                    arm,
+                    section,
+                });
+            }
+        }
+        if rep == 0 && mismatches.iter().any(|m| m.arm == Arm::Row) {
+            break;
+        }
+    }
+    Ok((
+        PartResult {
+            name: part.name,
+            footer_records: part.footer_records,
+            records: part.records.len() as u64,
+            bytes: part.original.len() as u64,
+            decode_cpu_s,
+            samples,
+            settings: part.settings.summary(),
+        },
+        mismatches,
+    ))
+}
+
+fn thread_cpu_s() -> f64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+// ---------------------------------------------------------------------------
+// Aggregation and checks.
+
+/// Median, min, max and (max - min) / median of `values`.
+fn spread(mut values: Vec<f64>) -> Value {
+    if values.is_empty() {
+        return Value::Null;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    let median = if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    };
+    let (min, max) = (values[0], values[n - 1]);
+    json!({
+        "median": median,
+        "min": min,
+        "max": max,
+        "spread_pct": if median > 0.0 { (max - min) / median * 100.0 } else { 0.0 },
+        "repetitions": n,
+    })
+}
+
+/// Records each arm encoded in its first repetition, summed over the parts
+/// that reached it.
+fn arm_records(parts: &[PartResult]) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    for p in parts {
+        for arm in ARMS {
+            if !p.samples[arm.index()].is_empty() {
+                out[arm.index()] += p.records;
+            }
+        }
+    }
+    out
+}
+
+/// One failure per arm whose processed records differ from `expected`, the
+/// sum of the parts' footer record counts.
+fn check_counts(expected: u64, processed: &[u64; 3]) -> Vec<String> {
+    ARMS.iter()
+        .filter(|arm| processed[arm.index()] != expected)
+        .map(|arm| {
+            format!(
+                "arm {}: processed {} records, the parts' footers sum to {expected}",
+                arm.name(),
+                processed[arm.index()]
+            )
+        })
+        .collect()
+}
+
+fn per_record_us(parts: &[PartResult], arm: Arm, records: u64, f: fn(&Sample) -> f64) -> Value {
+    let reps = parts
+        .iter()
+        .map(|p| p.samples[arm.index()].len())
+        .min()
+        .unwrap_or(0);
+    let totals: Vec<f64> = (0..reps)
+        .map(|rep| {
+            let s: f64 = parts.iter().map(|p| f(&p.samples[arm.index()][rep])).sum();
+            s * 1e6 / records.max(1) as f64
+        })
+        .collect();
+    spread(totals)
+}
+
+fn report(
+    parts: &[PartResult],
+    mismatches: &[Mismatch],
+    input: Value,
+    flags: &WriterFlags,
+    repetitions: usize,
+) -> (Value, Vec<String>) {
+    let footer_records: u64 = parts.iter().map(|p| p.footer_records).sum();
+    let decoded_records: u64 = parts.iter().map(|p| p.records).sum();
+    let bytes: u64 = parts.iter().map(|p| p.bytes).sum();
+    let processed = arm_records(parts);
+    let mut failures = check_counts(footer_records, &processed);
+    if decoded_records != footer_records {
+        failures.push(format!(
+            "decoded {decoded_records} records, the parts' footers sum to {footer_records}"
+        ));
+    }
+    for m in mismatches {
+        failures.push(format!(
+            "part {}: arm {} differs from the original, first in {}",
+            m.part,
+            m.arm.name(),
+            m.section
+        ));
+    }
+    if parts.is_empty() {
+        failures.push("no parts".into());
+    }
+    let mut settings: BTreeMap<String, usize> = BTreeMap::new();
+    for p in parts {
+        *settings.entry(p.settings.clone()).or_default() += 1;
+    }
+    let arms: Vec<Value> = ARMS
+        .iter()
+        .map(|&arm| {
+            let records = processed[arm.index()];
+            let reached = parts
+                .iter()
+                .filter(|p| !p.samples[arm.index()].is_empty())
+                .count();
+            let identical = reached - mismatches.iter().filter(|m| m.arm == arm).count();
+            json!({
+                "arm": arm.name(),
+                "available": true,
+                "api": match arm {
+                    Arm::Row => "RlogWriter::push",
+                    Arm::Columnar => "ColumnarLogBatch::try_from_records + RlogWriter::push_columnar",
+                    Arm::ColumnarDict => "ColumnarLogBatch::try_from_records + with_dictionaries + RlogWriter::push_columnar",
+                },
+                "parts": reached,
+                "records": records,
+                "bytes": parts.iter().filter(|p| !p.samples[arm.index()].is_empty()).map(|p| p.bytes).sum::<u64>(),
+                "parts_byte_identical": identical,
+                "encode_thread_cpu_us_per_record": per_record_us(parts, arm, records, |s| s.encode_cpu_s),
+                "encode_wall_us_per_record": per_record_us(parts, arm, records, |s| s.encode_wall_s),
+                "batch_build_thread_cpu_us_per_record": per_record_us(parts, arm, records, |s| s.build_cpu_s),
+                "encode_plus_build_thread_cpu_us_per_record": per_record_us(parts, arm, records, |s| s.encode_cpu_s + s.build_cpu_s),
+            })
+        })
+        .collect();
+    let doc = json!({
+        "tool": "rlog_writer_path_ab",
+        "issue": 3853,
+        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "host": host_info(),
+        "input": input,
+        "writer_flags": {
+            "zstd_level": flags.zstd_level,
+            "page_choice": format!("{:?}", flags.page_choice),
+            "group_target_blocks": flags.group_target_blocks,
+            "block_target_records": flags.block_target_records,
+        },
+        "recovered_settings": settings.iter().map(|(s, n)| json!({"settings": s, "parts": n})).collect::<Vec<_>>(),
+        "repetitions": repetitions,
+        "parts": parts.len(),
+        "footer_records": footer_records,
+        "bytes": bytes,
+        "decode_thread_cpu_us_per_record": parts.iter().map(|p| p.decode_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
+        "arms": arms,
+        "part_detail": parts.iter().map(|p| json!({
+            "part": p.name,
+            "footer_records": p.footer_records,
+            "records": p.records,
+            "bytes": p.bytes,
+        })).collect::<Vec<_>>(),
+        "failures": failures,
+    });
+    (doc, failures)
+}
+
+fn host_info() -> Value {
+    let mem_kb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        t.lines()
+            .find(|l| l.starts_with("MemTotal:"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+    });
+    json!({
+        "arch": std::env::consts::ARCH,
+        "nproc": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+        "mem_total_kib": mem_kb,
+        "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(),
+    })
+}
+
+fn print_table(doc: &Value) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "parts {}  records {}  bytes {}  repetitions {}  decode {:.3} us/record",
+        doc["parts"],
+        doc["footer_records"],
+        doc["bytes"],
+        doc["repetitions"],
+        doc["decode_thread_cpu_us_per_record"]
+            .as_f64()
+            .unwrap_or(0.0)
+    );
+    let _ = writeln!(
+        out,
+        "{:<14} {:>10} {:>8} {:>12} {:>12} {:>10} {:>12} {:>12}",
+        "arm", "records", "ident", "enc cpu us", "spread %", "wall us", "build us", "enc+build"
+    );
+    let m = |v: &Value| v["median"].as_f64().unwrap_or(f64::NAN);
+    for a in doc["arms"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{:<14} {:>10} {:>8} {:>12.3} {:>12.1} {:>10.3} {:>12.3} {:>12.3}",
+            a["arm"].as_str().unwrap_or(""),
+            a["records"],
+            format!("{}/{}", a["parts_byte_identical"], a["parts"]),
+            m(&a["encode_thread_cpu_us_per_record"]),
+            a["encode_thread_cpu_us_per_record"]["spread_pct"]
+                .as_f64()
+                .unwrap_or(f64::NAN),
+            m(&a["encode_wall_us_per_record"]),
+            m(&a["batch_build_thread_cpu_us_per_record"]),
+            m(&a["encode_plus_build_thread_cpu_us_per_record"]),
+        );
+    }
+    for f in doc["failures"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "FAIL {}", f.as_str().unwrap_or(""));
+    }
+    eprint!("{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Inputs.
+
+fn read_parts_dir(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "rseg"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!("{}: no .rseg files", dir.display()));
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            std::fs::read(&p)
+                .map(|b| (p.display().to_string(), b))
+                .map_err(|e| format!("{}: {e}", p.display()))
+        })
+        .collect()
+}
+
+const TENANT: &str = "rlog-writer-path-ab";
+const SHARD: u32 = 0;
+const HOUR: u32 = 495_000;
+const NS_PER_HOUR: i64 = 3_600_000_000_000;
+const OBJECT_SPAN_NS: i64 = 700_000_000;
+
+/// Shape of the synthetic bucket `--fixture` compacts.
+#[derive(Clone, Copy, Debug)]
+struct FixtureShape {
+    inputs: usize,
+    records: usize,
+    part_memory_target_bytes: u64,
+}
+
+fn fixture_records(index: usize, records: usize) -> Vec<LogRecord> {
+    const WORDS: [&str; 16] = [
+        "request",
+        "completed",
+        "failed",
+        "retrying",
+        "upstream",
+        "timeout",
+        "cache",
+        "miss",
+        "user",
+        "session",
+        "query",
+        "rows",
+        "worker",
+        "queue",
+        "lease",
+        "flushed",
+    ];
+    const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
+    let mut rng = StdRng::seed_from_u64(0x3853 ^ index as u64);
+    let streams: Vec<(ravel_types::logstream::LogStreamId, Vec<u8>)> = (0..40)
+        .map(|s| {
+            let res = vec![
+                (
+                    "app".to_string(),
+                    AttrValue::Str(format!("app-{:02}", s / 8)),
+                ),
+                ("pod".to_string(), AttrValue::Str(format!("pod-{s:03}"))),
+            ];
+            (
+                log_stream_id(&res, "", "", &[]),
+                stream_attrs_bytes(&res, "", "", &[]),
+            )
+        })
+        .collect();
+    let start = i64::from(HOUR) * NS_PER_HOUR + index as i64 * OBJECT_SPAN_NS;
+    let mut out: Vec<LogRecord> = (0..records)
+        .map(|_| {
+            let (id, blob) = &streams[rng.random_range(0..streams.len())];
+            let ts = start + rng.random_range(0..OBJECT_SPAN_NS);
+            let mut attrs = vec![(
+                "method".to_string(),
+                AttrValue::Str(METHODS[rng.random_range(0..METHODS.len())].to_string()),
+            )];
+            if rng.random::<f64>() < 0.7 {
+                attrs.push((
+                    "request_id".to_string(),
+                    AttrValue::Str(format!("{:016x}", rng.random::<u64>())),
+                ));
+            }
+            attrs.push((
+                "status".to_string(),
+                AttrValue::I64([200, 200, 201, 404, 500][rng.random_range(0..5)]),
+            ));
+            if rng.random::<f64>() < 0.5 {
+                attrs.push((
+                    "user".to_string(),
+                    AttrValue::Str(format!("user-{}", rng.random_range(0..300))),
+                ));
+            }
+            if rng.random::<f64>() < 0.3 {
+                attrs.push((
+                    "latency".to_string(),
+                    AttrValue::F64(rng.random::<f64>() * 100.0),
+                ));
+            }
+            let body = (0..rng.random_range(4..12))
+                .map(|_| WORDS[rng.random_range(0..WORDS.len())])
+                .collect::<Vec<_>>()
+                .join(" ");
+            LogRecord {
+                stream_id: *id,
+                stream_attrs: blob.clone(),
+                ts_ns: ts,
+                observed_ts_ns: ts + 1_000,
+                severity_num: 9,
+                severity_text: "INFO".to_string(),
+                body,
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs,
+            }
+        })
+        .collect();
+    out.sort_by_key(|r| (r.stream_id, r.ts_ns));
+    out
+}
+
+/// Builds the synthetic L0 bucket, compacts it with `compact_bucket`, and
+/// returns the published L1 parts, named by part index.
+fn fixture_parts(shape: FixtureShape) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(async move {
+        let store = MemoryStore::new();
+        let th = TenantId::new(TENANT).hash();
+        let writer_id = Uuid::from_u128(0x3853);
+        for index in 0..shape.inputs {
+            let records = fixture_records(index, shape.records);
+            let seq = index as u64 + 1;
+            let min_ts = records.iter().map(|r| r.ts_ns).min().unwrap_or(0);
+            let max_ts = records.iter().map(|r| r.ts_ns).max().unwrap_or(0);
+            let streams = records
+                .iter()
+                .map(|r| r.stream_id)
+                .collect::<HashSet<_>>()
+                .len() as u64;
+            let count = records.len() as u64;
+            let mut w = RlogWriter::new(
+                RlogConfig::default(),
+                ObjectIdentity {
+                    tenant_hash: th.0,
+                    shard: SHARD,
+                    writer_id: writer_id.into_bytes(),
+                    writer_epoch: 1,
+                    writer_seq: seq,
+                },
+            );
+            for r in records {
+                w.push(r).map_err(|e| format!("L0 push: {e}"))?;
+            }
+            let bytes = Bytes::from(w.finish().map_err(|e| format!("L0 finish: {e}"))?);
+            let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
+            let data_key =
+                keys::data_key(&th, Signal::Logs, SHARD, writer_id, 1, seq, &content_hash)
+                    .map_err(|e| format!("data key: {e}"))?;
+            let created = i64::from(HOUR) * NS_PER_HOUR + seq as i64 * OBJECT_SPAN_NS;
+            let rec = record::build(NewCommitRecord {
+                tenant_hash: th,
+                signal: Signal::Logs,
+                shard: SHARD,
+                writer_id,
+                writer_epoch: 1,
+                writer_seq: seq,
+                object_size: bytes.len() as u64,
+                content_hash,
+                sample_count: count,
+                series_count: streams,
+                min_event_ts_ns: min_ts,
+                max_event_ts_ns: max_ts,
+                min_ingest_ts_ns: created,
+                max_ingest_ts_ns: created,
+                segment_format_version: u32::from(footer::VERSION),
+                created_unix_ns: created,
+                ingest_hour_bucket: HOUR,
+            })
+            .map_err(|e| format!("commit record: {e}"))?;
+            store
+                .put(&data_key, bytes, PutOptions::default())
+                .await
+                .map_err(|e| format!("put L0: {e}"))?;
+            let commit_key =
+                keys::commit_key_for_record(&rec).map_err(|e| format!("commit key: {e}"))?;
+            store
+                .put(&commit_key, record::encode(&rec), PutOptions::default())
+                .await
+                .map_err(|e| format!("put commit: {e}"))?;
+        }
+        let bucket = Bucket::new(th, Signal::Logs, SHARD, HOUR);
+        let clock = FixedClock::new((i64::from(HOUR) + 4) * NS_PER_HOUR);
+        let config = CompactorConfig {
+            rlog_l1_part_memory_target_bytes: Some(shape.part_memory_target_bytes),
+            ..CompactorConfig::default()
+        };
+        match compact_bucket(&store, &clock, &config, &bucket)
+            .await
+            .map_err(|e| format!("compact_bucket: {e}"))?
+        {
+            CompactionOutcome::Compacted { .. } => {}
+            other => return Err(format!("compaction did not compact: {other:?}")),
+        }
+        let listing = ravel_maintain::read::list_bucket(&store, &bucket)
+            .await
+            .map_err(|e| format!("list bucket: {e}"))?;
+        let rec_key = listing
+            .compaction_record_keys
+            .first()
+            .ok_or_else(|| "no compaction record".to_string())?;
+        let got = store
+            .get(rec_key, GetRange::Full)
+            .await
+            .map_err(|e| format!("get record: {e}"))?;
+        let crec = record::decode_compaction(got.data.as_ref())
+            .map_err(|e| format!("decode compaction record: {e}"))?;
+        let mut parts = Vec::new();
+        for p in &crec.parts {
+            let key = keys::reconstruct_l1_part_key(&crec, p).map_err(|e| format!("key: {e}"))?;
+            let data = store
+                .get(&key, GetRange::Full)
+                .await
+                .map_err(|e| format!("get part: {e}"))?
+                .data;
+            parts.push((format!("fixture-part-{}", p.part_index), data.to_vec()));
+        }
+        Ok(parts)
+    })
+}
+
+// ---------------------------------------------------------------------------
+
+/// Measures every part in order. Stops at the first part the row arm does not
+/// reproduce, since every later figure would rest on wrong settings.
+fn run(
+    parts: Vec<(String, Vec<u8>)>,
+    flags: &WriterFlags,
+    repetitions: usize,
+    decode: Decoder<'_>,
+    cpu: &dyn Fn() -> f64,
+) -> Result<(Vec<PartResult>, Vec<Mismatch>), String> {
+    let mut results = Vec::with_capacity(parts.len());
+    let mut mismatches = Vec::new();
+    for (name, bytes) in parts {
+        let (r, m) = measure_part(&name, bytes, flags, repetitions, decode, cpu)?;
+        results.push(r);
+        let stop = m.iter().any(|m| m.arm == Arm::Row);
+        mismatches.extend(m);
+        if stop {
+            break;
+        }
+    }
+    Ok((results, mismatches))
+}
+
+fn main() {
+    let args = Args::parse();
+    if args.repetitions == 0 {
+        eprintln!("--repetitions must be at least 1");
+        std::process::exit(2);
+    }
+    let flags = WriterFlags::from_args(&args);
+    let (parts, input) = match (&args.parts_dir, args.fixture) {
+        (Some(dir), false) => (
+            read_parts_dir(dir),
+            json!({"mode": "parts-dir", "dir": dir.display().to_string()}),
+        ),
+        (None, true) => (
+            fixture_parts(FixtureShape {
+                inputs: args.fixture_inputs,
+                records: args.fixture_records,
+                part_memory_target_bytes: args.fixture_part_memory_target_bytes,
+            }),
+            json!({
+                "mode": "fixture",
+                "inputs": args.fixture_inputs,
+                "records_per_input": args.fixture_records,
+                "part_memory_target_bytes": args.fixture_part_memory_target_bytes,
+            }),
+        ),
+        _ => {
+            eprintln!("give exactly one of --parts-dir DIR or --fixture");
+            std::process::exit(2);
+        }
+    };
+    let parts = parts.unwrap_or_else(|e| {
+        eprintln!("input: {e}");
+        std::process::exit(2);
+    });
+    let (results, mismatches) = run(parts, &flags, args.repetitions, &decode_part, &thread_cpu_s)
+        .unwrap_or_else(|e| {
+            eprintln!("measure: {e}");
+            std::process::exit(1);
+        });
+    let (doc, failures) = report(&results, &mismatches, input, &flags, args.repetitions);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&doc).expect("serialize report")
+    );
+    print_table(&doc);
+    if results
+        .iter()
+        .any(|r| r.samples[Arm::Row.index()].len() < args.repetitions)
+    {
+        eprintln!(
+            "a part did not reproduce under the row arm: the recovered writer settings are wrong (zstd level, page choice or targets?)"
+        );
+    }
+    if !failures.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn flags() -> WriterFlags {
+        WriterFlags {
+            zstd_level: ravel_maintain::config::DEFAULT_RLOG_ZSTD_LEVEL,
+            page_choice: PageChoice::Estimated,
+            group_target_blocks: RlogConfig::default().group_target_blocks,
+            block_target_records: RlogConfig::default().block_target_records,
+        }
+    }
+
+    fn small_fixture() -> Vec<(String, Vec<u8>)> {
+        let parts = fixture_parts(FixtureShape {
+            inputs: 6,
+            records: 1_500,
+            part_memory_target_bytes: 1 << 20,
+        })
+        .expect("fixture parts");
+        assert!(parts.len() >= 2, "fixture closed {} parts", parts.len());
+        parts
+    }
+
+    fn measure(parts: Vec<(String, Vec<u8>)>) -> (Vec<PartResult>, Vec<Mismatch>) {
+        run(parts, &flags(), 1, &decode_part, &thread_cpu_s).expect("run")
+    }
+
+    #[test]
+    fn row_arm_reproduces_published_parts_exactly() {
+        let parts = small_fixture();
+        let n = parts.len();
+        let (results, mismatches) = measure(parts);
+        assert_eq!(results.len(), n);
+        let row: Vec<&Mismatch> = mismatches.iter().filter(|m| m.arm == Arm::Row).collect();
+        assert!(row.is_empty(), "row arm mismatches: {row:?}");
+        assert!(
+            results
+                .iter()
+                .all(|r| r.samples[Arm::Row.index()].len() == 1)
+        );
+    }
+
+    #[test]
+    fn columnar_arms_reproduce_published_parts_exactly() {
+        let (results, mismatches) = measure(small_fixture());
+        assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
+        for arm in [Arm::Columnar, Arm::ColumnarDict] {
+            assert!(results.iter().all(|r| r.samples[arm.index()].len() == 1));
+        }
+    }
+
+    /// A part written with every setting the footer and sections carry set
+    /// away from its default reproduces under the row arm from recovered
+    /// settings alone.
+    #[test]
+    fn recovered_settings_reproduce_a_non_default_part() {
+        let records = fixture_records(0, 3_000);
+        let f = flags();
+        let descriptor = SortDescriptor {
+            bucket_width: ravel_logseg::SortBucketWidth::OneHour,
+            key_columns: vec![ravel_logseg::SortKeyColumn {
+                name: "method".into(),
+                ty: ravel_logseg::SortKeyType::Str,
+            }],
+        };
+        let mut w = RlogWriter::new(
+            f.rlog_config(),
+            ObjectIdentity {
+                tenant_hash: [7; 16],
+                shard: 3,
+                writer_id: [9; 16],
+                writer_epoch: 0,
+                writer_seq: 0,
+            },
+        )
+        .with_indexed_fields(vec!["user".into(), "status".into()])
+        .with_key_index_fields(vec![("request_id".into(), KeyType::Str)])
+        .with_sort_descriptor(Some(descriptor), 4)
+        .with_bloom_scope(BloomScope::Undeclared {
+            declared: vec!["request_id".into()],
+        });
+        for r in records {
+            w.push(r).expect("push");
+        }
+        let original = w
+            .finish_compacted(1, vec![5; 32], 2)
+            .expect("finish_compacted");
+        let footer = footer::open(&original).expect("footer");
+        let s = recover_settings(&original, &footer, &f, &[]).expect("recover");
+        assert_eq!(
+            s.key_index_fields,
+            vec![("request_id".into(), KeyType::Str)]
+        );
+        assert_eq!(s.clustering_generation, 4);
+        let (results, mismatches) = measure(vec![("synthetic".into(), original)]);
+        assert!(mismatches.is_empty(), "mismatches: {mismatches:?}");
+        assert_eq!(results[0].records, 3_000);
+    }
+
+    #[test]
+    fn record_count_check_fails_when_a_part_is_dropped() {
+        let (mut results, _) = measure(small_fixture());
+        let expected: u64 = results.iter().map(|r| r.footer_records).sum();
+        assert!(check_counts(expected, &arm_records(&results)).is_empty());
+        results.pop();
+        let failures = check_counts(expected, &arm_records(&results));
+        assert_eq!(failures.len(), 3, "{failures:?}");
+    }
+
+    #[test]
+    fn same_length_byte_change_is_a_mismatch_named_by_section() {
+        let (_, bytes) = small_fixture().remove(0);
+        let footer = footer::open(&bytes).expect("footer");
+        let blocks = footer.section(kind::BLOCKS).expect("BLOCKS");
+        let mut changed = bytes.clone();
+        let at = (blocks.offset + blocks.len / 2) as usize;
+        changed[at] ^= 0xFF;
+        assert_eq!(changed.len(), bytes.len());
+        assert_eq!(first_difference(&bytes, &bytes), None);
+        assert_eq!(
+            first_difference(&bytes, &changed).as_deref(),
+            Some("BLOCKS")
+        );
+    }
+
+    thread_local! {
+        static VIRTUAL_S: Cell<f64> = const { Cell::new(0.0) };
+    }
+
+    /// Each read advances the virtual clock by one microsecond.
+    fn virtual_cpu() -> f64 {
+        VIRTUAL_S.with(|v| {
+            let now = v.get() + 1e-6;
+            v.set(now);
+            now
+        })
+    }
+
+    const DECODE_COST_S: f64 = 1_000.0;
+
+    fn costly_decode(name: &str, bytes: Vec<u8>, f: &WriterFlags) -> Result<DecodedPart, String> {
+        let part = decode_part(name, bytes, f)?;
+        VIRTUAL_S.with(|v| v.set(v.get() + DECODE_COST_S));
+        Ok(part)
+    }
+
+    #[test]
+    fn encode_figure_excludes_decode() {
+        let (_, bytes) = small_fixture().remove(0);
+        let (r, mismatches) =
+            measure_part("p", bytes, &flags(), 3, &costly_decode, &virtual_cpu).expect("measure");
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+        assert!(r.decode_cpu_s >= DECODE_COST_S, "decode {}", r.decode_cpu_s);
+        for arm in ARMS {
+            assert_eq!(r.samples[arm.index()].len(), 3);
+            for s in &r.samples[arm.index()] {
+                assert!(
+                    s.encode_cpu_s > 0.0 && s.encode_cpu_s < 1.0,
+                    "arm {} encode {} includes the decode",
+                    arm.name(),
+                    s.encode_cpu_s
+                );
+                assert!(s.build_cpu_s < 1.0);
+            }
+        }
+    }
+}

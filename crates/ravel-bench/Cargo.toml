@@ -762,6 +762,11 @@ name = "rlog_compaction_profile"
 path = "src/bin/rlog_compaction_profile.rs"
 bench = false
 
+[[bin]]
+name = "rlog_writer_path_ab"
+path = "src/bin/rlog_writer_path_ab.rs"
+bench = false
+
 # Memory-budget charge of a series listing over one L1 metrics part, by part
 # cap (issue #4393).
 [[bin]]
