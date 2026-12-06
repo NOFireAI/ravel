@@ -610,7 +610,9 @@ fn random_records_under_random_settings_build_identical_objects() {
     }
     let t = tally.into_inner();
     let total = t.compared + t.both_failed;
-    assert_eq!(total, CASES, "{t:?}");
+    // Proptest replays any checked-in regression seeds on top of `CASES`, so
+    // the run can hold more cases than that, never fewer.
+    assert!(total >= CASES, "{t:?}");
     assert!(
         u64::from(t.compared) * 10 >= u64::from(total) * 9,
         "only {} of {total} cases reached the byte comparison: {t:?}",
