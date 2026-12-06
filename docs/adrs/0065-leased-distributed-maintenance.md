@@ -311,7 +311,9 @@ peak; see the ADR-3819 read-plan amendment below. The one decoded block
 per input is an `N x h` floor no ceiling lowers, and a many-input bucket
 now merges in two levels; see the two-level merge amendment below. Its
 level 1 divides this bound across parallel workers; see the per-worker
-budget amendment below.)
+budget amendment below. An eligible unkeyed bucket may instead take a
+one-pass scatter route with its own peak; see the scatter route amendment
+below.)
 
 **Acceptance test.** A `MergeMemoryTracker` seam (test-injectable, default
 no-op) accounts fetched block bytes, decoded-block residency, and the
@@ -665,3 +667,39 @@ amendment has the order, the derivation of both limits and the accepted cost:
 a recently departed writer's snapshot can be crowded out by forged objects,
 and its units then start cold, which the memo's advisory status already
 allows.
+
+## Amendment (2026-12-06): the scatter route amendment, a one-pass route for unkeyed buckets (ADR-3853, #4937)
+
+<!-- amendment-applies: sections="4. RLOG compaction: a real memory bound" pointer="scatter route amendment" -->
+
+ADR-3853's scatter route amendment adds a third route beside the
+single-level and two-level merges, for unkeyed buckets that D0 would send
+to two levels, behind a knob that is off by default. Each L0 input is
+decoded once into per-stream columnar fragments written to private extents
+in `scratch_dir`, and each output range is restored to the exact record
+order and encoded once into the published part. It changes decision 4 in
+three places for that route:
+
+- **Peak.** The route holds no decoded block per input and no level-1 run.
+  Its peak is the largest stream's ordering window, the input reads in
+  prefetch, the in-flight part encoders and the spill buffers, with a
+  target of 8-12 GiB for one unit (predicted, not measured; ADR-3853's
+  amendment has the terms). It is charged to the same `MergeMemoryTracker`
+  and unit ceiling, and a range whose ordering window does not fit is
+  built by the two-level route instead, which counts its rows.
+- **Scratch.** The extents follow the two-level merge amendment's rules
+  above: the process's exclusive lock on `scratch_dir`, the wipe at start
+  and at unit end, and removal of unit directories the process did not
+  create. They are admitted against a reservation of their own, sized from
+  the route's measured peak live scratch bytes rather than the 1.3 times
+  the inputs that runs reserve, and every extent write is checked against
+  it. An extent carries a magic and a format byte, is not a versioned
+  contract, and no durability or recovery path reads it: a restart
+  rebuilds the unit from the L0 objects.
+- **Output.** Published parts keep their bytes and keys: the route encodes
+  through the same writer, at the same part cuts and range boundaries, so
+  at identical settings it must publish what the existing merger publishes.
+  Real-hour byte parity is a precondition for enabling it by default.
+
+Partial failure and resume are unchanged: a crashed unit restarts the
+bucket from the L0 objects and converges through `CreateIfAbsent`.

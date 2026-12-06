@@ -336,3 +336,16 @@ form, no pass fits at all. ADR-3853 is the decision that follows: the merge
 of a many-input bucket runs in two levels, groups of a few hundred inputs
 each merged by this ADR's resident path into transient runs, then one merge
 over the runs in today's order. Its band table replaces the missed row.
+
+## Amendment (2026-12-06): cross-reference to ADR-3853's scatter route (#4937)
+
+<!-- amendment-applies: none reason="records that ADR-3853's scatter route amendment adds a second route for the buckets this ADR's planner cannot serve; D1 to D3 and their commitments stand as written" -->
+
+ADR-3853's scatter route amendment adds a second route for the buckets
+whose plan is not resident over all inputs, for unkeyed buckets only and
+behind a knob that is off by default. Like this ADR it reads each input
+once, and in place of stream-range passes for those buckets each L0 block is
+decoded once, into per-stream columnar fragments on local scratch, and
+each output range is restored to this ADR's record order and encoded once.
+The published parts keep the bytes and keys this ADR's Decision pins.
+A plan resident over all inputs keeps this ADR's single-level merge.
