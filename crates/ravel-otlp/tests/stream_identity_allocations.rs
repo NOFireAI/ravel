@@ -2,8 +2,11 @@
 //! amendment cut (b), issue #3644).
 //!
 //! The allocation measurement wraps a `stats_alloc::Region` around the global
-//! allocator, so it holds `LOCK` and the other test in this binary takes it
-//! too: nothing else may allocate while the region is open.
+//! allocator, which counts every thread, so nothing else may allocate while the
+//! region is open. libtest's main thread allocates while a test thread runs (it
+//! prints the "running for over 60 seconds" warning, for one), so this binary
+//! is `harness = false`: `main` runs each test in turn on the process's only
+//! thread, and answers the libtest arguments `cargo test` and nextest pass.
 //!
 //! Identity encodes the resource attributes once per `ScopeLogs` (into the
 //! stored preimage; the id is hashed from that blob), into one scratch buffer
@@ -15,7 +18,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::alloc::System;
-use std::sync::Mutex;
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueVariant;
@@ -31,8 +33,6 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 const INGEST_TS_NS: i64 = 1_700_000_000_000_000_000;
 
@@ -103,9 +103,7 @@ fn allocations(attrs: usize, scopes: usize) -> usize {
     change.allocations
 }
 
-#[test]
 fn stream_identity_allocations_do_not_scale_with_attribute_count() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     const FEW: usize = 8;
     const MANY: usize = 24;
     let mut per_scope = Vec::new();
@@ -130,9 +128,7 @@ fn stream_identity_allocations_do_not_scale_with_attribute_count() {
     );
 }
 
-#[test]
 fn preimage_id_equals_log_stream_id_through_stream_attrs_bytes() {
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let resource: Vec<(String, AttrValue)> = vec![
         ("service.name".into(), AttrValue::Str("api".into())),
         ("host.name".into(), AttrValue::Str(String::new())),
@@ -158,4 +154,71 @@ fn preimage_id_equals_log_stream_id_through_stream_attrs_bytes() {
             log_stream_id(&resource, name, version, scope)
         );
     }
+}
+
+const TESTS: [(&str, fn()); 2] = [
+    (
+        "stream_identity_allocations_do_not_scale_with_attribute_count",
+        stream_identity_allocations_do_not_scale_with_attribute_count,
+    ),
+    (
+        "preimage_id_equals_log_stream_id_through_stream_attrs_bytes",
+        preimage_id_equals_log_stream_id_through_stream_attrs_bytes,
+    ),
+];
+
+/// The subset of libtest's command line that `cargo test` and nextest use:
+/// `--list` (nextest lists with `--format terse`, then again with `--ignored`),
+/// name filters with `--exact` and `--skip`, and `--ignored` to run only
+/// ignored tests, of which this binary has none. A failing test panics, which
+/// exits the process non-zero.
+fn main() {
+    let mut list = false;
+    let mut exact = false;
+    let mut ignored_only = false;
+    let mut filters = Vec::new();
+    let mut skips = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--exact" => exact = true,
+            "--ignored" => ignored_only = true,
+            "--skip" => skips.extend(args.next()),
+            "--format" | "--color" | "--test-threads" | "--logfile" | "-Z" => {
+                args.next();
+            }
+            _ if arg.starts_with('-') => {}
+            _ => filters.push(arg),
+        }
+    }
+    let matches = |name: &str, pattern: &String| {
+        if exact {
+            name == pattern
+        } else {
+            name.contains(pattern.as_str())
+        }
+    };
+    let selected: Vec<_> = TESTS
+        .iter()
+        .filter(|_| !ignored_only)
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| matches(name, f)))
+        .filter(|(name, _)| !skips.iter().any(|s| matches(name, s)))
+        .collect();
+    if list {
+        for (name, _) in &selected {
+            println!("{name}: test");
+        }
+        return;
+    }
+    println!("\nrunning {} tests", selected.len());
+    for (name, test) in &selected {
+        test();
+        println!("test {name} ... ok");
+    }
+    println!(
+        "\ntest result: ok. {} passed; 0 failed; 0 ignored; 0 measured; {} filtered out\n",
+        selected.len(),
+        TESTS.len() - selected.len()
+    );
 }

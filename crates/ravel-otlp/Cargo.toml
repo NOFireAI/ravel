@@ -45,6 +45,12 @@ stats_alloc = "0.1.10"
 # normalize_alloc bench enables this to report the memo hit rate.
 memo-stats = []
 
+# Counts allocations on the global allocator, so it runs on its own main
+# thread: libtest's main thread allocates while a test thread runs.
+[[test]]
+name = "stream_identity_allocations"
+harness = false
+
 [[bench]]
 name = "normalize_alloc"
 harness = false
