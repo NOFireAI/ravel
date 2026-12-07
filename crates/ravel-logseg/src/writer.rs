@@ -17,8 +17,8 @@ use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 #[cfg(doc)]
 use crate::block::PageEncodeJob;
 use crate::block::{
-    BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, ColumnPlan, ColumnarBlockInput,
-    FastMap, FastSet, PageChoice, PageEncodeExecutor,
+    BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
+    ColumnPlan, FastMap, FastSet, PageChoice, PageEncodeExecutor,
 };
 use crate::bloom::BloomBuilder;
 use crate::columnar_batch::ColumnarLogBatch;
@@ -1867,34 +1867,44 @@ impl RlogWriter {
         let mut blk_stat: Vec<(u32, ColumnValue)> = Vec::new();
         let mut blk_stat_ends: Vec<u32> = Vec::new();
         let mut row_keys: Vec<(u32, Key8)> = Vec::new();
+        // One block's present in-budget cells, row by row, borrowed from the
+        // batches, and the end offset of each block row's cells.
+        let mut blk_cells: Vec<(u32, CellRef<'_>)> = Vec::new();
+        let mut blk_cell_ends: Vec<u32> = Vec::new();
+        // Whether a dynamic column's cells feed the token bloom one by one,
+        // indexed by `column id - FIRST_DYNAMIC_COL`: a plain-path Str column
+        // the bloom scope covers.
+        let mut cell_bloom = vec![false; columns.len()];
+        if self.token_blooms {
+            for (pi, (_, ty, cid)) in columns.iter().enumerate() {
+                if let Some(slot) = cell_bloom.get_mut(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *slot = !plan_uses_dict[pi]
+                        && matches!(ty, FieldType::Str)
+                        && bloom_skip.binary_search(cid).is_err();
+                }
+            }
+        }
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
             let block_rows = &perm[span.clone()];
             let blk_idx_u32 = blk_idx as u32;
 
-            // Materialize only this block's rows from source: each row's
-            // in-budget columnar occurrences (cid-sorted) and its merged-view
-            // POSTINGS terms and NumStat winners. `attrs_raw` is already whole
-            // batch. This is the one copy of one block's cells that bounds the
-            // peak (#682); nothing built here is retained past the block.
-            let n = block_rows.len();
-            let mut blk_cols: Vec<Vec<(u32, ColumnValue)>> = Vec::with_capacity(n);
+            // This block's rows from source: each row's in-budget columnar
+            // cells, borrowed from the batch, and its merged-view POSTINGS
+            // terms and NumStat winners. `attrs_raw` is already whole batch.
+            // No cell value is copied for the page (#682, #4969).
+            blk_cells.clear();
+            blk_cell_ends.clear();
             blk_indexed.clear();
             blk_indexed_ends.clear();
             blk_stat.clear();
             blk_stat_ends.clear();
-            // Seeded from the previous row's final length, not from
-            // `b.dyn_columns.len()`: a wide sparse batch has far more declared
-            // columns than any one row has present, and sizing from the batch
-            // width would multiply columns by rows against the per-block peak
-            // this copy bounds (#682).
-            let mut prev_cols_len: usize = 0;
             for &grow in block_rows {
                 let bi = g_batch[grow] as usize;
                 let b = &batches[bi];
                 let local = grow - bases[bi];
-                let mut cols: Vec<(u32, ColumnValue)> = Vec::with_capacity(prev_cols_len);
                 stamp.begin();
                 for (ci, c) in b.dyn_columns.iter().enumerate() {
                     if !c.validity.get(local) {
@@ -1904,11 +1914,18 @@ impl RlogWriter {
                     let meta = &col_meta[bi][ci];
                     match meta.column_id {
                         Some(cid) => {
-                            let cv = c.cells.column_value(dense);
+                            // The stamp keeps an owned value: its winners
+                            // become the owned POSTINGS terms and stat
+                            // winners, through the scratch the row path
+                            // shares.
                             if let Some(slot) = meta.slot {
-                                stamp.push_columnar(slot, c.field_type.to_u8(), cv.clone());
+                                stamp.push_columnar(
+                                    slot,
+                                    c.field_type.to_u8(),
+                                    c.cells.column_value(dense),
+                                );
                             }
-                            cols.push((cid, cv));
+                            blk_cells.push((cid, CellRef::of(&c.cells, dense)));
                         }
                         None => {
                             if let Some(slot) = meta.slot {
@@ -1922,7 +1939,7 @@ impl RlogWriter {
                         stamp.push_overflow(slot, v.clone());
                     }
                 }
-                cols.sort_by_key(|(cid, _)| *cid);
+                blk_cell_ends.push(blk_cells.len() as u32);
                 stamp.finish(
                     &stamp_index,
                     stream_seeds
@@ -1942,21 +1959,16 @@ impl RlogWriter {
                 }
                 blk_indexed_ends.push(blk_indexed.len() as u32);
                 blk_stat_ends.push(blk_stat.len() as u32);
-                prev_cols_len = cols.len();
-                blk_cols.push(cols);
             }
             if let Some(plan) = key_plan.as_mut() {
                 plan.seal_block(blk_idx_u32);
             }
 
-            // Present columns and their FIELD_DIR occurrence counts, read from
-            // the cids before the values are moved into the page below.
+            // Present columns and their FIELD_DIR occurrence counts.
             let mut present_cols: BTreeSet<u32> = BTreeSet::new();
-            for cols in &blk_cols {
-                for (cid, _) in cols {
-                    present_cols.insert(*cid);
-                    *col_present.entry(*cid).or_insert(0) += 1;
-                }
+            for (cid, _) in &blk_cells {
+                present_cols.insert(*cid);
+                *col_present.entry(*cid).or_insert(0) += 1;
             }
             let mut plan_cols: BTreeSet<u32> = present_cols.clone();
             for (cid, _) in &blk_stat {
@@ -1968,11 +1980,6 @@ impl RlogWriter {
                     column_id: *cid,
                     ty: ty_of_column[cid],
                 })
-                .collect();
-            let plan_pos: FastMap<u32, usize> = plans
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.column_id, i))
                 .collect();
 
             // Column-major fixed inputs, gathered by the sort permutation.
@@ -1998,42 +2005,6 @@ impl RlogWriter {
                 .filter_map(|&g| g_attrs_raw[g].as_deref())
                 .collect();
 
-            // Per-plan value pages, filled by moving each occurrence's value out
-            // of the materialized list (consumed here, never cloned): the bytes
-            // live in exactly one place, the page. Dict-path plans carry their
-            // page below instead, so their moved value is simply dropped.
-            let mut values_v: Vec<Vec<Option<ColumnValue>>> = plans
-                .iter()
-                .map(|p| {
-                    if plan_uses_dict[plan_of_cid[&p.column_id]] {
-                        Vec::new()
-                    } else {
-                        vec![None; n]
-                    }
-                })
-                .collect();
-            for (li, cols) in blk_cols.into_iter().enumerate() {
-                for (cid, cv) in cols {
-                    if !plan_uses_dict[plan_of_cid[&cid]] {
-                        values_v[plan_pos[&cid]][li] = Some(cv);
-                    }
-                }
-            }
-            let mut stat_v: Vec<Vec<Option<ColumnValue>>> =
-                plans.iter().map(|_| vec![None; n]).collect();
-            {
-                // Drained rather than consumed: the flat array is reused by the
-                // next block, so its capacity outlives this one.
-                let mut drain = blk_stat.drain(..);
-                let mut start = 0usize;
-                for (li, &end) in blk_stat_ends.iter().enumerate() {
-                    for _ in start..end as usize {
-                        let Some((cid, cv)) = drain.next() else { break };
-                        stat_v[plan_pos[&cid]][li] = Some(cv);
-                    }
-                    start = end as usize;
-                }
-            }
             // Owned per-block dict ids (one Option<index> per block row) for
             // every dict-path plan, referenced by `str_dicts_v` below.
             let str_dict_ids_v: Vec<Option<Vec<Option<u32>>>> = plans
@@ -2060,7 +2031,7 @@ impl RlogWriter {
                 })
                 .collect();
 
-            let input = ColumnarBlockInput {
+            let input = BorrowedBlockInput {
                 n: block_rows.len(),
                 ts: &ts_v,
                 observed_ts: &obs_v,
@@ -2076,12 +2047,14 @@ impl RlogWriter {
                 attrs_raw_present: &raw_present_v,
                 attrs_raw_vals: &raw_vals_v,
                 plans: &plans,
-                values: &values_v,
-                stat_values: &stat_v,
+                cells: &blk_cells,
+                cell_ends: &blk_cell_ends,
+                stat_cells: &blk_stat,
+                stat_ends: &blk_stat_ends,
                 str_dicts: &str_dicts_v,
             };
             clock.lap(Section::ColumnBuild);
-            let out = encoder.columnar(&input, self.cfg.zstd_level, self.cfg.page_choice)?;
+            let out = encoder.borrowed(&input, self.cfg.zstd_level, self.cfg.page_choice)?;
             clock.lap(Section::PageEncode);
 
             // POSTINGS over each row's merged-view indexed terms, in its own
@@ -2124,21 +2097,18 @@ impl RlogWriter {
                     insert_text(&mut builder, COL_BODY, g_body[g]);
                     insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
                 }
-                // String-column bloom from the value pages. Bloom bit setting is
-                // idempotent, so plan-major insertion sets the same bits the per-row
-                // path did. Dict-path Str columns are tokenized per distinct value
-                // below instead (their page is empty here).
-                for (pos, p) in plans.iter().enumerate() {
-                    if plan_uses_dict[plan_of_cid[&p.column_id]]
-                        || !matches!(p.ty, FieldType::Str)
-                        || bloom_skip.binary_search(&p.column_id).is_ok()
+                // String-column bloom from the block's borrowed cells. The
+                // builder stages a set of distinct keys, so this row-major
+                // order sets the same bits as the row path's. Dict-path Str
+                // columns are tokenized per distinct value below instead.
+                for (cid, cell) in &blk_cells {
+                    if let CellRef::Str(bytes) = cell
+                        && cell_bloom
+                            .get(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                            .copied()
+                            .unwrap_or(false)
                     {
-                        continue;
-                    }
-                    for cell in &values_v[pos] {
-                        if let Some(ColumnValue::Str(bytes)) = cell {
-                            insert_text(&mut builder, p.column_id, bytes);
-                        }
+                        insert_text(&mut builder, *cid, bytes);
                     }
                 }
                 // Dict-path Str columns: tokenize each distinct value present in the
