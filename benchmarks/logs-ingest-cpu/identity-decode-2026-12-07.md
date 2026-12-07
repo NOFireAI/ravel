@@ -155,5 +155,5 @@ The bench's expected band for the cluster shape is 27 to 40 µs per line.
 Every change run (25.68 to 25.93) is below its floor, and so is one parent
 run (26.96); the summary printed OUTSIDE for those 11 runs. Without
 `--enforce-cpu-band`, as here, that is not a check and every run passed.
-With the flag, each of the 10 change runs here would have failed. Moving the band is
-a ravel-bench change and outside this issue.
+With the flag, each of the 10 change runs here would have failed. Moving the
+band is a ravel-bench change outside this issue; issue #4988 tracks it.
