@@ -1147,10 +1147,10 @@ async fn a_transient_part_put_failure_is_retried_and_reported() {
         compacted,
         vec![
             format!(
-                "shard=0 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=1"
+                "shard=0 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=1"
             ),
             format!(
-                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0"
             ),
         ],
         "{text}"
@@ -1672,6 +1672,8 @@ async fn a_clean_run_prints_the_exact_summary() {
             "held_reader_bound: 0",
             "parts (wrote): 2",
             "part_put_retries: 0",
+            "scatter_rows: 0",
+            "fallback_rows: 0",
             "wall_time_ms: _",
             "process_cpu_s: _",
             "input_records: 16",
@@ -1952,20 +1954,20 @@ async fn streaming_preserves_walk_order_across_out_of_order_completion() {
     assert_eq!(
         lines[1],
         format!(
-            "shard=0 hour={} outcome=Compacted parts=1 publish=Published part_put_retries=0",
+            "shard=0 hour={} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0",
             HOUR_OLD + 1
         )
     );
     assert_eq!(
         lines[2],
         format!(
-            "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+            "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0"
         )
     );
     assert_eq!(
         lines[3],
         format!(
-            "shard=1 hour={} outcome=Compacted parts=1 publish=Published part_put_retries=0",
+            "shard=1 hour={} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0",
             HOUR_OLD + 1
         )
     );
@@ -2371,7 +2373,9 @@ async fn compact_tenant_skips_a_bucket_a_foreign_process_has_claimed() {
     );
     for line in [lines[0], lines[1], lines[3]] {
         assert!(
-            line.ends_with("outcome=Compacted parts=1 publish=Published part_put_retries=0"),
+            line.ends_with(
+                "outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0"
+            ),
             "the other buckets compact: {line}"
         );
     }
@@ -2493,7 +2497,9 @@ async fn an_unreadable_claim_prints_its_recheck_point_beside_the_steal_threshold
     assert_eq!(others.len(), 3, "one line per other bucket: {text}");
     for line in others {
         assert!(
-            line.ends_with("outcome=Compacted parts=1 publish=Published part_put_retries=0"),
+            line.ends_with(
+                "outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0"
+            ),
             "the other buckets compact: {line}"
         );
     }
@@ -2783,7 +2789,7 @@ async fn a_bucket_whose_claim_is_taken_over_mid_merge_is_reported_cancelled() {
         vec![
             format!("shard=0 hour={HOUR_OLD} outcome=ClaimCancelled checkpoint=merge_loop"),
             format!(
-                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published part_put_retries=0"
+                "shard=1 hour={HOUR_OLD} outcome=Compacted parts=1 publish=Published route=single_level part_put_retries=0"
             ),
         ],
         "{text}"
@@ -3793,7 +3799,7 @@ async fn compact_bucket_routes_a_many_input_bucket_through_the_two_level_merge()
     .await
     .expect("compact-bucket exits zero");
     assert!(
-        text.contains("\noutcome: Compacted\ntwo_level: level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1\n"),
+        text.contains("\noutcome: Compacted\nroute: two_level level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1\n"),
         "{text}"
     );
     assert!(text.contains("\npublish: Published\n"), "{text}");
@@ -3863,7 +3869,7 @@ async fn compact_tenant_with_scratch_dir_compacts_the_two_level_bucket() {
         .expect("the bucket's line");
     assert!(
         line.contains(" outcome=Compacted ")
-            && line.ends_with(" publish=Published level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1 part_put_retries=0"),
+            && line.ends_with(" publish=Published route=two_level level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1 part_put_retries=0"),
         "{text}"
     );
     assert_eq!(report.compacted, 1);
@@ -3986,7 +3992,7 @@ async fn compact_tenant_runs_level_2_on_range_workers_with_the_same_parts_at_any
     assert!(line.contains(" outcome=Compacted "), "{line}");
     assert!(
         line.ends_with(&format!(
-            " publish=Published level1_groups=5 level1_workers=1 level2_workers=2 \
+            " publish=Published route=two_level level1_groups=5 level1_workers=1 level2_workers=2 \
              level2_ranges={TWO_LEVEL_RANGES} part_put_retries=0"
         )),
         "{line}"
@@ -4053,9 +4059,10 @@ async fn compact_tenant_reports_the_capped_level2_worker_count() {
 }
 
 /// A zero `--scratch-max-bytes`, `--level1-workers`, `--level2-workers`,
-/// `--run-block-records` or `--range-records`, and any of the first four
-/// without `--scratch-dir`, is refused with the typed error before any store
-/// request.
+/// `--run-block-records` or `--range-records`, any of the first four or
+/// `--scatter` without `--scratch-dir`, `--scatter-scratch-need-percent`
+/// without `--scatter`, and a need percent below 100, is refused with the
+/// typed error before any store request.
 ///
 /// Distinguishing: without the `ScratchOptions::validate` call in
 /// `build_compactor_config` each case runs on and the `expect_err` fails.
@@ -4130,6 +4137,30 @@ async fn invalid_scratch_options_are_refused_before_any_store_request() {
             },
             CompactorKnobError::ZeroRangeRecords,
         ),
+        (
+            ScratchOptions {
+                scatter: true,
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ScatterWithoutDir,
+        ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter_scratch_need_percent: Some(200),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ScatterNeedPercentWithoutScatter,
+        ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter: true,
+                scatter_scratch_need_percent: Some(99),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ScatterNeedPercentBelowHundred(99),
+        ),
     ] {
         let store = CountingStore::new(Arc::new(MemoryStore::new()));
         let err = compact_two_level_bucket(store.clone(), &scratch)
@@ -4179,7 +4210,7 @@ async fn invalid_scratch_options_are_refused_before_any_store_request() {
 /// ravel-server's wording, as a failed run.
 #[test]
 fn compaction_binary_refuses_invalid_scratch_flags() {
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 12] = [
         (
             &["--scratch-max-bytes", "1073741824"],
             "--scratch-max-bytes has no effect without --scratch-dir",
@@ -4236,6 +4267,29 @@ fn compaction_binary_refuses_invalid_scratch_flags() {
             &["--range-records", "0"],
             "--range-records must be greater than 0",
         ),
+        (
+            &["--scatter"],
+            "--scatter has no effect without --scratch-dir",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter-scratch-need-percent",
+                "200",
+            ],
+            "--scatter-scratch-need-percent has no effect without --scatter",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter",
+                "--scatter-scratch-need-percent",
+                "99",
+            ],
+            "--scatter-scratch-need-percent must be at least 100, got 99",
+        ),
     ];
     let commands: [&[&str]; 2] = [
         &["compact-bucket", "--shard", "0", "--hour", "1"],
@@ -4258,4 +4312,346 @@ fn compaction_binary_refuses_invalid_scratch_flags() {
             assert!(stderr.contains(message), "{command:?} {flags:?}: {stderr}");
         }
     }
+}
+
+/// The published segment keys under the tenant prefix.
+async fn segment_keys(store: &dyn ObjectStoreBackend) -> Vec<String> {
+    all_keys(store)
+        .await
+        .into_iter()
+        .filter(|key| key.contains("/l1/") && key.ends_with(".rseg"))
+        .collect()
+}
+
+/// The two-level fixture's scratch options with `--scatter` set to `scatter`,
+/// in `dir`.
+fn scatter_options(dir: &std::path::Path, scatter: bool) -> ScratchOptions {
+    ScratchOptions {
+        scratch_dir: Some(dir.to_path_buf()),
+        level1_workers: Some(1),
+        merge_resident_ceiling_bytes: Some(two_level_ceiling()),
+        geometry_floor_decoded_rows: Some(0),
+        scatter,
+        ..ScratchOptions::default()
+    }
+}
+
+/// The report line that follows `outcome: Compacted` in a compact-bucket
+/// report.
+fn route_line(text: &str) -> &str {
+    text.split_once("\noutcome: Compacted\n")
+        .and_then(|(_, tail)| tail.lines().next())
+        .unwrap_or_else(|| panic!("no Compacted outcome: {text}"))
+}
+
+/// The fixture's L0 inputs' stored bytes.
+async fn two_level_stored_bytes(store: &dyn ObjectStoreBackend) -> u64 {
+    let bucket =
+        ravel_maintain::Bucket::new(tenant_hash(), Signal::Logs, TWO_LEVEL_SHARD, HOUR_OLD);
+    let listing = ravel_maintain::read::list_bucket(store, &bucket)
+        .await
+        .expect("list bucket");
+    let mut stored = 0;
+    for key in listing.commit_keys {
+        let got = store.get(&key, GetRange::Full).await.expect("get record");
+        stored += record::decode(&got.data)
+            .expect("decode record")
+            .object_size;
+    }
+    stored
+}
+
+/// Issue #4976: `maintain compact-bucket --scatter` builds the two-level
+/// fixture through the scatter route. The report's route line says scatter
+/// with the bucket's 120,000 records as `scatter_rows`, and no two-level
+/// figures, and the published segment keys are those the same bucket
+/// publishes without `--scatter` in a second store, where the line says
+/// two_level.
+///
+/// Distinguishing: with `route_fields` printing the two-level figures for a
+/// unit the route built (its first condition reading
+/// `report.level1_groups > 0 || report.scatter_rows > 0`), or with no route
+/// line, the first assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_bucket_with_scatter_builds_the_bucket_through_the_route() {
+    let records = u64::from(TWO_LEVEL_INPUTS * TWO_LEVEL_RECORDS_PER_INPUT);
+    let scatter_store = Arc::new(MemoryStore::new());
+    let writers = seed_two_level_bucket(scatter_store.as_ref()).await;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let text = compact_two_level_bucket(
+        scatter_store.clone(),
+        &scatter_options(scratch.path(), true),
+    )
+    .await
+    .expect("compact-bucket exits zero");
+    assert_eq!(
+        route_line(&text),
+        format!("route: scatter scatter_rows={records}"),
+        "{text}"
+    );
+    assert!(text.contains("\npublish: Published\n"), "{text}");
+    assert_eq!(
+        two_level_record_inputs(scatter_store.as_ref()).await,
+        vec![writers]
+    );
+    assert_eq!(
+        scratch_entries(scratch.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    let two_level_store = Arc::new(MemoryStore::new());
+    seed_two_level_bucket(two_level_store.as_ref()).await;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let two_level = compact_two_level_bucket(
+        two_level_store.clone(),
+        &scatter_options(scratch.path(), false),
+    )
+    .await
+    .expect("compact-bucket exits zero");
+    assert_eq!(
+        route_line(&two_level),
+        "route: two_level level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1",
+        "{two_level}"
+    );
+    let keys = segment_keys(scatter_store.as_ref()).await;
+    assert!(!keys.is_empty(), "{text}");
+    assert_eq!(keys, segment_keys(two_level_store.as_ref()).await);
+}
+
+/// A bucket the scatter route refuses is built by the two-level merge, and
+/// the route line names the refusal: a stored-size target below the memory
+/// split target refuses before any read, so the line says two_level with
+/// `fallback_reason=stored_target_below_memory` and the unit's records as
+/// `fallback_rows`, and the published segment keys are those the same bucket
+/// publishes at the same targets without `--scatter`.
+///
+/// Distinguishing: with the compact-bucket route line taken from the flag
+/// (`if config.rlog_scatter_route` printing `scatter`) instead of from the
+/// run's ledger report, the first assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_bucket_with_scatter_reports_a_fallback_and_publishes_the_two_level_segments() {
+    let records = u64::from(TWO_LEVEL_INPUTS * TWO_LEVEL_RECORDS_PER_INPUT);
+    let stored_target = Some(TWO_LEVEL_PART_TARGET / 2);
+    let run = |store: Arc<MemoryStore>, scratch: ScratchOptions| async move {
+        let mut out: Vec<u8> = Vec::new();
+        compact_to(
+            &mut out,
+            store,
+            MEMORY,
+            TENANT,
+            SignalArg::Logs,
+            TWO_LEVEL_SHARD,
+            HOUR_OLD,
+            false,
+            None,
+            Some(TWO_LEVEL_PART_TARGET),
+            stored_target,
+            None,
+            Some(TWO_LEVEL_HOST_MEMORY),
+            FixedClock::new(now_ns()),
+            &ClaimOptions::fresh(),
+            &scratch,
+        )
+        .await
+        .expect("compact-bucket exits zero");
+        String::from_utf8(out).expect("utf-8")
+    };
+    let figures = "level1_groups=5 level1_workers=1 level2_workers=1 level2_ranges=1";
+
+    let fallback_store = Arc::new(MemoryStore::new());
+    let writers = seed_two_level_bucket(fallback_store.as_ref()).await;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let text = run(
+        fallback_store.clone(),
+        scatter_options(scratch.path(), true),
+    )
+    .await;
+    assert_eq!(
+        route_line(&text),
+        format!(
+            "route: two_level {figures} fallback_reason=stored_target_below_memory \
+             fallback_rows={records}"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        two_level_record_inputs(fallback_store.as_ref()).await,
+        vec![writers]
+    );
+
+    let two_level_store = Arc::new(MemoryStore::new());
+    seed_two_level_bucket(two_level_store.as_ref()).await;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let two_level = run(
+        two_level_store.clone(),
+        scatter_options(scratch.path(), false),
+    )
+    .await;
+    assert_eq!(
+        route_line(&two_level),
+        format!("route: two_level {figures}"),
+        "{two_level}"
+    );
+    let keys = segment_keys(fallback_store.as_ref()).await;
+    assert!(!keys.is_empty(), "{text}");
+    assert_eq!(keys, segment_keys(two_level_store.as_ref()).await);
+}
+
+/// `--scatter-scratch-need-percent` reaches the route's admission and not the
+/// two-level merge's. Under a `--scratch-max-bytes` of 1.5 times the inputs'
+/// stored bytes, 100 is admitted and the route builds the bucket; 200 asks
+/// for more than the cap, so the route refuses it as `scratch_headroom` and
+/// the two-level merge, admitted at its own 130 percent, builds it.
+///
+/// Distinguishing: with `build_compactor_config` not setting
+/// `rlog_scatter_scratch_need_percent`, 200 runs at the default 130, is
+/// admitted, and the second assertion fails on a scatter line; with the
+/// route reading `scratch_need_percent()` instead of the field the same
+/// happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_scatter_need_percent_reaches_the_route_admission() {
+    let records = u64::from(TWO_LEVEL_INPUTS * TWO_LEVEL_RECORDS_PER_INPUT);
+    let mut lines = Vec::new();
+    for percent in [100, 200] {
+        let mem = Arc::new(MemoryStore::new());
+        seed_two_level_bucket(mem.as_ref()).await;
+        let cap = two_level_stored_bytes(mem.as_ref()).await * 3 / 2;
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let text = compact_two_level_bucket(
+            mem.clone(),
+            &ScratchOptions {
+                scratch_max_bytes: Some(cap),
+                scatter_scratch_need_percent: Some(percent),
+                ..scatter_options(scratch.path(), true)
+            },
+        )
+        .await
+        .expect("compact-bucket exits zero");
+        assert!(text.contains("\npublish: Published\n"), "{text}");
+        lines.push(route_line(&text).to_string());
+    }
+    assert_eq!(lines[0], format!("route: scatter scatter_rows={records}"));
+    assert_eq!(
+        lines[1],
+        format!(
+            "route: two_level level1_groups=5 level1_workers=1 level2_workers=1 \
+             level2_ranges=1 fallback_reason=scratch_headroom fallback_rows={records}"
+        )
+    );
+}
+
+/// compact-tenant over the two-level fixture with `scratch`, at the fixture's
+/// unit count, returning the bucket's line and the report text.
+async fn compact_tenant_two_level(
+    mem: Arc<MemoryStore>,
+    scratch: &ScratchOptions,
+) -> (String, String) {
+    let mut out: Vec<u8> = Vec::new();
+    compact_tenant_to(
+        &mut out,
+        mem,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        Some(1),
+        Some(HOUR_OLD),
+        Some(HOUR_OLD),
+        false,
+        None,
+        Some(TWO_LEVEL_PART_TARGET),
+        None,
+        None,
+        TWO_LEVEL_UNITS as usize,
+        None,
+        Some(TWO_LEVEL_HOST_MEMORY),
+        now_ns(),
+        &ClaimOptions::fresh(),
+        scratch,
+    )
+    .await
+    .expect("compact-tenant exits zero");
+    let text = String::from_utf8(out).expect("utf-8");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&format!("shard={TWO_LEVEL_SHARD} hour={HOUR_OLD} ")))
+        .expect("the bucket's line")
+        .to_string();
+    (line, text)
+}
+
+/// `maintain compact-tenant --scatter` names the route on the bucket's line
+/// and sums the scatter and fallback rows in the summary: the scatter route
+/// builds the bucket (`route=scatter scatter_rows=120000`, summary
+/// `scatter_rows: 120000` and `fallback_rows: 0`), and under a cap the
+/// route's 200 percent need does not fit the two-level merge builds it
+/// (`route=two_level ... fallback_reason=scratch_headroom`, summary
+/// `scatter_rows: 0` and `fallback_rows: 120000`).
+///
+/// Distinguishing: with `emit_bucket_outcome` not summing the ledger's rows
+/// into the report, the summary assertions fail; with the bucket line
+/// printing the two-level figures for a scatter unit, the first fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_tenant_with_scatter_reports_the_route_and_sums_its_rows() {
+    let records = u64::from(TWO_LEVEL_INPUTS * TWO_LEVEL_RECORDS_PER_INPUT);
+    let mem = Arc::new(MemoryStore::new());
+    seed_two_level_bucket(mem.as_ref()).await;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let (line, text) = compact_tenant_two_level(
+        mem,
+        &ScratchOptions {
+            merge_resident_ceiling_bytes: None,
+            ..scatter_options(scratch.path(), true)
+        },
+    )
+    .await;
+    assert!(
+        line.ends_with(&format!(
+            " outcome=Compacted parts=4 publish=Published route=scatter \
+             scatter_rows={records} part_put_retries=0"
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            text.lines()
+                .filter(|l| *l == format!("scatter_rows: {records}"))
+                .count(),
+            text.lines().filter(|l| *l == "fallback_rows: 0").count(),
+        ),
+        (1, 1),
+        "{text}"
+    );
+
+    let mem = Arc::new(MemoryStore::new());
+    seed_two_level_bucket(mem.as_ref()).await;
+    let cap = two_level_stored_bytes(mem.as_ref()).await * 3 / 2;
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let (line, text) = compact_tenant_two_level(
+        mem,
+        &ScratchOptions {
+            merge_resident_ceiling_bytes: None,
+            scratch_max_bytes: Some(cap),
+            scatter_scratch_need_percent: Some(200),
+            ..scatter_options(scratch.path(), true)
+        },
+    )
+    .await;
+    assert!(
+        line.ends_with(&format!(
+            " publish=Published route=two_level level1_groups=5 level1_workers=1 \
+             level2_workers=1 level2_ranges=1 fallback_reason=scratch_headroom \
+             fallback_rows={records} part_put_retries=0"
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            text.lines().filter(|l| *l == "scatter_rows: 0").count(),
+            text.lines()
+                .filter(|l| *l == format!("fallback_rows: {records}"))
+                .count(),
+        ),
+        (1, 1),
+        "{text}"
+    );
 }

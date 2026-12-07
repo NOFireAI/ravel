@@ -364,7 +364,10 @@ async fn compact_bucket_prints_the_two_level_split() {
     let cpu0 = test_process_cpu_s();
     let text = compact_bucket_text(mem, &two_level_scratch(scratch.path())).await;
     let measured = test_process_cpu_s() - cpu0;
-    assert!(text.contains("\noutcome: Compacted\ntwo_level: "), "{text}");
+    assert!(
+        text.contains("\noutcome: Compacted\nroute: two_level "),
+        "{text}"
+    );
     let tail = text
         .split_once("\nwall_time_ms: ")
         .map(|(_, tail)| tail)
@@ -415,8 +418,10 @@ async fn a_single_level_compaction_prints_null_levels() {
     )
     .await;
     let text = compact_bucket_text(mem, &ScratchOptions::default()).await;
-    assert!(text.contains("\noutcome: Compacted\n"), "{text}");
-    assert!(!text.contains("\ntwo_level: "), "{text}");
+    assert!(
+        text.contains("\noutcome: Compacted\nroute: single_level\n"),
+        "{text}"
+    );
     let f = figures(&text);
     let records = u64::from(SINGLE_LEVEL_INPUTS * SINGLE_LEVEL_RECORDS_PER_INPUT);
     assert_eq!(f["input_records"], records.to_string(), "{text}");
