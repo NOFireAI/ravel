@@ -2846,6 +2846,69 @@ mod tests {
         assert_eq!(objects.len(), built.parts.len());
     }
 
+    /// The window plan holds one reader range's chunk entries at once: the
+    /// tracker's decoded peak is the largest range's entries over every
+    /// reader at [`PLAN_ENTRY_BYTES`] each, below the unit's, nothing stays
+    /// charged, and no reader keeps a decoded directory entry it did not
+    /// hold before the plan.
+    #[tokio::test]
+    async fn the_window_plan_holds_one_ranges_entries_at_once() {
+        let fx = fixture(&Spec::cross(41));
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let ranges = fx.reader_ranges().len();
+        let mut per_range = vec![0u64; ranges];
+        let mut costs = FragmentCosts::new();
+        for r in readers.iter() {
+            for (k, n) in per_range.iter_mut().enumerate() {
+                for e in r.peek_entries(k).expect("peek") {
+                    *n += 1;
+                    costs.insert((e.stream.ordinal, e.first), u64::from(e.rows));
+                }
+            }
+        }
+        let unit_entries: u64 = per_range.iter().sum();
+        let largest = per_range.iter().copied().max().expect("a range");
+        assert!(ranges >= 3, "{ranges} ranges");
+        assert!(
+            per_range.iter().all(|n| *n > 0) && largest < unit_entries,
+            "{per_range:?}"
+        );
+        let kept: Vec<usize> = readers.iter().map(ExtentReader::kept_entries).collect();
+        assert!(
+            (kept.iter().sum::<usize>() as u64) < unit_entries / 2,
+            "the spill left most entries on disk: {kept:?} of {unit_entries}"
+        );
+
+        let tracker = MergeMemoryTracker::new();
+        let plan = ScatterBuildPlan {
+            costs: Some(Arc::new(costs)),
+            ..plan(&Case {
+                w: 1,
+                workers: 1,
+                budget: u64::MAX,
+                encode: 1,
+            })
+        };
+        let found = plan_windows(
+            Arc::clone(&readers),
+            fx.stream_records(),
+            &plan,
+            Some(tracker.clone()),
+        )
+        .await
+        .expect("plan");
+        assert_eq!(found.windows, fx.rows.len() as u64, "one window a stream");
+        assert_eq!(
+            tracker.peak_cursor_decoded_bytes(),
+            largest * PLAN_ENTRY_BYTES,
+            "{per_range:?}"
+        );
+        assert_eq!(tracker.live_bytes(), MergeLiveBytes::default());
+        let after: Vec<usize> = readers.iter().map(ExtentReader::kept_entries).collect();
+        assert_eq!(after, kept, "the plan kept decoded directory entries");
+    }
+
     /// Each reader range of each reader is released once, in range order for
     /// one range worker: the live scratch falls with every release and ends
     /// at zero.

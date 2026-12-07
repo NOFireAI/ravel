@@ -9,10 +9,12 @@
 //! F1 and F2 run an L8 cross of the range quantum, zstd level, spill and
 //! range workers, window budget, group memory and typed attribute
 //! aggregates, and the route builds every unit. F3 runs a stream past the
-//! quantum. F2 under a small window budget and F4 to F7 must fall back: a
-//! carry past the budget, a sort descriptor, a column overflow, a
-//! stored-size target below the memory target, and a spill past the
-//! scratch need under a cap that leaves no room for a second need.
+//! quantum. Every unit the route builds logs its window plan's figures
+//! equal to its build's. F2 under a small window budget and F4 to F8 must
+//! fall back: a carry past the budget, a sort descriptor, a column
+//! overflow, a stored-size target below the memory target, a spill past the
+//! scratch need under a cap that leaves no room for a second need, and more
+//! dynamic column pairs than the route's cap.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -358,6 +360,16 @@ async fn differential(
             assert_eq!(c.level1_groups, 0, "{name}: no level 1 ran: {c:?}");
             let line = candidate.run.line("scatter route built the unit");
             assert_eq!(log_field(&line, "rows"), rows, "{name}: {line}");
+            for (planned, built) in [
+                ("planned_windows", "windows"),
+                ("planned_peak_carried_bytes", "peak_carried_bytes"),
+            ] {
+                assert_eq!(
+                    log_field(&line, planned),
+                    log_field(&line, built),
+                    "{name}: the window plan and the build disagree on {built}: {line}"
+                );
+            }
             let spill = candidate.run.line("scatter spill wrote the unit's rows");
             assert_eq!(log_field(&spill, "rows"), rows, "{name}: {spill}");
             assert_eq!(log_field(&spill, "overflow_rows"), 0, "{name}: {spill}");
@@ -825,6 +837,49 @@ async fn f5_scatter_refuses_a_column_overflow() {
         .run
         .line("scatter spill wrote the unit's rows");
     assert!(log_field(&spill, "overflow_rows") > 0, "{spill}");
+}
+
+/// F8: F5's attributes under the writer's default dynamic column cap, so
+/// every input holds a column for each and no row overflows, with the
+/// route's column pair cap at 1 against the unit's `k`, `tags` and `host`.
+/// The route refuses the unit after its spill.
+#[tokio::test]
+async fn f8_scatter_refuses_more_column_pairs_than_the_cap() {
+    let mut fixture = f1();
+    for s in &mut fixture {
+        for r in &mut s.input.records {
+            r.attrs.push((
+                "tags".to_string(),
+                AttrValue::List(vec![AttrValue::Str("a".into())]),
+            ));
+            r.attrs
+                .push(("host".to_string(), AttrValue::Str("h".into())));
+        }
+    }
+    let base = f1_config(&fixture).await;
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            column_pair_cap: Some(1),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let pair = differential(
+        "scatter-f8",
+        &fixture,
+        &base,
+        knobs,
+        Expect::Fallback("column_pairs"),
+    )
+    .await;
+    let spill = pair
+        .candidate
+        .run
+        .line("scatter spill wrote the unit's rows");
+    assert_eq!(log_field(&spill, "overflow_rows"), 0, "{spill}");
+    assert_eq!(log_field(&spill, "column_pairs"), 1, "{spill}");
+    let line = pair.candidate.run.line("scatter route refused the unit");
+    assert_eq!(log_field(&line, "rows_read"), unit_rows(&fixture), "{line}");
 }
 
 /// F6: F1 under a stored-size target of half the memory target. The route
