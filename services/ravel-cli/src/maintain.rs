@@ -1971,9 +1971,9 @@ type BucketTask = (usize, u32, u32, BucketResult);
 
 /// Compact every bucket in `work` (already in deterministic walk order) with up
 /// to `concurrency` buckets in flight at once, invoking `on_ready` for each
-/// bucket, with the report of that bucket's own [`RequestLedger`], in walk order as soon as its contiguous prefix has
-/// completed. A
-/// bucket that finishes out of order is buffered until every earlier bucket has
+/// bucket, with the report of that bucket's own [`RequestLedger`], in walk
+/// order as soon as its contiguous prefix has completed. A bucket that
+/// finishes out of order is buffered until every earlier bucket has
 /// also finished, so `on_ready` always sees shard-then-hour order regardless of
 /// completion order (contiguous-prefix streaming), while a slow bucket does not
 /// stall the buckets after it from running.
