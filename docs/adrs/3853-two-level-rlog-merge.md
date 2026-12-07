@@ -1710,7 +1710,10 @@ describe what was built. This correction states what runs. S3 and S6 stand.
   first part PUT. A unit is never split between the two routes, so
   `scatter_rows` and `fallback_rows` each count whole units. The window
   budget is checked for every stream by a planning pass over the spilled
-  fragments (`plan_windows`) before the build starts. A stream that would
+  fragments (`plan_windows`) before the build starts. The pass lists one
+  scratch range's chunk entries at a time, keeps nothing it decodes past
+  that range, and charges the listed entries to the merge memory tracker
+  when one is installed. A stream that would
   carry more than the budget into its next window refuses the unit, with
   the label `carry_over_budget`. The last sentence of S5 changes the same
   way: an ordering window over its budget sends back the unit, not a range.
@@ -1726,13 +1729,15 @@ describe what was built. This correction states what runs. S3 and S6 stand.
     column in its input object (column overflow);
   - the unit holds more distinct dynamic column `(name, type)` pairs than
     the writer's column cap;
-  - the spill's row total is not the unit's record count;
   - a stream's window carry passes the budget;
   - scratch admission refuses the need, or an extent write would pass the
     need or the scratch cap.
 
   Each case has a stable `fallback_reason` label (`ScatterRefusal::label`).
-  `docs/guides/operations/maintenance.md` lists the labels.
+  `docs/guides/operations/maintenance.md` lists the labels. A spilled row
+  total that differs from the inputs' footers is a defect, not a property
+  of the unit: `spill_inputs` returns it as an invariant error, and the run
+  fails without falling back.
 - **S4: what is enforced.** S4 has every extent write check the unit's live
   scratch bytes against the reservation. This version charges every extent
   write, cumulatively, against D2's need. It then charges the write against

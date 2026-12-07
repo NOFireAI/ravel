@@ -909,10 +909,7 @@ pub(super) async fn plan_windows(
             .first()
             .map(|r| r.ranges().to_vec())
             .unwrap_or_default();
-        if let Some(i) = readers
-            .iter()
-            .position(|r| r.ranges() != ranges.as_slice())
-        {
+        if let Some(i) = readers.iter().position(|r| r.ranges() != ranges.as_slice()) {
             return Err(invariant(format!(
                 "reader {i}'s ranges differ from reader 0's"
             )));

@@ -559,7 +559,8 @@ builds it`, with the bucket, `reason`, `detail`, `rows_read` and `unit_rows`.
 `rows_read` is absent when the spill stopped partway. An error that is not a
 refusal fails the run exactly as a two-level merge error would, and does not
 fall back: a store error, a scratch I/O error, or a deadline check that
-abandons the run.
+abandons the run. A spill whose row total differs from the inputs' footers is
+such an error, not a refusal.
 
 | `reason` | When |
 |---|---|
@@ -572,7 +573,6 @@ abandons the run.
 | `scratch_cap` | An extent write would take the directory past `--maintain-scratch-max-bytes`. |
 | `column_overflow` | A gathered row carries a residual attribute with no column in its input object. |
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
-| `row_total` | The spill's row total is not the unit's record count. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 
 The need is the two-level merge's figure, not one measured for this route.
