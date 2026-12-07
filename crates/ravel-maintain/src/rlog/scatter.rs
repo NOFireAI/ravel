@@ -16,9 +16,10 @@
 //!    [`crate::compact::check_unit_estimate_after_plan`] (issue #4927): a
 //!    unit the model says cannot publish inside its lifetime stops with an
 //!    error, not a refusal.
-//! 3. Before the first block GET, the unit reserves the two-level merge's
-//!    scratch need ([`scratch_need_percent`] of its inputs' stored bytes,
-//!    ADR-3853 D2). A refused admission is a refusal.
+//! 3. Before the first block GET, the unit reserves the route's scratch need
+//!    ([`CompactorConfig::rlog_scatter_scratch_need_percent`] of its inputs'
+//!    stored bytes, by default the two-level merge's ADR-3853 D2 figure). A
+//!    refused admission is a refusal.
 //! 4. During the spill, every extent write is charged to a
 //!    [`RouteAllowance`], which refuses a write that would take the spill's
 //!    bytes past that need or the unit past `--maintain-scratch-max-bytes`.
@@ -61,7 +62,7 @@ use super::scatter_spill::{DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, 
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
     ScratchUnit, TwoLevelTarget, level2_encode_builders, level2_ranges, lock_scratch_dir,
-    scratch_blocking, scratch_need_percent, usable_cores,
+    scratch_blocking, usable_cores,
 };
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
@@ -323,6 +324,17 @@ impl ScratchAllowance for RouteAllowance {
     }
 }
 
+/// The route's scratch need in percent of its inputs' stored bytes. A test's
+/// `SCRATCH_NEED_PERCENT` override, which the two-level merge reads too, wins
+/// over the configuration.
+fn route_need_percent(config: &CompactorConfig) -> u64 {
+    #[cfg(test)]
+    if let Some(percent) = super::SCRATCH_NEED_PERCENT.with(std::cell::Cell::get) {
+        return percent;
+    }
+    u64::from(config.rlog_scatter_scratch_need_percent)
+}
+
 /// Check 1 of the module docs: the scratch directory the route runs in, or
 /// the refusal of a unit the route cannot take, decided from the
 /// configuration alone. `keyed_input` is the first input carrying a sort
@@ -514,7 +526,9 @@ pub(super) async fn scatter_merge(
         .catalogs
         .iter()
         .fold(0u64, |a, c| a.saturating_add(c.object_size));
-    let need = stored.saturating_mul(scratch_need_percent()).div_ceil(100);
+    let need = stored
+        .saturating_mul(route_need_percent(config))
+        .div_ceil(100);
     let dir = scratch_dir.to_path_buf();
     scratch_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| {
@@ -578,6 +592,17 @@ pub(super) async fn scatter_merge(
                 peak_carried_bytes = stats.peak_carried_bytes,
                 peak_held_bytes = stats.peak_held_bytes,
                 scratch_need_bytes = need,
+                stored_bytes = stored,
+                spill_workers = plan.spill.decode_workers,
+                group_memory_bytes = plan.spill.group_memory_bytes,
+                range_workers = plan.range_workers,
+                encode_tasks = plan.encode_tasks,
+                window_budget_bytes = plan.window_budget_bytes,
+                read_ns = stats.read_ns,
+                order_ns = stats.order_ns,
+                append_ns = stats.append_ns,
+                cut_ns = stats.cut_ns,
+                encode_ns = stats.encode_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))

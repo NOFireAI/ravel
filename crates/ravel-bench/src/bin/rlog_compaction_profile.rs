@@ -25,6 +25,16 @@
 //! set. A two-level run reports level-1 and level-2 wall, process CPU and CPU
 //! per record, split at the compactor's own tracing events.
 //!
+//! `--scatter` adds the one-pass scatter route (ADR-3853 S2, issue #4976)
+//! and `--scatter-scratch-need-percent` sets its scratch need. Every run
+//! reports which route built the bucket from the request ledger
+//! (`two_level`, `scatter` or `single_level`), the route's counters and stage
+//! split, and an output identity (the sorted L1 segment keys and blake3
+//! hashes of the segments and the compaction record) for a text diff
+//! between runs. With `--scatter` the run exits non-zero unless the route
+//! built every record; without it, a scratch directory and a resident
+//! ceiling must have produced level-1 groups.
+//!
 //! Measurement only: it changes no library behaviour. One JSON document goes
 //! to stdout, a human table to stderr.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -51,7 +61,7 @@ use ravel_maintain::rlog_copy_census::{
 };
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
-    RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket, detect_host_memory_total_bytes,
+    RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport, compact_bucket, detect_host_memory_total_bytes,
     host_memory_budget_bytes, merge_memory_budget_bytes, validate_rlog_level2_settings,
     validate_rlog_run_block_target_records, validate_rlog_zstd_level,
 };
@@ -263,15 +273,33 @@ struct Args {
     /// The copy census's minimum rows for a copyable block (rule f).
     #[arg(long, default_value_t = 1_024)]
     census_min_rows: u32,
+    /// Sets `CompactorConfig::rlog_scatter_route`: a unit bound for the
+    /// two-level merge first tries the one-pass scatter route (ADR-3853 S2).
+    /// Off unless given. Needs --scratch-dir. The run exits non-zero unless
+    /// the route built every record of the bucket.
+    #[arg(long)]
+    scatter: bool,
+    /// Sets `CompactorConfig::rlog_scatter_scratch_need_percent`, the scatter
+    /// route's scratch need in percent of its inputs' stored bytes. Unless
+    /// given, the compactor default (130, the two-level merge's figure).
+    /// Needs --scatter.
+    #[arg(long)]
+    scatter_scratch_need_percent: Option<u32>,
 }
 
 impl Args {
     /// Refuses the knob combinations `ravel-cli`'s `ScratchOptions::validate`
     /// refuses: a worker count or run block target without a scratch
-    /// directory, and any of them or the range quantum at zero.
+    /// directory, and any of them or the range quantum at zero. Also refuses
+    /// --scatter without a scratch directory, where the route can only
+    /// refuse, and a scatter need percent without --scatter.
     fn validate_knobs(&self) -> Result<(), String> {
+        if self.scatter_scratch_need_percent.is_some() && !self.scatter {
+            return Err("--scatter-scratch-need-percent needs --scatter".to_string());
+        }
         if self.scratch_dir.is_none() {
             for (set, flag) in [
+                (self.scatter, "--scatter"),
                 (self.level1_workers.is_some(), "--level1-workers"),
                 (self.level2_workers.is_some(), "--level2-workers"),
                 (self.run_block_records.is_some(), "--run-block-records"),
@@ -1593,6 +1621,10 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
     if let Some(records) = args.range_records {
         config.rlog_range_records = records;
     }
+    config.rlog_scatter_route = args.scatter;
+    if let Some(percent) = args.scatter_scratch_need_percent {
+        config.rlog_scatter_scratch_need_percent = percent;
+    }
     let host_total = detect_host_memory_total_bytes();
     let budget = host_total.map(|total| {
         merge_memory_budget_bytes(
@@ -1631,6 +1663,10 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         "rlog_run_memory_target_bytes": config.rlog_run_memory_target_bytes,
         "geometry_floor_decoded_rows": config.geometry_floor_decoded_rows,
         "unit_concurrency": config.unit_concurrency,
+        "rlog_scatter_route": config.rlog_scatter_route,
+        "rlog_scatter_scratch_need_percent": config.rlog_scatter_scratch_need_percent,
+        "rlog_stored_target_bytes": config.rlog_stored_target_bytes(),
+        "rlog_memory_target_bytes": config.rlog_memory_target_bytes(),
         "page_choice": "Exhaustive (RlogConfig::default(); CompactorConfig has no page_choice)",
     });
     (config, resolved)
@@ -1715,6 +1751,130 @@ fn two_level_report(
         "publish_wall_s": wall(window(ended, Some(end))),
         "publish_cpu_s": cpu(window(ended, Some(end))),
         "levels_share_of_process_cpu": share,
+    })
+}
+
+/// The event the scatter route's spill emits once every input is in scratch.
+const SPILL_EVENT: &str = "scatter spill wrote the unit's rows to scratch";
+/// The event the scatter route emits once it has built the unit.
+const BUILT_EVENT: &str = "scatter route built the unit";
+/// The event the scatter route emits when it refuses the unit.
+const REFUSED_EVENT: &str = "scatter route refused the unit";
+
+/// Which merge built the bucket, read from the run's request ledger and
+/// two-level events, never from the flags: `scatter` when the route published
+/// records, `two_level` when the two-level merge ran, `single_level`
+/// otherwise.
+fn route_of(report: &RunRequestReport, two_level_events: usize) -> &'static str {
+    if report.scatter_rows > 0 {
+        "scatter"
+    } else if report.level1_groups > 0 || two_level_events > 0 {
+        "two_level"
+    } else {
+        "single_level"
+    }
+}
+
+/// The build's own timers from the route's built event, in nanoseconds of
+/// wall summed over the tasks that ran them.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildTimers {
+    read_ns: Option<u64>,
+    order_ns: Option<u64>,
+    append_ns: Option<u64>,
+    cut_ns: Option<u64>,
+    encode_ns: Option<u64>,
+}
+
+impl BuildTimers {
+    fn from_event(e: Option<&CapturedEvent>) -> Self {
+        let get = |key: &str| {
+            e.and_then(|e| e.fields.get(key))
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        BuildTimers {
+            read_ns: get("read_ns"),
+            order_ns: get("order_ns"),
+            append_ns: get("append_ns"),
+            cut_ns: get("cut_ns"),
+            encode_ns: get("encode_ns"),
+        }
+    }
+}
+
+/// The scatter route's stages, split at its events: the spill (read-mode
+/// event to the spill event: the route's checks and reservation, then
+/// fetch, decode, gather, partition and push to scratch), the build (spill
+/// event to the built event: the post-spill checks, the window plan, read
+/// back, order, append, part build, encode and part PUT, and the scratch
+/// release) and the publish after the merge. Process CPU per record for each
+/// window; the build's own timers are wall, summed over its tasks, per
+/// record. A missing event leaves its windows null.
+fn scatter_stages(
+    plan: Option<Mark>,
+    spill: Option<Mark>,
+    built: Option<Mark>,
+    ended: Option<Mark>,
+    end: Mark,
+    timers: BuildTimers,
+    records: u64,
+) -> Value {
+    let window = |a: Option<Mark>, b: Option<Mark>| match (a, b) {
+        (Some(a), Some(b)) => Some((b.wall_s - a.wall_s, b.cpu_s - a.cpu_s)),
+        _ => None,
+    };
+    let per_record_us = |s: f64| (records > 0).then(|| s * 1e6 / records as f64);
+    let cpu_us = |w: Option<(f64, f64)>| w.and_then(|w| per_record_us(w.1));
+    let wall = |w: Option<(f64, f64)>| w.map(|w| w.0);
+    let ns_us = |ns: Option<u64>| ns.and_then(|ns| per_record_us(ns as f64 * 1e-9));
+    let spill_w = built.and(window(plan, spill));
+    let build_w = window(spill, built);
+    let share = match (spill_w, build_w) {
+        (Some(a), Some(b)) if end.cpu_s > 0.0 => Some((a.1 + b.1) / end.cpu_s),
+        _ => None,
+    };
+    json!({
+        "cpu_us_per_record": per_record_us(end.cpu_s),
+        "pre_route_cpu_us_per_record": cpu_us(window(Some(Mark { wall_s: 0.0, cpu_s: 0.0 }), plan)),
+        "spill_wall_s": wall(spill_w),
+        "spill_cpu_us_per_record": cpu_us(spill_w),
+        "build_wall_s": wall(build_w),
+        "build_cpu_us_per_record": cpu_us(build_w),
+        "after_build_cpu_us_per_record": cpu_us(window(built, Some(end))),
+        "merge_ended_to_end_wall_s": wall(window(ended, Some(end))),
+        "route_share_of_process_cpu": share,
+        "build_read_wall_us_per_record": ns_us(timers.read_ns),
+        "build_order_wall_us_per_record": ns_us(timers.order_ns),
+        "build_append_wall_us_per_record": ns_us(timers.append_ns),
+        "build_cut_wall_us_per_record": ns_us(timers.cut_ns),
+        "build_encode_wall_us_per_record": ns_us(timers.encode_ns),
+    })
+}
+
+/// The published output's identity: the L1 segment keys sorted, a blake3
+/// over every `(key, bytes)` of them in that order, and one over the
+/// compaction record's key and bytes. Two runs that published the same
+/// objects print the same lines.
+fn output_identity(parts: &[(String, Bytes)], record_key: &str, record: &[u8]) -> Value {
+    let mut sorted: Vec<&(String, Bytes)> = parts.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut segments = blake3::Hasher::new();
+    for (key, data) in &sorted {
+        segments.update(&(key.len() as u64).to_le_bytes());
+        segments.update(key.as_bytes());
+        segments.update(&(data.len() as u64).to_le_bytes());
+        segments.update(data);
+    }
+    let mut rec = blake3::Hasher::new();
+    rec.update(&(record_key.len() as u64).to_le_bytes());
+    rec.update(record_key.as_bytes());
+    rec.update(&(record.len() as u64).to_le_bytes());
+    rec.update(record);
+    json!({
+        "l1_segment_keys": sorted.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        "l1_segments_blake3": segments.finalize().to_hex().to_string(),
+        "compaction_record_key": record_key,
+        "compaction_record_blake3": rec.finalize().to_hex().to_string(),
     })
 }
 
@@ -1875,6 +2035,17 @@ async fn run(
     objects: &[L0Object],
     events: Arc<Mutex<Vec<CapturedEvent>>>,
 ) -> Compacted {
+    run_tuned(args, objects, events, |_| {}).await
+}
+
+/// [`run`] with `tune` applied to the compactor config `args` resolve to,
+/// for a test that needs a setting no flag carries.
+async fn run_tuned(
+    args: &Args,
+    objects: &[L0Object],
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+    tune: impl FnOnce(&mut CompactorConfig),
+) -> Compacted {
     let store = Arc::new(TimingStore::new());
     let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
     let seed_start = Instant::now();
@@ -1891,7 +2062,8 @@ async fn run(
     let bucket = Bucket::new(th, Signal::Logs, SHARD, HOUR);
     let clock = FixedClock::new((i64::from(HOUR) + 1) * NS_PER_HOUR + SEAL_PADDING_NS);
     let ledger = RequestLedger::new();
-    let (config, resolved) = compactor_config(args, ledger.clone());
+    let (mut config, resolved) = compactor_config(args, ledger.clone());
+    tune(&mut config);
 
     events.lock().expect("events lock").clear();
     store.armed.store(true, Ordering::Relaxed);
@@ -1934,6 +2106,7 @@ async fn run(
         .expect("get record");
     let crec = record::decode_compaction(got.data.as_ref()).expect("decode compaction record");
     let mut parts = Vec::new();
+    let mut keyed = Vec::new();
     for p in &crec.parts {
         let key = keys::reconstruct_l1_part_key(&crec, p).expect("part key");
         let data = store
@@ -1941,8 +2114,11 @@ async fn run(
             .await
             .expect("get part")
             .data;
+        keyed.push((key, data.clone()));
         parts.push((p.clone(), data));
     }
+    let identity = output_identity(&keyed, &rec_key, got.data.as_ref());
+    drop(keyed);
     let l0_bytes: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
     let l0_records: u64 = objects.iter().map(|o| o.records).sum();
     let l1_bytes: u64 = crec.parts.iter().map(|p| p.object_size).sum();
@@ -1974,8 +2150,54 @@ async fn run(
         l0_records,
     );
     let lr = ledger.report();
+    let route = route_of(&lr, two_level_events.len());
+    let spill_event = find(SPILL_EVENT);
+    let built_event = find(BUILT_EVENT);
+    let refused_event = find(REFUSED_EVENT);
+    let field_u64 = |e: Option<&CapturedEvent>, key: &str| {
+        e.and_then(|e| e.fields.get(key))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let l0_stored: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
+    let spill_groups = field_u64(spill_event, "groups");
+    let scatter = json!({
+        "scatter_rows": lr.scatter_rows,
+        "fallback_rows": lr.fallback_rows,
+        "fallback_reason": lr.fallback_reason,
+        "spill_events": evs.iter().filter(|e| e.message.contains(SPILL_EVENT)).count(),
+        "built_events": evs.iter().filter(|e| e.message.contains(BUILT_EVENT)).count(),
+        "refused_events": evs.iter().filter(|e| e.message.contains(REFUSED_EVENT)).count(),
+        "refusal_detail": refused_event.and_then(|e| e.fields.get("detail").cloned()),
+        "refusal_rows_read": refused_event.and_then(|e| e.fields.get("rows_read").cloned()),
+        "spill_groups": spill_groups,
+        "inputs_per_group": spill_groups
+            .filter(|g| *g > 0)
+            .map(|g| objects.len() as f64 / g as f64),
+        "spill_workers": field_u64(spill_event, "workers"),
+        "spill_rows": field_u64(spill_event, "rows"),
+        "spill_fragments": field_u64(spill_event, "fragments"),
+        "spill_scratch_bytes": field_u64(spill_event, "scratch_bytes"),
+        "spill_peak_tracked_bytes": field_u64(spill_event, "peak_tracked_bytes"),
+        "group_memory_bytes": field_u64(built_event, "group_memory_bytes"),
+        "range_workers": field_u64(built_event, "range_workers"),
+        "encode_tasks": field_u64(built_event, "encode_tasks"),
+        "window_budget_bytes": field_u64(built_event, "window_budget_bytes"),
+        "windows": field_u64(built_event, "windows"),
+        "scratch_need_bytes": field_u64(built_event, "scratch_need_bytes"),
+        "inputs_stored_bytes": l0_stored,
+        "scratch_over_stored": field_u64(spill_event, "scratch_bytes")
+            .map(|b| b as f64 / l0_stored.max(1) as f64),
+        "stages": scatter_stages(
+            mode_event.map(mark),
+            spill_event.map(mark),
+            built_event.map(mark),
+            find("compaction merge ended").map(mark),
+            Mark { wall_s, cpu_s },
+            BuildTimers::from_event(built_event),
+            l0_records,
+        ),
+    });
     let two_level = json!({
-        "route": if two_level_events.is_empty() { "single-level" } else { "two-level" },
         "two_level_events": two_level_events.len(),
         "event_fields": two_level_events.first().map(|e| e.fields.clone()),
         "split": two_level,
@@ -1985,6 +2207,8 @@ async fn run(
             "level2_workers": lr.level2_workers,
             "level2_ranges": lr.level2_ranges,
             "encode_builders": lr.encode_builders,
+            "scratch_write_bytes": lr.scratch_write_bytes,
+            "scratch_read_bytes": lr.scratch_read_bytes,
         },
     });
     let warnings: Vec<String> = evs
@@ -2020,7 +2244,15 @@ async fn run(
     let record_puts = spans(&|o: &Op| o.kind == OpKind::Put && o.key.starts_with(&record_prefix));
     let other_ops =
         spans(&|o: &Op| rel(o.start) >= ms && !matches!(o.kind, OpKind::Get | OpKind::Put));
+    let part_put_sum_s: f64 = ops
+        .iter()
+        .filter(|o| o.kind == OpKind::Put && !o.key.starts_with(&record_prefix))
+        .map(|o| o.end.saturating_duration_since(o.start).as_secs_f64())
+        .sum();
     drop(ops);
+    let mut scatter = scatter;
+    scatter["stages"]["part_put_wall_us_per_record"] =
+        json!((l0_records > 0).then(|| part_put_sum_s * 1e6 / l0_records as f64));
 
     // The window from the read-mode decision to the last part PUT: fetch,
     // decode, merge, encode, zstd and PUT all run inside it.
@@ -2120,6 +2352,9 @@ async fn run(
         "busiest_thread_cpu_s": busiest,
         "threads_cpu_s": thread_rows.iter().take(8).map(|r| json!({"tid": r.0, "comm": r.1, "cpu_s": r.2})).collect::<Vec<_>>(),
         "timeline": timeline,
+        "route": route,
+        "scatter": scatter,
+        "output_identity": identity,
         "two_level": two_level,
         "request_ledger": ledger_json,
         "warnings": warnings,
@@ -2265,7 +2500,7 @@ fn print_table(doc: &Value) {
     let _ = writeln!(
         out,
         "route {} | level 1 wall {} s cpu {} s ({} us/record) | level 2 wall {} s cpu {} s ({} us/record) | levels share of CPU {}",
-        f(&tl["route"]),
+        f(&r["route"]),
         f(&split["level1_wall_s"]),
         f(&split["level1_cpu_s"]),
         f(&split["level1_cpu_us_per_record"]),
@@ -2277,6 +2512,68 @@ fn print_table(doc: &Value) {
     if let Some(fields) = tl["event_fields"].as_object() {
         let _ = writeln!(out, "two-level event: {}", Value::Object(fields.clone()));
     }
+    let lg = &tl["ledger"];
+    let sc = &r["scatter"];
+    let st = &sc["stages"];
+    let _ = writeln!(
+        out,
+        "route proof: scatter_rows {} fallback_rows {} fallback_reason {} | level-1 groups {} | spill groups {} inputs/group {} spill workers {} | range workers {} (two-level {}) encode tasks {} | scratch written {} (ledger {}) over stored input {} = {} | peak tracked {} (spill {})",
+        f(&sc["scatter_rows"]),
+        f(&sc["fallback_rows"]),
+        f(&sc["fallback_reason"]),
+        f(&lg["level1_groups"]),
+        f(&sc["spill_groups"]),
+        f(&sc["inputs_per_group"]),
+        f(&sc["spill_workers"]),
+        f(&sc["range_workers"]),
+        f(&lg["level2_workers"]),
+        f(&sc["encode_tasks"]),
+        f(&sc["spill_scratch_bytes"]),
+        f(&lg["scratch_write_bytes"]),
+        f(&sc["inputs_stored_bytes"]),
+        f(&sc["scratch_over_stored"]),
+        f(&r["peaks"]["total_bytes"]),
+        f(&sc["spill_peak_tracked_bytes"]),
+    );
+    if !sc["refusal_detail"].is_null() {
+        let _ = writeln!(
+            out,
+            "scatter refusal: {} (rows read {})",
+            f(&sc["refusal_detail"]),
+            f(&sc["refusal_rows_read"])
+        );
+    }
+    let _ = writeln!(
+        out,
+        "scatter stages (us/record): process CPU {} | spill CPU {} (wall {} s) | build CPU {} (wall {} s) | after build CPU {} | build wall timers: read {} order {} append {} cut {} encode {} | part PUT wall {}",
+        f(&st["cpu_us_per_record"]),
+        f(&st["spill_cpu_us_per_record"]),
+        f(&st["spill_wall_s"]),
+        f(&st["build_cpu_us_per_record"]),
+        f(&st["build_wall_s"]),
+        f(&st["after_build_cpu_us_per_record"]),
+        f(&st["build_read_wall_us_per_record"]),
+        f(&st["build_order_wall_us_per_record"]),
+        f(&st["build_append_wall_us_per_record"]),
+        f(&st["build_cut_wall_us_per_record"]),
+        f(&st["build_encode_wall_us_per_record"]),
+        f(&st["part_put_wall_us_per_record"]),
+    );
+    let id = &r["output_identity"];
+    for key in id["l1_segment_keys"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "identity: segment {}", f(key));
+    }
+    let _ = writeln!(
+        out,
+        "identity: segments blake3 {}",
+        f(&id["l1_segments_blake3"])
+    );
+    let _ = writeln!(
+        out,
+        "identity: record {} blake3 {}",
+        f(&id["compaction_record_key"]),
+        f(&id["compaction_record_blake3"])
+    );
     let t = &r["timeline"];
     let _ = writeln!(out, "timeline (s from call start):");
     for k in [
@@ -2542,6 +2839,7 @@ fn main() {
     let profiled = cfg!(feature = "profiling")
         && std::env::var_os(ravel_bench::profiling::PROFILE_ENV).is_some_and(|p| !p.is_empty());
     let mut failures = check_figures(&doc, args.inputs, args.page_choice_ab, profiled);
+    failures.extend(check_route(&doc, &args));
     failures.extend(check_two_level(&doc, &args));
     failures.extend(check_copy_census(&doc, args.copy_census));
     let rate = doc["run"][RATE_KEY].as_f64().unwrap_or(f64::NAN);
@@ -2776,22 +3074,75 @@ const TWO_LEVEL_FIGURES: [&str; 7] = [
 /// event.
 const LEVELS_SHARE_BAND: (f64, f64) = (0.80, 1.0);
 
+/// The route the run report says built the bucket, against the flags. With
+/// `--scatter`, the scatter route must have published every record of the
+/// bucket (`scatter_rows` equal to `records_in`, `fallback_rows` zero) and the
+/// resolved config must carry the route switch and the need percent given.
+/// Without it, a scratch directory and a resident ceiling must have sent the
+/// bucket through level 1 (`level1_groups` above zero). The figures are the
+/// request ledger's, so a run whose route fell back fails whatever the flags
+/// asked for.
+fn check_route(doc: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
+    let run = &doc["run"];
+    let sc = &run["scatter"];
+    if args.scatter {
+        let records = run["records_in"].as_u64();
+        let scatter_rows = sc["scatter_rows"].as_u64();
+        let fallback_rows = sc["fallback_rows"].as_u64();
+        if records.is_none() || scatter_rows != records || fallback_rows != Some(0) {
+            failures.push(format!(
+                "route {}: scatter_rows {} fallback_rows {} fallback_reason {} for {} records, want every record built by the scatter route",
+                run["route"],
+                sc["scatter_rows"],
+                sc["fallback_rows"],
+                sc["fallback_reason"],
+                run["records_in"]
+            ));
+        }
+        if run["config"]["rlog_scatter_route"] != true {
+            failures.push(format!(
+                "config rlog_scatter_route {}, want true",
+                run["config"]["rlog_scatter_route"]
+            ));
+        }
+        if let Some(want) = args.scatter_scratch_need_percent
+            && run["config"]["rlog_scatter_scratch_need_percent"].as_u64() != Some(u64::from(want))
+        {
+            failures.push(format!(
+                "config rlog_scatter_scratch_need_percent {}, want {want}",
+                run["config"]["rlog_scatter_scratch_need_percent"]
+            ));
+        }
+    } else if args.scratch_dir.is_some() && args.merge_resident_ceiling_bytes.is_some() {
+        let groups = run["two_level"]["ledger"]["level1_groups"].as_u64();
+        if groups.is_none_or(|g| g == 0) {
+            failures.push(format!(
+                "route {}: level1_groups {}, want above zero",
+                run["route"], run["two_level"]["ledger"]["level1_groups"]
+            ));
+        }
+    }
+    failures
+}
+
 /// With `--scratch-dir` set the run must have taken the two-level route
 /// once, report every `TWO_LEVEL_FIGURES` key exactly once and positive, have
 /// its levels cover `LEVELS_SHARE_BAND` of the process CPU, and carry every
 /// knob it was given in the resolved config and, for the worker counts, in
-/// the two-level event. Without a scratch directory nothing is checked.
+/// the two-level event. Without a scratch directory, or with `--scatter`
+/// (which [`check_route`] checks instead), nothing is checked.
 fn check_two_level(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
-    if args.scratch_dir.is_none() {
+    if args.scratch_dir.is_none() || args.scatter {
         return failures;
     }
     let run = &doc["run"];
     let tl = &run["two_level"];
-    if tl["route"] != "two-level" || tl["two_level_events"] != 1 {
+    if run["route"] != "two_level" || tl["two_level_events"] != 1 {
         failures.push(format!(
-            "route {} with {} two-level events, want two-level with 1",
-            tl["route"], tl["two_level_events"]
+            "route {} with {} two-level events, want two_level with 1",
+            run["route"], tl["two_level_events"]
         ));
     }
     let text = serde_json::to_string(run).unwrap_or_default();
