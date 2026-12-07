@@ -238,7 +238,14 @@ Process CPU per line has an expected band per shape, stated for the default
 flags: 27 to 40 µs for cluster and 11 to 16 µs for grouped. Their source is
 the runs of 2026-12-07 below, all on one x86_64 16 vCPU host: seven cluster
 runs measured 33.17 to 35.66 and seven grouped runs 13.18 to 14.09. Each band
-leaves at least 12% on either side of its measured range. The grouped band
+leaves at least 12% on either side of its measured range. Those runs are of
+a tree cut before three changes that
+[results-2026-12-07.md](results-2026-12-07.md) measures. With them, main at
+`8ae6b038f` measures 28.54 to 29.87 over nine clean cluster runs, also on an
+x86_64 16 vCPU host, which is 5.7% above the cluster band's floor, not 12%.
+The band's constants in the bench have not been moved; a further cut of that
+size needs them moved first, or a correct run fails `--enforce-cpu-band`. The
+grouped shape was not measured again. The grouped band
 also holds the first round's default, `--declare-typed-columns` and
 `stage-timing` repetitions (13.42 to 13.98) and its `--gzip` ones (14.79 to
 15.93). The summary names the shape and its band and says whether every
