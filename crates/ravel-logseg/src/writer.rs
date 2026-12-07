@@ -1116,6 +1116,7 @@ impl RlogWriter {
                     }
                 }
             }
+            bloom_probe::record(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -2135,6 +2136,7 @@ impl RlogWriter {
                     }
                 }
             }
+            bloom_probe::record(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -3112,12 +3114,50 @@ fn emit_view(
 
 /// A test-only handle on the writer's bloom text insert, used by the
 /// allocation pin (`tests/bloom_insert_alloc_pin.rs`), which has to drive the
-/// insert alone: the block encode around it allocates by construction.
+/// insert alone: the block encode around it allocates by construction. It
+/// also reads back the staging counts of the blooms the writer built, for
+/// the staging-count tests (`tests/bloom_staging_cluster.rs`).
 ///
 /// Not part of the crate's supported API.
 #[doc(hidden)]
 pub mod bloom_probe {
-    use crate::bloom::BloomBuilder;
+    use std::cell::Cell;
+
+    use crate::bloom::{BloomBuilder, StagingCounts};
+
+    thread_local! {
+        static STAGED: Cell<StagingCounts> = const {
+            Cell::new(StagingCounts {
+                texts: 0,
+                texts_skipped: 0,
+                keys: 0,
+                keys_cached: 0,
+                probes: 0,
+                staged: 0,
+            })
+        };
+    }
+
+    /// The staging counts of every block bloom the writer built on this
+    /// thread since the previous call, summed, for the staging-count tests.
+    pub fn take_staging_counts() -> StagingCounts {
+        STAGED.with(Cell::take)
+    }
+
+    /// Adds `builder`'s staging counts to this thread's sum.
+    pub(super) fn record(builder: &BloomBuilder) {
+        let b = builder.staging_counts();
+        STAGED.with(|c| {
+            let mut s = c.get();
+            s.texts += b.texts;
+            s.texts_skipped += b.texts_skipped;
+            s.keys += b.keys;
+            s.keys_cached += b.keys_cached;
+            s.probes += b.probes;
+            s.staged += b.staged;
+            c.set(s);
+        });
+    }
 
     /// Inserts `bytes`' word tokens, and its exact bytes when short, into
     /// `builder` under `column_id`, as the writer does for every block.
