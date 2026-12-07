@@ -756,6 +756,17 @@ name = "logs_ingest_cpu"
 path = "tests/logs_ingest_cpu.rs"
 bench = false
 
+# Prototype: OTLP logs bodies decoded straight to per-shard columnar batches,
+# priced against the row path by thread CPU per line (issue #4978).
+[[bench]]
+name = "logs_direct_decode"
+harness = false
+
+[[test]]
+name = "logs_direct_decode"
+path = "tests/logs_direct_decode.rs"
+bench = false
+
 [[bin]]
 name = "page_codec_bakeoff"
 path = "src/bin/page_codec_bakeoff.rs"
