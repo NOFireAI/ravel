@@ -1304,34 +1304,23 @@ impl ColumnarLogBatch {
         out.residual_attrs = rows_of(&self.residual_attrs, &range, "residual_attrs")?.to_vec();
 
         let refs = rows_of(&self.stream_refs, &range, "stream_refs")?;
-        let mut remap: Vec<Option<u32>> = vec![None; self.stream_ids.len()];
-        for &r in refs {
-            let slot = remap.get_mut(r as usize).ok_or_else(|| {
-                malformed(format!(
-                    "stream_refs entry {r} past {} stream ids",
-                    self.stream_ids.len()
-                ))
-            })?;
-            *slot = Some(0);
+        let (used, positions) = compact_ids(refs, self.stream_ids.len(), |r| {
+            format!(
+                "stream_refs entry {r} past {} stream ids",
+                self.stream_ids.len()
+            )
+        })?;
+        for i in used {
+            let i = i as usize;
+            out.stream_ids.push(self.stream_ids[i]);
+            out.stream_attrs.push(
+                self.stream_attrs
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| malformed(format!("stream {i} has no stream_attrs blob")))?,
+            );
         }
-        let mut next = 0u32;
-        for (i, slot) in remap.iter_mut().enumerate() {
-            if slot.is_some() {
-                *slot = Some(next);
-                next += 1;
-                out.stream_ids.push(self.stream_ids[i]);
-                out.stream_attrs.push(
-                    self.stream_attrs
-                        .get(i)
-                        .cloned()
-                        .ok_or_else(|| malformed(format!("stream {i} has no stream_attrs blob")))?,
-                );
-            }
-        }
-        out.stream_refs = refs
-            .iter()
-            .map(|&r| remap[r as usize].unwrap_or(0))
-            .collect();
+        out.stream_refs = positions;
 
         let mut dicts: Vec<Option<StrColumnDict>> = Vec::new();
         for (ci, c) in self.dyn_columns.iter().enumerate() {
@@ -1543,6 +1532,28 @@ fn malformed(message: String) -> LogSegError {
     LogSegError::MalformedColumnarBatch(message)
 }
 
+/// The distinct ids of `ids`, ascending, and each id's position among
+/// them. Costs O(k log k) in the k ids given, never O(len), so a short
+/// slice of a batch with many streams or entries stays short. An id at
+/// or past `len` is refused with `past(id)`.
+fn compact_ids(
+    ids: &[u32],
+    len: usize,
+    past: impl Fn(u32) -> String,
+) -> Result<(Vec<u32>, Vec<u32>), LogSegError> {
+    if let Some(&id) = ids.iter().find(|&&id| id as usize >= len) {
+        return Err(malformed(past(id)));
+    }
+    let mut used = ids.to_vec();
+    used.sort_unstable();
+    used.dedup();
+    let positions = ids
+        .iter()
+        .map(|id| used.binary_search(id).unwrap_or(0) as u32)
+        .collect();
+    Ok((used, positions))
+}
+
 /// `values[range]`, or a typed refusal naming the buffer when it is short.
 fn rows_of<'a, T>(
     values: &'a [T],
@@ -1679,22 +1690,15 @@ impl StrColumnDict {
                 self.ids.len()
             ))
         })?;
-        let mut remap: Vec<u32> = vec![u32::MAX; self.distinct.len()];
-        for &id in ids {
-            *remap
-                .get_mut(id as usize)
-                .ok_or_else(|| malformed(format!("dictionary id {id} past its entries")))? = 0;
-        }
-        let mut distinct = Vec::new();
-        for (i, slot) in remap.iter_mut().enumerate() {
-            if *slot != u32::MAX {
-                *slot = distinct.len() as u32;
-                distinct.push(self.distinct[i].clone());
-            }
-        }
+        let (used, ids) = compact_ids(ids, self.distinct.len(), |id| {
+            format!("dictionary id {id} past its entries")
+        })?;
         Ok(StrColumnDict {
-            distinct,
-            ids: ids.iter().map(|&id| remap[id as usize]).collect(),
+            distinct: used
+                .iter()
+                .map(|&i| self.distinct[i as usize].clone())
+                .collect(),
+            ids,
         })
     }
 
@@ -2708,6 +2712,66 @@ mod tests {
                 "row {row} (stream {n}) must resolve to its sorted position"
             );
         }
+    }
+
+    /// A slice whose rows use a sparse, unordered subset of a wide batch's
+    /// streams keeps exactly those streams, ascending, with each row's ref
+    /// rewritten to its stream's new position and blobs kept beside ids.
+    #[test]
+    fn slice_keeps_the_streams_its_rows_use_in_batch_order() {
+        let mut records: Vec<LogRecord> = (0..300).map(|n| wide_record(n, 0)).collect();
+        records.splice(100..100, [250, 7, 120, 7].map(|n| wide_record(n, 1)));
+        let batch = ColumnarLogBatch::from_records(&records);
+        let slice = batch.slice(100..104).expect("slice");
+        slice.validate().expect("slice is well formed");
+        assert_eq!(
+            slice.stream_ids,
+            vec![wide_id(7), wide_id(120), wide_id(250)]
+        );
+        assert_eq!(
+            slice.stream_attrs,
+            vec![
+                wide_attrs_blob(7),
+                wide_attrs_blob(120),
+                wide_attrs_blob(250)
+            ]
+        );
+        assert_eq!(slice.stream_refs, vec![2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn slice_refuses_a_stream_ref_past_the_stream_ids() {
+        let mut batch = minimal_batch(3);
+        batch.stream_refs = vec![0, 1, 0];
+        assert_malformed(
+            batch.slice(0..3).map(|_| ()),
+            "stream_refs entry 1 past 1 stream ids",
+        );
+    }
+
+    /// Narrowing keeps the entries cells `slots` reference, in dictionary
+    /// order, and renumbers ids to match; an id past the entries is refused.
+    #[test]
+    fn narrowed_dictionary_keeps_referenced_entries_in_order() {
+        let dict = StrColumnDict {
+            distinct: [b"a", b"b", b"c", b"d", b"e"].map(|v| v.to_vec()).to_vec(),
+            ids: vec![4, 1, 4, 0, 3, 2],
+        };
+        let narrowed = dict.narrowed(1..5).expect("narrowed");
+        assert_eq!(
+            narrowed.distinct,
+            [b"a", b"b", b"d", b"e"].map(|v| v.to_vec()).to_vec()
+        );
+        assert_eq!(narrowed.ids, vec![1, 3, 0, 2]);
+
+        let bad = StrColumnDict {
+            distinct: vec![b"a".to_vec()],
+            ids: vec![0, 1],
+        };
+        assert_malformed(
+            bad.narrowed(0..2).map(|_| ()),
+            "dictionary id 1 past its entries",
+        );
     }
 
     /// One row-length violation at a time: builds an otherwise-valid
