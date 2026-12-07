@@ -1219,19 +1219,23 @@ pub struct Cli {
     pub maintain_unit_concurrency: usize,
 
     /// Turn off RLOG compaction unit admission (issue #4927). Admission
-    /// estimates each logs or audit compaction unit's wall time from its
-    /// planned row count and the units already running, and defers a unit
-    /// to the next maintain tick when starting it would put an estimate past
-    /// `--maintain-unit-admission-fraction` of `max_compaction_lifetime`. It
-    /// never refuses a unit. With this flag every unit starts at once, as
+    /// grants each logs or audit compaction unit 1/k of the merge cursor
+    /// budget as its resident ceiling and 1/k of the cores, for the largest k
+    /// up to `--maintain-unit-concurrency` at which the unit's estimated wall
+    /// time, from its row count and the level worker counts that grant
+    /// gives, stays within `--maintain-unit-admission-fraction` of
+    /// `max_compaction_lifetime`. A unit whose grant is not free yet waits
+    /// for a later maintain tick; one that fits at no k runs alone. It never
+    /// refuses a unit. With this flag every unit starts at once with 1/m of
+    /// the budget and cores, m being `--maintain-unit-concurrency`, as
     /// before. The lifetime deadline checks stay on either way.
     #[arg(long = "no-maintain-unit-admission", action = clap::ArgAction::SetFalse)]
     pub maintain_unit_admission: bool,
 
     /// The share of `max_compaction_lifetime` an admitted unit's estimated
-    /// wall time may reach (issue #4927). The estimate's calibration band is
-    /// 0.95 to 1.15 of measured, so the default 0.6 keeps a unit at the top
-    /// of the band inside the lifetime with room for listing and publish.
+    /// wall time may reach (issue #4927). Measured wall time ran 0.60 to
+    /// 1.45 times the estimate on the calibration runs, so at the default
+    /// 0.6 a unit at the top of that band still ends inside the lifetime.
     /// Values outside (0, 1] and `NaN` are refused at startup.
     #[arg(
         long,
