@@ -255,10 +255,10 @@ async fn export_metrics(
             Err(response) => return *response,
         };
 
-    // `decode` consumes the chunked body, so prost's own return frees the
+    // `decode` consumes the body, so prost's own return frees the
     // retained inflate chunks: it copies them into owned protobuf structs and
     // nothing borrows them afterwards.
-    let request = match ExportMetricsServiceRequest::decode(body) {
+    let request = match body.decode::<ExportMetricsServiceRequest>() {
         Ok(request) => request,
         Err(err) => {
             return (
@@ -354,7 +354,7 @@ async fn export_logs(
             Err(response) => return *response,
         };
 
-    let request = match ExportLogsServiceRequest::decode(body) {
+    let request = match body.decode::<ExportLogsServiceRequest>() {
         Ok(request) => request,
         Err(err) => {
             return (
@@ -497,7 +497,7 @@ async fn export_traces(
             Err(response) => return *response,
         };
 
-    let request = match ExportTraceServiceRequest::decode(body) {
+    let request = match body.decode::<ExportTraceServiceRequest>() {
         Ok(request) => request,
         Err(err) => {
             return (
@@ -1539,6 +1539,108 @@ pub(crate) mod tests {
                 sample_value(&scraped_before, &series(FAILURES, signal)),
                 "{signal}: a newer marker is not a lookup failure"
             );
+        }
+    }
+
+    /// Sends `body` to the `signal` handler on `state` with `headers`, and
+    /// returns the status and the response body text.
+    async fn post_otlp(
+        state: &Arc<GatewayState>,
+        signal: Signal,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> (StatusCode, String) {
+        let body = Bytes::from(body);
+        let response = match signal {
+            Signal::Metrics => {
+                export_metrics(
+                    State(state.clone()),
+                    admitted_tenant(),
+                    no_permit(),
+                    no_pending_ack(),
+                    headers,
+                    body,
+                )
+                .await
+            }
+            Signal::Logs => {
+                export_logs(
+                    State(state.clone()),
+                    admitted_tenant(),
+                    no_permit(),
+                    no_pending_ack(),
+                    headers,
+                    body,
+                )
+                .await
+            }
+            _ => {
+                export_traces(
+                    State(state.clone()),
+                    admitted_tenant(),
+                    no_permit(),
+                    no_pending_ack(),
+                    headers,
+                    body,
+                )
+                .await
+            }
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, String::from_utf8(body.to_vec()).expect("utf8 body"))
+    }
+
+    /// Issue #4958: a truncated OTLP protobuf body answers 400 with the same
+    /// body text on the identity path (decoded from the contiguous slice) and
+    /// on the gzip path (decoded through the inflate chunks), for every
+    /// truncation offset of a one-resource request of each signal. The
+    /// literal texts were captured on the code before the contiguous decode
+    /// existed. Each request is one top-level field with a one-byte length, so
+    /// a one-byte prefix stops inside that length and every longer prefix
+    /// stops inside the field.
+    #[tokio::test]
+    async fn a_truncated_body_answers_the_same_400_on_both_encodings() {
+        let state = state_with_limits(AdmissionLimits::default());
+        let cases = [
+            (
+                Signal::Metrics,
+                compressible_request(3).encode_to_vec(),
+                "ExportMetricsServiceRequest.resource_metrics",
+            ),
+            (
+                Signal::Logs,
+                minimal_log_request().encode_to_vec(),
+                "ExportLogsServiceRequest.resource_logs",
+            ),
+            (
+                Signal::Spans,
+                minimal_trace_request().encode_to_vec(),
+                "ExportTraceServiceRequest.resource_spans",
+            ),
+        ];
+        for (signal, encoded, field) in cases {
+            assert!(encoded.len() < 130, "{signal:?}: one-byte field length");
+            for cut in 1..encoded.len() {
+                let prefix = encoded[..cut].to_vec();
+                let identity = post_otlp(&state, signal, HeaderMap::new(), prefix.clone()).await;
+                let gzipped = post_otlp(&state, signal, gzip_headers(), gzip(&prefix)).await;
+                let cause = if cut == 1 {
+                    "invalid varint"
+                } else {
+                    "buffer underflow"
+                };
+                let expected = (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid OTLP payload: failed to decode Protobuf message: {field}: {cause}"
+                    ),
+                );
+                assert_eq!(identity, expected, "{signal:?} identity, cut {cut}");
+                assert_eq!(gzipped, expected, "{signal:?} gzip, cut {cut}");
+            }
         }
     }
 }
