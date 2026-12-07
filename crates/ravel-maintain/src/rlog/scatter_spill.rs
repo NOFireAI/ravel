@@ -1384,15 +1384,16 @@ mod tests {
         fixture_over(store, keys, objects).await
     }
 
-    async fn fixture_over(
-        store: Arc<CountingStore>,
+    /// The catalogs of `keys`, in order, and the sorted union of their
+    /// stream ids.
+    async fn catalogs_over(
+        store: &CountingStore,
         keys: Vec<String>,
-        objects: Vec<Bytes>,
-    ) -> Fixture {
+    ) -> (Arc<[RlogInputCatalog]>, Vec<LogStreamId>) {
         let mut catalogs = Vec::new();
         for key in keys {
             catalogs.push(
-                load_catalog_from_object(&*store, &CompactorConfig::default(), key, true)
+                load_catalog_from_object(store, &CompactorConfig::default(), key, true)
                     .await
                     .expect("catalog"),
             );
@@ -1401,7 +1402,15 @@ mod tests {
         for c in &catalogs {
             ids.extend(c.reader.stream_dir().entries().iter().map(|e| e.stream_id));
         }
-        let stream_ids: Vec<LogStreamId> = ids.into_iter().collect();
+        (catalogs.into(), ids.into_iter().collect())
+    }
+
+    async fn fixture_over(
+        store: Arc<CountingStore>,
+        keys: Vec<String>,
+        objects: Vec<Bytes>,
+    ) -> Fixture {
+        let (catalogs, stream_ids) = catalogs_over(&store, keys).await;
         let mut expected = vec![Vec::new(); stream_ids.len()];
         for (i, bytes) in objects.iter().enumerate() {
             for (r, record) in decode_all(bytes).iter().enumerate() {
@@ -1418,7 +1427,7 @@ mod tests {
         store.reset();
         Fixture {
             store,
-            catalogs: catalogs.into(),
+            catalogs,
             stream_ids,
             expected,
             objects,
@@ -2186,10 +2195,277 @@ mod tests {
             prop_assert_eq!(spilled.rows, f.catalogs.iter().map(|c| c.record_count).sum::<u64>());
             let got = per_stream(&read_back(&spilled), f.stream_ids.len());
             for (s, (g, w)) in got.iter().zip(&f.expected).enumerate() {
-                prop_assert_eq!(g, w, "stream {}", s);
+                let first = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i));
+                let brief = |x: Option<&Seen>| x.map(|x| (x.input, x.source_row));
+                prop_assert!(
+                    first.is_none(),
+                    "stream {} differs first at row {:?}: got {:?}, want {:?}",
+                    s,
+                    first,
+                    brief(first.and_then(|i| g.get(i))),
+                    brief(first.and_then(|i| w.get(i)))
+                );
             }
             drop(spilled);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
+    }
+
+    /// A unit's defaults: the 256 MiB share, and one decode worker per core
+    /// of the unit's share.
+    #[test]
+    fn unit_defaults_follow_the_core_share() {
+        super::super::USABLE_CORES_OVERRIDE.with(|c| c.set(Some(12)));
+        let config = CompactorConfig {
+            unit_concurrency: 3,
+            ..CompactorConfig::default()
+        };
+        let p = SpillParams::for_unit(&config);
+        super::super::USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(p.decode_workers, 4);
+        assert_eq!(p.group_memory_bytes, 256 << 20);
+        assert_eq!(p.column_pair_cap, DEFAULT_COLUMN_PAIR_CAP);
+    }
+
+    /// The groups close before the input that would pass the share, hold at
+    /// least one input, and cover the inputs in order.
+    #[test]
+    fn groups_cut_consecutive_inputs_at_the_share() {
+        assert_eq!(plan_groups(&[4, 4, 4, 4, 4], 8), [0..2, 2..4, 4..5]);
+        assert_eq!(plan_groups(&[9, 1, 9], 8), [0..1, 1..2, 2..3]);
+        assert_eq!(plan_groups(&[3, 3, 3], u64::MAX), [0..3]);
+        assert_eq!(plan_groups(&[3, 3], 0), [0..1, 1..2]);
+        assert!(plan_groups(&[], 8).is_empty());
+    }
+
+    /// Wall-clock cost per row of each spill phase over 100 inputs of the
+    /// real shape (9,400 rows over 1,250 streams each, the mixed attribute
+    /// shape), single worker, five repetitions with the load average beside
+    /// each: read plus decode plus gather, the partition, and `push_pieces`,
+    /// with scratch bytes per row, plus one whole `spill_inputs` run per
+    /// repetition. Run in release:
+    /// `cargo test --release -p ravel-maintain --lib
+    /// rlog::scatter_spill::tests::probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement probe, run in release"]
+    fn probe_spill_phases() {
+        const INPUTS: usize = 100;
+        const STREAMS: u32 = 1_250;
+        const ROWS_PER_INPUT: usize = 9_400;
+        const ROWS: u64 = (INPUTS * ROWS_PER_INPUT) as u64;
+        const REPS: usize = 5;
+        let idents: Vec<_> = (0..STREAMS).map(stream_ident).collect();
+        let input = |i: usize| -> Vec<LogRecord> {
+            let mut out = Vec::with_capacity(ROWS_PER_INPUT);
+            for s in 0..STREAMS as usize {
+                let rows = if s % 25 < 13 { 8 } else { 7 };
+                let base = T0 + ((i * 7919 + s * 31) % 4096) as i64 * 1_000;
+                for k in 0..rows {
+                    let n = s * 8 + k;
+                    out.push(rec(
+                        &idents[s],
+                        base + k as i64 * 3,
+                        format!("body {i} {s} {k}"),
+                        mixed_attrs(n, i as i64),
+                        n,
+                    ));
+                }
+            }
+            out
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let objects: Vec<Bytes> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let input = &input;
+                    scope.spawn(move || {
+                        (t..INPUTS)
+                            .step_by(threads)
+                            .map(|i| {
+                                let records = input(i);
+                                assert_eq!(records.len(), ROWS_PER_INPUT);
+                                (i, write_object(&records, RlogConfig::default(), i as u64 + 1))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all: Vec<(usize, Bytes)> = handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("writer thread"))
+                .collect();
+            all.sort_by_key(|(i, _)| *i);
+            all.into_iter().map(|(_, b)| b).collect()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        for (i, bytes) in objects.iter().enumerate() {
+            let key = format!("probe/input-{i:04}.rlog");
+            runtime
+                .block_on(store.put(&key, bytes.clone(), PutOptions::default()))
+                .expect("put");
+            keys.push(key);
+        }
+        let (catalogs, stream_ids) = runtime.block_on(catalogs_over(&store, keys));
+        assert_eq!(stream_ids.len(), STREAMS as usize);
+        let plans: Vec<InputPlan> = catalogs
+            .iter()
+            .map(|c| plan_input(c, &stream_ids).expect("plan"))
+            .collect();
+        let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
+        let groups = plan_groups(&estimates, DEFAULT_GROUP_MEMORY_BYTES);
+        let ranges = ranges_of(stream_ids.len(), 64);
+        let loadavg = || {
+            std::fs::read_to_string("/proc/loadavg")
+                .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|_| "unknown".into())
+        };
+        let ns_row = |d: std::time::Duration| d.as_nanos() as f64 / ROWS as f64;
+        let mut results: Vec<[f64; 5]> = Vec::new();
+        for rep in 0..REPS {
+            let load = loadavg();
+            let unit = unit_dir();
+            let meter = Arc::new(SpillMeter::default());
+            let mut state = WorkerState {
+                writer: Some(
+                    ExtentWriter::create(
+                        &unit,
+                        ranges.clone(),
+                        ExtentConfig::default(),
+                        Arc::new(ByteAllowance::new(u64::MAX)),
+                    )
+                    .expect("writer"),
+                ),
+                builder: ColumnarBatchBuilder::new(),
+                charges: SpillCharges::new(None, Arc::clone(&meter)),
+                tally: WorkerTally {
+                    stream_rows: vec![0; stream_ids.len()],
+                    rows: 0,
+                    overflow_rows: 0,
+                    column_pairs: ColumnPairs::default(),
+                    fetches: 0,
+                    blocks: 0,
+                },
+                noted_scratch_bytes: 0,
+            };
+            let mut read = std::time::Duration::ZERO;
+            let mut partition = std::time::Duration::ZERO;
+            let mut push = std::time::Duration::ZERO;
+            let mut fragments = 0u64;
+            for group in &groups {
+                let t = std::time::Instant::now();
+                let mut blocks = Vec::new();
+                for i in group.clone() {
+                    let fetched: Vec<Bytes> = plans[i]
+                        .groups
+                        .iter()
+                        .map(|(loc, _)| {
+                            runtime
+                                .block_on(fetch_block(&*store, &catalogs[i].object_key, loc, None))
+                                .expect("fetch")
+                        })
+                        .collect();
+                    blocks.extend(
+                        state
+                            .decode_input(&catalogs[i], &plans[i], i, fetched, DEFAULT_COLUMN_PAIR_CAP)
+                            .expect("decode"),
+                    );
+                }
+                read += t.elapsed();
+                let t = std::time::Instant::now();
+                let mut pushing = std::time::Duration::ZERO;
+                let WorkerState {
+                    writer, builder, ..
+                } = &mut state;
+                let writer = writer.as_mut().expect("writer");
+                fragments += partition_group(&blocks, &stream_ids, builder, &mut |k, p, s, b| {
+                    let t = std::time::Instant::now();
+                    writer.push_pieces(k, p, s, b)?;
+                    pushing += t.elapsed();
+                    Ok(())
+                })
+                .expect("partition");
+                partition += t.elapsed() - pushing;
+                push += pushing;
+                drop(blocks);
+                let held = state.charges.held;
+                state.charges.release_held(held);
+            }
+            let t = std::time::Instant::now();
+            let reader = state.writer.take().expect("writer").finish().expect("finish");
+            push += t.elapsed();
+            let c = reader.counters();
+            assert_eq!(state.tally.rows, ROWS);
+            assert_eq!(c.rows_written, ROWS);
+            assert_eq!(fragments, groups.len() as u64 * u64::from(STREAMS));
+            assert_eq!(c.fragments_written, fragments);
+            let bytes_row = c.bytes_written as f64 / ROWS as f64;
+            drop(reader);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            let unit = unit_dir();
+            let t = std::time::Instant::now();
+            let stop = LevelStop::new(1);
+            let whole = runtime
+                .block_on(spill_inputs(
+                    &*store,
+                    &CompactorConfig::default(),
+                    &catalogs,
+                    &stream_ids,
+                    &unit,
+                    &ranges,
+                    Arc::new(ByteAllowance::new(u64::MAX)),
+                    &SpillParams {
+                        decode_workers: 1,
+                        ..SpillParams::for_unit(&CompactorConfig::default())
+                    },
+                    &stop,
+                ))
+                .expect("spill");
+            let whole_ns = ns_row(t.elapsed());
+            assert_eq!(whole.rows, ROWS);
+            assert_eq!(whole.counters.fragments_written, fragments);
+            let peak = whole.peak_tracked_bytes;
+            drop(whole);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            let row = [ns_row(read), ns_row(partition), ns_row(push), bytes_row, whole_ns];
+            eprintln!(
+                "probe rep={rep} load=[{load}] groups={} inputs_per_group={:.1} \
+                 rows_per_fragment={:.0} read_decode_gather_ns_row={:.0} partition_ns_row={:.0} \
+                 push_ns_row={:.0} partition_plus_push_ns_row={:.0} scratch_bytes_row={:.1} \
+                 spill_inputs_ns_row={:.0} peak_tracked_bytes={peak}",
+                groups.len(),
+                INPUTS as f64 / groups.len() as f64,
+                ROWS as f64 / fragments as f64,
+                row[0],
+                row[1],
+                row[2],
+                row[1] + row[2],
+                row[3],
+                row[4],
+            );
+            results.push(row);
+        }
+        let median = |k: usize| {
+            let mut v: Vec<f64> = results.iter().map(|r| r[k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (read, partition, push, bytes_row, whole) =
+            (median(0), median(1), median(2), median(3), median(4));
+        eprintln!(
+            "probe median read_decode_gather_ns_row={read:.0} partition_ns_row={partition:.0} \
+             push_ns_row={push:.0} partition_plus_push_ns_row={:.0} scratch_bytes_row={bytes_row:.1} \
+             spill_inputs_ns_row={whole:.0}",
+            partition + push
+        );
+        assert!((100.0..20_000.0).contains(&read), "read+decode+gather {read:.0} ns/row");
+        assert!((5.0..400.0).contains(&bytes_row), "{bytes_row:.1} scratch bytes/row");
+        assert!(partition + push <= 700.0, "partition+push {:.0} ns/row", partition + push);
     }
 }
