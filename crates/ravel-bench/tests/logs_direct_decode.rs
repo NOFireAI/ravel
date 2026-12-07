@@ -1068,3 +1068,34 @@ fn gzip_entries_refuse_bad_streams_before_walking() {
         GzRefusal::OverLimit { size: cap + 1 }
     );
 }
+
+/// A two-member gzip body, which the server's decoder accepts: the chunked
+/// entry walks it, and the contiguous entry refuses it, since the trailer
+/// holds only the last member's size.
+#[test]
+fn a_multi_member_body_walks_chunked_and_is_refused_contiguous() {
+    let ingest = now_ns();
+    let cfg = walk_config(ingest);
+    let raw = mutation_body(ingest - SECOND);
+    let half = raw.len() / 2;
+    let mut gz = gzip_body(&raw[..half]).unwrap().to_vec();
+    gz.extend_from_slice(&gzip_body(&raw[half..]).unwrap());
+    let want = walk_request(&raw, &cfg);
+    assert!(want.is_ok());
+    assert_same_walk(
+        gz_walked(walk_gzip_chunked(&gz, MAX_INFLATED_BODY_BYTES, &cfg)),
+        &want,
+        "two members, chunked",
+    );
+    let last = raw.len() - half;
+    assert_eq!(
+        refusal(
+            walk_gzip_contiguous(&gz, MAX_INFLATED_BODY_BYTES, &cfg),
+            "two members, contiguous"
+        ),
+        GzRefusal::LengthMismatch {
+            trailer: last,
+            inflated: last + 1
+        }
+    );
+}
