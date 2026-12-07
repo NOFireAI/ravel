@@ -1803,3 +1803,1065 @@ pub(super) async fn build_parts(
         scratch_releases: scratch.take_notes(),
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use proptest::prelude::*;
+    use ravel_logseg::footer::WriteVersion;
+    use ravel_logseg::{BloomScope, LogRecord, PageChoice, stream_attrs_bytes};
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::{Signal, TenantHash};
+
+    use super::super::{PartSink, estimate_record};
+    use super::*;
+    use crate::config::MergeLiveBytes;
+    use crate::rlog_scratch_extent::{ByteAllowance, ExtentConfig, ExtentWriter, Piece, StreamKey};
+
+    const HOUR: i64 = 3_600_000_000_000;
+    const T0: i64 = 472_222 * HOUR;
+    const INPUT_SET_HASH: [u8; 32] = [0x5A; 32];
+    /// The inputs a stream's rows are drawn from.
+    const INPUTS: u32 = 6;
+    /// Row timestamps fall on `TS_STEPS` points `TS_STEP` apart, so equal
+    /// timestamps are common within and across inputs.
+    const TS_STEP: i64 = 90_000_000_000;
+    const TS_STEPS: u64 = 120;
+    /// Large enough that no fixture's overlapping runs reach it.
+    const MAX_OPEN_HEADS: usize = 1 << 16;
+
+    /// A seeded xorshift, so every fixture is reproducible from its spec.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// One row: the input it came from, its ordinal there, and the record.
+    #[derive(Clone)]
+    struct Row {
+        input: u32,
+        source_row: u64,
+        record: LogRecord,
+    }
+
+    /// One fragment as a spill worker writes it: the reader it lands in and
+    /// its pieces, each an input and its rows, as indexes into the stream's
+    /// rows sorted by `(ts, source row)`.
+    struct Frag {
+        reader: usize,
+        pieces: Vec<(u32, Vec<usize>)>,
+    }
+
+    struct Fixture {
+        ids: Vec<LogStreamId>,
+        blobs: Vec<Vec<u8>>,
+        rows: Vec<Vec<Row>>,
+        frags: Vec<Vec<Frag>>,
+        /// Streams per reader range.
+        reader_range: u32,
+    }
+
+    impl Fixture {
+        fn stream_records(&self) -> Vec<u64> {
+            self.rows.iter().map(|r| r.len() as u64).collect()
+        }
+
+        fn total(&self) -> u64 {
+            self.stream_records().iter().sum()
+        }
+
+        fn estimate(&self) -> u64 {
+            self.rows
+                .iter()
+                .flatten()
+                .map(|r| estimate_record(&r.record))
+                .sum()
+        }
+
+        fn reader_ranges(&self) -> Vec<Range<u32>> {
+            let n = self.rows.len() as u32;
+            (0..n)
+                .step_by(self.reader_range as usize)
+                .map(|s| s..(s + self.reader_range).min(n))
+                .collect()
+        }
+    }
+
+    /// The shape a fixture is drawn with.
+    #[derive(Clone, Copy, Debug)]
+    struct Spec {
+        seed: u64,
+        streams: usize,
+        /// Rows per stream are drawn from `1..=max_rows`.
+        max_rows: u64,
+        /// Stream `.0` holds `.1` rows.
+        big: Option<(usize, u64)>,
+        /// A stream holding one row.
+        single: Option<usize>,
+        /// Inputs per stream are drawn from `1..=max_inputs`.
+        max_inputs: u32,
+        /// In timestamp order, a stream's rows switch input after runs drawn
+        /// from `1..=interleave` rows.
+        interleave: u64,
+        /// Rows per fragment are drawn per stream from `1..=max_frag`.
+        max_frag: u64,
+        /// A row moves to a later fragment by up to this many rows.
+        spread: u64,
+        readers: usize,
+        reader_range: u32,
+    }
+
+    impl Spec {
+        /// The cross's fixture: 14 streams, one over every quantum the cross
+        /// takes but the whole unit, one of a single row, up to 6 inputs.
+        fn cross(seed: u64) -> Self {
+            Spec {
+                seed,
+                streams: 14,
+                max_rows: 160,
+                big: Some((3, 600)),
+                single: Some(9),
+                max_inputs: INPUTS,
+                interleave: 4,
+                max_frag: 48,
+                spread: 12,
+                readers: 3,
+                reader_range: 5,
+            }
+        }
+    }
+
+    fn stream_id(j: usize) -> LogStreamId {
+        let mut id = [0x5C; 16];
+        id[..4].copy_from_slice(&(j as u32).to_be_bytes());
+        LogStreamId(id)
+    }
+
+    /// Stream `j`'s attributes: declared values at stream level on one stream
+    /// in three, a scope-level one on the next, none on the third.
+    fn blob(j: usize) -> Vec<u8> {
+        let service = (
+            "service.name".to_string(),
+            AttrValue::Str(format!("svc-{j}")),
+        );
+        match j % 3 {
+            0 => stream_attrs_bytes(
+                &[
+                    service,
+                    ("code".to_string(), AttrValue::I64(j as i64)),
+                    ("ok".to_string(), AttrValue::Bool(j % 2 == 0)),
+                ],
+                "scope",
+                "1.0",
+                &[],
+            ),
+            1 => stream_attrs_bytes(
+                &[service],
+                "scope",
+                "1.0",
+                &[("ok".to_string(), AttrValue::Bool(false))],
+            ),
+            _ => stream_attrs_bytes(&[service], "scope", "1.0", &[]),
+        }
+    }
+
+    /// Row attributes of mixed kinds, any of them absent. A declared name
+    /// appears at most once per record but at varying kinds across rows: the
+    /// order of several occurrences of one name in a record is the one thing
+    /// the columnar fold does not see (`DeclaredCells`).
+    fn attrs(rng: &mut Rng, i: u64) -> Vec<(String, AttrValue)> {
+        let r = rng.next();
+        let mut out = Vec::new();
+        if r & 1 != 0 {
+            out.push((
+                "region".to_string(),
+                AttrValue::Str(["eu", "us", "ap"][((r >> 1) % 3) as usize].to_string()),
+            ));
+        }
+        match (r >> 4) % 4 {
+            0 => {}
+            1 => out.push((
+                "code".to_string(),
+                AttrValue::I64(((r >> 8) % 9) as i64 - 2),
+            )),
+            2 => out.push(("code".to_string(), AttrValue::Str("late".to_string()))),
+            _ => out.push(("code".to_string(), AttrValue::I64(100 + (i % 7) as i64))),
+        }
+        match (r >> 12) % 4 {
+            0 => {}
+            1 => out.push(("ok".to_string(), AttrValue::Bool(r & (1 << 14) != 0))),
+            2 => out.push(("ok".to_string(), AttrValue::I64(1))),
+            _ => out.push(("ok".to_string(), AttrValue::Bool(true))),
+        }
+        if r & (1 << 16) != 0 {
+            out.push((
+                "blob".to_string(),
+                AttrValue::Bytes(vec![((r >> 17) % 4) as u8; ((r >> 20) % 3) as usize]),
+            ));
+        }
+        if r & (1 << 24) != 0 {
+            out.push(("n".to_string(), AttrValue::I64(((r >> 25) % 1000) as i64)));
+        }
+        if r & (1 << 40) != 0 {
+            out.push(("flag".to_string(), AttrValue::Bool(r & (1 << 41) != 0)));
+        }
+        if (r >> 42) % 4 == 0 {
+            out.push((
+                "request".to_string(),
+                AttrValue::Str(format!("req-{:x}", r >> 44)),
+            ));
+        }
+        out
+    }
+
+    fn record(j: usize, blob: &[u8], ts_ns: i64, i: u64, rng: &mut Rng) -> LogRecord {
+        LogRecord {
+            stream_id: stream_id(j),
+            stream_attrs: blob.to_vec(),
+            ts_ns,
+            observed_ts_ns: ts_ns + i as i64,
+            severity_num: (i % 24) as u8 + 1,
+            severity_text: ["INFO", "WARN", ""][(i % 3) as usize].to_string(),
+            body: format!("line {} of {j}", i % 17),
+            trace_id: (i % 4 != 0).then(|| {
+                let mut t = [0u8; 16];
+                t[..8].copy_from_slice(&ts_ns.to_be_bytes());
+                t[8..].copy_from_slice(&i.to_be_bytes());
+                t
+            }),
+            span_id: (i % 5 == 0).then(|| i.to_be_bytes()),
+            flags: (i % 3) as u32,
+            attrs: attrs(rng, i),
+        }
+    }
+
+    /// A fixture drawn from `spec`. An input's source rows run in stream
+    /// order and, within a stream, by hour and a jittered timestamp, so a
+    /// piece sorted by `(ts, source row)` is not always in `(bucket, input,
+    /// row)` order when `W > 1`.
+    fn fixture(spec: &Spec) -> Fixture {
+        let mut rng = Rng::new(spec.seed);
+        let n = spec.streams;
+        let ids: Vec<LogStreamId> = (0..n).map(stream_id).collect();
+        let blobs: Vec<Vec<u8>> = (0..n).map(blob).collect();
+        let mut next_source = [0u64; INPUTS as usize];
+        let mut rows = Vec::with_capacity(n);
+        let mut frags = Vec::with_capacity(n);
+        for j in 0..n {
+            let count = match (spec.big, spec.single) {
+                (Some((b, big)), _) if b == j => big,
+                (_, Some(s)) if s == j => 1,
+                _ => 1 + rng.below(spec.max_rows),
+            };
+            let k = 1 + rng.below(u64::from(spec.max_inputs.clamp(1, INPUTS))) as usize;
+            let mut all: Vec<u32> = (0..INPUTS).collect();
+            for i in (1..all.len()).rev() {
+                all.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            let mut inputs = all[..k].to_vec();
+            inputs.sort_unstable();
+            let mut ts: Vec<i64> = (0..count)
+                .map(|_| T0 + rng.below(TS_STEPS) as i64 * TS_STEP)
+                .collect();
+            ts.sort_unstable();
+            let mut row_input = Vec::with_capacity(ts.len());
+            while row_input.len() < ts.len() {
+                let input = inputs[rng.below(k as u64) as usize];
+                let run = 1 + rng.below(spec.interleave) as usize;
+                row_input.extend(std::iter::repeat_n(input, run));
+            }
+            row_input.truncate(ts.len());
+            let mut stream_rows: Vec<Row> = ts
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| Row {
+                    input: row_input[i],
+                    source_row: 0,
+                    record: record(j, &blobs[j], ts, i as u64, &mut rng),
+                })
+                .collect();
+            for &input in &inputs {
+                let mut mine: Vec<(i64, i64, usize)> = stream_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.input == input)
+                    .map(|(i, r)| {
+                        let ts = r.record.ts_ns;
+                        (ts, ts + (rng.below(3) as i64 - 1) * TS_STEP, i)
+                    })
+                    .collect();
+                mine.sort_by_key(|&(ts, jitter, i)| (ts.div_euclid(HOUR), jitter, i));
+                for (_, _, i) in mine {
+                    stream_rows[i].source_row = next_source[input as usize];
+                    next_source[input as usize] += 1;
+                }
+            }
+            let order = {
+                let mut order: Vec<usize> = (0..stream_rows.len()).collect();
+                order.sort_by_key(|&i| (stream_rows[i].record.ts_ns, stream_rows[i].input));
+                order
+            };
+            let per_frag = 1 + rng.below(spec.max_frag);
+            let last = (stream_rows.len() as u64).saturating_sub(1) / per_frag;
+            let mut by_frag: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            for (rank, &i) in order.iter().enumerate() {
+                let f = ((rank as u64 + rng.below(spec.spread + 1)) / per_frag).min(last);
+                by_frag.entry(f).or_default().push(i);
+            }
+            let stream_frags = by_frag
+                .into_values()
+                .map(|members| {
+                    let mut pieces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                    for i in members {
+                        pieces.entry(stream_rows[i].input).or_default().push(i);
+                    }
+                    let pieces = pieces
+                        .into_iter()
+                        .map(|(input, mut rows)| {
+                            rows.sort_by_key(|&i| {
+                                (stream_rows[i].record.ts_ns, stream_rows[i].source_row)
+                            });
+                            (input, rows)
+                        })
+                        .collect();
+                    Frag {
+                        reader: rng.below(spec.readers as u64) as usize,
+                        pieces,
+                    }
+                })
+                .collect();
+            rows.push(stream_rows);
+            frags.push(stream_frags);
+        }
+        Fixture {
+            ids,
+            blobs,
+            rows,
+            frags,
+            reader_range: spec.reader_range,
+        }
+    }
+
+    /// A unit directory under the system temp dir, removed on drop.
+    struct UnitDir(PathBuf);
+
+    impl UnitDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ravel-scatter-build-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("unit dir");
+            UnitDir(dir)
+        }
+    }
+
+    impl Drop for UnitDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn extent_config() -> ExtentConfig {
+        ExtentConfig {
+            buffer_budget_bytes: 4096,
+            extent_target_bytes: 64 << 10,
+            directory_memory_budget_bytes: 512,
+            zstd_level: Some(1),
+        }
+    }
+
+    /// `fx`'s fragments written by `readers` spill workers, fragment `f`
+    /// going to worker `f.reader % readers`.
+    fn spill(fx: &Fixture, unit: &Path, readers: usize) -> Arc<[ExtentReader]> {
+        let ranges = fx.reader_ranges();
+        let mut writers: Vec<ExtentWriter> = (0..readers)
+            .map(|_| {
+                ExtentWriter::create(
+                    unit,
+                    ranges.clone(),
+                    extent_config(),
+                    Arc::new(ByteAllowance::new(u64::MAX)),
+                )
+                .expect("writer")
+            })
+            .collect();
+        for (j, frags) in fx.frags.iter().enumerate() {
+            for f in frags {
+                let mut records = Vec::new();
+                let mut source_rows = Vec::new();
+                let mut pieces = Vec::new();
+                for (input, rows) in &f.pieces {
+                    pieces.push(Piece {
+                        input_ordinal: *input,
+                        rows: rows.len() as u32,
+                    });
+                    for &r in rows {
+                        records.push(fx.rows[j][r].record.clone());
+                        source_rows.push(fx.rows[j][r].source_row);
+                    }
+                }
+                let batch = ColumnarLogBatch::from_records(&records);
+                let stream = StreamKey {
+                    ordinal: j as u32,
+                    id: fx.ids[j],
+                };
+                writers[f.reader % readers]
+                    .push_pieces(stream, &pieces, &source_rows, &batch)
+                    .expect("push");
+            }
+        }
+        let readers: Vec<ExtentReader> = writers
+            .into_iter()
+            .map(|w| w.finish().expect("finish"))
+            .collect();
+        Arc::from(readers)
+    }
+
+    /// The largest bytes one fragment of `readers` counts against a window.
+    fn largest_heap(readers: &[ExtentReader]) -> u64 {
+        let mut largest = 0;
+        for r in readers {
+            for k in 0..r.ranges().len() {
+                let entries = r.entries(k).expect("entries");
+                for f in r.read_entries(&entries).expect("read") {
+                    largest = largest.max(held_heap_bytes(&f.batch, f.batch.num_rows));
+                }
+            }
+        }
+        largest
+    }
+
+    fn live_scratch(readers: &[ExtentReader]) -> u64 {
+        readers.iter().map(|r| r.counters().live_bytes).sum()
+    }
+
+    fn identity() -> ObjectIdentity {
+        ObjectIdentity {
+            tenant_hash: [0xC9; 16],
+            shard: 9,
+            writer_id: [0x9C; 16],
+            writer_epoch: 4,
+            writer_seq: 41,
+        }
+    }
+
+    fn bucket() -> Bucket {
+        Bucket::new(TenantHash([0xC9; 16]), Signal::Logs, 9, 495_000)
+    }
+
+    fn part_writer() -> PartWriterSettings {
+        PartWriterSettings {
+            zstd_level: 1,
+            page_choice: PageChoice::Estimated,
+            sort_descriptor: None,
+            clustering_generation: 0,
+            bloom_scope: BloomScope::All,
+            token_blooms: true,
+            group_target_blocks: 2,
+            block_target_records: 64,
+            write_version: WriteVersion::CURRENT,
+        }
+    }
+
+    fn schema(fx: &Fixture) -> Arc<DeclaredSchema> {
+        let declared = [
+            ("code".to_string(), DeclaredStatType::I64),
+            ("ok".to_string(), DeclaredStatType::Bool),
+        ];
+        let streams: BTreeMap<LogStreamId, Vec<u8>> =
+            fx.ids.iter().copied().zip(fx.blobs.iter().cloned()).collect();
+        Arc::new(DeclaredSchema::build(&declared, &streams, true))
+    }
+
+    fn output(fx: &Fixture) -> OutputSpec {
+        OutputSpec {
+            identity: identity(),
+            indexed_fields: vec!["region".to_string()],
+            key_index_fields: vec![("region".to_string(), KeyType::Str)],
+            declared: schema(fx),
+            writer: Arc::new(part_writer()),
+        }
+    }
+
+    fn config(memory_target: u64, quantum: u64, tracker: bool) -> CompactorConfig {
+        CompactorConfig {
+            rlog_l1_part_memory_target_bytes: Some(memory_target),
+            rlog_max_l1_part_bytes: Some(memory_target.saturating_mul(4)),
+            rlog_range_records: quantum,
+            merge_memory_tracker: tracker.then(MergeMemoryTracker::new),
+            ..CompactorConfig::default()
+        }
+    }
+
+    /// One point of the build's cross.
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        w: i64,
+        workers: usize,
+        budget: u64,
+        encode: usize,
+    }
+
+    fn plan(case: &Case) -> ScatterBuildPlan {
+        ScatterBuildPlan {
+            range_workers: case.workers,
+            encode_tasks: case.encode,
+            window_budget_bytes: case.budget,
+            width_ns: case.w,
+            max_open_heads: MAX_OPEN_HEADS,
+            encode_hold: None,
+        }
+    }
+
+    /// Each stream's rows in the merge's order under width `w`: a stable sort
+    /// by `(ts / w, input ordinal, row ordinal)`.
+    fn merge_order(fx: &Fixture, w: i64) -> Vec<Vec<LogRecord>> {
+        fx.rows
+            .iter()
+            .map(|rows| {
+                let mut sorted: Vec<&Row> = rows.iter().collect();
+                sorted.sort_by_key(|r| (r.record.ts_ns.div_euclid(w), r.input, r.source_row));
+                sorted.into_iter().map(|r| r.record.clone()).collect()
+            })
+            .collect()
+    }
+
+    /// The row path: each stream's rows in merge order through a
+    /// [`PartSink`] cutting the whole unit into ranges, a stream end after
+    /// each stream.
+    async fn row_path(fx: &Fixture, w: i64, config: &CompactorConfig) -> Vec<BuiltPart> {
+        let store = MemoryStore::new();
+        let bucket = bucket();
+        let out = output(fx);
+        let mut sink = PartSink {
+            store: &store,
+            bucket: &bucket,
+            config,
+            input_set_hash: &INPUT_SET_HASH,
+            identity: out.identity,
+            indexed_fields: out.indexed_fields,
+            key_index_fields: out.key_index_fields,
+            declared: out.declared,
+            writer: out.writer,
+            tracker: config.merge_memory_tracker.as_ref(),
+            dry_run: true,
+            retain_bytes: true,
+            current: None,
+            parts: Vec::new(),
+            part_index: 0,
+            read_ledger: None,
+            level: None,
+            run: None,
+            pipeline: None,
+            memory_target: config.rlog_memory_target_bytes(),
+            stored_target: config.rlog_stored_target_bytes(),
+            range: Some(
+                RangeCutter::new(fx.total(), config.rlog_range_records, part_keys())
+                    .expect("cutter"),
+            ),
+            stop: None,
+        };
+        for stream in merge_order(fx, w) {
+            for r in stream {
+                sink.push(r).await.expect("row path push");
+            }
+            sink.end_stream().await.expect("row path stream end");
+        }
+        sink.finish().await.expect("row path finish")
+    }
+
+    async fn scatter_path(
+        fx: &Fixture,
+        readers: Arc<[ExtentReader]>,
+        unit: &Path,
+        plan: &ScatterBuildPlan,
+        config: &CompactorConfig,
+        store: &MemoryStore,
+        dry_run: bool,
+    ) -> Result<ScatterBuild, ScatterBuildError> {
+        let bucket = bucket();
+        let target = TwoLevelTarget {
+            store,
+            config,
+            bucket: &bucket,
+            input_set_hash: &INPUT_SET_HASH,
+            dry_run,
+            retain_bytes: true,
+            scratch_dir: unit,
+        };
+        build_parts(&target, readers, &fx.stream_records(), plan, output(fx)).await
+    }
+
+    /// The parts agree in count, order, key, bytes and published metadata.
+    fn assert_same(want: &[BuiltPart], got: &[BuiltPart], what: &str) {
+        assert_eq!(want.len(), got.len(), "{what}: part count");
+        for (w, g) in want.iter().zip(got) {
+            assert_eq!(w.key, g.key, "{what}: key");
+            assert_eq!(w.part, g.part, "{what}: part {}", w.part.part_index);
+            assert!(
+                w.bytes.is_some() && w.bytes == g.bytes,
+                "{what}: part {} bytes differ",
+                w.part.part_index
+            );
+            assert_eq!(w.put_already_existed, g.put_already_existed, "{what}");
+        }
+    }
+
+    /// The scatter build, from 3 readers of 14 streams (one over every
+    /// quantum but the whole unit's, one of a single row) interleaved over up
+    /// to 6 inputs, publishes the row path's parts byte for byte, keys and
+    /// metadata included, in the same order: under three quanta, three widths,
+    /// one and two range workers, a window budget of a few fragments and an
+    /// unbounded one, and one and three encode tasks. Every case cuts at
+    /// least 4 parts, counts each row once, and leaves the tracker's live
+    /// terms and the scratch at zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_build_publishes_the_row_paths_parts_across_the_cross() {
+        let fx = fixture(&Spec::cross(11));
+        let t = fx.total();
+        let memory_target = fx.estimate() / 6;
+        let biggest = fx.rows.iter().map(Vec::len).max().unwrap_or(0) as u64;
+        let tiny = {
+            let unit = UnitDir::new();
+            8 * largest_heap(&spill(&fx, &unit.0, 3))
+        };
+        for quantum in [t / 9, t / 4, t] {
+            assert!(
+                quantum == t || biggest > quantum,
+                "a stream must pass quantum {quantum}"
+            );
+            for w in [1, 2 * TS_STEP, HOUR] {
+                let reference = row_path(&fx, w, &config(memory_target, quantum, true)).await;
+                assert!(reference.len() >= 4, "{} parts", reference.len());
+                for workers in [1, 2] {
+                    for budget in [tiny, u64::MAX] {
+                        for encode in [1, 3] {
+                            let case = Case {
+                                w,
+                                workers,
+                                budget,
+                                encode,
+                            };
+                            let what = format!("quantum {quantum} {case:?}");
+                            let unit = UnitDir::new();
+                            let readers = spill(&fx, &unit.0, 3);
+                            let config = config(memory_target, quantum, true);
+                            let store = MemoryStore::new();
+                            let built = scatter_path(
+                                &fx,
+                                Arc::clone(&readers),
+                                &unit.0,
+                                &plan(&case),
+                                &config,
+                                &store,
+                                true,
+                            )
+                            .await
+                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                            assert_same(&reference, &built.parts, &what);
+                            assert_eq!(built.stats.rows, t, "{what}");
+                            assert_eq!(built.stats.streams, fx.rows.len() as u64, "{what}");
+                            let tracker = config.merge_memory_tracker.as_ref().expect("tracker");
+                            assert_eq!(
+                                tracker.live_bytes(),
+                                MergeLiveBytes::default(),
+                                "{what}"
+                            );
+                            assert_eq!(live_scratch(&readers), 0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A window budget of 8 fragments' bytes builds what one window per
+    /// stream builds, over more windows than streams, and no window holds
+    /// more than the budget plus one fragment.
+    #[tokio::test]
+    async fn a_small_window_builds_what_one_window_per_stream_builds() {
+        let fx = fixture(&Spec::cross(23));
+        let quantum = fx.total() / 4;
+        let config = config(fx.estimate() / 5, quantum, false);
+        let mut builds = Vec::new();
+        let mut largest = 0;
+        for budget in [None, Some(8)] {
+            let unit = UnitDir::new();
+            let readers = spill(&fx, &unit.0, 3);
+            largest = largest_heap(&readers);
+            let budget = budget.map_or(u64::MAX, |k| k * largest);
+            let case = Case {
+                w: 1,
+                workers: 1,
+                budget,
+                encode: 2,
+            };
+            let built = scatter_path(
+                &fx,
+                readers,
+                &unit.0,
+                &plan(&case),
+                &config,
+                &MemoryStore::new(),
+                true,
+            )
+            .await
+            .expect("build");
+            builds.push((budget, built));
+        }
+        let streams = fx.rows.len() as u64;
+        let (_, whole) = &builds[0];
+        let (budget, small) = &builds[1];
+        assert_eq!(whole.stats.windows, streams);
+        assert!(
+            small.stats.windows > streams,
+            "{} windows for {streams} streams",
+            small.stats.windows
+        );
+        assert!(small.stats.peak_held_bytes <= budget + largest);
+        assert!(small.stats.peak_carried_bytes > 0);
+        assert_same(&whole.parts, &small.parts, "small window");
+    }
+
+    /// One reader holding every fragment builds what three readers holding
+    /// them between them build.
+    #[tokio::test]
+    async fn one_reader_builds_what_three_readers_build() {
+        let fx = fixture(&Spec::cross(37));
+        let config = config(fx.estimate() / 5, fx.total() / 3, false);
+        let mut builds = Vec::new();
+        for readers in [1, 3] {
+            let unit = UnitDir::new();
+            let spilled = spill(&fx, &unit.0, readers);
+            assert_eq!(spilled.len(), readers);
+            let case = Case {
+                w: 2 * TS_STEP,
+                workers: 2,
+                budget: 1 << 20,
+                encode: 2,
+            };
+            let built = scatter_path(
+                &fx,
+                spilled,
+                &unit.0,
+                &plan(&case),
+                &config,
+                &MemoryStore::new(),
+                true,
+            )
+            .await
+            .expect("build");
+            builds.push(built);
+        }
+        assert!(builds[0].parts.len() >= 4);
+        assert_same(&builds[0].parts, &builds[1].parts, "1 vs 3 readers");
+    }
+
+    /// Stream 0: 200 rows of input 0 in one fragment, and one row of input 1
+    /// at the second timestamp in another. Stream 1: 60 rows of input 2 in
+    /// three fragments.
+    fn carry_fixture() -> Fixture {
+        let mut rng = Rng::new(5);
+        let ids = vec![stream_id(0), stream_id(1)];
+        let blobs = vec![blob(0), blob(1)];
+        let mut first: Vec<Row> = (0..200)
+            .map(|i| Row {
+                input: 0,
+                source_row: i,
+                record: record(0, &blobs[0], T0 + i as i64 * TS_STEP, i, &mut rng),
+            })
+            .collect();
+        first.push(Row {
+            input: 1,
+            source_row: 0,
+            record: record(0, &blobs[0], T0 + TS_STEP, 200, &mut rng),
+        });
+        let second: Vec<Row> = (0..60)
+            .map(|i| Row {
+                input: 2,
+                source_row: i,
+                record: record(1, &blobs[1], T0 + i as i64 * TS_STEP, i, &mut rng),
+            })
+            .collect();
+        Fixture {
+            ids,
+            blobs,
+            rows: vec![first, second],
+            frags: vec![
+                vec![
+                    Frag {
+                        reader: 0,
+                        pieces: vec![(0, (0..200).collect())],
+                    },
+                    Frag {
+                        reader: 1,
+                        pieces: vec![(1, vec![200])],
+                    },
+                ],
+                (0..3)
+                    .map(|f| Frag {
+                        reader: f,
+                        pieces: vec![(2, (f * 20..f * 20 + 20).collect())],
+                    })
+                    .collect(),
+            ],
+            reader_range: 1,
+        }
+    }
+
+    /// A stream whose rows above the next fragment's lower bound outgrow the
+    /// window budget is refused with the carry and the budget, and no part
+    /// is PUT; the same unit under an unbounded window PUTs every part it
+    /// builds.
+    #[tokio::test]
+    async fn a_carry_over_the_window_budget_is_refused_before_any_part_is_put() {
+        let fx = carry_fixture();
+        let config = config(fx.estimate() / 4, fx.total(), false);
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let first = {
+            let entries = readers[0].entries(0).expect("entries");
+            let frags = readers[0].read_entries(&entries).expect("read");
+            held_heap_bytes(&frags[0].batch, frags[0].batch.num_rows)
+        };
+        let store = MemoryStore::new();
+        let case = Case {
+            w: 1,
+            workers: 1,
+            budget: first / 2,
+            encode: 1,
+        };
+        let refused = scatter_path(&fx, readers, &unit.0, &plan(&case), &config, &store, false)
+            .await
+            .err()
+            .expect("refused");
+        let ScatterBuildError::CarryOverBudget {
+            stream,
+            carried,
+            budget,
+        } = refused
+        else {
+            panic!("refused with {refused}");
+        };
+        assert_eq!((stream, carried, budget), (0, first, first / 2));
+        let objects = ravel_object_store::list_all(&store, "").await.expect("list");
+        assert!(objects.is_empty(), "{} objects PUT", objects.len());
+
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let case = Case {
+            budget: u64::MAX,
+            ..case
+        };
+        let built = scatter_path(&fx, readers, &unit.0, &plan(&case), &config, &store, false)
+            .await
+            .expect("build");
+        assert!(built.parts.len() >= 2);
+        let objects = ravel_object_store::list_all(&store, "").await.expect("list");
+        assert_eq!(objects.len(), built.parts.len());
+    }
+
+    /// Each reader range is released once, when its last stream is built,
+    /// in stream order for one range worker: the live scratch falls with
+    /// every release and ends at zero.
+    #[tokio::test]
+    async fn scratch_is_released_range_by_range_down_to_zero() {
+        let fx = fixture(&Spec::cross(41));
+        let config = config(fx.estimate() / 5, fx.total() / 4, false);
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let mut live = live_scratch(&readers);
+        let ranges = fx.reader_ranges().len();
+        for (i, r) in readers.iter().enumerate() {
+            for k in 0..ranges {
+                assert!(!r.entries(k).expect("entries").is_empty(), "reader {i} range {k}");
+            }
+        }
+        let case = Case {
+            w: 1,
+            workers: 1,
+            budget: 1 << 20,
+            encode: 1,
+        };
+        let built = scatter_path(
+            &fx,
+            Arc::clone(&readers),
+            &unit.0,
+            &plan(&case),
+            &config,
+            &MemoryStore::new(),
+            true,
+        )
+        .await
+        .expect("build");
+        let notes = &built.scratch_releases;
+        assert_eq!(notes.len(), 3 * ranges);
+        let mut seen: Vec<(usize, usize)> = notes.iter().map(|n| (n.reader, n.range)).collect();
+        let by_range: Vec<usize> = seen.iter().map(|&(_, k)| k).collect();
+        assert!(by_range.windows(2).all(|w| w[0] <= w[1]), "{by_range:?}");
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 3 * ranges);
+        for n in notes {
+            assert!(n.live_after < live, "{n:?} after {live}");
+            live = n.live_after;
+        }
+        assert_eq!(live, 0);
+        assert_eq!(live_scratch(&readers), 0);
+    }
+
+    /// With the first part's encode held until the second's has finished,
+    /// the parts still land in part-index order, and are the row path's.
+    #[tokio::test]
+    async fn parts_land_in_part_index_order_when_encodes_finish_out_of_order() {
+        let fx = fixture(&Spec::cross(53));
+        let config = config(fx.estimate() / 6, fx.total() / 3, false);
+        let reference = row_path(&fx, 1, &config).await;
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let hold = Arc::new(EncodeHold::new());
+        let plan = ScatterBuildPlan {
+            encode_hold: Some(Arc::clone(&hold)),
+            ..plan(&Case {
+                w: 1,
+                workers: 1,
+                budget: 1 << 20,
+                encode: 3,
+            })
+        };
+        let built = scatter_path(
+            &fx,
+            readers,
+            &unit.0,
+            &plan,
+            &config,
+            &MemoryStore::new(),
+            true,
+        )
+        .await
+        .expect("build");
+        let finished = hold.finished.lock().expect("finished").clone();
+        let at = |index: u32| finished.iter().position(|&i| i == index);
+        assert!(at(1).expect("part 1") < at(0).expect("part 0"), "{finished:?}");
+        assert_same(&reference, &built.parts, "held encode");
+    }
+
+    fn arb_spec() -> impl Strategy<Value = Spec> {
+        (
+            any::<u64>(),
+            1usize..8,
+            1u64..40,
+            1u32..=INPUTS,
+            1u64..8,
+            1u64..24,
+            0u64..8,
+            1usize..=3,
+            1u32..=4,
+        )
+            .prop_map(
+                |(
+                    seed,
+                    streams,
+                    max_rows,
+                    max_inputs,
+                    interleave,
+                    max_frag,
+                    spread,
+                    readers,
+                    reader_range,
+                )| Spec {
+                    seed,
+                    streams,
+                    max_rows,
+                    big: None,
+                    single: None,
+                    max_inputs,
+                    interleave,
+                    max_frag,
+                    spread,
+                    readers,
+                    reader_range,
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 48,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any fixture, width, quantum, worker count, encode count and window
+        /// budget: the build publishes the row path's parts, or refuses a
+        /// carry over a budget of a few fragments, which an unbounded budget
+        /// then builds.
+        #[test]
+        fn the_build_publishes_the_row_paths_parts_or_refuses_the_carry(
+            spec in arb_spec(),
+            w in prop::sample::select(vec![1, TS_STEP, 3 * TS_STEP, HOUR]),
+            quantum_eighths in 1u64..=8,
+            parts in 1u64..6,
+            workers in 1usize..=3,
+            encode in 1usize..=3,
+            budget_fragments in prop::option::of(1u64..4),
+        ) {
+            let fx = fixture(&spec);
+            let quantum = (fx.total() * quantum_eighths / 8).max(1);
+            let config = config((fx.estimate() / parts).max(1), quantum, false);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let reference = row_path(&fx, w, &config).await;
+                let unit = UnitDir::new();
+                let readers = spill(&fx, &unit.0, spec.readers);
+                let budget = budget_fragments.map_or(u64::MAX, |k| k * largest_heap(&readers));
+                let case = Case { w, workers, budget, encode };
+                let built = scatter_path(
+                    &fx, readers, &unit.0, &plan(&case), &config, &MemoryStore::new(), true,
+                )
+                .await;
+                match built {
+                    Ok(built) => assert_same(&reference, &built.parts, &format!("{case:?}")),
+                    Err(ScatterBuildError::CarryOverBudget { .. }) if budget < u64::MAX => {
+                        let unit = UnitDir::new();
+                        let readers = spill(&fx, &unit.0, spec.readers);
+                        let case = Case { budget: u64::MAX, ..case };
+                        let built = scatter_path(
+                            &fx, readers, &unit.0, &plan(&case), &config, &MemoryStore::new(),
+                            true,
+                        )
+                        .await
+                        .expect("unbounded build");
+                        assert_same(&reference, &built.parts, &format!("{case:?}"));
+                    }
+                    Err(e) => panic!("{case:?}: {e}"),
+                }
+            });
+        }
+    }
+}
