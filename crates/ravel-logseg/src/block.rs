@@ -15,6 +15,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::columnar_batch::DynCells;
 use crate::decoded_cache::{MemoSlot, ReservationCell, StrBuffers};
 use crate::dict_values::{DictValues, Validity};
 use crate::encoding::{
@@ -755,6 +756,16 @@ impl BlockEncoder<'_> {
         self.encode(zstd_level, choice, |pages| stage_columnar(input, pages))
     }
 
+    /// [`write_block_borrowed_with`] through this encoder.
+    pub(crate) fn borrowed(
+        &mut self,
+        input: &BorrowedBlockInput<'_>,
+        zstd_level: i32,
+        choice: PageChoice,
+    ) -> Result<BlockWriteOut, LogSegError> {
+        self.encode(zstd_level, choice, |pages| stage_borrowed(input, pages))
+    }
+
     fn encode(
         &mut self,
         zstd_level: i32,
@@ -1245,87 +1256,19 @@ fn stage_columnar(
 
     // Dynamic columns, in plan order.
     for (idx, plan) in input.plans.iter().enumerate() {
-        let cid = plan.column_id;
         let vals = &input.values[idx];
-        let stat_vals = &input.stat_values[idx];
         let present: Vec<bool> = vals.iter().map(Option::is_some).collect();
-        match plan.ty {
-            FieldType::I64 => {
-                let sv: Vec<Option<i64>> = stat_vals
-                    .iter()
-                    .map(|v| match v {
-                        Some(ColumnValue::I64(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                let present_vals: Vec<i64> = vals
-                    .iter()
-                    .filter_map(|v| match v {
-                        Some(ColumnValue::I64(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                stats.push(i64_stat(cid, &sv));
-                pages.i64(cid, &present, &present_vals);
-            }
-            FieldType::F64 => {
-                let sv: Vec<Option<u64>> = stat_vals
-                    .iter()
-                    .map(|v| match v {
-                        Some(ColumnValue::F64(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                let present_vals: Vec<u64> = vals
-                    .iter()
-                    .filter_map(|v| match v {
-                        Some(ColumnValue::F64(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                let (enc, b) = encode_f64(&present_vals);
-                stats.push(f64_stat(cid, &sv));
-                pages.single(cid, &present, enc, b);
-            }
-            FieldType::Bool => {
-                let sv: Vec<Option<bool>> = stat_vals
-                    .iter()
-                    .map(|v| match v {
-                        Some(ColumnValue::Bool(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                let present_vals: Vec<bool> = vals
-                    .iter()
-                    .filter_map(|v| match v {
-                        Some(ColumnValue::Bool(x)) => Some(*x),
-                        _ => None,
-                    })
-                    .collect();
-                stats.push(bool_stat(cid, &sv));
-                pages.single(cid, &present, Enc::Bitmap, encode_bitmap(&present_vals));
-            }
-            FieldType::Str | FieldType::Bytes => {
-                if let Some(dp) = &input.str_dicts[idx] {
-                    // Dictionary-shaped column: encode per distinct value.
-                    let dpresent: Vec<bool> = dp.ids.iter().map(Option::is_some).collect();
-                    let present_ids: Vec<u32> = dp.ids.iter().filter_map(|x| *x).collect();
-                    let dref: Vec<&[u8]> = dp.dict.iter().map(Vec::as_slice).collect();
-                    pages.dict_strings(cid, &dpresent, &dref, &present_ids);
-                } else {
-                    let vv: Vec<&[u8]> = vals
-                        .iter()
-                        .filter_map(|v| match v {
-                            Some(ColumnValue::Str(x)) | Some(ColumnValue::Bytes(x)) => {
-                                Some(x.as_slice())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    pages.strings(cid, &present, &vv);
-                }
-            }
-        }
+        stage_plan(
+            pages,
+            &mut stats,
+            plan,
+            &present,
+            vals.iter().flatten().map(CellRef::from),
+            input.stat_values[idx]
+                .iter()
+                .map(|v| v.as_ref().map(CellRef::from)),
+            input.str_dicts.get(idx).and_then(Option::as_ref),
+        );
     }
 
     Ok(BlockMeta {
@@ -1336,6 +1279,415 @@ fn stage_columnar(
         min_stream_ref: input.stream_ref.iter().copied().min().unwrap_or(0),
         max_stream_ref: input.stream_ref.iter().copied().max().unwrap_or(0),
     })
+}
+
+/// Stages one dynamic column's pages and pushes its [`NumStat`], for both
+/// column-major inputs. `cells` are the column's present values in row order
+/// and `stat_cells` holds one entry per block row. A Str/Bytes plan with a
+/// `dict` takes its presence and values from the dictionary instead.
+fn stage_plan<'c, 's>(
+    pages: &mut Stager,
+    stats: &mut Vec<NumStat>,
+    plan: &ColumnPlan,
+    present: &[bool],
+    cells: impl Iterator<Item = CellRef<'c>>,
+    stat_cells: impl Iterator<Item = Option<CellRef<'s>>>,
+    dict: Option<&BlockStrDict<'_>>,
+) {
+    let cid = plan.column_id;
+    let count = present.iter().filter(|&&p| p).count();
+    match plan.ty {
+        FieldType::I64 => {
+            let sv: Vec<Option<i64>> = stat_cells
+                .map(|v| match v {
+                    Some(CellRef::I64(x)) => Some(x),
+                    _ => None,
+                })
+                .collect();
+            let mut present_vals: Vec<i64> = Vec::with_capacity(count);
+            present_vals.extend(cells.filter_map(|v| match v {
+                CellRef::I64(x) => Some(x),
+                _ => None,
+            }));
+            stats.push(i64_stat(cid, &sv));
+            pages.i64(cid, present, &present_vals);
+        }
+        FieldType::F64 => {
+            let sv: Vec<Option<u64>> = stat_cells
+                .map(|v| match v {
+                    Some(CellRef::F64(x)) => Some(x),
+                    _ => None,
+                })
+                .collect();
+            let mut present_vals: Vec<u64> = Vec::with_capacity(count);
+            present_vals.extend(cells.filter_map(|v| match v {
+                CellRef::F64(x) => Some(x),
+                _ => None,
+            }));
+            let (enc, b) = encode_f64(&present_vals);
+            stats.push(f64_stat(cid, &sv));
+            pages.single(cid, present, enc, b);
+        }
+        FieldType::Bool => {
+            let sv: Vec<Option<bool>> = stat_cells
+                .map(|v| match v {
+                    Some(CellRef::Bool(x)) => Some(x),
+                    _ => None,
+                })
+                .collect();
+            let mut present_vals: Vec<bool> = Vec::with_capacity(count);
+            present_vals.extend(cells.filter_map(|v| match v {
+                CellRef::Bool(x) => Some(x),
+                _ => None,
+            }));
+            stats.push(bool_stat(cid, &sv));
+            pages.single(cid, present, Enc::Bitmap, encode_bitmap(&present_vals));
+        }
+        FieldType::Str | FieldType::Bytes => {
+            if let Some(dp) = dict {
+                // Dictionary-shaped column: encode per distinct value.
+                let dpresent: Vec<bool> = dp.ids.iter().map(Option::is_some).collect();
+                let present_ids: Vec<u32> = dp.ids.iter().filter_map(|x| *x).collect();
+                let dref: Vec<&[u8]> = dp.dict.iter().map(Vec::as_slice).collect();
+                pages.dict_strings(cid, &dpresent, &dref, &present_ids);
+            } else {
+                let mut vv: Vec<&[u8]> = Vec::with_capacity(count);
+                vv.extend(cells.filter_map(|v| match v {
+                    CellRef::Str(x) | CellRef::Bytes(x) => Some(x),
+                    _ => None,
+                }));
+                pages.strings(cid, present, &vv);
+            }
+        }
+    }
+}
+
+/// One dynamic cell of a [`BorrowedBlockInput`]: a [`ColumnValue`] whose string
+/// or bytes value is borrowed from the caller's batch. A `Bytes` cell holds
+/// the bytes the column stores, which for a `List` or `Map` value is its
+/// canonical encoding, as [`ColumnValue::Bytes`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellRef<'a> {
+    I64(i64),
+    F64(u64),
+    Bool(bool),
+    Str(&'a [u8]),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> CellRef<'a> {
+    /// Cell `slot` of `cells`: what [`DynCells::column_value`] returns, with
+    /// the string or bytes value borrowed instead of copied.
+    pub fn of(cells: &'a DynCells, slot: usize) -> Self {
+        match cells {
+            DynCells::Str(v) => CellRef::Str(v.get(slot)),
+            DynCells::Bytes(b) => CellRef::Bytes(b.values.get(slot)),
+            DynCells::I64(v) => CellRef::I64(v[slot]),
+            DynCells::F64(v) => CellRef::F64(v[slot].to_bits()),
+            DynCells::Bool(v) => CellRef::Bool(v[slot]),
+        }
+    }
+
+    /// The column type this cell stores under.
+    pub fn field_type(&self) -> FieldType {
+        match self {
+            CellRef::I64(_) => FieldType::I64,
+            CellRef::F64(_) => FieldType::F64,
+            CellRef::Bool(_) => FieldType::Bool,
+            CellRef::Str(_) => FieldType::Str,
+            CellRef::Bytes(_) => FieldType::Bytes,
+        }
+    }
+}
+
+impl<'a> From<&'a ColumnValue> for CellRef<'a> {
+    fn from(v: &'a ColumnValue) -> Self {
+        match v {
+            ColumnValue::I64(x) => CellRef::I64(*x),
+            ColumnValue::F64(x) => CellRef::F64(*x),
+            ColumnValue::Bool(x) => CellRef::Bool(*x),
+            ColumnValue::Str(x) => CellRef::Str(x),
+            ColumnValue::Bytes(x) => CellRef::Bytes(x),
+        }
+    }
+}
+
+/// One block's input with every dynamic cell borrowed from the caller's batch,
+/// the input to [`write_block_borrowed`]. The fixed columns are as in
+/// [`ColumnarBlockInput`].
+///
+/// The dynamic cells are given row by row: row `i`'s cells are
+/// `cells[cell_ends[i - 1]..cell_ends[i]]` (from 0 for row 0), each tagged with
+/// its column id, in any order within the row. A column absent from a row has
+/// no cell in that row; an empty string or bytes value is a present cell. The
+/// stat winners are given the same way in `stat_cells` and `stat_ends`.
+///
+/// For the same rows this encodes the bytes [`write_block_columnar_with`]
+/// does. The encoder refuses, with
+/// [`LogSegError::MalformedColumnarBatch`], row ends that do not partition the
+/// cells into `n` rows, a column id with no plan or with two, two cells (or
+/// two stat winners) for one row and column, a cell whose type is not its
+/// plan's, and a `str_dicts` of another length than `plans`.
+pub struct BorrowedBlockInput<'a> {
+    pub n: usize,
+    pub ts: &'a [i64],
+    pub observed_ts: &'a [i64],
+    pub stream_ref: &'a [u32],
+    pub severity_num: &'a [u8],
+    pub flags: &'a [u32],
+    pub severity_text: &'a [&'a [u8]],
+    pub body: &'a [&'a [u8]],
+    pub trace_present: &'a [bool],
+    pub trace_vals: &'a [&'a [u8]],
+    pub span_present: &'a [bool],
+    pub span_vals: &'a [&'a [u8]],
+    pub attrs_raw_present: &'a [bool],
+    pub attrs_raw_vals: &'a [&'a [u8]],
+    pub plans: &'a [ColumnPlan],
+    /// Every present dynamic cell, row by row, tagged with its column id.
+    pub cells: &'a [(u32, CellRef<'a>)],
+    /// One end offset into `cells` per row, non-decreasing, the last equal to
+    /// `cells.len()`.
+    pub cell_ends: &'a [u32],
+    /// Every row's merged-view stat winners, row by row as `cells` is. A
+    /// winner of another type than its plan counts in `null_count` only.
+    pub stat_cells: &'a [(u32, ColumnValue)],
+    /// One end offset into `stat_cells` per row, as `cell_ends` is.
+    pub stat_ends: &'a [u32],
+    /// Per plan (in `plans` order), as [`ColumnarBlockInput::str_dicts`]. A
+    /// plan supplied in dictionary shape takes its values from the dictionary;
+    /// its cells in `cells` are checked but not read.
+    pub str_dicts: &'a [Option<BlockStrDict<'a>>],
+}
+
+/// Encodes one block from [`BorrowedBlockInput`].
+pub fn write_block_borrowed(
+    input: &BorrowedBlockInput<'_>,
+    zstd_level: i32,
+) -> Result<BlockWriteOut, LogSegError> {
+    write_block_borrowed_with(input, zstd_level, PageChoice::Exhaustive)
+}
+
+/// [`write_block_borrowed`] with each i64 and string page picked as `choice`
+/// says. Byte-identical to [`write_block_columnar_with`] over the same rows
+/// and choice.
+pub fn write_block_borrowed_with(
+    input: &BorrowedBlockInput<'_>,
+    zstd_level: i32,
+    choice: PageChoice,
+) -> Result<BlockWriteOut, LogSegError> {
+    BlockEncoder::Inline.borrowed(input, zstd_level, choice)
+}
+
+fn malformed_input(what: &str, detail: String) -> LogSegError {
+    LogSegError::MalformedColumnarBatch(format!("block input {what}: {detail}"))
+}
+
+/// Stages `input`'s pages in [`write_block`]'s column order. The input is
+/// checked before any page is staged.
+fn stage_borrowed(
+    input: &BorrowedBlockInput<'_>,
+    pages: &mut Stager,
+) -> Result<BlockMeta, LogSegError> {
+    let n = input.n;
+    if n == 0 {
+        return Err(LogSegError::Corrupted("empty block".into()));
+    }
+    if input.str_dicts.len() != input.plans.len() {
+        return Err(malformed_input(
+            "str_dicts",
+            format!(
+                "{} entries for {} plans",
+                input.str_dicts.len(),
+                input.plans.len()
+            ),
+        ));
+    }
+    let mut plan_pos: FastMap<u32, usize> = FastMap::default();
+    plan_pos.reserve(input.plans.len());
+    for (pos, plan) in input.plans.iter().enumerate() {
+        if plan_pos.insert(plan.column_id, pos).is_some() {
+            return Err(malformed_input(
+                "plans",
+                format!("column {} has two plans", plan.column_id),
+            ));
+        }
+    }
+    let cells = PlanRuns::new(
+        "cells",
+        input.cells,
+        input.cell_ends,
+        n,
+        input.plans,
+        &plan_pos,
+        |plan, cell| cell.field_type() == plan.ty,
+    )?;
+    let winners = PlanRuns::new(
+        "stat winners",
+        input.stat_cells,
+        input.stat_ends,
+        n,
+        input.plans,
+        &plan_pos,
+        |_, _| true,
+    )?;
+
+    let fixed = ColumnarBlockInput {
+        n,
+        ts: input.ts,
+        observed_ts: input.observed_ts,
+        stream_ref: input.stream_ref,
+        severity_num: input.severity_num,
+        flags: input.flags,
+        severity_text: input.severity_text,
+        body: input.body,
+        trace_present: input.trace_present,
+        trace_vals: input.trace_vals,
+        span_present: input.span_present,
+        span_vals: input.span_vals,
+        attrs_raw_present: input.attrs_raw_present,
+        attrs_raw_vals: input.attrs_raw_vals,
+        plans: &[],
+        values: &[],
+        stat_values: &[],
+        str_dicts: &[],
+    };
+    let mut meta = stage_columnar(&fixed, pages)?;
+
+    let mut present = vec![false; n];
+    for (pos, plan) in input.plans.iter().enumerate() {
+        let run = cells.run(pos);
+        present.fill(false);
+        for &(row, _) in run {
+            present[row] = true;
+        }
+        let mut row_winners = winners.run(pos).iter().peekable();
+        let stat_cells = (0..n).map(move |row| {
+            row_winners
+                .next_if(|(r, _)| *r == row)
+                .map(|&(_, v)| CellRef::from(v))
+        });
+        stage_plan(
+            pages,
+            &mut meta.stats,
+            plan,
+            &present,
+            run.iter().map(|&(_, c)| *c),
+            stat_cells,
+            input.str_dicts.get(pos).and_then(Option::as_ref),
+        );
+    }
+    Ok(meta)
+}
+
+/// Row-major cells regrouped by plan: plan `p`'s cells, each with its row and
+/// in row order, are `entries[starts[p]..starts[p + 1]]`.
+struct PlanRuns<'v, V> {
+    starts: Vec<usize>,
+    entries: Vec<(usize, &'v V)>,
+}
+
+impl<'v, V> PlanRuns<'v, V> {
+    /// Checks `cells` against `ends` and the plans, then regroups them with a
+    /// counting sort, which keeps each plan's cells in row order.
+    fn new(
+        what: &str,
+        cells: &'v [(u32, V)],
+        ends: &[u32],
+        n: usize,
+        plans: &[ColumnPlan],
+        plan_pos: &FastMap<u32, usize>,
+        typed: impl Fn(&ColumnPlan, &V) -> bool,
+    ) -> Result<Self, LogSegError> {
+        if ends.len() != n {
+            return Err(malformed_input(
+                what,
+                format!("{} row ends for {n} rows", ends.len()),
+            ));
+        }
+        let last = ends.last().map_or(0, |&e| e as usize);
+        if last != cells.len() {
+            return Err(malformed_input(
+                what,
+                format!("row ends stop at {last} of {} cells", cells.len()),
+            ));
+        }
+        let mut starts = vec![0usize; plans.len() + 1];
+        let mut pos_of: Vec<usize> = Vec::with_capacity(cells.len());
+        let mut start = 0usize;
+        for (row, &end) in ends.iter().enumerate() {
+            let end = end as usize;
+            let Some(row_cells) = cells.get(start..end) else {
+                return Err(malformed_input(
+                    what,
+                    format!("row {row} ends at {end}, before its start {start}"),
+                ));
+            };
+            for (cid, v) in row_cells {
+                let Some((pos, plan)) = plan_pos
+                    .get(cid)
+                    .and_then(|&pos| plans.get(pos).map(|plan| (pos, plan)))
+                else {
+                    return Err(malformed_input(
+                        what,
+                        format!("row {row} has column {cid}, which has no plan"),
+                    ));
+                };
+                if !typed(plan, v) {
+                    return Err(malformed_input(
+                        what,
+                        format!("row {row}'s column {cid} is not of type {:?}", plan.ty),
+                    ));
+                }
+                starts[pos + 1] += 1;
+                pos_of.push(pos);
+            }
+            start = end;
+        }
+        for p in 1..starts.len() {
+            starts[p] += starts[p - 1];
+        }
+        let Some((_, fill)) = cells.first() else {
+            return Ok(PlanRuns {
+                starts,
+                entries: Vec::new(),
+            });
+        };
+        // Scattering advances `starts[p]` to plan `p`'s end, which is plan
+        // `p + 1`'s start; the shift below restores the starts.
+        let mut entries = vec![(0usize, fill); cells.len()];
+        let mut start = 0usize;
+        let mut at = pos_of.iter();
+        for (row, &end) in ends.iter().enumerate() {
+            let end = end as usize;
+            for (_, v) in &cells[start..end] {
+                if let Some(&pos) = at.next() {
+                    entries[starts[pos]] = (row, v);
+                    starts[pos] += 1;
+                }
+            }
+            start = end;
+        }
+        starts.rotate_right(1);
+        starts[0] = 0;
+        let runs = PlanRuns { starts, entries };
+        for (pos, plan) in plans.iter().enumerate() {
+            if let Some(w) = runs.run(pos).windows(2).find(|w| w[0].0 == w[1].0) {
+                return Err(malformed_input(
+                    what,
+                    format!("row {} has column {} twice", w[0].0, plan.column_id),
+                ));
+            }
+        }
+        Ok(runs)
+    }
+
+    fn run(&self, pos: usize) -> &[(usize, &'v V)] {
+        match (self.starts.get(pos), self.starts.get(pos + 1)) {
+            (Some(&a), Some(&b)) => self.entries.get(a..b).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
 }
 
 /// A decoded string column, kept in whichever shape its page carried
