@@ -12,21 +12,26 @@
 //! 1. Before any read, [`precheck`]: an input with a sort descriptor, a
 //!    stored-size target below the memory split target, range cutting off,
 //!    or no scratch directory refuses.
-//! 2. With the worker counts known,
+//! 2. [`RoutePlan::new`] sizes the spill's workers and the build's range
+//!    workers, encode tasks and window budget under the unit's resident
+//!    ceiling ([`spill_sizing`], [`build_sizing`]), lowering an unpinned
+//!    worker count to fit it. One worker of either stage that does not fit,
+//!    or a configured range worker count that does not, refuses.
+//! 3. With the worker counts known,
 //!    [`crate::compact::check_unit_estimate_after_plan`] (issue #4927): a
 //!    unit the model says cannot publish inside its lifetime stops with an
 //!    error, not a refusal.
-//! 3. Before the first block GET, the unit reserves its scratch need
+//! 4. Before the first block GET, the unit reserves its scratch need
 //!    ([`CompactorConfig::rlog_scatter_scratch_need_percent`] of its inputs'
 //!    stored bytes, by default the two-level merge's figure, ADR-3853 D2). A
 //!    refused admission is a refusal.
-//! 4. During the spill, every extent write is charged to a
+//! 5. During the spill, every extent write is charged to a
 //!    [`RouteAllowance`], which refuses a write that would take the spill's
 //!    bytes past that need or the unit past `--maintain-scratch-max-bytes`.
-//! 5. After the spill, [`crate::compact::check_run_deadline`] at
+//! 6. After the spill, [`crate::compact::check_run_deadline`] at
 //!    [`DeadlineAbandonReason::BetweenLevels`] stops a unit past its
 //!    deadline with an error.
-//! 6. After the spill, [`decide`]: a gathered row with a residual attribute
+//! 7. After the spill, [`decide`]: a gathered row with a residual attribute
 //!    that has no column in its input, more distinct dynamic column `(name,
 //!    type)` pairs than the published writer's column cap, or a spilled row
 //!    total other than the unit's record count refuses. The overflow check
@@ -34,12 +39,12 @@
 //!    refuses ([`super::scatter_emit::ScatterIneligible`]): the ranged
 //!    gatherer moves an `attrs_raw` pair into a column cell only for a pair
 //!    its object has no column for, and counts that row as overflowed.
-//! 7. [`plan_windows`] replays the build's windows from the spill's chunk
+//! 8. [`plan_windows`] replays the build's windows from the spill's chunk
 //!    entries and refuses a carry over the window budget.
-//! 8. [`build_parts`] lands each part through `finalize_part`, which checks
+//! 9. [`build_parts`] lands each part through `finalize_part`, which checks
 //!    the run deadline before the part's PUT.
 //!
-//! Every refusal is decided in steps 1 to 7, before [`build_parts`] starts,
+//! Every refusal is decided in steps 1 to 8, before [`build_parts`] starts,
 //! so before any part PUT. Any error the build returns, including a refusal
 //! it could still raise, propagates as a [`MaintainError`]
 //! ([`build_error`]), so the merge never falls back after a part has
@@ -58,10 +63,12 @@ use ravel_object_store::{ObjectStoreBackend, StoreError};
 use super::scatter_build::{
     ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, build_parts, plan_windows,
 };
-use super::scatter_spill::{DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, spill_inputs};
+use super::scatter_spill::{
+    DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, input_estimate, spill_inputs,
+};
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
-    ScratchUnit, TwoLevelTarget, level2_encode_builders, level2_ranges, lock_scratch_dir,
+    ScratchUnit, TwoLevelTarget, level2_ranges, lock_scratch_dir,
     scratch_blocking, usable_cores,
 };
 use crate::bucket::Bucket;
@@ -127,6 +134,16 @@ pub(super) enum ScatterRefusal {
         carried: u64,
         budget: u64,
     },
+    /// `workers` workers of the `stage` stage need more than the unit's
+    /// resident ceiling, and no fewer may run ([`build_sizing`],
+    /// [`spill_sizing`]).
+    #[error("{workers} {stage} workers need {need} bytes, over the unit's ceiling of {ceiling}")]
+    WorkerMemory {
+        stage: &'static str,
+        workers: usize,
+        need: u64,
+        ceiling: u64,
+    },
 }
 
 impl ScatterRefusal {
@@ -144,6 +161,7 @@ impl ScatterRefusal {
             ScatterRefusal::ColumnPairs { .. } => "column_pairs",
             ScatterRefusal::RowTotal { .. } => "row_total",
             ScatterRefusal::CarryOverBudget { .. } => "carry_over_budget",
+            ScatterRefusal::WorkerMemory { .. } => "worker_memory",
         }
     }
 }
@@ -204,43 +222,196 @@ fn route_tuning() -> RouteTuning {
     }
 }
 
+/// What set a worker count of the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerBound {
+    /// The unit's core share.
+    Cores,
+    /// The unit's resident ceiling `U`: the core share did not fit it.
+    Memory,
+    /// [`CompactorConfig::level2_workers`], or under test a
+    /// [`RouteTuning`] pin.
+    Configured,
+}
+
+impl WorkerBound {
+    fn label(self) -> &'static str {
+        match self {
+            WorkerBound::Cores => "cores",
+            WorkerBound::Memory => "memory",
+            WorkerBound::Configured => "configured",
+        }
+    }
+}
+
+/// The share of a range worker's memory its window budget keeps at least:
+/// `ceil(S / 4)` of a share `S`.
+const WINDOW_FLOOR_DIVISOR: u64 = 4;
+
+/// How the build's range workers are sized ([`build_sizing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildSizing {
+    range_workers: usize,
+    encode_tasks: usize,
+    window_budget_bytes: u64,
+    /// `S = U / range_workers`, what one range worker may hold.
+    worker_share_bytes: u64,
+    bound: WorkerBound,
+}
+
+/// The least share one range worker needs at `part_target`: the two parts
+/// it always holds in three quarters of it, `ceil(8 x part_target / 3)`.
+fn range_worker_need(part_target: u64) -> u64 {
+    part_target.max(1).saturating_mul(8).div_ceil(3)
+}
+
+/// The sizing of `workers` range workers under `ceiling` with `share` cores,
+/// or `None` when one worker's share does not cover its need: the window
+/// floor `ceil(S / 4)` and, in the rest, the two parts a worker always
+/// holds (its open part and one encoding).
+fn sizing_at(ceiling: u64, part_target: u64, share: usize, workers: usize) -> Option<BuildSizing> {
+    let workers = workers.max(1);
+    let worker_share = ceiling / workers as u64;
+    let room = worker_share.saturating_sub(worker_share.div_ceil(WINDOW_FLOOR_DIVISOR));
+    let part_target = part_target.max(1);
+    let parts = usize::try_from(room / part_target).unwrap_or(usize::MAX);
+    if parts < 2 {
+        return None;
+    }
+    let encode_tasks = parts.min(share.max(1));
+    // `E == 1` still holds two parts (`ScatterBuildPlan::encode_tasks`).
+    let held = (encode_tasks.max(2) as u64).saturating_mul(part_target);
+    Some(BuildSizing {
+        range_workers: workers,
+        encode_tasks,
+        window_budget_bytes: worker_share.saturating_sub(held),
+        worker_share_bytes: worker_share,
+        bound: WorkerBound::Cores,
+    })
+}
+
+/// The build's range workers under the unit's ceiling `U`, at
+/// `part_target`, on `share` cores, with `configured` the configured count.
+///
+/// A range worker holds at once its window, its open part and the closed
+/// parts encoding beside it. Its share `S = U / W` keeps a window floor of
+/// `ceil(S / 4)`, and the rest holds `max(E, 2)` part targets, where `E` is
+/// the most part targets that fit there, at most `share`. The window budget
+/// is `S` less those parts, so at least the floor. `W` is the largest count
+/// up to `share` whose share fits that, so it falls with memory, down to 1.
+/// A configured count is not lowered. When the count does not fit, the route
+/// refuses with [`ScatterRefusal::WorkerMemory`].
+fn build_sizing(
+    ceiling: u64,
+    part_target: u64,
+    share: usize,
+    configured: Option<usize>,
+) -> std::result::Result<BuildSizing, ScatterRefusal> {
+    let refuse = |workers: usize| ScatterRefusal::WorkerMemory {
+        stage: "build",
+        workers,
+        need: range_worker_need(part_target).saturating_mul(workers as u64),
+        ceiling,
+    };
+    if let Some(workers) = configured {
+        let workers = workers.max(1);
+        return sizing_at(ceiling, part_target, share, workers)
+            .map(|s| BuildSizing {
+                bound: WorkerBound::Configured,
+                ..s
+            })
+            .ok_or_else(|| refuse(workers));
+    }
+    let share = share.max(1);
+    (1..=share)
+        .rev()
+        .find_map(|w| sizing_at(ceiling, part_target, share, w))
+        .map(|s| BuildSizing {
+            bound: if s.range_workers == share {
+                WorkerBound::Cores
+            } else {
+                WorkerBound::Memory
+            },
+            ..s
+        })
+        .ok_or_else(|| refuse(1))
+}
+
+/// The spill's decode workers and group memory under `ceiling` on `share`
+/// cores, with `largest_input` the largest input's group price
+/// ([`input_estimate`]) and the pins of `tuning`.
+///
+/// A group holds inputs up to its group memory `G = min(256 MiB, U / W)`, or
+/// one input over it, so a worker holds up to `max(G, largest_input)`. `W`
+/// is the largest count up to `share` whose workers hold that within `U`,
+/// down to 1, and an input over `U` refuses with
+/// [`ScatterRefusal::WorkerMemory`].
+fn spill_sizing(
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+    tuning: &RouteTuning,
+) -> std::result::Result<(usize, u64, WorkerBound), ScatterRefusal> {
+    let group = |workers: usize| {
+        tuning.group_memory_bytes.unwrap_or_else(|| {
+            DEFAULT_GROUP_MEMORY_BYTES
+                .min(ceiling / workers.max(1) as u64)
+                .max(1)
+        })
+    };
+    if let Some(workers) = tuning.spill_workers {
+        let workers = workers.max(1);
+        return Ok((workers, group(workers), WorkerBound::Configured));
+    }
+    let share = share.max(1);
+    let fits = |w: usize| (w as u64).saturating_mul(group(w).max(largest_input)) <= ceiling;
+    match (1..=share).rev().find(|w| fits(*w)) {
+        Some(w) if w == share => Ok((w, group(w), WorkerBound::Cores)),
+        Some(w) => Ok((w, group(w), WorkerBound::Memory)),
+        None => Err(ScatterRefusal::WorkerMemory {
+            stage: "spill",
+            workers: 1,
+            need: group(1).max(largest_input),
+            ceiling,
+        }),
+    }
+}
+
 /// How one route run is sized, from the unit's core share and resident
 /// ceiling `U`.
 #[derive(Debug, Clone)]
 struct RoutePlan {
     share: usize,
     spill: SpillParams,
+    spill_bound: WorkerBound,
     range_workers: usize,
     encode_tasks: usize,
     window_budget_bytes: u64,
+    worker_share_bytes: u64,
+    range_bound: WorkerBound,
 }
 
 impl RoutePlan {
-    /// The spill runs one decode worker per core of the share, each group
-    /// under `U / workers` and at most [`DEFAULT_GROUP_MEMORY_BYTES`]. The
-    /// build runs level 2's `W2` range workers, each under `U / W2`: `E` part
-    /// builders take at most half of that ([`level2_encode_builders`]) and
-    /// the window budget is what they leave. The column pair cap is the
-    /// published writer's dynamic column cap.
-    fn new(config: &CompactorConfig, tuning: &RouteTuning) -> Self {
+    /// The spill's workers and group memory from [`spill_sizing`], the
+    /// build's range workers, `E` and window budget from [`build_sizing`].
+    /// The column pair cap is the published writer's dynamic column cap.
+    /// Refused when one worker of either stage does not fit `U`.
+    fn new(
+        config: &CompactorConfig,
+        tuning: &RouteTuning,
+        largest_input: u64,
+    ) -> std::result::Result<Self, ScatterRefusal> {
         let share = config.unit_core_share(usable_cores());
         let ceiling = config.merge_resident_ceiling();
-        let part_target = config.rlog_memory_target_bytes();
-        let spill_workers = tuning.spill_workers.unwrap_or(share).max(1);
-        let group_memory_bytes = tuning.group_memory_bytes.unwrap_or_else(|| {
-            DEFAULT_GROUP_MEMORY_BYTES
-                .min(ceiling / spill_workers as u64)
-                .max(1)
-        });
-        let range_workers = config.level2_workers.unwrap_or(share).max(1);
-        let per_worker = ceiling / range_workers as u64;
-        let encode_tasks = level2_encode_builders(share, per_worker / 2, 0, 0, part_target).max(1);
-        let window_budget_bytes = tuning.window_budget_bytes.unwrap_or_else(|| {
-            per_worker
-                .saturating_sub((encode_tasks as u64).saturating_mul(part_target))
-                .max(1)
-        });
-        RoutePlan {
+        let (spill_workers, group_memory_bytes, spill_bound) =
+            spill_sizing(ceiling, share, largest_input, tuning)?;
+        let build = build_sizing(
+            ceiling,
+            config.rlog_memory_target_bytes(),
+            share,
+            config.level2_workers,
+        )?;
+        Ok(RoutePlan {
             share,
             spill: SpillParams {
                 group_memory_bytes,
@@ -250,10 +421,15 @@ impl RoutePlan {
                     .unwrap_or(RlogConfig::default().max_dynamic_columns),
                 ..SpillParams::for_unit(config)
             },
-            range_workers,
-            encode_tasks,
-            window_budget_bytes,
-        }
+            spill_bound,
+            range_workers: build.range_workers,
+            encode_tasks: build.encode_tasks,
+            window_budget_bytes: tuning
+                .window_budget_bytes
+                .unwrap_or(build.window_budget_bytes),
+            worker_share_bytes: build.worker_share_bytes,
+            range_bound: build.bound,
+        })
     }
 }
 
@@ -353,7 +529,7 @@ fn precheck(
         .ok_or(ScatterRefusal::NoScratchDir)
 }
 
-/// Check 6 of the module docs, over what the spill of a unit holding
+/// Check 7 of the module docs, over what the spill of a unit holding
 /// `unit_rows` records reports, with `pair_cap` the spill's column pair cap.
 fn decide(
     overflow_rows: u64,
@@ -511,7 +687,14 @@ pub(super) async fn scatter_merge(
         Ok(dir) => dir,
         Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
     };
-    let plan = RoutePlan::new(config, &tuning);
+    let largest_input = unit
+        .catalogs
+        .iter()
+        .try_fold(0u64, |a, c| input_estimate(c).map(|e| a.max(e)))?;
+    let plan = match RoutePlan::new(config, &tuning, largest_input) {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
+    };
     crate::compact::check_unit_estimate_after_plan(
         config,
         None,
@@ -592,6 +775,14 @@ pub(super) async fn scatter_merge(
                 peak_carried_bytes = stats.peak_carried_bytes,
                 peak_held_bytes = stats.peak_held_bytes,
                 scratch_need_bytes = need,
+                spill_workers = plan.spill.decode_workers,
+                group_memory_bytes = plan.spill.group_memory_bytes,
+                spill_worker_bound = plan.spill_bound.label(),
+                range_workers = plan.range_workers,
+                encode_tasks = plan.encode_tasks,
+                window_budget_bytes = plan.window_budget_bytes,
+                worker_share_bytes = plan.worker_share_bytes,
+                range_worker_bound = plan.range_bound.label(),
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
@@ -623,7 +814,7 @@ fn fall_back(
     ScatterOutcome::Refused
 }
 
-/// Steps 4 to 8 of the module docs inside the unit's scratch directory
+/// Steps 5 to 9 of the module docs inside the unit's scratch directory
 /// `unit_dir`. The spill's extents are gone when this returns, whatever it
 /// returns.
 #[allow(clippy::too_many_arguments)]
@@ -884,6 +1075,12 @@ mod tests {
                 stream: 0,
                 carried: 2,
                 budget: 1,
+            },
+            ScatterRefusal::WorkerMemory {
+                stage: "build",
+                workers: 1,
+                need: 2,
+                ceiling: 1,
             },
         ];
         let labels: std::collections::BTreeSet<&str> =
