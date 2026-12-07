@@ -159,3 +159,51 @@ rows (9 GB) no longer stay in cache. Read back stays at 2.4 to 2.8. Part
 build + encode moves 15.5 to 14.1, and the cut stage falls 1.8 to 0.9 with
 fewer pieces. The best setting by both regroup and total is 4 GiB; 1 GiB is
 within 0.1 of it on regroup.
+
+## 3. Width alone
+
+`--fields` 57, 30 and 10 at 256 MiB and at 4 GiB (the best group memory
+from 2), profiling build. Every width keeps 600 objects, 1,250 streams and
+5,979,022 records; the read-back width equals the requested one in every
+run. Stored input is 854,089,716 / 648,288,471 / 459,302,378 bytes at 57 /
+30 / 10 fields. Width also lowers the decode-ceiling estimate per row, so at
+a fixed group memory a narrower bucket packs more inputs into a group; the
+group counts are in the second table.
+
+| Fields | Group memory | Load before / after | Wall s | CPU us/record | Profiled total | partition | push | read back | order | append | Regroup | Part build + encode | Rest |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 57 | 256 MiB (base a) | 1.00 / 3.03 | 238.0 | 38.26 | 38.25 | 6.18 | 4.57 | 2.51 | 0.03 | 1.37 | 14.67 | 15.64 | 7.94 |
+| 57 | 256 MiB (base b) | 1.74 / 2.17 | 228.4 | 36.69 | 36.70 | 5.43 | 4.40 | 2.50 | 0.01 | 1.33 | 13.68 | 15.40 | 7.62 |
+| 30 | 256 MiB | 3.68 / 2.08 | 124.7 | 20.57 | 20.53 | 2.46 | 2.38 | 1.82 | 0.01 | 0.56 | 7.23 | 9.06 | 4.25 |
+| 10 | 256 MiB | 1.91 / 1.30 | 59.1 | 9.89 | 9.89 | 0.81 | 1.03 | 0.76 | 0.01 | 0.21 | 2.81 | 4.82 | 2.26 |
+| 57 | 4 GiB | 2.99 / 3.77 | 197.8 | 33.08 | 33.08 | 5.84 | 3.00 | 2.67 | 0.01 | 0.73 | 12.25 | 14.06 | 6.76 |
+| 30 | 4 GiB | 1.27 / 1.35 | 109.6 | 18.33 | 18.33 | 2.34 | 1.68 | 1.38 | 0.03 | 0.35 | 5.78 | 8.59 | 3.95 |
+| 10 | 4 GiB | 1.24 / 1.14 | 56.7 | 9.49 | 9.49 | 0.82 | 0.85 | 0.52 | 0.01 | 0.18 | 2.39 | 4.84 | 2.25 |
+
+| Fields | Group memory | Groups | Fragments | Rows/fragment min / median / max | Pieces/fragment min / median / max | Scratch / stored | Spill peak tracked | Build peak tracked | Estimate / decoded heap / gathered heap / gathered length / fragment heap / scratch, bytes per row |
+|---|---|---|---|---|---|---|---|---|---|
+| 57 | 256 MiB | 87 | 108,750 | 7 / 55 / 95 | 1 / 7 / 9 | 3.275 | 128,707,823 | 3,480,292,674 | 3,618 / 554 / 1,504 / 1,090 / 2,669 / 468 |
+| 30 | 256 MiB | 51 | 63,750 | 34 / 94 / 141 | 5 / 11 / 15 | 2.269 | 120,724,789 | 3,479,641,866 | 2,165 / 383 / 898 / 664 / 1,362 / 246 |
+| 10 | 256 MiB | 24 | 30,000 | 40 / 204 / 259 | 6 / 25 / 28 | 1.472 | 131,500,792 | 3,477,798,280 | 1,029 / 251 / 479 / 362 / 600 / 113 |
+| 57 | 4 GiB | 6 | 7,500 | 32 / 937 / 1,050 | 4 / 116 / 121 | 2.245 | 1,802,022,508 | 3,480,292,674 | 3,618 / 554 / 1,504 / 1,090 / 1,786 / 321 |
+| 30 | 4 GiB | 4 | 5,000 | 13 / 1,565 / 1,741 | 2 / 192 / 203 | 1.576 | 1,794,181,608 | 3,479,641,866 | 2,165 / 383 / 898 / 664 / 1,004 / 171 |
+| 10 | 4 GiB | 2 | 2,500 | 1,287 / 3,108 / 3,533 | 166 / 405 / 424 | 1.132 | 2,008,402,068 | 3,477,798,280 | 1,029 / 251 / 479 / 362 / 503 / 87 |
+
+Identity, compared only within a width, with the one-worker two-level arm
+(release build, `--level1-workers 1 --level2-workers 1`, run once per
+width) as the reference for 30 and 10 fields and the earlier file for 57:
+
+| Fields | Two-level arm load before / after | Two-level wall s | Two-level CPU us/record | Keys | Segments blake3 | Record blake3 | Scatter runs equal |
+|---|---|---|---|---|---|---|---|
+| 57 | (earlier file) | | | 19 | `98f7cce8e05a577c...` | `4aaeeca60062fbe2...` | base a, base b, base rel, 1 GiB, 4 GiB, 24 GiB |
+| 30 | 0.96 / 1.38 | 262.3 | 43.86 | 12 | `3e85cdcf46070b6d...` | `1ffe99301dae11a8...` | 256 MiB, 4 GiB |
+| 10 | 1.27 / 1.07 | 126.3 | 21.13 | 7 | `45c34f4df7e94a28...` | `b3024957174a71cc...` | 256 MiB, 4 GiB |
+
+Width moves the regroup far more than group memory does. At 256 MiB it
+goes 13.68-14.67 / 7.23 / 2.81 at 57 / 30 / 10 fields; at 4 GiB 12.25 /
+5.78 / 2.39. Per field, the regroup at 256 MiB is about 0.25 us/record at
+57 fields, 0.24 at 30 and 0.28 at 10: it scales with the attribute column
+count, not with rows. Partition, the stage group memory left untouched,
+falls 5.4-6.2 / 2.5 / 0.8. Part build + encode scales the same way (15.5 /
+9.1 / 4.8), so the regroup's share of the profiled total stays near
+0.30-0.38 at every width.
