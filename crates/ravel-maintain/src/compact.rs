@@ -4411,7 +4411,9 @@ mod pacing_tests {
                 cursor_requests: 0,
                 hour_lists: 1,
                 bucket_lists: vec![2; hours],
-                record_gets: vec![2; hours],
+                // Where assertions evaluate, a winning publish reads its
+                // record back once more (`assert_record_is_ours`).
+                record_gets: vec![2 + u64::from(ravel_invariant::EVALUATES); hours],
                 object_gets: 4 * u64::from(PENDING_HOURS),
                 part_puts: u64::from(PENDING_HOURS),
                 record_puts: vec![1; hours],
