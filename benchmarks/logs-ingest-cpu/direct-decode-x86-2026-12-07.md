@@ -8,23 +8,24 @@ receive the same requests as gzip bodies.
 
 Verdict, per encoding, on the pre-registered kill criteria:
 
-- **Uncompressed: not killed on the registered run, and marginal.** With the
-  prototype's code unchanged (step 1), the saving is 3.121 µs/line for D-N
-  and 3.240 for D-1 (medians of seven paired rounds) on an arm R of 19.265,
-  so no criterion holds. The margin over the "saving < 3" line is inside the
-  run-to-run spread: in the six-arm run (step 3) arm R measured 18.997, D-N's
-  saving 2.873 and D-1's 3.016, and "saving < 3" holds for D-N there. D-1
-  stays above 3 in both runs.
-- **Gzip: not killed.** The saving is 3.658 µs/line for DG-c and 3.641 for
-  DG-x on an arm RG of 21.384, 0.68 to 0.81 above the uncompressed saving of
-  the same rounds, because prost decodes the server's chunked inflate output
-  0.84 µs/line slower than one contiguous buffer, and the walker does not pay
-  that. This reads the gzip rule as adding RG's inflate (1.596) to the
-  absolute thresholds, 27 and 24. Read literally, the rule also raises the
-  saving threshold to 3 + 1.596 = 4.596, and both gzip arms' savings fall
-  below it, which kills gzip too.
+- **Uncompressed: on the kill line.** With the prototype's code unchanged
+  (step 1, the registered run) the saving is 3.121 µs/line for D-N and 3.240
+  for D-1 (medians of seven paired rounds) on an arm R of 19.265, and no
+  criterion holds. In both six-arm runs that followed, D-N's saving was 2.873
+  and 2.876, so "saving < 3" holds for D-N there and kills the encoding; D-1's
+  was 3.016 and 3.005. No other criterion comes near: R is 19.0 to 19.3,
+  far under 27.
+- **Gzip: not killed.** The saving is 3.800 µs/line for DG-c and 3.741 for
+  DG-x on an arm RG of 21.555 (step 3; 3.658 and 3.641 in the earlier
+  six-arm run). It is 0.80 to 0.93 above the uncompressed saving of the same
+  rounds, because prost decodes the server's chunked inflate output 0.90
+  µs/line slower than one contiguous buffer and the walker does not pay that.
+  This reads the gzip rule as adding RG's inflate (1.591) to the absolute
+  thresholds, 27 and 24. Read literally, the rule also raises the saving
+  threshold to 3 + 1.591 = 4.591; both gzip savings fall below that, which
+  would kill gzip too.
 
-Every check passed in every round of both runs.
+Every check passed in every round of all three runs.
 
 ## Host
 
@@ -39,16 +40,21 @@ Every check passed in every round of both runs.
 
 The host is a shared fleet executor; the 1-minute load average before every
 round is given below. The bench waits up to 10 minutes while it is above 8;
-no round of either run waited.
+no round of any run waited.
 
 ## Commits and commands
 
-- Step 1, the three uncompressed arms with the prototype's code unchanged:
-  commit `59e19bb` (the prototype's result), run from 10:51:09 to 10:53:34
-  UTC.
-- Step 3, all six arms: commit `bf99853`, run from 11:06:16 to 11:11:49 UTC.
-  Later commits change the test target and this file only, not the bench or
-  its harness.
+| Run | Commit | Arms | UTC |
+|---|---|---|---|
+| step 1 | `59e19bb`, the prototype's code unchanged | R, D-N, D-1 | 10:51:09 to 10:53:34 |
+| earlier six-arm run | `bf99853` | all six | 11:06:16 to 11:11:49 |
+| step 3 | `169aa33` | all six | 11:24:51 to 11:30:25 |
+
+The earlier six-arm run counted freeing RG's inflated chunks in both RG's
+decode stage and its inflate stage; `169aa33` fixes that, and nothing else
+in the bench. Its whole-arm figures are measured by their own clock reads
+and stand; its RG stage table does not, and is not reported. Later commits
+change the test target and the docs only.
 
 ```sh
 CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_direct_decode -- \
@@ -154,16 +160,28 @@ x86 than the walker does, and the saving falls to 0.53 of the aarch64 one
 
 ## Step 3: all six arms
 
-Whole-arm thread CPU per line, µs:
+Whole-arm thread CPU per line, µs, with the earlier six-arm run's medians:
 
-| Arm | min | median | max |
-|---|---|---|---|
-| R | 18.952 | 18.997 | 19.151 |
-| D-N | 15.999 | 16.097 | 16.286 |
-| D-1 | 15.924 | 15.981 | 16.241 |
-| RG | 21.324 | 21.384 | 21.596 |
-| DG-c | 17.596 | 17.750 | 17.816 |
-| DG-x | 17.613 | 17.683 | 17.855 |
+| Arm | min | median | max | earlier run median |
+|---|---|---|---|---|
+| R | 19.015 | 19.090 | 19.297 | 18.997 |
+| D-N | 16.084 | 16.228 | 16.271 | 16.097 |
+| D-1 | 16.031 | 16.077 | 16.202 | 15.981 |
+| RG | 21.487 | 21.555 | 21.679 | 21.384 |
+| DG-c | 17.539 | 17.755 | 17.811 | 17.750 |
+| DG-x | 17.664 | 17.867 | 17.937 | 17.683 |
+
+| Round | Load before (1, 5, 15 min) | Order | R | D-N | D-1 | RG | DG-c | DG-x |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 2.79 2.86 2.42 | R D-N D-1 RG DG-c DG-x | 19.297 | 16.103 | 16.179 | 21.679 | 17.539 | 17.764 |
+| 1 | 1.92 2.62 2.36 | D-N D-1 RG DG-c DG-x R | 19.176 | 16.115 | 16.095 | 21.678 | 17.811 | 17.937 |
+| 2 | 1.43 2.39 2.30 | D-1 RG DG-c DG-x R D-N | 19.090 | 16.084 | 16.202 | 21.555 | 17.755 | 17.930 |
+| 3 | 1.20 2.20 2.23 | RG DG-c DG-x R D-N D-1 | 19.147 | 16.271 | 16.044 | 21.588 | 17.806 | 17.867 |
+| 4 | 1.10 2.04 2.18 | DG-c DG-x R D-N D-1 RG | 19.059 | 16.262 | 16.077 | 21.526 | 17.741 | 17.771 |
+| 5 | 1.05 1.90 2.12 | DG-x R D-N D-1 RG DG-c | 19.015 | 16.228 | 16.031 | 21.487 | 17.771 | 17.664 |
+| 6 | 1.02 1.77 2.07 | R D-N D-1 RG DG-c DG-x | 19.068 | 16.245 | 16.062 | 21.504 | 17.668 | 17.884 |
+
+The earlier six-arm run's rounds, for the record (whole-arm figures only):
 
 | Round | Load before (1, 5, 15 min) | Order | R | D-N | D-1 | RG | DG-c | DG-x |
 |---|---|---|---|---|---|---|---|---|
@@ -175,60 +193,65 @@ Whole-arm thread CPU per line, µs:
 | 5 | 1.05 1.48 2.46 | DG-x R D-N D-1 RG DG-c | 18.970 | 16.097 | 15.924 | 21.324 | 17.816 | 17.683 |
 | 6 | 1.02 1.41 2.39 | R D-N D-1 RG DG-c DG-x | 18.952 | 16.002 | 15.970 | 21.353 | 17.795 | 17.819 |
 
-Stage table, each arm's median run, µs/line:
+Stage table, step 3, each arm's median run, µs/line:
 
 | Stage | R | D-N | D-1 | RG | DG-c | DG-x |
 |---|---|---|---|---|---|---|
-| inflate | none | none | none | 1.596 | 1.572 | 1.573 |
-| decode (R, RG) or walk (D, DG) | 3.565 | 5.482 | 5.475 | 4.407 | 5.516 | 5.504 |
-| projection | 0.245 | in walk | in walk | 0.246 | in walk | in walk |
-| normalize | 2.323 | in walk | in walk | 2.297 | in walk | in walk |
-| grouping by shard | 0.082 | in walk | in walk | 0.085 | in walk | in walk |
-| stream-preimage check | 0.089 | none | none | 0.089 | none | none |
-| batch build (R, RG: `try_from_rows`, D-1: merge) | 1.600 | none | 0.442 | 1.594 | none | none |
-| encode | 10.151 | 10.614 | 10.023 | 10.138 | 10.660 | 10.604 |
-| drop | 0.940 | none | 0.041 | 0.935 | none | none |
-| outside every stage | 0.001 | 0.001 | 0.001 | 0.000 | 0.002 | 0.002 |
-| whole | 18.997 | 16.097 | 15.981 | 21.384 | 17.750 | 17.683 |
+| inflate | none | none | none | 1.589 | 1.557 | 1.564 |
+| decode (R, RG) or walk (D, DG) | 3.604 | 5.506 | 5.507 | 4.501 | 5.507 | 5.580 |
+| projection | 0.213 | in walk | in walk | 0.215 | in walk | in walk |
+| normalize | 2.328 | in walk | in walk | 2.304 | in walk | in walk |
+| grouping by shard | 0.097 | in walk | in walk | 0.092 | in walk | in walk |
+| stream-preimage check | 0.088 | none | none | 0.088 | none | none |
+| batch build (R, RG: `try_from_rows`, D-1: merge) | 1.614 | none | 0.444 | 1.619 | none | none |
+| encode | 10.231 | 10.720 | 10.083 | 10.236 | 10.690 | 10.720 |
+| drop | 0.914 | none | 0.041 | 0.910 | none | none |
+| outside every stage | 0.001 | 0.001 | 0.001 | 0.002 | 0.002 | 0.002 |
+| whole | 19.090 | 16.228 | 16.077 | 21.555 | 17.755 | 17.867 |
 
-Median inflate stage over all seven rounds: RG 1.596, DG-c 1.572, DG-x 1.571.
+Median inflate stage over all seven rounds: RG 1.591, DG-c 1.561, DG-x 1.564.
 
-Saving and gzip cost, paired within each round, µs/line:
+Saving and gzip cost, paired within each round, µs/line. The first four
+rows are the bench's own figures; the rest are computed from the per-round
+figures above, rounded to 0.001, so they can differ from an unrounded
+computation in the last digit:
 
-| | min | median | max |
-|---|---|---|---|
-| R - D-N | 2.711 | 2.873 | 3.152 |
-| R - D-1 | 2.747 | 3.016 | 3.109 |
-| RG - DG-c | 3.508 | 3.658 | 4.000 |
-| RG - DG-x | 3.518 | 3.641 | 3.983 |
-| (RG - DG-c) - (R - D-N) | 0.543 | 0.810 | 1.036 |
-| (RG - DG-x) - (R - D-N) | 0.522 | 0.768 | 1.009 |
-| RG - R | 2.340 | 2.401 | 2.445 |
-| DG-c - D-N | 1.351 | 1.610 | 1.797 |
-| DG-x - D-N | 1.378 | 1.614 | 1.818 |
-| DG-x - DG-c | -0.133 | 0.024 | 0.105 |
+| | min | median | max | earlier run median |
+|---|---|---|---|---|
+| R - D-N | 2.787 | 2.876 | 3.194 | 2.873 |
+| R - D-1 | 2.888 | 3.005 | 3.117 | 3.016 |
+| RG - DG-c | 3.716 | 3.800 | 4.140 | 3.658 |
+| RG - DG-x | 3.619 | 3.741 | 3.915 | 3.641 |
+| (RG - DG-c) - (R - D-N) | 0.794 | 0.929 | 1.013 | 0.810 |
+| (RG - DG-x) - (R - D-N) | 0.619 | 0.797 | 1.036 | 0.768 |
+| (RG - DG-c) - (R - D-1) | 0.679 | 0.803 | 1.022 | 0.684 |
+| RG - R | 2.382 | 2.465 | 2.502 | 2.401 |
+| DG-c - D-N | 1.423 | 1.535 | 1.696 | 1.610 |
+| DG-x - D-N | 1.436 | 1.639 | 1.846 | 1.614 |
+| DG-x - DG-c | -0.107 | 0.126 | 0.225 | 0.024 |
 
 What gzip changes:
 
-- The inflate itself costs about 1.57 to 1.60 µs/line in every gzip arm. The
-  chunked inflate's copy out of the staging buffer does not show: RG and
-  DG-x are within 0.025 of DG-c.
-- Prost decodes the chunked body 0.84 µs/line slower than a contiguous one
-  (RG 4.407 against R 3.565), so the row path pays 2.40 for gzip in all,
-  against 1.61 for the direct arms.
-- The walker over chunks costs the same as over one buffer: DG-x's walk is
-  5.504 against DG-c's 5.516 and D-N's 5.482.
-- Arm R's median moved from 19.265 in step 1 to 18.997 here (decode 3.835 to
-  3.565) while D-N and D-1 moved by less than 0.03. Step 3's R runs through
-  the same calls inside the loop that RG also uses, and has different arms
-  before it in each round; this run cannot say which of the two, or noise,
-  moved it.
+- The inflate itself costs 1.56 to 1.59 µs/line in every gzip arm. The
+  chunked inflate's copy out of the staging buffer barely shows: RG is 0.030
+  above DG-c's contiguous inflate and DG-x 0.003.
+- Prost decodes the chunked body 0.90 µs/line slower than a contiguous one
+  (RG 4.501 against R 3.604), so the row path pays 2.47 for gzip in all,
+  against 1.54 (DG-c) and 1.64 (DG-x) for the direct arms.
+- The walker over chunks costs about the same as over one buffer: DG-x's
+  walk is 5.580 against DG-c's 5.507 and D-N's 5.506, and DG-x's whole arm is
+  0.126 above DG-c's (paired median; 0.024 in the earlier run).
+- Arm R's median was 19.265 in step 1 and 18.997 and 19.090 in the six-arm
+  runs (decode 3.835 against 3.565 and 3.604), while D-N was 16.122, 16.097
+  and 16.228. In the six-arm runs R goes through the same calls inside the
+  loop that RG also uses, and has different arms before it in each round;
+  these runs cannot say which of the two, or noise, lowered R's saving there.
 
 ## Checks
 
 Each check runs in every round and fails the bench with a non-zero exit.
 
-| Check | Step 1 (7 rounds) | Step 3 (7 rounds) |
+| Check | Step 1 (7 rounds) | Both six-arm runs (7 rounds each) |
 |---|---|---|
 | object bytes equal to arm R's, every shard and object | pass: 40 objects, byte-equal across R, D-N, D-1 | pass: 40 objects, byte-equal across all six arms |
 | no walker bail and no inflate refusal | pass: 0 bails | pass: 0 bails, 0 refusals |
@@ -237,8 +260,8 @@ Each check runs in every round and fails the bench with a non-zero exit.
 | inflated bytes equal the uncompressed bodies (gzip arms) | no gzip arm | pass: 420,844,785 / 420,844,785 bytes, 0 bodies differ, in RG, DG-c and DG-x |
 | no fixture build inside an arm's timer | pass: 0 builds | pass: 0 builds |
 
-The test target (`tests/logs_direct_decode.rs`, 16 tests) passed. The seven
-added for gzip:
+The test target (`tests/logs_direct_decode.rs`, 16 tests, 7 of them new)
+passed. What the new and changed tests cover:
 
 - Every request of a 6,000-line fixture and every generated request,
   gzip-compressed, walks through both gzip entries to exactly the
@@ -256,13 +279,18 @@ added for gzip:
   contiguous entry refuses a trailer that says less by its own length check
   (`LengthMismatch`), and a trailer size over the cap before inflating
   (`OverLimit`). A trailer that says more is refused by flate2's own trailer
-  check in both entries.
+  check in both entries (`Invalid`).
 - A two-member gzip body: the chunked entry walks it to the uncompressed
   walk; the contiguous entry refuses it, since the trailer holds only the
   last member's size.
 - The harness's inflated-bytes check fires on a body marked as differing
   and on a byte total one short; the bail check fires on an inflate
   refusal.
+- The harness test runs all six arms at 8,000 lines and asserts every check
+  passes, each gzip arm inflated exactly the fixture's bytes, and no arm's
+  stages sum to more than its whole. That last assertion failed in the
+  executor gate's debug build on the double-counted RG drop described under
+  Commits.
 
 Each distinguishing test was shown failing against a mutant:
 
@@ -288,9 +316,10 @@ Unchanged from the first registration and applied to each encoding on its
 own. The bench evaluates "saving < 3" for each direct arm and counts the
 encoding killed when it holds for either; "R above 27 and the better direct
 arm above 24" compares medians of whole-arm figures. For gzip, R is RG and
-the absolute thresholds 27 and 24 carry RG's median inflate, 1.596, so they
-are 28.596 and 25.596; the saving threshold 3 and the encode bound 1 stay,
-since RG pays the inflate as the direct arms do and a difference cancels it.
+the absolute thresholds 27 and 24 carry RG's median inflate, 1.591 in step
+3, so they are 28.591 and 25.591; the saving threshold 3 and the encode bound
+1 stay, since RG pays the inflate as the direct arms do and a difference
+cancels it.
 
 ### Uncompressed, step 1 (the registered run)
 
@@ -307,30 +336,31 @@ Not killed.
 
 | Criterion | Outcome |
 |---|---|
-| saving < 3 | **holds for D-N**: 2.873; does not hold for D-1: 3.016 |
-| R > 27 and the better direct arm > 24 | does not hold: R 18.997 |
+| saving < 3 | **holds for D-N**: 2.876 (earlier six-arm run 2.873); does not hold for D-1: 3.005 (3.016) |
+| R > 27 and the better direct arm > 24 | does not hold: R 19.090 |
 | object bytes differ | does not hold: byte-equal in all 7 rounds |
-| D-N encode > R encode + 1, and D-1 does not recover it | does not hold: median encode R 10.143, D-N 10.614 (+0.471), D-1 10.023 |
+| D-N encode > R encode + 1, and D-1 does not recover it | does not hold: median encode R 10.231, D-N 10.720 (+0.489), D-1 10.083 |
 
-Killed by D-N's saving, by 0.127 µs/line.
+Killed by D-N's saving, by 0.124 µs/line.
 
 ### Gzip, step 3
 
 | Criterion | Outcome |
 |---|---|
-| saving < 3 | does not hold: DG-c 3.658, DG-x 3.641 |
-| RG > 28.596 and the better direct arm > 25.596 | does not hold: RG 21.384, DG-x 17.683 |
+| saving < 3 | does not hold: DG-c 3.800, DG-x 3.741 (earlier six-arm run 3.658, 3.641) |
+| RG > 28.591 and the better direct arm > 25.591 | does not hold: RG 21.555, DG-c 17.755 |
 | object bytes differ | does not hold: byte-equal to arm R in all 7 rounds |
-| DG encode > RG encode + 1, and merging does not recover it | does not hold: median encode RG 10.138, DG-c 10.660 (+0.522), DG-x 10.604 (+0.466); no gzip arm merges, D-1 is the merge figure (10.023 against R's 10.143) |
-| literal reading: saving < 3 + 1.596 = 4.596 | holds for both: 3.658, 3.641 |
+| DG encode > RG encode + 1, and merging does not recover it | does not hold: median encode RG 10.236, DG-c 10.693 (+0.457), DG-x 10.720 (+0.484); no gzip arm merges, D-1 is the merge figure (10.083 against R's 10.231) |
+| literal reading: saving < 3 + 1.591 = 4.591 | holds for both: 3.800, 3.741 |
 
 Not killed under the reading above; killed under the literal one.
 
-On this host the encode stage is 10.0 to 10.7 µs/line in every arm, and the
-walker changes it by at most 0.52. The saving comes from the walk replacing 8.11
-µs/line of decode, projection, normalize, grouping and `try_from_rows` with
-5.53, and from the record drop (0.92) the walk never pays; D-N gives back
-0.44 of it in extra encode for its 20 pushes per object.
+On this host the encode stage is 10.0 to 10.8 µs/line in every arm, and the
+walker's pieces change it by at most 0.49 in step 1 and step 3. The
+saving comes from the walk replacing 8.11 µs/line of decode, projection,
+normalize, grouping and `try_from_rows` with 5.53 (step 1), and from the
+record drop (0.92) the walk never pays; D-N gives back 0.44 of it in extra
+encode for its 20 pushes per object.
 
 ## Figures against expectations
 
@@ -361,14 +391,14 @@ Uncompressed figures from step 1, gzip figures from step 3:
 | D-1 against D-N | | within 0.3 | -0.120 | +0.137 | inside |
 | R encode | | 11 to 15 | 10.151 | 17.217 | just below mine; still the largest stage |
 | walk | | 4.5 to 6.5 | 5.527 | 7.860 | inside |
-| saving R - D-N | 5 to 6.5 | 3.5 to 5.5 | 3.121 | 5.862 | below both bands; above my miss line of 2.5 |
+| saving R - D-N | 5 to 6.5 | 3.5 to 5.5 | 3.121 (2.873, 2.876 in the six-arm runs) | 5.862 | below both bands; above my miss line of 2.5 |
 | saving share of R | | 15 to 21% | 16.2% | 18.3% | inside |
-| inflate stage | 1.2 to 2.0 | 1.3 to 2.5 | 1.571 to 1.596 | | inside both |
-| gzip cost of each path, whole arm | 1.2 to 2.0 | RG = R + inflate within 0.4 | RG - R 2.401; DG-c - D-N 1.610; DG-x - D-N 1.614 | | direct arms inside the user's band; RG 0.40 above it and 0.80 above R + inflate, a miss of mine |
-| chunked inflate over contiguous | | at most 0.2 | RG +0.024, DG-x -0.001 | | inside |
-| gzip saving against uncompressed | within 0.5 | within 0.4 | +0.810 (DG-c), +0.768 (DG-x), paired against D-N in step 3 | | miss for both: the chunked prost decode adds 0.84 to RG alone |
-| DG-x against DG-c | | within 0.3 | -0.067 | | inside |
-| verdict | | not killed, saving above 3 | uncompressed marginal, gzip not killed | killed (criterion 2) | |
+| inflate stage | 1.2 to 2.0 | 1.3 to 2.5 | 1.561 to 1.591 | | inside both |
+| gzip cost of each path, whole arm | 1.2 to 2.0 | RG = R + inflate within 0.4 | RG - R 2.465; DG-c - D-N 1.535; DG-x - D-N 1.639 | | direct arms inside the user's band; RG 0.47 above it and 0.87 above R + inflate, a miss of mine |
+| chunked inflate over contiguous | | at most 0.2 | RG +0.030, DG-x +0.003 | | inside |
+| gzip saving against uncompressed | within 0.5 | within 0.4 | +0.929 (DG-c), +0.797 (DG-x), paired against D-N | | miss for both: the chunked prost decode adds 0.90 to RG alone |
+| DG-x against DG-c | | within 0.3 | +0.126 | | inside |
+| verdict | | not killed, saving above 3 | uncompressed on the kill line, gzip not killed | killed (criterion 2) | |
 
 ## What this cannot show
 
