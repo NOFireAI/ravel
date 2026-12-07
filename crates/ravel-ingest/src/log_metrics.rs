@@ -135,6 +135,11 @@ pub struct LogIngestMetrics {
     /// different `stream_attrs` (the fail-loud collision check
     /// `RlogWriter::finish()` performs).
     stream_id_collisions: AtomicU64,
+    /// Attribute cells the declared-column statistics fold read, summed over
+    /// every flush whose encode completed (ADR-0873 wave 5a, issue #4957).
+    /// A flush whose tenant declares no I64 or BOOL column adds zero, and so
+    /// does one whose encode was refused, whatever the fold had read.
+    declared_stat_fold_cells: AtomicU64,
     /// Flush-open stamps raised to this writer's monotonic floor because the
     /// injected clock read below the previous stamp (ADR-1307), the log-pipeline
     /// counterpart of [`crate::IngestMetrics`]'s own counter. Intended for
@@ -781,6 +786,19 @@ impl LogIngestMetrics {
 
     pub(crate) fn record_stream_id_collision(&self) {
         self.stream_id_collisions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One flush's declared-column fold read `cells` attribute cells.
+    pub(crate) fn record_declared_stat_fold_cells(&self, cells: u64) {
+        self.declared_stat_fold_cells
+            .fetch_add(cells, Ordering::Relaxed);
+    }
+
+    /// Attribute cells the declared-column statistics fold has read across
+    /// every flush so far whose encode completed. The difference across one
+    /// flush is that flush's figure.
+    pub fn declared_stat_fold_cells(&self) -> u64 {
+        self.declared_stat_fold_cells.load(Ordering::Relaxed)
     }
 
     /// One flush whose flush-open stamp was raised to this writer's monotonic

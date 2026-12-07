@@ -1329,10 +1329,29 @@ from `ravel-cli load` (ADR-4628, BOOL zero count amendment). A record
 written by 0.37.0 keeps the `BOOL` zero count it was written with, and the
 reader still accepts it.
 The row and columnar write paths fold the same figures, and `ravel-cli load`
-writes through the same flush. The running figures are folded as each
-write merges into the shard buffer, so their cost falls in the `merge`
-stage of the `stage-timing` feature (`LogStage::Merge`), not in a flush
-phase; building the stamp falls in `commit_build`. Setting
+writes through the same flush. The figures are folded once per flush, over
+the columnar batches the flush hands its writer, so they cover exactly that
+object's rows. A write that merges into the shard buffer folds
+nothing. The fold runs only when the declared set the flush resolves holds
+an `I64` or `BOOL` column, and reads only those columns' cells; a tenant that
+declares none (or only `STR`, `BYTES` or `F64` columns) pays no fold at all.
+That declared set is the one the flush reads, not the one in force when the
+rows were written: a column declared after a write and before its flush is
+stamped over every row of the object, and a column removed in that window is
+not stamped (ADR-0873, "a column declared after flush open is missing from
+that object's stamps"). The fold's cost falls in the flush's encode job, so
+in `FlushPhase::Encode`; building the stamp falls in `commit_build`. The
+`stage-timing` feature times the fold as its own stage,
+`declared_stat_fold` (`LogStage::DeclaredStatFold`), one sample per batch
+folded, as a slice cut out of the `encode` window (`LogStage::Encode`), not
+nested in it like `bloom` (ADR-0104, declared-statistics fold amendment), so
+`encode` stays the RLOG serialization figure whether or not the tenant
+declares a typed attribute column, and the two stages sum without double
+counting. Both record only for a flush whose
+encode completed. `LogIngestMetrics::declared_stat_fold_cells` counts the
+attribute cells the fold has read across every flush whose encode
+completed; a flush refused at encode (a stream-id collision, a rejected
+batch) adds nothing. Setting
 `IngestConfig::emit_declared_stat_aggregates` to false (default true)
 withholds the sum and zero count and leaves the min, max and null count as
 before, so a reader treats those segments as written before ADR-4628. It
@@ -2588,7 +2607,9 @@ each phase the flush reached. In flush order:
 - `resolve`: the tenant's indexed-field and storage-layout resolve, a config
   GET on a cache miss.
 - `encode`: the ADR-1702 write-gate encode. The CPU-gate wait and the RLOG
-  encode are one future, so they are one phase. `ravel_cpu_gate_wait_seconds`
+  encode are one future, so they are one phase. The declared-column statistics
+  fold, when the tenant declares an `I64` or `BOOL` column, runs inside it.
+  `ravel_cpu_gate_wait_seconds`
   does not split it: that family pools the wait of every write-gate site (the
   metrics and span flushes, OTAP decode, request decompression), not this
   flush's alone.

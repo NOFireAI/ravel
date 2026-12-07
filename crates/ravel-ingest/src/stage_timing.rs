@@ -11,6 +11,10 @@
 //! duration measured through it would be zero under exactly the tests that
 //! verify the instrumentation. `Instant` is monotonic and independent of the
 //! injected clock, so a pinned test clock does not zero these measurements.
+//! This crate's own unit tests may swap `Instant::now()` at the encode and
+//! declared-statistics fold boundaries for a monotonic clock they advance
+//! (`LogStageTimings::set_test_clock`, compiled only under `cfg(test)`), so
+//! the split between those two stages can be pinned exactly.
 //!
 //! The accumulated values are read ONLY by the bench reporter (next wave). No
 //! control-flow, flush trigger, flush identity, or backpressure choice reads a
@@ -24,12 +28,14 @@
 #[cfg(feature = "stage-timing")]
 mod imp {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A wired stage of the logs ingest pipeline (ADR-0104 decision 2, logs
-    /// row). Ordering here fixes the natural pipeline order used by
-    /// [`LogStageSnapshot`]'s `BTreeMap`.
+    /// row, and its declared-statistics fold amendment for
+    /// [`LogStage::DeclaredStatFold`]). Ordering here fixes the natural
+    /// pipeline order used by [`LogStageSnapshot`]'s `BTreeMap`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum LogStage {
         /// Router-side admission gate: the ADR-0069 process-wide ingest byte
@@ -55,10 +61,27 @@ mod imp {
         /// plain append here (the stream-identity collision check is deferred to
         /// `RlogWriter::finish`), so it is genuinely different code.
         Merge,
+        /// The declared-statistics fold, `declared_stat_fold` (ADR-0873 wave
+        /// 5a, issue #4957; ADR-0104, declared-statistics fold amendment):
+        /// `DeclaredStatAccum::observe_batch` over each columnar batch the
+        /// flush pushes into its `RlogWriter`, one sample per batch folded,
+        /// logs pipeline only. It records only for a flush whose tenant
+        /// declares an `I64` or `BOOL` typed attribute column; any other
+        /// flush records nothing here.
+        ///
+        /// Each fold runs inside the [`LogStage::Encode`] window, just before
+        /// its batch's push, but it is a slice cut out of the `encode` window,
+        /// not nested in it like [`LogStage::Bloom`]: `Encode`'s figure is the
+        /// window minus every fold interval, so a tenant's typed attribute
+        /// columns do not grow the serialization figure, and this stage and
+        /// `Encode` sum without double-counting. Recorded with `Encode`, so
+        /// only for a flush whose encode completed.
+        DeclaredStatFold,
         /// Flush-task RLOG serialization: the `RlogWriter::push` loop plus
         /// `finish_with_stats` in the spawned flush. `RlogWriter`, not
         /// `SegmentWriter`; it excludes the object-store PUT, which decision 5
-        /// measures separately.
+        /// measures separately, and it excludes the
+        /// [`LogStage::DeclaredStatFold`] intervals inside its window.
         ///
         /// [`LogStage::Bloom`] construction happens inside this window: it is
         /// a nested sub-phase, not a slice cut out of it, so `Encode`'s total
@@ -101,6 +124,7 @@ mod imp {
                 LogStage::Admit => "admit",
                 LogStage::Route => "route",
                 LogStage::Merge => "merge",
+                LogStage::DeclaredStatFold => "declared_stat_fold",
                 LogStage::Encode => "encode",
                 LogStage::Bloom => "bloom",
             }
@@ -123,6 +147,73 @@ mod imp {
         pub total_ns: u64,
     }
 
+    /// A test's replacement for `Instant::now()` at the [`EncodeTimer`]
+    /// boundaries.
+    #[cfg(test)]
+    struct TestStageClock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+    #[cfg(test)]
+    impl std::fmt::Debug for TestStageClock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TestStageClock")
+        }
+    }
+
+    /// Times one flush's encode window and the declared-statistics fold
+    /// intervals inside it. [`Self::finish`] cuts every fold interval out of
+    /// the window, so the fold lands under [`LogStage::DeclaredStatFold`] and
+    /// not under [`LogStage::Encode`].
+    pub(crate) struct EncodeTimer {
+        timings: Arc<LogStageTimings>,
+        start: Instant,
+        fold: Duration,
+        fold_samples: u64,
+    }
+
+    impl EncodeTimer {
+        /// Opens the encode window now.
+        pub(crate) fn start(timings: Arc<LogStageTimings>) -> Self {
+            let start = timings.now();
+            Self {
+                timings,
+                start,
+                fold: Duration::ZERO,
+                fold_samples: 0,
+            }
+        }
+
+        /// Runs one batch's fold and times it as one fold sample.
+        pub(crate) fn fold<R>(&mut self, fold: impl FnOnce() -> R) -> R {
+            let fold_start = self.timings.now();
+            let out = fold();
+            let fold_end = self.timings.now();
+            self.fold += fold_end.saturating_duration_since(fold_start);
+            self.fold_samples += 1;
+            out
+        }
+
+        /// Closes the encode window now.
+        pub(crate) fn finish(self) -> EncodeSplit {
+            let window = self.timings.now().saturating_duration_since(self.start);
+            EncodeSplit {
+                encode: window.saturating_sub(self.fold),
+                fold: self.fold,
+                fold_samples: self.fold_samples,
+            }
+        }
+    }
+
+    /// One flush's encode window split into its two disjoint parts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct EncodeSplit {
+        /// The encode window minus every fold interval in it.
+        pub(crate) encode: Duration,
+        /// The sum of the fold intervals.
+        pub(crate) fold: Duration,
+        /// How many batches the fold observed.
+        pub(crate) fold_samples: u64,
+    }
+
     /// Per-stage nanosecond accumulator for the logs pipeline, shared by `Arc`
     /// from [`crate::LogIngestRouter`] to every log shard actor and flush task.
     /// Every method is lock-free; the atomics use `Relaxed` because the only
@@ -133,8 +224,13 @@ mod imp {
         admit: StageCell,
         route: StageCell,
         merge: StageCell,
+        declared_stat_fold: StageCell,
         encode: StageCell,
         bloom: StageCell,
+        /// Replaces `Instant::now()` at the [`EncodeTimer`] boundaries, so a
+        /// test can pin the encode and fold figures exactly.
+        #[cfg(test)]
+        test_clock: std::sync::OnceLock<TestStageClock>,
     }
 
     impl LogStageTimings {
@@ -147,6 +243,7 @@ mod imp {
                 LogStage::Admit => &self.admit,
                 LogStage::Route => &self.route,
                 LogStage::Merge => &self.merge,
+                LogStage::DeclaredStatFold => &self.declared_stat_fold,
                 LogStage::Encode => &self.encode,
                 LogStage::Bloom => &self.bloom,
             }
@@ -175,6 +272,32 @@ mod imp {
             cell.total_ns.fetch_add(ns, Ordering::Relaxed);
         }
 
+        /// Records one flush's [`EncodeSplit`]: one [`LogStage::Encode`]
+        /// sample of the encode window with the fold intervals cut out, and
+        /// the fold's batches and total under [`LogStage::DeclaredStatFold`]
+        /// (nothing there when the flush folded no batch).
+        pub(crate) fn record_encode(&self, split: EncodeSplit) {
+            self.record(LogStage::Encode, split.encode);
+            self.record_n(LogStage::DeclaredStatFold, split.fold_samples, split.fold);
+        }
+
+        /// The time at an [`EncodeTimer`] boundary: `Instant::now()`, or the
+        /// test clock when a test installed one.
+        fn now(&self) -> Instant {
+            #[cfg(test)]
+            if let Some(clock) = self.test_clock.get() {
+                return (clock.0)();
+            }
+            Instant::now()
+        }
+
+        /// Installs `clock` in place of `Instant::now()` at every
+        /// [`EncodeTimer`] boundary. The first installation wins.
+        #[cfg(test)]
+        pub(crate) fn set_test_clock(&self, clock: Arc<dyn Fn() -> Instant + Send + Sync>) {
+            let _ = self.test_clock.set(TestStageClock(clock));
+        }
+
         /// A point-in-time view holding one entry per stage that recorded at
         /// least one sample. A stage that was never wired (or never reached) is
         /// absent, not present-with-zero: that is what lets a caller assert the
@@ -185,6 +308,7 @@ mod imp {
                 LogStage::Admit,
                 LogStage::Route,
                 LogStage::Merge,
+                LogStage::DeclaredStatFold,
                 LogStage::Encode,
                 LogStage::Bloom,
             ] {
@@ -391,6 +515,8 @@ mod imp {
 }
 
 #[cfg(feature = "stage-timing")]
+pub(crate) use imp::{EncodeSplit, EncodeTimer};
+#[cfg(feature = "stage-timing")]
 pub use imp::{
     LogStage, LogStageSnapshot, LogStageTimings, MetricStage, MetricStageSnapshot,
     MetricStageTimings, StageTotals,
@@ -531,6 +657,183 @@ mod tests {
         }
 
         router.shutdown().await;
+    }
+
+    /// A clock the test moves by hand: `now()` is a fixed base plus the
+    /// nanoseconds the test has added.
+    #[cfg(feature = "stage-timing")]
+    struct ManualClock {
+        base: std::time::Instant,
+        offset_ns: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(feature = "stage-timing")]
+    impl ManualClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                base: std::time::Instant::now(),
+                offset_ns: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        fn advance(&self, ns: u64) {
+            self.offset_ns
+                .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn now(&self) -> std::time::Instant {
+            self.base
+                + Duration::from_nanos(self.offset_ns.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    /// Time spent inside a fold lands under the fold and is cut out of the
+    /// encode window: 300 ns of encode work around two folds of 700 ns and
+    /// 50 ns split into exactly 330 ns of encode and 750 ns of fold over two
+    /// samples, not 1,080 ns of encode.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn encode_timer_cuts_fold_intervals_out_of_the_encode_window() {
+        use super::{EncodeSplit, EncodeTimer, LogStage, LogStageTimings};
+
+        let clock = ManualClock::new();
+        let timings = Arc::new(LogStageTimings::new());
+        let read = Arc::clone(&clock);
+        timings.set_test_clock(Arc::new(move || read.now()));
+
+        let mut timer = EncodeTimer::start(Arc::clone(&timings));
+        clock.advance(100);
+        let folded = timer.fold(|| {
+            clock.advance(700);
+            "first batch"
+        });
+        assert_eq!(folded, "first batch", "fold returns the closure's value");
+        clock.advance(200);
+        timer.fold(|| clock.advance(50));
+        clock.advance(30);
+        let split = timer.finish();
+        assert_eq!(
+            split,
+            EncodeSplit {
+                encode: Duration::from_nanos(330),
+                fold: Duration::from_nanos(750),
+                fold_samples: 2,
+            }
+        );
+
+        timings.record_encode(split);
+        let snap = timings.snapshot();
+        assert_eq!(
+            snap.stages().collect::<Vec<_>>(),
+            vec![LogStage::DeclaredStatFold, LogStage::Encode]
+        );
+        let fold = snap.get(LogStage::DeclaredStatFold).expect("fold");
+        assert_eq!((fold.samples, fold.total_ns), (2, 750));
+        let encode = snap.get(LogStage::Encode).expect("encode");
+        assert_eq!((encode.samples, encode.total_ns), (1, 330));
+    }
+
+    /// One strict flush of the same two rows for a tenant that declares `n` as
+    /// an `I64` typed attribute column and for one that declares nothing. The
+    /// stage clock advances 1,000 ns on every read, and the encode window
+    /// reads it once at each end and once on each side of every fold, so the
+    /// figures are exact: without the declaration, no `declared_stat_fold`
+    /// entry and one 1,000 ns encode; with it, one 1,000 ns fold sample and a
+    /// 2,000 ns encode, the 3,000 ns window minus the fold. A fold left inside
+    /// `Encode` reads 3,000 ns there.
+    #[cfg(feature = "stage-timing")]
+    #[tokio::test]
+    async fn declared_stat_fold_is_its_own_stage_and_outside_encode() {
+        use super::LogStage;
+        use ravel_catalog::{
+            DeclaredColumnType, DeclaredTypedColumn, TenantConfig, TenantLifecycleState,
+            set_tenant_config,
+        };
+
+        const STEP_NS: u64 = 1_000;
+
+        async fn flush_once(declare_i64: bool) -> super::LogStageSnapshot {
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let tenant = TenantId::new("acme");
+            let typed_attr_columns = if declare_i64 {
+                vec![DeclaredTypedColumn {
+                    key: "n".to_string(),
+                    ty: DeclaredColumnType::I64,
+                }]
+            } else {
+                Vec::new()
+            };
+            set_tenant_config(
+                store.as_ref(),
+                &tenant.hash(),
+                &TenantConfig {
+                    typed_attr_columns: Some(typed_attr_columns),
+                    ..TenantConfig::new(TenantLifecycleState::Active)
+                },
+                1,
+            )
+            .await
+            .expect("set tenant config");
+
+            let router = test_router(Arc::clone(&store));
+            let timings = router.stage_timings();
+            let clock = ManualClock::new();
+            timings.set_test_clock(Arc::new(move || {
+                clock.advance(STEP_NS);
+                clock.now()
+            }));
+            let rows = [(1_000, 4), (2_000, 0)]
+                .into_iter()
+                .map(|(ts, n)| {
+                    let mut r = norm_record("api", ts, "row");
+                    r.attrs.push(("n".to_string(), AttrValue::I64(n)));
+                    r
+                })
+                .collect();
+            router
+                .write(tenant, rows, WriteMode::Strict, Duration::from_secs(30))
+                .await
+                .expect("a strict logs write commits");
+            router.shutdown().await;
+            timings.snapshot()
+        }
+
+        let without = flush_once(false).await;
+        assert_eq!(
+            without.stages().collect::<Vec<_>>(),
+            vec![
+                LogStage::Admit,
+                LogStage::Route,
+                LogStage::Merge,
+                LogStage::Encode,
+                LogStage::Bloom,
+            ],
+            "no typed I64 column: no fold stage"
+        );
+        let encode = without.get(LogStage::Encode).expect("encode");
+        assert_eq!((encode.samples, encode.total_ns), (1, STEP_NS));
+
+        let with = flush_once(true).await;
+        assert_eq!(
+            with.stages().collect::<Vec<_>>(),
+            vec![
+                LogStage::Admit,
+                LogStage::Route,
+                LogStage::Merge,
+                LogStage::DeclaredStatFold,
+                LogStage::Encode,
+                LogStage::Bloom,
+            ],
+            "a typed I64 column: the fold is recorded"
+        );
+        let fold = with.get(LogStage::DeclaredStatFold).expect("fold");
+        assert_eq!((fold.samples, fold.total_ns), (1, STEP_NS), "one batch");
+        let encode = with.get(LogStage::Encode).expect("encode");
+        assert_eq!(
+            (encode.samples, encode.total_ns),
+            (1, 2 * STEP_NS),
+            "the fold interval is cut out of the encode window"
+        );
     }
 
     /// With the feature off, the seam does not exist and the logs write path
