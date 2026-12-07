@@ -25,8 +25,9 @@
 //! batch of at least [`EMIT_BATCH_ROWS`] rows and at the stream's end, and
 //! cut into parts by [`PartCutter`], which closes each part at the row
 //! `PartSink` closes it at. Closed parts encode on their own tasks through
-//! the read gate, at most `E` per worker held at once, the open one
-//! included, and land through `finalize_part` in part-index order. A reader
+//! the read gate, at most `max(E - 1, 1)` per worker waiting beside the open
+//! part as `PartSink`'s pipeline allows, and land through `finalize_part` in
+//! part-index order. A reader
 //! range's scratch is released once every stream in it is built.
 //!
 //! Nothing calls this module in production yet.
@@ -126,10 +127,12 @@ pub(super) struct ScatterBuildPlan {
     /// 2's `W2`.
     pub(super) range_workers: usize,
     /// `E`: the part builders each range worker holds at once, the open one
-    /// included; at least one closed part encodes while the next fills.
+    /// included, except that one closed part always may encode while the
+    /// next fills, so `E == 1` holds two, as `PartSink` does.
     pub(super) encode_tasks: usize,
-    /// The bytes one range worker's window may hold: its loaded fragments,
-    /// carried ones included ([`held_heap_bytes`]).
+    /// The bytes at which a range worker's window stops loading: its loaded
+    /// fragments, carried ones included ([`held_heap_bytes`]). A window holds
+    /// less than this plus the last fragment it loaded.
     pub(super) window_budget_bytes: u64,
     /// The merge's coarse width `W` in nanoseconds; 1 when no input has a
     /// sort descriptor.
@@ -137,7 +140,7 @@ pub(super) struct ScatterBuildPlan {
     /// The most runs one window may hold open at once
     /// ([`ScatterOrderConfig::max_open_heads`]).
     pub(super) max_open_heads: usize,
-    /// Holds the first encode until the second has finished.
+    /// Holds the first encode behind later ones ([`EncodeHold`]).
     #[cfg(test)]
     pub(super) encode_hold: Option<Arc<EncodeHold>>,
 }
@@ -1089,7 +1092,7 @@ impl<'a> DeclaredCells<'a> {
 
 /// Where a range worker's closed parts go: each encodes on its own task
 /// through the read gate, and the oldest lands through `finalize_part` once
-/// more than `E - 1` wait, so parts land in part-index order.
+/// more than `max(E - 1, 1)` wait, so parts land in part-index order.
 struct Landing<'a> {
     store: &'a dyn ObjectStoreBackend,
     bucket: &'a Bucket,
@@ -1109,7 +1112,8 @@ struct Landing<'a> {
 
 impl Landing<'_> {
     /// Queue `part` behind the ones still encoding, moving its bytes to the
-    /// in-flight writer term, then land the oldest parts until `E - 1` wait.
+    /// in-flight writer term, then land the oldest parts until
+    /// `max(E - 1, 1)` wait.
     async fn queue(&mut self, part: ClosedPart) -> Result<(), ScatterBuildError> {
         if let Some(t) = self.tracker {
             if part.on_memory {
@@ -2458,8 +2462,9 @@ mod tests {
     /// metadata included, in the same order: under three quanta, three widths,
     /// one and two range workers, a window budget of a few fragments and an
     /// unbounded one, and one and three encode tasks. Every case cuts at
-    /// least 4 parts, counts each row once, and leaves the tracker's live
-    /// terms and the scratch at zero.
+    /// least 4 parts, counts each row once, notes the row path's count of
+    /// memory-target flushes, splits a stream over windows under the small
+    /// budget, and leaves the tracker's live terms and the scratch at zero.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_build_publishes_the_row_paths_parts_across_the_cross() {
         let fx = fixture(&Spec::cross(11));
@@ -2718,9 +2723,9 @@ mod tests {
         assert_eq!(objects.len(), built.parts.len());
     }
 
-    /// Each reader range is released once, when its last stream is built,
-    /// in stream order for one range worker: the live scratch falls with
-    /// every release and ends at zero.
+    /// Each reader range of each reader is released once, in range order for
+    /// one range worker: the live scratch falls with every release and ends
+    /// at zero.
     #[tokio::test]
     async fn scratch_is_released_range_by_range_down_to_zero() {
         let fx = fixture(&Spec::cross(41));
