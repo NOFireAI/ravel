@@ -138,8 +138,8 @@ Each stage row names its source and clock:
 | `stream_admission` | bench replay: `check_stream_creation_rate` and `admit_streams` | thread CPU |
 | `admit` | stage clock `LogStage::Admit` | wall |
 | `route` | stage clock `LogStage::Route`, channel-send wait included | wall |
-| `buffer_merge` | stage clock `LogStage::Merge`, typed attribute column statistics fold included | wall |
-| `declared_stats_fold` | not available | |
+| `buffer_merge` | stage clock `LogStage::Merge`; the typed attribute column statistics fold is no longer inside it | wall |
+| `declared_stats_fold` | not read by the bench; the path times it at flush under `LogStage::DeclaredStatFold` | |
 | `flush_permit_wait` | flush-phase histogram `PermitWait` | wall |
 | `flush_resolve` | flush-phase histogram `Resolve` | wall |
 | `flush_batch_build` | not available | |
@@ -192,9 +192,11 @@ the code exposes no clock for them:
 
 - Request decode, gzip inflate, projection, normalize and stream admission
   run in ravel-server's handler with no stage clock; the bench replays them.
-- The typed attribute column statistics fold runs inside `LogStage::Merge`
-  with no clock of its own, so `buffer_merge` cannot be split; compare runs
-  with and without `--declare-typed-columns` instead.
+- The typed attribute column statistics fold runs at flush, under its own
+  stage clock `LogStage::DeclaredStatFold`, and only for a tenant with a
+  typed attribute column. The bench does not read that clock yet and prints
+  the row as not available; compare runs with and without
+  `--declare-typed-columns` until it does.
 - The flush batch build runs inside `LogStage::Encode` with no clock of its
   own.
 - The ingest path finishes the writer with `finish_with_stats`, which returns
@@ -236,11 +238,24 @@ Process CPU per line has an expected band per shape, stated for the default
 flags: 27 to 40 µs for cluster and 11 to 16 µs for grouped. Their source is
 the runs of 2026-12-07 below, all on one x86_64 16 vCPU host: seven cluster
 runs measured 33.17 to 35.66 and seven grouped runs 13.18 to 14.09. Each band
-leaves at least 12% on either side of its measured range. The grouped band
+leaves at least 12% on either side of its measured range. Those runs are of
+a tree cut before three changes that
+[results-2026-12-07.md](results-2026-12-07.md) measures. With them, main at
+`8ae6b038f` measures 28.54 to 29.87 over nine clean cluster runs, also on an
+x86_64 16 vCPU host, which is 5.7% above the cluster band's floor, not 12%.
+The band's constants in the bench have not been moved; a further cut of that
+size needs them moved first, or a correct run fails `--enforce-cpu-band`. The
+grouped shape was not measured again. The grouped band
 also holds the first round's default, `--declare-typed-columns` and
 `stage-timing` repetitions (13.42 to 13.98) and its `--gzip` ones (14.79 to
 15.93). The summary names the shape and its band and says whether every
 repetition fell inside it; `--enforce-cpu-band` makes that a check.
+
+## Per-change runs of 2026-12-07
+
+[results-2026-12-07.md](results-2026-12-07.md) measures the cluster shape
+with each of three landed encoder and merge changes reverted in turn (issue
+#4975).
 
 ## Runs of 2026-12-07, both shapes
 

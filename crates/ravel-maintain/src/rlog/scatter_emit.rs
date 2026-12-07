@@ -308,10 +308,12 @@ pub(super) fn row_estimates(
     Ok(est)
 }
 
-/// One batch's declared columns under the schema the rows were checked
-/// against, walked one row at a time in row order: the cursor a
-/// [`DeclaredStatAccum`] over that schema folds rows from.
-struct DeclaredCells<'a> {
+/// One batch's declared columns under `schema`, walked one row at a time in
+/// row order: the cursor a [`DeclaredStatAccum`] over that schema folds rows
+/// from. The caller answers for the batch having been gathered under
+/// `schema`: [`ScatterRows`] carries that pairing, and the build stage passes
+/// the one schema its merge holds.
+pub(super) struct DeclaredCells<'a> {
     batch: &'a ColumnarLogBatch,
     /// `(declared column index, dynamic column, next cell slot)` for every
     /// dynamic column whose name is declared, in FIELD_DIR order
@@ -322,9 +324,7 @@ struct DeclaredCells<'a> {
 }
 
 impl<'a> DeclaredCells<'a> {
-    fn new(rows: &'a ScatterRows) -> Self {
-        let batch = &rows.batch;
-        let schema = &rows.schema;
+    pub(super) fn new(schema: &DeclaredSchema, batch: &'a ColumnarLogBatch) -> Self {
         let mut cols: Vec<(usize, &DynColumn, usize)> = batch
             .dyn_columns
             .iter()
@@ -347,7 +347,10 @@ impl<'a> DeclaredCells<'a> {
     /// [`DeclaredStatAccum::observe_record`] leaves it for the rebuilt
     /// record: the row's column cells of declared names in FIELD_DIR order,
     /// then its residuals in order, the last occurrence of a name winning.
-    fn observe_next(&mut self, accum: &mut DeclaredStatAccum) -> Result<(), ScatterError> {
+    pub(super) fn observe_next(
+        &mut self,
+        accum: &mut DeclaredStatAccum,
+    ) -> Result<(), ScatterError> {
         let row = self.next_row;
         self.next_row += 1;
         let batch = self.batch;
@@ -454,7 +457,7 @@ impl DeclaredStatAccum {
     /// row is folded, when `rows` were checked against another schema.
     pub(super) fn observe_batch(&mut self, rows: &ScatterRows) -> Result<(), ScatterError> {
         rows.check_schema(&self.schema)?;
-        let mut cells = DeclaredCells::new(rows);
+        let mut cells = DeclaredCells::new(&rows.schema, &rows.batch);
         for _ in 0..rows.len() {
             cells.observe_next(self)?;
         }
@@ -599,7 +602,7 @@ impl ColumnarPartBuilder {
         }
         let blob_lens: Vec<usize> = batch.stream_attrs.iter().map(Vec::len).collect();
         let estimates = row_estimates(batch, &blob_lens)?;
-        let mut cells = DeclaredCells::new(rows);
+        let mut cells = DeclaredCells::new(&rows.schema, &rows.batch);
         // Rows `start..` are counted into the open part but not yet in its
         // writer.
         let mut start = 0;

@@ -5966,6 +5966,64 @@ struct EncodePipeline {
     pending: std::collections::VecDeque<PendingPart>,
 }
 
+/// Where a queued part lands and what it is charged to: the one landing
+/// sequence of `PartSink`'s pipeline and of the scatter build stage.
+struct PartLanding<'a> {
+    store: &'a dyn ObjectStoreBackend,
+    bucket: &'a Bucket,
+    config: &'a CompactorConfig,
+    input_set_hash: &'a [u8; 32],
+    dry_run: bool,
+    retain_bytes: bool,
+    tracker: Option<&'a MergeMemoryTracker>,
+    /// Checked before the part's PUT; `None` outside a range worker.
+    stop: Option<&'a LevelStop>,
+}
+
+impl PartLanding<'_> {
+    /// Wait for `part`'s encode and PUT it, release its in-flight charge
+    /// whether or not that succeeded, then pass the part-boundary claim
+    /// checkpoint and count the bytes the part keeps resident.
+    async fn land(&self, part: PendingPart) -> Result<BuiltPart> {
+        let charged = part.charged;
+        let landed = self.put(part).await;
+        if let Some(t) = self.tracker {
+            t.release_writer_in_flight(charged);
+        }
+        let built = landed?;
+        crate::claim_guard::checkpoint(
+            self.config,
+            self.store,
+            crate::claim_guard::Checkpoint::PartBoundary,
+        )
+        .await?;
+        if let Some(t) = self.tracker {
+            t.add_retained_part_bytes(built.bytes.as_ref().map_or(0, |b| b.len() as u64));
+        }
+        Ok(built)
+    }
+
+    async fn put(&self, part: PendingPart) -> Result<BuiltPart> {
+        let (object, stats) = part.encoded.wait().await?;
+        finalize_part(
+            self.store,
+            self.bucket,
+            self.config,
+            object,
+            stats,
+            part.first_stream_id,
+            part.last_stream_id,
+            self.input_set_hash,
+            part.part_index,
+            self.dry_run,
+            self.retain_bytes,
+            &part.declared_accum,
+            self.stop,
+        )
+        .await
+    }
+}
+
 /// A closed part waiting for its encode and its PUT.
 struct PendingPart {
     encoded: PendingEncode,
@@ -6327,44 +6385,19 @@ impl PartSink<'_> {
         let Some(part) = self.pipeline.as_mut().and_then(|p| p.pending.pop_front()) else {
             return Ok(());
         };
-        let charged = part.charged;
-        let landed = self.land(part).await;
-        if let Some(t) = self.tracker {
-            t.release_writer_in_flight(charged);
-        }
-        let built = landed?;
-        crate::claim_guard::checkpoint(
-            self.config,
-            self.store,
-            crate::claim_guard::Checkpoint::PartBoundary,
-        )
-        .await?;
-        let retained = built.bytes.as_ref().map_or(0, |b| b.len() as u64);
+        let landing = PartLanding {
+            store: self.store,
+            bucket: self.bucket,
+            config: self.config,
+            input_set_hash: self.input_set_hash,
+            dry_run: self.dry_run,
+            retain_bytes: self.retain_bytes,
+            tracker: self.tracker,
+            stop: self.stop,
+        };
+        let built = landing.land(part).await?;
         self.parts.push(built);
-        if let Some(t) = self.tracker {
-            t.add_retained_part_bytes(retained);
-        }
         Ok(())
-    }
-
-    async fn land(&self, part: PendingPart) -> Result<BuiltPart> {
-        let (object, stats) = part.encoded.wait().await?;
-        finalize_part(
-            self.store,
-            self.bucket,
-            self.config,
-            object,
-            stats,
-            part.first_stream_id,
-            part.last_stream_id,
-            self.input_set_hash,
-            part.part_index,
-            self.dry_run,
-            self.retain_bytes,
-            &part.declared_accum,
-            self.stop,
-        )
-        .await
     }
 
     /// Close the trailing part and yield every part built, in part-index order.
