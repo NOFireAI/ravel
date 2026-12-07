@@ -47,9 +47,9 @@ use tracing::instrument::WithSubscriber;
 
 use super::scatter_emit::{DeclaredCells, ScatterError, ScatterIneligible, row_estimates};
 use super::{
-    DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartWriterSettings,
-    PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing, StoreProxy,
-    TwoLevelTarget, finalize_part, lease_renewal_spacing, level2_assignment, level2_ranges,
+    DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartLanding,
+    PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing,
+    StoreProxy, TwoLevelTarget, lease_renewal_spacing, level2_assignment, level2_ranges,
     level2_streams, part_keys, serve_store_calls,
 };
 use crate::bucket::Bucket;
@@ -270,7 +270,9 @@ fn entry_lower_bound(e: &ChunkEntry, w: i64) -> OrderKey {
 }
 
 /// The bytes a held fragment of `rows` rows over `batch` counts against a
-/// window: the batch's heap, its source row ordinals and its keys.
+/// window: the batch's heap, its source row ordinals and its keys. The runs
+/// the fragment is split into are not counted: one `HeldRun` per piece at
+/// width 1, and at most one per row at a larger width.
 fn held_heap_bytes(batch: &ColumnarLogBatch, rows: usize) -> u64 {
     let per_row = std::mem::size_of::<u64>() + std::mem::size_of::<OrderKey>();
     (batch.heap_bytes() as u64).saturating_add((rows as u64).saturating_mul(per_row as u64))
@@ -1062,44 +1064,19 @@ impl Landing<'_> {
         let Some(part) = self.pending.pop_front() else {
             return Ok(());
         };
-        let charged = part.charged;
-        let landed = self.land(part).await;
-        if let Some(t) = self.tracker {
-            t.release_writer_in_flight(charged);
-        }
-        let built = landed?;
-        crate::claim_guard::checkpoint(
-            self.config,
-            self.store,
-            crate::claim_guard::Checkpoint::PartBoundary,
-        )
-        .await?;
-        let retained = built.bytes.as_ref().map_or(0, |b| b.len() as u64);
+        let landing = PartLanding {
+            store: self.store,
+            bucket: self.bucket,
+            config: self.config,
+            input_set_hash: self.input_set_hash,
+            dry_run: self.dry_run,
+            retain_bytes: self.retain_bytes,
+            tracker: self.tracker,
+            stop: Some(self.stop),
+        };
+        let built = landing.land(part).await?;
         self.parts.push(built);
-        if let Some(t) = self.tracker {
-            t.add_retained_part_bytes(retained);
-        }
         Ok(())
-    }
-
-    async fn land(&self, part: PendingPart) -> Result<BuiltPart, MaintainError> {
-        let (object, stats) = part.encoded.wait().await?;
-        finalize_part(
-            self.store,
-            self.bucket,
-            self.config,
-            object,
-            stats,
-            part.first_stream_id,
-            part.last_stream_id,
-            self.input_set_hash,
-            part.part_index,
-            self.dry_run,
-            self.retain_bytes,
-            &part.declared_accum,
-            Some(self.stop),
-        )
-        .await
     }
 
     async fn finish(mut self) -> Result<Vec<BuiltPart>, ScatterBuildError> {
