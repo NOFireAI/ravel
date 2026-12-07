@@ -35,6 +35,16 @@
 //! built every record; without it, a scratch directory and a resident
 //! ceiling must have produced level-1 groups.
 //!
+//! `--scatter-group-memory-bytes`, `--scatter-spill-workers` and
+//! `--scatter-encode-tasks` set the route's spill group share, spill workers
+//! and part encode tasks; its range workers follow `--level2-workers`.
+//! `--fields N` builds the bucket with only the first N attribute field
+//! specs. A scatter run reports the spill's shape from the spill event:
+//! rows and pieces per fragment, and per row the decode-ceiling estimate
+//! the groups are priced by, the decoded and gathered heap, the fragment
+//! heap and the scratch bytes. Under `profiling` it lists the top 12 leaf
+//! frames of each scatter stage.
+//!
 //! Measurement only: it changes no library behaviour. One JSON document goes
 //! to stdout, a human table to stderr.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -286,6 +296,26 @@ struct Args {
     /// Needs --scatter.
     #[arg(long)]
     scatter_scratch_need_percent: Option<u32>,
+    /// Sets `CompactorConfig::rlog_scatter_group_memory_bytes`, the spill's
+    /// group share. Unless given, the route derives it. Needs --scatter.
+    #[arg(long)]
+    scatter_group_memory_bytes: Option<u64>,
+    /// Sets `CompactorConfig::rlog_scatter_spill_workers`. Unless given, one
+    /// per core of the unit's share. Needs --scatter. The route's range
+    /// workers follow --level2-workers.
+    #[arg(long)]
+    scatter_spill_workers: Option<usize>,
+    /// Sets `CompactorConfig::rlog_scatter_encode_tasks`, part encode tasks
+    /// per range worker. Unless given, the route derives them. Needs
+    /// --scatter.
+    #[arg(long)]
+    scatter_encode_tasks: Option<usize>,
+    /// Build the bucket with only the first N of its 57 attribute field
+    /// specs; unset keeps all of them. The streams, records per object and
+    /// records per stream do not change; the attribute values, bodies and
+    /// timestamps do.
+    #[arg(long)]
+    fields: Option<usize>,
 }
 
 impl Args {
@@ -295,8 +325,54 @@ impl Args {
     /// --scatter without a scratch directory, where the route can only
     /// refuse, and a scatter need percent without --scatter.
     fn validate_knobs(&self) -> Result<(), String> {
-        if self.scatter_scratch_need_percent.is_some() && !self.scatter {
-            return Err("--scatter-scratch-need-percent needs --scatter".to_string());
+        for (set, flag) in [
+            (
+                self.scatter_scratch_need_percent.is_some(),
+                "--scatter-scratch-need-percent",
+            ),
+            (
+                self.scatter_group_memory_bytes.is_some(),
+                "--scatter-group-memory-bytes",
+            ),
+            (
+                self.scatter_spill_workers.is_some(),
+                "--scatter-spill-workers",
+            ),
+            (
+                self.scatter_encode_tasks.is_some(),
+                "--scatter-encode-tasks",
+            ),
+        ] {
+            if set && !self.scatter {
+                return Err(format!("{flag} needs --scatter"));
+            }
+        }
+        for (value, flag) in [
+            (
+                self.scatter_group_memory_bytes,
+                "--scatter-group-memory-bytes",
+            ),
+            (
+                self.scatter_spill_workers.map(|n| n as u64),
+                "--scatter-spill-workers",
+            ),
+            (
+                self.scatter_encode_tasks.map(|n| n as u64),
+                "--scatter-encode-tasks",
+            ),
+            (self.fields.map(|n| n as u64), "--fields"),
+        ] {
+            if value == Some(0) {
+                return Err(format!("{flag} must be at least 1, got 0"));
+            }
+        }
+        if let Some(n) = self.fields
+            && n > FIELDS.len()
+        {
+            return Err(format!(
+                "--fields must be at most {}, got {n}",
+                FIELDS.len()
+            ));
         }
         if self.scratch_dir.is_none() {
             for (set, flag) in [
@@ -600,7 +676,8 @@ fn build_object(
 }
 
 fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
-    let specs = field_specs(args.seed);
+    let mut specs = field_specs(args.seed);
+    specs.truncate(args.fields.unwrap_or(FIELDS.len()));
     let all = streams(args.streams);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1491,6 +1568,7 @@ mod prof {
         let mut level_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut level_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
         let mut scatter_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut scatter_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
         let unnamed: BTreeSet<usize> = report
             .data
             .keys()
@@ -1538,7 +1616,13 @@ mod prof {
             }
             let level = level_of(&names);
             *level_samples.entry(level).or_default() += count;
-            *scatter_samples.entry(scatter_stage_of(&names)).or_default() += count;
+            let stage = scatter_stage_of(&names);
+            *scatter_samples.entry(stage).or_default() += count;
+            *scatter_leaf
+                .entry(stage)
+                .or_default()
+                .entry(leaf_name.clone())
+                .or_default() += count;
             *level_leaf
                 .entry(level)
                 .or_default()
@@ -1627,7 +1711,23 @@ mod prof {
             .iter()
             .map(|s| {
                 let c = scatter_samples.get(s).copied().unwrap_or(0);
-                json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ)})
+                let mut leaves: Vec<(&String, u64)> = scatter_leaf
+                    .get(s)
+                    .map(|m| m.iter().map(|(k, v)| (k, *v)).collect())
+                    .unwrap_or_default();
+                leaves.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                let top: Vec<Value> = leaves
+                    .into_iter()
+                    .take(12)
+                    .map(|(name, n)| {
+                        json!({
+                            "function": name,
+                            "samples": n,
+                            "share_of_stage_pct": if c == 0 { 0.0 } else { n as f64 * 100.0 / c as f64 },
+                        })
+                    })
+                    .collect();
+                json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top12": top})
             })
             .collect();
         let mut thread_rows: Vec<(String, u64)> = threads.into_iter().collect();
@@ -1681,6 +1781,9 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
     if let Some(percent) = args.scatter_scratch_need_percent {
         config.rlog_scatter_scratch_need_percent = percent;
     }
+    config.rlog_scatter_group_memory_bytes = args.scatter_group_memory_bytes;
+    config.rlog_scatter_spill_workers = args.scatter_spill_workers;
+    config.rlog_scatter_encode_tasks = args.scatter_encode_tasks;
     let host_total = detect_host_memory_total_bytes();
     let budget = host_total.map(|total| {
         merge_memory_budget_bytes(
@@ -1721,6 +1824,10 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         "unit_concurrency": config.unit_concurrency,
         "rlog_scatter_route": config.rlog_scatter_route,
         "rlog_scatter_scratch_need_percent": config.rlog_scatter_scratch_need_percent,
+        "rlog_scatter_group_memory_bytes": config.rlog_scatter_group_memory_bytes,
+        "rlog_scatter_spill_workers": config.rlog_scatter_spill_workers,
+        "rlog_scatter_encode_tasks": config.rlog_scatter_encode_tasks,
+        "attribute_fields": args.fields.unwrap_or(FIELDS.len()),
         "rlog_stored_target_bytes": config.rlog_stored_target_bytes(),
         "rlog_memory_target_bytes": config.rlog_memory_target_bytes(),
         "page_choice": "Exhaustive (RlogConfig::default(); CompactorConfig has no page_choice)",
@@ -2216,7 +2323,39 @@ async fn run_tuned(
     };
     let l0_stored: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
     let spill_groups = field_u64(spill_event, "groups");
+    let spill_rows = field_u64(spill_event, "rows").filter(|r| *r > 0);
+    let per_row = |key: &str| {
+        field_u64(spill_event, key)
+            .zip(spill_rows)
+            .map(|(v, rows)| v as f64 / rows as f64)
+    };
+    let spill_shape = json!({
+        "group_memory_bytes": field_u64(spill_event, "group_memory_bytes"),
+        "estimate_bytes": field_u64(spill_event, "estimate_bytes"),
+        "group_estimate_max_bytes": field_u64(spill_event, "group_estimate_max_bytes"),
+        "decoded_heap_bytes": field_u64(spill_event, "decoded_heap_bytes"),
+        "gathered_heap_bytes": field_u64(spill_event, "gathered_heap_bytes"),
+        "gathered_len_bytes": field_u64(spill_event, "gathered_len_bytes"),
+        "peak_group_held_bytes": field_u64(spill_event, "peak_group_held_bytes"),
+        "fragment_heap_bytes": field_u64(spill_event, "fragment_heap_bytes"),
+        "fragment_len_bytes": field_u64(spill_event, "fragment_len_bytes"),
+        "pieces_written": field_u64(spill_event, "pieces_written"),
+        "fragment_rows_min": field_u64(spill_event, "fragment_rows_min"),
+        "fragment_rows_median": field_u64(spill_event, "fragment_rows_median"),
+        "fragment_rows_max": field_u64(spill_event, "fragment_rows_max"),
+        "fragment_pieces_min": field_u64(spill_event, "fragment_pieces_min"),
+        "fragment_pieces_median": field_u64(spill_event, "fragment_pieces_median"),
+        "fragment_pieces_max": field_u64(spill_event, "fragment_pieces_max"),
+        "estimate_per_row": per_row("estimate_bytes"),
+        "decoded_heap_per_row": per_row("decoded_heap_bytes"),
+        "gathered_heap_per_row": per_row("gathered_heap_bytes"),
+        "gathered_len_per_row": per_row("gathered_len_bytes"),
+        "fragment_heap_per_row": per_row("fragment_heap_bytes"),
+        "fragment_len_per_row": per_row("fragment_len_bytes"),
+        "scratch_per_row": per_row("scratch_bytes"),
+    });
     let scatter = json!({
+        "spill_shape": spill_shape,
         "scatter_rows": lr.scatter_rows,
         "fallback_rows": lr.fallback_rows,
         "fallback_reason": lr.fallback_reason,
@@ -2599,6 +2738,32 @@ fn print_table(doc: &Value) {
             f(&sc["refusal_rows_read"])
         );
     }
+    let sh = &sc["spill_shape"];
+    if !sh["estimate_bytes"].is_null() {
+        let _ = writeln!(
+            out,
+            "spill shape: attribute fields {} (read back {}) | group memory {} | fragments {} rows/fragment min {} median {} max {} | pieces/fragment min {} median {} max {} | per row: charge estimate {} decoded heap {} gathered heap {} gathered len {} fragment heap {} fragment len {} scratch {} | largest group estimate {} peak group held {}",
+            f(&r["config"]["attribute_fields"]),
+            f(&doc["shape"]["first_object_fields"]["fields_present"]),
+            f(&sh["group_memory_bytes"]),
+            f(&sc["spill_fragments"]),
+            f(&sh["fragment_rows_min"]),
+            f(&sh["fragment_rows_median"]),
+            f(&sh["fragment_rows_max"]),
+            f(&sh["fragment_pieces_min"]),
+            f(&sh["fragment_pieces_median"]),
+            f(&sh["fragment_pieces_max"]),
+            f(&sh["estimate_per_row"]),
+            f(&sh["decoded_heap_per_row"]),
+            f(&sh["gathered_heap_per_row"]),
+            f(&sh["gathered_len_per_row"]),
+            f(&sh["fragment_heap_per_row"]),
+            f(&sh["fragment_len_per_row"]),
+            f(&sh["scratch_per_row"]),
+            f(&sh["group_estimate_max_bytes"]),
+            f(&sh["peak_group_held_bytes"]),
+        );
+    }
     let _ = writeln!(
         out,
         "scatter stages (us/record): process CPU {} | spill CPU {} (wall {} s) | build CPU {} (wall {} s) | after build CPU {} | build wall timers: read {} order {} append {} cut {} encode {} | part PUT wall {}",
@@ -2689,6 +2854,24 @@ fn print_table(doc: &Value) {
                     f(&row["share_pct"]),
                     f(&row["cpu_s_est"])
                 );
+            }
+            for row in p["scatter_stages"].as_array().into_iter().flatten() {
+                if row["samples"].as_u64().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "top leaf functions of {} (exclusive, % of stage):",
+                    f(&row["stage"])
+                );
+                for leaf in row["leaf_exclusive_top12"].as_array().into_iter().flatten() {
+                    let _ = writeln!(
+                        out,
+                        "  {:>6}%  {}",
+                        f(&leaf["share_of_stage_pct"]),
+                        f(&leaf["function"])
+                    );
+                }
             }
         }
         let _ = writeln!(out, "top leaf functions (exclusive):");
@@ -3181,6 +3364,25 @@ fn check_route(doc: &Value, args: &Args) -> Vec<String> {
                 run["config"]["rlog_scatter_scratch_need_percent"]
             ));
         }
+        // The route's own events, not the config, say which knobs it ran. A
+        // run without a tracing capture has no events to check.
+        let captured = sc["built_events"].as_u64().is_some_and(|n| n > 0);
+        for (key, want) in [
+            ("group_memory_bytes", args.scatter_group_memory_bytes),
+            (
+                "spill_workers",
+                args.scatter_spill_workers.map(|n| n as u64),
+            ),
+            ("encode_tasks", args.scatter_encode_tasks.map(|n| n as u64)),
+            ("range_workers", args.level2_workers.map(|n| n as u64)),
+        ] {
+            if let Some(want) = want
+                && captured
+                && sc[key].as_u64() != Some(want)
+            {
+                failures.push(format!("scatter {key} {}, want {want}", sc[key]));
+            }
+        }
     } else if args.scratch_dir.is_some() && args.merge_resident_ceiling_bytes.is_some() {
         let groups = run["two_level"]["ledger"]["level1_groups"].as_u64();
         if groups.is_none_or(|g| g == 0) {
@@ -3336,6 +3538,24 @@ mod tests {
             }
         }
         assert!(full_blocks >= args.inputs, "only {full_blocks} full blocks");
+    }
+
+    #[test]
+    fn fields_keeps_the_first_n_attribute_fields_and_the_record_counts() {
+        let all = Args::parse_from(["rlog_compaction_profile", "--inputs", "3"]);
+        let narrow =
+            Args::parse_from(["rlog_compaction_profile", "--inputs", "3", "--fields", "10"]);
+        let wide = build_objects(&all, Uuid::nil(), 1);
+        let objects = build_objects(&narrow, Uuid::nil(), 1);
+        let mut want: BTreeSet<String> = FIELDS[..10].iter().map(|f| f.to_string()).collect();
+        want.insert("body".to_string());
+        for (index, (w, n)) in wide.iter().zip(&objects).enumerate() {
+            assert_eq!(n.records, w.records, "object {index}");
+            assert_eq!(n.streams, w.streams, "object {index}");
+            let shape = object_shape(&n.bytes);
+            let got: BTreeSet<String> = shape.fields.keys().cloned().collect();
+            assert_eq!(got, want, "object {index} field set");
+        }
     }
 
     #[test]
@@ -3545,6 +3765,33 @@ mod tests {
                 ][..],
                 "--scatter-scratch-need-percent needs --scatter",
             ),
+            (
+                &["--scratch-dir", "s", "--scatter-group-memory-bytes", "1"][..],
+                "--scatter-group-memory-bytes needs --scatter",
+            ),
+            (
+                &["--scratch-dir", "s", "--scatter-spill-workers", "1"][..],
+                "--scatter-spill-workers needs --scatter",
+            ),
+            (
+                &["--scratch-dir", "s", "--scatter-encode-tasks", "1"][..],
+                "--scatter-encode-tasks needs --scatter",
+            ),
+            (
+                &[
+                    "--scratch-dir",
+                    "s",
+                    "--scatter",
+                    "--scatter-spill-workers",
+                    "0",
+                ][..],
+                "--scatter-spill-workers must be at least 1, got 0",
+            ),
+            (&["--fields", "0"][..], "--fields must be at least 1, got 0"),
+            (
+                &["--fields", "58"][..],
+                "--fields must be at most 57, got 58",
+            ),
         ] {
             assert_eq!(
                 parse(flags).validate_knobs(),
@@ -3581,6 +3828,36 @@ mod tests {
         );
         assert_eq!(resolved["rlog_scatter_route"], false);
         assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 130);
+        assert_eq!(config.rlog_scatter_group_memory_bytes, None);
+        assert_eq!(config.rlog_scatter_spill_workers, None);
+        assert_eq!(config.rlog_scatter_encode_tasks, None);
+        assert_eq!(resolved["attribute_fields"], 57);
+    }
+
+    #[test]
+    fn scatter_knob_flags_set_the_config() {
+        let args = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-group-memory-bytes",
+            "1073741824",
+            "--scatter-spill-workers",
+            "1",
+            "--scatter-encode-tasks",
+            "2",
+            "--fields",
+            "10",
+        ]);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        let (config, resolved) = compactor_config(&args, RequestLedger::new());
+        assert_eq!(config.rlog_scatter_group_memory_bytes, Some(1 << 30));
+        assert_eq!(config.rlog_scatter_spill_workers, Some(1));
+        assert_eq!(config.rlog_scatter_encode_tasks, Some(2));
+        assert_eq!(resolved["rlog_scatter_group_memory_bytes"], 1u64 << 30);
+        assert_eq!(resolved["rlog_scatter_spill_workers"], 1);
+        assert_eq!(resolved["rlog_scatter_encode_tasks"], 2);
+        assert_eq!(resolved["attribute_fields"], 10);
     }
 
     fn scatter_doc() -> Value {
@@ -3613,6 +3890,31 @@ mod tests {
         assert_eq!(
             check_route(&scatter_doc(), &scatter_args()),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_that_ignored_a_knob() {
+        let mut args = scatter_args();
+        args.scatter_group_memory_bytes = Some(1 << 30);
+        args.scatter_spill_workers = Some(1);
+        args.scatter_encode_tasks = Some(1);
+        args.level2_workers = Some(1);
+        let mut doc = scatter_doc();
+        for key in ["spill_workers", "encode_tasks", "range_workers"] {
+            doc["run"]["scatter"][key] = json!(1);
+        }
+        doc["run"]["scatter"]["group_memory_bytes"] = json!(1u64 << 30);
+        doc["run"]["scatter"]["built_events"] = json!(1);
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+        doc["run"]["scatter"]["group_memory_bytes"] = json!(268_435_456);
+        doc["run"]["scatter"]["range_workers"] = json!(4);
+        assert_eq!(
+            check_route(&doc, &args),
+            [
+                "scatter group_memory_bytes 268435456, want 1073741824",
+                "scatter range_workers 4, want 1",
+            ]
         );
     }
 

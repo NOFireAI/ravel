@@ -824,6 +824,34 @@ mod tests {
     }
 
     #[test]
+    fn route_plan_takes_the_measurement_knobs_and_derives_without_them() {
+        let base = CompactorConfig {
+            merge_resident_ceiling_bytes: Some(4 << 30),
+            level2_workers: Some(2),
+            ..config()
+        };
+        let derived = RoutePlan::new(&base, &RouteTuning::default());
+        assert_eq!(derived.spill.decode_workers, derived.share);
+        assert_eq!(
+            derived.spill.group_memory_bytes,
+            DEFAULT_GROUP_MEMORY_BYTES.min((4 << 30) / derived.share as u64)
+        );
+        assert_eq!(derived.range_workers, 2);
+
+        let knobs = CompactorConfig {
+            rlog_scatter_group_memory_bytes: Some(1 << 30),
+            rlog_scatter_spill_workers: Some(3),
+            rlog_scatter_encode_tasks: Some(5),
+            ..base
+        };
+        let plan = RoutePlan::new(&knobs, &RouteTuning::default());
+        assert_eq!(plan.spill.group_memory_bytes, 1 << 30);
+        assert_eq!(plan.spill.decode_workers, 3);
+        assert_eq!(plan.encode_tasks, 5);
+        assert_eq!(plan.range_workers, 2);
+    }
+
+    #[test]
     fn precheck_refuses_in_order_before_any_read() {
         let base = config();
         assert_eq!(
