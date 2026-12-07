@@ -298,6 +298,11 @@ opentelemetry-proto = { workspace = true }
 # the `saturation` feature that otherwise supplies these is off. Workspace pins.
 anyhow = { workspace = true }
 ravel-memory = { workspace = true }
+# The rlog_scatter_proto tests count LogRecords rebuilt on the test thread
+# through `ravel_logseg::records_rebuilt_on_this_thread`, which only the
+# `test-support` feature compiles. It adds test helpers and changes no
+# behaviour (issue #4944).
+ravel-logseg = { workspace = true, features = ["test-support"] }
 rustix = { workspace = true, features = ["time"] }
 
 # The same bench runs under jemalloc, the allocator the shipped server binary
@@ -772,6 +777,12 @@ bench = false
 [[bin]]
 name = "l1_listing_charge"
 path = "src/bin/l1_listing_charge.rs"
+bench = false
+
+# One-pass RLOG merge pipeline over L0 objects, timed by stage (issue #4944).
+[[bin]]
+name = "rlog_scatter_proto"
+path = "src/bin/rlog_scatter_proto.rs"
 bench = false
 
 [lints]
