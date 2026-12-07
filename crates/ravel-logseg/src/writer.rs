@@ -1886,6 +1886,9 @@ impl RlogWriter {
                 }
             }
         }
+        // One block's bloom-fed cell values per dynamic column, indexed like
+        // `cell_bloom`, in block row order; emptied by each block's bloom.
+        let mut bloom_cells: Vec<Vec<&[u8]>> = vec![Vec::new(); columns.len()];
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
@@ -2098,18 +2101,30 @@ impl RlogWriter {
                     insert_text(&mut builder, COL_BODY, g_body[g]);
                     insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
                 }
-                // String-column bloom from the block's borrowed cells. The
-                // builder stages a set of distinct keys, so this row-major
-                // order sets the same bits as the row path's. Dict-path Str
+                // String-column bloom from the block's borrowed cells, fed
+                // column by column in block row order. The builder stages a
+                // set of distinct keys, so this sets the same bits as the row
+                // path's order; it keeps one column's repeats in the value
+                // front cache, which interleaving every column's values would
+                // evict. A cell equal to the previous cell of its column in
+                // the block stages nothing new and is skipped. Dict-path Str
                 // columns are tokenized per distinct value below instead.
                 for (cid, cell) in &blk_cells {
+                    let col = cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize;
                     if let CellRef::Str(bytes) = cell
-                        && cell_bloom
-                            .get(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
-                            .copied()
-                            .unwrap_or(false)
+                        && cell_bloom.get(col).copied().unwrap_or(false)
+                        && let Some(vals) = bloom_cells.get_mut(col)
                     {
-                        insert_text(&mut builder, *cid, bytes);
+                        vals.push(bytes);
+                    }
+                }
+                for ((_, _, cid), vals) in columns.iter().zip(bloom_cells.iter_mut()) {
+                    let mut prev: Option<&[u8]> = None;
+                    for bytes in vals.drain(..) {
+                        if prev != Some(bytes) {
+                            insert_text(&mut builder, *cid, bytes);
+                            prev = Some(bytes);
+                        }
                     }
                 }
                 // Dict-path Str columns: tokenize each distinct value present in the
