@@ -11,6 +11,8 @@ a small size under the gate.
 A prototype that walks request bodies straight into per-shard columnar
 batches, `logs_direct_decode` (issue #4978), and its measurement against
 the row path are in [direct-decode-2026-12-07.md](direct-decode-2026-12-07.md).
+Its rerun on x86_64, with gzip request bodies inflated as the server does,
+is in [direct-decode-x86-2026-12-07.md](direct-decode-x86-2026-12-07.md).
 
 ## Running it
 
