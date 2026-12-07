@@ -51,6 +51,10 @@ struct Args {
     /// Cut a part once the summed heap bytes of its batches reach this.
     #[arg(long, default_value_t = proto::DEFAULT_PART_TARGET_BYTES)]
     part_target_bytes: u64,
+    /// The most fragments the order iterator holds open in one stream; a
+    /// stream whose fragments overlap deeper than this is refused.
+    #[arg(long, default_value_t = ravel_maintain::rlog_scatter_order::DEFAULT_MAX_OPEN_HEADS)]
+    max_open_heads: usize,
 }
 
 fn main() {
@@ -65,6 +69,7 @@ fn main() {
     opts.fragment_rows = args.fragment_rows;
     opts.batch_rows = args.batch_rows;
     opts.part_target_bytes = args.part_target_bytes;
+    opts.max_open_heads = args.max_open_heads;
     let result = proto::run(&opts);
     match &result {
         Ok(report) => {

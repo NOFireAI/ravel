@@ -1666,6 +1666,7 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
                 .collect::<serde_json::Map<_, _>>(),
         },
         "peak_rss_kib": peak_rss_kib(),
+        "peak_rss_includes_l1_parity": l1.is_some(),
         "scratch": {
             "bytes_written": extent.bytes_written,
             "bytes_read": extent.bytes_read,
