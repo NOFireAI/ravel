@@ -719,7 +719,7 @@ async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
         tuning: scatter::RouteTuning {
             spill_workers: Some(1),
             group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
-            window_budget_bytes: Some(65536),
+            window_budget_bytes: Some(32768),
             column_pair_cap: None,
         },
         ..Knobs::default()

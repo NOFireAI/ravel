@@ -1935,8 +1935,9 @@ struct SetEntries<'a> {
 
 impl<'a> SetEntries<'a> {
     fn intern(&mut self, hash: u64, bytes: &'a [u8]) -> Result<u32, LogSegError> {
-        let next = u32::try_from(self.distinct.len())
-            .map_err(|_| LogSegError::LimitExceeded("set dictionary past u32::MAX entries".into()))?;
+        let next = u32::try_from(self.distinct.len()).map_err(|_| {
+            LogSegError::LimitExceeded("set dictionary past u32::MAX entries".into())
+        })?;
         match self.index.entry(hash) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(next);
@@ -2057,7 +2058,8 @@ impl<'a> AppendSource<'a> {
                     None => None,
                     Some(&k) if same(&columns[k as usize]) => Some(k),
                     Some(_) => columns.iter().position(same).map(|k| k as u32),
-                };                let k = match held {
+                };
+                let k = match held {
                     Some(k) => k,
                     None => {
                         let k = u32::try_from(columns.len()).map_err(|_| {
@@ -3958,15 +3960,24 @@ mod tests {
     fn assert_same_batch(got: &ColumnarLogBatch, want: &ColumnarLogBatch, at: &str) {
         assert_eq!(got.num_rows, want.num_rows, "{at}: num_rows");
         assert_eq!(got.ts_ns, want.ts_ns, "{at}: ts_ns");
-        assert_eq!(got.observed_ts_ns, want.observed_ts_ns, "{at}: observed_ts_ns");
+        assert_eq!(
+            got.observed_ts_ns, want.observed_ts_ns,
+            "{at}: observed_ts_ns"
+        );
         assert_eq!(got.severity_num, want.severity_num, "{at}: severity_num");
         assert_eq!(got.flags, want.flags, "{at}: flags");
         assert_eq!(got.severity_text, want.severity_text, "{at}: severity_text");
         assert_eq!(got.body, want.body, "{at}: body");
         assert_eq!(got.trace_id, want.trace_id, "{at}: trace_id");
-        assert_eq!(got.trace_id_validity, want.trace_id_validity, "{at}: trace_id_validity");
+        assert_eq!(
+            got.trace_id_validity, want.trace_id_validity,
+            "{at}: trace_id_validity"
+        );
         assert_eq!(got.span_id, want.span_id, "{at}: span_id");
-        assert_eq!(got.span_id_validity, want.span_id_validity, "{at}: span_id_validity");
+        assert_eq!(
+            got.span_id_validity, want.span_id_validity,
+            "{at}: span_id_validity"
+        );
         assert_eq!(got.stream_refs, want.stream_refs, "{at}: stream_refs");
         assert_eq!(got.stream_ids, want.stream_ids, "{at}: stream_ids");
         assert_eq!(got.stream_attrs, want.stream_attrs, "{at}: stream_attrs");
@@ -3979,7 +3990,10 @@ mod tests {
             assert_eq!(g, w, "{at}: dyn column {ci}");
         }
         assert_eq!(got.dyn_col_dicts, want.dyn_col_dicts, "{at}: dyn_col_dicts");
-        assert_eq!(got.residual_attrs, want.residual_attrs, "{at}: residual_attrs");
+        assert_eq!(
+            got.residual_attrs, want.residual_attrs,
+            "{at}: residual_attrs"
+        );
         assert_eq!(got, want, "{at}");
     }
 
