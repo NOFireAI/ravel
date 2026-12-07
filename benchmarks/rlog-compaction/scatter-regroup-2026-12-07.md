@@ -247,9 +247,10 @@ are as the profiler resolved them; libc frames are sampled
   same way once per stream and source.
 - `span_bytes`, `copy_column`, `copy_columns`, `Option<Vec<u64>>::as_ref`:
   per-column, per-run bookkeeping (offset lookups, dictionary hash slices).
-  They grow from 3-14% to 15-30% at 4 GiB as fragments grow, which reads as
-  cache misses on the larger gathered set rather than more work: partition
-  CPU does not fall overall.
+  Together 14% at 256 MiB and 33% at 4 GiB, though the work per row is the
+  same; that reads as cache misses on the larger gathered set (an
+  inference from the frame shares, not a counter). Partition CPU does not
+  fall overall.
 
 ### Push (`ExtentWriter::push_pieces`)
 
@@ -269,9 +270,10 @@ are as the profiler resolved them; libc frames are sampled
 | 12 | `core::str::validations::run_utf8_validation` | 1.7 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 2.4 |
 
 - The `ZSTD_*`, `FSE_*`, `HUF_*`, `HIST_*`, `BIT_*` and `MEM_read32` frames:
-  zstd compressing each extent piece, about 65% of push at 256 MiB and 60%
-  at 4 GiB. Push falls 4.57 to 3.00 with fewer, larger pieces, mostly in
-  per-block zstd setup (`ZSTD_storeSeqOnly`, `FSE_encodeSymbol`).
+  zstd compressing each extent piece, 66% of push at 256 MiB and 58% at
+  4 GiB (top-12 frames only). Push falls 4.57 to 3.00 with fewer, larger
+  pieces; `ZSTD_storeSeqOnly` and `FSE_encodeSymbol` (20% at 256 MiB)
+  leave the top 12 at 4 GiB.
 - `from_utf8` and `run_utf8_validation`: UTF-8 checks on string cells
   while serialising them, 5-6%.
 - `put_bitmap`, `Bitmap::get`, `Range::spec_next`, `Vec<u8>::push_mut`:
@@ -302,12 +304,66 @@ are as the profiler resolved them; libc frames are sampled
 - `filter_map_fold` over `RangeDirectory`: scanning the extent's range
   directory for the pieces a window needs, 5.3% at 256 MiB, gone at 4 GiB.
 - `malloc`, `calloc`, `_mm_storeu_si128`: allocating and zero-filling the
-  decoded piece buffers, 26% at 256 MiB and 39% at 4 GiB, where pieces are
+  decoded piece buffers, 16% at 256 MiB and 39% at 4 GiB, where pieces are
   larger.
 - `Dec::bitmap`, `Dec::uvar`, `from_utf8`, `run_utf8_validation`,
   `ColumnarLogBatch::check`: decoding validity bitmaps and varints, and
-  re-validating UTF-8 and the batch on the way back in. That is 16-22%; the
-  bytes were validated when they were pushed.
+  re-validating UTF-8 and the batch on the way back in: 11% at 256 MiB,
+  22% at 4 GiB. Push already ran UTF-8 checks on the same cells.
 
 Read back does not fall with group memory (2.51 to 2.67): fewer syscalls
 and directory scans are paid back in larger allocations.
+
+## 5. The charge
+
+The 3.9 KB per row is the group share divided by the rows a group holds:
+268,435,456 / (5,979,022 / 87) = 3,906 bytes. It is neither heap in use
+nor reserved capacity. The spill cuts groups by a price computed before
+anything is decoded, the ADR-0979 decode ceiling of every block of the
+input, summed (`crates/ravel-maintain/src/rlog/scatter_spill.rs`,
+`plan_input`):
+
+```rust
+estimate = estimate.saturating_add(block_decode_ceiling_bytes(&catalog.pricing, block)?);
+```
+
+and `plan_groups(&estimates, params.group_memory_bytes)` closes a group
+before the input that would take the summed estimate past the share.
+`block_decode_ceiling_bytes` (`crates/ravel-maintain/src/rlog.rs`) is
+
+```rust
+Ok(cells                      // 16 B x rows x total columns
+    .saturating_add(string_bytes)   // the block's string pages, uncompressed
+    .saturating_add(string_slots)   // 40 B x rows x string columns
+    .saturating_add(slot_spines))   // 48 B x total columns x 5 x 2
+```
+
+an upper bound on what decoding the block can allocate, sized for the
+cursor merge. Summed over the bucket it is 21,630,058,614 bytes, 3,618 per
+row; groups fill to 93% of the share, hence 3,906 per row of share.
+
+What the spill actually holds, per row, from the new counters (identical
+at every group memory, 57 fields):
+
+| Figure | Bytes per row | Over the estimate |
+|---|---|---|
+| Decode-ceiling estimate (the charge the groups are cut by) | 3,618 | 1.00 |
+| Gathered blocks, allocated capacity (`GatheredBlock::heap_bytes`, what `SpillCharges::held` is charged) | 1,504 | 0.42 |
+| Gathered blocks, length (the same buffers' lengths) | 1,090 | 0.30 |
+| Decoded view heap estimate (`heap_estimate`, charged in place of the block's ceiling while it decodes) | 554 | 0.15 |
+| Fragment batches, allocated capacity (charged around `push_pieces`) | 2,669 at 256 MiB, 1,571 at one group | |
+
+The peak one group held matches: 111,863,286 bytes for a group estimated
+at 267,985,375 (0.42) at 256 MiB, and 1,785,752,734 of 4,294,537,055
+(0.42) at 4 GiB. Reserved but unused capacity is 1,504 - 1,090 = 414 bytes
+per row, 11% of the charge. Nothing is counted twice in the group cut: the
+estimate prices the group, and the held charge is the gathered capacity,
+which replaces it once the blocks are decoded. The estimate scales with the
+column count: 3,618 / 2,165 / 1,029 bytes per row at 57 / 30 / 10 fields,
+about 55 bytes per attribute field per row.
+
+So a 256 MiB group really holds about 112 MB of gathered rows. A share
+priced by gathered capacity instead of the decode ceiling would give 2.4x
+fewer groups at the same memory (about 36 instead of 87), which falls
+between the 256 MiB and 1 GiB arms of measurement 2; the 1 GiB arm (21
+groups) removed 1.3 to 2.3 us/record of regroup.
