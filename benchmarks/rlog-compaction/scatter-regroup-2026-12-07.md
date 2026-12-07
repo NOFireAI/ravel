@@ -367,3 +367,91 @@ priced by gathered capacity instead of the decode ceiling would give 2.4x
 fewer groups at the same memory (about 36 instead of 87), which falls
 between the 256 MiB and 1 GiB arms of measurement 2; the 1 GiB arm (21
 groups) removed 1.3 to 2.3 us/record of regroup.
+
+## 6. Two-level arm, one worker
+
+57 attribute fields, release build, `--level1-workers 1 --level2-workers
+1`, twice. The scatter figure it is compared with is base rel (release
+build, 256 MiB, 35.95 us/record).
+
+| Run | Load before / after | Wall s | CPU us/record | Level 1 | Level 2 | Peak tracked | Identity | Scatter / two-level |
+|---|---|---|---|---|---|---|---|---|
+| two a | 0.18 / 1.33 | 464.8 | 77.73 | 40.08 | 37.46 | 2,320,373,988 | equal | 0.462 |
+| two b | 0.87 / 1.20 | 462.5 | 77.35 | 39.83 | 37.33 | 2,320,373,988 | equal | 0.465 |
+
+The two runs agree within 0.4 us/record. Against the profiled scatter runs
+(36.69-38.26) the ratio is 0.47-0.49; against the 4 GiB scatter run
+(33.08, profiled) it is 0.43.
+
+## Pre-registration outcome
+
+The figures from #3853:
+
+| Claim | Measured | Verdict |
+|---|---|---|
+| 4 GiB takes the regroup to 6 or less | 12.25 | wrong: 4 GiB removes 1.4-2.4, not 8 |
+| Width 10 takes it to 5 or less at 256 MiB | 2.81 | right |
+| The charge is mostly reserved capacity | reserved but unused capacity is 414 bytes per row, 11% of the 3,618-byte charge | wrong: the charge is the decode ceiling, an upper bound priced before decoding |
+| Heap in use is under 1 KB per row | gathered length 1,090 bytes per row at 57 fields (664 at 30, 362 at 10) | wrong at the profile's width; right at 30 and 10 fields |
+| Two-level arm 75-95, ratio 0.42-0.53 | 77.35-77.73, ratio 0.46 | right |
+
+This file's own expectations: baseline regroup 14.9 +-1.5, total 37 +-3,
+the group and fragment counts, the decode-ceiling charge and the two-level
+band and ratio held. The 1 GiB (10-12, got 12.35), 4 GiB (7-9, got 12.25)
+and single-group (6-8, got 13.02) regroup bands missed high: partition was
+expected to stay at 4-5 and to be the floor, and it is 5.8 at 4 GiB and 7.6
+at one group. The width bands missed low (30 fields 8-10, got 7.23; 10
+fields 4-6, got 2.81). Gathered heap (0.7-1.3 KB, got 1,504 bytes) and
+length (0.5-1.0 KB, got 1,090) missed high. The frame guesses missed zstd
+as the bulk of push and allocation and zero-fill as the bulk of read back
+at 4 GiB; write syscalls are not in push's top 12.
+
+## What carries the regroup cost
+
+Group size removes 1.4 to 2.4 us/record from the 13.7-14.7 this file
+measured at 256 MiB (the earlier file's 14.9 is within that spread),
+taking the regroup to 12.25 at 4 GiB, the best setting; 1 GiB gets 12.35
+and one group 13.02. What falls is push (4.5 to 3.0) and append (1.35 to
+0.73), the costs paid per fragment. Partition and read back do not fall.
+
+Width removes far more: at 256 MiB, 30 fields remove about half (to 7.23)
+and 10 fields about 80% (to 2.81); at 4 GiB, 12.25 / 5.78 / 2.39. The
+regroup is about 0.25 us/record per attribute field at every width, so
+it is per-cell work, and width is a property of the data, not a knob.
+
+At 4 GiB and 57 fields, 12.25 remains:
+
+- partition 5.84: value-byte copies 29% (about 1.7), dictionary interning
+  compares 18% (about 1.1), per-column, per-run bookkeeping
+  (`span_bytes`, `copy_columns`, `copy_column`, `Option::as_ref`) 33%
+  (about 1.9), allocation 11% (about 0.6);
+- push 3.00: zstd compressing scratch pieces 58% (about 1.7), UTF-8 checks
+  6%;
+- read back 2.67: allocating and zero-filling piece buffers 39% (about
+  1.0), bitmap and varint decoding with UTF-8 and batch re-validation 22%
+  (about 0.6), of which the re-validation (`from_utf8`,
+  `ColumnarLogBatch::check`) is 9% (about 0.24);
+- append 0.73, order 0.01.
+
+What to change, in order:
+
+1. Size the spill's groups by what they hold, not by the decode ceiling.
+   Groups priced at 3,618 bytes per row hold 1,504, so a 256 MiB share
+   holds 112 MB. Measured saving: 1.3-2.3 us/record of regroup at 1 GiB
+   and 1.4-2.4 at 4 GiB, 3.6-5.2 us/record of process CPU at 4 GiB
+   (36.69-38.26 to 33.08), for a spill peak of 462 MB (1 GiB) or 1.8 GB
+   (4 GiB) instead of 129 MB. Pricing by gathered capacity at the same
+   256 MiB share lands between the 256 MiB and 1 GiB arms.
+2. Partition's per-cell work: stop re-interning dictionary values per
+   fragment and cut the per-column, per-run bookkeeping. The frames bound
+   this at about 3.0 us/record at 4 GiB (interning 1.1, bookkeeping 1.9);
+   no measurement here shows how much of that bound a change recovers.
+3. The scratch round trip: a cheaper zstd setting (or none) for scratch
+   pieces, and reused, non-zeroed read-back buffers without the second
+   UTF-8 and batch validation. The frames bound this at about 2.9
+   us/record at 4 GiB (zstd 1.7, read-back allocation 1.0, re-validation
+   0.24); compression level trades against scratch bytes (2.245 x stored at
+   4 GiB), which this file did not measure.
+
+Not measured: the multi-worker scatter route with these knobs (one worker
+was the task), and any change to the route itself.
