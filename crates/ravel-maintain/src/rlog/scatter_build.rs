@@ -41,19 +41,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::writer::{ObjectIdentity, WriteStats};
-use ravel_logseg::{
-    AttrValue, ColumnarLogBatch, DynCells, DynColumn, LogSegError, LogStreamId, RlogWriter,
-};
+use ravel_logseg::{ColumnarLogBatch, LogSegError, LogStreamId, RlogWriter};
 use ravel_object_store::ObjectStoreBackend;
-use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 use tracing::instrument::WithSubscriber;
 
-use super::scatter_emit::{ScatterError, ScatterIneligible, row_estimates};
+use super::scatter_emit::{DeclaredCells, ScatterError, ScatterIneligible, row_estimates};
 use super::{
     DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartWriterSettings,
-    PendingEncode, PendingPart, PendingValue, RangeCutter, RangeWindows, RenewalSpacing, Running,
-    StoreProxy, TwoLevelTarget, finalize_part, lease_renewal_spacing, level2_assignment,
-    level2_ranges, level2_streams, part_keys, serve_store_calls,
+    PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing, StoreProxy,
+    TwoLevelTarget, finalize_part, lease_renewal_spacing, level2_assignment, level2_ranges,
+    level2_streams, part_keys, serve_store_calls,
 };
 use crate::bucket::Bucket;
 use crate::build::BuiltPart;
@@ -555,8 +552,10 @@ impl Held {
     }
 }
 
-/// Rows of one held run, as the order iterator reads them: keys come from the
-/// precomputed slice, since a run may span pieces of several inputs.
+/// Rows of one held run, as the order iterator reads them. A run holds rows
+/// of one piece, so of one input. Keys come from the slice computed once per
+/// row when the fragment was loaded, which already carries the splits a
+/// width above 1 makes, so the view does not recompute them.
 struct RunView<'a> {
     keys: &'a [OrderKey],
     ts: &'a [i64],
@@ -955,143 +954,6 @@ impl PartCutter {
             .part_index
             .checked_add(1)
             .ok_or_else(|| invariant("part index past u32::MAX".to_string()))?;
-        Ok(())
-    }
-}
-
-/// One batch's declared columns, walked one row at a time in row order: the
-/// cursor a [`DeclaredStatAccum`] folds rows from. `scatter_emit`'s, over a
-/// plain batch.
-struct DeclaredCells<'a> {
-    batch: &'a ColumnarLogBatch,
-    /// `(declared column index, dynamic column, next cell slot)` for every
-    /// dynamic column whose name is declared, in FIELD_DIR order
-    /// (`(name bytes, type byte)`), the order the rebuilt record lists their
-    /// occurrences in.
-    cols: Vec<(usize, &'a DynColumn, usize)>,
-    next_row: usize,
-}
-
-impl<'a> DeclaredCells<'a> {
-    fn new(schema: &DeclaredSchema, batch: &'a ColumnarLogBatch) -> Self {
-        let mut cols: Vec<(usize, &DynColumn, usize)> = batch
-            .dyn_columns
-            .iter()
-            .filter_map(|c| schema.index.get(c.name.as_str()).map(|&i| (i, c, 0)))
-            .collect();
-        cols.sort_by(|a, b| {
-            a.1.name
-                .as_bytes()
-                .cmp(b.1.name.as_bytes())
-                .then_with(|| a.1.field_type.to_u8().cmp(&b.1.field_type.to_u8()))
-        });
-        Self {
-            batch,
-            cols,
-            next_row: 0,
-        }
-    }
-
-    /// Fold the next row into `accum`, leaving it as
-    /// [`DeclaredStatAccum::observe_record`] leaves it for the rebuilt
-    /// record: the row's column cells of declared names in FIELD_DIR order,
-    /// then its residuals in order, the last occurrence of a name winning.
-    fn observe_next(&mut self, accum: &mut DeclaredStatAccum) -> Result<(), ScatterBuildError> {
-        let row = self.next_row;
-        self.next_row += 1;
-        let batch = self.batch;
-        let mut winners: Vec<(usize, PendingValue)> = Vec::new();
-        for (i, col, slot) in &mut self.cols {
-            if !col.validity.get(row) {
-                continue;
-            }
-            let at = *slot;
-            *slot += 1;
-            let value = match &col.cells {
-                DynCells::I64(v) => v.get(at).map(|v| PendingValue::I64(*v)),
-                DynCells::Bool(v) => v.get(at).map(|b| PendingValue::Bool(*b)),
-                cells => (at < cells.len()).then_some(PendingValue::Other),
-            };
-            let value = value
-                .ok_or_else(|| invariant(format!("column {:?} has no cell {at}", col.name)))?;
-            winners.push((*i, value));
-        }
-        if accum.cols.is_empty() {
-            return Ok(());
-        }
-        let stream_id = batch
-            .stream_refs
-            .get(row)
-            .and_then(|&r| batch.stream_ids.get(r as usize))
-            .ok_or_else(|| invariant(format!("row {row} has no stream")))?;
-        let residuals = batch
-            .residual_attrs
-            .get(row)
-            .ok_or_else(|| invariant(format!("row {row} has no residual list")))?;
-        let DeclaredStatAccum {
-            schema,
-            cols,
-            touched,
-            epoch,
-        } = accum;
-        *epoch += 1;
-        touched.clear();
-        let residual_winners = residuals.iter().filter_map(|(name, value)| {
-            let i = *schema.index.get(name.as_str())?;
-            Some((
-                i,
-                match value {
-                    AttrValue::I64(v) => PendingValue::I64(*v),
-                    AttrValue::Bool(b) => PendingValue::Bool(*b),
-                    _ => PendingValue::Other,
-                },
-            ))
-        });
-        for (i, value) in winners.into_iter().chain(residual_winners) {
-            let Some(c) = cols.get_mut(i) else {
-                continue;
-            };
-            if c.mention_epoch != *epoch {
-                c.mention_epoch = *epoch;
-                touched.push(i);
-            }
-            c.pending = Some(value);
-        }
-        for &i in touched.iter() {
-            let Some(c) = cols.get_mut(i) else {
-                continue;
-            };
-            let winner = c.pending.take();
-            match (schema.cols[i].1, winner) {
-                (DeclaredStatType::I64, Some(PendingValue::I64(v))) => match &mut c.i64_run {
-                    Some(run) => run.observe(v),
-                    None => c.i64_run = Some(Running::start(v)),
-                },
-                (DeclaredStatType::Bool, Some(PendingValue::Bool(b))) => match &mut c.bool_run {
-                    Some(run) => run.observe(b),
-                    None => c.bool_run = Some(Running::start(b)),
-                },
-                _ => {}
-            }
-        }
-        for (i, value) in schema.fallbacks_for(*stream_id) {
-            let Some(c) = cols.get_mut(*i) else {
-                continue;
-            };
-            if c.mention_epoch == *epoch {
-                continue;
-            }
-            match value {
-                DeclaredStatValue::I64(v) => match &mut c.i64_run {
-                    Some(run) => run.observe(*v),
-                    None => c.i64_run = Some(Running::start(*v)),
-                },
-                DeclaredStatValue::Bool(b) => match &mut c.bool_run {
-                    Some(run) => run.observe(*b),
-                    None => c.bool_run = Some(Running::start(*b)),
-                },
-            }
-        }
         Ok(())
     }
 }
@@ -1832,8 +1694,9 @@ mod tests {
 
     use proptest::prelude::*;
     use ravel_logseg::footer::WriteVersion;
-    use ravel_logseg::{BloomScope, LogRecord, PageChoice, stream_attrs_bytes};
+    use ravel_logseg::{AttrValue, BloomScope, LogRecord, PageChoice, stream_attrs_bytes};
     use ravel_object_store::memory::MemoryStore;
+    use ravel_types::declared_stats::DeclaredStatType;
     use ravel_types::{Signal, TenantHash};
 
     use super::super::{PartSink, estimate_record};
