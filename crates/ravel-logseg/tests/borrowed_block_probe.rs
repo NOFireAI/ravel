@@ -16,10 +16,9 @@
 //! 20 percent lower for the borrowed arm, because the owned arm makes one
 //! allocation per string cell (about 24 per row here).
 //!
-//! The encode half of that expectation missed: the borrowed encode also
-//! regroups the row-major cells by plan, which the owned arm does in its
-//! build, so it runs about 10 percent above the owned encode on an aarch64
-//! host while the total stays lower.
+//! The borrowed encode includes regrouping the row-major cells by plan, which
+//! the owned arm does in its build; the encode columns compare that against
+//! the owned encode alone.
 //!
 //! Run with
 //! `cargo test --release -p ravel-logseg --test borrowed_block_probe -- --ignored --nocapture`.

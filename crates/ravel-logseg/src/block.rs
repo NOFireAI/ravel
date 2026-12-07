@@ -1512,6 +1512,7 @@ fn stage_borrowed(
         input.plans,
         &plan_pos,
         |plan, cell| cell.field_type() == plan.ty,
+        |cell| *cell,
     )?;
     let winners = PlanRuns::new(
         "stat winners",
@@ -1521,6 +1522,7 @@ fn stage_borrowed(
         input.plans,
         &plan_pos,
         |_, _| true,
+        |winner| winner,
     )?;
 
     let fixed = ColumnarBlockInput {
@@ -1563,7 +1565,7 @@ fn stage_borrowed(
             &mut meta.stats,
             plan,
             &present,
-            run.iter().map(|&(_, c)| *c),
+            run.iter().map(|&(_, c)| c),
             stat_cells,
             input.str_dicts.get(pos).and_then(Option::as_ref),
         );
@@ -1611,16 +1613,18 @@ impl PlanIndex {
 }
 
 /// Row-major cells regrouped by plan: plan `p`'s cells, each with its row and
-/// in row order, are `entries[starts[p]..starts[p + 1]]`.
-struct PlanRuns<'v, V> {
-    starts: Vec<usize>,
-    entries: Vec<(usize, &'v V)>,
+/// in row order, are `runs[p]`. An entry holds what `entry` makes of the
+/// cell, so a plan's pass reads its cells contiguously instead of striding
+/// through the row-major list.
+struct PlanRuns<E> {
+    runs: Vec<Vec<(usize, E)>>,
 }
 
-impl<'v, V> PlanRuns<'v, V> {
-    /// Checks `cells` against `ends` and the plans, then regroups them with a
-    /// counting sort, which keeps each plan's cells in row order.
-    fn new(
+impl<E: Copy> PlanRuns<E> {
+    /// Checks `cells` against `ends` and the plans, then regroups them into
+    /// one run per plan sized by a counting pass, in row order.
+    #[allow(clippy::too_many_arguments)]
+    fn new<'v, V>(
         what: &str,
         cells: &'v [(u32, V)],
         ends: &[u32],
@@ -1628,6 +1632,7 @@ impl<'v, V> PlanRuns<'v, V> {
         plans: &[ColumnPlan],
         plan_pos: &PlanIndex,
         typed: impl Fn(&ColumnPlan, &V) -> bool,
+        entry: impl Fn(&'v V) -> E,
     ) -> Result<Self, LogSegError> {
         if ends.len() != n {
             return Err(malformed_input(
@@ -1642,8 +1647,7 @@ impl<'v, V> PlanRuns<'v, V> {
                 format!("row ends stop at {last} of {} cells", cells.len()),
             ));
         }
-        let mut starts = vec![0usize; plans.len() + 1];
-        let mut pos_of: Vec<usize> = Vec::with_capacity(cells.len());
+        let mut counts = vec![0usize; plans.len()];
         let mut start = 0usize;
         for (row, &end) in ends.iter().enumerate() {
             let end = end as usize;
@@ -1669,38 +1673,25 @@ impl<'v, V> PlanRuns<'v, V> {
                         format!("row {row}'s column {cid} is not of type {:?}", plan.ty),
                     ));
                 }
-                starts[pos + 1] += 1;
-                pos_of.push(pos);
-            }
-            start = end;
-        }
-        for p in 1..starts.len() {
-            starts[p] += starts[p - 1];
-        }
-        let Some((_, fill)) = cells.first() else {
-            return Ok(PlanRuns {
-                starts,
-                entries: Vec::new(),
-            });
-        };
-        // Scattering advances `starts[p]` to plan `p`'s end, which is plan
-        // `p + 1`'s start; the shift below restores the starts.
-        let mut entries = vec![(0usize, fill); cells.len()];
-        let mut start = 0usize;
-        let mut at = pos_of.iter();
-        for (row, &end) in ends.iter().enumerate() {
-            let end = end as usize;
-            for (_, v) in &cells[start..end] {
-                if let Some(&pos) = at.next() {
-                    entries[starts[pos]] = (row, v);
-                    starts[pos] += 1;
+                if let Some(count) = counts.get_mut(pos) {
+                    *count += 1;
                 }
             }
             start = end;
         }
-        starts.rotate_right(1);
-        starts[0] = 0;
-        let runs = PlanRuns { starts, entries };
+        let mut runs: Vec<Vec<(usize, E)>> =
+            counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+        let mut start = 0usize;
+        for (row, &end) in ends.iter().enumerate() {
+            let end = end as usize;
+            for (cid, v) in cells.get(start..end).unwrap_or(&[]) {
+                if let Some(run) = plan_pos.get(*cid).and_then(|pos| runs.get_mut(pos)) {
+                    run.push((row, entry(v)));
+                }
+            }
+            start = end;
+        }
+        let runs = PlanRuns { runs };
         for (pos, plan) in plans.iter().enumerate() {
             if let Some(w) = runs.run(pos).windows(2).find(|w| w[0].0 == w[1].0) {
                 return Err(malformed_input(
@@ -1712,11 +1703,8 @@ impl<'v, V> PlanRuns<'v, V> {
         Ok(runs)
     }
 
-    fn run(&self, pos: usize) -> &[(usize, &'v V)] {
-        match (self.starts.get(pos), self.starts.get(pos + 1)) {
-            (Some(&a), Some(&b)) => self.entries.get(a..b).unwrap_or(&[]),
-            _ => &[],
-        }
+    fn run(&self, pos: usize) -> &[(usize, E)] {
+        self.runs.get(pos).map_or(&[], Vec::as_slice)
     }
 }
 
