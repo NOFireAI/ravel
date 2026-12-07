@@ -15,6 +15,10 @@ use logs_ingest_cpu::{
     FixtureConfig, HIGH_FIELD_COUNT, HOST_FIELDS, Mode, RESOURCE_ATTRS, RequestShape, RunConfig,
     RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
+use logs_ingest_cpu::{
+    AccountRow, CPU_ACCOUNT_ROWS, FLUSH_ACCOUNT_ROWS, FixtureStats, Source, StageFigure,
+    account_table, accounts, inside_band,
+};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use ravel_logseg::LogStreamId;
@@ -419,6 +423,246 @@ fn rows_per_object_bands_follow_the_size_trigger_estimate() {
             shape.name()
         );
     }
+}
+
+/// The process CPU per line each shape's runs of 2026-12-07 measured at
+/// their median lands inside that shape's own band and outside the other's.
+#[test]
+fn each_shape_checks_cpu_against_its_own_band() {
+    let healthy = [
+        (RequestShape::Cluster, 33.23),
+        (RequestShape::Grouped, 13.21),
+    ];
+    for (shape, cpu) in healthy {
+        assert!(
+            inside_band(shape.expected_cpu_us_per_line(), &[cpu]),
+            "{}: {cpu} outside {:?}",
+            shape.name(),
+            shape.expected_cpu_us_per_line()
+        );
+    }
+    assert!(!inside_band(
+        RequestShape::Cluster.expected_cpu_us_per_line(),
+        &[13.21]
+    ));
+    assert!(!inside_band(
+        RequestShape::Grouped.expected_cpu_us_per_line(),
+        &[33.23]
+    ));
+    assert!(!inside_band((1.0, 2.0), &[]));
+}
+
+const FIXED_LINES: u64 = 1_000;
+
+/// A report with fixed stage figures, ns per line, on the sources the bench
+/// gives each row.
+fn fixed_report() -> RunReport {
+    let ns_per_line = |name: &str| -> Option<u64> {
+        Some(match name {
+            "request_decode" => 3_551,
+            "projection" => 208,
+            "normalize" => 2_270,
+            "stream_admission" => 134,
+            "admit" => 259,
+            "route" => 87,
+            "buffer_merge" => 1_607,
+            "flush_permit_wait" => 200,
+            "flush_resolve" => 10,
+            "encode" => 17_789,
+            "encode_bloom" => 5_277,
+            "flush_encode_phase" => 17_855,
+            "content_hash" => 21,
+            "put" => 1_097,
+            "commit_build" => 0,
+            "commit_publish" => 236,
+            "flush_total" => 19_491,
+            _ => return None,
+        })
+    };
+    let stages = EXPECTED_STAGES
+        .iter()
+        .map(|&name| {
+            let source = match name {
+                n if CPU_ACCOUNT_ROWS.contains(&n) => Source::Replay,
+                n if FLUSH_ACCOUNT_ROWS.contains(&n) || n == "flush_total" => Source::FlushPhase,
+                "admit" | "route" | "buffer_merge" | "encode" | "encode_bloom" => {
+                    Source::StageClock
+                }
+                _ => Source::NotAvailable("fixed"),
+            };
+            let total = ns_per_line(name).map(|v| v * FIXED_LINES);
+            StageFigure {
+                name,
+                samples: if total.is_some() { 1 } else { 0 },
+                source,
+                total_ns: total,
+                basis_lines: FIXED_LINES,
+                note: "fixed",
+            }
+        })
+        .collect();
+    let fixture_stats = FixtureStats {
+        streams_present: 1,
+        streams_per_request: vec![1],
+        resource_logs_per_request: vec![1],
+        records: FIXED_LINES,
+        resource_logs: 1,
+        resource_attr_counts: [2].into_iter().collect(),
+        ..FixtureStats::default()
+    };
+    RunReport {
+        mode: Mode::Strict,
+        gzip: false,
+        declare_typed_columns: false,
+        max_flush_delay_ms: 2_000,
+        clients: 1,
+        requests: 1,
+        http_failures: 0,
+        lines_sent: FIXED_LINES,
+        lines_stored: FIXED_LINES,
+        objects_written: 1,
+        shape: RequestShape::Cluster,
+        fixture_stats,
+        bands: ShapeBands {
+            streams_per_request: (1, 1),
+            records_per_resource_logs: (1.0, 2_000.0),
+            resource_attrs: 2,
+        },
+        streams_configured: 1,
+        streams_stored: 1,
+        streams_per_shard: vec![1],
+        shards_configured: 1,
+        router_shards: 1,
+        shards_with_data: 1,
+        process_cpu_ns: 33_230 * FIXED_LINES,
+        wall_ns: 7_150 * FIXED_LINES,
+        fixture_builds_in_timed_region: 0,
+        stages,
+        rows_per_object_band: (1.0, 1_000_000.0),
+        loadavg_before: String::new(),
+        loadavg_after: String::new(),
+    }
+}
+
+/// Every figure of an account's text table in ns per line, by label.
+fn printed_figures(table: &str) -> Vec<(String, i64)> {
+    table
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let label = words.next().expect("label").to_string();
+            let figure = words.next().expect("figure");
+            let (negative, digits) = match figure.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, figure),
+            };
+            let ns: i64 = digits.replace('.', "").parse().expect(figure);
+            (label, if negative { -ns } else { ns })
+        })
+        .collect()
+}
+
+/// The CPU account sums only the thread-CPU rows against process CPU; the
+/// flush account sums the flush-phase wall rows against `flush_total`; and
+/// in each printed table the rows add up to the printed sum.
+#[test]
+fn accounts_sum_exactly_the_rows_they_name_on_one_clock() {
+    let report = fixed_report();
+    let accts = accounts(&report);
+    assert_eq!(accts.len(), 2);
+    let cpu = &accts[0];
+    let flush = &accts[1];
+
+    assert_eq!(
+        (cpu.name, cpu.row_clock, cpu.total_name),
+        ("cpu", "thread_cpu", "process_cpu")
+    );
+    let row = |name, clock, ns_per_line| AccountRow {
+        name,
+        clock,
+        ns_per_line,
+    };
+    assert_eq!(
+        cpu.rows,
+        vec![
+            row("request_decode", "thread_cpu", 3_551),
+            row("projection", "thread_cpu", 208),
+            row("normalize", "thread_cpu", 2_270),
+            row("stream_admission", "thread_cpu", 134),
+            row("content_hash", "thread_cpu", 21),
+        ]
+    );
+    assert_eq!(cpu.sum_ns_per_line, 6_184);
+    assert_eq!(cpu.total_ns_per_line, 33_230);
+    assert_eq!(cpu.remainder_ns_per_line(), 27_046);
+
+    assert_eq!(
+        (flush.name, flush.row_clock, flush.total_name),
+        ("flush_wall", "wall", "flush_total")
+    );
+    assert_eq!(
+        flush.rows,
+        vec![
+            row("flush_permit_wait", "wall", 200),
+            row("flush_resolve", "wall", 10),
+            row("flush_encode_phase", "wall", 17_855),
+            row("put", "wall", 1_097),
+            row("commit_build", "wall", 0),
+            row("commit_publish", "wall", 236),
+        ]
+    );
+    assert_eq!(flush.sum_ns_per_line, 19_398);
+    assert_eq!(flush.total_ns_per_line, 19_491);
+    assert_eq!(flush.remainder_ns_per_line(), 93);
+
+    for a in &accts {
+        assert_eq!(a.problems(), Vec::<String>::new(), "{a:?}");
+        let printed = printed_figures(&account_table(a));
+        let rows: i64 = printed[..a.rows.len()].iter().map(|(_, v)| v).sum();
+        let labelled = |label: &str| {
+            printed
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, v)| *v)
+                .expect(label)
+        };
+        assert_eq!(rows, labelled("sum"), "{}", a.name);
+        assert_eq!(
+            labelled(a.total_name) - labelled("sum"),
+            labelled("remainder"),
+            "{}",
+            a.name
+        );
+    }
+    assert_eq!(failed(&report), Vec::<&str>::new());
+}
+
+/// A wall-clock row added to the CPU account, a sum that differs from its
+/// rows, or a named row the report lacks each fail the account check.
+#[test]
+fn an_account_that_mixes_clocks_or_misstates_its_sum_fails() {
+    let report = fixed_report();
+
+    let mut mixed = accounts(&report)[0].clone();
+    mixed.rows.push(AccountRow {
+        name: "encode",
+        clock: "wall",
+        ns_per_line: 17_789,
+    });
+    mixed.sum_ns_per_line += 17_789;
+    assert_eq!(mixed.problems().len(), 1, "{:?}", mixed.problems());
+
+    let mut misstated = accounts(&report)[1].clone();
+    misstated.sum_ns_per_line += 1;
+    assert_eq!(misstated.problems().len(), 1, "{:?}", misstated.problems());
+
+    let mut lacking = report.clone();
+    lacking.stages.retain(|s| s.name != "put");
+    assert_eq!(
+        failed(&lacking),
+        vec!["stage_figures_once", "stage_accounts_reconcile"]
+    );
 }
 
 #[cfg(feature = "stage-timing")]
