@@ -2398,18 +2398,31 @@ pub struct CompactorConfig {
     /// not a measurement of the spill.
     pub rlog_scatter_scratch_need_percent: u32,
     /// The scatter route's spill group share in bytes: the inputs' summed
-    /// decode ceilings one group may hold. `None` derives it as the route
-    /// always has, `min(256 MiB, resident ceiling / spill workers)`. A
-    /// measurement knob (issue #4976); no command-line flag sets it.
+    /// decode ceilings one group may hold. `None` derives it as
+    /// `min(256 MiB, resident ceiling / spill workers)`. A set value is used
+    /// as given: a derived spill worker count falls until its workers fit
+    /// the resident ceiling together, and the unit refuses the route with
+    /// `worker_memory` when one worker does not, or when a configured count
+    /// does not. ravel-server sets it with
+    /// `--maintain-rlog-scatter-group-memory-bytes`, `ravel-cli maintain
+    /// compact-bucket` and `compact-tenant` with
+    /// `--scatter-group-memory-bytes`.
     pub rlog_scatter_group_memory_bytes: Option<u64>,
     /// The scatter route's spill decode workers. `None` runs one per core of
-    /// the unit's core share. A measurement knob (issue #4976); no
-    /// command-line flag sets it.
+    /// the unit's core share, fewer when that many do not fit the resident
+    /// ceiling. A set value runs that many as given, even above the core
+    /// share, since the spill waits on object-store fetches more than on
+    /// cores; the unit refuses the route with `worker_memory` when they do
+    /// not fit the ceiling together. ravel-server sets it with
+    /// `--maintain-rlog-scatter-spill-workers`, `ravel-cli maintain
+    /// compact-bucket` and `compact-tenant` with `--scatter-spill-workers`.
     pub rlog_scatter_spill_workers: Option<usize>,
     /// Part encode tasks per scatter range worker. `None` derives them as
-    /// level 2 does. The range workers themselves follow
-    /// [`Self::level2_workers`]. A measurement knob (issue #4976); no
-    /// command-line flag sets it.
+    /// level 2 does. A set value is used as given: a derived range worker
+    /// count falls until each worker's share holds that many parts, and the
+    /// unit refuses the route with `worker_memory` when a configured
+    /// [`Self::level2_workers`] does not. A measurement knob (issue #4976);
+    /// no command-line flag sets it.
     pub rlog_scatter_encode_tasks: Option<usize>,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable

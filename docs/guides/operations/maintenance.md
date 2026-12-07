@@ -548,7 +548,12 @@ before any store request when given without what they need, and so is a
 percentage below 100. The server's spellings follow the same rules and are
 refused at startup: `--maintain-rlog-scatter` needs `--maintain-scratch-dir`,
 and `--maintain-rlog-scatter-scratch-need-percent <n>` needs
-`--maintain-rlog-scatter` and is at least 100. When the route is
+`--maintain-rlog-scatter` and is at least 100. `--scatter-spill-workers <n>`
+and `--scatter-group-memory-bytes <n>` (on the server,
+`--maintain-rlog-scatter-spill-workers` and
+`--maintain-rlog-scatter-group-memory-bytes`) set the spill's worker count
+and group memory, described under **Workers and memory** below; each needs
+the route flag and is refused at 0. When the route is
 on, only a compaction unit that would otherwise take the two-level merge
 reaches it: a unit that merges in one pass keeps that merge, and rewrites and
 erasure rewrites never reach the route. It uses the two-level merge's scratch
@@ -585,7 +590,7 @@ abandons the run.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `row_total` | The spill's row total is not the unit's record count. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
-| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
+| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured spill worker count or `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 
 The default need is the two-level merge's figure, not one measured for this
 route. The spill writes one fragment per stream per group of inputs, so a
@@ -598,10 +603,16 @@ alone: the two-level merge that builds a refused unit is still admitted at
 1.3 times.
 
 **Workers and memory.** The route sizes its workers from the unit's core
-share and the merge's resident ceiling `U` before it reserves scratch. The
-spill runs the largest number of workers, up to the core share, whose group
-memory, or the largest input's decode estimate when that is larger, fits `U`
-between them. The build gives each range worker an equal share `U / W`.
+share and the merge's resident ceiling `U` before it reserves scratch. Each
+spill worker holds its group memory `G`, or the largest input's decode
+estimate when that is larger. `G` is `min(256 MiB, U / W)` by default. The
+spill runs the largest number of workers `W`, up to the core share, that fit
+`U` between them. `--scatter-group-memory-bytes` sets `G` as given, and
+the derived count then falls until its workers fit `U` with it.
+`--scatter-spill-workers` runs that many workers as given, even above the
+core share, since the spill waits on object-store fetches more than on
+cores; the route refuses the unit as `worker_memory` when they do not fit
+`U` together. The build gives each range worker an equal share `U / W`.
 A quarter of that share is kept for the ordering window, and the rest must
 hold at least two segments at the memory split target: one being filled and
 one being encoded. The encode tasks per worker are the segments that rest
@@ -615,8 +626,11 @@ given. When one worker cannot fit, or the configured count does not, the
 route refuses the unit as `worker_memory` before the spill. The `scatter
 route built the unit` line reports the plan: `spill_workers`,
 `group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
-and `worker_share_bytes`, and `spill_worker_bound` and `range_worker_bound`,
-each `cores`, `memory` or `configured`, for what set that worker count.
+and `worker_share_bytes`, and `spill_worker_bound`, `group_memory_bound`,
+`encode_task_bound` and `range_worker_bound`, each `cores`, `memory` or
+`configured` (`group_memory_bound` is `default` at the 256 MiB cap), for
+what set that figure. A value set by a flag or a compactor setting is
+always `configured`.
 Tracked memory covers the ordering window, each worker's open and encoding
 segments and the batch of rows between them. A window can pass its budget
 by its last fragment and a segment its target by its last row.
