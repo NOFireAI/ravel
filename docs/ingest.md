@@ -1340,10 +1340,17 @@ rows were written: a column declared after a write and before its flush is
 stamped over every row of the object, and a column removed in that window is
 not stamped (ADR-0873, "a column declared after flush open is missing from
 that object's stamps"). The fold's cost falls in the flush's encode job, so
-in `FlushPhase::Encode` and the `encode` stage of the `stage-timing` feature
-(`LogStage::Encode`); building the stamp falls in `commit_build`.
-`LogIngestMetrics::declared_stat_fold_cells` counts the attribute cells the
-fold has read across every flush. Setting
+in `FlushPhase::Encode`; building the stamp falls in `commit_build`. The
+`stage-timing` feature times the fold as its own stage,
+`declared_stat_fold` (`LogStage::DeclaredStatFold`), one sample per batch
+folded, and cuts those intervals out of the `encode` stage
+(`LogStage::Encode`), so `encode` stays the RLOG serialization figure
+whether or not the tenant declares a typed attribute column, and the two
+stages sum without double counting. Both record only for a flush whose
+encode completed. `LogIngestMetrics::declared_stat_fold_cells` counts the
+attribute cells the fold has read across every flush whose encode
+completed; a flush refused at encode (a stream-id collision, a rejected
+batch) adds nothing. Setting
 `IngestConfig::emit_declared_stat_aggregates` to false (default true)
 withholds the sum and zero count and leaves the min, max and null count as
 before, so a reader treats those segments as written before ADR-4628. It
