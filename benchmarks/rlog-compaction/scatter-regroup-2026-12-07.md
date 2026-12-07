@@ -118,3 +118,44 @@ both equal to the earlier file's. The regroup reproduces the earlier
 Spill shape per row (identical in all three runs): charge estimate 3,618
 bytes, decoded heap 554, gathered heap 1,504, gathered length 1,090,
 fragment heap 2,669, fragment length 1,976, scratch 468.
+
+## 2. Group memory alone
+
+57 attribute fields, profiling build. Only `--scatter-group-memory-bytes`
+changes. 24 GiB (25,769,803,776) is above the bucket's summed estimate
+(21,630,058,614 bytes), so the whole bucket is one group; the 256 MiB
+run's peak group held (111,863,286 bytes for a 267,985,375-byte group
+estimate) predicted about 9 GB held for it, which fit in the 25 GB the host
+had available.
+
+| Group memory | Load before / after | Wall s | CPU us/record | Profiled total | partition | push | read back | order | append | Regroup | Part build + encode | Rest | Identity |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 256 MiB (base a) | 1.00 / 3.03 | 238.0 | 38.26 | 38.25 | 6.18 | 4.57 | 2.51 | 0.03 | 1.37 | 14.67 | 15.64 | 7.94 | equal |
+| 256 MiB (base b) | 1.74 / 2.17 | 228.4 | 36.69 | 36.70 | 5.43 | 4.40 | 2.50 | 0.01 | 1.33 | 13.68 | 15.40 | 7.62 | equal |
+| 1 GiB | 1.27 / 3.16 | 202.4 | 33.79 | 33.78 | 4.76 | 3.72 | 2.76 | 0.01 | 1.10 | 12.35 | 14.47 | 6.96 | equal |
+| 4 GiB | 2.99 / 3.77 | 197.8 | 33.08 | 33.08 | 5.84 | 3.00 | 2.67 | 0.01 | 0.73 | 12.25 | 14.06 | 6.76 | equal |
+| 24 GiB (one group) | 3.70 / 4.40 | 207.6 | 34.72 | 34.71 | 7.57 | 2.53 | 2.39 | 0.01 | 0.51 | 13.02 | 14.74 | 6.96 | equal |
+
+| Group memory | Groups | Inputs/group | Fragments | Rows/fragment min / median / max | Pieces/fragment min / median / max | Scratch / stored | Spill peak tracked | Build peak tracked |
+|---|---|---|---|---|---|---|---|---|
+| 256 MiB | 87 | 6.9 | 108,750 | 7 / 55 / 95 | 1 / 7 / 9 | 3.275 | 128,707,823 | 3,480,292,674 |
+| 1 GiB | 21 | 28.6 | 26,250 | 87 / 232 / 296 | 12 / 28 / 32 | 2.704 | 462,310,241 | 3,480,292,674 |
+| 4 GiB | 6 | 100 | 7,500 | 32 / 937 / 1,050 | 4 / 116 / 121 | 2.245 | 1,802,022,508 | 3,480,292,674 |
+| 24 GiB | 1 | 600 | 1,250 | 4,540 / 4,782 / 5,023 | 572 / 588 / 597 | 1.508 | 9,007,858,212 | 3,480,292,674 |
+
+Per row, by group memory (bytes): the charge estimate (3,618), decoded heap
+(554), gathered heap (1,504) and gathered length (1,090) do not move with
+group memory. Fragment heap falls 2,669 / 2,125 / 1,786 / 1,571 and
+fragment length 1,976 / 1,564 / 1,292 / 1,088; scratch per row falls 468 /
+386 / 321 / 215.
+
+Group memory alone takes the regroup from 13.68-14.67 to 12.25 at 4 GiB,
+about 1.4 to 2.4 us/record, and the whole process from 36.69-38.26 to
+33.08. Push and append fall with fewer, larger fragments (push 4.5 to 3.0
+at 4 GiB and 2.5 at one group; append 1.35 to 0.73 and 0.51). Partition
+does not fall: it is 4.76 to 5.84 from 256 MiB to 4 GiB, inside the
+baseline's own spread, and rises to 7.57 at one group, where the gathered
+rows (9 GB) no longer stay in cache. Read back stays at 2.4 to 2.8. Part
+build + encode moves 15.5 to 14.1, and the cut stage falls 1.8 to 0.9 with
+fewer pieces. The best setting by both regroup and total is 4 GiB; 1 GiB is
+within 0.1 of it on regroup.
