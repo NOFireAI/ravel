@@ -12,7 +12,7 @@
 //! histograms, and a replay of a public call on one thread under the thread
 //! CPU clock, run after the timed window.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -54,7 +54,8 @@ use tower::ServiceExt as _;
 
 pub const TENANT: &str = "bench-tenant";
 
-/// Attributes per line, counting resource, scope and record attributes.
+/// The grouped shape's attributes per line, counting resource, scope and
+/// record attributes.
 pub const RESOURCE_STRING_ATTRS: usize = 26;
 pub const RESOURCE_ATTRS: usize = RESOURCE_STRING_ATTRS + 1;
 pub const SCOPE_ATTRS: usize = 3;
@@ -63,13 +64,22 @@ pub const RECORD_INT_ATTRS: usize = 2;
 pub const RECORD_ATTRS: usize = RECORD_STRING_ATTRS + RECORD_INT_ATTRS;
 pub const ATTRS_PER_LINE: usize = RESOURCE_ATTRS + SCOPE_ATTRS + RECORD_ATTRS;
 
-/// The declared columns `--declare-typed-columns` adds: one record integer
-/// attribute and the one resource boolean attribute.
+/// The typed attribute columns `--declare-typed-columns` adds to a grouped
+/// fixture: one record integer attribute and the one resource boolean
+/// attribute.
 pub const DECLARED_I64_KEY: &str = "http.status_code";
 pub const DECLARED_BOOL_KEY: &str = "k8s.pod.ready";
+/// The typed attribute columns `--declare-typed-columns` adds to a cluster
+/// fixture: its two integer per-line fields, present on the apps that drew
+/// them.
+pub const CLUSTER_DECLARED_I64_KEYS: [&str; 2] = ["duration_ms", "response_bytes"];
 
+/// The grouped shape's body length band.
 pub const BODY_MIN_BYTES: usize = 150;
 pub const BODY_MAX_BYTES: usize = 250;
+/// The cluster shape's message length band.
+pub const CLUSTER_BODY_MIN_BYTES: usize = 100;
+pub const CLUSTER_BODY_MAX_BYTES: usize = 200;
 pub const VOCABULARY_WORDS: usize = 3_000;
 const WORD_MAX_BYTES: usize = 10;
 
@@ -97,42 +107,133 @@ pub const EXPECTED_CPU_US_PER_LINE: (f64, f64) = (20.0, 45.0);
 // Fixture
 // ---------------------------------------------------------------------------
 
+/// How the fixture lays a request's lines out over streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestShape {
+    /// The cluster benchmark's load generator: every line's (host, app)
+    /// stream is drawn over the whole fleet, one `ResourceLogs` per stream
+    /// present carries `host.name` and `service.name`, and every other
+    /// field rides on the record.
+    Cluster,
+    /// The first round's shape: a few streams per request with many records
+    /// each, 27 resource and 3 scope attributes per stream.
+    Grouped,
+}
+
+impl RequestShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            RequestShape::Cluster => "cluster",
+            RequestShape::Grouped => "grouped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cluster" => Some(RequestShape::Cluster),
+            "grouped" => Some(RequestShape::Grouped),
+            _ => None,
+        }
+    }
+}
+
+/// The bands a fixture's measured shape must fall in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeBands {
+    /// Distinct streams in every request, inclusive.
+    pub streams_per_request: (usize, usize),
+    /// Mean records per `ResourceLogs` over the fixture: low inclusive, high
+    /// exclusive.
+    pub records_per_resource_logs: (f64, f64),
+    /// Resource attributes on every `ResourceLogs`.
+    pub resource_attrs: usize,
+}
+
+/// The cluster shape at 2,000 lines over 5,000 streams: about 1,648
+/// distinct streams per request expected (5,000 x (1 - e^-0.4)).
+pub const CLUSTER_BANDS: ShapeBands = ShapeBands {
+    streams_per_request: (1_500, 1_800),
+    records_per_resource_logs: (1.0, 2.0),
+    resource_attrs: 2,
+};
+
+/// The grouped shape: 50 streams of 40 records in every request.
+pub const GROUPED_BANDS: ShapeBands = ShapeBands {
+    streams_per_request: (50, 50),
+    records_per_resource_logs: (40.0, 41.0),
+    resource_attrs: RESOURCE_ATTRS,
+};
+
 #[derive(Clone, Debug)]
 pub struct FixtureConfig {
+    pub shape: RequestShape,
     pub seed: u64,
     pub requests: usize,
     pub records_per_request: usize,
     pub streams: usize,
-    /// Streams each request carries, one `ResourceLogs` each.
+    /// Grouped shape: streams each request carries, one `ResourceLogs` each.
     pub streams_per_request: usize,
+    /// Cluster shape: a stream is one (host, app) pair, so `streams` must
+    /// equal `hosts * apps`.
+    pub hosts: usize,
+    pub apps: usize,
     pub shards: u32,
     pub gzip: bool,
     /// Event time of the first line. Every later line is later.
     pub base_ts_ns: i64,
     /// Event-time span the whole fixture covers.
     pub ts_span_ns: i64,
-    /// Test hook: accept only stream identities that route to this shard.
+    pub bands: ShapeBands,
+    /// Test hook, grouped shape: accept only stream identities that route to
+    /// this shard.
     pub only_shard: Option<u32>,
-    /// Test hook: every request carries stream slot 0's identity only.
+    /// Test hook, grouped shape: every request carries stream slot 0's
+    /// identity only.
     pub one_stream: bool,
+    /// Test hook, cluster shape: draw every line's stream from the first N
+    /// streams only.
+    pub stream_subset: Option<usize>,
+    /// Test hook, cluster shape: wrap every record in its own
+    /// `ResourceLogs`, repeating the resource attributes per record.
+    pub resource_logs_per_record: bool,
 }
 
 impl FixtureConfig {
-    /// The issue's workload: 2,000 records per request, 5,000 streams over 4
-    /// shards, 50 streams per request.
-    pub fn issue_shape(seed: u64, lines: usize, base_ts_ns: i64) -> Self {
+    /// The cluster benchmark's workload, the default: 2,000 lines per
+    /// request, 125 hosts x 40 apps = 5,000 streams, each line's stream drawn
+    /// over all of them, 4 shards.
+    pub fn cluster_shape(seed: u64, lines: usize, base_ts_ns: i64) -> Self {
         FixtureConfig {
+            shape: RequestShape::Cluster,
             seed,
             requests: lines.div_ceil(2_000),
             records_per_request: 2_000,
             streams: 5_000,
-            streams_per_request: 50,
+            streams_per_request: 0,
+            hosts: 125,
+            apps: 40,
             shards: 4,
             gzip: false,
             base_ts_ns,
             ts_span_ns: 20 * 60 * 1_000_000_000,
+            bands: CLUSTER_BANDS,
             only_shard: None,
             one_stream: false,
+            stream_subset: None,
+            resource_logs_per_record: false,
+        }
+    }
+
+    /// The first round's workload: 2,000 records per request, 5,000 streams
+    /// over 4 shards, 50 streams per request.
+    pub fn grouped_shape(seed: u64, lines: usize, base_ts_ns: i64) -> Self {
+        FixtureConfig {
+            shape: RequestShape::Grouped,
+            streams_per_request: 50,
+            hosts: 0,
+            apps: 0,
+            bands: GROUPED_BANDS,
+            ..Self::cluster_shape(seed, lines, base_ts_ns)
         }
     }
 
@@ -143,6 +244,23 @@ impl FixtureConfig {
     fn validate(&self) -> anyhow::Result<()> {
         if self.requests == 0 || self.streams == 0 || self.shards == 0 {
             bail!("requests, streams and shards must be non-zero");
+        }
+        if self.shape == RequestShape::Cluster {
+            if self.hosts == 0 || self.apps == 0 || self.hosts * self.apps != self.streams {
+                bail!(
+                    "streams ({}) must equal hosts ({}) x apps ({})",
+                    self.streams,
+                    self.hosts,
+                    self.apps
+                );
+            }
+            if self
+                .stream_subset
+                .is_some_and(|n| n == 0 || n > self.streams)
+            {
+                bail!("stream_subset must be between 1 and streams");
+            }
+            return Ok(());
         }
         if self.streams_per_request == 0
             || self.streams_per_request > self.streams
@@ -185,6 +303,165 @@ pub struct Fixture {
     pub bodies: Vec<Bytes>,
     /// Lines in each request.
     pub lines: Vec<usize>,
+    pub stats: FixtureStats,
+}
+
+/// The fixture's shape, measured on the request messages it encoded.
+#[derive(Clone, Debug, Default)]
+pub struct FixtureStats {
+    /// Distinct stream slots the fixture drew over all requests: the streams
+    /// a run should store.
+    pub streams_present: usize,
+    /// Distinct streams (resource and scope) in each request.
+    pub streams_per_request: Vec<usize>,
+    pub resource_logs_per_request: Vec<usize>,
+    pub records: u64,
+    pub resource_logs: u64,
+    /// Records by their record attribute count.
+    pub record_attrs: BTreeMap<usize, u64>,
+    /// Every resource attribute count a `ResourceLogs` carried.
+    pub resource_attr_counts: BTreeSet<usize>,
+    /// Every scope attribute count a `ScopeLogs` carried.
+    pub scope_attr_counts: BTreeSet<usize>,
+    /// Protobuf bytes before content encoding.
+    pub raw_bytes: u64,
+    /// Bytes as sent.
+    pub wire_bytes: u64,
+}
+
+fn min_median_max(sorted: &[usize]) -> (usize, usize, usize) {
+    match sorted {
+        [] => (0, 0, 0),
+        _ => (
+            sorted[0],
+            sorted[sorted.len() / 2],
+            sorted[sorted.len() - 1],
+        ),
+    }
+}
+
+impl FixtureStats {
+    pub fn streams_per_request_min_median_max(&self) -> (usize, usize, usize) {
+        let mut v = self.streams_per_request.clone();
+        v.sort_unstable();
+        min_median_max(&v)
+    }
+
+    pub fn records_per_resource_logs(&self) -> f64 {
+        self.records as f64 / self.resource_logs.max(1) as f64
+    }
+
+    pub fn record_attrs_min_median_max(&self) -> (usize, usize, usize) {
+        let min = self.record_attrs.keys().next().copied().unwrap_or(0);
+        let max = self.record_attrs.keys().next_back().copied().unwrap_or(0);
+        let half = self.records / 2;
+        let mut seen = 0;
+        let mut median = 0;
+        for (attrs, n) in &self.record_attrs {
+            seen += n;
+            if seen > half {
+                median = *attrs;
+                break;
+            }
+        }
+        (min, median, max)
+    }
+
+    pub fn wire_bytes_per_line(&self) -> f64 {
+        self.wire_bytes as f64 / self.records.max(1) as f64
+    }
+
+    pub fn raw_bytes_per_line(&self) -> f64 {
+        self.raw_bytes as f64 / self.records.max(1) as f64
+    }
+
+    pub fn json(&self) -> Value {
+        let (s0, s1, s2) = self.streams_per_request_min_median_max();
+        let (a0, a1, a2) = self.record_attrs_min_median_max();
+        json!({
+            "streams_present": self.streams_present,
+            "streams_per_request": {"min": s0, "median": s1, "max": s2},
+            "records_per_resource_logs": self.records_per_resource_logs(),
+            "record_attrs": {"min": a0, "median": a1, "max": a2},
+            "resource_attr_counts": self.resource_attr_counts,
+            "scope_attr_counts": self.scope_attr_counts,
+            "raw_bytes_per_line": self.raw_bytes_per_line(),
+            "wire_bytes_per_line": self.wire_bytes_per_line(),
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        let (s0, s1, s2) = self.streams_per_request_min_median_max();
+        let (a0, a1, a2) = self.record_attrs_min_median_max();
+        format!(
+            "streams/request {s0}/{s1}/{s2} (min/median/max), {} streams present | \
+             records/ResourceLogs {:.3} | record attrs {a0}/{a1}/{a2} | resource attrs {:?} \
+             scope attrs {:?} | {:.0} wire bytes/line ({:.0} protobuf)",
+            self.streams_present,
+            self.records_per_resource_logs(),
+            self.resource_attr_counts,
+            self.scope_attr_counts,
+            self.wire_bytes_per_line(),
+            self.raw_bytes_per_line()
+        )
+    }
+
+    fn add(&mut self, r: RequestStats) {
+        self.streams_per_request.push(r.streams);
+        self.resource_logs_per_request.push(r.resource_logs);
+        self.records += r.records;
+        self.resource_logs += r.resource_logs as u64;
+        for (k, n) in r.record_attrs {
+            *self.record_attrs.entry(k).or_default() += n;
+        }
+        self.resource_attr_counts.extend(r.resource_attr_counts);
+        self.scope_attr_counts.extend(r.scope_attr_counts);
+        self.raw_bytes += r.raw_bytes;
+        self.wire_bytes += r.wire_bytes;
+    }
+}
+
+struct RequestStats {
+    slots: Vec<usize>,
+    streams: usize,
+    resource_logs: usize,
+    records: u64,
+    record_attrs: BTreeMap<usize, u64>,
+    resource_attr_counts: BTreeSet<usize>,
+    scope_attr_counts: BTreeSet<usize>,
+    raw_bytes: u64,
+    wire_bytes: u64,
+}
+
+fn request_stats(req: &ExportLogsServiceRequest, slots: Vec<usize>, wire: &Bytes) -> RequestStats {
+    let mut streams = HashSet::new();
+    let mut s = RequestStats {
+        slots,
+        streams: 0,
+        resource_logs: req.resource_logs.len(),
+        records: 0,
+        record_attrs: BTreeMap::new(),
+        resource_attr_counts: BTreeSet::new(),
+        scope_attr_counts: BTreeSet::new(),
+        raw_bytes: req.encoded_len() as u64,
+        wire_bytes: wire.len() as u64,
+    };
+    for rl in &req.resource_logs {
+        let resource = rl.resource.clone().unwrap_or_default();
+        s.resource_attr_counts.insert(resource.attributes.len());
+        let resource_key = resource.encode_to_vec();
+        for sl in &rl.scope_logs {
+            let scope = sl.scope.clone().unwrap_or_default();
+            s.scope_attr_counts.insert(scope.attributes.len());
+            streams.insert((resource_key.clone(), scope.encode_to_vec()));
+            for rec in &sl.log_records {
+                s.records += 1;
+                *s.record_attrs.entry(rec.attributes.len()).or_default() += 1;
+            }
+        }
+    }
+    s.streams = streams.len();
+    s
 }
 
 /// splitmix64, so every request's bytes depend only on the seed and its index.
@@ -254,11 +531,11 @@ fn vocabulary(seed: u64) -> Vec<String> {
     words
 }
 
-fn body_text(rng: &mut Rng, vocab: &[String]) -> String {
+fn body_text(rng: &mut Rng, vocab: &[String], min: usize, max: usize) -> String {
     // A word is at most WORD_MAX_BYTES, so stopping before the target leaves
     // at least `target - WORD_MAX_BYTES - 1` bytes, never under the minimum.
-    let lo = (BODY_MIN_BYTES + WORD_MAX_BYTES + 1) as u64;
-    let target = (lo + rng.below(BODY_MAX_BYTES as u64 - lo + 1)) as usize;
+    let lo = (min + WORD_MAX_BYTES + 1) as u64;
+    let target = (lo + rng.below(max as u64 - lo + 1)) as usize;
     let mut out = String::with_capacity(target);
     loop {
         let w = &vocab[rng.below(vocab.len() as u64) as usize];
@@ -407,51 +684,487 @@ fn stream_identity(shape: &StreamShape, ts_ns: i64) -> anyhow::Result<LogStreamI
     }
 }
 
+/// Grouped shape: one identity per stream slot, salted until each shard
+/// holds its share (or, under `only_shard`, until it routes there).
+fn grouped_shapes(config: &FixtureConfig) -> anyhow::Result<Vec<StreamShape>> {
+    let per_shard = config.streams.div_ceil(config.shards as usize);
+    let mut filled = vec![0usize; config.shards as usize];
+    let mut shapes = Vec::with_capacity(config.streams);
+    for slot in 0..config.streams {
+        let mut salt = 0u64;
+        loop {
+            if salt > 10_000 {
+                bail!("no stream identity for slot {slot} fits a shard with room");
+            }
+            let shape = stream_shape(config.seed, slot, salt);
+            let id = stream_identity(&shape, config.base_ts_ns)?;
+            let shard = ravel_types::shard_for_log(&id, config.shards);
+            let fits = match config.only_shard {
+                Some(only) => shard == only,
+                None => filled[shard as usize] < per_shard,
+            };
+            if fits {
+                filled[shard as usize] += 1;
+                shapes.push(shape);
+                break;
+            }
+            salt += 1;
+        }
+    }
+    Ok(shapes)
+}
+
+// ---------------------------------------------------------------------------
+// Cluster shape: the cluster benchmark's load generator
+// ---------------------------------------------------------------------------
+
+const HOST_WORDS: [&str; 8] = [
+    "web", "api", "node", "worker", "edge", "batch", "ingest", "proxy",
+];
+const APP_WORDS: [&str; 12] = [
+    "checkout",
+    "payments",
+    "search",
+    "catalog",
+    "auth",
+    "billing",
+    "gateway",
+    "inventory",
+    "shipping",
+    "ledger",
+    "notify",
+    "profile",
+];
+const ZONES: [&str; 10] = [
+    "us-east1-b",
+    "us-east1-c",
+    "us-east1-d",
+    "us-central1-a",
+    "us-central1-b",
+    "us-central1-f",
+    "us-west1-a",
+    "us-west1-b",
+    "europe-west1-b",
+    "europe-west1-c",
+];
+const INSTANCE_TYPES: [&str; 6] = [
+    "n2d-standard-8",
+    "n2d-standard-16",
+    "n2-standard-8",
+    "e2-standard-4",
+    "c2-standard-8",
+    "n2d-highmem-8",
+];
+const OS_IMAGES: [&str; 4] = [
+    "cos-109-lts",
+    "cos-105-lts",
+    "cos-113-lts",
+    "ubuntu-2204-lts",
+];
+
+/// Fields every host carries, one value picked per host.
+pub const HOST_FIELDS: usize = 3;
+
+/// App fields constant for the app. `CONSTANT_INT_FIELD` is the numeric one.
+pub const CONSTANT_FIELDS: [&str; 48] = [
+    "namespace",
+    "team",
+    "env",
+    "tier",
+    "component",
+    "app_version",
+    "runtime",
+    "cpu_request",
+    "memory_request",
+    "cpu_limit",
+    "memory_limit",
+    "cluster",
+    "region",
+    "owner",
+    "cost_center",
+    "product",
+    "release_channel",
+    "deploy_strategy",
+    "language",
+    "framework",
+    "build_id",
+    "git_branch",
+    "base_image",
+    "log_format",
+    "service_mesh",
+    "ingress_class",
+    "storage_class",
+    "queue_name",
+    "db_engine",
+    "cache_backend",
+    "feature_set",
+    "oncall_rotation",
+    "slo_tier",
+    "compliance",
+    "data_class",
+    "partner",
+    "locale",
+    "timezone",
+    "scheduler",
+    "autoscaler",
+    "network_policy",
+    "secret_backend",
+    "config_source",
+    "tracing_backend",
+    "metrics_backend",
+    "alert_channel",
+    "rollout_group",
+    "replicas",
+];
+pub const CONSTANT_INT_FIELD: &str = "replicas";
+
+/// App fields that take one of a handful of values per line.
+pub const ENUM_FIELDS: [(&str, &[&str]); 6] = [
+    ("http_method", &["GET", "POST", "PUT", "DELETE", "PATCH"]),
+    ("status_class", &["2xx", "3xx", "4xx", "5xx"]),
+    ("cache_result", &["hit", "miss", "stale"]),
+    ("outcome", &["success", "failure", "retry", "timeout"]),
+    ("protocol", &["http1", "http2", "grpc"]),
+    ("auth_method", &["token", "mtls", "anonymous"]),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum HighKind {
+    Hex32,
+    Path,
+    UserId,
+    Millis,
+    Bytes,
+}
+
+/// App fields that take a fresh high-cardinality value per line.
+const HIGH_FIELDS: [(&str, HighKind); 6] = [
+    ("request_id", HighKind::Hex32),
+    ("trace_id", HighKind::Hex32),
+    ("path", HighKind::Path),
+    ("user_id", HighKind::UserId),
+    ("duration_ms", HighKind::Millis),
+    ("response_bytes", HighKind::Bytes),
+];
+pub const HIGH_FIELD_COUNT: usize = HIGH_FIELDS.len();
+
+/// The app field pool: constant, per-line enum and per-line high-cardinality.
+pub const FIELD_POOL: usize = CONSTANT_FIELDS.len() + ENUM_FIELDS.len() + HIGH_FIELDS.len();
+
+/// Fields each app draws from the pool, inclusive.
+pub const APP_FIELDS: (usize, usize) = (22, 32);
+
+/// Per-line enum fields an app with `n` fields draws, and as many
+/// high-cardinality fields: 10 percent each, rounded half up.
+pub fn per_line_fields_of_each_kind(n: usize) -> usize {
+    (n + 5) / 10
+}
+
+/// (text, number, weight) of each level.
+const CLUSTER_LEVELS: [(&str, i32, u64); 4] = [
+    ("debug", 5, 10),
+    ("info", 9, 80),
+    ("warning", 13, 7),
+    ("error", 17, 3),
+];
+
+#[derive(Clone, Copy)]
+enum LineField {
+    Enum(&'static str, &'static [&'static str]),
+    High(&'static str, HighKind),
+}
+
+impl LineField {
+    fn value(self, rng: &mut Rng, vocab: &[String]) -> KeyValue {
+        match self {
+            LineField::Enum(key, values) => str_kv(
+                key,
+                values[rng.below(values.len() as u64) as usize].to_string(),
+            ),
+            LineField::High(key, HighKind::Hex32) => {
+                str_kv(key, format!("{:016x}{:016x}", rng.next(), rng.next()))
+            }
+            LineField::High(key, HighKind::Path) => str_kv(
+                key,
+                format!(
+                    "/api/v{}/{}/{}",
+                    1 + rng.below(3),
+                    vocab[rng.below(vocab.len() as u64) as usize],
+                    rng.below(100_000)
+                ),
+            ),
+            LineField::High(key, HighKind::UserId) => {
+                str_kv(key, format!("user-{:06}", rng.below(1_000_000)))
+            }
+            LineField::High(key, HighKind::Millis) => int_kv(key, rng.below(30_000) as i64),
+            LineField::High(key, HighKind::Bytes) => int_kv(key, rng.below(2_000_000) as i64),
+        }
+    }
+}
+
+struct Host {
+    name: String,
+    fields: Vec<KeyValue>,
+}
+
+struct App {
+    name: String,
+    constants: Vec<KeyValue>,
+    per_line: Vec<LineField>,
+}
+
+struct Fleet {
+    hosts: Vec<Host>,
+    apps: Vec<App>,
+}
+
+/// A lowercase alphanumeric value of 2 to 16 characters.
+fn short_value(rng: &mut Rng) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let len = 2 + rng.below(15) as usize;
+    (0..len)
+        .map(|_| ALPHABET[rng.below(ALPHABET.len() as u64) as usize] as char)
+        .collect()
+}
+
+/// A name of `word` plus an index, distinct from every name already taken.
+fn unique_name(
+    rng: &mut Rng,
+    words: &[&str],
+    index_below: u64,
+    two_digits: bool,
+    taken: &mut HashSet<String>,
+) -> String {
+    loop {
+        let word = words[rng.below(words.len() as u64) as usize];
+        let index = rng.below(index_below);
+        let name = if two_digits {
+            format!("{word}{index:02}")
+        } else {
+            format!("{word}{index}")
+        };
+        if taken.insert(name.clone()) {
+            return name;
+        }
+    }
+}
+
+/// `k` distinct indices below `n`, in draw order.
+fn pick_distinct(rng: &mut Rng, n: usize, k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..n).collect();
+    for i in 0..k {
+        let j = i + rng.below((n - i) as u64) as usize;
+        idx.swap(i, j);
+    }
+    idx.truncate(k);
+    idx
+}
+
+impl Fleet {
+    fn new(seed: u64, hosts: usize, apps: usize) -> anyhow::Result<Fleet> {
+        if hosts > HOST_WORDS.len() * 100 || apps > APP_WORDS.len() * 10 {
+            bail!(
+                "at most {} hosts and {} apps",
+                HOST_WORDS.len() * 100,
+                APP_WORDS.len() * 10
+            );
+        }
+        let mut rng = Rng::new(seed, 2 << 40);
+        let mut taken = HashSet::new();
+        let hosts = (0..hosts)
+            .map(|_| {
+                let name = unique_name(&mut rng, &HOST_WORDS, 100, true, &mut taken);
+                let mut pick = |key: &str, values: &[&str]| {
+                    str_kv(
+                        key,
+                        values[rng.below(values.len() as u64) as usize].to_string(),
+                    )
+                };
+                let fields = vec![
+                    pick("zone", &ZONES),
+                    pick("instance_type", &INSTANCE_TYPES),
+                    pick("os_image", &OS_IMAGES),
+                ];
+                Host { name, fields }
+            })
+            .collect();
+        // Each constant field's choices, shared by every app: 2 to 10 values.
+        let choices: Vec<Vec<any_value::Value>> = CONSTANT_FIELDS
+            .iter()
+            .map(|key| {
+                let n = 2 + rng.below(9);
+                (0..n)
+                    .map(|_| {
+                        if *key == CONSTANT_INT_FIELD {
+                            any_value::Value::IntValue(1 + rng.below(12) as i64)
+                        } else {
+                            any_value::Value::StringValue(short_value(&mut rng))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let apps = (0..apps)
+            .map(|_| {
+                let name = unique_name(&mut rng, &APP_WORDS, 10, false, &mut taken);
+                let n = APP_FIELDS.0 + rng.below((APP_FIELDS.1 - APP_FIELDS.0 + 1) as u64) as usize;
+                let k = per_line_fields_of_each_kind(n);
+                let constants = pick_distinct(&mut rng, CONSTANT_FIELDS.len(), n - 2 * k)
+                    .into_iter()
+                    .map(|f| {
+                        let options = &choices[f];
+                        let v = options[rng.below(options.len() as u64) as usize].clone();
+                        kv(CONSTANT_FIELDS[f], v)
+                    })
+                    .collect();
+                let mut per_line: Vec<LineField> = pick_distinct(&mut rng, ENUM_FIELDS.len(), k)
+                    .into_iter()
+                    .map(|f| LineField::Enum(ENUM_FIELDS[f].0, ENUM_FIELDS[f].1))
+                    .collect();
+                per_line.extend(
+                    pick_distinct(&mut rng, HIGH_FIELDS.len(), k)
+                        .into_iter()
+                        .map(|f| LineField::High(HIGH_FIELDS[f].0, HIGH_FIELDS[f].1)),
+                );
+                App {
+                    name,
+                    constants,
+                    per_line,
+                }
+            })
+            .collect();
+        Ok(Fleet { hosts, apps })
+    }
+}
+
+/// One cluster-shape request: each line's (host, app) drawn over the whole
+/// fleet, then the lines grouped into one `ResourceLogs` per stream present,
+/// in order of first appearance.
+fn cluster_request(
+    config: &FixtureConfig,
+    i: usize,
+    fleet: &Fleet,
+    vocab: &[String],
+) -> (ExportLogsServiceRequest, Vec<usize>) {
+    let lines_total = config.lines().max(1) as i64;
+    let step_ns = (config.ts_span_ns / lines_total).max(1);
+    let draw_over = config.stream_subset.unwrap_or(config.streams) as u64;
+    let level_weights: u64 = CLUSTER_LEVELS.iter().map(|l| l.2).sum();
+    let mut rng = Rng::new(config.seed, 1 << 40 | i as u64);
+    let mut groups: Vec<(usize, Vec<LogRecord>)> = Vec::new();
+    let mut group_of: HashMap<usize, usize> = HashMap::new();
+    for k in 0..config.records_per_request {
+        let slot = rng.below(draw_over) as usize;
+        let host = &fleet.hosts[slot / config.apps];
+        let app = &fleet.apps[slot % config.apps];
+        let line = (i * config.records_per_request + k) as i64;
+        let ts = config.base_ts_ns + line * step_ns;
+        let mut pick = rng.below(level_weights);
+        let mut level = CLUSTER_LEVELS[0];
+        for l in CLUSTER_LEVELS {
+            if pick < l.2 {
+                level = l;
+                break;
+            }
+            pick -= l.2;
+        }
+        let mut attributes =
+            Vec::with_capacity(host.fields.len() + app.constants.len() + app.per_line.len());
+        attributes.extend(host.fields.iter().cloned());
+        attributes.extend(app.constants.iter().cloned());
+        for f in &app.per_line {
+            attributes.push(f.value(&mut rng, vocab));
+        }
+        let record = LogRecord {
+            time_unix_nano: ts as u64,
+            severity_number: level.1,
+            severity_text: level.0.to_string(),
+            body: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(body_text(
+                    &mut rng,
+                    vocab,
+                    CLUSTER_BODY_MIN_BYTES,
+                    CLUSTER_BODY_MAX_BYTES,
+                ))),
+            }),
+            attributes,
+            ..Default::default()
+        };
+        if config.resource_logs_per_record {
+            groups.push((slot, vec![record]));
+            continue;
+        }
+        match group_of.get(&slot) {
+            Some(&g) => groups[g].1.push(record),
+            None => {
+                group_of.insert(slot, groups.len());
+                groups.push((slot, vec![record]));
+            }
+        }
+    }
+    let mut slots = Vec::with_capacity(groups.len());
+    let resource_logs = groups
+        .into_iter()
+        .map(|(slot, log_records)| {
+            slots.push(slot);
+            let host = &fleet.hosts[slot / config.apps];
+            let app = &fleet.apps[slot % config.apps];
+            ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![
+                        str_kv("host.name", host.name.clone()),
+                        str_kv("service.name", app.name.clone()),
+                    ],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: None,
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        })
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    (ExportLogsServiceRequest { resource_logs }, slots)
+}
+
+/// What the request builder needs besides the config, per shape.
+enum Streams {
+    Grouped(Vec<StreamShape>),
+    Cluster(Fleet),
+}
+
 impl Fixture {
     pub fn build(config: &FixtureConfig, builds: &FixtureBuilds) -> anyhow::Result<Fixture> {
         config.validate()?;
         builds.0.fetch_add(1, Ordering::SeqCst);
-        let per_shard = config.streams.div_ceil(config.shards as usize);
-        let mut filled = vec![0usize; config.shards as usize];
-        let mut shapes = Vec::with_capacity(config.streams);
-        for slot in 0..config.streams {
-            let mut salt = 0u64;
-            loop {
-                if salt > 10_000 {
-                    bail!("no stream identity for slot {slot} fits a shard with room");
-                }
-                let shape = stream_shape(config.seed, slot, salt);
-                let id = stream_identity(&shape, config.base_ts_ns)?;
-                let shard = ravel_types::shard_for_log(&id, config.shards);
-                let fits = match config.only_shard {
-                    Some(only) => shard == only,
-                    None => filled[shard as usize] < per_shard,
-                };
-                if fits {
-                    filled[shard as usize] += 1;
-                    shapes.push(shape);
-                    break;
-                }
-                salt += 1;
+        let streams = match config.shape {
+            RequestShape::Grouped => Streams::Grouped(grouped_shapes(config)?),
+            RequestShape::Cluster => {
+                Streams::Cluster(Fleet::new(config.seed, config.hosts, config.apps)?)
             }
-        }
+        };
         let vocab = vocabulary(config.seed);
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(config.requests);
         let chunk = config.requests.div_ceil(threads);
         let mut bodies: Vec<Bytes> = Vec::with_capacity(config.requests);
-        let built: Vec<anyhow::Result<Vec<Bytes>>> = std::thread::scope(|s| {
+        type Built = anyhow::Result<Vec<(Bytes, RequestStats)>>;
+        let built: Vec<Built> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
-                    let shapes = &shapes;
+                    let streams = &streams;
                     let vocab = &vocab;
                     s.spawn(move || {
                         let start = t * chunk;
                         let end = ((t + 1) * chunk).min(config.requests);
                         (start..end)
-                            .map(|i| request_body(config, i, shapes, vocab))
-                            .collect::<anyhow::Result<Vec<Bytes>>>()
+                            .map(|i| request_body(config, i, streams, vocab))
+                            .collect::<Built>()
                     })
                 })
                 .collect();
@@ -463,13 +1176,21 @@ impl Fixture {
                 })
                 .collect()
         });
+        let mut stats = FixtureStats::default();
+        let mut present = HashSet::new();
         for part in built {
-            bodies.extend(part?);
+            for (body, request) in part? {
+                present.extend(request.slots.iter().copied());
+                stats.add(request);
+                bodies.push(body);
+            }
         }
+        stats.streams_present = present.len();
         Ok(Fixture {
             config: config.clone(),
             lines: vec![config.records_per_request; config.requests],
             bodies,
+            stats,
         })
     }
 
@@ -526,9 +1247,27 @@ fn encode_body(gzip: bool, req: &ExportLogsServiceRequest) -> anyhow::Result<Byt
 fn request_body(
     config: &FixtureConfig,
     i: usize,
+    streams: &Streams,
+    vocab: &[String],
+) -> anyhow::Result<(Bytes, RequestStats)> {
+    let (req, slots) = match streams {
+        Streams::Grouped(shapes) => (
+            grouped_request(config, i, shapes, vocab),
+            request_slots(config, i),
+        ),
+        Streams::Cluster(fleet) => cluster_request(config, i, fleet, vocab),
+    };
+    let body = encode_body(config.gzip, &req)?;
+    let stats = request_stats(&req, slots, &body);
+    Ok((body, stats))
+}
+
+fn grouped_request(
+    config: &FixtureConfig,
+    i: usize,
     shapes: &[StreamShape],
     vocab: &[String],
-) -> anyhow::Result<Bytes> {
+) -> ExportLogsServiceRequest {
     let per_stream = config.records_per_request / config.streams_per_request;
     let lines_total = config.lines().max(1) as i64;
     let step_ns = (config.ts_span_ns / lines_total).max(1);
@@ -563,7 +1302,12 @@ fn request_body(
                 severity_number: sev_num,
                 severity_text: sev_text.to_string(),
                 body: Some(AnyValue {
-                    value: Some(any_value::Value::StringValue(body_text(&mut rng, vocab))),
+                    value: Some(any_value::Value::StringValue(body_text(
+                        &mut rng,
+                        vocab,
+                        BODY_MIN_BYTES,
+                        BODY_MAX_BYTES,
+                    ))),
                 }),
                 attributes,
                 ..Default::default()
@@ -571,12 +1315,9 @@ fn request_body(
         }
         resource_logs_out.push(resource_logs(shape, records));
     }
-    encode_body(
-        config.gzip,
-        &ExportLogsServiceRequest {
-            resource_logs: resource_logs_out,
-        },
-    )
+    ExportLogsServiceRequest {
+        resource_logs: resource_logs_out,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -779,18 +1520,26 @@ fn gateway_state(
     (state, log_router)
 }
 
-async fn declare_typed_columns(store: &dyn ObjectStoreBackend) -> anyhow::Result<()> {
+async fn declare_typed_columns(
+    store: &dyn ObjectStoreBackend,
+    shape: RequestShape,
+) -> anyhow::Result<()> {
+    let column = |key: &str, ty| DeclaredTypedColumn {
+        key: key.to_string(),
+        ty,
+    };
+    let columns = match shape {
+        RequestShape::Grouped => vec![
+            column(DECLARED_I64_KEY, DeclaredColumnType::I64),
+            column(DECLARED_BOOL_KEY, DeclaredColumnType::Bool),
+        ],
+        RequestShape::Cluster => CLUSTER_DECLARED_I64_KEYS
+            .iter()
+            .map(|key| column(key, DeclaredColumnType::I64))
+            .collect(),
+    };
     let config = TenantConfig {
-        typed_attr_columns: Some(vec![
-            DeclaredTypedColumn {
-                key: DECLARED_I64_KEY.to_string(),
-                ty: DeclaredColumnType::I64,
-            },
-            DeclaredTypedColumn {
-                key: DECLARED_BOOL_KEY.to_string(),
-                ty: DeclaredColumnType::Bool,
-            },
-        ]),
+        typed_attr_columns: Some(columns),
         ..TenantConfig::new(TenantLifecycleState::Active)
     };
     ravel_catalog::set_tenant_config(store, &TenantId::new(TENANT).hash(), &config, now_ns())
@@ -885,6 +1634,10 @@ pub struct RunReport {
     pub lines_sent: u64,
     pub lines_stored: u64,
     pub objects_written: u64,
+    pub shape: RequestShape,
+    pub fixture_stats: FixtureStats,
+    pub bands: ShapeBands,
+    /// Distinct streams the fixture drew, the streams a run should store.
     pub streams_configured: usize,
     pub streams_stored: usize,
     /// Distinct streams stored per shard, indexed by shard.
@@ -964,7 +1717,10 @@ pub fn run(
         lines_sent,
         lines_stored: timed.readback.lines,
         objects_written: timed.readback.objects,
-        streams_configured: fixture.config.streams,
+        shape: fixture.config.shape,
+        fixture_stats: fixture.stats.clone(),
+        bands: fixture.config.bands,
+        streams_configured: fixture.stats.streams_present,
         streams_stored: timed.readback.streams,
         streams_per_shard: timed.readback.streams_per_shard.clone(),
         shards_configured: fixture.config.shards,
@@ -1026,7 +1782,7 @@ async fn timed_run(
 ) -> anyhow::Result<Timed> {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     if cfg.declare_typed_columns {
-        declare_typed_columns(store.as_ref()).await?;
+        declare_typed_columns(store.as_ref(), fixture.config.shape).await?;
     }
     let (state, router) = gateway_state(store.clone(), ingest);
     let app = ravel_server::otlp_http::router(state);
@@ -1485,6 +2241,42 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
         r.objects_written > 0 && rpo >= lo && rpo <= hi,
         format!("{rpo:.0} rows/object, band [{lo:.0}, {hi:.0}]"),
     );
+    let f = &r.fixture_stats;
+    let b = &r.bands;
+    let (s_min, s_med, s_max) = f.streams_per_request_min_median_max();
+    let (lo, hi) = b.streams_per_request;
+    push(
+        "streams_per_request_in_band",
+        !f.streams_per_request.is_empty()
+            && f.streams_per_request.iter().all(|n| (lo..=hi).contains(n)),
+        format!("min {s_min} median {s_med} max {s_max}, band [{lo}, {hi}]"),
+    );
+    let mismatched = f
+        .streams_per_request
+        .iter()
+        .zip(&f.resource_logs_per_request)
+        .filter(|(streams, rls)| streams != rls)
+        .count();
+    push(
+        "one_resource_logs_per_stream",
+        mismatched == 0,
+        format!("{mismatched} requests whose ResourceLogs count differs from their streams"),
+    );
+    let rpr = f.records_per_resource_logs();
+    let (lo, hi) = b.records_per_resource_logs;
+    push(
+        "records_per_resource_logs_in_band",
+        rpr >= lo && rpr < hi,
+        format!("{rpr:.3} records/ResourceLogs, band [{lo}, {hi})"),
+    );
+    push(
+        "resource_attrs_exact",
+        f.resource_attr_counts.iter().eq([b.resource_attrs].iter()),
+        format!(
+            "resource attribute counts {:?}, expected {}",
+            f.resource_attr_counts, b.resource_attrs
+        ),
+    );
     out
 }
 
@@ -1507,6 +2299,7 @@ pub fn stage_json(s: &StageFigure) -> Value {
 
 pub fn report_json(r: &RunReport) -> Value {
     json!({
+        "shape": r.shape.name(),
         "mode": r.mode.name(),
         "gzip": r.gzip,
         "declare_typed_columns": r.declare_typed_columns,
@@ -1541,7 +2334,8 @@ pub fn report_table(r: &RunReport) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "mode {} gzip {} declared {} flush_delay {} ms clients {} | loadavg {} -> {}",
+        "shape {} mode {} gzip {} typed columns {} flush_delay {} ms clients {} | loadavg {} -> {}",
+        r.shape.name(),
         r.mode.name(),
         r.gzip,
         r.declare_typed_columns,

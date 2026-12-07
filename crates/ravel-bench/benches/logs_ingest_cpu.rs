@@ -7,24 +7,27 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "common/logs_ingest_cpu.rs"]
+#[allow(dead_code)]
 mod logs_ingest_cpu;
 
 use std::time::Duration;
 
 use logs_ingest_cpu::{
     DEFAULT_ROWS_PER_OBJECT_BAND, EXPECTED_CPU_US_PER_LINE, Fixture, FixtureBuilds, FixtureConfig,
-    Mode, RunConfig, checks, loadavg, now_ns, report_json, report_table, run,
+    Mode, RequestShape, RunConfig, checks, loadavg, now_ns, report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-const USAGE: &str = "logs_ingest_cpu [--lines N] [--clients N] [--reps N] [--seed N] [--gzip] \
-[--declare-typed-columns] [--flush-delay-ms N] [--mode strict|buffered] \
-[--rows-per-object-band LO,HI] [--replay-requests N] [--enforce-cpu-band]";
+const USAGE: &str = "logs_ingest_cpu [--shape cluster|grouped] [--lines N] [--clients N] \
+[--reps N] [--seed N] [--gzip] [--declare-typed-columns] [--flush-delay-ms N] \
+[--mode strict|buffered] [--rows-per-object-band LO,HI] [--replay-requests N] \
+[--enforce-cpu-band]";
 
 struct Args {
+    shape: RequestShape,
     lines: usize,
     reps: usize,
     seed: u64,
@@ -35,6 +38,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
+        shape: RequestShape::Cluster,
         lines: 2_000_000,
         reps: 3,
         seed: 0x4956,
@@ -48,6 +52,10 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             // cargo bench passes --bench to every harness = false target.
             "--bench" => {}
+            "--shape" => {
+                let v = value("--shape")?;
+                args.shape = RequestShape::parse(&v).ok_or_else(|| format!("unknown shape {v}"))?;
+            }
             "--lines" => args.lines = parse(&value("--lines")?)?,
             "--clients" => args.run.clients = parse(&value("--clients")?)?,
             "--reps" => args.reps = parse(&value("--reps")?)?,
@@ -121,12 +129,16 @@ fn main() {
 
     // Event time sits inside the ingest window: the last line is 10 minutes
     // before the fixture is built.
-    let mut fixture_config = FixtureConfig::issue_shape(args.seed, args.lines, 0);
+    let mut fixture_config = match args.shape {
+        RequestShape::Cluster => FixtureConfig::cluster_shape(args.seed, args.lines, 0),
+        RequestShape::Grouped => FixtureConfig::grouped_shape(args.seed, args.lines, 0),
+    };
     fixture_config.gzip = args.gzip;
     fixture_config.base_ts_ns = now_ns() - fixture_config.ts_span_ns - 10 * 60 * 1_000_000_000;
     let builds = FixtureBuilds::default();
     eprintln!(
-        "building fixture: {} requests x {} lines, {} streams over {} shards, seed {:#x}",
+        "building fixture: shape {}, {} requests x {} lines, {} streams over {} shards, seed {:#x}",
+        fixture_config.shape.name(),
         fixture_config.requests,
         fixture_config.records_per_request,
         fixture_config.streams,
@@ -134,6 +146,7 @@ fn main() {
         fixture_config.seed
     );
     let fixture = Fixture::build(&fixture_config, &builds).expect("fixture");
+    eprintln!("fixture: {}", fixture.stats.summary());
 
     let mut reports = Vec::with_capacity(args.reps);
     let mut failed = false;
@@ -165,13 +178,15 @@ fn main() {
         "stage_timing": cfg!(feature = "stage-timing"),
         "cores": std::thread::available_parallelism().map_or(1, |n| n.get()),
         "fixture": {
+            "shape": fixture_config.shape.name(),
             "seed": fixture_config.seed,
             "requests": fixture_config.requests,
             "records_per_request": fixture_config.records_per_request,
             "streams": fixture_config.streams,
-            "streams_per_request": fixture_config.streams_per_request,
+            "hosts": fixture_config.hosts,
+            "apps": fixture_config.apps,
             "shards": fixture_config.shards,
-            "attrs_per_line": logs_ingest_cpu::ATTRS_PER_LINE,
+            "measured": fixture.stats.json(),
             "gzip": fixture_config.gzip,
             "body_bytes": fixture.bodies.iter().map(|b| b.len() as u64).sum::<u64>(),
         },

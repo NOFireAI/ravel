@@ -6,13 +6,17 @@
 #[allow(dead_code)]
 mod logs_ingest_cpu;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use logs_ingest_cpu::{
-    ATTRS_PER_LINE, BODY_MAX_BYTES, BODY_MIN_BYTES, Check, EXPECTED_STAGES, Fixture, FixtureBuilds,
-    FixtureConfig, Mode, RunConfig, RunReport, TENANT, TestHooks, checks, now_ns, run,
+    APP_FIELDS, ATTRS_PER_LINE, BODY_MAX_BYTES, BODY_MIN_BYTES, CLUSTER_BANDS,
+    CLUSTER_BODY_MAX_BYTES, CLUSTER_BODY_MIN_BYTES, CONSTANT_FIELDS, CONSTANT_INT_FIELD, Check,
+    ENUM_FIELDS, EXPECTED_STAGES, FIELD_POOL, Fixture, FixtureBuilds, FixtureConfig,
+    HIGH_FIELD_COUNT, HOST_FIELDS, Mode, RESOURCE_ATTRS, RequestShape, RunConfig, RunReport,
+    ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
-use opentelemetry_proto::tonic::common::v1::any_value;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use ravel_logseg::LogStreamId;
 use ravel_otlp::LogIngestLimits;
 use ravel_server::ipcrypt::IpcryptPolicy;
@@ -21,19 +25,45 @@ use ravel_types::TenantId;
 const SHARDS: u32 = 4;
 const STREAMS: usize = 40;
 
+/// The grouped shape, small: 8 requests of 10 streams x 20 records.
 fn small(seed: u64) -> FixtureConfig {
     FixtureConfig {
-        seed,
         requests: 8,
         records_per_request: 200,
         streams: STREAMS,
         streams_per_request: 10,
-        shards: SHARDS,
-        gzip: false,
         base_ts_ns: now_ns() - 30 * 60 * 1_000_000_000,
         ts_span_ns: 60 * 1_000_000_000,
-        only_shard: None,
-        one_stream: false,
+        bands: ShapeBands {
+            streams_per_request: (10, 10),
+            records_per_resource_logs: (20.0, 21.0),
+            resource_attrs: RESOURCE_ATTRS,
+        },
+        ..FixtureConfig::grouped_shape(seed, 0, 0)
+    }
+}
+
+/// The cluster shape at full request size and fleet, 3 requests.
+fn cluster(seed: u64) -> FixtureConfig {
+    FixtureConfig::cluster_shape(seed, 6_000, now_ns() - 30 * 60 * 1_000_000_000)
+}
+
+/// The cluster shape, small: 10 hosts x 4 apps, 8 requests of 200 lines.
+/// 200 draws over 40 streams leave about 39.7 distinct streams per request.
+fn small_cluster(seed: u64) -> FixtureConfig {
+    FixtureConfig {
+        requests: 8,
+        records_per_request: 200,
+        streams: STREAMS,
+        hosts: 10,
+        apps: 4,
+        ts_span_ns: 60 * 1_000_000_000,
+        bands: ShapeBands {
+            streams_per_request: (35, 40),
+            records_per_resource_logs: (4.0, 6.0),
+            resource_attrs: 2,
+        },
+        ..cluster(seed)
     }
 }
 
@@ -154,6 +184,12 @@ fn fixture_has_the_configured_shape() {
         shape.ts_increasing_per_stream,
         "timestamps increase within each stream"
     );
+    assert_eq!(fixture.config.shape, RequestShape::Grouped);
+    assert_eq!(fixture.stats.streams_per_request, vec![10; 8]);
+    assert_eq!(fixture.stats.resource_logs_per_request, vec![10; 8]);
+    assert_eq!(fixture.stats.records_per_resource_logs(), 20.0);
+    assert_eq!(fixture.stats.resource_attr_counts, BTreeSet::from([27]));
+    assert_eq!(fixture.stats.streams_present, STREAMS);
 }
 
 #[test]
@@ -177,17 +213,18 @@ fn small_seed(mut config: FixtureConfig, seed: u64) -> FixtureConfig {
 #[test]
 fn gzip_fixture_decodes_to_the_same_requests() {
     let builds = FixtureBuilds::default();
-    let mut config = small(5);
-    config.requests = 2;
-    let plain = Fixture::build(&config, &builds).expect("plain");
-    config.gzip = true;
-    let gz = Fixture::build(&config, &builds).expect("gzip");
-    for i in 0..2 {
-        assert_eq!(
-            plain.decode_request(i).expect("plain"),
-            gz.decode_request(i).expect("gzip")
-        );
-        assert!(gz.bodies[i].len() < plain.bodies[i].len());
+    for mut config in [small(5), small_cluster(5)] {
+        config.requests = 2;
+        let plain = Fixture::build(&config, &builds).expect("plain");
+        config.gzip = true;
+        let gz = Fixture::build(&config, &builds).expect("gzip");
+        for i in 0..2 {
+            assert_eq!(
+                plain.decode_request(i).expect("plain"),
+                gz.decode_request(i).expect("gzip")
+            );
+            assert!(gz.bodies[i].len() < plain.bodies[i].len());
+        }
     }
 }
 
@@ -358,4 +395,366 @@ fn stage_timing_builds_measure_the_stage_clock_stages() {
         let s = report.stages.iter().find(|s| s.name == name).expect(name);
         assert!(s.samples > 0 && s.us_per_line().is_some(), "{name}: {s:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cluster shape
+// ---------------------------------------------------------------------------
+
+fn str_attr(attrs: &[KeyValue], key: &str) -> String {
+    attrs
+        .iter()
+        .find(|kv| kv.key == key)
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|v| v.value.as_ref())
+        .map(|v| match v {
+            any_value::Value::StringValue(s) => s.clone(),
+            other => format!("{other:?}"),
+        })
+        .unwrap_or_else(|| panic!("no attribute {key}"))
+}
+
+fn stream_of(rl: &opentelemetry_proto::tonic::logs::v1::ResourceLogs) -> (String, String) {
+    let resource = rl.resource.as_ref().expect("resource");
+    (
+        str_attr(&resource.attributes, "host.name"),
+        str_attr(&resource.attributes, "service.name"),
+    )
+}
+
+fn decode_all(fixture: &Fixture) -> Vec<ExportLogsServiceRequest> {
+    (0..fixture.bodies.len())
+        .map(|i| fixture.decode_request(i).expect("decode"))
+        .collect()
+}
+
+#[test]
+fn cluster_fixture_has_the_cluster_request_shape() {
+    let fixture = Fixture::build(&cluster(7), &FixtureBuilds::default()).expect("fixture");
+    assert_eq!(fixture.bodies.len(), 3);
+    assert_eq!(fixture.config.shape, RequestShape::Cluster);
+    let rules = IpcryptPolicy::disabled()
+        .rules_for(&TenantId::new(TENANT))
+        .expect("rules");
+    let mut levels = HashSet::new();
+    let mut record_attrs = BTreeSet::new();
+    let mut body_lens = (usize::MAX, 0);
+    let (mut records, mut resource_logs) = (0usize, 0usize);
+    let mut last_ts: HashMap<LogStreamId, i64> = HashMap::new();
+    let mut ts_increasing = true;
+    for (i, req) in decode_all(&fixture).into_iter().enumerate() {
+        let mut streams = HashSet::new();
+        for rl in &req.resource_logs {
+            let keys: Vec<&str> = rl
+                .resource
+                .as_ref()
+                .expect("resource")
+                .attributes
+                .iter()
+                .map(|kv| kv.key.as_str())
+                .collect();
+            assert_eq!(keys, ["host.name", "service.name"], "resource attributes");
+            streams.insert(stream_of(rl));
+            assert_eq!(rl.scope_logs.len(), 1, "one ScopeLogs");
+            let sl = &rl.scope_logs[0];
+            assert!(sl.scope.as_ref().is_none_or(|s| s.attributes.is_empty()));
+            resource_logs += 1;
+            for rec in &sl.log_records {
+                records += 1;
+                record_attrs.insert(rec.attributes.len());
+                let keys: Vec<&str> = rec.attributes.iter().map(|kv| kv.key.as_str()).collect();
+                assert_eq!(keys[..HOST_FIELDS], ["zone", "instance_type", "os_image"]);
+                assert!(!keys.contains(&"host.name") && !keys.contains(&"service.name"));
+                levels.insert(rec.severity_text.clone());
+                if let Some(any_value::Value::StringValue(b)) =
+                    rec.body.as_ref().and_then(|b| b.value.as_ref())
+                {
+                    body_lens.0 = body_lens.0.min(b.len());
+                    body_lens.1 = body_lens.1.max(b.len());
+                }
+            }
+        }
+        assert_eq!(
+            streams.len(),
+            req.resource_logs.len(),
+            "request {i}: one ResourceLogs per stream present"
+        );
+        assert!(
+            (1_500..=1_800).contains(&streams.len()),
+            "request {i}: {} streams",
+            streams.len()
+        );
+        assert_eq!(fixture.stats.streams_per_request[i], streams.len());
+        let out = ravel_otlp::normalize_logs(req, &LogIngestLimits::default(), &rules, now_ns());
+        assert!(out.rejected.is_empty(), "request {i} rejected records");
+        assert_eq!(out.records.len(), 2_000);
+        let ids: HashSet<LogStreamId> = out.records.iter().map(|r| r.stream_id).collect();
+        assert_eq!(
+            ids.len(),
+            streams.len(),
+            "one server stream per (host, app)"
+        );
+        for rec in out.records {
+            if let Some(prev) = last_ts.insert(rec.stream_id, rec.ts_ns) {
+                ts_increasing &= rec.ts_ns > prev;
+            }
+        }
+    }
+    let mean = records as f64 / resource_logs as f64;
+    assert!(
+        (1.0..2.0).contains(&mean),
+        "{mean} records per ResourceLogs"
+    );
+    assert_eq!(fixture.stats.records_per_resource_logs(), mean);
+    let (lo, hi) = (record_attrs.first().copied(), record_attrs.last().copied());
+    assert!(
+        lo >= Some(25) && hi <= Some(35),
+        "record attributes {record_attrs:?}"
+    );
+    assert_eq!(
+        levels,
+        HashSet::from(["debug", "info", "warning", "error"].map(String::from))
+    );
+    assert!(
+        body_lens.0 >= CLUSTER_BODY_MIN_BYTES && body_lens.1 <= CLUSTER_BODY_MAX_BYTES,
+        "message lengths {body_lens:?}"
+    );
+    assert_eq!(fixture.stats.resource_attr_counts, BTreeSet::from([2]));
+    assert_eq!(fixture.stats.scope_attr_counts, BTreeSet::from([0]));
+    // The generator's lines are roughly 0.6 to 1.0 KB; this fixture's key
+    // names and values land near the top of that.
+    let per_line = fixture.stats.wire_bytes_per_line();
+    assert!(
+        (600.0..=1_100.0).contains(&per_line),
+        "{per_line} wire bytes per line"
+    );
+    assert!(ts_increasing, "timestamps increase within each stream");
+}
+
+#[test]
+fn cluster_stream_draw_spans_the_whole_fleet() {
+    let fixture = Fixture::build(&cluster(21), &FixtureBuilds::default()).expect("fixture");
+    let mut hosts = HashSet::new();
+    let mut apps = HashSet::new();
+    let mut streams = HashSet::new();
+    let (mut groups, mut one_or_two) = (0usize, 0usize);
+    for req in decode_all(&fixture) {
+        for rl in &req.resource_logs {
+            let (host, app) = stream_of(rl);
+            hosts.insert(host.clone());
+            apps.insert(app.clone());
+            streams.insert((host, app));
+            groups += 1;
+            one_or_two += usize::from(rl.scope_logs[0].log_records.len() <= 2);
+        }
+    }
+    assert_eq!(hosts.len(), 125);
+    assert_eq!(apps.len(), 40);
+    // 6,000 draws over 5,000 streams leave about 3,494 distinct.
+    assert!(
+        (3_200..=3_800).contains(&streams.len()),
+        "{} streams",
+        streams.len()
+    );
+    assert_eq!(fixture.stats.streams_present, streams.len());
+    // A stream present in a request holds 1 line 81% and 2 lines 16% of the
+    // time (Poisson 0.4 given at least one).
+    let share = one_or_two as f64 / groups as f64;
+    assert!(share >= 0.95, "{share} of streams carry one or two lines");
+    for h in &hosts {
+        let (word, index) = h.split_at(h.len() - 2);
+        assert!(
+            !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()),
+            "{h}"
+        );
+        assert!(index.bytes().all(|b| b.is_ascii_digit()), "{h}");
+    }
+    for a in &apps {
+        let word = a.trim_end_matches(|c: char| c.is_ascii_digit());
+        assert!(word.len() < a.len(), "{a}");
+        assert!(
+            !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()),
+            "{a}"
+        );
+    }
+}
+
+#[test]
+fn cluster_hosts_and_apps_carry_fixed_field_sets() {
+    assert_eq!(FIELD_POOL, 60);
+    assert_eq!(
+        CONSTANT_FIELDS
+            .iter()
+            .filter(|k| **k == CONSTANT_INT_FIELD)
+            .count(),
+        1
+    );
+    let enum_keys: HashSet<&str> = ENUM_FIELDS.iter().map(|(k, _)| *k).collect();
+    let fixture = Fixture::build(&cluster(17), &FixtureBuilds::default()).expect("fixture");
+    let mut host_fields: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut app_keys: HashMap<String, HashSet<Vec<String>>> = HashMap::new();
+    let mut app_constants: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut constant_lens = (usize::MAX, 0);
+    for req in decode_all(&fixture) {
+        for rl in &req.resource_logs {
+            let (host, app) = stream_of(rl);
+            for rec in &rl.scope_logs[0].log_records {
+                let (h, rest) = rec.attributes.split_at(HOST_FIELDS);
+                host_fields
+                    .entry(host.clone())
+                    .or_default()
+                    .insert(format!("{h:?}"));
+                app_keys
+                    .entry(app.clone())
+                    .or_default()
+                    .insert(rest.iter().map(|kv| kv.key.clone()).collect());
+                let constants: Vec<KeyValue> = rest
+                    .iter()
+                    .filter(|kv| CONSTANT_FIELDS.contains(&kv.key.as_str()))
+                    .cloned()
+                    .collect();
+                for kv in &constants {
+                    match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                        Some(any_value::Value::StringValue(s)) => {
+                            constant_lens.0 = constant_lens.0.min(s.len());
+                            constant_lens.1 = constant_lens.1.max(s.len());
+                        }
+                        Some(any_value::Value::IntValue(_)) => {
+                            assert_eq!(kv.key, CONSTANT_INT_FIELD)
+                        }
+                        other => panic!("constant {} holds {other:?}", kv.key),
+                    }
+                }
+                app_constants
+                    .entry(app.clone())
+                    .or_default()
+                    .insert(format!("{constants:?}"));
+            }
+        }
+    }
+    assert_eq!(host_fields.len(), 125);
+    for (host, sets) in &host_fields {
+        assert_eq!(sets.len(), 1, "host {host} keeps one zone, type and image");
+    }
+    assert_eq!(app_keys.len(), 40);
+    let mut sizes = BTreeSet::new();
+    for (app, sets) in &app_keys {
+        assert_eq!(sets.len(), 1, "app {app} keeps one field list");
+        let keys = sets.iter().next().expect("keys");
+        let n = keys.len();
+        sizes.insert(n);
+        assert!((APP_FIELDS.0..=APP_FIELDS.1).contains(&n), "app {app}: {n}");
+        let k = per_line_fields_of_each_kind(n);
+        let enums = keys
+            .iter()
+            .filter(|k| enum_keys.contains(k.as_str()))
+            .count();
+        let constants = keys
+            .iter()
+            .filter(|k| CONSTANT_FIELDS.contains(&k.as_str()))
+            .count();
+        assert_eq!(enums, k, "app {app}: per-line enum fields");
+        assert_eq!(
+            n - constants - enums,
+            k,
+            "app {app}: high-cardinality fields"
+        );
+        assert!(k <= HIGH_FIELD_COUNT);
+        assert_eq!(app_constants[app].len(), 1, "app {app}: constants hold");
+    }
+    assert!(sizes.len() > 3, "apps draw varied field counts: {sizes:?}");
+    assert!(
+        constant_lens.0 >= 2 && constant_lens.1 <= 16,
+        "constant values {constant_lens:?}"
+    );
+}
+
+#[test]
+fn cluster_fixture_is_deterministic_for_a_seed() {
+    let builds = FixtureBuilds::default();
+    let mut config = cluster(11);
+    config.base_ts_ns = 1_700_000_000_000_000_000;
+    let a = Fixture::build(&config, &builds).expect("a");
+    let b = Fixture::build(&config, &builds).expect("b");
+    assert!(a.bodies == b.bodies, "same seed, same bytes");
+    config.seed = 12;
+    let c = Fixture::build(&config, &builds).expect("c");
+    assert!(a.bodies != c.bodies, "another seed, other bytes");
+}
+
+#[test]
+fn cluster_run_passes_every_check() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&cluster(30), &builds).expect("fixture");
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    assert_eq!(
+        failed(&report),
+        Vec::<&str>::new(),
+        "{:#?}",
+        checks(&report)
+    );
+    assert_eq!(report.bands, CLUSTER_BANDS);
+    assert_eq!(report.lines_stored, 6_000);
+    assert_eq!(report.streams_stored, fixture.stats.streams_present);
+}
+
+#[test]
+fn small_cluster_strict_gzip_run_with_typed_columns_passes_every_check() {
+    let builds = FixtureBuilds::default();
+    let mut config = small_cluster(2);
+    config.gzip = true;
+    let fixture = Fixture::build(&config, &builds).expect("fixture");
+    let mut cfg = small_run(Mode::Strict, TestHooks::default());
+    cfg.declare_typed_columns = true;
+    let report = run(&fixture, &builds, &cfg).expect("run");
+    assert_eq!(
+        failed(&report),
+        Vec::<&str>::new(),
+        "{:#?}",
+        checks(&report)
+    );
+    assert_eq!(report.lines_stored, 1_600);
+}
+
+#[test]
+fn a_fixture_drawing_from_a_stream_subset_fails_the_stream_band() {
+    let builds = FixtureBuilds::default();
+    let mut config = cluster(31);
+    config.stream_subset = Some(50);
+    let fixture = Fixture::build(&config, &builds).expect("fixture");
+    assert!(fixture.stats.streams_per_request_min_median_max().2 <= 50);
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    assert_eq!(
+        failed(&report),
+        vec![
+            "streams_per_request_in_band",
+            "records_per_resource_logs_in_band"
+        ]
+    );
+}
+
+#[test]
+fn resource_attributes_repeated_per_record_fail_the_resource_logs_check() {
+    let builds = FixtureBuilds::default();
+    let mut config = cluster(32);
+    config.resource_logs_per_record = true;
+    let fixture = Fixture::build(&config, &builds).expect("fixture");
+    assert_eq!(fixture.stats.resource_logs_per_request, vec![2_000; 3]);
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    assert_eq!(failed(&report), vec!["one_resource_logs_per_stream"]);
 }
