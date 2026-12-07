@@ -113,38 +113,61 @@ fn parse_content_encoding(headers: &HeaderMap) -> ContentCoding {
 /// uncharged here. No uncharged allocation holds a copy of the full
 /// decompressed body; the staging buffer holds only one chunk at a time.
 ///
-/// The identity path wraps its single body chunk here unchanged, so it still
-/// makes no copy and takes no charge.
+/// The identity path does not use this type: its body is one contiguous
+/// buffer, decoded from its slice by [`OtlpBody::decode`].
 #[derive(Debug)]
 pub(crate) struct ChunkedBody {
-    chunks: Vec<Bytes>,
-    /// Index of the chunk [`Buf::chunk`] reads from. Every earlier chunk is
-    /// fully consumed, and `chunks[cursor]` is non-empty whenever `remaining`
-    /// is nonzero.
-    cursor: usize,
+    /// The chunk [`Buf::chunk`] reads from, non-empty whenever `remaining` is
+    /// nonzero. A fully read chunk is dropped when the next one replaces it.
+    current: Bytes,
+    /// The chunks after `current`, not yet read.
+    rest: std::vec::IntoIter<Bytes>,
     remaining: usize,
 }
 
 impl ChunkedBody {
     fn new(chunks: Vec<Bytes>) -> Self {
         let remaining = chunks.iter().map(Bytes::len).sum();
+        let mut rest = chunks.into_iter();
+        let current = rest.find(|chunk| !chunk.is_empty()).unwrap_or_default();
         Self {
-            chunks,
-            cursor: 0,
+            current,
+            rest,
             remaining,
         }
     }
 
-    /// One contiguous body (the identity path), moved in without a copy.
-    fn single(body: Bytes) -> Self {
-        Self::new(vec![body])
-    }
-
-    /// Byte length of every retained chunk, for the accounting assertions: the
-    /// charged figure must equal this total, not merely the decompressed length.
+    /// Byte length of every unread non-empty chunk, for the accounting
+    /// assertions: the charged figure must equal this total, not merely the
+    /// decompressed length.
     #[cfg(test)]
     fn chunk_lens(&self) -> Vec<usize> {
-        self.chunks.iter().map(Bytes::len).collect()
+        std::iter::once(&self.current)
+            .chain(self.rest.as_slice())
+            .map(Bytes::len)
+            .filter(|len| *len > 0)
+            .collect()
+    }
+
+    /// The advance [`Buf::advance`] falls back to when `cnt` reaches the end
+    /// of the current chunk or crosses into later ones.
+    fn advance_across_chunks(&mut self, cnt: usize) {
+        let mut left = cnt.min(self.remaining);
+        self.remaining -= left;
+        loop {
+            if left < self.current.len() {
+                self.current.advance(left);
+                return;
+            }
+            left -= self.current.len();
+            match self.rest.find(|chunk| !chunk.is_empty()) {
+                Some(next) => self.current = next,
+                None => {
+                    self.current = Bytes::new();
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -154,27 +177,61 @@ impl Buf for ChunkedBody {
     }
 
     fn chunk(&self) -> &[u8] {
-        self.chunks
-            .get(self.cursor)
-            .map_or(&[][..], |chunk| chunk.as_ref())
+        &self.current
     }
 
-    /// `cnt` is clamped to what is left rather than panicking on an over-advance:
-    /// prost never advances past `remaining`, and an ingest path that mis-decoded
-    /// should return a 400 from the decoder, not abort the request task.
+    /// An advance that stays inside the current chunk moves only that chunk's
+    /// start. `cnt` is clamped to what is left rather than panicking on an
+    /// over-advance: prost never advances past `remaining`, and an ingest path
+    /// that mis-decoded should return a 400 from the decoder, not abort the
+    /// request task.
     fn advance(&mut self, cnt: usize) {
-        let mut left = cnt.min(self.remaining);
-        while left > 0 {
-            let Some(current) = self.chunks.get_mut(self.cursor) else {
-                break;
-            };
-            let taken = left.min(current.len());
-            current.advance(taken);
-            left -= taken;
-            self.remaining -= taken;
-            if current.is_empty() {
-                self.cursor += 1;
-            }
+        if cnt < self.current.len() {
+            self.current.advance(cnt);
+            self.remaining -= cnt;
+        } else {
+            self.advance_across_chunks(cnt);
+        }
+    }
+}
+
+/// An OTLP request body ready for protobuf decode, in the shape its
+/// `Content-Encoding` produced it.
+#[derive(Debug)]
+pub(crate) enum OtlpBody {
+    /// The identity request body, unchanged and uncopied.
+    Contiguous(Bytes),
+    /// The gzip inflate chunks, each as charged.
+    Chunked(ChunkedBody),
+}
+
+impl OtlpBody {
+    /// Decodes `M` and frees the body. A contiguous body is read as one
+    /// slice, so each varint and length prefix is read without the per-chunk
+    /// bookkeeping [`ChunkedBody`] needs; the bytes read, the message and any
+    /// error are the same on both paths.
+    pub(crate) fn decode<M: prost::Message + Default>(self) -> Result<M, prost::DecodeError> {
+        match self {
+            Self::Contiguous(body) => M::decode(&body[..]),
+            Self::Chunked(body) => M::decode(body),
+        }
+    }
+
+    /// Bytes left to decode.
+    #[cfg(test)]
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Contiguous(body) => body.len(),
+            Self::Chunked(body) => body.remaining(),
+        }
+    }
+
+    /// Byte length of each retained chunk; a contiguous body is one chunk.
+    #[cfg(test)]
+    fn chunk_lens(&self) -> Vec<usize> {
+        match self {
+            Self::Contiguous(body) => vec![body.len()],
+            Self::Chunked(body) => body.chunk_lens(),
         }
     }
 }
@@ -359,8 +416,8 @@ fn unsupported_encoding_response() -> Response {
 /// decode, dispatching on `Content-Encoding` (ADR-0084 decisions 1, 3, 4).
 ///
 /// - Identity: the current path byte for byte. `check_byte_rate` charges the
-///   wire body length exactly as before, and the returned `Bytes` is the input
-///   with no copy.
+///   wire body length exactly as before, and the input is returned as
+///   [`OtlpBody::Contiguous`] with no copy.
 /// - gzip/x-gzip: the compressed length is pre-checked against the tenant's
 ///   available tokens without consuming any (`peek_byte_rate`); if even that
 ///   lower bound is over rate the request is rejected 429 before anything is
@@ -384,7 +441,7 @@ pub(crate) async fn admit_and_decode_body(
     tenant: &TenantId,
     signal: Signal,
     body: Bytes,
-) -> Result<(ChunkedBody, Vec<IngestByteCharge>), Box<Response>> {
+) -> Result<(OtlpBody, Vec<IngestByteCharge>), Box<Response>> {
     match parse_content_encoding(headers) {
         ContentCoding::Unsupported => Err(Box::new(unsupported_encoding_response())),
         ContentCoding::Identity => {
@@ -401,7 +458,7 @@ pub(crate) async fn admit_and_decode_body(
             state
                 .ingest_byte_metrics
                 .record_wire_bytes(tenant, signal, wire_len);
-            Ok((ChunkedBody::single(body), Vec::new()))
+            Ok((OtlpBody::Contiguous(body), Vec::new()))
         }
         ContentCoding::Gzip => {
             let wire_len = body.len() as u64;
@@ -477,7 +534,7 @@ pub(crate) async fn admit_and_decode_body(
             state
                 .ingest_byte_metrics
                 .record_wire_bytes(tenant, signal, wire_len);
-            Ok((decompressed, decode_charge))
+            Ok((OtlpBody::Chunked(decompressed), decode_charge))
         }
     }
 }
@@ -625,6 +682,9 @@ pub(crate) async fn decode_body_charged(
         Ok(resolved) => Ok((resolved, charge)),
     }
 }
+
+#[cfg(test)]
+mod body_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -779,7 +839,8 @@ mod tests {
         // takes its own (issue #1297). Model that point: decode, then drop the
         // charge. The settled figure returns to zero at the instant the charge is
         // released, with no router charge ever coexisting with the inflate charge.
-        let request = ExportMetricsServiceRequest::decode(body)
+        let request = body
+            .decode::<ExportMetricsServiceRequest>()
             .expect("the inflate chunks decode into an owned request");
         drop(charges);
         assert_eq!(
