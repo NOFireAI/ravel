@@ -3399,8 +3399,17 @@ fn row_estimate(row: &ResolvedRow) -> usize {
 
 /// Inserts a text value's word tokens (and its exact bytes when short) into the
 /// bloom, all scoped to `column_id`.
+///
+/// A short value goes through the builder, whose value front cache skips a
+/// repeat without tokenizing it. A longer value stages only its tokens, the
+/// same keys in the same order, tokenized from its bytes so an ASCII value is
+/// not validated as UTF-8 first.
 fn insert_text(builder: &mut BloomBuilder, column_id: u32, bytes: &[u8]) {
-    builder.insert_text(column_id, bytes, EXACT_BLOOM_MAX);
+    if bytes.len() <= EXACT_BLOOM_MAX {
+        builder.insert_text(column_id, bytes, EXACT_BLOOM_MAX);
+    } else {
+        crate::tokenizer::for_each_token_bytes(bytes, |tok| builder.insert(column_id, tok));
+    }
 }
 
 /// The order an object's distinct `(name, type)` pairs take dynamic column ids

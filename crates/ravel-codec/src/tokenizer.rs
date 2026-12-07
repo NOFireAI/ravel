@@ -44,6 +44,22 @@ pub fn for_each_token(text: &str, mut f: impl FnMut(&[u8])) {
     }
 }
 
+/// Calls `f` with the tokens [`for_each_token`] yields for `bytes` read as
+/// UTF-8, and with nothing at all when `bytes` is not valid UTF-8. Allocates
+/// nothing.
+///
+/// All-ASCII `bytes` is tokenized without UTF-8 validation: a word-wise scan
+/// for a byte at or above 0x80, then the byte-wise path. Any such byte sends
+/// the whole value through `std::str::from_utf8` and the Unicode path, so an
+/// invalid value yields no token, not even from an all-ASCII prefix.
+pub fn for_each_token_bytes(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    if bytes.is_ascii() {
+        ascii_tokens(bytes, &mut f);
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        unicode_tokens(text, &mut f);
+    }
+}
+
 fn ascii_tokens(text: &[u8], f: &mut impl FnMut(&[u8])) {
     let mut buf = [0u8; TOKEN_MAX_BYTES];
     let mut len = 0;
@@ -111,6 +127,70 @@ mod tests {
 
     fn toks(s: &str) -> Vec<Vec<u8>> {
         tokens(s)
+    }
+
+    fn bytes_toks(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for_each_token_bytes(bytes, |t| out.push(t.to_vec()));
+        out
+    }
+
+    /// What the bloom's `insert_text` tokenizes for a byte value before
+    /// `for_each_token_bytes`: validate as UTF-8, then `for_each_token`.
+    fn validated_toks(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            for_each_token(s, |t| out.push(t.to_vec()));
+        }
+        out
+    }
+
+    #[test]
+    fn bytes_entry_matches_for_each_token() {
+        let long = format!("{} tail {}", "A".repeat(100), "b9".repeat(40));
+        let cases: &[&str] = &[
+            "GET /api/v1?x=1 timeout",
+            "ERROR: Disk FULL on /dev/sda1 (errno=28); retry_in=5s",
+            &long,
+            &"x".repeat(64),
+            &"y".repeat(65),
+            "",
+            " \t\r\n  ",
+            "İstanbul İSTANBUL",
+            "STRASSE straße ẞ",
+            "ǅemal Ⅻ ﬀ ＡＢＣ",
+            "a\u{00b7}b\u{3000}c",
+            "éabc def",
+            "abcédef ghi",
+            "abc def é",
+            &format!("{}é{}", "z".repeat(63), "q".repeat(10)),
+        ];
+        for s in cases {
+            assert_eq!(bytes_toks(s.as_bytes()), toks(s), "{s:?}");
+        }
+        // A non-ASCII letter inside a word keeps the word whole.
+        assert_eq!(
+            bytes_toks("abcédef ghi".as_bytes()),
+            vec!["abcédef".as_bytes().to_vec(), b"ghi".to_vec()]
+        );
+    }
+
+    /// Invalid UTF-8 yields no token at all, wherever the invalid byte sits.
+    #[test]
+    fn invalid_utf8_yields_no_token() {
+        let cases: &[&[u8]] = &[
+            b"\xffabc def",
+            b"GET /api/v1 timeout \xfe rest",
+            b"time\xffout later",
+            b"hello world caf\xc3",
+            b"hello world \xe4\xb8",
+            b"ab \xed\xa0\x80 cd",
+        ];
+        for b in cases {
+            assert!(std::str::from_utf8(b).is_err(), "{b:?} must be invalid");
+            assert_eq!(validated_toks(b), Vec::<Vec<u8>>::new(), "{b:?}");
+            assert_eq!(bytes_toks(b), Vec::<Vec<u8>>::new(), "{b:?}");
+        }
     }
 
     #[test]
@@ -383,6 +463,48 @@ mod proptests {
             let mut got = Vec::new();
             for_each_token(&text, |t| got.push(t.to_vec()));
             prop_assert_eq!(got, want);
+        }
+    }
+
+    /// Byte values: arbitrary bytes, valid text, valid text with one byte
+    /// inserted anywhere, and ASCII text cut off inside a multi-byte sequence.
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..300),
+            text().prop_map(String::into_bytes),
+            (text(), any::<proptest::sample::Index>(), any::<u8>()).prop_map(|(t, at, b)| {
+                let mut v = t.into_bytes();
+                v.insert(at.index(v.len() + 1), b);
+                v
+            }),
+            (
+                "[ -~]{0,250}",
+                proptest::sample::select(vec![
+                    &b"\xc3"[..],
+                    &b"\xe4\xb8"[..],
+                    &b"\xf0\x9f\x98"[..],
+                ]),
+            )
+                .prop_map(|(t, tail)| [t.as_bytes(), tail].concat()),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        /// `for_each_token_bytes` yields the oracle's tokens for valid UTF-8
+        /// and no token for anything else, exactly as validating with
+        /// `from_utf8` and then calling `for_each_token` does.
+        #[test]
+        fn bytes_tokens_match_validated_path(bytes in bytes()) {
+            let mut got = Vec::new();
+            for_each_token_bytes(&bytes, |t| got.push(t.to_vec()));
+            let mut validated = Vec::new();
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                for_each_token(s, |t| validated.push(t.to_vec()));
+                prop_assert_eq!(&got, &oracle_tokens(s));
+            }
+            prop_assert_eq!(got, validated);
         }
     }
 
