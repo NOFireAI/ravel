@@ -1,12 +1,14 @@
 //! Allocation pin for the per-row columnar occurrence buffer on the flush
 //! path (issue #3643, ADR-3492 2026-10-31 baseline amendment, cut (b)).
 //!
-//! `writer.rs`'s block loop seeds each row's in-budget-column buffer with the
-//! previous row's final length, so a block of same-shaped rows does not
-//! regrow it per row. Arm 1 pins that. Sizing it from the batch's total
-//! column count instead would reserve columns-times-rows on a wide sparse
-//! batch, against the block peak the comment above that loop bounds (#682).
-//! Arm 2 pins that.
+//! `writer.rs`'s block loop kept one buffer per row for that row's in-budget
+//! cells, seeded with the previous row's final length so a block of
+//! same-shaped rows did not regrow it per row. Arm 1 pinned that. Sizing it
+//! from the batch's total column count instead would reserve
+//! columns-times-rows on a wide sparse batch, against the block peak the
+//! comment above that loop bounds (#682). Arm 2 pinned that. Since issue
+//! #4969 the loop lists a block's cells in one flat list reused across
+//! blocks and keeps no per-row buffer; both arms still bound the flush.
 //!
 //! This file contains EXACTLY ONE test on purpose: it installs the
 //! instrumented global allocator, which counts every allocation in the
