@@ -259,7 +259,7 @@ with each of three landed encoder and merge changes reverted in turn (issue
 [identity-decode-2026-12-07.md](identity-decode-2026-12-07.md) measures the
 cluster shape with and without the identity-body decode from the contiguous
 slice (issue #4958); every run with that change fell below the cluster band's
-27 µs floor.
+27 µs floor, and issue #4988 tracks moving the band.
 
 ## Runs of 2026-12-07, both shapes
 
