@@ -974,6 +974,116 @@ mod tests {
         }
     }
 
+    /// The part target of the measured shard-hour run (ADR-3853, worker
+    /// memory amendment).
+    const MEASURED_PART: u64 = 1_160_184_320;
+
+    #[test]
+    fn range_workers_window_budget_and_encode_tasks_fit_the_ceiling() {
+        use WorkerBound::{Configured, Cores, Memory};
+        let gib = 1u64 << 30;
+        let need = range_worker_need(MEASURED_PART);
+        assert_eq!(need, 3_093_824_854);
+        // (cores, U, configured) -> (W, E, window budget, S, bound)
+        let table: [(usize, u64, Option<usize>, (usize, usize, u64, u64, WorkerBound)); 9] = [
+            (16, 4 * gib, None, (1, 2, 1_974_598_656, 4 * gib, Memory)),
+            (16, need, None, (1, 2, 773_456_214, need, Memory)),
+            (16, 16 * gib, None, (5, 2, 1_115_605_196, 3_435_973_836, Memory)),
+            (16, 64 * gib, None, (16, 2, 1_974_598_656, 4 * gib, Cores)),
+            (8, 64 * gib, None, (8, 5, 2_789_012_992, 8 * gib, Cores)),
+            (1, 4 * gib, None, (1, 1, 1_974_598_656, 4 * gib, Cores)),
+            (16, 4 * gib, Some(1), (1, 2, 1_974_598_656, 4 * gib, Configured)),
+            (16, 64 * gib, Some(4), (4, 11, 4_417_841_664, 16 * gib, Configured)),
+            (2, 20 * gib, None, (2, 2, 8_417_049_600, 10 * gib, Cores)),
+        ];
+        for (cores, ceiling, configured, (w, e, budget, share, bound)) in table {
+            let got = build_sizing(ceiling, MEASURED_PART, cores, configured);
+            assert_eq!(
+                got,
+                Ok(BuildSizing {
+                    range_workers: w,
+                    encode_tasks: e,
+                    window_budget_bytes: budget,
+                    worker_share_bytes: share,
+                    bound,
+                }),
+                "{cores} cores, U = {ceiling}, configured {configured:?}"
+            );
+            let held = (e.max(2) as u64) * MEASURED_PART;
+            assert_eq!(budget + held, share);
+            assert!(budget >= share.div_ceil(4), "the window floor holds");
+            assert!(share * w as u64 <= ceiling);
+        }
+        assert_eq!(
+            build_sizing(need - 1, MEASURED_PART, 16, None),
+            Err(ScatterRefusal::WorkerMemory {
+                stage: "build",
+                workers: 1,
+                need,
+                ceiling: need - 1,
+            })
+        );
+        assert_eq!(
+            build_sizing(4 * gib, MEASURED_PART, 16, Some(2)),
+            Err(ScatterRefusal::WorkerMemory {
+                stage: "build",
+                workers: 2,
+                need: 2 * need,
+                ceiling: 4 * gib,
+            })
+        );
+    }
+
+    #[test]
+    fn spill_workers_hold_their_largest_input_under_the_ceiling() {
+        use WorkerBound::{Configured, Cores, Memory};
+        let gib = 1u64 << 30;
+        let free = RouteTuning::default();
+        let group = DEFAULT_GROUP_MEMORY_BYTES;
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 0, &free),
+            Ok((16, group, Cores))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, group, &free),
+            Ok((16, group, Cores))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, group + 1, &free),
+            Ok((15, group, Memory))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, gib, &free),
+            Ok((4, group, Memory))
+        );
+        assert_eq!(
+            spill_sizing(gib, 16, 0, &free),
+            Ok((16, gib / 16, Cores))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 4 * gib, &free),
+            Ok((1, group, Memory))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 4 * gib + 1, &free),
+            Err(ScatterRefusal::WorkerMemory {
+                stage: "spill",
+                workers: 1,
+                need: 4 * gib + 1,
+                ceiling: 4 * gib,
+            })
+        );
+        let pinned = RouteTuning {
+            spill_workers: Some(3),
+            group_memory_bytes: Some(7),
+            ..RouteTuning::default()
+        };
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 8 * gib, &pinned),
+            Ok((3, 7, Configured))
+        );
+    }
+
     #[test]
     fn precheck_refuses_in_order_before_any_read() {
         let base = config();

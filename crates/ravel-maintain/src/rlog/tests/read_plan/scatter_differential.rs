@@ -12,7 +12,9 @@
 //! quantum. F2 under a small window budget and F4 to F7 must fall back: a
 //! carry past the budget, a sort descriptor, a column overflow, a
 //! stored-size target below the memory target, and a spill past the
-//! scratch need under a cap that leaves no room for a second need.
+//! scratch need under a cap that leaves no room for a second need. F8 runs
+//! 16 cores under a ceiling that covers 3 range workers, and the route sizes
+//! its workers, encode tasks and window budget under it.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -214,6 +216,8 @@ struct Knobs {
     tuning: scatter::RouteTuning,
     part_keys: Option<u64>,
     need_percent: Option<u64>,
+    /// The cores the leg sees in place of [`CORES`].
+    cores: Option<usize>,
 }
 
 impl Settings {
@@ -241,6 +245,7 @@ impl Settings {
             },
             part_keys: None,
             need_percent: self.group_memory.map(|_| 400),
+            cores: None,
         }
     }
 }
@@ -272,7 +277,7 @@ async fn leg(
         scratch_dir: Some(dir.clone()),
         ..config.clone()
     };
-    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(knobs.cores.unwrap_or(CORES))));
     scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
     PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
     SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
@@ -757,6 +762,7 @@ async fn f3_scatter_numbers_a_stream_past_the_quantum_as_two_level_does() {
             },
             part_keys: Some(240),
             need_percent: None,
+            cores: None,
         };
         let name = format!("scatter-f3-{spill_workers}-{range_workers}");
         let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
@@ -884,4 +890,95 @@ async fn f7_scatter_releases_its_scratch_before_the_two_level_merge() {
         written > 0 && written <= need,
         "the two-level merge writes {written} of its need {need}"
     );
+}
+
+/// F8: 60 inputs of 40 streams, two records per stream, each input over a
+/// time span of its own, so a stream's fragments do not overlap and a
+/// window of one fragment carries nothing into the next.
+fn f8() -> Vec<Seeded> {
+    let inputs = (0..60u32)
+        .map(|i| {
+            (0..40u32)
+                .flat_map(|s| {
+                    (0..2i64).map(move |k| {
+                        record(
+                            s,
+                            1_000 + i64::from(i) * 1_000 + k * 10,
+                            &format!("in{i} s{s} k{k}"),
+                            vec![("k".to_string(), AttrValue::I64(k))],
+                        )
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    plain(blocked(inputs, TWO_LEVEL_RUN_BLOCK))
+}
+
+/// F8 on 16 cores under the G = 12 two-level ceiling `U` at scales 1 and 2,
+/// with the part target 64 bytes under `U / 8`: 16 range workers'
+/// shares of `U` hold less than a part each. The plan falls to 3 range
+/// workers of 2 encode tasks, and under the lower ceiling the largest
+/// input's group price takes the spill to 13 workers. Tracked memory stays
+/// at or below `U` and each range worker's at or below its share, the build
+/// opens one or two windows per stream, not one per fragment, and the
+/// output is the two-level merge's. One-input groups spill past D2's 130%
+/// need, so the need is 400%.
+#[tokio::test]
+async fn f8_scatter_sizes_its_workers_under_the_ceiling() {
+    let fixture = f8();
+    let streams = 40;
+    // (scale, spill workers, spill bound, windows)
+    for (scale, spill_workers, spill_bound, windows) in
+        [(1, 13, "memory", 2 * streams), (2, 16, "cores", streams)]
+    {
+        let ceiling = two_level_ceiling(&fixture, 12, scale).await;
+        let part = ceiling / 8 - 64;
+        let config = CompactorConfig {
+            rlog_l1_part_memory_target_bytes: Some(part),
+            rlog_max_l1_part_bytes: Some(ceiling),
+            rlog_range_records: RANGE_QUANTUM,
+            ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+        };
+        let knobs = Knobs {
+            need_percent: Some(400),
+            cores: Some(16),
+            ..Knobs::default()
+        };
+        let name = format!("scatter-f8-worker-memory-{scale}");
+        let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
+        let built = pair.candidate.run.line("scatter route built the unit");
+        let spill = pair
+            .candidate
+            .run
+            .line("scatter spill wrote the unit's rows");
+        let tracker = &pair.candidate.run.tracker;
+        let peak = tracker.peak_resident_bytes();
+        assert!(peak <= ceiling, "{name}: peak {peak} over the ceiling {ceiling}");
+        let share = ceiling / 3;
+        let workers = tracker.level2_worker_peak_bytes();
+        assert!(
+            workers.len() == 3 && workers.iter().all(|w| *w <= share),
+            "{name}: range worker peaks {workers:?} over the share {share}"
+        );
+        assert_eq!(log_field(&spill, "fragments"), 60 * streams, "{spill}");
+        assert_eq!(log_field(&built, "windows"), windows, "{built}");
+        assert_eq!(log_field(&built, "range_workers"), 3, "{built}");
+        assert_eq!(log_field(&built, "encode_tasks"), 2, "{built}");
+        assert_eq!(log_field(&built, "worker_share_bytes"), share, "{built}");
+        assert_eq!(
+            log_field(&built, "window_budget_bytes"),
+            share - 2 * part,
+            "{built}"
+        );
+        assert!(
+            built.contains("range_worker_bound=\"memory\""),
+            "{built}"
+        );
+        assert_eq!(log_field(&spill, "workers"), spill_workers, "{spill}");
+        assert!(
+            built.contains(&format!("spill_worker_bound=\"{spill_bound}\"")),
+            "{built}"
+        );
+    }
 }
