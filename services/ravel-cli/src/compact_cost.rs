@@ -9,8 +9,9 @@
 //!
 //! [`CostMeter`] owns a [`Dispatch`] that forwards every span and event to the
 //! dispatcher that was the default when the meter started (the binary's stderr
-//! subscriber, or none) and records the four events on the side. The caller
-//! runs its compaction future under that dispatch with
+//! subscriber, or none) and records the four events, and the scatter route's
+//! built and refused lines, on the side. The caller runs its compaction future
+//! under that dispatch with
 //! [`tracing::instrument::WithSubscriber::with_subscriber`]; the compactor
 //! propagates the current dispatcher to the tasks it spawns, so events from
 //! level-1 and level-2 workers reach it too.
@@ -38,6 +39,12 @@ pub const TWO_LEVEL_EVENT: &str = "rlog two-level merge (ADR-3853)";
 /// `ravel_maintain::compact`'s line when a bucket's merge ends, before its
 /// publish.
 pub const MERGE_ENDED_EVENT: &str = "compaction merge ended";
+/// The scatter route's line when it built a unit, in place of the two-level
+/// merge.
+pub const SCATTER_BUILT_EVENT: &str = "scatter route built the unit";
+/// The scatter route's line when it refused a unit, before the two-level
+/// merge builds it.
+pub const SCATTER_REFUSED_EVENT: &str = "scatter route refused the unit";
 
 /// This process's CPU time in seconds: every thread, user and system.
 pub fn process_cpu_s() -> f64 {
@@ -75,13 +82,16 @@ pub struct Mark {
     pub cpu_s: f64,
 }
 
-/// Which of the four events a [`Captured`] is.
+/// Which of the four split events, or of the scatter route's two, a
+/// [`Captured`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CostEvent {
     MergeStarted,
     ReadMode,
     TwoLevel,
     MergeEnded,
+    ScatterBuilt,
+    ScatterRefused,
 }
 
 impl CostEvent {
@@ -91,6 +101,8 @@ impl CostEvent {
             (READ_MODE_EVENT, CostEvent::ReadMode),
             (TWO_LEVEL_EVENT, CostEvent::TwoLevel),
             (MERGE_ENDED_EVENT, CostEvent::MergeEnded),
+            (SCATTER_BUILT_EVENT, CostEvent::ScatterBuilt),
+            (SCATTER_REFUSED_EVENT, CostEvent::ScatterRefused),
         ]
         .into_iter()
         .find(|(needle, _)| message.contains(needle))
@@ -151,7 +163,9 @@ impl LevelSplit {
 /// when exactly one bucket merge ran in the call and it routed two-level:
 /// process CPU is one clock for every thread, so with a second merge in the
 /// call another bucket's work would land inside the windows (concurrent
-/// merges) or inside the publish window (a later merge).
+/// merges) or inside the publish window (a later merge). A merge the scatter
+/// route built has no levels, and one it refused would carry the route's
+/// attempt inside level 1, so both leave the split null.
 pub fn level_split(events: &[Captured], end: Mark) -> Result<LevelSplit, String> {
     let first = |kind: CostEvent| events.iter().find(|e| e.event == kind);
     let merges = events
@@ -174,9 +188,19 @@ pub fn level_split(events: &[Captured], end: Mark) -> Result<LevelSplit, String>
             )
         });
     }
+    if first(CostEvent::ScatterBuilt).is_some() {
+        return Err("the scatter route built the merge, which has no levels".to_string());
+    }
     let Some(two_level) = first(CostEvent::TwoLevel) else {
         return Err("the merge ran single-level".to_string());
     };
+    if first(CostEvent::ScatterRefused).is_some() {
+        return Err(
+            "the scatter route refused the merge before the two-level merge built it, \
+             so level 1's window would hold the route's attempt"
+                .to_string(),
+        );
+    }
     let (Some(started), Some(plan), Some(ended)) = (
         first(CostEvent::MergeStarted),
         first(CostEvent::ReadMode),
@@ -337,14 +361,14 @@ impl CostMeter {
     }
 }
 
-/// Whether `metadata` can be one of the four compactor events.
+/// Whether `metadata` can be one of the compactor events recorded.
 fn is_compactor_event(metadata: &Metadata<'_>) -> bool {
     metadata.is_event()
         && *metadata.level() == Level::INFO
         && metadata.target().starts_with("ravel_maintain")
 }
 
-/// Records the four compactor events with their marks.
+/// Records the compactor events with their marks.
 struct CaptureLayer {
     started: Instant,
     cpu0: f64,
@@ -571,6 +595,45 @@ mod tests {
 
         let none = CallCost::from_events(&[], end, None);
         assert_eq!(none.cpu_us_per_input_record(), None);
+    }
+
+    /// A merge the scatter route built is not called single-level, and one it
+    /// refused before the two-level merge built it is not split.
+    #[test]
+    fn a_scatter_merge_leaves_the_split_null_with_its_route() {
+        let built = [
+            at(CostEvent::MergeStarted, 1.0, 1.0),
+            read_mode(3.0, 5.0, 10),
+            at(CostEvent::ScatterBuilt, 13.0, 45.0),
+            at(CostEvent::MergeEnded, 33.0, 95.0),
+        ];
+        assert_eq!(
+            level_split(&built, END),
+            Err("the scatter route built the merge, which has no levels".to_string())
+        );
+        let refused = [
+            at(CostEvent::MergeStarted, 1.0, 1.0),
+            read_mode(3.0, 5.0, 10),
+            at(CostEvent::ScatterRefused, 4.0, 6.0),
+            at(CostEvent::TwoLevel, 13.0, 45.0),
+            at(CostEvent::MergeEnded, 33.0, 95.0),
+        ];
+        let reason = level_split(&refused, END).expect_err("null");
+        assert!(
+            reason.starts_with("the scatter route refused the merge"),
+            "{reason}"
+        );
+        assert_eq!(
+            [
+                "scatter route built the unit",
+                "scatter route refused the unit; the two-level merge builds it",
+            ]
+            .map(CostEvent::of_message),
+            [
+                Some(CostEvent::ScatterBuilt),
+                Some(CostEvent::ScatterRefused)
+            ]
+        );
     }
 
     #[test]

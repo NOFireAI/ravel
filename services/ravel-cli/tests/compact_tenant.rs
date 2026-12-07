@@ -4390,6 +4390,12 @@ async fn compact_bucket_with_scatter_builds_the_bucket_through_the_route() {
         "{text}"
     );
     assert!(text.contains("\npublish: Published\n"), "{text}");
+    assert!(
+        text.contains(
+            "\nlevel_split: null (the scatter route built the merge, which has no levels)\n"
+        ),
+        "{text}"
+    );
     assert_eq!(
         two_level_record_inputs(scatter_store.as_ref()).await,
         vec![writers]
@@ -4472,6 +4478,10 @@ async fn compact_bucket_with_scatter_reports_a_fallback_and_publishes_the_two_le
             "route: two_level {figures} fallback_reason=stored_target_below_memory \
              fallback_rows={records}"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nlevel_split: null (the scatter route refused the merge before"),
         "{text}"
     );
     assert_eq!(

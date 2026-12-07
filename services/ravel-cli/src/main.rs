@@ -2389,17 +2389,19 @@ struct ScratchArgs {
     /// for the two-level merge before that merge runs. The route is off
     /// unless --scatter is given. It spills each input once into extents
     /// under --scratch-dir and builds the published segments from them. A
-    /// unit it refuses is built by the two-level merge, and the report names
-    /// the refusal. Each compacted unit's report names the route that built
-    /// it. Without --scratch-dir it is refused before any store call.
+    /// unit it refuses is built by the two-level merge. Each compacted unit's
+    /// report names the route that built it and, after a refusal, the
+    /// refusal's label. Without --scratch-dir it is refused before any store
+    /// call.
     #[arg(long)]
     scatter: bool,
     /// The scratch the scatter route reserves before it spills, as a
     /// percentage of the unit's inputs' stored bytes; 130 by default, the
-    /// two-level merge's figure, not a measurement of the spill. A unit whose
-    /// spill would write past it is refused as scratch_need and built by the
-    /// two-level merge. Below 100, or without --scatter, it is refused before
-    /// any store call.
+    /// two-level merge's figure, not a measurement of the spill. A need the
+    /// scratch directory cannot admit is refused as scratch_headroom, and a
+    /// spill that would write past it as scratch_need; the two-level merge,
+    /// which keeps its own 130 percent, then builds the unit. Below 100, or
+    /// without --scatter, it is refused before any store call.
     #[arg(long = "scatter-scratch-need-percent", value_name = "N")]
     scatter_scratch_need_percent: Option<u32>,
 }

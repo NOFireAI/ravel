@@ -432,8 +432,8 @@ records, which only the Maintain policy grants (see
   the compacted, already-compacted, rewrite-present, not-sealed,
   below-minimum, tombstoned, claim-skipped, claim-cancelled,
   held-out-of-window, geometry-unsupported and held-reader-bound counts,
-  segments written, part PUT retries, wall time, the failure count and the
-  concurrency it used.
+  segments written, part PUT retries, the scatter route's scatter and fallback
+  rows, wall time, the failure count and the concurrency it used.
 - An L1 segment PUT that fails with a retryable store error, such as a
   connection the store reset, is retried in place: at most three attempts per
   segment, 100 ms and then 400 ms apart, before the bucket fails. Each
@@ -519,13 +519,15 @@ cost against the run block size.
 
 A zero value, or `--scratch-max-bytes`, `--level1-workers`,
 `--level2-workers` or `--run-block-records` without `--scratch-dir`, is
-refused before any store request. A bucket that went through the two-level
-merge adds a `two_level: level1_groups=<n> level1_workers=<n>
-level2_workers=<n> level2_ranges=<n>` line after `outcome: Compacted` in the
-`compact-bucket` report; `compact-tenant` appends the same four figures to
-that bucket's line. The worker counts are the ones the merge ran with, after
-any cap, not the flags' values, and `level2_ranges` is the number of ranges
-level 2 cut. A refused bucket's outcome names the reason.
+refused before any store request. Every compacted bucket names the route
+that built it, read from the run's own counters: a `route: <route>` line
+after `outcome: Compacted` in the `compact-bucket` report, and a
+`route=<route>` field before `part_put_retries` on that bucket's
+`compact-tenant` line. The route is `single_level`, `two_level` or
+`scatter`. A two-level bucket adds `level1_groups=<n> level1_workers=<n>
+level2_workers=<n> level2_ranges=<n>`. The worker counts are the ones the
+merge ran with, after any cap, not the flags' values, and `level2_ranges` is
+the number of ranges level 2 cut. A refused bucket's outcome names the reason.
 
 ### One-pass scatter route (off by default)
 
@@ -537,14 +539,19 @@ At the same settings it publishes the same segment keys and bytes and the
 same compaction record as the two-level merge.
 
 The route is off by default. It is turned on by the compactor setting
-`rlog_scatter_route` alone, and no `ravel-server` or `ravel-cli` flag sets it
-in this release. When it is on, only a compaction unit that would otherwise
-take the two-level merge reaches it: a unit that merges in one pass keeps that
-merge, and rewrites and erasure rewrites never reach the route. It uses the
-two-level merge's scratch directory, lock and admission. A unit is admitted
-only when about 1.3 times its stored input bytes is free, and every extent
-write is charged, cumulatively, against that need and against
-`--maintain-scratch-max-bytes` when set.
+`rlog_scatter_route`, which `ravel-cli maintain compact-bucket` and
+`compact-tenant` set with `--scatter`; no `ravel-server` flag sets it.
+`--scatter` needs `--scratch-dir`, and `--scatter-scratch-need-percent <n>`
+sets the route's scratch need to `<n>` percent of a unit's stored input
+bytes, 130 by default. Both are refused before any store request when given
+without what they need, and so is a percentage below 100. When the route is
+on, only a compaction unit that would otherwise take the two-level merge
+reaches it: a unit that merges in one pass keeps that merge, and rewrites and
+erasure rewrites never reach the route. It uses the two-level merge's scratch
+directory, lock and admission. A unit is admitted only when its need is free,
+and every extent write is charged, cumulatively, against that need and
+against the scratch cap (`--scratch-max-bytes`, or
+`--maintain-scratch-max-bytes` on the server) when set.
 
 **Fallback.** The route refuses a unit it cannot build exactly, and the
 two-level merge then builds the whole unit as if the route were off. A unit is
@@ -575,19 +582,27 @@ abandons the run.
 | `row_total` | The spill's row total is not the unit's record count. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 
-The need is the two-level merge's figure, not one measured for this route.
-The spill writes one fragment per stream per group of inputs, so a unit whose
-groups each hold one or two inputs can write more than 1.3 times its stored
-bytes. On the test fixtures it wrote 2 to 3 times. Such a unit is refused as
-`scratch_need` and built by the two-level merge.
+The default need is the two-level merge's figure, not one measured for this
+route. The spill writes one fragment per stream per group of inputs, so a
+unit whose groups each hold one or two inputs can write more than 1.3 times
+its stored bytes. On the test fixtures it wrote 2 to 3 times. Such a unit is
+refused as `scratch_need` and built by the two-level merge.
+`--scatter-scratch-need-percent` raises the route's need alone: the
+two-level merge that builds a refused unit is still admitted at 1.3 times.
 
 **Counters.** Two log lines carry three figures for the run: `compaction merge
 ended` and `compaction store requests by phase`. `scatter_rows` counts the
 records the route published. `fallback_rows` counts the records of a unit it
 refused, whatever share of them it had read. `fallback_reason` is the last
 refusal's label, or `none`. With the route off, or with a unit that never
-reached it, both counts are 0 and the reason is `none`. The figures are not
-yet in the `compact-bucket` report or in a Prometheus metric. The route's
+reached it, both counts are 0 and the reason is `none`. `ravel-cli maintain`
+reports them per bucket on the route line of a compacted bucket: `route:
+scatter scatter_rows=<n>` when the route built it, and the two-level line
+followed by `fallback_reason=<label> fallback_rows=<n>` after a refusal. The
+`compact-tenant` summary adds `scatter_rows: <n>` and `fallback_rows: <n>`
+after `part_put_retries`, summed over every bucket whatever its outcome. The
+rows the spill had read before a refusal are on the log line alone, as
+`rows_read`. The figures are not yet in a Prometheus metric. The route's
 extent writes count in `scratch_write_bytes` on the store requests line, so a
 refused unit's figure holds what the spill wrote before it refused plus the
 two-level merge's runs. A spill that completes also logs its own total as
@@ -618,12 +633,17 @@ this order, and a figure that does not apply prints `null`:
 The window CPU figures are process CPU, read at each event. The two
 per-record level figures divide the level's CPU by `input_records`, in
 microseconds. The split is cut only when exactly one bucket merge ran in the
-call and it took the two-level merge. Otherwise the ten window lines print
-`null` and one more line says why, as `level_split: null (<reason>)`:
+call and it took the two-level merge with no scatter route attempt before it.
+Otherwise the ten window lines print `null` and one more line says why, as
+`level_split: null (<reason>)`:
 
 - `no bucket merge ran`: the call merged nothing.
 - `the merge ran single-level`: the one merge never emitted the two-level
   event.
+- `the scatter route built the merge, which has no levels`: the scatter route
+  built the one merge.
+- `the scatter route refused the merge before the two-level merge built it`:
+  level 1's window would hold the route's attempt as well as level 1.
 - `<n> bucket merges ran concurrently in this call; their windows overlap`:
   `compact-tenant` ran merges at once, so no window belongs to one bucket.
 - `<n> bucket merges ran in this call; a later bucket's work would fall
