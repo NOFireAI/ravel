@@ -2571,6 +2571,7 @@ mod tests {
              spill_inputs_ns_row={whole:.0}",
             partition + push
         );
+        // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
         assert!(
             (250.0..2_000.0).contains(&read),
             "read+decode+gather {read:.0} ns/row"
@@ -2579,10 +2580,12 @@ mod tests {
             (3.0..60.0).contains(&bytes_row),
             "{bytes_row:.1} scratch bytes/row"
         );
+        // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
         assert!(
             (500.0..3_000.0).contains(&whole),
             "spill_inputs {whole:.0} ns/row"
         );
+        // hygiene-allow: wall-clock -- the issue's 700 ns/row target, in an ignored probe
         assert!(
             partition + push <= 700.0,
             "partition+push {:.0} ns/row",
