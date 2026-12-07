@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ccaff9ff48cd2dce9f0bd1bc7fd3eada26c740cdc0d68c613a19f005b9da1742 # shrinks to (_blobs, records, block_target, cap) = ([[0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0]], [LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1699999200000000000, observed_ts_ns: 1699999200000000001, severity_num: 1, severity_text: "INFO", body: "", trace_id: Some([23, 151, 156, 67, 242, 114, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0]), span_id: None, flags: 0, attrs: [("tags", List([])), ("tags", List([]))] }], 3, 1000)
+cc 6c9fd6648bd125e8264167fac21c4eda7818dff44d7dd02473414de3accebf54 # shrinks to (blobs, records, block_target, cap) = ([[0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0]], [LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [0, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1699999200000000000, observed_ts_ns: 1699999200000000001, severity_num: 1, severity_text: "INFO", body: "", trace_id: Some([23, 151, 156, 67, 242, 114, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0]), span_id: None, flags: 0, attrs: [("mixed", I64(0)), ("mixed", Str(""))] }], 3, 1000), cut = 0.0
