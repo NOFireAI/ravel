@@ -5478,6 +5478,116 @@ mod tests {
         }
     }
 
+    /// The borrowed input through the jobs encoder, one job per column above
+    /// [`PAGE_JOB_FLOOR`] and one job below it, assembles the block the owned
+    /// input encodes inline.
+    #[test]
+    fn borrowed_jobs_match_owned_inline() {
+        let (rows, plans) = choice_rows();
+        let bare: Vec<ResolvedRow> = (0..5).map(|i| row(i % 2, 1_000 * i64::from(i))).collect();
+        for (rows, plans, expected_jobs) in [(&rows[..], &plans[..], 10), (&bare[..], &[][..], 1)] {
+            let n = rows.len();
+            let ts: Vec<i64> = rows.iter().map(|r| r.ts_ns).collect();
+            let obs: Vec<i64> = rows.iter().map(|r| r.observed_ts_ns).collect();
+            let sref: Vec<u32> = rows.iter().map(|r| r.stream_ref).collect();
+            let sev: Vec<u8> = rows.iter().map(|r| r.severity_num).collect();
+            let flags: Vec<u32> = rows.iter().map(|r| r.flags).collect();
+            let sev_text: Vec<&[u8]> = rows.iter().map(|r| r.severity_text.as_bytes()).collect();
+            let body: Vec<&[u8]> = rows.iter().map(|r| r.body.as_bytes()).collect();
+            let absent = vec![false; n];
+            let per_plan = |pick: fn(&ResolvedRow) -> &[(u32, ColumnValue)]| -> Vec<Vec<Option<ColumnValue>>> {
+                plans
+                    .iter()
+                    .map(|p| {
+                        rows.iter()
+                            .map(|r| pick(r).iter().find(|(c, _)| *c == p.column_id).map(|(_, v)| v.clone()))
+                            .collect()
+                    })
+                    .collect()
+            };
+            let values = per_plan(|r| &r.columns);
+            let stat_values = per_plan(|r| &r.stat_winners);
+            let str_dicts: Vec<Option<BlockStrDict<'_>>> = plans.iter().map(|_| None).collect();
+            let cells: Vec<(u32, CellRef<'_>)> = rows
+                .iter()
+                .flat_map(|r| r.columns.iter().map(|(c, v)| (*c, CellRef::from(v))))
+                .collect();
+            let stat_cells: Vec<(u32, ColumnValue)> =
+                rows.iter().flat_map(|r| r.stat_winners.iter().cloned()).collect();
+            let ends = |count: fn(&ResolvedRow) -> usize| -> Vec<u32> {
+                rows.iter()
+                    .scan(0u32, |end, r| {
+                        *end += count(r) as u32;
+                        Some(*end)
+                    })
+                    .collect()
+            };
+            let cell_ends = ends(|r| r.columns.len());
+            let stat_ends = ends(|r| r.stat_winners.len());
+            let owned = ColumnarBlockInput {
+                n,
+                ts: &ts,
+                observed_ts: &obs,
+                stream_ref: &sref,
+                severity_num: &sev,
+                flags: &flags,
+                severity_text: &sev_text,
+                body: &body,
+                trace_present: &absent,
+                trace_vals: &[],
+                span_present: &absent,
+                span_vals: &[],
+                attrs_raw_present: &absent,
+                attrs_raw_vals: &[],
+                plans,
+                values: &values,
+                stat_values: &stat_values,
+                str_dicts: &str_dicts,
+            };
+            let borrowed = BorrowedBlockInput {
+                n,
+                ts: &ts,
+                observed_ts: &obs,
+                stream_ref: &sref,
+                severity_num: &sev,
+                flags: &flags,
+                severity_text: &sev_text,
+                body: &body,
+                trace_present: &absent,
+                trace_vals: &[],
+                span_present: &absent,
+                span_vals: &[],
+                attrs_raw_present: &absent,
+                attrs_raw_vals: &[],
+                plans,
+                cells: &cells,
+                cell_ends: &cell_ends,
+                stat_cells: &stat_cells,
+                stat_ends: &stat_ends,
+                str_dicts: &str_dicts,
+            };
+            for choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+                let inline = BlockEncoder::Inline
+                    .columnar(&owned, 3, choice)
+                    .expect("inline");
+                let mut calls = Vec::new();
+                let mut reverse = |jobs: Vec<PageEncodeJob>| -> Result<_, LogSegError> {
+                    calls.push(jobs.len());
+                    Ok(jobs.into_iter().rev().map(PageEncodeJob::run).collect())
+                };
+                let jobs = BlockEncoder::Jobs(&mut reverse)
+                    .borrowed(&borrowed, 3, choice)
+                    .expect("jobs");
+                assert_eq!(calls, [expected_jobs], "{choice:?}");
+                assert_eq!(jobs.descs, inline.descs, "{choice:?}");
+                assert!(jobs.payload == inline.payload, "{choice:?}");
+                assert_eq!(jobs.stats, inline.stats, "{choice:?}");
+                assert_eq!(jobs.str_values, inline.str_values, "{choice:?}");
+                assert_eq!(jobs.record_count, inline.record_count);
+            }
+        }
+    }
+
     /// A block's rows staged for jobs, as [`BlockEncoder::Jobs`] stages them.
     fn staged_jobs(
         rows: &[ResolvedRow],
