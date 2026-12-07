@@ -16,7 +16,8 @@
 //!    workers, encode tasks and window budget under the unit's resident
 //!    ceiling ([`spill_sizing`], [`build_sizing`]), lowering an unpinned
 //!    worker count to fit it. One worker of either stage that does not fit,
-//!    or a configured range worker count that does not, refuses.
+//!    or a configured spill worker, range worker, group memory or encode
+//!    task setting under which the configured count does not, refuses.
 //! 3. With the worker counts known,
 //!    [`crate::compact::check_unit_estimate_after_plan`] (issue #4927): a
 //!    unit the model says cannot publish inside its lifetime stops with an
@@ -221,16 +222,18 @@ fn route_tuning() -> RouteTuning {
     }
 }
 
-/// What set a worker count of the plan.
+/// What set a worker count, the encode task count or the group memory of
+/// the plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerBound {
     /// The unit's core share.
     Cores,
     /// The unit's resident ceiling `U`: the core share did not fit it.
     Memory,
-    /// [`CompactorConfig::level2_workers`], or under test a
-    /// [`RouteTuning`] pin.
+    /// A [`CompactorConfig`] knob, or under test a [`RouteTuning`] pin.
     Configured,
+    /// The route's fixed default, [`DEFAULT_GROUP_MEMORY_BYTES`].
+    Default,
 }
 
 impl WorkerBound {
@@ -239,6 +242,7 @@ impl WorkerBound {
             WorkerBound::Cores => "cores",
             WorkerBound::Memory => "memory",
             WorkerBound::Configured => "configured",
+            WorkerBound::Default => "default",
         }
     }
 }
@@ -258,26 +262,41 @@ struct BuildSizing {
     bound: WorkerBound,
 }
 
-/// The least share one range worker needs at `part_target`: the two parts
-/// it always holds in three quarters of it, `ceil(8 x part_target / 3)`.
-fn range_worker_need(part_target: u64) -> u64 {
-    part_target.max(1).saturating_mul(8).div_ceil(3)
+/// The least share one range worker needs at `part_target` to hold `parts`
+/// part targets in three quarters of it, `ceil(4 x parts x part_target / 3)`.
+/// Two parts (its open part and one encoding) is the least it ever holds.
+fn range_worker_need(part_target: u64, parts: usize) -> u64 {
+    part_target
+        .max(1)
+        .saturating_mul(4)
+        .saturating_mul(parts.max(2) as u64)
+        .div_ceil(3)
 }
 
 /// The sizing of `workers` range workers under `ceiling` with `share` cores,
 /// or `None` when one worker's share does not cover its need: the window
-/// floor `ceil(S / 4)` and, in the rest, the two parts a worker always
-/// holds (its open part and one encoding).
-fn sizing_at(ceiling: u64, part_target: u64, share: usize, workers: usize) -> Option<BuildSizing> {
+/// floor `ceil(S / 4)` and, in the rest, the parts a worker holds (its open
+/// part and the ones encoding, at least two). With `encode_tasks` configured,
+/// `E` is that count, and the share must hold `max(E, 2)` parts.
+fn sizing_at(
+    ceiling: u64,
+    part_target: u64,
+    share: usize,
+    workers: usize,
+    encode_tasks: Option<usize>,
+) -> Option<BuildSizing> {
     let workers = workers.max(1);
     let worker_share = ceiling / workers as u64;
     let room = worker_share.saturating_sub(worker_share.div_ceil(WINDOW_FLOOR_DIVISOR));
     let part_target = part_target.max(1);
     let parts = usize::try_from(room / part_target).unwrap_or(usize::MAX);
-    if parts < 2 {
+    let encode_tasks = match encode_tasks {
+        Some(e) => e.max(1),
+        None => parts.min(share.max(1)),
+    };
+    if parts < encode_tasks.max(2) {
         return None;
     }
-    let encode_tasks = parts.min(share.max(1));
     // `E == 1` still holds two parts (`ScatterBuildPlan::encode_tasks`).
     let held = (encode_tasks.max(2) as u64).saturating_mul(part_target);
     Some(BuildSizing {
@@ -290,31 +309,35 @@ fn sizing_at(ceiling: u64, part_target: u64, share: usize, workers: usize) -> Op
 }
 
 /// The build's range workers under the unit's ceiling `U`, at
-/// `part_target`, on `share` cores, with `configured` the configured count.
+/// `part_target`, on `share` cores, with `configured` the configured count
+/// and `encode_tasks` the configured encode tasks per range worker.
 ///
 /// A range worker holds at once its window, its open part and the closed
 /// parts encoding beside it. Its share `S = U / W` keeps a window floor of
 /// `ceil(S / 4)`, and the rest holds `max(E, 2)` part targets, where `E` is
-/// the most part targets that fit there, at most `share`. The window budget
-/// is `S` less those parts, so at least the floor. `W` is the largest count
-/// up to `share` whose share fits that, so it falls with memory, down to 1.
-/// A configured count is not lowered. When the count does not fit, the route
-/// refuses with [`ScatterRefusal::WorkerMemory`].
+/// the configured count, or else the most part targets that fit there, at
+/// most `share`. A configured `E` is not lowered or capped at `share`. The
+/// window budget is `S` less those parts, so at least the floor. `W` is the
+/// largest count up to `share` whose share fits that, so it falls with
+/// memory, down to 1. A configured count is not lowered. When the count does
+/// not fit, the route refuses with [`ScatterRefusal::WorkerMemory`].
 fn build_sizing(
     ceiling: u64,
     part_target: u64,
     share: usize,
     configured: Option<usize>,
+    encode_tasks: Option<usize>,
 ) -> std::result::Result<BuildSizing, ScatterRefusal> {
     let refuse = |workers: usize| ScatterRefusal::WorkerMemory {
         stage: "build",
         workers,
-        need: range_worker_need(part_target).saturating_mul(workers as u64),
+        need: range_worker_need(part_target, encode_tasks.unwrap_or(2))
+            .saturating_mul(workers as u64),
         ceiling,
     };
     if let Some(workers) = configured {
         let workers = workers.max(1);
-        return sizing_at(ceiling, part_target, share, workers)
+        return sizing_at(ceiling, part_target, share, workers, encode_tasks)
             .map(|s| BuildSizing {
                 bound: WorkerBound::Configured,
                 ..s
@@ -324,7 +347,7 @@ fn build_sizing(
     let share = share.max(1);
     (1..=share)
         .rev()
-        .find_map(|w| sizing_at(ceiling, part_target, share, w))
+        .find_map(|w| sizing_at(ceiling, part_target, share, w, encode_tasks))
         .map(|s| BuildSizing {
             bound: if s.range_workers == share {
                 WorkerBound::Cores
@@ -336,43 +359,67 @@ fn build_sizing(
         .ok_or_else(|| refuse(1))
 }
 
+/// The spill knobs [`CompactorConfig`] sets: unlike a [`RouteTuning`] pin,
+/// a configured worker count is checked against the unit's memory.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpillConfigured {
+    /// [`CompactorConfig::rlog_scatter_spill_workers`].
+    workers: Option<usize>,
+    /// [`CompactorConfig::rlog_scatter_group_memory_bytes`].
+    group_memory_bytes: Option<u64>,
+}
+
 /// The spill's decode workers and group memory under `ceiling` on `share`
 /// cores, with `largest_input` the largest input's group price
-/// ([`input_estimate`]) and the pins of `tuning`.
+/// ([`input_estimate`]), the configured knobs and the pins of `tuning`.
 ///
-/// A group holds inputs up to its group memory `G = min(256 MiB, U / W)`, or
-/// one input over it, so a worker holds up to `max(G, largest_input)`. `W`
-/// is the largest count up to `share` whose workers hold that within `U`,
-/// down to 1, and an input over `U` refuses with
-/// [`ScatterRefusal::WorkerMemory`].
+/// A group holds inputs up to its group memory `G`, or one input over it,
+/// so a worker holds up to `max(G, largest_input)`. `G` is the configured
+/// group memory, or else `min(256 MiB, U / W)`. `W` is the configured count
+/// as given, even above `share`, or else the largest count up to `share`
+/// whose workers hold that within `U`, down to 1. A configured count whose
+/// workers do not fit `U` together, or one worker that does not, refuses
+/// with [`ScatterRefusal::WorkerMemory`]. A [`RouteTuning`] pin wins over
+/// the configuration, and a pinned count is not checked.
 fn spill_sizing(
     ceiling: u64,
     share: usize,
     largest_input: u64,
+    configured: SpillConfigured,
     tuning: &RouteTuning,
 ) -> std::result::Result<(usize, u64, WorkerBound), ScatterRefusal> {
+    let group_memory_bytes = tuning.group_memory_bytes.or(configured.group_memory_bytes);
     let group = |workers: usize| {
-        tuning.group_memory_bytes.unwrap_or_else(|| {
+        group_memory_bytes.unwrap_or_else(|| {
             DEFAULT_GROUP_MEMORY_BYTES
                 .min(ceiling / workers.max(1) as u64)
                 .max(1)
         })
     };
+    let need = |w: usize| (w as u64).saturating_mul(group(w).max(largest_input));
+    let refuse = |w: usize| ScatterRefusal::WorkerMemory {
+        stage: "spill",
+        workers: w,
+        need: need(w),
+        ceiling,
+    };
     if let Some(workers) = tuning.spill_workers {
         let workers = workers.max(1);
         return Ok((workers, group(workers), WorkerBound::Configured));
     }
+    if let Some(workers) = configured.workers {
+        let workers = workers.max(1);
+        return if need(workers) <= ceiling {
+            Ok((workers, group(workers), WorkerBound::Configured))
+        } else {
+            Err(refuse(workers))
+        };
+    }
     let share = share.max(1);
-    let fits = |w: usize| (w as u64).saturating_mul(group(w).max(largest_input)) <= ceiling;
-    match (1..=share).rev().find(|w| fits(*w)) {
+    match (1..=share).rev().find(|w| need(*w) <= ceiling) {
         Some(w) if w == share => Ok((w, group(w), WorkerBound::Cores)),
         Some(w) => Ok((w, group(w), WorkerBound::Memory)),
-        None => Err(ScatterRefusal::WorkerMemory {
-            stage: "spill",
-            workers: 1,
-            need: group(1).max(largest_input),
-            ceiling,
-        }),
+        None => Err(refuse(1)),
     }
 }
 
@@ -383,8 +430,16 @@ struct RoutePlan {
     share: usize,
     spill: SpillParams,
     spill_bound: WorkerBound,
+    /// What set the spill's group memory: [`WorkerBound::Configured`],
+    /// [`WorkerBound::Default`] for the 256 MiB cap, or
+    /// [`WorkerBound::Memory`] for `U / W` under it.
+    group_bound: WorkerBound,
     range_workers: usize,
     encode_tasks: usize,
+    /// What set `E`: [`WorkerBound::Configured`], [`WorkerBound::Cores`]
+    /// when it is the core share, or [`WorkerBound::Memory`] when the
+    /// worker's share holds fewer parts.
+    encode_bound: WorkerBound,
     window_budget_bytes: u64,
     worker_share_bytes: u64,
     range_bound: WorkerBound,
@@ -394,7 +449,26 @@ impl RoutePlan {
     /// The spill's workers and group memory from [`spill_sizing`], the
     /// build's range workers, `E` and window budget from [`build_sizing`].
     /// The column pair cap is the published writer's dynamic column cap.
-    /// Refused when one worker of either stage does not fit `U`.
+    ///
+    /// The configured knobs, each `None` by default:
+    /// - [`CompactorConfig::rlog_scatter_spill_workers`] runs that many
+    ///   spill workers as given, even above the core share (the spill waits
+    ///   on object-store fetches more than on cores), and refuses when they
+    ///   do not fit `U` together.
+    /// - [`CompactorConfig::rlog_scatter_group_memory_bytes`] is the group
+    ///   memory `G` as given; a derived spill worker count falls until its
+    ///   workers fit `U` with it, and a configured one refuses when they do
+    ///   not.
+    /// - [`CompactorConfig::rlog_scatter_encode_tasks`] is `E` as given; a
+    ///   derived range worker count falls until each worker's share holds
+    ///   `max(E, 2)` parts above the window floor, and a configured one
+    ///   refuses when it does not.
+    /// - [`CompactorConfig::level2_workers`] is the range worker count,
+    ///   refused when one worker's share does not fit.
+    ///
+    /// Each refusal is [`ScatterRefusal::WorkerMemory`], as is one worker of
+    /// either stage that does not fit `U`. A configured value is logged with
+    /// its bound as `configured`.
     fn new(
         config: &CompactorConfig,
         tuning: &RouteTuning,
@@ -402,14 +476,37 @@ impl RoutePlan {
     ) -> std::result::Result<Self, ScatterRefusal> {
         let share = config.unit_core_share(usable_cores());
         let ceiling = config.merge_resident_ceiling();
+        let spill_configured = SpillConfigured {
+            workers: config.rlog_scatter_spill_workers,
+            group_memory_bytes: config.rlog_scatter_group_memory_bytes,
+        };
         let (spill_workers, group_memory_bytes, spill_bound) =
-            spill_sizing(ceiling, share, largest_input, tuning)?;
+            spill_sizing(ceiling, share, largest_input, spill_configured, tuning)?;
+        let group_bound = if tuning
+            .group_memory_bytes
+            .or(spill_configured.group_memory_bytes)
+            .is_some()
+        {
+            WorkerBound::Configured
+        } else if group_memory_bytes == DEFAULT_GROUP_MEMORY_BYTES {
+            WorkerBound::Default
+        } else {
+            WorkerBound::Memory
+        };
         let build = build_sizing(
             ceiling,
             config.rlog_memory_target_bytes(),
             share,
             config.level2_workers,
+            config.rlog_scatter_encode_tasks,
         )?;
+        let encode_bound = if config.rlog_scatter_encode_tasks.is_some() {
+            WorkerBound::Configured
+        } else if build.encode_tasks == share.max(1) {
+            WorkerBound::Cores
+        } else {
+            WorkerBound::Memory
+        };
         Ok(RoutePlan {
             share,
             spill: SpillParams {
@@ -421,8 +518,10 @@ impl RoutePlan {
                 ..SpillParams::for_unit(config)
             },
             spill_bound,
+            group_bound,
             range_workers: build.range_workers,
             encode_tasks: build.encode_tasks,
+            encode_bound,
             window_budget_bytes: tuning
                 .window_budget_bytes
                 .unwrap_or(build.window_budget_bytes),
@@ -778,8 +877,10 @@ pub(super) async fn scatter_merge(
                 spill_workers = plan.spill.decode_workers,
                 group_memory_bytes = plan.spill.group_memory_bytes,
                 spill_worker_bound = plan.spill_bound.label(),
+                group_memory_bound = plan.group_bound.label(),
                 range_workers = plan.range_workers,
                 encode_tasks = plan.encode_tasks,
+                encode_task_bound = plan.encode_bound.label(),
                 window_budget_bytes = plan.window_budget_bytes,
                 worker_share_bytes = plan.worker_share_bytes,
                 range_worker_bound = plan.range_bound.label(),
@@ -987,7 +1088,7 @@ mod tests {
     fn range_workers_window_budget_and_encode_tasks_fit_the_ceiling() {
         use WorkerBound::{Configured, Cores, Memory};
         let gib = 1u64 << 30;
-        let need = range_worker_need(MEASURED_PART);
+        let need = range_worker_need(MEASURED_PART, 2);
         assert_eq!(need, 3_093_824_854);
         // (cores, U, configured) -> (W, E, window budget, S, bound)
         type Row = (
@@ -1023,7 +1124,7 @@ mod tests {
             (2, 20 * gib, None, (2, 2, 8_417_049_600, 10 * gib, Cores)),
         ];
         for (cores, ceiling, configured, (w, e, budget, share, bound)) in table {
-            let got = build_sizing(ceiling, MEASURED_PART, cores, configured);
+            let got = build_sizing(ceiling, MEASURED_PART, cores, configured, None);
             assert_eq!(
                 got,
                 Ok(BuildSizing {
@@ -1041,7 +1142,7 @@ mod tests {
             assert!(share * w as u64 <= ceiling);
         }
         assert_eq!(
-            build_sizing(need - 1, MEASURED_PART, 16, None),
+            build_sizing(need - 1, MEASURED_PART, 16, None, None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 1,
@@ -1050,7 +1151,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_sizing(4 * gib, MEASURED_PART, 16, Some(2)),
+            build_sizing(4 * gib, MEASURED_PART, 16, Some(2), None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 2,
@@ -1065,27 +1166,34 @@ mod tests {
         use WorkerBound::{Configured, Cores, Memory};
         let gib = 1u64 << 30;
         let free = RouteTuning::default();
+        let none = SpillConfigured::default();
         let group = DEFAULT_GROUP_MEMORY_BYTES;
-        assert_eq!(spill_sizing(4 * gib, 16, 0, &free), Ok((16, group, Cores)));
         assert_eq!(
-            spill_sizing(4 * gib, 16, group, &free),
+            spill_sizing(4 * gib, 16, 0, none, &free),
             Ok((16, group, Cores))
         );
         assert_eq!(
-            spill_sizing(4 * gib, 16, group + 1, &free),
+            spill_sizing(4 * gib, 16, group, none, &free),
+            Ok((16, group, Cores))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, group + 1, none, &free),
             Ok((15, group, Memory))
         );
         assert_eq!(
-            spill_sizing(4 * gib, 16, gib, &free),
+            spill_sizing(4 * gib, 16, gib, none, &free),
             Ok((4, group, Memory))
         );
-        assert_eq!(spill_sizing(gib, 16, 0, &free), Ok((16, gib / 16, Cores)));
         assert_eq!(
-            spill_sizing(4 * gib, 16, 4 * gib, &free),
+            spill_sizing(gib, 16, 0, none, &free),
+            Ok((16, gib / 16, Cores))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 4 * gib, none, &free),
             Ok((1, group, Memory))
         );
         assert_eq!(
-            spill_sizing(4 * gib, 16, 4 * gib + 1, &free),
+            spill_sizing(4 * gib, 16, 4 * gib + 1, none, &free),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "spill",
                 workers: 1,
@@ -1099,7 +1207,7 @@ mod tests {
             ..RouteTuning::default()
         };
         assert_eq!(
-            spill_sizing(4 * gib, 16, 8 * gib, &pinned),
+            spill_sizing(4 * gib, 16, 8 * gib, none, &pinned),
             Ok((3, 7, Configured))
         );
     }
