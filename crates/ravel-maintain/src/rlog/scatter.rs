@@ -16,9 +16,10 @@
 //!    [`crate::compact::check_unit_estimate_after_plan`] (issue #4927): a
 //!    unit the model says cannot publish inside its lifetime stops with an
 //!    error, not a refusal.
-//! 3. Before the first block GET, the unit reserves the two-level merge's
-//!    scratch need ([`scratch_need_percent`] of its inputs' stored bytes,
-//!    ADR-3853 D2). A refused admission is a refusal.
+//! 3. Before the first block GET, the unit reserves its scratch need
+//!    ([`CompactorConfig::rlog_scatter_scratch_need_percent`] of its inputs'
+//!    stored bytes, by default the two-level merge's figure, ADR-3853 D2). A
+//!    refused admission is a refusal.
 //! 4. During the spill, every extent write is charged to a
 //!    [`RouteAllowance`], which refuses a write that would take the spill's
 //!    bytes past that need or the unit past `--maintain-scratch-max-bytes`.
@@ -61,7 +62,7 @@ use super::scatter_spill::{DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, 
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
     ScratchUnit, TwoLevelTarget, level2_encode_builders, level2_ranges, lock_scratch_dir,
-    scratch_blocking, scratch_need_percent, usable_cores,
+    scratch_blocking, usable_cores,
 };
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
@@ -381,6 +382,17 @@ fn decide(
     None
 }
 
+/// The route's scratch need as a percentage of its inputs' stored bytes:
+/// [`CompactorConfig::rlog_scatter_scratch_need_percent`], or under test the
+/// override the two-level merge's need reads too.
+fn route_need_percent(config: &CompactorConfig) -> u64 {
+    #[cfg(test)]
+    if let Some(percent) = super::SCRATCH_NEED_PERCENT.with(std::cell::Cell::get) {
+        return percent;
+    }
+    u64::from(config.rlog_scatter_scratch_need_percent)
+}
+
 /// The spill's writer ranges: level 2's ranges over an upper bound of each
 /// stream's rows, every candidate block of the stream counted whole. A
 /// reader range's scratch is released once the build has built every stream
@@ -514,7 +526,9 @@ pub(super) async fn scatter_merge(
         .catalogs
         .iter()
         .fold(0u64, |a, c| a.saturating_add(c.object_size));
-    let need = stored.saturating_mul(scratch_need_percent()).div_ceil(100);
+    let need = stored
+        .saturating_mul(route_need_percent(config))
+        .div_ceil(100);
     let dir = scratch_dir.to_path_buf();
     scratch_blocking(move || {
         std::fs::create_dir_all(&dir).map_err(|e| {

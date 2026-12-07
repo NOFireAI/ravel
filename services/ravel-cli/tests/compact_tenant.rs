@@ -757,6 +757,8 @@ async fn explicit_memory_with_an_empty_store_still_reports_zero_counters() {
             held_reader_bound: 0,
             parts_written: 0,
             part_put_retries: 0,
+            scatter_rows: 0,
+            fallback_rows: 0,
         },
         "the zero-count report is unchanged from before issue #1024"
     );
@@ -882,6 +884,8 @@ async fn bucket_concurrency_one_is_todays_sequential_report() {
             held_reader_bound: 0,
             parts_written: 2,
             part_put_retries: 0,
+            scatter_rows: 0,
+            fallback_rows: 0,
         },
         "N=1 must report exactly today's sequential outcome"
     );

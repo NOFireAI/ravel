@@ -18,9 +18,9 @@ use ravel_maintain::{
     L1PartMemoryTargetSource, LateCommitFence, LegalHoldCheck, MaintainError, MergeMemoryTracker,
     MigrateBudget, MigrateHeldBucket, MigrateHoldReason, MigrationPath, NotMigratedBucket,
     NotMigratedReason, PartIndexRefusalKind, PublishOutcome, ReencodeBlockedBucket,
-    ReencodeBlockedReason, RequestLedger, ResolvedL1PartMemoryTarget, SweepReport,
-    UnwritableBucket, Verification, census_family, compact_bucket_claimed, count_below_target,
-    migrate_family, sweep_shard,
+    ReencodeBlockedReason, RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport,
+    SweepReport, UnwritableBucket, Verification, census_family, compact_bucket_claimed,
+    count_below_target, migrate_family, sweep_shard,
 };
 use ravel_object_store::conformance::NoncurrentVersionSource;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
@@ -331,6 +331,12 @@ pub enum CompactorKnobError {
     ZeroRunBlockRecords,
     #[error("--range-records must be greater than 0: a range must hold at least one record")]
     ZeroRangeRecords,
+    #[error("--scatter has no effect without --scratch-dir")]
+    ScatterWithoutDir,
+    #[error("--scatter-scratch-need-percent has no effect without --scatter")]
+    ScatterNeedPercentWithoutScatter,
+    #[error("--scatter-scratch-need-percent must be at least 100, got {0}")]
+    ScatterNeedPercentBelowHundred(u32),
 }
 
 /// The two-level RLOG merge's local settings (ADR-3853 D2 and D4) one
@@ -341,7 +347,11 @@ pub enum CompactorKnobError {
 /// [`CompactorConfig::scratch_max_bytes`],
 /// [`CompactorConfig::level1_workers`], [`CompactorConfig::level2_workers`],
 /// [`CompactorConfig::rlog_run_block_target_records`] and
-/// [`CompactorConfig::rlog_range_records`]. The default sets none of them.
+/// [`CompactorConfig::rlog_range_records`]; and `--scatter` and
+/// `--scatter-scratch-need-percent`, placed in
+/// [`CompactorConfig::rlog_scatter_route`] and
+/// [`CompactorConfig::rlog_scatter_scratch_need_percent`]. The default sets
+/// none of them.
 ///
 /// It also carries the invocation's `--no-declared-stat-aggregates` choice,
 /// which [`build_compactor_config`] places in
@@ -359,6 +369,11 @@ pub struct ScratchOptions {
     /// Applies to the single-level route too (ADR-3853 D5), so it needs no
     /// scratch directory.
     pub range_records: Option<u64>,
+    /// Turns the scatter route on; needs a scratch directory.
+    pub scatter: bool,
+    /// The route's scratch need in percent of its inputs' stored bytes; needs
+    /// `scatter`, and is at least 100.
+    pub scatter_scratch_need_percent: Option<u32>,
     /// Replaces [`CompactorConfig::merge_resident_ceiling_bytes`] on the
     /// `compact-bucket` path when set; `compact-tenant` sets each bucket's own
     /// ceiling ([`per_bucket_config`]). No flag sets it; a test does, to route
@@ -375,9 +390,14 @@ impl ScratchOptions {
     /// Refuse the cap, either worker count or the run block target without a
     /// directory, and any of them or the range quantum at zero. The first
     /// four are what ravel-server refuses at startup for its `--maintain-*`
-    /// spellings; the range quantum has no server spelling.
+    /// spellings; the range quantum has no server spelling. Also refuse the
+    /// scatter route without a directory, its need percent without the route,
+    /// and a need percent below 100.
     pub fn validate(&self) -> Result<(), CompactorKnobError> {
         if self.scratch_dir.is_none() {
+            if self.scatter {
+                return Err(CompactorKnobError::ScatterWithoutDir);
+            }
             if self.scratch_max_bytes.is_some() {
                 return Err(CompactorKnobError::ScratchMaxBytesWithoutDir);
             }
@@ -413,23 +433,58 @@ impl ScratchOptions {
                 CompactorKnobError::ZeroRangeRecords
             }
         })?;
+        if let Some(percent) = self.scatter_scratch_need_percent {
+            if !self.scatter {
+                return Err(CompactorKnobError::ScatterNeedPercentWithoutScatter);
+            }
+            if percent < 100 {
+                return Err(CompactorKnobError::ScatterNeedPercentBelowHundred(percent));
+            }
+        }
         Ok(())
     }
 }
 
-/// A two-level unit's figures from its request ledger, for the report line;
-/// `None` for a single-level merge or a config with no ledger.
-fn two_level_figures(config: &CompactorConfig) -> Option<String> {
-    let report = config.request_ledger.as_ref()?.report();
-    (report.level1_groups > 0).then(|| {
+/// The route that built a compacted unit and its figures, for the report
+/// line, read from the unit's request ledger `report` and never from the
+/// configuration: `two_level` with its level-1 groups, worker counts and
+/// level-2 ranges when the two-level merge ran, `scatter` with the records it
+/// published when the scatter route built the unit, and `single_level`
+/// otherwise. After a scatter refusal it adds the refusal's label and the
+/// unit's records as `fallback_reason` and `fallback_rows`.
+fn route_fields(report: &RunRequestReport) -> String {
+    let route = if report.level1_groups > 0 {
         format!(
-            "level1_groups={} level1_workers={} level2_workers={} level2_ranges={}",
+            "two_level level1_groups={} level1_workers={} level2_workers={} level2_ranges={}",
             report.level1_groups,
             report.level1_workers,
             report.level2_workers,
             report.level2_ranges
         )
-    })
+    } else if report.scatter_rows > 0 {
+        format!("scatter scatter_rows={}", report.scatter_rows)
+    } else {
+        "single_level".to_string()
+    };
+    match report.fallback_reason {
+        Some(reason) => format!(
+            "{route} fallback_reason={reason} fallback_rows={}",
+            report.fallback_rows
+        ),
+        None => route,
+    }
+}
+
+/// `config`'s request ledger report, or the empty report for a config with no
+/// ledger. `compact-bucket` installs a ledger only with a scratch directory,
+/// and without one neither the two-level merge nor the scatter route runs, so
+/// the empty report's `single_level` is the route that ran.
+fn ledger_report(config: &CompactorConfig) -> RunRequestReport {
+    config
+        .request_ledger
+        .as_ref()
+        .map(RequestLedger::report)
+        .unwrap_or_default()
 }
 
 /// The compactor config a `compact-bucket` / `compact-tenant` invocation runs
@@ -526,6 +581,10 @@ pub fn build_compactor_config(
     }
     if let Some(rows) = scratch.geometry_floor_decoded_rows {
         config.geometry_floor_decoded_rows = rows;
+    }
+    config.rlog_scatter_route = scratch.scatter;
+    if let Some(percent) = scratch.scatter_scratch_need_percent {
+        config.rlog_scatter_scratch_need_percent = percent;
     }
     if l1_part_memory_target_bytes == Some(0) {
         return Err(CompactorKnobError::ZeroL1PartMemoryTarget);
@@ -996,9 +1055,7 @@ async fn compact_bucket_report(
         CompactionOutcome::Compacted { parts, publish } => {
             let verb = if dry_run { "would write" } else { "wrote" };
             writeln!(out, "outcome: Compacted")?;
-            if let Some(figures) = two_level_figures(&config) {
-                writeln!(out, "two_level: {figures}")?;
-            }
+            writeln!(out, "route: {}", route_fields(&ledger_report(&config)))?;
             writeln!(out, "parts ({verb}): {parts}")?;
             match publish {
                 PublishOutcome::Published => writeln!(out, "publish: Published")?,
@@ -1107,6 +1164,13 @@ pub struct CompactTenantReport {
     /// Part PUT retry attempts summed over every bucket of the walk, failed
     /// ones included: one per retry attempt, not one per part.
     pub part_put_retries: u64,
+    /// Records the scatter route published, summed over every bucket of the
+    /// walk from each bucket's request ledger.
+    pub scatter_rows: u64,
+    /// Records of the units the scatter route refused and handed to the
+    /// two-level merge, summed over every bucket of the walk, whatever the
+    /// bucket's outcome.
+    pub fallback_rows: u64,
 }
 
 /// Resolve how many shards `compact-tenant` walks for one (tenant, signal).
@@ -1519,7 +1583,7 @@ pub async fn compact_tenant_to(
         sig,
         &work,
         bucket_concurrency,
-        |shard, hour, outcome, part_put_retries| {
+        |shard, hour, outcome, ledger| {
             emit_bucket_outcome(
                 out,
                 &mut report,
@@ -1528,7 +1592,7 @@ pub async fn compact_tenant_to(
                 shard,
                 hour,
                 outcome,
-                part_put_retries,
+                &ledger,
             )
         },
     )
@@ -1549,6 +1613,8 @@ pub async fn compact_tenant_to(
     writeln!(out, "held_reader_bound: {}", report.held_reader_bound)?;
     writeln!(out, "parts ({verb}): {}", report.parts_written)?;
     writeln!(out, "part_put_retries: {}", report.part_put_retries)?;
+    writeln!(out, "scatter_rows: {}", report.scatter_rows)?;
+    writeln!(out, "fallback_rows: {}", report.fallback_rows)?;
     writeln!(out, "wall_time_ms: {}", started.elapsed().as_millis())?;
     meter.finish().write_lines(out)?;
     writeln!(out, "failed: {failed}")?;
@@ -1663,9 +1729,11 @@ pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usiz
 /// held is not a failure: a series over a part's reader bound prints
 /// `outcome=HeldReaderBound` and counts under `held_reader_bound`, and a
 /// part-index refusal prints `outcome=PartIndexRefused` and counts under
-/// `geometry_unsupported`. `part_put_retries` is the bucket's part PUT retry
-/// count: summed into `report` for every bucket, and the last field of a
-/// `Compacted` or `Failed` line.
+/// `geometry_unsupported`. `ledger` is the bucket's request ledger report. Its
+/// part PUT retry count is summed into `report` for every bucket and is the
+/// last field of a `Compacted` or `Failed` line; its scatter and fallback rows
+/// are summed into `report` for every bucket; and a `Compacted` line names the
+/// route that built the bucket from it ([`route_fields`]).
 #[allow(clippy::too_many_arguments)]
 fn emit_bucket_outcome(
     out: &mut dyn Write,
@@ -1675,13 +1743,12 @@ fn emit_bucket_outcome(
     shard: u32,
     hour: u32,
     outcome: BucketResult,
-    part_put_retries: u64,
+    ledger: &RunRequestReport,
 ) -> anyhow::Result<()> {
+    let part_put_retries = ledger.part_put_retries;
     report.part_put_retries += part_put_retries;
-    let (outcome, two_level) = match outcome {
-        Ok((outcome, two_level)) => (Ok(outcome), two_level),
-        Err(err) => (Err(err), None),
-    };
+    report.scatter_rows += ledger.scatter_rows;
+    report.fallback_rows += ledger.fallback_rows;
     let outcome = match outcome {
         Ok(ClaimedCompaction::Ran(outcome)) => Ok(outcome),
         Ok(ClaimedCompaction::SkippedClaimed(skip)) => {
@@ -1801,11 +1868,11 @@ fn emit_bucket_outcome(
                 }
                 PublishOutcome::Abandoned => "Abandoned".to_string(),
             };
-            let two_level = two_level.map_or_else(String::new, |figures| format!(" {figures}"));
             writeln!(
                 out,
-                "shard={shard} hour={hour} outcome=Compacted parts={parts} publish={publish}\
-                 {two_level} part_put_retries={part_put_retries}"
+                "shard={shard} hour={hour} outcome=Compacted parts={parts} publish={publish} \
+                 route={} part_put_retries={part_put_retries}",
+                route_fields(ledger)
             )?;
         }
         Err(BucketError::HeldReaderBound {
@@ -1895,9 +1962,8 @@ impl BucketError {
     }
 }
 
-/// One bucket's result: its outcome beside its two-level figures
-/// ([`two_level_figures`]), or its classified error.
-type BucketResult = Result<(ClaimedCompaction, Option<String>), BucketError>;
+/// One bucket's result: its outcome, or its classified error.
+type BucketResult = Result<ClaimedCompaction, BucketError>;
 /// One bucket's walk-order slot: `(shard, hour, outcome)`.
 type BucketSlot = (u32, u32, BucketResult);
 /// A spawned bucket task's return value: its dispatch index plus its slot.
@@ -1905,8 +1971,7 @@ type BucketTask = (usize, u32, u32, BucketResult);
 
 /// Compact every bucket in `work` (already in deterministic walk order) with up
 /// to `concurrency` buckets in flight at once, invoking `on_ready` for each
-/// bucket, with its part PUT retry count read from that bucket's own
-/// [`RequestLedger`], in walk order as soon as its contiguous prefix has
+/// bucket, with the report of that bucket's own [`RequestLedger`], in walk order as soon as its contiguous prefix has
 /// completed. A
 /// bucket that finishes out of order is buffered until every earlier bucket has
 /// also finished, so `on_ready` always sees shard-then-hour order regardless of
@@ -1940,7 +2005,7 @@ async fn run_bucket_walk<F>(
     mut on_ready: F,
 ) -> anyhow::Result<()>
 where
-    F: FnMut(u32, u32, BucketResult, u64) -> anyhow::Result<()>,
+    F: FnMut(u32, u32, BucketResult, RunRequestReport) -> anyhow::Result<()>,
 {
     // `concurrency >= 1` is guaranteed by the caller's ZeroBucketConcurrency
     // check.
@@ -1970,7 +2035,6 @@ where
                     let bucket = Bucket::new(tenant_hash, signal, shard, hour);
                     let result = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
                         .await
-                        .map(|outcome| (outcome, two_level_figures(&config)))
                         .map_err(BucketError::classify);
                     (idx, shard, hour, result)
                 }
@@ -2017,10 +2081,11 @@ where
         while emit_next < ready.len() {
             match ready[emit_next].take() {
                 Some((shard, hour, result)) => {
-                    let retries = ledgers[emit_next]
+                    let ledger = ledgers[emit_next]
                         .take()
-                        .map_or(0, |ledger| ledger.report().part_put_retries);
-                    on_ready(shard, hour, result, retries)?;
+                        .map(|ledger| ledger.report())
+                        .unwrap_or_default();
+                    on_ready(shard, hour, result, ledger)?;
                     emit_next += 1;
                 }
                 None => break,
@@ -6096,6 +6161,10 @@ mod tests {
     /// `geometry_unsupported`, and only any other error is a failure.
     #[test]
     fn held_refusals_are_classified_before_stringifying() {
+        let retries = |part_put_retries| RunRequestReport {
+            part_put_retries,
+            ..RunRequestReport::default()
+        };
         let reader_bound = || MaintainError::SeriesOverPartReaderBound {
             series_id: "00ab".into(),
             quantity: "runs",
@@ -6156,7 +6225,7 @@ mod tests {
             1,
             500_000,
             Err(BucketError::classify(reader_bound())),
-            3,
+            &retries(3),
         )
         .expect("emit the held bucket");
         assert_eq!(
@@ -6179,7 +6248,7 @@ mod tests {
             0,
             7,
             Err(BucketError::classify(key_space())),
-            0,
+            &retries(0),
         )
         .expect("emit the refused bucket");
         assert_eq!(
@@ -6204,7 +6273,7 @@ mod tests {
             Err(BucketError::classify(MaintainError::Invariant(
                 "broken".into(),
             ))),
-            2,
+            &retries(2),
         )
         .expect("emit the failed bucket");
         assert_eq!(

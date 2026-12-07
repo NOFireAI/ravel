@@ -2386,9 +2386,13 @@ pub struct CompactorConfig {
     /// the writer's column cap, a spill row total off the unit's, a window carry over its
     /// budget, or scratch it cannot admit or write), and the unit then runs
     /// the two-level merge as if this were `false`. Every refusal comes
-    /// before the first part PUT. Default `false`. No command-line flag sets
-    /// it yet.
+    /// before the first part PUT. Default `false`. `ravel-cli maintain
+    /// compact-bucket` and `compact-tenant` set it with `--scatter`.
     pub rlog_scatter_route: bool,
+    /// Scratch the scatter route reserves before it spills, as a percentage of
+    /// its inputs' stored bytes. The default is the two-level merge's figure,
+    /// not a measurement of the spill.
+    pub rlog_scatter_scratch_need_percent: u32,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2719,6 +2723,7 @@ impl Default for CompactorConfig {
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
             rlog_scatter_route: false,
+            rlog_scatter_scratch_need_percent: 130,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,
