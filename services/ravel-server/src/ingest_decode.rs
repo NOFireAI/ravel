@@ -113,8 +113,8 @@ fn parse_content_encoding(headers: &HeaderMap) -> ContentCoding {
 /// uncharged here. No uncharged allocation holds a copy of the full
 /// decompressed body; the staging buffer holds only one chunk at a time.
 ///
-/// The identity path wraps its single body chunk here unchanged, so it still
-/// makes no copy and takes no charge.
+/// The identity path does not use this type: its body is one contiguous
+/// buffer, decoded from its slice by [`OtlpBody::decode`].
 #[derive(Debug)]
 pub(crate) struct ChunkedBody {
     chunks: Vec<Bytes>,
@@ -133,11 +133,6 @@ impl ChunkedBody {
             cursor: 0,
             remaining,
         }
-    }
-
-    /// One contiguous body (the identity path), moved in without a copy.
-    fn single(body: Bytes) -> Self {
-        Self::new(vec![body])
     }
 
     /// Byte length of every retained chunk, for the accounting assertions: the
@@ -175,6 +170,47 @@ impl Buf for ChunkedBody {
             if current.is_empty() {
                 self.cursor += 1;
             }
+        }
+    }
+}
+
+/// An OTLP request body ready for protobuf decode, in the shape its
+/// `Content-Encoding` produced it.
+#[derive(Debug)]
+pub(crate) enum OtlpBody {
+    /// The identity request body, unchanged and uncopied.
+    Contiguous(Bytes),
+    /// The gzip inflate chunks, each as charged.
+    Chunked(ChunkedBody),
+}
+
+impl OtlpBody {
+    /// Decodes `M` and frees the body. A contiguous body is read as one
+    /// slice, so each varint and length prefix is read without the per-chunk
+    /// bookkeeping [`ChunkedBody`] needs. The decode equality tests in
+    /// `body_tests` pin that both paths give the same message or error text.
+    pub(crate) fn decode<M: prost::Message + Default>(self) -> Result<M, prost::DecodeError> {
+        match self {
+            Self::Contiguous(body) => M::decode(&body[..]),
+            Self::Chunked(body) => M::decode(body),
+        }
+    }
+
+    /// Bytes left to decode.
+    #[cfg(test)]
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Contiguous(body) => body.len(),
+            Self::Chunked(body) => body.remaining(),
+        }
+    }
+
+    /// Byte length of each retained chunk; a contiguous body is one chunk.
+    #[cfg(test)]
+    fn chunk_lens(&self) -> Vec<usize> {
+        match self {
+            Self::Contiguous(body) => vec![body.len()],
+            Self::Chunked(body) => body.chunk_lens(),
         }
     }
 }
@@ -359,8 +395,8 @@ fn unsupported_encoding_response() -> Response {
 /// decode, dispatching on `Content-Encoding` (ADR-0084 decisions 1, 3, 4).
 ///
 /// - Identity: the current path byte for byte. `check_byte_rate` charges the
-///   wire body length exactly as before, and the returned `Bytes` is the input
-///   with no copy.
+///   wire body length exactly as before, and the input is returned as
+///   [`OtlpBody::Contiguous`] with no copy.
 /// - gzip/x-gzip: the compressed length is pre-checked against the tenant's
 ///   available tokens without consuming any (`peek_byte_rate`); if even that
 ///   lower bound is over rate the request is rejected 429 before anything is
@@ -384,7 +420,7 @@ pub(crate) async fn admit_and_decode_body(
     tenant: &TenantId,
     signal: Signal,
     body: Bytes,
-) -> Result<(ChunkedBody, Vec<IngestByteCharge>), Box<Response>> {
+) -> Result<(OtlpBody, Vec<IngestByteCharge>), Box<Response>> {
     match parse_content_encoding(headers) {
         ContentCoding::Unsupported => Err(Box::new(unsupported_encoding_response())),
         ContentCoding::Identity => {
@@ -401,7 +437,7 @@ pub(crate) async fn admit_and_decode_body(
             state
                 .ingest_byte_metrics
                 .record_wire_bytes(tenant, signal, wire_len);
-            Ok((ChunkedBody::single(body), Vec::new()))
+            Ok((OtlpBody::Contiguous(body), Vec::new()))
         }
         ContentCoding::Gzip => {
             let wire_len = body.len() as u64;
@@ -477,7 +513,7 @@ pub(crate) async fn admit_and_decode_body(
             state
                 .ingest_byte_metrics
                 .record_wire_bytes(tenant, signal, wire_len);
-            Ok((decompressed, decode_charge))
+            Ok((OtlpBody::Chunked(decompressed), decode_charge))
         }
     }
 }
@@ -625,6 +661,9 @@ pub(crate) async fn decode_body_charged(
         Ok(resolved) => Ok((resolved, charge)),
     }
 }
+
+#[cfg(test)]
+mod body_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -779,7 +818,8 @@ mod tests {
         // takes its own (issue #1297). Model that point: decode, then drop the
         // charge. The settled figure returns to zero at the instant the charge is
         // released, with no router charge ever coexisting with the inflate charge.
-        let request = ExportMetricsServiceRequest::decode(body)
+        let request = body
+            .decode::<ExportMetricsServiceRequest>()
             .expect("the inflate chunks decode into an owned request");
         drop(charges);
         assert_eq!(

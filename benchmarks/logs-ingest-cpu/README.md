@@ -256,6 +256,10 @@ repetition fell inside it; `--enforce-cpu-band` makes that a check.
 [results-2026-12-07.md](results-2026-12-07.md) measures the cluster shape
 with each of three landed encoder and merge changes reverted in turn (issue
 #4975).
+[identity-decode-2026-12-07.md](identity-decode-2026-12-07.md) measures the
+cluster shape with and without the identity-body decode from the contiguous
+slice (issue #4958); every run with that change fell below the cluster band's
+27 µs floor.
 
 ## Runs of 2026-12-07, both shapes
 
