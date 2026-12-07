@@ -1090,41 +1090,107 @@ mod tests {
         let gib = 1u64 << 30;
         let need = range_worker_need(MEASURED_PART, 2);
         assert_eq!(need, 3_093_824_854);
-        // (cores, U, configured) -> (W, E, window budget, S, bound)
+        // (cores, U, configured W, configured E) -> (W, E, window budget, S, bound)
         type Row = (
             usize,
             u64,
             Option<usize>,
+            Option<usize>,
             (usize, usize, u64, u64, WorkerBound),
         );
-        let table: [Row; 9] = [
-            (16, 4 * gib, None, (1, 2, 1_974_598_656, 4 * gib, Memory)),
-            (16, need, None, (1, 2, 773_456_214, need, Memory)),
+        let table: [Row; 13] = [
+            (
+                16,
+                4 * gib,
+                None,
+                None,
+                (1, 2, 1_974_598_656, 4 * gib, Memory),
+            ),
+            (16, need, None, None, (1, 2, 773_456_214, need, Memory)),
             (
                 16,
                 16 * gib,
                 None,
+                None,
                 (5, 2, 1_115_605_196, 3_435_973_836, Memory),
             ),
-            (16, 64 * gib, None, (16, 2, 1_974_598_656, 4 * gib, Cores)),
-            (8, 64 * gib, None, (8, 5, 2_789_012_992, 8 * gib, Cores)),
-            (1, 4 * gib, None, (1, 1, 1_974_598_656, 4 * gib, Cores)),
+            (
+                16,
+                64 * gib,
+                None,
+                None,
+                (16, 2, 1_974_598_656, 4 * gib, Cores),
+            ),
+            (
+                8,
+                64 * gib,
+                None,
+                None,
+                (8, 5, 2_789_012_992, 8 * gib, Cores),
+            ),
+            (
+                1,
+                4 * gib,
+                None,
+                None,
+                (1, 1, 1_974_598_656, 4 * gib, Cores),
+            ),
             (
                 16,
                 4 * gib,
                 Some(1),
+                None,
                 (1, 2, 1_974_598_656, 4 * gib, Configured),
             ),
             (
                 16,
                 64 * gib,
                 Some(4),
+                None,
                 (4, 11, 4_417_841_664, 16 * gib, Configured),
             ),
-            (2, 20 * gib, None, (2, 2, 8_417_049_600, 10 * gib, Cores)),
+            (
+                2,
+                20 * gib,
+                None,
+                None,
+                (2, 2, 8_417_049_600, 10 * gib, Cores),
+            ),
+            // A configured E: the range workers fall until each share holds
+            // E parts above the window floor.
+            (
+                16,
+                64 * gib,
+                None,
+                Some(5),
+                (8, 5, 2_789_012_992, 8 * gib, Memory),
+            ),
+            // A configured E above the core share is used as given.
+            (
+                2,
+                64 * gib,
+                None,
+                Some(8),
+                (2, 8, 25_078_263_808, 32 * gib, Cores),
+            ),
+            // E = 1 still holds two parts.
+            (
+                16,
+                64 * gib,
+                None,
+                Some(1),
+                (16, 1, 1_974_598_656, 4 * gib, Cores),
+            ),
+            (
+                16,
+                64 * gib,
+                Some(4),
+                Some(3),
+                (4, 3, 13_699_316_224, 16 * gib, Configured),
+            ),
         ];
-        for (cores, ceiling, configured, (w, e, budget, share, bound)) in table {
-            let got = build_sizing(ceiling, MEASURED_PART, cores, configured, None);
+        for (cores, ceiling, configured, encode, (w, e, budget, share, bound)) in table {
+            let got = build_sizing(ceiling, MEASURED_PART, cores, configured, encode);
             assert_eq!(
                 got,
                 Ok(BuildSizing {
@@ -1134,7 +1200,7 @@ mod tests {
                     worker_share_bytes: share,
                     bound,
                 }),
-                "{cores} cores, U = {ceiling}, configured {configured:?}"
+                "{cores} cores, U = {ceiling}, configured {configured:?}, E {encode:?}"
             );
             let held = (e.max(2) as u64) * MEASURED_PART;
             assert_eq!(budget + held, share);
@@ -1159,6 +1225,27 @@ mod tests {
                 ceiling: 4 * gib,
             })
         );
+        // A configured E that no single range worker's share holds refuses, as
+        // does one a configured range worker count's shares do not.
+        assert_eq!(
+            build_sizing(4 * gib, MEASURED_PART, 16, None, Some(5)),
+            Err(ScatterRefusal::WorkerMemory {
+                stage: "build",
+                workers: 1,
+                need: 7_734_562_134,
+                ceiling: 4 * gib,
+            })
+        );
+        assert_eq!(
+            build_sizing(64 * gib, MEASURED_PART, 16, Some(16), Some(5)),
+            Err(ScatterRefusal::WorkerMemory {
+                stage: "build",
+                workers: 16,
+                need: 16 * 7_734_562_134,
+                ceiling: 64 * gib,
+            })
+        );
+        assert_eq!(range_worker_need(MEASURED_PART, 5), 7_734_562_134);
     }
 
     #[test]
@@ -1209,6 +1296,102 @@ mod tests {
         assert_eq!(
             spill_sizing(4 * gib, 16, 8 * gib, none, &pinned),
             Ok((3, 7, Configured))
+        );
+
+        // The configured knobs. (U, cores, largest input, configured W,
+        // configured G) -> (W, G, bound) or the refusal's (W, need).
+        let mib = 1u64 << 20;
+        type Row = (
+            u64,
+            usize,
+            u64,
+            Option<usize>,
+            Option<u64>,
+            std::result::Result<(usize, u64, WorkerBound), (usize, u64)>,
+        );
+        let table: [Row; 8] = [
+            // A configured count above the core share that fits is used as given.
+            (16 * gib, 16, 0, Some(32), None, Ok((32, group, Configured))),
+            // One whose workers do not fit together refuses.
+            (
+                4 * gib,
+                16,
+                200 * mib,
+                Some(32),
+                None,
+                Err((32, 32 * 200 * mib)),
+            ),
+            // A configured group memory is used, and bounds the derived count.
+            (4 * gib, 16, 0, None, Some(gib), Ok((4, gib, Memory))),
+            (16 * gib, 2, 0, None, Some(gib), Ok((2, gib, Cores))),
+            (4 * gib, 16, 2 * gib, None, Some(gib), Ok((2, gib, Memory))),
+            (4 * gib, 16, 0, Some(4), Some(gib), Ok((4, gib, Configured))),
+            (4 * gib, 16, 0, Some(8), Some(gib), Err((8, 8 * gib))),
+            (4 * gib, 16, 0, None, Some(8 * gib), Err((1, 8 * gib))),
+        ];
+        for (ceiling, cores, largest, workers, group_memory_bytes, want) in table {
+            let configured = SpillConfigured {
+                workers,
+                group_memory_bytes,
+            };
+            let want = want.map_err(|(workers, need)| ScatterRefusal::WorkerMemory {
+                stage: "spill",
+                workers,
+                need,
+                ceiling,
+            });
+            assert_eq!(
+                spill_sizing(ceiling, cores, largest, configured, &free),
+                want,
+                "U = {ceiling}, {cores} cores, largest {largest}, {configured:?}"
+            );
+        }
+        // A test pin wins over the configuration.
+        let configured = SpillConfigured {
+            workers: Some(32),
+            group_memory_bytes: Some(gib),
+        };
+        assert_eq!(
+            spill_sizing(4 * gib, 16, 8 * gib, configured, &pinned),
+            Ok((3, 7, Configured))
+        );
+    }
+
+    /// The plan logs each configured knob's bound as `configured`, and a
+    /// derived one by what set it.
+    #[test]
+    fn route_plan_reports_configured_knobs_as_configured() {
+        let gib = 1u64 << 30;
+        let base = CompactorConfig {
+            merge_resident_ceiling_bytes: Some(64 * gib),
+            ..config()
+        };
+        let share = base.unit_core_share(usable_cores());
+        let derived = RoutePlan::new(&base, &RouteTuning::default(), 0).expect("fits");
+        assert_eq!(derived.spill.decode_workers, share);
+        assert_eq!(derived.spill_bound, WorkerBound::Cores);
+        assert_ne!(derived.group_bound, WorkerBound::Configured);
+        assert_ne!(derived.encode_bound, WorkerBound::Configured);
+
+        let knobs = CompactorConfig {
+            rlog_scatter_spill_workers: Some(share * 4),
+            rlog_scatter_group_memory_bytes: Some(1 << 20),
+            rlog_scatter_encode_tasks: Some(3),
+            level2_workers: Some(1),
+            ..base
+        };
+        let plan = RoutePlan::new(&knobs, &RouteTuning::default(), 0).expect("fits");
+        assert_eq!(
+            (
+                plan.spill.decode_workers,
+                plan.spill.group_memory_bytes,
+                plan.encode_tasks
+            ),
+            (share * 4, 1 << 20, 3)
+        );
+        assert_eq!(
+            [plan.spill_bound, plan.group_bound, plan.encode_bound].map(WorkerBound::label),
+            ["configured"; 3]
         );
     }
 

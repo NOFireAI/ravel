@@ -2087,6 +2087,26 @@ pub struct MaintenanceArgs {
     #[arg(long = "maintain-rlog-scatter-scratch-need-percent", value_name = "N")]
     pub maintain_rlog_scatter_scratch_need_percent: Option<u32>,
 
+    /// The scatter route's spill workers. Unless given, the route derives the
+    /// count: the unit's share of the usable cores, lowered until the workers'
+    /// groups fit the unit's merge memory ceiling together. A given count runs
+    /// as given, even above the core share, and a unit whose workers do not
+    /// fit the ceiling together falls back to the two-level merge
+    /// (`worker_memory`). Zero, or a value without `--maintain-rlog-scatter`,
+    /// is refused at startup.
+    #[arg(long = "maintain-rlog-scatter-spill-workers", value_name = "N")]
+    pub maintain_rlog_scatter_spill_workers: Option<usize>,
+
+    /// The bytes one scatter spill group's inputs may hold decoded. Unless
+    /// given, the route derives it: 256 MiB, or the unit's merge memory
+    /// ceiling over the spill workers when that is smaller. A given size is
+    /// used as given; the derived spill worker count falls until the workers
+    /// fit the ceiling with it, and a unit where they cannot falls back to
+    /// the two-level merge (`worker_memory`). Zero, or a value without
+    /// `--maintain-rlog-scatter`, is refused at startup.
+    #[arg(long = "maintain-rlog-scatter-group-memory-bytes", value_name = "N")]
+    pub maintain_rlog_scatter_group_memory_bytes: Option<u64>,
+
     /// Whether this process takes bucket claims at all (ADR-1029 decision 5's
     /// escape hatch). `off` is the fleet-wide
     /// fallback for a store whose qualification record predates the CAS
@@ -9750,7 +9770,10 @@ impl Cli {
     /// and `--maintain-rlog-scatter-scratch-need-percent`, refusing the route
     /// without a directory and the percent without the route or below 100, as
     /// `ravel-cli maintain` does for `--scatter` and
-    /// `--scatter-scratch-need-percent`.
+    /// `--scatter-scratch-need-percent`, and
+    /// `--maintain-rlog-scatter-spill-workers` and
+    /// `--maintain-rlog-scatter-group-memory-bytes`, each refused at zero or
+    /// without the route.
     fn apply_maintain_scratch(
         &self,
         config: &mut ravel_maintain::CompactorConfig,
@@ -9821,6 +9844,27 @@ impl Cli {
             }
             config.rlog_scatter_scratch_need_percent = percent;
         }
+        for (set, zero, flag) in [
+            (
+                m.maintain_rlog_scatter_spill_workers.is_some(),
+                m.maintain_rlog_scatter_spill_workers == Some(0),
+                "--maintain-rlog-scatter-spill-workers",
+            ),
+            (
+                m.maintain_rlog_scatter_group_memory_bytes.is_some(),
+                m.maintain_rlog_scatter_group_memory_bytes == Some(0),
+                "--maintain-rlog-scatter-group-memory-bytes",
+            ),
+        ] {
+            if set && !m.maintain_rlog_scatter {
+                anyhow::bail!("{flag} has no effect without --maintain-rlog-scatter");
+            }
+            if zero {
+                anyhow::bail!("{flag} must be greater than 0");
+            }
+        }
+        config.rlog_scatter_spill_workers = m.maintain_rlog_scatter_spill_workers;
+        config.rlog_scatter_group_memory_bytes = m.maintain_rlog_scatter_group_memory_bytes;
         config.scratch_dir = m.maintain_scratch_dir.clone();
         config.scratch_max_bytes = m.maintain_scratch_max_bytes;
         config.level1_workers = m.maintain_level1_workers;
@@ -19411,7 +19455,10 @@ mod tests {
     /// and `--maintain-rlog-scatter-scratch-need-percent` reaches
     /// `rlog_scatter_scratch_need_percent`. Omitted, both stay at
     /// `CompactorConfig::default()`'s values (route off, 130 percent), with or
-    /// without a scratch directory.
+    /// without a scratch directory. `--maintain-rlog-scatter-spill-workers`
+    /// and `--maintain-rlog-scatter-group-memory-bytes` reach
+    /// `rlog_scatter_spill_workers` and `rlog_scatter_group_memory_bytes`,
+    /// and are `None` when omitted.
     #[test]
     fn maintain_rlog_scatter_flags_reach_the_compactor_config() {
         let defaults = ravel_maintain::CompactorConfig::default();
@@ -19468,12 +19515,37 @@ mod tests {
                 (true, percent)
             );
         }
+        assert_eq!(
+            (
+                route_only.rlog_scatter_spill_workers,
+                route_only.rlog_scatter_group_memory_bytes
+            ),
+            (None, None)
+        );
+        let knobs = compactor(&[
+            "--maintain-scratch-dir",
+            "/scratch",
+            "--maintain-rlog-scatter",
+            "--maintain-rlog-scatter-spill-workers",
+            "32",
+            "--maintain-rlog-scatter-group-memory-bytes",
+            "1073741824",
+        ])
+        .expect("resolve");
+        assert_eq!(
+            (
+                knobs.rlog_scatter_spill_workers,
+                knobs.rlog_scatter_group_memory_bytes
+            ),
+            (Some(32), Some(1 << 30))
+        );
     }
 
     /// The scatter route is refused at startup without
-    /// `--maintain-scratch-dir`, and its need percent without
-    /// `--maintain-rlog-scatter` or below 100, with the wording `ravel-cli
-    /// maintain` uses for `--scatter` and `--scatter-scratch-need-percent`.
+    /// `--maintain-scratch-dir`, its need percent without
+    /// `--maintain-rlog-scatter` or below 100, and its spill workers and group
+    /// memory without `--maintain-rlog-scatter` or at zero, with the wording
+    /// `ravel-cli maintain` uses for its `--scatter` flags.
     #[test]
     fn maintain_rlog_scatter_flags_are_refused_without_their_prerequisites() {
         for (args, needle) in [
@@ -19513,6 +19585,46 @@ mod tests {
                     "99",
                 ][..],
                 "--maintain-rlog-scatter-scratch-need-percent must be at least 100, got 99",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter-spill-workers",
+                    "4",
+                ][..],
+                "--maintain-rlog-scatter-spill-workers has no effect without \
+                 --maintain-rlog-scatter",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter",
+                    "--maintain-rlog-scatter-spill-workers",
+                    "0",
+                ][..],
+                "--maintain-rlog-scatter-spill-workers must be greater than 0",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter-group-memory-bytes",
+                    "1073741824",
+                ][..],
+                "--maintain-rlog-scatter-group-memory-bytes has no effect without \
+                 --maintain-rlog-scatter",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter",
+                    "--maintain-rlog-scatter-group-memory-bytes",
+                    "0",
+                ][..],
+                "--maintain-rlog-scatter-group-memory-bytes must be greater than 0",
             ),
         ] {
             let err = compactor(args).expect_err("refused");

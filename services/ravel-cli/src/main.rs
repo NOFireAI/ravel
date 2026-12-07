@@ -2404,6 +2404,24 @@ struct ScratchArgs {
     /// without --scatter, it is refused before any store call.
     #[arg(long = "scatter-scratch-need-percent", value_name = "N")]
     scatter_scratch_need_percent: Option<u32>,
+    /// The scatter route's spill workers. Omitted, the route derives the
+    /// count: the unit's share of the usable cores, lowered until the
+    /// workers' groups fit the unit's memory ceiling together. A given count
+    /// runs as given, even above the core share, and a unit whose workers do
+    /// not fit the ceiling together is refused as worker_memory and built by
+    /// the two-level merge. Zero, or a value without --scatter, is refused
+    /// before any store call.
+    #[arg(long = "scatter-spill-workers", value_name = "N")]
+    scatter_spill_workers: Option<usize>,
+    /// The bytes one scatter spill group's inputs may hold decoded. Omitted,
+    /// the route derives it: 256 MiB, or the unit's memory ceiling over the
+    /// spill workers when that is smaller. A given size is used as given; the
+    /// derived spill worker count falls until the workers fit the ceiling with
+    /// it, and a unit where they cannot is refused as worker_memory and built
+    /// by the two-level merge. Zero, or a value without --scatter, is refused
+    /// before any store call.
+    #[arg(long = "scatter-group-memory-bytes", value_name = "BYTES")]
+    scatter_group_memory_bytes: Option<u64>,
 }
 
 impl ScratchArgs {
@@ -2419,6 +2437,8 @@ impl ScratchArgs {
             range_records: self.range_records,
             scatter: self.scatter,
             scatter_scratch_need_percent: self.scatter_scratch_need_percent,
+            scatter_spill_workers: self.scatter_spill_workers,
+            scatter_group_memory_bytes: self.scatter_group_memory_bytes,
             merge_resident_ceiling_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
@@ -9602,6 +9622,50 @@ mod tests {
             ..seg
         };
         assert_eq!(super::catalog_list_json_line(&l0)["level"], "L0");
+    }
+
+    /// `--scatter-spill-workers` and `--scatter-group-memory-bytes` on
+    /// `compact-bucket` and `compact-tenant` reach the validated
+    /// `ScratchOptions` that `build_compactor_config` places in
+    /// `CompactorConfig`. Dropping either field in `ScratchArgs::options`
+    /// fails the equality.
+    #[test]
+    fn scatter_spill_flags_reach_the_scratch_options() {
+        let commands: [&[&str]; 2] = [
+            &["compact-bucket", "--shard", "0", "--hour", "1"],
+            &["compact-tenant", "--shards", "1"],
+        ];
+        for command in commands {
+            let argv = ["ravel", "--store", "memory", "maintain"]
+                .into_iter()
+                .chain(command.iter().copied())
+                .chain([
+                    "--tenant",
+                    "acme",
+                    "--signal",
+                    "logs",
+                    "--scratch-dir",
+                    "/scratch",
+                    "--scatter",
+                    "--scatter-spill-workers",
+                    "32",
+                    "--scatter-group-memory-bytes",
+                    "1073741824",
+                ]);
+            let cli = Cli::try_parse_from(argv).expect("parses");
+            let options = super::command_scratch(&cli.command)
+                .expect("scratch flags")
+                .options()
+                .expect("valid");
+            assert_eq!(
+                (
+                    options.scatter_spill_workers,
+                    options.scatter_group_memory_bytes
+                ),
+                (Some(32), Some(1 << 30)),
+                "{command:?}"
+            );
+        }
     }
 }
 

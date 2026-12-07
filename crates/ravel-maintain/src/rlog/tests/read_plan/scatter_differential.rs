@@ -982,3 +982,53 @@ async fn f8_scatter_sizes_its_workers_under_the_ceiling() {
         );
     }
 }
+
+/// F8 under the configured spill knobs: 8 spill workers on a core share of
+/// 4, and a group memory of a sixteenth of `U`. The route runs the
+/// configured count as given, above the core share, and the configured
+/// group memory, logs both bounds as configured, and publishes the
+/// two-level merge's output. One-input groups spill past D2's 130% need,
+/// so the need is 400%.
+#[tokio::test]
+async fn f8_scatter_runs_configured_spill_workers_above_the_core_share() {
+    let fixture = f8();
+    let ceiling = two_level_ceiling(&fixture, 12, 2).await;
+    let part = ceiling / 8 - 64;
+    let group = ceiling / 16;
+    let config = CompactorConfig {
+        rlog_l1_part_memory_target_bytes: Some(part),
+        rlog_max_l1_part_bytes: Some(ceiling),
+        rlog_range_records: RANGE_QUANTUM,
+        rlog_scatter_spill_workers: Some(8),
+        rlog_scatter_group_memory_bytes: Some(group),
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+    };
+    let knobs = Knobs {
+        need_percent: Some(400),
+        cores: Some(4),
+        ..Knobs::default()
+    };
+    let name = "scatter-f8-configured-spill";
+    let pair = differential(name, &fixture, &config, knobs, Expect::Scatter).await;
+    let built = pair.candidate.run.line("scatter route built the unit");
+    let spill = pair
+        .candidate
+        .run
+        .line("scatter spill wrote the unit's rows");
+    assert_eq!(log_field(&built, "spill_workers"), 8, "{built}");
+    assert!(
+        built.contains("spill_worker_bound=\"configured\""),
+        "{built}"
+    );
+    assert_eq!(log_field(&built, "group_memory_bytes"), group, "{built}");
+    assert!(
+        built.contains("group_memory_bound=\"configured\""),
+        "{built}"
+    );
+    assert!(log_field(&spill, "groups") >= 8, "{spill}");
+    assert_eq!(log_field(&spill, "workers"), 8, "{spill}");
+    assert!(
+        pair.candidate.run.tracker.peak_resident_bytes() <= ceiling,
+        "{name}: over the ceiling {ceiling}"
+    );
+}

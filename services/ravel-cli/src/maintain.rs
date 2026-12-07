@@ -337,6 +337,14 @@ pub enum CompactorKnobError {
     ScatterNeedPercentWithoutScatter,
     #[error("--scatter-scratch-need-percent must be at least 100, got {0}")]
     ScatterNeedPercentBelowHundred(u32),
+    #[error("--scatter-spill-workers has no effect without --scatter")]
+    ScatterSpillWorkersWithoutScatter,
+    #[error("--scatter-spill-workers must be greater than 0")]
+    ZeroScatterSpillWorkers,
+    #[error("--scatter-group-memory-bytes has no effect without --scatter")]
+    ScatterGroupMemoryWithoutScatter,
+    #[error("--scatter-group-memory-bytes must be greater than 0")]
+    ZeroScatterGroupMemory,
 }
 
 /// The two-level RLOG merge's local settings (ADR-3853 D2 and D4) one
@@ -347,10 +355,13 @@ pub enum CompactorKnobError {
 /// [`CompactorConfig::scratch_max_bytes`],
 /// [`CompactorConfig::level1_workers`], [`CompactorConfig::level2_workers`],
 /// [`CompactorConfig::rlog_run_block_target_records`] and
-/// [`CompactorConfig::rlog_range_records`]; and `--scatter` and
-/// `--scatter-scratch-need-percent`, placed in
-/// [`CompactorConfig::rlog_scatter_route`] and
-/// [`CompactorConfig::rlog_scatter_scratch_need_percent`]. The default sets
+/// [`CompactorConfig::rlog_range_records`]; and `--scatter`,
+/// `--scatter-scratch-need-percent`, `--scatter-spill-workers` and
+/// `--scatter-group-memory-bytes`, placed in
+/// [`CompactorConfig::rlog_scatter_route`],
+/// [`CompactorConfig::rlog_scatter_scratch_need_percent`],
+/// [`CompactorConfig::rlog_scatter_spill_workers`] and
+/// [`CompactorConfig::rlog_scatter_group_memory_bytes`]. The default sets
 /// none of them.
 ///
 /// It also carries the invocation's `--no-declared-stat-aggregates` choice,
@@ -374,6 +385,11 @@ pub struct ScratchOptions {
     /// The route's scratch need in percent of its inputs' stored bytes; needs
     /// `scatter`, and is at least 100.
     pub scatter_scratch_need_percent: Option<u32>,
+    /// The route's spill workers; needs `scatter`, and is above zero.
+    pub scatter_spill_workers: Option<usize>,
+    /// The route's spill group memory in bytes; needs `scatter`, and is above
+    /// zero.
+    pub scatter_group_memory_bytes: Option<u64>,
     /// Replaces [`CompactorConfig::merge_resident_ceiling_bytes`] on the
     /// `compact-bucket` path when set; `compact-tenant` sets each bucket's own
     /// ceiling ([`per_bucket_config`]). No flag sets it; a test does, to route
@@ -391,8 +407,9 @@ impl ScratchOptions {
     /// directory, and any of them or the range quantum at zero. The first
     /// four are what ravel-server refuses at startup for its `--maintain-*`
     /// spellings; the range quantum has no server spelling. Also refuse the
-    /// scatter route without a directory, its need percent without the route,
-    /// and a need percent below 100.
+    /// scatter route without a directory, its need percent, spill workers or
+    /// group memory without the route, a need percent below 100, and zero
+    /// spill workers or group memory.
     pub fn validate(&self) -> Result<(), CompactorKnobError> {
         if self.scratch_dir.is_none() {
             if self.scatter {
@@ -439,6 +456,22 @@ impl ScratchOptions {
             }
             if percent < 100 {
                 return Err(CompactorKnobError::ScatterNeedPercentBelowHundred(percent));
+            }
+        }
+        if let Some(workers) = self.scatter_spill_workers {
+            if !self.scatter {
+                return Err(CompactorKnobError::ScatterSpillWorkersWithoutScatter);
+            }
+            if workers == 0 {
+                return Err(CompactorKnobError::ZeroScatterSpillWorkers);
+            }
+        }
+        if let Some(bytes) = self.scatter_group_memory_bytes {
+            if !self.scatter {
+                return Err(CompactorKnobError::ScatterGroupMemoryWithoutScatter);
+            }
+            if bytes == 0 {
+                return Err(CompactorKnobError::ZeroScatterGroupMemory);
             }
         }
         Ok(())
@@ -586,6 +619,8 @@ pub fn build_compactor_config(
     if let Some(percent) = scratch.scatter_scratch_need_percent {
         config.rlog_scatter_scratch_need_percent = percent;
     }
+    config.rlog_scatter_spill_workers = scratch.scatter_spill_workers;
+    config.rlog_scatter_group_memory_bytes = scratch.scatter_group_memory_bytes;
     if l1_part_memory_target_bytes == Some(0) {
         return Err(CompactorKnobError::ZeroL1PartMemoryTarget);
     }
@@ -4461,6 +4496,57 @@ mod tests {
         assert_eq!(
             config.merge_resident_ceiling(),
             config.merge_cursor_budget_bytes
+        );
+    }
+
+    /// `--scatter-spill-workers` and `--scatter-group-memory-bytes` reach
+    /// `CompactorConfig::rlog_scatter_spill_workers` and
+    /// `rlog_scatter_group_memory_bytes`; without them both stay `None`, which
+    /// the route derives. Dropping either assignment in
+    /// `build_compactor_config` fails the first equality.
+    #[test]
+    fn scatter_spill_knobs_reach_the_compactor_config() {
+        let build = |scratch: &ScratchOptions| {
+            build_compactor_config(
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1,
+                Duration::from_secs(300),
+                scratch,
+            )
+            .expect("build")
+            .0
+        };
+        let set = build(&ScratchOptions {
+            scratch_dir: Some(std::env::temp_dir()),
+            scatter: true,
+            scatter_spill_workers: Some(32),
+            scatter_group_memory_bytes: Some(1 << 30),
+            ..ScratchOptions::default()
+        });
+        assert_eq!(
+            (
+                set.rlog_scatter_spill_workers,
+                set.rlog_scatter_group_memory_bytes
+            ),
+            (Some(32), Some(1 << 30))
+        );
+        let unset = build(&ScratchOptions {
+            scratch_dir: Some(std::env::temp_dir()),
+            scatter: true,
+            ..ScratchOptions::default()
+        });
+        assert_eq!(
+            (
+                unset.rlog_scatter_spill_workers,
+                unset.rlog_scatter_group_memory_bytes
+            ),
+            (None, None)
         );
     }
 

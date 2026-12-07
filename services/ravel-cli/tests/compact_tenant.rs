@@ -4061,8 +4061,10 @@ async fn compact_tenant_reports_the_capped_level2_worker_count() {
 /// A zero `--scratch-max-bytes`, `--level1-workers`, `--level2-workers`,
 /// `--run-block-records` or `--range-records`, any of the first four or
 /// `--scatter` without `--scratch-dir`, `--scatter-scratch-need-percent`
-/// without `--scatter`, and a need percent below 100, is refused with the
-/// typed error before any store request.
+/// without `--scatter`, a need percent below 100, and
+/// `--scatter-spill-workers` or `--scatter-group-memory-bytes` at zero or
+/// without `--scatter`, is refused with the typed error before any store
+/// request.
 ///
 /// Distinguishing: without the `ScratchOptions::validate` call in
 /// `build_compactor_config` each case runs on and the `expect_err` fails.
@@ -4161,6 +4163,40 @@ async fn invalid_scratch_options_are_refused_before_any_store_request() {
             },
             CompactorKnobError::ScatterNeedPercentBelowHundred(99),
         ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter_spill_workers: Some(4),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ScatterSpillWorkersWithoutScatter,
+        ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter: true,
+                scatter_spill_workers: Some(0),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ZeroScatterSpillWorkers,
+        ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter_group_memory_bytes: Some(1 << 30),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ScatterGroupMemoryWithoutScatter,
+        ),
+        (
+            ScratchOptions {
+                scratch_dir: dir.clone(),
+                scatter: true,
+                scatter_group_memory_bytes: Some(0),
+                ..ScratchOptions::default()
+            },
+            CompactorKnobError::ZeroScatterGroupMemory,
+        ),
     ] {
         let store = CountingStore::new(Arc::new(MemoryStore::new()));
         let err = compact_two_level_bucket(store.clone(), &scratch)
@@ -4210,7 +4246,7 @@ async fn invalid_scratch_options_are_refused_before_any_store_request() {
 /// ravel-server's wording, as a failed run.
 #[test]
 fn compaction_binary_refuses_invalid_scratch_flags() {
-    let cases: [(&[&str], &str); 12] = [
+    let cases: [(&[&str], &str); 16] = [
         (
             &["--scratch-max-bytes", "1073741824"],
             "--scratch-max-bytes has no effect without --scratch-dir",
@@ -4289,6 +4325,44 @@ fn compaction_binary_refuses_invalid_scratch_flags() {
                 "99",
             ],
             "--scatter-scratch-need-percent must be at least 100, got 99",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter-spill-workers",
+                "4",
+            ],
+            "--scatter-spill-workers has no effect without --scatter",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter",
+                "--scatter-spill-workers",
+                "0",
+            ],
+            "--scatter-spill-workers must be greater than 0",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter-group-memory-bytes",
+                "1073741824",
+            ],
+            "--scatter-group-memory-bytes has no effect without --scatter",
+        ),
+        (
+            &[
+                "--scratch-dir",
+                "/nonexistent/scratch",
+                "--scatter",
+                "--scatter-group-memory-bytes",
+                "0",
+            ],
+            "--scatter-group-memory-bytes must be greater than 0",
         ),
     ];
     let commands: [&[&str]; 2] = [
