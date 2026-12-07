@@ -317,6 +317,7 @@ use crate::read::InputRecord;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
 use ravel_cpu_gate::ReadSite;
 
+mod scatter_build;
 mod scatter_emit;
 
 /// The RLOG trailer version an L1 part is written at when no `sys/compat`
