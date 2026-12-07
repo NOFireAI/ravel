@@ -318,6 +318,7 @@ use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
 use ravel_cpu_gate::ReadSite;
 
 mod scatter_emit;
+mod scatter_spill;
 
 /// The RLOG trailer version an L1 part is written at when no `sys/compat`
 /// policy is installed: the writer's default, `WriteVersion::CURRENT`, the log
