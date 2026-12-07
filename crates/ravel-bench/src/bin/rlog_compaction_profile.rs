@@ -61,9 +61,10 @@ use ravel_maintain::rlog_copy_census::{
 };
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
-    RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport, compact_bucket, detect_host_memory_total_bytes,
-    host_memory_budget_bytes, merge_memory_budget_bytes, validate_rlog_level2_settings,
-    validate_rlog_run_block_target_records, validate_rlog_zstd_level,
+    RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport, compact_bucket,
+    detect_host_memory_total_bytes, host_memory_budget_bytes, merge_memory_budget_bytes,
+    validate_rlog_level2_settings, validate_rlog_run_block_target_records,
+    validate_rlog_zstd_level,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -1537,9 +1538,7 @@ mod prof {
             }
             let level = level_of(&names);
             *level_samples.entry(level).or_default() += count;
-            *scatter_samples
-                .entry(scatter_stage_of(&names))
-                .or_default() += count;
+            *scatter_samples.entry(scatter_stage_of(&names)).or_default() += count;
             *level_leaf
                 .entry(level)
                 .or_default()
@@ -3538,7 +3537,12 @@ mod tests {
             ),
             (&["--scatter"][..], "--scatter needs --scratch-dir"),
             (
-                &["--scratch-dir", "s", "--scatter-scratch-need-percent", "600"][..],
+                &[
+                    "--scratch-dir",
+                    "s",
+                    "--scatter-scratch-need-percent",
+                    "600",
+                ][..],
                 "--scatter-scratch-need-percent needs --scatter",
             ),
         ] {
@@ -3650,10 +3654,7 @@ mod tests {
     fn check_route_wants_level1_groups_with_a_scratch_dir_and_a_ceiling() {
         let mut doc = two_level_doc();
         doc["run"]["two_level"]["ledger"] = json!({"level1_groups": 12});
-        assert_eq!(
-            check_route(&doc, &parse(&ALL_KNOBS)),
-            Vec::<String>::new()
-        );
+        assert_eq!(check_route(&doc, &parse(&ALL_KNOBS)), Vec::<String>::new());
         doc["run"]["route"] = json!("single_level");
         doc["run"]["two_level"]["ledger"]["level1_groups"] = json!(0);
         assert_eq!(
