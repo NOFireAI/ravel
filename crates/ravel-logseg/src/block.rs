@@ -5513,16 +5513,22 @@ mod tests {
             let sev_text: Vec<&[u8]> = rows.iter().map(|r| r.severity_text.as_bytes()).collect();
             let body: Vec<&[u8]> = rows.iter().map(|r| r.body.as_bytes()).collect();
             let absent = vec![false; n];
-            let per_plan = |pick: fn(&ResolvedRow) -> &[(u32, ColumnValue)]| -> Vec<Vec<Option<ColumnValue>>> {
-                plans
-                    .iter()
-                    .map(|p| {
-                        rows.iter()
-                            .map(|r| pick(r).iter().find(|(c, _)| *c == p.column_id).map(|(_, v)| v.clone()))
-                            .collect()
-                    })
-                    .collect()
-            };
+            let per_plan =
+                |pick: fn(&ResolvedRow) -> &[(u32, ColumnValue)]| -> Vec<Vec<Option<ColumnValue>>> {
+                    plans
+                        .iter()
+                        .map(|p| {
+                            rows.iter()
+                                .map(|r| {
+                                    pick(r)
+                                        .iter()
+                                        .find(|(c, _)| *c == p.column_id)
+                                        .map(|(_, v)| v.clone())
+                                })
+                                .collect()
+                        })
+                        .collect()
+                };
             let values = per_plan(|r| &r.columns);
             let stat_values = per_plan(|r| &r.stat_winners);
             let str_dicts: Vec<Option<BlockStrDict<'_>>> = plans.iter().map(|_| None).collect();
@@ -5530,8 +5536,10 @@ mod tests {
                 .iter()
                 .flat_map(|r| r.columns.iter().map(|(c, v)| (*c, CellRef::from(v))))
                 .collect();
-            let stat_cells: Vec<(u32, ColumnValue)> =
-                rows.iter().flat_map(|r| r.stat_winners.iter().cloned()).collect();
+            let stat_cells: Vec<(u32, ColumnValue)> = rows
+                .iter()
+                .flat_map(|r| r.stat_winners.iter().cloned())
+                .collect();
             let ends = |count: fn(&ResolvedRow) -> usize| -> Vec<u32> {
                 rows.iter()
                     .scan(0u32, |end, r| {

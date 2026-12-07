@@ -26,6 +26,9 @@ pub struct Layout {
     pub omit_dict_cells: bool,
 }
 
+/// A column's batch-wide dictionary values and each row's id into them.
+pub type ColumnDict = (Vec<Vec<u8>>, Vec<Option<u32>>);
+
 /// A batch with everything both inputs need precomputed, so each block is cut
 /// from it as `writer.rs`'s block loop cuts one.
 pub struct Prepared<'b> {
@@ -36,7 +39,7 @@ pub struct Prepared<'b> {
     slots: Vec<Vec<Option<usize>>>,
     /// Per column: a batch-wide dictionary and one id per row, for the Str
     /// and Bytes columns given in dictionary shape.
-    pub dicts: Vec<Option<(Vec<Vec<u8>>, Vec<Option<u32>>)>>,
+    pub dicts: Vec<Option<ColumnDict>>,
     /// Per row: its stat winners, by column id.
     pub stats: Vec<Vec<(u32, ColumnValue)>>,
     /// Per row: an `attrs_raw` value when the row has residual attributes.
@@ -226,7 +229,10 @@ impl<'b> Prepared<'b> {
             .collect()
     }
 
-    fn str_dicts<'s>(&'s self, ids: &'s [Option<Vec<Option<u32>>>]) -> Vec<Option<BlockStrDict<'s>>> {
+    fn str_dicts<'s>(
+        &'s self,
+        ids: &'s [Option<Vec<Option<u32>>>],
+    ) -> Vec<Option<BlockStrDict<'s>>> {
         self.dicts
             .iter()
             .zip(ids)
