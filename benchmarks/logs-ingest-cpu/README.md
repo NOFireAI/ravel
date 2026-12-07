@@ -242,6 +242,12 @@ also holds the first round's default, `--declare-typed-columns` and
 15.93). The summary names the shape and its band and says whether every
 repetition fell inside it; `--enforce-cpu-band` makes that a check.
 
+## Per-change runs of 2026-12-07
+
+[results-2026-12-07.md](results-2026-12-07.md) measures the cluster shape
+with each of three landed encoder and merge changes reverted in turn (issue
+#4975).
+
 ## Runs of 2026-12-07, both shapes
 
 x86_64, 16 vCPU, 30 GB, `cargo bench` profile, 2,000,000 lines, strict mode,
