@@ -1179,6 +1179,23 @@ impl ExtentReader {
         Ok(state.directory[range].entries.clone())
     }
 
+    /// The entries [`Self::entries`] returns for range `range`, in the same
+    /// order and refused in the same cases, without keeping what it decodes:
+    /// a spilled directory is decoded into the returned vector alone and read
+    /// again by the next listing, so a caller holds a range's decoded
+    /// directory only as long as it holds the vector.
+    pub fn peek_entries(&self, range: usize) -> Result<Vec<ChunkEntry>> {
+        let mut state = self.lock();
+        state.check_readable(range)?;
+        state.peek_entries(range)
+    }
+
+    /// The directory entries the reader holds in memory over all its ranges.
+    #[cfg(test)]
+    pub(crate) fn kept_entries(&self) -> usize {
+        self.lock().directory.iter().map(|d| d.entries.len()).sum()
+    }
+
     /// Range `range`'s fragments, in directory order, each frame checked
     /// (magic and format, crc32c, kind, body, and the decoded rows and piece
     /// table against the entry). One read per extent region the range occupies. A range
@@ -1452,9 +1469,50 @@ impl ReaderState {
         if directory.sorted {
             return Ok(());
         }
-        let mut decoded = Vec::new();
         let spilled = !directory.spilled.is_empty();
+        let mut decoded = self.decode_spilled(range)?;
+        let directory = &mut self.directory[range];
+        decoded.append(&mut directory.entries);
+        decoded.sort_by_key(ChunkEntry::order_key);
+        directory.entries = decoded;
+        directory.spilled = Vec::new();
+        directory.sorted = true;
         if spilled {
+            self.release_spill();
+        }
+        Ok(())
+    }
+
+    /// Range `range`'s entries in directory order, its spilled segments
+    /// decoded into the returned vector alone: the range's directory is left
+    /// as it was, so the next listing reads those segments again.
+    fn peek_entries(&mut self, range: usize) -> Result<Vec<ChunkEntry>> {
+        let Some(directory) = self.directory.get(range) else {
+            return Err(ExtentError::Range {
+                range,
+                why: "past the reader's ranges",
+            });
+        };
+        if directory.sorted {
+            return Ok(directory.entries.clone());
+        }
+        let mut out = self.decode_spilled(range)?;
+        out.extend_from_slice(&self.directory[range].entries);
+        out.sort_by_key(ChunkEntry::order_key);
+        Ok(out)
+    }
+
+    /// Read and decode range `range`'s spilled directory segments, verifying
+    /// each, counting the reads; the range's directory is not changed.
+    fn decode_spilled(&mut self, range: usize) -> Result<Vec<ChunkEntry>> {
+        let Some(directory) = self.directory.get(range) else {
+            return Err(ExtentError::Range {
+                range,
+                why: "past the reader's ranges",
+            });
+        };
+        let mut decoded = Vec::new();
+        if !directory.spilled.is_empty() {
             let Some((spill, _)) = &self.spill else {
                 return Err(ExtentError::Range {
                     range,
@@ -1484,16 +1542,7 @@ impl ReaderState {
                 })?;
             }
         }
-        let directory = &mut self.directory[range];
-        decoded.append(&mut directory.entries);
-        decoded.sort_by_key(ChunkEntry::order_key);
-        directory.entries = decoded;
-        directory.spilled = Vec::new();
-        directory.sorted = true;
-        if spilled {
-            self.release_spill();
-        }
-        Ok(())
+        Ok(decoded)
     }
 
     /// Drop one range's hold on the spill file, deleting it once no range

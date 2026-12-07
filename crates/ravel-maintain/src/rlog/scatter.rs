@@ -26,15 +26,17 @@
 //!    [`DeadlineAbandonReason::BetweenLevels`] stops a unit past its
 //!    deadline with an error.
 //! 6. After the spill, [`decide`]: a gathered row with a residual attribute
-//!    that has no column in its input, more distinct dynamic column `(name,
-//!    type)` pairs than the published writer's column cap, or a spilled row
-//!    total other than the unit's record count refuses. The overflow check
-//!    also covers the moved typed attribute occurrence the emit stage
-//!    refuses ([`super::scatter_emit::ScatterIneligible`]): the ranged
-//!    gatherer moves an `attrs_raw` pair into a column cell only for a pair
-//!    its object has no column for, and counts that row as overflowed.
+//!    that has no column in its input, or more distinct dynamic column
+//!    `(name, type)` pairs than the published writer's column cap, refuses.
+//!    The overflow check also covers the moved typed attribute occurrence
+//!    the emit stage refuses ([`super::scatter_emit::ScatterIneligible`]):
+//!    the ranged gatherer moves an `attrs_raw` pair into a column cell only
+//!    for a pair its object has no column for, and counts that row as
+//!    overflowed. A spilled row total other than the inputs' footer total
+//!    is not a refusal: [`spill_inputs`] returns it as an invariant error.
 //! 7. [`plan_windows`] replays the build's windows from the spill's chunk
-//!    entries and refuses a carry over the window budget.
+//!    entries, one reader range at a time, and refuses a carry over the
+//!    window budget.
 //! 8. [`build_parts`] lands each part through `finalize_part`, which checks
 //!    the run deadline before the part's PUT.
 //!
@@ -55,7 +57,7 @@ use ravel_logseg::{LogStreamId, RlogConfig};
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 
 use super::scatter_build::{
-    ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, build_parts, plan_windows,
+    ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, WindowPlan, build_parts, plan_windows,
 };
 use super::scatter_spill::{DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, spill_inputs};
 use super::{
@@ -109,13 +111,6 @@ pub(super) enum ScatterRefusal {
     /// the published writer's column cap.
     #[error("the unit holds more than {cap} distinct dynamic column (name, type) pairs")]
     ColumnPairs { cap: usize },
-    /// The spill's row total is not the unit's record count.
-    #[error("spilled {spilled} rows ({stream_rows} by stream) of the unit's {records}")]
-    RowTotal {
-        spilled: u64,
-        stream_rows: u64,
-        records: u64,
-    },
     /// A stream would carry more than the window budget into its next window.
     #[error(
         "stream {stream} would carry {carried} bytes into its next window, over the window \
@@ -141,7 +136,6 @@ impl ScatterRefusal {
             ScatterRefusal::ScratchCap { .. } => "scratch_cap",
             ScatterRefusal::ColumnOverflow { .. } => "column_overflow",
             ScatterRefusal::ColumnPairs { .. } => "column_pairs",
-            ScatterRefusal::RowTotal { .. } => "row_total",
             ScatterRefusal::CarryOverBudget { .. } => "carry_over_budget",
         }
     }
@@ -352,15 +346,12 @@ fn precheck(
         .ok_or(ScatterRefusal::NoScratchDir)
 }
 
-/// Check 6 of the module docs, over what the spill of a unit holding
-/// `unit_rows` records reports, with `pair_cap` the spill's column pair cap.
+/// Check 6 of the module docs, over what the spill reports, with `pair_cap`
+/// the spill's column pair cap.
 fn decide(
     overflow_rows: u64,
     column_pairs_capped: bool,
     pair_cap: usize,
-    spilled_rows: u64,
-    stream_rows: &[u64],
-    unit_rows: u64,
 ) -> Option<ScatterRefusal> {
     if overflow_rows > 0 {
         return Some(ScatterRefusal::ColumnOverflow {
@@ -369,14 +360,6 @@ fn decide(
     }
     if column_pairs_capped {
         return Some(ScatterRefusal::ColumnPairs { cap: pair_cap });
-    }
-    let by_stream = stream_rows.iter().fold(0u64, |a, n| a.saturating_add(*n));
-    if spilled_rows != unit_rows || by_stream != unit_rows {
-        return Some(ScatterRefusal::RowTotal {
-            spilled: spilled_rows,
-            stream_rows: by_stream,
-            records: unit_rows,
-        });
     }
     None
 }
@@ -468,11 +451,12 @@ async fn drop_readers<R: Send + 'static>(readers: R) {
     }
 }
 
-/// What one route run inside its scratch unit ended with: the parts and the
-/// build's figures, or a refusal with the rows the spill had read when it was
-/// decided (`None` when the spill stopped partway).
+/// What one route run inside its scratch unit ended with: the parts, the
+/// build's figures and the window plan they were checked against, or a
+/// refusal with the rows the spill had read when it was decided (`None` when
+/// the spill stopped partway).
 enum InUnit {
-    Built(MergeOutput, ScatterBuildStats),
+    Built(MergeOutput, ScatterBuildStats, WindowPlan),
     Refused(ScatterRefusal, Option<u64>),
 }
 
@@ -564,7 +548,7 @@ pub(super) async fn scatter_merge(
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
-        InUnit::Built(merged, stats) => {
+        InUnit::Built(merged, stats, planned) => {
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
@@ -575,7 +559,9 @@ pub(super) async fn scatter_merge(
                 rows = unit_rows,
                 parts = merged.parts.len(),
                 windows = stats.windows,
+                planned_windows = planned.windows,
                 peak_carried_bytes = stats.peak_carried_bytes,
+                planned_peak_carried_bytes = planned.peak_carried_bytes,
                 peak_held_bytes = stats.peak_held_bytes,
                 scratch_need_bytes = need,
                 "scatter route built the unit"
@@ -667,9 +653,6 @@ async fn run_in_unit(
                 spilled.overflow_rows,
                 spilled.column_pairs_capped,
                 plan.spill.column_pair_cap,
-                spilled.rows,
-                &spilled.stream_rows,
-                unit_rows,
             )
         });
     let refusal = match checked {
@@ -694,14 +677,15 @@ async fn run_in_unit(
         #[cfg(test)]
         encode_hold: None,
     };
-    match plan_windows(
+    let windows = match plan_windows(
         Arc::clone(&readers),
         spilled.stream_rows.clone(),
         &build_plan,
+        config.merge_memory_tracker.clone(),
     )
     .await
     {
-        Ok(_) => {}
+        Ok(windows) => windows,
         Err(ScatterBuildError::CarryOverBudget {
             stream,
             carried,
@@ -719,7 +703,7 @@ async fn run_in_unit(
             drop_readers(readers).await;
             return Err(build_error(e));
         }
-    }
+    };
 
     let target = TwoLevelTarget {
         store: unit.store,
@@ -754,6 +738,7 @@ async fn run_in_unit(
             output_record_count: built.stats.rows,
         },
         built.stats,
+        windows,
     ))
 }
 
@@ -811,31 +796,15 @@ mod tests {
     }
 
     #[test]
-    fn decide_refuses_overflow_then_pairs_then_row_total() {
-        assert_eq!(decide(0, false, 1000, 10, &[4, 6], 10), None);
+    fn decide_refuses_overflow_then_pairs() {
+        assert_eq!(decide(0, false, 1000), None);
         assert_eq!(
-            decide(2, true, 1000, 9, &[4, 6], 10),
+            decide(2, true, 1000),
             Some(ScatterRefusal::ColumnOverflow { rows: 2 })
         );
         assert_eq!(
-            decide(0, true, 1000, 9, &[4, 6], 10),
+            decide(0, true, 1000),
             Some(ScatterRefusal::ColumnPairs { cap: 1000 })
-        );
-        assert_eq!(
-            decide(0, false, 1000, 9, &[4, 6], 10),
-            Some(ScatterRefusal::RowTotal {
-                spilled: 9,
-                stream_rows: 10,
-                records: 10,
-            })
-        );
-        assert_eq!(
-            decide(0, false, 1000, 10, &[4, 5], 10),
-            Some(ScatterRefusal::RowTotal {
-                spilled: 10,
-                stream_rows: 9,
-                records: 10,
-            })
         );
     }
 
@@ -861,11 +830,6 @@ mod tests {
             },
             ScatterRefusal::ColumnOverflow { rows: 1 },
             ScatterRefusal::ColumnPairs { cap: 1 },
-            ScatterRefusal::RowTotal {
-                spilled: 0,
-                stream_rows: 0,
-                records: 1,
-            },
             ScatterRefusal::CarryOverBudget {
                 stream: 0,
                 carried: 2,
