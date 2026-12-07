@@ -721,7 +721,10 @@ impl ExtentWriter {
             return invalid(format!("{n} rows is more than a fragment holds"));
         };
         let Ok(piece_count) = u32::try_from(pieces.len()) else {
-            return invalid(format!("{} pieces is more than a fragment holds", pieces.len()));
+            return invalid(format!(
+                "{} pieces is more than a fragment holds",
+                pieces.len()
+            ));
         };
         let (Some(first_piece), Some(last_piece)) = (pieces.first(), pieces.last()) else {
             return invalid("a fragment holds at least one piece".into());
@@ -2431,10 +2434,7 @@ mod tests {
             input_ordinal: inputs[i],
             source_row: src[i],
         });
-        (
-            keys.clone().min().expect("rows"),
-            keys.max().expect("rows"),
-        )
+        (keys.clone().min().expect("rows"), keys.max().expect("rows"))
     }
 
     fn config(zstd: Option<i32>, budget: usize) -> ExtentConfig {
@@ -4015,7 +4015,10 @@ mod tests {
         };
         let first_differs = frags.iter().filter(|f| bounds(f).0 != edge(f).0).count();
         let last_differs = frags.iter().filter(|f| bounds(f).1 != edge(f).1).count();
-        assert!(first_differs > 5 && last_differs > 5, "{first_differs} {last_differs}");
+        assert!(
+            first_differs > 5 && last_differs > 5,
+            "{first_differs} {last_differs}"
+        );
 
         for spill in [false, true] {
             let mut cfg = config(None, 1024);
@@ -4063,7 +4066,14 @@ mod tests {
         repeated.ts_ns[4] = repeated.ts_ns[3];
         let mut repeated_src = src.clone();
         repeated_src[4] = repeated_src[3];
-        let cases: [(&str, Vec<Piece>, &[u64], &ColumnarLogBatch, &str); 8] = [
+        type Refusal<'a> = (
+            &'a str,
+            Vec<Piece>,
+            &'a [u64],
+            &'a ColumnarLogBatch,
+            &'a str,
+        );
+        let cases: [Refusal; 8] = [
             ("no pieces", vec![], &src, &b, "at least one piece"),
             (
                 "an empty piece",
@@ -4118,7 +4128,9 @@ mod tests {
         let before = w.counters();
         for (what, t, src, b, why) in cases {
             match w.push_pieces(s, &t, src, b) {
-                Err(ExtentError::InvalidFragment(got)) => assert!(got.contains(why), "{what}: {got}"),
+                Err(ExtentError::InvalidFragment(got)) => {
+                    assert!(got.contains(why), "{what}: {got}")
+                }
                 other => panic!("{what}: expected InvalidFragment, got {other:?}"),
             }
             assert_eq!(w.counters(), before, "{what}: nothing written");
@@ -4420,11 +4432,11 @@ mod tests {
         let streams: Vec<(u32, usize)> = (0..489u32)
             .map(|s| (s, if s < 488 { INPUTS } else { 144 }))
             .collect();
-        assert_eq!(
-            streams.iter().map(|&(_, n)| n * PIECE).sum::<usize>(),
-            ROWS
-        );
-        let ranges: Vec<Range<u32>> = (0..489u32).step_by(64).map(|s| s..(s + 64).min(489)).collect();
+        assert_eq!(streams.iter().map(|&(_, n)| n * PIECE).sum::<usize>(), ROWS);
+        let ranges: Vec<Range<u32>> = (0..489u32)
+            .step_by(64)
+            .map(|s| s..(s + 64).min(489))
+            .collect();
         // One stream's rows: per input an 8-row sorted run starting at a
         // time of its own, so the runs overlap.
         let stream_rows = |s: u32, inputs: usize| -> Vec<(Vec<u64>, Vec<LogRecord>)> {
@@ -4454,7 +4466,7 @@ mod tests {
                 let mut cfg = config(zstd, 1 << 20);
                 cfg.extent_target_bytes = 64 << 20;
                 let mut w = writer(&unit, ranges.clone(), cfg);
-                let mut write = std::time::Duration::ZERO;
+                let mut write_time = std::time::Duration::ZERO;
                 for &(s, inputs) in &streams {
                     let runs = stream_rows(s, inputs);
                     if many {
@@ -4472,7 +4484,7 @@ mod tests {
                         let b = batch_of(&recs);
                         let t = std::time::Instant::now();
                         w.push_pieces(stream(s), &pieces, &src, &b).expect("push");
-                        write += t.elapsed();
+                        write_time += t.elapsed();
                     } else {
                         let batches: Vec<_> = runs
                             .into_iter()
@@ -4482,12 +4494,12 @@ mod tests {
                         for (input, (src, b)) in batches.iter().enumerate() {
                             w.push(stream(s), input as u32, src, b).expect("push");
                         }
-                        write += t.elapsed();
+                        write_time += t.elapsed();
                     }
                 }
                 let t = std::time::Instant::now();
                 let r = w.finish().expect("finish");
-                write += t.elapsed();
+                write_time += t.elapsed();
                 let c = r.counters();
                 assert_eq!(c.rows_written, ROWS as u64);
                 let fragments = if many { 489 } else { ROWS / PIECE };
@@ -4503,7 +4515,7 @@ mod tests {
                 assert_eq!(entries, fragments);
                 assert_eq!(c.directory_spills, 0);
 
-                let mut read = std::time::Duration::ZERO;
+                let mut read_time = std::time::Duration::ZERO;
                 let mut rows_read = 0usize;
                 for i in 0..ranges.len() {
                     let entries = r.entries(i).expect("entries");
@@ -4511,14 +4523,14 @@ mod tests {
                     for window in entries.chunks(per_window) {
                         let t = std::time::Instant::now();
                         let got = r.read_entries(window).expect("read");
-                        read += t.elapsed();
+                        read_time += t.elapsed();
                         rows_read += got.iter().map(|f| f.batch.num_rows).sum::<usize>();
                     }
                 }
                 assert_eq!(rows_read, ROWS);
                 assert_eq!(r.counters().pieces_read, (ROWS / PIECE) as u64);
-                let write_ns = write.as_nanos() as f64 / ROWS as f64;
-                let read_ns = read.as_nanos() as f64 / ROWS as f64;
+                let write_ns = write_time.as_nanos() as f64 / ROWS as f64;
+                let read_ns = read_time.as_nanos() as f64 / ROWS as f64;
                 let bytes_row = c.bytes_written as f64 / ROWS as f64;
                 let entries_per_m = entries as f64 * 1e6 / ROWS as f64;
                 eprintln!(
@@ -4556,8 +4568,16 @@ mod tests {
                 "4096-row of 8-row pieces raw" => 30.0..110.0,
                 _ => 3.0..45.0,
             };
-            assert!(bytes_band.contains(&bytes_row), "{arm}: {bytes_row:.1} B/row");
-            assert!(write_ns + read_ns < 20_000.0, "{arm}: {write_ns:.0} + {read_ns:.0} ns/row");
+            assert!(
+                bytes_band.contains(&bytes_row),
+                "{arm}: {bytes_row:.1} B/row"
+            );
+            // hygiene-allow: wall-clock -- an ignored release probe whose
+            // subject is real time; the ceiling is twenty times the expectation.
+            assert!(
+                write_ns + read_ns < 20_000.0,
+                "{arm}: {write_ns:.0} + {read_ns:.0} ns/row"
+            );
             assert_eq!(runs.len(), REPS);
         }
     }
@@ -4592,6 +4612,9 @@ mod tests {
             u32,
             Vec<(String, AttrValue)>,
         );
+
+        /// Stream, first input, pieces as (input delta, rows), dictionary.
+        type PiecedFragment = (u32, u32, Vec<(u32, Vec<Row>)>, bool);
 
         fn row() -> impl Strategy<Value = Row> {
             (
@@ -4794,7 +4817,7 @@ mod tests {
         /// Multi-piece fragments from generated pieces: stream, first input,
         /// per piece the input delta (ignored for the first) and rows,
         /// dictionaries.
-        fn build_pieced(fragments: Vec<(u32, u32, Vec<(u32, Vec<Row>)>, bool)>) -> Vec<Frag> {
+        fn build_pieced(fragments: Vec<PiecedFragment>) -> Vec<Frag> {
             let mut built = Vec::new();
             for (s, first_input, pieces, dict) in fragments {
                 let mut input = first_input;
