@@ -2,6 +2,10 @@
 //! (issue #4956). See benchmarks/logs-ingest-cpu/README.md for how to run it
 //! and what each figure means.
 //!
+//! Requests default to the cluster benchmark's shape, one `ResourceLogs` per
+//! (host, app) stream with about 1.2 records each; `--shape grouped` sends the
+//! first round's 50 streams of 40 records per request.
+//!
 //! Prints one text table per repetition and a summary to stderr, one JSON
 //! object to stdout, and exits non-zero when any repetition fails a check.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
