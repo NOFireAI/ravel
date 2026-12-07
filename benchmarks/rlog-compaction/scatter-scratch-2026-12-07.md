@@ -7,19 +7,35 @@ back (`ExtentReader::read_entries`), at 5.67 us/record of the 4 GiB run.
 This file changes the scratch extent's codec and read path one step at a
 time on the same fixture. The route's output must not change by one byte.
 
+## Result
+
+| Figure | Baseline | After | Change | Target (#4976) | Verdict |
+|---|---|---|---|---|---|
+| Push + read back, 4 GiB (profile build) | 5.73 | 4.17 | -1.56 | 3.0-4.0 | above the band by 0.17, under the 4.5 miss line |
+| Push + read back, 256 MiB (profile build) | 7.40 | 6.12 | -1.28 | not set | - |
+| Process CPU, 4 GiB (release build) | 37.30 | 35.39 | -1.91 | -1.7 to -2.7 | in the band |
+| Process CPU, 256 MiB (release build) | 39.79 | 38.12 | -1.67 | -1.7 to -2.7 | 0.03 under the band |
+| Scratch over stored, 4 GiB | 2.245 | 3.148 | | 2.2-5 | in the band |
+| Scratch over stored, 256 MiB | 3.275 | 5.213 | | 2.2-5 | above the band, under the 6 miss line |
+| Output identity | | | | equal | equal in all 28 completed runs |
+
+Figures are us/record, each the mean of two runs (tables below). No miss
+line was crossed: push + read back at 4 GiB stayed under 4.5, scratch
+stayed under 6, and the output was byte-identical in every run.
+
 ## Stamp
 
 | What | Value |
 |---|---|
-| Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 7R13, 30.6 GiB RAM (`MemTotal` 32,132,612 kB), kernel 7.0.0-1011-aws; fleet executor shared with other sessions' builds |
+| Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 7R13, 30.6 GiB RAM (`MemTotal` 32,132,612 kB), kernel 7.0.0-1011-aws; fleet executor shared with other sessions' builds and profiles |
 | Toolchain | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| Source | baseline binaries built from commit 1de2ac2f4e8a, copied to `.gate-logs/bin/{rel,prof}-base` |
+| Source | baseline binaries from commit 1de2ac2f4e8a (`.gate-logs/bin/{rel,prof}-base`); the zstd -1, lz4 and raw arms from one profile binary built on the baseline with a temporary, uncommitted environment switch that picks the scratch codec (`prof-exp`); change 2 from cde8039 (`prof-c2`); change 3 from 2d7755b (`prof-c3`, `rel-c3`) |
 | Timing build | `CARGO_BUILD_JOBS=4 cargo build --release -p ravel-bench --bin rlog_compaction_profile` |
 | Profile build | `cd crates/ravel-bench && env -u RUSTFLAGS CARGO_BUILD_JOBS=4 cargo profile-build --bin rlog_compaction_profile`, run with `RAVEL_BENCH_PROFILE_SVG=<run>.svg RLOG_COMPACTION_PROFILE_SAMPLE_LIBC=1`, 997 Hz |
 | Store | in-memory `MemoryStore` behind a timing wrapper; scratch on the local disk under `.gate-logs/scratch/<run>`, a fresh directory per run, removed after it |
-| Workers | one: 1 spill worker, 1 range worker, 1 encode task, each pinned with `taskset -c <cpu>` |
-| Concurrency | up to three runs at once, each on its own physical core (vCPU 2, 4 or 6; vCPU n and n+8 are SMT siblings, so 10, 12 and 14 stay idle for them) |
-| Load average | 1-minute load average read just before each run and just after |
+| Workers | one: 1 spill worker, 1 range worker, 1 encode task, each run pinned with `taskset -c <cpu>` |
+| Concurrency | up to four runs at once, each on its own physical core. The first batches used vCPU 2, 4 and 6; once another session's profiles took vCPU 6, the rest used 2, 4, 5 and 7 (vCPU n and n+8 are SMT siblings). Builds and tests ran on vCPU 0, 1, 3, 8, 9 and 11 |
+| Load average | 1-minute load average read just before each run and just after; it ran from 1.62 to 9.94 |
 
 ## Commands
 
@@ -44,7 +60,8 @@ samples over records in (us/record). Process CPU is the binary's
 `process_cpu_s` over records in. Scratch over stored is
 `scatter.scratch_over_stored`. Identity is the binary's `output_identity`:
 the L1 segment keys, the blake3 of their bytes and of the compaction
-record.
+record. Runs were interleaved: each batch held arms of different kinds at
+both sizes, and an arm's two runs fell in different batches.
 
 ## Pre-registration
 
@@ -82,8 +99,172 @@ Miss: push + read back above 4.5 at 4 GiB, scratch over stored above 6, any iden
 | base-4g-a | 4 GiB | 1.62 / 2.62 | 3.00 | 2.65 | 5.65 | 32.57 | 2.245 | equal |
 | base-4g-b | 4 GiB | 2.41 / 5.40 | 3.05 | 2.77 | 5.82 | 36.42 | 2.245 | equal |
 | base-256m-a | 256 MiB | 1.62 / 4.55 | 4.42 | 2.79 | 7.21 | 38.29 | 3.275 | equal |
+| base-256m-b | 256 MiB | 1.85 / 7.80 | 4.44 | 3.15 | 7.59 | 40.37 | 3.275 | equal |
 
 The earlier file's 4 GiB run had push 3.00 and read back 2.67 (5.67).
-Identity in every baseline run: 19 L1 segment keys, segments blake3
+Identity in every run of this file: 19 L1 segment keys, segments blake3
 `98f7cce8e05a577c2f09458ae712d5de01b10b6b6bc3a26df2ee1c1b1c7e8d1d`, record
 blake3 `4aaeeca60062fbe20095d2bc2cfeb9717b706549aa5c652c78b0f4c0db7e52f3`.
+
+## Change 1: the frame codec
+
+| Run | Codec | Load before/after | Push | Read back | Push + read back | Process CPU | Scratch / stored | Identity |
+|---|---|---|---|---|---|---|---|---|
+| zm1-4g-a | zstd -1 | 2.41 / 2.64 | 3.08 | 2.37 | 5.45 | 34.30 | 2.817 | equal |
+| zm1-4g-b | zstd -1 | 7.80 / 6.46 | 2.82 | 3.33 | 6.15 | 38.49 | 2.817 | equal |
+| zm1-256m-a | zstd -1 | 1.85 / 7.80 | 4.12 | 3.40 | 7.52 | 40.00 | 4.867 | equal |
+| zm1-256m-b | zstd -1 | 5.91 / 4.21 | 4.06 | 2.55 | 6.61 | 38.94 | 4.867 | equal |
+| lz4-4g-a | lz4 block | 2.41 / 5.61 | 2.49 | 2.30 | 4.80 | 35.58 | 3.148 | equal |
+| lz4-4g-b | lz4 block | 7.80 / 5.99 | 2.58 | 2.92 | 5.50 | 38.95 | 3.148 | equal |
+| lz4-256m-a | lz4 block | 1.85 / 7.80 | 3.68 | 3.03 | 6.71 | 38.88 | 5.213 | equal |
+| lz4-256m-b | lz4 block | 6.46 / 6.48 | 3.68 | 2.48 | 6.16 | 38.91 | 5.213 | equal |
+| none-4g-a | raw | 7.80 / 5.91 | - | - | - | - | - | fell back |
+
+Means of two runs:
+
+| Codec | 4 GiB push | read back | push + read back | scratch | 256 MiB push | read back | push + read back | scratch |
+|---|---|---|---|---|---|---|---|---|
+| zstd 1 (baseline) | 3.02 | 2.71 | 5.73 | 2.245 | 4.43 | 2.97 | 7.40 | 3.275 |
+| zstd -1 | 2.95 | 2.85 | 5.80 | 2.817 | 4.09 | 2.98 | 7.06 | 4.867 |
+| lz4 block | 2.54 | 2.61 | 5.15 | 3.148 | 3.68 | 2.75 | 6.44 | 5.213 |
+| raw | fell back | | | over 6 | not measured | | | |
+
+Raw frames fail the 6x condition on the route's own check: in none-4g-a
+the spill's scratch writes passed the allowance of 600% of the 854,089,716
+stored input bytes (5,124,538,296 bytes), the route refused with
+`fallback_reason "scratch_need"`, and the two-level route built all
+5,979,022 records. Its 256 MiB run was stopped after 285 s because it
+shared a core with another session's profile, and was not repeated: every
+measured codec wrote more scratch at 256 MiB than at 4 GiB, so raw frames
+are expected to fail the same condition there too. zstd -5 was not
+measured, for time; it is the comparison this file leaves open.
+
+Pick: lz4 block, the lowest push + read back at both sizes with scratch
+under 6x at both. It misses the pre-registered push band (2.54 against
+1.5-2.0 at 4 GiB): lz4's hash table lookups are 42% of the push stage
+after the last change (frames below). `DEFAULT_ZSTD_LEVEL` in
+`crates/ravel-maintain/src/rlog_scratch_extent.rs` is `None` (lz4) with
+these figures in its comment; `ExtentConfig::zstd_level` still selects
+zstd for a caller that names a level.
+
+## Change 2: read buffers kept per reader
+
+The reader keeps up to one set of read buffers per concurrent caller (the
+region read from the extent, the decompression context and output, the
+frame lengths) while a set holds at most 16 MiB. The region and the lz4
+output buffer grow only when a read needs more, and only the growth is
+zero-filled.
+
+| Run | Load before/after | Push | Read back | Push + read back | Process CPU | Scratch / stored | Identity |
+|---|---|---|---|---|---|---|---|
+| c2-4g-a | 3.47 / 8.72 | 2.46 | 2.46 | 4.92 | 36.83 | 3.148 | equal |
+| c2-4g-b | 4.17 / 9.94 | 2.47 | 2.50 | 4.97 | 37.53 | 3.148 | equal |
+| c2-256m-a | 3.47 / 6.35 | 3.67 | 2.88 | 6.55 | 39.42 | 5.213 | equal |
+| c2-256m-b | 4.17 / 6.85 | 3.68 | 3.24 | 6.92 | 40.20 | 5.213 | equal |
+
+Read back means 2.48 at 4 GiB (lz4 alone 2.61, -0.13) and 3.06 at 256 MiB
+(lz4 alone 2.75, +0.31). The change is not resolvable above run-to-run
+noise at either size and misses its pre-registered -0.6 to -1.0. It was
+kept because it costs nothing measurable and change 3 is measured on top
+of it. `malloc` is still the top read-back frame after it (25.3% in
+c2-4g-a, 27.3% in c3-4g-a, 15.7% plus 7.8% `calloc` in base-4g-a), so
+most of the stage's allocation is the decoded batch's own columns, which
+this change does not keep.
+
+## Change 3: structural checks only on read back
+
+A read back no longer runs `ColumnarLogBatch::validate` over the decoded
+batch. The decoder still checks what the decode itself relies on (slot and
+dictionary indices in range, nested-value slots ascending, no duplicate
+column) and returns a typed error when the frame breaks it; the content
+checks the writer ran before it encoded the batch are not repeated, and
+the frame's crc32c, checked before any decode, covers every byte.
+
+| Run | Load before/after | Push | Read back | Push + read back | Process CPU | Scratch / stored | Identity |
+|---|---|---|---|---|---|---|---|
+| c3-4g-a | 3.47 / 8.40 | 2.47 | 1.56 | 4.03 | 36.15 | 3.148 | equal |
+| c3-4g-b | 4.17 / 9.85 | 2.48 | 1.83 | 4.31 | 36.75 | 3.148 | equal |
+| c3-256m-a | 3.47 / 6.46 | 3.69 | 2.41 | 6.10 | 39.39 | 5.213 | equal |
+| c3-256m-b | 4.17 / 7.09 | 3.68 | 2.46 | 6.15 | 39.28 | 5.213 | equal |
+
+Read back means 1.70 at 4 GiB (-0.78 from change 2) and 2.43 at 256 MiB
+(-0.63). Both fall outside the pre-registered -0.2 to -0.35: re-validation
+cost more than predicted. In c2-4g-a's read back, `run_utf8_validation`
+(6.5%) and `from_utf8` (5.1%) were two of the top leaf frames; neither is
+in c3-4g-a's top twelve. Push + read back after all three changes: 4.17 at 4 GiB and
+6.12 at 256 MiB.
+
+## Process CPU (release build)
+
+The profile build's process CPU moves with the host's load more than with
+the change: its spill partition stage, code no change touched, ran from
+5.43 to 8.33 us/record across these runs. Process CPU was measured again
+on release builds, base and change 3 interleaved in two batches, each arm
+once per batch on swapped cores.
+
+| Run | Group memory | Load before/after | Process CPU | Wall (s) | Scratch / stored | Identity |
+|---|---|---|---|---|---|---|
+| rel-base-4g-a | 4 GiB | 2.47 / 8.10 | 37.12 | 222.4 | 2.245 | equal |
+| rel-base-4g-b | 4 GiB | 5.22 / 8.02 | 37.47 | 224.3 | 2.245 | equal |
+| rel-c3-4g-a | 4 GiB | 2.47 / 8.47 | 35.48 | 212.7 | 3.148 | equal |
+| rel-c3-4g-b | 4 GiB | 5.22 / 8.49 | 35.29 | 211.7 | 3.148 | equal |
+| rel-base-256m-a | 256 MiB | 2.47 / 6.34 | 39.55 | 274.8 | 3.275 | equal |
+| rel-base-256m-b | 256 MiB | 5.22 / 6.16 | 40.03 | 272.2 | 3.275 | equal |
+| rel-c3-256m-a | 256 MiB | 2.47 / 6.34 | 38.22 | 270.9 | 5.213 | equal |
+| rel-c3-256m-b | 256 MiB | 5.22 / 6.52 | 38.02 | 269.5 | 5.213 | equal |
+
+Means: 4 GiB 37.30 to 35.39 (-1.91), 256 MiB 39.79 to 38.12 (-1.67). In
+each batch the change 3 run was the cheaper one at both sizes. Wall is the
+binary's `wall_s`, which leaves out seeding the inputs (`seed_wall_s`).
+
+## Frames after the last change
+
+c3-4g-a, top leaf frames by share of the stage:
+
+| Push (`ExtentWriter::push_pieces`) | Share | Read back (`ExtentReader::read_entries`) | Share |
+|---|---|---|---|
+| lz4 `HashTable4K::get_at` | 42.3% | `malloc` | 27.3% |
+| `usize::checked_sub` | 10.2% | `Bitmap::push` | 6.7% |
+| `copy_nonoverlapping` | 8.2% | `Vec<u8>::push_mut` | 6.6% |
+| `str::from_utf8` (the push side's `validate`) | 8.0% | `Dec::uvar` | 6.6% |
+| `Bitmap::get` | 6.9% | `VarBytes::try_push` | 5.9% |
+| `equal_same_length` | 4.0% | `index_mut` | 5.7% |
+| `ptr::write::<u8>` | 3.8% | `copy_nonoverlapping` | 5.4% |
+| `write` | 2.1% | `ptr::copy` | 5.2% |
+| `put_bitmap` | 1.9% | `overflowing_sub` | 3.3% |
+| `ColumnarLogBatch::check` closure (push side) | 1.7% | `ptr::write::<u32>` | 3.0% |
+
+The frame reads themselves (`pread`) are 3.0% of the read back, and the
+push's crc32c 1.6%.
+
+What remains: the push stage is now mostly lz4's match search, and the
+read back mostly allocation and per-cell pushes while it rebuilds the
+batch. Decoding presence bitmaps in bulk instead of one `Bitmap::push` per
+row, and sizing the decoded columns before filling them, are the next
+candidates; neither was tried here.
+
+## Identity
+
+All 28 completed runs (20 profile, 8 release) produced 19 L1 segment keys, segments
+blake3 `98f7cce8e05a577c2f09458ae712d5de01b10b6b6bc3a26df2ee1c1b1c7e8d1d`
+and record blake3
+`4aaeeca60062fbe20095d2bc2cfeb9717b706549aa5c652c78b0f4c0db7e52f3`, the
+baseline's. The raw-frame run produced the two-level route's output and is
+not counted.
+
+## Against the issue's figures
+
+| Figure | Issue target | Pre-registered | Measured | Verdict |
+|---|---|---|---|---|
+| Push + read back, 4 GiB | from 5.67 to 3.0-4.0 | 3.2-3.9 | 4.17 (4.03, 4.31) | missed the band by 0.17; under the 4.5 miss line |
+| Push + read back, 256 MiB | | 4.4-5.4 | 6.12 (6.10, 6.15) | missed the pre-registered band; push stayed at 3.68 |
+| Process CPU, 4 GiB | down 1.7-2.7 | down 1.7-2.6 | down 1.91 (release) | in the band |
+| Process CPU, 256 MiB | | | down 1.67 (release) | |
+| Scratch over stored, 4 GiB | 2.2-5 | 2.6-4.0 | 3.148 | in the band |
+| Scratch over stored, 256 MiB | 2.2-5 | 3.6-5.5 | 5.213 | above the issue's band, in the pre-registered one, under 6 |
+| Output | unchanged | unchanged | unchanged | met |
+
+The miss at 4 GiB has two parts: lz4's push cost (2.54, pre-registered
+1.5-2.0) and change 2, which saved nothing measurable against a
+pre-registered 0.6-1.0. Change 3 saved more than pre-registered and
+covered part of both.

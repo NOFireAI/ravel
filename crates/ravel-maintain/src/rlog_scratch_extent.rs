@@ -298,7 +298,11 @@ pub struct ExtentConfig {
     pub zstd_level: Option<i32>,
 }
 
-/// lz4 block frames: push + read back 4.80 us/record against zstd 1's 5.82, scratch 3.15x stored against 2.25x (4 GiB, 57 fields).
+/// lz4 block frames. On the 57-field profile fixture at 4 GiB of group
+/// memory, push + read back took 5.15 us/record against zstd 1's 5.73 and
+/// zstd -1's 5.80, for scratch at 3.15x stored against 2.25x and 2.82x; raw
+/// frames needed more than the route's 6x scratch cap (two runs each,
+/// benchmarks/rlog-compaction/scatter-scratch-2026-12-07.md).
 const DEFAULT_ZSTD_LEVEL: Option<i32> = None;
 
 impl Default for ExtentConfig {
@@ -5193,7 +5197,7 @@ mod tests {
                         .enumerate()
                         .filter(|&(c, &(_, presence, _))| match presence {
                             0 => true,
-                            1 => (row + c as u64 + seed) % 8 == 0,
+                            1 => seed.wrapping_add(row + c as u64).is_multiple_of(8),
                             _ => false,
                         })
                         .map(|(c, &(kind, _, cardinality))| {
@@ -5201,7 +5205,7 @@ mod tests {
                             let value = match kind {
                                 0 => AttrValue::Str(format!("v{v}")),
                                 1 => AttrValue::I64(v as i64 - 2),
-                                _ => AttrValue::Bool(v % 2 == 0),
+                                _ => AttrValue::Bool(v.is_multiple_of(2)),
                             };
                             (format!("attr.{c:02}"), value)
                         })
