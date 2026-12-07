@@ -1431,13 +1431,14 @@ fn decode_frames(
             let e = &entries[i];
             let path = &files[i].path;
             let start = (e.offset - lo) as usize;
-            let frame = region
-                .get(start..start + e.len as usize)
-                .ok_or_else(|| ExtentError::Corrupt {
-                    path: path.clone(),
-                    offset: e.offset,
-                    why: "frame past the region read".into(),
-                })?;
+            let frame =
+                region
+                    .get(start..start + e.len as usize)
+                    .ok_or_else(|| ExtentError::Corrupt {
+                        path: path.clone(),
+                        offset: e.offset,
+                        why: "frame past the region read".into(),
+                    })?;
             let payload = check_frame(
                 frame,
                 e.crc,
@@ -1454,7 +1455,10 @@ fn decode_frames(
             let (pieces, source_rows, batch) =
                 decode_payload(payload, &mut scratch.lens).map_err(corrupt)?;
             check_decoded(e, &pieces, &source_rows, &batch).map_err(corrupt)?;
-            decoded.push((i, ScratchFragment::new(e.stream, pieces, source_rows, batch)));
+            decoded.push((
+                i,
+                ScratchFragment::new(e.stream, pieces, source_rows, batch),
+            ));
         }
         first = end;
     }
@@ -2994,6 +2998,118 @@ mod tests {
                 drop(r);
                 std::fs::remove_dir_all(&unit).expect("cleanup");
             }
+        }
+    }
+
+    /// Three fragments of 6, 3 and 1 mixed rows in one range of one extent,
+    /// their directory spilled: written with `codec`, the reader, the
+    /// fragments in directory order, the extent's path and the spilled
+    /// directory's path.
+    fn small_extent(unit: &Path, codec: Codec) -> (ExtentReader, Vec<Frag>, PathBuf, PathBuf) {
+        let frags: Vec<Frag> = [6usize, 3, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(s, rows)| {
+                let s = stream(s as u32);
+                let b = batch_of(&mixed_records(s, rows, 0));
+                let b = if rows == 3 { b.with_dictionaries() } else { b };
+                (s, one(0, &b), (0..rows as u64).collect(), b)
+            })
+            .collect();
+        let mut cfg = config((codec == Codec::Zstd).then_some(1), 1 << 20);
+        cfg.directory_memory_budget_bytes = 1;
+        let mut w = writer(unit, one_range(0..10), cfg);
+        if codec == Codec::Raw {
+            w.compressor = None;
+        }
+        for (s, pieces, src, b) in &frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
+        }
+        let dir = w.dir().expect("dir").to_path_buf();
+        let r = w.finish().expect("finish");
+        assert_eq!(r.lock().extents.len(), 1);
+        assert_eq!(r.counters().directory_spills, 1);
+        (r, frags, extent_path(&dir, 0), dir.join(DIRECTORY_FILE))
+    }
+
+    /// `r`'s range 0 read in one call, then entry by entry, longest frame
+    /// first: `Ok` with exactly `frags`' fragments, or the first error.
+    fn read_small_extent(r: &ExtentReader, frags: &[Frag]) -> Result<()> {
+        let entries = r.entries(0)?;
+        assert_eq!(entries.len(), frags.len());
+        let lens: Vec<u32> = entries.iter().map(|e| e.len).collect();
+        assert!(lens.windows(2).all(|w| w[0] > w[1]), "{lens:?}");
+        let got = r.read_entries(&entries)?;
+        assert_eq!(got.len(), frags.len());
+        for (g, f) in got.iter().zip(frags) {
+            same_frag(g, f);
+        }
+        for (e, f) in entries.iter().zip(frags) {
+            let got = r.read_entries(std::slice::from_ref(e))?;
+            assert_eq!(got.len(), 1);
+            same_frag(&got[0], f);
+        }
+        Ok(())
+    }
+
+    /// Every byte of a small extent and of its spilled directory flipped,
+    /// every truncation of either file, and one byte inserted at every
+    /// offset of either: each read is a typed error or exactly the original
+    /// fragments, never a panic and never other rows.
+    #[test]
+    fn every_flip_truncation_and_insertion_is_a_typed_error_or_the_original_rows() {
+        #[derive(Debug, Clone, Copy)]
+        enum Damage {
+            Flip(usize),
+            Truncate(usize),
+            Insert(usize),
+        }
+        for codec in CODECS {
+            let unit = unit_dir();
+            let (r, frags, extent, directory) = small_extent(&unit, codec);
+            let sizes = [
+                std::fs::metadata(&extent).expect("extent").len() as usize,
+                std::fs::metadata(&directory).expect("directory").len() as usize,
+            ];
+            // Undamaged, read in one call and entry by entry through one
+            // reader, longest frame first.
+            read_small_extent(&r, &frags).expect("undamaged");
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+            let (mut errors, mut originals) = (0usize, 0usize);
+            for (file, size) in sizes.into_iter().enumerate() {
+                let damages = (0..size)
+                    .flat_map(|i| [Damage::Flip(i), Damage::Truncate(i), Damage::Insert(i)])
+                    .chain([Damage::Insert(size)]);
+                for damage in damages {
+                    let unit = unit_dir();
+                    let (r, frags, extent, directory) = small_extent(&unit, codec);
+                    let path = if file == 0 { extent } else { directory };
+                    let mut bytes = std::fs::read(&path).expect("read");
+                    match damage {
+                        Damage::Flip(i) => bytes[i] = !bytes[i],
+                        Damage::Truncate(i) => bytes.truncate(i),
+                        Damage::Insert(i) => bytes.insert(i, 0x5a),
+                    }
+                    std::fs::write(&path, &bytes).expect("write");
+                    match read_small_extent(&r, &frags) {
+                        Ok(()) => originals += 1,
+                        Err(
+                            ExtentError::Corrupt { .. }
+                            | ExtentError::StaleFormat { .. }
+                            | ExtentError::Io { .. },
+                        ) => errors += 1,
+                        Err(other) => panic!("{codec:?} file {file} {damage:?}: {other:?}"),
+                    }
+                    drop(r);
+                    std::fs::remove_dir_all(&unit).expect("cleanup");
+                }
+            }
+            eprintln!("{codec:?}: sizes {sizes:?}, {errors} errors, {originals} original reads");
+            // Only a byte appended past the last frame or the last directory
+            // record leaves every read intact.
+            assert_eq!(originals, 2, "{codec:?}");
+            assert_eq!(errors + originals, 3 * (sizes[0] + sizes[1]) + 2);
         }
     }
 
@@ -4870,6 +4986,71 @@ mod tests {
                 std::fs::remove_dir_all(&unit).expect("cleanup");
             }
 
+            /// At the profile fixture's width of 57 attribute fields, each
+            /// string, integer or bool, dense, sparse or absent, of low or
+            /// high cardinality, in multi-piece fragments with and without
+            /// dictionaries: every codec reads back every fragment field by
+            /// field, through read_range and entry by entry.
+            #[test]
+            fn fixture_width_fragments_round_trip(
+                columns in proptest::collection::vec(
+                    (0u8..3, 0u8..3, prop_oneof![1u64..6, Just(1u64 << 40)]),
+                    FIXTURE_FIELDS,
+                ),
+                fragments in proptest::collection::vec(
+                    (
+                        0u32..3,
+                        proptest::collection::vec((1u32..3, 1usize..24), 1..5),
+                        any::<bool>(),
+                        any::<u64>(),
+                    ),
+                    1..6,
+                ),
+                codec in 0usize..3,
+                budget in 1usize..65536,
+                spill in any::<bool>(),
+            ) {
+                let built: Vec<Frag> = fragments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(s, (first, pieces, dict, seed))| {
+                        fixture_fragment(s as u32, first, &pieces, dict, seed, &columns)
+                    })
+                    .collect();
+                let codec = CODECS[codec];
+                let ranges = vec![0..3, 3..6];
+                let unit = unit_dir();
+                let level = (codec == Codec::Zstd).then_some(1);
+                let mut cfg = config(level, budget);
+                if spill {
+                    cfg.directory_memory_budget_bytes = 2 * size_of::<ChunkEntry>();
+                }
+                let mut w = writer(&unit, ranges.clone(), cfg);
+                if codec == Codec::Raw {
+                    w.compressor = None;
+                }
+                for (s, pieces, src, b) in &built {
+                    w.push_pieces(*s, pieces, src, b).expect("push");
+                }
+                let r = w.finish().expect("finish");
+                for (i, range) in ranges.iter().enumerate() {
+                    let want = expected_order(&built, range);
+                    let entries = r.entries(i).expect("entries");
+                    prop_assert_eq!(entries.len(), want.len());
+                    for (e, f) in entries.iter().zip(&want).rev() {
+                        let got = r.read_entries(std::slice::from_ref(e)).expect("entry");
+                        same_frag(&got[0], f);
+                    }
+                    let whole = r.read_range(i).expect("read_range");
+                    prop_assert_eq!(whole.len(), want.len());
+                    for (g, f) in whole.iter().zip(&want) {
+                        same_frag(g, f);
+                    }
+                }
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+
             /// Multi-piece fragments: every piece starts at the same time,
             /// so pieces overlap; entries carry the bounds over every row,
             /// and read_range and read_entries return each piece's rows and
@@ -4976,6 +5157,65 @@ mod tests {
                 built.push((stream(s), pieces, ordinals, b));
             }
             built
+        }
+
+        /// The profile fixture's attribute field count.
+        const FIXTURE_FIELDS: usize = 57;
+
+        /// A fragment of stream `s` whose pieces are `(input delta, rows)`,
+        /// the first from input `first`. Column `c` of `columns` is (kind:
+        /// string, integer or bool; presence: every row, one row in eight
+        /// or none; cardinality).
+        fn fixture_fragment(
+            s: u32,
+            first: u32,
+            pieces: &[(u32, usize)],
+            dict: bool,
+            seed: u64,
+            columns: &[(u8, u8, u64)],
+        ) -> Frag {
+            let mut input = first;
+            let mut table = Vec::new();
+            let mut recs = Vec::new();
+            let mut ordinals = Vec::new();
+            for (k, &(delta, rows)) in pieces.iter().enumerate() {
+                if k > 0 {
+                    input += delta;
+                }
+                table.push(Piece {
+                    input_ordinal: input,
+                    rows: rows as u32,
+                });
+                for i in 0..rows {
+                    let row = recs.len() as u64;
+                    let attrs = columns
+                        .iter()
+                        .enumerate()
+                        .filter(|&(c, &(_, presence, _))| match presence {
+                            0 => true,
+                            1 => (row + c as u64 + seed) % 8 == 0,
+                            _ => false,
+                        })
+                        .map(|(c, &(kind, _, cardinality))| {
+                            let v = seed.wrapping_add(row * 31 + c as u64) % cardinality;
+                            let value = match kind {
+                                0 => AttrValue::Str(format!("v{v}")),
+                                1 => AttrValue::I64(v as i64 - 2),
+                                _ => AttrValue::Bool(v % 2 == 0),
+                            };
+                            (format!("attr.{c:02}"), value)
+                        })
+                        .collect();
+                    let ts = 1_000 + (seed % 5) as i64 + 3 * i as i64;
+                    recs.push(record(stream(s), ts, "fixture row", attrs));
+                    ordinals.push(i as u64);
+                }
+            }
+            let mut b = batch_of(&recs);
+            if dict {
+                b = b.with_dictionaries();
+            }
+            (stream(s), table, ordinals, b)
         }
 
         /// Multi-piece fragments from generated pieces: stream, first input,
