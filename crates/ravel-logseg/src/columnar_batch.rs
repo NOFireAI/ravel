@@ -2226,6 +2226,8 @@ pub struct ColumnarBatchBuilder {
     /// Per set column, `(epoch, destination column)`: the column this batch
     /// holds for that `(name, type)`.
     set_dest: Vec<(u32, u32)>,
+    /// The rows [`Self::reserve_rows`] expects the batch to reach.
+    rows_hint: usize,
 }
 
 const STREAM_MEMO: usize = 64;
@@ -2257,6 +2259,7 @@ impl ColumnarBatchBuilder {
             set: 0,
             seen: Vec::new(),
             set_dest: Vec::new(),
+            rows_hint: 0,
         }
     }
 
@@ -2268,6 +2271,32 @@ impl ColumnarBatchBuilder {
     /// Whether no row has been appended.
     pub fn is_empty(&self) -> bool {
         self.out.num_rows == 0
+    }
+
+    /// Makes room for `rows` more rows before [`Self::take`]: the per-row
+    /// buffers now, and each dynamic column a later append creates by its
+    /// source column's cells and bytes per row. Changes no built value; room
+    /// that cannot be allocated is left to the appends to grow.
+    pub fn reserve_rows(&mut self, rows: usize) {
+        let o = &mut self.out;
+        let bits = o.num_rows.saturating_add(rows).div_ceil(8);
+        let reserved = o.ts_ns.try_reserve(rows).is_ok()
+            && o.observed_ts_ns.try_reserve(rows).is_ok()
+            && o.severity_num.try_reserve(rows).is_ok()
+            && o.flags.try_reserve(rows).is_ok()
+            && o.severity_text.offsets.try_reserve(rows).is_ok()
+            && o.body.offsets.try_reserve(rows).is_ok()
+            && (o.trace_id_validity.bits)
+                .try_reserve(bits.saturating_sub(o.trace_id_validity.bits.len()))
+                .is_ok()
+            && (o.span_id_validity.bits)
+                .try_reserve(bits.saturating_sub(o.span_id_validity.bits.len()))
+                .is_ok()
+            && o.stream_refs.try_reserve(rows).is_ok()
+            && o.residual_attrs.try_reserve(rows).is_ok();
+        if reserved {
+            self.rows_hint = o.num_rows + rows;
+        }
     }
 
     /// Appends rows `rows` of `src`, in order.
@@ -2356,6 +2385,7 @@ impl ColumnarBatchBuilder {
         self.stream_memo.fill((0, 0, 0));
         self.column_of.clear();
         self.map_source = 0;
+        self.rows_hint = 0;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.seen.clear();
@@ -2635,13 +2665,28 @@ impl ColumnarBatchBuilder {
             let hashes = src.dict_hashes[ci].as_deref();
             let dest = if dest == UNMAPPED {
                 let d = self.out.dyn_columns.len() as u32;
+                let left = self.rows_hint.saturating_sub(base);
+                let cells = (sc.cells.len().saturating_mul(left))
+                    .div_ceil(b.num_rows.max(1))
+                    .min(left);
+                let per_cell = |data: usize| {
+                    (data.saturating_mul(cells) / sc.cells.len().max(1)).min(VAR_BYTES_MAX)
+                };
+                let bytes = match &sc.cells {
+                    DynCells::Str(v) => per_cell(v.data.len()),
+                    DynCells::Bytes(c) => per_cell(c.values.data.len()),
+                    DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => 0,
+                };
                 self.out.dyn_columns.push(DynColumn {
                     name: sc.name.clone(),
                     field_type: sc.field_type,
-                    cells: DynCells::new(sc.field_type),
-                    validity: Bitmap::new(),
+                    cells: DynCells::with_capacity(sc.field_type, cells, bytes),
+                    validity: Bitmap::with_capacity(self.rows_hint),
                 });
-                self.dicts.push(hashes.map(|_| DestDict::default()));
+                self.dicts.push(hashes.map(|_| DestDict {
+                    ids: Vec::with_capacity(cells),
+                    ..DestDict::default()
+                }));
                 self.column_of.entry(src.column_keys[ci]).or_insert(d);
                 match src.set_columns.get(ci) {
                     Some(&k) => self.set_dest[k as usize] = (self.epoch, d),
@@ -3989,6 +4034,18 @@ mod tests {
                 let mut fragments = 0;
                 for stream in 0..SET_STREAMS {
                     let key = wide_id(stream);
+                    let rows: usize = batches
+                        .iter()
+                        .map(|b| match b.stream_ids.iter().position(|id| *id == key) {
+                            Some(r) => b.stream_refs.iter().filter(|&&s| s as usize == r).count(),
+                            None => 0,
+                        })
+                        .sum();
+                    match scenario {
+                        0 => got.reserve_rows(rows),
+                        2 => got.reserve_rows(rows / 3),
+                        _ => {}
+                    }
                     for i in 0..batches.len() {
                         let si = (i + stream as usize) % batches.len();
                         let b = &batches[si];

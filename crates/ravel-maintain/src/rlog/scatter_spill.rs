@@ -869,6 +869,13 @@ fn partition_group(
     while let Some(&(ordinal, ..)) = order.get(at) {
         pieces.clear();
         source_rows.clear();
+        builder.reserve_rows(
+            order[at..]
+                .iter()
+                .take_while(|&&(o, ..)| o == ordinal)
+                .map(|&(_, _, start, end)| end.saturating_sub(start) as usize)
+                .sum(),
+        );
         while let Some(&(o, slot, start, end)) = order.get(at) {
             if o != ordinal {
                 break;
