@@ -311,9 +311,8 @@ struct Args {
     #[arg(long)]
     scatter_encode_tasks: Option<usize>,
     /// Build the bucket with only the first N of its 57 attribute field
-    /// specs; unset keeps all of them. The streams, records per object and
-    /// records per stream do not change; the attribute values, bodies and
-    /// timestamps do.
+    /// specs; unset keeps all of them. Each object keeps its record count
+    /// and its streams.
     #[arg(long)]
     fields: Option<usize>,
 }
