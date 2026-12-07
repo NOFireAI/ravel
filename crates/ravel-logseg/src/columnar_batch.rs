@@ -2215,11 +2215,14 @@ pub struct ColumnarBatchBuilder {
     /// Counts [`Self::take`] calls from 1; a `seen` entry of another epoch
     /// is stale.
     epoch: u32,
-    /// The source set `seen` belongs to; 0 for none.
+    /// The source set `seen` and `set_dest` belong to; 0 for none.
     set: u64,
     /// Per set column, per set entry, `(epoch, destination entry)`: the
     /// entry this batch's dictionary holds for that value.
     seen: Vec<Vec<(u32, u32)>>,
+    /// Per set column, `(epoch, destination column)`: the column this batch
+    /// holds for that `(name, type)`.
+    set_dest: Vec<(u32, u32)>,
 }
 
 const STREAM_MEMO: usize = 64;
@@ -2250,6 +2253,7 @@ impl ColumnarBatchBuilder {
             epoch: 1,
             set: 0,
             seen: Vec::new(),
+            set_dest: Vec::new(),
         }
     }
 
@@ -2352,6 +2356,7 @@ impl ColumnarBatchBuilder {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.seen.clear();
+            self.set_dest.clear();
             self.epoch = 1;
         }
         Ok(out)
@@ -2393,7 +2398,13 @@ impl ColumnarBatchBuilder {
         if columns == 0 {
             return Ok(());
         }
-        if self.map_source != src.id {
+        if src.set != 0 {
+            if self.set != src.set {
+                self.set = src.set;
+                self.seen.clear();
+                self.set_dest.clear();
+            }
+        } else if self.map_source != src.id {
             self.map_source = src.id;
             self.map.clear();
             self.map.resize(columns, UNMAPPED);
@@ -2444,11 +2455,32 @@ impl ColumnarBatchBuilder {
                 continue;
             }
             let sc = &b.dyn_columns[ci];
-            let mut dest = self.map[ci];
-            if dest == UNMAPPED {
-                dest = self.dest_column(src, ci);
-                self.map[ci] = dest;
-            }
+            let dest = match src.set_columns.get(ci) {
+                Some(&k) => {
+                    let k = k as usize;
+                    if self.set_dest.len() <= k {
+                        self.set_dest.resize(k + 1, (0, UNMAPPED));
+                    }
+                    match self.set_dest[k] {
+                        (epoch, dest) if epoch == self.epoch => dest,
+                        _ => {
+                            let dest = self.dest_column(src, ci);
+                            if dest != UNMAPPED {
+                                self.set_dest[k] = (self.epoch, dest);
+                            }
+                            dest
+                        }
+                    }
+                }
+                None => {
+                    let mut dest = self.map[ci];
+                    if dest == UNMAPPED {
+                        dest = self.dest_column(src, ci);
+                        self.map[ci] = dest;
+                    }
+                    dest
+                }
+            };
             let src_values = match &sc.cells {
                 DynCells::Str(v) => Some(v),
                 DynCells::Bytes(c) => Some(&c.values),
@@ -2593,10 +2625,6 @@ impl ColumnarBatchBuilder {
     ) -> Result<(), LogSegError> {
         let b = src.batch;
         let touched = std::mem::take(&mut self.touched);
-        if src.set != 0 && self.set != src.set {
-            self.set = src.set;
-            self.seen.clear();
-        }
         let mut result = Ok(());
         for (k, &(ci, dest)) in touched.iter().enumerate() {
             let ci = ci as usize;
@@ -2612,7 +2640,10 @@ impl ColumnarBatchBuilder {
                 });
                 self.dicts.push(hashes.map(|_| DestDict::default()));
                 self.column_of.entry(src.column_keys[ci]).or_insert(d);
-                self.map[ci] = d;
+                match src.set_columns.get(ci) {
+                    Some(&k) => self.set_dest[k as usize] = (self.epoch, d),
+                    None => self.map[ci] = d,
+                }
                 d as usize
             } else {
                 dest as usize
