@@ -266,6 +266,11 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
             level2_workers = r.level2_workers,
             level2_workers_predicted = r.level2_workers_predicted,
             level2_ranges = r.level2_ranges,
+            // ADR-3853 S2: the records the scatter route published, and those
+            // of a unit it refused and handed to the two-level merge.
+            scatter_rows = r.scatter_rows,
+            fallback_rows = r.fallback_rows,
+            fallback_reason = r.fallback_reason.unwrap_or("none"),
             "compaction store requests by phase (received and sent bytes are different kinds; do not sum them together)"
         );
     }

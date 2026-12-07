@@ -317,6 +317,7 @@ use crate::read::InputRecord;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
 use ravel_cpu_gate::ReadSite;
 
+mod scatter;
 mod scatter_build;
 mod scatter_emit;
 mod scatter_spill;
@@ -1506,6 +1507,27 @@ async fn merge_catalogs_with_geometry(
             stream_ids.len(),
         )
     {
+        // The scatter route builds the unit in one pass or refuses it, having
+        // published nothing and released its scratch (ADR-3853 scatter
+        // amendment); a refused unit runs on below as with the switch off.
+        if config.rlog_scatter_route {
+            let unit = scatter::ScatterUnit {
+                store,
+                config,
+                bucket,
+                input_set_hash,
+                dry_run,
+                retain_bytes,
+                catalogs: shared,
+                stream_ids: &stream_ids,
+                range_cut,
+            };
+            if let scatter::ScatterOutcome::Built(merged) =
+                scatter::scatter_merge(&unit, &output).await?
+            {
+                return Ok(merged);
+            }
+        }
         let Some(scratch_dir) = config.scratch_dir.as_deref() else {
             return Err(refusal);
         };
@@ -16426,6 +16448,8 @@ mod tests {
         use super::*;
         use crate::clock::Clock;
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
+
+        mod scatter_differential;
 
         /// The rlog memory target (pass floor) of the unkeyed fixtures. A pass
         /// of one stream of a [`wide_inputs`] fixture costs one two-row block per

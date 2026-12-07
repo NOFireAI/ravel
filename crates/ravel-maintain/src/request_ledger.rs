@@ -71,8 +71,8 @@
 //! installed while it runs collects the shared parts of its traffic and not its
 //! own listing or publish; install one per compaction run.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The phase a store request is attributed to. Attribution is by the call site
 /// that issued the request, never by operation kind: a HEAD in the publish
@@ -250,6 +250,18 @@ pub struct RunRequestReport {
     /// holds at once, the open one included (ADR-3853 D3); zero for a
     /// single-level merge. Not a request count.
     pub encode_builders: u64,
+    /// Records the one-pass scatter route (ADR-3853 S2) published for a
+    /// unit bound for the two-level merge; zero when the route was off, was
+    /// not reached, or refused the unit. Not a request count.
+    pub scatter_rows: u64,
+    /// Records of a unit the scatter route refused and handed to the
+    /// two-level merge, whatever share of them it had read when it refused;
+    /// zero when the route was off, was not reached, or published the unit.
+    /// Not a request count.
+    pub fallback_rows: u64,
+    /// The stable label of the scatter route's last refusal in the run, or
+    /// `None` when it refused nothing.
+    pub fallback_reason: Option<&'static str>,
 }
 
 impl RunRequestReport {
@@ -319,6 +331,9 @@ struct RequestLedgerInner {
     level2_workers_predicted: AtomicU64,
     level2_ranges: AtomicU64,
     encode_builders: AtomicU64,
+    scatter_rows: AtomicU64,
+    fallback_rows: AtomicU64,
+    fallback_reason: Mutex<Option<&'static str>>,
     /// Whether a run's scope is currently open. Read only by
     /// [`RequestLedger::reset_for_run_unless_open`] to decide whether an
     /// enclosing driver already opened one; it never reaches any store or
@@ -416,6 +431,16 @@ impl RequestLedger {
             .store(0, Ordering::Relaxed);
         self.inner.level2_ranges.store(0, Ordering::Relaxed);
         self.inner.encode_builders.store(0, Ordering::Relaxed);
+        self.inner.scatter_rows.store(0, Ordering::Relaxed);
+        self.inner.fallback_rows.store(0, Ordering::Relaxed);
+        *self.fallback_reason() = None;
+    }
+
+    fn fallback_reason(&self) -> std::sync::MutexGuard<'_, Option<&'static str>> {
+        self.inner
+            .fallback_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Account one part PUT retry attempt.
@@ -467,6 +492,18 @@ impl RequestLedger {
         self.inner
             .encode_builders
             .store(builders, Ordering::Relaxed);
+    }
+
+    /// Account `rows` records the scatter route published.
+    pub fn record_scatter_rows(&self, rows: u64) {
+        self.inner.scatter_rows.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// Account a unit of `rows` records the scatter route refused with the
+    /// refusal labelled `reason` and handed to the two-level merge.
+    pub fn record_scatter_fallback(&self, rows: u64, reason: &'static str) {
+        self.inner.fallback_rows.fetch_add(rows, Ordering::Relaxed);
+        *self.fallback_reason() = Some(reason);
     }
 
     /// Account one stream-range pass at `level` (1 or 2) of a two-level merge.
@@ -589,6 +626,9 @@ impl RequestLedger {
             level2_workers_predicted: self.inner.level2_workers_predicted.load(Ordering::Relaxed),
             level2_ranges: self.inner.level2_ranges.load(Ordering::Relaxed),
             encode_builders: self.inner.encode_builders.load(Ordering::Relaxed),
+            scatter_rows: self.inner.scatter_rows.load(Ordering::Relaxed),
+            fallback_rows: self.inner.fallback_rows.load(Ordering::Relaxed),
+            fallback_reason: *self.fallback_reason(),
         }
     }
 }

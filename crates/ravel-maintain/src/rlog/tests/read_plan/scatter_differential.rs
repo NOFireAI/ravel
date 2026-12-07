@@ -1,0 +1,887 @@
+//! ADR-3853 scatter amendment (issue #4963): with
+//! [`CompactorConfig::rlog_scatter_route`] on, a unit bound for the two-level
+//! merge publishes the same segment keys, the same segment bytes and the
+//! same compaction record bytes as with it off, whether the scatter route
+//! builds the unit or refuses it and the two-level merge does. Each pair of
+//! legs seeds its own [`MemoryStore`] and compacts under the same fixed
+//! clock, and every object the two stores hold afterwards is compared.
+//!
+//! F1 and F2 run an L8 cross of the range quantum, zstd level, spill and
+//! range workers, window budget, group memory and typed attribute
+//! aggregates, and the route builds every unit. F3 runs a stream past the
+//! quantum. F2 under a small window budget and F4 to F7 must fall back: a
+//! carry past the budget, a sort descriptor, a column overflow, a
+//! stored-size target below the memory target, and a spill past the
+//! scratch need under a cap that leaves no room for a second need.
+
+use super::*;
+use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
+use ravel_commit::declared_stats::stamp_commit_record;
+
+/// The cores every leg sees, so the derived worker counts do not follow the
+/// host.
+const CORES: usize = 4;
+
+const STATUS: &str = "status";
+const CACHED: &str = "cached";
+
+/// One input of a fixture: its records and writer config as [`L0Input`]
+/// holds them, the writer and sequence it is seeded as, and the typed
+/// attribute columns its commit record is stamped with.
+#[derive(Clone)]
+struct Seeded {
+    input: L0Input,
+    writer: u128,
+    seq: u64,
+    typed: Vec<(&'static str, DeclaredStatType)>,
+}
+
+/// Inputs seeded as [`seed_inputs`] seeds them: input `i` as writer and
+/// sequence `i + 1`, with no typed attribute column.
+fn plain(inputs: Vec<L0Input>) -> Vec<Seeded> {
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| Seeded {
+            input,
+            writer: i as u128 + 1,
+            seq: i as u64 + 1,
+            typed: Vec::new(),
+        })
+        .collect()
+}
+
+fn unit_rows(fixture: &[Seeded]) -> u64 {
+    fixture.iter().map(|s| s.input.records.len() as u64).sum()
+}
+
+/// The value typed attribute `name` of type `ty` resolves to for `r`: the
+/// record's last occurrence of `name`, NULL when that occurrence has another
+/// type, and the stream's own value when the record has none.
+fn resolved(r: &LogRecord, name: &str, ty: DeclaredStatType) -> Option<DeclaredStatValue> {
+    let value = match r.attrs.iter().rev().find(|(k, _)| k == name) {
+        Some((_, v)) => v.clone(),
+        None => stream_attr_pairs(&r.stream_attrs)
+            .expect("stream attrs")
+            .into_iter()
+            .find(|(k, v)| k == name && !matches!(v, AttrValue::List(_) | AttrValue::Map(_)))
+            .map(|(_, v)| v)?,
+    };
+    match (ty, value) {
+        (DeclaredStatType::I64, AttrValue::I64(v)) => Some(DeclaredStatValue::I64(v)),
+        (DeclaredStatType::Bool, AttrValue::Bool(b)) => Some(DeclaredStatValue::Bool(b)),
+        _ => None,
+    }
+}
+
+/// The commit record stamp of typed attribute `name` over `records`.
+fn stamp(records: &[LogRecord], name: &str, ty: DeclaredStatType) -> DeclaredColumnStat {
+    let mut ints = Vec::new();
+    let mut bools = Vec::new();
+    for r in records {
+        match resolved(r, name, ty) {
+            Some(DeclaredStatValue::I64(v)) => ints.push(v),
+            Some(DeclaredStatValue::Bool(b)) => bools.push(b),
+            _ => {}
+        }
+    }
+    let (min, max, present) = match ty {
+        DeclaredStatType::Bool => (
+            bools.iter().min().map(|b| DeclaredStatValue::Bool(*b)),
+            bools.iter().max().map(|b| DeclaredStatValue::Bool(*b)),
+            bools.len(),
+        ),
+        _ => (
+            ints.iter().min().map(|v| DeclaredStatValue::I64(*v)),
+            ints.iter().max().map(|v| DeclaredStatValue::I64(*v)),
+            ints.len(),
+        ),
+    };
+    DeclaredColumnStat::new(name, ty, min, max, (records.len() - present) as u64).expect("stamp")
+}
+
+/// Seeds `fixture` on `store`, stamping each input's commit record with its
+/// typed attribute columns, and returns the data keys in fixture order.
+async fn seed_fixture(store: &dyn ObjectStoreBackend, fixture: &[Seeded]) -> Vec<String> {
+    let mut data_keys = Vec::with_capacity(fixture.len());
+    for s in fixture {
+        let writer_id = Uuid::from_u128(s.writer);
+        let bytes = seed_l0_clustered(
+            store,
+            writer_id,
+            s.seq,
+            &s.input.records,
+            s.input.cfg,
+            &[],
+            s.input.clustering.clone(),
+        )
+        .await;
+        data_keys.push(seeded_data_key(writer_id, s.seq, &bytes));
+    }
+    let prefix =
+        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
+    for meta in list_all(store, &prefix).await.expect("list") {
+        let got = store.get(&meta.key, GetRange::Full).await.expect("get");
+        let mut rec = record::decode(got.data.as_ref()).expect("commit record");
+        let at = data_keys
+            .iter()
+            .position(|k| *k == rec.object_key)
+            .expect("a seeded input's record");
+        let s = &fixture[at];
+        if s.typed.is_empty() {
+            continue;
+        }
+        let stats: Vec<DeclaredColumnStat> = s
+            .typed
+            .iter()
+            .map(|(name, ty)| stamp(&s.input.records, name, *ty))
+            .collect();
+        stamp_commit_record(&mut rec, &stats);
+        store
+            .put(&meta.key, record::encode(&rec), PutOptions::default())
+            .await
+            .expect("put stamped record");
+    }
+    data_keys
+}
+
+/// Every object `store` holds, by key.
+async fn snapshot(store: &dyn ObjectStoreBackend) -> BTreeMap<String, Bytes> {
+    let mut out = BTreeMap::new();
+    for meta in list_all(store, "").await.expect("list") {
+        let got = store.get(&meta.key, GetRange::Full).await.expect("get");
+        out.insert(meta.key, got.data);
+    }
+    out
+}
+
+/// The bucket's one compaction record, key and bytes.
+async fn compaction_record(store: &dyn ObjectStoreBackend) -> (String, Bytes) {
+    let prefix =
+        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
+    let found: Vec<String> = list_all(store, &prefix)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|m| m.key)
+        .filter(|k| {
+            matches!(
+                keys::partition_bucket_entry(k),
+                Ok(keys::BucketEntry::CompactionRecord(_))
+            )
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one compaction record: {found:?}");
+    let got = store.get(&found[0], GetRange::Full).await.expect("get");
+    (found[0].clone(), got.data)
+}
+
+/// The settings a leg pair runs under beyond its fixture's config.
+#[derive(Debug, Clone, Copy)]
+struct Settings {
+    quantum: u64,
+    zstd: i32,
+    spill_workers: usize,
+    range_workers: usize,
+    window_budget: Option<u64>,
+    group_memory: Option<u64>,
+    aggregates: bool,
+}
+
+/// Row `row` of an L8 orthogonal array over the seven two-level settings:
+/// `a`, `b` and `d` are the row's bits, and spill workers `a ^ b`, range
+/// workers `a ^ d`, the window budget `b ^ d` and the group memory
+/// `a ^ b ^ d`, so every pair of settings meets at each of its four level
+/// pairs in exactly two rows.
+fn l8(row: u32, quantum: [u64; 2], tiny_budget: u64) -> Settings {
+    let a = ((row >> 2) & 1) as usize;
+    let b = ((row >> 1) & 1) as usize;
+    let d = (row & 1) as usize;
+    Settings {
+        quantum: quantum[a],
+        zstd: [DEFAULT_RLOG_ZSTD_LEVEL, 1][b],
+        spill_workers: [1, 3][a ^ b],
+        range_workers: [1, 2][a ^ d],
+        window_budget: [Some(tiny_budget), None][b ^ d],
+        group_memory: [Some(1), None][a ^ b ^ d],
+        aggregates: d == 1,
+    }
+}
+
+/// The thread-local knobs a leg runs under.
+#[derive(Debug, Clone, Copy, Default)]
+struct Knobs {
+    tuning: scatter::RouteTuning,
+    part_keys: Option<u64>,
+    need_percent: Option<u64>,
+}
+
+impl Settings {
+    fn apply(&self, config: &CompactorConfig) -> CompactorConfig {
+        CompactorConfig {
+            level2_workers: Some(self.range_workers),
+            rlog_range_records: self.quantum,
+            rlog_zstd_level: self.zstd,
+            emit_declared_stat_aggregates: self.aggregates,
+            ..config.clone()
+        }
+    }
+
+    /// A spill under one-byte group memory writes a fragment per input and
+    /// stream, about 2 times F1's stored bytes and 3 times F2's, past D2's
+    /// 130% need, so those rows raise the need to 400% (F7 refuses at the
+    /// default).
+    fn knobs(&self) -> Knobs {
+        Knobs {
+            tuning: scatter::RouteTuning {
+                spill_workers: Some(self.spill_workers),
+                group_memory_bytes: self.group_memory,
+                window_budget_bytes: self.window_budget,
+                column_pair_cap: None,
+            },
+            part_keys: None,
+            need_percent: self.group_memory.map(|_| 400),
+        }
+    }
+}
+
+/// Which route the switched-on leg must take.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Expect {
+    Scatter,
+    Fallback(&'static str),
+}
+
+/// One leg's store and run.
+struct Leg {
+    store: MemoryStore,
+    run: Run,
+}
+
+/// Seeds `fixture` on a fresh store and compacts it under `config` with the
+/// scratch directory `dir` and `knobs`, which must publish.
+async fn leg(
+    fixture: &[Seeded],
+    config: &CompactorConfig,
+    dir: std::path::PathBuf,
+    knobs: Knobs,
+) -> Leg {
+    let store = MemoryStore::new();
+    seed_fixture(&store, fixture).await;
+    let config = CompactorConfig {
+        scratch_dir: Some(dir.clone()),
+        ..config.clone()
+    };
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+    scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
+    PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
+    SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
+    let (outcome, run) = compact_logged(&store, &config).await;
+    SCRATCH_NEED_PERCENT.with(|p| p.set(None));
+    PART_KEYS_OVERRIDE.with(|o| o.set(None));
+    scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{}: {outcome:?}\n{}",
+        dir.display(),
+        run.log
+    );
+    assert!(
+        scratch_entries(&dir).is_empty(),
+        "{}: scratch left behind",
+        dir.display()
+    );
+    Leg { store, run }
+}
+
+/// What a leg pair measured, for the fixtures that size a setting from it.
+struct Pair {
+    oracle: Leg,
+    candidate: Leg,
+    parts: usize,
+}
+
+/// Compacts `fixture` under `config` with the switch off, then on, each on
+/// its own store and in its own scratch directory, and asserts both publish
+/// the same objects, the oracle through the two-level merge and the
+/// candidate through the route `expect` names.
+async fn differential(
+    name: &str,
+    fixture: &[Seeded],
+    config: &CompactorConfig,
+    knobs: Knobs,
+    expect: Expect,
+) -> Pair {
+    let rows = unit_rows(fixture);
+    let off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..config.clone()
+    };
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        ..config.clone()
+    };
+    let oracle = leg(fixture, &off, fresh_scratch(&format!("{name}-off")), knobs).await;
+    let candidate = leg(fixture, &on, fresh_scratch(&format!("{name}-on")), knobs).await;
+
+    let o = &oracle.run.report;
+    assert!(
+        o.level1_groups > 0,
+        "{name}: the oracle ran two levels: {o:?}"
+    );
+    assert_eq!(
+        (o.scatter_rows, o.fallback_rows, o.fallback_reason),
+        (0, 0, None),
+        "{name}: the oracle never reached the route"
+    );
+    assert!(
+        !oracle.run.log.contains("scatter "),
+        "{name}: {}",
+        oracle.run.log
+    );
+
+    let c = &candidate.run.report;
+    let route: Vec<&str> = candidate
+        .run
+        .log
+        .lines()
+        .filter(|l| l.contains("scatter "))
+        .collect();
+    match expect {
+        Expect::Scatter => {
+            assert_eq!(
+                (c.scatter_rows, c.fallback_rows, c.fallback_reason),
+                (rows, 0, None),
+                "{name}: the route built every row: {route:#?}"
+            );
+            assert_eq!(c.level1_groups, 0, "{name}: no level 1 ran: {c:?}");
+            let line = candidate.run.line("scatter route built the unit");
+            assert_eq!(log_field(&line, "rows"), rows, "{name}: {line}");
+            let spill = candidate.run.line("scatter spill wrote the unit's rows");
+            assert_eq!(log_field(&spill, "rows"), rows, "{name}: {spill}");
+            assert_eq!(log_field(&spill, "overflow_rows"), 0, "{name}: {spill}");
+        }
+        Expect::Fallback(reason) => {
+            assert_eq!(
+                (c.scatter_rows, c.fallback_rows, c.fallback_reason),
+                (0, rows, Some(reason)),
+                "{name}: the route refused every row: {route:#?}"
+            );
+            assert!(
+                c.level1_groups > 0,
+                "{name}: the two-level merge ran: {c:?}"
+            );
+            let line = candidate.run.line("scatter route refused the unit");
+            assert!(
+                line.contains(&format!("reason={reason:?}")),
+                "{name}: {line}"
+            );
+            assert_eq!(log_field(&line, "unit_rows"), rows, "{name}: {line}");
+            assert!(
+                !candidate.run.log.contains("scatter route built the unit"),
+                "{name}"
+            );
+        }
+    }
+
+    let (oracle_keys, oracle_out) = published(&oracle.store).await;
+    let (got_keys, got_out) = published(&candidate.store).await;
+    assert_eq!(got_keys, oracle_keys, "{name}: segment keys");
+    assert!(got_out.parts == oracle_out.parts, "{name}: segment bytes");
+    assert!(
+        compaction_record(&candidate.store).await == compaction_record(&oracle.store).await,
+        "{name}: compaction record bytes"
+    );
+    let (want, got) = (
+        snapshot(&oracle.store).await,
+        snapshot(&candidate.store).await,
+    );
+    let differ: Vec<&String> = want
+        .keys()
+        .chain(got.keys())
+        .filter(|k| want.get(*k) != got.get(*k))
+        .collect();
+    assert!(differ.is_empty(), "{name}: objects differ: {differ:?}");
+    Pair {
+        parts: oracle_keys.len(),
+        oracle,
+        candidate,
+    }
+}
+
+/// The resident ceiling of a fixture: `groups` level-1 groups' worth over
+/// its largest per-input cost and the run target, times `scale`, at which
+/// the single-level plan must be the cursor plan D0 refuses.
+async fn two_level_ceiling(fixture: &[Seeded], groups: u64, scale: u64) -> u64 {
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, fixture).await;
+    let per_input = level1_per_input(&store, &keys).await;
+    let ceiling = scale * group_ceiling(per_input, TWO_LEVEL_RUN_TARGET, groups);
+    let config = two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None);
+    let (plan, _) = plan_for(&store, &keys, &config).await;
+    assert_eq!(plan.mode, MergeReadMode::Cursor, "ceiling {ceiling}");
+    assert!(
+        plan.predicted_decoded_rows > 16 * plan.input_records,
+        "D0 refuses it: {} decoded rows for {} records",
+        plan.predicted_decoded_rows,
+        plan.input_records
+    );
+    ceiling
+}
+
+/// F1, ADR-3853's two-level fixture ([`two_level_inputs`]).
+fn f1() -> Vec<Seeded> {
+    plain(two_level_inputs())
+}
+
+/// The inputs of F2.
+const F2_INPUTS: u32 = 24;
+
+/// The streams of F2.
+const F2_STREAMS: u32 = 40;
+
+/// Stream `s` of F2: stream 1's resource carries typed attribute `status`
+/// and stream 2's carries `cached`, the values a record without its own
+/// falls back to.
+fn f2_stream(s: u32) -> (LogStreamId, Vec<u8>) {
+    let mut res = vec![(
+        "service.name".to_string(),
+        AttrValue::Str(format!("svc{s}")),
+    )];
+    match s {
+        1 => res.push((STATUS.to_string(), AttrValue::I64(7))),
+        2 => res.push((CACHED.to_string(), AttrValue::Bool(true))),
+        _ => {}
+    }
+    (
+        log_stream_id(&res, "scope", "1", &[]),
+        stream_attrs_bytes(&res, "scope", "1", &[]),
+    )
+}
+
+/// The attributes of row `k` of stream `s` in input `i`, every kind and a
+/// nested one, with `status` and `cached` taking each type they can, and
+/// every sixth row (`row`) repeating three keys under other types.
+fn f2_attrs(i: u32, s: u32, k: u32, row: usize) -> Vec<(String, AttrValue)> {
+    let at = |key: &str, v: AttrValue| (key.to_string(), v);
+    let mut attrs = vec![
+        at("u", AttrValue::Str(format!("i{i}s{s}k{k}"))),
+        at(
+            "level",
+            AttrValue::Str(["debug", "info", "warn"][((i + k) % 3) as usize].into()),
+        ),
+        at("n", AttrValue::I64(i64::from(i * 1000 + s * 10 + k))),
+        at(
+            "f",
+            AttrValue::F64(
+                [f64::from_bits(0x7ff8_0000_0000_0001), -0.0, 1.5][((i + s + k) % 3) as usize],
+            ),
+        ),
+        at("ok", AttrValue::Bool(k.is_multiple_of(2))),
+        at("raw", AttrValue::Bytes(vec![i as u8, s as u8, k as u8])),
+        at(
+            "list",
+            AttrValue::List(vec![
+                AttrValue::I64(i64::from(k)),
+                AttrValue::Str("x".into()),
+            ]),
+        ),
+        at(
+            "maybe",
+            if (i + s).is_multiple_of(2) {
+                AttrValue::Str("m".into())
+            } else {
+                AttrValue::I64(i64::from(k))
+            },
+        ),
+        at(
+            "nested",
+            AttrValue::Map(vec![
+                (
+                    "inner".into(),
+                    AttrValue::List(vec![AttrValue::Map(vec![(
+                        "deep".into(),
+                        AttrValue::Bool(true),
+                    )])]),
+                ),
+                (
+                    "m".into(),
+                    AttrValue::Map(vec![("x".into(), AttrValue::F64(0.5))]),
+                ),
+            ]),
+        ),
+    ];
+    match (i + s + k) % 4 {
+        1 => attrs.push(at(STATUS, AttrValue::Str("bad".into()))),
+        2 => attrs.push(at(STATUS, AttrValue::I64(i64::from(s * k) - 5))),
+        3 => attrs.push(at(STATUS, AttrValue::I64(200))),
+        _ => {}
+    }
+    match k % 3 {
+        1 => attrs.push(at(CACHED, AttrValue::Bool(true))),
+        2 => attrs.push(at(CACHED, AttrValue::Bool(false))),
+        _ => {}
+    }
+    if row.is_multiple_of(6) {
+        attrs.push(at("level", AttrValue::Str("dup".into())));
+        attrs.push(at("n", AttrValue::Str("n-dup".into())));
+        attrs.push(at(STATUS, AttrValue::I64(999)));
+    }
+    attrs
+}
+
+/// F2: 24 inputs of 40 streams from two writers, input `i` as writer `0xA1`
+/// or `0xB2` by parity and sequence `i / 2 + 1`, in blocks of 64 records and
+/// row groups of 2 blocks. A stream has 1 to 3 rows per input and stream 0
+/// has 90 in input 5, so it spans two blocks. Rows `k` and `k + 1` of a
+/// stream share a timestamp, and so do inputs `3j` to `3j + 2`. Every third
+/// stream is late: its rows in input `i` carry the timestamps of input
+/// `i - ((i + s) % 7)`, up to 6 inputs back. Both typed attribute columns
+/// are stamped on every commit record.
+fn f2() -> Vec<Seeded> {
+    (0..F2_INPUTS)
+        .map(|i| {
+            let mut records = Vec::new();
+            for s in 0..F2_STREAMS {
+                let (stream_id, stream_attrs) = f2_stream(s);
+                let rows = if i == 5 && s == 0 {
+                    90
+                } else {
+                    1 + (i * 7 + s * 3) % 3
+                };
+                let late = if s % 3 == 0 { ((i + s) % 7).min(i) } else { 0 };
+                let base = 1_000 + i64::from((i - late) / 3 * 3) * 100;
+                for k in 0..rows {
+                    let ts = base + i64::from(k / 2) * 10;
+                    let row = records.len();
+                    records.push(LogRecord {
+                        stream_id,
+                        stream_attrs: stream_attrs.clone(),
+                        ts_ns: ts,
+                        observed_ts_ns: ts + i64::from(i),
+                        severity_num: [5, 9, 13][(k % 3) as usize],
+                        severity_text: ["DEBUG", "INFO", "WARN"][(k % 3) as usize].into(),
+                        body: format!("in{i} s{s} k{k}"),
+                        trace_id: (k % 2 == 1).then_some([i as u8; 16]),
+                        span_id: (k % 2 == 1).then_some([s as u8; 8]),
+                        flags: k % 2,
+                        attrs: f2_attrs(i, s, k, row),
+                    });
+                }
+            }
+            Seeded {
+                input: L0Input {
+                    records,
+                    cfg: RlogConfig {
+                        block_target_records: 64,
+                        group_target_blocks: 2,
+                        ..RlogConfig::default()
+                    },
+                    clustering: None,
+                },
+                writer: if i % 2 == 0 { 0xA1 } else { 0xB2 },
+                seq: u64::from(i / 2 + 1),
+                typed: vec![
+                    (STATUS, DeclaredStatType::I64),
+                    (CACHED, DeclaredStatType::Bool),
+                ],
+            }
+        })
+        .collect()
+}
+
+/// F2's config: the two-level fixture's under twice the ceiling of 2 groups,
+/// with run blocks of 8 records, since a 40-record run block of F2's
+/// attributes prices level 2 past that ceiling.
+async fn f2_config(fixture: &[Seeded]) -> CompactorConfig {
+    let ceiling = two_level_ceiling(fixture, 2, 2).await;
+    CompactorConfig {
+        rlog_run_block_target_records: 8,
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+    }
+}
+
+/// The stored bytes of `fixture`'s inputs, which D2's need is a share of.
+async fn stored_bytes(fixture: &[Seeded]) -> u64 {
+    let store = MemoryStore::new();
+    let mut stored = 0;
+    for key in seed_fixture(&store, fixture).await {
+        let got = store.get(&key, GetRange::Full).await.expect("get");
+        stored += got.data.len() as u64;
+    }
+    stored
+}
+
+/// `fixture` through the L8 cross under `base`, with window budget
+/// `tiny_budget` at its low level and every row's need at `need_percent`
+/// when it is set: every leg pair publishes the same objects and the route
+/// builds every unit. One-byte group memory spills a group per input, and
+/// with the low budget too opens more windows than the unit has streams.
+/// Returns the most window cost any row carried into a next window.
+async fn cross(
+    name: &str,
+    fixture: &[Seeded],
+    base: &CompactorConfig,
+    tiny_budget: u64,
+    need_percent: Option<u64>,
+) -> u64 {
+    let streams: BTreeSet<LogStreamId> = fixture
+        .iter()
+        .flat_map(|s| s.input.records.iter().map(|r| r.stream_id))
+        .collect();
+    let stored = stored_bytes(fixture).await;
+    let mut peak_carried = 0;
+    for row in 0..8 {
+        let s = l8(
+            row,
+            [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS],
+            tiny_budget,
+        );
+        let name = format!("{name}-{row}");
+        let knobs = Knobs {
+            need_percent: need_percent.or(s.knobs().need_percent),
+            ..s.knobs()
+        };
+        let pair = differential(&name, fixture, &s.apply(base), knobs, Expect::Scatter).await;
+        assert!(pair.parts >= 4, "{name} {s:?}: {} segments", pair.parts);
+        let spill = pair
+            .candidate
+            .run
+            .line("scatter spill wrote the unit's rows");
+        let built = pair.candidate.run.line("scatter route built the unit");
+        assert_eq!(
+            log_field(&spill, "workers"),
+            s.spill_workers as u64,
+            "{name}: {spill}"
+        );
+        if s.group_memory.is_some() {
+            assert_eq!(
+                log_field(&spill, "groups"),
+                fixture.len() as u64,
+                "{name}: {spill}"
+            );
+            // A group per input spills more than D2's 130% need, which is
+            // why these rows run at a raised need.
+            assert!(
+                log_field(&spill, "scratch_bytes") * 100 > stored * 130,
+                "{name}: {stored} stored bytes: {spill}"
+            );
+            if s.window_budget.is_some() {
+                assert!(
+                    log_field(&built, "windows") > streams.len() as u64,
+                    "{name}: {built}"
+                );
+            }
+        }
+        peak_carried = peak_carried.max(log_field(&built, "peak_carried_bytes"));
+    }
+    peak_carried
+}
+
+/// The F1 config: the G = 12 two-level ceiling, 4 times over.
+async fn f1_config(fixture: &[Seeded]) -> CompactorConfig {
+    let ceiling = two_level_ceiling(fixture, 12, 4).await;
+    two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+}
+
+/// F1 through the L8 cross. F1's fragments of one stream overlap whole
+/// across groups, so the low window budget takes every group's fragment
+/// of a stream in one window when the groups are whole.
+#[tokio::test]
+async fn f1_scatter_publishes_the_two_level_bytes_across_settings() {
+    let fixture = f1();
+    let base = f1_config(&fixture).await;
+    let carried = cross("scatter-f1", &fixture, &base, 16384, None).await;
+    assert_eq!(carried, 0, "F1's windows each take whole fragments");
+}
+
+/// F2 through the L8 cross. Under one-byte group memory the low window
+/// budget carries late rows from one window into the next. F2's spill
+/// writes about 3 times its stored bytes whenever a group holds one or two
+/// inputs, which 3 spill workers give it too, so every row's need is 400%.
+#[tokio::test]
+async fn f2_scatter_publishes_the_two_level_bytes_across_settings() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let carried = cross("scatter-f2", &fixture, &base, 131072, Some(400)).await;
+    assert!(carried > 0, "no row carried a fragment into a next window");
+}
+
+/// F2 with the groups whole and a window budget below what a late stream
+/// carries into its next window: the route refuses the unit after its
+/// spill, and the two-level merge publishes it.
+#[tokio::test]
+async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(1),
+            group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
+            window_budget_bytes: Some(65536),
+            column_pair_cap: None,
+        },
+        ..Knobs::default()
+    };
+    let pair = differential(
+        "scatter-f2-carry",
+        &fixture,
+        &base,
+        knobs,
+        Expect::Fallback("carry_over_budget"),
+    )
+    .await;
+    let line = pair.candidate.run.line("scatter route refused the unit");
+    assert_eq!(log_field(&line, "rows_read"), unit_rows(&fixture), "{line}");
+}
+
+/// F3, the past-quantum fixture: 60 inputs of 40 streams in blocks of 20
+/// streams, every 60-record stream past a quantum of 10, and part keys of
+/// 240 indexes, so a range's parts outgrow its key window.
+#[tokio::test]
+async fn f3_scatter_numbers_a_stream_past_the_quantum_as_two_level_does() {
+    let fixture = plain(blocked(wide_inputs(60, 40, 1), 20));
+    let ceiling = two_level_ceiling(&fixture, 12, 2).await;
+    for (spill_workers, range_workers) in [(1, 1), (3, 2)] {
+        let config = CompactorConfig {
+            level2_workers: Some(range_workers),
+            rlog_range_records: 10,
+            rlog_l1_part_memory_target_bytes: Some(4 * TWO_LEVEL_PART),
+            ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+        };
+        let knobs = Knobs {
+            tuning: scatter::RouteTuning {
+                spill_workers: Some(spill_workers),
+                ..scatter::RouteTuning::default()
+            },
+            part_keys: Some(240),
+            need_percent: None,
+        };
+        let name = format!("scatter-f3-{spill_workers}-{range_workers}");
+        let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
+        assert!(pair.parts >= 4, "{name}: {} segments", pair.parts);
+    }
+}
+
+/// F4: F1 clustered on `k` at a one-hour width. The route refuses a unit
+/// with a sort descriptor before it reads anything.
+#[tokio::test]
+async fn f4_scatter_refuses_a_sort_descriptor() {
+    let mut fixture = f1();
+    for (i, s) in fixture.iter_mut().enumerate() {
+        s.input.clustering = Some((keyed_on_k(footer::SortBucketWidth::OneHour), 1));
+        for r in &mut s.input.records {
+            r.attrs = vec![(
+                "k".to_string(),
+                AttrValue::Str(["a", "b", "c"][i % 3].into()),
+            )];
+        }
+    }
+    let base = f1_config(&fixture).await;
+    let pair = differential(
+        "scatter-f4",
+        &fixture,
+        &base,
+        Knobs::default(),
+        Expect::Fallback("sort_descriptor"),
+    )
+    .await;
+    assert!(
+        !pair.candidate.run.log.contains("scatter spill"),
+        "{}",
+        pair.candidate.run.log
+    );
+}
+
+/// F5: F1 written under a dynamic column cap of 2 with a list and a string
+/// attribute beside `k`, so rows carry an attribute their input holds in
+/// no column. The route refuses the unit after its spill.
+#[tokio::test]
+async fn f5_scatter_refuses_a_column_overflow() {
+    let mut fixture = f1();
+    for s in &mut fixture {
+        s.input.cfg.max_dynamic_columns = 2;
+        for r in &mut s.input.records {
+            r.attrs.push((
+                "tags".to_string(),
+                AttrValue::List(vec![AttrValue::Str("a".into())]),
+            ));
+            r.attrs
+                .push(("host".to_string(), AttrValue::Str("h".into())));
+        }
+    }
+    let base = f1_config(&fixture).await;
+    let pair = differential(
+        "scatter-f5",
+        &fixture,
+        &base,
+        Knobs::default(),
+        Expect::Fallback("column_overflow"),
+    )
+    .await;
+    let spill = pair
+        .candidate
+        .run
+        .line("scatter spill wrote the unit's rows");
+    assert!(log_field(&spill, "overflow_rows") > 0, "{spill}");
+}
+
+/// F6: F1 under a stored-size target of half the memory target. The route
+/// refuses the unit from its configuration.
+#[tokio::test]
+async fn f6_scatter_refuses_a_stored_target_below_the_memory_target() {
+    let fixture = f1();
+    let base = CompactorConfig {
+        rlog_max_l1_part_bytes: Some(TWO_LEVEL_PART / 2),
+        ..f1_config(&fixture).await
+    };
+    let pair = differential(
+        "scatter-f6",
+        &fixture,
+        &base,
+        Knobs::default(),
+        Expect::Fallback("stored_target_below_memory"),
+    )
+    .await;
+    assert!(
+        !pair.candidate.run.log.contains("scatter spill"),
+        "{}",
+        pair.candidate.run.log
+    );
+}
+
+/// F7: F1 under one-byte group memory at D2's default 130% need, with a
+/// scratch cap of 1.5 times that need. The spill writes past the need and
+/// the route refuses the unit. The two-level merge then needs the same
+/// admission, which fits under the cap only once the route's reservation
+/// is released: the cap leaves less than one need beside a second one.
+#[tokio::test]
+async fn f7_scatter_releases_its_scratch_before_the_two_level_merge() {
+    let fixture = f1();
+    let need = (stored_bytes(&fixture).await * 130).div_ceil(100);
+    let base = CompactorConfig {
+        scratch_max_bytes: Some(need + need / 2),
+        ..f1_config(&fixture).await
+    };
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            group_memory_bytes: Some(1),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let pair = differential(
+        "scatter-f7",
+        &fixture,
+        &base,
+        knobs,
+        Expect::Fallback("scratch_need"),
+    )
+    .await;
+    let written = pair.oracle.run.report.scratch_write_bytes;
+    assert!(
+        written > 0 && written <= need,
+        "the two-level merge writes {written} of its need {need}"
+    );
+}
