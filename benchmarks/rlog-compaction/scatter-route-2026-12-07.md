@@ -131,6 +131,49 @@ build CPU: the range worker and its encode task share the core, so each
 timer also counts the other's slices. The CPU split inside spill and build
 is in the next section.
 
+### CPU split inside spill and build (profiled one-worker run)
+
+The route has no CPU timer inside the spill, so the split comes from the
+sampling profiler instead of a new timer: the frame-pointer build
+(`cd crates/ravel-bench && env -u RUSTFLAGS CARGO_BUILD_JOBS=4 cargo
+profile-build --bin rlog_compaction_profile`), the one-worker scatter
+command under `taskset -c 0` with
+`RAVEL_BENCH_PROFILE_SVG=.gate-logs/sc1w-prof.svg
+RLOG_COMPACTION_PROFILE_SAMPLE_LIBC=1`, at 997 Hz. The binary sorts each
+sample by the first matching stack marker (`SCATTER_STAGES` in the `prof`
+module): `push_pieces` or `ExtentWriter` under `scatter_spill` is push,
+`partition_group` is partition, the rest of `scatter_spill` (fetch,
+`decode_input`, the gatherer) is read + decode + gather; anywhere, the RLOG
+writer or a zstd compress frame is part build + encode, the PUT frames are
+part PUT; under `scatter_build`, `load_window` or `ExtentReader` is read
+back, `order_window` is order, `append_row_runs` or the batch builder is
+append, the rest is cut and other. Load before 2.06, after 2.69; 224.5 s
+wall, 222.1 s process CPU (37.14 us/record), 221,112 samples (221.8 s
+estimated), 0 % unattributed. Sampling libc puts allocator and memcpy
+samples under the stage that called them.
+
+| Stage | CPU s (samples / 997) | us/record | Budget row |
+|---|---|---|---|
+| spill: read + decode + gather | 19.48 | 3.26 | decode+gather <= 4.5 |
+| spill: partition (`partition_group`) | 35.42 | 5.92 | regroup |
+| spill: push (`ExtentWriter::push_pieces`) | 26.91 | 4.50 | regroup |
+| build: read back | 19.05 | 3.19 | regroup |
+| build: order | 0.15 | 0.02 | regroup |
+| build: append | 7.76 | 1.30 | regroup |
+| build: part build + encode | 86.53 | 14.47 | part build+encode <= 13.5 |
+| build: part PUT | 7.62 | 1.27 | everything else |
+| build: cut and other | 10.54 | 1.76 | everything else |
+| route other (`rlog::scatter`) | 0.22 | 0.04 | everything else |
+| not on a scatter stack (runtime, catalogs, plan) | 8.12 | 1.36 | everything else |
+| total | 221.78 | 37.09 | 14-19 |
+
+Against the budgets: decode + gather 3.26 (budget 4.5, inside); regroup
+(spill partition and push, build read back, order and append) 14.94
+(budget 2.0, 7.5x over); part build + encode 14.47 (budget 13.5, 7 % over);
+everything else 4.43 (budget 0.8, 5.5x over). The part PUT row is the
+in-memory store copying and checksumming the part (`crc32c` is 3.4 % of
+the samples), which a real store would not charge to this process.
+
 ## Scratch, groups and memory
 
 | Figure | two-level | scatter (16 workers) | scatter (one worker) |
@@ -180,14 +223,34 @@ two smoke runs at 200 inputs.
 | two-level us/record | 45-65 | 80-140 | median 90.20 (88.53-128.47): outside the user's band |
 | scatter us/record | 14-19, miss above 21 | 40-60 | median 52.33 (51.68-55.40); one worker 39.69: a miss |
 | ratio | <= 0.40 | 0.35-0.60 | 0.580: a miss of the user's figure |
-| decode + gather | <= 4.5 | | see the profile split |
-| regroup | <= 2.0 | | see the profile split |
-| part build + encode | <= 13.5 | | see the profile split |
-| everything else | <= 0.8 | | pre-route 0.23 plus after build 0.004 |
+| decode + gather | <= 4.5 | | 3.26 (profiled one-worker run): inside |
+| regroup | <= 2.0 | | 14.94: a miss |
+| part build + encode | <= 13.5 | | 14.47: a miss |
+| everything else | <= 0.8 | | 4.43: a miss |
 | scratch / stored | 1.5-3.0 | 3.2-3.4 | 3.275: above the user's band |
 | identical outputs | yes | yes | yes, all twelve runs |
 | 130 % | | refuses with scratch_need, falls back | as expected |
 | peak tracked memory, scatter | | 3.3-4.3 GB | 10.4 GB with 16 workers: a miss |
+| one-worker us/record | | 35-55 | 39.69: inside |
+| one-worker spill CPU | | 18-25 | 14.12: a miss (cheaper) |
+| one-worker build CPU | | 20-30 | 25.34: inside |
+| spill groups | | 85-90 | 87: inside |
+
+## Route findings
+
+- With the derived defaults on 16 cores, the route plans 16 range workers
+  under `U / 16` = 268,435,456 bytes each, below the 1,160,184,320-byte part
+  target one encode task reserves, so the window budget saturates to 1
+  byte. Every fragment then becomes its own window (108,750 windows against
+  1,250 with one worker), and peak tracked memory reached 10,427,406,505
+  bytes against the 4,294,967,296-byte ceiling, 2.4 times over. The route
+  still built every record with the same output.
+- On this bucket the route writes 3.275 times the inputs' stored bytes to
+  scratch, so at the default need of 130 % it refuses every unit of this
+  shape partway through the spill and the two-level merge builds it after
+  the route has already spent about 1.1 GB of scratch writes.
+- One worker spends 39.69 us/record against 52.33 with 16: 24 % less CPU
+  for the same output. The spill alone drops from 23.4 to 14.1 us/record.
 
 ## Limits
 

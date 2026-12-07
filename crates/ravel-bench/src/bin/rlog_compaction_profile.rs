@@ -1283,6 +1283,51 @@ mod prof {
         }
     }
 
+    /// Scatter route stages (ADR-3853 S2) by stack marker; the first row
+    /// that matches wins. Part encode runs on its own task, so it carries no
+    /// build frame and is matched by the writer and zstd frames alone.
+    pub const SCATTER_STAGES: [&str; 11] = [
+        "spill: partition (scatter_spill::partition_group)",
+        "spill: push (ExtentWriter::push_pieces)",
+        "spill: read + decode + gather (other scatter_spill)",
+        "build: part PUT",
+        "build: part build + encode (writer, zstd)",
+        "build: read back (load_window, ExtentReader)",
+        "build: order (order_window)",
+        "build: append (append_row_runs, batch take)",
+        "build: cut and other (other scatter_build)",
+        "route other (rlog::scatter)",
+        "not on a scatter stack",
+    ];
+
+    fn scatter_stage_of(names: &[String]) -> &'static str {
+        let spill = any(names, &["scatter_spill::"]);
+        let build = any(names, &["scatter_build::"]);
+        if spill && any(names, &["push_pieces", "ExtentWriter"]) {
+            SCATTER_STAGES[1]
+        } else if spill && any(names, &["partition_group"]) {
+            SCATTER_STAGES[0]
+        } else if spill {
+            SCATTER_STAGES[2]
+        } else if any(names, ENCODE) || (zstd(names, false) && !zstd(names, true)) {
+            SCATTER_STAGES[4]
+        } else if any(names, PUT) {
+            SCATTER_STAGES[3]
+        } else if build && any(names, &["load_window", "ExtentReader"]) {
+            SCATTER_STAGES[5]
+        } else if build && any(names, &["order_window", "WindowOrder"]) {
+            SCATTER_STAGES[6]
+        } else if build && any(names, &["append_row_runs", "ColumnarBatchBuilder"]) {
+            SCATTER_STAGES[7]
+        } else if build {
+            SCATTER_STAGES[8]
+        } else if any(names, &["rlog::scatter::"]) {
+            SCATTER_STAGES[9]
+        } else {
+            SCATTER_STAGES[10]
+        }
+    }
+
     fn zstd(names: &[String], decompress: bool) -> bool {
         names.iter().any(|n| {
             let l = n.to_ascii_lowercase();
@@ -1444,6 +1489,7 @@ mod prof {
         let mut resolved_leaf_samples: u64 = 0;
         let mut level_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut level_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
+        let mut scatter_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
         let unnamed: BTreeSet<usize> = report
             .data
             .keys()
@@ -1491,6 +1537,9 @@ mod prof {
             }
             let level = level_of(&names);
             *level_samples.entry(level).or_default() += count;
+            *scatter_samples
+                .entry(scatter_stage_of(&names))
+                .or_default() += count;
             *level_leaf
                 .entry(level)
                 .or_default()
@@ -1575,6 +1624,13 @@ mod prof {
                 json!({"level": l, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top15": top})
             })
             .collect();
+        let scatter_rows: Vec<Value> = SCATTER_STAGES
+            .iter()
+            .map(|s| {
+                let c = scatter_samples.get(s).copied().unwrap_or(0);
+                json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ)})
+            })
+            .collect();
         let mut thread_rows: Vec<(String, u64)> = threads.into_iter().collect();
         thread_rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         json!({
@@ -1593,6 +1649,7 @@ mod prof {
             "inclusive_top100": top(&inclusive, 100, f64::INFINITY),
             "phases": phase_rows,
             "levels": level_rows,
+            "scatter_stages": scatter_rows,
             "zstd_decompress_samples_in_block_decode": zstd_decompress,
             "samples_by_thread": thread_rows.iter().take(12).map(|(t, c)| json!({"thread": t, "samples": c, "share_pct": pct(*c)})).collect::<Vec<_>>(),
         })
@@ -2623,6 +2680,17 @@ fn print_table(doc: &Value) {
                 f(&row["share_pct"]),
                 f(&row["cpu_s_est"])
             );
+        }
+        if r["route"] == "scatter" {
+            for row in p["scatter_stages"].as_array().into_iter().flatten() {
+                let _ = writeln!(
+                    out,
+                    "  {:<46} {:>6} {:>7}",
+                    f(&row["stage"]),
+                    f(&row["share_pct"]),
+                    f(&row["cpu_s_est"])
+                );
+            }
         }
         let _ = writeln!(out, "top leaf functions (exclusive):");
         for row in p["leaf_exclusive_top15"].as_array().into_iter().flatten() {
