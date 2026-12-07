@@ -317,6 +317,8 @@ use crate::read::InputRecord;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
 use ravel_cpu_gate::ReadSite;
 
+mod scatter_emit;
+
 /// The RLOG trailer version an L1 part is written at when no `sys/compat`
 /// policy is installed: the writer's default, `WriteVersion::CURRENT`, the log
 /// analogue of RSEG's [`crate::build::OUTPUT_FORMAT_VERSION`]. Recorded in
@@ -7047,6 +7049,21 @@ impl PartBuilder {
         writer: &PartWriterSettings,
         records: Vec<LogRecord>,
     ) -> Result<RlogWriter> {
+        let mut w = Self::configured_writer(identity, indexed_fields, key_index_fields, writer);
+        for r in records {
+            w.push(r)?;
+        }
+        Ok(w)
+    }
+
+    /// The empty writer [`Self::build_writer`] pushes a part's records into,
+    /// configured as that method describes.
+    fn configured_writer(
+        identity: &ObjectIdentity,
+        indexed_fields: &[String],
+        key_index_fields: &[(String, KeyType)],
+        writer: &PartWriterSettings,
+    ) -> RlogWriter {
         let cfg = RlogConfig {
             zstd_level: writer.zstd_level,
             page_choice: writer.page_choice,
@@ -7063,10 +7080,7 @@ impl PartBuilder {
         if !writer.token_blooms {
             w = w.without_token_blooms();
         }
-        for r in records {
-            w.push(r)?;
-        }
-        Ok(w)
+        w
     }
 
     /// An encode of this part that does NOT consume the builder: the returned
