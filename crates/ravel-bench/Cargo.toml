@@ -745,6 +745,17 @@ harness = false
 name = "ingest_write_gate_overhead"
 harness = false
 
+# CPU per log line on the OTLP/HTTP logs ingest path, by stage (issue #4956).
+# The test target runs the same harness small; the gate runs it.
+[[bench]]
+name = "logs_ingest_cpu"
+harness = false
+
+[[test]]
+name = "logs_ingest_cpu"
+path = "tests/logs_ingest_cpu.rs"
+bench = false
+
 [[bin]]
 name = "page_codec_bakeoff"
 path = "src/bin/page_codec_bakeoff.rs"
