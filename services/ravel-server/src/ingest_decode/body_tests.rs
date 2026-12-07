@@ -730,8 +730,12 @@ fn probe_record(rng: &mut Rng, attributes: usize) -> LogRecord {
 /// Cost probe for issue #4958, run by hand with an optimised build:
 ///
 /// ```sh
-/// cargo test -p ravel-server --lib -- --ignored --nocapture identity_decode_cost_probe
+/// cargo test --release -p ravel-server --lib -- --ignored --nocapture identity_decode_cost_probe
 /// ```
+///
+/// Optimise ravel-server itself, not only prost: the decode loops are
+/// instantiated in this crate for each `Buf` type, so a per-package
+/// opt-level override that leaves ravel-server unoptimised times debug code.
 ///
 /// Decodes one 2,000-record logs request with 38 attributes per record on
 /// the old and new identity paths (one-chunk `ChunkedBody` against the slice)
