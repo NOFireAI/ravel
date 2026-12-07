@@ -214,12 +214,13 @@ pub(super) struct ScatterBuild {
     pub(super) scratch_releases: Vec<ScratchReleaseNote>,
 }
 
-/// Holds the first part encode a build spawns until the second has finished,
-/// so a test sees encodes complete out of part order.
+/// Holds the first part encode a build spawns until the second and third
+/// have finished, so a test sees encodes complete out of part order. A build
+/// under a hold needs at least three parts.
 #[cfg(test)]
 pub(super) struct EncodeHold {
     spawned: AtomicUsize,
-    second_done: tokio::sync::Semaphore,
+    later_done: tokio::sync::Semaphore,
     /// Part indexes in the order their encodes finished.
     pub(super) finished: std::sync::Mutex<Vec<u32>>,
 }
@@ -229,7 +230,7 @@ impl EncodeHold {
     pub(super) fn new() -> Self {
         EncodeHold {
             spawned: AtomicUsize::new(0),
-            second_done: tokio::sync::Semaphore::new(0),
+            later_done: tokio::sync::Semaphore::new(0),
             finished: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -1138,7 +1139,7 @@ impl Landing<'_> {
             async move {
                 #[cfg(test)]
                 if let Some((0, h)) = &hold
-                    && let Ok(permit) = h.second_done.acquire().await
+                    && let Ok(permit) = h.later_done.acquire_many(2).await
                 {
                     permit.forget();
                 }
@@ -1158,8 +1159,8 @@ impl Landing<'_> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(part_index);
-                    if *ordinal == 1 {
-                        h.second_done.add_permits(1);
+                    if matches!(ordinal, 1 | 2) {
+                        h.later_done.add_permits(1);
                     }
                 }
                 encoded
@@ -2744,13 +2745,15 @@ mod tests {
         assert_eq!(live_scratch(&readers), 0);
     }
 
-    /// With the first part's encode held until the second's has finished,
-    /// the parts still land in part-index order, and are the row path's.
+    /// With the first part's encode held until the second's and third's have
+    /// finished, the parts still land in part-index order, and are the row
+    /// path's.
     #[tokio::test]
     async fn parts_land_in_part_index_order_when_encodes_finish_out_of_order() {
         let fx = fixture(&Spec::cross(53));
         let config = config(fx.estimate() / 6, fx.total() / 3, false);
         let reference = row_path(&fx, 1, &config).await;
+        assert!(reference.len() >= 3, "{} parts", reference.len());
         let unit = UnitDir::new();
         let readers = spill(&fx, &unit.0, 3);
         let hold = Arc::new(EncodeHold::new());
@@ -2776,7 +2779,9 @@ mod tests {
         .expect("build");
         let finished = hold.finished.lock().expect("finished").clone();
         let at = |index: u32| finished.iter().position(|&i| i == index);
-        assert!(at(1).expect("part 1") < at(0).expect("part 0"), "{finished:?}");
+        let first = at(0).expect("part 0");
+        assert!(at(1).expect("part 1") < first, "{finished:?}");
+        assert!(at(2).expect("part 2") < first, "{finished:?}");
         assert_same(&reference, &built.parts, "held encode");
     }
 
