@@ -11,9 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use logs_ingest_cpu::{
     APP_FIELDS, ATTRS_PER_LINE, BODY_MAX_BYTES, BODY_MIN_BYTES, CLUSTER_BANDS,
     CLUSTER_BODY_MAX_BYTES, CLUSTER_BODY_MIN_BYTES, CONSTANT_FIELDS, CONSTANT_INT_FIELD, Check,
-    ENUM_FIELDS, EXPECTED_STAGES, FIELD_POOL, Fixture, FixtureBuilds, FixtureConfig,
-    HIGH_FIELD_COUNT, HOST_FIELDS, Mode, RESOURCE_ATTRS, RequestShape, RunConfig, RunReport,
-    ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
+    DEFAULT_TARGET_BYTES, ENUM_FIELDS, EXPECTED_STAGES, FIELD_POOL, Fixture, FixtureBuilds,
+    FixtureConfig, HIGH_FIELD_COUNT, HOST_FIELDS, Mode, RESOURCE_ATTRS, RequestShape, RunConfig,
+    RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -374,10 +374,51 @@ fn rows_per_object_outside_the_band_fails() {
     let builds = FixtureBuilds::default();
     let fixture = Fixture::build(&small(12), &builds).expect("fixture");
     let mut cfg = small_run(Mode::Buffered, TestHooks::default());
-    cfg.rows_per_object_band = logs_ingest_cpu::DEFAULT_ROWS_PER_OBJECT_BAND;
+    cfg.rows_per_object_band = RequestShape::Grouped.rows_per_object_band();
     let report = run(&fixture, &builds, &cfg).expect("run");
     assert!(report.rows_per_object() < cfg.rows_per_object_band.0);
     assert_eq!(failed(&report), vec!["rows_per_object_in_band"]);
+}
+
+/// Each shape's rows-per-object band holds the rows the size trigger's own
+/// estimate puts in one 8 MiB object, from ingest's estimator over the
+/// normalized fixture records.
+#[test]
+fn rows_per_object_bands_follow_the_size_trigger_estimate() {
+    let rules = IpcryptPolicy::disabled()
+        .rules_for(&TenantId::new(TENANT))
+        .expect("rules");
+    let base = now_ns() - 30 * 60 * 1_000_000_000;
+    for (config, bytes_per_row) in [
+        (
+            FixtureConfig::grouped_shape(3, 6_000, base),
+            (1_400.0, 1_600.0),
+        ),
+        (cluster(3), (800.0, 900.0)),
+    ] {
+        let shape = config.shape;
+        let fixture = Fixture::build(&config, &FixtureBuilds::default()).expect("fixture");
+        let (mut est, mut rows) = (0usize, 0usize);
+        for req in decode_all(&fixture) {
+            let out =
+                ravel_otlp::normalize_logs(req, &LogIngestLimits::default(), &rules, now_ns());
+            est += ravel_ingest::est_log_records_object_bytes(&out.records);
+            rows += out.records.len();
+        }
+        let per_row = est as f64 / rows as f64;
+        assert!(
+            (bytes_per_row.0..bytes_per_row.1).contains(&per_row),
+            "{}: {per_row} estimated object bytes per row",
+            shape.name()
+        );
+        let expected_rows = DEFAULT_TARGET_BYTES / per_row;
+        let (lo, hi) = shape.rows_per_object_band();
+        assert!(
+            lo <= expected_rows / 1.5 && expected_rows * 1.5 <= hi,
+            "{}: {expected_rows} rows per object, band [{lo}, {hi}]",
+            shape.name()
+        );
+    }
 }
 
 #[cfg(feature = "stage-timing")]

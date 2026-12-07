@@ -94,11 +94,21 @@ const STATUS_CODES: [i64; 9] = [200, 200, 200, 201, 204, 301, 400, 404, 500];
 /// Distinct values each record string attribute takes within one stream.
 const RECORD_VALUE_VARIANTS: u64 = 3;
 
+/// The 8 MiB `IngestConfig::default()` size target the rows-per-object
+/// bands are stated against.
+pub const DEFAULT_TARGET_BYTES: f64 = 8.0 * 1024.0 * 1024.0;
+
 /// The rows-per-object band the default flush settings are expected to land
-/// in. The 8 MiB size target over about 1.7 KB of estimated object bytes per
-/// row (the record's stream attribute blob counted per record, plus body and
-/// attributes) gives about 4,900 rows per size-triggered object.
-pub const DEFAULT_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
+/// in for the grouped shape. Ingest's size trigger counts the record's stream
+/// attribute blob (27 resource attributes) once per record, plus body and
+/// attributes: about 1.5 KB of estimated object bytes per row, so about 5,600
+/// rows per size-triggered object.
+pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
+
+/// The same band for the cluster shape: a two-attribute stream blob and about
+/// 30 record attributes estimate to about 850 bytes per row, so about 9,800
+/// rows per size-triggered object.
+pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
 /// The pre-stated expectation for total process CPU per line, in µs.
 pub const EXPECTED_CPU_US_PER_LINE: (f64, f64) = (20.0, 45.0);
@@ -133,6 +143,15 @@ impl RequestShape {
             "cluster" => Some(RequestShape::Cluster),
             "grouped" => Some(RequestShape::Grouped),
             _ => None,
+        }
+    }
+
+    /// The rows-per-object band the default flush settings land in for this
+    /// shape.
+    pub fn rows_per_object_band(self) -> (f64, f64) {
+        match self {
+            RequestShape::Cluster => CLUSTER_ROWS_PER_OBJECT_BAND,
+            RequestShape::Grouped => GROUPED_ROWS_PER_OBJECT_BAND,
         }
     }
 }
@@ -1373,7 +1392,7 @@ impl Default for RunConfig {
             mode: Mode::Strict,
             declare_typed_columns: false,
             max_flush_delay: None,
-            rows_per_object_band: DEFAULT_ROWS_PER_OBJECT_BAND,
+            rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
             replay_requests: 200,
             hooks: TestHooks::default(),
         }
@@ -2386,7 +2405,7 @@ pub fn report_table(r: &RunReport) -> String {
     for c in checks(r) {
         let _ = writeln!(
             s,
-            "check {:<30} {} {}",
+            "check {:<34} {} {}",
             c.name,
             if c.ok { "ok  " } else { "FAIL" },
             c.detail

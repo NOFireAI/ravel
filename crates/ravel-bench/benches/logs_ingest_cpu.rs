@@ -13,8 +13,8 @@ mod logs_ingest_cpu;
 use std::time::Duration;
 
 use logs_ingest_cpu::{
-    DEFAULT_ROWS_PER_OBJECT_BAND, EXPECTED_CPU_US_PER_LINE, Fixture, FixtureBuilds, FixtureConfig,
-    Mode, RequestShape, RunConfig, checks, loadavg, now_ns, report_json, report_table, run,
+    EXPECTED_CPU_US_PER_LINE, Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig,
+    checks, loadavg, now_ns, report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -46,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
         enforce_cpu_band: false,
         run: RunConfig::default(),
     };
+    let mut band_given = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -79,6 +80,7 @@ fn parse_args() -> Result<Args, String> {
                     .split_once(',')
                     .ok_or_else(|| format!("band {v} is not LO,HI"))?;
                 args.run.rows_per_object_band = (parse(lo)?, parse(hi)?);
+                band_given = true;
             }
             "--replay-requests" => args.run.replay_requests = parse(&value("--replay-requests")?)?,
             "--enforce-cpu-band" => args.enforce_cpu_band = true,
@@ -89,14 +91,17 @@ fn parse_args() -> Result<Args, String> {
     if args.lines == 0 || args.reps == 0 || args.run.clients == 0 {
         return Err("--lines, --reps and --clients must be non-zero".to_string());
     }
-    if args.run.max_flush_delay.is_some()
-        && args.run.rows_per_object_band == DEFAULT_ROWS_PER_OBJECT_BAND
-    {
-        eprintln!(
-            "note: --flush-delay-ms changes the flush settings the default rows/object band \
-             [{}, {}] was stated for; pass --rows-per-object-band for the new settings",
-            DEFAULT_ROWS_PER_OBJECT_BAND.0, DEFAULT_ROWS_PER_OBJECT_BAND.1
-        );
+    if !band_given {
+        args.run.rows_per_object_band = args.shape.rows_per_object_band();
+        if args.run.max_flush_delay.is_some() {
+            let (lo, hi) = args.run.rows_per_object_band;
+            eprintln!(
+                "note: --flush-delay-ms changes the flush settings the {} shape's default \
+                 rows/object band [{lo}, {hi}] was stated for; pass --rows-per-object-band \
+                 for the new settings",
+                args.shape.name()
+            );
+        }
     }
     Ok(args)
 }
