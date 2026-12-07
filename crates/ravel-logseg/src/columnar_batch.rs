@@ -1915,9 +1915,10 @@ pub struct AppendSource<'a> {
     /// Per dynamic column, the index of its `(name, type)` among the set's
     /// distinct `(name, type)` pairs. Empty for a source prepared alone.
     set_columns: Vec<u32>,
-    /// Per dynamic column with a dictionary, each entry's set entry: entries
-    /// of one set column, from any source of the set, share a set entry
-    /// exactly when their bytes are equal.
+    /// Per dynamic column with a dictionary of at most half as many entries
+    /// as cells, each entry's set entry: entries of one set column, from any
+    /// source of the set, share a set entry exactly when their bytes are
+    /// equal.
     set_entries: Vec<Option<Vec<u32>>>,
 }
 
@@ -2071,7 +2072,9 @@ impl<'a> AppendSource<'a> {
                 set_columns.push(k);
                 let dict = b.dyn_col_dicts.get(ci).and_then(Option::as_ref);
                 set_entries.push(match (s.dict_hashes[ci].as_deref(), dict) {
-                    (Some(hashes), Some(d)) => {
+                    // A column whose values barely repeat within its own
+                    // source rarely meets a value twice in one batch either.
+                    (Some(hashes), Some(d)) if d.distinct.len() * 2 <= d.ids.len() => {
                         let e = &mut entries[k as usize];
                         Some(
                             d.distinct
@@ -3960,6 +3963,20 @@ mod tests {
                 } else {
                     sets = AppendSource::new_set(&batches).expect("set");
                 }
+                assert!(
+                    sets.iter()
+                        .all(|s| s.set_entries.iter().any(Option::is_some)),
+                    "every source maps some entries through its set"
+                );
+                assert!(
+                    sets.iter().any(|s| s
+                        .batch
+                        .dyn_col_dicts
+                        .iter()
+                        .zip(&s.set_entries)
+                        .any(|(d, e)| d.is_some() && e.is_none())),
+                    "some dictionary columns repeat too little to take set entries"
+                );
                 let alone: Vec<AppendSource<'_>> = batches
                     .iter()
                     .map(|b| AppendSource::new(b).expect("source"))
