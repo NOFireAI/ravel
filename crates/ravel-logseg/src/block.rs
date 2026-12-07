@@ -1503,16 +1503,7 @@ fn stage_borrowed(
             ),
         ));
     }
-    let mut plan_pos: FastMap<u32, usize> = FastMap::default();
-    plan_pos.reserve(input.plans.len());
-    for (pos, plan) in input.plans.iter().enumerate() {
-        if plan_pos.insert(plan.column_id, pos).is_some() {
-            return Err(malformed_input(
-                "plans",
-                format!("column {} has two plans", plan.column_id),
-            ));
-        }
-    }
+    let plan_pos = PlanIndex::new(input.plans)?;
     let cells = PlanRuns::new(
         "cells",
         input.cells,
@@ -1580,6 +1571,45 @@ fn stage_borrowed(
     Ok(meta)
 }
 
+/// Plan position by column id: a table for the ids below a bound that the
+/// writer's densely assigned ids fit under, a map for any id above it.
+struct PlanIndex {
+    table: Vec<u32>,
+    rest: FastMap<u32, usize>,
+}
+
+impl PlanIndex {
+    const NO_PLAN: u32 = u32::MAX;
+
+    fn new(plans: &[ColumnPlan]) -> Result<Self, LogSegError> {
+        let mut index = PlanIndex {
+            table: vec![Self::NO_PLAN; plans.len() * 4 + 64],
+            rest: FastMap::default(),
+        };
+        for (pos, plan) in plans.iter().enumerate() {
+            let twice = match index.table.get_mut(plan.column_id as usize) {
+                Some(slot) => std::mem::replace(slot, pos as u32) != Self::NO_PLAN,
+                None => index.rest.insert(plan.column_id, pos).is_some(),
+            };
+            if twice {
+                return Err(malformed_input(
+                    "plans",
+                    format!("column {} has two plans", plan.column_id),
+                ));
+            }
+        }
+        Ok(index)
+    }
+
+    fn get(&self, column_id: u32) -> Option<usize> {
+        match self.table.get(column_id as usize) {
+            Some(&Self::NO_PLAN) => None,
+            Some(&pos) => Some(pos as usize),
+            None => self.rest.get(&column_id).copied(),
+        }
+    }
+}
+
 /// Row-major cells regrouped by plan: plan `p`'s cells, each with its row and
 /// in row order, are `entries[starts[p]..starts[p + 1]]`.
 struct PlanRuns<'v, V> {
@@ -1596,7 +1626,7 @@ impl<'v, V> PlanRuns<'v, V> {
         ends: &[u32],
         n: usize,
         plans: &[ColumnPlan],
-        plan_pos: &FastMap<u32, usize>,
+        plan_pos: &PlanIndex,
         typed: impl Fn(&ColumnPlan, &V) -> bool,
     ) -> Result<Self, LogSegError> {
         if ends.len() != n {
@@ -1625,8 +1655,8 @@ impl<'v, V> PlanRuns<'v, V> {
             };
             for (cid, v) in row_cells {
                 let Some((pos, plan)) = plan_pos
-                    .get(cid)
-                    .and_then(|&pos| plans.get(pos).map(|plan| (pos, plan)))
+                    .get(*cid)
+                    .and_then(|pos| plans.get(pos).map(|plan| (pos, plan)))
                 else {
                     return Err(malformed_input(
                         what,
@@ -5584,6 +5614,32 @@ mod tests {
                 assert_eq!(jobs.stats, inline.stats, "{choice:?}");
                 assert_eq!(jobs.str_values, inline.str_values, "{choice:?}");
                 assert_eq!(jobs.record_count, inline.record_count);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_index_finds_ids_above_and_below_its_table() {
+        let plan = |column_id| ColumnPlan {
+            column_id,
+            ty: FieldType::I64,
+        };
+        let plans = [plan(70), plan(3), plan(1_000_000), plan(0)];
+        let index = PlanIndex::new(&plans).expect("index");
+        assert!(index.table.len() < 1_000_000 && index.table.len() > 70);
+        for (pos, p) in plans.iter().enumerate() {
+            assert_eq!(index.get(p.column_id), Some(pos), "{}", p.column_id);
+        }
+        for missing in [1, 69, 71, 999_999, u32::MAX] {
+            assert_eq!(index.get(missing), None, "{missing}");
+        }
+        for twice in [3, 1_000_000] {
+            match PlanIndex::new(&[plan(twice), plan(5), plan(twice)]) {
+                Err(LogSegError::MalformedColumnarBatch(m)) => {
+                    assert!(m.contains(&format!("column {twice} has two plans")), "{m}");
+                }
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("column {twice} twice indexed"),
             }
         }
     }
