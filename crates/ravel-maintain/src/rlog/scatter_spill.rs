@@ -850,10 +850,7 @@ fn partition_group(
     builder: &mut ColumnarBatchBuilder,
     emit: &mut EmitFragment<'_>,
 ) -> Result<u64, SpillError> {
-    let sources = blocks
-        .iter()
-        .map(|b| AppendSource::new(&b.batch))
-        .collect::<Result<Vec<_>, _>>()?;
+    let sources = AppendSource::new_set(blocks.iter().map(|b| &b.batch))?;
     let mut order: Vec<(u32, u32, u32, u32)> =
         Vec::with_capacity(blocks.iter().map(|b| b.runs.len()).sum());
     for (slot, b) in blocks.iter().enumerate() {
