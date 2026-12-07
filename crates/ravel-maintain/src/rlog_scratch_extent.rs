@@ -30,8 +30,9 @@
 //!
 //! An extent file is a sequence of frames. A frame is a 12-byte header
 //! (`MAGIC`, `FORMAT`, a kind byte, a flags byte whose bit 0 marks a zstd
-//! body, one reserved zero byte, and the uncompressed payload length as a
-//! little-endian `u32`) followed by the body. The crc32c of the whole frame,
+//! body and bit 1 an lz4 block body, one reserved zero byte, and the
+//! uncompressed payload length as a little-endian `u32`) followed by the
+//! body. The crc32c of the whole frame,
 //! header included, lives in the chunk directory (in memory, or in its own
 //! spill file), not in the extent, so a reader checks the bytes it got
 //! against what the writer wrote.
@@ -57,16 +58,23 @@
 //! piece, repeats or lowers an input ordinal, or whose row counts do not
 //! sum to the batch's.
 //!
+//! A decode checks the batch's structure, everything an index or a length
+//! depends on, and not its content (the UTF-8 of `Str` cells, nested cells
+//! against their bytes, dictionary entries against cell bytes): the writer
+//! validated the batch before encoding it, and the frame's crc32c proves
+//! the bytes read are the bytes it wrote.
+//!
 //! Why this and not the RLOG block codec or Arrow IPC: the round trip must
 //! reproduce the batch exactly (dictionary shape, residuals, nested
 //! originals), which the tests here pin field by field, and a fragment of a
 //! few rows would be outweighed by per-column page headers, dictionaries
 //! and bloom filters. A fragment is written once and read once, so a format
-//! with no index beyond the chunk directory costs nothing. zstd level 1 per
-//! frame is optional; a frame keeps the raw body when compression does not
-//! make it smaller. Each frame's body is one standalone zstd frame; the
-//! writer compresses through one context it keeps, and each read call
-//! decompresses through one context of its own.
+//! with no index beyond the chunk directory costs nothing. Each fragment
+//! body is one lz4 block, or one standalone zstd frame when
+//! [`ExtentConfig::zstd_level`] names a level; a frame keeps the raw body
+//! when compression does not make it smaller. The writer compresses zstd
+//! through one context it keeps. A reader keeps its read buffers and
+//! decompression contexts between calls, one set per call in flight.
 //!
 //! # Chunk directory
 //!
@@ -121,14 +129,16 @@ use ravel_logseg::{AttrValue, LogStreamId};
 pub const MAGIC: [u8; 4] = *b"RvSx";
 /// The scratch layout this build writes and reads: 2 carries a piece table
 /// in every fragment payload and piece bounds in every spilled directory
-/// entry.
-pub const FORMAT: u8 = 2;
+/// entry; 3 adds lz4 block bodies ([`FLAG_LZ4`]).
+pub const FORMAT: u8 = 3;
 /// The frame kind of a fragment.
 const KIND_FRAGMENT: u8 = 1;
 /// The frame kind of a spilled chunk-directory segment.
 const KIND_DIRECTORY: u8 = 2;
 /// Flags bit 0: the body is one zstd frame.
 const FLAG_ZSTD: u8 = 1;
+/// Flags bit 1: the body is one lz4 block.
+const FLAG_LZ4: u8 = 2;
 /// Bytes of a frame header.
 pub const FRAME_HEADER_BYTES: usize = 12;
 /// The deepest `List`/`Map` nesting a payload decode follows.
@@ -284,9 +294,16 @@ pub struct ExtentConfig {
     /// Spill the in-memory chunk directory to scratch once its entries take
     /// more than this many bytes.
     pub directory_memory_budget_bytes: usize,
-    /// zstd level per frame, or `None` for raw frames.
+    /// zstd level per frame, or `None` for lz4 block frames.
     pub zstd_level: Option<i32>,
 }
+
+/// lz4 block frames. On the 57-field profile fixture at 4 GiB of group
+/// memory, push + read back took 5.15 us/record against zstd 1's 5.73 and
+/// zstd -1's 5.80, for scratch at 3.15x stored against 2.25x and 2.82x; raw
+/// frames needed more than the route's 6x scratch cap (two runs each,
+/// benchmarks/rlog-compaction/scatter-scratch-2026-12-07.md).
+const DEFAULT_ZSTD_LEVEL: Option<i32> = None;
 
 impl Default for ExtentConfig {
     fn default() -> Self {
@@ -294,7 +311,7 @@ impl Default for ExtentConfig {
             buffer_budget_bytes: 8 << 20,
             extent_target_bytes: 256 << 20,
             directory_memory_budget_bytes: 64 << 20,
-            zstd_level: Some(1),
+            zstd_level: DEFAULT_ZSTD_LEVEL,
         }
     }
 }
@@ -535,6 +552,12 @@ fn range_index(ranges: &[Range<u32>], ordinal: u32) -> Option<usize> {
         .then_some(i)
 }
 
+/// A writer's frame compression.
+enum Compressor {
+    Lz4,
+    Zstd(zstd::bulk::Compressor<'static>),
+}
+
 /// One range's frames not yet written.
 #[derive(Debug, Default)]
 struct PendingRange {
@@ -567,9 +590,9 @@ pub struct ExtentWriter {
     pending_bytes: usize,
     flush_buf: Vec<u8>,
     payload_buf: Vec<u8>,
-    /// The one compression context every frame goes through, with
-    /// `compressed_buf` its output; `None` for raw frames.
-    compressor: Option<zstd::bulk::Compressor<'static>>,
+    /// How every frame is compressed, into `compressed_buf`; `None` writes
+    /// raw frames, which only tests ask for.
+    compressor: Option<Compressor>,
     compressed_buf: Vec<u8>,
     extents: Vec<Extent>,
     directory: Vec<RangeDirectory>,
@@ -617,11 +640,13 @@ impl ExtentWriter {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = unit_dir.join(format!("{EXTENT_DIR_PREFIX}{}-{seq}", std::process::id()));
-        let compressor = config
-            .zstd_level
-            .map(zstd::bulk::Compressor::new)
-            .transpose()
-            .map_err(io_err("create compression context", Path::new("")))?;
+        let compressor = match config.zstd_level {
+            Some(level) => Compressor::Zstd(
+                zstd::bulk::Compressor::new(level)
+                    .map_err(io_err("create compression context", Path::new("")))?,
+            ),
+            None => Compressor::Lz4,
+        };
         std::fs::create_dir(&dir).map_err(io_err("create directory", &dir))?;
         let n = ranges.len();
         Ok(ExtentWriter {
@@ -634,7 +659,7 @@ impl ExtentWriter {
             pending_bytes: 0,
             flush_buf: Vec::new(),
             payload_buf: Vec::new(),
-            compressor,
+            compressor: Some(compressor),
             compressed_buf: Vec::new(),
             extents: Vec::new(),
             directory: (0..n).map(|_| RangeDirectory::default()).collect(),
@@ -800,25 +825,35 @@ impl ExtentWriter {
                 self.payload_buf.len()
             ))
         })?;
-        let compressed = match self.compressor.as_mut() {
-            Some(z) => {
+        let payload = &self.payload_buf;
+        let flags = match self.compressor.as_mut() {
+            Some(Compressor::Lz4) => {
+                // Grown, never shrunk, so it is zero-filled only as it grows.
+                let bound = lz4_flex::block::get_maximum_output_size(payload.len());
+                if self.compressed_buf.len() < bound {
+                    self.compressed_buf.resize(bound, 0);
+                }
+                let n = lz4_flex::block::compress_into(payload, &mut self.compressed_buf)
+                    .map_err(|e| ExtentError::InvalidFragment(format!("lz4: {e}")))?;
+                (n < payload.len()).then_some((FLAG_LZ4, n))
+            }
+            Some(Compressor::Zstd(z)) => {
                 self.compressed_buf.clear();
                 self.compressed_buf
-                    .reserve(zstd::zstd_safe::compress_bound(self.payload_buf.len()));
-                z.compress_to_buffer(&self.payload_buf, &mut self.compressed_buf)
+                    .reserve(zstd::zstd_safe::compress_bound(payload.len()));
+                z.compress_to_buffer(payload, &mut self.compressed_buf)
                     .map_err(io_err("compress fragment", Path::new("")))?;
-                self.compressed_buf.len() < self.payload_buf.len()
+                let n = self.compressed_buf.len();
+                (n < payload.len()).then_some((FLAG_ZSTD, n))
             }
-            None => false,
+            None => None,
         };
-        let body = if compressed {
-            &self.compressed_buf
-        } else {
-            &self.payload_buf
+        let (flags, body) = match flags {
+            Some((flags, n)) => (flags, &self.compressed_buf[..n]),
+            None => (0, &payload[..]),
         };
         let pending = &mut self.pending[range];
         let rel = pending.bytes.len();
-        let flags = if compressed { FLAG_ZSTD } else { 0 };
         push_header(&mut pending.bytes, KIND_FRAGMENT, flags, raw_len);
         pending.bytes.extend_from_slice(body);
         let frame_len = pending.bytes.len() - rel;
@@ -1062,6 +1097,7 @@ impl ExtentWriter {
                 counters: self.counters,
                 punch_failed: false,
             }),
+            scratch: Mutex::new(Vec::new()),
         })
     }
 }
@@ -1135,6 +1171,33 @@ pub struct ExtentReader {
     dir: Option<PathBuf>,
     ranges: Vec<Range<u32>>,
     state: Mutex<ReaderState>,
+    /// Read buffers between calls, one set per call that was in flight at
+    /// once, each at most [`READ_SCRATCH_KEEP_BYTES`].
+    scratch: Mutex<Vec<ReadScratch>>,
+}
+
+/// The most bytes of buffers a set kept between read calls may hold; a
+/// larger set, grown by a long region, is freed when its call returns.
+const READ_SCRATCH_KEEP_BYTES: usize = 16 << 20;
+
+/// One read call's buffers: the region its frames are read into, the
+/// decompression context and output buffer every frame goes through, and
+/// the value lengths of one column being decoded. Each grows to the largest
+/// it held and never shrinks, so after its first calls a set neither
+/// allocates nor zero-fills.
+#[derive(Default)]
+struct ReadScratch {
+    region: Vec<u8>,
+    inflater: Inflater,
+    lens: Vec<usize>,
+}
+
+impl ReadScratch {
+    fn bytes(&self) -> usize {
+        self.region.capacity()
+            + self.inflater.buf.capacity()
+            + self.lens.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 impl std::fmt::Debug for ExtentReader {
@@ -1222,12 +1285,16 @@ impl ExtentReader {
     /// given entries contiguous in one extent; the lock is held to check the
     /// entries and to add to the counters, never across a frame read.
     ///
-    /// Memory: the call holds the given entries' frames, as stored, and their
-    /// decoded fragments, plus one file handle per entry. Once the ranges are
-    /// listed by [`Self::entries`] it reads no other chunk and allocates
-    /// nothing in proportion to the rest of a range, so a caller bounds a
-    /// window by the entries it passes. (A range not yet listed has its
-    /// spilled directory decoded on first touch, as [`Self::entries`] would.)
+    /// Memory: the call holds the decoded fragments of the given entries,
+    /// one file handle per entry, and one read buffer set: the largest
+    /// region of given frames contiguous in one extent, as stored, and the
+    /// largest payload decompressed. The reader keeps that set for its next
+    /// call when it holds at most [`READ_SCRATCH_KEEP_BYTES`], one set per
+    /// call that was in flight at once. Once the ranges are listed by
+    /// [`Self::entries`] it reads no other chunk and allocates nothing in
+    /// proportion to the rest of a range, so a caller bounds a window by
+    /// the entries it passes. (A range not yet listed has its spilled
+    /// directory decoded on first touch, as [`Self::entries`] would.)
     pub fn read_entries(&self, entries: &[ChunkEntry]) -> Result<Vec<ScratchFragment>> {
         let files = {
             let mut state = self.lock();
@@ -1300,7 +1367,11 @@ impl ExtentReader {
     ) -> Result<Vec<ScratchFragment>> {
         let mut calls = 0u64;
         let mut bytes = 0u64;
-        let out = decode_frames(entries, files, &mut calls, &mut bytes);
+        let mut scratch = lock_scratch(&self.scratch).pop().unwrap_or_default();
+        let out = decode_frames(entries, files, &mut scratch, &mut calls, &mut bytes);
+        if scratch.bytes() <= READ_SCRATCH_KEEP_BYTES {
+            lock_scratch(&self.scratch).push(scratch);
+        }
         let mut state = self.lock();
         state.counters.read_calls += calls;
         state.counters.bytes_read += bytes;
@@ -1315,70 +1386,88 @@ impl ExtentReader {
     }
 }
 
+/// The reader's kept read buffer sets. Nothing in them outlives a call's
+/// use of it, so a poisoned lock is used as it is.
+fn lock_scratch(scratch: &Mutex<Vec<ReadScratch>>) -> MutexGuard<'_, Vec<ReadScratch>> {
+    scratch.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Fetch the frames of `entries`, one positioned read per run of them
-/// contiguous in one extent, check each, and decode them in the order
-/// given. `calls` and `bytes` count the reads issued, failed calls aside.
+/// contiguous in one extent (a region) into `scratch`'s region buffer,
+/// check and decode each region's frames before the next is read, and
+/// return the fragments in the order given. `calls` and `bytes` count the
+/// reads issued, failed calls aside.
 fn decode_frames(
     entries: &[ChunkEntry],
     files: &[Arc<ExtentFile>],
+    scratch: &mut ReadScratch,
     calls: &mut u64,
     bytes: &mut u64,
 ) -> Result<Vec<ScratchFragment>> {
-    // A region is a run of the given frames contiguous in one extent. Real
-    // frames never partly overlap, so a frame starting inside a region is
-    // the same frame given twice.
+    // Real frames never partly overlap, so a frame starting inside a
+    // region is the same frame given twice.
     let mut by_position: Vec<usize> = (0..entries.len()).collect();
     by_position.sort_by_key(|&i| (entries[i].extent, entries[i].offset));
-    // (extent, start, end, an entry in it)
-    let mut regions: Vec<(u32, u64, u64, usize)> = Vec::new();
-    let mut region_of = vec![0usize; entries.len()];
-    for &i in &by_position {
-        let e = &entries[i];
-        let end = e.offset.saturating_add(u64::from(e.len));
-        match regions.last_mut() {
-            Some((extent, lo, hi, _))
-                if *extent == e.extent && *lo <= e.offset && e.offset <= *hi =>
-            {
-                *hi = (*hi).max(end);
+    let mut decoded: Vec<(usize, ScratchFragment)> = Vec::with_capacity(entries.len());
+    let mut first = 0;
+    while let Some(&head) = by_position.get(first) {
+        let (extent, lo) = (entries[head].extent, entries[head].offset);
+        let mut hi = lo.saturating_add(u64::from(entries[head].len));
+        let mut end = first + 1;
+        while let Some(&i) = by_position.get(end) {
+            let e = &entries[i];
+            if e.extent != extent || e.offset > hi {
+                break;
             }
-            _ => regions.push((e.extent, e.offset, end, i)),
+            hi = hi.max(e.offset.saturating_add(u64::from(e.len)));
+            end += 1;
         }
-        region_of[i] = regions.len() - 1;
-    }
-    let mut loaded: Vec<Vec<u8>> = Vec::with_capacity(regions.len());
-    for &(_, lo, hi, i) in &regions {
-        let file = &files[i];
-        let mut buf = vec![0u8; (hi - lo) as usize];
-        read_at(&file.file, &file.path, lo, &mut buf)?;
+        let file = &files[head];
+        let len = (hi - lo) as usize;
+        if scratch.region.len() < len {
+            scratch.region.resize(len, 0);
+        }
+        read_at(&file.file, &file.path, lo, &mut scratch.region[..len])?;
+        let region = &scratch.region[..len];
         *calls += 1;
         *bytes += hi - lo;
-        loaded.push(buf);
-    }
-
-    let mut inflater = Inflater::default();
-    let mut out = Vec::with_capacity(entries.len());
-    for ((e, &region), file) in entries.iter().zip(&region_of).zip(files) {
-        let (_, lo, _, _) = regions[region];
-        let path = &file.path;
-        let start = (e.offset - lo) as usize;
-        let frame = loaded[region]
-            .get(start..start + e.len as usize)
-            .ok_or_else(|| ExtentError::Corrupt {
+        for &i in &by_position[first..end] {
+            let e = &entries[i];
+            let path = &files[i].path;
+            let start = (e.offset - lo) as usize;
+            let frame =
+                region
+                    .get(start..start + e.len as usize)
+                    .ok_or_else(|| ExtentError::Corrupt {
+                        path: path.clone(),
+                        offset: e.offset,
+                        why: "frame past the region read".into(),
+                    })?;
+            let payload = check_frame(
+                frame,
+                e.crc,
+                KIND_FRAGMENT,
+                path,
+                e.offset,
+                &mut scratch.inflater,
+            )?;
+            let corrupt = |why: String| ExtentError::Corrupt {
                 path: path.clone(),
                 offset: e.offset,
-                why: "frame past the region read".into(),
-            })?;
-        let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset, &mut inflater)?;
-        let corrupt = |why: String| ExtentError::Corrupt {
-            path: path.clone(),
-            offset: e.offset,
-            why,
-        };
-        let (pieces, source_rows, batch) = decode_payload(payload).map_err(corrupt)?;
-        check_decoded(e, &pieces, &source_rows, &batch).map_err(corrupt)?;
-        out.push(ScratchFragment::new(e.stream, pieces, source_rows, batch));
+                why,
+            };
+            let (pieces, source_rows, batch) =
+                decode_payload(payload, &mut scratch.lens).map_err(corrupt)?;
+            check_decoded(e, &pieces, &source_rows, &batch).map_err(corrupt)?;
+            decoded.push((
+                i,
+                ScratchFragment::new(e.stream, pieces, source_rows, batch),
+            ));
+        }
+        first = end;
     }
-    Ok(out)
+    decoded.sort_unstable_by_key(|(i, _)| *i);
+    Ok(decoded.into_iter().map(|(_, f)| f).collect())
 }
 
 /// The runs of `entries`' frames in extent `extent`, each contiguous, as
@@ -1637,9 +1726,8 @@ fn push_header(out: &mut Vec<u8>, kind: u8, flags: u8, raw_len: u32) {
     out.extend_from_slice(&raw_len.to_le_bytes());
 }
 
-/// One read call's decompression context and its output buffer: a call
-/// decompresses every zstd frame it reads through these, not a new context
-/// per frame.
+/// A zstd decompression context and the output buffer every compressed
+/// frame is decompressed into, not a new context or buffer per frame.
 #[derive(Default)]
 struct Inflater {
     context: Option<zstd::bulk::Decompressor<'static>>,
@@ -1647,7 +1735,7 @@ struct Inflater {
 }
 
 /// Check a frame's magic, format and crc, and return its payload,
-/// decompressed into `inflater`'s buffer when the body is zstd.
+/// decompressed into `inflater`'s buffer when the body is compressed.
 fn check_frame<'a>(
     frame: &'a [u8],
     crc: u32,
@@ -1715,6 +1803,22 @@ fn check_frame<'a>(
                 )));
             }
             Ok(&inflater.buf)
+        }
+        FLAG_LZ4 => {
+            // Grown, never shrunk: only the bytes past the largest payload
+            // so far are zero-filled, and the decode overwrites the rest.
+            if inflater.buf.len() < raw_len {
+                inflater.buf.resize(raw_len, 0);
+            }
+            let out = &mut inflater.buf[..raw_len];
+            let n = lz4_flex::block::decompress_into(body, out)
+                .map_err(|e| corrupt(format!("lz4 body: {e}")))?;
+            if n != raw_len {
+                return Err(corrupt(format!(
+                    "lz4 body decoded to {n} bytes, the header says {raw_len}"
+                )));
+            }
+            Ok(&inflater.buf[..raw_len])
         }
         flags => Err(corrupt(format!("unknown frame flags {flags:#04x}"))),
     }
@@ -2089,8 +2193,10 @@ impl<'a> Dec<'a> {
         Ok(b)
     }
 
-    fn var_bytes(&mut self, values: usize) -> DecResult<VarBytes> {
-        let mut lens = Vec::with_capacity(values.min(self.remaining()));
+    /// `values` length-prefixed values, their lengths gathered in `lens`.
+    fn var_bytes(&mut self, values: usize, lens: &mut Vec<usize>) -> DecResult<VarBytes> {
+        lens.clear();
+        lens.reserve(values.min(self.remaining()));
         let mut total = 0usize;
         for _ in 0..values {
             let len = usize::try_from(self.uvar()?).map_err(|_| "length overflows")?;
@@ -2100,7 +2206,7 @@ impl<'a> Dec<'a> {
         let data = self.take(total)?;
         let mut out = VarBytes::with_capacity(values, total);
         let mut at = 0;
-        for len in lens {
+        for &len in lens.iter() {
             out.try_push(&data[at..at + len])
                 .map_err(|e| e.to_string())?;
             at += len;
@@ -2147,7 +2253,8 @@ impl<'a> Dec<'a> {
 /// The piece table, source row ordinals and batch of a fragment payload.
 type Decoded = (Vec<Piece>, Vec<u64>, ColumnarLogBatch);
 
-fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
+/// Decode a fragment payload, `lens` a buffer for value lengths.
+fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
     let mut d = Dec { buf, pos: 0 };
     let piece_count = d.count(2)?;
     if piece_count == 0 {
@@ -2201,8 +2308,8 @@ fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
     for _ in 0..n {
         b.flags.push(d.u32var()?);
     }
-    b.severity_text = d.var_bytes(n)?;
-    b.body = d.var_bytes(n)?;
+    b.severity_text = d.var_bytes(n, lens)?;
+    b.body = d.var_bytes(n, lens)?;
     b.trace_id_validity = d.bitmap(n)?;
     b.trace_id = d.take(b.trace_id_validity.count_present() * 16)?.to_vec();
     b.span_id_validity = d.bitmap(n)?;
@@ -2221,14 +2328,25 @@ fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
         let validity = d.bitmap(n)?;
         let present = validity.count_present();
         let cells = match field_type {
-            FieldType::Str => DynCells::Str(d.var_bytes(present)?),
+            FieldType::Str => DynCells::Str(d.var_bytes(present, lens)?),
             FieldType::Bytes => {
-                let values = d.var_bytes(present)?;
+                let values = d.var_bytes(present, lens)?;
                 let nested_count = d.count(2)?;
                 let mut nested = Vec::with_capacity(nested_count);
+                let mut floor = 0u32;
                 for _ in 0..nested_count {
                     let slot = d.u32var()?;
-                    nested.push((slot, d.attr(0)?));
+                    if slot < floor || slot as usize >= present {
+                        return Err(format!(
+                            "nested slot {slot} is out of order or past {present} cells"
+                        ));
+                    }
+                    floor = slot + 1;
+                    let value = d.attr(0)?;
+                    if !matches!(value, AttrValue::List(_) | AttrValue::Map(_)) {
+                        return Err(format!("nested slot {slot} is not a List or Map"));
+                    }
+                    nested.push((slot, value));
                 }
                 DynCells::Bytes(BytesCells { values, nested })
             }
@@ -2265,6 +2383,16 @@ fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
             validity,
         });
     }
+    let mut keys: Vec<(&str, u8)> = b
+        .dyn_columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.field_type.to_u8()))
+        .collect();
+    keys.sort_unstable();
+    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("column {:?} of type {} repeats", w[0].0, w[0].1));
+    }
+    drop(keys);
 
     match d.u8()? {
         0 => {}
@@ -2282,7 +2410,13 @@ fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
                         let cells = b.dyn_columns[c].cells.len();
                         let mut ids = Vec::with_capacity(cells.min(d.remaining()));
                         for _ in 0..cells {
-                            ids.push(d.u32var()?);
+                            let id = d.u32var()?;
+                            if id as usize >= distinct_count {
+                                return Err(format!(
+                                    "dictionary id {id} past {distinct_count} entries"
+                                ));
+                            }
+                            ids.push(id);
                         }
                         b.dyn_col_dicts.push(Some(StrColumnDict { distinct, ids }));
                     }
@@ -2306,7 +2440,6 @@ fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
     if d.remaining() != 0 {
         return Err(format!("{} trailing bytes", d.remaining()));
     }
-    b.validate().map_err(|e| e.to_string())?;
     Ok((pieces, source_rows, b))
 }
 
@@ -2460,6 +2593,31 @@ mod tests {
     fn writer(unit: &Path, ranges: Vec<Range<u32>>, cfg: ExtentConfig) -> ExtentWriter {
         ExtentWriter::create(unit, ranges, cfg, Arc::new(ByteAllowance::new(u64::MAX)))
             .expect("writer")
+    }
+
+    /// How a test's frames are compressed. Raw frames come from a writer
+    /// whose compressor is taken away; no config asks for them.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Codec {
+        Raw,
+        Lz4,
+        Zstd,
+    }
+
+    const CODECS: [Codec; 3] = [Codec::Raw, Codec::Lz4, Codec::Zstd];
+
+    fn codec_writer(
+        unit: &Path,
+        ranges: Vec<Range<u32>>,
+        budget: usize,
+        codec: Codec,
+    ) -> ExtentWriter {
+        let level = (codec == Codec::Zstd).then_some(1);
+        let mut w = writer(unit, ranges, config(level, budget));
+        if codec == Codec::Raw {
+            w.compressor = None;
+        }
+        w
     }
 
     /// Records of every column shape: mixed types, a null and an empty
@@ -2623,7 +2781,7 @@ mod tests {
     #[test]
     fn bytes_per_row_on_the_test_batches() {
         // 8-row fragments of the mixed shape and of a lean shape (body and
-        // two low-cardinality attributes), raw and zstd 1.
+        // two low-cardinality attributes), raw, lz4 and zstd 1.
         let mixed: Vec<_> = (0..200u32)
             .map(|s| {
                 let b = batch_of(&mixed_records(stream(s), 8, 0));
@@ -2651,28 +2809,39 @@ mod tests {
             .collect();
         let mut figures = BTreeMap::new();
         for (name, frags) in [("mixed", &mixed), ("lean", &lean)] {
-            for zstd in [None, Some(1)] {
-                let (_, c) = round_trip_all(config(zstd, 1 << 20), frags, one_range(0..200));
+            for codec in CODECS {
+                let unit = unit_dir();
+                let mut w = codec_writer(&unit, one_range(0..200), 1 << 20, codec);
+                for (s, pieces, src, b) in frags {
+                    w.push_pieces(*s, pieces, src, b).expect("push");
+                }
+                let r = w.finish().expect("finish");
+                assert_eq!(r.read_range(0).expect("read").len(), frags.len());
+                let c = r.counters();
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
                 let per_row = c.bytes_written as f64 / c.rows_written as f64;
                 let payload_per_row = c.payload_bytes as f64 / c.rows_written as f64;
                 eprintln!(
-                    "{name} zstd={zstd:?}: {per_row:.1} stored B/row, {payload_per_row:.1} payload B/row"
+                    "{name} {codec:?}: {per_row:.1} stored B/row, {payload_per_row:.1} payload B/row"
                 );
-                figures.insert((name, zstd.is_some()), per_row);
+                figures.insert((name, codec as u8), per_row);
             }
         }
         // Bands: stored bytes per row, headers included.
-        let band = |k: (&str, bool), lo: f64, hi: f64| {
-            let v = figures[&k];
+        let band = |name: &str, codec: Codec, lo: f64, hi: f64| {
+            let v = figures[&(name, codec as u8)];
             assert!(
                 (lo..=hi).contains(&v),
-                "{k:?}: {v:.1} B/row outside {lo}..={hi}"
+                "{name} {codec:?}: {v:.1} B/row outside {lo}..={hi}"
             );
         };
-        band(("lean", false), 45.0, 70.0);
-        band(("lean", true), 12.0, 35.0);
-        band(("mixed", false), 70.0, 110.0);
-        band(("mixed", true), 25.0, 60.0);
+        band("lean", Codec::Raw, 45.0, 70.0);
+        band("lean", Codec::Lz4, 15.0, 40.0);
+        band("lean", Codec::Zstd, 12.0, 35.0);
+        band("mixed", Codec::Raw, 70.0, 110.0);
+        band("mixed", Codec::Lz4, 35.0, 80.0);
+        band("mixed", Codec::Zstd, 25.0, 60.0);
     }
 
     fn eight_row_fragment(s: StreamKey) -> (Vec<u64>, ColumnarLogBatch) {
@@ -2697,7 +2866,7 @@ mod tests {
         const BUDGET: usize = 1 << 20;
         let unit = unit_dir();
         let ranges = vec![0..2_500, 2_500..5_000, 5_000..7_500, 7_500..10_000];
-        let mut w = writer(&unit, ranges.clone(), config(None, BUDGET));
+        let mut w = codec_writer(&unit, ranges.clone(), BUDGET, Codec::Raw);
         for s in 0..FRAGMENTS {
             let (src, b) = eight_row_fragment(stream(s));
             w.push(stream(s), 0, &src, &b).expect("push");
@@ -2763,11 +2932,8 @@ mod tests {
     /// Two fragments of stream 3, inputs 0 then 1, written by one flush
     /// into one region of extent 0: the reader before any range is read,
     /// the extent's path and the range's directory entries.
-    fn two_frame_reader(
-        unit: &Path,
-        zstd: Option<i32>,
-    ) -> (ExtentReader, PathBuf, Vec<ChunkEntry>) {
-        let mut w = writer(unit, one_range(0..10), config(zstd, 1 << 20));
+    fn two_frame_reader(unit: &Path, codec: Codec) -> (ExtentReader, PathBuf, Vec<ChunkEntry>) {
+        let mut w = codec_writer(unit, one_range(0..10), 1 << 20, codec);
         let mk = |input: u32| {
             let recs: Vec<_> = (0..4)
                 .map(|i| record(stream(3), 100 + i, "aaaaaaaaaaaaaaaa", vec![]))
@@ -2793,7 +2959,7 @@ mod tests {
     #[test]
     fn a_corrupted_byte_in_a_cached_region_frame_is_a_typed_error() {
         let unit = unit_dir();
-        let (r, path, entries) = two_frame_reader(&unit, None);
+        let (r, path, entries) = two_frame_reader(&unit, Codec::Raw);
         let second = entries[1];
         let bytes = std::fs::read(&path).expect("extent");
         let frame =
@@ -2816,9 +2982,9 @@ mod tests {
 
     #[test]
     fn a_corrupted_byte_anywhere_in_a_frame_is_a_typed_error() {
-        for zstd in [None, Some(1)] {
+        for codec in CODECS {
             let unit = unit_dir();
-            let (r, path, entries) = two_frame_reader(&unit, zstd);
+            let (r, path, entries) = two_frame_reader(&unit, codec);
             drop(r);
             let first = entries[0];
             assert!(!path.exists(), "a dropped reader removes its extents");
@@ -2826,12 +2992,12 @@ mod tests {
             // Every byte past the magic and format of the first frame.
             for i in 5..first.len as u64 {
                 let unit = unit_dir();
-                let (r, path, entries) = two_frame_reader(&unit, zstd);
+                let (r, path, entries) = two_frame_reader(&unit, codec);
                 let e = entries[0];
                 patch(&path, e.offset + i, |b| b ^ 0x01);
                 match r.read_range(0) {
                     Err(ExtentError::Corrupt { offset, .. }) => assert_eq!(offset, e.offset),
-                    other => panic!("byte {i} zstd {zstd:?}: expected Corrupt, got {other:?}"),
+                    other => panic!("byte {i} {codec:?}: expected Corrupt, got {other:?}"),
                 }
                 drop(r);
                 std::fs::remove_dir_all(&unit).expect("cleanup");
@@ -2839,11 +3005,123 @@ mod tests {
         }
     }
 
+    /// Three fragments of 6, 3 and 1 mixed rows in one range of one extent,
+    /// their directory spilled: written with `codec`, the reader, the
+    /// fragments in directory order, the extent's path and the spilled
+    /// directory's path.
+    fn small_extent(unit: &Path, codec: Codec) -> (ExtentReader, Vec<Frag>, PathBuf, PathBuf) {
+        let frags: Vec<Frag> = [6usize, 3, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(s, rows)| {
+                let s = stream(s as u32);
+                let b = batch_of(&mixed_records(s, rows, 0));
+                let b = if rows == 3 { b.with_dictionaries() } else { b };
+                (s, one(0, &b), (0..rows as u64).collect(), b)
+            })
+            .collect();
+        let mut cfg = config((codec == Codec::Zstd).then_some(1), 1 << 20);
+        cfg.directory_memory_budget_bytes = 1;
+        let mut w = writer(unit, one_range(0..10), cfg);
+        if codec == Codec::Raw {
+            w.compressor = None;
+        }
+        for (s, pieces, src, b) in &frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
+        }
+        let dir = w.dir().expect("dir").to_path_buf();
+        let r = w.finish().expect("finish");
+        assert_eq!(r.lock().extents.len(), 1);
+        assert_eq!(r.counters().directory_spills, 1);
+        (r, frags, extent_path(&dir, 0), dir.join(DIRECTORY_FILE))
+    }
+
+    /// `r`'s range 0 read in one call, then entry by entry, longest frame
+    /// first: `Ok` with exactly `frags`' fragments, or the first error.
+    fn read_small_extent(r: &ExtentReader, frags: &[Frag]) -> Result<()> {
+        let entries = r.entries(0)?;
+        assert_eq!(entries.len(), frags.len());
+        let lens: Vec<u32> = entries.iter().map(|e| e.len).collect();
+        assert!(lens.windows(2).all(|w| w[0] > w[1]), "{lens:?}");
+        let got = r.read_entries(&entries)?;
+        assert_eq!(got.len(), frags.len());
+        for (g, f) in got.iter().zip(frags) {
+            same_frag(g, f);
+        }
+        for (e, f) in entries.iter().zip(frags) {
+            let got = r.read_entries(std::slice::from_ref(e))?;
+            assert_eq!(got.len(), 1);
+            same_frag(&got[0], f);
+        }
+        Ok(())
+    }
+
+    /// Every byte of a small extent and of its spilled directory flipped,
+    /// every truncation of either file, and one byte inserted at every
+    /// offset of either: each read is a typed error or exactly the original
+    /// fragments, never a panic and never other rows.
+    #[test]
+    fn every_flip_truncation_and_insertion_is_a_typed_error_or_the_original_rows() {
+        #[derive(Debug, Clone, Copy)]
+        enum Damage {
+            Flip(usize),
+            Truncate(usize),
+            Insert(usize),
+        }
+        for codec in CODECS {
+            let unit = unit_dir();
+            let (r, frags, extent, directory) = small_extent(&unit, codec);
+            let sizes = [
+                std::fs::metadata(&extent).expect("extent").len() as usize,
+                std::fs::metadata(&directory).expect("directory").len() as usize,
+            ];
+            // Undamaged, read in one call and entry by entry through one
+            // reader, longest frame first.
+            read_small_extent(&r, &frags).expect("undamaged");
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+            let (mut errors, mut originals) = (0usize, 0usize);
+            for (file, size) in sizes.into_iter().enumerate() {
+                let damages = (0..size)
+                    .flat_map(|i| [Damage::Flip(i), Damage::Truncate(i), Damage::Insert(i)])
+                    .chain([Damage::Insert(size)]);
+                for damage in damages {
+                    let unit = unit_dir();
+                    let (r, frags, extent, directory) = small_extent(&unit, codec);
+                    let path = if file == 0 { extent } else { directory };
+                    let mut bytes = std::fs::read(&path).expect("read");
+                    match damage {
+                        Damage::Flip(i) => bytes[i] = !bytes[i],
+                        Damage::Truncate(i) => bytes.truncate(i),
+                        Damage::Insert(i) => bytes.insert(i, 0x5a),
+                    }
+                    std::fs::write(&path, &bytes).expect("write");
+                    match read_small_extent(&r, &frags) {
+                        Ok(()) => originals += 1,
+                        Err(
+                            ExtentError::Corrupt { .. }
+                            | ExtentError::StaleFormat { .. }
+                            | ExtentError::Io { .. },
+                        ) => errors += 1,
+                        Err(other) => panic!("{codec:?} file {file} {damage:?}: {other:?}"),
+                    }
+                    drop(r);
+                    std::fs::remove_dir_all(&unit).expect("cleanup");
+                }
+            }
+            eprintln!("{codec:?}: sizes {sizes:?}, {errors} errors, {originals} original reads");
+            // Only a byte appended past the last frame or the last directory
+            // record leaves every read intact.
+            assert_eq!(originals, 2, "{codec:?}");
+            assert_eq!(errors + originals, 3 * (sizes[0] + sizes[1]) + 2);
+        }
+    }
+
     #[test]
     fn a_wrong_magic_or_format_byte_is_stale() {
         for (at, what) in [(0u64, "magic"), (4, "format")] {
             let unit = unit_dir();
-            let (r, path, entries) = two_frame_reader(&unit, None);
+            let (r, path, entries) = two_frame_reader(&unit, Codec::Raw);
             patch(&path, entries[1].offset + at, |b| b.wrapping_add(1));
             match r.read_range(0) {
                 Err(ExtentError::StaleFormat { offset, .. }) => {
@@ -2956,7 +3234,7 @@ mod tests {
     fn ranges_interleaved_in_one_extent_read_only_their_own_bytes() {
         let unit = unit_dir();
         let ranges = vec![0..30, 30..60, 60..90];
-        let mut w = writer(&unit, ranges.clone(), config(None, 4096));
+        let mut w = codec_writer(&unit, ranges.clone(), 4096, Codec::Raw);
         for input in 0..3u32 {
             for s in 0..90 {
                 let (src, b) = eight_row_fragment(stream(s));
@@ -3544,9 +3822,9 @@ mod tests {
             let unit = unit_dir();
             let frags = six_raw_fragments();
             let cfg = config(None, 1 << 20);
-            let twin = build_reader(&unit, cfg.clone(), one_range(0..10), &frags);
+            let twin = build_reader(&unit, cfg, one_range(0..10), &frags);
             let want = twin.read_range(0).expect("twin");
-            let mut w = writer(&unit, one_range(0..10), cfg);
+            let mut w = codec_writer(&unit, one_range(0..10), 1 << 20, Codec::Raw);
             for (s, pieces, src, b) in &frags {
                 w.push_pieces(*s, pieces, src, b).expect("push");
             }
@@ -3759,9 +4037,9 @@ mod tests {
         }
         let unit = unit_dir();
         let cfg = config(None, 1 << 30);
-        let twin = build_reader(&unit, cfg.clone(), ranges.clone(), &frags);
+        let twin = build_reader(&unit, cfg, ranges.clone(), &frags);
         let want: Vec<_> = (0..3).map(|i| twin.read_range(i).expect("twin")).collect();
-        let mut w = writer(&unit, ranges, cfg);
+        let mut w = codec_writer(&unit, ranges, 1 << 30, Codec::Raw);
         for (s, pieces, src, b) in &frags {
             w.push_pieces(*s, pieces, src, b).expect("push");
         }
@@ -4165,7 +4443,7 @@ mod tests {
     /// One fragment of stream 2 alone in extent 0, pieces from inputs 1, 3
     /// and 4 overlapping in time: piece 1 holds the first key, piece 2 the
     /// last. Its bodies are long runs of 'a', so a zstd writer compresses it.
-    fn three_piece_reader(unit: &Path, zstd: Option<i32>) -> (ExtentReader, PathBuf, ChunkEntry) {
+    fn three_piece_reader(unit: &Path, codec: Codec) -> (ExtentReader, PathBuf, ChunkEntry) {
         let body = "a".repeat(200);
         let rows = |ts: &[i64]| -> Vec<LogRecord> {
             ts.iter()
@@ -4180,7 +4458,7 @@ mod tests {
             input_ordinal,
             rows,
         });
-        let mut w = writer(unit, one_range(0..10), config(zstd, 1 << 20));
+        let mut w = codec_writer(unit, one_range(0..10), 1 << 20, codec);
         w.push_pieces(stream(2), &pieces, &[0, 1, 0, 1, 2, 0, 1], &b)
             .expect("push");
         let path = extent_path(w.dir().expect("dir"), 0);
@@ -4190,7 +4468,12 @@ mod tests {
         let e = entries[0];
         assert_eq!((e.offset, e.lowest_input, e.highest_input), (0, 1, 4));
         let flags = std::fs::read(&path).expect("extent")[6];
-        assert_eq!(flags, if zstd.is_some() { FLAG_ZSTD } else { 0 });
+        let want = match codec {
+            Codec::Raw => 0,
+            Codec::Lz4 => FLAG_LZ4,
+            Codec::Zstd => FLAG_ZSTD,
+        };
+        assert_eq!(flags, want);
         (r, path, e)
     }
 
@@ -4220,10 +4503,10 @@ mod tests {
         let mut frame = Vec::new();
         push_header(&mut frame, KIND_FRAGMENT, flags, payload.len() as u32);
         frame[4] = format;
-        if flags == FLAG_ZSTD {
-            frame.extend(zstd::bulk::compress(&payload, 1).expect("compress"));
-        } else {
-            frame.extend(&payload);
+        match flags {
+            FLAG_ZSTD => frame.extend(zstd::bulk::compress(&payload, 1).expect("compress")),
+            FLAG_LZ4 => frame.extend(lz4_flex::block::compress(&payload)),
+            _ => frame.extend(&payload),
         }
         std::fs::write(path, &frame).expect("forge");
         let forged = ChunkEntry {
@@ -4243,30 +4526,31 @@ mod tests {
 
     /// First stage: a flipped byte where a frame carries its piece table is
     /// caught by the crc. Raw, that is the table's seven bytes after the
-    /// header; zstd, the header's raw length and the start of the body (the
-    /// zstd frame and block headers and the leading literals).
+    /// header; compressed, the header's raw length and the start of the
+    /// body (the lz4 token and leading literals, or the zstd frame and
+    /// block headers and the leading literals).
     #[test]
     fn a_flipped_piece_table_byte_is_caught_by_the_crc() {
-        for zstd in [None, Some(1)] {
+        for codec in CODECS {
             let unit = unit_dir();
-            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let (r, path, e) = three_piece_reader(&unit, codec);
             let bytes = std::fs::read(&path).expect("extent");
-            let at = match zstd {
-                None => {
+            let at = match codec {
+                Codec::Raw => {
                     let table = FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + THREE_PIECE_TABLE.len();
                     assert_eq!(bytes[table.clone()], THREE_PIECE_TABLE);
                     table
                 }
-                Some(_) => 8..FRAME_HEADER_BYTES + 16,
+                Codec::Lz4 | Codec::Zstd => 8..FRAME_HEADER_BYTES + 16,
             };
             for i in at {
                 patch(&path, i as u64, |b| b ^ 0x01);
                 match r.read_entries(&[e]) {
                     Err(ExtentError::Corrupt { offset, why, .. }) => {
                         assert_eq!(offset, 0);
-                        assert!(why.contains("crc32c"), "byte {i} zstd {zstd:?}: {why}");
+                        assert!(why.contains("crc32c"), "byte {i} {codec:?}: {why}");
                     }
-                    other => panic!("byte {i} zstd {zstd:?}: expected Corrupt, got {other:?}"),
+                    other => panic!("byte {i} {codec:?}: expected Corrupt, got {other:?}"),
                 }
                 patch(&path, i as u64, |b| b ^ 0x01);
                 r.read_entries(&[e]).expect("restored");
@@ -4309,10 +4593,10 @@ mod tests {
                 "the pieces' first or last key differs from the directory's",
             ),
         ];
-        for zstd in [None, Some(1)] {
+        for codec in CODECS {
             // The forge itself changes nothing a reader sees.
             let unit = unit_dir();
-            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let (r, path, e) = three_piece_reader(&unit, codec);
             let want = r.read_entries(&[e]).expect("as written");
             let same_bytes = forge(&r, &path, e, FORMAT, |_| {});
             same(&r.read_entries(&[same_bytes]).expect("re-framed"), &want);
@@ -4321,7 +4605,7 @@ mod tests {
 
             for (what, edit, expected) in cases {
                 let unit = unit_dir();
-                let (r, path, e) = three_piece_reader(&unit, zstd);
+                let (r, path, e) = three_piece_reader(&unit, codec);
                 let forged = forge(&r, &path, e, FORMAT, |p| {
                     assert_eq!(p[..7], THREE_PIECE_TABLE);
                     edit(p);
@@ -4329,13 +4613,13 @@ mod tests {
                 match r.read_entries(&[forged]) {
                     Err(ExtentError::Corrupt { offset, why, .. }) => {
                         assert_eq!(offset, 0);
-                        assert!(why.contains(expected), "{what} zstd {zstd:?}: {why}");
+                        assert!(why.contains(expected), "{what} {codec:?}: {why}");
                     }
-                    other => panic!("{what} zstd {zstd:?}: expected Corrupt, got {other:?}"),
+                    other => panic!("{what} {codec:?}: expected Corrupt, got {other:?}"),
                 }
                 assert!(
                     matches!(r.read_range(0), Err(ExtentError::Corrupt { .. })),
-                    "{what} zstd {zstd:?}"
+                    "{what} {codec:?}"
                 );
                 drop(r);
                 std::fs::remove_dir_all(&unit).expect("cleanup");
@@ -4348,9 +4632,9 @@ mod tests {
     /// format byte says the previous one.
     #[test]
     fn a_frame_of_the_previous_format_is_stale() {
-        for zstd in [None, Some(1)] {
+        for codec in CODECS {
             let unit = unit_dir();
-            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let (r, path, e) = three_piece_reader(&unit, codec);
             let old = forge(&r, &path, e, FORMAT - 1, |p| {
                 p.drain(..THREE_PIECE_TABLE.len());
             });
@@ -4361,7 +4645,7 @@ mod tests {
                     assert_eq!(offset, 0);
                     assert!(why.contains(&format!("format {}", FORMAT - 1)), "{why}");
                 }
-                other => panic!("zstd {zstd:?}: expected StaleFormat, got {other:?}"),
+                other => panic!("{codec:?}: expected StaleFormat, got {other:?}"),
             };
             stale(r.read_entries(&[old]));
             stale(r.read_range(0));
@@ -4369,7 +4653,7 @@ mod tests {
             std::fs::remove_dir_all(&unit).expect("cleanup");
 
             let unit = unit_dir();
-            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let (r, path, e) = three_piece_reader(&unit, codec);
             patch(&path, 4, |_| FORMAT - 1);
             stale(r.read_entries(&[e]));
             drop(r);
@@ -4706,6 +4990,71 @@ mod tests {
                 std::fs::remove_dir_all(&unit).expect("cleanup");
             }
 
+            /// At the profile fixture's width of 57 attribute fields, each
+            /// string, integer or bool, dense, sparse or absent, of low or
+            /// high cardinality, in multi-piece fragments with and without
+            /// dictionaries: every codec reads back every fragment field by
+            /// field, through read_range and entry by entry.
+            #[test]
+            fn fixture_width_fragments_round_trip(
+                columns in proptest::collection::vec(
+                    (0u8..3, 0u8..3, prop_oneof![1u64..6, Just(1u64 << 40)]),
+                    FIXTURE_FIELDS,
+                ),
+                fragments in proptest::collection::vec(
+                    (
+                        0u32..3,
+                        proptest::collection::vec((1u32..3, 1usize..24), 1..5),
+                        any::<bool>(),
+                        any::<u64>(),
+                    ),
+                    1..6,
+                ),
+                codec in 0usize..3,
+                budget in 1usize..65536,
+                spill in any::<bool>(),
+            ) {
+                let built: Vec<Frag> = fragments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(s, (first, pieces, dict, seed))| {
+                        fixture_fragment(s as u32, first, &pieces, dict, seed, &columns)
+                    })
+                    .collect();
+                let codec = CODECS[codec];
+                let ranges = vec![0..3, 3..6];
+                let unit = unit_dir();
+                let level = (codec == Codec::Zstd).then_some(1);
+                let mut cfg = config(level, budget);
+                if spill {
+                    cfg.directory_memory_budget_bytes = 2 * size_of::<ChunkEntry>();
+                }
+                let mut w = writer(&unit, ranges.clone(), cfg);
+                if codec == Codec::Raw {
+                    w.compressor = None;
+                }
+                for (s, pieces, src, b) in &built {
+                    w.push_pieces(*s, pieces, src, b).expect("push");
+                }
+                let r = w.finish().expect("finish");
+                for (i, range) in ranges.iter().enumerate() {
+                    let want = expected_order(&built, range);
+                    let entries = r.entries(i).expect("entries");
+                    prop_assert_eq!(entries.len(), want.len());
+                    for (e, f) in entries.iter().zip(&want).rev() {
+                        let got = r.read_entries(std::slice::from_ref(e)).expect("entry");
+                        same_frag(&got[0], f);
+                    }
+                    let whole = r.read_range(i).expect("read_range");
+                    prop_assert_eq!(whole.len(), want.len());
+                    for (g, f) in whole.iter().zip(&want) {
+                        same_frag(g, f);
+                    }
+                }
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+
             /// Multi-piece fragments: every piece starts at the same time,
             /// so pieces overlap; entries carry the bounds over every row,
             /// and read_range and read_entries return each piece's rows and
@@ -4812,6 +5161,65 @@ mod tests {
                 built.push((stream(s), pieces, ordinals, b));
             }
             built
+        }
+
+        /// The profile fixture's attribute field count.
+        const FIXTURE_FIELDS: usize = 57;
+
+        /// A fragment of stream `s` whose pieces are `(input delta, rows)`,
+        /// the first from input `first`. Column `c` of `columns` is (kind:
+        /// string, integer or bool; presence: every row, one row in eight
+        /// or none; cardinality).
+        fn fixture_fragment(
+            s: u32,
+            first: u32,
+            pieces: &[(u32, usize)],
+            dict: bool,
+            seed: u64,
+            columns: &[(u8, u8, u64)],
+        ) -> Frag {
+            let mut input = first;
+            let mut table = Vec::new();
+            let mut recs = Vec::new();
+            let mut ordinals = Vec::new();
+            for (k, &(delta, rows)) in pieces.iter().enumerate() {
+                if k > 0 {
+                    input += delta;
+                }
+                table.push(Piece {
+                    input_ordinal: input,
+                    rows: rows as u32,
+                });
+                for i in 0..rows {
+                    let row = recs.len() as u64;
+                    let attrs = columns
+                        .iter()
+                        .enumerate()
+                        .filter(|&(c, &(_, presence, _))| match presence {
+                            0 => true,
+                            1 => seed.wrapping_add(row + c as u64).is_multiple_of(8),
+                            _ => false,
+                        })
+                        .map(|(c, &(kind, _, cardinality))| {
+                            let v = seed.wrapping_add(row * 31 + c as u64) % cardinality;
+                            let value = match kind {
+                                0 => AttrValue::Str(format!("v{v}")),
+                                1 => AttrValue::I64(v as i64 - 2),
+                                _ => AttrValue::Bool(v.is_multiple_of(2)),
+                            };
+                            (format!("attr.{c:02}"), value)
+                        })
+                        .collect();
+                    let ts = 1_000 + (seed % 5) as i64 + 3 * i as i64;
+                    recs.push(record(stream(s), ts, "fixture row", attrs));
+                    ordinals.push(i as u64);
+                }
+            }
+            let mut b = batch_of(&recs);
+            if dict {
+                b = b.with_dictionaries();
+            }
+            (stream(s), table, ordinals, b)
         }
 
         /// Multi-piece fragments from generated pieces: stream, first input,

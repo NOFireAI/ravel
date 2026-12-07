@@ -48,8 +48,10 @@ futures = { workspace = true }
 tokio = { workspace = true }
 blake3 = { workspace = true }
 crc32c = { workspace = true }
-# zstd level 1 frames in the scatter route's scratch extents (#3853 phase 4).
+# lz4 block frames in the scatter route's scratch extents (#4976), zstd when
+# a config asks for a level (#3853 phase 4).
 zstd = { workspace = true }
+lz4_flex = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }

@@ -113,23 +113,29 @@ fn a_window_allocates_for_its_entries_not_for_its_range() {
         "the windows hold frames of the same length"
     );
 
+    // A reader keeps its read buffers between calls: the first read on each
+    // reader allocates them, the windows after it reuse them.
+    let cold = allocated(&small, &small_window);
+    let one = allocated(&large, &large_window[..1]);
     let in_small = allocated(&small, &small_window);
     let in_large = allocated(&large, &large_window);
-    let one = allocated(&large, &large_window[..1]);
     let whole = allocated(&large, &large_entries);
     let frame = u64::from(large_window[0].len) as usize;
     eprintln!(
-        "window of 8: {in_small} B from a {SMALL}-chunk range, {in_large} B from a \
-         {LARGE}-chunk range; one entry {one} B; whole range {whole} B; frame {frame} B"
+        "window of 8: {cold} B cold, {in_small} B from a {SMALL}-chunk range, {in_large} B \
+         from a {LARGE}-chunk range; one entry cold {one} B; whole range {whole} B; \
+         frame {frame} B"
     );
     // The same window costs the same bytes whatever the range's size.
     assert_eq!(in_small, in_large);
-    // It holds at least its own frames, and at most eight single-entry reads.
+    // It holds at least its own frames, and at most eight cold single-entry
+    // reads; reading it again allocates less than its first read.
     assert!(in_large >= WINDOW.len() * frame, "{in_large} B");
     assert!(
         in_large <= WINDOW.len() * one,
         "{in_large} B against {one} B"
     );
+    assert!(in_small < cold, "{in_small} B warm against {cold} B cold");
     // The measurement sees range-sized reads: the whole range costs about
     // LARGE / 8 windows.
     assert!(whole >= 256 * in_large, "{whole} B against {in_large} B");
