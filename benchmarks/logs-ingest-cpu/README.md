@@ -138,8 +138,8 @@ Each stage row names its source and clock:
 | `stream_admission` | bench replay: `check_stream_creation_rate` and `admit_streams` | thread CPU |
 | `admit` | stage clock `LogStage::Admit` | wall |
 | `route` | stage clock `LogStage::Route`, channel-send wait included | wall |
-| `buffer_merge` | stage clock `LogStage::Merge`, typed attribute column statistics fold included | wall |
-| `declared_stats_fold` | not available | |
+| `buffer_merge` | stage clock `LogStage::Merge`; the typed attribute column statistics fold is no longer inside it | wall |
+| `declared_stats_fold` | not read by the bench; the path times it at flush under `LogStage::DeclaredStatFold` | |
 | `flush_permit_wait` | flush-phase histogram `PermitWait` | wall |
 | `flush_resolve` | flush-phase histogram `Resolve` | wall |
 | `flush_batch_build` | not available | |
@@ -192,9 +192,11 @@ the code exposes no clock for them:
 
 - Request decode, gzip inflate, projection, normalize and stream admission
   run in ravel-server's handler with no stage clock; the bench replays them.
-- The typed attribute column statistics fold runs inside `LogStage::Merge`
-  with no clock of its own, so `buffer_merge` cannot be split; compare runs
-  with and without `--declare-typed-columns` instead.
+- The typed attribute column statistics fold runs at flush, under its own
+  stage clock `LogStage::DeclaredStatFold`, and only for a tenant with a
+  typed attribute column. The bench does not read that clock yet and prints
+  the row as not available; compare runs with and without
+  `--declare-typed-columns` until it does.
 - The flush batch build runs inside `LogStage::Encode` with no clock of its
   own.
 - The ingest path finishes the writer with `finish_with_stats`, which returns
