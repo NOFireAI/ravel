@@ -94,7 +94,8 @@ pub(super) struct SpillParams {
     /// The bytes one group may hold, compared with the sum of its inputs'
     /// [`InputPlan::estimate`]. A group holds at least one input.
     pub(super) group_memory_bytes: u64,
-    /// Decode workers; at least 1 runs, and never more than there are groups.
+    /// Decode workers. The spill runs `min(max(decode_workers, 1), groups)`
+    /// of them, so none when there are no inputs.
     pub(super) decode_workers: usize,
     /// The most distinct dynamic column `(name, type)` pairs counted
     /// ([`Spilled::column_pairs`]).
@@ -217,8 +218,10 @@ impl Spilled {
 /// block is fetched.
 #[derive(Debug)]
 struct InputPlan {
-    /// Each row group holding a block of the input, by ascending start, with
-    /// its blocks ascending. Every block appears exactly once.
+    /// Each row group holding a candidate block of one of the input's
+    /// streams, by ascending start, with those blocks ascending and each
+    /// listed once. A decode that gathers fewer rows than the footer counts
+    /// is refused ([`WorkerState::decode_input`]).
     groups: Vec<(StreamBlockLoc, Vec<usize>)>,
     /// The unit stream ordinal of each of the input's stream refs.
     ordinals: Vec<u32>,
@@ -1912,8 +1915,10 @@ mod tests {
         std::fs::remove_dir_all(&three_unit).expect("cleanup");
     }
 
-    /// Every row group of every input is fetched by exactly one ranged GET
-    /// and every block is decoded once, whatever the groups and workers.
+    /// Every row group of every input is fetched by exactly one ranged GET,
+    /// noted once on the ledger, and the spill decodes as many blocks as the
+    /// inputs hold, with one and with three workers: 120 row groups and 203
+    /// blocks on this fixture.
     #[tokio::test]
     async fn each_row_group_is_fetched_exactly_once() {
         let f = build(main_spec()).await;
@@ -2342,7 +2347,8 @@ mod tests {
     /// shape), single worker, five repetitions with the load average beside
     /// each: read plus decode plus gather, the partition, and `push_pieces`,
     /// with scratch bytes per row, plus one whole `spill_inputs` run per
-    /// repetition. Run in release:
+    /// repetition. Each median is checked against a band, and partition plus
+    /// push against issue #3853's target of 700 ns/row. Run in release:
     /// `cargo test --release -p ravel-maintain --lib
     /// rlog::scatter_spill::tests::probe -- --ignored --nocapture`.
     #[test]
