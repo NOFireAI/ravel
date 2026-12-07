@@ -2453,8 +2453,12 @@ mod tests {
                 "a stream must pass quantum {quantum}"
             );
             for w in [1, 2 * TS_STEP, HOUR] {
-                let reference = row_path(&fx, w, &config(memory_target, quantum, true)).await;
+                let row_config = config(memory_target, quantum, true);
+                let reference = row_path(&fx, w, &row_config).await;
                 assert!(reference.len() >= 4, "{} parts", reference.len());
+                let row_tracker = row_config.merge_memory_tracker.as_ref().expect("tracker");
+                assert_eq!(row_tracker.probes_run(), 0);
+                assert!(row_tracker.memory_target_flushes() > 0);
                 for workers in [1, 2] {
                     for budget in [tiny, u64::MAX] {
                         for encode in [1, 3] {
@@ -2483,7 +2487,15 @@ mod tests {
                             assert_same(&reference, &built.parts, &what);
                             assert_eq!(built.stats.rows, t, "{what}");
                             assert_eq!(built.stats.streams, fx.rows.len() as u64, "{what}");
+                            if budget == tiny {
+                                assert!(built.stats.windows > built.stats.streams, "{what}");
+                            }
                             let tracker = config.merge_memory_tracker.as_ref().expect("tracker");
+                            assert_eq!(
+                                tracker.memory_target_flushes(),
+                                row_tracker.memory_target_flushes(),
+                                "{what}"
+                            );
                             assert_eq!(
                                 tracker.live_bytes(),
                                 MergeLiveBytes::default(),
