@@ -108,10 +108,10 @@ fn owned_arm(
     let start = Instant::now();
     let mut blk_cols: Vec<Vec<(u32, ColumnValue)>> = Vec::with_capacity(n);
     let mut prev_cols_len = 0;
-    for r in 0..n {
+    for row in slots {
         let mut cols: Vec<(u32, ColumnValue)> = Vec::with_capacity(prev_cols_len);
         for (ci, c) in b.dyn_columns.iter().enumerate() {
-            if let Some(dense) = slots[ci][r] {
+            if let Some(dense) = row[ci] {
                 cols.push((FIRST_DYN + ci as u32, c.cells.column_value(dense)));
             }
         }
@@ -169,9 +169,9 @@ fn borrowed_arm(
     let start = Instant::now();
     let mut cells: Vec<(u32, CellRef<'_>)> = Vec::new();
     let mut cell_ends: Vec<u32> = Vec::with_capacity(n);
-    for r in 0..n {
+    for row in slots {
         for (ci, c) in b.dyn_columns.iter().enumerate() {
-            if let Some(dense) = slots[ci][r] {
+            if let Some(dense) = row[ci] {
                 cells.push((FIRST_DYN + ci as u32, CellRef::of(&c.cells, dense)));
             }
         }
@@ -229,7 +229,7 @@ fn borrowed_block_probe() {
     let batch = ColumnarLogBatch::from_records(&records);
     assert_eq!(batch.num_rows, ROWS);
     let f = fixed(&batch);
-    let slots: Vec<Vec<Option<usize>>> = batch
+    let by_column: Vec<Vec<Option<usize>>> = batch
         .dyn_columns
         .iter()
         .map(|c| {
@@ -243,6 +243,9 @@ fn borrowed_block_probe() {
                 })
                 .collect()
         })
+        .collect();
+    let slots: Vec<Vec<Option<usize>>> = (0..ROWS)
+        .map(|r| by_column.iter().map(|c| c[r]).collect())
         .collect();
     let plans: Vec<ColumnPlan> = batch
         .dyn_columns
@@ -259,7 +262,9 @@ fn borrowed_block_probe() {
         "{ROWS} rows, {} dynamic columns, {cells} cells, zstd {ZSTD_LEVEL}, Exhaustive",
         plans.len()
     );
-    println!("rep first    load(1 5 15)     owned build/encode/total   borrowed build/encode/total  (ns/row)");
+    println!(
+        "rep first    load(1 5 15)     owned build/encode/total   borrowed build/encode/total  (ns/row)"
+    );
     let mut encodes = (Vec::new(), Vec::new());
     let mut totals = (Vec::new(), Vec::new());
     for rep in 0..REPS {

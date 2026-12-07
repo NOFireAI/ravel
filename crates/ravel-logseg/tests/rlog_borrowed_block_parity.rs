@@ -57,12 +57,12 @@ fn record(i: usize, stream: usize, ts: i64, attrs: Vec<(String, AttrValue)>) -> 
         stream_id: STREAMS[stream],
         stream_attrs: stream_attrs(stream),
         ts_ns: ts,
-        observed_ts_ns: if i % 3 == 0 { ts } else { ts + 1 },
+        observed_ts_ns: if i.is_multiple_of(3) { ts } else { ts + 1 },
         severity_num: (stream as u8) * 4 + 1,
         severity_text: ["INFO", "WARN", ""][stream].to_string(),
         body: format!("line {} of stream {stream}", i % 13),
         trace_id: (stream != 1).then(|| (ts as u128 ^ i as u128).to_be_bytes()),
-        span_id: (i % 4 == 0).then(|| (i as u64).to_be_bytes()),
+        span_id: i.is_multiple_of(4).then(|| (i as u64).to_be_bytes()),
         flags: stream as u32,
         attrs,
     }
@@ -189,7 +189,10 @@ fn corpus_blocks_are_identical_under_every_setting() {
         FieldType::Str,
         FieldType::Bytes,
     ] {
-        assert!(types.contains(&ty), "corpus has no {ty:?} column: {types:?}");
+        assert!(
+            types.contains(&ty),
+            "corpus has no {ty:?} column: {types:?}"
+        );
     }
     assert!(
         large.residual_attrs.iter().any(|r| !r.is_empty()),
@@ -465,25 +468,27 @@ fn arb_records(max: usize) -> impl Strategy<Value = Vec<LogRecord>> {
             prop::option::weighted(0.05, "[a-d]{1,2}"),
         ),
     )
-        .prop_map(|((svc, req, code, lat, ok), (blob, nested, mixed, sparse, dup))| {
-            let mut a: Vec<(String, AttrValue)> = Vec::new();
-            let mut put = |k: &str, v: Option<AttrValue>| {
-                if let Some(v) = v {
-                    a.push((k.to_string(), v));
-                }
-            };
-            put("mixed", mixed);
-            put("svc", svc.map(AttrValue::Str));
-            put("req", req.map(AttrValue::Str));
-            put("code", code.map(AttrValue::I64));
-            put("lat", lat.map(AttrValue::F64));
-            put("ok", ok.map(AttrValue::Bool));
-            put("blob", blob.map(AttrValue::Bytes));
-            put("nested", nested);
-            put("sparse", sparse.map(AttrValue::Str));
-            put("svc", dup.map(AttrValue::Str));
-            a
-        });
+        .prop_map(
+            |((svc, req, code, lat, ok), (blob, nested, mixed, sparse, dup))| {
+                let mut a: Vec<(String, AttrValue)> = Vec::new();
+                let mut put = |k: &str, v: Option<AttrValue>| {
+                    if let Some(v) = v {
+                        a.push((k.to_string(), v));
+                    }
+                };
+                put("mixed", mixed);
+                put("svc", svc.map(AttrValue::Str));
+                put("req", req.map(AttrValue::Str));
+                put("code", code.map(AttrValue::I64));
+                put("lat", lat.map(AttrValue::F64));
+                put("ok", ok.map(AttrValue::Bool));
+                put("blob", blob.map(AttrValue::Bytes));
+                put("nested", nested);
+                put("sparse", sparse.map(AttrValue::Str));
+                put("svc", dup.map(AttrValue::Str));
+                a
+            },
+        );
     prop::collection::vec((0..3usize, 0..1_000_000i64, attrs), 1..=max).prop_map(|rows| {
         let n = rows.len();
         rows.into_iter()
