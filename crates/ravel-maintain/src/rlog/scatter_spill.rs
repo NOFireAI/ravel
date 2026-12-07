@@ -33,16 +33,21 @@
 //!
 //! # Bounds
 //!
-//! Every byte a worker holds is charged to the unit's
-//! [`crate::MergeMemoryTracker`] while held: a fetched row group as fetched
-//! bytes until its blocks are decoded, a decoded block as decoded bytes until
-//! it is gathered, and a group's gathered batches plus each built stream
-//! batch as pass rows until the group is pushed. [`Spilled::peak_tracked_bytes`]
-//! is the high-water mark of those charges summed over the workers. Extent
-//! writes are charged to the caller's [`ScratchAllowance`]; a refusal is
-//! [`SpillError::ScratchRefused`], and every writer's subdirectory is removed
-//! before the call returns. The claim checkpoint is reached at the spacing
-//! level 1 uses ([`lease_renewal_spacing`]) and after every group. A worker
+//! A worker charges the row data it holds to the unit's
+//! [`crate::MergeMemoryTracker`] while it holds it: a fetched row group as
+//! fetched bytes until its blocks are decoded, a decoded block as decoded
+//! bytes (its pre-decode ceiling, then its view's heap estimate) until it is
+//! gathered, and a group's gathered batches plus each built stream batch as
+//! pass rows until the group is pushed. The partition's run index, the
+//! append sources and the builder's lookup tables are not charged.
+//! [`Spilled::peak_tracked_bytes`] is the high-water mark of those charges
+//! summed over the workers. Extent writes are charged to the caller's
+//! [`ScratchAllowance`]; a refusal is [`SpillError::ScratchRefused`]. On any
+//! error every writer and reader of the spill is dropped, which removes its
+//! subdirectory, before the call returns. The claim checkpoint is reached
+//! after every group and at the spacing level 1 uses
+//! ([`lease_renewal_spacing`]): every so many landed row groups, and every so
+//! many decoded blocks, counted once each input's decode returns. A worker
 //! checks the caller's [`LevelStop`], and the first error of any worker,
 //! before it takes the next group.
 //!
@@ -73,8 +78,8 @@ use super::{
 use crate::config::{CompactorConfig, MergeMemoryTracker};
 use crate::error::MaintainError;
 use crate::rlog_scratch_extent::{
-    ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ExtentWriter, Piece,
-    ScratchAllowance, StreamKey,
+    ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ExtentWriter, Piece, ScratchAllowance,
+    StreamKey,
 };
 
 /// [`SpillParams::group_memory_bytes`] by default.
@@ -224,7 +229,10 @@ struct InputPlan {
     estimate: u64,
 }
 
-fn plan_input(catalog: &RlogInputCatalog, stream_ids: &[LogStreamId]) -> Result<InputPlan, SpillError> {
+fn plan_input(
+    catalog: &RlogInputCatalog,
+    stream_ids: &[LogStreamId],
+) -> Result<InputPlan, SpillError> {
     let entries = catalog.reader.stream_dir().entries();
     let mut ordinals = Vec::with_capacity(entries.len());
     let mut groups: BTreeMap<u64, (StreamBlockLoc, BTreeSet<usize>)> = BTreeMap::new();
@@ -541,9 +549,12 @@ impl WorkerState {
                 let mut runs = Vec::new();
                 for (sref, range) in view.stream_runs() {
                     let ordinal = *plan.ordinals.get(sref as usize).ok_or_else(|| {
-                        invariant(format!("input {input} block {block} names stream ref {sref}"))
+                        invariant(format!(
+                            "input {input} block {block} names stream ref {sref}"
+                        ))
                     })?;
-                    let (Ok(start), Ok(end)) = (u32::try_from(range.start), u32::try_from(range.end))
+                    let (Ok(start), Ok(end)) =
+                        (u32::try_from(range.start), u32::try_from(range.end))
                     else {
                         return Err(invariant(format!("block {block} rows past u32")));
                     };
@@ -552,7 +563,9 @@ impl WorkerState {
                         .tally
                         .stream_rows
                         .get_mut(ordinal as usize)
-                        .ok_or_else(|| invariant(format!("stream ordinal {ordinal} past the unit")))?;
+                        .ok_or_else(|| {
+                            invariant(format!("stream ordinal {ordinal} past the unit"))
+                        })?;
                     *tally += range.len() as u64;
                 }
                 drop(view);
@@ -604,13 +617,18 @@ impl WorkerState {
         let writer = writer
             .as_mut()
             .ok_or_else(|| invariant("scatter spill worker has no writer".to_string()))?;
-        partition_group(&blocks, stream_ids, builder, &mut |key, pieces, rows, batch| {
-            let heap = batch.heap_bytes() as u64;
-            charges.held(heap);
-            let pushed = writer.push_pieces(key, pieces, rows, batch);
-            charges.release_held(heap);
-            Ok(pushed?)
-        })?;
+        partition_group(
+            &blocks,
+            stream_ids,
+            builder,
+            &mut |key, pieces, rows, batch| {
+                let heap = batch.heap_bytes() as u64;
+                charges.held(heap);
+                let pushed = writer.push_pieces(key, pieces, rows, batch);
+                charges.release_held(heap);
+                Ok(pushed?)
+            },
+        )?;
         drop(blocks);
         let held = self.charges.held;
         self.charges.release_held(held);
@@ -858,9 +876,11 @@ pub(super) async fn spill_inputs(
         halt: SpillHalt::default(),
     };
     let done = futures::future::join_all(states.into_iter().map(|s| spill_worker(&ctx, s))).await;
-    let mut finished: Vec<(ExtentReader, WorkerTally)> = done.into_iter().flatten().collect();
+    let finished: Vec<(ExtentReader, WorkerTally)> = done.into_iter().flatten().collect();
     if let Some(e) = ctx.halt.take() {
-        blocking(move || finished.clear()).await?;
+        if let Err(drop_error) = blocking(move || drop(finished)).await {
+            tracing::warn!(error = %drop_error, "scatter spill reader drop failed");
+        }
         return Err(e);
     }
     if finished.len() != workers {
@@ -1081,7 +1101,11 @@ async fn fetch_input(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::single_range_in_vec_init
+)]
 mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Mutex;
@@ -1095,8 +1119,8 @@ mod tests {
     };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
-        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload,
-        ObjectMeta, PageToken, PutOptions, PutOutcome, StoreError, list_all,
+        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
+        PageToken, PutOptions, PutOutcome, StoreError, list_all,
     };
     use ravel_types::logstream::{canonical_attr_bytes, log_stream_id};
 
@@ -1230,7 +1254,7 @@ mod tests {
                 _ => 1.5,
             }),
         ));
-        attrs.push(("ok".into(), AttrValue::Bool(i % 2 == 0)));
+        attrs.push(("ok".into(), AttrValue::Bool(i.is_multiple_of(2))));
         if i % 2 == 1 {
             attrs.push((
                 "nested".into(),
@@ -1245,7 +1269,7 @@ mod tests {
         } else {
             attrs.push(("nested".into(), AttrValue::Bytes(vec![1, 2, 3])));
         }
-        if i % 3 == 0 {
+        if i.is_multiple_of(3) {
             attrs.push(("level".into(), AttrValue::Str("dup".into())));
             attrs.push(("n".into(), AttrValue::I64(99)));
         }
@@ -1265,9 +1289,17 @@ mod tests {
             ts_ns: ts,
             observed_ts_ns: ts + (i as i64 % 5),
             severity_num: (i % 24) as u8,
-            severity_text: if i % 5 == 0 { String::new() } else { "INFO".into() },
-            body: if i % 5 == 0 { String::new() } else { body },
-            trace_id: (i % 2 == 0).then_some([i as u8; 16]),
+            severity_text: if i.is_multiple_of(5) {
+                String::new()
+            } else {
+                "INFO".into()
+            },
+            body: if i.is_multiple_of(5) {
+                String::new()
+            } else {
+                body
+            },
+            trace_id: i.is_multiple_of(2).then_some([i as u8; 16]),
             span_id: (i % 3 == 1).then_some([0xee; 8]),
             flags: (i % 3) as u32,
             attrs,
@@ -1414,9 +1446,7 @@ mod tests {
         let mut expected = vec![Vec::new(); stream_ids.len()];
         for (i, bytes) in objects.iter().enumerate() {
             for (r, record) in decode_all(bytes).iter().enumerate() {
-                let ordinal = stream_ids
-                    .binary_search(&record.stream_id)
-                    .expect("stream");
+                let ordinal = stream_ids.binary_search(&record.stream_id).expect("stream");
                 expected[ordinal].push(Seen {
                     input: i as u32,
                     source_row: r as u64,
@@ -1492,10 +1522,7 @@ mod tests {
             r.span_id.as_ref().map(|s| &s[..]),
             &r.stream_id,
             &r.stream_attrs,
-            r.attrs
-                .iter()
-                .map(|(k, v)| attr_fp(k, v.clone()))
-                .collect(),
+            r.attrs.iter().map(|(k, v)| attr_fp(k, v.clone())).collect(),
         )
     }
 
@@ -1527,7 +1554,12 @@ mod tests {
                 }
                 let sref = b.stream_refs[i] as usize;
                 fp_of(
-                    (b.ts_ns[i], b.observed_ts_ns[i], b.severity_num[i], b.flags[i]),
+                    (
+                        b.ts_ns[i],
+                        b.observed_ts_ns[i],
+                        b.severity_num[i],
+                        b.flags[i],
+                    ),
                     b.severity_text.get(i),
                     b.body.get(i),
                     t,
@@ -1724,16 +1756,26 @@ mod tests {
             .count();
         assert!(solo >= 1, "a stream carried by one input only");
         for c in f.catalogs.iter() {
-            assert!(c.pricing.block_rows.len() >= 3, "{} blocks", c.pricing.block_rows.len());
+            assert!(
+                c.pricing.block_rows.len() >= 3,
+                "{} blocks",
+                c.pricing.block_rows.len()
+            );
         }
         let long = &f.catalogs[LONG_INPUT];
         let first_block = u64::from(long.pricing.block_rows[0]);
         let spanning = f.expected.iter().any(|rows| {
-            let mine: Vec<_> = rows.iter().filter(|r| r.input == LONG_INPUT as u32).collect();
+            let mine: Vec<_> = rows
+                .iter()
+                .filter(|r| r.input == LONG_INPUT as u32)
+                .collect();
             mine.iter().any(|r| r.source_row < first_block)
                 && mine.iter().any(|r| r.source_row >= first_block)
         });
-        assert!(spanning, "a stream of input {LONG_INPUT} spans its first two blocks");
+        assert!(
+            spanning,
+            "a stream of input {LONG_INPUT} spans its first two blocks"
+        );
     }
 
     /// Every input row comes back exactly once, in its stream, in (canonical
@@ -1752,7 +1794,11 @@ mod tests {
         assert_eq!(spilled.counters.rows_written, footers);
         assert!(spilled.groups > 1, "{} groups", spilled.groups);
         let frags = read_back(&spilled);
-        assert_rows(&per_stream(&frags, f.stream_ids.len()), &f.expected, "spilled");
+        assert_rows(
+            &per_stream(&frags, f.stream_ids.len()),
+            &f.expected,
+            "spilled",
+        );
         for frag in &frags {
             let lowest = frag.pieces[0].input_ordinal;
             let highest = frag.pieces[frag.pieces.len() - 1].input_ordinal;
@@ -1794,7 +1840,10 @@ mod tests {
             .map(|r| r.source_row)
             .collect();
         assert_eq!(rows, want);
-        assert!(rows.iter().filter(|&&r| r >= first_block).count() >= 20, "{rows:?}");
+        assert!(
+            rows.iter().filter(|&&r| r >= first_block).count() >= 20,
+            "{rows:?}"
+        );
         drop(spilled);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
@@ -1813,7 +1862,11 @@ mod tests {
         let tiny_frags = read_back(&tiny);
         let whole_frags = read_back(&whole);
         let streams = f.stream_ids.len();
-        assert_rows(&per_stream(&tiny_frags, streams), &f.expected, "one input per group");
+        assert_rows(
+            &per_stream(&tiny_frags, streams),
+            &f.expected,
+            "one input per group",
+        );
         assert_rows(&per_stream(&whole_frags, streams), &f.expected, "one group");
         assert_eq!(whole_frags.len(), streams);
         for frag in &whole_frags {
@@ -1842,11 +1895,18 @@ mod tests {
         let one_frags = read_back(&one);
         let three_frags = read_back(&three);
         for w in 0..3 {
-            assert!(three_frags.iter().any(|fr| fr.reader == w), "worker {w} wrote nothing");
+            assert!(
+                three_frags.iter().any(|fr| fr.reader == w),
+                "worker {w} wrote nothing"
+            );
         }
         let one_rows = per_stream(&one_frags, streams);
         assert_rows(&one_rows, &f.expected, "one worker");
-        assert_rows(&per_stream(&three_frags, streams), &one_rows, "three workers");
+        assert_rows(
+            &per_stream(&three_frags, streams),
+            &one_rows,
+            "three workers",
+        );
         drop((one, three));
         std::fs::remove_dir_all(&one_unit).expect("cleanup");
         std::fs::remove_dir_all(&three_unit).expect("cleanup");
@@ -1860,13 +1920,22 @@ mod tests {
         let mut extents: BTreeSet<(String, u64, u64)> = BTreeSet::new();
         for c in f.catalogs.iter() {
             for e in c.reader.stream_dir().entries() {
-                for loc in c.reader.stream_blocks(&e.stream_id).expect("blocks").expect("some") {
+                for loc in c
+                    .reader
+                    .stream_blocks(&e.stream_id)
+                    .expect("blocks")
+                    .expect("some")
+                {
                     extents.insert((c.object_key.clone(), loc.start(), loc.end()));
                 }
             }
         }
         let blocks: usize = f.catalogs.iter().map(|c| c.pricing.block_rows.len()).sum();
-        assert_eq!((extents.len(), blocks), (120, 203), "the fixture's row groups and blocks");
+        assert_eq!(
+            (extents.len(), blocks),
+            (120, 203),
+            "the fixture's row groups and blocks"
+        );
         let share = input_estimate(&f) * 2;
         for workers in [1, 3] {
             f.store.reset();
@@ -1887,7 +1956,11 @@ mod tests {
             .expect("spill");
             let got = f.store.ranged();
             for extent in &extents {
-                assert_eq!(got.get(extent), Some(&1), "{extent:?} with {workers} workers");
+                assert_eq!(
+                    got.get(extent),
+                    Some(&1),
+                    "{extent:?} with {workers} workers"
+                );
             }
             assert_eq!(got.values().sum::<u64>(), 120);
             assert_eq!(got.len(), 120);
@@ -1964,7 +2037,10 @@ mod tests {
         assert!(!spilled.has_overflow());
         assert_eq!(spilled.overflow_rows, 0);
         // unique, level, n, maybe (Str and I64), f, ok, nested.
-        assert_eq!((spilled.column_pairs, spilled.column_pairs_capped), (8, false));
+        assert_eq!(
+            (spilled.column_pairs, spilled.column_pairs_capped),
+            (8, false)
+        );
         drop(spilled);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
@@ -1976,7 +2052,10 @@ mod tests {
         let mut p = params(u64::MAX, 1);
         p.column_pair_cap = 5;
         let (spilled, unit) = spill(&f, &p).await;
-        assert_eq!((spilled.column_pairs, spilled.column_pairs_capped), (5, true));
+        assert_eq!(
+            (spilled.column_pairs, spilled.column_pairs_capped),
+            (5, true)
+        );
         drop(spilled);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
@@ -2086,7 +2165,10 @@ mod tests {
             &stop,
         )
         .await;
-        assert!(matches!(refused, Err(SpillError::KeyedInput { input: 3 })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(SpillError::KeyedInput { input: 3 })),
+            "{refused:?}"
+        );
         assert!(f.store.ranged().is_empty());
         assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
         std::fs::remove_dir_all(&unit).expect("cleanup");
@@ -2257,13 +2339,13 @@ mod tests {
         let idents: Vec<_> = (0..STREAMS).map(stream_ident).collect();
         let input = |i: usize| -> Vec<LogRecord> {
             let mut out = Vec::with_capacity(ROWS_PER_INPUT);
-            for s in 0..STREAMS as usize {
+            for (s, ident) in idents.iter().enumerate() {
                 let rows = if s % 25 < 13 { 8 } else { 7 };
                 let base = T0 + ((i * 7919 + s * 31) % 4096) as i64 * 1_000;
                 for k in 0..rows {
                     let n = s * 8 + k;
                     out.push(rec(
-                        &idents[s],
+                        ident,
                         base + k as i64 * 3,
                         format!("body {i} {s} {k}"),
                         mixed_attrs(n, i as i64),
@@ -2284,7 +2366,10 @@ mod tests {
                             .map(|i| {
                                 let records = input(i);
                                 assert_eq!(records.len(), ROWS_PER_INPUT);
-                                (i, write_object(&records, RlogConfig::default(), i as u64 + 1))
+                                (
+                                    i,
+                                    write_object(&records, RlogConfig::default(), i as u64 + 1),
+                                )
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2318,6 +2403,7 @@ mod tests {
             .collect();
         let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
         let groups = plan_groups(&estimates, DEFAULT_GROUP_MEMORY_BYTES);
+        assert_eq!(groups.len(), 3, "groups at the default share");
         let ranges = ranges_of(stream_ids.len(), 64);
         let loadavg = || {
             std::fs::read_to_string("/proc/loadavg")
@@ -2371,7 +2457,13 @@ mod tests {
                         .collect();
                     blocks.extend(
                         state
-                            .decode_input(&catalogs[i], &plans[i], i, fetched, DEFAULT_COLUMN_PAIR_CAP)
+                            .decode_input(
+                                &catalogs[i],
+                                &plans[i],
+                                i,
+                                fetched,
+                                DEFAULT_COLUMN_PAIR_CAP,
+                            )
                             .expect("decode"),
                     );
                 }
@@ -2396,7 +2488,12 @@ mod tests {
                 state.charges.release_held(held);
             }
             let t = std::time::Instant::now();
-            let reader = state.writer.take().expect("writer").finish().expect("finish");
+            let reader = state
+                .writer
+                .take()
+                .expect("writer")
+                .finish()
+                .expect("finish");
             push += t.elapsed();
             let c = reader.counters();
             assert_eq!(state.tally.rows, ROWS);
@@ -2430,10 +2527,20 @@ mod tests {
             assert_eq!(whole.rows, ROWS);
             assert_eq!(whole.counters.fragments_written, fragments);
             let peak = whole.peak_tracked_bytes;
+            assert!(
+                peak <= DEFAULT_GROUP_MEMORY_BYTES,
+                "{peak} bytes tracked at peak"
+            );
             drop(whole);
             std::fs::remove_dir_all(&unit).expect("cleanup");
 
-            let row = [ns_row(read), ns_row(partition), ns_row(push), bytes_row, whole_ns];
+            let row = [
+                ns_row(read),
+                ns_row(partition),
+                ns_row(push),
+                bytes_row,
+                whole_ns,
+            ];
             eprintln!(
                 "probe rep={rep} load=[{load}] groups={} inputs_per_group={:.1} \
                  rows_per_fragment={:.0} read_decode_gather_ns_row={:.0} partition_ns_row={:.0} \
@@ -2464,8 +2571,22 @@ mod tests {
              spill_inputs_ns_row={whole:.0}",
             partition + push
         );
-        assert!((100.0..20_000.0).contains(&read), "read+decode+gather {read:.0} ns/row");
-        assert!((5.0..400.0).contains(&bytes_row), "{bytes_row:.1} scratch bytes/row");
-        assert!(partition + push <= 700.0, "partition+push {:.0} ns/row", partition + push);
+        assert!(
+            (250.0..2_000.0).contains(&read),
+            "read+decode+gather {read:.0} ns/row"
+        );
+        assert!(
+            (3.0..60.0).contains(&bytes_row),
+            "{bytes_row:.1} scratch bytes/row"
+        );
+        assert!(
+            (500.0..3_000.0).contains(&whole),
+            "spill_inputs {whole:.0} ns/row"
+        );
+        assert!(
+            partition + push <= 700.0,
+            "partition+push {:.0} ns/row",
+            partition + push
+        );
     }
 }
