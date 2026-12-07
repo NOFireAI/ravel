@@ -1,9 +1,10 @@
-//! ADR-0873 wave 5a, ingest half: the log shard actor accumulates the exact
-//! whole-object min/max and null count of each stamp-eligible declared column
-//! (I64 and BOOL only, decision 2) as records land in a tenant's flush buffer,
-//! then stamps them onto that flush's `CommitRecord` beside `sample_count`.
-//! ADR-4628 adds the exact sum and the zero count of an I64 column (the sum in
-//! `i128`) to the same running figures, over the same merged view, unless
+//! ADR-0873 wave 5a, ingest half: a log flush's encode job accumulates the
+//! exact whole-object min/max and null count of each stamp-eligible declared
+//! column (I64 and BOOL only, decision 2) from the columnar batches it pushes
+//! into that object's `RlogWriter`, and the flush stamps them onto its
+//! `CommitRecord` beside `sample_count`. ADR-4628 adds the exact sum and the
+//! zero count of an I64 column (the sum in `i128`) to the same running
+//! figures, over the same batches, unless
 //! `IngestConfig::emit_declared_stat_aggregates` opts out. A BOOL stamp
 //! carries neither (ADR-4628, BOOL zero count amendment).
 //!
@@ -295,7 +296,7 @@ struct StreamAttrState {
     overrides: u64,
 }
 
-/// One stream's contribution to the merged view: how many of the buffer's rows
+/// One stream's contribution to the merged view: how many of the object's rows
 /// belong to it, and the stream-level attributes those rows fall back to.
 #[derive(Default)]
 struct StreamState {

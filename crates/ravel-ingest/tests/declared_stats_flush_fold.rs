@@ -354,3 +354,44 @@ async fn the_declared_set_the_flush_resolves_decides_the_stamps() {
         );
     }
 }
+
+/// A flush whose encode fails counts no fold cell, even when the fold already
+/// read the object's cells. Two writes share a stream id under different
+/// `stream_attrs` blobs, so `RlogWriter::finish` refuses the object as a
+/// stream-id collision. On the columnar path the fold has read both batches'
+/// `EventDate` cells by then; on the row path the collision check refuses the
+/// rows before the fold runs. Either way the counter stays at zero.
+#[tokio::test]
+async fn a_failed_encode_counts_no_fold_cell() {
+    for path in [WritePath::Rows, WritePath::Columnar] {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        declare(
+            store.as_ref(),
+            vec![column(COL, DeclaredColumnType::I64)],
+            BASE_NS,
+        )
+        .await;
+        let router = new_router(&store);
+        let metrics = router.metrics_handle();
+        buffered_write(&router, path, records(0, &[Some(1), Some(2)])).await;
+        let mut colliding = records(2, &[Some(3)]);
+        colliding[0].stream_attrs = b"deliberately-different-attrs".as_slice().into();
+        buffered_write(&router, path, colliding).await;
+        router.flush_all().await;
+        router.shutdown().await;
+        assert_eq!(
+            metrics.snapshot().stream_id_collisions,
+            1,
+            "{path:?}: the encode was refused"
+        );
+        assert_eq!(
+            metrics.declared_stat_fold_cells(),
+            0,
+            "{path:?}: a refused object counts no fold cell"
+        );
+        assert!(
+            commit_records(store.as_ref()).await.is_empty(),
+            "{path:?}: nothing committed"
+        );
+    }
+}

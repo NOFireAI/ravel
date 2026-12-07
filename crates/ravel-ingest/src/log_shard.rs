@@ -92,7 +92,7 @@ use crate::log_router::partition_columnar;
 use crate::metrics::FlushTrigger;
 use crate::shard::{InPlaceCause, InPlaceWarnings};
 #[cfg(feature = "stage-timing")]
-use crate::stage_timing::{LogStage, LogStageTimings};
+use crate::stage_timing::{EncodeSplit, EncodeTimer, LogStage, LogStageTimings};
 use crate::storage_layout::{WriterLayout, writer_layout};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
 use ravel_cpu_gate::WriteSite;
@@ -784,7 +784,7 @@ struct EncodedLogFlush {
     /// column.
     declared_stats: Option<DeclaredStatAccum>,
     #[cfg(feature = "stage-timing")]
-    encode_elapsed: Duration,
+    encode_split: EncodeSplit,
 }
 
 /// Which writer step refused the payload: only `finish` reports a stream-id
@@ -1001,6 +1001,8 @@ impl LogFlushCtx {
         // (ADR-3492 decision 7); below it, serially as one inline job.
         #[cfg(test)]
         let phase_hook = self.phase_hook.get().cloned();
+        #[cfg(feature = "stage-timing")]
+        let encode_timings = Arc::clone(&self.stage_timings);
         let encode_start_ns = self.clock.now_ns();
         let encode = self
             .write_gate
@@ -1018,9 +1020,10 @@ impl LogFlushCtx {
                 // The content hash is taken in the same job, after the stage
                 // closes. The declared-column fold, when the tenant declares a
                 // stamp-eligible column, runs on each batch just before its
-                // push and so falls inside this stage.
+                // push, inside this window; its intervals are timed as
+                // `DeclaredStatFold` and cut out of `Encode`.
                 #[cfg(feature = "stage-timing")]
-                let encode_start = std::time::Instant::now();
+                let mut encode_timer = EncodeTimer::start(encode_timings);
                 let mut writer = RlogWriter::new(rlog_config, identity)
                     .with_write_version(write_version)
                     .with_indexed_fields(indexed_fields)
@@ -1029,6 +1032,9 @@ impl LogFlushCtx {
                     .with_bloom_scope(writer_layout.bloom_scope);
                 let mut push = |batch: ColumnarLogBatch| {
                     if let Some(fold) = declared_stats.as_mut() {
+                        #[cfg(feature = "stage-timing")]
+                        encode_timer.fold(|| fold.observe_batch(&batch));
+                        #[cfg(not(feature = "stage-timing"))]
                         fold.observe_batch(&batch);
                     }
                     writer.push_columnar(batch)
@@ -1055,7 +1061,7 @@ impl LogFlushCtx {
                 // must not grow the figure this stage exists to attribute
                 // precisely.
                 #[cfg(feature = "stage-timing")]
-                let encode_elapsed = encode_start.elapsed();
+                let encode_split = encode_timer.finish();
                 EncodedLogFlush {
                     encoded: finish_result.map(|(bytes, stats)| EncodedRlog {
                         content_hash: *blake3::hash(&bytes).as_bytes(),
@@ -1065,7 +1071,7 @@ impl LogFlushCtx {
                     charges,
                     declared_stats,
                     #[cfg(feature = "stage-timing")]
-                    encode_elapsed,
+                    encode_split,
                 }
             });
         let encode_outcome = self.bound_to_deadline(deadline_ns, encode).await;
@@ -1101,13 +1107,8 @@ impl LogFlushCtx {
         // ADR-0069 budget refund for exactly the bytes this buffer held.
         let _charges = encoded.charges;
         let declared_stats = encoded.declared_stats;
-        self.metrics.record_declared_stat_fold_cells(
-            declared_stats
-                .as_ref()
-                .map_or(0, DeclaredStatAccum::cells_visited),
-        );
         #[cfg(feature = "stage-timing")]
-        let encode_elapsed = encoded.encode_elapsed;
+        let encode_split = encoded.encode_split;
         let (bytes, content_hash) = match encoded.encoded {
             Ok(EncodedRlog {
                 bytes,
@@ -1117,7 +1118,7 @@ impl LogFlushCtx {
                 // Per-block bloom-construction time (issue #1516). The measurement
                 // itself is nested inside the `Encode` window, taken inside
                 // `finish_with_stats`; this fold is not, and runs after
-                // `encode_elapsed` was read. Folded in as one `bloom_blocks`-sample
+                // the encode window closed. Folded in as one `bloom_blocks`-sample
                 // batch, read before `record_postings` moves `stats`.
                 #[cfg(feature = "stage-timing")]
                 self.stage_timings.record_n(
@@ -1141,8 +1142,15 @@ impl LogFlushCtx {
                 return;
             }
         };
+        // Counted only once the encode completed: a refused object folded
+        // cells for stamps that are never written.
+        self.metrics.record_declared_stat_fold_cells(
+            declared_stats
+                .as_ref()
+                .map_or(0, DeclaredStatAccum::cells_visited),
+        );
         #[cfg(feature = "stage-timing")]
-        self.stage_timings.record(LogStage::Encode, encode_elapsed);
+        self.stage_timings.record_encode(encode_split);
 
         let data = Bytes::from(bytes);
 

@@ -137,7 +137,8 @@ pub struct LogIngestMetrics {
     stream_id_collisions: AtomicU64,
     /// Attribute cells the declared-column statistics fold read, summed over
     /// every flush whose encode completed (ADR-0873 wave 5a, issue #4957).
-    /// A flush whose tenant declares no I64 or BOOL column adds zero.
+    /// A flush whose tenant declares no I64 or BOOL column adds zero, and so
+    /// does one whose encode was refused, whatever the fold had read.
     declared_stat_fold_cells: AtomicU64,
     /// Flush-open stamps raised to this writer's monotonic floor because the
     /// injected clock read below the previous stamp (ADR-1307), the log-pipeline
@@ -794,8 +795,8 @@ impl LogIngestMetrics {
     }
 
     /// Attribute cells the declared-column statistics fold has read across
-    /// every flush so far. The difference across one flush is that flush's
-    /// figure.
+    /// every flush so far whose encode completed. The difference across one
+    /// flush is that flush's figure.
     pub fn declared_stat_fold_cells(&self) -> u64 {
         self.declared_stat_fold_cells.load(Ordering::Relaxed)
     }
