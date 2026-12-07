@@ -184,8 +184,8 @@ fn log_record(rng: &mut Rng, attributes: usize) -> LogRecord {
     }
 }
 
-/// The gzip fixture the chunk pin uses: a fixed logs request, deflated once.
-fn pinned_gzip_fixture() -> (Vec<u8>, Vec<u8>) {
+/// The gzip fixture of the chunk test: a fixed logs request, deflated once.
+fn gzip_fixture() -> (Vec<u8>, Vec<u8>) {
     let shape = LogsShape {
         resources: 2,
         scopes: 2,
@@ -197,24 +197,17 @@ fn pinned_gzip_fixture() -> (Vec<u8>, Vec<u8>) {
     (encoded, compressed)
 }
 
-/// Inflate chunk lengths of [`pinned_gzip_fixture`], captured on the code
-/// before the contiguous identity decode existed.
-const PINNED_CHUNK_LENS: [usize; 7] = [47852, 48944, 48266, 48682, 47714, 48663, 20948];
-
-/// The inflate keeps its chunking and its charge: for a fixed compressed body
-/// the retained chunk lengths, and the charge taken for each chunk, are byte
-/// for byte what they were before the contiguous identity decode existed, and
-/// the body handed to decode keeps them as separate chunks rather than one
-/// concatenated buffer.
+/// A gzip body reaches decode as the chunks the inflate retained and charged,
+/// not concatenated: the chunk lengths and per-chunk charges after
+/// `admit_and_decode_body` equal those of a direct
+/// `decompress_gzip_capped_charged` call on the same bytes. The lengths are
+/// compared with that call rather than with literals because the compressed
+/// size and the inflate's read sizes depend on which flate2 backend cargo's
+/// feature unification selects.
 #[tokio::test]
-async fn the_gzip_chunk_lengths_and_charge_are_pinned() {
-    let (encoded, compressed) = pinned_gzip_fixture();
-    assert_eq!(
-        (encoded.len(), compressed.len()),
-        (311_069, 211_049),
-        "the fixture itself is unchanged"
-    );
-    assert_eq!(PINNED_CHUNK_LENS.iter().sum::<usize>(), encoded.len());
+async fn the_gzip_body_reaches_decode_as_its_charged_inflate_chunks() {
+    let (encoded, compressed) = gzip_fixture();
+    assert_eq!(encoded.len(), 311_069, "the fixture itself is unchanged");
 
     let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(256 * 1024 * 1024));
     let (chunks, charges) =
@@ -222,8 +215,18 @@ async fn the_gzip_chunk_lengths_and_charge_are_pinned() {
             .expect("the fixture inflates");
     let lens: Vec<usize> = chunks.iter().map(Bytes::len).collect();
     let charged: Vec<u64> = charges.iter().map(IngestByteCharge::bytes).collect();
-    assert_eq!(lens, PINNED_CHUNK_LENS);
-    assert_eq!(charged, PINNED_CHUNK_LENS.map(|len| len as u64));
+    assert!(
+        lens.len() >= 5
+            && lens
+                .iter()
+                .all(|len| (1..=INFLATE_CHUNK_BYTES).contains(len)),
+        "the fixture inflates to several bounded chunks: {lens:?}"
+    );
+    assert_eq!(lens.iter().sum::<usize>(), encoded.len());
+    assert_eq!(
+        charged,
+        lens.iter().map(|len| *len as u64).collect::<Vec<_>>()
+    );
     drop(charges);
     assert_eq!(budget.in_flight_bytes(), 0);
 
@@ -244,10 +247,13 @@ async fn the_gzip_chunk_lengths_and_charge_are_pinned() {
     let charged: Vec<u64> = charges.iter().map(IngestByteCharge::bytes).collect();
     assert_eq!(
         body.chunk_lens(),
-        PINNED_CHUNK_LENS,
+        lens,
         "the body reaches decode as the inflate chunks, not concatenated"
     );
-    assert_eq!(charged, PINNED_CHUNK_LENS.map(|len| len as u64));
+    assert_eq!(
+        charged,
+        lens.iter().map(|len| *len as u64).collect::<Vec<_>>()
+    );
     assert_eq!(budget.in_flight_bytes(), encoded.len() as u64);
 
     let decoded: ExportLogsServiceRequest = body.decode().expect("the fixture decodes");
