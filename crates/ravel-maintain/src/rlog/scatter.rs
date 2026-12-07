@@ -226,15 +226,25 @@ impl RoutePlan {
         let share = config.unit_core_share(usable_cores());
         let ceiling = config.merge_resident_ceiling();
         let part_target = config.rlog_memory_target_bytes();
-        let spill_workers = tuning.spill_workers.unwrap_or(share).max(1);
-        let group_memory_bytes = tuning.group_memory_bytes.unwrap_or_else(|| {
-            DEFAULT_GROUP_MEMORY_BYTES
-                .min(ceiling / spill_workers as u64)
-                .max(1)
-        });
+        let spill_workers = tuning
+            .spill_workers
+            .or(config.rlog_scatter_spill_workers)
+            .unwrap_or(share)
+            .max(1);
+        let group_memory_bytes = tuning
+            .group_memory_bytes
+            .or(config.rlog_scatter_group_memory_bytes)
+            .unwrap_or_else(|| {
+                DEFAULT_GROUP_MEMORY_BYTES
+                    .min(ceiling / spill_workers as u64)
+                    .max(1)
+            });
         let range_workers = config.level2_workers.unwrap_or(share).max(1);
         let per_worker = ceiling / range_workers as u64;
-        let encode_tasks = level2_encode_builders(share, per_worker / 2, 0, 0, part_target).max(1);
+        let encode_tasks = config
+            .rlog_scatter_encode_tasks
+            .unwrap_or_else(|| level2_encode_builders(share, per_worker / 2, 0, 0, part_target))
+            .max(1);
         let window_budget_bytes = tuning.window_budget_bytes.unwrap_or_else(|| {
             per_worker
                 .saturating_sub((encode_tasks as u64).saturating_mul(part_target))

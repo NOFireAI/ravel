@@ -69,8 +69,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
-use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder, ColumnarLogBatch};
-use ravel_logseg::{LogSegError, LogStreamId, StreamBlockLoc};
+use ravel_logseg::columnar_batch::{
+    AppendSource, ColumnarBatchBuilder, ColumnarLogBatch, DynCells, VarBytes,
+};
+use ravel_logseg::{AttrValue, LogSegError, LogStreamId, StreamBlockLoc};
 use ravel_object_store::ObjectStoreBackend;
 
 use super::scatter_build::{FragmentCosts, fragment_cost, fragment_first_key};
@@ -212,6 +214,143 @@ pub(super) struct Spilled {
     /// Every fragment's window cost ([`fragment_cost`]) by stream ordinal
     /// and smallest row key, for the build's windows.
     pub(super) fragment_costs: FragmentCosts,
+    /// What the spill held and wrote, summed over the workers.
+    pub(super) shape: SpillShape,
+}
+
+/// Measurement counters of one spill (issue #4976). Nothing the spill does
+/// reads them.
+#[derive(Debug, Default)]
+pub(super) struct SpillShape {
+    /// Every input's group share price ([`InputPlan::estimate`]), summed.
+    pub(super) estimate_bytes: u64,
+    /// The largest group's summed price.
+    pub(super) group_estimate_max_bytes: u64,
+    /// Each decoded block's view heap estimate, summed.
+    pub(super) decoded_heap_bytes: u64,
+    /// Each gathered block's [`GatheredBlock::heap_bytes`] (buffer capacity),
+    /// summed: what a group's held charge carries.
+    pub(super) gathered_heap_bytes: u64,
+    /// The gathered batches' buffers by length ([`batch_len_bytes`]), summed.
+    pub(super) gathered_len_bytes: u64,
+    /// Each pushed fragment batch's `heap_bytes` (capacity), summed.
+    pub(super) fragment_heap_bytes: u64,
+    /// Each pushed fragment batch's [`batch_len_bytes`], summed.
+    pub(super) fragment_len_bytes: u64,
+    /// The most one worker held charged for one group's gathered blocks.
+    pub(super) peak_group_held_bytes: u64,
+    /// Rows of each pushed fragment.
+    pub(super) fragment_rows: Vec<u32>,
+    /// Pieces of each pushed fragment.
+    pub(super) fragment_pieces: Vec<u32>,
+}
+
+impl SpillShape {
+    fn absorb(&mut self, other: SpillShape) {
+        self.estimate_bytes += other.estimate_bytes;
+        self.group_estimate_max_bytes = self
+            .group_estimate_max_bytes
+            .max(other.group_estimate_max_bytes);
+        self.decoded_heap_bytes += other.decoded_heap_bytes;
+        self.gathered_heap_bytes += other.gathered_heap_bytes;
+        self.gathered_len_bytes += other.gathered_len_bytes;
+        self.fragment_heap_bytes += other.fragment_heap_bytes;
+        self.fragment_len_bytes += other.fragment_len_bytes;
+        self.peak_group_held_bytes = self.peak_group_held_bytes.max(other.peak_group_held_bytes);
+        self.fragment_rows.extend(other.fragment_rows);
+        self.fragment_pieces.extend(other.fragment_pieces);
+    }
+}
+
+/// `(min, median, max)` of `values`, sorting them; zeros when empty.
+fn min_median_max(values: &mut [u32]) -> (u32, u32, u32) {
+    values.sort_unstable();
+    match (values.first(), values.get(values.len() / 2), values.last()) {
+        (Some(&a), Some(&b), Some(&c)) => (a, b, c),
+        _ => (0, 0, 0),
+    }
+}
+
+/// The bytes `batch`'s buffers hold by length, where
+/// [`ColumnarLogBatch::heap_bytes`] counts their capacity. A counter only.
+fn batch_len_bytes(batch: &ColumnarLogBatch) -> u64 {
+    use std::mem::size_of_val;
+    fn var(v: &VarBytes) -> usize {
+        size_of_val(v.offsets()) + v.data().len()
+    }
+    fn attr(v: &AttrValue) -> usize {
+        match v {
+            AttrValue::Str(s) => s.len(),
+            AttrValue::Bytes(b) => b.len(),
+            AttrValue::I64(_) | AttrValue::F64(_) | AttrValue::Bool(_) => 0,
+            AttrValue::List(items) => {
+                size_of_val(items.as_slice()) + items.iter().map(attr).sum::<usize>()
+            }
+            AttrValue::Map(entries) => {
+                size_of_val(entries.as_slice())
+                    + entries
+                        .iter()
+                        .map(|(k, v)| k.len() + attr(v))
+                        .sum::<usize>()
+            }
+        }
+    }
+    let dyn_columns: usize = batch
+        .dyn_columns
+        .iter()
+        .map(|c| {
+            let cells = match &c.cells {
+                DynCells::Str(v) => var(v),
+                DynCells::Bytes(b) => {
+                    var(&b.values)
+                        + size_of_val(b.nested.as_slice())
+                        + b.nested.iter().map(|(_, v)| attr(v)).sum::<usize>()
+                }
+                DynCells::I64(v) => size_of_val(v.as_slice()),
+                DynCells::F64(v) => size_of_val(v.as_slice()),
+                DynCells::Bool(v) => size_of_val(v.as_slice()),
+            };
+            c.name.len() + cells + c.validity.bytes().len()
+        })
+        .sum();
+    let dicts: usize = batch
+        .dyn_col_dicts
+        .iter()
+        .flatten()
+        .map(|d| {
+            size_of_val(d.distinct.as_slice())
+                + d.distinct.iter().map(Vec::len).sum::<usize>()
+                + size_of_val(d.ids.as_slice())
+        })
+        .sum();
+    let residual: usize = batch
+        .residual_attrs
+        .iter()
+        .map(|row| {
+            size_of_val(row.as_slice()) + row.iter().map(|(k, v)| k.len() + attr(v)).sum::<usize>()
+        })
+        .sum();
+    let total = size_of_val(batch.ts_ns.as_slice())
+        + size_of_val(batch.observed_ts_ns.as_slice())
+        + size_of_val(batch.severity_num.as_slice())
+        + size_of_val(batch.flags.as_slice())
+        + var(&batch.severity_text)
+        + var(&batch.body)
+        + batch.trace_id.len()
+        + batch.trace_id_validity.bytes().len()
+        + batch.span_id.len()
+        + batch.span_id_validity.bytes().len()
+        + size_of_val(batch.stream_refs.as_slice())
+        + size_of_val(batch.stream_ids.as_slice())
+        + size_of_val(batch.stream_attrs.as_slice())
+        + batch.stream_attrs.iter().map(Vec::len).sum::<usize>()
+        + size_of_val(batch.dyn_columns.as_slice())
+        + dyn_columns
+        + size_of_val(batch.dyn_col_dicts.as_slice())
+        + dicts
+        + size_of_val(batch.residual_attrs.as_slice())
+        + residual;
+    total as u64
 }
 
 impl Spilled {
@@ -501,6 +640,7 @@ struct WorkerTally {
     fetches: u64,
     blocks: u64,
     fragment_costs: FragmentCosts,
+    shape: SpillShape,
 }
 
 /// A worker's owned state, moved into each of its blocking jobs and back.
@@ -544,6 +684,7 @@ impl WorkerState {
                     .reader
                     .block_rows_for_refs(loc, block, &data, |_| true)?;
                 let heap = view.heap_estimate();
+                self.tally.shape.decoded_heap_bytes += heap;
                 if heap > ceiling {
                     self.charges.decoded(heap - ceiling);
                 } else {
@@ -595,6 +736,11 @@ impl WorkerState {
                     source_rows,
                     runs,
                 };
+                let shape = &mut self.tally.shape;
+                shape.gathered_heap_bytes += block.heap_bytes();
+                shape.gathered_len_bytes += batch_len_bytes(&block.batch)
+                    + std::mem::size_of_val(block.source_rows.as_slice()) as u64
+                    + std::mem::size_of_val(block.runs.as_slice()) as u64;
                 self.charges.held(block.heap_bytes());
                 out.push(block);
                 self.tally.blocks += 1;
@@ -630,12 +776,22 @@ impl WorkerState {
         let writer = writer
             .as_mut()
             .ok_or_else(|| invariant("scatter spill worker has no writer".to_string()))?;
+        tally.shape.peak_group_held_bytes = tally.shape.peak_group_held_bytes.max(charges.held);
         partition_group(
             &blocks,
             stream_ids,
             builder,
             &mut |key, pieces, rows, batch| {
                 let heap = batch.heap_bytes() as u64;
+                let shape = &mut tally.shape;
+                shape.fragment_heap_bytes += heap;
+                shape.fragment_len_bytes += batch_len_bytes(batch);
+                shape
+                    .fragment_rows
+                    .push(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+                shape
+                    .fragment_pieces
+                    .push(u32::try_from(pieces.len()).unwrap_or(u32::MAX));
                 charges.held(heap);
                 let pushed = writer.push_pieces(key, pieces, rows, batch);
                 charges.release_held(heap);
@@ -841,6 +997,14 @@ pub(super) async fn spill_inputs(
         .collect::<Result<Vec<_>, _>>()?;
     let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
     let groups = plan_groups(&estimates, params.group_memory_bytes);
+    let mut planned = SpillShape {
+        estimate_bytes: estimates.iter().sum(),
+        ..SpillShape::default()
+    };
+    for g in &groups {
+        let sum = estimates.get(g.clone()).map_or(0, |e| e.iter().sum());
+        planned.group_estimate_max_bytes = planned.group_estimate_max_bytes.max(sum);
+    }
     let workers = params.decode_workers.max(1).min(groups.len());
     let mut largest_group = 0u64;
     let mut largest_block = 0u64;
@@ -888,6 +1052,7 @@ pub(super) async fn spill_inputs(
                 fetches: 0,
                 blocks: 0,
                 fragment_costs: FragmentCosts::new(),
+                shape: SpillShape::default(),
             },
             noted_scratch_bytes: 0,
         })
@@ -938,6 +1103,7 @@ pub(super) async fn spill_inputs(
         fetches: 0,
         blocks: 0,
         fragment_costs: FragmentCosts::new(),
+        shape: planned,
     };
     let mut costs_recorded = 0usize;
     for (reader, tally) in finished {
@@ -951,6 +1117,7 @@ pub(super) async fn spill_inputs(
         pairs.absorb(&tally.column_pairs, params.column_pair_cap);
         costs_recorded += tally.fragment_costs.len();
         spilled.fragment_costs.extend(tally.fragment_costs);
+        spilled.shape.absorb(tally.shape);
         add_counters(&mut spilled.counters, &reader.counters());
         spilled.readers.push(reader);
     }
@@ -973,6 +1140,9 @@ pub(super) async fn spill_inputs(
     spilled.stream_rows = stream_rows;
     spilled.column_pairs = pairs.count;
     spilled.column_pairs_capped = pairs.capped;
+    let shape = &mut spilled.shape;
+    let (rows_min, rows_median, rows_max) = min_median_max(&mut shape.fragment_rows);
+    let (pieces_min, pieces_median, pieces_max) = min_median_max(&mut shape.fragment_pieces);
     tracing::info!(
         inputs = catalogs.len(),
         streams = stream_ids.len(),
@@ -984,6 +1154,22 @@ pub(super) async fn spill_inputs(
         peak_tracked_bytes = spilled.peak_tracked_bytes,
         overflow_rows = spilled.overflow_rows,
         column_pairs = spilled.column_pairs,
+        group_memory_bytes = params.group_memory_bytes,
+        estimate_bytes = shape.estimate_bytes,
+        group_estimate_max_bytes = shape.group_estimate_max_bytes,
+        decoded_heap_bytes = shape.decoded_heap_bytes,
+        gathered_heap_bytes = shape.gathered_heap_bytes,
+        gathered_len_bytes = shape.gathered_len_bytes,
+        peak_group_held_bytes = shape.peak_group_held_bytes,
+        fragment_heap_bytes = shape.fragment_heap_bytes,
+        fragment_len_bytes = shape.fragment_len_bytes,
+        pieces_written = spilled.counters.pieces_written,
+        fragment_rows_min = rows_min,
+        fragment_rows_median = rows_median,
+        fragment_rows_max = rows_max,
+        fragment_pieces_min = pieces_min,
+        fragment_pieces_median = pieces_median,
+        fragment_pieces_max = pieces_max,
         "scatter spill wrote the unit's rows to scratch"
     );
     Ok(spilled)
@@ -2508,6 +2694,7 @@ mod tests {
                     fetches: 0,
                     blocks: 0,
                     fragment_costs: FragmentCosts::new(),
+                    shape: SpillShape::default(),
                 },
                 noted_scratch_bytes: 0,
             };
