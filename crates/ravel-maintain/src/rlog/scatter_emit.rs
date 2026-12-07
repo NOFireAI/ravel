@@ -73,6 +73,11 @@ pub(super) enum ScatterIneligible {
 pub(super) enum ScatterError {
     #[error("scatter route not eligible: {0}")]
     Ineligible(#[from] ScatterIneligible),
+    /// The rows were checked against a different [`DeclaredSchema`] from the
+    /// one they are folded or joined with, so their eligibility says nothing
+    /// about the occurrences this fold resolves.
+    #[error("columnar rows were checked against a different declared schema")]
+    SchemaMismatch,
     #[error(transparent)]
     Maintain(#[from] MaintainError),
 }
@@ -87,13 +92,31 @@ fn invariant(msg: String) -> ScatterError {
     ScatterError::Maintain(MaintainError::Invariant(msg))
 }
 
-/// Gathered rows whose declared-column occurrences resolve, column by column,
-/// to the occurrence the rebuilt record resolves them to. Built only by
-/// [`Self::gather`], and kept so by [`Self::slice`] and [`Self::append`],
-/// which move whole rows.
-#[derive(Debug, Clone)]
+/// Gathered rows whose occurrences of `schema`'s declared columns resolve,
+/// column by column, to the occurrence the rebuilt record resolves them to.
+/// The property holds for `schema` only, so the rows carry it, and every fold
+/// or join refuses rows checked against another schema with
+/// [`ScatterError::SchemaMismatch`]. Built only by [`Self::gather`], and kept
+/// so by [`Self::slice`] and [`Self::append`], which move whole rows.
+///
+/// Schemas compare by [`Arc::ptr_eq`]: a merge builds one schema and shares
+/// it through an [`Arc`] with every part, and nothing mutates it behind the
+/// [`Arc`], so the same pointer means the same columns, types and fallbacks.
+/// A separately built schema with equal contents is refused, which declines
+/// the route rather than stamping.
+#[derive(Clone)]
 pub(super) struct ScatterRows {
     batch: ColumnarLogBatch,
+    schema: Arc<DeclaredSchema>,
+}
+
+impl std::fmt::Debug for ScatterRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScatterRows")
+            .field("batch", &self.batch)
+            .field("schema", &Arc::as_ptr(&self.schema))
+            .finish()
+    }
 }
 
 impl ScatterRows {
@@ -108,12 +131,13 @@ impl ScatterRows {
     pub(super) fn gather(
         block: &RowBlock,
         range: Range<usize>,
-        declared: &DeclaredSchema,
+        declared: &Arc<DeclaredSchema>,
     ) -> Result<Self, ScatterError> {
         let batch = block.gather(range.clone())?;
+        let schema = Arc::clone(declared);
         let view = block.view();
         if declared.index.is_empty() || !view.has_attrs_raw_page() {
-            return Ok(Self { batch });
+            return Ok(Self { batch, schema });
         }
         let mut pairs: Vec<(String, AttrValue)> = Vec::new();
         for (row, i) in range.enumerate() {
@@ -153,19 +177,33 @@ impl ScatterRows {
                 }
             }
         }
-        Ok(Self { batch })
+        Ok(Self { batch, schema })
     }
 
-    /// Rows `range`, in order ([`ColumnarLogBatch::slice`]).
+    /// Rows `range`, in order ([`ColumnarLogBatch::slice`]), checked against
+    /// the same schema.
     pub(super) fn slice(&self, range: Range<usize>) -> Result<Self, ScatterError> {
         Ok(Self {
             batch: self.batch.slice(range)?,
+            schema: Arc::clone(&self.schema),
         })
     }
 
     /// Append `other`'s rows after this batch's ([`ColumnarLogBatch::append`]).
+    /// Refused with [`ScatterError::SchemaMismatch`], leaving `self`
+    /// unchanged, when `other` was checked against another schema.
     pub(super) fn append(&mut self, other: &ScatterRows) -> Result<(), ScatterError> {
+        self.check_schema(&other.schema)?;
         Ok(self.batch.append(&other.batch)?)
+    }
+
+    /// Ok when these rows were checked against `schema`.
+    fn check_schema(&self, schema: &Arc<DeclaredSchema>) -> Result<(), ScatterError> {
+        if Arc::ptr_eq(&self.schema, schema) {
+            Ok(())
+        } else {
+            Err(ScatterError::SchemaMismatch)
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -270,8 +308,9 @@ pub(super) fn row_estimates(
     Ok(est)
 }
 
-/// One batch's declared columns, walked one row at a time in row order: the
-/// cursor a [`DeclaredStatAccum`] folds rows from.
+/// One batch's declared columns under the schema the rows were checked
+/// against, walked one row at a time in row order: the cursor a
+/// [`DeclaredStatAccum`] over that schema folds rows from.
 struct DeclaredCells<'a> {
     batch: &'a ColumnarLogBatch,
     /// `(declared column index, dynamic column, next cell slot)` for every
@@ -283,8 +322,9 @@ struct DeclaredCells<'a> {
 }
 
 impl<'a> DeclaredCells<'a> {
-    fn new(schema: &DeclaredSchema, rows: &'a ScatterRows) -> Self {
+    fn new(rows: &'a ScatterRows) -> Self {
         let batch = &rows.batch;
+        let schema = &rows.schema;
         let mut cols: Vec<(usize, &DynColumn, usize)> = batch
             .dyn_columns
             .iter()
@@ -410,10 +450,11 @@ impl<'a> DeclaredCells<'a> {
 impl DeclaredStatAccum {
     /// Fold every row of `rows`, leaving the accumulator in the state
     /// [`Self::observe_record`] over each row's rebuilt record, in row order,
-    /// leaves it.
+    /// leaves it. Refused with [`ScatterError::SchemaMismatch`], before any
+    /// row is folded, when `rows` were checked against another schema.
     pub(super) fn observe_batch(&mut self, rows: &ScatterRows) -> Result<(), ScatterError> {
-        let schema = Arc::clone(&self.schema);
-        let mut cells = DeclaredCells::new(&schema, rows);
+        rows.check_schema(&self.schema)?;
+        let mut cells = DeclaredCells::new(rows);
         for _ in 0..rows.len() {
             cells.observe_next(self)?;
         }
@@ -541,8 +582,11 @@ impl ColumnarPartBuilder {
     }
 
     /// Push every row of `rows`, closing a part at each row whose estimate
-    /// takes the part to the memory split target.
+    /// takes the part to the memory split target. Refused with
+    /// [`ScatterError::SchemaMismatch`], before any row is counted, when
+    /// `rows` were checked against another schema than the builder's.
     pub(super) fn push_rows(&mut self, rows: &ScatterRows) -> Result<(), ScatterError> {
+        rows.check_schema(&self.declared)?;
         let batch = &rows.batch;
         let n = batch.num_rows;
         if n == 0 {
@@ -555,7 +599,7 @@ impl ColumnarPartBuilder {
         }
         let blob_lens: Vec<usize> = batch.stream_attrs.iter().map(Vec::len).collect();
         let estimates = row_estimates(batch, &blob_lens)?;
-        let mut cells = DeclaredCells::new(&self.declared, rows);
+        let mut cells = DeclaredCells::new(rows);
         // Rows `start..` are counted into the open part but not yet in its
         // writer.
         let mut start = 0;
@@ -715,7 +759,8 @@ impl ColumnarPartBuilder {
 /// (`crates/ravel-logseg/tests/support/parity.rs`) these tests use, copied
 /// rather than included: that file names ravel-logseg's `stage-timing`
 /// feature, which this crate does not have, so including it warns here and
-/// fails to compile in a build that turns that feature on.
+/// fails to compile in a build that turns that feature on. A change to either
+/// copy is made to both.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod parity {
@@ -977,7 +1022,7 @@ mod tests {
     /// same order.
     fn gathered(
         objects: &[Vec<u8>],
-        schema: &DeclaredSchema,
+        schema: &Arc<DeclaredSchema>,
     ) -> Result<(ScatterRows, Vec<LogRecord>), ScatterError> {
         let mut rows: Option<ScatterRows> = None;
         let mut records = Vec::new();
@@ -1009,7 +1054,11 @@ mod tests {
     }
 
     fn schema(blobs: &[Vec<u8>]) -> Arc<DeclaredSchema> {
-        let declared: Vec<(String, DeclaredStatType)> = DECLARED
+        schema_of(&DECLARED, blobs)
+    }
+
+    fn schema_of(declared: &[(&str, DeclaredStatType)], blobs: &[Vec<u8>]) -> Arc<DeclaredSchema> {
+        let declared: Vec<(String, DeclaredStatType)> = declared
             .iter()
             .map(|(n, t)| ((*n).to_string(), *t))
             .collect();
@@ -1135,7 +1184,7 @@ mod tests {
             .map(|i| record(1, T0 + i, format!("n{i}"), nested(i), &blobs))
             .collect();
         let objects = input_objects(&records, 1024, 1);
-        let (rows, rebuilt) = gathered(&objects, &DeclaredSchema::default()).expect("gather");
+        let (rows, rebuilt) = gathered(&objects, &Arc::default()).expect("gather");
         assert!(nested_cells(&rows.batch) > 0, "no nested cell was promoted");
         let lens: Vec<usize> = rows.batch.stream_attrs.iter().map(Vec::len).collect();
         let got = row_estimates(&rows.batch, &lens).expect("estimates");
@@ -1152,41 +1201,75 @@ mod tests {
         ) {
             let objects = input_objects(&records, block_target, cap);
             let (rows, rebuilt) =
-                gathered(&objects, &DeclaredSchema::default()).expect("no declared columns");
+                gathered(&objects, &Arc::default()).expect("no declared columns");
             let lens: Vec<usize> = rows.batch.stream_attrs.iter().map(Vec::len).collect();
             let got = row_estimates(&rows.batch, &lens).expect("estimates");
             let want: Vec<u64> = rebuilt.iter().map(estimate_record).collect();
             prop_assert_eq!(got, want);
         }
+    }
 
-        #[test]
-        fn observe_batch_leaves_the_state_observe_record_leaves(
-            (blobs, records, block_target, cap) in arb_case(),
-            cut in 0.0f64..=1.0,
-        ) {
-            let schema = schema(&blobs);
-            let objects = input_objects(&records, block_target, cap);
-            let (rows, rebuilt) = match gathered(&objects, &schema) {
-                Ok(gathered) => gathered,
-                Err(ScatterError::Ineligible(e)) => {
-                    // Only an overflowed object can hold the refused shape.
-                    prop_assert!(cap < RlogConfig::default().max_dynamic_columns, "{e}");
-                    return Ok(());
+    /// Run as a [`TestRunner`] rather than in `proptest!` so the cases that
+    /// reach the comparison can be counted: at least half of [`CASES`] must,
+    /// since only the third of cases drawn with a cap of two can be refused.
+    #[test]
+    fn observe_batch_leaves_the_state_observe_record_leaves() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use proptest::test_runner::TestRunner;
+
+        let reached = AtomicU32::new(0);
+        let mut runner = TestRunner::new(ProptestConfig {
+            source_file: Some(file!()),
+            ..ProptestConfig::with_cases(CASES)
+        });
+        let result = runner.run(
+            &(arb_case(), 0.0f64..=1.0),
+            |((blobs, records, block_target, cap), cut)| {
+                let schema = schema(&blobs);
+                let objects = input_objects(&records, block_target, cap);
+                let (rows, rebuilt) = match gathered(&objects, &schema) {
+                    Ok(gathered) => gathered,
+                    Err(ScatterError::Ineligible(
+                        e @ ScatterIneligible::MovedDeclaredOccurrence { .. },
+                    )) => {
+                        // Only an overflowed object can hold the refused shape.
+                        prop_assert!(cap < RlogConfig::default().max_dynamic_columns, "{e}");
+                        return Ok(());
+                    }
+                    Err(e) => panic!("gather: {e}"),
+                };
+                let n = rows.len();
+                let at = ((n as f64) * cut) as usize;
+                let mut by_batch = DeclaredStatAccum::new(Arc::clone(&schema));
+                by_batch
+                    .observe_batch(&rows.slice(0..at).expect("head"))
+                    .expect("observe");
+                by_batch
+                    .observe_batch(&rows.slice(at..n).expect("tail"))
+                    .expect("observe");
+                let mut by_record = DeclaredStatAccum::new(schema);
+                for r in &rebuilt {
+                    by_record.observe_record(r);
                 }
-                Err(e) => panic!("gather: {e}"),
-            };
-            let n = rows.len();
-            let at = ((n as f64) * cut) as usize;
-            let mut by_batch = DeclaredStatAccum::new(Arc::clone(&schema));
-            by_batch.observe_batch(&rows.slice(0..at).expect("head")).expect("observe");
-            by_batch.observe_batch(&rows.slice(at..n).expect("tail")).expect("observe");
-            let mut by_record = DeclaredStatAccum::new(schema);
-            for r in &rebuilt {
-                by_record.observe_record(r);
-            }
-            prop_assert_eq!(state(&by_batch), state(&by_record));
-            prop_assert_eq!(by_batch.build_stamps(n as u64), by_record.build_stamps(n as u64));
+                prop_assert_eq!(state(&by_batch), state(&by_record));
+                prop_assert_eq!(
+                    by_batch.build_stamps(n as u64),
+                    by_record.build_stamps(n as u64)
+                );
+                reached.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            panic!("{e}");
         }
+        let reached = reached.into_inner();
+        eprintln!("observe_batch comparison reached in {reached} cases");
+        assert!(
+            reached >= CASES / 2,
+            "{reached} of {CASES} cases reached the comparison"
+        );
     }
 
     /// Stream blobs carrying declared values: an I64 and a BOOL fallback on
@@ -1699,13 +1782,146 @@ mod tests {
     #[test]
     fn a_moved_declared_occurrence_beside_another_is_refused() {
         let blobs = corpus_blobs();
-        let records = vec![
+        let objects = input_objects(&moved_occurrence_records(&blobs), 1024, 1);
+        let schema = schema(&blobs);
+        match gathered(&objects, &schema) {
+            Err(ScatterError::Ineligible(ScatterIneligible::MovedDeclaredOccurrence {
+                row: 1,
+                name,
+            })) if name == "code" => {}
+            Err(e) => panic!("wrong refusal: {e}"),
+            Ok(_) => panic!("the moved occurrence was accepted"),
+        }
+        let (rows, _) = gathered(&objects, &Arc::default()).expect("undeclared");
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// [`DECLARED`] with `code` renamed: as many columns of the same types,
+    /// so only the schema's identity tells it from [`schema`]'s.
+    const RENAMED: [(&str, DeclaredStatType); 4] = [
+        ("level", DeclaredStatType::I64),
+        ("ok", DeclaredStatType::Bool),
+        ("mixed", DeclaredStatType::I64),
+        ("shade", DeclaredStatType::Bool),
+    ];
+
+    /// The rows of [`moved_occurrence_records`] gathered against a schema
+    /// without `code`, which passes them, and the rows of an eligible corpus
+    /// gathered against `schema`.
+    fn checked_apart(
+        blobs: &[Vec<u8>],
+        schema: &Arc<DeclaredSchema>,
+    ) -> (ScatterRows, ScatterRows) {
+        let renamed = schema_of(&RENAMED, blobs);
+        assert_eq!(renamed.cols.len(), schema.cols.len());
+        let moved = input_objects(&moved_occurrence_records(blobs), 1024, 1);
+        let (stray, _) = gathered(&moved, &renamed).expect("code is undeclared there");
+        let eligible = input_objects(
+            &corpus(40, blobs),
+            1024,
+            RlogConfig::default().max_dynamic_columns,
+        );
+        let (rows, _) = gathered(&eligible, schema).expect("eligible corpus");
+        (stray, rows)
+    }
+
+    /// Rows checked against a schema without `code` hold the moved occurrence
+    /// [`a_moved_declared_occurrence_beside_another_is_refused`] refuses under
+    /// the merge's schema, where the record resolves row 1's `code` to 8.
+    /// Both folds refuse them before touching any state.
+    #[test]
+    fn rows_checked_against_another_schema_are_refused_by_both_folds() {
+        let blobs = corpus_blobs();
+        let schema = schema(&blobs);
+        let (stray, rows) = checked_apart(&blobs, &schema);
+
+        let mut by_record = DeclaredStatAccum::new(Arc::clone(&schema));
+        for r in &moved_occurrence_records(&blobs) {
+            by_record.observe_record(r);
+        }
+        let code = *schema.index.get("code").expect("declared");
+        assert_eq!(by_record.cols[code].i64_run.map(|r| r.max), Some(8));
+
+        let mut accum = DeclaredStatAccum::new(Arc::clone(&schema));
+        accum.observe_batch(&rows).expect("matching schema");
+        let before = (state(&accum), accum.build_stamps(40));
+        match accum.observe_batch(&stray) {
+            Err(ScatterError::SchemaMismatch) => {}
+            Err(e) => panic!("wrong refusal: {e}"),
+            Ok(()) => panic!("observe_batch folded rows checked against another schema"),
+        }
+        assert_eq!((state(&accum), accum.build_stamps(40)), before);
+
+        let mut builder = ColumnarPartBuilder::new(
+            &identity(),
+            &[],
+            &[],
+            Arc::clone(&schema),
+            Arc::new(part_writer(&parity::settings_cross()[0])),
+            u64::MAX,
+            u64::MAX,
+            Some(RangeCutter::new(1_000, 1_000, super::super::PART_KEYS).expect("cutter")),
+            0,
+        )
+        .expect("builder");
+        builder.push_rows(&rows).expect("matching schema");
+        let snapshot = |b: &ColumnarPartBuilder| {
+            let part = b.current.as_ref().expect("open part");
+            (
+                part.estimate,
+                part.rows,
+                state(&part.declared_accum),
+                b.range,
+                b.part_index,
+                b.closed.len(),
+                b.open_stream,
+            )
+        };
+        let before = snapshot(&builder);
+        assert_eq!(before.1, 40);
+        assert!(before.0 > 0);
+        match builder.push_rows(&stray) {
+            Err(ScatterError::SchemaMismatch) => {}
+            Err(e) => panic!("wrong refusal: {e}"),
+            Ok(()) => panic!("push_rows took rows checked against another schema"),
+        }
+        assert_eq!(snapshot(&builder), before);
+    }
+
+    /// Rows checked against different schemas do not join, and a schema built
+    /// apart with equal contents is another schema.
+    #[test]
+    fn append_refuses_rows_checked_against_another_schema() {
+        let blobs = corpus_blobs();
+        let schema = schema(&blobs);
+        let (stray, rows) = checked_apart(&blobs, &schema);
+        let mut joined = rows.clone();
+        match joined.append(&stray) {
+            Err(ScatterError::SchemaMismatch) => {}
+            Err(e) => panic!("wrong refusal: {e}"),
+            Ok(()) => panic!("append joined rows checked against two schemas"),
+        }
+        assert_eq!(joined.len(), rows.len());
+        let mut twin = DeclaredStatAccum::new(self::schema(&blobs));
+        assert!(matches!(
+            twin.observe_batch(&rows),
+            Err(ScatterError::SchemaMismatch)
+        ));
+        joined
+            .append(&rows.slice(0..3).expect("slice"))
+            .expect("same schema");
+        assert_eq!(joined.len(), rows.len() + 3);
+    }
+
+    /// Row 1 holds two Str occurrences of `code` and an I64 one after them.
+    fn moved_occurrence_records(blobs: &[Vec<u8>]) -> Vec<LogRecord> {
+        vec![
             record(
                 1,
                 T0,
                 "a".into(),
                 vec![("code".into(), AttrValue::I64(7))],
-                &blobs,
+                blobs,
             ),
             record(
                 1,
@@ -1716,31 +1932,8 @@ mod tests {
                     ("code".into(), AttrValue::Str("residual".into())),
                     ("code".into(), AttrValue::I64(8)),
                 ],
-                &blobs,
+                blobs,
             ),
-        ];
-        let objects = input_objects(&records, 1024, 1);
-        let schema = schema(&blobs);
-        match gathered(&objects, &schema) {
-            Err(ScatterError::Ineligible(ScatterIneligible::MovedDeclaredOccurrence {
-                row: 1,
-                name,
-            })) if name == "code" => {}
-            Err(e) => panic!("wrong refusal: {e}"),
-            Ok(_) => panic!("the moved occurrence was accepted"),
-        }
-        // Undeclared, the same rows gather; folding them anyway shows the
-        // answer the refusal prevents.
-        let (rows, rebuilt) = gathered(&objects, &DeclaredSchema::default()).expect("undeclared");
-        let mut by_batch = DeclaredStatAccum::new(Arc::clone(&schema));
-        by_batch.observe_batch(&rows).expect("observe");
-        let mut by_record = DeclaredStatAccum::new(schema);
-        for r in &rebuilt {
-            by_record.observe_record(r);
-        }
-        let code = *by_record.schema.index.get("code").expect("declared");
-        let max = |a: &DeclaredStatAccum| a.cols[code].i64_run.map(|r| r.max);
-        assert_eq!(max(&by_record), Some(8), "{rebuilt:?}");
-        assert_eq!(max(&by_batch), Some(7));
+        ]
     }
 }
