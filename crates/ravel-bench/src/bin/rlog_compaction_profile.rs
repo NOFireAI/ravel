@@ -300,9 +300,10 @@ struct Args {
     /// group share. Unless given, the route derives it. Needs --scatter.
     #[arg(long)]
     scatter_group_memory_bytes: Option<u64>,
-    /// Sets `CompactorConfig::rlog_scatter_spill_workers`. Unless given, one
-    /// per core of the unit's share. Needs --scatter. The route's range
-    /// workers follow --level2-workers.
+    /// Sets `CompactorConfig::rlog_scatter_spill_workers`, run as given even
+    /// above the unit's core share. Unless given, one per core of the unit's
+    /// share, fewer when that many do not fit the resident ceiling. Needs
+    /// --scatter. The route's range workers follow --level2-workers.
     #[arg(long)]
     scatter_spill_workers: Option<usize>,
     /// Sets `CompactorConfig::rlog_scatter_encode_tasks`, part encode tasks
