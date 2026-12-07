@@ -801,8 +801,21 @@ fn list_entries(
             }
         }
     }
+    check_and_sort(&mut by_stream, streams.start, stream_records, w)?;
+    Ok((by_stream, largest))
+}
+
+/// Check each stream's entries in `by_stream`, stream `first + offset` at
+/// `offset`, to carry one id and `stream_records[j]` rows in all, and sort
+/// them by `(lower bound, lowest input, first key, reader)`.
+fn check_and_sort(
+    by_stream: &mut StreamEntries,
+    first: usize,
+    stream_records: &[u64],
+    w: i64,
+) -> Result<(), ScatterBuildError> {
     for (offset, entries) in by_stream.iter_mut().enumerate() {
-        let j = streams.start + offset;
+        let j = first + offset;
         let want = stream_records.get(j).copied().unwrap_or(0);
         let mut rows = 0u64;
         for (_, e) in entries.iter() {
@@ -823,7 +836,7 @@ fn list_entries(
         }
         entries.sort_by_key(|(r, e)| (entry_lower_bound(e, w), e.lowest_input, e.first, *r));
     }
-    Ok((by_stream, largest))
+    Ok(())
 }
 
 /// The window costs `held` counts.
@@ -831,7 +844,10 @@ fn window_bytes(held: &[Held]) -> u64 {
     held.iter().fold(0u64, |a, h| a.saturating_add(h.cost))
 }
 
-/// What [`plan_windows`] found the build's windows to be.
+/// What [`plan_windows`] found the build's windows to be. The route logs it
+/// beside the build's [`ScatterBuildStats::windows`] and
+/// [`ScatterBuildStats::peak_carried_bytes`], and its differential test
+/// asserts the two equal on every unit the route builds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WindowPlan {
     /// Windows over every stream that load at least one fragment.
@@ -839,6 +855,12 @@ pub(super) struct WindowPlan {
     /// The most window cost one window carries into the next.
     pub(super) peak_carried_bytes: u64,
 }
+
+/// What [`plan_windows`] charges the tracker per listed chunk entry: the
+/// entry as [`ExtentReader::peek_entries`] returns it and its copy beside its
+/// reader index.
+pub(super) const PLAN_ENTRY_BYTES: u64 =
+    (std::mem::size_of::<ChunkEntry>() + std::mem::size_of::<(usize, ChunkEntry)>()) as u64;
 
 /// Replay every stream's window loop from the readers' chunk entries and
 /// `plan.costs`, reading no fragment, and refuse with
@@ -849,13 +871,26 @@ pub(super) struct WindowPlan {
 /// the next window's bound, so a plan that passes is a build that never
 /// refuses a carry.
 ///
+/// The pass runs reader range by reader range, every reader sharing one
+/// range list. Resident at once: one range's chunk entries over every
+/// reader, each as [`ExtentReader::peek_entries`] listed it (that call keeps
+/// nothing it decodes) and as copied beside its reader index, plus the
+/// `(last key, cost)` pairs of the stream being replayed. A range's entries
+/// are charged to `tracker`'s decoded term at [`PLAN_ENTRY_BYTES`] each as
+/// they are listed, and released before the next range is listed. Not
+/// counted here: `plan.costs`, which the caller holds for the whole unit,
+/// and the directory entries a reader kept in memory from its spill.
+///
 /// Refused with an invariant error under a width other than 1, where a
 /// fragment's rows are not ordered by their full keys and its largest key
-/// does not say whether the window emits it, or without `plan.costs`.
+/// does not say whether the window emits it, without `plan.costs`, when the
+/// readers' range lists differ, and when a stream in no reader range has
+/// rows in the tally.
 pub(super) async fn plan_windows(
     readers: Arc<[ExtentReader]>,
     stream_records: Vec<u64>,
     plan: &ScatterBuildPlan,
+    tracker: Option<MergeMemoryTracker>,
 ) -> Result<WindowPlan, ScatterBuildError> {
     if plan.width_ns != 1 {
         return Err(invariant(format!(
@@ -870,46 +905,121 @@ pub(super) async fn plan_windows(
     };
     let budget = plan.window_budget_bytes;
     blocking(move || {
-        let streams = 0..stream_records.len();
-        let (entries, _) = list_entries(&readers, streams, &stream_records, 1)?;
+        let ranges: Vec<Range<u32>> = readers
+            .first()
+            .map(|r| r.ranges().to_vec())
+            .unwrap_or_default();
+        if let Some(i) = readers.iter().position(|r| r.ranges() != ranges.as_slice()) {
+            return Err(invariant(format!(
+                "reader {i}'s ranges differ from reader 0's"
+            )));
+        }
+        let uncovered = |from: usize, to: usize| {
+            (from..to)
+                .find(|j| stream_records.get(*j).is_some_and(|n| *n != 0))
+                .map(|j| {
+                    invariant(format!(
+                        "stream {j} has rows in the tally and is in no reader range"
+                    ))
+                })
+        };
+        let mut covered = 0usize;
+        for (k, r) in ranges.iter().enumerate() {
+            let (start, end) = (r.start as usize, r.end as usize);
+            if start < covered || start > end || end > stream_records.len() {
+                return Err(invariant(format!(
+                    "reader range {k} holds streams {r:?}, after {covered} of {}",
+                    stream_records.len()
+                )));
+            }
+            if let Some(e) = uncovered(covered, start) {
+                return Err(e);
+            }
+            covered = end;
+        }
+        if let Some(e) = uncovered(covered, stream_records.len()) {
+            return Err(e);
+        }
+
+        let mut charges = MergeCharges::new(tracker.as_ref());
         let mut found = WindowPlan::default();
-        for (j, pending) in entries.iter().enumerate() {
-            let ordinal =
-                u32::try_from(j).map_err(|_| invariant(format!("stream {j} past u32")))?;
-            let mut next = 0usize;
-            let mut held: Vec<(FullKey, u64)> = Vec::new();
-            while next < pending.len() {
-                let mut bytes = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
-                let mut loaded = false;
-                while let Some((_, e)) = pending.get(next) {
-                    if loaded && bytes >= budget {
-                        break;
-                    }
-                    let cost = window_cost(Some(&costs), ordinal, e, 0)?;
-                    bytes = bytes.saturating_add(cost);
-                    held.push((e.last, cost));
-                    next += 1;
-                    loaded = true;
-                }
-                found.windows += 1;
-                let Some((_, bound)) = pending.get(next) else {
-                    break;
-                };
-                held.retain(|(last, _)| *last >= bound.first);
-                let carried = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
-                found.peak_carried_bytes = found.peak_carried_bytes.max(carried);
-                if carried > budget {
-                    return Err(ScatterBuildError::CarryOverBudget {
-                        stream: ordinal,
-                        carried,
-                        budget,
-                    });
+        for (k, r) in ranges.iter().enumerate() {
+            let span = r.start as usize..r.end as usize;
+            let mut by_stream: StreamEntries = span.clone().map(|_| Vec::new()).collect();
+            let mut charged = 0u64;
+            for (i, reader) in readers.iter().enumerate() {
+                let listed = reader.peek_entries(k)?;
+                let bytes = (listed.len() as u64).saturating_mul(PLAN_ENTRY_BYTES);
+                charges.decoded(0, bytes);
+                charged = charged.saturating_add(bytes);
+                for e in listed {
+                    let j = e.stream.ordinal as usize;
+                    let Some(slot) = j
+                        .checked_sub(span.start)
+                        .and_then(|offset| by_stream.get_mut(offset))
+                    else {
+                        return Err(invariant(format!(
+                            "reader {i} range {k} lists stream {j}, outside {span:?}"
+                        )));
+                    };
+                    slot.push((i, e));
                 }
             }
+            check_and_sort(&mut by_stream, span.start, &stream_records, 1)?;
+            for (offset, pending) in by_stream.iter().enumerate() {
+                let j = span.start + offset;
+                let ordinal =
+                    u32::try_from(j).map_err(|_| invariant(format!("stream {j} past u32")))?;
+                replay_stream(ordinal, pending, &costs, budget, &mut found)?;
+            }
+            drop(by_stream);
+            charges.release_decoded(charged);
         }
         Ok(found)
     })
     .await
+}
+
+/// [`plan_windows`] for stream `ordinal`, its entries `pending` sorted as
+/// [`list_entries`] sorts them, adding its windows and carry to `found`.
+fn replay_stream(
+    ordinal: u32,
+    pending: &[(usize, ChunkEntry)],
+    costs: &FragmentCosts,
+    budget: u64,
+    found: &mut WindowPlan,
+) -> Result<(), ScatterBuildError> {
+    let mut next = 0usize;
+    let mut held: Vec<(FullKey, u64)> = Vec::new();
+    while next < pending.len() {
+        let mut bytes = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
+        let mut loaded = false;
+        while let Some((_, e)) = pending.get(next) {
+            if loaded && bytes >= budget {
+                break;
+            }
+            let cost = window_cost(Some(costs), ordinal, e, 0)?;
+            bytes = bytes.saturating_add(cost);
+            held.push((e.last, cost));
+            next += 1;
+            loaded = true;
+        }
+        found.windows += 1;
+        let Some((_, bound)) = pending.get(next) else {
+            break;
+        };
+        held.retain(|(last, _)| *last >= bound.first);
+        let carried = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
+        found.peak_carried_bytes = found.peak_carried_bytes.max(carried);
+        if carried > budget {
+            return Err(ScatterBuildError::CarryOverBudget {
+                stream: ordinal,
+                carried,
+                budget,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The open part of a [`PartCutter`].
@@ -2731,6 +2841,69 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(objects.len(), built.parts.len());
+    }
+
+    /// The window plan holds one reader range's chunk entries at once: the
+    /// tracker's decoded peak is the largest range's entries over every
+    /// reader at [`PLAN_ENTRY_BYTES`] each, below the unit's, nothing stays
+    /// charged, and no reader keeps a decoded directory entry it did not
+    /// hold before the plan.
+    #[tokio::test]
+    async fn the_window_plan_holds_one_ranges_entries_at_once() {
+        let fx = fixture(&Spec::cross(41));
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        let ranges = fx.reader_ranges().len();
+        let mut per_range = vec![0u64; ranges];
+        let mut costs = FragmentCosts::new();
+        for r in readers.iter() {
+            for (k, n) in per_range.iter_mut().enumerate() {
+                for e in r.peek_entries(k).expect("peek") {
+                    *n += 1;
+                    costs.insert((e.stream.ordinal, e.first), u64::from(e.rows));
+                }
+            }
+        }
+        let unit_entries: u64 = per_range.iter().sum();
+        let largest = per_range.iter().copied().max().expect("a range");
+        assert!(ranges >= 3, "{ranges} ranges");
+        assert!(
+            per_range.iter().all(|n| *n > 0) && largest < unit_entries,
+            "{per_range:?}"
+        );
+        let kept: Vec<usize> = readers.iter().map(ExtentReader::kept_entries).collect();
+        assert!(
+            (kept.iter().sum::<usize>() as u64) < unit_entries / 2,
+            "the spill left most entries on disk: {kept:?} of {unit_entries}"
+        );
+
+        let tracker = MergeMemoryTracker::new();
+        let plan = ScatterBuildPlan {
+            costs: Some(Arc::new(costs)),
+            ..plan(&Case {
+                w: 1,
+                workers: 1,
+                budget: u64::MAX,
+                encode: 1,
+            })
+        };
+        let found = plan_windows(
+            Arc::clone(&readers),
+            fx.stream_records(),
+            &plan,
+            Some(tracker.clone()),
+        )
+        .await
+        .expect("plan");
+        assert_eq!(found.windows, fx.rows.len() as u64, "one window a stream");
+        assert_eq!(
+            tracker.peak_cursor_decoded_bytes(),
+            largest * PLAN_ENTRY_BYTES,
+            "{per_range:?}"
+        );
+        assert_eq!(tracker.live_bytes(), MergeLiveBytes::default());
+        let after: Vec<usize> = readers.iter().map(ExtentReader::kept_entries).collect();
+        assert_eq!(after, kept, "the plan kept decoded directory entries");
     }
 
     /// Each reader range of each reader is released once, in range order for
