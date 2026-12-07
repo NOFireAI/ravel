@@ -795,6 +795,25 @@ mod tests {
     }
 
     #[test]
+    fn route_need_reads_the_config_field_and_defaults_to_the_two_level_need() {
+        assert_eq!(
+            u64::from(crate::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT),
+            super::super::scratch_need_percent()
+        );
+        assert_eq!(route_need_percent(&config()), 130);
+        let wide = CompactorConfig {
+            rlog_scatter_scratch_need_percent: 600,
+            ..config()
+        };
+        assert_eq!(route_need_percent(&wide), 600);
+        assert_eq!(super::super::scratch_need_percent(), 130);
+        super::super::SCRATCH_NEED_PERCENT.with(|p| p.set(Some(7)));
+        let overridden = route_need_percent(&wide);
+        super::super::SCRATCH_NEED_PERCENT.with(|p| p.set(None));
+        assert_eq!(overridden, 7);
+    }
+
+    #[test]
     fn precheck_refuses_in_order_before_any_read() {
         let base = config();
         assert_eq!(

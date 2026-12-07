@@ -3536,6 +3536,11 @@ mod tests {
                 &["--range-records", "0"][..],
                 "rlog_range_records must be at least 1, got 0",
             ),
+            (&["--scatter"][..], "--scatter needs --scratch-dir"),
+            (
+                &["--scratch-dir", "s", "--scatter-scratch-need-percent", "600"][..],
+                "--scatter-scratch-need-percent needs --scatter",
+            ),
         ] {
             assert_eq!(
                 parse(flags).validate_knobs(),
@@ -3546,6 +3551,232 @@ mod tests {
         // The range quantum applies to the single-level route too, so it
         // needs no scratch directory, as in ravel-cli.
         assert_eq!(parse(&["--range-records", "5"]).validate_knobs(), Ok(()));
+    }
+
+    #[test]
+    fn scatter_flags_set_the_route_and_its_need() {
+        let args = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-scratch-need-percent",
+            "600",
+        ]);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        let (config, resolved) = compactor_config(&args, RequestLedger::new());
+        assert!(config.rlog_scatter_route);
+        assert_eq!(config.rlog_scatter_scratch_need_percent, 600);
+        assert_eq!(resolved["rlog_scatter_route"], true);
+        assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 600);
+
+        let (config, resolved) = compactor_config(&parse(&[]), RequestLedger::new());
+        assert!(!config.rlog_scatter_route);
+        assert_eq!(
+            config.rlog_scatter_scratch_need_percent,
+            ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT
+        );
+        assert_eq!(resolved["rlog_scatter_route"], false);
+        assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 130);
+    }
+
+    fn scatter_doc() -> Value {
+        json!({"run": {
+            "route": "scatter",
+            "records_in": 1_000,
+            "config": {
+                "rlog_scatter_route": true,
+                "rlog_scatter_scratch_need_percent": 600,
+            },
+            "scatter": {"scatter_rows": 1_000, "fallback_rows": 0, "fallback_reason": null},
+            "two_level": {"ledger": {"level1_groups": 0}},
+        }})
+    }
+
+    fn scatter_args() -> Args {
+        parse(&[
+            "--scratch-dir",
+            "s",
+            "--merge-resident-ceiling-bytes",
+            "4294967296",
+            "--scatter",
+            "--scatter-scratch-need-percent",
+            "600",
+        ])
+    }
+
+    #[test]
+    fn check_route_passes_a_scatter_run_that_built_every_record() {
+        assert_eq!(
+            check_route(&scatter_doc(), &scatter_args()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_with_any_fallback_rows() {
+        let mut doc = scatter_doc();
+        doc["run"]["scatter"]["fallback_rows"] = json!(1);
+        assert_eq!(
+            check_route(&doc, &scatter_args()),
+            [
+                "route \"scatter\": scatter_rows 1000 fallback_rows 1 fallback_reason null for 1000 records, want every record built by the scatter route"
+            ]
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_that_fell_back() {
+        let mut doc = scatter_doc();
+        doc["run"]["route"] = json!("two_level");
+        doc["run"]["scatter"] =
+            json!({"scatter_rows": 0, "fallback_rows": 1_000, "fallback_reason": "scratch_need"});
+        doc["run"]["two_level"]["ledger"]["level1_groups"] = json!(4);
+        doc["run"]["config"]["rlog_scatter_scratch_need_percent"] = json!(130);
+        assert_eq!(
+            check_route(&doc, &scatter_args()),
+            [
+                "route \"two_level\": scatter_rows 0 fallback_rows 1000 fallback_reason \"scratch_need\" for 1000 records, want every record built by the scatter route",
+                "config rlog_scatter_scratch_need_percent 130, want 600",
+            ]
+        );
+        doc["run"]["config"]["rlog_scatter_route"] = json!(false);
+        assert_eq!(
+            check_route(&doc, &scatter_args())[1],
+            "config rlog_scatter_route false, want true"
+        );
+    }
+
+    #[test]
+    fn check_route_wants_level1_groups_with_a_scratch_dir_and_a_ceiling() {
+        let mut doc = two_level_doc();
+        doc["run"]["two_level"]["ledger"] = json!({"level1_groups": 12});
+        assert_eq!(
+            check_route(&doc, &parse(&ALL_KNOBS)),
+            Vec::<String>::new()
+        );
+        doc["run"]["route"] = json!("single_level");
+        doc["run"]["two_level"]["ledger"]["level1_groups"] = json!(0);
+        assert_eq!(
+            check_route(&doc, &parse(&ALL_KNOBS)),
+            ["route \"single_level\": level1_groups 0, want above zero"]
+        );
+        // Without a ceiling the bucket may plan resident, so nothing is checked.
+        assert_eq!(
+            check_route(&doc, &parse(&["--scratch-dir", "s"])),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn route_of_reads_the_ledger_not_the_flags() {
+        let mut report = RunRequestReport::default();
+        assert_eq!(route_of(&report, 0), "single_level");
+        assert_eq!(route_of(&report, 1), "two_level");
+        report.level1_groups = 3;
+        assert_eq!(route_of(&report, 0), "two_level");
+        report.scatter_rows = 10;
+        assert_eq!(route_of(&report, 0), "scatter");
+    }
+
+    /// A bucket small enough for a debug build that still plans cursor mode
+    /// under a 64 MiB ceiling, with the part and run targets lowered to fit it.
+    fn small_bucket(scratch: &std::path::Path, extra: &[&str]) -> Args {
+        let dir = scratch.to_str().expect("utf-8 scratch path");
+        let mut flags = vec![
+            "--inputs",
+            "6",
+            "--median-records",
+            "3000",
+            "--min-records",
+            "2000",
+            "--max-records",
+            "4000",
+            "--streams",
+            "300",
+            "--min-streams-per-object",
+            "250",
+            "--max-streams-per-object",
+            "300",
+            "--scratch-dir",
+            dir,
+            "--merge-resident-ceiling-bytes",
+            "67108864",
+            "--level1-workers",
+            "1",
+            "--level2-workers",
+            "1",
+        ];
+        flags.extend_from_slice(extra);
+        let args = parse(&flags);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        args
+    }
+
+    fn compact_small(args: &Args) -> Compacted {
+        let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
+        let objects = build_objects(args, writer_id, 1);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(run_tuned(
+            args,
+            &objects,
+            Arc::new(Mutex::new(Vec::new())),
+            |config| {
+                config.geometry_floor_decoded_rows = 0;
+                config.rlog_l1_part_memory_target_bytes = Some(4 << 20);
+                config.rlog_max_l1_part_bytes = Some(4 << 20);
+                config.rlog_run_memory_target_bytes = 1 << 20;
+            },
+        ))
+    }
+
+    #[test]
+    fn scatter_route_builds_what_the_two_level_merge_builds() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let two_level = compact_small(&small_bucket(scratch.path(), &[]));
+        let r = &two_level.report;
+        assert_eq!(r["route"], "two_level", "{}", r["two_level"]);
+        assert!(r["two_level"]["ledger"]["level1_groups"].as_u64() > Some(0));
+
+        let args = small_bucket(
+            scratch.path(),
+            &["--scatter", "--scatter-scratch-need-percent", "1000"],
+        );
+        let scatter = compact_small(&args);
+        let s = &scatter.report;
+        let records = s["records_in"].as_u64().expect("records_in");
+        assert!(records > 0);
+        assert_eq!(s["route"], "scatter", "{}", s["scatter"]);
+        assert_eq!(s["scatter"]["scatter_rows"].as_u64(), Some(records));
+        assert_eq!(s["scatter"]["fallback_rows"].as_u64(), Some(0));
+        assert_eq!(s["output_identity"], r["output_identity"]);
+        let doc = json!({"run": s});
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+    }
+
+    #[test]
+    fn check_route_fails_a_scatter_run_that_fell_back_to_two_level() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let args = small_bucket(
+            scratch.path(),
+            &["--scatter", "--scatter-scratch-need-percent", "1"],
+        );
+        let fell_back = compact_small(&args);
+        let s = &fell_back.report;
+        let records = s["records_in"].as_u64().expect("records_in");
+        assert_eq!(s["route"], "two_level", "{}", s["scatter"]);
+        assert_eq!(s["scatter"]["scatter_rows"].as_u64(), Some(0));
+        assert_eq!(s["scatter"]["fallback_rows"].as_u64(), Some(records));
+        assert!(s["scatter"]["fallback_reason"].is_string());
+        let failures = check_route(&json!({"run": s}), &args);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with("route \"two_level\": scatter_rows 0 fallback_rows"),
+            "{failures:?}"
+        );
     }
 
     fn mark(wall_s: f64, cpu_s: f64) -> Option<Mark> {
@@ -3621,6 +3852,7 @@ mod tests {
             1_000_000,
         );
         json!({"run": {
+            "route": "two_level",
             "config": {
                 "level1_workers": 3,
                 "level2_workers": 1,
@@ -3629,7 +3861,6 @@ mod tests {
                 "merge_resident_ceiling_bytes": 4_294_967_296u64,
             },
             "two_level": {
-                "route": "two-level",
                 "two_level_events": 1,
                 "event_fields": {"level1_workers": "3", "level2_workers": "1"},
                 "split": split,
@@ -3656,7 +3887,7 @@ mod tests {
     #[test]
     fn check_two_level_refuses_a_single_level_route() {
         let mut doc = two_level_doc();
-        doc["run"]["two_level"]["route"] = json!("single-level");
+        doc["run"]["route"] = json!("single_level");
         doc["run"]["two_level"]["two_level_events"] = json!(0);
         doc["run"]["two_level"]["event_fields"] = Value::Null;
         doc["run"]["two_level"]["split"]["level2_cpu_s"] = Value::Null;
@@ -3664,7 +3895,7 @@ mod tests {
         assert_eq!(
             failures,
             [
-                "route \"single-level\" with 0 two-level events, want two-level with 1",
+                "route \"single_level\" with 0 two-level events, want two_level with 1",
                 "figure level2_cpu_s: reported 1 times, value null",
                 "two-level event level1_workers null, want 3",
                 "two-level event level2_workers null, want 1",
