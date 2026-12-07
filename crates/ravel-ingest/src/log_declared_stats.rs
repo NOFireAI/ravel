@@ -7,16 +7,18 @@
 //! `IngestConfig::emit_declared_stat_aggregates` opts out. A BOOL stamp
 //! carries neither (ADR-4628, BOOL zero count amendment).
 //!
-//! The extrema are captured in-stream, O(1) per record per attribute, never by
-//! a second pass over the buffered records at flush time: each buffered write
-//! folds its records' eligible attributes into [`DeclaredStatAccum`] exactly
-//! where the write already visits them, the same shape `sample_count` and the
-//! `#983` flush-trigger counts are accumulated. Deriving the stamp from the
-//! records rather than from `RlogWriter`'s per-block statistics (the ADR
-//! decision 3 sketch) keeps this half inside `ravel-ingest`/`ravel-commit` and
-//! makes the whole-object extremum exact regardless of how the writer laid the
-//! column out, at the cost of one running triple per eligible attribute the
-//! buffer has seen.
+//! The fold runs once per flush, over the columnar batch the flush already
+//! builds for `RlogWriter` (issue #4957), and only when the tenant declares at
+//! least one stamp-eligible column: [`DeclaredStatAccum::for_declared`] returns
+//! `None` otherwise and the flush reads no cell for it. A buffered write does
+//! no declared-statistics work. The fold reads only the dynamic columns of the
+//! declared names, so its cost is the declared columns' cells, not every
+//! attribute of every record. Its input is exactly the batches pushed into the
+//! object's writer, so the stamps cover exactly the object's rows. Deriving the
+//! stamp from the rows rather than from `RlogWriter`'s per-block statistics
+//! (the ADR decision 3 sketch) keeps this half inside
+//! `ravel-ingest`/`ravel-commit` and makes the whole-object extremum exact
+//! regardless of how the writer laid the column out.
 //!
 //! Null semantics match the stamp reader's contract exactly
 //! ([`ravel_commit::declared_stats`], ADR-0873 clause 4/5 and decision 3): a
@@ -46,15 +48,21 @@
 //! Within the record layer, a record that carries one name more than once
 //! resolves it to a single value, and which occurrence wins is fixed by
 //! docs/log-segment-format.md ("Within the record layer"), NOT by the order the
-//! record was written in. [`record_winner`] is this module's implementation of
-//! that rule; the OTLP normalizer does not deduplicate attribute keys, so the
-//! shape is reachable from malformed input (issue #1182).
+//! record was written in. `DeclaredStatAccum::observe_batch_contested` is this
+//! module's implementation of that rule; the OTLP normalizer does not
+//! deduplicate attribute keys, so the shape is reachable from malformed input
+//! (issue #1182).
+//!
+//! The per-record fold the buffer ran before issue #4957,
+//! `DeclaredStatAccum::observe_records`, is kept under `cfg(test)` as the
+//! oracle the batch fold is tested against.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use ravel_catalog::DeclaredColumnType;
 use ravel_logseg::{ColumnarLogBatch, DynCells, stream_attr_pairs};
+#[cfg(test)]
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
 use ravel_types::declared_stats::{
     DeclaredColumnStat, DeclaredStatType, DeclaredStatValue, TYPED_ATTR_COLUMN_TYPE_BOOL,
@@ -260,7 +268,8 @@ fn merge_into<T: Figure>(slot: &mut Option<Running<T>>, run: Running<T>) {
 ///
 /// A record contributes at most one value to at most one of the two, because
 /// its record layer resolves the name to a single winning occurrence
-/// ([`record_winner`]) before anything is folded.
+/// ([`DeclaredStatAccum::observe_batch`]'s contested-name rule) before anything
+/// is folded.
 #[derive(Default, Clone, Copy, Debug)]
 struct ColumnAccum {
     i64: Option<Running<i64>>,
@@ -300,8 +309,8 @@ struct StreamState {
 }
 
 /// Decode one STREAM_DIR blob into the fallbacks its rows read, or `None` if
-/// the blob does not decode.
-fn stream_state(blob: &[u8]) -> Option<StreamState> {
+/// the blob does not decode. With `wanted`, only those names are kept.
+fn stream_state(blob: &[u8], wanted: Option<&HashSet<String>>) -> Option<StreamState> {
     let pairs = stream_attr_pairs(blob).ok()?;
     let mut first: HashMap<String, Option<StreamValue>> = HashMap::with_capacity(pairs.len());
     for (name, value) in pairs {
@@ -324,6 +333,7 @@ fn stream_state(blob: &[u8]) -> Option<StreamState> {
     }
     let attrs = first
         .into_iter()
+        .filter(|(name, _)| wanted.is_none_or(|w| w.contains(name)))
         .filter_map(|(name, value)| {
             value.map(|value| {
                 (
@@ -339,30 +349,37 @@ fn stream_state(blob: &[u8]) -> Option<StreamState> {
     Some(StreamState { rows: 0, attrs })
 }
 
-/// The log shard actor's per-buffer accumulator of stamp-eligible declared
-/// column extrema (ADR-0873 wave 5a). One lives in each `LogTenantBuf`; each
-/// buffered write folds its records into it, and the flush drains it through
+/// One flush's accumulator of stamp-eligible declared column extrema
+/// (ADR-0873 wave 5a). The flush builds it from the declared set it resolved
+/// ([`Self::for_declared`]), folds each batch it pushes into the object's
+/// writer through [`Self::observe_batch`], and stamps the commit record through
 /// [`DeclaredStatAccum::build_stamps`].
 #[derive(Default)]
 pub(crate) struct DeclaredStatAccum {
-    /// Keyed by attribute name. Bounded by the buffer's distinct I64/BOOL
-    /// attribute keys, strictly fewer than the attribute occurrences the buffer
-    /// already holds.
+    /// The names the fold reads, or `None` for every name (the test oracle's
+    /// shape). A flush sets it to its declared I64/BOOL names.
+    wanted: Option<HashSet<String>>,
+    /// Keyed by attribute name. Bounded by the folded rows' distinct I64/BOOL
+    /// attribute keys among the wanted names.
     cols: HashMap<String, ColumnAccum>,
     /// The stream-level half of the merged view, keyed by stream id so each
-    /// stream's blob is decoded once per buffer rather than once per record.
-    /// The declared set is unknown until flush time, so this holds every
-    /// eligible stream attribute the buffer's streams carry; on the common
+    /// stream's blob is decoded once per flush rather than once per record.
+    /// Holds only the wanted names' eligible stream attributes; on the common
     /// shape (resource attributes are service identity strings) it holds none.
     streams: HashMap<LogStreamId, StreamState>,
     /// Set when a stream's attribute blob did not decode, which leaves the
-    /// merged view unknown for that stream's rows. The buffer then stamps
+    /// merged view unknown for that stream's rows. The flush then stamps
     /// nothing: an affirmative statement over a view this fold could not
     /// resolve is exactly the wrong answer decision 3 forbids.
     stream_attrs_undecodable: bool,
+    /// Attribute cells the fold has read: one per present cell of an
+    /// uncontested folded column, and one per row for each contested name and
+    /// for each name whose stream-level fallback needs its override count.
+    cells_visited: u64,
 }
 
 /// Fold one record's winning I64 value for `name`.
+#[cfg(test)]
 fn observe_i64(cols: &mut HashMap<String, ColumnAccum>, name: &str, v: i64) {
     match cols.get_mut(name) {
         Some(col) => match &mut col.i64 {
@@ -382,6 +399,7 @@ fn observe_i64(cols: &mut HashMap<String, ColumnAccum>, name: &str, v: i64) {
 }
 
 /// Fold one record's winning BOOL value for `name`.
+#[cfg(test)]
 fn observe_bool(cols: &mut HashMap<String, ColumnAccum>, name: &str, b: bool) {
     match cols.get_mut(name) {
         Some(col) => match &mut col.boolean {
@@ -404,12 +422,12 @@ fn observe_bool(cols: &mut HashMap<String, ColumnAccum>, name: &str, b: bool) {
 /// cell": a name split across two typed dynamic columns, or one some row
 /// repeated so its later occurrences went to `residual_attrs` (which the writer
 /// folds into `attrs_raw`). Every other name has exactly one occurrence per
-/// record and folds column-at-a-time.
-fn contested_names(batch: &ColumnarLogBatch) -> HashSet<&str> {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(batch.dyn_columns.len());
+/// record and folds column-at-a-time. Only names `wants` accepts are reported.
+fn contested_names(batch: &ColumnarLogBatch, wants: impl Fn(&str) -> bool) -> HashSet<&str> {
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut contested: HashSet<&str> = HashSet::new();
     for col in &batch.dyn_columns {
-        if !seen.insert(col.name.as_str()) {
+        if wants(&col.name) && !seen.insert(col.name.as_str()) {
             contested.insert(col.name.as_str());
         }
     }
@@ -417,7 +435,9 @@ fn contested_names(batch: &ColumnarLogBatch) -> HashSet<&str> {
     // inner work on the shape a well-formed producer emits.
     for extra in &batch.residual_attrs {
         for (name, _) in extra {
-            contested.insert(name.as_str());
+            if wants(name) {
+                contested.insert(name.as_str());
+            }
         }
     }
     contested
@@ -446,6 +466,7 @@ fn contested_names(batch: &ColumnarLogBatch) -> HashSet<&str> {
 /// distinct dynamic columns in one flush AND a repeated key on the overflowing
 /// name; every in-budget object, which is every object in practice, resolves
 /// exactly as the reader does.
+#[cfg(test)]
 fn record_winner<'a>(attrs: &'a [(String, AttrValue)], name: &str) -> Option<&'a AttrValue> {
     // Type bytes that have already taken a columnar slot on this record.
     let mut columnar_types: u32 = 0;
@@ -478,6 +499,35 @@ fn record_winner<'a>(attrs: &'a [(String, AttrValue)], name: &str) -> Option<&'a
 }
 
 impl DeclaredStatAccum {
+    /// The accumulator for a flush whose tenant declares `declared`
+    /// (`(name, TypedAttrColumnType tag)`), reading only the declared names
+    /// [`Self::build_stamps`] can stamp. `None` when no declared column is
+    /// stamp-eligible: the flush then folds nothing and stamps nothing, which
+    /// is what `build_stamps` returns for such a set.
+    pub(crate) fn for_declared(declared: &[(String, u32)]) -> Option<Self> {
+        let wanted: HashSet<String> = declared
+            .iter()
+            .filter(|(_, tag)| DeclaredStatType::from_tag(*tag).is_ok())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if wanted.is_empty() {
+            return None;
+        }
+        Some(DeclaredStatAccum {
+            wanted: Some(wanted),
+            ..DeclaredStatAccum::default()
+        })
+    }
+
+    /// Attribute cells read so far (see the field).
+    pub(crate) fn cells_visited(&self) -> u64 {
+        self.cells_visited
+    }
+
+    fn wants(&self, name: &str) -> bool {
+        self.wanted.as_ref().is_none_or(|w| w.contains(name))
+    }
+
     fn merge_i64(&mut self, name: &str, run: Running<i64>) {
         match self.cols.get_mut(name) {
             Some(col) => merge_into(&mut col.i64, run),
@@ -508,29 +558,29 @@ impl DeclaredStatAccum {
         }
     }
 
-    /// Fold a row-major write's records into the accumulator. Each record
-    /// contributes at most one non-null row per name: its record layer resolves
-    /// the name to ONE winning occurrence ([`record_winner`]), and that winner
-    /// is non-null for a declaration only when its kind matches. So no column's
-    /// non-null count can exceed the buffer's row count and the derived
-    /// `null_count` can never go negative.
+    /// The per-record fold each buffered write ran before issue #4957, kept as
+    /// the oracle [`Self::observe_batch`] is tested against. It folds every
+    /// name, whatever `wanted` holds. Each record contributes at most one
+    /// non-null row per name: its record layer resolves the name to ONE winning
+    /// occurrence ([`record_winner`]), and that winner is non-null for a
+    /// declaration only when its kind matches. So no column's non-null count
+    /// can exceed the row count and the derived `null_count` can never go
+    /// negative.
     ///
     /// The record's own attributes are folded here; the stream-level half of
     /// the merged view is folded in [`Self::build_stamps`], from the per-stream
     /// row count and the count of rows that set the key themselves, which is
-    /// what this records in [`StreamAttrState::overrides`]. Deferring it is
-    /// what lets the fold stay O(1) per attribute without knowing the declared
-    /// set, which the flush only resolves from the tenant config later.
+    /// what this records in [`StreamAttrState::overrides`].
     ///
-    /// Cost is one hash entry per record attribute plus one pass over the
-    /// record's distinct names. A record carrying a name twice pays one extra
-    /// scan of its own attribute list per repeated name, which is the shape the
-    /// OTLP normalizer only produces from malformed input.
+    /// `cells_visited` counts one per record attribute.
+    #[cfg(test)]
     pub(crate) fn observe_records(&mut self, records: &[NormalizedLogRecord]) {
         let Self {
             cols,
             streams,
             stream_attrs_undecodable,
+            cells_visited,
+            ..
         } = self;
         // The record being folded, reduced to one entry per distinct name.
         // Declared outside the loop so a buffered write pays one allocation
@@ -542,7 +592,7 @@ impl DeclaredStatAccum {
         for rec in records {
             let stream = match streams.entry(rec.stream_id) {
                 Entry::Occupied(slot) => slot.into_mut(),
-                Entry::Vacant(slot) => match stream_state(&rec.stream_attrs) {
+                Entry::Vacant(slot) => match stream_state(&rec.stream_attrs, None) {
                     Some(state) => slot.insert(state),
                     None => {
                         *stream_attrs_undecodable = true;
@@ -551,6 +601,7 @@ impl DeclaredStatAccum {
                 },
             };
             stream.rows += 1;
+            *cells_visited += rec.attrs.len() as u64;
             distinct.clear();
             repeated.clear();
             for (name, value) in &rec.attrs {
@@ -600,18 +651,21 @@ impl DeclaredStatAccum {
     /// A CONTESTED name (a name split across two typed columns, or repeated
     /// within a record so its later occurrences landed in `residual_attrs`,
     /// which the writer folds into `attrs_raw`) has to be resolved per row under
-    /// the record layer's last-occurrence-wins order, exactly as
-    /// [`record_winner`] does for the row-major path. That is
-    /// [`Self::observe_batch_contested`].
+    /// the record layer's last-occurrence-wins order, the order the reader
+    /// applies. That is [`Self::observe_batch_contested`].
+    ///
+    /// Only the wanted names are read: a column of any other name is skipped
+    /// without touching its cells.
     pub(crate) fn observe_batch(&mut self, batch: &ColumnarLogBatch) {
         self.observe_batch_streams(batch);
-        let contested = contested_names(batch);
+        let contested = contested_names(batch, |name| self.wants(name));
         for col in &batch.dyn_columns {
-            if contested.contains(col.name.as_str()) {
+            if contested.contains(col.name.as_str()) || !self.wants(&col.name) {
                 continue;
             }
             match &col.cells {
                 DynCells::I64(cells) if !cells.is_empty() => {
+                    self.cells_visited += cells.len() as u64;
                     let mut min = i64::MAX;
                     let mut max = i64::MIN;
                     let mut sum: i128 = 0;
@@ -634,6 +688,7 @@ impl DeclaredStatAccum {
                     );
                 }
                 DynCells::Bool(cells) if !cells.is_empty() => {
+                    self.cells_visited += cells.len() as u64;
                     let falses = cells.iter().filter(|&&b| !b).count() as u64;
                     let non_null = cells.len() as u64;
                     self.merge_bool(
@@ -674,6 +729,7 @@ impl DeclaredStatAccum {
             let mut ranks = vec![0usize; cols.len()];
             let mut i64_run: Option<Running<i64>> = None;
             let mut bool_run: Option<Running<bool>> = None;
+            self.cells_visited += batch.num_rows as u64;
             for row in 0..batch.num_rows {
                 let mut best: Option<(u8, Winner)> = None;
                 for (i, col) in cols.iter().enumerate() {
@@ -754,7 +810,11 @@ impl DeclaredStatAccum {
             let stream = match self.streams.entry(*stream_id) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
-                    match batch.stream_attrs.get(i).and_then(|b| stream_state(b)) {
+                    match batch
+                        .stream_attrs
+                        .get(i)
+                        .and_then(|b| stream_state(b, self.wanted.as_ref()))
+                    {
                         Some(state) => slot.insert(state),
                         None => {
                             self.stream_attrs_undecodable = true;
@@ -771,8 +831,8 @@ impl DeclaredStatAccum {
     /// that set the same key themselves and therefore override it.
     ///
     /// The scan is skipped entirely unless one of the batch's streams carries an
-    /// eligible attribute, which is the shape a service-identity resource set
-    /// produces: the columnar path then costs exactly what it did before.
+    /// eligible attribute of a wanted name, which a service-identity resource
+    /// set never does.
     fn observe_batch_overrides(&mut self, batch: &ColumnarLogBatch) {
         let mut names: Vec<String> = Vec::new();
         for stream_id in &batch.stream_ids {
@@ -785,11 +845,14 @@ impl DeclaredStatAccum {
             }
         }
         for name in &names {
+            let cols: Vec<&ravel_logseg::DynColumn> = batch
+                .dyn_columns
+                .iter()
+                .filter(|col| col.name == *name)
+                .collect();
+            self.cells_visited += batch.num_rows as u64;
             for row in 0..batch.num_rows {
-                let set_here = batch
-                    .dyn_columns
-                    .iter()
-                    .any(|col| col.name == *name && col.validity.get(row))
+                let set_here = cols.iter().any(|col| col.validity.get(row))
                     || batch
                         .residual_attrs
                         .get(row)
@@ -962,6 +1025,7 @@ fn build_one<T: Figure>(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use ravel_types::declared_stats::TYPED_ATTR_COLUMN_TYPE_F64;
     use ravel_types::logstream::LogStreamId;
 
@@ -1824,5 +1888,140 @@ mod tests {
         assert_eq!(s.min(), Some(DeclaredStatValue::I64(7)));
         assert_eq!(s.max(), Some(DeclaredStatValue::I64(7)));
         assert_eq!(s.null_count(), 0);
+    }
+
+    /// Issue #4957: a declared set with no I64 or BOOL column gets no fold at
+    /// all, so the flush reads no cell for it.
+    #[test]
+    fn no_stamp_eligible_declared_column_means_no_fold() {
+        assert!(DeclaredStatAccum::for_declared(&[]).is_none());
+        let ineligible = [
+            ("s".to_string(), TYPED_ATTR_COLUMN_TYPE_STR),
+            ("f".to_string(), TYPED_ATTR_COLUMN_TYPE_F64),
+            ("y".to_string(), TYPED_ATTR_COLUMN_TYPE_BYTES),
+        ];
+        assert!(DeclaredStatAccum::for_declared(&ineligible).is_none());
+        let fold = DeclaredStatAccum::for_declared(&[i64_col("u")]).expect("u is eligible");
+        assert_eq!(fold.cells_visited(), 0);
+    }
+
+    /// Issue #4957: the flush fold reads only the declared names' cells. Over
+    /// [`mixed_records`], `u` is one uncontested I64 column of three cells and
+    /// no stream carries it; `k` is contested (nine rows) and stream 1 carries
+    /// it as a fallback (nine more rows scanned for overrides).
+    #[test]
+    fn the_flush_fold_reads_only_declared_cells() {
+        let batch = ColumnarLogBatch::try_from_rows(&mixed_records()).expect("batch");
+        let mut u = DeclaredStatAccum::for_declared(&[i64_col("u")]).expect("eligible");
+        u.observe_batch(&batch);
+        assert_eq!(u.cells_visited(), 3);
+        let mut k = DeclaredStatAccum::for_declared(&[i64_col("k")]).expect("eligible");
+        k.observe_batch(&batch);
+        assert_eq!(k.cells_visited(), 18);
+        let mut every = DeclaredStatAccum::default();
+        every.observe_batch(&batch);
+        assert!(every.cells_visited() > u.cells_visited() + k.cells_visited());
+    }
+
+    const NAMES: [&str; 4] = ["k", "b", "n", "s"];
+
+    fn value_strategy() -> impl Strategy<Value = AttrValue> {
+        prop_oneof![
+            4 => prop_oneof![Just(0i64), Just(i64::MIN), Just(i64::MAX), -3i64..4]
+                .prop_map(AttrValue::I64),
+            3 => any::<bool>().prop_map(AttrValue::Bool),
+            2 => prop_oneof![Just(-0.0f64), Just(f64::NAN), -2.0f64..2.0].prop_map(AttrValue::F64),
+            2 => "[a-c]{0,2}".prop_map(AttrValue::Str),
+            1 => proptest::collection::vec(any::<u8>(), 0..3).prop_map(AttrValue::Bytes),
+            1 => proptest::collection::vec((-2i64..2).prop_map(AttrValue::I64), 0..2)
+                .prop_map(AttrValue::List),
+        ]
+    }
+
+    /// Attributes drawn from a four-name pool, so a record often repeats a
+    /// name, with the same or a different value kind.
+    fn attrs_strategy(max: usize) -> impl Strategy<Value = Vec<(String, AttrValue)>> {
+        proptest::collection::vec((0..NAMES.len(), value_strategy()), 0..max).prop_map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(i, v)| (NAMES[i].to_string(), v))
+                .collect()
+        })
+    }
+
+    /// One stream's blob: resource and scope sets from the same name pool, or
+    /// (rarely) bytes that do not decode.
+    fn stream_blob_strategy() -> impl Strategy<Value = Vec<u8>> {
+        (
+            proptest::bool::weighted(0.05),
+            attrs_strategy(3),
+            attrs_strategy(3),
+        )
+            .prop_map(|(garbage, res, scope)| {
+                if garbage {
+                    vec![0xff, 0xff, 0xff]
+                } else {
+                    ravel_logseg::stream_attrs_bytes(&res, "scope", "", &scope)
+                }
+            })
+    }
+
+    fn declared_strategy() -> impl Strategy<Value = Vec<(String, u32)>> {
+        let tag = prop_oneof![
+            Just(TYPED_ATTR_COLUMN_TYPE_I64),
+            Just(TYPED_ATTR_COLUMN_TYPE_BOOL),
+            Just(TYPED_ATTR_COLUMN_TYPE_F64),
+            Just(TYPED_ATTR_COLUMN_TYPE_STR),
+            Just(TYPED_ATTR_COLUMN_TYPE_BYTES),
+        ];
+        proptest::collection::btree_map(0..NAMES.len(), tag, 0..=NAMES.len()).prop_map(|cols| {
+            cols.into_iter()
+                .map(|(i, tag)| (NAMES[i].to_string(), tag))
+                .collect()
+        })
+    }
+
+    proptest! {
+        /// Issue #4957: the fold the flush runs over the batch it writes
+        /// (`for_declared` + `observe_batch` over `try_from_rows`, as one batch
+        /// for the rows path and as several for the columnar path) stamps
+        /// exactly what the per-record fold every write used to run
+        /// (`observe_records` over the same records) stamps, for declared sets
+        /// of zero, one and several columns.
+        #[test]
+        fn flush_fold_stamps_equal_the_per_record_fold(
+            streams in proptest::collection::vec(stream_blob_strategy(), 1..4),
+            rows in proptest::collection::vec((0usize..3, attrs_strategy(6)), 0..30),
+            declared in declared_strategy(),
+            emit in any::<bool>(),
+            chunk in 1usize..8,
+        ) {
+            let records: Vec<NormalizedLogRecord> = rows
+                .into_iter()
+                .map(|(s, attrs)| {
+                    let s = s % streams.len();
+                    let mut r = rec_in(s as u8, &streams[s], vec![]);
+                    r.attrs = attrs;
+                    r
+                })
+                .collect();
+            let n = records.len() as u64;
+            let mut oracle = DeclaredStatAccum::default();
+            oracle.observe_records(&records);
+            let want = oracle.build_stamps(&declared, n, emit);
+
+            let Some(mut whole) = DeclaredStatAccum::for_declared(&declared) else {
+                prop_assert!(want.is_empty());
+                return Ok(());
+            };
+            whole.observe_batch(&ColumnarLogBatch::try_from_rows(&records).expect("batch"));
+            prop_assert_eq!(&whole.build_stamps(&declared, n, emit), &want);
+
+            let mut chunked = DeclaredStatAccum::for_declared(&declared).expect("eligible");
+            for part in records.chunks(chunk) {
+                chunked.observe_batch(&ColumnarLogBatch::try_from_rows(part).expect("batch"));
+            }
+            prop_assert_eq!(&chunked.build_stamps(&declared, n, emit), &want);
+        }
     }
 }

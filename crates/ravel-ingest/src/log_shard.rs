@@ -560,11 +560,10 @@ struct LogTenantBuf {
     /// records this buffer holds. Dropped -- refunding the bytes -- when the
     /// buffer flushes (or its flush fails), never before.
     charges: Vec<Arc<IngestByteCharge>>,
-    /// Running per-declared-column exact min/max/null-count over this buffer's
-    /// records (ADR-0873 wave 5a), accumulated in-stream beside `est_bytes` and
-    /// the row count as each write merges, and drained onto the flush's commit
-    /// record. Sits beside the flush-trigger accounting, never a second pass.
-    declared_stats: DeclaredStatAccum,
+    // No declared-column statistics live here: the flush folds them over the
+    // batch it writes, once the tenant's declared set is resolved, and only
+    // when that set holds a stamp-eligible column (ADR-0873 wave 5a, issue
+    // #4957). A merge does no work for them.
     /// When this buffer's flush trigger was first refused at the queued-flush
     /// cap, carried across every later refusal (issue #1916); see
     /// [`crate::shard`]'s `TenantBuf::deferred_since_ns`.
@@ -627,8 +626,7 @@ impl LogTenantBuf {
     /// Appends row-major `records` to this buffer and returns the estimated
     /// byte cost added (per [`est_record_bytes`]). Refuses fail-loud if the
     /// buffer already holds columnar batches (ADR-0109 decision 5); no state is
-    /// mutated on that refusal, the declared-column accumulator included.
-    /// Unlike the metrics buffer this never fails on stream identity: that
+    /// mutated on that refusal. Unlike the metrics buffer this never fails on stream identity: that
     /// collision check is deferred to [`RlogWriter::finish`] at flush time.
     fn merge_rows(
         &mut self,
@@ -648,25 +646,14 @@ impl LogTenantBuf {
             est_bytes: bytes_added,
         } = records;
         let object_bytes_added: usize = records.iter().map(est_record_object_bytes).sum();
-        // ADR-0873 wave 5a: fold this write's eligible declared-column extrema
-        // in the one pass that already visits the records, on the accepted arms
-        // only. Extrema folded for a refused write would be stamped onto the
-        // next flush, whose object does not hold those records, and the wave-4
-        // reader answers MIN/MAX from a stamp as exact (issue #1036).
         match &mut self.content {
             BufContent::Columnar(_) => {
                 return Err(LogWriteError::MixedBufferRepresentation(
                     "row-major write into a tenant buffer already holding columnar batches".into(),
                 ));
             }
-            BufContent::Empty => {
-                self.declared_stats.observe_records(&records);
-                self.content = BufContent::Rows(records);
-            }
-            BufContent::Rows(existing) => {
-                self.declared_stats.observe_records(&records);
-                existing.extend(records);
-            }
+            BufContent::Empty => self.content = BufContent::Rows(records),
+            BufContent::Rows(existing) => existing.extend(records),
         }
         self.est_bytes += bytes_added;
         self.flush_est_bytes += object_bytes_added;
@@ -677,8 +664,7 @@ impl LogTenantBuf {
     /// byte cost added (per [`est_columnar_bytes`], equal to the row path's
     /// number for the same records). Refuses fail-loud if the buffer already
     /// holds row-major records (ADR-0109 decision 5); no state is mutated on
-    /// that refusal, the declared-column accumulator included. The caller
-    /// passes only non-empty batches.
+    /// that refusal. The caller passes only non-empty batches.
     fn merge_columnar(
         &mut self,
         batch: ColumnarLogBatch,
@@ -697,23 +683,14 @@ impl LogTenantBuf {
     ) -> Result<usize, LogWriteError> {
         let bytes_added = est_columnar_bytes(&batch);
         let object_bytes_added = est_columnar_object_bytes(&batch);
-        // ADR-0873 wave 5a, on the accepted arms only, for the reason
-        // [`Self::merge_rows`] gives: a refused batch's extrema would otherwise
-        // be stamped onto a flush that does not carry its rows (issue #1036).
         match &mut self.content {
             BufContent::Rows(_) => {
                 return Err(LogWriteError::MixedBufferRepresentation(
                     "columnar write into a tenant buffer already holding row-major records".into(),
                 ));
             }
-            BufContent::Empty => {
-                self.declared_stats.observe_batch(&batch);
-                self.content = BufContent::Columnar(vec![batch]);
-            }
-            BufContent::Columnar(existing) => {
-                self.declared_stats.observe_batch(&batch);
-                existing.push(batch);
-            }
+            BufContent::Empty => self.content = BufContent::Columnar(vec![batch]),
+            BufContent::Columnar(existing) => existing.push(batch),
         }
         self.est_bytes += bytes_added;
         self.flush_est_bytes += object_bytes_added;
@@ -802,6 +779,10 @@ type PhaseHook = Arc<dyn Fn(FlushPhase) + Send + Sync>;
 struct EncodedLogFlush {
     encoded: Result<EncodedRlog, RlogEncodeError>,
     charges: Vec<Arc<IngestByteCharge>>,
+    /// The declared-column fold over exactly the batches pushed into this
+    /// object's writer, or `None` when the tenant declares no stamp-eligible
+    /// column.
+    declared_stats: Option<DeclaredStatAccum>,
     #[cfg(feature = "stage-timing")]
     encode_elapsed: Duration,
 }
@@ -842,10 +823,6 @@ struct LogPinnedFlush {
     /// Carried into the flush task purely so they are dropped -- and the bytes
     /// refunded -- when the flush's terminal outcome is reached, no earlier.
     charges: Vec<Arc<IngestByteCharge>>,
-    /// The buffer's accumulated per-declared-column extrema (ADR-0873 wave 5a),
-    /// pinned with the rest of the flush and drained onto the commit record in
-    /// [`LogFlushCtx::run_flush`] once the declared column set is resolved.
-    declared_stats: DeclaredStatAccum,
 }
 
 /// One flush's buffered payload, in whichever representation the tenant buffer
@@ -928,7 +905,6 @@ impl LogFlushCtx {
             input_bytes,
             waiters,
             charges,
-            declared_stats,
         } = pinned;
 
         // The version was chosen at permit grant (ADR-4233 decision 2); with
@@ -1008,6 +984,12 @@ impl LogFlushCtx {
             .into_iter()
             .map(|col| (col.key, declared_type_tag(col.ty)))
             .collect();
+        // ADR-0873 wave 5a, issue #4957: the declared-column statistics are
+        // folded here, over each batch the encode pushes into the writer, so
+        // they cover exactly this object's rows under the declared set this
+        // flush resolved. With no stamp-eligible declared column there is no
+        // fold at all.
+        let mut declared_stats = DeclaredStatAccum::for_declared(&declared_columns);
         let rlog_config = flush_rlog_config(&self.config);
         // The encode runs on the write gate when one is attached (ADR-1702).
         // The job takes the byte charges with the payload and returns them with
@@ -1034,7 +1016,9 @@ impl LogFlushCtx {
                 // the blocking-pool handoff to the sealed page, but never a
                 // page task's permit wait, which ends before it takes a job.
                 // The content hash is taken in the same job, after the stage
-                // closes.
+                // closes. The declared-column fold, when the tenant declares a
+                // stamp-eligible column, runs on each batch just before its
+                // push and so falls inside this stage.
                 #[cfg(feature = "stage-timing")]
                 let encode_start = std::time::Instant::now();
                 let mut writer = RlogWriter::new(rlog_config, identity)
@@ -1043,13 +1027,18 @@ impl LogFlushCtx {
                     .with_key_index_fields(key_index_fields)
                     .with_sort_descriptor(writer_layout.descriptor, writer_layout.generation)
                     .with_bloom_scope(writer_layout.bloom_scope);
+                let mut push = |batch: ColumnarLogBatch| {
+                    if let Some(fold) = declared_stats.as_mut() {
+                        fold.observe_batch(&batch);
+                    }
+                    writer.push_columnar(batch)
+                };
                 let push_result = match payload {
-                    FlushPayload::Rows(records) => flush_rows_batch(records).and_then(|batch| {
-                        writer.push_columnar(batch).map_err(RlogEncodeError::Push)
-                    }),
+                    FlushPayload::Rows(records) => flush_rows_batch(records)
+                        .and_then(|batch| push(batch).map_err(RlogEncodeError::Push)),
                     FlushPayload::Columnar(batches) => batches
                         .into_iter()
-                        .try_for_each(|batch| writer.push_columnar(batch))
+                        .try_for_each(push)
                         .map_err(RlogEncodeError::Push),
                 };
                 let finish_result = push_result.and_then(|()| {
@@ -1074,6 +1063,7 @@ impl LogFlushCtx {
                         stats,
                     }),
                     charges,
+                    declared_stats,
                     #[cfg(feature = "stage-timing")]
                     encode_elapsed,
                 }
@@ -1110,6 +1100,12 @@ impl LogFlushCtx {
         // still inside this scope), then dropped here: that drop is the
         // ADR-0069 budget refund for exactly the bytes this buffer held.
         let _charges = encoded.charges;
+        let declared_stats = encoded.declared_stats;
+        self.metrics.record_declared_stat_fold_cells(
+            declared_stats
+                .as_ref()
+                .map_or(0, DeclaredStatAccum::cells_visited),
+        );
         #[cfg(feature = "stage-timing")]
         let encode_elapsed = encoded.encode_elapsed;
         let (bytes, content_hash) = match encoded.encoded {
@@ -1233,17 +1229,17 @@ impl LogFlushCtx {
             ingest_hour_bucket,
         })
         .map(|mut record| {
-            // ADR-0873 wave 5a: stamp the accumulated declared-column extrema
-            // onto the commit record beside `sample_count`, against the same row
-            // count. `build_stamps` gates on the {I64, BOOL} allowlist and
-            // derives every `null_count` as `sample_count - non_null`, so no
-            // stamp it emits is one this flush's own reader would drop (decision
-            // 3). An empty declared set or an empty stamp list leaves the field
-            // absent, the legal default. An I64 stamp's sum and zero count
-            // ride along unless the process opted out (ADR-4628 decision 8);
-            // a BOOL stamp carries neither (ADR-4628, BOOL zero count
-            // amendment).
-            if !declared_columns.is_empty() {
+            // ADR-0873 wave 5a: stamp the declared-column extrema the encode
+            // folded onto the commit record beside `sample_count`, against the
+            // same row count. `build_stamps` gates on the {I64, BOOL} allowlist
+            // and derives every `null_count` as `sample_count - non_null`, so
+            // no stamp it emits is one this flush's own reader would drop
+            // (decision 3). A declared set with no I64 or BOOL column or an
+            // empty stamp list leaves the field absent, the legal default. An
+            // I64 stamp's sum and zero count ride along unless the process
+            // opted out (ADR-4628 decision 8); a BOOL stamp carries neither
+            // (ADR-4628, BOOL zero count amendment).
+            if let Some(declared_stats) = &declared_stats {
                 let stamps = declared_stats.build_stamps(
                     &declared_columns,
                     record.sample_count,
@@ -2876,8 +2872,8 @@ impl LogShardActor {
                 // Re-buffer the rows
                 // so that next trigger flushes them (finding 1): `charges` ride
                 // back with the buffer (the byte budget is not refunded, the bytes
-                // are still held), and the whole buffer -- content, declared-column
-                // stats, and the trigger bookkeeping (`flush_est_bytes`, which
+                // are still held), and the whole buffer -- content and the
+                // trigger bookkeeping (`flush_est_bytes`, which
                 // drives the size trigger, `est_bytes`, which drives the memory
                 // backstop, and `oldest_arrival_ns`) -- is preserved intact. Only `waiters` are
                 // acked here and taken out of the re-inserted buffer: a waiter left
@@ -3120,7 +3116,6 @@ impl LogShardActor {
             waiters,
             waiter_registered_ns,
             charges,
-            declared_stats,
             ..
         } = buf;
         let payload = match content {
@@ -3188,7 +3183,6 @@ impl LogShardActor {
             input_bytes: est_bytes as u64,
             waiters,
             charges,
-            declared_stats,
         };
 
         // ADR-0067 decision 2, amended for tenant isolation (issue #1641): the
@@ -3930,6 +3924,154 @@ mod tests {
                 row.len(),
             );
         }
+    }
+
+    /// Issue #4957 probe: merge plus flush-side batch build and declared
+    /// statistics for 2,000 ingest-shape records (about 38 attributes each) in
+    /// 20 writes, before the change (a per-record fold at every merge) and
+    /// after it (one fold over the flush's batch, only for a declared
+    /// column), with no declared column and with one. Interleaved, 5 reps,
+    /// load average beside each run. The writer's encode is common to both and
+    /// left out. Run with `--ignored --nocapture` on an optimised build.
+    #[test]
+    #[ignore = "timing probe for issue #4957"]
+    fn declared_fold_merge_and_flush_probe() {
+        use std::time::{Duration, Instant};
+
+        const RECORDS: usize = 2_000;
+        const WRITES: usize = 20;
+        const REPS: usize = 5;
+
+        let mut blobs: HashMap<LogStreamId, Arc<[u8]>> = HashMap::new();
+        let records: Vec<NormalizedLogRecord> = bench_corpus::ingest_shape::ingest_records(RECORDS)
+            .into_iter()
+            .map(|rec| {
+                let mut norm = from_logseg_record(rec);
+                norm.stream_attrs = Arc::clone(
+                    blobs
+                        .entry(norm.stream_id)
+                        .or_insert_with(|| Arc::clone(&norm.stream_attrs)),
+                );
+                norm
+            })
+            .collect();
+        let attr_cells: u64 = records.iter().map(|r| r.attrs.len() as u64).sum();
+        let writes: Vec<Vec<NormalizedLogRecord>> = records
+            .chunks(RECORDS / WRITES)
+            .map(<[NormalizedLogRecord]>::to_vec)
+            .collect();
+        assert_eq!(writes.len(), WRITES);
+
+        let undeclared: Vec<(String, u32)> = Vec::new();
+        let one_declared = vec![(
+            "duration_us".to_string(),
+            ravel_types::declared_stats::TYPED_ATTR_COLUMN_TYPE_I64,
+        )];
+
+        let take_rows = |buf: &mut LogTenantBuf| match std::mem::take(&mut buf.content) {
+            BufContent::Rows(rows) => rows,
+            _ => panic!("the buffer holds rows"),
+        };
+        let before = |declared: &[(String, u32)], writes: Vec<Vec<NormalizedLogRecord>>| {
+            let start = Instant::now();
+            let mut buf = LogTenantBuf::default();
+            let mut fold = DeclaredStatAccum::default();
+            for write in writes {
+                fold.observe_records(&write);
+                buf.merge_rows_unstamped(write.into()).expect("merge");
+            }
+            let rows = take_rows(&mut buf);
+            let n = rows.len() as u64;
+            let Ok(batch) = flush_rows_batch(rows) else {
+                panic!("the records build a batch");
+            };
+            let stamps = fold.build_stamps(declared, n, true);
+            let elapsed = start.elapsed();
+            drop(batch);
+            (elapsed, fold.cells_visited(), stamps)
+        };
+        let after = |declared: &[(String, u32)], writes: Vec<Vec<NormalizedLogRecord>>| {
+            let start = Instant::now();
+            let mut buf = LogTenantBuf::default();
+            for write in writes {
+                buf.merge_rows_unstamped(write.into()).expect("merge");
+            }
+            let rows = take_rows(&mut buf);
+            let n = rows.len() as u64;
+            let mut fold = DeclaredStatAccum::for_declared(declared);
+            let Ok(batch) = flush_rows_batch(rows) else {
+                panic!("the records build a batch");
+            };
+            if let Some(fold) = fold.as_mut() {
+                fold.observe_batch(&batch);
+            }
+            let stamps = fold
+                .as_ref()
+                .map(|fold| fold.build_stamps(declared, n, true))
+                .unwrap_or_default();
+            let elapsed = start.elapsed();
+            drop(batch);
+            (
+                elapsed,
+                fold.as_ref().map_or(0, DeclaredStatAccum::cells_visited),
+                stamps,
+            )
+        };
+        let loadavg = || {
+            std::fs::read_to_string("/proc/loadavg")
+                .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|_| "unavailable".to_string())
+        };
+
+        let us_per_line = |d: Duration| d.as_secs_f64() * 1e6 / RECORDS as f64;
+        let mut runs: HashMap<&str, Vec<f64>> = HashMap::new();
+        println!("records {RECORDS}, writes {WRITES}, attribute cells {attr_cells}");
+        for rep in 0..REPS {
+            for (label, declared, new) in [
+                ("before/none", &undeclared, false),
+                ("after/none", &undeclared, true),
+                ("before/one", &one_declared, false),
+                ("after/one", &one_declared, true),
+            ] {
+                let input = writes.clone();
+                let load = loadavg();
+                let (elapsed, cells, stamps) = if new {
+                    after(declared, input)
+                } else {
+                    before(declared, input)
+                };
+                let (_, _, oracle) = before(declared, writes.clone());
+                assert_eq!(stamps, oracle, "{label}: same stamps");
+                let expected_cells = match (new, declared.is_empty()) {
+                    (false, _) => attr_cells,
+                    (true, true) => 0,
+                    (true, false) => RECORDS as u64,
+                };
+                assert_eq!(cells, expected_cells, "{label}: cells visited");
+                let us = us_per_line(elapsed);
+                println!(
+                    "rep {rep} {label:<12} {us:>8.3} us/line  cells {cells:>6}  loadavg {load}"
+                );
+                runs.entry(label).or_default().push(us);
+            }
+        }
+        let median = |label: &str| {
+            let mut v = runs.get(label).cloned().unwrap_or_default();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        for set in ["none", "one"] {
+            let old = median(&format!("before/{set}"));
+            let new = median(&format!("after/{set}"));
+            println!(
+                "median {set}: before {old:.3} after {new:.3} us/line, saved {:.3} us/line",
+                old - new
+            );
+        }
+        assert!(
+            median("after/none") < median("before/none"),
+            "no declared column: the flush-time fold must cost less than the merge fold"
+        );
     }
 
     /// #3557: normalize gives each `ScopeLogs` its own `stream_attrs` blob, so
