@@ -322,12 +322,14 @@ fn small_options(d: &Dirs, threads: usize) -> Options {
     o
 }
 
-fn assert_order(threads: usize) {
+fn assert_order(threads: usize, scatter_in_reverse: bool) {
     let inputs = fixture_inputs(None);
     let d = dirs();
     write_l0_dir(&inputs, &d.l0);
+    let mut opts = small_options(&d, threads);
+    opts.hooks.scatter_in_reverse_input_order = scatter_in_reverse;
     let rebuilt = ravel_logseg::records_rebuilt_on_this_thread();
-    let report = proto::run(&small_options(&d, threads)).expect("run");
+    let report = proto::run(&opts).expect("run");
     if threads == 1 {
         assert_eq!(
             ravel_logseg::records_rebuilt_on_this_thread(),
@@ -391,12 +393,19 @@ fn report_clone_failures(r: &RunReport) -> RunReport {
 
 #[test]
 fn emits_each_stream_in_ts_input_row_order_on_one_thread() {
-    assert_order(1);
+    assert_order(1, false);
 }
 
 #[test]
 fn emits_each_stream_in_ts_input_row_order_on_three_threads() {
-    assert_order(3);
+    assert_order(3, false);
+}
+
+/// Fragments reach scratch in reverse canonical input order; equal
+/// timestamps still break by canonical input, not by arrival.
+#[test]
+fn emits_the_same_order_when_inputs_reach_scratch_in_reverse() {
+    assert_order(1, true);
 }
 
 #[test]

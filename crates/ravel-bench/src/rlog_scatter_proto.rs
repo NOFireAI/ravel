@@ -150,6 +150,10 @@ pub struct TestHooks {
     /// whole fragment when it holds one row), as a truncated scratch read
     /// would.
     pub truncate_first_read_fragment: bool,
+    /// On one thread, decode and push the inputs to scratch in reverse
+    /// canonical order, so fragments arrive in an order that is not the
+    /// canonical one.
+    pub scatter_in_reverse_input_order: bool,
 }
 
 /// One input as the report names it, at its canonical ordinal.
@@ -1363,7 +1367,12 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
         timed(scatter, || scatter_push(writer, &g, &mut counts.written))
     };
     if threads == 1 {
-        for (i, input) in census.inputs.iter().enumerate() {
+        let mut order: Vec<usize> = (0..census.inputs.len()).collect();
+        if opts.hooks.scatter_in_reverse_input_order {
+            order.reverse();
+        }
+        for i in order {
+            let input = &census.inputs[i];
             let g = timed(&mut decode, || {
                 decode_gather(input, i as u32, &census.ordinal_of, opts.fragment_rows)
             })?;
