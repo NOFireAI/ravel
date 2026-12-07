@@ -1744,12 +1744,13 @@ pub fn run_arm(
                         Some((buf, _)) => ExportLogsServiceRequest::decode(buf)?,
                         None => ExportLogsServiceRequest::decode(&input.bodies[i][..])?,
                     };
-                    let mut t1 = thread_cpu_ns();
+                    let decoded = thread_cpu_ns();
+                    s.decode_or_walk += decoded - t0;
+                    let mut t1 = decoded;
                     if let Some(body) = inflated.take() {
                         drop(body);
-                        let t = thread_cpu_ns();
-                        s.inflate += t - t1;
-                        t1 = t;
+                        t1 = thread_cpu_ns();
+                        s.inflate += t1 - decoded;
                     }
                     let projected = project_log_resolved_label_bytes(&req, limits, input.rules);
                     let t2 = thread_cpu_ns();
@@ -1770,7 +1771,6 @@ pub fn run_arm(
                         groups[shard].push(r);
                     }
                     let t4 = thread_cpu_ns();
-                    s.decode_or_walk += t1 - t0;
                     s.projection += t2 - t1;
                     s.normalize += t3 - t2;
                     s.grouping += t4 - t3;
