@@ -1079,3 +1079,1117 @@ async fn fetch_input(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    use async_trait::async_trait;
+    use proptest::prelude::*;
+    use ravel_logseg::{
+        AttrValue, FieldType, LogRecord, ObjectIdentity, Predicate, RlogConfig, RlogReader,
+        RlogWriter, stream_attrs_bytes,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{
+        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload,
+        ObjectMeta, PageToken, PutOptions, PutOutcome, StoreError, list_all,
+    };
+    use ravel_types::logstream::{canonical_attr_bytes, log_stream_id};
+
+    use super::super::{
+        SCRATCH_UNIT_PREFIX, ScratchReservation, ScratchUnit, load_catalog_from_object,
+        scratch_reserved,
+    };
+    use super::*;
+    use crate::request_ledger::{RequestLedger, RequestPhase};
+    use crate::rlog_scratch_extent::ByteAllowance;
+
+    const T0: i64 = 1_700_000_000_000_000_000;
+
+    /// A [`MemoryStore`] counting every ranged GET per `(key, start, end)`.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryStore,
+        ranged: Mutex<HashMap<(String, u64, u64), u64>>,
+    }
+
+    impl CountingStore {
+        fn reset(&self) {
+            self.ranged.lock().expect("lock").clear();
+        }
+
+        fn ranged(&self) -> HashMap<(String, u64, u64), u64> {
+            self.ranged.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStoreBackend for CountingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> std::result::Result<PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: GetRange,
+        ) -> std::result::Result<GetOutcome, StoreError> {
+            if let GetRange::Range(s, e) = &range {
+                *self
+                    .ranged
+                    .lock()
+                    .expect("lock")
+                    .entry((key.to_string(), *s, *e))
+                    .or_default() += 1;
+            }
+            self.inner.get(key, range).await
+        }
+
+        async fn put_multipart<'a>(
+            &'a self,
+            key: &str,
+        ) -> std::result::Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+            self.inner.put_multipart(key).await
+        }
+
+        async fn head(&self, key: &str) -> std::result::Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> std::result::Result<ListPage, StoreError> {
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    fn stream_ident(n: u32) -> (LogStreamId, Vec<u8>) {
+        let res = vec![(
+            "service.name".to_string(),
+            AttrValue::Str(format!("svc{n}")),
+        )];
+        (
+            log_stream_id(&res, "scope", "1", &[]),
+            stream_attrs_bytes(&res, "scope", "1", &[]),
+        )
+    }
+
+    /// The mixed attribute shape of the scratch extent tests: strings of
+    /// varying length, a low-cardinality string, an integer, a name carried
+    /// with two types, a float with a NaN payload and -0.0, a bool, a nested
+    /// map or plain bytes, and within-record duplicates (residuals).
+    fn mixed_attrs(i: usize, salt: i64) -> Vec<(String, AttrValue)> {
+        let mut attrs = vec![
+            (
+                "unique".to_string(),
+                AttrValue::Str(format!("u-{salt}-{i}-{}", "x".repeat(i % 7))),
+            ),
+            (
+                "level".to_string(),
+                AttrValue::Str(["a", "b", "c"][i % 3].into()),
+            ),
+            ("n".to_string(), AttrValue::I64(i as i64 - 3)),
+        ];
+        match i % 4 {
+            0 => attrs.push(("maybe".into(), AttrValue::Str(String::new()))),
+            1 => {}
+            2 => attrs.push(("maybe".into(), AttrValue::Str("v".into()))),
+            _ => attrs.push(("maybe".into(), AttrValue::I64(4))),
+        }
+        attrs.push((
+            "f".into(),
+            AttrValue::F64(match i % 3 {
+                0 => f64::from_bits(0x7ff8_0000_0000_0123),
+                1 => -0.0,
+                _ => 1.5,
+            }),
+        ));
+        attrs.push(("ok".into(), AttrValue::Bool(i % 2 == 0)));
+        if i % 2 == 1 {
+            attrs.push((
+                "nested".into(),
+                AttrValue::Map(vec![
+                    (
+                        "z".into(),
+                        AttrValue::List(vec![AttrValue::I64(1), AttrValue::Str("q".into())]),
+                    ),
+                    ("a".into(), AttrValue::Bytes(vec![0, 255])),
+                ]),
+            ));
+        } else {
+            attrs.push(("nested".into(), AttrValue::Bytes(vec![1, 2, 3])));
+        }
+        if i % 3 == 0 {
+            attrs.push(("level".into(), AttrValue::Str("dup".into())));
+            attrs.push(("n".into(), AttrValue::I64(99)));
+        }
+        attrs
+    }
+
+    fn rec(
+        stream: &(LogStreamId, Vec<u8>),
+        ts: i64,
+        body: String,
+        attrs: Vec<(String, AttrValue)>,
+        i: usize,
+    ) -> LogRecord {
+        LogRecord {
+            stream_id: stream.0,
+            stream_attrs: stream.1.clone(),
+            ts_ns: ts,
+            observed_ts_ns: ts + (i as i64 % 5),
+            severity_num: (i % 24) as u8,
+            severity_text: if i % 5 == 0 { String::new() } else { "INFO".into() },
+            body: if i % 5 == 0 { String::new() } else { body },
+            trace_id: (i % 2 == 0).then_some([i as u8; 16]),
+            span_id: (i % 3 == 1).then_some([0xee; 8]),
+            flags: (i % 3) as u32,
+            attrs,
+        }
+    }
+
+    /// How a fixture's inputs are generated.
+    #[derive(Clone, Copy, Debug)]
+    struct Spec {
+        inputs: usize,
+        streams: u32,
+        block_records: usize,
+        group_blocks: usize,
+        /// The inputs' dynamic column cap; `None` for the writer's default.
+        max_columns: Option<usize>,
+    }
+
+    /// The input whose stream 0 spans several blocks.
+    const LONG_INPUT: usize = 5;
+    /// The only input carrying the last stream.
+    const SOLO_INPUT: usize = 7;
+
+    /// Input `i`'s records. Stream `s < streams - 1` is carried by input `i`
+    /// unless `(i + s) % 4 == 1`, with 1 to 5 rows, two rows of a stream
+    /// sharing each timestamp; stream 0 of [`LONG_INPUT`] has 40 rows; the
+    /// last stream is carried by [`SOLO_INPUT`] alone. Inputs `i` and
+    /// `i + 3` share timestamps.
+    fn input_records(i: usize, spec: &Spec, idents: &[(LogStreamId, Vec<u8>)]) -> Vec<LogRecord> {
+        let mut out = Vec::new();
+        let solo = spec.streams - 1;
+        for s in 0..spec.streams {
+            let rows = if s == solo {
+                if i == SOLO_INPUT { 3 } else { 0 }
+            } else if s == 0 && i == LONG_INPUT {
+                40
+            } else if (i + s as usize) % 4 == 1 {
+                0
+            } else {
+                1 + (i * 7 + s as usize * 3) % 5
+            };
+            for k in 0..rows {
+                let ts = T0 + (k as i64 / 2) * 10 + (i % 3) as i64;
+                let n = i * 1000 + s as usize * 50 + k;
+                out.push(rec(
+                    &idents[s as usize],
+                    ts,
+                    format!("in{i} s{s} k{k}"),
+                    mixed_attrs(n, i as i64),
+                    n,
+                ));
+            }
+        }
+        out
+    }
+
+    fn write_object(records: &[LogRecord], cfg: RlogConfig, seq: u64) -> Bytes {
+        let identity = ObjectIdentity {
+            tenant_hash: [0xC9; 16],
+            shard: 0,
+            writer_id: [0x9C; 16],
+            writer_epoch: 1,
+            writer_seq: seq,
+        };
+        let mut w = RlogWriter::new(cfg, identity);
+        for r in records {
+            w.push(r.clone()).expect("push");
+        }
+        Bytes::from(w.finish().expect("finish"))
+    }
+
+    /// One spilled or expected row: its input, its ordinal in that input
+    /// object, and a fingerprint of every field.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        input: u32,
+        source_row: u64,
+        fp: Vec<u8>,
+    }
+
+    struct Fixture {
+        store: Arc<CountingStore>,
+        catalogs: Arc<[RlogInputCatalog]>,
+        stream_ids: Vec<LogStreamId>,
+        /// Per stream ordinal, the input rows of the stream in (canonical
+        /// input, stored) order.
+        expected: Vec<Vec<Seen>>,
+        objects: Vec<Bytes>,
+    }
+
+    async fn build(spec: Spec) -> Fixture {
+        let idents: Vec<_> = (0..spec.streams).map(stream_ident).collect();
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        let mut objects = Vec::new();
+        for i in 0..spec.inputs {
+            let records = input_records(i, &spec, &idents);
+            let cfg = RlogConfig {
+                block_target_records: spec.block_records,
+                group_target_blocks: spec.group_blocks,
+                max_dynamic_columns: spec
+                    .max_columns
+                    .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                ..RlogConfig::default()
+            };
+            let bytes = write_object(&records, cfg, i as u64 + 1);
+            let key = format!("spill/input-{i:04}.rlog");
+            store
+                .put(&key, bytes.clone(), PutOptions::default())
+                .await
+                .expect("put");
+            keys.push(key);
+            objects.push(bytes);
+        }
+        fixture_over(store, keys, objects).await
+    }
+
+    async fn fixture_over(
+        store: Arc<CountingStore>,
+        keys: Vec<String>,
+        objects: Vec<Bytes>,
+    ) -> Fixture {
+        let mut catalogs = Vec::new();
+        for key in keys {
+            catalogs.push(
+                load_catalog_from_object(&*store, &CompactorConfig::default(), key, true)
+                    .await
+                    .expect("catalog"),
+            );
+        }
+        let mut ids = BTreeSet::new();
+        for c in &catalogs {
+            ids.extend(c.reader.stream_dir().entries().iter().map(|e| e.stream_id));
+        }
+        let stream_ids: Vec<LogStreamId> = ids.into_iter().collect();
+        let mut expected = vec![Vec::new(); stream_ids.len()];
+        for (i, bytes) in objects.iter().enumerate() {
+            for (r, record) in decode_all(bytes).iter().enumerate() {
+                let ordinal = stream_ids
+                    .binary_search(&record.stream_id)
+                    .expect("stream");
+                expected[ordinal].push(Seen {
+                    input: i as u32,
+                    source_row: r as u64,
+                    fp: record_fp(record),
+                });
+            }
+        }
+        store.reset();
+        Fixture {
+            store,
+            catalogs: catalogs.into(),
+            stream_ids,
+            expected,
+            objects,
+        }
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<LogRecord> {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open");
+        reader.scan(&Predicate::And(Vec::new())).expect("scan").0
+    }
+
+    fn attr_fp(name: &str, value: AttrValue) -> Vec<u8> {
+        canonical_attr_bytes(&[(name.to_string(), value)])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fp_of(
+        fixed: (i64, i64, u8, u32),
+        severity_text: &[u8],
+        body: &[u8],
+        trace: Option<&[u8]>,
+        span: Option<&[u8]>,
+        stream: &LogStreamId,
+        blob: &[u8],
+        mut attrs: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&fixed.0.to_le_bytes());
+        out.extend_from_slice(&fixed.1.to_le_bytes());
+        out.push(fixed.2);
+        out.extend_from_slice(&fixed.3.to_le_bytes());
+        for v in [severity_text, body, blob] {
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        for v in [trace, span] {
+            match v {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(v);
+                }
+                None => out.push(0),
+            }
+        }
+        out.extend_from_slice(&stream.0);
+        attrs.sort();
+        out.extend_from_slice(&(attrs.len() as u64).to_le_bytes());
+        for a in attrs {
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            out.extend_from_slice(&a);
+        }
+        out
+    }
+
+    /// Every field of `r`, its attributes as a multiset.
+    fn record_fp(r: &LogRecord) -> Vec<u8> {
+        fp_of(
+            (r.ts_ns, r.observed_ts_ns, r.severity_num, r.flags),
+            r.severity_text.as_bytes(),
+            r.body.as_bytes(),
+            r.trace_id.as_ref().map(|t| &t[..]),
+            r.span_id.as_ref().map(|s| &s[..]),
+            &r.stream_id,
+            &r.stream_attrs,
+            r.attrs
+                .iter()
+                .map(|(k, v)| attr_fp(k, v.clone()))
+                .collect(),
+        )
+    }
+
+    /// [`record_fp`] of the record each row of `b` stands for: its column
+    /// cells and residuals together as the attribute multiset.
+    fn batch_fps(b: &ColumnarLogBatch) -> Vec<Vec<u8>> {
+        let mut trace = 0usize;
+        let mut span = 0usize;
+        let mut slots = vec![0usize; b.dyn_columns.len()];
+        (0..b.num_rows)
+            .map(|i| {
+                let t = b.trace_id_validity.get(i).then(|| {
+                    trace += 1;
+                    &b.trace_id[(trace - 1) * 16..trace * 16]
+                });
+                let s = b.span_id_validity.get(i).then(|| {
+                    span += 1;
+                    &b.span_id[(span - 1) * 8..span * 8]
+                });
+                let mut attrs = Vec::new();
+                for (c, col) in b.dyn_columns.iter().enumerate() {
+                    if col.validity.get(i) {
+                        attrs.push(attr_fp(&col.name, col.cells.value(slots[c]).expect("cell")));
+                        slots[c] += 1;
+                    }
+                }
+                for (k, v) in &b.residual_attrs[i] {
+                    attrs.push(attr_fp(k, v.clone()));
+                }
+                let sref = b.stream_refs[i] as usize;
+                fp_of(
+                    (b.ts_ns[i], b.observed_ts_ns[i], b.severity_num[i], b.flags[i]),
+                    b.severity_text.get(i),
+                    b.body.get(i),
+                    t,
+                    s,
+                    &b.stream_ids[sref],
+                    &b.stream_attrs[sref],
+                    attrs,
+                )
+            })
+            .collect()
+    }
+
+    /// One fragment read back.
+    #[derive(Debug)]
+    struct Frag {
+        ordinal: u32,
+        reader: usize,
+        pieces: Vec<Piece>,
+        rows: Vec<Seen>,
+    }
+
+    fn read_back(spilled: &Spilled) -> Vec<Frag> {
+        let mut out = Vec::new();
+        for (reader_index, reader) in spilled.readers.iter().enumerate() {
+            for range in 0..reader.ranges().len() {
+                let entries = reader.entries(range).expect("entries");
+                let frags = reader.read_entries(&entries).expect("read");
+                for f in frags {
+                    let fps = batch_fps(&f.batch);
+                    let mut rows = Vec::with_capacity(fps.len());
+                    for (input, span) in f.runs() {
+                        for i in span {
+                            rows.push(Seen {
+                                input,
+                                source_row: f.source_rows[i],
+                                fp: fps[i].clone(),
+                            });
+                        }
+                    }
+                    out.push(Frag {
+                        ordinal: f.stream.ordinal,
+                        reader: reader_index,
+                        pieces: f.pieces().to_vec(),
+                        rows,
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|f| (f.ordinal, f.pieces[0].input_ordinal));
+        out
+    }
+
+    /// Each stream's rows read back, fragments in (stream, lowest input)
+    /// order.
+    fn per_stream(frags: &[Frag], streams: usize) -> Vec<Vec<Seen>> {
+        let mut out = vec![Vec::new(); streams];
+        for f in frags {
+            out[f.ordinal as usize].extend(f.rows.iter().cloned());
+        }
+        out
+    }
+
+    fn assert_rows(got: &[Vec<Seen>], want: &[Vec<Seen>], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: stream count");
+        for (s, (g, w)) in got.iter().zip(want).enumerate() {
+            if let Some(i) = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i)) {
+                let brief = |x: Option<&Seen>| x.map(|x| (x.input, x.source_row));
+                panic!(
+                    "{label}: stream {s} row {i} differs: got {:?} (fp equal: {}), want {:?}; \
+                     {} rows read back, {} expected",
+                    brief(g.get(i)),
+                    g.get(i).map(|x| &x.fp) == w.get(i).map(|x| &x.fp),
+                    brief(w.get(i)),
+                    g.len(),
+                    w.len()
+                );
+            }
+        }
+    }
+
+    /// The run-length encoding of `rows`' inputs as a piece table.
+    fn pieces_of(rows: &[Seen]) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::new();
+        for r in rows {
+            match out.last_mut() {
+                Some(p) if p.input_ordinal == r.input => p.rows += 1,
+                _ => out.push(Piece {
+                    input_ordinal: r.input,
+                    rows: 1,
+                }),
+            }
+        }
+        out
+    }
+
+    fn unit_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ravel-scatter-spill-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("unit dir");
+        dir
+    }
+
+    /// Output ranges of `width` stream ordinals over `streams`.
+    fn ranges_of(streams: usize, width: u32) -> Vec<Range<u32>> {
+        (0..streams as u32)
+            .step_by(width as usize)
+            .map(|s| s..(s + width).min(streams as u32))
+            .collect()
+    }
+
+    fn params(group_memory_bytes: u64, decode_workers: usize) -> SpillParams {
+        SpillParams {
+            group_memory_bytes,
+            decode_workers,
+            column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
+            extent: ExtentConfig {
+                buffer_budget_bytes: 16 << 10,
+                ..ExtentConfig::default()
+            },
+        }
+    }
+
+    async fn spill_with(
+        f: &Fixture,
+        config: &CompactorConfig,
+        params: &SpillParams,
+        unit: &Path,
+        allowance: Arc<dyn ScratchAllowance>,
+    ) -> Result<Spilled, SpillError> {
+        let stop = LevelStop::new(1);
+        spill_inputs(
+            &*f.store,
+            config,
+            &f.catalogs,
+            &f.stream_ids,
+            unit,
+            &ranges_of(f.stream_ids.len(), 7),
+            allowance,
+            params,
+            &stop,
+        )
+        .await
+    }
+
+    async fn spill(f: &Fixture, params: &SpillParams) -> (Spilled, PathBuf) {
+        let unit = unit_dir();
+        let spilled = spill_with(
+            f,
+            &CompactorConfig::default(),
+            params,
+            &unit,
+            Arc::new(ByteAllowance::new(u64::MAX)),
+        )
+        .await
+        .expect("spill");
+        (spilled, unit)
+    }
+
+    /// The estimate of one input, so a share holds a known count of them.
+    fn input_estimate(f: &Fixture) -> u64 {
+        f.catalogs
+            .iter()
+            .map(|c| plan_input(c, &f.stream_ids).expect("plan").estimate)
+            .max()
+            .expect("inputs")
+    }
+
+    fn main_spec() -> Spec {
+        Spec {
+            inputs: 41,
+            streams: 31,
+            block_records: 16,
+            group_blocks: 2,
+            max_columns: None,
+        }
+    }
+
+    /// The fixture has what the tests below rely on: at least 40 inputs and
+    /// 30 streams, a stream carried by one input only, a stream spanning
+    /// blocks of one input, and several blocks and row groups per input.
+    #[tokio::test]
+    async fn the_main_fixture_has_the_shapes_the_tests_need() {
+        let f = build(main_spec()).await;
+        assert!(f.catalogs.len() >= 40);
+        assert!(f.stream_ids.len() >= 30);
+        let solo = f
+            .expected
+            .iter()
+            .filter(|rows| rows.iter().all(|r| r.input == rows[0].input))
+            .count();
+        assert!(solo >= 1, "a stream carried by one input only");
+        for c in f.catalogs.iter() {
+            assert!(c.pricing.block_rows.len() >= 3, "{} blocks", c.pricing.block_rows.len());
+        }
+        let long = &f.catalogs[LONG_INPUT];
+        let first_block = u64::from(long.pricing.block_rows[0]);
+        let spanning = f.expected.iter().any(|rows| {
+            let mine: Vec<_> = rows.iter().filter(|r| r.input == LONG_INPUT as u32).collect();
+            mine.iter().any(|r| r.source_row < first_block)
+                && mine.iter().any(|r| r.source_row >= first_block)
+        });
+        assert!(spanning, "a stream of input {LONG_INPUT} spans its first two blocks");
+    }
+
+    /// Every input row comes back exactly once, in its stream, in (canonical
+    /// input, stored) order, with every field and its object-global source
+    /// row ordinal; each fragment's piece table lists its inputs and their
+    /// row counts; the totals equal the footers'.
+    #[tokio::test]
+    async fn every_row_comes_back_in_its_stream_in_input_and_stored_order() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 3;
+        let (spilled, unit) = spill(&f, &params(share, 2)).await;
+        let footers: u64 = f.catalogs.iter().map(|c| c.record_count).sum();
+        assert_eq!(spilled.rows, footers);
+        let want_stream_rows: Vec<u64> = f.expected.iter().map(|r| r.len() as u64).collect();
+        assert_eq!(spilled.stream_rows, want_stream_rows);
+        assert_eq!(spilled.counters.rows_written, footers);
+        assert!(spilled.groups > 1, "{} groups", spilled.groups);
+        let frags = read_back(&spilled);
+        assert_rows(&per_stream(&frags, f.stream_ids.len()), &f.expected, "spilled");
+        for frag in &frags {
+            let lowest = frag.pieces[0].input_ordinal;
+            let highest = frag.pieces[frag.pieces.len() - 1].input_ordinal;
+            let want: Vec<Seen> = f.expected[frag.ordinal as usize]
+                .iter()
+                .filter(|r| (lowest..=highest).contains(&r.input))
+                .cloned()
+                .collect();
+            assert_eq!(frag.pieces, pieces_of(&want), "stream {}", frag.ordinal);
+        }
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The ordinal a row carries is its place in its input object, counted
+    /// across blocks: the rows of [`LONG_INPUT`]'s stream 0 past its first
+    /// block carry ordinals past that block's row count.
+    #[tokio::test]
+    async fn source_row_ordinals_count_across_blocks() {
+        let f = build(main_spec()).await;
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        let frags = read_back(&spilled);
+        let first_block = u64::from(f.catalogs[LONG_INPUT].pricing.block_rows[0]);
+        let ordinal = f
+            .stream_ids
+            .binary_search(&stream_ident(0).0)
+            .expect("stream 0");
+        let rows: Vec<u64> = frags
+            .iter()
+            .filter(|fr| fr.ordinal as usize == ordinal)
+            .flat_map(|fr| fr.rows.iter())
+            .filter(|r| r.input == LONG_INPUT as u32)
+            .map(|r| r.source_row)
+            .collect();
+        assert_eq!(rows.len(), 40);
+        let want: Vec<u64> = f.expected[ordinal]
+            .iter()
+            .filter(|r| r.input == LONG_INPUT as u32)
+            .map(|r| r.source_row)
+            .collect();
+        assert_eq!(rows, want);
+        assert!(rows.iter().filter(|&&r| r >= first_block).count() >= 20, "{rows:?}");
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// One input per group and every input in one group read back the same
+    /// rows per stream; with one group each stream is one fragment holding
+    /// one piece per input carrying it, and with one input per group every
+    /// fragment holds one piece.
+    #[tokio::test]
+    async fn group_share_does_not_change_the_rows() {
+        let f = build(main_spec()).await;
+        let (tiny, tiny_unit) = spill(&f, &params(1, 1)).await;
+        let (whole, whole_unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert_eq!(tiny.groups, f.catalogs.len());
+        assert_eq!(whole.groups, 1);
+        let tiny_frags = read_back(&tiny);
+        let whole_frags = read_back(&whole);
+        let streams = f.stream_ids.len();
+        assert_rows(&per_stream(&tiny_frags, streams), &f.expected, "one input per group");
+        assert_rows(&per_stream(&whole_frags, streams), &f.expected, "one group");
+        assert_eq!(whole_frags.len(), streams);
+        for frag in &whole_frags {
+            assert_eq!(frag.pieces, pieces_of(&f.expected[frag.ordinal as usize]));
+        }
+        let pairs: usize = f.expected.iter().map(|rows| pieces_of(rows).len()).sum();
+        assert_eq!(tiny_frags.len(), pairs);
+        assert!(tiny_frags.iter().all(|fr| fr.pieces.len() == 1));
+        drop((tiny, whole));
+        std::fs::remove_dir_all(&tiny_unit).expect("cleanup");
+        std::fs::remove_dir_all(&whole_unit).expect("cleanup");
+    }
+
+    /// One and three decode workers give the same per-stream rows once the
+    /// fragments are ordered by (stream, lowest input), and with three each
+    /// worker's reader holds fragments.
+    #[tokio::test]
+    async fn worker_count_does_not_change_the_rows() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let (one, one_unit) = spill(&f, &params(share, 1)).await;
+        let (three, three_unit) = spill(&f, &params(share, 3)).await;
+        assert_eq!((one.workers, three.workers), (1, 3));
+        assert_eq!(three.readers.len(), 3);
+        let streams = f.stream_ids.len();
+        let one_frags = read_back(&one);
+        let three_frags = read_back(&three);
+        for w in 0..3 {
+            assert!(three_frags.iter().any(|fr| fr.reader == w), "worker {w} wrote nothing");
+        }
+        let one_rows = per_stream(&one_frags, streams);
+        assert_rows(&one_rows, &f.expected, "one worker");
+        assert_rows(&per_stream(&three_frags, streams), &one_rows, "three workers");
+        drop((one, three));
+        std::fs::remove_dir_all(&one_unit).expect("cleanup");
+        std::fs::remove_dir_all(&three_unit).expect("cleanup");
+    }
+
+    /// Every row group of every input is fetched by exactly one ranged GET
+    /// and every block is decoded once, whatever the groups and workers.
+    #[tokio::test]
+    async fn each_row_group_is_fetched_exactly_once() {
+        let f = build(main_spec()).await;
+        let mut extents: BTreeSet<(String, u64, u64)> = BTreeSet::new();
+        for c in f.catalogs.iter() {
+            for e in c.reader.stream_dir().entries() {
+                for loc in c.reader.stream_blocks(&e.stream_id).expect("blocks").expect("some") {
+                    extents.insert((c.object_key.clone(), loc.start(), loc.end()));
+                }
+            }
+        }
+        let blocks: usize = f.catalogs.iter().map(|c| c.pricing.block_rows.len()).sum();
+        assert_eq!((extents.len(), blocks), (120, 203), "the fixture's row groups and blocks");
+        let share = input_estimate(&f) * 2;
+        for workers in [1, 3] {
+            f.store.reset();
+            let ledger = RequestLedger::new();
+            let config = CompactorConfig {
+                request_ledger: Some(ledger.clone()),
+                ..CompactorConfig::default()
+            };
+            let unit = unit_dir();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(share, workers),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            let got = f.store.ranged();
+            for extent in &extents {
+                assert_eq!(got.get(extent), Some(&1), "{extent:?} with {workers} workers");
+            }
+            assert_eq!(got.values().sum::<u64>(), 120);
+            assert_eq!(got.len(), 120);
+            assert_eq!((spilled.fetches, spilled.blocks), (120, 203));
+            assert_eq!(ledger.report().phase(RequestPhase::BlockRead).requests, 120);
+            assert_eq!(
+                ledger.report().scratch_write_bytes,
+                spilled.counters.bytes_written
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    fn overflow_spec() -> Spec {
+        Spec {
+            inputs: 6,
+            streams: 5,
+            block_records: 8,
+            group_blocks: 2,
+            max_columns: Some(3),
+        }
+    }
+
+    /// Rows of `bytes` carrying an attribute whose `(name, type)` has no
+    /// column in the object's FIELD_DIR, counted from a whole-object decode.
+    fn rows_without_a_column(bytes: &[u8]) -> u64 {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open");
+        let columns: BTreeSet<(String, FieldType)> = reader
+            .directories()
+            .field_dir()
+            .entries()
+            .iter()
+            .map(|e| (e.name.clone(), e.ty))
+            .collect();
+        let ty = |v: &AttrValue| match v {
+            AttrValue::Str(_) => FieldType::Str,
+            AttrValue::I64(_) => FieldType::I64,
+            AttrValue::F64(_) => FieldType::F64,
+            AttrValue::Bool(_) => FieldType::Bool,
+            AttrValue::Bytes(_) | AttrValue::List(_) | AttrValue::Map(_) => FieldType::Bytes,
+        };
+        decode_all(bytes)
+            .iter()
+            .filter(|r| {
+                r.attrs
+                    .iter()
+                    .any(|(k, v)| !columns.contains(&(k.clone(), ty(v))))
+            })
+            .count() as u64
+    }
+
+    /// Inputs written under a dynamic column cap of 3 carry residual
+    /// attributes with no column: the spill reports exactly the rows that
+    /// carry one and still returns every row; the main fixture reports none.
+    #[tokio::test]
+    async fn overflowed_attributes_are_reported() {
+        let f = build(overflow_spec()).await;
+        let want: u64 = f.objects.iter().map(|b| rows_without_a_column(b)).sum();
+        assert!(want > 0, "the cap overflowed");
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert!(spilled.has_overflow());
+        assert_eq!(spilled.overflow_rows, want);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "overflowed",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+
+        let clean = build(main_spec()).await;
+        let (spilled, unit) = spill(&clean, &params(u64::MAX, 2)).await;
+        assert!(!spilled.has_overflow());
+        assert_eq!(spilled.overflow_rows, 0);
+        // unique, level, n, maybe (Str and I64), f, ok, nested.
+        assert_eq!((spilled.column_pairs, spilled.column_pairs_capped), (8, false));
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Column pairs past the cap are not counted, and the cap is reported.
+    #[tokio::test]
+    async fn column_pairs_stop_at_the_cap() {
+        let f = build(main_spec()).await;
+        let mut p = params(u64::MAX, 1);
+        p.column_pair_cap = 5;
+        let (spilled, unit) = spill(&f, &p).await;
+        assert_eq!((spilled.column_pairs, spilled.column_pairs_capped), (5, true));
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// An allowance smaller than the spill's scratch need is refused with
+    /// [`SpillError::ScratchRefused`], whether it refuses the first write or
+    /// a later one; the unit's directory then holds only its store's marker,
+    /// so its scratch store lists clean, and closing the unit removes it and
+    /// gives its reservation back.
+    #[tokio::test]
+    async fn a_refused_scratch_write_leaves_nothing_behind() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let (whole, whole_unit) = spill(&f, &params(share, 3)).await;
+        let need = whole.counters.bytes_written;
+        drop(whole);
+        std::fs::remove_dir_all(&whole_unit).expect("cleanup");
+        for (limit, workers) in [(0, 1), (need / 2, 3), (need - 1, 2)] {
+            let scratch = unit_dir();
+            let reservation = ScratchReservation::admit(&scratch, None, 0)
+                .await
+                .expect("admit");
+            let unit = ScratchUnit::open(&scratch, &[0x5A; 32], reservation)
+                .await
+                .expect("unit");
+            let root = unit.store.root().to_path_buf();
+            let allowance = Arc::new(ByteAllowance::new(limit));
+            let result = spill_with(
+                &f,
+                &CompactorConfig::default(),
+                &params(share, workers),
+                &root,
+                allowance.clone(),
+            )
+            .await;
+            match result {
+                Err(SpillError::ScratchRefused { bytes, .. }) => {
+                    assert!(allowance.used() + bytes > limit, "limit {limit}");
+                }
+                other => panic!("limit {limit}: {other:?}"),
+            }
+            let left: Vec<String> = std::fs::read_dir(&root)
+                .expect("unit dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(left, vec![".ravel-scratch".to_string()], "limit {limit}");
+            assert!(
+                list_all(&*unit.store, "").await.expect("lists").is_empty(),
+                "limit {limit}"
+            );
+            unit.close().await;
+            let units = std::fs::read_dir(&scratch)
+                .expect("scratch dir")
+                .filter(|e| {
+                    e.as_ref()
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(SCRATCH_UNIT_PREFIX)
+                })
+                .count();
+            assert_eq!(units, 0, "limit {limit}");
+            assert_eq!(scratch_reserved(&scratch), 0);
+            std::fs::remove_dir_all(&scratch).expect("cleanup");
+        }
+    }
+
+    /// An input with a sort descriptor, and ranges that leave a stream out,
+    /// are refused before any block is fetched.
+    #[tokio::test]
+    async fn keyed_inputs_and_short_ranges_are_refused_before_any_fetch() {
+        let f = build(main_spec()).await;
+        let unit = unit_dir();
+        let stop = LevelStop::new(1);
+        let n = f.stream_ids.len() as u32;
+        let short = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &f.catalogs,
+            &f.stream_ids,
+            &unit,
+            &[0..n - 1],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(u64::MAX, 1),
+            &stop,
+        )
+        .await;
+        assert!(matches!(short, Err(SpillError::Ranges { .. })), "{short:?}");
+        let mut keyed: Vec<RlogInputCatalog> = f.catalogs.to_vec();
+        keyed[3].sort_descriptor = Some(ravel_logseg::SortDescriptor {
+            bucket_width: ravel_logseg::SortBucketWidth::OneHour,
+            key_columns: vec![ravel_logseg::SortKeyColumn {
+                name: "level".to_string(),
+                ty: ravel_logseg::SortKeyType::Str,
+            }],
+        });
+        let keyed: Arc<[RlogInputCatalog]> = keyed.into();
+        let refused = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &keyed,
+            &f.stream_ids,
+            &unit,
+            &[0..n],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(u64::MAX, 1),
+            &stop,
+        )
+        .await;
+        assert!(matches!(refused, Err(SpillError::KeyedInput { input: 3 })), "{refused:?}");
+        assert!(f.store.ranged().is_empty());
+        assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// A stopped [`LevelStop`] stops the spill before its first group, and
+    /// the writers' directories are gone.
+    #[tokio::test]
+    async fn a_stopped_level_stops_the_spill() {
+        let f = build(main_spec()).await;
+        let unit = unit_dir();
+        let stop = LevelStop::new(1);
+        stop.fail(MaintainError::Invariant("stop".to_string()));
+        let result = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &f.catalogs,
+            &f.stream_ids,
+            &unit,
+            &[0..f.stream_ids.len() as u32],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(1, 2),
+            &stop,
+        )
+        .await;
+        assert!(matches!(result, Err(SpillError::Maintain(_))), "{result:?}");
+        assert!(f.store.ranged().is_empty());
+        assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The tracker's live terms are back to zero after a spill, and the peak
+    /// the spill reports is what the workers held at most: at least one
+    /// gathered group, at most every input gathered at once.
+    #[tokio::test]
+    async fn the_tracker_is_released_after_a_spill() {
+        let f = build(main_spec()).await;
+        let tracker = MergeMemoryTracker::new();
+        let config = CompactorConfig {
+            merge_memory_tracker: Some(tracker.clone()),
+            ..CompactorConfig::default()
+        };
+        let unit = unit_dir();
+        let spilled = spill_with(
+            &f,
+            &config,
+            &params(1, 1),
+            &unit,
+            Arc::new(ByteAllowance::new(u64::MAX)),
+        )
+        .await
+        .expect("spill");
+        assert!(spilled.peak_tracked_bytes > 0);
+        assert!(tracker.peak_pass_row_bytes() > 0);
+        assert!(tracker.peak_fetched_bytes() > 0);
+        assert!(tracker.peak_cursor_decoded_bytes() > 0);
+        assert_eq!(tracker.peak_read_side_bytes(), spilled.peak_tracked_bytes);
+        let live = tracker.live_bytes();
+        assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    fn prop_spec() -> Spec {
+        Spec {
+            inputs: 12,
+            streams: 9,
+            block_records: 8,
+            group_blocks: 2,
+            max_columns: None,
+        }
+    }
+
+    fn prop_fixture() -> &'static Fixture {
+        static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(build(prop_spec()))
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Whatever the group share, the worker count and the writer's
+        /// buffer, every input row comes back in its stream in (canonical
+        /// input, stored) order with its source row ordinal.
+        #[test]
+        fn rows_are_conserved_for_any_share_and_workers(
+            share_inputs in prop_oneof![Just(0u64), 1u64..13, Just(u64::MAX)],
+            workers in 1usize..5,
+            buffer in prop_oneof![Just(1usize), Just(4096usize), Just(8 << 20)],
+        ) {
+            let f = prop_fixture();
+            let share = input_estimate(f).saturating_mul(share_inputs);
+            let mut p = params(share, workers);
+            p.extent.buffer_budget_bytes = buffer;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let (spilled, unit) = runtime.block_on(spill(f, &p));
+            prop_assert_eq!(spilled.rows, f.catalogs.iter().map(|c| c.record_count).sum::<u64>());
+            let got = per_stream(&read_back(&spilled), f.stream_ids.len());
+            for (s, (g, w)) in got.iter().zip(&f.expected).enumerate() {
+                prop_assert_eq!(g, w, "stream {}", s);
+            }
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+}
