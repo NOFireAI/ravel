@@ -839,10 +839,10 @@ async fn f5_scatter_refuses_a_column_overflow() {
     assert!(log_field(&spill, "overflow_rows") > 0, "{spill}");
 }
 
-/// F8: F5's attributes under the writer's default dynamic column cap, so
-/// every input holds a column for each and no row overflows, with the
-/// route's column pair cap at 1 against the unit's `k`, `tags` and `host`.
-/// The route refuses the unit after its spill.
+/// F8: F5's attributes under the writer's default dynamic column cap, so no
+/// row overflows, with the route's column pair cap at 1 against a unit
+/// whose rows carry `k`, `tags` and `host`. The route refuses the unit after
+/// its spill.
 #[tokio::test]
 async fn f8_scatter_refuses_more_column_pairs_than_the_cap() {
     let mut fixture = f1();
