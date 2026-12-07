@@ -2200,13 +2200,22 @@ mod tests {
     /// `fx`'s fragments written by `readers` spill workers, fragment `f`
     /// going to worker `f.reader % readers`.
     fn spill(fx: &Fixture, unit: &Path, readers: usize) -> Arc<[ExtentReader]> {
+        spill_with(fx, unit, readers, extent_config())
+    }
+
+    fn spill_with(
+        fx: &Fixture,
+        unit: &Path,
+        readers: usize,
+        config: ExtentConfig,
+    ) -> Arc<[ExtentReader]> {
         let ranges = fx.reader_ranges();
         let mut writers: Vec<ExtentWriter> = (0..readers)
             .map(|_| {
                 ExtentWriter::create(
                     unit,
                     ranges.clone(),
-                    extent_config(),
+                    config.clone(),
                     Arc::new(ByteAllowance::new(u64::MAX)),
                 )
                 .expect("writer")
@@ -2787,6 +2796,141 @@ mod tests {
         assert!(at(1).expect("part 1") < first, "{finished:?}");
         assert!(at(2).expect("part 2") < first, "{finished:?}");
         assert_same(&reference, &built.parts, "held encode");
+    }
+
+    const PROBE_ROWS: u64 = 1_999_600;
+
+    /// The probe's unit: 1,250 streams, 200 of 8,192 rows in two 4,096-row
+    /// fragments and 1,050 of 344 rows in one, 1,999,600 rows in all. One
+    /// stream in three interleaves up to 6 inputs in 8-row runs; the rest
+    /// hold one input each.
+    fn probe_fixture() -> Fixture {
+        let mut rng = Rng::new(0x5CA7);
+        let n = 1250;
+        let blobs: Vec<Vec<u8>> = (0..n).map(blob).collect();
+        let mut next_source = [0u64; INPUTS as usize];
+        let mut rows = Vec::with_capacity(n);
+        let mut frags = Vec::with_capacity(n);
+        for j in 0..n {
+            let (count, per_frag) = if j % 25 < 4 { (8192, 4096) } else { (344, 344) };
+            let inputs: Vec<u32> = if j % 3 == 0 {
+                (0..1 + (j / 3) as u32 % INPUTS).collect()
+            } else {
+                vec![j as u32 % INPUTS]
+            };
+            let mut ts: Vec<i64> = (0..count)
+                .map(|_| T0 + rng.below(TS_STEPS) as i64 * TS_STEP)
+                .collect();
+            ts.sort_unstable();
+            let mut stream_rows: Vec<Row> = ts
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| Row {
+                    input: inputs[(i / 8) % inputs.len()],
+                    source_row: 0,
+                    record: record(j, &blobs[j], ts, i as u64, &mut rng),
+                })
+                .collect();
+            for r in &mut stream_rows {
+                r.source_row = next_source[r.input as usize];
+                next_source[r.input as usize] += 1;
+            }
+            let stream_frags = (0..count / per_frag)
+                .map(|f| {
+                    let mut pieces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                    for i in f * per_frag..(f + 1) * per_frag {
+                        pieces.entry(stream_rows[i].input).or_default().push(i);
+                    }
+                    Frag {
+                        reader: j + f,
+                        pieces: pieces.into_iter().collect(),
+                    }
+                })
+                .collect();
+            rows.push(stream_rows);
+            frags.push(stream_frags);
+        }
+        Fixture {
+            ids: (0..n).map(stream_id).collect(),
+            blobs,
+            rows,
+            frags,
+            reader_range: 125,
+        }
+    }
+
+    /// The build's cost per row on one range worker and one encode task, over
+    /// [`probe_fixture`]'s unit spilled by 3 workers, 5 reps. Expected before
+    /// the first run, in ns per row: read 200, order 40, append 150, part
+    /// build and encode 1,500. The probe fails when the median of read, order
+    /// and append passes 900.
+    #[test]
+    #[ignore = "release probe: cargo test --release -p ravel-maintain --lib \
+                scatter_build_probe -- --ignored --nocapture"]
+    fn scatter_build_probe() {
+        const REPS: usize = 5;
+        let fx = probe_fixture();
+        assert_eq!(fx.total(), PROBE_ROWS);
+        let big = fx.rows.iter().filter(|r| r.len() == 8192).count();
+        let interleaved = fx
+            .frags
+            .iter()
+            .filter(|f| f.iter().any(|f| f.pieces.len() > 1))
+            .count();
+        assert_eq!((fx.rows.len(), big), (1250, 200));
+        println!("streams 1250, big {big}, interleaved {interleaved}, rows {PROBE_ROWS}");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let config = CompactorConfig::default();
+        let case = Case {
+            w: 1,
+            workers: 1,
+            budget: 64 << 20,
+            encode: 1,
+        };
+        let per_row = |ns: u64| ns as f64 / PROBE_ROWS as f64;
+        let mut fronts = Vec::with_capacity(REPS);
+        for rep in 0..REPS {
+            let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+            let unit = UnitDir::new();
+            let readers = spill_with(&fx, &unit.0, 3, ExtentConfig::default());
+            let started = std::time::Instant::now();
+            let built = runtime
+                .block_on(scatter_path(
+                    &fx,
+                    readers,
+                    &unit.0,
+                    &plan(&case),
+                    &config,
+                    &MemoryStore::new(),
+                    true,
+                ))
+                .expect("build");
+            let wall = started.elapsed().as_nanos() as u64;
+            let s = built.stats;
+            assert_eq!(s.rows, PROBE_ROWS);
+            let front = per_row(s.read_ns) + per_row(s.order_ns) + per_row(s.append_ns);
+            println!(
+                "rep {rep}: read {:.0} order {:.0} append {:.0} build+encode {:.0} \
+                 front {front:.0} wall {:.0} ns/row, {} parts, {} windows; loadavg {}",
+                per_row(s.read_ns),
+                per_row(s.order_ns),
+                per_row(s.append_ns),
+                per_row(s.cut_ns) + per_row(s.encode_ns),
+                per_row(wall),
+                built.parts.len(),
+                s.windows,
+                load.trim(),
+            );
+            fronts.push(front);
+        }
+        fronts.sort_by(f64::total_cmp);
+        let median = fronts[REPS / 2];
+        println!("median read+order+append {median:.0} ns/row");
+        assert!(median <= 900.0, "read+order+append {median:.0} ns/row");
     }
 
     fn arb_spec() -> impl Strategy<Value = Spec> {
