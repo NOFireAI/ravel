@@ -111,12 +111,12 @@ pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
 pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
 /// Expected process CPU per line for the cluster shape at the default flags,
-/// in µs: the runs of 2026-12-07 recorded in
-/// benchmarks/logs-ingest-cpu/README.md measured 33.17 to 33.42, and the
-/// band widens that by about a fifth each way for a shared host.
+/// in µs. The runs of 2026-12-07 recorded in
+/// benchmarks/logs-ingest-cpu/README.md measured 33.17 to 35.66; the band
+/// leaves at least 12% on each side of that range for a shared host.
 pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (27.0, 40.0);
 
-/// The same for the grouped shape: measured 13.18 to 13.98 in those runs.
+/// The same for the grouped shape, measured at 13.18 to 14.09 in those runs.
 pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (11.0, 16.0);
 
 /// Whether every value lies inside the inclusive band.
@@ -2209,9 +2209,9 @@ pub const CPU_ACCOUNT_ROWS: [&str; 5] = [
     "content_hash",
 ];
 
-/// The flush-phase rows that partition a flush, summed against the
-/// `flush_total` envelope of the same flushes. `flush_encode_phase` stands
-/// for `encode` and `encode_bloom`, which run inside it.
+/// The flush-phase rows, disjoint phases inside each flush's `flush_total`
+/// envelope, summed against that envelope. `flush_encode_phase` stands for
+/// `encode` and `encode_bloom`, which run inside it.
 pub const FLUSH_ACCOUNT_ROWS: [&str; 6] = [
     "flush_permit_wait",
     "flush_resolve",
