@@ -1817,27 +1817,29 @@ fn level1_group_size(per_input: u64, run_target: u64, ceiling: u64, inputs: usiz
 const LEVEL2_BLOCKS_PER_RUN: u64 = 2;
 
 /// The figures [`derive_level_workers`] prices a worker pair with, all known
-/// before level 1 reads a block.
-struct Level1Shape {
+/// before level 1 reads a block. Compaction admission prices candidate grants
+/// with it too ([`predicted_level_workers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Level1Shape {
     /// `P`, the largest per-input cost of constraint (a).
-    per_input: u64,
+    pub(crate) per_input: u64,
     /// `N`, the inputs level 1 cuts into groups.
-    inputs: usize,
+    pub(crate) inputs: usize,
     /// The input block rate [`level1_block_rate`] prices a run block at, as
     /// its `(price, records)`: what a run block costs per record it holds.
-    block_rate: (u64, u64),
+    pub(crate) block_rate: (u64, u64),
     /// The records a run block closes at,
     /// [`CompactorConfig::rlog_run_block_target_records`].
-    run_block_records: u64,
+    pub(crate) run_block_records: u64,
     /// The largest input's record count, which with the group size caps the
     /// records a run block can hold.
-    input_records: u64,
+    pub(crate) input_records: u64,
     /// The bytes `input_read_concurrency` row group GETs hold at once.
-    in_flight: u64,
-    run_target: u64,
-    part_target: u64,
+    pub(crate) in_flight: u64,
+    pub(crate) run_target: u64,
+    pub(crate) part_target: u64,
     /// `U`, the unit's resident ceiling.
-    ceiling: u64,
+    pub(crate) ceiling: u64,
 }
 
 impl Level1Shape {
@@ -1915,6 +1917,99 @@ fn derive_level_workers(
         }
     }
     best
+}
+
+/// A [`Level1Shape`] from what the bucket listing gives before any catalog is
+/// read, for compaction admission (issue #4927): the stored size of the
+/// largest input stands in for its decoded cost `P`, the inputs' stored bytes
+/// over their records for the block rate, and the largest
+/// `input_read_concurrency` whole objects for the in-flight GETs. The stored
+/// size is below the decoded cost, so `W1` derived from this shape is at or
+/// above the merge's own; the after-plan re-estimate prices the real shape.
+pub(crate) fn listing_level1_shape(
+    config: &CompactorConfig,
+    object_sizes: &[u64],
+    input_records: &[u64],
+) -> Level1Shape {
+    let stored = object_sizes.iter().fold(0u64, |a, s| a.saturating_add(*s));
+    let records = input_records.iter().fold(0u64, |a, r| a.saturating_add(*r));
+    Level1Shape {
+        per_input: object_sizes.iter().copied().max().unwrap_or(0),
+        inputs: object_sizes.len(),
+        block_rate: (stored, records.max(1)),
+        run_block_records: config.rlog_run_block_target_records as u64,
+        input_records: input_records.iter().copied().max().unwrap_or(0),
+        in_flight: largest_in_flight(object_sizes.to_vec(), config.input_read_concurrency),
+        run_target: config.rlog_run_memory_target_bytes,
+        part_target: config.rlog_memory_target_bytes(),
+        ceiling: config.merge_resident_ceiling(),
+    }
+}
+
+/// The `(W1, W2)` a two-level merge of `shape` would run with under a
+/// resident `ceiling` and a core `share` (issue #4927 admission). `W1` is
+/// [`derive_level_workers`]'s, or the configured one. `W2` is the configured
+/// one, or the count [`level2_worker_count`] re-derives after level 1, with
+/// constraint (b)'s read side `max(R x 2 x block, stream_estimate) +
+/// in_flight + part_target`; with no `stream_estimate` it is 1, the
+/// conservative end. A shape no `W1` admits a level-2 worker for reads as
+/// `(1, 1)`.
+pub(crate) fn predicted_level_workers(
+    shape: &Level1Shape,
+    ceiling: u64,
+    share: usize,
+    stream_estimate: Option<u64>,
+    level1: Option<usize>,
+    level2: Option<usize>,
+) -> (usize, usize) {
+    let shape = Level1Shape {
+        ceiling,
+        ..shape.clone()
+    };
+    let share = share.max(1);
+    let w1 = match level1 {
+        Some(w1) => w1.max(1),
+        None => match derive_level_workers(&shape, share, level2) {
+            Some((w1, _)) => w1,
+            None => return (1, 1),
+        },
+    };
+    let w2 = match (level2, stream_estimate) {
+        (Some(w2), _) => w2.max(1),
+        (None, None) => 1,
+        (None, Some(estimate)) => {
+            level2_workers_for_stream_estimate(&shape, w1, share, Some(estimate), usize::MAX)
+        }
+    };
+    (w1, w2)
+}
+
+/// `min(share, U / need, cap)`, at least 1, with `need` constraint (b)'s read
+/// side over the runs of `w1` workers' groups, raised to `stream_estimate +
+/// in_flight + part_target` when the stream estimate is known.
+pub(crate) fn level2_workers_for_stream_estimate(
+    shape: &Level1Shape,
+    w1: usize,
+    share: usize,
+    stream_estimate: Option<u64>,
+    cap: usize,
+) -> usize {
+    let group = level1_group_size(
+        shape.per_input,
+        shape.run_target,
+        shape.ceiling / w1.max(1) as u64,
+        shape.inputs,
+    );
+    let streams = stream_estimate.map_or(0, |e| {
+        e.saturating_add(shape.in_flight)
+            .saturating_add(shape.part_target)
+    });
+    let need = shape.level_two_bytes(group).max(streams).max(1);
+    usize::try_from(shape.ceiling / need)
+        .unwrap_or(usize::MAX)
+        .min(share.max(1))
+        .min(cap)
+        .max(1)
 }
 
 /// The most level-2 builders one range worker may reserve room for, the open
@@ -2743,6 +2838,7 @@ async fn two_level_merge(
         .collect::<Result<Vec<_>>>()?;
     let per_input = costs.iter().map(Level1InputCost::total).max().unwrap_or(0);
     let share = config.unit_core_share(usable_cores());
+    let mut learned_shape: Option<Level1Shape> = None;
     let (workers, level2_workers) = match config.level1_workers {
         Some(workers) => (workers.max(1), None),
         None => {
@@ -2770,7 +2866,9 @@ async fn two_level_merge(
             };
             #[cfg(test)]
             LEVEL1_PRICING.with(|c| c.set(c.get().shape()));
-            match derive_level_workers(&shape, share, config.level2_workers) {
+            let derived = derive_level_workers(&shape, share, config.level2_workers);
+            learned_shape = Some(shape.clone());
+            match derived {
                 Some((workers, level2)) => (workers, Some(level2)),
                 None => {
                     // One worker gives the largest groups and so the fewest
@@ -2816,6 +2914,19 @@ async fn two_level_merge(
             },
         });
     }
+    // Issue #4927: with the real worker counts known, a unit the model says
+    // cannot publish inside its lifetime stops here, before level 1.
+    let unit_rows = catalogs
+        .iter()
+        .fold(0u64, |a, c| a.saturating_add(c.record_count));
+    crate::compact::check_unit_estimate_after_plan(
+        config,
+        learned_shape,
+        unit_rows,
+        workers,
+        level2_workers.or(config.level2_workers).unwrap_or(1),
+        share,
+    )?;
 
     let stored = catalogs
         .iter()
@@ -4281,6 +4392,10 @@ async fn merge_in_unit(
     }
     grouped.sort_unstable_by_key(|(index, _)| *index);
     let run_keys: Vec<String> = grouped.into_iter().flat_map(|(_, keys)| keys).collect();
+    crate::compact::check_run_deadline(
+        config,
+        crate::compact::DeadlineAbandonReason::BetweenLevels,
+    )?;
 
     let mut runs: Vec<RlogInputCatalog> = Vec::with_capacity(run_keys.len());
     for key in run_keys {
@@ -4306,6 +4421,7 @@ async fn merge_in_unit(
     let part_target = config.rlog_memory_target_bytes();
     let plan = plan_merge(config, &runs, stream_ids, width_ns)?;
     let stream_estimate = plan.estimates.iter().copied().max().unwrap_or(0);
+    crate::compact::note_stream_estimate(config, stream_estimate);
     let resident = (runs_count as u64)
         .saturating_mul(LEVEL2_BLOCKS_PER_RUN)
         .saturating_mul(run_block_bytes)
@@ -8412,6 +8528,10 @@ async fn finalize_part(
         return Err(stop.halted());
     }
     if !dry_run {
+        crate::compact::check_run_deadline(
+            config,
+            crate::compact::DeadlineAbandonReason::BeforePartPut,
+        )?;
         // A retry re-checks the stop token too: no retry attempt starts after
         // a sibling worker failed.
         let halted = || stop.filter(|s| s.is_stopped()).map(LevelStop::halted);
@@ -18673,6 +18793,98 @@ mod tests {
                     Some(n) => assert_eq!((*w2, *predicted), (*n as u64, 0), "{seen:?}"),
                 }
             }
+        }
+
+        /// A pacing clock at the sealed time until the unit's level 2 has read
+        /// a run back, then past the lifetime. The first `hold` reads past it
+        /// wait, bounded, until `hold` have arrived, so every level-2 worker
+        /// is inside its part PUT check at once.
+        struct Level2ReadClock {
+            ledger: RequestLedger,
+            lifetime_ns: i64,
+            hold: usize,
+            arrived: std::sync::Mutex<usize>,
+            all_arrived: std::sync::Condvar,
+        }
+
+        impl Clock for Level2ReadClock {
+            fn now_ns(&self) -> i64 {
+                if self.ledger.report().scratch_read_bytes == 0 {
+                    return sealed_now_ns();
+                }
+                let mut arrived = self
+                    .arrived
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *arrived += 1;
+                if *arrived <= self.hold {
+                    self.all_arrived.notify_all();
+                    let _ = self
+                        .all_arrived
+                        .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| {
+                            *n < self.hold
+                        })
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                sealed_now_ns() + self.lifetime_ns + 1
+            }
+        }
+
+        /// Issue #4927: a two-level unit whose derived level-2 workers, 4 under
+        /// 4 cores ([`an_outlier_input_block_moves_no_level2_worker_count`]),
+        /// all reach the check before their part PUT past the lifetime counts
+        /// `before_part_put` once and logs one abandon line, not one per
+        /// worker.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+        async fn a_deadline_every_level2_worker_reaches_counts_the_unit_once() {
+            let probe = ProbeStore::new();
+            let keys = seed_inputs(&probe, &two_level_inputs()).await;
+            let per_input = level1_per_input(&probe, &keys).await;
+            let ceiling = 2 * group_ceiling(per_input, TWO_LEVEL_RUN_TARGET, 11);
+            let store = ProbeStore::new();
+            seed_inputs(&store, &two_level_inputs()).await;
+            let dir = fresh_scratch("deadline-level2-once");
+            let ledger = RequestLedger::new();
+            let base = two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, Some(dir.clone()));
+            let clock = Arc::new(Level2ReadClock {
+                ledger: ledger.clone(),
+                lifetime_ns: base.max_compaction_lifetime_ns,
+                hold: 4,
+                arrived: std::sync::Mutex::new(0),
+                all_arrived: std::sync::Condvar::new(),
+            });
+            let config = CompactorConfig {
+                rlog_range_records: RANGE_QUANTUM,
+                request_ledger: Some(ledger.clone()),
+                unit_pacing: Some(Arc::new(crate::compact::UnitPacing::new(clock))),
+                ..base
+            };
+            let reason = crate::compact::DeadlineAbandonReason::BeforePartPut;
+            let before = crate::compact::compaction_deadline_abandoned_total(reason);
+            USABLE_CORES_OVERRIDE.with(|c| c.set(Some(4)));
+            let (outcome, log) = compact_captured(&store, &config, false).await;
+            USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+            let counted = crate::compact::compaction_deadline_abandoned_total(reason) - before;
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(CompactionOutcome::Compacted {
+                        parts: 0,
+                        publish: crate::PublishOutcome::Abandoned,
+                    })
+                ),
+                "{outcome:?}"
+            );
+            let r = ledger.report();
+            assert_eq!(r.level2_workers, 4, "{r:?}");
+            assert!(r.scratch_read_bytes > 0, "level 2 ran: {r:?}");
+            assert_eq!(r.part_put.requests, 0, "{r:?}");
+            let lines = log
+                .lines()
+                .filter(|l| l.contains("compaction abandoned") && l.contains("before_part_put"))
+                .count();
+            assert_eq!((counted, lines), (1, 1), "{log}");
         }
 
         /// The part indexes of every L1 part object on `store`, published or

@@ -342,6 +342,15 @@ pub enum Label {
     /// #3870): `geometry`. Shares the `reason` key with the other reason
     /// variants.
     CompactionRefusedReason(ravel_maintain::CompactionRefusedReason),
+    /// Which lifetime checkpoint abandoned a compaction unit (issue #4927):
+    /// `after_plan`, `estimate_after_plan`, `between_levels` or
+    /// `before_part_put`. Shares the
+    /// `reason` key with the other reason variants.
+    DeadlineAbandonReason(ravel_maintain::compact::DeadlineAbandonReason),
+    /// Why admission deferred a compaction unit to the next tick (issue
+    /// #4927): `no_slots` or `estimate`. Shares the `reason` key with the
+    /// other reason variants.
+    AdmissionDeferReason(ravel_maintain::compact::AdmissionDeferReason),
     /// Why a flush handed its rows back instead of writing them:
     /// `retired_index` or `generation_mismatch`. A closed enum owned by
     /// `ravel_ingest`, which also owns the label spelling. Shares the `reason`
@@ -774,6 +783,8 @@ impl Label {
             Label::SupersededHeldReason(_) => "reason",
             Label::CompactionInputSkipReason(_) => "reason",
             Label::CompactionRefusedReason(_) => "reason",
+            Label::DeadlineAbandonReason(_) => "reason",
+            Label::AdmissionDeferReason(_) => "reason",
             Label::HandBackReason(_) => "reason",
             Label::Cache(_) => "cache",
             Label::DecodedCache(_) => "cache",
@@ -849,6 +860,8 @@ impl Label {
             Label::SupersededHeldReason(reason) => reason.name().to_string(),
             Label::CompactionInputSkipReason(reason) => reason.name().to_string(),
             Label::CompactionRefusedReason(reason) => reason.name().to_string(),
+            Label::DeadlineAbandonReason(reason) => reason.name().to_string(),
+            Label::AdmissionDeferReason(reason) => reason.name().to_string(),
             Label::HandBackReason(reason) => reason.label().to_string(),
             Label::Cache(family) => family.name().to_string(),
             Label::DecodedCache(kind) => kind.name().to_string(),
@@ -6275,6 +6288,23 @@ pub struct MaintenanceSafetySnapshot {
     /// [`ravel_maintain::CompactionRefusedReason::ALL`] reason, read at scrape
     /// time. Not signal-scoped: ravel-maintain keeps one total per reason.
     pub compaction_refused: Vec<(ravel_maintain::CompactionRefusedReason, u64)>,
+    /// [`ravel_maintain::compact::compaction_deadline_abandoned_total`] for
+    /// every [`ravel_maintain::compact::DeadlineAbandonReason::ALL`] reason,
+    /// read at scrape time. Not signal-scoped.
+    pub compaction_deadline_abandoned: Vec<(ravel_maintain::compact::DeadlineAbandonReason, u64)>,
+    /// [`ravel_maintain::compact::compaction_admission_deferred_total`] for
+    /// every [`ravel_maintain::compact::AdmissionDeferReason::ALL`] reason,
+    /// read at scrape time. Not signal-scoped.
+    pub compaction_admission_deferred: Vec<(ravel_maintain::compact::AdmissionDeferReason, u64)>,
+    /// [`ravel_maintain::compact::compaction_admission_granted_units`], read
+    /// at scrape time.
+    pub compaction_admission_granted_units: u64,
+    /// [`ravel_maintain::compact::compaction_admission_granted_ceiling_bytes`],
+    /// read at scrape time.
+    pub compaction_admission_granted_ceiling_bytes: u64,
+    /// [`ravel_maintain::compact::compaction_admission_granted_bytes`], read
+    /// at scrape time.
+    pub compaction_admission_granted_bytes: u64,
     pub signals: Vec<MaintenanceSafetySignalSnapshot>,
 }
 
@@ -6335,6 +6365,30 @@ impl MaintenanceSafetySnapshot {
                 .iter()
                 .map(|&reason| (reason, ravel_maintain::compaction_refused_total(reason)))
                 .collect(),
+            compaction_deadline_abandoned: ravel_maintain::compact::DeadlineAbandonReason::ALL
+                .iter()
+                .map(|&reason| {
+                    (
+                        reason,
+                        ravel_maintain::compact::compaction_deadline_abandoned_total(reason),
+                    )
+                })
+                .collect(),
+            compaction_admission_deferred: ravel_maintain::compact::AdmissionDeferReason::ALL
+                .iter()
+                .map(|&reason| {
+                    (
+                        reason,
+                        ravel_maintain::compact::compaction_admission_deferred_total(reason),
+                    )
+                })
+                .collect(),
+            compaction_admission_granted_units:
+                ravel_maintain::compact::compaction_admission_granted_units(),
+            compaction_admission_granted_ceiling_bytes:
+                ravel_maintain::compact::compaction_admission_granted_ceiling_bytes(),
+            compaction_admission_granted_bytes:
+                ravel_maintain::compact::compaction_admission_granted_bytes(),
             signals: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
                 .map(|&signal| MaintenanceSafetySignalSnapshot {
@@ -6567,6 +6621,82 @@ fn render_maintain_safety_family(
             &[Label::Mode(mode), Label::CompactionRefusedReason(reason)],
             value,
         );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_compaction_deadline_abandoned_total",
+        "Compaction units abandoned because they crossed max_compaction_lifetime before \
+         publish, or were estimated unable to publish inside it, by the checkpoint that caught \
+         them, summed over every signal since process start (issue #4927). \
+         reason=\"after_plan\": the run's input plan alone took the whole lifetime; no block \
+         was fetched. reason=\"estimate_after_plan\": with admission on, a two-level merge's \
+         elapsed time plus its wall-time estimate at the worker counts it settled passes the \
+         lifetime; no level-1 run was written. reason=\"between_levels\": a two-level merge \
+         crossed the deadline after level 1; no level-2 read or part PUT happened. \
+         reason=\"before_part_put\": the merge crossed the deadline before a part PUT. Nothing \
+         is published, the claim is released and the L0 inputs stay live for the next tick. A \
+         warn log line names the bucket.",
+        "counter",
+    );
+    for &(reason, value) in &snapshot.compaction_deadline_abandoned {
+        write_sample(
+            out,
+            "ravel_maintain_compaction_deadline_abandoned_total",
+            &[Label::Mode(mode), Label::DeadlineAbandonReason(reason)],
+            value,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_compaction_admission_deferred_total",
+        "RLOG compaction units deferred to the next maintain tick by unit admission, by \
+         reason, summed over every signal since process start (issue #4927). Admission grants \
+         a unit 1/k of the merge budget and of the cores, for the largest k up to \
+         --maintain-unit-concurrency at which its wall-time estimate stays within the admission \
+         fraction of max_compaction_lifetime, and refuses nothing. reason=\"no_slots\": the \
+         running units number --maintain-unit-concurrency, or leave less of the budget than \
+         that grant. reason=\"estimate\": the unit fits at no k, even with the whole budget, \
+         and other units are running; it starts alone once none is. A warn log line names the \
+         bucket, the estimate and the limit.",
+        "counter",
+    );
+    for &(reason, value) in &snapshot.compaction_admission_deferred {
+        write_sample(
+            out,
+            "ravel_maintain_compaction_admission_deferred_total",
+            &[Label::Mode(mode), Label::AdmissionDeferReason(reason)],
+            value,
+        );
+    }
+
+    for (family, help, value) in [
+        (
+            "ravel_maintain_compaction_admission_granted_units",
+            "The k of the last RLOG compaction unit admission granted (issue #4927): the unit \
+             merges with 1/k of the merge cursor budget as its resident ceiling and 1/k of the \
+             cores, k at most --maintain-unit-concurrency. A smaller k gives a unit more level-2 \
+             workers and a shorter run. 0 before the first admission.",
+            snapshot.compaction_admission_granted_units,
+        ),
+        (
+            "ravel_maintain_compaction_admission_granted_ceiling_bytes",
+            "The resident ceiling, in bytes, of the last RLOG compaction unit admission granted: \
+             the merge cursor budget over ravel_maintain_compaction_admission_granted_units. 0 \
+             before the first admission.",
+            snapshot.compaction_admission_granted_ceiling_bytes,
+        ),
+        (
+            "ravel_maintain_compaction_admission_granted_bytes",
+            "The resident ceilings, in bytes, the RLOG compaction units admitted and still \
+             running hold, summed. Admission keeps it at or under the merge cursor budget; a unit \
+             keeps its grant until it ends.",
+            snapshot.compaction_admission_granted_bytes,
+        ),
+    ] {
+        write_header(out, family, help, "gauge");
+        write_sample(out, family, &[Label::Mode(mode)], value);
     }
 
     write_header(
@@ -11955,6 +12085,8 @@ mod tests {
                 ravel_maintain::CompactionInputSkipReason::UnwritableStreamAttrs,
             ),
             Label::CompactionRefusedReason(ravel_maintain::CompactionRefusedReason::Geometry),
+            Label::DeadlineAbandonReason(ravel_maintain::compact::DeadlineAbandonReason::AfterPlan),
+            Label::AdmissionDeferReason(ravel_maintain::compact::AdmissionDeferReason::NoSlots),
             Label::HandBackReason(HandBackReason::RetiredIndex),
             Label::Cache(CacheFamily::Fetch),
             Label::DecodedCache(DecodedCacheKind::Part),
@@ -12017,6 +12149,8 @@ mod tests {
                 Label::SupersededHeldReason(_) => "reason",
                 Label::CompactionInputSkipReason(_) => "reason",
                 Label::CompactionRefusedReason(_) => "reason",
+                Label::DeadlineAbandonReason(_) => "reason",
+                Label::AdmissionDeferReason(_) => "reason",
                 Label::HandBackReason(_) => "reason",
                 Label::Cache(_) => "cache",
                 Label::DecodedCache(_) => "cache",
@@ -12114,6 +12248,10 @@ mod tests {
                 // CompactionRefusedReason (issue #3870) reuses the `reason`
                 // key.
                 "reason",
+                // DeadlineAbandonReason and AdmissionDeferReason (issue
+                // #4927) reuse the `reason` key.
+                "reason",
+                "reason",
                 // HandBackReason (issue #2600) reuses the `reason` key.
                 "reason",
                 "cache",
@@ -12206,8 +12344,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            54,
-            "exactly 54 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            56,
+            "exactly 56 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -16697,6 +16835,31 @@ mod tests {
                 (ravel_maintain::CompactionRefusedReason::ScratchHeadroom, 34),
                 (ravel_maintain::CompactionRefusedReason::ScratchLocked, 35),
             ],
+            compaction_deadline_abandoned: vec![
+                (
+                    ravel_maintain::compact::DeadlineAbandonReason::AfterPlan,
+                    41,
+                ),
+                (
+                    ravel_maintain::compact::DeadlineAbandonReason::EstimateAfterPlan,
+                    46,
+                ),
+                (
+                    ravel_maintain::compact::DeadlineAbandonReason::BetweenLevels,
+                    42,
+                ),
+                (
+                    ravel_maintain::compact::DeadlineAbandonReason::BeforePartPut,
+                    43,
+                ),
+            ],
+            compaction_admission_deferred: vec![
+                (ravel_maintain::compact::AdmissionDeferReason::NoSlots, 44),
+                (ravel_maintain::compact::AdmissionDeferReason::Estimate, 45),
+            ],
+            compaction_admission_granted_units: 2,
+            compaction_admission_granted_ceiling_bytes: 10_737_418_240,
+            compaction_admission_granted_bytes: 21_474_836_480,
             signals: vec![
                 MaintenanceSafetySignalSnapshot {
                     signal: Signal::Metrics,
@@ -16870,6 +17033,58 @@ mod tests {
                 "ravel_maintain_compaction_refused_total{{mode=\"maintain\",reason=\"{reason}\"}} \
                  {value}\n"
             );
+            assert!(body.contains(&sample), "missing {sample}in:\n{body}");
+        }
+        for (family, help_start, samples) in [
+            (
+                "ravel_maintain_compaction_deadline_abandoned_total",
+                "Compaction units abandoned because they crossed max_compaction_lifetime",
+                &[
+                    ("after_plan", 41),
+                    ("estimate_after_plan", 46),
+                    ("between_levels", 42),
+                    ("before_part_put", 43),
+                ][..],
+            ),
+            (
+                "ravel_maintain_compaction_admission_deferred_total",
+                "RLOG compaction units deferred to the next maintain tick",
+                &[("no_slots", 44), ("estimate", 45)][..],
+            ),
+        ] {
+            let help = format!("# HELP {family} {help_start}");
+            assert!(body.contains(&help), "missing {help} in:\n{body}");
+            let type_line = format!("# TYPE {family} counter\n");
+            assert!(body.contains(&type_line), "missing {type_line}in:\n{body}");
+            for (reason, value) in samples {
+                let sample = format!("{family}{{mode=\"maintain\",reason=\"{reason}\"}} {value}\n");
+                assert!(body.contains(&sample), "missing {sample}in:\n{body}");
+            }
+        }
+        // Issue #4927: the grant admission last made and what the running
+        // units hold, each a gauge with its own HELP line.
+        for (family, help_start, value) in [
+            (
+                "ravel_maintain_compaction_admission_granted_units",
+                "The k of the last RLOG compaction unit admission granted",
+                2u64,
+            ),
+            (
+                "ravel_maintain_compaction_admission_granted_ceiling_bytes",
+                "The resident ceiling, in bytes, of the last RLOG compaction unit admission granted",
+                10_737_418_240,
+            ),
+            (
+                "ravel_maintain_compaction_admission_granted_bytes",
+                "The resident ceilings, in bytes, the RLOG compaction units admitted and still running hold",
+                21_474_836_480,
+            ),
+        ] {
+            let help = format!("# HELP {family} {help_start}");
+            assert!(body.contains(&help), "missing {help} in:\n{body}");
+            let type_line = format!("# TYPE {family} gauge\n");
+            assert!(body.contains(&type_line), "missing {type_line}in:\n{body}");
+            let sample = format!("{family}{{mode=\"maintain\"}} {value}\n");
             assert!(body.contains(&sample), "missing {sample}in:\n{body}");
         }
         assert!(
@@ -18512,6 +18727,17 @@ mod tests {
                 .iter()
                 .map(|&reason| (reason, 1))
                 .collect(),
+            compaction_deadline_abandoned: ravel_maintain::compact::DeadlineAbandonReason::ALL
+                .iter()
+                .map(|&reason| (reason, 1))
+                .collect(),
+            compaction_admission_deferred: ravel_maintain::compact::AdmissionDeferReason::ALL
+                .iter()
+                .map(|&reason| (reason, 1))
+                .collect(),
+            compaction_admission_granted_units: 1,
+            compaction_admission_granted_ceiling_bytes: 1,
+            compaction_admission_granted_bytes: 1,
             signals: vec![MaintenanceSafetySignalSnapshot {
                 signal: Signal::Metrics,
                 conservation_aborts: 1,
