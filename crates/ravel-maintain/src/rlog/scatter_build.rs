@@ -93,7 +93,11 @@ pub(super) enum ScatterBuildError {
         "scatter build stream {stream} carries {carried} bytes into its next window, \
          over the window budget of {budget}"
     )]
-    CarryOverBudget { stream: u32, carried: u64, budget: u64 },
+    CarryOverBudget {
+        stream: u32,
+        carried: u64,
+        budget: u64,
+    },
 }
 
 impl From<ScatterError> for ScatterBuildError {
@@ -480,8 +484,7 @@ impl Held {
                 frag.stream
             )));
         }
-        if frag.source_rows.len() != n || frag.batch.ts_ns.len() != n || n != entry.rows as usize
-        {
+        if frag.source_rows.len() != n || frag.batch.ts_ns.len() != n || n != entry.rows as usize {
             return Err(invariant(format!(
                 "fragment of stream {ordinal} has {n} rows, {} source rows and {} timestamps \
                  for an entry of {}",
@@ -683,6 +686,9 @@ async fn load_window(
     .await
 }
 
+/// Each stream's chunk entries, each beside the index of its reader.
+type StreamEntries = Vec<Vec<(usize, ChunkEntry)>>;
+
 /// Every reader's chunk entries for `streams`, per stream sorted by
 /// `(lower bound, lowest input, first key, reader)`, each stream's checked to
 /// carry one id and `stream_records[j]` rows in all; and the largest frame.
@@ -691,8 +697,8 @@ fn list_entries(
     streams: Range<usize>,
     stream_records: &[u64],
     w: i64,
-) -> Result<(Vec<Vec<(usize, ChunkEntry)>>, u64), ScatterBuildError> {
-    let mut by_stream: Vec<Vec<(usize, ChunkEntry)>> = streams.clone().map(|_| Vec::new()).collect();
+) -> Result<(StreamEntries, u64), ScatterBuildError> {
+    let mut by_stream: StreamEntries = streams.clone().map(|_| Vec::new()).collect();
     let mut largest = 0u64;
     for (i, reader) in readers.iter().enumerate() {
         for (k, range) in reader.ranges().iter().enumerate() {
@@ -714,7 +720,10 @@ fn list_entries(
         let want = stream_records.get(j).copied().unwrap_or(0);
         let mut rows = 0u64;
         for (_, e) in entries.iter() {
-            if entries.first().is_some_and(|(_, f)| f.stream.id != e.stream.id) {
+            if entries
+                .first()
+                .is_some_and(|(_, f)| f.stream.id != e.stream.id)
+            {
                 return Err(invariant(format!(
                     "stream {j} has fragments of two stream ids"
                 )));
@@ -804,7 +813,9 @@ impl PartCutter {
             return Ok(());
         }
         if batch.ts_ns.len() != n {
-            return Err(invariant(format!("batch of {n} rows has short row columns")));
+            return Err(invariant(format!(
+                "batch of {n} rows has short row columns"
+            )));
         }
         let blob_lens: Vec<usize> = batch.stream_attrs.iter().map(Vec::len).collect();
         let estimates = row_estimates(&batch, &blob_lens)?;
@@ -1754,14 +1765,8 @@ pub(super) async fn build_parts(
                         writer: Arc::clone(&output.writer),
                     };
                     tokio::spawn(
-                        build_worker(
-                            Arc::clone(&shared),
-                            worker,
-                            workers,
-                            worker_config,
-                            output,
-                        )
-                        .with_current_subscriber(),
+                        build_worker(Arc::clone(&shared), worker, workers, worker_config, output)
+                            .with_current_subscriber(),
                     )
                 })
                 .collect(),
@@ -1973,7 +1978,7 @@ mod tests {
                 &[
                     service,
                     ("code".to_string(), AttrValue::I64(j as i64)),
-                    ("ok".to_string(), AttrValue::Bool(j % 2 == 0)),
+                    ("ok".to_string(), AttrValue::Bool(j.is_multiple_of(2))),
                 ],
                 "scope",
                 "1.0",
@@ -2029,7 +2034,7 @@ mod tests {
         if r & (1 << 40) != 0 {
             out.push(("flag".to_string(), AttrValue::Bool(r & (1 << 41) != 0)));
         }
-        if (r >> 42) % 4 == 0 {
+        if (r >> 42).is_multiple_of(4) {
             out.push((
                 "request".to_string(),
                 AttrValue::Str(format!("req-{:x}", r >> 44)),
@@ -2047,13 +2052,13 @@ mod tests {
             severity_num: (i % 24) as u8 + 1,
             severity_text: ["INFO", "WARN", ""][(i % 3) as usize].to_string(),
             body: format!("line {} of {j}", i % 17),
-            trace_id: (i % 4 != 0).then(|| {
+            trace_id: (!i.is_multiple_of(4)).then(|| {
                 let mut t = [0u8; 16];
                 t[..8].copy_from_slice(&ts_ns.to_be_bytes());
                 t[8..].copy_from_slice(&i.to_be_bytes());
                 t
             }),
-            span_id: (i % 5 == 0).then(|| i.to_be_bytes()),
+            span_id: i.is_multiple_of(5).then(|| i.to_be_bytes()),
             flags: (i % 3) as u32,
             attrs: attrs(rng, i),
         }
@@ -2071,7 +2076,7 @@ mod tests {
         let mut next_source = [0u64; INPUTS as usize];
         let mut rows = Vec::with_capacity(n);
         let mut frags = Vec::with_capacity(n);
-        for j in 0..n {
+        for (j, stream_blob) in blobs.iter().enumerate() {
             let count = match (spec.big, spec.single) {
                 (Some((b, big)), _) if b == j => big,
                 (_, Some(s)) if s == j => 1,
@@ -2101,7 +2106,7 @@ mod tests {
                 .map(|(i, &ts)| Row {
                     input: row_input[i],
                     source_row: 0,
-                    record: record(j, &blobs[j], ts, i as u64, &mut rng),
+                    record: record(j, stream_blob, ts, i as u64, &mut rng),
                 })
                 .collect();
             for &input in &inputs {
@@ -2304,8 +2309,12 @@ mod tests {
             ("code".to_string(), DeclaredStatType::I64),
             ("ok".to_string(), DeclaredStatType::Bool),
         ];
-        let streams: BTreeMap<LogStreamId, Vec<u8>> =
-            fx.ids.iter().copied().zip(fx.blobs.iter().cloned()).collect();
+        let streams: BTreeMap<LogStreamId, Vec<u8>> = fx
+            .ids
+            .iter()
+            .copied()
+            .zip(fx.blobs.iter().cloned())
+            .collect();
         Arc::new(DeclaredSchema::build(&declared, &streams, true))
     }
 
@@ -2510,11 +2519,7 @@ mod tests {
                                 row_tracker.memory_target_flushes(),
                                 "{what}"
                             );
-                            assert_eq!(
-                                tracker.live_bytes(),
-                                MergeLiveBytes::default(),
-                                "{what}"
-                            );
+                            assert_eq!(tracker.live_bytes(), MergeLiveBytes::default(), "{what}");
                             assert_eq!(live_scratch(&readers), 0, "{what}");
                         }
                     }
@@ -2692,7 +2697,9 @@ mod tests {
             panic!("refused with {refused}");
         };
         assert_eq!((stream, carried, budget), (0, first, first / 2));
-        let objects = ravel_object_store::list_all(&store, "").await.expect("list");
+        let objects = ravel_object_store::list_all(&store, "")
+            .await
+            .expect("list");
         assert!(objects.is_empty(), "{} objects PUT", objects.len());
 
         let unit = UnitDir::new();
@@ -2705,7 +2712,9 @@ mod tests {
             .await
             .expect("build");
         assert!(built.parts.len() >= 2);
-        let objects = ravel_object_store::list_all(&store, "").await.expect("list");
+        let objects = ravel_object_store::list_all(&store, "")
+            .await
+            .expect("list");
         assert_eq!(objects.len(), built.parts.len());
     }
 
@@ -2722,7 +2731,10 @@ mod tests {
         let ranges = fx.reader_ranges().len();
         for (i, r) in readers.iter().enumerate() {
             for k in 0..ranges {
-                assert!(!r.entries(k).expect("entries").is_empty(), "reader {i} range {k}");
+                assert!(
+                    !r.entries(k).expect("entries").is_empty(),
+                    "reader {i} range {k}"
+                );
             }
         }
         let case = Case {
@@ -2811,7 +2823,7 @@ mod tests {
         let mut next_source = [0u64; INPUTS as usize];
         let mut rows = Vec::with_capacity(n);
         let mut frags = Vec::with_capacity(n);
-        for j in 0..n {
+        for (j, stream_blob) in blobs.iter().enumerate() {
             let (count, per_frag) = if j % 25 < 4 { (8192, 4096) } else { (344, 344) };
             let inputs: Vec<u32> = if j % 3 == 0 {
                 (0..1 + (j / 3) as u32 % INPUTS).collect()
@@ -2828,7 +2840,7 @@ mod tests {
                 .map(|(i, &ts)| Row {
                     input: inputs[(i / 8) % inputs.len()],
                     source_row: 0,
-                    record: record(j, &blobs[j], ts, i as u64, &mut rng),
+                    record: record(j, stream_blob, ts, i as u64, &mut rng),
                 })
                 .collect();
             for r in &mut stream_rows {
@@ -2838,8 +2850,13 @@ mod tests {
             let stream_frags = (0..count / per_frag)
                 .map(|f| {
                     let mut pieces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-                    for i in f * per_frag..(f + 1) * per_frag {
-                        pieces.entry(stream_rows[i].input).or_default().push(i);
+                    for (i, r) in stream_rows
+                        .iter()
+                        .enumerate()
+                        .skip(f * per_frag)
+                        .take(per_frag)
+                    {
+                        pieces.entry(r.input).or_default().push(i);
                     }
                     Frag {
                         reader: j + f,
