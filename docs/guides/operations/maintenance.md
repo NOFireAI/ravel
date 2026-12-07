@@ -540,11 +540,15 @@ same compaction record as the two-level merge.
 
 The route is off by default. It is turned on by the compactor setting
 `rlog_scatter_route`, which `ravel-cli maintain compact-bucket` and
-`compact-tenant` set with `--scatter`; no `ravel-server` flag sets it.
-`--scatter` needs `--scratch-dir`, and `--scatter-scratch-need-percent <n>`
-sets the route's scratch need to `<n>` percent of a unit's stored input
-bytes, 130 by default. Both are refused before any store request when given
-without what they need, and so is a percentage below 100. When the route is
+`compact-tenant` set with `--scatter`, and a `--mode maintain` server with
+`--maintain-rlog-scatter`. `--scatter` needs `--scratch-dir`, and
+`--scatter-scratch-need-percent <n>` sets the route's scratch need to `<n>`
+percent of a unit's stored input bytes, 130 by default. Both are refused
+before any store request when given without what they need, and so is a
+percentage below 100. The server's spellings follow the same rules and are
+refused at startup: `--maintain-rlog-scatter` needs `--maintain-scratch-dir`,
+and `--maintain-rlog-scatter-scratch-need-percent <n>` needs
+`--maintain-rlog-scatter` and is at least 100. When the route is
 on, only a compaction unit that would otherwise take the two-level merge
 reaches it: a unit that merges in one pass keeps that merge, and rewrites and
 erasure rewrites never reach the route. It uses the two-level merge's scratch
@@ -587,8 +591,10 @@ route. The spill writes one fragment per stream per group of inputs, so a
 unit whose groups each hold one or two inputs can write more than 1.3 times
 its stored bytes. On the test fixtures it wrote 2 to 3 times. Such a unit is
 refused as `scratch_need` and built by the two-level merge.
-`--scatter-scratch-need-percent` raises the route's need alone: the
-two-level merge that builds a refused unit is still admitted at 1.3 times.
+`--scatter-scratch-need-percent` (on the server,
+`--maintain-rlog-scatter-scratch-need-percent`) raises the route's need
+alone: the two-level merge that builds a refused unit is still admitted at
+1.3 times.
 
 **Counters.** Two log lines carry three figures for the run: `compaction merge
 ended` and `compaction store requests by phase`. `scatter_rows` counts the
