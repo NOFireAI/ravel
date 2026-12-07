@@ -1,8 +1,9 @@
 //! Prototype measurement for issue #4978: thread CPU per log line of turning
 //! OTLP/HTTP logs request bodies into the RLOG objects the flush writes, by
 //! today's row path (arm R) and by walking the protobuf bytes straight into
-//! per-shard columnar batches (arms D-N and D-1). See
-//! benchmarks/logs-ingest-cpu/README.md for what the arms cover.
+//! per-shard columnar batches (arms D-N and D-1), and the same over gzip
+//! bodies (arms RG, DG-c and DG-x). See benchmarks/logs-ingest-cpu/README.md
+//! for what the arms cover.
 //!
 //! Every arm runs over the same fixture, windowed into objects of
 //! `--requests-per-object` requests per shard, and the arms interleave
@@ -19,7 +20,7 @@ mod logs_direct_proto;
 
 use std::time::{Duration, Instant};
 
-use logs_direct_proto::{Arm, ArmInput, ArmRun, WalkConfig, checks, run_arm};
+use logs_direct_proto::{Arm, ArmInput, ArmRun, Stages, WalkConfig, checks, gzip_body, run_arm};
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, TENANT, loadavg, now_ns};
 use ravel_otlp::LogIngestLimits;
 use ravel_server::ipcrypt::IpcryptPolicy;
@@ -156,8 +157,14 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     let rules = IpcryptPolicy::disabled()
         .rules_for(&TenantId::new(TENANT))
         .map_err(|e| anyhow::anyhow!("ipcrypt rules: {e:?}"))?;
+    let gz_bodies = fixture
+        .bodies
+        .iter()
+        .map(|b| gzip_body(b))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let input = ArmInput {
         bodies: &fixture.bodies,
+        gz_bodies: &gz_bodies,
         lines: &fixture.lines,
         requests_per_object: args.requests_per_object,
         walk: WalkConfig {
@@ -176,9 +183,10 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         );
     }
     let wire: usize = fixture.bodies.iter().map(|b| b.len()).sum();
+    let gz_wire: usize = gz_bodies.iter().map(|b| b.len()).sum();
     println!(
         "fixture: cluster shape, seed {:#x}, {} requests x {} lines, {} shards, {} windows of {} \
-         requests, {:.0} wire bytes per line, built {} time(s)",
+         requests, {:.0} wire bytes per line uncompressed, {:.0} gzip, built {} time(s)",
         args.seed,
         fixture.bodies.len(),
         fixture_config.records_per_request,
@@ -186,6 +194,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         windows,
         args.requests_per_object,
         wire as f64 / fixture.lines_total() as f64,
+        gz_wire as f64 / fixture.lines_total() as f64,
         builds.count(),
     );
 
@@ -302,75 +311,120 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     println!();
-    println!("saving per line, us, paired within each round");
-    let mut kill = Vec::new();
-    let r_med = min_med_max(rounds.iter().map(|r| r.whole(Arm::Row)).collect()).1;
-    for arm in [Arm::DirectN, Arm::DirectOne] {
-        let (lo, med, hi) = min_med_max(
-            rounds
-                .iter()
-                .map(|r| r.whole(Arm::Row) - r.whole(arm))
-                .collect(),
-        );
-        println!(
-            "R - {:<4} min {lo:.3} median {med:.3} max {hi:.3}",
-            arm.name()
-        );
-        kill.push((
-            format!("{}: saving < 3", arm.name()),
-            med < 3.0,
-            format!("median saving {med:.3}"),
-        ));
-        kill.push((
-            format!("{}: saving < R - 24 when R > 27", arm.name()),
-            r_med > 27.0 && med < r_med - 24.0,
-            format!(
-                "R median {r_med:.3}, R - 24 = {:.3}, saving {med:.3}",
-                r_med - 24.0
-            ),
-        ));
-    }
-    let objects_differ = rounds
-        .iter()
-        .any(|r| checks(&r.runs).map(|c| !c[0].pass).unwrap_or(true));
-    kill.push((
-        "object bytes differ".to_string(),
-        objects_differ,
-        format!("in {} rounds", rounds.len()),
-    ));
-    let encode = |arm: Arm| {
-        min_med_max(
-            rounds
-                .iter()
-                .map(|r| {
-                    let run = r.run(arm);
-                    us_per_line(run.stages.encode, run.lines_sent)
-                })
-                .collect(),
-        )
-        .1
+    let median_of = |f: &dyn Fn(&Round) -> f64| min_med_max(rounds.iter().map(f).collect()).1;
+    let stage = |arm: Arm, pick: fn(&Stages) -> u64| {
+        median_of(&|r: &Round| {
+            let run = r.run(arm);
+            us_per_line(pick(&run.stages), run.lines_sent)
+        })
     };
-    let (enc_r, enc_n, enc_1) = (
-        encode(Arm::Row),
-        encode(Arm::DirectN),
-        encode(Arm::DirectOne),
-    );
-    kill.push((
-        "D-N encode > R encode + 1 and D-1 does not recover it".to_string(),
-        enc_n > enc_r + 1.0 && enc_1 > enc_r + 1.0,
-        format!("median encode R {enc_r:.3}, D-N {enc_n:.3}, D-1 {enc_1:.3}"),
-    ));
-    println!();
-    println!("kill criteria");
-    let mut killed = false;
-    for (name, hit, detail) in &kill {
-        killed |= hit;
-        println!(
-            "  {name}: {} ({detail})",
-            if *hit { "HOLDS" } else { "does not hold" }
-        );
+    println!("median inflate per line, us, over every round");
+    for arm in Arm::ALL.into_iter().filter(|a| a.gzip()) {
+        println!("  {:<4} {:.3}", arm.name(), stage(arm, |s| s.inflate));
     }
-    println!("verdict: {}", if killed { "KILLED" } else { "not killed" });
+
+    println!();
+    println!("saving per line, us, paired within each round");
+    let inflate_rg = stage(Arm::RowGz, |s| s.inflate);
+    let encode = |arm: Arm| stage(arm, |s| s.encode);
+    for enc in ENCODINGS {
+        // The gzip encoding's absolute thresholds carry RG's inflate.
+        let extra = if enc.row.gzip() { inflate_rg } else { 0.0 };
+        let row = enc.row.name();
+        let r_med = median_of(&|r: &Round| r.whole(enc.row));
+        let mut kill = Vec::new();
+        let mut best = f64::INFINITY;
+        for arm in enc.direct {
+            let (lo, med, hi) = min_med_max(
+                rounds
+                    .iter()
+                    .map(|r| r.whole(enc.row) - r.whole(arm))
+                    .collect(),
+            );
+            println!(
+                "{row} - {:<4} min {lo:.3} median {med:.3} max {hi:.3}",
+                arm.name()
+            );
+            kill.push((
+                format!("{}: saving < 3", arm.name()),
+                med < 3.0,
+                format!("median saving {med:.3}"),
+            ));
+            best = best.min(median_of(&|r: &Round| r.whole(arm)));
+        }
+        kill.push((
+            format!(
+                "{row} > {:.3} and the better direct arm > {:.3}",
+                27.0 + extra,
+                24.0 + extra
+            ),
+            r_med > 27.0 + extra && best > 24.0 + extra,
+            format!("{row} median {r_med:.3}, better direct arm median {best:.3}"),
+        ));
+        let differ = rounds.iter().any(|r| {
+            let base = &r.run(Arm::Row).objects;
+            std::iter::once(enc.row)
+                .chain(enc.direct)
+                .any(|arm| &r.run(arm).objects != base)
+        });
+        kill.push((
+            "object bytes differ from R in an arm of this encoding".to_string(),
+            differ,
+            format!("in {} rounds", rounds.len()),
+        ));
+        let (enc_row, enc_merged, enc_r) =
+            (encode(enc.row), encode(Arm::DirectOne), encode(Arm::Row));
+        for arm in enc.direct.into_iter().filter(|&a| a != Arm::DirectOne) {
+            let enc_arm = encode(arm);
+            kill.push((
+                format!(
+                    "{} encode > {row} encode + 1 and merging (D-1 against R) does not recover it",
+                    arm.name()
+                ),
+                enc_arm > enc_row + 1.0 && enc_merged > enc_r + 1.0,
+                format!(
+                    "median encode {row} {enc_row:.3}, {} {enc_arm:.3}; R {enc_r:.3}, D-1 {enc_merged:.3}",
+                    arm.name()
+                ),
+            ));
+        }
+        println!();
+        println!("kill criteria, {} (threshold offset {extra:.3})", enc.name);
+        let mut killed = false;
+        for (name, hit, detail) in &kill {
+            killed |= hit;
+            println!(
+                "  {name}: {} ({detail})",
+                if *hit { "HOLDS" } else { "does not hold" }
+            );
+        }
+        println!(
+            "verdict {}: {}",
+            enc.name,
+            if killed { "KILLED" } else { "not killed" }
+        );
+        println!();
+    }
     println!("checks: {}", if all_pass { "all pass" } else { "FAILED" });
     Ok(all_pass)
 }
+
+/// One request encoding's row arm and the direct arms priced against it.
+struct Encoding {
+    name: &'static str,
+    row: Arm,
+    direct: [Arm; 2],
+}
+
+const ENCODINGS: [Encoding; 2] = [
+    Encoding {
+        name: "uncompressed",
+        row: Arm::Row,
+        direct: [Arm::DirectN, Arm::DirectOne],
+    },
+    Encoding {
+        name: "gzip",
+        row: Arm::RowGz,
+        direct: [Arm::DirectGzContiguous, Arm::DirectGzChunked],
+    },
+];

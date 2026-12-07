@@ -15,8 +15,11 @@ mod logs_direct_proto;
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use logs_direct_proto::{
-    Arm, ArmInput, Bail, WalkConfig, checks, encode, flush_rlog_config, run_arm, walk_request,
+    Arm, ArmInput, Bail, GzRefusal, GzWalkError, MAX_INFLATED_BODY_BYTES, WalkConfig, Walked,
+    checks, encode, flush_rlog_config, gzip_body, gzip_trailer_size, run_arm, walk_chunks,
+    walk_gzip_chunked, walk_gzip_contiguous, walk_request,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, TENANT, now_ns};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -659,21 +662,25 @@ fn walker_bails_on_invalid_utf8_in_every_string_field_prost_validates() {
     }
 }
 
+/// The small request the mutation tests truncate and flip.
+fn mutation_body(ts: i64) -> Vec<u8> {
+    let mut r1 = record(ts, "hello", vec![s("a", "x"), i("n", 300), b("t", true)]);
+    r1.trace_id = vec![7; 16];
+    let r2 = record(ts + 1, "w", vec![d("f", 0.5), s("a", "y")]);
+    request(vec![resource_logs(
+        vec![s("host.name", "h1")],
+        vec![scope_logs(Some(scope("lib", "2", vec![])), vec![r1, r2])],
+    )])
+}
+
 /// Every truncation and three bit flips at every offset of one small
 /// request: the walker bails, or prost accepts and the row path stores the
 /// same batches.
 #[test]
 fn mutated_requests_bail_or_equal_the_row_path() {
     let ingest = now_ns();
-    let ts = ingest - SECOND;
     let cfg = walk_config(ingest);
-    let mut r1 = record(ts, "hello", vec![s("a", "x"), i("n", 300), b("t", true)]);
-    r1.trace_id = vec![7; 16];
-    let r2 = record(ts + 1, "w", vec![d("f", 0.5), s("a", "y")]);
-    let body = request(vec![resource_logs(
-        vec![s("host.name", "h1")],
-        vec![scope_logs(Some(scope("lib", "2", vec![])), vec![r1, r2])],
-    )]);
+    let body = mutation_body(ingest - SECOND);
     let rules = rules();
     let (mut accepted, mut bailed, mut stricter) = (0usize, 0usize, 0usize);
     let mut check = |mutated: &[u8], what: String| match walk_request(mutated, &cfg) {
@@ -710,9 +717,22 @@ fn mutated_requests_bail_or_equal_the_row_path() {
     assert!(bailed > body.len(), "bailed {bailed}");
 }
 
-fn harness_input<'a>(fixture: &'a Fixture, rules: &'a TenantRules) -> ArmInput<'a> {
+fn gzip_all(fixture: &Fixture) -> Vec<Bytes> {
+    fixture
+        .bodies
+        .iter()
+        .map(|b| gzip_body(b).unwrap())
+        .collect()
+}
+
+fn harness_input<'a>(
+    fixture: &'a Fixture,
+    gz_bodies: &'a [Bytes],
+    rules: &'a TenantRules,
+) -> ArmInput<'a> {
     ArmInput {
         bodies: &fixture.bodies,
+        gz_bodies,
         lines: &fixture.lines,
         requests_per_object: 2,
         walk: walk_config(now_ns()),
@@ -724,14 +744,15 @@ fn harness_input<'a>(fixture: &'a Fixture, rules: &'a TenantRules) -> ArmInput<'
 fn harness_arms_write_byte_equal_objects_and_pass_every_check() {
     let (fixture, _) = small_fixture(8_000);
     let rules = rules();
-    let input = harness_input(&fixture, &rules);
+    let gz = gzip_all(&fixture);
+    let input = harness_input(&fixture, &gz, &rules);
     let builds = FixtureBuilds::default();
     let runs: Vec<_> = Arm::ALL
         .iter()
         .map(|&arm| run_arm(arm, &input, &builds, &mut |_| {}).unwrap())
         .collect();
     let results = checks(&runs).unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 6);
     for c in &results {
         assert!(c.pass, "{}: {}", c.name, c.detail);
     }
@@ -739,17 +760,61 @@ fn harness_arms_write_byte_equal_objects_and_pass_every_check() {
         runs[0].objects.iter().flatten().count(),
         2 * SHARDS as usize
     );
+    let raw: u64 = fixture.bodies.iter().map(|b| b.len() as u64).sum();
     for run in &runs {
         assert_eq!(run.lines_sent, 8_000);
         assert!(run.stages.whole >= run.stages.staged(), "{:?}", run.arm);
+        if run.arm.gzip() {
+            assert!(run.stages.inflate > 0, "{:?}", run.arm);
+            assert_eq!(run.inflated_bytes, raw, "{:?}", run.arm);
+        } else {
+            assert_eq!(run.stages.inflate, 0, "{:?}", run.arm);
+            assert_eq!(run.inflated_bytes, 0, "{:?}", run.arm);
+        }
     }
+}
+
+#[test]
+fn a_wrong_inflate_or_a_refusal_fails_its_check() {
+    let (fixture, _) = small_fixture(4_000);
+    let rules = rules();
+    let gz = gzip_all(&fixture);
+    let input = harness_input(&fixture, &gz, &rules);
+    let builds = FixtureBuilds::default();
+    let mut runs: Vec<_> = Arm::ALL
+        .iter()
+        .map(|&arm| run_arm(arm, &input, &builds, &mut |_| {}).unwrap())
+        .collect();
+    runs[3].inflated_mismatch.push(0);
+    let failed = |runs: &[_]| -> Vec<&'static str> {
+        checks(runs)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.pass)
+            .map(|c| c.name)
+            .collect()
+    };
+    assert_eq!(
+        failed(&runs),
+        ["inflated bytes equal the uncompressed bodies"]
+    );
+    runs[3].inflated_mismatch.clear();
+    runs[5].inflated_bytes -= 1;
+    assert_eq!(
+        failed(&runs),
+        ["inflated bytes equal the uncompressed bodies"]
+    );
+    runs[5].inflated_bytes += 1;
+    runs[4].refusals.push((0, GzRefusal::TooShort));
+    assert_eq!(failed(&runs), ["no walker bail and no inflate refusal"]);
 }
 
 #[test]
 fn a_fixture_build_inside_an_arm_timer_fails_the_check() {
     let (fixture, config) = small_fixture(4_000);
     let rules = rules();
-    let input = harness_input(&fixture, &rules);
+    let gz = gzip_all(&fixture);
+    let input = harness_input(&fixture, &gz, &rules);
     let builds = FixtureBuilds::default();
     let mut runs = Vec::new();
     for arm in Arm::ALL {
@@ -774,7 +839,8 @@ fn a_fixture_build_inside_an_arm_timer_fails_the_check() {
 fn object_mismatch_and_missing_lines_fail_their_checks() {
     let (fixture, _) = small_fixture(4_000);
     let rules = rules();
-    let input = harness_input(&fixture, &rules);
+    let gz = gzip_all(&fixture);
+    let input = harness_input(&fixture, &gz, &rules);
     let builds = FixtureBuilds::default();
     let mut runs: Vec<_> = Arm::ALL
         .iter()
@@ -792,5 +858,213 @@ fn object_mismatch_and_missing_lines_fail_their_checks() {
             "lines encoded equal lines sent",
             "projection total equals the row path's"
         ]
+    );
+}
+
+/// Asserts the chunked walk produced exactly what the contiguous walk did:
+/// equal pieces and totals, or the same bail.
+fn assert_same_walk(got: Result<Walked, Bail>, want: &Result<Walked, Bail>, what: &str) {
+    match (got, want) {
+        (Ok(g), Ok(w)) => {
+            assert_eq!(g.projected, w.projected, "{what}: projection");
+            assert_eq!(g.lines, w.lines, "{what}: lines");
+            assert!(g.pieces == w.pieces, "{what}: pieces differ");
+        }
+        (Err(g), Err(w)) => assert_eq!(g, *w, "{what}: bail"),
+        (g, w) => panic!(
+            "{what}: chunked walk {:?}, contiguous walk {:?}",
+            g.map(|x| x.lines),
+            w.as_ref().map(|x| x.lines)
+        ),
+    }
+}
+
+/// `body` cut into chunks of `size` bytes, the last one shorter.
+fn split(body: &[u8], size: usize) -> Vec<Bytes> {
+    body.chunks(size).map(Bytes::copy_from_slice).collect()
+}
+
+fn gz_walked(r: Result<Walked, GzWalkError>) -> Result<Walked, Bail> {
+    r.map_err(|e| match e {
+        GzWalkError::Bail(b) => b,
+        GzWalkError::Refused(g) => panic!("inflate refused a well-formed body: {g:?}"),
+    })
+}
+
+/// Every fixture request, gzip-compressed, walks through both gzip entries
+/// to exactly the uncompressed walk, which the tests above hold equal to
+/// the row path.
+#[test]
+fn gzip_fixture_requests_walk_to_the_uncompressed_walk() {
+    let (fixture, _) = small_fixture(6_000);
+    let cfg = walk_config(now_ns());
+    for (i, body) in fixture.bodies.iter().enumerate() {
+        let want = walk_request(body, &cfg);
+        assert!(want.is_ok(), "fixture request {i}: {:?}", want.err());
+        let gz = gzip_body(body).unwrap();
+        assert!(gz.len() < body.len() / 2, "fixture request {i}: gzip size");
+        let contiguous = walk_gzip_contiguous(&gz, MAX_INFLATED_BODY_BYTES, &cfg);
+        assert_same_walk(gz_walked(contiguous), &want, &format!("DG-c request {i}"));
+        let chunked = walk_gzip_chunked(&gz, MAX_INFLATED_BODY_BYTES, &cfg);
+        assert_same_walk(gz_walked(chunked), &want, &format!("DG-x request {i}"));
+    }
+}
+
+#[test]
+fn gzip_generated_requests_walk_to_the_uncompressed_walk() {
+    let ingest = now_ns();
+    let cfg = walk_config(ingest);
+    for (what, body) in generated(ingest - 60 * SECOND) {
+        let want = walk_request(&body, &cfg);
+        let gz = gzip_body(&body).unwrap();
+        let contiguous = walk_gzip_contiguous(&gz, MAX_INFLATED_BODY_BYTES, &cfg);
+        assert_same_walk(gz_walked(contiguous), &want, &format!("DG-c {what}"));
+        let chunked = walk_gzip_chunked(&gz, MAX_INFLATED_BODY_BYTES, &cfg);
+        assert_same_walk(gz_walked(chunked), &want, &format!("DG-x {what}"));
+    }
+}
+
+/// The chunked walker against the contiguous one at chunk sizes that put a
+/// boundary inside every kind of field: keys, length varints, strings,
+/// fixed-width values and whole records.
+#[test]
+fn chunked_walk_equals_the_contiguous_walk_at_every_boundary() {
+    let ingest = now_ns();
+    let cfg = walk_config(ingest);
+    let mut straddled = 0usize;
+    for (what, body) in generated(ingest - 60 * SECOND) {
+        let want = walk_request(&body, &cfg);
+        for size in (1..=24).chain([31, 64, 127, 500]) {
+            let chunks = split(&body, size);
+            straddled += chunks.len() - 1;
+            assert_same_walk(
+                walk_chunks(&chunks, &cfg),
+                &want,
+                &format!("{what} in chunks of {size}"),
+            );
+        }
+    }
+    let (fixture, _) = small_fixture(2_000);
+    let body = &fixture.bodies[0];
+    let want = walk_request(body, &cfg);
+    assert!(want.is_ok());
+    for size in [7, 1_000, 4_096, 65_536] {
+        assert_same_walk(
+            walk_chunks(&split(body, size), &cfg),
+            &want,
+            &format!("fixture request in chunks of {size}"),
+        );
+    }
+    assert!(straddled > 1_000, "{straddled} boundaries");
+}
+
+/// Every truncation and bit flip of the mutation request, walked in chunks
+/// of 1, 3 and 5 bytes, gives the contiguous walker's answer: the same
+/// pieces or the same bail.
+#[test]
+fn mutated_requests_walk_the_same_in_chunks() {
+    let ingest = now_ns();
+    let cfg = walk_config(ingest);
+    let body = mutation_body(ingest - SECOND);
+    let check = |mutated: &[u8], what: &str| {
+        let want = walk_request(mutated, &cfg);
+        for size in [1, 3, 5] {
+            assert_same_walk(
+                walk_chunks(&split(mutated, size), &cfg),
+                &want,
+                &format!("{what}, chunks of {size}"),
+            );
+        }
+    };
+    for len in 0..body.len() {
+        check(&body[..len], &format!("truncated to {len}"));
+    }
+    for at in 0..body.len() {
+        for mask in [0x01u8, 0x80, 0xff] {
+            let mut m = body.clone();
+            m[at] ^= mask;
+            check(&m, &format!("byte {at} xor {mask:#04x}"));
+        }
+    }
+}
+
+fn refusal(r: Result<Walked, GzWalkError>, what: &str) -> GzRefusal {
+    match r {
+        Err(GzWalkError::Refused(g)) => g,
+        Err(GzWalkError::Bail(b)) => panic!("{what}: inflated and walked to a bail {b:?}"),
+        Ok(w) => panic!("{what}: walked {} lines", w.lines),
+    }
+}
+
+fn with_trailer_size(gz: &[u8], size: u32) -> Vec<u8> {
+    let mut out = gz.to_vec();
+    let at = out.len() - 4;
+    out[at..].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+/// A truncated gzip stream, a trailer whose size lies in either direction,
+/// and a size over the cap: both gzip entries refuse each at the inflate,
+/// before the walker runs and so before any batch exists.
+#[test]
+fn gzip_entries_refuse_bad_streams_before_walking() {
+    let ingest = now_ns();
+    let cfg = walk_config(ingest);
+    let raw = mutation_body(ingest - SECOND);
+    let gz = gzip_body(&raw).unwrap().to_vec();
+    let size = raw.len();
+    assert_eq!(gzip_trailer_size(&gz), Ok(size));
+    let cap = MAX_INFLATED_BODY_BYTES;
+    type Entry = fn(&[u8], usize, &WalkConfig) -> Result<Walked, GzWalkError>;
+    let entries: [(&str, Entry); 2] = [
+        ("contiguous", walk_gzip_contiguous),
+        ("chunked", walk_gzip_chunked),
+    ];
+    for (name, entry) in entries {
+        assert!(entry(&gz, cap, &cfg).is_ok(), "{name}: the intact body");
+        for len in 0..gz.len() {
+            refusal(
+                entry(&gz[..len], cap, &cfg),
+                &format!("{name} truncated to {len}"),
+            );
+        }
+        for lie in [size - 1, size + 1, size / 2, size * 2] {
+            let lying = with_trailer_size(&gz, lie as u32);
+            refusal(
+                entry(&lying, cap, &cfg),
+                &format!("{name} trailer says {lie}"),
+            );
+        }
+        assert_eq!(
+            refusal(
+                entry(&gz, size - 1, &cfg),
+                &format!("{name} cap below size")
+            ),
+            GzRefusal::OverLimit { size },
+            "{name}"
+        );
+        assert!(entry(&gz, size, &cfg).is_ok(), "{name}: cap equal to size");
+    }
+    // The contiguous inflate refuses a trailer that says less than the
+    // stream holds by its own length check, since it stops reading before
+    // the decoder reaches the trailer.
+    for lie in [size - 1, size / 2] {
+        let lying = with_trailer_size(&gz, lie as u32);
+        assert_eq!(
+            refusal(
+                walk_gzip_contiguous(&lying, cap, &cfg),
+                &format!("trailer says {lie}")
+            ),
+            GzRefusal::LengthMismatch {
+                trailer: lie,
+                inflated: lie + 1
+            }
+        );
+    }
+    // A trailer claiming more than the cap is refused before any inflate.
+    let huge = with_trailer_size(&gz, (cap + 1) as u32);
+    assert_eq!(
+        refusal(walk_gzip_contiguous(&huge, cap, &cfg), "trailer over cap"),
+        GzRefusal::OverLimit { size: cap + 1 }
     );
 }

@@ -9,13 +9,24 @@
 //! record kept, no attribute dropped, no body converted. Anything else is a
 //! typed [`Bail`] and yields nothing, so a caller would fall back to the row
 //! path for that request.
+//!
+//! For gzip bodies there are two entries: [`walk_gzip_contiguous`] inflates
+//! into one buffer sized from the gzip trailer and walks it with
+//! [`walk_request`]; [`walk_gzip_chunked`] inflates into the chunks the
+//! server's inflate retains and walks them with [`walk_chunks`], without a
+//! contiguous copy. A refused inflate is a [`GzRefusal`] and yields nothing.
 
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
+use flate2::Compression;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use prost::Message as _;
-use ravel_ingest::IngestConfig;
+use ravel_ingest::{IngestByteBudget, IngestByteBudgetLimit, IngestByteCharge, IngestConfig};
 use ravel_ipcrypt::rules::TenantRules;
 use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder};
 use ravel_logseg::{
@@ -924,7 +935,535 @@ impl ShardBuilder {
     }
 }
 
-/// The three ways of producing the flush's RLOG objects the bench compares.
+/// The server's cap on an inflated OTLP body,
+/// `ravel_server::ingest_decode::MAX_DECOMPRESSED_OTLP_BODY_BYTES`.
+pub const MAX_INFLATED_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// The server's inflate staging buffer, and so its largest retained chunk.
+pub const INFLATE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Why a gzip body was refused before the walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GzRefusal {
+    /// Too short to hold a gzip trailer.
+    TooShort,
+    /// The trailer's size (contiguous inflate) or the bytes inflated so far
+    /// (chunked inflate) exceed the cap.
+    OverLimit { size: usize },
+    /// The ingest byte budget refused the charge.
+    Shed,
+    /// The inflated length differs from the trailer's size: `inflated` is
+    /// what the stream produced, up to one byte past the trailer's size.
+    LengthMismatch { trailer: usize, inflated: usize },
+    /// Not a well-formed gzip stream: truncated, a bad header, a checksum or
+    /// size the decoder rejects, or trailing bytes.
+    Invalid(String),
+}
+
+/// Compresses a body as the ingest bench's `--gzip` flag does.
+pub fn gzip_body(raw: &[u8]) -> anyhow::Result<Bytes> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 4), Compression::default());
+    enc.write_all(raw)?;
+    Ok(Bytes::from(enc.finish()?))
+}
+
+/// The server's gzip inflate, `decompress_gzip_capped_charged`: a
+/// multi-member decoder read through `take(cap + 1)` into a 64 KiB staging
+/// buffer, each read checked against the cap, charged, and kept as its own
+/// exactly-sized chunk.
+pub fn inflate_chunked(
+    body: &[u8],
+    cap: usize,
+    budget: &Arc<IngestByteBudget>,
+) -> Result<(Vec<Bytes>, Vec<IngestByteCharge>), GzRefusal> {
+    let cap_u64 = cap as u64;
+    let mut decoder = MultiGzDecoder::new(body).take(cap_u64 + 1);
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut charges = Vec::new();
+    let mut produced: u64 = 0;
+    let mut staging = [0u8; INFLATE_CHUNK_BYTES];
+    loop {
+        let read = decoder
+            .read(&mut staging)
+            .map_err(|e| GzRefusal::Invalid(e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        if produced + read as u64 > cap_u64 {
+            return Err(GzRefusal::OverLimit {
+                size: (produced + read as u64) as usize,
+            });
+        }
+        charges.push(
+            budget
+                .try_charge(read as u64)
+                .map_err(|_| GzRefusal::Shed)?,
+        );
+        chunks.push(Bytes::copy_from_slice(&staging[..read]));
+        produced += read as u64;
+    }
+    Ok((chunks, charges))
+}
+
+/// The inflated size the gzip trailer records: the last member's ISIZE,
+/// its length modulo 2^32.
+pub fn gzip_trailer_size(body: &[u8]) -> Result<usize, GzRefusal> {
+    // A 10-byte header and an 8-byte trailer at least.
+    if body.len() < 18 {
+        return Err(GzRefusal::TooShort);
+    }
+    let mut isize = [0u8; 4];
+    isize.copy_from_slice(&body[body.len() - 4..]);
+    Ok(u32::from_le_bytes(isize) as usize)
+}
+
+/// Inflates into one buffer of the trailer's size: refuses a size over
+/// `cap` before allocating, charges the whole size once, and refuses a
+/// stream that ends short of the size or runs past it.
+pub fn inflate_contiguous(
+    body: &[u8],
+    cap: usize,
+    budget: &Arc<IngestByteBudget>,
+) -> Result<(Vec<u8>, IngestByteCharge), GzRefusal> {
+    let size = gzip_trailer_size(body)?;
+    if size > cap {
+        return Err(GzRefusal::OverLimit { size });
+    }
+    let charge = budget
+        .try_charge(size as u64)
+        .map_err(|_| GzRefusal::Shed)?;
+    let mut out = Vec::with_capacity(size);
+    let mut decoder = MultiGzDecoder::new(body);
+    (&mut decoder)
+        .take(size as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| GzRefusal::Invalid(e.to_string()))?;
+    if out.len() != size {
+        return Err(GzRefusal::LengthMismatch {
+            trailer: size,
+            inflated: out.len(),
+        });
+    }
+    let mut probe = [0u8; 1];
+    let more = decoder
+        .read(&mut probe)
+        .map_err(|e| GzRefusal::Invalid(e.to_string()))?;
+    if more != 0 {
+        return Err(GzRefusal::LengthMismatch {
+            trailer: size,
+            inflated: size + more,
+        });
+    }
+    Ok((out, charge))
+}
+
+/// A budget that never sheds, as the bench's server state configures.
+pub fn unlimited_budget() -> Arc<IngestByteBudget> {
+    IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited)
+}
+
+/// The server's `ChunkedBody`: inflate chunks read through `Buf` so prost
+/// decodes them without a contiguous copy.
+pub struct ChunkedBuf {
+    chunks: Vec<Bytes>,
+    cursor: usize,
+    remaining: usize,
+}
+
+impl ChunkedBuf {
+    pub fn new(chunks: Vec<Bytes>) -> Self {
+        let remaining = chunks.iter().map(Bytes::len).sum();
+        ChunkedBuf {
+            chunks,
+            cursor: 0,
+            remaining,
+        }
+    }
+}
+
+impl Buf for ChunkedBuf {
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.chunks
+            .get(self.cursor)
+            .map_or(&[][..], |chunk| chunk.as_ref())
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        let mut left = cnt.min(self.remaining);
+        while left > 0 {
+            let Some(current) = self.chunks.get_mut(self.cursor) else {
+                break;
+            };
+            let taken = left.min(current.len());
+            current.advance(taken);
+            left -= taken;
+            self.remaining -= taken;
+            if current.is_empty() {
+                self.cursor += 1;
+            }
+        }
+    }
+}
+
+/// Why a gzip walker entry produced nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GzWalkError {
+    /// The inflate refused the body; the walker never ran.
+    Refused(GzRefusal),
+    /// The inflate succeeded and the walker refused the request.
+    Bail(Bail),
+}
+
+/// Inflates `body` into one buffer of the trailer's size, then walks it.
+pub fn walk_gzip_contiguous(
+    body: &[u8],
+    cap: usize,
+    cfg: &WalkConfig,
+) -> Result<Walked, GzWalkError> {
+    let (raw, _charge) =
+        inflate_contiguous(body, cap, &unlimited_budget()).map_err(GzWalkError::Refused)?;
+    walk_request(&raw, cfg).map_err(GzWalkError::Bail)
+}
+
+/// Inflates `body` into the server's chunks, then walks them in place.
+pub fn walk_gzip_chunked(body: &[u8], cap: usize, cfg: &WalkConfig) -> Result<Walked, GzWalkError> {
+    let (chunks, _charges) =
+        inflate_chunked(body, cap, &unlimited_budget()).map_err(GzWalkError::Refused)?;
+    walk_chunks(&chunks, cfg).map_err(GzWalkError::Bail)
+}
+
+/// A body held as separate chunks, addressed by offset from its start.
+pub struct Chunked<'a> {
+    chunks: &'a [Bytes],
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl<'a> Chunked<'a> {
+    pub fn new(chunks: &'a [Bytes]) -> Self {
+        let mut starts = Vec::with_capacity(chunks.len());
+        let mut len = 0usize;
+        for c in chunks {
+            starts.push(len);
+            len += c.len();
+        }
+        Chunked {
+            chunks,
+            starts,
+            len,
+        }
+    }
+
+    /// The last chunk starting at or before `pos`: for `pos` below `len`, the
+    /// non-empty chunk that holds it.
+    fn chunk_of(&self, pos: usize) -> usize {
+        self.starts.partition_point(|&s| s <= pos).saturating_sub(1)
+    }
+
+    /// `len` bytes at `start` as one slice, borrowed from the chunk that holds
+    /// them all, or copied into `scratch` when they straddle a boundary. The
+    /// range must lie inside the body, as every range a [`ChunkWire`] returns
+    /// does.
+    fn slice<'s>(&'s self, start: usize, len: usize, scratch: &'s mut Vec<u8>) -> &'s [u8] {
+        if len == 0 {
+            return &[];
+        }
+        let first = self.chunk_of(start);
+        let off = start - self.starts[first];
+        if let Some(s) = self.chunks[first].get(off..off + len) {
+            return s;
+        }
+        scratch.clear();
+        let end = start + len;
+        let (mut c, mut pos) = (first, start);
+        while pos < end {
+            let Some(chunk) = self.chunks.get(c) else {
+                break;
+            };
+            let off = pos - self.starts[c];
+            let take = (chunk.len() - off).min(end - pos);
+            scratch.extend_from_slice(&chunk[off..off + take]);
+            pos += take;
+            c += 1;
+        }
+        scratch
+    }
+}
+
+/// [`Wire`] over a range of a [`Chunked`] body: the same error rules, with
+/// length-delimited fields returned as `(start, len)` ranges.
+struct ChunkWire<'b, 'a> {
+    body: &'b Chunked<'a>,
+    pos: usize,
+    end: usize,
+    /// The chunk holding `pos`, or one before it; never past it.
+    chunk: usize,
+}
+
+impl<'b, 'a> ChunkWire<'b, 'a> {
+    fn new(body: &'b Chunked<'a>, start: usize, len: usize) -> Self {
+        ChunkWire {
+            body,
+            pos: start,
+            end: start + len,
+            chunk: body.chunk_of(start),
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.pos >= self.end
+    }
+
+    fn byte(&mut self) -> Result<u8, Bail> {
+        if self.pos >= self.end {
+            return Err(Bail::Truncated);
+        }
+        loop {
+            let chunk = self.body.chunks.get(self.chunk).ok_or(Bail::Truncated)?;
+            if let Some(&b) = chunk.get(self.pos - self.body.starts[self.chunk]) {
+                self.pos += 1;
+                return Ok(b);
+            }
+            self.chunk += 1;
+        }
+    }
+
+    fn varint(&mut self) -> Result<u64, Bail> {
+        let mut value = 0u64;
+        for count in 0..10 {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 0x7f) << (count * 7);
+            if byte < 0x80 {
+                if count == 9 && byte >= 2 {
+                    return Err(Bail::BadVarint);
+                }
+                return Ok(value);
+            }
+        }
+        Err(Bail::BadVarint)
+    }
+
+    fn key(&mut self) -> Result<(u32, u8), Bail> {
+        let key = self.varint()?;
+        if key > u64::from(u32::MAX) {
+            return Err(Bail::BadKey);
+        }
+        let wt = (key & 7) as u8;
+        let tag = (key >> 3) as u32;
+        if wt > 5 || tag == 0 {
+            return Err(Bail::BadKey);
+        }
+        if wt == 3 || wt == 4 {
+            return Err(Bail::Group);
+        }
+        Ok((tag, wt))
+    }
+
+    fn advance(&mut self, len: usize) -> Result<usize, Bail> {
+        let start = self.pos;
+        let end = start.checked_add(len).ok_or(Bail::Truncated)?;
+        if end > self.end {
+            return Err(Bail::Truncated);
+        }
+        self.pos = end;
+        Ok(start)
+    }
+
+    fn range(&mut self) -> Result<(usize, usize), Bail> {
+        let len = self.varint()?;
+        let len = usize::try_from(len).map_err(|_| Bail::Truncated)?;
+        Ok((self.advance(len)?, len))
+    }
+
+    fn skip(&mut self, wt: u8) -> Result<(), Bail> {
+        match wt {
+            VARINT => self.varint().map(drop),
+            I64 => self.advance(8).map(drop),
+            LEN => self.range().map(drop),
+            I32 => self.advance(4).map(drop),
+            _ => Err(Bail::Group),
+        }
+    }
+}
+
+/// Walks one uncompressed `ExportLogsServiceRequest` held as chunks, as
+/// [`walk_request`] walks a contiguous body. The request, `ResourceLogs` and
+/// `ScopeLogs` levels read across chunk boundaries; each resource, scope,
+/// record and schema URL is walked from its chunk, or from a scratch copy
+/// when it straddles a boundary.
+pub fn walk_chunks(chunks: &[Bytes], cfg: &WalkConfig) -> Result<Walked, Bail> {
+    let body = Chunked::new(chunks);
+    let mut walk = Walk {
+        cfg,
+        shards: (0..cfg.shards).map(|_| ShardBuilder::new()).collect(),
+        projected: 0,
+        lines: 0,
+    };
+    let mut scratch = Vec::new();
+    let mut w = ChunkWire::new(&body, 0, body.len);
+    while !w.done() {
+        let (tag, wt) = w.key()?;
+        match tag {
+            1 => {
+                expect(wt, LEN, "ExportLogsServiceRequest.resource_logs")?;
+                let (start, len) = w.range()?;
+                walk.chunked_resource_logs(&body, start, len, &mut scratch)?;
+            }
+            _ => w.skip(wt)?,
+        }
+    }
+    if walk.lines > cfg.limits.max_records_per_request {
+        return Err(Bail::Limit("records per request"));
+    }
+    if walk.projected > cfg.limits.max_resolved_label_bytes_per_request {
+        return Err(Bail::Limit("resolved label bytes per request"));
+    }
+    Ok(Walked {
+        pieces: walk.shards.into_iter().map(ShardBuilder::finish).collect(),
+        projected: walk.projected,
+        lines: walk.lines,
+    })
+}
+
+impl Walk<'_> {
+    /// [`Walk::resource_logs`] over a range of a chunked body.
+    fn chunked_resource_logs(
+        &mut self,
+        body: &Chunked<'_>,
+        start: usize,
+        len: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Bail> {
+        let cfg = self.cfg;
+        let mut found = None;
+        let mut w = ChunkWire::new(body, start, len);
+        while !w.done() {
+            let (tag, wt) = w.key()?;
+            match tag {
+                1 => {
+                    expect(wt, LEN, "ResourceLogs.resource")?;
+                    once(&mut found, w.range()?, "ResourceLogs.resource")?;
+                }
+                2 => {
+                    expect(wt, LEN, "ResourceLogs.scope_logs")?;
+                    w.range()?;
+                }
+                3 => {
+                    expect(wt, LEN, "ResourceLogs.schema_url")?;
+                    let (s, l) = w.range()?;
+                    utf8(body.slice(s, l, scratch), "ResourceLogs.schema_url")?;
+                }
+                _ => w.skip(wt)?,
+            }
+        }
+        let res = match found {
+            Some((s, l)) => resource(body.slice(s, l, scratch), &cfg.limits)?,
+            None => AttrSet::default().close(0, "resource attributes")?,
+        };
+        self.charge(res.stored);
+        let lines_before = self.lines;
+        let mut w = ChunkWire::new(body, start, len);
+        while !w.done() {
+            let (tag, wt) = w.key()?;
+            match tag {
+                2 => {
+                    let (s, l) = w.range()?;
+                    self.chunked_scope_logs(body, s, l, &res, scratch)?;
+                }
+                _ => w.skip(wt)?,
+            }
+        }
+        if self.lines == lines_before {
+            return Err(Bail::EmptyGroup);
+        }
+        Ok(())
+    }
+
+    /// [`Walk::scope_logs`] over a range of a chunked body.
+    fn chunked_scope_logs(
+        &mut self,
+        body: &Chunked<'_>,
+        start: usize,
+        len: usize,
+        res: &AttrSet,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Bail> {
+        let cfg = self.cfg;
+        let mut found = None;
+        let mut records = 0usize;
+        let mut w = ChunkWire::new(body, start, len);
+        while !w.done() {
+            let (tag, wt) = w.key()?;
+            match tag {
+                1 => {
+                    expect(wt, LEN, "ScopeLogs.scope")?;
+                    once(&mut found, w.range()?, "ScopeLogs.scope")?;
+                }
+                2 => {
+                    expect(wt, LEN, "ScopeLogs.log_records")?;
+                    w.range()?;
+                    records += 1;
+                }
+                3 => {
+                    expect(wt, LEN, "ScopeLogs.schema_url")?;
+                    let (s, l) = w.range()?;
+                    utf8(body.slice(s, l, scratch), "ScopeLogs.schema_url")?;
+                }
+                _ => w.skip(wt)?,
+            }
+        }
+        if records == 0 {
+            return Err(Bail::EmptyGroup);
+        }
+        let mut scope_scratch = Vec::new();
+        let sc = match found {
+            Some((s, l)) => scope(body.slice(s, l, &mut scope_scratch), &cfg.limits)?,
+            None => Scope {
+                name: "",
+                version: "",
+                attrs: AttrSet::default().close(0, "scope attributes")?,
+            },
+        };
+        let stream_encoded = res
+            .encoded
+            .saturating_add(encoded_bytes_len(sc.name.len()))
+            .saturating_add(encoded_bytes_len(sc.version.len()))
+            .saturating_add(sc.attrs.encoded);
+        self.charge(sc.attrs.stored.saturating_add(stream_encoded));
+
+        let preimage = stream_attrs_bytes(&res.attrs, sc.name, sc.version, &sc.attrs.attrs);
+        let id = log_stream_id_from_preimage(&preimage);
+        let shard = shard_for_log(&id, cfg.shards) as usize;
+        let builder = self
+            .shards
+            .get_mut(shard)
+            .ok_or(Bail::Limit("shard count"))?;
+        let stream = builder.stream(id, preimage)?;
+        let mut charge = 0usize;
+        let mut w = ChunkWire::new(body, start, len);
+        while !w.done() {
+            let (tag, wt) = w.key()?;
+            match tag {
+                2 => {
+                    let (s, l) = w.range()?;
+                    let rec = body.slice(s, l, scratch);
+                    charge =
+                        charge.saturating_add(builder.record(rec, stream, stream_encoded, cfg)?);
+                }
+                _ => w.skip(wt)?,
+            }
+        }
+        self.charge(charge);
+        self.lines += records;
+        Ok(())
+    }
+}
+
+/// The ways of producing the flush's RLOG objects the bench compares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
     /// Today's path: prost decode, projection, normalize, group by shard,
@@ -934,23 +1473,51 @@ pub enum Arm {
     DirectN,
     /// The walker's pieces merged into one batch first.
     DirectOne,
+    /// Arm R over gzip bodies: the server's chunked inflate, then prost
+    /// decode over the chunks.
+    RowGz,
+    /// D-N over gzip bodies inflated into one buffer of the trailer's size.
+    DirectGzContiguous,
+    /// D-N over gzip bodies inflated into the server's chunks, walked across
+    /// chunk boundaries.
+    DirectGzChunked,
 }
 
 impl Arm {
-    pub const ALL: [Arm; 3] = [Arm::Row, Arm::DirectN, Arm::DirectOne];
+    pub const ALL: [Arm; 6] = [
+        Arm::Row,
+        Arm::DirectN,
+        Arm::DirectOne,
+        Arm::RowGz,
+        Arm::DirectGzContiguous,
+        Arm::DirectGzChunked,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Arm::Row => "R",
             Arm::DirectN => "D-N",
             Arm::DirectOne => "D-1",
+            Arm::RowGz => "RG",
+            Arm::DirectGzContiguous => "DG-c",
+            Arm::DirectGzChunked => "DG-x",
         }
+    }
+
+    pub fn gzip(self) -> bool {
+        matches!(
+            self,
+            Arm::RowGz | Arm::DirectGzContiguous | Arm::DirectGzChunked
+        )
     }
 }
 
 /// Thread CPU per stage, in ns, summed over a whole arm.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stages {
+    /// Gzip arms: the inflate with its checks, and freeing the inflated body
+    /// and its budget charges after the decode or walk.
+    pub inflate: u64,
     /// Arm R: prost decode. D arms: the walk, which also projects,
     /// validates and splits by shard.
     pub decode_or_walk: u64,
@@ -969,13 +1536,15 @@ pub struct Stages {
     /// pieces.
     pub drop: u64,
     /// The whole arm, from before the first request to after the last
-    /// object, every stage above included.
+    /// object, every stage above included, less the time the gzip arms spend
+    /// comparing inflated bodies with the fixture.
     pub whole: u64,
 }
 
 impl Stages {
-    pub fn named(&self) -> [(&'static str, u64); 8] {
+    pub fn named(&self) -> [(&'static str, u64); 9] {
         [
+            ("inflate", self.inflate),
             ("decode or walk", self.decode_or_walk),
             ("projection", self.projection),
             ("normalize", self.normalize),
@@ -1006,11 +1575,25 @@ pub struct ArmRun {
     pub objects: Vec<Option<Vec<u8>>>,
     /// Fixture builds counted between the arm's first and last timer read.
     pub builds_in_timer: u64,
+    /// Gzip bodies whose inflate was refused, with the reason.
+    pub refusals: Vec<(usize, GzRefusal)>,
+    /// Gzip arms: bytes inflated, summed over requests.
+    pub inflated_bytes: u64,
+    /// The uncompressed fixture bytes of the requests the arm covered.
+    pub uncompressed_bytes: u64,
+    /// Gzip arms: requests whose inflated bytes differ from the fixture's
+    /// uncompressed body.
+    pub inflated_mismatch: Vec<usize>,
+    /// Thread CPU spent on that comparison, left out of `stages.whole`.
+    pub compare_ns: u64,
 }
 
 /// What every arm shares.
 pub struct ArmInput<'a> {
+    /// Uncompressed bodies.
     pub bodies: &'a [Bytes],
+    /// The same bodies gzip-compressed, by [`gzip_body`].
+    pub gz_bodies: &'a [Bytes],
     pub lines: &'a [usize],
     pub requests_per_object: usize,
     pub walk: WalkConfig,
@@ -1102,21 +1685,72 @@ pub fn run_arm(
         bails: Vec::new(),
         objects: Vec::with_capacity(windows * shards as usize),
         builds_in_timer: 0,
+        refusals: Vec::new(),
+        inflated_bytes: 0,
+        uncompressed_bytes: input.bodies[..windows * input.requests_per_object]
+            .iter()
+            .map(|b| b.len() as u64)
+            .sum(),
+        inflated_mismatch: Vec::new(),
+        compare_ns: 0,
     };
+    let budget = unlimited_budget();
     let s = &mut out.stages;
+    // Checks an inflated body against the fixture outside every stage; its
+    // CPU is taken out of the whole-arm figure.
+    let mut compare = |i: usize, parts: &mut dyn Iterator<Item = &[u8]>| {
+        let c0 = thread_cpu_ns();
+        let want = &input.bodies[i][..];
+        let (mut at, mut equal) = (0usize, true);
+        for part in parts {
+            equal &= want.get(at..at + part.len()) == Some(part);
+            at += part.len();
+        }
+        out.inflated_bytes += at as u64;
+        if !equal || at != want.len() {
+            out.inflated_mismatch.push(i);
+        }
+        out.compare_ns += thread_cpu_ns() - c0;
+    };
     let builds_before = builds.count();
     let start = thread_cpu_ns();
     in_timer(arm);
     for window in 0..windows {
         let requests = window * input.requests_per_object..(window + 1) * input.requests_per_object;
         match arm {
-            Arm::Row => {
+            Arm::Row | Arm::RowGz => {
                 let mut groups: Vec<Vec<NormalizedLogRecord>> =
                     (0..shards).map(|_| Vec::new()).collect();
                 for i in requests {
+                    let mut inflated = None;
+                    if arm == Arm::RowGz {
+                        let t0 = thread_cpu_ns();
+                        let r =
+                            inflate_chunked(&input.gz_bodies[i], MAX_INFLATED_BODY_BYTES, &budget);
+                        s.inflate += thread_cpu_ns() - t0;
+                        match r {
+                            Ok((chunks, charges)) => {
+                                compare(i, &mut chunks.iter().map(|c| &c[..]));
+                                inflated = Some((ChunkedBuf::new(chunks), charges));
+                            }
+                            Err(refusal) => {
+                                out.refusals.push((i, refusal));
+                                continue;
+                            }
+                        }
+                    }
                     let t0 = thread_cpu_ns();
-                    let req = ExportLogsServiceRequest::decode(&input.bodies[i][..])?;
-                    let t1 = thread_cpu_ns();
+                    let req = match inflated.as_mut() {
+                        Some((buf, _)) => ExportLogsServiceRequest::decode(buf)?,
+                        None => ExportLogsServiceRequest::decode(&input.bodies[i][..])?,
+                    };
+                    let mut t1 = thread_cpu_ns();
+                    if let Some(body) = inflated.take() {
+                        drop(body);
+                        let t = thread_cpu_ns();
+                        s.inflate += t - t1;
+                        t1 = t;
+                    }
                     let projected = project_log_resolved_label_bytes(&req, limits, input.rules);
                     let t2 = thread_cpu_ns();
                     out.projected += projected.get() as u64;
@@ -1163,14 +1797,71 @@ pub fn run_arm(
                     s.encode += t4 - t3;
                 }
             }
-            Arm::DirectN | Arm::DirectOne => {
+            Arm::DirectN | Arm::DirectOne | Arm::DirectGzContiguous | Arm::DirectGzChunked => {
                 let mut groups: Vec<Vec<ColumnarLogBatch>> =
                     (0..shards).map(|_| Vec::new()).collect();
                 for i in requests {
-                    let t0 = thread_cpu_ns();
-                    let walked = walk_request(&input.bodies[i][..], &input.walk);
-                    let t1 = thread_cpu_ns();
-                    s.decode_or_walk += t1 - t0;
+                    let walked = match arm {
+                        Arm::DirectGzContiguous => {
+                            let t0 = thread_cpu_ns();
+                            let r = inflate_contiguous(
+                                &input.gz_bodies[i],
+                                MAX_INFLATED_BODY_BYTES,
+                                &budget,
+                            );
+                            s.inflate += thread_cpu_ns() - t0;
+                            let (raw, charge) = match r {
+                                Ok(inflated) => inflated,
+                                Err(refusal) => {
+                                    out.refusals.push((i, refusal));
+                                    continue;
+                                }
+                            };
+                            compare(i, &mut std::iter::once(&raw[..]));
+                            let t1 = thread_cpu_ns();
+                            let walked = walk_request(&raw, &input.walk);
+                            let t2 = thread_cpu_ns();
+                            drop(raw);
+                            drop(charge);
+                            let t3 = thread_cpu_ns();
+                            s.decode_or_walk += t2 - t1;
+                            s.inflate += t3 - t2;
+                            walked
+                        }
+                        Arm::DirectGzChunked => {
+                            let t0 = thread_cpu_ns();
+                            let r = inflate_chunked(
+                                &input.gz_bodies[i],
+                                MAX_INFLATED_BODY_BYTES,
+                                &budget,
+                            );
+                            s.inflate += thread_cpu_ns() - t0;
+                            let (chunks, charges) = match r {
+                                Ok(inflated) => inflated,
+                                Err(refusal) => {
+                                    out.refusals.push((i, refusal));
+                                    continue;
+                                }
+                            };
+                            compare(i, &mut chunks.iter().map(|c| &c[..]));
+                            let t1 = thread_cpu_ns();
+                            let walked = walk_chunks(&chunks, &input.walk);
+                            let t2 = thread_cpu_ns();
+                            drop(chunks);
+                            drop(charges);
+                            let t3 = thread_cpu_ns();
+                            s.decode_or_walk += t2 - t1;
+                            s.inflate += t3 - t2;
+                            walked
+                        }
+                        _ => {
+                            let t0 = thread_cpu_ns();
+                            let walked = walk_request(&input.bodies[i][..], &input.walk);
+                            let t1 = thread_cpu_ns();
+                            s.decode_or_walk += t1 - t0;
+                            walked
+                        }
+                    };
                     match walked {
                         Ok(walked) => {
                             out.projected += walked.projected as u64;
@@ -1188,7 +1879,7 @@ pub fn run_arm(
                         out.objects.push(None);
                         continue;
                     }
-                    let object = if arm == Arm::DirectN {
+                    let object = if arm != Arm::DirectOne {
                         let t0 = thread_cpu_ns();
                         let object = encode(&rlog, shard as u32, window, pieces)?;
                         s.encode += thread_cpu_ns() - t0;
@@ -1211,7 +1902,7 @@ pub fn run_arm(
             }
         }
     }
-    s.whole = thread_cpu_ns() - start;
+    out.stages.whole = (thread_cpu_ns() - start).saturating_sub(out.compare_ns);
     out.builds_in_timer = builds.count() - builds_before;
     Ok(out)
 }
@@ -1284,7 +1975,8 @@ pub fn checks(runs: &[ArmRun]) -> anyhow::Result<Vec<Check>> {
         name: "object bytes equal in every arm",
         pass: differ.is_empty() && objects > 0,
         detail: if differ.is_empty() {
-            format!("{objects} objects, byte-equal across R, D-N and D-1")
+            let arms: Vec<_> = runs.iter().map(|r| r.arm.name()).collect();
+            format!("{objects} objects, byte-equal across {}", arms.join(", "))
         } else {
             differ.join("; ")
         },
@@ -1296,15 +1988,44 @@ pub fn checks(runs: &[ArmRun]) -> anyhow::Result<Vec<Check>> {
             r.bails
                 .iter()
                 .map(move |(i, b)| format!("{} request {i}: {b:?}", r.arm.name()))
+                .chain(
+                    r.refusals
+                        .iter()
+                        .map(move |(i, g)| format!("{} request {i}: {g:?}", r.arm.name())),
+                )
         })
         .collect();
     out.push(Check {
-        name: "walker bails on no request",
+        name: "no walker bail and no inflate refusal",
         pass: bails.is_empty(),
         detail: if bails.is_empty() {
-            "0 bails".to_string()
+            "0 bails, 0 refusals".to_string()
         } else {
-            format!("{} bails, first {}", bails.len(), bails[0])
+            format!("{} bails or refusals, first {}", bails.len(), bails[0])
+        },
+    });
+
+    let mut inflated_ok = true;
+    let mut inflated = Vec::new();
+    for run in runs.iter().filter(|r| r.arm.gzip()) {
+        inflated_ok &= run.inflated_bytes == run.uncompressed_bytes
+            && run.inflated_mismatch.is_empty()
+            && run.uncompressed_bytes > 0;
+        inflated.push(format!(
+            "{} {}/{} bytes, {} bodies differ",
+            run.arm.name(),
+            run.inflated_bytes,
+            run.uncompressed_bytes,
+            run.inflated_mismatch.len()
+        ));
+    }
+    out.push(Check {
+        name: "inflated bytes equal the uncompressed bodies",
+        pass: inflated_ok,
+        detail: if inflated.is_empty() {
+            "no gzip arm ran".to_string()
+        } else {
+            inflated.join(", ")
         },
     });
 
