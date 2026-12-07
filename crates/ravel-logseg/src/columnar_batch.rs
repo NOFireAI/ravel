@@ -3446,4 +3446,16 @@ mod tests {
             "dyn column \"k\" (index 1) repeats an earlier column of the same name and type I64",
         );
     }
+
+    #[test]
+    fn dest_dict_keeps_values_apart_when_their_hashes_collide() {
+        let mut d = DestDict::default();
+        assert_eq!(d.intern(7, b"a").expect("intern"), 0);
+        assert_eq!(d.intern(7, b"b").expect("intern"), 1);
+        assert_eq!(d.intern(7, b"c").expect("intern"), 2);
+        assert_eq!(d.intern(7, b"b").expect("intern"), 1);
+        assert_eq!(d.intern(7, b"a").expect("intern"), 0);
+        assert_eq!(d.intern(9, b"d").expect("intern"), 3);
+        assert_eq!(d.distinct, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+    }
 }
