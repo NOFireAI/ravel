@@ -1777,19 +1777,23 @@ impl Default for ColumnarLogBatch {
     }
 }
 
-/// Hashes dictionary entry bytes for every [`AppendSource`] and
-/// [`ColumnarBatchBuilder`] in the process, so the hashes a source computes
-/// once key every builder's interner. Keyed SipHash: the bytes are a
-/// tenant's (#3228).
-fn dict_hash(bytes: &[u8]) -> u64 {
+/// Hashes dictionary entries, stream ids and column `(name, type)` keys for
+/// every [`AppendSource`] and [`ColumnarBatchBuilder`] in the process, so the
+/// hashes a source computes once key every builder's maps. Keyed SipHash:
+/// the keys are a tenant's (#3228).
+fn key_hash<T: std::hash::Hash>(key: T) -> u64 {
     use std::hash::BuildHasher;
     static HASHER: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
     HASHER
         .get_or_init(std::hash::RandomState::new)
-        .hash_one(bytes)
+        .hash_one(key)
 }
 
-/// Passes a [`dict_hash`] through as the map hash.
+fn dict_hash(bytes: &[u8]) -> u64 {
+    key_hash(bytes)
+}
+
+/// Passes a [`key_hash`] through as the map hash.
 #[derive(Default)]
 struct PrehashedHasher(u64);
 
@@ -1897,6 +1901,10 @@ pub struct AppendSource<'a> {
     /// Per dynamic column, the [`dict_hash`] of each dictionary entry when
     /// the column is a `Str` or `Bytes` column with a dictionary.
     dict_hashes: Vec<Option<Vec<u64>>>,
+    /// Per dynamic column, the [`key_hash`] of its `(name, type)`.
+    column_keys: Vec<u64>,
+    /// Per stream ref, the [`key_hash`] of its stream id.
+    stream_keys: Vec<u64>,
 }
 
 impl<'a> AppendSource<'a> {
@@ -1958,6 +1966,12 @@ impl<'a> AppendSource<'a> {
             group_starts,
             group_columns,
             dict_hashes,
+            column_keys: batch
+                .dyn_columns
+                .iter()
+                .map(|c| key_hash((c.name.as_str(), c.field_type.to_u8())))
+                .collect(),
+            stream_keys: batch.stream_ids.iter().map(|s| key_hash(s.0)).collect(),
         })
     }
 
@@ -2062,14 +2076,18 @@ pub struct ColumnarBatchBuilder {
     out: ColumnarLogBatch,
     /// Parallel to `out.dyn_columns`; `None` for a plain column.
     dicts: Vec<Option<DestDict>>,
-    stream_of: HashMap<LogStreamId, u32>,
+    /// Stream id [`key_hash`] to the first destination stream of that hash;
+    /// a stream whose hash an earlier, different stream holds is found by
+    /// scanning `out.stream_ids`.
+    stream_of: PrehashedMap<u32>,
     /// Direct-mapped `(source id, source ref, destination ref)`.
     stream_memo: Vec<(u64, u32, u32)>,
-    /// Column name to destination column per [`FieldType`] byte less one.
-    column_of: HashMap<String, [u32; 5]>,
-    /// Per source id, source column to destination column.
-    column_maps: Vec<(u64, Vec<u32>)>,
-    column_map_of: crate::block::FastMap<u64, usize>,
+    /// `(name, type)` [`key_hash`] to the first destination column of that
+    /// hash; on a collision, found by scanning `out.dyn_columns`.
+    column_of: PrehashedMap<u32>,
+    /// Source column to destination column for source `map_source`.
+    map_source: u64,
+    map: Vec<u32>,
     stamps: Vec<u32>,
     stamp: u32,
     refs: Vec<u32>,
@@ -2081,7 +2099,6 @@ pub struct ColumnarBatchBuilder {
 }
 
 const STREAM_MEMO: usize = 64;
-const COLUMN_MAPS: usize = 64;
 
 impl Default for ColumnarBatchBuilder {
     fn default() -> Self {
@@ -2095,11 +2112,11 @@ impl ColumnarBatchBuilder {
         ColumnarBatchBuilder {
             out: ColumnarLogBatch::new(),
             dicts: Vec::new(),
-            stream_of: HashMap::new(),
+            stream_of: PrehashedMap::default(),
             stream_memo: vec![(0, 0, 0); STREAM_MEMO],
-            column_of: HashMap::new(),
-            column_maps: Vec::new(),
-            column_map_of: crate::block::FastMap::default(),
+            column_of: PrehashedMap::default(),
+            map_source: 0,
+            map: Vec::new(),
             stamps: Vec::new(),
             stamp: 0,
             refs: Vec::new(),
@@ -2204,8 +2221,7 @@ impl ColumnarBatchBuilder {
         self.stream_of.clear();
         self.stream_memo.fill((0, 0, 0));
         self.column_of.clear();
-        self.column_maps.clear();
-        self.column_map_of.clear();
+        self.map_source = 0;
         Ok(out)
     }
 
@@ -2214,18 +2230,20 @@ impl ColumnarBatchBuilder {
         self.take()
     }
 
-    /// The `column_maps` entry for source `id` of `columns` columns.
-    fn column_map(&mut self, id: u64, columns: usize) -> usize {
-        if let Some(&i) = self.column_map_of.get(&id) {
-            return i;
+    /// The destination column of source column `ci`, or [`UNMAPPED`].
+    fn dest_column(&self, src: &AppendSource<'_>, ci: usize) -> u32 {
+        let sc = &src.batch.dyn_columns[ci];
+        let same = |d: &DynColumn| d.field_type == sc.field_type && d.name == sc.name;
+        match self.column_of.get(&src.column_keys[ci]) {
+            None => UNMAPPED,
+            Some(&d) if same(&self.out.dyn_columns[d as usize]) => d,
+            Some(_) => self
+                .out
+                .dyn_columns
+                .iter()
+                .position(same)
+                .map_or(UNMAPPED, |d| d as u32),
         }
-        if self.column_maps.len() >= COLUMN_MAPS {
-            self.column_maps.clear();
-            self.column_map_of.clear();
-        }
-        self.column_maps.push((id, vec![UNMAPPED; columns]));
-        self.column_map_of.insert(id, self.column_maps.len() - 1);
-        self.column_maps.len() - 1
     }
 
     /// Fills `touched` and `slots` with the source columns `runs` hold cells
@@ -2243,7 +2261,11 @@ impl ColumnarBatchBuilder {
         if columns == 0 {
             return Ok(());
         }
-        let map = self.column_map(src.id, columns);
+        if self.map_source != src.id {
+            self.map_source = src.id;
+            self.map.clear();
+            self.map.resize(columns, UNMAPPED);
+        }
         let groups: usize = runs
             .iter()
             .filter(|r| !r.is_empty())
@@ -2290,13 +2312,10 @@ impl ColumnarBatchBuilder {
                 continue;
             }
             let sc = &b.dyn_columns[ci];
-            let mut dest = self.column_maps[map].1[ci];
+            let mut dest = self.map[ci];
             if dest == UNMAPPED {
-                dest = self
-                    .column_of
-                    .get(sc.name.as_str())
-                    .map_or(UNMAPPED, |t| t[sc.field_type.to_u8() as usize - 1]);
-                self.column_maps[map].1[ci] = dest;
+                dest = self.dest_column(src, ci);
+                self.map[ci] = dest;
             }
             let src_values = match &sc.cells {
                 DynCells::Str(v) => Some(v),
@@ -2350,9 +2369,7 @@ impl ColumnarBatchBuilder {
             }
         }
         if result.is_err() {
-            for id in &self.out.stream_ids[held..] {
-                self.stream_of.remove(id);
-            }
+            self.stream_of.retain(|_, to| (*to as usize) < held);
             self.out.stream_ids.truncate(held);
             self.out.stream_attrs.truncate(held);
             self.stream_memo.fill((0, 0, 0));
@@ -2369,8 +2386,19 @@ impl ColumnarBatchBuilder {
         }
         let sid = src.batch.stream_ids[sr as usize];
         let blob = &src.batch.stream_attrs[sr as usize];
-        let to = match self.stream_of.get(&sid) {
-            Some(&to) => {
+        let hash = src.stream_keys[sr as usize];
+        let held = match self.stream_of.get(&hash) {
+            None => None,
+            Some(&to) if self.out.stream_ids[to as usize] == sid => Some(to),
+            Some(_) => self
+                .out
+                .stream_ids
+                .iter()
+                .position(|s| *s == sid)
+                .map(|to| to as u32),
+        };
+        let to = match held {
+            Some(to) => {
                 if &self.out.stream_attrs[to as usize] != blob {
                     return Err(LogSegError::InconsistentStreamAttrs(format!(
                         "stream {} carries two different stream_attrs blobs",
@@ -2384,7 +2412,7 @@ impl ColumnarBatchBuilder {
                     .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX streams".into()))?;
                 self.out.stream_ids.push(sid);
                 self.out.stream_attrs.push(blob.clone());
-                self.stream_of.insert(sid, to);
+                self.stream_of.entry(hash).or_insert(to);
                 to
             }
         };
@@ -2447,12 +2475,8 @@ impl ColumnarBatchBuilder {
                     validity: Bitmap::new(),
                 });
                 self.dicts.push(hashes.map(|_| DestDict::default()));
-                self.column_of
-                    .entry(sc.name.clone())
-                    .or_insert([UNMAPPED; 5])[sc.field_type.to_u8() as usize - 1] = d;
-                if let Some(&map) = self.column_map_of.get(&src.id) {
-                    self.column_maps[map].1[ci] = d;
-                }
+                self.column_of.entry(src.column_keys[ci]).or_insert(d);
+                self.map[ci] = d;
                 d as usize
             } else {
                 dest as usize
@@ -3456,6 +3480,9 @@ mod tests {
         assert_eq!(d.intern(7, b"b").expect("intern"), 1);
         assert_eq!(d.intern(7, b"a").expect("intern"), 0);
         assert_eq!(d.intern(9, b"d").expect("intern"), 3);
-        assert_eq!(d.distinct, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+        assert_eq!(
+            d.distinct,
+            [b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
     }
 }

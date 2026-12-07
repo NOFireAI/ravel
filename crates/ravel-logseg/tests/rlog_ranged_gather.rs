@@ -12,12 +12,13 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::time::Instant;
 
 use parity::write_versions;
 use proptest::prelude::*;
+use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder};
 use ravel_logseg::field_dir::FieldDir;
 use ravel_logseg::footer::{WriteVersion, kind, open};
 use ravel_logseg::ranged::GatheredRows;
@@ -863,4 +864,420 @@ fn probe_gather_whole_and_slice_against_gather_per_run() {
     assert_eq!(whole_ns.len(), REPS);
     assert_eq!(gather_ns.len(), REPS);
     assert_eq!(per_run_ns.len(), REPS);
+}
+
+const PROBE_ROWS: usize = 9_400;
+const PROBE_STREAMS: u32 = 1_250;
+
+/// Input `k` of the probe fixture: the block of
+/// [`probe_gather_whole_and_slice_against_gather_per_run`] for `k == 0`,
+/// another draw of the same shape otherwise, its rows dealt round-robin over
+/// `streams` streams.
+fn probe_object(k: u64, streams: u32) -> Vec<u8> {
+    let seed = 0xA076_1D64_78BD_642F_u64.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut records = corpus(PROBE_ROWS, PROBE_STREAMS, seed);
+    for (i, r) in records.iter_mut().enumerate() {
+        let s = (i as u32) % streams;
+        r.stream_id = sid(s);
+        r.stream_attrs = stream_blob(s);
+    }
+    write_object(
+        &records,
+        (16_384, 32, PageChoice::Exhaustive, 1000),
+        WriteVersion::CURRENT,
+    )
+}
+
+/// The one block of `object`, every row in view.
+fn probe_view<'r>(reader: &'r RlogRangeReader, object: &[u8]) -> StreamBlockRows<'r> {
+    let locs = block_locs(reader);
+    assert_eq!(locs.len(), 1, "a probe object is one block");
+    let (b, loc) = locs.into_iter().next().expect("a block");
+    view(reader, object, b, &loc, |_| true)
+}
+
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|_| "n/a".into())
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// CPU time this thread has run, in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .expect("schedstat")
+        .split_whitespace()
+        .next()
+        .expect("run time field")
+        .parse()
+        .expect("run time")
+}
+
+/// Throughput probe, fixture-only: 40 inputs of the probe block's shape over
+/// the same 1,250 streams, each gathered once and its stream runs appended to
+/// one accumulating builder per stream, against the two arms of
+/// [`probe_gather_whole_and_slice_against_gather_per_run`] over the same
+/// inputs. Run with `cargo test --release -p ravel-logseg --test
+/// rlog_ranged_gather -- --ignored --nocapture probe_scatter`.
+#[test]
+#[ignore = "throughput probe; prints figures"]
+fn probe_scatter_runs_into_per_stream_builders() {
+    const INPUTS: u64 = 40;
+    const REPS: usize = 6;
+    let objects: Vec<Vec<u8>> = (0..INPUTS)
+        .map(|k| probe_object(k, PROBE_STREAMS))
+        .collect();
+    let readers: Vec<RlogRangeReader> = objects.iter().map(|o| range_reader(o)).collect();
+    let views: Vec<StreamBlockRows<'_>> = readers
+        .iter()
+        .zip(&objects)
+        .map(|(r, o)| probe_view(r, o))
+        .collect();
+    let runs: Vec<Vec<Range<usize>>> = views
+        .iter()
+        .map(|v| v.stream_runs().map(|(_, r)| r).collect())
+        .collect();
+    let rows: usize = views.iter().map(StreamBlockRows::row_count).sum();
+    let run_count: usize = runs.iter().map(Vec::len).sum();
+    assert_eq!(rows, INPUTS as usize * PROBE_ROWS);
+    assert_eq!(run_count, INPUTS as usize * PROBE_STREAMS as usize);
+    let dest_of: HashMap<LogStreamId, usize> =
+        (0..PROBE_STREAMS).map(|s| (sid(s), s as usize)).collect();
+    println!("scatter fixture: {INPUTS} inputs, {rows} rows, {run_count} runs");
+
+    // Inputs gathered `group` at a time; then, stream by stream, each
+    // input's run of that stream appended to the stream's builder. A group
+    // of one is the scatter as the compactor would first write it.
+    let scatter = |group: usize, gathering: &mut f64, preparing: &mut f64| {
+        let mut dests: Vec<ColumnarBatchBuilder> = (0..PROBE_STREAMS)
+            .map(|_| ColumnarBatchBuilder::new())
+            .collect();
+        for (vs, rs) in views.chunks(group).zip(runs.chunks(group)) {
+            let tg = Instant::now();
+            let wholes: Vec<ColumnarLogBatch> = vs
+                .iter()
+                .map(|v| v.gather(0..v.row_count()).expect("gather").batch)
+                .collect();
+            *gathering += tg.elapsed().as_nanos() as f64;
+            let tp = Instant::now();
+            let srcs: Vec<AppendSource<'_>> = wholes
+                .iter()
+                .map(|b| AppendSource::new(b).expect("prepare"))
+                .collect();
+            *preparing += tp.elapsed().as_nanos() as f64;
+            let mut by_dest = vec![Vec::new(); PROBE_STREAMS as usize];
+            for (k, (b, runs)) in wholes.iter().zip(rs).enumerate() {
+                for r in runs {
+                    let id = b.stream_ids[b.stream_refs[r.start] as usize];
+                    by_dest[dest_of[&id]].push((k, r.clone()));
+                }
+            }
+            for (d, runs) in dests.iter_mut().zip(&by_dest) {
+                for (k, r) in runs {
+                    d.append_rows(&srcs[*k], r.clone()).expect("append");
+                }
+            }
+        }
+        dests
+            .iter_mut()
+            .map(|d| d.take().expect("take"))
+            .collect::<Vec<_>>()
+    };
+
+    let arms = ["scatter", "whole+slice", "per-run", "scatter-8"];
+    let mut ns: [Vec<f64>; 4] = Default::default();
+    let (mut gather_ns, mut prepare_ns) = (Vec::new(), Vec::new());
+    for rep in 0..REPS * arms.len() {
+        let arm = rep % arms.len();
+        let load = loadavg();
+        let mut moved = 0;
+        let t = Instant::now();
+        match arm {
+            0 | 3 => {
+                let (mut gathering, mut preparing) = (0f64, 0f64);
+                let group = if arm == 0 { 1 } else { 8 };
+                let built = scatter(group, &mut gathering, &mut preparing);
+                let elapsed = t.elapsed().as_nanos() as f64;
+                if arm == 0 {
+                    gather_ns.push(gathering);
+                    prepare_ns.push(preparing);
+                }
+                for b in &built {
+                    b.validate().expect("valid stream batch");
+                    assert_eq!(b.stream_ids.len(), 1);
+                    moved += b.num_rows;
+                }
+                ns[arm].push(elapsed);
+            }
+            1 => {
+                for (v, runs) in views.iter().zip(&runs) {
+                    let whole = v.gather(0..v.row_count()).expect("gather");
+                    for r in runs {
+                        moved += whole.batch.slice(r.clone()).expect("slice").num_rows;
+                    }
+                }
+                ns[arm].push(t.elapsed().as_nanos() as f64);
+            }
+            _ => {
+                for (v, runs) in views.iter().zip(&runs) {
+                    let g = v.gatherer();
+                    for r in runs {
+                        moved += g.gather(r.clone()).expect("gather run").batch.num_rows;
+                    }
+                }
+                ns[arm].push(t.elapsed().as_nanos() as f64);
+            }
+        }
+        assert_eq!(moved, rows, "every row moved once");
+        let last = ns[arm].last().copied().expect("timed");
+        println!(
+            "scatter rep {rep:2} {:11} {:9.1} ns/row {:9.1} ns/run  load {load}",
+            arms[arm],
+            last / rows as f64,
+            last / run_count as f64
+        );
+    }
+    for v in &ns {
+        assert_eq!(v.len(), REPS);
+    }
+    let (g, p) = (median(&mut gather_ns), median(&mut prepare_ns));
+    let [s, w, r, s8] = ns.each_mut().map(|v| median(v));
+    println!(
+        "scatter median: scatter {:.1} ns/row {:.1} ns/run (gather {:.1}, prepare {:.1}, append+take {:.1} ns/row); whole+slice {:.1} ns/row; per-run {:.1} ns/row; scatter-8 {:.1} ns/row {:.1} ns/run",
+        s / rows as f64,
+        s / run_count as f64,
+        g / rows as f64,
+        p / rows as f64,
+        (s - g - p) / rows as f64,
+        w / rows as f64,
+        r / rows as f64,
+        s8 / rows as f64,
+        s8 / run_count as f64
+    );
+}
+
+/// Seven-run windows shuffled in place: every run moves by at most six
+/// runs.
+fn near_permutation(runs: &mut [Range<usize>], seed: u64) {
+    let mut x = seed | 1;
+    for w in runs.chunks_mut(7) {
+        for i in (1..w.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            w.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+    }
+}
+
+/// Throughput probe, fixture-only: one stream's batch of 56,400 rows,
+/// accumulated by appending six single-stream inputs, emitted as runs of one
+/// or two rows (1.4 on average), each moved by at most six runs, into
+/// 8,192-row batches with `append_row_runs`. Run with `cargo test --release
+/// -p ravel-logseg --test rlog_ranged_gather -- --ignored --nocapture
+/// probe_emit`.
+#[test]
+#[ignore = "throughput probe; prints figures"]
+fn probe_emit_reordered_runs_into_batches() {
+    const INPUTS: u64 = 6;
+    const BATCH: usize = 8_192;
+    const REPS: usize = 6;
+    let mut acc = ColumnarBatchBuilder::new();
+    let gathered: Vec<ColumnarLogBatch> = (0..INPUTS)
+        .map(|k| {
+            let object = probe_object(k, 1);
+            let reader = range_reader(&object);
+            let v = probe_view(&reader, &object);
+            v.gather(0..v.row_count()).expect("gather").batch
+        })
+        .collect();
+    for b in &gathered {
+        let src = AppendSource::new(b).expect("prepare");
+        acc.append_rows(&src, 0..b.num_rows).expect("append");
+    }
+    let acc = acc.finish().expect("accumulated");
+    acc.validate().expect("valid accumulated batch");
+    let n = acc.num_rows;
+    assert_eq!(n, INPUTS as usize * PROBE_ROWS);
+    assert_eq!(acc.stream_ids.len(), 1);
+    let mut runs = Vec::new();
+    let mut x = 0x2545_F491_4F6C_DD1D_u64;
+    let mut at = 0;
+    while at < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let len = if x % 10 < 6 { 1 } else { 2 };
+        runs.push(at..(at + len).min(n));
+        at = (at + len).min(n);
+    }
+    near_permutation(&mut runs, 0xD1B5_4A32_D192_ED03);
+    // Cut into calls of exactly `BATCH` rows, splitting the run that
+    // crosses a boundary.
+    let mut calls: Vec<Vec<Range<usize>>> = vec![Vec::new()];
+    let mut held = 0;
+    for r in &runs {
+        let mut r = r.clone();
+        while !r.is_empty() {
+            let take = r.len().min(BATCH - held);
+            calls
+                .last_mut()
+                .expect("a call")
+                .push(r.start..r.start + take);
+            held += take;
+            r.start += take;
+            if held == BATCH {
+                calls.push(Vec::new());
+                held = 0;
+            }
+        }
+    }
+    calls.retain(|c| !c.is_empty());
+    let emitted_runs: usize = calls.iter().map(Vec::len).sum();
+    println!(
+        "emit fixture: {n} rows, {} runs averaging {:.3} rows, {} dynamic columns, {} dictionary columns, {} batches",
+        emitted_runs,
+        n as f64 / emitted_runs as f64,
+        acc.dyn_columns.len(),
+        acc.dyn_col_dicts.iter().flatten().count(),
+        calls.len()
+    );
+
+    let (mut total, mut prepare) = (Vec::new(), Vec::new());
+    for rep in 0..REPS {
+        let load = loadavg();
+        let t = Instant::now();
+        let src = AppendSource::new(&acc).expect("prepare");
+        let p = t.elapsed().as_nanos() as f64;
+        let mut builder = ColumnarBatchBuilder::new();
+        let mut out = Vec::with_capacity(calls.len());
+        for c in &calls {
+            builder.append_row_runs(&src, c).expect("append runs");
+            out.push(builder.take().expect("take"));
+        }
+        let elapsed = t.elapsed().as_nanos() as f64;
+        let mut moved = 0;
+        for b in &out {
+            b.validate().expect("valid batch");
+            assert!(b.num_rows <= BATCH);
+            moved += b.num_rows;
+        }
+        assert_eq!(moved, n, "every row moved once");
+        assert_eq!(out.len(), n.div_ceil(BATCH));
+        println!(
+            "emit rep {rep} {:7.1} ns/row {:7.1} ns/run (prepare {:5.1} ns/row)  load {load}",
+            elapsed / n as f64,
+            elapsed / emitted_runs as f64,
+            p / n as f64
+        );
+        total.push(elapsed);
+        prepare.push(p);
+    }
+    let (t, p) = (median(&mut total), median(&mut prepare));
+    println!(
+        "emit median {:.1} ns/row {:.1} ns/run (prepare {:.1} ns/row)",
+        t / n as f64,
+        t / emitted_runs as f64,
+        p / n as f64
+    );
+}
+
+/// Encode probe, fixture-only: thread CPU of `push_columnar` and the object
+/// build for one 8,192-row single-stream batch built three ways: by
+/// `from_records`, by a gather, and by `append_rows` and `append_row_runs`
+/// from the gathered batch. The three objects are byte-identical. Run with
+/// `cargo test --release -p ravel-logseg --test rlog_ranged_gather --
+/// --ignored --nocapture probe_encode`.
+#[test]
+#[ignore = "throughput probe; prints figures"]
+fn probe_encode_shape_of_built_batches() {
+    const N: usize = 8_192;
+    const REPS: usize = 6;
+    const ENCODES: usize = 16;
+    let records: Vec<LogRecord> = corpus(N, 1, 0xA076_1D64_78BD_642F)
+        .into_iter()
+        .map(|mut r| {
+            r.stream_id = sid(0);
+            r.stream_attrs = stream_blob(0);
+            r
+        })
+        .collect();
+    let shape = (16_384, 32, PageChoice::Exhaustive, 1000);
+    let object = write_object(&records, shape, WriteVersion::CURRENT);
+    let reader = range_reader(&object);
+    let v = probe_view(&reader, &object);
+    let gathered = v.gather(0..N).expect("gather").batch;
+    let src = AppendSource::new(&gathered).expect("prepare");
+    let mut builder = ColumnarBatchBuilder::new();
+    builder.append_rows(&src, 0..N / 2).expect("append");
+    let mut runs = Vec::new();
+    let mut at = N / 2;
+    while at < N {
+        let len = 1 + at % 2;
+        runs.push(at..(at + len).min(N));
+        at += len;
+    }
+    builder.append_row_runs(&src, &runs).expect("append runs");
+    let built = builder.finish().expect("built");
+    let batches = [
+        ("from_records", ColumnarLogBatch::from_records(&records)),
+        ("gather", gathered.clone()),
+        ("append", built),
+    ];
+    let cfg = RlogConfig {
+        block_target_records: shape.0,
+        group_target_blocks: shape.1,
+        page_choice: shape.2,
+        max_dynamic_columns: shape.3,
+        ..RlogConfig::default()
+    };
+    let encode = |b: ColumnarLogBatch| {
+        let mut w = RlogWriter::new(cfg, identity());
+        w.push_columnar(b).expect("push_columnar");
+        w.finish().expect("finish")
+    };
+    let objects: Vec<Vec<u8>> = batches.iter().map(|(_, b)| encode(b.clone())).collect();
+    for (name, b) in &batches {
+        println!(
+            "encode batch {name:12}: {} rows, {} dictionary columns of {}",
+            b.num_rows,
+            b.dyn_col_dicts.iter().flatten().count(),
+            b.dyn_columns.len()
+        );
+    }
+    for (o, (name, _)) in objects.iter().zip(&batches) {
+        assert_eq!(o, &objects[0], "{name} object differs from from_records");
+    }
+    println!("encode object bytes: {} for all three", objects[0].len());
+
+    let mut cpu: [Vec<f64>; 3] = Default::default();
+    for rep in 0..REPS * 3 {
+        let arm = (rep + rep / 3) % 3;
+        let load = loadavg();
+        let copies: Vec<ColumnarLogBatch> = (0..ENCODES).map(|_| batches[arm].1.clone()).collect();
+        let c0 = thread_cpu_ns();
+        let mut bytes = 0;
+        for b in copies {
+            bytes += encode(b).len();
+        }
+        let per_row = (thread_cpu_ns() - c0) as f64 / (ENCODES * N) as f64;
+        assert_eq!(bytes, ENCODES * objects[0].len());
+        println!(
+            "encode rep {rep:2} {:12} {per_row:7.1} ns/row thread CPU  load {load}",
+            batches[arm].0
+        );
+        cpu[arm].push(per_row);
+    }
+    let [f, g, a] = cpu.each_mut().map(|v| {
+        assert_eq!(v.len(), REPS);
+        median(v)
+    });
+    println!(
+        "encode median thread CPU: from_records {f:.1} ns/row, gather {g:.1} ns/row, append {a:.1} ns/row"
+    );
 }
