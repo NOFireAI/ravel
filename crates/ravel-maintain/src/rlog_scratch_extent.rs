@@ -1,16 +1,20 @@
 //! Scratch extents for the one-pass scatter compaction route (issue #3853,
 //! phase 4, task T4a).
 //!
-//! The route scatters each L0 input's rows by stream into *fragments*, one
-//! stream's rows from one input sorted by `(ts, source row ordinal)` and
-//! carried as one [`ColumnarLogBatch`], and later reads them back one output
-//! stream range at a time. [`ExtentWriter`] buffers fragments per range and
-//! appends them, many per write call, to large extent files under the unit's
-//! scratch directory; [`ExtentReader`] reads them back, verifying each
-//! frame's crc32c, either one whole range at a time or by any set of a
-//! range's chunk entries ([`ExtentReader::read_entries`]), so a stream too
-//! large to hold at once can be loaded in windows chosen from the entries'
-//! first and last keys, by several threads sharing one reader.
+//! The route scatters each L0 input's rows by stream into *fragments* and
+//! later reads them back one output stream range at a time. A fragment is
+//! one stream's rows carried as one [`ColumnarLogBatch`], split into
+//! *pieces*: a piece is one input's rows, sorted by `(ts, source row
+//! ordinal)`, and the pieces follow each other in strictly ascending input
+//! ordinal ([`Piece`], [`ExtentWriter::push_pieces`]). Across pieces
+//! timestamps may go backwards, so a reader treats each piece as one sorted
+//! run. [`ExtentWriter`] buffers fragments per range and appends them, many
+//! per write call, to large extent files under the unit's scratch
+//! directory; [`ExtentReader`] reads them back, verifying each frame's
+//! crc32c, either one whole range at a time or by any set of a range's
+//! chunk entries ([`ExtentReader::read_entries`]), so a stream too large to
+//! hold at once can be loaded in windows chosen from the entries' first and
+//! last keys, by several threads sharing one reader.
 //!
 //! # Not durable, not published
 //!
@@ -34,31 +38,60 @@
 //!
 //! # Fragment payload
 //!
-//! The payload is a flat, single-pass serialization of the batch's own
-//! buffers: unsigned LEB128 for counts, lengths, flags and ids; zigzag
-//! LEB128 deltas for `ts_ns` (sorted, so deltas are small), and
-//! `observed_ts_ns` as its difference from `ts_ns`; packed bitmaps for
-//! validity and `Bool` cells; raw bytes for string data, trace and span ids,
-//! and `f64` bit patterns (NaN payloads and `-0.0` survive). The source row
-//! ordinals ride in the payload as zigzag deltas. Every dynamic column is
-//! carried by `(name, type)`, its validity, its cells and, for a `Bytes`
-//! column, the original of each nested `List`/`Map` cell; a column's
-//! dictionary shape and every row's residual attributes are carried as they
-//! are. Nothing in it depends on an output writer's field ids.
+//! The payload opens with the piece table: the piece count, then for each
+//! piece its input ordinal (the first as it is, each later one as its
+//! difference from the one before, so at least 1) and its row count, all
+//! unsigned LEB128. The rest is a flat, single-pass serialization of the
+//! batch's own buffers: unsigned LEB128 for counts, lengths, flags and ids;
+//! zigzag LEB128 deltas for `ts_ns` (sorted within a piece, so deltas are
+//! small), and `observed_ts_ns` as its difference from `ts_ns`; packed
+//! bitmaps for validity and `Bool` cells; raw bytes for string data, trace
+//! and span ids, and `f64` bit patterns (NaN payloads and `-0.0` survive).
+//! The source row ordinals ride in the payload as zigzag deltas. Every
+//! dynamic column is carried by `(name, type)`, its validity, its cells
+//! and, for a `Bytes` column, the original of each nested `List`/`Map`
+//! cell; a column's dictionary shape and every row's residual attributes
+//! are carried as they are. Nothing in it depends on an output writer's
+//! field ids. The rows of the batch are the pieces' rows concatenated in
+//! piece order; a decode refuses a table that is empty, holds an empty
+//! piece, repeats or lowers an input ordinal, or whose row counts do not
+//! sum to the batch's.
 //!
-//! Why this and not the RLOG block codec or Arrow IPC: a fragment holds
-//! about 8 rows, so per-column page headers, dictionaries and bloom filters
-//! would outweigh the rows, and the round trip must reproduce the batch
-//! exactly (dictionary shape, residuals, nested originals), which the tests
-//! here pin field by field. A fragment is written once and read once, so a
-//! format with no index beyond the chunk directory costs nothing. zstd level
-//! 1 per frame is optional; a frame keeps the raw body when compression does
-//! not make it smaller.
+//! Why this and not the RLOG block codec or Arrow IPC: the round trip must
+//! reproduce the batch exactly (dictionary shape, residuals, nested
+//! originals), which the tests here pin field by field, and a fragment of a
+//! few rows would be outweighed by per-column page headers, dictionaries
+//! and bloom filters. A fragment is written once and read once, so a format
+//! with no index beyond the chunk directory costs nothing. zstd level 1 per
+//! frame is optional; a frame keeps the raw body when compression does not
+//! make it smaller. Each frame's body is one standalone zstd frame; the
+//! writer compresses through one context it keeps, and each read call
+//! decompresses through one context of its own.
+//!
+//! # Chunk directory
+//!
+//! Each fragment has one [`ChunkEntry`]: its stream, row and piece counts,
+//! lowest and highest input ordinal, the smallest first key and the largest
+//! last key over its pieces, and where its frame is. Every one of those is
+//! exact, not a loose bound: the keys are the smallest and largest
+//! [`FullKey`] of any row in the fragment. A range's entries are listed in
+//! directory order, stream, then lowest input ordinal, then first key; for
+//! a fragment of many pieces that is a stable listing order, not the merge
+//! order of its rows. A read checks the decoded piece table against the
+//! entry: piece count, rows, input ordinal bounds and key bounds.
 //!
 //! # Write calls and scratch accounting
 //!
-//! The writer encodes each fragment on [`ExtentWriter::push`] into its
-//! range's pending buffer and issues one `write_all` per flush, when the
+//! [`ExtentWriter::push_pieces`] checks a fragment before it encodes
+//! anything: the piece table (non-empty, no empty piece, input ordinals
+//! strictly ascending, row counts summing to the batch's), one source row
+//! ordinal per row, [`ColumnarLogBatch::validate`] once over the whole
+//! batch, exactly one stream and that stream's id, `(ts, source row)`
+//! strictly increasing inside each piece, and a stream ordinal inside one of
+//! the writer's ranges. A refused fragment writes nothing.
+//!
+//! The writer encodes each fragment on [`ExtentWriter::push_pieces`] into
+//! its range's pending buffer and issues one `write_all` per flush, when the
 //! pending bytes reach [`ExtentConfig::buffer_budget_bytes`] or at
 //! [`ExtentWriter::finish`]. Each flush lays its frames out range by range,
 //! so one range's frames from one flush are contiguous, and the reader
@@ -86,8 +119,10 @@ use ravel_logseg::{AttrValue, LogStreamId};
 
 /// The first four bytes of every scratch frame.
 pub const MAGIC: [u8; 4] = *b"RvSx";
-/// The scratch layout this build writes and reads.
-pub const FORMAT: u8 = 1;
+/// The scratch layout this build writes and reads: 2 carries a piece table
+/// in every fragment payload and piece bounds in every spilled directory
+/// entry.
+pub const FORMAT: u8 = 2;
 /// The frame kind of a fragment.
 const KIND_FRAGMENT: u8 = 1;
 /// The frame kind of a spilled chunk-directory segment.
@@ -285,19 +320,38 @@ pub struct FullKey {
     pub source_row: u64,
 }
 
+/// One input's rows in a fragment: the input and how many rows. A
+/// fragment's pieces are in strictly ascending input ordinal and its rows
+/// are theirs concatenated in piece order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Piece {
+    /// The input the piece's rows came from, in canonical input order.
+    pub input_ordinal: u32,
+    /// The piece's row count, at least 1.
+    pub rows: u32,
+}
+
 /// One chunk-directory entry: where a fragment's frame is and what it holds.
+/// Every field describing the fragment is exact for the whole fragment, so
+/// a caller can plan a window from entries alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkEntry {
     /// The fragment's stream.
     pub stream: StreamKey,
-    /// The fragment's input.
-    pub input_ordinal: u32,
-    /// The key of its first row.
+    /// The lowest input ordinal of its pieces (its first piece's).
+    pub lowest_input: u32,
+    /// The highest input ordinal of its pieces (its last piece's).
+    pub highest_input: u32,
+    /// The smallest first key over its pieces: the smallest key of any of
+    /// its rows.
     pub first: FullKey,
-    /// The key of its last row.
+    /// The largest last key over its pieces: the largest key of any of its
+    /// rows.
     pub last: FullKey,
     /// Its row count.
     pub rows: u32,
+    /// Its piece count.
+    pub pieces: u32,
     /// The extent file holding the frame.
     pub extent: u32,
     /// The frame's offset in that extent.
@@ -312,23 +366,76 @@ pub struct ChunkEntry {
 }
 
 impl ChunkEntry {
-    /// The directory order: stream, then input, then first key.
+    /// The directory order: stream, then lowest input, then first key.
     fn order_key(&self) -> (StreamKey, u32, FullKey) {
-        (self.stream, self.input_ordinal, self.first)
+        (self.stream, self.lowest_input, self.first)
     }
 }
 
-/// A fragment read back from scratch.
+/// A fragment read back from scratch: its rows and the piece table that
+/// splits them by input. Each piece's rows are a sorted run by `(ts, source
+/// row)`; [`Self::piece_rows`] gives a piece's rows as a range of the
+/// batch's rows, without copying them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScratchFragment {
     /// The fragment's stream.
     pub stream: StreamKey,
-    /// The fragment's input.
-    pub input_ordinal: u32,
-    /// Each row's ordinal in its input.
+    /// Each row's ordinal in its piece's input.
     pub source_rows: Vec<u64>,
     /// The rows.
     pub batch: ColumnarLogBatch,
+    pieces: Vec<Piece>,
+    /// `starts[k]` is piece `k`'s first row; one more entry than pieces,
+    /// the last the row count.
+    starts: Vec<usize>,
+}
+
+impl ScratchFragment {
+    fn new(
+        stream: StreamKey,
+        pieces: Vec<Piece>,
+        source_rows: Vec<u64>,
+        batch: ColumnarLogBatch,
+    ) -> Self {
+        let mut starts = Vec::with_capacity(pieces.len() + 1);
+        let mut at = 0usize;
+        starts.push(at);
+        for p in &pieces {
+            at += p.rows as usize;
+            starts.push(at);
+        }
+        ScratchFragment {
+            stream,
+            source_rows,
+            batch,
+            pieces,
+            starts,
+        }
+    }
+
+    /// The piece table, in piece order (strictly ascending input ordinal).
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// Piece `piece`'s rows, as a range of the batch's rows, or `None` past
+    /// the last piece.
+    pub fn piece_rows(&self, piece: usize) -> Option<Range<usize>> {
+        Some(*self.starts.get(piece)?..*self.starts.get(piece + 1)?)
+    }
+
+    /// Piece `piece`'s input ordinal, or `None` past the last piece.
+    pub fn piece_input(&self, piece: usize) -> Option<u32> {
+        self.pieces.get(piece).map(|p| p.input_ordinal)
+    }
+
+    /// Each piece as its input ordinal and its rows' range, in piece order.
+    pub fn runs(&self) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
+        self.pieces
+            .iter()
+            .zip(self.starts.windows(2))
+            .map(|(p, w)| (p.input_ordinal, w[0]..w[1]))
+    }
 }
 
 /// What the extents cost, so the route's scratch traffic is measurable.
@@ -336,6 +443,8 @@ pub struct ScratchFragment {
 pub struct ExtentCounters {
     /// Fragments pushed.
     pub fragments_written: u64,
+    /// Pieces of the fragments pushed.
+    pub pieces_written: u64,
     /// Rows pushed.
     pub rows_written: u64,
     /// Uncompressed payload bytes of the fragments pushed, headers excluded.
@@ -350,6 +459,10 @@ pub struct ExtentCounters {
     /// Fragments read back, by [`ExtentReader::read_range`] and
     /// [`ExtentReader::read_entries`].
     pub fragments_read: u64,
+    /// Pieces of the fragments read back.
+    pub pieces_read: u64,
+    /// Rows of the fragments read back.
+    pub rows_read: u64,
     /// Positioned reads issued, extent regions and directory spill segments.
     pub read_calls: u64,
     /// Bytes those reads returned, as stored.
@@ -454,6 +567,10 @@ pub struct ExtentWriter {
     pending_bytes: usize,
     flush_buf: Vec<u8>,
     payload_buf: Vec<u8>,
+    /// The one compression context every frame goes through, with
+    /// `compressed_buf` its output; `None` for raw frames.
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    compressed_buf: Vec<u8>,
     extents: Vec<Extent>,
     directory: Vec<RangeDirectory>,
     in_memory_entries: usize,
@@ -500,6 +617,11 @@ impl ExtentWriter {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = unit_dir.join(format!("{EXTENT_DIR_PREFIX}{}-{seq}", std::process::id()));
+        let compressor = config
+            .zstd_level
+            .map(zstd::bulk::Compressor::new)
+            .transpose()
+            .map_err(io_err("create compression context", Path::new("")))?;
         std::fs::create_dir(&dir).map_err(io_err("create directory", &dir))?;
         let n = ranges.len();
         Ok(ExtentWriter {
@@ -512,6 +634,8 @@ impl ExtentWriter {
             pending_bytes: 0,
             flush_buf: Vec::new(),
             payload_buf: Vec::new(),
+            compressor,
+            compressed_buf: Vec::new(),
             extents: Vec::new(),
             directory: (0..n).map(|_| RangeDirectory::default()).collect(),
             in_memory_entries: 0,
@@ -537,14 +661,51 @@ impl ExtentWriter {
             .ok_or_else(|| ExtentError::InvalidConfig("writer already finished".into()))
     }
 
-    /// Buffer one fragment: `batch` holds `stream`'s rows from input
-    /// `input_ordinal`, sorted by `(ts, source row)`, with `source_rows[i]`
-    /// row `i`'s ordinal in that input. Flushes when the pending frames reach
-    /// the buffer budget.
+    /// Buffer one fragment of one piece: `batch` holds `stream`'s rows from
+    /// input `input_ordinal`, sorted by `(ts, source row)`, with
+    /// `source_rows[i]` row `i`'s ordinal in that input. It is
+    /// [`Self::push_pieces`] with one piece of all the batch's rows.
     pub fn push(
         &mut self,
         stream: StreamKey,
         input_ordinal: u32,
+        source_rows: &[u64],
+        batch: &ColumnarLogBatch,
+    ) -> Result<()> {
+        let n = batch.num_rows;
+        let Ok(rows) = u32::try_from(n) else {
+            return Err(ExtentError::InvalidFragment(format!(
+                "{n} rows is more than a fragment holds"
+            )));
+        };
+        self.push_pieces(
+            stream,
+            &[Piece {
+                input_ordinal,
+                rows,
+            }],
+            source_rows,
+            batch,
+        )
+    }
+
+    /// Buffer one fragment: `batch` holds `stream`'s rows from the inputs of
+    /// `pieces`, piece by piece in piece order, each piece's rows sorted by
+    /// `(ts, source row)`, with `source_rows[i]` row `i`'s ordinal in its
+    /// piece's input. Flushes when the pending frames reach the buffer
+    /// budget.
+    ///
+    /// Refused with [`ExtentError::InvalidFragment`], nothing written and
+    /// the writer still usable: an empty piece table or batch, an empty
+    /// piece, input ordinals not strictly ascending, piece row counts that
+    /// do not sum to the batch's rows, a source row count that is not the
+    /// batch's, a batch that fails [`ColumnarLogBatch::validate`] or does
+    /// not carry exactly `stream`, rows not strictly increasing by `(ts,
+    /// source row)` inside a piece, or a stream outside every range.
+    pub fn push_pieces(
+        &mut self,
+        stream: StreamKey,
+        pieces: &[Piece],
         source_rows: &[u64],
         batch: &ColumnarLogBatch,
     ) -> Result<()> {
@@ -559,6 +720,30 @@ impl ExtentWriter {
         let Ok(rows) = u32::try_from(n) else {
             return invalid(format!("{n} rows is more than a fragment holds"));
         };
+        let Ok(piece_count) = u32::try_from(pieces.len()) else {
+            return invalid(format!("{} pieces is more than a fragment holds", pieces.len()));
+        };
+        let (Some(first_piece), Some(last_piece)) = (pieces.first(), pieces.last()) else {
+            return invalid("a fragment holds at least one piece".into());
+        };
+        if let Some(k) = pieces.iter().position(|p| p.rows == 0) {
+            return invalid(format!("piece {k} is empty"));
+        }
+        if let Some(k) = pieces
+            .windows(2)
+            .position(|w| w[1].input_ordinal <= w[0].input_ordinal)
+        {
+            return invalid(format!(
+                "piece {} input {} does not follow piece {k} input {}",
+                k + 1,
+                pieces[k + 1].input_ordinal,
+                pieces[k].input_ordinal
+            ));
+        }
+        let piece_rows: u64 = pieces.iter().map(|p| u64::from(p.rows)).sum();
+        if piece_rows != u64::from(rows) {
+            return invalid(format!("pieces hold {piece_rows} rows, the batch {n}"));
+        }
         if source_rows.len() != n {
             return invalid(format!(
                 "{} source row ordinals for {n} rows",
@@ -575,13 +760,27 @@ impl ExtentWriter {
                 batch.stream_ids.len()
             ));
         }
-        if let Some(i) = (1..n)
-            .find(|&i| (batch.ts_ns[i], source_rows[i]) <= (batch.ts_ns[i - 1], source_rows[i - 1]))
-        {
-            return invalid(format!(
-                "row {i} does not sort after row {} by (ts, source row)",
-                i - 1
-            ));
+        let key = |i: usize, input_ordinal: u32| FullKey {
+            ts_ns: batch.ts_ns[i],
+            input_ordinal,
+            source_row: source_rows[i],
+        };
+        let mut first = key(0, first_piece.input_ordinal);
+        let mut last = first;
+        let mut start = 0usize;
+        for (k, p) in pieces.iter().enumerate() {
+            let end = start + p.rows as usize;
+            if let Some(i) = (start + 1..end).find(|&i| {
+                (batch.ts_ns[i], source_rows[i]) <= (batch.ts_ns[i - 1], source_rows[i - 1])
+            }) {
+                return invalid(format!(
+                    "row {i} of piece {k} does not sort after row {} by (ts, source row)",
+                    i - 1
+                ));
+            }
+            first = first.min(key(start, p.input_ordinal));
+            last = last.max(key(end - 1, p.input_ordinal));
+            start = end;
         }
         let Some(range) = self.range_of(stream.ordinal) else {
             return invalid(format!(
@@ -591,45 +790,48 @@ impl ExtentWriter {
         };
 
         self.payload_buf.clear();
-        encode_payload(&mut self.payload_buf, source_rows, batch)?;
+        encode_payload(&mut self.payload_buf, pieces, source_rows, batch)?;
         let raw_len = u32::try_from(self.payload_buf.len()).map_err(|_| {
             ExtentError::InvalidFragment(format!(
                 "a {}-byte payload does not fit a frame",
                 self.payload_buf.len()
             ))
         })?;
-        let compressed = match self.config.zstd_level {
-            Some(level) => {
-                let z = zstd::bulk::compress(&self.payload_buf, level)
+        let compressed = match self.compressor.as_mut() {
+            Some(z) => {
+                self.compressed_buf.clear();
+                self.compressed_buf
+                    .reserve(zstd::zstd_safe::compress_bound(self.payload_buf.len()));
+                z.compress_to_buffer(&self.payload_buf, &mut self.compressed_buf)
                     .map_err(io_err("compress fragment", Path::new("")))?;
-                (z.len() < self.payload_buf.len()).then_some(z)
+                self.compressed_buf.len() < self.payload_buf.len()
             }
-            None => None,
+            None => false,
+        };
+        let body = if compressed {
+            &self.compressed_buf
+        } else {
+            &self.payload_buf
         };
         let pending = &mut self.pending[range];
         let rel = pending.bytes.len();
-        let flags = if compressed.is_some() { FLAG_ZSTD } else { 0 };
+        let flags = if compressed { FLAG_ZSTD } else { 0 };
         push_header(&mut pending.bytes, KIND_FRAGMENT, flags, raw_len);
-        pending
-            .bytes
-            .extend_from_slice(compressed.as_deref().unwrap_or(&self.payload_buf));
+        pending.bytes.extend_from_slice(body);
         let frame_len = pending.bytes.len() - rel;
         let Ok(len) = u32::try_from(frame_len) else {
             pending.bytes.truncate(rel);
             return invalid(format!("a {frame_len}-byte frame does not fit"));
         };
         let crc = crc32c::crc32c(&pending.bytes[rel..]);
-        let key = |i: usize| FullKey {
-            ts_ns: batch.ts_ns[i],
-            input_ordinal,
-            source_row: source_rows[i],
-        };
         pending.entries.push(ChunkEntry {
             stream,
-            input_ordinal,
-            first: key(0),
-            last: key(n - 1),
+            lowest_input: first_piece.input_ordinal,
+            highest_input: last_piece.input_ordinal,
+            first,
+            last,
             rows,
+            pieces: piece_count,
             extent: 0,
             offset: rel as u64,
             len,
@@ -638,6 +840,7 @@ impl ExtentWriter {
         });
         self.pending_bytes += len as usize;
         self.counters.fragments_written += 1;
+        self.counters.pieces_written += u64::from(piece_count);
         self.counters.rows_written += u64::from(rows);
         self.counters.payload_bytes += u64::from(raw_len);
         if self.pending_bytes >= self.config.buffer_budget_bytes {
@@ -959,7 +1162,7 @@ impl ExtentReader {
     }
 
     /// The chunk directory entries of range `range`, in directory order:
-    /// stream, input, first key. The first call reads the range's spilled
+    /// stream, lowest input, first key. The first call reads the range's spilled
     /// segments, verifying each, and keeps the decoded entries, so each
     /// segment is read once. A range already read by [`Self::read_range`],
     /// or released, is an error.
@@ -974,8 +1177,8 @@ impl ExtentReader {
     }
 
     /// Range `range`'s fragments, in directory order, each frame checked
-    /// (magic and format, crc32c, kind, body, and the decoded rows against
-    /// the entry). One read per extent region the range occupies. A range
+    /// (magic and format, crc32c, kind, body, and the decoded rows and piece
+    /// table against the entry). One read per extent region the range occupies. A range
     /// is read once; on success it is released as by
     /// [`Self::release_range`].
     pub fn read_range(&self, range: usize) -> Result<Vec<ScratchFragment>> {
@@ -998,8 +1201,9 @@ impl ExtentReader {
 
     /// The fragments of `entries`, in the order given, each frame checked
     /// exactly as [`Self::read_range`] checks it: magic and format, crc32c
-    /// against the entry, kind, body, and the decoded rows against the
-    /// entry's row count, stream and first and last keys.
+    /// against the entry, kind, body, and the decoded fragment against the
+    /// entry's stream, row count, piece count, lowest and highest input
+    /// ordinal and first and last keys, with each piece's rows sorted.
     ///
     /// `entries` is any set of entries [`Self::entries`] returned for ranges
     /// neither read by [`Self::read_range`] nor released: any subset, in any
@@ -1099,6 +1303,10 @@ impl ExtentReader {
         state.counters.bytes_read += bytes;
         if let Ok(out) = &out {
             state.counters.fragments_read += out.len() as u64;
+            for f in out {
+                state.counters.pieces_read += f.pieces.len() as u64;
+                state.counters.rows_read += f.batch.num_rows as u64;
+            }
         }
         out
     }
@@ -1144,6 +1352,7 @@ fn decode_frames(
         loaded.push(buf);
     }
 
+    let mut inflater = Inflater::default();
     let mut out = Vec::with_capacity(entries.len());
     for ((e, &region), file) in entries.iter().zip(&region_of).zip(files) {
         let (_, lo, _, _) = regions[region];
@@ -1156,20 +1365,15 @@ fn decode_frames(
                 offset: e.offset,
                 why: "frame past the region read".into(),
             })?;
-        let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset)?;
+        let payload = check_frame(frame, e.crc, KIND_FRAGMENT, path, e.offset, &mut inflater)?;
         let corrupt = |why: String| ExtentError::Corrupt {
             path: path.clone(),
             offset: e.offset,
             why,
         };
-        let (source_rows, batch) = decode_payload(&payload).map_err(corrupt)?;
-        check_decoded(e, &source_rows, &batch).map_err(corrupt)?;
-        out.push(ScratchFragment {
-            stream: e.stream,
-            input_ordinal: e.input_ordinal,
-            source_rows,
-            batch,
-        });
+        let (pieces, source_rows, batch) = decode_payload(payload).map_err(corrupt)?;
+        check_decoded(e, &pieces, &source_rows, &batch).map_err(corrupt)?;
+        out.push(ScratchFragment::new(e.stream, pieces, source_rows, batch));
     }
     Ok(out)
 }
@@ -1254,6 +1458,7 @@ impl ReaderState {
                     why: "its spilled directory is gone",
                 });
             };
+            let mut inflater = Inflater::default();
             for segment in &directory.spilled {
                 let mut frame = vec![0u8; segment.len as usize];
                 read_at(&spill.file, &spill.path, segment.offset, &mut frame)?;
@@ -1265,8 +1470,9 @@ impl ReaderState {
                     KIND_DIRECTORY,
                     &spill.path,
                     segment.offset,
+                    &mut inflater,
                 )?;
-                decode_entries(&payload, self.writer, &mut decoded).map_err(|why| {
+                decode_entries(payload, self.writer, &mut decoded).map_err(|why| {
                     ExtentError::Corrupt {
                         path: spill.path.clone(),
                         offset: segment.offset,
@@ -1428,15 +1634,25 @@ fn push_header(out: &mut Vec<u8>, kind: u8, flags: u8, raw_len: u32) {
     out.extend_from_slice(&raw_len.to_le_bytes());
 }
 
+/// One read call's decompression context and its output buffer: a call
+/// decompresses every zstd frame it reads through these, not a new context
+/// per frame.
+#[derive(Default)]
+struct Inflater {
+    context: Option<zstd::bulk::Decompressor<'static>>,
+    buf: Vec<u8>,
+}
+
 /// Check a frame's magic, format and crc, and return its payload,
-/// decompressed.
+/// decompressed into `inflater`'s buffer when the body is zstd.
 fn check_frame<'a>(
     frame: &'a [u8],
     crc: u32,
     kind: u8,
     path: &Path,
     offset: u64,
-) -> Result<std::borrow::Cow<'a, [u8]>> {
+    inflater: &'a mut Inflater,
+) -> Result<&'a [u8]> {
     let corrupt = |why: String| ExtentError::Corrupt {
         path: path.to_path_buf(),
         offset,
@@ -1475,25 +1691,40 @@ fn check_frame<'a>(
     let raw_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     let body = &frame[FRAME_HEADER_BYTES..];
     match header[6] {
-        0 => Ok(std::borrow::Cow::Borrowed(body)),
+        0 => Ok(body),
         FLAG_ZSTD => {
-            let raw = zstd::bulk::decompress(body, raw_len)
+            let context = match &mut inflater.context {
+                Some(context) => context,
+                None => inflater.context.insert(
+                    zstd::bulk::Decompressor::new()
+                        .map_err(|e| corrupt(format!("zstd context: {e}")))?,
+                ),
+            };
+            inflater.buf.clear();
+            inflater.buf.reserve(raw_len);
+            context
+                .decompress_to_buffer(body, &mut inflater.buf)
                 .map_err(|e| corrupt(format!("zstd body: {e}")))?;
-            if raw.len() != raw_len {
+            if inflater.buf.len() != raw_len {
                 return Err(corrupt(format!(
                     "zstd body decoded to {} bytes, the header says {raw_len}",
-                    raw.len()
+                    inflater.buf.len()
                 )));
             }
-            Ok(std::borrow::Cow::Owned(raw))
+            Ok(&inflater.buf)
         }
         flags => Err(corrupt(format!("unknown frame flags {flags:#04x}"))),
     }
 }
 
-/// The decoded fragment agrees with its directory entry.
+/// The decoded fragment agrees with its directory entry: stream, rows,
+/// piece count, input ordinal bounds, and first and last keys over the
+/// pieces, with each piece's rows strictly increasing by `(ts, source
+/// row)`. The decode already checked that the pieces are non-empty, in
+/// strictly ascending input ordinal and sum to the batch's rows.
 fn check_decoded(
     e: &ChunkEntry,
+    pieces: &[Piece],
     source_rows: &[u64],
     batch: &ColumnarLogBatch,
 ) -> std::result::Result<(), String> {
@@ -1504,13 +1735,43 @@ fn check_decoded(
     if batch.stream_ids.as_slice() != [e.stream.id] {
         return Err("the batch's stream is not the directory's".into());
     }
-    let key = |i: usize| FullKey {
+    if pieces.len() != e.pieces as usize {
+        return Err(format!(
+            "{} pieces where the directory recorded {}",
+            pieces.len(),
+            e.pieces
+        ));
+    }
+    let (Some(lowest), Some(highest)) = (pieces.first(), pieces.last()) else {
+        return Err("no pieces".into());
+    };
+    if (lowest.input_ordinal, highest.input_ordinal) != (e.lowest_input, e.highest_input) {
+        return Err(format!(
+            "piece inputs {}..={} where the directory recorded {}..={}",
+            lowest.input_ordinal, highest.input_ordinal, e.lowest_input, e.highest_input
+        ));
+    }
+    let key = |i: usize, input_ordinal: u32| FullKey {
         ts_ns: batch.ts_ns[i],
-        input_ordinal: e.input_ordinal,
+        input_ordinal,
         source_row: source_rows[i],
     };
-    if key(0) != e.first || key(n - 1) != e.last {
-        return Err("first or last key differs from the directory's".into());
+    let mut first = key(0, lowest.input_ordinal);
+    let mut last = first;
+    let mut start = 0usize;
+    for (k, p) in pieces.iter().enumerate() {
+        let end = start + p.rows as usize;
+        if (start + 1..end)
+            .any(|i| (batch.ts_ns[i], source_rows[i]) <= (batch.ts_ns[i - 1], source_rows[i - 1]))
+        {
+            return Err(format!("piece {k}'s rows are not sorted"));
+        }
+        first = first.min(key(start, p.input_ordinal));
+        last = last.max(key(end - 1, p.input_ordinal));
+        start = end;
+    }
+    if first != e.first || last != e.last {
+        return Err("the pieces' first or last key differs from the directory's".into());
     }
     Ok(())
 }
@@ -1593,8 +1854,21 @@ fn put_attr(out: &mut Vec<u8>, value: &AttrValue) {
     }
 }
 
-/// Serialize a validated single-stream batch and its source row ordinals.
-fn encode_payload(out: &mut Vec<u8>, source_rows: &[u64], b: &ColumnarLogBatch) -> Result<()> {
+/// Serialize a checked piece table, then a validated single-stream batch
+/// and its source row ordinals.
+fn encode_payload(
+    out: &mut Vec<u8>,
+    pieces: &[Piece],
+    source_rows: &[u64],
+    b: &ColumnarLogBatch,
+) -> Result<()> {
+    put_uvar(out, pieces.len() as u64);
+    let mut prev = 0u32;
+    for p in pieces {
+        put_uvar(out, u64::from(p.input_ordinal.wrapping_sub(prev)));
+        put_uvar(out, u64::from(p.rows));
+        prev = p.input_ordinal;
+    }
     let n = b.num_rows;
     put_uvar(out, n as u64);
     let mut prev = 0u64;
@@ -1690,17 +1964,24 @@ fn encode_payload(out: &mut Vec<u8>, source_rows: &[u64], b: &ColumnarLogBatch) 
     Ok(())
 }
 
+/// A spilled directory segment: per entry the stream, the input bounds (the
+/// highest as its difference from the lowest), the first and last keys
+/// (each key's input as its difference from the lowest), the row and piece
+/// counts, and where the frame is.
 fn encode_entries(out: &mut Vec<u8>, entries: &[ChunkEntry]) {
     put_uvar(out, entries.len() as u64);
     for e in entries {
         put_uvar(out, u64::from(e.stream.ordinal));
         out.extend_from_slice(&e.stream.id.0);
-        put_uvar(out, u64::from(e.input_ordinal));
+        put_uvar(out, u64::from(e.lowest_input));
+        put_uvar(out, u64::from(e.highest_input.wrapping_sub(e.lowest_input)));
         for k in [e.first, e.last] {
             put_ivar(out, k.ts_ns);
+            put_uvar(out, u64::from(k.input_ordinal.wrapping_sub(e.lowest_input)));
             put_uvar(out, k.source_row);
         }
         put_uvar(out, u64::from(e.rows));
+        put_uvar(out, u64::from(e.pieces));
         put_uvar(out, u64::from(e.extent));
         put_uvar(out, e.offset);
         put_uvar(out, u64::from(e.len));
@@ -1860,9 +2141,40 @@ impl<'a> Dec<'a> {
     }
 }
 
-fn decode_payload(buf: &[u8]) -> DecResult<(Vec<u64>, ColumnarLogBatch)> {
+/// The piece table, source row ordinals and batch of a fragment payload.
+type Decoded = (Vec<Piece>, Vec<u64>, ColumnarLogBatch);
+
+fn decode_payload(buf: &[u8]) -> DecResult<Decoded> {
     let mut d = Dec { buf, pos: 0 };
+    let piece_count = d.count(2)?;
+    if piece_count == 0 {
+        return Err("an empty piece table".into());
+    }
+    let mut pieces = Vec::with_capacity(piece_count);
+    let mut input = 0u32;
+    let mut piece_rows = 0u64;
+    for k in 0..piece_count {
+        let delta = d.u32var()?;
+        if k > 0 && delta == 0 {
+            return Err(format!("piece {k} repeats input {input}"));
+        }
+        input = input
+            .checked_add(delta)
+            .ok_or_else(|| format!("piece {k}'s input passes u32::MAX"))?;
+        let rows = d.u32var()?;
+        if rows == 0 {
+            return Err(format!("piece {k} is empty"));
+        }
+        piece_rows += u64::from(rows);
+        pieces.push(Piece {
+            input_ordinal: input,
+            rows,
+        });
+    }
     let n = d.count(3)?;
+    if piece_rows != n as u64 {
+        return Err(format!("pieces hold {piece_rows} rows, the batch {n}"));
+    }
     let mut source_rows = Vec::with_capacity(n);
     let mut prev = 0u64;
     for _ in 0..n {
@@ -1992,22 +2304,30 @@ fn decode_payload(buf: &[u8]) -> DecResult<(Vec<u64>, ColumnarLogBatch)> {
         return Err(format!("{} trailing bytes", d.remaining()));
     }
     b.validate().map_err(|e| e.to_string())?;
-    Ok((source_rows, b))
+    Ok((pieces, source_rows, b))
 }
 
 /// Decode a spilled directory segment of writer `writer`'s entries.
 fn decode_entries(buf: &[u8], writer: u64, out: &mut Vec<ChunkEntry>) -> DecResult<()> {
     let mut d = Dec { buf, pos: 0 };
-    let n = d.count(30)?;
+    // The fewest bytes an entry takes: 16 for the stream id, 4 for the crc,
+    // one each for the 14 varints.
+    let n = d.count(34)?;
     out.reserve(n);
     for _ in 0..n {
         let ordinal = d.u32var()?;
         let id = LogStreamId(d.array()?);
-        let input_ordinal = d.u32var()?;
+        let lowest_input = d.u32var()?;
+        let above = |delta: u32| {
+            lowest_input
+                .checked_add(delta)
+                .ok_or_else(|| format!("input {lowest_input} + {delta} passes u32::MAX"))
+        };
+        let highest_input = above(d.u32var()?)?;
         let mut key = || -> DecResult<FullKey> {
             Ok(FullKey {
                 ts_ns: d.ivar()?,
-                input_ordinal,
+                input_ordinal: above(d.u32var()?)?,
                 source_row: d.uvar()?,
             })
         };
@@ -2015,10 +2335,12 @@ fn decode_entries(buf: &[u8], writer: u64, out: &mut Vec<ChunkEntry>) -> DecResu
         let last = key()?;
         out.push(ChunkEntry {
             stream: StreamKey { ordinal, id },
-            input_ordinal,
+            lowest_input,
+            highest_input,
             first,
             last,
             rows: d.u32var()?,
+            pieces: d.u32var()?,
             extent: d.u32var()?,
             offset: d.uvar()?,
             len: d.u32var()?,
@@ -2038,6 +2360,9 @@ mod tests {
     use super::*;
     use ravel_logseg::LogRecord;
     use std::collections::BTreeSet;
+
+    /// A fragment to push: stream, piece table, source rows, batch.
+    type Frag = (StreamKey, Vec<Piece>, Vec<u64>, ColumnarLogBatch);
 
     fn one_range(r: Range<u32>) -> Vec<Range<u32>> {
         vec![r]
@@ -2073,10 +2398,43 @@ mod tests {
         ColumnarLogBatch::try_from_records(records).expect("batch")
     }
 
+    /// The batch's payload encoding, piece table aside.
     fn encoded(source_rows: &[u64], b: &ColumnarLogBatch) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_payload(&mut out, source_rows, b).expect("encode");
+        let one = [Piece {
+            input_ordinal: 0,
+            rows: b.num_rows as u32,
+        }];
+        encode_payload(&mut out, &one, source_rows, b).expect("encode");
         out
+    }
+
+    /// One piece of all of `b`'s rows from input `input`.
+    fn one(input: u32, b: &ColumnarLogBatch) -> Vec<Piece> {
+        vec![Piece {
+            input_ordinal: input,
+            rows: b.num_rows as u32,
+        }]
+    }
+
+    /// The smallest and largest key over every row of `f`, each row keyed
+    /// by its own piece's input: computed row by row, not from the pieces'
+    /// first and last rows.
+    fn bounds(f: &Frag) -> (FullKey, FullKey) {
+        let (_, pieces, src, b) = f;
+        let inputs: Vec<u32> = pieces
+            .iter()
+            .flat_map(|p| std::iter::repeat_n(p.input_ordinal, p.rows as usize))
+            .collect();
+        let keys = (0..b.num_rows).map(|i| FullKey {
+            ts_ns: b.ts_ns[i],
+            input_ordinal: inputs[i],
+            source_row: src[i],
+        });
+        (
+            keys.clone().min().expect("rows"),
+            keys.max().expect("rows"),
+        )
     }
 
     fn config(zstd: Option<i32>, budget: usize) -> ExtentConfig {
@@ -2178,13 +2536,13 @@ mod tests {
 
     fn round_trip_all(
         cfg: ExtentConfig,
-        fragments: &[(StreamKey, u32, Vec<u64>, ColumnarLogBatch)],
+        fragments: &[Frag],
         ranges: Vec<Range<u32>>,
     ) -> (Vec<Vec<ScratchFragment>>, ExtentCounters) {
         let unit = unit_dir();
         let mut w = writer(&unit, ranges.clone(), cfg);
-        for (s, input, src, b) in fragments {
-            w.push(*s, *input, src, b).expect("push");
+        for (s, pieces, src, b) in fragments {
+            w.push_pieces(*s, pieces, src, b).expect("push");
         }
         let r = w.finish().expect("finish");
         let out = (0..ranges.len())
@@ -2196,17 +2554,14 @@ mod tests {
         (out, counters)
     }
 
-    /// The fragments in directory order: stream, input, first key.
-    fn expected_order(
-        fragments: &[(StreamKey, u32, Vec<u64>, ColumnarLogBatch)],
-        range: &Range<u32>,
-    ) -> Vec<(StreamKey, u32, Vec<u64>, ColumnarLogBatch)> {
+    /// The fragments in directory order: stream, lowest input, first key.
+    fn expected_order(fragments: &[Frag], range: &Range<u32>) -> Vec<Frag> {
         let mut v: Vec<_> = fragments
             .iter()
             .filter(|f| range.contains(&f.0.ordinal))
             .cloned()
             .collect();
-        v.sort_by_key(|f| (f.0, f.1, f.3.ts_ns[0], f.2[0]));
+        v.sort_by_key(|f| (f.0, f.1[0].input_ordinal, bounds(f).0));
         v
     }
 
@@ -2221,7 +2576,7 @@ mod tests {
                     b = b.with_dictionaries();
                 }
                 let src: Vec<u64> = (0..b.num_rows as u64).map(|r| r * 2 + 10).collect();
-                fragments.push((stream(s), input, src, b));
+                fragments.push((stream(s), one(input, &b), src, b));
             }
         }
         // The shapes the test claims are present.
@@ -2248,10 +2603,10 @@ mod tests {
             for (range, got) in ranges.iter().zip(&out) {
                 let want = expected_order(&fragments, range);
                 assert_eq!(got.len(), want.len());
-                for (g, (s, input, src, b)) in got.iter().zip(&want) {
+                for (g, (s, pieces, src, b)) in got.iter().zip(&want) {
                     assert_eq!(
-                        (g.stream, g.input_ordinal, &g.source_rows),
-                        (*s, *input, src)
+                        (g.stream, g.pieces(), &g.source_rows),
+                        (*s, &pieces[..], src)
                     );
                     // Columns compare floats by bit pattern; residuals hold no
                     // float, so the derived equality is exact here.
@@ -2272,7 +2627,7 @@ mod tests {
         let mixed: Vec<_> = (0..200u32)
             .map(|s| {
                 let b = batch_of(&mixed_records(stream(s), 8, 0));
-                (stream(s), 0u32, (0..8).collect::<Vec<u64>>(), b)
+                (stream(s), one(0, &b), (0..8).collect::<Vec<u64>>(), b)
             })
             .collect();
         let lean: Vec<_> = (0..200u32)
@@ -2290,12 +2645,8 @@ mod tests {
                         )
                     })
                     .collect();
-                (
-                    stream(s),
-                    0u32,
-                    (0..8).collect::<Vec<u64>>(),
-                    batch_of(&recs),
-                )
+                let b = batch_of(&recs);
+                (stream(s), one(0, &b), (0..8).collect::<Vec<u64>>(), b)
             })
             .collect();
         let mut figures = BTreeMap::new();
@@ -2433,7 +2784,7 @@ mod tests {
         let r = w.finish().expect("finish");
         let entries = r.entries(0).expect("entries");
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].input_ordinal, 1);
+        assert_eq!(entries[1].lowest_input, 1);
         (r, extent_path(&dir, 0), entries)
     }
 
@@ -2543,7 +2894,7 @@ mod tests {
                 let (src, b) = eight_row_fragment(stream(s));
                 let src: Vec<u64> = src.iter().map(|r| r + u64::from(input) * 8).collect();
                 w.push(stream(s), input, &src, &b).expect("push");
-                all.push((stream(s), input, src, b));
+                all.push((stream(s), one(input, &b), src, b));
             }
         }
         let r = w.finish().expect("finish");
@@ -2571,10 +2922,10 @@ mod tests {
                 })
             ));
             assert_eq!(got.len(), want.len());
-            for (g, (s, input, src, b)) in got.iter().zip(&want) {
+            for (g, (s, pieces, src, b)) in got.iter().zip(&want) {
                 assert_eq!(
-                    (&g.stream, &g.input_ordinal, &g.source_rows, &g.batch),
-                    (s, input, src, b)
+                    (&g.stream, g.pieces(), &g.source_rows, &g.batch),
+                    (s, &pieces[..], src, b)
                 );
             }
             let now = r.counters().live_bytes;
@@ -2728,7 +3079,16 @@ mod tests {
         let r = w.finish().expect("finish");
         let got = r.read_range(0).expect("read");
         assert_eq!(got.len(), 1);
-        assert_eq!((got[0].stream, got[0].input_ordinal), (stream(7), 1));
+        assert_eq!(
+            (got[0].stream, got[0].pieces()),
+            (
+                stream(7),
+                &[Piece {
+                    input_ordinal: 1,
+                    rows: 8
+                }][..]
+            )
+        );
         drop(r);
         assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
         std::fs::remove_dir_all(&unit).expect("cleanup");
@@ -2776,8 +3136,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Reading by chunk entries.
 
-    type Frag = (StreamKey, u32, Vec<u64>, ColumnarLogBatch);
-
     fn build_reader(
         unit: &Path,
         cfg: ExtentConfig,
@@ -2785,8 +3143,8 @@ mod tests {
         frags: &[Frag],
     ) -> ExtentReader {
         let mut w = writer(unit, ranges, cfg);
-        for (s, input, src, b) in frags {
-            w.push(*s, *input, src, b).expect("push");
+        for (s, pieces, src, b) in frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
         }
         w.finish().expect("finish")
     }
@@ -2797,8 +3155,13 @@ mod tests {
         assert_eq!(got.len(), want.len());
         for (k, (g, w)) in got.iter().zip(want).enumerate() {
             assert_eq!(
-                (g.stream, g.input_ordinal, &g.source_rows),
-                (w.stream, w.input_ordinal, &w.source_rows),
+                (g.stream, g.pieces(), &g.source_rows),
+                (w.stream, w.pieces(), &w.source_rows),
+                "fragment {k}"
+            );
+            assert_eq!(
+                g.runs().collect::<Vec<_>>(),
+                w.runs().collect::<Vec<_>>(),
                 "fragment {k}"
             );
             assert_eq!(
@@ -2835,12 +3198,12 @@ mod tests {
                     let base = 10_000 * i64::from(input) + 1_000 * part as i64;
                     let b = batch_of(&mixed_records(stream(s), rows, base));
                     let src = (0..rows as u64).map(|r| part * 100 + r).collect();
-                    frags.push((stream(s), input, src, b));
+                    frags.push((stream(s), one(input, &b), src, b));
                 }
             }
         }
         let b = batch_of(&mixed_records(stream(4), 6, 0));
-        frags.push((stream(4), 1, (0..6).collect(), b));
+        frags.push((stream(4), one(1, &b), (0..6).collect(), b));
         (ranges, frags)
     }
 
@@ -2991,7 +3354,8 @@ mod tests {
                     .map(|i| record(stream(s), 100 + i, "aaaaaaaaaaaaaaaa", vec![]))
                     .collect();
                 let src = (0..4).map(|r| r + u64::from(input) * 100).collect();
-                frags.push((stream(s), input, src, batch_of(&recs)));
+                let b = batch_of(&recs);
+                frags.push((stream(s), one(input, &b), src, b));
             }
         }
         frags
@@ -3012,8 +3376,8 @@ mod tests {
             let twin = build_reader(&unit, cfg.clone(), one_range(0..10), &frags);
             let want = twin.read_range(0).expect("twin");
             let mut w = writer(&unit, one_range(0..10), cfg);
-            for (s, input, src, b) in &frags {
-                w.push(*s, *input, src, b).expect("push");
+            for (s, pieces, src, b) in &frags {
+                w.push_pieces(*s, pieces, src, b).expect("push");
             }
             let path = extent_path(w.dir().expect("dir"), 0);
             let r = w.finish().expect("finish");
@@ -3197,7 +3561,8 @@ mod tests {
                         })
                         .collect();
                     let src = (0..16).map(|r| r + u64::from(input) * 100).collect();
-                    frags.push((stream(range * 10 + s), input, src, batch_of(&recs)));
+                    let b = batch_of(&recs);
+                    frags.push((stream(range * 10 + s), one(input, &b), src, b));
                 }
             }
         }
@@ -3206,8 +3571,8 @@ mod tests {
         let twin = build_reader(&unit, cfg.clone(), ranges.clone(), &frags);
         let want: Vec<_> = (0..3).map(|i| twin.read_range(i).expect("twin")).collect();
         let mut w = writer(&unit, ranges, cfg);
-        for (s, input, src, b) in &frags {
-            w.push(*s, *input, src, b).expect("push");
+        for (s, pieces, src, b) in &frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
         }
         let path = extent_path(w.dir().expect("dir"), 0);
         let r = w.finish().expect("finish");
@@ -3369,8 +3734,8 @@ mod tests {
                 for (range, got) in ranges.iter().zip(&out) {
                     let want = expected_order(&built, range);
                     prop_assert_eq!(got.len(), want.len());
-                    for (g, (s, input, src, b)) in got.iter().zip(&want) {
-                        prop_assert_eq!((g.stream, g.input_ordinal), (*s, *input));
+                    for (g, (s, pieces, src, b)) in got.iter().zip(&want) {
+                        prop_assert_eq!((g.stream, g.pieces()), (*s, &pieces[..]));
                         prop_assert_eq!(&g.source_rows, src);
                         // Bit-exact over every field, NaN residuals included.
                         prop_assert_eq!(encoded(&g.source_rows, &g.batch), encoded(src, b));
@@ -3451,7 +3816,8 @@ mod tests {
                 if dict {
                     b = b.with_dictionaries();
                 }
-                built.push((stream(s), input, ordinals, b));
+                let pieces = one(input, &b);
+                built.push((stream(s), pieces, ordinals, b));
             }
             built
         }
