@@ -1,0 +1,2618 @@
+//! The spill stage of the one-pass scatter route (issue #3853, phase 4;
+//! issue #4961; ADR-3853, scatter amendment S1 steps 1 and 2, S4, S5).
+//!
+//! [`spill_inputs`] reads a unit's L0 inputs once and writes their rows to the
+//! unit's scratch as per-stream fragments. The inputs, in canonical order, are
+//! cut into consecutive *groups* ([`plan_groups`]): as many inputs as fit
+//! [`SpillParams::group_memory_bytes`] by [`InputPlan::estimate`], at least
+//! one. Decode workers take whole groups from a shared counter, so one worker
+//! handles a group and the group's inputs are consecutive. For a group, the
+//! worker:
+//!
+//! 1. fetches each input's row groups with one ranged GET each, decodes each
+//!    block once and gathers all its rows with the ranged gatherer, so no
+//!    `LogRecord` is built;
+//! 2. for each stream present in the group, in the unit's stream order,
+//!    appends that stream's rows from every input of the group (inputs in
+//!    canonical order, each input's rows in stored order) into one
+//!    [`ColumnarBatchBuilder`] and takes the stream's batch
+//!    ([`partition_group`]);
+//! 3. pushes the batch with [`ExtentWriter::push_pieces`] as one fragment: one
+//!    piece per input that has rows of the stream, the piece's input ordinal
+//!    being the input's index in canonical order, and each row's source row
+//!    ordinal its position in its input object.
+//!
+//! Each worker owns one [`ExtentWriter`] over the caller's output ranges, and
+//! [`Spilled`] hands the finished readers back with what the caller decides
+//! eligibility from. This stage never falls back on its own.
+//!
+//! An unkeyed input stores a stream's rows in `(ts, push order)` order, so a
+//! piece's rows are already in the `(ts, source row)` order `push_pieces`
+//! requires. An input with a sort descriptor is refused with
+//! [`SpillError::KeyedInput`] before any block is fetched (ADR-3853 S2).
+//!
+//! # Bounds
+//!
+//! A worker charges the row data it holds to the unit's
+//! [`crate::MergeMemoryTracker`] while it holds it: a fetched row group as
+//! fetched bytes until its blocks are decoded, a decoded block as decoded
+//! bytes (its pre-decode ceiling, then its view's heap estimate) until it is
+//! gathered, and a group's gathered batches plus each built stream batch as
+//! pass rows until the group is pushed. The partition's run index, the
+//! append sources and the builder's lookup tables are not charged.
+//! [`Spilled::peak_tracked_bytes`] is the high-water mark of those charges
+//! summed over the workers. Extent writes are charged to the caller's
+//! [`ScratchAllowance`]; a refusal is [`SpillError::ScratchRefused`]. On any
+//! error every writer and reader of the spill is dropped, which removes its
+//! subdirectory, before the call returns. The claim checkpoint is reached
+//! after every group and at the spacing level 1 uses
+//! ([`lease_renewal_spacing`]): every so many landed row groups, and every so
+//! many decoded blocks, counted once each input's decode returns. A worker
+//! checks the caller's [`LevelStop`], and the first error of any worker,
+//! before it takes the next group.
+//!
+//! Fetches run on the caller's task, `input_read_concurrency` in flight per
+//! worker. Decoding, partitioning and every extent call run on the blocking
+//! pool through [`scratch_blocking`], where the two-level merge runs its
+//! scratch filesystem work.
+//!
+//! Nothing calls this module in production yet.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
+use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
+use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder, ColumnarLogBatch};
+use ravel_logseg::{LogSegError, LogStreamId, StreamBlockLoc};
+use ravel_object_store::ObjectStoreBackend;
+
+use super::{
+    LevelStop, RenewalSpacing, RlogInputCatalog, block_decode_ceiling_bytes, fetch_block,
+    lease_renewal_spacing, pass_block_cost, scratch_blocking, usable_cores,
+};
+use crate::config::{CompactorConfig, MergeMemoryTracker};
+use crate::error::MaintainError;
+use crate::rlog_scratch_extent::{
+    ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ExtentWriter, Piece, ScratchAllowance,
+    StreamKey,
+};
+
+/// [`SpillParams::group_memory_bytes`] by default.
+pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 256 << 20;
+
+/// [`SpillParams::column_pair_cap`] by default.
+pub(super) const DEFAULT_COLUMN_PAIR_CAP: usize = 4096;
+
+/// What one spill is sized by.
+#[derive(Clone, Debug)]
+pub(super) struct SpillParams {
+    /// The bytes one group may hold, compared with the sum of its inputs'
+    /// [`InputPlan::estimate`]. A group holds at least one input.
+    pub(super) group_memory_bytes: u64,
+    /// Decode workers. The spill runs `min(max(decode_workers, 1), groups)`
+    /// of them, so none when there are no inputs.
+    pub(super) decode_workers: usize,
+    /// The most distinct dynamic column `(name, type)` pairs counted
+    /// ([`Spilled::column_pairs`]).
+    pub(super) column_pair_cap: usize,
+    /// Every worker's extent writer configuration.
+    pub(super) extent: ExtentConfig,
+}
+
+impl SpillParams {
+    /// The defaults for a unit run under `config`: a
+    /// [`DEFAULT_GROUP_MEMORY_BYTES`] group share and one decode worker per
+    /// core of the unit's share ([`CompactorConfig::unit_core_share`]).
+    pub(super) fn for_unit(config: &CompactorConfig) -> Self {
+        SpillParams {
+            group_memory_bytes: DEFAULT_GROUP_MEMORY_BYTES,
+            decode_workers: config.unit_core_share(usable_cores()),
+            column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
+            extent: ExtentConfig::default(),
+        }
+    }
+}
+
+/// Why a spill failed. Whatever the variant, no extent of the spill is left
+/// in the unit's directory when [`spill_inputs`] returns it.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SpillError {
+    /// The unit's scratch allowance refused an extent write.
+    #[error("scatter spill: the scratch allowance refused a {bytes}-byte write to {path:?}")]
+    ScratchRefused {
+        /// The bytes the refused write would have written.
+        bytes: u64,
+        /// The extent it would have written to.
+        path: PathBuf,
+    },
+    /// Input `input` carries a sort descriptor, so its stored order is not
+    /// `(stream, ts)` and the route does not apply (ADR-3853 S2).
+    #[error("scatter spill: input {input} carries a sort descriptor")]
+    KeyedInput {
+        /// The input's index in canonical order.
+        input: usize,
+    },
+    /// The output ranges do not cover the unit's stream ordinals.
+    #[error("scatter spill: output ranges {ranges:?} do not cover stream ordinals 0..{streams}")]
+    Ranges {
+        /// The ranges given.
+        ranges: Vec<Range<u32>>,
+        /// The unit's stream count.
+        streams: usize,
+    },
+    /// Any other extent writer or reader failure.
+    #[error("scatter spill: {0}")]
+    Extent(ExtentError),
+    /// A store, claim, decode or invariant failure.
+    #[error(transparent)]
+    Maintain(#[from] MaintainError),
+}
+
+impl From<ExtentError> for SpillError {
+    fn from(e: ExtentError) -> Self {
+        match e {
+            ExtentError::ReservationExhausted { bytes, path } => {
+                SpillError::ScratchRefused { bytes, path }
+            }
+            other => SpillError::Extent(other),
+        }
+    }
+}
+
+impl From<LogSegError> for SpillError {
+    fn from(e: LogSegError) -> Self {
+        SpillError::Maintain(e.into())
+    }
+}
+
+fn invariant(msg: String) -> SpillError {
+    SpillError::Maintain(MaintainError::Invariant(msg))
+}
+
+/// What a spill wrote and saw.
+#[derive(Debug)]
+pub(super) struct Spilled {
+    /// One reader per decode worker, in worker order, each over the caller's
+    /// ranges. A stream's fragments may sit in several readers.
+    pub(super) readers: Vec<ExtentReader>,
+    /// Rows spilled of each stream, in the unit's stream order.
+    pub(super) stream_rows: Vec<u64>,
+    /// Rows spilled, the inputs' footer record counts summed.
+    pub(super) rows: u64,
+    /// Gathered rows carrying a residual attribute whose `(name, type)` has no
+    /// column in its input object, the gatherer's `overflow_rows` summed.
+    pub(super) overflow_rows: u64,
+    /// Distinct dynamic column `(name, type)` pairs over every gathered batch,
+    /// counted up to [`SpillParams::column_pair_cap`].
+    pub(super) column_pairs: usize,
+    /// Whether a pair went uncounted because the cap was reached.
+    pub(super) column_pairs_capped: bool,
+    /// The high-water mark of the bytes the workers held charged at once.
+    pub(super) peak_tracked_bytes: u64,
+    /// The readers' counters summed field by field; the summed
+    /// `peak_live_bytes` bounds the writers' joint peak from above.
+    pub(super) counters: ExtentCounters,
+    /// Groups the inputs were cut into.
+    pub(super) groups: usize,
+    /// Decode workers that ran.
+    pub(super) workers: usize,
+    /// Row group GETs issued.
+    pub(super) fetches: u64,
+    /// Blocks decoded.
+    pub(super) blocks: u64,
+}
+
+impl Spilled {
+    /// Whether any gathered row reported overflow.
+    pub(super) fn has_overflow(&self) -> bool {
+        self.overflow_rows > 0
+    }
+}
+
+/// How one input is read: computed from its catalog alone, before any
+/// block is fetched.
+#[derive(Debug)]
+struct InputPlan {
+    /// Each row group holding a candidate block of one of the input's
+    /// streams, by ascending start, with those blocks ascending and each
+    /// listed once. A decode that gathers fewer rows than the footer counts
+    /// is refused ([`WorkerState::decode_input`]).
+    groups: Vec<(StreamBlockLoc, Vec<usize>)>,
+    /// The unit stream ordinal of each of the input's stream refs.
+    ordinals: Vec<u32>,
+    /// The object-global row ordinal of each block's first row.
+    first_rows: Vec<u64>,
+    /// What the input is priced at against the group share: each block's
+    /// decoded ceiling ([`block_decode_ceiling_bytes`]), summed.
+    estimate: u64,
+}
+
+fn plan_input(
+    catalog: &RlogInputCatalog,
+    stream_ids: &[LogStreamId],
+) -> Result<InputPlan, SpillError> {
+    let entries = catalog.reader.stream_dir().entries();
+    let mut ordinals = Vec::with_capacity(entries.len());
+    let mut groups: BTreeMap<u64, (StreamBlockLoc, BTreeSet<usize>)> = BTreeMap::new();
+    for entry in entries {
+        let ordinal = stream_ids.binary_search(&entry.stream_id).map_err(|_| {
+            invariant(format!(
+                "input {} carries stream {} outside the unit's stream order",
+                catalog.object_key,
+                entry.stream_id.to_hex()
+            ))
+        })?;
+        ordinals.push(
+            u32::try_from(ordinal)
+                .map_err(|_| invariant(format!("stream ordinal {ordinal} past u32")))?,
+        );
+        let Some(locs) = catalog.reader.stream_blocks(&entry.stream_id)? else {
+            continue;
+        };
+        for loc in locs {
+            let (_, blocks) = groups
+                .entry(loc.start())
+                .or_insert_with(|| (loc.clone(), BTreeSet::new()));
+            blocks.extend(loc.block_indices().iter().copied());
+        }
+    }
+    let block_rows = &catalog.pricing.block_rows;
+    let mut first_rows = Vec::with_capacity(block_rows.len());
+    let mut at = 0u64;
+    let mut estimate = 0u64;
+    for (block, &rows) in block_rows.iter().enumerate() {
+        first_rows.push(at);
+        at = at.saturating_add(u64::from(rows));
+        estimate = estimate.saturating_add(block_decode_ceiling_bytes(&catalog.pricing, block)?);
+    }
+    Ok(InputPlan {
+        groups: groups
+            .into_values()
+            .map(|(loc, blocks)| (loc, blocks.into_iter().collect()))
+            .collect(),
+        ordinals,
+        first_rows,
+        estimate,
+    })
+}
+
+/// Cut inputs priced at `estimates`, in order, into consecutive groups: a
+/// group closes before the input that would take its sum past `share`, and
+/// holds at least one input.
+fn plan_groups(estimates: &[u64], share: u64) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    let mut held = 0u64;
+    for (i, &estimate) in estimates.iter().enumerate() {
+        if i > start && held.saturating_add(estimate) > share {
+            groups.push(start..i);
+            start = i;
+            held = 0;
+        }
+        held = held.saturating_add(estimate);
+    }
+    if start < estimates.len() {
+        groups.push(start..estimates.len());
+    }
+    groups
+}
+
+/// Whether `ranges` cover `0..streams` exactly: ascending, disjoint and with
+/// no gap.
+fn ranges_cover(ranges: &[Range<u32>], streams: usize) -> bool {
+    let mut next = 0u64;
+    for r in ranges {
+        if u64::from(r.start) != next || r.end <= r.start {
+            return false;
+        }
+        next = u64::from(r.end);
+    }
+    next == streams as u64
+}
+
+/// The bytes a spill's workers hold charged, and their high-water mark.
+#[derive(Debug, Default)]
+struct SpillMeter {
+    live: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl SpillMeter {
+    fn add(&self, bytes: u64) {
+        let now = self
+            .live
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        self.peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Release `bytes`, never more than an [`Self::add`] charged.
+    fn release(&self, bytes: u64) {
+        self.live.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// One worker's charges against the unit's tracker and the spill's meter,
+/// released at drop. Owned, so it moves into blocking jobs with the worker.
+#[derive(Debug)]
+struct SpillCharges {
+    tracker: Option<MergeMemoryTracker>,
+    meter: Arc<SpillMeter>,
+    fetched: u64,
+    decoded: u64,
+    held: u64,
+}
+
+impl SpillCharges {
+    fn new(tracker: Option<MergeMemoryTracker>, meter: Arc<SpillMeter>) -> Self {
+        SpillCharges {
+            tracker,
+            meter,
+            fetched: 0,
+            decoded: 0,
+            held: 0,
+        }
+    }
+
+    fn fetched(&mut self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.block_fetched(bytes);
+        }
+        self.meter.add(bytes);
+        self.fetched = self.fetched.saturating_add(bytes);
+    }
+
+    fn release_fetched(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.fetched);
+        if let Some(t) = &self.tracker {
+            t.fetch_released(bytes);
+        }
+        self.meter.release(bytes);
+        self.fetched -= bytes;
+    }
+
+    fn decoded(&mut self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.block_decoded(0, bytes);
+        }
+        self.meter.add(bytes);
+        self.decoded = self.decoded.saturating_add(bytes);
+    }
+
+    fn release_decoded(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.decoded);
+        if let Some(t) = &self.tracker {
+            t.block_released(bytes);
+        }
+        self.meter.release(bytes);
+        self.decoded -= bytes;
+    }
+
+    fn held(&mut self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.add_pass_row_bytes(bytes);
+        }
+        self.meter.add(bytes);
+        self.held = self.held.saturating_add(bytes);
+    }
+
+    fn release_held(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.held);
+        if let Some(t) = &self.tracker {
+            t.release_pass_row_bytes(bytes);
+        }
+        self.meter.release(bytes);
+        self.held -= bytes;
+    }
+}
+
+impl Drop for SpillCharges {
+    fn drop(&mut self) {
+        self.release_fetched(self.fetched);
+        self.release_decoded(self.decoded);
+        self.release_held(self.held);
+    }
+}
+
+/// One decoded block's rows, gathered, with where each row goes.
+#[derive(Debug)]
+struct GatheredBlock {
+    /// The input's index in canonical order.
+    input: u32,
+    batch: ColumnarLogBatch,
+    /// Each batch row's ordinal in its input object.
+    source_rows: Vec<u64>,
+    /// The batch's runs of one stream, as `(unit stream ordinal, start, end)`
+    /// over batch rows, in row order.
+    runs: Vec<(u32, u32, u32)>,
+}
+
+impl GatheredBlock {
+    fn heap_bytes(&self) -> u64 {
+        let rows = self.source_rows.capacity() * std::mem::size_of::<u64>();
+        let runs = self.runs.capacity() * std::mem::size_of::<(u32, u32, u32)>();
+        (self.batch.heap_bytes() + rows + runs) as u64
+    }
+}
+
+/// Distinct dynamic column `(name, type)` pairs, counted up to a cap.
+#[derive(Debug, Default)]
+struct ColumnPairs {
+    /// Name to a bit per type byte.
+    seen: HashMap<String, u8>,
+    count: usize,
+    capped: bool,
+}
+
+impl ColumnPairs {
+    fn note(&mut self, name: &str, type_byte: u8, cap: usize) {
+        let bit = 1u8.checked_shl(u32::from(type_byte)).unwrap_or(0);
+        if let Some(bits) = self.seen.get_mut(name) {
+            if *bits & bit != 0 {
+                return;
+            }
+            if self.count >= cap {
+                self.capped = true;
+                return;
+            }
+            *bits |= bit;
+        } else {
+            if self.count >= cap {
+                self.capped = true;
+                return;
+            }
+            self.seen.insert(name.to_string(), bit);
+        }
+        self.count += 1;
+    }
+
+    fn absorb(&mut self, other: &ColumnPairs, cap: usize) {
+        self.capped |= other.capped;
+        for (name, bits) in &other.seen {
+            for t in 0..8u8 {
+                if bits & (1 << t) != 0 {
+                    self.note(name, t, cap);
+                }
+            }
+        }
+    }
+}
+
+/// What one worker counted.
+#[derive(Debug)]
+struct WorkerTally {
+    stream_rows: Vec<u64>,
+    rows: u64,
+    overflow_rows: u64,
+    column_pairs: ColumnPairs,
+    fetches: u64,
+    blocks: u64,
+}
+
+/// A worker's owned state, moved into each of its blocking jobs and back.
+struct WorkerState {
+    writer: Option<ExtentWriter>,
+    builder: ColumnarBatchBuilder,
+    charges: SpillCharges,
+    tally: WorkerTally,
+    /// Extent bytes already noted on the request ledger.
+    noted_scratch_bytes: u64,
+}
+
+impl WorkerState {
+    /// Decode and gather every block of input `input` from its fetched row
+    /// groups, `fetched` parallel to `plan.groups`, releasing each row group
+    /// once its blocks are gathered.
+    fn decode_input(
+        &mut self,
+        catalog: &RlogInputCatalog,
+        plan: &InputPlan,
+        input: usize,
+        fetched: Vec<Bytes>,
+        pair_cap: usize,
+    ) -> Result<Vec<GatheredBlock>, SpillError> {
+        let input_ordinal =
+            u32::try_from(input).map_err(|_| invariant(format!("input {input} past u32")))?;
+        if fetched.len() != plan.groups.len() {
+            return Err(invariant(format!(
+                "input {input}: {} row groups fetched for {} planned",
+                fetched.len(),
+                plan.groups.len()
+            )));
+        }
+        let mut out = Vec::new();
+        let mut rows = 0u64;
+        for ((loc, blocks), data) in plan.groups.iter().zip(fetched) {
+            for &block in blocks {
+                let ceiling = block_decode_ceiling_bytes(&catalog.pricing, block)?;
+                self.charges.decoded(ceiling);
+                let view = catalog
+                    .reader
+                    .block_rows_for_refs(loc, block, &data, |_| true)?;
+                let heap = view.heap_estimate();
+                if heap > ceiling {
+                    self.charges.decoded(heap - ceiling);
+                } else {
+                    self.charges.release_decoded(ceiling - heap);
+                }
+                let gathered = view.gatherer().gather(0..view.row_count())?;
+                let first_row = *plan.first_rows.get(block).ok_or_else(|| {
+                    invariant(format!("input {input} block {block} past its SKIP_IDX"))
+                })?;
+                let source_rows: Vec<u64> = gathered
+                    .block_rows
+                    .iter()
+                    .map(|&r| first_row + u64::from(r))
+                    .collect();
+                let mut runs = Vec::new();
+                for (sref, range) in view.stream_runs() {
+                    let ordinal = *plan.ordinals.get(sref as usize).ok_or_else(|| {
+                        invariant(format!(
+                            "input {input} block {block} names stream ref {sref}"
+                        ))
+                    })?;
+                    let (Ok(start), Ok(end)) =
+                        (u32::try_from(range.start), u32::try_from(range.end))
+                    else {
+                        return Err(invariant(format!("block {block} rows past u32")));
+                    };
+                    runs.push((ordinal, start, end));
+                    let tally = self
+                        .tally
+                        .stream_rows
+                        .get_mut(ordinal as usize)
+                        .ok_or_else(|| {
+                            invariant(format!("stream ordinal {ordinal} past the unit"))
+                        })?;
+                    *tally += range.len() as u64;
+                }
+                drop(view);
+                self.charges.release_decoded(heap);
+                rows += gathered.batch.num_rows as u64;
+                self.tally.overflow_rows += gathered.overflow_rows as u64;
+                for c in &gathered.batch.dyn_columns {
+                    self.tally
+                        .column_pairs
+                        .note(&c.name, c.field_type.to_u8(), pair_cap);
+                }
+                let block = GatheredBlock {
+                    input: input_ordinal,
+                    batch: gathered.batch,
+                    source_rows,
+                    runs,
+                };
+                self.charges.held(block.heap_bytes());
+                out.push(block);
+                self.tally.blocks += 1;
+            }
+            let len = data.len() as u64;
+            drop(data);
+            self.charges.release_fetched(len);
+        }
+        if rows != catalog.record_count {
+            return Err(invariant(format!(
+                "input {input} gathered {rows} rows of the {} its footer holds",
+                catalog.record_count
+            )));
+        }
+        self.tally.rows += rows;
+        Ok(out)
+    }
+
+    /// Partition `blocks` by stream and push each stream's batch as one
+    /// fragment, then release the group's held charges.
+    fn push_group(
+        &mut self,
+        blocks: Vec<GatheredBlock>,
+        stream_ids: &[LogStreamId],
+    ) -> Result<(), SpillError> {
+        let WorkerState {
+            writer,
+            builder,
+            charges,
+            ..
+        } = self;
+        let writer = writer
+            .as_mut()
+            .ok_or_else(|| invariant("scatter spill worker has no writer".to_string()))?;
+        partition_group(
+            &blocks,
+            stream_ids,
+            builder,
+            &mut |key, pieces, rows, batch| {
+                let heap = batch.heap_bytes() as u64;
+                charges.held(heap);
+                let pushed = writer.push_pieces(key, pieces, rows, batch);
+                charges.release_held(heap);
+                Ok(pushed?)
+            },
+        )?;
+        drop(blocks);
+        let held = self.charges.held;
+        self.charges.release_held(held);
+        Ok(())
+    }
+
+    /// The extent bytes written since the last call.
+    fn scratch_bytes_since_noted(&mut self) -> u64 {
+        let written = self
+            .writer
+            .as_ref()
+            .map_or(self.noted_scratch_bytes, |w| w.counters().bytes_written);
+        let delta = written.saturating_sub(self.noted_scratch_bytes);
+        self.noted_scratch_bytes = written;
+        delta
+    }
+}
+
+/// What [`partition_group`] hands each stream's fragment to.
+type EmitFragment<'e> =
+    dyn FnMut(StreamKey, &[Piece], &[u64], &ColumnarLogBatch) -> Result<(), SpillError> + 'e;
+
+/// For each stream with rows in `blocks`, in unit stream order, append the
+/// stream's runs from every block, in block order, into `builder` and hand
+/// the taken batch to `emit` with its piece table and source row ordinals.
+/// `blocks` are in (canonical input, stored) order, so a stream's pieces come
+/// out in ascending input ordinal and each piece's rows in stored order.
+/// Returns the fragments emitted.
+fn partition_group(
+    blocks: &[GatheredBlock],
+    stream_ids: &[LogStreamId],
+    builder: &mut ColumnarBatchBuilder,
+    emit: &mut EmitFragment<'_>,
+) -> Result<u64, SpillError> {
+    let sources = blocks
+        .iter()
+        .map(|b| AppendSource::new(&b.batch))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut order: Vec<(u32, u32, u32, u32)> =
+        Vec::with_capacity(blocks.iter().map(|b| b.runs.len()).sum());
+    for (slot, b) in blocks.iter().enumerate() {
+        let slot = u32::try_from(slot).map_err(|_| invariant(format!("block slot {slot}")))?;
+        order.extend(
+            b.runs
+                .iter()
+                .map(|&(ordinal, start, end)| (ordinal, slot, start, end)),
+        );
+    }
+    order.sort_unstable();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut source_rows: Vec<u64> = Vec::new();
+    let mut fragments = 0u64;
+    let mut at = 0usize;
+    while let Some(&(ordinal, ..)) = order.get(at) {
+        pieces.clear();
+        source_rows.clear();
+        while let Some(&(o, slot, start, end)) = order.get(at) {
+            if o != ordinal {
+                break;
+            }
+            let (block, source) = match (blocks.get(slot as usize), sources.get(slot as usize)) {
+                (Some(b), Some(s)) => (b, s),
+                _ => return Err(invariant(format!("block slot {slot} past the group"))),
+            };
+            let rows = start as usize..end as usize;
+            builder.append_rows(source, rows.clone())?;
+            source_rows.extend_from_slice(block.source_rows.get(rows).ok_or_else(|| {
+                invariant(format!("run {start}..{end} past its block's source rows"))
+            })?);
+            match pieces.last_mut() {
+                Some(p) if p.input_ordinal == block.input => p.rows += end - start,
+                _ => pieces.push(Piece {
+                    input_ordinal: block.input,
+                    rows: end - start,
+                }),
+            }
+            at += 1;
+        }
+        let batch = builder.take()?;
+        let id = *stream_ids
+            .get(ordinal as usize)
+            .ok_or_else(|| invariant(format!("stream ordinal {ordinal} past the unit")))?;
+        emit(StreamKey { ordinal, id }, &pieces, &source_rows, &batch)?;
+        fragments += 1;
+    }
+    Ok(fragments)
+}
+
+/// The first error any worker returned; once set, every worker stops before
+/// its next group.
+#[derive(Default)]
+struct SpillHalt {
+    stopped: AtomicBool,
+    first: Mutex<Option<SpillError>>,
+}
+
+impl SpillHalt {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn fail(&self, error: SpillError) {
+        let mut first = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            *first = Some(error);
+        }
+    }
+
+    fn take(&self) -> Option<SpillError> {
+        self.first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// What every worker of one spill shares.
+struct SpillContext<'a> {
+    store: &'a dyn ObjectStoreBackend,
+    config: &'a CompactorConfig,
+    catalogs: Arc<[RlogInputCatalog]>,
+    plans: Arc<[InputPlan]>,
+    stream_ids: Arc<[LogStreamId]>,
+    groups: Vec<Range<usize>>,
+    next: AtomicUsize,
+    pair_cap: usize,
+    renew_every_fetches: usize,
+    renew_every_blocks: usize,
+    stop: &'a LevelStop,
+    halt: SpillHalt,
+}
+
+/// Run `job` on the blocking pool, as [`scratch_blocking`] does.
+async fn blocking<R, F>(job: F) -> Result<R, SpillError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    Ok(scratch_blocking(move || Ok(job())).await?)
+}
+
+/// Spill `catalogs` (the unit's inputs, in canonical order) into extents under
+/// `unit_dir`, one writer per decode worker over `ranges`, charging every
+/// extent write to `allowance`; see the module docs.
+///
+/// `stream_ids` is the unit's stream order: the sorted union of the inputs'
+/// stream ids, already checked for blob conflicts by the caller, which the
+/// stream ordinals index. `ranges` must cover `0..stream_ids.len()`,
+/// ascending and with no gap or overlap. `config` supplies the memory
+/// tracker, the request ledger, the claim guard, the read concurrency and the
+/// lease. A set `stop` stops every worker before its next group.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn spill_inputs(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    catalogs: &Arc<[RlogInputCatalog]>,
+    stream_ids: &[LogStreamId],
+    unit_dir: &Path,
+    ranges: &[Range<u32>],
+    allowance: Arc<dyn ScratchAllowance>,
+    params: &SpillParams,
+    stop: &LevelStop,
+) -> Result<Spilled, SpillError> {
+    if !ranges_cover(ranges, stream_ids.len()) {
+        return Err(SpillError::Ranges {
+            ranges: ranges.to_vec(),
+            streams: stream_ids.len(),
+        });
+    }
+    if let Some(input) = catalogs.iter().position(|c| c.sort_descriptor.is_some()) {
+        return Err(SpillError::KeyedInput { input });
+    }
+    if u32::try_from(catalogs.len()).is_err() {
+        return Err(invariant(format!("{} inputs past u32", catalogs.len())));
+    }
+    let plans = catalogs
+        .iter()
+        .map(|c| plan_input(c, stream_ids))
+        .collect::<Result<Vec<_>, _>>()?;
+    let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
+    let groups = plan_groups(&estimates, params.group_memory_bytes);
+    let workers = params.decode_workers.max(1).min(groups.len());
+    let mut largest_group = 0u64;
+    let mut largest_block = 0u64;
+    for (catalog, plan) in catalogs.iter().zip(&plans) {
+        for (loc, blocks) in &plan.groups {
+            largest_group = largest_group.max(loc.byte_len());
+            for &block in blocks {
+                largest_block = largest_block.max(pass_block_cost(&catalog.pricing, block)?);
+            }
+        }
+    }
+    let (renew_every_fetches, renew_every_blocks) =
+        lease_renewal_spacing(config, largest_group, largest_block);
+
+    let meter = Arc::new(SpillMeter::default());
+    let writers = {
+        let unit_dir = unit_dir.to_path_buf();
+        let ranges = ranges.to_vec();
+        let extent = params.extent.clone();
+        blocking(move || {
+            (0..workers)
+                .map(|_| {
+                    ExtentWriter::create(
+                        &unit_dir,
+                        ranges.clone(),
+                        extent.clone(),
+                        Arc::clone(&allowance),
+                    )
+                })
+                .collect::<Result<Vec<_>, ExtentError>>()
+        })
+        .await??
+    };
+    let states: Vec<WorkerState> = writers
+        .into_iter()
+        .map(|writer| WorkerState {
+            writer: Some(writer),
+            builder: ColumnarBatchBuilder::new(),
+            charges: SpillCharges::new(config.merge_memory_tracker.clone(), Arc::clone(&meter)),
+            tally: WorkerTally {
+                stream_rows: vec![0; stream_ids.len()],
+                rows: 0,
+                overflow_rows: 0,
+                column_pairs: ColumnPairs::default(),
+                fetches: 0,
+                blocks: 0,
+            },
+            noted_scratch_bytes: 0,
+        })
+        .collect();
+    let group_count = groups.len();
+    let ctx = SpillContext {
+        store,
+        config,
+        catalogs: Arc::clone(catalogs),
+        plans: plans.into(),
+        stream_ids: Arc::from(stream_ids),
+        groups,
+        next: AtomicUsize::new(0),
+        pair_cap: params.column_pair_cap,
+        renew_every_fetches,
+        renew_every_blocks,
+        stop,
+        halt: SpillHalt::default(),
+    };
+    let done = futures::future::join_all(states.into_iter().map(|s| spill_worker(&ctx, s))).await;
+    let finished: Vec<(ExtentReader, WorkerTally)> = done.into_iter().flatten().collect();
+    if let Some(e) = ctx.halt.take() {
+        if let Err(drop_error) = blocking(move || drop(finished)).await {
+            tracing::warn!(error = %drop_error, "scatter spill reader drop failed");
+        }
+        return Err(e);
+    }
+    if finished.len() != workers {
+        return Err(invariant(format!(
+            "{} of {workers} spill workers finished",
+            finished.len()
+        )));
+    }
+
+    let mut stream_rows = vec![0u64; stream_ids.len()];
+    let mut pairs = ColumnPairs::default();
+    let mut spilled = Spilled {
+        readers: Vec::with_capacity(workers),
+        stream_rows: Vec::new(),
+        rows: 0,
+        overflow_rows: 0,
+        column_pairs: 0,
+        column_pairs_capped: false,
+        peak_tracked_bytes: meter.peak.load(Ordering::Relaxed),
+        counters: ExtentCounters::default(),
+        groups: group_count,
+        workers,
+        fetches: 0,
+        blocks: 0,
+    };
+    for (reader, tally) in finished {
+        for (sum, n) in stream_rows.iter_mut().zip(&tally.stream_rows) {
+            *sum += n;
+        }
+        spilled.rows += tally.rows;
+        spilled.overflow_rows += tally.overflow_rows;
+        spilled.fetches += tally.fetches;
+        spilled.blocks += tally.blocks;
+        pairs.absorb(&tally.column_pairs, params.column_pair_cap);
+        add_counters(&mut spilled.counters, &reader.counters());
+        spilled.readers.push(reader);
+    }
+    let footer_rows = catalogs.iter().map(|c| c.record_count).sum::<u64>();
+    if spilled.rows != footer_rows || stream_rows.iter().sum::<u64>() != footer_rows {
+        return Err(invariant(format!(
+            "spilled {} rows of the {footer_rows} the inputs' footers hold",
+            spilled.rows
+        )));
+    }
+    spilled.stream_rows = stream_rows;
+    spilled.column_pairs = pairs.count;
+    spilled.column_pairs_capped = pairs.capped;
+    tracing::info!(
+        inputs = catalogs.len(),
+        streams = stream_ids.len(),
+        groups = spilled.groups,
+        workers,
+        rows = spilled.rows,
+        fragments = spilled.counters.fragments_written,
+        scratch_bytes = spilled.counters.bytes_written,
+        peak_tracked_bytes = spilled.peak_tracked_bytes,
+        overflow_rows = spilled.overflow_rows,
+        column_pairs = spilled.column_pairs,
+        "scatter spill wrote the unit's rows to scratch"
+    );
+    Ok(spilled)
+}
+
+/// `into += from`, field by field.
+fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
+    into.fragments_written += from.fragments_written;
+    into.pieces_written += from.pieces_written;
+    into.rows_written += from.rows_written;
+    into.payload_bytes += from.payload_bytes;
+    into.write_calls += from.write_calls;
+    into.bytes_written += from.bytes_written;
+    into.directory_spills += from.directory_spills;
+    into.fragments_read += from.fragments_read;
+    into.pieces_read += from.pieces_read;
+    into.rows_read += from.rows_read;
+    into.read_calls += from.read_calls;
+    into.bytes_read += from.bytes_read;
+    into.live_bytes += from.live_bytes;
+    into.peak_live_bytes += from.peak_live_bytes;
+}
+
+/// One worker: its groups, then its writer finished into a reader. On an
+/// error the worker's writer is dropped on the blocking pool, which removes
+/// its subdirectory, and the error goes to the spill's halt.
+async fn spill_worker(
+    ctx: &SpillContext<'_>,
+    state: WorkerState,
+) -> Option<(ExtentReader, WorkerTally)> {
+    let mut slot = Some(state);
+    let result = worker_groups(ctx, &mut slot).await;
+    let result: Result<(), SpillError> = match (result, slot.take()) {
+        (Ok(()), Some(mut state)) => {
+            let writer = state.writer.take();
+            match blocking(move || writer.map(ExtentWriter::finish)).await {
+                Ok(Some(Ok(reader))) => {
+                    if let Some(l) = &ctx.config.request_ledger {
+                        let written = reader.counters().bytes_written;
+                        l.record_scratch_write(written.saturating_sub(state.noted_scratch_bytes));
+                    }
+                    return Some((reader, state.tally));
+                }
+                Ok(Some(Err(e))) => Err(e.into()),
+                Ok(None) => Err(invariant("scatter spill worker has no writer".to_string())),
+                Err(e) => Err(e),
+            }
+        }
+        (Ok(()), None) => Err(invariant("scatter spill worker lost its state".to_string())),
+        (Err(e), state) => {
+            if let Some(state) = state
+                && let Err(drop_error) = blocking(move || drop(state)).await
+            {
+                tracing::warn!(error = %drop_error, "scatter spill writer drop failed");
+            }
+            Err(e)
+        }
+    };
+    if let Err(e) = result {
+        ctx.halt.fail(e);
+    }
+    None
+}
+
+/// Take groups until none is left, the spill halts or the caller stops it.
+/// `slot` holds the worker's state except while a blocking job has it.
+async fn worker_groups(
+    ctx: &SpillContext<'_>,
+    slot: &mut Option<WorkerState>,
+) -> Result<(), SpillError> {
+    let mut fetch_renewal = RenewalSpacing::new(ctx.renew_every_fetches);
+    let mut block_renewal = RenewalSpacing::new(ctx.renew_every_blocks);
+    let lost = || invariant("scatter spill worker lost its state".to_string());
+    loop {
+        if ctx.halt.is_stopped() {
+            return Err(invariant(
+                "scatter spill worker stopped by another worker".to_string(),
+            ));
+        }
+        if ctx.stop.is_stopped() {
+            return Err(ctx.stop.halted().into());
+        }
+        let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+        let Some(group) = ctx.groups.get(index).cloned() else {
+            return Ok(());
+        };
+        let mut blocks: Vec<GatheredBlock> = Vec::new();
+        for input in group {
+            let state = slot.as_mut().ok_or_else(lost)?;
+            let fetched = fetch_input(ctx, input, &mut state.charges, &mut fetch_renewal).await?;
+            state.tally.fetches += fetched.len() as u64;
+            let mut state = slot.take().ok_or_else(lost)?;
+            let catalogs = Arc::clone(&ctx.catalogs);
+            let plans = Arc::clone(&ctx.plans);
+            let pair_cap = ctx.pair_cap;
+            let (state, decoded) = blocking(move || {
+                let decoded = match (catalogs.get(input), plans.get(input)) {
+                    (Some(catalog), Some(plan)) => {
+                        state.decode_input(catalog, plan, input, fetched, pair_cap)
+                    }
+                    _ => Err(invariant(format!("input {input} past the unit"))),
+                };
+                (state, decoded)
+            })
+            .await?;
+            *slot = Some(state);
+            let decoded = decoded?;
+            for _ in 0..decoded.len() {
+                block_renewal.tick(ctx.config, ctx.store).await?;
+            }
+            blocks.extend(decoded);
+        }
+        let mut state = slot.take().ok_or_else(lost)?;
+        let stream_ids = Arc::clone(&ctx.stream_ids);
+        let (mut state, pushed) = blocking(move || {
+            let pushed = state.push_group(blocks, &stream_ids);
+            (state, pushed)
+        })
+        .await?;
+        let written = state.scratch_bytes_since_noted();
+        *slot = Some(state);
+        if let Some(l) = &ctx.config.request_ledger {
+            l.record_scratch_write(written);
+        }
+        pushed?;
+        crate::claim_guard::checkpoint(
+            ctx.config,
+            ctx.store,
+            crate::claim_guard::Checkpoint::MergeLoop,
+        )
+        .await?;
+    }
+}
+
+/// Fetch every row group of input `input`, `input_read_concurrency` in
+/// flight, in the order of its plan, charging each as it lands.
+async fn fetch_input(
+    ctx: &SpillContext<'_>,
+    input: usize,
+    charges: &mut SpillCharges,
+    renewal: &mut RenewalSpacing,
+) -> Result<Vec<Bytes>, SpillError> {
+    let (Some(catalog), Some(plan)) = (ctx.catalogs.get(input), ctx.plans.get(input)) else {
+        return Err(invariant(format!("input {input} past the unit")));
+    };
+    let ledger = ctx.config.request_ledger.as_ref();
+    let mut landed = stream_iter(
+        plan.groups
+            .iter()
+            .map(|(loc, _)| fetch_block(ctx.store, &catalog.object_key, loc, ledger)),
+    )
+    .buffered(ctx.config.input_read_concurrency.max(1));
+    let mut out = Vec::with_capacity(plan.groups.len());
+    while let Some(data) = landed.try_next().await? {
+        charges.fetched(data.len() as u64);
+        out.push(data);
+        renewal.tick(ctx.config, ctx.store).await?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::single_range_in_vec_init
+)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    use async_trait::async_trait;
+    use proptest::prelude::*;
+    use ravel_logseg::{
+        AttrValue, FieldType, LogRecord, ObjectIdentity, Predicate, RlogConfig, RlogReader,
+        RlogWriter, stream_attrs_bytes,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{
+        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
+        PageToken, PutOptions, PutOutcome, StoreError, list_all,
+    };
+    use ravel_types::logstream::{canonical_attr_bytes, log_stream_id};
+
+    use super::super::{
+        SCRATCH_UNIT_PREFIX, ScratchReservation, ScratchUnit, load_catalog_from_object,
+        scratch_reserved,
+    };
+    use super::*;
+    use crate::request_ledger::{RequestLedger, RequestPhase};
+    use crate::rlog_scratch_extent::ByteAllowance;
+
+    const T0: i64 = 1_700_000_000_000_000_000;
+
+    /// A [`MemoryStore`] counting every ranged GET per `(key, start, end)`.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryStore,
+        ranged: Mutex<HashMap<(String, u64, u64), u64>>,
+    }
+
+    impl CountingStore {
+        fn reset(&self) {
+            self.ranged.lock().expect("lock").clear();
+        }
+
+        fn ranged(&self) -> HashMap<(String, u64, u64), u64> {
+            self.ranged.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStoreBackend for CountingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> std::result::Result<PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: GetRange,
+        ) -> std::result::Result<GetOutcome, StoreError> {
+            if let GetRange::Range(s, e) = &range {
+                *self
+                    .ranged
+                    .lock()
+                    .expect("lock")
+                    .entry((key.to_string(), *s, *e))
+                    .or_default() += 1;
+            }
+            self.inner.get(key, range).await
+        }
+
+        async fn put_multipart<'a>(
+            &'a self,
+            key: &str,
+        ) -> std::result::Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+            self.inner.put_multipart(key).await
+        }
+
+        async fn head(&self, key: &str) -> std::result::Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> std::result::Result<ListPage, StoreError> {
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> std::result::Result<DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    fn stream_ident(n: u32) -> (LogStreamId, Vec<u8>) {
+        let res = vec![(
+            "service.name".to_string(),
+            AttrValue::Str(format!("svc{n}")),
+        )];
+        (
+            log_stream_id(&res, "scope", "1", &[]),
+            stream_attrs_bytes(&res, "scope", "1", &[]),
+        )
+    }
+
+    /// The mixed attribute shape of the scratch extent tests: strings of
+    /// varying length, a low-cardinality string, an integer, a name carried
+    /// with two types, a float with a NaN payload and -0.0, a bool, a nested
+    /// map or plain bytes, and within-record duplicates (residuals).
+    fn mixed_attrs(i: usize, salt: i64) -> Vec<(String, AttrValue)> {
+        let mut attrs = vec![
+            (
+                "unique".to_string(),
+                AttrValue::Str(format!("u-{salt}-{i}-{}", "x".repeat(i % 7))),
+            ),
+            (
+                "level".to_string(),
+                AttrValue::Str(["a", "b", "c"][i % 3].into()),
+            ),
+            ("n".to_string(), AttrValue::I64(i as i64 - 3)),
+        ];
+        match i % 4 {
+            0 => attrs.push(("maybe".into(), AttrValue::Str(String::new()))),
+            1 => {}
+            2 => attrs.push(("maybe".into(), AttrValue::Str("v".into()))),
+            _ => attrs.push(("maybe".into(), AttrValue::I64(4))),
+        }
+        attrs.push((
+            "f".into(),
+            AttrValue::F64(match i % 3 {
+                0 => f64::from_bits(0x7ff8_0000_0000_0123),
+                1 => -0.0,
+                _ => 1.5,
+            }),
+        ));
+        attrs.push(("ok".into(), AttrValue::Bool(i.is_multiple_of(2))));
+        if i % 2 == 1 {
+            attrs.push((
+                "nested".into(),
+                AttrValue::Map(vec![
+                    (
+                        "z".into(),
+                        AttrValue::List(vec![AttrValue::I64(1), AttrValue::Str("q".into())]),
+                    ),
+                    ("a".into(), AttrValue::Bytes(vec![0, 255])),
+                ]),
+            ));
+        } else {
+            attrs.push(("nested".into(), AttrValue::Bytes(vec![1, 2, 3])));
+        }
+        if i.is_multiple_of(3) {
+            attrs.push(("level".into(), AttrValue::Str("dup".into())));
+            attrs.push(("n".into(), AttrValue::I64(99)));
+        }
+        attrs
+    }
+
+    fn rec(
+        stream: &(LogStreamId, Vec<u8>),
+        ts: i64,
+        body: String,
+        attrs: Vec<(String, AttrValue)>,
+        i: usize,
+    ) -> LogRecord {
+        LogRecord {
+            stream_id: stream.0,
+            stream_attrs: stream.1.clone(),
+            ts_ns: ts,
+            observed_ts_ns: ts + (i as i64 % 5),
+            severity_num: (i % 24) as u8,
+            severity_text: if i.is_multiple_of(5) {
+                String::new()
+            } else {
+                "INFO".into()
+            },
+            body: if i.is_multiple_of(5) {
+                String::new()
+            } else {
+                body
+            },
+            trace_id: i.is_multiple_of(2).then_some([i as u8; 16]),
+            span_id: (i % 3 == 1).then_some([0xee; 8]),
+            flags: (i % 3) as u32,
+            attrs,
+        }
+    }
+
+    /// How a fixture's inputs are generated.
+    #[derive(Clone, Copy, Debug)]
+    struct Spec {
+        inputs: usize,
+        streams: u32,
+        block_records: usize,
+        group_blocks: usize,
+        /// The inputs' dynamic column cap; `None` for the writer's default.
+        max_columns: Option<usize>,
+    }
+
+    /// The input whose stream 0 spans several blocks.
+    const LONG_INPUT: usize = 5;
+    /// The only input carrying the last stream.
+    const SOLO_INPUT: usize = 7;
+
+    /// Input `i`'s records. Stream `s < streams - 1` is carried by input `i`
+    /// unless `(i + s) % 4 == 1`, with 1 to 5 rows, two rows of a stream
+    /// sharing each timestamp; stream 0 of [`LONG_INPUT`] has 40 rows; the
+    /// last stream is carried by [`SOLO_INPUT`] alone. Inputs `i` and
+    /// `i + 3` share timestamps.
+    fn input_records(i: usize, spec: &Spec, idents: &[(LogStreamId, Vec<u8>)]) -> Vec<LogRecord> {
+        let mut out = Vec::new();
+        let solo = spec.streams - 1;
+        for s in 0..spec.streams {
+            let rows = if s == solo {
+                if i == SOLO_INPUT { 3 } else { 0 }
+            } else if s == 0 && i == LONG_INPUT {
+                40
+            } else if (i + s as usize) % 4 == 1 {
+                0
+            } else {
+                1 + (i * 7 + s as usize * 3) % 5
+            };
+            for k in 0..rows {
+                let ts = T0 + (k as i64 / 2) * 10 + (i % 3) as i64;
+                let n = i * 1000 + s as usize * 50 + k;
+                out.push(rec(
+                    &idents[s as usize],
+                    ts,
+                    format!("in{i} s{s} k{k}"),
+                    mixed_attrs(n, i as i64),
+                    n,
+                ));
+            }
+        }
+        out
+    }
+
+    fn write_object(records: &[LogRecord], cfg: RlogConfig, seq: u64) -> Bytes {
+        let identity = ObjectIdentity {
+            tenant_hash: [0xC9; 16],
+            shard: 0,
+            writer_id: [0x9C; 16],
+            writer_epoch: 1,
+            writer_seq: seq,
+        };
+        let mut w = RlogWriter::new(cfg, identity);
+        for r in records {
+            w.push(r.clone()).expect("push");
+        }
+        Bytes::from(w.finish().expect("finish"))
+    }
+
+    /// One spilled or expected row: its input, its ordinal in that input
+    /// object, and a fingerprint of every field.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        input: u32,
+        source_row: u64,
+        fp: Vec<u8>,
+    }
+
+    struct Fixture {
+        store: Arc<CountingStore>,
+        catalogs: Arc<[RlogInputCatalog]>,
+        stream_ids: Vec<LogStreamId>,
+        /// Per stream ordinal, the input rows of the stream in (canonical
+        /// input, stored) order.
+        expected: Vec<Vec<Seen>>,
+        objects: Vec<Bytes>,
+    }
+
+    async fn build(spec: Spec) -> Fixture {
+        let idents: Vec<_> = (0..spec.streams).map(stream_ident).collect();
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        let mut objects = Vec::new();
+        for i in 0..spec.inputs {
+            let records = input_records(i, &spec, &idents);
+            let cfg = RlogConfig {
+                block_target_records: spec.block_records,
+                group_target_blocks: spec.group_blocks,
+                max_dynamic_columns: spec
+                    .max_columns
+                    .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                ..RlogConfig::default()
+            };
+            let bytes = write_object(&records, cfg, i as u64 + 1);
+            let key = format!("spill/input-{i:04}.rlog");
+            store
+                .put(&key, bytes.clone(), PutOptions::default())
+                .await
+                .expect("put");
+            keys.push(key);
+            objects.push(bytes);
+        }
+        fixture_over(store, keys, objects).await
+    }
+
+    /// The catalogs of `keys`, in order, and the sorted union of their
+    /// stream ids.
+    async fn catalogs_over(
+        store: &CountingStore,
+        keys: Vec<String>,
+    ) -> (Arc<[RlogInputCatalog]>, Vec<LogStreamId>) {
+        let mut catalogs = Vec::new();
+        for key in keys {
+            catalogs.push(
+                load_catalog_from_object(store, &CompactorConfig::default(), key, true)
+                    .await
+                    .expect("catalog"),
+            );
+        }
+        let mut ids = BTreeSet::new();
+        for c in &catalogs {
+            ids.extend(c.reader.stream_dir().entries().iter().map(|e| e.stream_id));
+        }
+        (catalogs.into(), ids.into_iter().collect())
+    }
+
+    async fn fixture_over(
+        store: Arc<CountingStore>,
+        keys: Vec<String>,
+        objects: Vec<Bytes>,
+    ) -> Fixture {
+        let (catalogs, stream_ids) = catalogs_over(&store, keys).await;
+        let mut expected = vec![Vec::new(); stream_ids.len()];
+        for (i, bytes) in objects.iter().enumerate() {
+            for (r, record) in decode_all(bytes).iter().enumerate() {
+                let ordinal = stream_ids.binary_search(&record.stream_id).expect("stream");
+                expected[ordinal].push(Seen {
+                    input: i as u32,
+                    source_row: r as u64,
+                    fp: record_fp(record),
+                });
+            }
+        }
+        store.reset();
+        Fixture {
+            store,
+            catalogs,
+            stream_ids,
+            expected,
+            objects,
+        }
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<LogRecord> {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open");
+        reader.scan(&Predicate::And(Vec::new())).expect("scan").0
+    }
+
+    fn attr_fp(name: &str, value: AttrValue) -> Vec<u8> {
+        canonical_attr_bytes(&[(name.to_string(), value)])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fp_of(
+        fixed: (i64, i64, u8, u32),
+        severity_text: &[u8],
+        body: &[u8],
+        trace: Option<&[u8]>,
+        span: Option<&[u8]>,
+        stream: &LogStreamId,
+        blob: &[u8],
+        mut attrs: Vec<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&fixed.0.to_le_bytes());
+        out.extend_from_slice(&fixed.1.to_le_bytes());
+        out.push(fixed.2);
+        out.extend_from_slice(&fixed.3.to_le_bytes());
+        for v in [severity_text, body, blob] {
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        for v in [trace, span] {
+            match v {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(v);
+                }
+                None => out.push(0),
+            }
+        }
+        out.extend_from_slice(&stream.0);
+        attrs.sort();
+        out.extend_from_slice(&(attrs.len() as u64).to_le_bytes());
+        for a in attrs {
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            out.extend_from_slice(&a);
+        }
+        out
+    }
+
+    /// Every field of `r`, its attributes as a multiset.
+    fn record_fp(r: &LogRecord) -> Vec<u8> {
+        fp_of(
+            (r.ts_ns, r.observed_ts_ns, r.severity_num, r.flags),
+            r.severity_text.as_bytes(),
+            r.body.as_bytes(),
+            r.trace_id.as_ref().map(|t| &t[..]),
+            r.span_id.as_ref().map(|s| &s[..]),
+            &r.stream_id,
+            &r.stream_attrs,
+            r.attrs.iter().map(|(k, v)| attr_fp(k, v.clone())).collect(),
+        )
+    }
+
+    /// [`record_fp`] of the record each row of `b` stands for: its column
+    /// cells and residuals together as the attribute multiset.
+    fn batch_fps(b: &ColumnarLogBatch) -> Vec<Vec<u8>> {
+        let mut trace = 0usize;
+        let mut span = 0usize;
+        let mut slots = vec![0usize; b.dyn_columns.len()];
+        (0..b.num_rows)
+            .map(|i| {
+                let t = b.trace_id_validity.get(i).then(|| {
+                    trace += 1;
+                    &b.trace_id[(trace - 1) * 16..trace * 16]
+                });
+                let s = b.span_id_validity.get(i).then(|| {
+                    span += 1;
+                    &b.span_id[(span - 1) * 8..span * 8]
+                });
+                let mut attrs = Vec::new();
+                for (c, col) in b.dyn_columns.iter().enumerate() {
+                    if col.validity.get(i) {
+                        attrs.push(attr_fp(&col.name, col.cells.value(slots[c]).expect("cell")));
+                        slots[c] += 1;
+                    }
+                }
+                for (k, v) in &b.residual_attrs[i] {
+                    attrs.push(attr_fp(k, v.clone()));
+                }
+                let sref = b.stream_refs[i] as usize;
+                fp_of(
+                    (
+                        b.ts_ns[i],
+                        b.observed_ts_ns[i],
+                        b.severity_num[i],
+                        b.flags[i],
+                    ),
+                    b.severity_text.get(i),
+                    b.body.get(i),
+                    t,
+                    s,
+                    &b.stream_ids[sref],
+                    &b.stream_attrs[sref],
+                    attrs,
+                )
+            })
+            .collect()
+    }
+
+    /// One fragment read back.
+    #[derive(Debug)]
+    struct Frag {
+        ordinal: u32,
+        reader: usize,
+        pieces: Vec<Piece>,
+        rows: Vec<Seen>,
+    }
+
+    fn read_back(spilled: &Spilled) -> Vec<Frag> {
+        let mut out = Vec::new();
+        for (reader_index, reader) in spilled.readers.iter().enumerate() {
+            for range in 0..reader.ranges().len() {
+                let entries = reader.entries(range).expect("entries");
+                let frags = reader.read_entries(&entries).expect("read");
+                for f in frags {
+                    let fps = batch_fps(&f.batch);
+                    let mut rows = Vec::with_capacity(fps.len());
+                    for (input, span) in f.runs() {
+                        for i in span {
+                            rows.push(Seen {
+                                input,
+                                source_row: f.source_rows[i],
+                                fp: fps[i].clone(),
+                            });
+                        }
+                    }
+                    out.push(Frag {
+                        ordinal: f.stream.ordinal,
+                        reader: reader_index,
+                        pieces: f.pieces().to_vec(),
+                        rows,
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|f| (f.ordinal, f.pieces[0].input_ordinal));
+        out
+    }
+
+    /// Each stream's rows read back, fragments in (stream, lowest input)
+    /// order.
+    fn per_stream(frags: &[Frag], streams: usize) -> Vec<Vec<Seen>> {
+        let mut out = vec![Vec::new(); streams];
+        for f in frags {
+            out[f.ordinal as usize].extend(f.rows.iter().cloned());
+        }
+        out
+    }
+
+    fn assert_rows(got: &[Vec<Seen>], want: &[Vec<Seen>], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: stream count");
+        for (s, (g, w)) in got.iter().zip(want).enumerate() {
+            if let Some(i) = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i)) {
+                let brief = |x: Option<&Seen>| x.map(|x| (x.input, x.source_row));
+                panic!(
+                    "{label}: stream {s} row {i} differs: got {:?} (fp equal: {}), want {:?}; \
+                     {} rows read back, {} expected",
+                    brief(g.get(i)),
+                    g.get(i).map(|x| &x.fp) == w.get(i).map(|x| &x.fp),
+                    brief(w.get(i)),
+                    g.len(),
+                    w.len()
+                );
+            }
+        }
+    }
+
+    /// The run-length encoding of `rows`' inputs as a piece table.
+    fn pieces_of(rows: &[Seen]) -> Vec<Piece> {
+        let mut out: Vec<Piece> = Vec::new();
+        for r in rows {
+            match out.last_mut() {
+                Some(p) if p.input_ordinal == r.input => p.rows += 1,
+                _ => out.push(Piece {
+                    input_ordinal: r.input,
+                    rows: 1,
+                }),
+            }
+        }
+        out
+    }
+
+    fn unit_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ravel-scatter-spill-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("unit dir");
+        dir
+    }
+
+    /// Output ranges of `width` stream ordinals over `streams`.
+    fn ranges_of(streams: usize, width: u32) -> Vec<Range<u32>> {
+        (0..streams as u32)
+            .step_by(width as usize)
+            .map(|s| s..(s + width).min(streams as u32))
+            .collect()
+    }
+
+    fn params(group_memory_bytes: u64, decode_workers: usize) -> SpillParams {
+        SpillParams {
+            group_memory_bytes,
+            decode_workers,
+            column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
+            extent: ExtentConfig {
+                buffer_budget_bytes: 16 << 10,
+                ..ExtentConfig::default()
+            },
+        }
+    }
+
+    async fn spill_with(
+        f: &Fixture,
+        config: &CompactorConfig,
+        params: &SpillParams,
+        unit: &Path,
+        allowance: Arc<dyn ScratchAllowance>,
+    ) -> Result<Spilled, SpillError> {
+        let stop = LevelStop::new(1);
+        spill_inputs(
+            &*f.store,
+            config,
+            &f.catalogs,
+            &f.stream_ids,
+            unit,
+            &ranges_of(f.stream_ids.len(), 7),
+            allowance,
+            params,
+            &stop,
+        )
+        .await
+    }
+
+    async fn spill(f: &Fixture, params: &SpillParams) -> (Spilled, PathBuf) {
+        let unit = unit_dir();
+        let spilled = spill_with(
+            f,
+            &CompactorConfig::default(),
+            params,
+            &unit,
+            Arc::new(ByteAllowance::new(u64::MAX)),
+        )
+        .await
+        .expect("spill");
+        (spilled, unit)
+    }
+
+    /// The estimate of one input, so a share holds a known count of them.
+    fn input_estimate(f: &Fixture) -> u64 {
+        f.catalogs
+            .iter()
+            .map(|c| plan_input(c, &f.stream_ids).expect("plan").estimate)
+            .max()
+            .expect("inputs")
+    }
+
+    fn main_spec() -> Spec {
+        Spec {
+            inputs: 41,
+            streams: 31,
+            block_records: 16,
+            group_blocks: 2,
+            max_columns: None,
+        }
+    }
+
+    /// The fixture has what the tests below rely on: at least 40 inputs and
+    /// 30 streams, a stream carried by one input only, a stream spanning
+    /// blocks of one input, and several blocks and row groups per input.
+    #[tokio::test]
+    async fn the_main_fixture_has_the_shapes_the_tests_need() {
+        let f = build(main_spec()).await;
+        assert!(f.catalogs.len() >= 40);
+        assert!(f.stream_ids.len() >= 30);
+        let solo = f
+            .expected
+            .iter()
+            .filter(|rows| rows.iter().all(|r| r.input == rows[0].input))
+            .count();
+        assert!(solo >= 1, "a stream carried by one input only");
+        for c in f.catalogs.iter() {
+            assert!(
+                c.pricing.block_rows.len() >= 3,
+                "{} blocks",
+                c.pricing.block_rows.len()
+            );
+        }
+        let long = &f.catalogs[LONG_INPUT];
+        let first_block = u64::from(long.pricing.block_rows[0]);
+        let spanning = f.expected.iter().any(|rows| {
+            let mine: Vec<_> = rows
+                .iter()
+                .filter(|r| r.input == LONG_INPUT as u32)
+                .collect();
+            mine.iter().any(|r| r.source_row < first_block)
+                && mine.iter().any(|r| r.source_row >= first_block)
+        });
+        assert!(
+            spanning,
+            "a stream of input {LONG_INPUT} spans its first two blocks"
+        );
+    }
+
+    /// Every input row comes back exactly once, in its stream, in (canonical
+    /// input, stored) order, with every field and its object-global source
+    /// row ordinal; each fragment's piece table lists its inputs and their
+    /// row counts; the totals equal the footers'.
+    #[tokio::test]
+    async fn every_row_comes_back_in_its_stream_in_input_and_stored_order() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 3;
+        let (spilled, unit) = spill(&f, &params(share, 2)).await;
+        let footers: u64 = f.catalogs.iter().map(|c| c.record_count).sum();
+        assert_eq!(spilled.rows, footers);
+        let want_stream_rows: Vec<u64> = f.expected.iter().map(|r| r.len() as u64).collect();
+        assert_eq!(spilled.stream_rows, want_stream_rows);
+        assert_eq!(spilled.counters.rows_written, footers);
+        assert!(spilled.groups > 1, "{} groups", spilled.groups);
+        let frags = read_back(&spilled);
+        assert_rows(
+            &per_stream(&frags, f.stream_ids.len()),
+            &f.expected,
+            "spilled",
+        );
+        for frag in &frags {
+            let lowest = frag.pieces[0].input_ordinal;
+            let highest = frag.pieces[frag.pieces.len() - 1].input_ordinal;
+            let want: Vec<Seen> = f.expected[frag.ordinal as usize]
+                .iter()
+                .filter(|r| (lowest..=highest).contains(&r.input))
+                .cloned()
+                .collect();
+            assert_eq!(frag.pieces, pieces_of(&want), "stream {}", frag.ordinal);
+        }
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The ordinal a row carries is its place in its input object, counted
+    /// across blocks: the rows of [`LONG_INPUT`]'s stream 0 past its first
+    /// block carry ordinals past that block's row count.
+    #[tokio::test]
+    async fn source_row_ordinals_count_across_blocks() {
+        let f = build(main_spec()).await;
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        let frags = read_back(&spilled);
+        let first_block = u64::from(f.catalogs[LONG_INPUT].pricing.block_rows[0]);
+        let ordinal = f
+            .stream_ids
+            .binary_search(&stream_ident(0).0)
+            .expect("stream 0");
+        let rows: Vec<u64> = frags
+            .iter()
+            .filter(|fr| fr.ordinal as usize == ordinal)
+            .flat_map(|fr| fr.rows.iter())
+            .filter(|r| r.input == LONG_INPUT as u32)
+            .map(|r| r.source_row)
+            .collect();
+        assert_eq!(rows.len(), 40);
+        let want: Vec<u64> = f.expected[ordinal]
+            .iter()
+            .filter(|r| r.input == LONG_INPUT as u32)
+            .map(|r| r.source_row)
+            .collect();
+        assert_eq!(rows, want);
+        assert!(
+            rows.iter().filter(|&&r| r >= first_block).count() >= 20,
+            "{rows:?}"
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// One input per group and every input in one group read back the same
+    /// rows per stream; with one group each stream is one fragment holding
+    /// one piece per input carrying it, and with one input per group every
+    /// fragment holds one piece.
+    #[tokio::test]
+    async fn group_share_does_not_change_the_rows() {
+        let f = build(main_spec()).await;
+        let (tiny, tiny_unit) = spill(&f, &params(1, 1)).await;
+        let (whole, whole_unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert_eq!(tiny.groups, f.catalogs.len());
+        assert_eq!(whole.groups, 1);
+        let tiny_frags = read_back(&tiny);
+        let whole_frags = read_back(&whole);
+        let streams = f.stream_ids.len();
+        assert_rows(
+            &per_stream(&tiny_frags, streams),
+            &f.expected,
+            "one input per group",
+        );
+        assert_rows(&per_stream(&whole_frags, streams), &f.expected, "one group");
+        assert_eq!(whole_frags.len(), streams);
+        for frag in &whole_frags {
+            assert_eq!(frag.pieces, pieces_of(&f.expected[frag.ordinal as usize]));
+        }
+        let pairs: usize = f.expected.iter().map(|rows| pieces_of(rows).len()).sum();
+        assert_eq!(tiny_frags.len(), pairs);
+        assert!(tiny_frags.iter().all(|fr| fr.pieces.len() == 1));
+        drop((tiny, whole));
+        std::fs::remove_dir_all(&tiny_unit).expect("cleanup");
+        std::fs::remove_dir_all(&whole_unit).expect("cleanup");
+    }
+
+    /// One and three decode workers give the same per-stream rows once the
+    /// fragments are ordered by (stream, lowest input), and with three each
+    /// worker's reader holds fragments.
+    #[tokio::test]
+    async fn worker_count_does_not_change_the_rows() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let (one, one_unit) = spill(&f, &params(share, 1)).await;
+        let (three, three_unit) = spill(&f, &params(share, 3)).await;
+        assert_eq!((one.workers, three.workers), (1, 3));
+        assert_eq!(three.readers.len(), 3);
+        let streams = f.stream_ids.len();
+        let one_frags = read_back(&one);
+        let three_frags = read_back(&three);
+        for w in 0..3 {
+            assert!(
+                three_frags.iter().any(|fr| fr.reader == w),
+                "worker {w} wrote nothing"
+            );
+        }
+        let one_rows = per_stream(&one_frags, streams);
+        assert_rows(&one_rows, &f.expected, "one worker");
+        assert_rows(
+            &per_stream(&three_frags, streams),
+            &one_rows,
+            "three workers",
+        );
+        drop((one, three));
+        std::fs::remove_dir_all(&one_unit).expect("cleanup");
+        std::fs::remove_dir_all(&three_unit).expect("cleanup");
+    }
+
+    /// Every row group of every input is fetched by exactly one ranged GET,
+    /// noted once on the ledger, and the spill decodes as many blocks as the
+    /// inputs hold, with one and with three workers: 120 row groups and 203
+    /// blocks on this fixture.
+    #[tokio::test]
+    async fn each_row_group_is_fetched_exactly_once() {
+        let f = build(main_spec()).await;
+        let mut extents: BTreeSet<(String, u64, u64)> = BTreeSet::new();
+        for c in f.catalogs.iter() {
+            for e in c.reader.stream_dir().entries() {
+                for loc in c
+                    .reader
+                    .stream_blocks(&e.stream_id)
+                    .expect("blocks")
+                    .expect("some")
+                {
+                    extents.insert((c.object_key.clone(), loc.start(), loc.end()));
+                }
+            }
+        }
+        let blocks: usize = f.catalogs.iter().map(|c| c.pricing.block_rows.len()).sum();
+        assert_eq!(
+            (extents.len(), blocks),
+            (120, 203),
+            "the fixture's row groups and blocks"
+        );
+        let share = input_estimate(&f) * 2;
+        for workers in [1, 3] {
+            f.store.reset();
+            let ledger = RequestLedger::new();
+            let config = CompactorConfig {
+                request_ledger: Some(ledger.clone()),
+                ..CompactorConfig::default()
+            };
+            let unit = unit_dir();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(share, workers),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            let got = f.store.ranged();
+            for extent in &extents {
+                assert_eq!(
+                    got.get(extent),
+                    Some(&1),
+                    "{extent:?} with {workers} workers"
+                );
+            }
+            assert_eq!(got.values().sum::<u64>(), 120);
+            assert_eq!(got.len(), 120);
+            assert_eq!((spilled.fetches, spilled.blocks), (120, 203));
+            assert_eq!(ledger.report().phase(RequestPhase::BlockRead).requests, 120);
+            assert_eq!(
+                ledger.report().scratch_write_bytes,
+                spilled.counters.bytes_written
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    fn overflow_spec() -> Spec {
+        Spec {
+            inputs: 6,
+            streams: 5,
+            block_records: 8,
+            group_blocks: 2,
+            max_columns: Some(3),
+        }
+    }
+
+    /// Rows of `bytes` carrying an attribute whose `(name, type)` has no
+    /// column in the object's FIELD_DIR, counted from a whole-object decode.
+    fn rows_without_a_column(bytes: &[u8]) -> u64 {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open");
+        let columns: BTreeSet<(String, FieldType)> = reader
+            .directories()
+            .field_dir()
+            .entries()
+            .iter()
+            .map(|e| (e.name.clone(), e.ty))
+            .collect();
+        let ty = |v: &AttrValue| match v {
+            AttrValue::Str(_) => FieldType::Str,
+            AttrValue::I64(_) => FieldType::I64,
+            AttrValue::F64(_) => FieldType::F64,
+            AttrValue::Bool(_) => FieldType::Bool,
+            AttrValue::Bytes(_) | AttrValue::List(_) | AttrValue::Map(_) => FieldType::Bytes,
+        };
+        decode_all(bytes)
+            .iter()
+            .filter(|r| {
+                r.attrs
+                    .iter()
+                    .any(|(k, v)| !columns.contains(&(k.clone(), ty(v))))
+            })
+            .count() as u64
+    }
+
+    /// Inputs written under a dynamic column cap of 3 carry residual
+    /// attributes with no column: the spill reports exactly the rows that
+    /// carry one and still returns every row; the main fixture reports none.
+    #[tokio::test]
+    async fn overflowed_attributes_are_reported() {
+        let f = build(overflow_spec()).await;
+        let want: u64 = f.objects.iter().map(|b| rows_without_a_column(b)).sum();
+        assert!(want > 0, "the cap overflowed");
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert!(spilled.has_overflow());
+        assert_eq!(spilled.overflow_rows, want);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "overflowed",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+
+        let clean = build(main_spec()).await;
+        let (spilled, unit) = spill(&clean, &params(u64::MAX, 2)).await;
+        assert!(!spilled.has_overflow());
+        assert_eq!(spilled.overflow_rows, 0);
+        // unique, level, n, maybe (Str and I64), f, ok, nested.
+        assert_eq!(
+            (spilled.column_pairs, spilled.column_pairs_capped),
+            (8, false)
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Column pairs past the cap are not counted, and the cap is reported.
+    #[tokio::test]
+    async fn column_pairs_stop_at_the_cap() {
+        let f = build(main_spec()).await;
+        let mut p = params(u64::MAX, 1);
+        p.column_pair_cap = 5;
+        let (spilled, unit) = spill(&f, &p).await;
+        assert_eq!(
+            (spilled.column_pairs, spilled.column_pairs_capped),
+            (5, true)
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// An allowance smaller than the spill's scratch need is refused with
+    /// [`SpillError::ScratchRefused`], whether it refuses the first write or
+    /// a later one. The unit tracker then holds nothing, the unit's directory
+    /// holds only its store's marker, so its scratch store lists clean, and
+    /// closing the unit removes it and gives its reservation back.
+    #[tokio::test]
+    async fn a_refused_scratch_write_leaves_nothing_behind() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let (whole, whole_unit) = spill(&f, &params(share, 3)).await;
+        let need = whole.counters.bytes_written;
+        drop(whole);
+        std::fs::remove_dir_all(&whole_unit).expect("cleanup");
+        for (limit, workers) in [(0, 1), (need / 2, 3), (need - 1, 2)] {
+            let scratch = unit_dir();
+            let reservation = ScratchReservation::admit(&scratch, None, 0)
+                .await
+                .expect("admit");
+            let unit = ScratchUnit::open(&scratch, &[0x5A; 32], reservation)
+                .await
+                .expect("unit");
+            let root = unit.store.root().to_path_buf();
+            let allowance = Arc::new(ByteAllowance::new(limit));
+            let tracker = MergeMemoryTracker::new();
+            let config = CompactorConfig {
+                merge_memory_tracker: Some(tracker.clone()),
+                ..CompactorConfig::default()
+            };
+            let result = spill_with(
+                &f,
+                &config,
+                &params(share, workers),
+                &root,
+                allowance.clone(),
+            )
+            .await;
+            match result {
+                Err(SpillError::ScratchRefused { bytes, .. }) => {
+                    assert!(allowance.used() + bytes > limit, "limit {limit}");
+                }
+                other => panic!("limit {limit}: {other:?}"),
+            }
+            assert!(tracker.peak_pass_row_bytes() > 0, "limit {limit}");
+            let live = tracker.live_bytes();
+            assert_eq!(
+                (live.fetched, live.decoded, live.pass_rows),
+                (0, 0, 0),
+                "limit {limit}"
+            );
+            let left: Vec<String> = std::fs::read_dir(&root)
+                .expect("unit dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(left, vec![".ravel-scratch".to_string()], "limit {limit}");
+            assert!(
+                list_all(&*unit.store, "").await.expect("lists").is_empty(),
+                "limit {limit}"
+            );
+            unit.close().await;
+            let units = std::fs::read_dir(&scratch)
+                .expect("scratch dir")
+                .filter(|e| {
+                    e.as_ref()
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(SCRATCH_UNIT_PREFIX)
+                })
+                .count();
+            assert_eq!(units, 0, "limit {limit}");
+            assert_eq!(scratch_reserved(&scratch), 0);
+            std::fs::remove_dir_all(&scratch).expect("cleanup");
+        }
+    }
+
+    /// An input with a sort descriptor, and ranges that leave a stream out,
+    /// are refused before any block is fetched.
+    #[tokio::test]
+    async fn keyed_inputs_and_short_ranges_are_refused_before_any_fetch() {
+        let f = build(main_spec()).await;
+        let unit = unit_dir();
+        let stop = LevelStop::new(1);
+        let n = f.stream_ids.len() as u32;
+        let short = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &f.catalogs,
+            &f.stream_ids,
+            &unit,
+            &[0..n - 1],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(u64::MAX, 1),
+            &stop,
+        )
+        .await;
+        assert!(matches!(short, Err(SpillError::Ranges { .. })), "{short:?}");
+        let mut keyed: Vec<RlogInputCatalog> = f.catalogs.to_vec();
+        keyed[3].sort_descriptor = Some(ravel_logseg::SortDescriptor {
+            bucket_width: ravel_logseg::SortBucketWidth::OneHour,
+            key_columns: vec![ravel_logseg::SortKeyColumn {
+                name: "level".to_string(),
+                ty: ravel_logseg::SortKeyType::Str,
+            }],
+        });
+        let keyed: Arc<[RlogInputCatalog]> = keyed.into();
+        let refused = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &keyed,
+            &f.stream_ids,
+            &unit,
+            &[0..n],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(u64::MAX, 1),
+            &stop,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(SpillError::KeyedInput { input: 3 })),
+            "{refused:?}"
+        );
+        assert!(f.store.ranged().is_empty());
+        assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// A stopped [`LevelStop`] stops the spill before its first group, and
+    /// the writers' directories are gone.
+    #[tokio::test]
+    async fn a_stopped_level_stops_the_spill() {
+        let f = build(main_spec()).await;
+        let unit = unit_dir();
+        let stop = LevelStop::new(1);
+        stop.fail(MaintainError::Invariant("stop".to_string()));
+        let result = spill_inputs(
+            &*f.store,
+            &CompactorConfig::default(),
+            &f.catalogs,
+            &f.stream_ids,
+            &unit,
+            &[0..f.stream_ids.len() as u32],
+            Arc::new(ByteAllowance::new(u64::MAX)),
+            &params(1, 2),
+            &stop,
+        )
+        .await;
+        assert!(matches!(result, Err(SpillError::Maintain(_))), "{result:?}");
+        assert!(f.store.ranged().is_empty());
+        assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The unit tracker sees every charge the spill reports, its live terms
+    /// are back to zero after a spill, and a group's gathered rows are given
+    /// back once the group is pushed: with one input per group the peak is
+    /// under a quarter of the peak with all 41 inputs in one group.
+    #[tokio::test]
+    async fn a_group_is_released_once_pushed() {
+        let f = build(main_spec()).await;
+        let mut peaks = Vec::new();
+        for share in [1, u64::MAX] {
+            let tracker = MergeMemoryTracker::new();
+            let config = CompactorConfig {
+                merge_memory_tracker: Some(tracker.clone()),
+                ..CompactorConfig::default()
+            };
+            let unit = unit_dir();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(share, 1),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            assert!(tracker.peak_pass_row_bytes() > 0);
+            assert!(tracker.peak_fetched_bytes() > 0);
+            assert!(tracker.peak_cursor_decoded_bytes() > 0);
+            assert_eq!(tracker.peak_read_side_bytes(), spilled.peak_tracked_bytes);
+            let live = tracker.live_bytes();
+            assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+            peaks.push(spilled.peak_tracked_bytes);
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+        assert!(peaks[0] * 4 < peaks[1], "peaks {peaks:?}");
+    }
+
+    fn prop_spec() -> Spec {
+        Spec {
+            inputs: 12,
+            streams: 9,
+            block_records: 8,
+            group_blocks: 2,
+            max_columns: None,
+        }
+    }
+
+    fn prop_fixture() -> &'static Fixture {
+        static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+        FIXTURE.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(build(prop_spec()))
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// Whatever the group share, the worker count and the writer's
+        /// buffer, every input row comes back in its stream in (canonical
+        /// input, stored) order with its source row ordinal.
+        #[test]
+        fn rows_are_conserved_for_any_share_and_workers(
+            share_inputs in prop_oneof![Just(0u64), 1u64..13, Just(u64::MAX)],
+            workers in 1usize..5,
+            buffer in prop_oneof![Just(1usize), Just(4096usize), Just(8 << 20)],
+        ) {
+            let f = prop_fixture();
+            let share = input_estimate(f).saturating_mul(share_inputs);
+            let mut p = params(share, workers);
+            p.extent.buffer_budget_bytes = buffer;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let (spilled, unit) = runtime.block_on(spill(f, &p));
+            prop_assert_eq!(spilled.rows, f.catalogs.iter().map(|c| c.record_count).sum::<u64>());
+            let got = per_stream(&read_back(&spilled), f.stream_ids.len());
+            for (s, (g, w)) in got.iter().zip(&f.expected).enumerate() {
+                let first = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i));
+                let brief = |x: Option<&Seen>| x.map(|x| (x.input, x.source_row));
+                prop_assert!(
+                    first.is_none(),
+                    "stream {} differs first at row {:?}: got {:?}, want {:?}",
+                    s,
+                    first,
+                    brief(first.and_then(|i| g.get(i))),
+                    brief(first.and_then(|i| w.get(i)))
+                );
+            }
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// A unit's defaults: the 256 MiB share, and one decode worker per core
+    /// of the unit's share.
+    #[test]
+    fn unit_defaults_follow_the_core_share() {
+        super::super::USABLE_CORES_OVERRIDE.with(|c| c.set(Some(12)));
+        let config = CompactorConfig {
+            unit_concurrency: 3,
+            ..CompactorConfig::default()
+        };
+        let p = SpillParams::for_unit(&config);
+        super::super::USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(p.decode_workers, 4);
+        assert_eq!(p.group_memory_bytes, 256 << 20);
+        assert_eq!(p.column_pair_cap, DEFAULT_COLUMN_PAIR_CAP);
+    }
+
+    /// The groups close before the input that would pass the share, hold at
+    /// least one input, and cover the inputs in order.
+    #[test]
+    fn groups_cut_consecutive_inputs_at_the_share() {
+        assert_eq!(plan_groups(&[4, 4, 4, 4, 4], 8), [0..2, 2..4, 4..5]);
+        assert_eq!(plan_groups(&[9, 1, 9], 8), [0..1, 1..2, 2..3]);
+        assert_eq!(plan_groups(&[3, 3, 3], u64::MAX), [0..3]);
+        assert_eq!(plan_groups(&[3, 3], 0), [0..1, 1..2]);
+        assert!(plan_groups(&[], 8).is_empty());
+    }
+
+    /// Wall-clock cost per row of each spill phase over 100 inputs of the
+    /// real shape (9,400 rows over 1,250 streams each, the mixed attribute
+    /// shape), single worker, five repetitions with the load average beside
+    /// each: read plus decode plus gather, the partition, and `push_pieces`,
+    /// with scratch bytes per row, plus one whole `spill_inputs` run per
+    /// repetition. Each median is checked against a band, and partition plus
+    /// push against issue #3853's target of 700 ns/row. Run in release:
+    /// `cargo test --release -p ravel-maintain --lib
+    /// rlog::scatter_spill::tests::probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement probe, run in release"]
+    fn probe_spill_phases() {
+        const INPUTS: usize = 100;
+        const STREAMS: u32 = 1_250;
+        const ROWS_PER_INPUT: usize = 9_400;
+        const ROWS: u64 = (INPUTS * ROWS_PER_INPUT) as u64;
+        const REPS: usize = 5;
+        let idents: Vec<_> = (0..STREAMS).map(stream_ident).collect();
+        let input = |i: usize| -> Vec<LogRecord> {
+            let mut out = Vec::with_capacity(ROWS_PER_INPUT);
+            for (s, ident) in idents.iter().enumerate() {
+                let rows = if s % 25 < 13 { 8 } else { 7 };
+                let base = T0 + ((i * 7919 + s * 31) % 4096) as i64 * 1_000;
+                for k in 0..rows {
+                    let n = s * 8 + k;
+                    out.push(rec(
+                        ident,
+                        base + k as i64 * 3,
+                        format!("body {i} {s} {k}"),
+                        mixed_attrs(n, i as i64),
+                        n,
+                    ));
+                }
+            }
+            out
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let objects: Vec<Bytes> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|t| {
+                    let input = &input;
+                    scope.spawn(move || {
+                        (t..INPUTS)
+                            .step_by(threads)
+                            .map(|i| {
+                                let records = input(i);
+                                assert_eq!(records.len(), ROWS_PER_INPUT);
+                                (
+                                    i,
+                                    write_object(&records, RlogConfig::default(), i as u64 + 1),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all: Vec<(usize, Bytes)> = handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("writer thread"))
+                .collect();
+            all.sort_by_key(|(i, _)| *i);
+            all.into_iter().map(|(_, b)| b).collect()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        for (i, bytes) in objects.iter().enumerate() {
+            let key = format!("probe/input-{i:04}.rlog");
+            runtime
+                .block_on(store.put(&key, bytes.clone(), PutOptions::default()))
+                .expect("put");
+            keys.push(key);
+        }
+        let (catalogs, stream_ids) = runtime.block_on(catalogs_over(&store, keys));
+        assert_eq!(stream_ids.len(), STREAMS as usize);
+        let plans: Vec<InputPlan> = catalogs
+            .iter()
+            .map(|c| plan_input(c, &stream_ids).expect("plan"))
+            .collect();
+        let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
+        let groups = plan_groups(&estimates, DEFAULT_GROUP_MEMORY_BYTES);
+        assert_eq!(groups.len(), 3, "groups at the default share");
+        let ranges = ranges_of(stream_ids.len(), 64);
+        let loadavg = || {
+            std::fs::read_to_string("/proc/loadavg")
+                .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|_| "unknown".into())
+        };
+        let ns_row = |d: std::time::Duration| d.as_nanos() as f64 / ROWS as f64;
+        let mut results: Vec<[f64; 5]> = Vec::new();
+        for rep in 0..REPS {
+            let load = loadavg();
+            let unit = unit_dir();
+            let meter = Arc::new(SpillMeter::default());
+            let mut state = WorkerState {
+                writer: Some(
+                    ExtentWriter::create(
+                        &unit,
+                        ranges.clone(),
+                        ExtentConfig::default(),
+                        Arc::new(ByteAllowance::new(u64::MAX)),
+                    )
+                    .expect("writer"),
+                ),
+                builder: ColumnarBatchBuilder::new(),
+                charges: SpillCharges::new(None, Arc::clone(&meter)),
+                tally: WorkerTally {
+                    stream_rows: vec![0; stream_ids.len()],
+                    rows: 0,
+                    overflow_rows: 0,
+                    column_pairs: ColumnPairs::default(),
+                    fetches: 0,
+                    blocks: 0,
+                },
+                noted_scratch_bytes: 0,
+            };
+            let mut read = std::time::Duration::ZERO;
+            let mut partition = std::time::Duration::ZERO;
+            let mut push = std::time::Duration::ZERO;
+            let mut fragments = 0u64;
+            for group in &groups {
+                let t = std::time::Instant::now();
+                let mut blocks = Vec::new();
+                for i in group.clone() {
+                    let fetched: Vec<Bytes> = plans[i]
+                        .groups
+                        .iter()
+                        .map(|(loc, _)| {
+                            runtime
+                                .block_on(fetch_block(&*store, &catalogs[i].object_key, loc, None))
+                                .expect("fetch")
+                        })
+                        .collect();
+                    blocks.extend(
+                        state
+                            .decode_input(
+                                &catalogs[i],
+                                &plans[i],
+                                i,
+                                fetched,
+                                DEFAULT_COLUMN_PAIR_CAP,
+                            )
+                            .expect("decode"),
+                    );
+                }
+                read += t.elapsed();
+                let t = std::time::Instant::now();
+                let mut pushing = std::time::Duration::ZERO;
+                let WorkerState {
+                    writer, builder, ..
+                } = &mut state;
+                let writer = writer.as_mut().expect("writer");
+                fragments += partition_group(&blocks, &stream_ids, builder, &mut |k, p, s, b| {
+                    let t = std::time::Instant::now();
+                    writer.push_pieces(k, p, s, b)?;
+                    pushing += t.elapsed();
+                    Ok(())
+                })
+                .expect("partition");
+                partition += t.elapsed() - pushing;
+                push += pushing;
+                drop(blocks);
+                let held = state.charges.held;
+                state.charges.release_held(held);
+            }
+            let t = std::time::Instant::now();
+            let reader = state
+                .writer
+                .take()
+                .expect("writer")
+                .finish()
+                .expect("finish");
+            push += t.elapsed();
+            let c = reader.counters();
+            assert_eq!(state.tally.rows, ROWS);
+            assert_eq!(c.rows_written, ROWS);
+            assert_eq!(fragments, groups.len() as u64 * u64::from(STREAMS));
+            assert_eq!(c.fragments_written, fragments);
+            let bytes_row = c.bytes_written as f64 / ROWS as f64;
+            drop(reader);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            let unit = unit_dir();
+            let t = std::time::Instant::now();
+            let stop = LevelStop::new(1);
+            let whole = runtime
+                .block_on(spill_inputs(
+                    &*store,
+                    &CompactorConfig::default(),
+                    &catalogs,
+                    &stream_ids,
+                    &unit,
+                    &ranges,
+                    Arc::new(ByteAllowance::new(u64::MAX)),
+                    &SpillParams {
+                        decode_workers: 1,
+                        ..SpillParams::for_unit(&CompactorConfig::default())
+                    },
+                    &stop,
+                ))
+                .expect("spill");
+            let whole_ns = ns_row(t.elapsed());
+            assert_eq!(whole.rows, ROWS);
+            assert_eq!(whole.counters.fragments_written, fragments);
+            let peak = whole.peak_tracked_bytes;
+            assert!(
+                peak <= DEFAULT_GROUP_MEMORY_BYTES,
+                "{peak} bytes tracked at peak"
+            );
+            drop(whole);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            let row = [
+                ns_row(read),
+                ns_row(partition),
+                ns_row(push),
+                bytes_row,
+                whole_ns,
+            ];
+            eprintln!(
+                "probe rep={rep} load=[{load}] groups={} inputs_per_group={:.1} \
+                 rows_per_fragment={:.0} read_decode_gather_ns_row={:.0} partition_ns_row={:.0} \
+                 push_ns_row={:.0} partition_plus_push_ns_row={:.0} scratch_bytes_row={:.1} \
+                 spill_inputs_ns_row={:.0} peak_tracked_bytes={peak}",
+                groups.len(),
+                INPUTS as f64 / groups.len() as f64,
+                ROWS as f64 / fragments as f64,
+                row[0],
+                row[1],
+                row[2],
+                row[1] + row[2],
+                row[3],
+                row[4],
+            );
+            results.push(row);
+        }
+        let median = |k: usize| {
+            let mut v: Vec<f64> = results.iter().map(|r| r[k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let (read, partition, push, bytes_row, whole) =
+            (median(0), median(1), median(2), median(3), median(4));
+        eprintln!(
+            "probe median read_decode_gather_ns_row={read:.0} partition_ns_row={partition:.0} \
+             push_ns_row={push:.0} partition_plus_push_ns_row={:.0} scratch_bytes_row={bytes_row:.1} \
+             spill_inputs_ns_row={whole:.0}",
+            partition + push
+        );
+        // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
+        assert!(
+            (250.0..2_000.0).contains(&read),
+            "read+decode+gather {read:.0} ns/row"
+        );
+        assert!(
+            (3.0..60.0).contains(&bytes_row),
+            "{bytes_row:.1} scratch bytes/row"
+        );
+        // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
+        assert!(
+            (500.0..3_000.0).contains(&whole),
+            "spill_inputs {whole:.0} ns/row"
+        );
+        // hygiene-allow: wall-clock -- the issue's 700 ns/row target, in an ignored probe
+        assert!(
+            partition + push <= 700.0,
+            "partition+push {:.0} ns/row",
+            partition + push
+        );
+    }
+}
