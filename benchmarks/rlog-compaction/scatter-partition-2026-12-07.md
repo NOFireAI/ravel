@@ -50,3 +50,10 @@ record blake3 `4aaeeca60062fbe2...`, the earlier files' identity.
 
 base 256m a overlapped about four minutes of test builds pinned off its
 core (`taskset -c 0-5,7-13,15`, two jobs).
+
+## The four changes together (in progress)
+
+| Run | Build | Load before / after | Route wall s | CPU us/record | partition | push | read back | append | Groups | Fragments | Fragment heap / len per row | Identity |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base 4g pa | profiling | 1.09 / 1.48 | 187.9 | 31.38 | 5.18 | 3.02 | 2.51 | 0.73 | 6 | 7,500 | 1,786 / 1,292 | equal |
+| final 4g pa | profiling | 1.18 / 1.73 | 181.2 | 30.30 | 4.02 | 2.96 | 2.51 | 0.92 | 6 | 7,500 | 1,805 / 1,292 | equal |
