@@ -56,12 +56,14 @@
 //! pool through [`scratch_blocking`], where the two-level merge runs its
 //! scratch filesystem work.
 //!
-//! Nothing calls this module in production yet.
-#![cfg_attr(not(test), allow(dead_code))]
+//! [`super::scatter::scatter_merge`] runs this stage when
+//! `CompactorConfig::rlog_scatter_route` is on.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -71,6 +73,7 @@ use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder, ColumnarL
 use ravel_logseg::{LogSegError, LogStreamId, StreamBlockLoc};
 use ravel_object_store::ObjectStoreBackend;
 
+use super::scatter_build::{FragmentCosts, fragment_cost, fragment_first_key};
 use super::{
     LevelStop, RenewalSpacing, RlogInputCatalog, block_decode_ceiling_bytes, fetch_block,
     lease_renewal_spacing, pass_block_cost, scratch_blocking, usable_cores,
@@ -200,15 +203,20 @@ pub(super) struct Spilled {
     /// Groups the inputs were cut into.
     pub(super) groups: usize,
     /// Decode workers that ran.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) workers: usize,
     /// Row group GETs issued.
     pub(super) fetches: u64,
     /// Blocks decoded.
     pub(super) blocks: u64,
+    /// Every fragment's window cost ([`fragment_cost`]) by stream ordinal
+    /// and smallest row key, for the build's windows.
+    pub(super) fragment_costs: FragmentCosts,
 }
 
 impl Spilled {
     /// Whether any gathered row reported overflow.
+    #[cfg(test)]
     pub(super) fn has_overflow(&self) -> bool {
         self.overflow_rows > 0
     }
@@ -492,6 +500,7 @@ struct WorkerTally {
     column_pairs: ColumnPairs,
     fetches: u64,
     blocks: u64,
+    fragment_costs: FragmentCosts,
 }
 
 /// A worker's owned state, moved into each of its blocking jobs and back.
@@ -615,6 +624,7 @@ impl WorkerState {
             writer,
             builder,
             charges,
+            tally,
             ..
         } = self;
         let writer = writer
@@ -629,7 +639,25 @@ impl WorkerState {
                 charges.held(heap);
                 let pushed = writer.push_pieces(key, pieces, rows, batch);
                 charges.release_held(heap);
-                Ok(pushed?)
+                pushed?;
+                let first = fragment_first_key(pieces, rows, batch).ok_or_else(|| {
+                    invariant(format!(
+                        "stream {} pushed a fragment of no rows",
+                        key.ordinal
+                    ))
+                })?;
+                let cost = fragment_cost(batch);
+                if tally
+                    .fragment_costs
+                    .insert((key.ordinal, first), cost)
+                    .is_some()
+                {
+                    return Err(invariant(format!(
+                        "stream {} pushed two fragments from {first:?}",
+                        key.ordinal
+                    )));
+                }
+                Ok(())
             },
         )?;
         drop(blocks);
@@ -859,6 +887,7 @@ pub(super) async fn spill_inputs(
                 column_pairs: ColumnPairs::default(),
                 fetches: 0,
                 blocks: 0,
+                fragment_costs: FragmentCosts::new(),
             },
             noted_scratch_bytes: 0,
         })
@@ -908,7 +937,9 @@ pub(super) async fn spill_inputs(
         workers,
         fetches: 0,
         blocks: 0,
+        fragment_costs: FragmentCosts::new(),
     };
+    let mut costs_recorded = 0usize;
     for (reader, tally) in finished {
         for (sum, n) in stream_rows.iter_mut().zip(&tally.stream_rows) {
             *sum += n;
@@ -918,8 +949,19 @@ pub(super) async fn spill_inputs(
         spilled.fetches += tally.fetches;
         spilled.blocks += tally.blocks;
         pairs.absorb(&tally.column_pairs, params.column_pair_cap);
+        costs_recorded += tally.fragment_costs.len();
+        spilled.fragment_costs.extend(tally.fragment_costs);
         add_counters(&mut spilled.counters, &reader.counters());
         spilled.readers.push(reader);
+    }
+    if spilled.fragment_costs.len() != costs_recorded
+        || costs_recorded as u64 != spilled.counters.fragments_written
+    {
+        return Err(invariant(format!(
+            "spill recorded {costs_recorded} fragment costs under {} keys for {} fragments",
+            spilled.fragment_costs.len(),
+            spilled.counters.fragments_written
+        )));
     }
     let footer_rows = catalogs.iter().map(|c| c.record_count).sum::<u64>();
     if spilled.rows != footer_rows || stream_rows.iter().sum::<u64>() != footer_rows {
@@ -1087,13 +1129,20 @@ async fn fetch_input(
     let (Some(catalog), Some(plan)) = (ctx.catalogs.get(input), ctx.plans.get(input)) else {
         return Err(invariant(format!("input {input} past the unit")));
     };
+    type GroupFetch<'f> = Pin<Box<dyn Future<Output = Result<Bytes, MaintainError>> + Send + 'f>>;
     let ledger = ctx.config.request_ledger.as_ref();
-    let mut landed = stream_iter(
-        plan.groups
-            .iter()
-            .map(|(loc, _)| fetch_block(ctx.store, &catalog.object_key, loc, ledger)),
-    )
-    .buffered(ctx.config.input_read_concurrency.max(1));
+    // Collected rather than chained lazily: a closure-built iterator held
+    // across the awaits below is not `Send` for every lifetime.
+    let mut fetches: Vec<GroupFetch<'_>> = Vec::with_capacity(plan.groups.len());
+    for (loc, _) in &plan.groups {
+        fetches.push(Box::pin(fetch_block(
+            ctx.store,
+            &catalog.object_key,
+            loc,
+            ledger,
+        )));
+    }
+    let mut landed = stream_iter(fetches).buffered(ctx.config.input_read_concurrency.max(1));
     let mut out = Vec::with_capacity(plan.groups.len());
     while let Some(data) = landed.try_next().await? {
         charges.fetched(data.len() as u64);
@@ -2347,8 +2396,9 @@ mod tests {
     /// shape), single worker, five repetitions with the load average beside
     /// each: read plus decode plus gather, the partition, and `push_pieces`,
     /// with scratch bytes per row, plus one whole `spill_inputs` run per
-    /// repetition. Each median is checked against a band, and partition plus
-    /// push against issue #3853's target of 700 ns/row. Run in release:
+    /// repetition. Each median is checked against a band. The band for
+    /// partition plus push is set around what this fixture measures, which
+    /// is above issue #3853's target of 700 ns/row. Run in release:
     /// `cargo test --release -p ravel-maintain --lib
     /// rlog::scatter_spill::tests::probe -- --ignored --nocapture`.
     #[test]
@@ -2458,6 +2508,7 @@ mod tests {
                     column_pairs: ColumnPairs::default(),
                     fetches: 0,
                     blocks: 0,
+                    fragment_costs: FragmentCosts::new(),
                 },
                 noted_scratch_bytes: 0,
             };

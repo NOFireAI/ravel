@@ -30,10 +30,16 @@
 //! part-index order. A reader
 //! range's scratch is released once every stream in it is built.
 //!
-//! Nothing calls this module in production yet.
-#![cfg_attr(not(test), allow(dead_code))]
+//! [`super::scatter::scatter_merge`] runs this stage when
+//! `CompactorConfig::rlog_scatter_route` is on, after [`plan_windows`] has
+//! replayed its windows and found no carry over the budget. The route sets
+//! no bound on open heads, since the window budget already bounds what a
+//! window holds, so [`ScatterBuildError::Order`] cannot come from a route
+//! build. A caller that does set a bound owns that fallback and has to
+//! decide it before the first part is PUT: this stage reports the error as
+//! it meets it, which can be after earlier streams' parts landed.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -60,7 +66,9 @@ use crate::rlog_scatter_order::{
     OrderKey, ScatterOrderConfig, ScatterOrderError, ScatterOrderIter, ScatterOrderStats,
     StreamFragment,
 };
-use crate::rlog_scratch_extent::{ChunkEntry, ExtentError, ExtentReader, ScratchFragment};
+use crate::rlog_scratch_extent::{
+    ChunkEntry, ExtentError, ExtentReader, FullKey, Piece, ScratchFragment,
+};
 use ravel_cpu_gate::ReadSite;
 
 /// Rows at which the build takes the batch it is appending into and hands it
@@ -134,9 +142,15 @@ pub(super) struct ScatterBuildPlan {
     /// next fills, so `E == 1` holds two, as `PartSink` does.
     pub(super) encode_tasks: usize,
     /// The bytes at which a range worker's window stops loading: its loaded
-    /// fragments, carried ones included ([`held_heap_bytes`]). A window holds
-    /// less than this plus the last fragment it loaded.
+    /// fragments, carried ones included, each at its window cost. A window
+    /// holds less than this plus the last fragment it loaded.
     pub(super) window_budget_bytes: u64,
+    /// Each fragment's window cost as the spill recorded it
+    /// ([`fragment_cost`]), so the windows, and with them every carry
+    /// refusal, follow from the readers' entries alone ([`plan_windows`]).
+    /// `None` counts each fragment at [`held_heap_bytes`] of its decoded
+    /// batch instead.
+    pub(super) costs: Option<Arc<FragmentCosts>>,
     /// The merge's coarse width `W` in nanoseconds; 1 when no input has a
     /// sort descriptor.
     pub(super) width_ns: i64,
@@ -221,6 +235,7 @@ pub(super) struct ScatterBuild {
     pub(super) parts: Vec<BuiltPart>,
     pub(super) stats: ScatterBuildStats,
     /// Every reader range's release, in release order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) scratch_releases: Vec<ScratchReleaseNote>,
 }
 
@@ -271,11 +286,47 @@ fn entry_lower_bound(e: &ChunkEntry, w: i64) -> OrderKey {
 
 /// The bytes a held fragment of `rows` rows over `batch` counts against a
 /// window: the batch's heap, its source row ordinals and its keys. The runs
-/// the fragment is split into are not counted: one `HeldRun` per piece at
-/// width 1, and at most one per row at a larger width.
+/// the fragment is split into are not counted, because the spill records
+/// this cost before they exist: one `HeldRun` per piece at width 1, the
+/// width a route build runs at, and at most one per row at a larger width.
 fn held_heap_bytes(batch: &ColumnarLogBatch, rows: usize) -> u64 {
     let per_row = std::mem::size_of::<u64>() + std::mem::size_of::<OrderKey>();
     (batch.heap_bytes() as u64).saturating_add((rows as u64).saturating_mul(per_row as u64))
+}
+
+/// Each fragment's window cost, by stream ordinal and the fragment's
+/// smallest row key, which no other fragment of the stream holds.
+pub(super) type FragmentCosts = HashMap<(u32, FullKey), u64>;
+
+/// The window cost the spill records for the fragment it pushes as `batch`:
+/// [`held_heap_bytes`] of the batch as pushed. A decoded batch's heap may
+/// differ, so the build counts the recorded figure, not its own.
+pub(super) fn fragment_cost(batch: &ColumnarLogBatch) -> u64 {
+    held_heap_bytes(batch, batch.num_rows)
+}
+
+/// The smallest row key of a fragment pushed with `pieces`, `source_rows`
+/// and `batch`: each piece's rows are sorted by `(ts, source row)`, so it is
+/// the least of the pieces' first rows. `None` for a fragment with no rows.
+pub(super) fn fragment_first_key(
+    pieces: &[Piece],
+    source_rows: &[u64],
+    batch: &ColumnarLogBatch,
+) -> Option<FullKey> {
+    let mut at = 0usize;
+    let mut first: Option<FullKey> = None;
+    for p in pieces {
+        if p.rows > 0 {
+            let key = FullKey {
+                ts_ns: *batch.ts_ns.get(at)?,
+                input_ordinal: p.input_ordinal,
+                source_row: *source_rows.get(at)?,
+            };
+            first = Some(first.map_or(key, |f| f.min(key)));
+        }
+        at = at.checked_add(p.rows as usize)?;
+    }
+    first
 }
 
 /// Run the blocking scratch call `job` on tokio's blocking pool, logging to
@@ -472,7 +523,10 @@ struct Held {
     frag: ScratchFragment,
     keys: Vec<OrderKey>,
     runs: Vec<HeldRun>,
+    /// What it holds charged to the tracker: [`held_heap_bytes`].
     heap: u64,
+    /// What it counts against a window ([`ScatterBuildPlan::costs`]).
+    cost: u64,
 }
 
 impl Held {
@@ -546,6 +600,7 @@ impl Held {
             keys,
             runs,
             heap,
+            cost: heap,
         })
     }
 
@@ -648,13 +703,33 @@ fn order_window(
     })
 }
 
-/// One window's load: entries from `next` on until the bytes held reach
-/// `budget` with `carried` already held, at least one. Returns the entries
-/// back, the first one still unloaded, the fragments, and the time spent in
-/// reads and in building keys.
+/// The window cost of `entry` of stream `ordinal`: its recorded cost when
+/// `costs` is given, else `heap`.
+fn window_cost(
+    costs: Option<&FragmentCosts>,
+    ordinal: u32,
+    entry: &ChunkEntry,
+    heap: u64,
+) -> Result<u64, ScatterBuildError> {
+    match costs {
+        None => Ok(heap),
+        Some(costs) => costs.get(&(ordinal, entry.first)).copied().ok_or_else(|| {
+            invariant(format!(
+                "no recorded cost for the fragment of stream {ordinal} at {:?}",
+                entry.first
+            ))
+        }),
+    }
+}
+
+/// One window's load: entries from `next` on until the window costs held
+/// reach `budget` with `carried` already held, at least one. Returns the
+/// entries back, the first one still unloaded, the fragments, and the time
+/// spent in reads and in building keys.
 #[allow(clippy::too_many_arguments)]
 async fn load_window(
     readers: Arc<[ExtentReader]>,
+    costs: Option<Arc<FragmentCosts>>,
     pending: Vec<(usize, ChunkEntry)>,
     next: usize,
     carried: u64,
@@ -685,9 +760,10 @@ async fn load_window(
                 )));
             };
             let started = std::time::Instant::now();
-            let h = Held::new(frag, &entry, ordinal, id, w)?;
+            let mut h = Held::new(frag, &entry, ordinal, id, w)?;
             key_ns += elapsed_ns(started);
-            bytes = bytes.saturating_add(h.heap);
+            h.cost = window_cost(costs.as_deref(), ordinal, &entry, h.heap)?;
+            bytes = bytes.saturating_add(h.cost);
             held.push(h);
             next += 1;
         }
@@ -748,6 +824,92 @@ fn list_entries(
         entries.sort_by_key(|(r, e)| (entry_lower_bound(e, w), e.lowest_input, e.first, *r));
     }
     Ok((by_stream, largest))
+}
+
+/// The window costs `held` counts.
+fn window_bytes(held: &[Held]) -> u64 {
+    held.iter().fold(0u64, |a, h| a.saturating_add(h.cost))
+}
+
+/// What [`plan_windows`] found the build's windows to be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct WindowPlan {
+    /// Windows over every stream that load at least one fragment.
+    pub(super) windows: u64,
+    /// The most window cost one window carries into the next.
+    pub(super) peak_carried_bytes: u64,
+}
+
+/// Replay every stream's window loop from the readers' chunk entries and
+/// `plan.costs`, reading no fragment, and refuse with
+/// [`ScatterBuildError::CarryOverBudget`] the first stream, in ordinal
+/// order, whose carry passes `plan.window_budget_bytes`. The build loads the
+/// same entries in the same order, counts the same costs and holds a
+/// fragment into the next window exactly when its largest row key reaches
+/// the next window's bound, so a plan that passes is a build that never
+/// refuses a carry.
+///
+/// Refused with an invariant error under a width other than 1, where a
+/// fragment's rows are not ordered by their full keys and its largest key
+/// does not say whether the window emits it, or without `plan.costs`.
+pub(super) async fn plan_windows(
+    readers: Arc<[ExtentReader]>,
+    stream_records: Vec<u64>,
+    plan: &ScatterBuildPlan,
+) -> Result<WindowPlan, ScatterBuildError> {
+    if plan.width_ns != 1 {
+        return Err(invariant(format!(
+            "scatter window plan at width {}, not 1",
+            plan.width_ns
+        )));
+    }
+    let Some(costs) = plan.costs.clone() else {
+        return Err(invariant(
+            "scatter window plan without recorded costs".to_string(),
+        ));
+    };
+    let budget = plan.window_budget_bytes;
+    blocking(move || {
+        let streams = 0..stream_records.len();
+        let (entries, _) = list_entries(&readers, streams, &stream_records, 1)?;
+        let mut found = WindowPlan::default();
+        for (j, pending) in entries.iter().enumerate() {
+            let ordinal =
+                u32::try_from(j).map_err(|_| invariant(format!("stream {j} past u32")))?;
+            let mut next = 0usize;
+            let mut held: Vec<(FullKey, u64)> = Vec::new();
+            while next < pending.len() {
+                let mut bytes = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
+                let mut loaded = false;
+                while let Some((_, e)) = pending.get(next) {
+                    if loaded && bytes >= budget {
+                        break;
+                    }
+                    let cost = window_cost(Some(&costs), ordinal, e, 0)?;
+                    bytes = bytes.saturating_add(cost);
+                    held.push((e.last, cost));
+                    next += 1;
+                    loaded = true;
+                }
+                found.windows += 1;
+                let Some((_, bound)) = pending.get(next) else {
+                    break;
+                };
+                held.retain(|(last, _)| *last >= bound.first);
+                let carried = held.iter().fold(0u64, |a, h| a.saturating_add(h.1));
+                found.peak_carried_bytes = found.peak_carried_bytes.max(carried);
+                if carried > budget {
+                    return Err(ScatterBuildError::CarryOverBudget {
+                        stream: ordinal,
+                        carried,
+                        budget,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    })
+    .await
 }
 
 /// The open part of a [`PartCutter`].
@@ -1319,9 +1481,10 @@ async fn build_stream(
             return Err(work.stop.halted());
         }
         if next < pending.len() {
-            let carried: u64 = held.iter().map(|h| h.heap).sum();
+            let carried = window_bytes(&held);
             let (back, after, loaded, read_ns, key_ns) = load_window(
                 Arc::clone(work.readers),
+                work.plan.costs.clone(),
                 pending,
                 next,
                 carried,
@@ -1343,7 +1506,7 @@ async fn build_stream(
                 held.push(h);
                 renewal.tick(config, work.store).await?;
             }
-            let holding: u64 = held.iter().map(|h| h.heap).sum();
+            let holding = window_bytes(&held);
             emit.stats.peak_held_bytes = emit.stats.peak_held_bytes.max(holding);
         }
         let bound = pending.get(next).map(|(_, e)| entry_lower_bound(e, w));
@@ -1391,7 +1554,7 @@ async fn build_stream(
             }
             return Ok(());
         }
-        let carried: u64 = held.iter().map(|h| h.heap).sum();
+        let carried = window_bytes(&held);
         emit.stats.peak_carried_bytes = emit.stats.peak_carried_bytes.max(carried);
         if carried > budget {
             return Err(ScatterBuildError::CarryOverBudget {
@@ -2202,6 +2365,7 @@ mod tests {
             range_workers: case.workers,
             encode_tasks: case.encode,
             window_budget_bytes: case.budget,
+            costs: None,
             width_ns: case.w,
             max_open_heads: MAX_OPEN_HEADS,
             encode_hold: None,

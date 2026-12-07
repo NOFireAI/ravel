@@ -1512,7 +1512,8 @@ and 2:
    Its decoded blocks are turned into per-stream columnar fragments with
    `RowBlock::gather` (`crates/ravel-logseg/src/reader.rs`, PR #4931),
    which builds a `ColumnarLogBatch` from a decoded block without a
-   `LogRecord` per row.
+   `LogRecord` per row. (The route as built gathers with the ranged
+   gatherer instead; see the #4963 correction below.)
 2. **Spill.** The fragments are written to private extents in the unit's
    scratch directory (S4).
 3. **Order.** For each output range, the stream's fragments are read back
@@ -1549,7 +1550,9 @@ what that requires of a builder that has no `LogRecord`.
   bucket width of one hour or more (`SortDescriptor` and
   `SortBucketWidth` in `crates/ravel-logseg/src/footer.rs`), so only a
   bucket with no descriptor at all has no key columns, a merge width `W`
-  of 1 ns and the output order `(stream_ref, ts)`.
+  of 1 ns and the output order `(stream_ref, ts)`. This is necessary, not
+  sufficient: the route refuses other units too (the #4963 correction
+  below).
 - **Not eligible:** a bucket in which any input carries a sort
   descriptor, whether every input carries one or only some do. They take the existing two-level route, as does
   every bucket while the knob is off. A plan resident over all inputs keeps
@@ -1562,7 +1565,8 @@ what that requires of a builder that has no `LogRecord`.
   amendment above), so a fallback range publishes the same parts as a
   scatter range would. How T5 obtains that range's runs is its own
   choice; this amendment fixes only that the fallback is the existing,
-  tested code.
+  tested code. (The route as built falls back per unit, not per range;
+  see the #4963 correction below.)
 - **Counted.** The unit reports how many rows each route built, so the
   fallback share is a figure, not an inference.
 
@@ -1627,7 +1631,8 @@ The fragments live in extents under the unit's directory in `scratch_dir`:
   here. Every extent write checks the unit's live scratch bytes against
   that reservation and refuses with a typed error before it would pass
   it, so the route does not depend on the volume running out of space to
-  stop.
+  stop. (The route as built sizes its reservation as D2 does and charges
+  cumulative writes, not live bytes; see the #4963 correction below.)
 - **Rebuilt, never recovered.** A crash or restart loses the extents, and
   the unit starts again from the immutable L0 objects in object storage
   (GCS on the benchmark). No durability and no recovery path reads an
@@ -1656,7 +1661,8 @@ bytes.
   overhead are not tracked; the tracker reads no RSS (ADR-0065 decision
   4's acceptance test). A range
   whose tracked ordering window would pass `U` falls back (S2) rather
-  than running over the ceiling.
+  than running over the ceiling. (As built, a window carry over the
+  budget sends the whole unit back; see the #4963 correction below.)
 
 The two are separate on purpose: at the server defaults `U` is 5,368 MB
 (the D4 derivation table), below the RSS target, so a route that charged
@@ -1677,3 +1683,107 @@ stays off by default until both of these pass:
 
 Until then no production caller changes behaviour, and D0 to D6 describe
 what runs.
+
+## Correction (2026-12-07): the #4963 correction, the scatter route as built
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)" pointer="#4963 correction" -->
+
+Issue #4963 built the route of the scatter route amendment in
+`crates/ravel-maintain/src/rlog/scatter.rs`. The merge in
+`crates/ravel-maintain/src/rlog.rs` calls it for a compaction unit that D0
+would send to the two-level merge, when `CompactorConfig::rlog_scatter_route`
+is on. That field is S6's knob, it is off by default, and no command-line
+flag sets it yet. Five statements of the scatter route amendment do not
+describe what was built. This correction states what runs. S3 and S6 stand.
+
+- **S1, step 1: the gatherer.** The spill does not call `RowBlock::gather`.
+  It reads each block with `RlogRangeReader::block_rows_for_refs` and
+  gathers all of the block's rows with the ranged gatherer,
+  `StreamBlockRows::gatherer` then `RangedGatherer::gather`
+  (`crates/ravel-logseg/src/ranged.rs`). That gatherer also builds a
+  `ColumnarLogBatch` without a `LogRecord` per row.
+- **S2: the fallback is per unit.** S2 has the two-level route build a range
+  whose ordering window would pass the budget, while the scatter route
+  builds the rest. This version has no per-range fallback. A refusal sends
+  the whole unit to the two-level merge. The route first closes its scratch
+  unit and gives back its reservation, and every refusal comes before its
+  first part PUT. A unit is never split between the two routes, so
+  `scatter_rows` and `fallback_rows` each count whole units. The window
+  budget is checked for every stream by a planning pass over the spilled
+  fragments (`plan_windows`) before the build starts. A stream that would
+  carry more than the budget into its next window refuses the unit, with
+  the label `carry_over_budget`. The last sentence of S5 changes the same
+  way: an ordering window over its budget sends back the unit, not a range.
+- **S2: eligibility is necessary, not sufficient.** A bucket in which no
+  input carries a sort descriptor can still be refused. The route also
+  refuses a unit in these cases:
+  - the stored-size target is below the memory split target, where the row
+    path closes parts on an exact-encode probe that the route does not
+    reproduce;
+  - range cutting is off;
+  - no scratch directory is configured;
+  - a gathered row carries a residual attribute whose `(name, type)` has no
+    column in its input object (column overflow);
+  - the unit holds more distinct dynamic column `(name, type)` pairs than
+    the writer's column cap;
+  - the spill's row total is not the unit's record count;
+  - a stream's window carry passes the budget;
+  - scratch admission refuses the need, or an extent write would pass the
+    need or the scratch cap.
+
+  Each case has a stable `fallback_reason` label (`ScatterRefusal::label`).
+  `docs/guides/operations/maintenance.md` lists the labels.
+- **S4: what is enforced.** S4 has every extent write check the unit's live
+  scratch bytes against the reservation. This version charges every extent
+  write, cumulatively, against D2's need. It then charges the write against
+  the scratch cap when `--maintain-scratch-max-bytes` is set, as D2's run
+  writes are charged. A write that would pass either is refused before it
+  is made, with the label `scratch_need` or `scratch_cap`. Nothing is given
+  back to that charge while the unit runs, and the build writes no scratch.
+  So the figure checked is the spill's total write traffic, not its live
+  bytes.
+- **S4: how the reservation is sized.** S4 sizes the reservation from the
+  route's measured peak live bytes, set by S6's offline differential. That
+  measurement has not run. This version reserves D2's need, 1.3 times the
+  stored bytes of the unit's inputs, through the same admission as the
+  two-level merge. The 1.3 is D2's figure, not a scatter measurement.
+
+Measured on test fixtures, 1.3 is too small when groups are small. The
+spill writes one fragment per stream per group, so its write traffic grows
+with the number of groups. In the differential test
+(`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`),
+with one input per group, the spill wrote 228,800 bytes over 114,143 stored
+bytes on F1 (2.0 times) and 313,859 bytes over 104,420 on F2 (3.0 times).
+On F2 with seven groups it wrote 146,315 bytes (1.4 times). At the default
+group memory on F1 it wrote 17,432 to 29,394 bytes (0.15 to 0.26 times).
+Each run above 1.3 times passes D2's need, so at those settings the route
+refuses with `scratch_need` and the two-level merge builds the unit. The
+test pins that a group per input spills more than 1.3 times the stored
+bytes, and that this refusal gives back the reservation before the
+two-level merge's admission (its F7 case). These are small fixtures, not a
+real hour, and S6's offline differential still sets the factor.
+
+**Measured after the route was built (2026-12-07; issue #3853 has the
+runs).** Two statements above are narrower than they read.
+
+- *The scratch need.* A real shard-hour of the logs benchmark
+  (117,538,281 records, 12,481 inputs, 57 column pairs) spilled
+  13,263,867,491 bytes over the 8,174,362,867 stored bytes its need is
+  taken from, 1.62 times; a synthetic
+  bucket of the same width (5,979,022 records, 600 inputs) spilled 3.275
+  times. Both are above D2's 1.3, so at the default need the route refuses
+  such a unit with `scratch_need` and the two-level merge builds it. The
+  runs that built through the route set a larger need.
+- *The memory ceiling.* S2's "rather than running over the ceiling" holds
+  only while each range worker's share of the unit's memory covers what its
+  segments reserve. The route derives its range workers from the unit's
+  cores. With 16 workers on the synthetic bucket each share was below one
+  segment's reservation, the window budget saturated to 1 byte, every
+  fragment became its own window, and peak tracked memory reached
+  10,427,406,505 bytes against a 4,294,967,296-byte ceiling; the output was
+  still identical. With 32 workers on a real shard-hour the same saturation
+  made the planning pass refuse the unit with `carry_over_budget` after the
+  spill had run. With 8 workers and the same memory the route built that
+  hour in 1,256 windows. Issue #4982 tracks the derivation; until it lands
+  the route is not safe to turn on where a unit's memory is small against
+  its cores.

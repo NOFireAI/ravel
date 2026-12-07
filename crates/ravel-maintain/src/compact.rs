@@ -1402,6 +1402,9 @@ impl Drop for MergeInFlight {
             level2_workers_predicted = report.level2_workers_predicted,
             level2_ranges = report.level2_ranges,
             part_put_retries = report.part_put_retries,
+            scatter_rows = report.scatter_rows,
+            fallback_rows = report.fallback_rows,
+            fallback_reason = report.fallback_reason.unwrap_or("none"),
             "compaction merge ended"
         );
     }
