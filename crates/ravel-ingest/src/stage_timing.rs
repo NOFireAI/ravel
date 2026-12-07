@@ -33,8 +33,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     /// A wired stage of the logs ingest pipeline (ADR-0104 decision 2, logs
-    /// row). Ordering here fixes the natural pipeline order used by
-    /// [`LogStageSnapshot`]'s `BTreeMap`.
+    /// row, and its declared-statistics fold amendment for
+    /// [`LogStage::DeclaredStatFold`]). Ordering here fixes the natural
+    /// pipeline order used by [`LogStageSnapshot`]'s `BTreeMap`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum LogStage {
         /// Router-side admission gate: the ADR-0069 process-wide ingest byte
@@ -60,19 +61,21 @@ mod imp {
         /// plain append here (the stream-identity collision check is deferred to
         /// `RlogWriter::finish`), so it is genuinely different code.
         Merge,
-        /// The declared-column statistics fold (ADR-0873 wave 5a, issue
-        /// #4957): `DeclaredStatAccum::observe_batch` over each columnar batch
-        /// the flush pushes into its `RlogWriter`, one sample per batch. It
-        /// records only for a flush whose tenant declares an `I64` or `BOOL`
-        /// typed attribute column; any other flush records nothing here.
+        /// The declared-statistics fold, `declared_stat_fold` (ADR-0873 wave
+        /// 5a, issue #4957; ADR-0104, declared-statistics fold amendment):
+        /// `DeclaredStatAccum::observe_batch` over each columnar batch the
+        /// flush pushes into its `RlogWriter`, one sample per batch folded,
+        /// logs pipeline only. It records only for a flush whose tenant
+        /// declares an `I64` or `BOOL` typed attribute column; any other
+        /// flush records nothing here.
         ///
         /// Each fold runs inside the [`LogStage::Encode`] window, just before
-        /// its batch's push, but it is cut out of that window rather than
-        /// nested in it: `Encode`'s figure is the window minus every fold
-        /// interval, so a tenant's typed attribute columns do not grow the
-        /// serialization figure, and this stage and `Encode` sum without
-        /// double-counting. Recorded with `Encode`, so only for a flush whose
-        /// encode completed.
+        /// its batch's push, but it is a slice cut out of the `encode` window,
+        /// not nested in it like [`LogStage::Bloom`]: `Encode`'s figure is the
+        /// window minus every fold interval, so a tenant's typed attribute
+        /// columns do not grow the serialization figure, and this stage and
+        /// `Encode` sum without double-counting. Recorded with `Encode`, so
+        /// only for a flush whose encode completed.
         DeclaredStatFold,
         /// Flush-task RLOG serialization: the `RlogWriter::push` loop plus
         /// `finish_with_stats` in the spawned flush. `RlogWriter`, not
