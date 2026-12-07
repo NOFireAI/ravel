@@ -3916,7 +3916,7 @@ mod tests {
                         40 if rng.chance(70) => AttrValue::F64(rng.below(9) as f64 * 0.5),
                         41 if rng.chance(70) => AttrValue::Bool(rng.chance(50)),
                         42..50 if rng.chance(4) => AttrValue::Str(format!("sp{}", rng.below(4))),
-                        50..55 if (s + k) % 3 == 0 && rng.chance(75) => {
+                        50..55 if (s + k).is_multiple_of(3) && rng.chance(75) => {
                             AttrValue::Str(format!("ab{}", rng.below(5)))
                         }
                         55 if rng.chance(70) => AttrValue::Str(format!("d{}", rng.below(6))),
@@ -3948,7 +3948,7 @@ mod tests {
             .expect("fixture records")
             .with_dictionaries();
         for (ci, d) in batch.dyn_col_dicts.iter_mut().enumerate() {
-            if (ci as u32 * 7 + s) % 5 == 0 {
+            if (ci as u32 * 7 + s).is_multiple_of(5) {
                 *d = None;
             }
         }
