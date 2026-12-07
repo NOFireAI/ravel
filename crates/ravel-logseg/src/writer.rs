@@ -1116,6 +1116,7 @@ impl RlogWriter {
                     }
                 }
             }
+            bloom_probe::record(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -1885,6 +1886,9 @@ impl RlogWriter {
                 }
             }
         }
+        // One block's bloom-fed cell values per dynamic column, indexed like
+        // `cell_bloom`, in block row order; emptied by each block's bloom.
+        let mut bloom_cells: Vec<Vec<&[u8]>> = vec![Vec::new(); columns.len()];
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
@@ -2097,18 +2101,30 @@ impl RlogWriter {
                     insert_text(&mut builder, COL_BODY, g_body[g]);
                     insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
                 }
-                // String-column bloom from the block's borrowed cells. The
-                // builder stages a set of distinct keys, so this row-major
-                // order sets the same bits as the row path's. Dict-path Str
+                // String-column bloom from the block's borrowed cells, fed
+                // column by column in block row order. The builder stages a
+                // set of distinct keys, so this sets the same bits as the row
+                // path's order; it keeps one column's repeats in the value
+                // front cache, which interleaving every column's values would
+                // evict. A cell equal to the previous cell of its column in
+                // the block stages nothing new and is skipped. Dict-path Str
                 // columns are tokenized per distinct value below instead.
                 for (cid, cell) in &blk_cells {
+                    let col = cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize;
                     if let CellRef::Str(bytes) = cell
-                        && cell_bloom
-                            .get(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
-                            .copied()
-                            .unwrap_or(false)
+                        && cell_bloom.get(col).copied().unwrap_or(false)
+                        && let Some(vals) = bloom_cells.get_mut(col)
                     {
-                        insert_text(&mut builder, *cid, bytes);
+                        vals.push(bytes);
+                    }
+                }
+                for ((_, _, cid), vals) in columns.iter().zip(bloom_cells.iter_mut()) {
+                    let mut prev: Option<&[u8]> = None;
+                    for bytes in vals.drain(..) {
+                        if prev != Some(bytes) {
+                            insert_text(&mut builder, *cid, bytes);
+                            prev = Some(bytes);
+                        }
                     }
                 }
                 // Dict-path Str columns: tokenize each distinct value present in the
@@ -2135,6 +2151,7 @@ impl RlogWriter {
                     }
                 }
             }
+            bloom_probe::record(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -3112,12 +3129,50 @@ fn emit_view(
 
 /// A test-only handle on the writer's bloom text insert, used by the
 /// allocation pin (`tests/bloom_insert_alloc_pin.rs`), which has to drive the
-/// insert alone: the block encode around it allocates by construction.
+/// insert alone: the block encode around it allocates by construction. It
+/// also reads back the staging counts of the blooms the writer built, for
+/// the staging-count tests (`tests/bloom_staging_cluster.rs`).
 ///
 /// Not part of the crate's supported API.
 #[doc(hidden)]
 pub mod bloom_probe {
-    use crate::bloom::BloomBuilder;
+    use std::cell::Cell;
+
+    use crate::bloom::{BloomBuilder, StagingCounts};
+
+    thread_local! {
+        static STAGED: Cell<StagingCounts> = const {
+            Cell::new(StagingCounts {
+                texts: 0,
+                texts_skipped: 0,
+                keys: 0,
+                keys_cached: 0,
+                probes: 0,
+                staged: 0,
+            })
+        };
+    }
+
+    /// The staging counts of every block bloom the writer built on this
+    /// thread since the previous call, summed, for the staging-count tests.
+    pub fn take_staging_counts() -> StagingCounts {
+        STAGED.with(Cell::take)
+    }
+
+    /// Adds `builder`'s staging counts to this thread's sum.
+    pub(super) fn record(builder: &BloomBuilder) {
+        let b = builder.staging_counts();
+        STAGED.with(|c| {
+            let mut s = c.get();
+            s.texts += b.texts;
+            s.texts_skipped += b.texts_skipped;
+            s.keys += b.keys;
+            s.keys_cached += b.keys_cached;
+            s.probes += b.probes;
+            s.staged += b.staged;
+            c.set(s);
+        });
+    }
 
     /// Inserts `bytes`' word tokens, and its exact bytes when short, into
     /// `builder` under `column_id`, as the writer does for every block.
