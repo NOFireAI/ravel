@@ -1061,6 +1061,15 @@ fn gzip_entries_refuse_bad_streams_before_walking() {
             }
         );
     }
+    // A trailer that says more is refused by the decoder's own trailer check,
+    // in both entries, before the contiguous length check is reached.
+    for lie in [size + 1, size * 2] {
+        let lying = with_trailer_size(&gz, lie as u32);
+        for (name, entry) in entries {
+            let got = refusal(entry(&lying, cap, &cfg), &format!("{name} says {lie}"));
+            assert!(matches!(got, GzRefusal::Invalid(_)), "{name}: {got:?}");
+        }
+    }
     // A trailer claiming more than the cap is refused before any inflate.
     let huge = with_trailer_size(&gz, (cap + 1) as u32);
     assert_eq!(
