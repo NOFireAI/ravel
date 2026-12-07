@@ -16,8 +16,7 @@ use logs_ingest_cpu::{
     RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
-    AccountRow, CPU_ACCOUNT_ROWS, FLUSH_ACCOUNT_ROWS, FixtureStats, Source, StageFigure,
-    account_table, accounts, inside_band,
+    AccountRow, FixtureStats, Source, StageFigure, account_table, accounts, inside_band,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -483,11 +482,13 @@ fn fixed_report() -> RunReport {
         .iter()
         .map(|&name| {
             let source = match name {
-                n if CPU_ACCOUNT_ROWS.contains(&n) => Source::Replay,
-                n if FLUSH_ACCOUNT_ROWS.contains(&n) || n == "flush_total" => Source::FlushPhase,
+                "request_decode" | "projection" | "normalize" | "stream_admission"
+                | "content_hash" => Source::Replay,
                 "admit" | "route" | "buffer_merge" | "encode" | "encode_bloom" => {
                     Source::StageClock
                 }
+                "flush_permit_wait" | "flush_resolve" | "flush_encode_phase" | "put"
+                | "commit_build" | "commit_publish" | "flush_total" => Source::FlushPhase,
                 _ => Source::NotAvailable("fixed"),
             };
             let total = ns_per_line(name).map(|v| v * FIXED_LINES);
