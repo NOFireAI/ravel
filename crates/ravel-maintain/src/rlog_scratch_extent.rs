@@ -58,6 +58,12 @@
 //! piece, repeats or lowers an input ordinal, or whose row counts do not
 //! sum to the batch's.
 //!
+//! A decode checks the batch's structure, everything an index or a length
+//! depends on, and not its content (the UTF-8 of `Str` cells, nested cells
+//! against their bytes, dictionary entries against cell bytes): the writer
+//! validated the batch before encoding it, and the frame's crc32c proves
+//! the bytes read are the bytes it wrote.
+//!
 //! Why this and not the RLOG block codec or Arrow IPC: the round trip must
 //! reproduce the batch exactly (dictionary shape, residuals, nested
 //! originals), which the tests here pin field by field, and a fragment of a
@@ -2319,9 +2325,20 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
                 let values = d.var_bytes(present, lens)?;
                 let nested_count = d.count(2)?;
                 let mut nested = Vec::with_capacity(nested_count);
+                let mut floor = 0u32;
                 for _ in 0..nested_count {
                     let slot = d.u32var()?;
-                    nested.push((slot, d.attr(0)?));
+                    if slot < floor || slot as usize >= present {
+                        return Err(format!(
+                            "nested slot {slot} is out of order or past {present} cells"
+                        ));
+                    }
+                    floor = slot + 1;
+                    let value = d.attr(0)?;
+                    if !matches!(value, AttrValue::List(_) | AttrValue::Map(_)) {
+                        return Err(format!("nested slot {slot} is not a List or Map"));
+                    }
+                    nested.push((slot, value));
                 }
                 DynCells::Bytes(BytesCells { values, nested })
             }
@@ -2358,6 +2375,16 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
             validity,
         });
     }
+    let mut keys: Vec<(&str, u8)> = b
+        .dyn_columns
+        .iter()
+        .map(|c| (c.name.as_str(), c.field_type.to_u8()))
+        .collect();
+    keys.sort_unstable();
+    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("column {:?} of type {} repeats", w[0].0, w[0].1));
+    }
+    drop(keys);
 
     match d.u8()? {
         0 => {}
@@ -2375,7 +2402,13 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
                         let cells = b.dyn_columns[c].cells.len();
                         let mut ids = Vec::with_capacity(cells.min(d.remaining()));
                         for _ in 0..cells {
-                            ids.push(d.u32var()?);
+                            let id = d.u32var()?;
+                            if id as usize >= distinct_count {
+                                return Err(format!(
+                                    "dictionary id {id} past {distinct_count} entries"
+                                ));
+                            }
+                            ids.push(id);
                         }
                         b.dyn_col_dicts.push(Some(StrColumnDict { distinct, ids }));
                     }
@@ -2399,7 +2432,6 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
     if d.remaining() != 0 {
         return Err(format!("{} trailing bytes", d.remaining()));
     }
-    b.validate().map_err(|e| e.to_string())?;
     Ok((pieces, source_rows, b))
 }
 
