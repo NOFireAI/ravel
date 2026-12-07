@@ -3535,6 +3535,49 @@ mod tests {
         );
     }
 
+    /// An append that would take the body or a dynamic string column past
+    /// its byte limit is refused with the built batch unchanged, and the
+    /// builder still takes an append that fits.
+    #[test]
+    fn builder_refuses_a_byte_limit_overflow_unchanged() {
+        let record = |body: &str, k: &str| LogRecord {
+            body: body.into(),
+            attrs: vec![("k".into(), AttrValue::Str(k.into()))],
+            ..wide_record(0, 0)
+        };
+        let batch = ColumnarLogBatch::from_records(&[
+            record("abc", "x"),
+            record("ab", "x"),
+            record("a", "xyz"),
+            record("a", "x"),
+        ]);
+        let src = AppendSource::new(&batch).expect("prepare");
+        let mut b = ColumnarBatchBuilder::new();
+        b.out.body = VarBytes::with_byte_limit(0, 0, 4);
+        b.append_rows(&src, 0..1).expect("within the limits");
+        match &mut b.out.dyn_columns[0].cells {
+            DynCells::Str(v) => v.limit = 2,
+            other => panic!("k is a Str column: {other:?}"),
+        }
+        let before = b.out.clone();
+
+        let refused = b.append_rows(&src, 1..2);
+        assert!(
+            matches!(&refused, Err(LogSegError::LimitExceeded(m)) if m.contains("body")),
+            "{refused:?}"
+        );
+        assert_eq!(b.out, before);
+        let refused = b.append_rows(&src, 2..3);
+        assert!(
+            matches!(&refused, Err(LogSegError::LimitExceeded(m)) if m.contains("dyn column \"k\"")),
+            "{refused:?}"
+        );
+        assert_eq!(b.out, before);
+
+        b.append_rows(&src, 3..4).expect("still within the limits");
+        assert_eq!(b.num_rows(), 2);
+    }
+
     #[test]
     fn dest_dict_keeps_values_apart_when_their_hashes_collide() {
         let mut d = DestDict::default();

@@ -1045,19 +1045,19 @@ fn probe_scatter_runs_into_per_stream_builders() {
     for v in &ns {
         assert_eq!(v.len(), REPS);
     }
-    let (g, p) = (median(&mut gather_ns), median(&mut prepare_ns));
-    let [s, w, r, s8] = ns.each_mut().map(|v| median(v));
+    let (gather_med, prepare_med) = (median(&mut gather_ns), median(&mut prepare_ns));
+    let [scatter_med, whole_med, per_run_med, scatter8_med] = ns.each_mut().map(|v| median(v));
     println!(
         "scatter median: scatter {:.1} ns/row {:.1} ns/run (gather {:.1}, prepare {:.1}, append+take {:.1} ns/row); whole+slice {:.1} ns/row; per-run {:.1} ns/row; scatter-8 {:.1} ns/row {:.1} ns/run",
-        s / rows as f64,
-        s / run_count as f64,
-        g / rows as f64,
-        p / rows as f64,
-        (s - g - p) / rows as f64,
-        w / rows as f64,
-        r / rows as f64,
-        s8 / rows as f64,
-        s8 / run_count as f64
+        scatter_med / rows as f64,
+        scatter_med / run_count as f64,
+        gather_med / rows as f64,
+        prepare_med / rows as f64,
+        (scatter_med - gather_med - prepare_med) / rows as f64,
+        whole_med / rows as f64,
+        per_run_med / rows as f64,
+        scatter8_med / rows as f64,
+        scatter8_med / run_count as f64
     );
 }
 
