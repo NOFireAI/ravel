@@ -1574,7 +1574,7 @@ pub(crate) mod tests {
                 )
                 .await
             }
-            _ => {
+            Signal::Spans => {
                 export_traces(
                     State(state.clone()),
                     admitted_tenant(),
@@ -1585,6 +1585,7 @@ pub(crate) mod tests {
                 )
                 .await
             }
+            other => panic!("no OTLP/HTTP handler for {other:?}"),
         };
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)

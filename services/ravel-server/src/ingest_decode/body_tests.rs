@@ -381,7 +381,12 @@ fn traces_request(seed: u64, spans: usize) -> ExportTraceServiceRequest {
 }
 
 /// `body` cut at each of `cuts` (sorted and clamped). Empty pieces are
-/// dropped, as the inflate never retains an empty chunk.
+/// dropped, as the inflate never retains an empty chunk. The checked-in
+/// proptest seed (body `[18, 0, 0, 0, 0, 0]` cut at 1) records a real decode
+/// difference, not a harness one: a chunked reader that left a consumed chunk
+/// under its cursor read `invalid varint` where the slice reads `invalid tag
+/// value: 0`, which `ChunkedBody::advance` rules out by stepping past each
+/// chunk it empties.
 fn pieces(body: &[u8], cuts: &[usize]) -> Vec<Bytes> {
     let mut cuts: Vec<usize> = cuts.iter().map(|cut| (*cut).min(body.len())).collect();
     cuts.sort_unstable();
@@ -436,14 +441,23 @@ fn assert_walks_as_slice(body: &[u8], cuts: &[usize]) {
     }
 }
 
-/// Decodes `body` from its contiguous slice and through the chunked body cut
-/// at `cuts`, asserts the two agree (message and re-encoding, or error
-/// text), and returns the contiguous result.
+/// [`assert_walks_as_slice`] over the body cut at `cuts`, then
+/// [`assert_decodes_agree`].
 fn assert_paths_agree<M>(body: &[u8], cuts: &[usize]) -> Result<M, String>
 where
     M: Message + Default + PartialEq,
 {
     assert_walks_as_slice(body, cuts);
+    assert_decodes_agree(body, cuts)
+}
+
+/// Decodes `body` from its contiguous slice and through the chunked body cut
+/// at `cuts`, asserts the two agree (message and re-encoding, or error
+/// text), and returns the contiguous result.
+fn assert_decodes_agree<M>(body: &[u8], cuts: &[usize]) -> Result<M, String>
+where
+    M: Message + Default + PartialEq,
+{
     let contiguous = outcome(OtlpBody::Contiguous(Bytes::copy_from_slice(body)).decode::<M>());
     let chunked = outcome(OtlpBody::Chunked(ChunkedBody::new(pieces(body, cuts))).decode::<M>());
     let agree = match (&contiguous, &chunked) {
@@ -471,6 +485,10 @@ fn summary<M: Message>(outcome: &Result<M, String>) -> String {
 
 /// The contiguous decode equals the chunked one with the body split into two
 /// chunks at every byte offset, and with a few random multi-chunk splits.
+/// Each two-chunk split costs one chunked decode: the contiguous decode does
+/// not depend on the cut, and [`assert_walks_as_slice`], whose walk is
+/// quadratic in the body, runs only on the unsplit body and the multi-chunk
+/// splits.
 fn assert_every_split_agrees<M>(encoded: &[u8], seed: u64)
 where
     M: Message + Default + PartialEq,
@@ -478,7 +496,12 @@ where
     let expected = assert_paths_agree::<M>(encoded, &[]).expect("the fixture decodes");
     assert_eq!(expected.encode_to_vec(), encoded, "the fixture round-trips");
     for cut in 0..=encoded.len() {
-        assert_paths_agree::<M>(encoded, &[cut]).expect("a split body decodes");
+        let chunked =
+            outcome(OtlpBody::Chunked(ChunkedBody::new(pieces(encoded, &[cut]))).decode::<M>());
+        let agree = chunked
+            .as_ref()
+            .is_ok_and(|message| *message == expected && message.encode_to_vec() == encoded);
+        assert!(agree, "cut {cut}: chunked {}", summary(&chunked));
     }
     let mut rng = Rng::new(seed);
     for _ in 0..16 {
@@ -499,41 +522,30 @@ fn logs_decode_the_same_from_the_slice_and_from_every_split() {
         attributes: 6,
     };
     let encoded = logs_request(17, shape).encode_to_vec();
-    assert!(
-        (2_000..40_000).contains(&encoded.len()),
-        "fixture size {}",
-        encoded.len()
-    );
+    assert_eq!(encoded.len(), 25_173, "the fixture itself is unchanged");
     assert_every_split_agrees::<ExportLogsServiceRequest>(&encoded, 1);
 }
 
 #[test]
 fn metrics_decode_the_same_from_the_slice_and_from_every_split() {
     let encoded = metrics_request(23, 12).encode_to_vec();
-    assert!(
-        (1_000..40_000).contains(&encoded.len()),
-        "fixture size {}",
-        encoded.len()
-    );
+    assert_eq!(encoded.len(), 7_429, "the fixture itself is unchanged");
     assert_every_split_agrees::<ExportMetricsServiceRequest>(&encoded, 2);
 }
 
 #[test]
 fn traces_decode_the_same_from_the_slice_and_from_every_split() {
     let encoded = traces_request(29, 10).encode_to_vec();
-    assert!(
-        (1_000..40_000).contains(&encoded.len()),
-        "fixture size {}",
-        encoded.len()
-    );
+    assert_eq!(encoded.len(), 20_105, "the fixture itself is unchanged");
     assert_every_split_agrees::<ExportTraceServiceRequest>(&encoded, 3);
 }
 
 /// Truncated at every byte offset, a one-resource request fails on the
 /// contiguous path, on the chunked path (split at a second offset too), and
 /// on the one-chunk `ChunkedBody` the identity path decoded through before
-/// this change, all with the same error text, so the handler's 400 body is unchanged. A one-resource request is one
-/// top-level field, so no prefix ends on a field boundary.
+/// this change, all with the same error text, so the handler's 400 body is
+/// unchanged. A one-resource request is one top-level field, so no prefix
+/// ends on a field boundary.
 #[test]
 fn a_truncated_body_fails_with_the_same_error_on_every_path() {
     let shape = LogsShape {
@@ -543,10 +555,12 @@ fn a_truncated_body_fails_with_the_same_error_on_every_path() {
         attributes: 4,
     };
     let encoded = logs_request(31, shape).encode_to_vec();
-    assert!(encoded.len() < 20_000, "fixture size {}", encoded.len());
+    assert_eq!(encoded.len(), 1_524, "the fixture itself is unchanged");
+    // The walk does not depend on where the body ends, so it runs once.
+    assert_walks_as_slice(&encoded, &[encoded.len() / 3, encoded.len() / 2]);
     for cut in 1..encoded.len() {
         let prefix = &encoded[..cut];
-        let contiguous = assert_paths_agree::<ExportLogsServiceRequest>(prefix, &[cut / 2])
+        let contiguous = assert_decodes_agree::<ExportLogsServiceRequest>(prefix, &[cut / 2])
             .expect_err("a truncated body is an error");
         let legacy = outcome(ExportLogsServiceRequest::decode(ChunkedBody::new(vec![
             Bytes::copy_from_slice(prefix),
