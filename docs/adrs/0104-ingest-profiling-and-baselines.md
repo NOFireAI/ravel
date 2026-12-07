@@ -124,13 +124,16 @@ pipeline's own boundaries rather than transplanted by analogy from the other.
 | PUT | flush task, object store | `InstrumentedStore` (decision 5) | both |
 
 Decode and normalize need no seam: the bench drives them and can time them
-directly. Five stages need instrumentation: `admit`, `route`, `merge`,
+directly. Five stages need instrumentation (six since the
+declared-statistics fold amendment below): `admit`, `route`, `merge`,
 `encode`, and, on the logs pipeline only, `bloom`. That keeps the seam's
 surface small.
 
 **These stages are not a partition, and summing them double-counts.** The
 first four are measured over disjoint, consecutive code boundaries, so no
 nanosecond is counted under two of `admit`, `route`, `merge`, and `encode`.
+The declared-statistics fold amendment below adds `declared_stat_fold` to
+that disjoint set, as a slice cut out of the `encode` window.
 That does not make their sum wall-clock time: `route` and `admit` are
 recorded per `LogIngestRouter::write` call, of which many can be in flight
 concurrently across shards, and `encode` is recorded inside a flush task
@@ -306,7 +309,8 @@ disjoint code boundaries, so no nanosecond is counted under two of them; that
 is not the same as summing to wall time under concurrency (see decision 2).
 `bloom` is drawn inside the `encode` box rather than on the chain because it
 is contained by `encode`, not sequenced with it; see decision 2 on why
-summing all five double-counts.
+summing all five double-counts. The declared-statistics fold amendment
+below redraws this diagram with the `declared_stat_fold` stage.
 
 ## Rejected alternatives
 
@@ -360,3 +364,113 @@ summing all five double-counts.
   this epic's first ravel-bench dispatch rather than after.
 - No persistent format changes, no proto changes, no changes to any shipping
   code path with the feature off.
+
+## Amendment (2026-12-07, issue #4957): the declared-statistics fold stage
+
+<!-- amendment-applies: sections="2. Both pipelines, logs first — and this is not what #365 implies|Diagram" pointer="declared-statistics fold amendment" -->
+<!-- amendment-supersedes: phrase="Five stages need instrumentation" pointer="declared-statistics fold amendment" -->
+<!-- amendment-supersedes: phrase="summing all five double-counts" pointer="declared-statistics fold amendment" -->
+
+Issue #4957 moved the logs flush's declared-statistics fold (ADR-0873 wave
+5a) out of the shard actor's buffer append and into the flush's encode job,
+and gave it a stage of its own. This amendment adds that stage to decision
+2's stage table, to its count of instrumented stages and to its
+disjointness invariant, and redraws the diagram. Decision 2 and the diagram
+otherwise stand as written.
+
+**The stage.** `declared_stat_fold` (`LogStage::DeclaredStatFold`), on the
+logs pipeline only: `DeclaredStatAccum::observe_batch` over each columnar
+batch the flush pushes into its `RlogWriter`, one sample per batch folded.
+It records only for a flush whose tenant declares an `I64` or `BOOL` typed
+attribute column, and, like `encode`, only for a flush whose encode
+completed. Decision 2's stage table becomes:
+
+| Stage | Where | Measured by | Pipelines |
+|---|---|---|---|
+| decode | caller, before the router | harness, no seam | both |
+| normalize | caller, before the router | harness, no seam | both |
+| admit | router | seam | both, see caveat |
+| route | router | seam | both |
+| merge | shard actor | seam | both, different impls |
+| declared_stat_fold | flush task, a slice cut out of the `encode` window | seam | logs only |
+| encode | flush task | seam | both, different impls |
+| bloom | flush task, nested inside `encode` | seam | logs only |
+| PUT | flush task, object store | `InstrumentedStore` (decision 5) | both |
+
+Six stages need instrumentation: `admit`, `route`, `merge`, `encode`, and,
+on the logs pipeline only, `bloom` and `declared_stat_fold`.
+
+**How it relates to `encode`.** The fold runs inside the `encode` window,
+on each batch just before its push, but it is a slice cut out of the
+`encode` window, not nested in it like `bloom`. The `encode` figure is the
+window minus every fold interval (`EncodeTimer::finish` in
+`crates/ravel-ingest/src/stage_timing.rs`), so `encode` stays the RLOG
+serialization figure whether or not the tenant declares such a column, and
+`declared_stat_fold` and `encode` sum without double-counting. `bloom` is
+unchanged: it is still nested inside `encode`, and every one of its
+nanoseconds is still counted in `encode`.
+
+**The disjointness invariant.** No nanosecond is counted under two of
+`admit`, `route`, `merge`, `declared_stat_fold`, and `encode`. Decision 2's
+other caveats hold unchanged: the figures are per-stage busy time summed
+across overlapping tasks, not samples of one timeline, so their sum is not
+wall time, and `bloom` still double-counts against `encode`.
+
+**Comparing figures across builds.** Before issue #4957 the fold ran in the
+shard actor's buffer append, over every attribute of every record a write
+merged, for every tenant, so its time was counted in `merge` and not in
+`encode`. Three comparisons follow:
+
+- `encode` from this change excludes the fold, as it did before issue
+  #4957, so the fold is not a difference between an `encode` figure from
+  either side of the change.
+- `merge` from this change excludes the fold. A `merge` figure from a build
+  before issue #4957 is not comparable with one from this build, and adding
+  `declared_stat_fold` back does not make it so: the earlier fold read every
+  attribute of every merged record on each write, and this one reads only
+  the `I64` and `BOOL` typed attribute columns' cells, once per flush.
+- A build that timed the fold inside `encode` with no `declared_stat_fold`
+  stage, as the first change under issue #4957 did before this stage was
+  added, reports an `encode` figure for a tenant with an `I64` or `BOOL`
+  typed attribute column that includes the fold. From this change that
+  tenant's `encode` figure excludes the fold, so it is not comparable with
+  such a build's unless `declared_stat_fold` is added back to it.
+
+The redrawn diagram:
+
+```mermaid
+flowchart LR
+    subgraph harness["ravel-bench (times these directly)"]
+        DEC[decode] --> NORM[normalize]
+    end
+    NORM --> ADM
+    subgraph router["router (stage-timing seam)"]
+        ADM[admit] --> RTE[route]
+    end
+    RTE --> MRG
+    subgraph actor["shard actor (stage-timing seam)"]
+        MRG[merge] --> ENCBOX
+        subgraph ENCBOX["encode (one window spans this whole box)"]
+            FOLD["declared_stat_fold (logs only)<br/>a slice cut out of the encode window"]
+            BLM["bloom (logs only)<br/>inner timer, not a slice of encode"]
+        end
+    end
+    ENCBOX --> PUT[PUT]
+    PUT --> STORE[(object store)]
+    PUT -.->|"latency, counts, bytes"| INST[InstrumentedStore]
+    ADM -.-> ACC["per-stage ns accumulator<br/>(read only by the reporter)"]
+    RTE -.-> ACC
+    MRG -.-> ACC
+    ENCBOX -.->|"window minus declared_stat_fold"| ACC
+    FOLD -.->|"not counted in encode"| ACC
+    BLM -.->|"also counted in encode"| ACC
+    ACC --> REP[bench report JSON]
+    INST --> REP
+    ALLOC["stats_alloc: e2e ingest + query"] --> REP
+    REP -->|"consumed by, not built here"| CMP["epic #51 bench_compare"]
+```
+
+`declared_stat_fold` is drawn inside the `encode` box because it runs inside
+the `encode` window, but the window's figure excludes it; `bloom` is drawn
+there because the figure includes it. Summing all six stages double-counts
+`bloom` and nothing else.

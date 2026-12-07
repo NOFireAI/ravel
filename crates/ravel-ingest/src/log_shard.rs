@@ -626,8 +626,9 @@ impl LogTenantBuf {
     /// Appends row-major `records` to this buffer and returns the estimated
     /// byte cost added (per [`est_record_bytes`]). Refuses fail-loud if the
     /// buffer already holds columnar batches (ADR-0109 decision 5); no state is
-    /// mutated on that refusal. Unlike the metrics buffer this never fails on stream identity: that
-    /// collision check is deferred to [`RlogWriter::finish`] at flush time.
+    /// mutated on that refusal. Unlike the metrics buffer this never fails on
+    /// stream identity: that collision check is deferred to
+    /// [`RlogWriter::finish`] at flush time.
     fn merge_rows(
         &mut self,
         records: ShardRecords,
