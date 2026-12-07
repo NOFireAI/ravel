@@ -774,6 +774,13 @@ impl ColumnarLogBatch {
     /// `(name, field_type)` pairs, and for each `nested` cell, whose canonical
     /// encoding it recomputes.
     pub fn validate(&self) -> Result<(), LogSegError> {
+        self.check(true)
+    }
+
+    /// [`Self::validate`], or with `content` false only its structural
+    /// checks: everything but the UTF-8 of `Str` cells, the canonical bytes
+    /// of nested cells, and dictionary entries against cell bytes.
+    fn check(&self, content: bool) -> Result<(), LogSegError> {
         let malformed = |message: String| Err(LogSegError::MalformedColumnarBatch(message));
         let n = self.num_rows;
         let per_row = [
@@ -899,7 +906,7 @@ impl ColumnarLogBatch {
                 ));
             }
             match &c.cells {
-                DynCells::Str(v) => {
+                DynCells::Str(v) if content => {
                     if let Some(cell) =
                         (0..v.len()).find(|&i| std::str::from_utf8(v.get(i)).is_err())
                     {
@@ -927,7 +934,7 @@ impl ColumnarLogBatch {
                                 attr_field_type(value),
                             ));
                         }
-                        if canonical_value_bytes(value) != b.values.get(slot) {
+                        if content && canonical_value_bytes(value) != b.values.get(slot) {
                             return malformed(format!(
                                 "dyn column {:?} (index {ci}) cell {slot} differs from its nested value's canonical bytes",
                                 c.name,
@@ -935,7 +942,7 @@ impl ColumnarLogBatch {
                         }
                     }
                 }
-                DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => {}
+                DynCells::Str(_) | DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => {}
             }
         }
 
@@ -969,6 +976,9 @@ impl ColumnarLogBatch {
                         c.name,
                         dict.distinct.len(),
                     ));
+                }
+                if !content {
+                    continue;
                 }
                 for (slot, id) in dict.ids.iter().enumerate() {
                     let Some(cell_bytes) = c.cells.bytes_at(slot) else {
@@ -1765,6 +1775,751 @@ impl Default for ColumnarLogBatch {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Hashes dictionary entry bytes for every [`AppendSource`] and
+/// [`ColumnarBatchBuilder`] in the process, so the hashes a source computes
+/// once key every builder's interner. Keyed SipHash: the bytes are a
+/// tenant's (#3228).
+fn dict_hash(bytes: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    static HASHER: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    HASHER
+        .get_or_init(std::hash::RandomState::new)
+        .hash_one(bytes)
+}
+
+/// Passes a [`dict_hash`] through as the map hash.
+#[derive(Default)]
+struct PrehashedHasher(u64);
+
+impl std::hash::Hasher for PrehashedHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type PrehashedMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PrehashedHasher>>;
+
+static NEXT_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// No destination column or stream yet.
+const UNMAPPED: u32 = u32::MAX;
+
+/// Present rows of `bits` before each of its bytes, plus the total.
+fn byte_ranks(bits: &Bitmap) -> Vec<u32> {
+    let mut ranks = Vec::with_capacity(bits.bits.len() + 1);
+    let mut acc = 0u32;
+    ranks.push(0);
+    for &b in &bits.bits {
+        acc += b.count_ones();
+        ranks.push(acc);
+    }
+    ranks
+}
+
+/// Present rows of `bits` before `row`, with `ranks` its [`byte_ranks`].
+fn rank_before(bits: &Bitmap, ranks: &[u32], row: usize) -> usize {
+    let byte = row / 8;
+    let before = ranks[byte] as usize;
+    match row % 8 {
+        0 => before,
+        off => before + (bits.bits[byte] & ((1u8 << off) - 1)).count_ones() as usize,
+    }
+}
+
+/// Value bytes `slots` of `values` hold.
+fn span_bytes(values: &VarBytes, slots: Range<usize>) -> usize {
+    if slots.is_empty() {
+        return 0;
+    }
+    (values.offsets[slots.end] - values.offsets[slots.start]) as usize
+}
+
+impl Bitmap {
+    /// Appends rows `range` of `src` a byte at a time. Rows past `src`'s
+    /// bytes read as absent.
+    fn append_bits(&mut self, src: &Bitmap, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let new_len = self.len + range.len();
+        self.bits.resize(new_len.div_ceil(8), 0);
+        let (mut from, mut to) = (range.start, self.len);
+        while from < range.end {
+            let take = (8 - from % 8).min(8 - to % 8).min(range.end - from);
+            let mask = ((1u16 << take) - 1) as u8;
+            let chunk = (src.bits.get(from / 8).copied().unwrap_or(0) >> (from % 8)) & mask;
+            self.bits[to / 8] |= chunk << (to % 8);
+            from += take;
+            to += take;
+        }
+        self.len = new_len;
+    }
+}
+
+/// A batch prepared once as the source of any number of
+/// [`ColumnarBatchBuilder`] appends, so that each append costs the rows and
+/// cells it moves and nothing per row or column of the whole batch.
+///
+/// Preparing runs the structural checks of [`ColumnarLogBatch::validate`]
+/// (every length, offset, stream ref, `(name, type)` uniqueness, variant,
+/// nested slot and dictionary id range) and builds, per presence bitmap, the
+/// present count before each byte, so a row's cell slot is found in constant
+/// time; per 8-row group, the dynamic columns present in it, so an append
+/// visits only the columns its rows use; and, per dictionary entry, its hash.
+/// It leaves to the final [`ColumnarLogBatch::validate`] of the built batch
+/// what reads every value: the UTF-8 of `Str` cells, the canonical bytes of
+/// nested cells, and dictionary entries against cell bytes. A builder copies
+/// those bytes unchanged, so a source that would fail them yields a built
+/// batch that fails them.
+#[derive(Debug)]
+pub struct AppendSource<'a> {
+    batch: &'a ColumnarLogBatch,
+    id: u64,
+    trace_ranks: Vec<u32>,
+    span_ranks: Vec<u32>,
+    column_ranks: Vec<Vec<u32>>,
+    /// `group_columns[group_starts[g]..group_starts[g + 1]]` are the dynamic
+    /// columns with a present row in rows `8 * g..8 * g + 8`, ascending.
+    group_starts: Vec<u32>,
+    group_columns: Vec<u32>,
+    /// Per dynamic column, the [`dict_hash`] of each dictionary entry when
+    /// the column is a `Str` or `Bytes` column with a dictionary.
+    dict_hashes: Vec<Option<Vec<u64>>>,
+}
+
+impl<'a> AppendSource<'a> {
+    /// Prepares `batch`, refusing with [`LogSegError::MalformedColumnarBatch`]
+    /// a batch that fails a structural check, and with
+    /// [`LogSegError::LimitExceeded`] one of more than `u32::MAX` rows.
+    pub fn new(batch: &'a ColumnarLogBatch) -> Result<Self, LogSegError> {
+        if u32::try_from(batch.num_rows).is_err() {
+            return Err(LogSegError::LimitExceeded(format!(
+                "a source of {} rows, more than u32::MAX",
+                batch.num_rows
+            )));
+        }
+        batch.check(false)?;
+        let column_ranks: Vec<Vec<u32>> = batch
+            .dyn_columns
+            .iter()
+            .map(|c| byte_ranks(&c.validity))
+            .collect();
+        let groups = batch.num_rows.div_ceil(8);
+        let mut group_starts = vec![0u32; groups + 1];
+        for c in &batch.dyn_columns {
+            for (g, &b) in c.validity.bits.iter().enumerate() {
+                if b != 0 {
+                    group_starts[g + 1] += 1;
+                }
+            }
+        }
+        for g in 0..groups {
+            group_starts[g + 1] += group_starts[g];
+        }
+        let mut cursor = group_starts.clone();
+        let mut group_columns = vec![0u32; group_starts[groups] as usize];
+        for (ci, c) in batch.dyn_columns.iter().enumerate() {
+            for (g, &b) in c.validity.bits.iter().enumerate() {
+                if b != 0 {
+                    group_columns[cursor[g] as usize] = ci as u32;
+                    cursor[g] += 1;
+                }
+            }
+        }
+        let dict_hashes = batch
+            .dyn_columns
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| match (&c.cells, batch.dyn_col_dicts.get(ci)) {
+                (DynCells::Str(_) | DynCells::Bytes(_), Some(Some(d))) => {
+                    Some(d.distinct.iter().map(|v| dict_hash(v)).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        Ok(AppendSource {
+            batch,
+            id: NEXT_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            trace_ranks: byte_ranks(&batch.trace_id_validity),
+            span_ranks: byte_ranks(&batch.span_id_validity),
+            column_ranks,
+            group_starts,
+            group_columns,
+            dict_hashes,
+        })
+    }
+
+    /// The prepared batch.
+    pub fn batch(&self) -> &'a ColumnarLogBatch {
+        self.batch
+    }
+
+    /// The prepared batch's row count.
+    pub fn num_rows(&self) -> usize {
+        self.batch.num_rows
+    }
+
+    /// Cell slots rows `rows` of dynamic column `ci` occupy.
+    fn column_slots(&self, ci: usize, rows: &Range<usize>) -> (u32, u32) {
+        let validity = &self.batch.dyn_columns[ci].validity;
+        let ranks = &self.column_ranks[ci];
+        (
+            rank_before(validity, ranks, rows.start) as u32,
+            rank_before(validity, ranks, rows.end) as u32,
+        )
+    }
+}
+
+/// The dictionary a destination column builds while every contribution to
+/// it comes from a dictionary-shaped source column.
+#[derive(Debug, Default)]
+struct DestDict {
+    distinct: Vec<Vec<u8>>,
+    ids: Vec<u32>,
+    /// [`dict_hash`] to the first entry of that hash.
+    index: PrehashedMap<u32>,
+    /// Entries whose hash an earlier, different entry already holds.
+    collided: HashMap<Vec<u8>, u32>,
+}
+
+impl DestDict {
+    /// The entry of `bytes`, whose [`dict_hash`] is `hash`, added if missing.
+    fn intern(&mut self, hash: u64, bytes: &[u8]) -> Result<u32, LogSegError> {
+        let next = u32::try_from(self.distinct.len())
+            .map_err(|_| LogSegError::LimitExceeded("dictionary past u32::MAX entries".into()))?;
+        match self.index.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(next);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let id = *e.get();
+                if self.distinct[id as usize] == bytes {
+                    return Ok(id);
+                }
+                if let Some(&id) = self.collided.get(bytes) {
+                    return Ok(id);
+                }
+                self.collided.insert(bytes.to_vec(), next);
+            }
+        }
+        self.distinct.push(bytes.to_vec());
+        Ok(next)
+    }
+}
+
+/// Builds a [`ColumnarLogBatch`] from rows of any number of source batches,
+/// moved in the order given: [`Self::append_rows`] moves one row range,
+/// [`Self::append_row_runs`] a list of them. Each append costs the rows and
+/// present cells it moves, plus the dynamic columns present in the 8-row
+/// groups its rows fall in; buffers grow amortised, so once grown an append
+/// allocates only for a stream, column or dictionary entry new to the batch
+/// and for the rows' residual attributes.
+///
+/// It is a type beside the batch rather than methods on it because it keeps
+/// state across appends that the batch has no field for (the stream and
+/// column lookups, each column's dictionary index, and which columns still
+/// owe null padding), and the batch is built by struct literal outside this
+/// crate, so it cannot gain fields.
+///
+/// The built batch:
+///
+/// - lists streams and dynamic columns in the order an append first moved a
+///   row of them, and only those some appended row uses;
+/// - unions streams by id, refusing with
+///   [`LogSegError::InconsistentStreamAttrs`] a stream whose blob differs
+///   from the one it already has;
+/// - unions dynamic columns by `(name, type)`, null over every row that came
+///   from a source without the column or without a cell for that row;
+/// - keeps residual attributes and nested originals exactly;
+/// - keeps a `Str` or `Bytes` column dictionary-shaped while every cell
+///   moved into it came from a dictionary-shaped source column, merging
+///   entries by value (one hash lookup per moved cell, keyed by a hash the
+///   source computed once per entry, never re-reading the cell), with only
+///   the entries its cells reference, in first-referenced order. The first
+///   cell from a plain source column makes it plain for the rest of the
+///   batch: interning a plain column would read every cell, and the writer
+///   encodes the same bytes either way.
+///
+/// An append refuses, before changing anything, a run past its source's
+/// rows ([`LogSegError::LimitExceeded`]), a stream blob conflict, and a
+/// text or dynamic column it would take past its byte limit. A failure past
+/// that point (more than `u32::MAX` cells or dictionary entries) leaves the
+/// builder refusing every later append and [`Self::finish`].
+#[derive(Debug)]
+pub struct ColumnarBatchBuilder {
+    out: ColumnarLogBatch,
+    /// Parallel to `out.dyn_columns`; `None` for a plain column.
+    dicts: Vec<Option<DestDict>>,
+    stream_of: HashMap<LogStreamId, u32>,
+    /// Direct-mapped `(source id, source ref, destination ref)`.
+    stream_memo: Vec<(u64, u32, u32)>,
+    /// Column name to destination column per [`FieldType`] byte less one.
+    column_of: HashMap<String, [u32; 5]>,
+    /// Per source id, source column to destination column.
+    column_maps: Vec<(u64, Vec<u32>)>,
+    column_map_of: crate::block::FastMap<u64, usize>,
+    stamps: Vec<u32>,
+    stamp: u32,
+    refs: Vec<u32>,
+    /// `(source column, destination column)` an append moves cells of.
+    touched: Vec<(u32, u32)>,
+    /// Per touched column, per run, the cell slots the run occupies.
+    slots: Vec<(u32, u32)>,
+    poisoned: bool,
+}
+
+const STREAM_MEMO: usize = 64;
+const COLUMN_MAPS: usize = 64;
+
+impl Default for ColumnarBatchBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ColumnarBatchBuilder {
+    /// A builder holding zero rows.
+    pub fn new() -> Self {
+        ColumnarBatchBuilder {
+            out: ColumnarLogBatch::new(),
+            dicts: Vec::new(),
+            stream_of: HashMap::new(),
+            stream_memo: vec![(0, 0, 0); STREAM_MEMO],
+            column_of: HashMap::new(),
+            column_maps: Vec::new(),
+            column_map_of: crate::block::FastMap::default(),
+            stamps: Vec::new(),
+            stamp: 0,
+            refs: Vec::new(),
+            touched: Vec::new(),
+            slots: Vec::new(),
+            poisoned: false,
+        }
+    }
+
+    /// Rows appended so far.
+    pub fn num_rows(&self) -> usize {
+        self.out.num_rows
+    }
+
+    /// Whether no row has been appended.
+    pub fn is_empty(&self) -> bool {
+        self.out.num_rows == 0
+    }
+
+    /// Appends rows `rows` of `src`, in order.
+    pub fn append_rows(
+        &mut self,
+        src: &AppendSource<'_>,
+        rows: Range<usize>,
+    ) -> Result<(), LogSegError> {
+        self.append_row_runs(src, std::slice::from_ref(&rows))
+    }
+
+    /// Appends rows `runs[0]`, then `runs[1]`, and so on, of `src`. Runs may
+    /// be single rows, in any order, and may repeat rows.
+    pub fn append_row_runs(
+        &mut self,
+        src: &AppendSource<'_>,
+        runs: &[Range<usize>],
+    ) -> Result<(), LogSegError> {
+        if self.poisoned {
+            return Err(poisoned());
+        }
+        let b = src.batch;
+        let mut added = 0usize;
+        for r in runs {
+            if r.start > r.end || r.end > b.num_rows {
+                return Err(LogSegError::LimitExceeded(format!(
+                    "rows {r:?} of a source of {} rows",
+                    b.num_rows
+                )));
+            }
+            added += r.len();
+        }
+        let base = self.out.num_rows;
+        let total = base
+            .checked_add(added)
+            .ok_or_else(|| LogSegError::LimitExceeded("batch row count overflows".into()))?;
+        if added == 0 {
+            return Ok(());
+        }
+        for (name, d, s) in [
+            ("severity_text", &self.out.severity_text, &b.severity_text),
+            ("body", &self.out.body, &b.body),
+        ] {
+            let bytes: usize = runs.iter().map(|r| span_bytes(s, r.clone())).sum();
+            if d.data.len().saturating_add(bytes) > d.limit {
+                return Err(LogSegError::LimitExceeded(format!(
+                    "appending would take {name} past its byte limit"
+                )));
+            }
+        }
+        self.resolve_columns(src, runs)?;
+        self.resolve_streams(src, runs)?;
+
+        self.poisoned = true;
+        self.copy_fixed(src, runs)?;
+        self.copy_columns(src, runs, base)?;
+        self.out.num_rows = total;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// The built batch, leaving this builder empty. Every dynamic column is
+    /// padded with nulls to the batch's rows here, not per append. The batch
+    /// is not validated here; the writer validates what it is given.
+    pub fn take(&mut self) -> Result<ColumnarLogBatch, LogSegError> {
+        if self.poisoned {
+            return Err(poisoned());
+        }
+        let mut out = std::mem::take(&mut self.out);
+        for c in &mut out.dyn_columns {
+            c.validity.pad_to(out.num_rows);
+        }
+        let dicts = std::mem::take(&mut self.dicts);
+        if dicts.iter().any(Option::is_some) {
+            out.dyn_col_dicts = dicts
+                .into_iter()
+                .map(|d| {
+                    d.map(|d| StrColumnDict {
+                        distinct: d.distinct,
+                        ids: d.ids,
+                    })
+                })
+                .collect();
+        }
+        self.stream_of.clear();
+        self.stream_memo.fill((0, 0, 0));
+        self.column_of.clear();
+        self.column_maps.clear();
+        self.column_map_of.clear();
+        Ok(out)
+    }
+
+    /// The built batch; see [`Self::take`].
+    pub fn finish(mut self) -> Result<ColumnarLogBatch, LogSegError> {
+        self.take()
+    }
+
+    /// The `column_maps` entry for source `id` of `columns` columns.
+    fn column_map(&mut self, id: u64, columns: usize) -> usize {
+        if let Some(&i) = self.column_map_of.get(&id) {
+            return i;
+        }
+        if self.column_maps.len() >= COLUMN_MAPS {
+            self.column_maps.clear();
+            self.column_map_of.clear();
+        }
+        self.column_maps.push((id, vec![UNMAPPED; columns]));
+        self.column_map_of.insert(id, self.column_maps.len() - 1);
+        self.column_maps.len() - 1
+    }
+
+    /// Fills `touched` and `slots` with the source columns `runs` hold cells
+    /// of, ascending, and their destinations, refusing one the cells would
+    /// take past its byte limit. Changes nothing the built batch holds.
+    fn resolve_columns(
+        &mut self,
+        src: &AppendSource<'_>,
+        runs: &[Range<usize>],
+    ) -> Result<(), LogSegError> {
+        self.touched.clear();
+        self.slots.clear();
+        let b = src.batch;
+        let columns = b.dyn_columns.len();
+        if columns == 0 {
+            return Ok(());
+        }
+        let map = self.column_map(src.id, columns);
+        let groups: usize = runs
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| (r.end - 1) / 8 - r.start / 8 + 1)
+            .sum();
+        if groups >= columns {
+            self.touched
+                .extend((0..columns as u32).map(|c| (c, UNMAPPED)));
+        } else {
+            if self.stamps.len() < columns {
+                self.stamps.resize(columns, 0);
+            }
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.stamps.fill(0);
+                self.stamp = 1;
+            }
+            for r in runs.iter().filter(|r| !r.is_empty()) {
+                for g in r.start / 8..=(r.end - 1) / 8 {
+                    let at = src.group_starts[g] as usize..src.group_starts[g + 1] as usize;
+                    for &c in &src.group_columns[at] {
+                        if self.stamps[c as usize] != self.stamp {
+                            self.stamps[c as usize] = self.stamp;
+                            self.touched.push((c, UNMAPPED));
+                        }
+                    }
+                }
+            }
+            self.touched.sort_unstable();
+        }
+
+        let mut kept = 0;
+        for k in 0..self.touched.len() {
+            let ci = self.touched[k].0 as usize;
+            let at = self.slots.len();
+            let mut cells = 0usize;
+            for r in runs {
+                let (s0, s1) = src.column_slots(ci, r);
+                cells += (s1 - s0) as usize;
+                self.slots.push((s0, s1));
+            }
+            if cells == 0 {
+                self.slots.truncate(at);
+                continue;
+            }
+            let sc = &b.dyn_columns[ci];
+            let mut dest = self.column_maps[map].1[ci];
+            if dest == UNMAPPED {
+                dest = self
+                    .column_of
+                    .get(sc.name.as_str())
+                    .map_or(UNMAPPED, |t| t[sc.field_type.to_u8() as usize - 1]);
+                self.column_maps[map].1[ci] = dest;
+            }
+            let src_values = match &sc.cells {
+                DynCells::Str(v) => Some(v),
+                DynCells::Bytes(c) => Some(&c.values),
+                DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => None,
+            };
+            if let Some(values) = src_values {
+                let bytes: usize = self.slots[at..]
+                    .iter()
+                    .map(|&(s0, s1)| span_bytes(values, s0 as usize..s1 as usize))
+                    .sum();
+                let held = match self.out.dyn_columns.get(dest as usize).map(|c| &c.cells) {
+                    Some(DynCells::Str(v)) => (v.data.len(), v.limit),
+                    Some(DynCells::Bytes(c)) => (c.values.data.len(), c.values.limit),
+                    _ => (0, VAR_BYTES_MAX),
+                };
+                if held.0.saturating_add(bytes) > held.1 {
+                    return Err(LogSegError::LimitExceeded(format!(
+                        "appending would take dyn column {:?} past its byte limit",
+                        sc.name
+                    )));
+                }
+            }
+            self.touched[kept] = (ci as u32, dest);
+            kept += 1;
+        }
+        self.touched.truncate(kept);
+        Ok(())
+    }
+
+    /// Fills `refs` with the destination stream of every row of `runs`,
+    /// adding streams new to the batch. On a stream blob conflict, removes
+    /// the streams it added and refuses.
+    fn resolve_streams(
+        &mut self,
+        src: &AppendSource<'_>,
+        runs: &[Range<usize>],
+    ) -> Result<(), LogSegError> {
+        self.refs.clear();
+        let held = self.out.stream_ids.len();
+        let mut result = Ok(());
+        'runs: for r in runs {
+            for row in r.clone() {
+                match self.dest_stream(src, src.batch.stream_refs[row]) {
+                    Ok(d) => self.refs.push(d),
+                    Err(e) => {
+                        result = Err(e);
+                        break 'runs;
+                    }
+                }
+            }
+        }
+        if result.is_err() {
+            for id in &self.out.stream_ids[held..] {
+                self.stream_of.remove(id);
+            }
+            self.out.stream_ids.truncate(held);
+            self.out.stream_attrs.truncate(held);
+            self.stream_memo.fill((0, 0, 0));
+        }
+        result
+    }
+
+    fn dest_stream(&mut self, src: &AppendSource<'_>, sr: u32) -> Result<u32, LogSegError> {
+        let slot =
+            ((u64::from(sr) ^ src.id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize) % STREAM_MEMO;
+        let (id, from, to) = self.stream_memo[slot];
+        if id == src.id && from == sr {
+            return Ok(to);
+        }
+        let sid = src.batch.stream_ids[sr as usize];
+        let blob = &src.batch.stream_attrs[sr as usize];
+        let to = match self.stream_of.get(&sid) {
+            Some(&to) => {
+                if &self.out.stream_attrs[to as usize] != blob {
+                    return Err(LogSegError::InconsistentStreamAttrs(format!(
+                        "stream {} carries two different stream_attrs blobs",
+                        sid.to_hex()
+                    )));
+                }
+                to
+            }
+            None => {
+                let to = u32::try_from(self.out.stream_ids.len())
+                    .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX streams".into()))?;
+                self.out.stream_ids.push(sid);
+                self.out.stream_attrs.push(blob.clone());
+                self.stream_of.insert(sid, to);
+                to
+            }
+        };
+        self.stream_memo[slot] = (src.id, sr, to);
+        Ok(to)
+    }
+
+    fn copy_fixed(
+        &mut self,
+        src: &AppendSource<'_>,
+        runs: &[Range<usize>],
+    ) -> Result<(), LogSegError> {
+        let (b, o) = (src.batch, &mut self.out);
+        for r in runs {
+            o.ts_ns.extend_from_slice(&b.ts_ns[r.clone()]);
+            o.observed_ts_ns
+                .extend_from_slice(&b.observed_ts_ns[r.clone()]);
+            o.severity_num.extend_from_slice(&b.severity_num[r.clone()]);
+            o.flags.extend_from_slice(&b.flags[r.clone()]);
+            o.severity_text.extend_from(&b.severity_text, r.clone())?;
+            o.body.extend_from(&b.body, r.clone())?;
+            let validity = &b.trace_id_validity;
+            let s0 = rank_before(validity, &src.trace_ranks, r.start);
+            let s1 = rank_before(validity, &src.trace_ranks, r.end);
+            o.trace_id.extend_from_slice(&b.trace_id[s0 * 16..s1 * 16]);
+            o.trace_id_validity.append_bits(validity, r.clone());
+            let validity = &b.span_id_validity;
+            let s0 = rank_before(validity, &src.span_ranks, r.start);
+            let s1 = rank_before(validity, &src.span_ranks, r.end);
+            o.span_id.extend_from_slice(&b.span_id[s0 * 8..s1 * 8]);
+            o.span_id_validity.append_bits(validity, r.clone());
+            o.residual_attrs
+                .extend_from_slice(&b.residual_attrs[r.clone()]);
+        }
+        o.stream_refs.extend_from_slice(&self.refs);
+        Ok(())
+    }
+
+    /// Moves the cells `resolve_columns` found, column by column, creating
+    /// destination columns new to the batch.
+    fn copy_columns(
+        &mut self,
+        src: &AppendSource<'_>,
+        runs: &[Range<usize>],
+        base: usize,
+    ) -> Result<(), LogSegError> {
+        let b = src.batch;
+        let touched = std::mem::take(&mut self.touched);
+        let mut result = Ok(());
+        for (k, &(ci, dest)) in touched.iter().enumerate() {
+            let ci = ci as usize;
+            let sc = &b.dyn_columns[ci];
+            let hashes = src.dict_hashes[ci].as_deref();
+            let dest = if dest == UNMAPPED {
+                let d = self.out.dyn_columns.len() as u32;
+                self.out.dyn_columns.push(DynColumn {
+                    name: sc.name.clone(),
+                    field_type: sc.field_type,
+                    cells: DynCells::new(sc.field_type),
+                    validity: Bitmap::new(),
+                });
+                self.dicts.push(hashes.map(|_| DestDict::default()));
+                self.column_of
+                    .entry(sc.name.clone())
+                    .or_insert([UNMAPPED; 5])[sc.field_type.to_u8() as usize - 1] = d;
+                if let Some(&map) = self.column_map_of.get(&src.id) {
+                    self.column_maps[map].1[ci] = d;
+                }
+                d as usize
+            } else {
+                dest as usize
+            };
+            if hashes.is_none() {
+                self.dicts[dest] = None;
+            }
+            let src_dict = b.dyn_col_dicts.get(ci).and_then(Option::as_ref);
+            let dict = match (self.dicts[dest].as_mut(), src_dict, hashes) {
+                (Some(dd), Some(sd), Some(hashes)) => Some((dd, sd, hashes)),
+                _ => None,
+            };
+            result = copy_column(
+                &mut self.out.dyn_columns[dest],
+                dict,
+                sc,
+                runs,
+                &self.slots[k * runs.len()..(k + 1) * runs.len()],
+                base,
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+        self.touched = touched;
+        result
+    }
+}
+
+/// Moves cells `slots` of `sc`, one range per run of `runs`, into `dc`,
+/// whose rows from `base` on are `runs`' rows, and their dictionary ids
+/// into `dict` when given.
+fn copy_column(
+    dc: &mut DynColumn,
+    mut dict: Option<(&mut DestDict, &StrColumnDict, &[u64])>,
+    sc: &DynColumn,
+    runs: &[Range<usize>],
+    slots: &[(u32, u32)],
+    base: usize,
+) -> Result<(), LogSegError> {
+    let mut row = base;
+    for (r, &(s0, s1)) in runs.iter().zip(slots) {
+        if s1 > s0 {
+            dc.validity.pad_to(row);
+            dc.validity.append_bits(&sc.validity, r.clone());
+            let (s0, s1) = (s0 as usize, s1 as usize);
+            dc.cells.extend_from(&sc.cells, s0..s1)?;
+            if let Some((dd, sd, hashes)) = dict.as_mut() {
+                let mut last = (UNMAPPED, 0u32);
+                for &id in &sd.ids[s0..s1] {
+                    if id != last.0 {
+                        let at = id as usize;
+                        last = (id, dd.intern(hashes[at], &sd.distinct[at])?);
+                    }
+                    dd.ids.push(last.1);
+                }
+            }
+        }
+        row += r.len();
+    }
+    Ok(())
+}
+
+fn poisoned() -> LogSegError {
+    LogSegError::LimitExceeded(
+        "an earlier append failed partway, so the builder holds a partial row set".into(),
+    )
 }
 
 #[cfg(test)]
