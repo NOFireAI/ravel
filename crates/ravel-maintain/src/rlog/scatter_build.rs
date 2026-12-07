@@ -215,7 +215,8 @@ pub(super) struct ScatterBuild {
 }
 
 /// Holds the first part encode a build spawns until the second and third
-/// have finished, so a test sees encodes complete out of part order. A build
+/// have finished, then for [`Self::LINGER`] more, so a test sees encodes
+/// complete out of part order and the landing has time to see it. A build
 /// under a hold needs at least three parts.
 #[cfg(test)]
 pub(super) struct EncodeHold {
@@ -227,6 +228,8 @@ pub(super) struct EncodeHold {
 
 #[cfg(test)]
 impl EncodeHold {
+    const LINGER: std::time::Duration = std::time::Duration::from_millis(20);
+
     pub(super) fn new() -> Self {
         EncodeHold {
             spawned: AtomicUsize::new(0),
@@ -1142,6 +1145,7 @@ impl Landing<'_> {
                     && let Ok(permit) = h.later_done.acquire_many(2).await
                 {
                     permit.forget();
+                    tokio::time::sleep(EncodeHold::LINGER).await;
                 }
                 let encoded = gate
                     .run(ReadSite::Compaction, size, move || {
