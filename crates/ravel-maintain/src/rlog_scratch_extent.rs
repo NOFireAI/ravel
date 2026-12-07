@@ -2858,24 +2858,26 @@ mod tests {
 
     #[test]
     fn a_stale_spilled_directory_is_rejected() {
-        let unit = unit_dir();
-        let mut cfg = config(None, 1);
-        cfg.directory_memory_budget_bytes = 1;
-        let mut w = writer(&unit, one_range(0..4), cfg);
-        for s in 0..4 {
-            let (src, b) = eight_row_fragment(stream(s));
-            w.push(stream(s), 0, &src, &b).expect("push");
+        for format in [FORMAT - 1, FORMAT + 1] {
+            let unit = unit_dir();
+            let mut cfg = config(None, 1);
+            cfg.directory_memory_budget_bytes = 1;
+            let mut w = writer(&unit, one_range(0..4), cfg);
+            for s in 0..4 {
+                let (src, b) = eight_row_fragment(stream(s));
+                w.push(stream(s), 0, &src, &b).expect("push");
+            }
+            let dir = w.dir().expect("dir").to_path_buf();
+            let r = w.finish().expect("finish");
+            assert_eq!(r.counters().directory_spills, 4);
+            patch(&dir.join(DIRECTORY_FILE), 4, |_| format);
+            match r.read_range(0) {
+                Err(ExtentError::StaleFormat { offset: 0, .. }) => {}
+                other => panic!("format {format}: expected StaleFormat, got {other:?}"),
+            }
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
         }
-        let dir = w.dir().expect("dir").to_path_buf();
-        let r = w.finish().expect("finish");
-        assert_eq!(r.counters().directory_spills, 4);
-        patch(&dir.join(DIRECTORY_FILE), 4, |_| FORMAT + 1);
-        match r.read_range(0) {
-            Err(ExtentError::StaleFormat { offset: 0, .. }) => {}
-            other => panic!("expected StaleFormat, got {other:?}"),
-        }
-        drop(r);
-        std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
     #[test]
@@ -3217,6 +3219,162 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    /// The rows of a piece built by [`pieced`].
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        /// Every column shape, as [`mixed_records`].
+        Mixed,
+        /// A body and two low-cardinality attributes.
+        Lean,
+    }
+
+    fn lean_records(s: StreamKey, rows: usize, base_ts: i64) -> Vec<LogRecord> {
+        (0..rows)
+            .map(|i| {
+                record(
+                    s,
+                    base_ts + i as i64 * 3,
+                    "GET /api/v1/items 200 12ms",
+                    vec![
+                        (
+                            "http.method".into(),
+                            AttrValue::Str(["GET", "PUT"][i % 2].into()),
+                        ),
+                        ("status".into(), AttrValue::I64(200)),
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    /// A fragment of stream `s` with one piece per `(input, rows)` of `plan`,
+    /// in that order. Each piece starts at a time drawn from `seed`, so the
+    /// pieces overlap in time and a later piece may start before an earlier
+    /// one ends; source rows ascend inside each piece.
+    fn pieced(s: StreamKey, plan: &[(u32, usize)], shape: Shape, dict: bool, seed: u64) -> Frag {
+        let mut recs = Vec::new();
+        let mut src = Vec::new();
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for &(_, rows) in plan {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let base = (x % 64) as i64 * 2;
+            recs.extend(match shape {
+                Shape::Mixed => mixed_records(s, rows, base),
+                Shape::Lean => lean_records(s, rows, base),
+            });
+            let first = (x >> 40) & 0xff;
+            src.extend((0..rows as u64).map(|i| first + i * 2));
+        }
+        let mut b = batch_of(&recs);
+        if dict {
+            b = b.with_dictionaries();
+        }
+        let pieces = plan
+            .iter()
+            .map(|&(input_ordinal, rows)| Piece {
+                input_ordinal,
+                rows: rows as u32,
+            })
+            .collect();
+        (s, pieces, src, b)
+    }
+
+    /// `count` pieces from input `first_input` up, inputs strictly ascending
+    /// by 2 or 4, of 1 to 40 rows: every size once in any 40 pieces in a row.
+    fn plan(count: usize, first_input: u32, seed: usize) -> Vec<(u32, usize)> {
+        (0..count)
+            .map(|k| {
+                let input = first_input + 3 * k as u32 + (k % 2) as u32;
+                (input, 1 + (k * 7 + seed) % 40)
+            })
+            .collect()
+    }
+
+    /// `g` is `f` field by field: stream, piece table, each piece's rows and
+    /// input, runs, source rows, batch and its encoding.
+    fn same_frag(g: &ScratchFragment, f: &Frag) {
+        let (s, pieces, src, b) = f;
+        assert_eq!(g.stream, *s);
+        assert_eq!(g.pieces(), &pieces[..]);
+        let mut start = 0;
+        let mut runs = Vec::new();
+        for (k, p) in pieces.iter().enumerate() {
+            let rows = start..start + p.rows as usize;
+            assert_eq!(g.piece_rows(k), Some(rows.clone()), "piece {k}");
+            assert_eq!(g.piece_input(k), Some(p.input_ordinal), "piece {k}");
+            runs.push((p.input_ordinal, rows.clone()));
+            start = rows.end;
+        }
+        assert_eq!(
+            (g.piece_rows(pieces.len()), g.piece_input(pieces.len())),
+            (None, None)
+        );
+        assert_eq!(g.runs().collect::<Vec<_>>(), runs);
+        assert_eq!(&g.source_rows, src);
+        assert_eq!(&g.batch, b);
+        assert_eq!(encoded(&g.source_rows, &g.batch), encoded(src, b));
+    }
+
+    /// `e` describes the whole of `f`: stream, input bounds, rows, piece
+    /// count, and the min and max key over every row.
+    fn entry_matches(e: &ChunkEntry, f: &Frag) {
+        let (s, pieces, _, b) = f;
+        let (first, last) = bounds(f);
+        let lowest = pieces.first().expect("pieces").input_ordinal;
+        let highest = pieces.last().expect("pieces").input_ordinal;
+        assert_eq!(
+            (
+                e.stream,
+                e.lowest_input,
+                e.highest_input,
+                e.rows,
+                e.pieces,
+                e.first,
+                e.last
+            ),
+            (
+                *s,
+                lowest,
+                highest,
+                b.num_rows as u32,
+                pieces.len() as u32,
+                first,
+                last
+            )
+        );
+    }
+
+    /// `generated`'s ranges holding multi-piece fragments: one to six pieces
+    /// of one to nine rows, overlapping in time, mixed and lean, dictionary
+    /// and plain.
+    fn generated_pieced() -> (Vec<Range<u32>>, Vec<Frag>) {
+        let ranges = vec![0..4, 4..5, 5..8, 8..12];
+        let mut frags = Vec::new();
+        for s in [0u32, 1, 2, 3, 4, 8, 9, 11] {
+            for part in 0..4u32 {
+                let count = 1 + ((s + part) % 6) as usize;
+                let plan: Vec<(u32, usize)> = (0..count)
+                    .map(|k| (part + 2 * k as u32, 1 + (k + (s + part) as usize) % 9))
+                    .collect();
+                let shape = if part % 2 == 0 {
+                    Shape::Mixed
+                } else {
+                    Shape::Lean
+                };
+                frags.push(pieced(
+                    stream(s),
+                    &plan,
+                    shape,
+                    s % 2 == 0,
+                    u64::from(s * 10 + part),
+                ));
+            }
+        }
+        (ranges, frags)
+    }
+
     #[test]
     fn read_entries_returns_the_fragments_of_the_entries_given_in_their_order() {
         assert_send_sync::<ExtentReader>();
@@ -3301,16 +3459,28 @@ mod tests {
 
     #[test]
     fn threads_share_one_reader_and_each_gets_its_own_entries() {
+        for (ranges, frags) in [generated(), generated_pieced()] {
+            threads_share_one_reader(ranges, &frags);
+        }
+    }
+
+    fn threads_share_one_reader(ranges: Vec<Range<u32>>, frags: &[Frag]) {
         const THREADS: usize = 4;
         const ROUNDS: usize = 64;
         let unit = unit_dir();
-        let (ranges, frags) = generated();
-        let r = build_reader(&unit, generated_config(), ranges.clone(), &frags);
-        let twin = build_reader(&unit, generated_config(), ranges, &frags);
+        let r = build_reader(&unit, generated_config(), ranges.clone(), frags);
+        let twin = build_reader(&unit, generated_config(), ranges.clone(), frags);
         let mut entries = r.entries(0).expect("entries");
         entries.extend(r.entries(3).expect("entries"));
         let mut want = twin.read_range(0).expect("read");
         want.extend(twin.read_range(3).expect("read"));
+        let mut pushed = expected_order(frags, &ranges[0]);
+        pushed.extend(expected_order(frags, &ranges[3]));
+        assert_eq!(want.len(), pushed.len());
+        for (g, f) in want.iter().zip(&pushed) {
+            same_frag(g, f);
+        }
+        let pieces: u64 = pushed.iter().map(|f| f.1.len() as u64).sum();
         let stored: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
         let barrier = std::sync::Barrier::new(THREADS);
         let c0 = r.counters();
@@ -3339,6 +3509,7 @@ mod tests {
             (ROUNDS * entries.len()) as u64
         );
         assert_eq!(c1.bytes_read - c0.bytes_read, ROUNDS as u64 * stored);
+        assert_eq!(c1.pieces_read - c0.pieces_read, ROUNDS as u64 * pieces);
         drop((r, twin));
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
@@ -3461,7 +3632,27 @@ mod tests {
         };
         refused(&[foreign[0]], "another reader's entry");
         let e = entries[1];
-        let forged: [(&str, ChunkEntry); 9] = [
+        let later = FullKey {
+            ts_ns: e.last.ts_ns + 1,
+            ..e.last
+        };
+        let forged: [(&str, ChunkEntry); 13] = [
+            (
+                "pieces + 1",
+                ChunkEntry {
+                    pieces: e.pieces + 1,
+                    ..e
+                },
+            ),
+            (
+                "highest input + 1",
+                ChunkEntry {
+                    highest_input: e.highest_input + 1,
+                    ..e
+                },
+            ),
+            ("first key", ChunkEntry { first: later, ..e }),
+            ("last key", ChunkEntry { last: later, ..e }),
             (
                 "offset + 1",
                 ChunkEntry {
@@ -3669,6 +3860,708 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
+    // -----------------------------------------------------------------------
+    // Fragments of many pieces.
+
+    #[test]
+    fn multi_piece_fragments_round_trip_piece_by_piece() {
+        let mut frags = Vec::new();
+        let mut s = 0u32;
+        for count in [1usize, 2, 7, 300] {
+            for shape in [Shape::Mixed, Shape::Lean] {
+                for dict in [false, true] {
+                    let plan = plan(count, s % 3, s as usize);
+                    frags.push(pieced(stream(s), &plan, shape, dict, u64::from(s)));
+                    s += 1;
+                }
+            }
+        }
+        // Inputs far apart: deltas of several LEB128 bytes.
+        let far = [(0, 3), (1_000_000, 1), (u32::MAX, 40)];
+        frags.push(pieced(stream(s), &far, Shape::Mixed, true, 99));
+        let streams = s + 1;
+
+        // The shapes the test claims are present.
+        let sizes: BTreeSet<u32> = frags
+            .iter()
+            .flat_map(|f| f.1.iter().map(|p| p.rows))
+            .collect();
+        assert_eq!(sizes, (1..=40).collect());
+        let counts: BTreeSet<usize> = frags.iter().map(|f| f.1.len()).collect();
+        assert_eq!(counts, [1, 2, 3, 7, 300].into());
+        let dict = |f: &Frag| !f.3.dyn_col_dicts.is_empty();
+        assert!(frags.iter().any(dict) && !frags.iter().all(dict));
+        assert!(
+            frags
+                .iter()
+                .any(|f| f.3.residual_attrs.iter().any(|r| !r.is_empty()))
+        );
+        assert!(frags.iter().any(|f| {
+            f.3.dyn_columns
+                .iter()
+                .any(|c| matches!(&c.cells, DynCells::Bytes(b) if !b.nested.is_empty()))
+        }));
+
+        let pieces: u64 = frags.iter().map(|f| f.1.len() as u64).sum();
+        let rows: u64 = frags.iter().map(|f| f.3.num_rows as u64).sum();
+        let ranges = vec![0..5, 5..12, 12..streams];
+        let mut spilled = config(Some(1), 2048);
+        spilled.directory_memory_budget_bytes = 3 * size_of::<ChunkEntry>();
+        spilled.extent_target_bytes = 16 << 10;
+        for (name, cfg) in [
+            ("raw", config(None, 4096)),
+            ("zstd", config(Some(1), 4096)),
+            ("spilled zstd", spilled),
+        ] {
+            let unit = unit_dir();
+            let r = build_reader(&unit, cfg, ranges.clone(), &frags);
+            let c = r.counters();
+            assert_eq!(
+                (c.fragments_written, c.pieces_written, c.rows_written),
+                (frags.len() as u64, pieces, rows),
+                "{name}"
+            );
+            for (i, range) in ranges.iter().enumerate() {
+                let want = expected_order(&frags, range);
+                let entries = r.entries(i).expect("entries");
+                assert_eq!(entries.len(), want.len(), "{name}");
+                for (e, f) in entries.iter().zip(&want) {
+                    entry_matches(e, f);
+                }
+                let order = permutation(entries.len(), i as u64 + 3);
+                let given: Vec<_> = order.iter().map(|&k| entries[k]).collect();
+                let got = r.read_entries(&given).expect("read_entries");
+                assert_eq!(got.len(), want.len(), "{name}");
+                for (g, &k) in got.iter().zip(&order) {
+                    same_frag(g, &want[k]);
+                }
+                let got = r.read_range(i).expect("read_range");
+                assert_eq!(got.len(), want.len(), "{name}");
+                for (g, f) in got.iter().zip(&want) {
+                    same_frag(g, f);
+                }
+            }
+            let c = r.counters();
+            assert_eq!(
+                (c.fragments_read, c.pieces_read, c.rows_read),
+                (2 * frags.len() as u64, 2 * pieces, 2 * rows),
+                "{name}"
+            );
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn an_entry_bounds_its_fragment_by_the_min_and_max_over_every_piece() {
+        // Piece 1 starts first and piece 0 ends last; the last row is
+        // neither bound. Pieces 0 and 1 end on one (ts, source row), so the
+        // higher input decides the last key.
+        let rows = |ts: &[i64]| -> Vec<LogRecord> {
+            ts.iter()
+                .map(|&t| record(stream(1), t, "overlap", vec![]))
+                .collect()
+        };
+        let mut recs = rows(&[50, 90]);
+        recs.extend(rows(&[10, 90]));
+        recs.extend(rows(&[20, 30]));
+        let b = batch_of(&recs);
+        let table = vec![
+            Piece {
+                input_ordinal: 2,
+                rows: 2,
+            },
+            Piece {
+                input_ordinal: 5,
+                rows: 2,
+            },
+            Piece {
+                input_ordinal: 9,
+                rows: 2,
+            },
+        ];
+        let hand: Frag = (stream(1), table, vec![7, 8, 1, 8, 0, 1], b);
+        let key = |ts_ns, input_ordinal, source_row| FullKey {
+            ts_ns,
+            input_ordinal,
+            source_row,
+        };
+        assert_eq!(bounds(&hand), (key(10, 5, 1), key(90, 5, 8)));
+
+        let mut frags = vec![hand];
+        for s in 2..40u32 {
+            let shape = if s % 2 == 0 {
+                Shape::Mixed
+            } else {
+                Shape::Lean
+            };
+            let plan = plan(2 + s as usize % 6, s, s as usize);
+            frags.push(pieced(stream(s), &plan, shape, s % 3 == 0, u64::from(s)));
+        }
+        // The bounds differ from the fragment's first and last rows'
+        // keys, both ways, in more than the hand-made fragment.
+        let edge = |f: &Frag| {
+            let (_, pieces, src, b) = f;
+            let n = b.num_rows - 1;
+            let row = |i: usize, input_ordinal| FullKey {
+                ts_ns: b.ts_ns[i],
+                input_ordinal,
+                source_row: src[i],
+            };
+            (
+                row(0, pieces[0].input_ordinal),
+                row(n, pieces[pieces.len() - 1].input_ordinal),
+            )
+        };
+        let first_differs = frags.iter().filter(|f| bounds(f).0 != edge(f).0).count();
+        let last_differs = frags.iter().filter(|f| bounds(f).1 != edge(f).1).count();
+        assert!(first_differs > 5 && last_differs > 5, "{first_differs} {last_differs}");
+
+        for spill in [false, true] {
+            let mut cfg = config(None, 1024);
+            if spill {
+                cfg.directory_memory_budget_bytes = 2 * size_of::<ChunkEntry>();
+            }
+            let unit = unit_dir();
+            let r = build_reader(&unit, cfg, one_range(0..40), &frags);
+            assert_eq!(r.counters().directory_spills > 0, spill);
+            let entries = r.entries(0).expect("entries");
+            let want = expected_order(&frags, &(0..40));
+            assert_eq!(entries.len(), want.len());
+            for (e, f) in entries.iter().zip(&want) {
+                entry_matches(e, f);
+            }
+            assert_eq!(
+                (entries[0].first, entries[0].last),
+                (key(10, 5, 1), key(90, 5, 8))
+            );
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn malformed_piece_tables_are_refused_and_leave_the_writer_usable() {
+        let unit = unit_dir();
+        let mut w = writer(&unit, one_range(0..4), config(None, 1));
+        let dir = w.dir().expect("dir").to_path_buf();
+        let frag = pieced(stream(1), &[(2, 3), (5, 4), (9, 2)], Shape::Mixed, false, 4);
+        let (s, pieces, src, b) = frag.clone();
+        let table = |t: &[(u32, u32)]| -> Vec<Piece> {
+            t.iter()
+                .map(|&(input_ordinal, rows)| Piece {
+                    input_ordinal,
+                    rows,
+                })
+                .collect()
+        };
+        // Row 4, piece 1's second row, sorts before row 3.
+        let mut backwards = b.clone();
+        backwards.ts_ns[4] = backwards.ts_ns[3] - 1;
+        // Row 4 repeats row 3's key.
+        let mut repeated = b.clone();
+        repeated.ts_ns[4] = repeated.ts_ns[3];
+        let mut repeated_src = src.clone();
+        repeated_src[4] = repeated_src[3];
+        let cases: [(&str, Vec<Piece>, &[u64], &ColumnarLogBatch, &str); 8] = [
+            ("no pieces", vec![], &src, &b, "at least one piece"),
+            (
+                "an empty piece",
+                table(&[(2, 3), (5, 0), (7, 4), (9, 2)]),
+                &src,
+                &b,
+                "piece 1 is empty",
+            ),
+            (
+                "a repeated input",
+                table(&[(2, 3), (2, 4), (9, 2)]),
+                &src,
+                &b,
+                "piece 1 input 2 does not follow piece 0 input 2",
+            ),
+            (
+                "a lower input",
+                table(&[(2, 3), (9, 4), (5, 2)]),
+                &src,
+                &b,
+                "piece 2 input 5 does not follow piece 1 input 9",
+            ),
+            (
+                "rows short of the batch",
+                table(&[(2, 3), (5, 4), (9, 1)]),
+                &src,
+                &b,
+                "pieces hold 8 rows, the batch 9",
+            ),
+            (
+                "rows past the batch",
+                table(&[(2, 3), (5, 4), (9, 3)]),
+                &src,
+                &b,
+                "pieces hold 10 rows, the batch 9",
+            ),
+            (
+                "rows out of order in a piece",
+                pieces.clone(),
+                &src,
+                &backwards,
+                "row 4 of piece 1 does not sort after row 3",
+            ),
+            (
+                "a repeated key in a piece",
+                pieces.clone(),
+                &repeated_src,
+                &repeated,
+                "row 4 of piece 1 does not sort after row 3",
+            ),
+        ];
+        let before = w.counters();
+        for (what, t, src, b, why) in cases {
+            match w.push_pieces(s, &t, src, b) {
+                Err(ExtentError::InvalidFragment(got)) => assert!(got.contains(why), "{what}: {got}"),
+                other => panic!("{what}: expected InvalidFragment, got {other:?}"),
+            }
+            assert_eq!(w.counters(), before, "{what}: nothing written");
+        }
+        let files: Vec<_> = std::fs::read_dir(&dir).expect("dir").collect();
+        assert!(files.is_empty(), "{files:?}");
+
+        // The same rows out of order across a piece boundary: row 4 starts
+        // piece 2, so each piece is sorted.
+        let across: Frag = (
+            s,
+            table(&[(2, 3), (5, 1), (7, 3), (9, 2)]),
+            src.clone(),
+            backwards,
+        );
+        for f in [&frag, &across] {
+            w.push_pieces(f.0, &f.1, &f.2, &f.3).expect("valid");
+        }
+        assert_eq!(w.counters().pieces_written, 7);
+        let r = w.finish().expect("finish");
+        let got = r.read_range(0).expect("read");
+        let frags = [frag, across];
+        let want = expected_order(&frags, &(0..4));
+        assert_eq!(got.len(), 2);
+        for (g, f) in got.iter().zip(&want) {
+            same_frag(g, f);
+        }
+        drop(r);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// One fragment of stream 2 alone in extent 0, pieces from inputs 1, 3
+    /// and 4 overlapping in time: piece 1 holds the first key, piece 2 the
+    /// last. Its bodies are long runs of 'a', so a zstd writer compresses it.
+    fn three_piece_reader(unit: &Path, zstd: Option<i32>) -> (ExtentReader, PathBuf, ChunkEntry) {
+        let body = "a".repeat(200);
+        let rows = |ts: &[i64]| -> Vec<LogRecord> {
+            ts.iter()
+                .map(|&t| record(stream(2), t, &body, vec![]))
+                .collect()
+        };
+        let mut recs = rows(&[10, 20]);
+        recs.extend(rows(&[5, 6, 7]));
+        recs.extend(rows(&[30, 40]));
+        let b = batch_of(&recs);
+        let pieces = [(1, 2), (3, 3), (4, 2)].map(|(input_ordinal, rows)| Piece {
+            input_ordinal,
+            rows,
+        });
+        let mut w = writer(unit, one_range(0..10), config(zstd, 1 << 20));
+        w.push_pieces(stream(2), &pieces, &[0, 1, 0, 1, 2, 0, 1], &b)
+            .expect("push");
+        let path = extent_path(w.dir().expect("dir"), 0);
+        let r = w.finish().expect("finish");
+        let entries = r.entries(0).expect("entries");
+        assert_eq!(entries.len(), 1);
+        let e = entries[0];
+        assert_eq!((e.offset, e.lowest_input, e.highest_input), (0, 1, 4));
+        let flags = std::fs::read(&path).expect("extent")[6];
+        assert_eq!(flags, if zstd.is_some() { FLAG_ZSTD } else { 0 });
+        (r, path, e)
+    }
+
+    /// The piece table of [`three_piece_reader`]'s payload: three pieces,
+    /// input 1 of 2 rows, input 1 + 2 of 3 rows, input 3 + 1 of 2 rows.
+    const THREE_PIECE_TABLE: [u8; 7] = [3, 1, 2, 2, 3, 1, 2];
+
+    /// Rewrite the extent holding only `e`'s frame: its payload passed
+    /// through `edit`, under format byte `format`, compressed again when it
+    /// was, with a crc of its own. The reader lists the rewritten frame in
+    /// place of `e`; returns that entry.
+    fn forge(
+        r: &ExtentReader,
+        path: &Path,
+        e: ChunkEntry,
+        format: u8,
+        edit: impl FnOnce(&mut Vec<u8>),
+    ) -> ChunkEntry {
+        let bytes = std::fs::read(path).expect("extent");
+        assert_eq!(bytes.len(), e.len as usize, "the only frame");
+        let mut inflater = Inflater::default();
+        let mut payload = check_frame(&bytes, e.crc, KIND_FRAGMENT, path, 0, &mut inflater)
+            .expect("frame")
+            .to_vec();
+        edit(&mut payload);
+        let flags = bytes[6];
+        let mut frame = Vec::new();
+        push_header(&mut frame, KIND_FRAGMENT, flags, payload.len() as u32);
+        frame[4] = format;
+        if flags == FLAG_ZSTD {
+            frame.extend(zstd::bulk::compress(&payload, 1).expect("compress"));
+        } else {
+            frame.extend(&payload);
+        }
+        std::fs::write(path, &frame).expect("forge");
+        let forged = ChunkEntry {
+            len: frame.len() as u32,
+            crc: crc32c::crc32c(&frame),
+            ..e
+        };
+        let mut state = r.lock();
+        let listed = state.directory[0]
+            .entries
+            .iter_mut()
+            .find(|x| **x == e)
+            .expect("listed");
+        *listed = forged;
+        forged
+    }
+
+    /// First stage: a flipped byte where a frame carries its piece table is
+    /// caught by the crc. Raw, that is the table's seven bytes after the
+    /// header; zstd, the header's raw length and the start of the body (the
+    /// zstd frame and block headers and the leading literals).
+    #[test]
+    fn a_flipped_piece_table_byte_is_caught_by_the_crc() {
+        for zstd in [None, Some(1)] {
+            let unit = unit_dir();
+            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let bytes = std::fs::read(&path).expect("extent");
+            let at = match zstd {
+                None => {
+                    let table = FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + THREE_PIECE_TABLE.len();
+                    assert_eq!(bytes[table.clone()], THREE_PIECE_TABLE);
+                    table
+                }
+                Some(_) => 8..FRAME_HEADER_BYTES + 16,
+            };
+            for i in at {
+                patch(&path, i as u64, |b| b ^ 0x01);
+                match r.read_entries(&[e]) {
+                    Err(ExtentError::Corrupt { offset, why, .. }) => {
+                        assert_eq!(offset, 0);
+                        assert!(why.contains("crc32c"), "byte {i} zstd {zstd:?}: {why}");
+                    }
+                    other => panic!("byte {i} zstd {zstd:?}: expected Corrupt, got {other:?}"),
+                }
+                patch(&path, i as u64, |b| b ^ 0x01);
+                r.read_entries(&[e]).expect("restored");
+            }
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// Second stage: a piece table forged under a matching crc, so only the
+    /// check of the decoded table against the entry can catch it.
+    #[test]
+    fn a_piece_table_that_disagrees_with_its_entry_is_corrupt() {
+        type Edit = fn(&mut Vec<u8>);
+        let cases: [(&str, Edit, &str); 4] = [
+            (
+                "last input 4 to 5",
+                |p| p[5] += 1,
+                "piece inputs 1..=5 where the directory recorded 1..=4",
+            ),
+            (
+                "first input 1 to 0",
+                |p| p[1] -= 1,
+                "piece inputs 0..=3 where the directory recorded 1..=4",
+            ),
+            (
+                "piece 1's first row moved to piece 0",
+                |p| {
+                    p[2] += 1;
+                    p[4] -= 1;
+                },
+                "piece 0's rows are not sorted",
+            ),
+            (
+                "middle input 3 to 2",
+                |p| {
+                    p[3] -= 1;
+                    p[5] += 1;
+                },
+                "the pieces' first or last key differs from the directory's",
+            ),
+        ];
+        for zstd in [None, Some(1)] {
+            // The forge itself changes nothing a reader sees.
+            let unit = unit_dir();
+            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let want = r.read_entries(&[e]).expect("as written");
+            let same_bytes = forge(&r, &path, e, FORMAT, |_| {});
+            same(&r.read_entries(&[same_bytes]).expect("re-framed"), &want);
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            for (what, edit, expected) in cases {
+                let unit = unit_dir();
+                let (r, path, e) = three_piece_reader(&unit, zstd);
+                let forged = forge(&r, &path, e, FORMAT, |p| {
+                    assert_eq!(p[..7], THREE_PIECE_TABLE);
+                    edit(p);
+                });
+                match r.read_entries(&[forged]) {
+                    Err(ExtentError::Corrupt { offset, why, .. }) => {
+                        assert_eq!(offset, 0);
+                        assert!(why.contains(expected), "{what} zstd {zstd:?}: {why}");
+                    }
+                    other => panic!("{what} zstd {zstd:?}: expected Corrupt, got {other:?}"),
+                }
+                assert!(
+                    matches!(r.read_range(0), Err(ExtentError::Corrupt { .. })),
+                    "{what} zstd {zstd:?}"
+                );
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+        }
+    }
+
+    /// A frame of the previous format, its payload without a piece table and
+    /// its crc matching, is stale, not corrupt; so is a current frame whose
+    /// format byte says the previous one.
+    #[test]
+    fn a_frame_of_the_previous_format_is_stale() {
+        for zstd in [None, Some(1)] {
+            let unit = unit_dir();
+            let (r, path, e) = three_piece_reader(&unit, zstd);
+            let old = forge(&r, &path, e, FORMAT - 1, |p| {
+                p.drain(..THREE_PIECE_TABLE.len());
+            });
+            let frame = std::fs::read(&path).expect("extent");
+            assert_eq!(crc32c::crc32c(&frame), old.crc);
+            let stale = |res: Result<Vec<ScratchFragment>>| match res {
+                Err(ExtentError::StaleFormat { offset, why, .. }) => {
+                    assert_eq!(offset, 0);
+                    assert!(why.contains(&format!("format {}", FORMAT - 1)), "{why}");
+                }
+                other => panic!("zstd {zstd:?}: expected StaleFormat, got {other:?}"),
+            };
+            stale(r.read_entries(&[old]));
+            stale(r.read_range(0));
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            let unit = unit_dir();
+            let (r, path, e) = three_piece_reader(&unit, zstd);
+            patch(&path, 4, |_| FORMAT - 1);
+            stale(r.read_entries(&[e]));
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// One writer's compression context serves every frame, and each zstd
+    /// body still decodes on its own as a standard zstd frame.
+    #[test]
+    fn every_zstd_body_is_a_standalone_zstd_frame() {
+        let (ranges, frags) = generated_pieced();
+        let unit = unit_dir();
+        let mut w = writer(&unit, ranges.clone(), generated_config());
+        for (s, pieces, src, b) in &frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
+        }
+        let dir = w.dir().expect("dir").to_path_buf();
+        let r = w.finish().expect("finish");
+        let mut zstd_frames = 0;
+        for (i, range) in ranges.iter().enumerate() {
+            let want = expected_order(&frags, range);
+            let entries = r.entries(i).expect("entries");
+            for (e, (_, pieces, src, b)) in entries.iter().zip(&want) {
+                let bytes = std::fs::read(extent_path(&dir, e.extent)).expect("extent");
+                let frame = &bytes[e.offset as usize..(e.offset + u64::from(e.len)) as usize];
+                let mut payload = Vec::new();
+                encode_payload(&mut payload, pieces, src, b).expect("encode");
+                let raw_len = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+                assert_eq!(raw_len as usize, payload.len());
+                let body = &frame[FRAME_HEADER_BYTES..];
+                if frame[6] == FLAG_ZSTD {
+                    zstd_frames += 1;
+                    assert_eq!(zstd::decode_all(body).expect("standalone"), payload);
+                } else {
+                    assert_eq!(body, payload);
+                }
+            }
+        }
+        assert!(zstd_frames > 20, "{zstd_frames} zstd frames");
+        drop(r);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Scratch cost of the one-pass route's two fragment shapes over
+    /// 2,000,000 rows of the mixed shape: 8-row single-piece fragments, and
+    /// 4,096-row fragments of 8-row pieces, each raw and zstd 1, five
+    /// interleaved repetitions. Run in release:
+    /// `cargo test --release -p ravel-maintain --lib
+    /// rlog_scratch_extent::tests::probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement probe, run in release"]
+    fn probe_scratch_fragment_shapes() {
+        const ROWS: usize = 2_000_000;
+        const PIECE: usize = 8;
+        const INPUTS: usize = 512;
+        const REPS: usize = 5;
+        const WINDOW_ROWS: usize = 1 << 16;
+        // 488 streams of 512 inputs and one of 144: exactly ROWS rows.
+        let streams: Vec<(u32, usize)> = (0..489u32)
+            .map(|s| (s, if s < 488 { INPUTS } else { 144 }))
+            .collect();
+        assert_eq!(
+            streams.iter().map(|&(_, n)| n * PIECE).sum::<usize>(),
+            ROWS
+        );
+        let ranges: Vec<Range<u32>> = (0..489u32).step_by(64).map(|s| s..(s + 64).min(489)).collect();
+        // One stream's rows: per input an 8-row sorted run starting at a
+        // time of its own, so the runs overlap.
+        let stream_rows = |s: u32, inputs: usize| -> Vec<(Vec<u64>, Vec<LogRecord>)> {
+            (0..inputs)
+                .map(|input| {
+                    let base = ((input * 7919) % 4096) as i64 * 2;
+                    let src = (0..PIECE as u64).map(|r| r + input as u64 * 3).collect();
+                    (src, mixed_records(stream(s), PIECE, base))
+                })
+                .collect()
+        };
+        let loadavg = || {
+            std::fs::read_to_string("/proc/loadavg")
+                .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|_| "unknown".into())
+        };
+        let mut results: BTreeMap<&str, Vec<[f64; 3]>> = BTreeMap::new();
+        for rep in 0..REPS {
+            for (arm, many, zstd) in [
+                ("8-row single-piece raw", false, None),
+                ("8-row single-piece zstd1", false, Some(1)),
+                ("4096-row of 8-row pieces raw", true, None),
+                ("4096-row of 8-row pieces zstd1", true, Some(1)),
+            ] {
+                let load = loadavg();
+                let unit = unit_dir();
+                let mut cfg = config(zstd, 1 << 20);
+                cfg.extent_target_bytes = 64 << 20;
+                let mut w = writer(&unit, ranges.clone(), cfg);
+                let mut write = std::time::Duration::ZERO;
+                for &(s, inputs) in &streams {
+                    let runs = stream_rows(s, inputs);
+                    if many {
+                        let mut src = Vec::with_capacity(inputs * PIECE);
+                        let mut recs = Vec::with_capacity(inputs * PIECE);
+                        let mut pieces = Vec::with_capacity(inputs);
+                        for (input, (s_rows, r)) in runs.into_iter().enumerate() {
+                            src.extend(s_rows);
+                            recs.extend(r);
+                            pieces.push(Piece {
+                                input_ordinal: input as u32,
+                                rows: PIECE as u32,
+                            });
+                        }
+                        let b = batch_of(&recs);
+                        let t = std::time::Instant::now();
+                        w.push_pieces(stream(s), &pieces, &src, &b).expect("push");
+                        write += t.elapsed();
+                    } else {
+                        let batches: Vec<_> = runs
+                            .into_iter()
+                            .map(|(src, r)| (src, batch_of(&r)))
+                            .collect();
+                        let t = std::time::Instant::now();
+                        for (input, (src, b)) in batches.iter().enumerate() {
+                            w.push(stream(s), input as u32, src, b).expect("push");
+                        }
+                        write += t.elapsed();
+                    }
+                }
+                let t = std::time::Instant::now();
+                let r = w.finish().expect("finish");
+                write += t.elapsed();
+                let c = r.counters();
+                assert_eq!(c.rows_written, ROWS as u64);
+                let fragments = if many { 489 } else { ROWS / PIECE };
+                assert_eq!(c.fragments_written, fragments as u64);
+                assert_eq!(c.pieces_written, (ROWS / PIECE) as u64);
+                let (entries, directory_bytes) = {
+                    let state = r.lock();
+                    let entries: usize = state.directory.iter().map(|d| d.entries.len()).sum();
+                    let capacity: usize =
+                        state.directory.iter().map(|d| d.entries.capacity()).sum();
+                    (entries, capacity * size_of::<ChunkEntry>())
+                };
+                assert_eq!(entries, fragments);
+                assert_eq!(c.directory_spills, 0);
+
+                let mut read = std::time::Duration::ZERO;
+                let mut rows_read = 0usize;
+                for i in 0..ranges.len() {
+                    let entries = r.entries(i).expect("entries");
+                    let per_window = (WINDOW_ROWS / entries[0].rows as usize).max(1);
+                    for window in entries.chunks(per_window) {
+                        let t = std::time::Instant::now();
+                        let got = r.read_entries(window).expect("read");
+                        read += t.elapsed();
+                        rows_read += got.iter().map(|f| f.batch.num_rows).sum::<usize>();
+                    }
+                }
+                assert_eq!(rows_read, ROWS);
+                assert_eq!(r.counters().pieces_read, (ROWS / PIECE) as u64);
+                let write_ns = write.as_nanos() as f64 / ROWS as f64;
+                let read_ns = read.as_nanos() as f64 / ROWS as f64;
+                let bytes_row = c.bytes_written as f64 / ROWS as f64;
+                let entries_per_m = entries as f64 * 1e6 / ROWS as f64;
+                eprintln!(
+                    "probe rep={rep} arm={arm:?} load=[{load}] write_ns_row={write_ns:.0} \
+                     read_ns_row={read_ns:.0} scratch_bytes_row={bytes_row:.1} \
+                     entries_per_million_rows={entries_per_m:.1} \
+                     directory_bytes={directory_bytes} chunk_entry_bytes={}",
+                    size_of::<ChunkEntry>()
+                );
+                results
+                    .entry(arm)
+                    .or_default()
+                    .push([write_ns, read_ns, bytes_row]);
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+        }
+        for (arm, runs) in &results {
+            let median = |k: usize| {
+                let mut v: Vec<f64> = runs.iter().map(|r| r[k]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let (write_ns, read_ns, bytes_row) = (median(0), median(1), median(2));
+            eprintln!(
+                "probe median arm={arm:?} write_ns_row={write_ns:.0} read_ns_row={read_ns:.0} \
+                 sum_ns_row={:.0} scratch_bytes_row={bytes_row:.1}",
+                write_ns + read_ns
+            );
+            // Bands registered before the first run; a figure outside one
+            // fails the probe.
+            let bytes_band = match *arm {
+                "8-row single-piece raw" => 50.0..140.0,
+                "8-row single-piece zstd1" => 15.0..80.0,
+                "4096-row of 8-row pieces raw" => 30.0..110.0,
+                _ => 3.0..45.0,
+            };
+            assert!(bytes_band.contains(&bytes_row), "{arm}: {bytes_row:.1} B/row");
+            assert!(write_ns + read_ns < 20_000.0, "{arm}: {write_ns:.0} + {read_ns:.0} ns/row");
+            assert_eq!(runs.len(), REPS);
+        }
+    }
+
     mod prop {
         use super::*;
         use proptest::prelude::*;
@@ -3789,35 +4682,140 @@ mod tests {
                 drop((r, twin));
                 std::fs::remove_dir_all(&unit).expect("cleanup");
             }
+
+            /// Multi-piece fragments: every piece starts at the same time,
+            /// so pieces overlap; entries carry the bounds over every row,
+            /// and read_range and read_entries return each piece's rows and
+            /// input.
+            #[test]
+            fn multi_piece_fragments_round_trip(
+                fragments in proptest::collection::vec(
+                    (
+                        0u32..6,
+                        0u32..3,
+                        proptest::collection::vec(
+                            (1u32..4, proptest::collection::vec(row(), 1..6)),
+                            1..6,
+                        ),
+                        any::<bool>(),
+                    ),
+                    1..8,
+                ),
+                zstd in any::<bool>(),
+                budget in 1usize..4096,
+                spill in any::<bool>(),
+            ) {
+                let built = build_pieced(fragments);
+                let ranges = vec![0..2, 2..6];
+                let mut cfg = config(zstd.then_some(1), budget);
+                if spill {
+                    cfg.directory_memory_budget_bytes = 2 * size_of::<ChunkEntry>();
+                }
+                let unit = unit_dir();
+                let r = build_reader(&unit, cfg, ranges.clone(), &built);
+                for (i, range) in ranges.iter().enumerate() {
+                    let want = expected_order(&built, range);
+                    let entries = r.entries(i).expect("entries");
+                    prop_assert_eq!(entries.len(), want.len());
+                    for (e, f) in entries.iter().zip(&want) {
+                        let (first, last) = bounds(f);
+                        let (lowest, highest) = (f.1[0], f.1[f.1.len() - 1]);
+                        prop_assert_eq!(
+                            (e.first, e.last, e.lowest_input, e.highest_input, e.pieces),
+                            (
+                                first,
+                                last,
+                                lowest.input_ordinal,
+                                highest.input_ordinal,
+                                f.1.len() as u32
+                            )
+                        );
+                    }
+                    let by_entries = r.read_entries(&entries).expect("read_entries");
+                    let whole = r.read_range(i).expect("read_range");
+                    for got in [&by_entries, &whole] {
+                        prop_assert_eq!(got.len(), want.len());
+                        for (g, (s, pieces, src, b)) in got.iter().zip(&want) {
+                            prop_assert_eq!((g.stream, g.pieces()), (*s, &pieces[..]));
+                            let runs: Vec<(u32, usize)> =
+                                g.runs().map(|(input, rows)| (input, rows.len())).collect();
+                            let expected: Vec<(u32, usize)> = pieces
+                                .iter()
+                                .map(|p| (p.input_ordinal, p.rows as usize))
+                                .collect();
+                            prop_assert_eq!(runs, expected);
+                            prop_assert_eq!(&g.source_rows, src);
+                            prop_assert_eq!(encoded(&g.source_rows, &g.batch), encoded(src, b));
+                            prop_assert_eq!(format!("{:?}", g.batch), format!("{:?}", b));
+                        }
+                    }
+                }
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+        }
+
+        /// One sorted run of records of stream `s` from generated rows, its
+        /// source row ordinals appended to `ordinals`.
+        fn run_of(s: u32, rows: Vec<Row>, ordinals: &mut Vec<u64>) -> Vec<LogRecord> {
+            let mut ts = i64::MIN / 2;
+            let mut src = 0u64;
+            rows.into_iter()
+                .map(|(dts, dsrc, body, trace, span, flags, attrs)| {
+                    ts += dts.abs();
+                    src += dsrc;
+                    ordinals.push(src);
+                    let mut r = record(stream(s), ts, &body, attrs);
+                    r.trace_id = trace;
+                    r.span_id = span;
+                    r.flags = flags;
+                    r.observed_ts_ns = ts.wrapping_mul(3);
+                    r
+                })
+                .collect()
         }
 
         /// Fragments from generated rows: stream, input, rows, dictionaries.
         fn build(fragments: Vec<(u32, u32, Vec<Row>, bool)>) -> Vec<Frag> {
             let mut built = Vec::new();
             for (s, input, rows, dict) in fragments {
-                let mut ts = i64::MIN / 2;
-                let mut src = 0u64;
                 let mut ordinals = Vec::new();
-                let recs: Vec<_> = rows
-                    .into_iter()
-                    .map(|(dts, dsrc, body, trace, span, flags, attrs)| {
-                        ts += dts.abs();
-                        src += dsrc;
-                        ordinals.push(src);
-                        let mut r = record(stream(s), ts, &body, attrs);
-                        r.trace_id = trace;
-                        r.span_id = span;
-                        r.flags = flags;
-                        r.observed_ts_ns = ts.wrapping_mul(3);
-                        r
-                    })
-                    .collect();
+                let recs = run_of(s, rows, &mut ordinals);
                 let mut b = batch_of(&recs);
                 if dict {
                     b = b.with_dictionaries();
                 }
                 let pieces = one(input, &b);
                 built.push((stream(s), pieces, ordinals, b));
+            }
+            built
+        }
+
+        /// Multi-piece fragments from generated pieces: stream, first input,
+        /// per piece the input delta (ignored for the first) and rows,
+        /// dictionaries.
+        fn build_pieced(fragments: Vec<(u32, u32, Vec<(u32, Vec<Row>)>, bool)>) -> Vec<Frag> {
+            let mut built = Vec::new();
+            for (s, first_input, pieces, dict) in fragments {
+                let mut input = first_input;
+                let mut ordinals = Vec::new();
+                let mut recs = Vec::new();
+                let mut table = Vec::new();
+                for (k, (delta, rows)) in pieces.into_iter().enumerate() {
+                    if k > 0 {
+                        input += delta;
+                    }
+                    table.push(Piece {
+                        input_ordinal: input,
+                        rows: rows.len() as u32,
+                    });
+                    recs.extend(run_of(s, rows, &mut ordinals));
+                }
+                let mut b = batch_of(&recs);
+                if dict {
+                    b = b.with_dictionaries();
+                }
+                built.push((stream(s), table, ordinals, b));
             }
             built
         }
