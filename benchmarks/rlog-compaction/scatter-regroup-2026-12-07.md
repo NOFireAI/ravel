@@ -205,5 +205,109 @@ goes 13.68-14.67 / 7.23 / 2.81 at 57 / 30 / 10 fields; at 4 GiB 12.25 /
 57 fields, 0.24 at 30 and 0.28 at 10: it scales with the attribute column
 count, not with rows. Partition, the stage group memory left untouched,
 falls 5.4-6.2 / 2.5 / 0.8. Part build + encode scales the same way (15.5 /
-9.1 / 4.8), so the regroup's share of the profiled total stays near
-0.30-0.38 at every width.
+9.1 / 4.8), so the regroup's share of the profiled total only drifts from
+0.37-0.38 at 57 fields to 0.25-0.28 at 10.
+
+## 4. Frames of partition, push and read back
+
+Top 12 exclusive (leaf) frames of each stage, 57 fields, as a share of the
+stage's own samples, from base a (256 MiB) and the 4 GiB run. Frame names
+are as the profiler resolved them; libc frames are sampled
+(`RLOG_COMPACTION_PROFILE_SAMPLE_LIBC=1`).
+
+### Partition (`scatter_spill::partition_group`)
+
+| # | 256 MiB (6.18 us/record) | % | 4 GiB (5.84 us/record) | % |
+|---|---|---|---|---|
+| 1 | `core::ptr::copy_nonoverlapping::<u8>` | 26.7 | `core::ptr::copy_nonoverlapping::<u8>` | 28.7 |
+| 2 | `__libc_realloc` | 15.0 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 18.4 |
+| 3 | `columnar_batch::copy_column` | 11.4 | `columnar_batch::span_bytes` | 15.3 |
+| 4 | `malloc` | 10.9 | `ColumnarBatchBuilder::copy_columns` | 10.8 |
+| 5 | `cfree` | 6.9 | `columnar_batch::copy_column` | 3.9 |
+| 6 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 6.1 | `__libc_realloc` | 3.8 |
+| 7 | `hashbrown RawTable<(u64, u32)>::insert_no_grow` | 5.5 | `cfree` | 3.8 |
+| 8 | `columnar_batch::span_bytes` | 2.9 | `Option<Vec<u64>>::as_ref` | 3.3 |
+| 9 | `ColumnarBatchBuilder::dest_stream` | 2.8 | `malloc` | 3.2 |
+| 10 | `VarBytes::extend_from` | 1.2 | `DynCells::extend_from` | 1.4 |
+| 11 | `DynCells::extend_from` | 1.0 | `VarBytes::extend_from` | 1.0 |
+| 12 | `Option<&u8>::copied` | 0.6 | `Bitmap::append_bits` | 1.0 |
+
+- `copy_nonoverlapping`: the value bytes each cell range moves into the
+  fragment's builder (`DynCells::extend_from` in `copy_column`); a fixed
+  per-byte cost, 27-29% at both sizes.
+- `realloc`, `malloc`, `cfree`: growing and freeing each fragment builder's
+  per-column buffers. 33% of partition at 256 MiB (108,750 fragments x up
+  to 57 columns), 11% at 4 GiB (7,500 fragments). This is what group memory
+  removes.
+- `equal_same_length`, `RawTable<(u64, u32)>::insert_no_grow`: dictionary
+  interning in `DestDict::intern` (a hash-to-id map, then a byte compare of
+  the candidate against the stored distinct value); each fragment starts an
+  empty dictionary per column, so at 256 MiB inserts show and at 4 GiB the
+  compares on hits do. `dest_stream` compares the stream attribute blob the
+  same way once per stream and source.
+- `span_bytes`, `copy_column`, `copy_columns`, `Option<Vec<u64>>::as_ref`:
+  per-column, per-run bookkeeping (offset lookups, dictionary hash slices).
+  They grow from 3-14% to 15-30% at 4 GiB as fragments grow, which reads as
+  cache misses on the larger gathered set rather than more work: partition
+  CPU does not fall overall.
+
+### Push (`ExtentWriter::push_pieces`)
+
+| # | 256 MiB (4.57 us/record) | % | 4 GiB (3.00 us/record) | % |
+|---|---|---|---|---|
+| 1 | `ZSTD_compressBlock_fast_noDict_generic` | 30.0 | `ZSTD_compressBlock_fast_noDict_generic` | 24.8 |
+| 2 | `ZSTD_storeSeqOnly` | 14.5 | `MEM_read32` | 8.0 |
+| 3 | `FSE_encodeSymbol` | 6.0 | `ZSTD_count` | 7.9 |
+| 4 | `HUF_addBits` | 5.2 | `BIT_getLowerBits` | 7.2 |
+| 5 | `HIST_count_parallel_wksp` | 4.8 | `core::str::validations::run_utf8_validation` | 5.9 |
+| 6 | `core::ptr::copy_nonoverlapping::<u8>` | 4.3 | `HUF_addBits` | 5.8 |
+| 7 | `core::str::converts::from_utf8` | 3.4 | `HIST_count_parallel_wksp` | 4.7 |
+| 8 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 3.3 | `Range<usize>::spec_next` | 4.2 |
+| 9 | `BIT_getLowerBits` | 3.2 | `core::ptr::copy_nonoverlapping::<u8>` | 4.0 |
+| 10 | `ZSTD_LLcode` | 2.0 | `Bitmap::get` | 3.1 |
+| 11 | `rlog_scratch_extent::put_bitmap` | 1.8 | `Vec<u8>::push_mut` | 2.6 |
+| 12 | `core::str::validations::run_utf8_validation` | 1.7 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 2.4 |
+
+- The `ZSTD_*`, `FSE_*`, `HUF_*`, `HIST_*`, `BIT_*` and `MEM_read32` frames:
+  zstd compressing each extent piece, about 65% of push at 256 MiB and 60%
+  at 4 GiB. Push falls 4.57 to 3.00 with fewer, larger pieces, mostly in
+  per-block zstd setup (`ZSTD_storeSeqOnly`, `FSE_encodeSymbol`).
+- `from_utf8` and `run_utf8_validation`: UTF-8 checks on string cells
+  while serialising them, 5-6%.
+- `put_bitmap`, `Bitmap::get`, `Range::spec_next`, `Vec<u8>::push_mut`:
+  the extent encoder's per-cell validity and value framing.
+
+### Read back (`load_window`, `ExtentReader`)
+
+| # | 256 MiB (2.51 us/record) | % | 4 GiB (2.67 us/record) | % |
+|---|---|---|---|---|
+| 1 | `rustix syscall4_readonly` | 10.3 | `malloc` | 16.6 |
+| 2 | `malloc` | 10.2 | `_mm_storeu_si128` | 13.9 |
+| 3 | `ZSTD_updateFseStateWithDInfo` | 5.5 | `calloc` | 8.5 |
+| 4 | `_mm_storeu_si128` | 5.5 | `rlog_scratch_extent::Dec::bitmap` | 7.9 |
+| 5 | `core::str::validations::run_utf8_validation` | 5.4 | `core::str::converts::from_utf8` | 6.9 |
+| 6 | `ZSTD_decodeSequence` | 5.3 | `core::ptr::copy_nonoverlapping::<u8>` | 5.6 |
+| 7 | `filter_map_fold` over `rlog_scratch_extent::RangeDirectory` | 5.3 | `rlog_scratch_extent::Dec::uvar` | 5.0 |
+| 8 | `pread` | 4.2 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 3.5 |
+| 9 | `rlog_scratch_extent::Dec::uvar` | 3.0 | `core::ptr::read::<usize>` | 3.0 |
+| 10 | `core::ptr::copy_nonoverlapping::<u8>` | 2.9 | `Range<usize>::spec_next` | 2.7 |
+| 11 | `[u8]::index_mut` | 2.7 | `core::ptr::write::<u32>` | 2.1 |
+| 12 | `rlog_scratch_extent::Dec::bitmap` | 2.6 | `ColumnarLogBatch::check` closure | 2.1 |
+
+- `syscall4_readonly`, `pread`: reading pieces from the scratch file, 14.5%
+  at 256 MiB with 7 pieces per fragment per window; they leave the top 12
+  at 4 GiB.
+- `ZSTD_updateFseStateWithDInfo`, `ZSTD_decodeSequence`: decompressing
+  pieces, 11% at 256 MiB.
+- `filter_map_fold` over `RangeDirectory`: scanning the extent's range
+  directory for the pieces a window needs, 5.3% at 256 MiB, gone at 4 GiB.
+- `malloc`, `calloc`, `_mm_storeu_si128`: allocating and zero-filling the
+  decoded piece buffers, 26% at 256 MiB and 39% at 4 GiB, where pieces are
+  larger.
+- `Dec::bitmap`, `Dec::uvar`, `from_utf8`, `run_utf8_validation`,
+  `ColumnarLogBatch::check`: decoding validity bitmaps and varints, and
+  re-validating UTF-8 and the batch on the way back in. That is 16-22%; the
+  bytes were validated when they were pushed.
+
+Read back does not fall with group memory (2.51 to 2.67): fewer syscalls
+and directory scans are paid back in larger allocations.
