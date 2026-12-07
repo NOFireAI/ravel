@@ -5,7 +5,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::fmt::Debug;
 use std::time::Instant;
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -448,22 +447,38 @@ fn outcome<M: Message>(result: Result<M, prost::DecodeError>) -> Result<M, Strin
 /// text), and returns the contiguous result.
 fn assert_paths_agree<M>(body: &[u8], cuts: &[usize]) -> Result<M, String>
 where
-    M: Message + Default + PartialEq + Debug,
+    M: Message + Default + PartialEq,
 {
     let contiguous = outcome(OtlpBody::Contiguous(Bytes::copy_from_slice(body)).decode::<M>());
     let chunked = outcome(OtlpBody::Chunked(ChunkedBody::new(pieces(body, cuts))).decode::<M>());
-    assert_eq!(contiguous, chunked, "cuts {cuts:?}");
-    if let (Ok(left), Ok(right)) = (&contiguous, &chunked) {
-        assert_eq!(left.encode_to_vec(), right.encode_to_vec(), "cuts {cuts:?}");
-    }
+    let agree = match (&contiguous, &chunked) {
+        (Ok(left), Ok(right)) => left == right && left.encode_to_vec() == right.encode_to_vec(),
+        (Err(left), Err(right)) => left == right,
+        _ => false,
+    };
+    // A summary rather than the messages' Debug form, which for a large
+    // request is slow enough to stall proptest's shrinking.
+    assert!(
+        agree,
+        "cuts {cuts:?}: contiguous {} against chunked {}",
+        summary(&contiguous),
+        summary(&chunked)
+    );
     contiguous
+}
+
+fn summary<M: Message>(outcome: &Result<M, String>) -> String {
+    match outcome {
+        Ok(message) => format!("Ok({} bytes)", message.encoded_len()),
+        Err(err) => format!("Err({err})"),
+    }
 }
 
 /// The contiguous decode equals the chunked one with the body split into two
 /// chunks at every byte offset, and with a few random multi-chunk splits.
 fn assert_every_split_agrees<M>(encoded: &[u8], seed: u64)
 where
-    M: Message + Default + PartialEq + Debug,
+    M: Message + Default + PartialEq,
 {
     let expected = assert_paths_agree::<M>(encoded, &[]).expect("the fixture decodes");
     assert_eq!(expected.encode_to_vec(), encoded, "the fixture round-trips");
@@ -476,7 +491,7 @@ where
             .map(|_| rng.below(encoded.len() as u64 + 1) as usize)
             .collect();
         let decoded = assert_paths_agree::<M>(encoded, &cuts).expect("a split body decodes");
-        assert_eq!(decoded, expected);
+        assert!(decoded == expected, "cuts {cuts:?}");
     }
 }
 
@@ -627,7 +642,7 @@ proptest! {
         let encoded = logs_request(seed, shape).encode_to_vec();
         let cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(encoded.len() + 1)).collect();
         let decoded = assert_paths_agree::<ExportLogsServiceRequest>(&encoded, &cuts);
-        prop_assert_eq!(decoded.map(|request| request.encode_to_vec()), Ok(encoded));
+        prop_assert!(decoded.map(|request| request.encode_to_vec()) == Ok(encoded));
     }
 
     /// Arbitrary bytes, which are mostly malformed, give the same message or
