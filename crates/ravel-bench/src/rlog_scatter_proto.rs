@@ -2,8 +2,7 @@
 //! stage (issue #4944, #3853 phase 4). Measurement only: nothing here is a
 //! production path, and the merge in ravel-maintain does not call it.
 //!
-//! The pipeline is the scatter route's shape (ADR-3853, scatter route
-//! amendment) built from the public building blocks:
+//! The pipeline is built from the public building blocks:
 //!
 //! - `census`: every L0 footer and STREAM_DIR, the canonical
 //!   `(writer_id, writer_epoch, writer_seq)` input order, the global stream
@@ -147,8 +146,9 @@ impl Options {
 /// Faults a test injects so it can show a check failing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TestHooks {
-    /// Drop the last row of the first fragment read back from scratch, as a
-    /// truncated scratch read would.
+    /// Drop the last row of the first fragment read back from range 0 (the
+    /// whole fragment when it holds one row), as a truncated scratch read
+    /// would.
     pub truncate_first_read_fragment: bool,
 }
 
@@ -328,7 +328,10 @@ fn census(opts: &Options) -> Result<Census, String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if footer.level != 0 {
-            return Err(format!("{name}: level {} is not an L0 object", footer.level));
+            return Err(format!(
+                "{name}: level {} is not an L0 object",
+                footer.level
+            ));
         }
         if let Some(d) = &footer.sort_descriptor {
             return Err(format!(
@@ -377,8 +380,15 @@ fn census(opts: &Options) -> Result<Census, String> {
         )
     });
     if let Some(w) = inputs.windows(2).find(|w| {
-        (w[0].writer_id, w[0].footer.writer_epoch, w[0].footer.writer_seq)
-            == (w[1].writer_id, w[1].footer.writer_epoch, w[1].footer.writer_seq)
+        (
+            w[0].writer_id,
+            w[0].footer.writer_epoch,
+            w[0].footer.writer_seq,
+        ) == (
+            w[1].writer_id,
+            w[1].footer.writer_epoch,
+            w[1].footer.writer_seq,
+        )
     }) {
         return Err(format!(
             "{} and {} carry the same writer identity",
@@ -414,8 +424,8 @@ fn census(opts: &Options) -> Result<Census, String> {
             .collect();
         let total_span: u64 = spans.iter().sum::<u64>().max(1);
         for (e, span) in dir.entries().iter().zip(spans) {
-            let est = u128::from(input.footer.record_count) * u128::from(span)
-                / u128::from(total_span);
+            let est =
+                u128::from(input.footer.record_count) * u128::from(span) / u128::from(total_span);
             *est_rows.entry(e.stream_id).or_default() += u64::try_from(est).unwrap_or(u64::MAX);
         }
     }
@@ -702,8 +712,10 @@ fn section_bytes(bytes: &[u8], footer: &LogFooter, k: u32) -> Result<Option<Vec<
 /// The writer settings of L1 part `bytes`, as `rlog_writer_path_ab`
 /// recovers them, without its retry for capped POSTINGS fields (that needs
 /// rebuilt records). The zstd level, page choice, blocks per group and
-/// records per block are not recorded in an object; they are the
-/// compactor's defaults.
+/// records per block are not recorded in an object; they are taken as the
+/// compactor sets them: `Estimated` pages (its `L1_PAGE_CHOICE`) and the
+/// `DEFAULT_RLOG_ZSTD_LEVEL`, with `RlogConfig::default()` group and block
+/// targets.
 fn recover_settings(bytes: &[u8], footer: &LogFooter) -> Result<PartSettings, String> {
     let reader =
         RlogReader::new(bytes, &RlogConfig::default()).map_err(|e| format!("open: {e}"))?;
@@ -954,9 +966,7 @@ fn fingerprint_batch(
         if entry.rows.is_empty() {
             entry.blob = batch.stream_attrs.get(r).cloned().unwrap_or_default();
         }
-        entry
-            .rows
-            .push((u128::from_le_bytes(fp), batch.ts_ns[row]));
+        entry.rows.push((u128::from_le_bytes(fp), batch.ts_ns[row]));
     }
     Ok(())
 }
@@ -1177,8 +1187,7 @@ impl OrderState<'_> {
                     };
                     let run = run.map_err(|e| format!("stream {}: {e}", stream.ordinal))?;
                     let f = &frags[run.fragment].0;
-                    if run.rows.start == 0 && run.rows.end == f.batch.num_rows && out.is_empty()
-                    {
+                    if run.rows.start == 0 && run.rows.end == f.batch.num_rows && out.is_empty() {
                         out = f.batch.clone();
                     } else {
                         let piece = f
@@ -1238,10 +1247,7 @@ fn read_range_fragments(
     {
         let n = f.batch.num_rows;
         if n > 1 {
-            f.batch = f
-                .batch
-                .slice(0..n - 1)
-                .map_err(|e| format!("hook: {e}"))?;
+            f.batch = f.batch.slice(0..n - 1).map_err(|e| format!("hook: {e}"))?;
             f.source_rows.truncate(n - 1);
         } else {
             frags.remove(0);
@@ -1303,10 +1309,8 @@ fn counters_json(c: &ExtentCounters) -> Value {
 pub fn run(opts: &Options) -> Result<RunReport, String> {
     let threads = opts.threads.max(1);
     let started = Instant::now();
-    let mut stage: BTreeMap<&str, StageTime> = STAGES
-        .iter()
-        .map(|s| (*s, StageTime::default()))
-        .collect();
+    let mut stage: BTreeMap<&str, StageTime> =
+        STAGES.iter().map(|s| (*s, StageTime::default())).collect();
     let mut elapsed: BTreeMap<&str, u64> = BTreeMap::new();
 
     // Phase 1: census.
@@ -1326,7 +1330,8 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
 
     // Phase 2: decode_gather and scatter_write.
     let phase = Instant::now();
-    let allowance: Arc<dyn ScratchAllowance> = Arc::new(ByteAllowance::new(opts.scratch_limit_bytes));
+    let allowance: Arc<dyn ScratchAllowance> =
+        Arc::new(ByteAllowance::new(opts.scratch_limit_bytes));
     let mut scatter = StageTime::default();
     let mut writer = timed(&mut scatter, || {
         ExtentWriter::create(
@@ -1396,10 +1401,14 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
             Ok(())
         })?;
     }
-    let mut reader = timed(&mut scatter, || writer.finish()).map_err(|e| format!("extent finish: {e}"))?;
+    let mut reader =
+        timed(&mut scatter, || writer.finish()).map_err(|e| format!("extent finish: {e}"))?;
     stage.insert("decode_gather", decode);
     stage.insert("scatter_write", scatter);
-    elapsed.insert("2_decode_gather+scatter_write", phase.elapsed().as_nanos() as u64);
+    elapsed.insert(
+        "2_decode_gather+scatter_write",
+        phase.elapsed().as_nanos() as u64,
+    );
 
     // Phase 3: order_read and encode.
     let l1 = match &opts.l1_dir {
@@ -1472,21 +1481,23 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
             let handles: Vec<_> = (0..threads - 1)
                 .map(|_| {
                     let rx = Arc::clone(&rx);
-                    s.spawn(move || -> Result<(Vec<(u32, PartDone)>, StageTime), String> {
-                        let mut t = StageTime::default();
-                        let mut done = Vec::new();
-                        loop {
-                            let job = rx
-                                .lock()
-                                .map_err(|_| "encode job queue poisoned".to_string())?
-                                .recv();
-                            let Ok((part, w)) = job else {
-                                break;
-                            };
-                            done.push((part, finish_part(settings, w, part, &mut t, out_dir)?));
-                        }
-                        Ok((done, t))
-                    })
+                    s.spawn(
+                        move || -> Result<(Vec<(u32, PartDone)>, StageTime), String> {
+                            let mut t = StageTime::default();
+                            let mut done = Vec::new();
+                            loop {
+                                let job = rx
+                                    .lock()
+                                    .map_err(|_| "encode job queue poisoned".to_string())?
+                                    .recv();
+                                let Ok((part, w)) = job else {
+                                    break;
+                                };
+                                done.push((part, finish_part(settings, w, part, &mut t, out_dir)?));
+                            }
+                            Ok((done, t))
+                        },
+                    )
                 })
                 .collect();
             let mut enc = Encoder {
@@ -1580,6 +1591,13 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
         ));
     }
 
+    if totals.fast_path_rows + totals.merge_path_rows != totals.rows_emitted {
+        failures.push(format!(
+            "order iterator: fast path {} + merge path {} rows != {} emitted",
+            totals.fast_path_rows, totals.merge_path_rows, totals.rows_emitted
+        ));
+    }
+
     let parity_json = match (&l1, &fingerprints) {
         (Some(l1), Some(fps)) => {
             let p = parity(fps, &l1.streams);
@@ -1633,6 +1651,7 @@ pub fn run(opts: &Options) -> Result<RunReport, String> {
             "wall_us_per_row": per_row(wall_total, rows),
             "elapsed_wall_us_per_row": per_row(total_elapsed, rows),
             "elapsed_wall_ms": total_elapsed as f64 / 1e6,
+            "elapsed_includes_l1_parity": l1.is_some(),
             "phase_elapsed_ms": elapsed.iter()
                 .map(|(k, v)| ((*k).to_string(), json!(*v as f64 / 1e6)))
                 .collect::<serde_json::Map<_, _>>(),
@@ -1722,7 +1741,11 @@ pub fn table(doc: &Value) -> String {
         "rlog_scatter_proto: {} inputs, {} rows, {} streams, {} ranges, {} threads",
         doc["inputs"], doc["rows"], doc["streams"], doc["ranges"], doc["threads"]
     );
-    let _ = writeln!(s, "{:<16}{:>14}{:>14}", "stage", "cpu us/row", "wall us/row");
+    let _ = writeln!(
+        s,
+        "{:<16}{:>14}{:>14}",
+        "stage", "cpu us/row", "wall us/row"
+    );
     for name in STAGES {
         let st = &doc["stages"][name];
         let _ = writeln!(
@@ -1739,7 +1762,9 @@ pub fn table(doc: &Value) -> String {
         "total",
         total["cpu_us_per_row"].as_f64().unwrap_or(f64::NAN),
         total["wall_us_per_row"].as_f64().unwrap_or(f64::NAN),
-        total["elapsed_wall_us_per_row"].as_f64().unwrap_or(f64::NAN)
+        total["elapsed_wall_us_per_row"]
+            .as_f64()
+            .unwrap_or(f64::NAN)
     );
     let o = &doc["order"];
     let _ = writeln!(

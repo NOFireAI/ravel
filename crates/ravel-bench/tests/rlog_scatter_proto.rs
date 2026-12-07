@@ -90,18 +90,24 @@ fn streams() -> Vec<(LogStreamId, Vec<u8>)> {
 fn attrs(k: usize, s: usize, j: usize) -> Vec<(String, AttrValue)> {
     let mut a = Vec::new();
     if j % 4 != 3 {
-        a.push(("user".to_string(), AttrValue::Str(format!("u{}", (k + j) % 7))));
+        a.push((
+            "user".to_string(),
+            AttrValue::Str(format!("u{}", (k + j) % 7)),
+        ));
     }
     if j % 3 != 2 {
-        a.push(("n".to_string(), AttrValue::I64((k * 100 + s * 10 + j) as i64)));
+        a.push((
+            "n".to_string(),
+            AttrValue::I64((k * 100 + s * 10 + j) as i64),
+        ));
     }
     // A field whose type differs between rows.
-    if (k + j) % 2 == 0 {
+    if (k + j).is_multiple_of(2) {
         a.push(("code".to_string(), AttrValue::I64(200 + (j % 5) as i64)));
-    } else if j % 5 != 0 {
+    } else if !j.is_multiple_of(5) {
         a.push(("code".to_string(), AttrValue::Str(format!("E{}", j % 5))));
     }
-    if j % 11 == 0 {
+    if j.is_multiple_of(11) {
         a.push((
             "tags".to_string(),
             AttrValue::List(vec![AttrValue::Str("x".into()), AttrValue::I64(k as i64)]),
@@ -110,13 +116,7 @@ fn attrs(k: usize, s: usize, j: usize) -> Vec<(String, AttrValue)> {
     a
 }
 
-fn row(
-    (id, blob): &(LogStreamId, Vec<u8>),
-    k: usize,
-    s: usize,
-    j: usize,
-    ts: i64,
-) -> LogRecord {
+fn row((id, blob): &(LogStreamId, Vec<u8>), k: usize, s: usize, j: usize, ts: i64) -> LogRecord {
     LogRecord {
         stream_id: *id,
         stream_attrs: blob.clone(),
@@ -125,8 +125,8 @@ fn row(
         severity_num: (9 + j % 4) as u8,
         severity_text: ["INFO", "WARN", "ERROR", "DEBUG"][j % 4].to_string(),
         body: format!("in{k}-s{s}-r{j}"),
-        trace_id: (j % 2 == 0).then(|| [k as u8 ^ j as u8; 16]),
-        span_id: (j % 3 == 0).then(|| [s as u8; 8]),
+        trace_id: j.is_multiple_of(2).then_some([k as u8 ^ j as u8; 16]),
+        span_id: j.is_multiple_of(3).then_some([s as u8; 8]),
         flags: (j % 2) as u32,
         attrs: attrs(k, s, j),
     }
@@ -145,11 +145,11 @@ fn records(k: usize) -> Vec<LogRecord> {
         out.push(row(&streams[HOT], k, HOT, j, start + j as i64 * 7_000));
     }
     out.push(row(&streams[HOT], k, HOT, 30, T_SHARED));
-    if k % 5 == 0 {
+    if k.is_multiple_of(5) {
         out.push(row(&streams[HOT], k, HOT, 31, T_SHARED));
     }
     for (s, stream) in streams.iter().enumerate().take(SOLO).skip(1) {
-        if (k + s) % 3 == 0 {
+        if (k + s).is_multiple_of(3) {
             continue;
         }
         for j in 0..8 {
@@ -448,7 +448,10 @@ fn a_truncated_scratch_read_fails_the_count_check() {
         "{:?}",
         report.failures
     );
-    assert_eq!(report.doc["failures"].as_array().unwrap().len(), report.failures.len());
+    assert_eq!(
+        report.doc["failures"].as_array().unwrap().len(),
+        report.failures.len()
+    );
 }
 
 #[test]
@@ -551,7 +554,10 @@ async fn export_parts(store: &MemoryStore, bucket: &Bucket, dir: &Path) -> usize
         .compaction_record_keys
         .first()
         .expect("compaction record");
-    let got = store.get(rec_key, GetRange::Full).await.expect("get record");
+    let got = store
+        .get(rec_key, GetRange::Full)
+        .await
+        .expect("get record");
     let crec = record::decode_compaction(got.data.as_ref()).expect("decode record");
     for p in &crec.parts {
         let key = keys::reconstruct_l1_part_key(&crec, p).expect("part key");
@@ -694,7 +700,14 @@ fn the_binary_prints_one_json_report_last() {
         .args(["--l0-dir", d.l0.to_str().unwrap()])
         .args(["--scratch-dir", d.scratch.to_str().unwrap()])
         .args(["--out-dir", out_dir.to_str().unwrap()])
-        .args(["--threads", "2", "--range-rows", "300", "--fragment-rows", "7"])
+        .args([
+            "--threads",
+            "2",
+            "--range-rows",
+            "300",
+            "--fragment-rows",
+            "7",
+        ])
         .args(["--part-target-bytes", "65536"])
         .output()
         .expect("run binary");
