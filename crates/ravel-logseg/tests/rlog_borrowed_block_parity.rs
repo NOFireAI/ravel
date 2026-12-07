@@ -13,7 +13,7 @@ mod borrowed_block;
 
 use borrowed_block::*;
 use proptest::prelude::*;
-use ravel_logseg::block::{CellRef, PageChoice};
+use ravel_logseg::block::{CellRef, ColumnPlan, PageChoice};
 use ravel_logseg::record::{ColumnValue, FieldType};
 use ravel_logseg::{AttrValue, ColumnarLogBatch, LogRecord, LogSegError, LogStreamId};
 
@@ -378,6 +378,59 @@ fn malformed_cell_lists_are_refused() {
         *e += 1;
     }
     refused(encode(&twice, &twice_ends), "twice");
+
+    let mut stat_twice = Prepared::new(&batch, 0);
+    let (row, cid) = (0..6)
+        .find_map(|r| stat_twice.stats[r].first().map(|(cid, _)| (r, *cid)))
+        .expect("a row with a stat winner");
+    let winner = stat_twice.stats[row][0].clone();
+    stat_twice.stats[row].push(winner);
+    refused(
+        stat_twice.encode_borrowed(0..6, 3, PageChoice::Exhaustive, Layout::default()),
+        &format!("block input stat winners: row {row} has column {cid} twice"),
+    );
+
+    let mut short_dicts = Prepared::new(&batch, 0);
+    short_dicts.plans.push(ColumnPlan {
+        column_id: 9_000,
+        ty: FieldType::I64,
+    });
+    let n_plans = short_dicts.plans.len();
+    refused(
+        short_dicts.encode_borrowed(0..6, 3, PageChoice::Exhaustive, Layout::default()),
+        &format!("{} entries for {n_plans} plans", n_plans - 1),
+    );
+
+    let mut two_plans = Prepared::new(&batch, 0);
+    let first = two_plans.plans[0];
+    two_plans.plans.push(first);
+    two_plans.dicts.push(None);
+    refused(
+        two_plans.encode_borrowed(0..6, 3, PageChoice::Exhaustive, Layout::default()),
+        &format!("column {} has two plans", first.column_id),
+    );
+}
+
+/// A dictionary-shaped plan's cells are not read, but each is still checked
+/// against its plan's type.
+#[test]
+fn dict_plan_cells_are_checked() {
+    let batch = ColumnarLogBatch::from_records(&corpus(40));
+    let prepared = Prepared::new(&batch, 1);
+    let (mut cells, ends) = prepared.borrowed_cells(0..40, Layout::default());
+    let at = cells
+        .iter()
+        .position(|(cid, c)| {
+            matches!(c, CellRef::Str(_)) && prepared.dicts[(cid - FIRST_DYN) as usize].is_some()
+        })
+        .expect("a string cell of a dictionary-shaped plan");
+    if let CellRef::Str(v) = cells[at].1 {
+        cells[at].1 = CellRef::Bytes(v);
+    }
+    refused(
+        prepared.encode_borrowed_cells(0..40, 3, PageChoice::Exhaustive, &cells, &ends),
+        "is not of type Str",
+    );
 }
 
 /// Records with every cell kind, over three streams, with a column present

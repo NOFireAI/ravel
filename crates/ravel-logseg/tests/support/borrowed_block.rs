@@ -36,9 +36,9 @@ pub struct Prepared<'b> {
     slots: Vec<Vec<Option<usize>>>,
     /// Per column: a batch-wide dictionary and one id per row, for the Str
     /// and Bytes columns given in dictionary shape.
-    dicts: Vec<Option<(Vec<Vec<u8>>, Vec<Option<u32>>)>>,
+    pub dicts: Vec<Option<(Vec<Vec<u8>>, Vec<Option<u32>>)>>,
     /// Per row: its stat winners, by column id.
-    stats: Vec<Vec<(u32, ColumnValue)>>,
+    pub stats: Vec<Vec<(u32, ColumnValue)>>,
     /// Per row: an `attrs_raw` value when the row has residual attributes.
     attrs_raw: Vec<Option<Vec<u8>>>,
     trace_slot: Vec<Option<usize>>,
