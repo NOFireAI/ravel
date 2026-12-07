@@ -2062,9 +2062,9 @@ mod tests {
 
     /// An allowance smaller than the spill's scratch need is refused with
     /// [`SpillError::ScratchRefused`], whether it refuses the first write or
-    /// a later one; the unit's directory then holds only its store's marker,
-    /// so its scratch store lists clean, and closing the unit removes it and
-    /// gives its reservation back.
+    /// a later one. The unit tracker then holds nothing, the unit's directory
+    /// holds only its store's marker, so its scratch store lists clean, and
+    /// closing the unit removes it and gives its reservation back.
     #[tokio::test]
     async fn a_refused_scratch_write_leaves_nothing_behind() {
         let f = build(main_spec()).await;
@@ -2083,9 +2083,14 @@ mod tests {
                 .expect("unit");
             let root = unit.store.root().to_path_buf();
             let allowance = Arc::new(ByteAllowance::new(limit));
+            let tracker = MergeMemoryTracker::new();
+            let config = CompactorConfig {
+                merge_memory_tracker: Some(tracker.clone()),
+                ..CompactorConfig::default()
+            };
             let result = spill_with(
                 &f,
-                &CompactorConfig::default(),
+                &config,
                 &params(share, workers),
                 &root,
                 allowance.clone(),
@@ -2097,6 +2102,13 @@ mod tests {
                 }
                 other => panic!("limit {limit}: {other:?}"),
             }
+            assert!(tracker.peak_pass_row_bytes() > 0, "limit {limit}");
+            let live = tracker.live_bytes();
+            assert_eq!(
+                (live.fetched, live.decoded, live.pass_rows),
+                (0, 0, 0),
+                "limit {limit}"
+            );
             let left: Vec<String> = std::fs::read_dir(&root)
                 .expect("unit dir")
                 .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
@@ -2200,36 +2212,41 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
-    /// The tracker's live terms are back to zero after a spill, and the peak
-    /// the spill reports is what the workers held at most: at least one
-    /// gathered group, at most every input gathered at once.
+    /// The unit tracker sees every charge the spill reports, its live terms
+    /// are back to zero after a spill, and a group's gathered rows are given
+    /// back once the group is pushed: with one input per group the peak is
+    /// under a quarter of the peak with all 41 inputs in one group.
     #[tokio::test]
-    async fn the_tracker_is_released_after_a_spill() {
+    async fn a_group_is_released_once_pushed() {
         let f = build(main_spec()).await;
-        let tracker = MergeMemoryTracker::new();
-        let config = CompactorConfig {
-            merge_memory_tracker: Some(tracker.clone()),
-            ..CompactorConfig::default()
-        };
-        let unit = unit_dir();
-        let spilled = spill_with(
-            &f,
-            &config,
-            &params(1, 1),
-            &unit,
-            Arc::new(ByteAllowance::new(u64::MAX)),
-        )
-        .await
-        .expect("spill");
-        assert!(spilled.peak_tracked_bytes > 0);
-        assert!(tracker.peak_pass_row_bytes() > 0);
-        assert!(tracker.peak_fetched_bytes() > 0);
-        assert!(tracker.peak_cursor_decoded_bytes() > 0);
-        assert_eq!(tracker.peak_read_side_bytes(), spilled.peak_tracked_bytes);
-        let live = tracker.live_bytes();
-        assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
-        drop(spilled);
-        std::fs::remove_dir_all(&unit).expect("cleanup");
+        let mut peaks = Vec::new();
+        for share in [1, u64::MAX] {
+            let tracker = MergeMemoryTracker::new();
+            let config = CompactorConfig {
+                merge_memory_tracker: Some(tracker.clone()),
+                ..CompactorConfig::default()
+            };
+            let unit = unit_dir();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(share, 1),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            assert!(tracker.peak_pass_row_bytes() > 0);
+            assert!(tracker.peak_fetched_bytes() > 0);
+            assert!(tracker.peak_cursor_decoded_bytes() > 0);
+            assert_eq!(tracker.peak_read_side_bytes(), spilled.peak_tracked_bytes);
+            let live = tracker.live_bytes();
+            assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+            peaks.push(spilled.peak_tracked_bytes);
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+        assert!(peaks[0] * 4 < peaks[1], "peaks {peaks:?}");
     }
 
     fn prop_spec() -> Spec {
