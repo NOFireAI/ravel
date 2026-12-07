@@ -585,6 +585,7 @@ abandons the run.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `row_total` | The spill's row total is not the unit's record count. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
+| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 
 The default need is the two-level merge's figure, not one measured for this
 route. The spill writes one fragment per stream per group of inputs, so a
@@ -595,6 +596,30 @@ refused as `scratch_need` and built by the two-level merge.
 `--maintain-rlog-scatter-scratch-need-percent`) raises the route's need
 alone: the two-level merge that builds a refused unit is still admitted at
 1.3 times.
+
+**Workers and memory.** The route sizes its workers from the unit's core
+share and the merge's resident ceiling `U` before it reserves scratch. The
+spill runs the largest number of workers, up to the core share, whose group
+memory, or the largest input's decode estimate when that is larger, fits `U`
+between them. The build gives each range worker an equal share `U / W`.
+A quarter of that share is kept for the ordering window, and the rest must
+hold at least two segments at the memory split target: one being filled and
+one being encoded. The encode tasks per worker are the segments that rest
+holds, up to the core share, and the window budget is the share less two
+segments or the encode tasks' segments, whichever is more. `W` is the core
+share when that fits, and otherwise falls to the largest count that does,
+down to one. A worker needs `8/3` times the memory split target: 715,827,883 bytes at
+the default 256 MiB target, and 3,093,824,854 bytes at the 1,160,184,320-byte
+target of the measured shard-hour run. A configured `level2_workers` count is used as
+given. When one worker cannot fit, or the configured count does not, the
+route refuses the unit as `worker_memory` before the spill. The `scatter
+route built the unit` line reports the plan: `spill_workers`,
+`group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
+and `worker_share_bytes`, and `spill_worker_bound` and `range_worker_bound`,
+each `cores`, `memory` or `configured`, for what set that worker count.
+Tracked memory covers the ordering window, each worker's open and encoding
+segments and the batch of rows between them. A window can pass its budget
+by its last fragment and a segment its target by its last row.
 
 **Counters.** Two log lines carry three figures for the run: `compaction merge
 ended` and `compaction store requests by phase`. `scatter_rows` counts the

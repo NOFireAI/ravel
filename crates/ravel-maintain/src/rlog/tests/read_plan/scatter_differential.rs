@@ -954,7 +954,10 @@ async fn f8_scatter_sizes_its_workers_under_the_ceiling() {
             .line("scatter spill wrote the unit's rows");
         let tracker = &pair.candidate.run.tracker;
         let peak = tracker.peak_resident_bytes();
-        assert!(peak <= ceiling, "{name}: peak {peak} over the ceiling {ceiling}");
+        assert!(
+            peak <= ceiling,
+            "{name}: peak {peak} over the ceiling {ceiling}"
+        );
         let share = ceiling / 3;
         let workers = tracker.level2_worker_peak_bytes();
         assert!(
@@ -971,10 +974,7 @@ async fn f8_scatter_sizes_its_workers_under_the_ceiling() {
             share - 2 * part,
             "{built}"
         );
-        assert!(
-            built.contains("range_worker_bound=\"memory\""),
-            "{built}"
-        );
+        assert!(built.contains("range_worker_bound=\"memory\""), "{built}");
         assert_eq!(log_field(&spill, "workers"), spill_workers, "{spill}");
         assert!(
             built.contains(&format!("spill_worker_bound=\"{spill_bound}\"")),

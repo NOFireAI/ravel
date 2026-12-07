@@ -68,8 +68,7 @@ use super::scatter_spill::{
 };
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
-    ScratchUnit, TwoLevelTarget, level2_ranges, lock_scratch_dir,
-    scratch_blocking, usable_cores,
+    ScratchUnit, TwoLevelTarget, level2_ranges, lock_scratch_dir, scratch_blocking, usable_cores,
 };
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
@@ -974,8 +973,8 @@ mod tests {
         }
     }
 
-    /// The part target of the measured shard-hour run (ADR-3853, worker
-    /// memory amendment).
+    /// The part target of the measured shard-hour run (ADR-3853, #4982
+    /// correction).
     const MEASURED_PART: u64 = 1_160_184_320;
 
     #[test]
@@ -985,15 +984,36 @@ mod tests {
         let need = range_worker_need(MEASURED_PART);
         assert_eq!(need, 3_093_824_854);
         // (cores, U, configured) -> (W, E, window budget, S, bound)
-        let table: [(usize, u64, Option<usize>, (usize, usize, u64, u64, WorkerBound)); 9] = [
+        type Row = (
+            usize,
+            u64,
+            Option<usize>,
+            (usize, usize, u64, u64, WorkerBound),
+        );
+        let table: [Row; 9] = [
             (16, 4 * gib, None, (1, 2, 1_974_598_656, 4 * gib, Memory)),
             (16, need, None, (1, 2, 773_456_214, need, Memory)),
-            (16, 16 * gib, None, (5, 2, 1_115_605_196, 3_435_973_836, Memory)),
+            (
+                16,
+                16 * gib,
+                None,
+                (5, 2, 1_115_605_196, 3_435_973_836, Memory),
+            ),
             (16, 64 * gib, None, (16, 2, 1_974_598_656, 4 * gib, Cores)),
             (8, 64 * gib, None, (8, 5, 2_789_012_992, 8 * gib, Cores)),
             (1, 4 * gib, None, (1, 1, 1_974_598_656, 4 * gib, Cores)),
-            (16, 4 * gib, Some(1), (1, 2, 1_974_598_656, 4 * gib, Configured)),
-            (16, 64 * gib, Some(4), (4, 11, 4_417_841_664, 16 * gib, Configured)),
+            (
+                16,
+                4 * gib,
+                Some(1),
+                (1, 2, 1_974_598_656, 4 * gib, Configured),
+            ),
+            (
+                16,
+                64 * gib,
+                Some(4),
+                (4, 11, 4_417_841_664, 16 * gib, Configured),
+            ),
             (2, 20 * gib, None, (2, 2, 8_417_049_600, 10 * gib, Cores)),
         ];
         for (cores, ceiling, configured, (w, e, budget, share, bound)) in table {
@@ -1040,10 +1060,7 @@ mod tests {
         let gib = 1u64 << 30;
         let free = RouteTuning::default();
         let group = DEFAULT_GROUP_MEMORY_BYTES;
-        assert_eq!(
-            spill_sizing(4 * gib, 16, 0, &free),
-            Ok((16, group, Cores))
-        );
+        assert_eq!(spill_sizing(4 * gib, 16, 0, &free), Ok((16, group, Cores)));
         assert_eq!(
             spill_sizing(4 * gib, 16, group, &free),
             Ok((16, group, Cores))
@@ -1056,10 +1073,7 @@ mod tests {
             spill_sizing(4 * gib, 16, gib, &free),
             Ok((4, group, Memory))
         );
-        assert_eq!(
-            spill_sizing(gib, 16, 0, &free),
-            Ok((16, gib / 16, Cores))
-        );
+        assert_eq!(spill_sizing(gib, 16, 0, &free), Ok((16, gib / 16, Cores)));
         assert_eq!(
             spill_sizing(4 * gib, 16, 4 * gib, &free),
             Ok((1, group, Memory))

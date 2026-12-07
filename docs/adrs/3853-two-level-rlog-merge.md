@@ -1662,7 +1662,9 @@ bytes.
   4's acceptance test). A range
   whose tracked ordering window would pass `U` falls back (S2) rather
   than running over the ceiling. (As built, a window carry over the
-  budget sends the whole unit back; see the #4963 correction below.)
+  budget sends the whole unit back; see the #4963 correction below. The
+  route sizes its workers, encode tasks and window budget so that their
+  tracked bytes fit `U`; see the #4982 correction below.)
 
 The two are separate on purpose: at the server defaults `U` is 5,368 MB
 (the D4 derivation table), below the RSS target, so a route that charged
@@ -1762,3 +1764,92 @@ test pins that a group per input spills more than 1.3 times the stored
 bytes, and that this refusal gives back the reservation before the
 two-level merge's admission (its F7 case). These are small fixtures, not a
 real hour, and S6's offline differential still sets the factor.
+
+## Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)" pointer="#4982 correction" -->
+
+S5 bounds the route's tracked bytes by `U`, and the route as #4963 built it
+did not size its workers to that bound. It ran one range worker per core of
+the unit's share, gave each worker `U / W`, and took the window budget as
+what was left of that share after the encode tasks' parts, saturating at
+one byte. On the measured shard-hour (issue #4982) at 16 cores and `U` =
+4,294,967,296 bytes, each of 16 range workers had a share of 268,435,456
+bytes, below the part target of 1,160,184,320, so the window budget was 1
+byte. The build opened 108,750 windows, against 1,250 at one worker, and
+tracked a peak of 10,427,406,505 bytes, 2.4 times `U`. The output was
+identical, at 32 % more CPU than one worker.
+
+This correction states how the route sizes itself
+(`RoutePlan::new` in `crates/ravel-maintain/src/rlog/scatter.rs`). `S` is a
+range worker's share `U / W` and `P` the memory split target.
+
+- **The window floor.** A quarter of `S`, rounded up, is kept for the
+  ordering window. The rest must hold at least two parts at `P`, the one
+  being cut and the one being encoded, so a worker fits when
+  `(S - ceil(S / 4)) / P >= 2`, which needs `S` of at least `8P / 3`.
+- **Encode tasks.** `E` is the parts that rest holds, capped at the core
+  share.
+- **Window budget.** `S - max(E, 2) * P`, which is at least the quarter
+  floor and, at the smallest share that fits, at least `2P / 3`.
+- **Range workers.** `W` is the core share when it fits, otherwise the
+  largest count that does, down to one. A configured `level2_workers`
+  count is used as given and is not lowered.
+- **Refusal.** When one worker does not fit, or the configured count does
+  not, the route refuses the unit before the spill with the label
+  `worker_memory`, and the two-level merge builds it.
+- **Spill workers.** The spill runs the largest count, up to the core
+  share, whose group memory, `min(256 MiB, U / W)`, or the largest input's
+  decode estimate when that is larger, fits `U` across the count. When the
+  largest input alone passes `U`, the route refuses with `worker_memory`
+  for the spill stage.
+- **The log line.** `scatter route built the unit` reports `spill_workers`,
+  `group_memory_bytes`, `range_workers`, `encode_tasks`,
+  `window_budget_bytes` and `worker_share_bytes`, and for each stage
+  whether the core share, the ceiling or a configured count set its worker
+  count (`spill_worker_bound`, `range_worker_bound`).
+
+Why a quarter: it is the largest floor that keeps the measured run on the
+route at one worker. At `U` = 4,294,967,296 and `P` = 1,160,184,320 the
+derivation gives one range worker of two encode tasks and a window budget
+of 1,974,598,656 bytes. A half floor would need `S` of at least `4P`, which
+is 4,640,737,280 bytes, and would refuse that unit. A floor of `S / k`
+leaves a budget of `2P / (k - 1)` at the smallest share that fits, so a
+smaller floor shrinks the budget toward the one-fragment windows above. At 8 workers
+and a large budget the same shard-hour held 143 MB at its peak over 1,256
+windows of 117,538,281 rows, so the window budget at one worker is not
+expected to bind there.
+
+Two charges of the build changed with it
+(`crates/ravel-maintain/src/rlog/scatter_build.rs`). The open part is now
+charged before the parts the cutter closed are queued: a closed part was
+charged twice, once as queued and once in the open estimate taken before
+the cut. And the batch of emitted rows is now handed to the part cutter at
+each window's end. That batch is not charged while it fills, and it was
+handed on only at 8,192 rows or at the stream's end, so it could hold
+several windows' rows.
+
+What stays loose: a window can pass its budget by its last fragment, and a
+part can pass its target by its last row. The batch of rows is not charged
+while it fills. Spill buffers and allocator overhead stay untracked as S5
+says.
+
+Measured on the differential fixture F8
+(`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`:
+60 inputs of 40 streams, 2,400 fragments, 16 cores) at `U` = 564,667 and
+`P` = 70,519:
+
+- **This derivation.** 3 range workers of 2 encode tasks, peak tracked
+  491,340 bytes, each worker at most 163,780 against a share of 188,222,
+  and 80 windows. The spill ran 13 workers, set by the ceiling. The output
+  is the two-level merge's.
+- **The #4963 derivation.** 16 range workers, a 1-byte window budget, 2,400
+  windows and a peak of 1,134,982 bytes, 2.0 times `U`.
+- **Workers capped by memory with no window floor.** 4 range workers, a
+  128-byte window budget, 2,400 windows and a peak of 568,173 bytes.
+- **This derivation without the two charge changes.** A peak of 593,814
+  bytes. With the batch change alone it was 611,260.
+
+At twice that `U` the derivation still picks 3 range workers, with 40
+windows, one per stream, and a peak of 734,382 against `U` of 1,129,334.
+These are test fixtures; the shard-hour figures above are from the issue.
