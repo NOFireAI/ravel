@@ -2071,6 +2071,22 @@ pub struct MaintenanceArgs {
     #[arg(long = "maintain-run-block-records", value_name = "N")]
     pub maintain_run_block_records: Option<usize>,
 
+    /// Try the one-pass scatter route (ADR-3853 S2) on each RLOG unit bound
+    /// for the two-level merge before that merge runs. The route is off
+    /// unless this flag is given. It spills each input once into extents
+    /// under `--maintain-scratch-dir` and builds the published segments from
+    /// them; a unit it refuses is built by the two-level merge. Without
+    /// `--maintain-scratch-dir` it is refused at startup.
+    #[arg(long = "maintain-rlog-scatter")]
+    pub maintain_rlog_scatter: bool,
+
+    /// The scratch the scatter route reserves before it spills, as a
+    /// percentage of the unit's inputs' stored bytes; 130 by default, the
+    /// two-level merge's figure, not a measurement of the spill. Below 100,
+    /// or without `--maintain-rlog-scatter`, it is refused at startup.
+    #[arg(long = "maintain-rlog-scatter-scratch-need-percent", value_name = "N")]
+    pub maintain_rlog_scatter_scratch_need_percent: Option<u32>,
+
     /// Whether this process takes bucket claims at all (ADR-1029 decision 5's
     /// escape hatch). `off` is the fleet-wide
     /// fallback for a store whose qualification record predates the CAS
@@ -9730,7 +9746,11 @@ impl Cli {
     /// `--maintain-level1-workers`, `--maintain-level2-workers` and
     /// `--maintain-run-block-records` into `config` (ADR-3853), refusing any of
     /// the last four at zero or without a directory, the rules `ravel-cli
-    /// maintain` applies to its spellings.
+    /// maintain` applies to its spellings. Also write `--maintain-rlog-scatter`
+    /// and `--maintain-rlog-scatter-scratch-need-percent`, refusing the route
+    /// without a directory and the percent without the route or below 100, as
+    /// `ravel-cli maintain` does for `--scatter` and
+    /// `--scatter-scratch-need-percent`.
     fn apply_maintain_scratch(
         &self,
         config: &mut ravel_maintain::CompactorConfig,
@@ -9738,6 +9758,7 @@ impl Cli {
         let m = &self.maintenance;
         if m.maintain_scratch_dir.is_none() {
             for (set, flag) in [
+                (m.maintain_rlog_scatter, "--maintain-rlog-scatter"),
                 (
                     m.maintain_scratch_max_bytes.is_some(),
                     "--maintain-scratch-max-bytes",
@@ -9785,10 +9806,26 @@ impl Cli {
                     anyhow::anyhow!("--maintain-run-block-records must be greater than 0: {e}")
                 })?;
         }
+        if let Some(percent) = m.maintain_rlog_scatter_scratch_need_percent {
+            if !m.maintain_rlog_scatter {
+                anyhow::bail!(
+                    "--maintain-rlog-scatter-scratch-need-percent has no effect without \
+                     --maintain-rlog-scatter"
+                );
+            }
+            if percent < 100 {
+                anyhow::bail!(
+                    "--maintain-rlog-scatter-scratch-need-percent must be at least 100, got \
+                     {percent}"
+                );
+            }
+            config.rlog_scatter_scratch_need_percent = percent;
+        }
         config.scratch_dir = m.maintain_scratch_dir.clone();
         config.scratch_max_bytes = m.maintain_scratch_max_bytes;
         config.level1_workers = m.maintain_level1_workers;
         config.level2_workers = m.maintain_level2_workers;
+        config.rlog_scatter_route = m.maintain_rlog_scatter;
         Ok(())
     }
 
@@ -19363,6 +19400,119 @@ mod tests {
                     "0",
                 ][..],
                 "--maintain-run-block-records must be greater than 0",
+            ),
+        ] {
+            let err = compactor(args).expect_err("refused");
+            assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
+        }
+    }
+
+    /// `--maintain-rlog-scatter` reaches `CompactorConfig::rlog_scatter_route`
+    /// and `--maintain-rlog-scatter-scratch-need-percent` reaches
+    /// `rlog_scatter_scratch_need_percent`. Omitted, both stay at
+    /// `CompactorConfig::default()`'s values (route off, 130 percent), with or
+    /// without a scratch directory.
+    #[test]
+    fn maintain_rlog_scatter_flags_reach_the_compactor_config() {
+        let defaults = ravel_maintain::CompactorConfig::default();
+        assert_eq!(
+            (
+                defaults.rlog_scatter_route,
+                defaults.rlog_scatter_scratch_need_percent
+            ),
+            (false, 130)
+        );
+        for args in [&[][..], &["--maintain-scratch-dir", "/scratch"][..]] {
+            let unset = compactor(args).expect("resolve");
+            assert_eq!(
+                (
+                    unset.rlog_scatter_route,
+                    unset.rlog_scatter_scratch_need_percent
+                ),
+                (
+                    defaults.rlog_scatter_route,
+                    defaults.rlog_scatter_scratch_need_percent
+                ),
+                "{args:?}"
+            );
+        }
+
+        let route_only = compactor(&[
+            "--maintain-scratch-dir",
+            "/scratch",
+            "--maintain-rlog-scatter",
+        ])
+        .expect("resolve");
+        assert_eq!(
+            (
+                route_only.rlog_scatter_route,
+                route_only.rlog_scatter_scratch_need_percent
+            ),
+            (true, 130)
+        );
+
+        for percent in [100u32, 175] {
+            let both = compactor(&[
+                "--maintain-scratch-dir",
+                "/scratch",
+                "--maintain-rlog-scatter",
+                "--maintain-rlog-scatter-scratch-need-percent",
+                &percent.to_string(),
+            ])
+            .expect("resolve");
+            assert_eq!(
+                (
+                    both.rlog_scatter_route,
+                    both.rlog_scatter_scratch_need_percent
+                ),
+                (true, percent)
+            );
+        }
+    }
+
+    /// The scatter route is refused at startup without
+    /// `--maintain-scratch-dir`, and its need percent without
+    /// `--maintain-rlog-scatter` or below 100, with the wording `ravel-cli
+    /// maintain` uses for `--scatter` and `--scatter-scratch-need-percent`.
+    #[test]
+    fn maintain_rlog_scatter_flags_are_refused_without_their_prerequisites() {
+        for (args, needle) in [
+            (
+                &["--maintain-rlog-scatter"][..],
+                "--maintain-rlog-scatter has no effect without --maintain-scratch-dir",
+            ),
+            (
+                &[
+                    "--maintain-rlog-scatter",
+                    "--maintain-rlog-scatter-scratch-need-percent",
+                    "150",
+                ][..],
+                "--maintain-rlog-scatter has no effect without --maintain-scratch-dir",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter-scratch-need-percent",
+                    "150",
+                ][..],
+                "--maintain-rlog-scatter-scratch-need-percent has no effect without \
+                 --maintain-rlog-scatter",
+            ),
+            (
+                &["--maintain-rlog-scatter-scratch-need-percent", "150"][..],
+                "--maintain-rlog-scatter-scratch-need-percent has no effect without \
+                 --maintain-rlog-scatter",
+            ),
+            (
+                &[
+                    "--maintain-scratch-dir",
+                    "/scratch",
+                    "--maintain-rlog-scatter",
+                    "--maintain-rlog-scatter-scratch-need-percent",
+                    "99",
+                ][..],
+                "--maintain-rlog-scatter-scratch-need-percent must be at least 100, got 99",
             ),
         ] {
             let err = compactor(args).expect_err("refused");
