@@ -374,65 +374,20 @@ fn traces_request(seed: u64, spans: usize) -> ExportTraceServiceRequest {
     }
 }
 
-/// `ChunkedBody` as it was before the contiguous identity decode: the oracle
-/// for "the same error as today" and the old path of the cost probe.
-struct LegacyChunkedBody {
-    chunks: Vec<Bytes>,
-    cursor: usize,
-    remaining: usize,
-}
-
-impl LegacyChunkedBody {
-    fn new(chunks: Vec<Bytes>) -> Self {
-        let remaining = chunks.iter().map(Bytes::len).sum();
-        Self {
-            chunks,
-            cursor: 0,
-            remaining,
-        }
-    }
-}
-
-impl Buf for LegacyChunkedBody {
-    fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    fn chunk(&self) -> &[u8] {
-        self.chunks
-            .get(self.cursor)
-            .map_or(&[][..], |chunk| chunk.as_ref())
-    }
-
-    fn advance(&mut self, cnt: usize) {
-        let mut left = cnt.min(self.remaining);
-        while left > 0 {
-            let Some(current) = self.chunks.get_mut(self.cursor) else {
-                break;
-            };
-            let taken = left.min(current.len());
-            current.advance(taken);
-            left -= taken;
-            self.remaining -= taken;
-            if current.is_empty() {
-                self.cursor += 1;
-            }
-        }
-    }
-}
-
-/// `body` cut at each of `cuts` (sorted, clamped, duplicates kept, so empty
-/// chunks occur too).
+/// `body` cut at each of `cuts` (sorted and clamped). Empty pieces are
+/// dropped, as the inflate never retains an empty chunk.
 fn pieces(body: &[u8], cuts: &[usize]) -> Vec<Bytes> {
     let mut cuts: Vec<usize> = cuts.iter().map(|cut| (*cut).min(body.len())).collect();
     cuts.sort_unstable();
-    let mut out = Vec::with_capacity(cuts.len() + 1);
+    cuts.push(body.len());
+    let mut out = Vec::with_capacity(cuts.len());
     let mut start = 0;
     for cut in cuts {
-        out.push(Bytes::copy_from_slice(&body[start..cut]));
+        if cut > start {
+            out.push(Bytes::copy_from_slice(&body[start..cut]));
+        }
         start = cut;
     }
-    out.push(Bytes::copy_from_slice(&body[start..]));
     out
 }
 
@@ -570,8 +525,8 @@ fn traces_decode_the_same_from_the_slice_and_from_every_split() {
 
 /// Truncated at every byte offset, a one-resource request fails on the
 /// contiguous path, on the chunked path (split at a second offset too), and
-/// on the chunked body as it was before this change, all with the same error
-/// text, so the handler's 400 body is unchanged. A one-resource request is one
+/// on the one-chunk `ChunkedBody` the identity path decoded through before
+/// this change, all with the same error text, so the handler's 400 body is unchanged. A one-resource request is one
 /// top-level field, so no prefix ends on a field boundary.
 #[test]
 fn a_truncated_body_fails_with_the_same_error_on_every_path() {
@@ -587,9 +542,9 @@ fn a_truncated_body_fails_with_the_same_error_on_every_path() {
         let prefix = &encoded[..cut];
         let contiguous = assert_paths_agree::<ExportLogsServiceRequest>(prefix, &[cut / 2])
             .expect_err("a truncated body is an error");
-        let legacy = outcome(ExportLogsServiceRequest::decode(LegacyChunkedBody::new(
-            vec![Bytes::copy_from_slice(prefix)],
-        )))
+        let legacy = outcome(ExportLogsServiceRequest::decode(ChunkedBody::new(vec![
+            Bytes::copy_from_slice(prefix),
+        ])))
         .expect_err("a truncated body is an error before this change too");
         assert_eq!(contiguous, legacy, "cut {cut}");
     }
@@ -739,7 +694,7 @@ fn probe_record(rng: &mut Rng, attributes: usize) -> LogRecord {
 ///
 /// Decodes one 2,000-record logs request with 38 attributes per record on
 /// the old and new identity paths (one-chunk `ChunkedBody` against the slice)
-/// and the old and new chunked paths (64 KiB chunks), interleaved, and prints
+/// and on the unchanged gzip path's 64 KiB chunks, interleaved, and prints
 /// nanoseconds per record with the load average beside each repetition. CPU
 /// timings are reported, not asserted (ADR-3492); the figures asserted are
 /// the record count each decode produced and the number of rows printed.
@@ -783,9 +738,9 @@ fn identity_decode_cost_probe() {
             .map(|scope| scope.log_records.len())
             .sum()
     };
-    let paths: [(&str, &dyn Fn() -> ExportLogsServiceRequest); 4] = [
+    let paths: [(&str, &dyn Fn() -> ExportLogsServiceRequest); 3] = [
         ("identity old (one-chunk ChunkedBody)", &|| {
-            ExportLogsServiceRequest::decode(LegacyChunkedBody::new(vec![encoded.clone()]))
+            ExportLogsServiceRequest::decode(ChunkedBody::new(vec![encoded.clone()]))
                 .expect("decodes")
         }),
         ("identity new (contiguous slice)", &|| {
@@ -793,11 +748,7 @@ fn identity_decode_cost_probe() {
                 .decode()
                 .expect("decodes")
         }),
-        ("chunked old (64 KiB chunks)", &|| {
-            ExportLogsServiceRequest::decode(LegacyChunkedBody::new(chunks.clone()))
-                .expect("decodes")
-        }),
-        ("chunked new (64 KiB chunks)", &|| {
+        ("gzip chunks (64 KiB, unchanged)", &|| {
             OtlpBody::Chunked(ChunkedBody::new(chunks.clone()))
                 .decode()
                 .expect("decodes")

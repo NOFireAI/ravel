@@ -117,57 +117,29 @@ fn parse_content_encoding(headers: &HeaderMap) -> ContentCoding {
 /// buffer, decoded from its slice by [`OtlpBody::decode`].
 #[derive(Debug)]
 pub(crate) struct ChunkedBody {
-    /// The chunk [`Buf::chunk`] reads from, non-empty whenever `remaining` is
-    /// nonzero. A fully read chunk is dropped when the next one replaces it.
-    current: Bytes,
-    /// The chunks after `current`, not yet read.
-    rest: std::vec::IntoIter<Bytes>,
+    chunks: Vec<Bytes>,
+    /// Index of the chunk [`Buf::chunk`] reads from. Every earlier chunk is
+    /// fully consumed, and `chunks[cursor]` is non-empty whenever `remaining`
+    /// is nonzero.
+    cursor: usize,
     remaining: usize,
 }
 
 impl ChunkedBody {
     fn new(chunks: Vec<Bytes>) -> Self {
         let remaining = chunks.iter().map(Bytes::len).sum();
-        let mut rest = chunks.into_iter();
-        let current = rest.find(|chunk| !chunk.is_empty()).unwrap_or_default();
         Self {
-            current,
-            rest,
+            chunks,
+            cursor: 0,
             remaining,
         }
     }
 
-    /// Byte length of every unread non-empty chunk, for the accounting
-    /// assertions: the charged figure must equal this total, not merely the
-    /// decompressed length.
+    /// Byte length of every retained chunk, for the accounting assertions: the
+    /// charged figure must equal this total, not merely the decompressed length.
     #[cfg(test)]
     fn chunk_lens(&self) -> Vec<usize> {
-        std::iter::once(&self.current)
-            .chain(self.rest.as_slice())
-            .map(Bytes::len)
-            .filter(|len| *len > 0)
-            .collect()
-    }
-
-    /// The advance [`Buf::advance`] falls back to when `cnt` reaches the end
-    /// of the current chunk or crosses into later ones.
-    fn advance_across_chunks(&mut self, cnt: usize) {
-        let mut left = cnt.min(self.remaining);
-        self.remaining -= left;
-        loop {
-            if left < self.current.len() {
-                self.current.advance(left);
-                return;
-            }
-            left -= self.current.len();
-            match self.rest.find(|chunk| !chunk.is_empty()) {
-                Some(next) => self.current = next,
-                None => {
-                    self.current = Bytes::new();
-                    return;
-                }
-            }
-        }
+        self.chunks.iter().map(Bytes::len).collect()
     }
 }
 
@@ -177,20 +149,27 @@ impl Buf for ChunkedBody {
     }
 
     fn chunk(&self) -> &[u8] {
-        &self.current
+        self.chunks
+            .get(self.cursor)
+            .map_or(&[][..], |chunk| chunk.as_ref())
     }
 
-    /// An advance that stays inside the current chunk moves only that chunk's
-    /// start. `cnt` is clamped to what is left rather than panicking on an
-    /// over-advance: prost never advances past `remaining`, and an ingest path
-    /// that mis-decoded should return a 400 from the decoder, not abort the
-    /// request task.
+    /// `cnt` is clamped to what is left rather than panicking on an over-advance:
+    /// prost never advances past `remaining`, and an ingest path that mis-decoded
+    /// should return a 400 from the decoder, not abort the request task.
     fn advance(&mut self, cnt: usize) {
-        if cnt < self.current.len() {
-            self.current.advance(cnt);
-            self.remaining -= cnt;
-        } else {
-            self.advance_across_chunks(cnt);
+        let mut left = cnt.min(self.remaining);
+        while left > 0 {
+            let Some(current) = self.chunks.get_mut(self.cursor) else {
+                break;
+            };
+            let taken = left.min(current.len());
+            current.advance(taken);
+            left -= taken;
+            self.remaining -= taken;
+            if current.is_empty() {
+                self.cursor += 1;
+            }
         }
     }
 }
