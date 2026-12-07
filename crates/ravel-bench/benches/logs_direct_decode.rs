@@ -113,7 +113,10 @@ struct Round {
 
 impl Round {
     fn run(&self, arm: Arm) -> &ArmRun {
-        self.runs.iter().find(|r| r.arm == arm).expect("every arm ran")
+        self.runs
+            .iter()
+            .find(|r| r.arm == arm)
+            .expect("every arm ran")
     }
 
     fn whole(&self, arm: Arm) -> f64 {
@@ -234,7 +237,10 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     println!();
-    println!("whole-arm thread CPU per line, us, over {} rounds", rounds.len());
+    println!(
+        "whole-arm thread CPU per line, us, over {} rounds",
+        rounds.len()
+    );
     println!("{:<5} {:>8} {:>8} {:>8}", "arm", "min", "median", "max");
     for arm in Arm::ALL {
         let (lo, med, hi) = min_med_max(rounds.iter().map(|r| r.whole(arm)).collect());
@@ -245,8 +251,16 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             "round {i} load {} waited {:.0} s{} order {}",
             r.load_before,
             r.waited.as_secs_f64(),
-            if r.load_still_high { " (still above 8)" } else { "" },
-            r.order.iter().map(|a| a.name()).collect::<Vec<_>>().join(" ")
+            if r.load_still_high {
+                " (still above 8)"
+            } else {
+                ""
+            },
+            r.order
+                .iter()
+                .map(|a| a.name())
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
 
@@ -274,7 +288,10 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         println!();
     }
     for (label, f) in [
-        ("unstaged", (|s: &ArmRun| s.stages.whole.saturating_sub(s.stages.staged())) as fn(&ArmRun) -> u64),
+        (
+            "unstaged",
+            (|s: &ArmRun| s.stages.whole.saturating_sub(s.stages.staged())) as fn(&ArmRun) -> u64,
+        ),
         ("whole", |s: &ArmRun| s.stages.whole),
     ] {
         print!("{label:<16}");
@@ -289,9 +306,16 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     let mut kill = Vec::new();
     let r_med = min_med_max(rounds.iter().map(|r| r.whole(Arm::Row)).collect()).1;
     for arm in [Arm::DirectN, Arm::DirectOne] {
-        let (lo, med, hi) =
-            min_med_max(rounds.iter().map(|r| r.whole(Arm::Row) - r.whole(arm)).collect());
-        println!("R - {:<4} min {lo:.3} median {med:.3} max {hi:.3}", arm.name());
+        let (lo, med, hi) = min_med_max(
+            rounds
+                .iter()
+                .map(|r| r.whole(Arm::Row) - r.whole(arm))
+                .collect(),
+        );
+        println!(
+            "R - {:<4} min {lo:.3} median {med:.3} max {hi:.3}",
+            arm.name()
+        );
         kill.push((
             format!("{}: saving < 3", arm.name()),
             med < 3.0,
@@ -300,7 +324,10 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         kill.push((
             format!("{}: saving < R - 24 when R > 27", arm.name()),
             r_med > 27.0 && med < r_med - 24.0,
-            format!("R median {r_med:.3}, R - 24 = {:.3}, saving {med:.3}", r_med - 24.0),
+            format!(
+                "R median {r_med:.3}, R - 24 = {:.3}, saving {med:.3}",
+                r_med - 24.0
+            ),
         ));
     }
     let objects_differ = rounds
@@ -323,7 +350,11 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         )
         .1
     };
-    let (enc_r, enc_n, enc_1) = (encode(Arm::Row), encode(Arm::DirectN), encode(Arm::DirectOne));
+    let (enc_r, enc_n, enc_1) = (
+        encode(Arm::Row),
+        encode(Arm::DirectN),
+        encode(Arm::DirectOne),
+    );
     kill.push((
         "D-N encode > R encode + 1 and D-1 does not recover it".to_string(),
         enc_n > enc_r + 1.0 && enc_1 > enc_r + 1.0,
@@ -339,10 +370,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             if *hit { "HOLDS" } else { "does not hold" }
         );
     }
-    println!(
-        "verdict: {}",
-        if killed { "KILLED" } else { "not killed" }
-    );
+    println!("verdict: {}", if killed { "KILLED" } else { "not killed" });
     println!("checks: {}", if all_pass { "all pass" } else { "FAILED" });
     Ok(all_pass)
 }

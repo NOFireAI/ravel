@@ -20,7 +20,9 @@ profile (release with thin LTO, one codegen unit). Cargo built with
 ## Commit and commands
 
 Measured tree: commit `a623169` (the bench's wip commit on top of
-`6a2f89b`). The bench source is unchanged after it apart from formatting.
+`6a2f89b`). Later commits change the bench source only by formatting, one
+clippy fix (`*cfg` for `cfg.clone()` on a `Copy` config) and the bail reason
+for a shard index past the shard count, which the run never reaches.
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo bench -p ravel-bench --bench logs_direct_decode -- \
@@ -144,6 +146,9 @@ Each distinguishing test was shown failing against a mutant walker:
   residuals: the generated-request differential and the residual test fail.
 - (c) a fixture build inside an arm's timer: the harness test and both check
   tests fail.
+- (d) the walker charges 0 projected bytes per record: the fixture, generated
+  and mutation differentials fail on `projection`, and the harness test fails
+  its projection check.
 
 ## Kill criteria
 
@@ -154,7 +159,7 @@ Pre-registered from the dispatch, evaluated on the medians above:
 | saving < 3 µs/line | does not hold: D-N 5.862, D-1 5.722 |
 | saving < R - 24 when R > 27 | **holds**: R 31.960, so R - 24 = 7.960, and the saving is D-N 5.862, D-1 5.722 |
 | object bytes differ | does not hold: byte-equal in all 5 rounds |
-| D-N encode > R encode + 1 µs/line, and D-1 does not recover it | does not hold: median encode R 17.217, D-N 18.239 (+1.022, over the bound), D-1 17.374 (+0.157, recovers it) |
+| D-N encode > R encode + 1 µs/line, and D-1 does not recover it | does not hold: encode stage median over the five runs R 17.217, D-N 18.239 (+1.022, over the bound), D-1 17.374 (+0.157, recovers it); the stage table's D-1 17.395 is the median whole-arm run's encode |
 
 On this host the encode stage alone is 17.2 µs/line and the walker does not
 change it, so passing the second criterion here (an arm at or under 24

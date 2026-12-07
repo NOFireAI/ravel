@@ -96,7 +96,10 @@ fn assert_walk_equals_row_path(body: &[u8], cfg: &WalkConfig, what: &str) -> usi
     let mut pieces = 0;
     for (shard, (piece, batch)) in walked.pieces.into_iter().zip(row.batches).enumerate() {
         let Some(batch) = batch else {
-            assert_eq!(piece.num_rows, 0, "{what}: shard {shard} rows the row path has not");
+            assert_eq!(
+                piece.num_rows, 0,
+                "{what}: shard {shard} rows the row path has not"
+            );
             continue;
         };
         assert_eq!(piece, batch, "{what}: shard {shard} batch");
@@ -197,10 +200,19 @@ fn scope(name: &str, version: &str, attributes: Vec<KeyValue>) -> Instrumentatio
 
 /// Hand-built requests, each covering a shape the fixture does not.
 fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
-    let host = |n: usize| vec![s("host.name", &format!("host-{n}")), s("service.name", "api")];
+    let host = |n: usize| {
+        vec![
+            s("host.name", &format!("host-{n}")),
+            s("service.name", "api"),
+        ]
+    };
     let mut cases = Vec::new();
 
-    let mut dup = record(ts, "duplicate keys", vec![s("k", "first"), s("k", "second")]);
+    let mut dup = record(
+        ts,
+        "duplicate keys",
+        vec![s("k", "first"), s("k", "second")],
+    );
     dup.attributes.push(i("k", 7));
     dup.attributes.push(i("k", 8));
     dup.attributes.push(s("other", "x"));
@@ -242,7 +254,10 @@ fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
         "empty strings",
         request(vec![resource_logs(
             vec![s("host.name", ""), s("", "empty key")],
-            vec![scope_logs(Some(scope("", "", vec![s("", "")])), vec![empty])],
+            vec![scope_logs(
+                Some(scope("", "", vec![s("", "")])),
+                vec![empty],
+            )],
         )]),
     ));
 
@@ -279,7 +294,11 @@ fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
                 b("res.bool", true),
             ],
             vec![scope_logs(
-                Some(scope("lib", "1.0", vec![i("sc.int", 9), b("sc.bool", false)])),
+                Some(scope(
+                    "lib",
+                    "1.0",
+                    vec![i("sc.int", 9), b("sc.bool", false)],
+                )),
                 vec![typed, untimed],
             )],
         )]),
@@ -290,10 +309,19 @@ fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
         request(vec![resource_logs(
             host(3),
             vec![
-                scope_logs(Some(scope("a", "1", vec![s("x", "1")])), vec![record(ts, "a", vec![s("r", "1")])]),
+                scope_logs(
+                    Some(scope("a", "1", vec![s("x", "1")])),
+                    vec![record(ts, "a", vec![s("r", "1")])],
+                ),
                 scope_logs(None, vec![record(ts, "none", vec![s("r", "2")])]),
-                scope_logs(Some(scope("b", "", vec![])), vec![record(ts, "b", vec![i("r", 3)])]),
-                scope_logs(Some(scope("a", "1", vec![s("x", "1")])), vec![record(ts, "a again", vec![])]),
+                scope_logs(
+                    Some(scope("b", "", vec![])),
+                    vec![record(ts, "b", vec![i("r", 3)])],
+                ),
+                scope_logs(
+                    Some(scope("a", "1", vec![s("x", "1")])),
+                    vec![record(ts, "a again", vec![])],
+                ),
             ],
         )]),
     ));
@@ -305,7 +333,10 @@ fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
                 .map(|n| {
                     resource_logs(
                         host(100 + n),
-                        vec![scope_logs(None, vec![record(ts + n as i64, "one", vec![s("n", &n.to_string())])])],
+                        vec![scope_logs(
+                            None,
+                            vec![record(ts + n as i64, "one", vec![s("n", &n.to_string())])],
+                        )],
                     )
                 })
                 .collect(),
@@ -323,7 +354,8 @@ fn generated(ts: i64) -> Vec<(&'static str, Vec<u8>)> {
                             None,
                             (0..50)
                                 .map(|r| {
-                                    let mut attrs = vec![s("seq", &r.to_string()), i("n", n as i64)];
+                                    let mut attrs =
+                                        vec![s("seq", &r.to_string()), i("n", n as i64)];
                                     if r % 3 == 0 {
                                         attrs.push(d("ratio", r as f64 / 7.0));
                                     }
@@ -359,7 +391,10 @@ fn duplicate_keys_land_in_residuals_in_wire_order() {
     let (_, body) = generated(ingest - SECOND).into_iter().next().unwrap();
     let walked = walk_request(&body, &cfg).unwrap();
     let piece = walked.pieces.iter().find(|p| p.num_rows > 0).unwrap();
-    let residual: Vec<_> = piece.residual_attrs[1].iter().map(|(k, v)| (k.as_str(), format!("{v:?}"))).collect();
+    let residual: Vec<_> = piece.residual_attrs[1]
+        .iter()
+        .map(|(k, v)| (k.as_str(), format!("{v:?}")))
+        .collect();
     assert_eq!(residual.len(), 3, "{residual:?}");
     assert_eq!(residual[0].0, "k");
     assert!(residual[0].1.contains("second"), "{residual:?}");
@@ -378,9 +413,16 @@ fn walker_bails_where_the_row_path_changes_or_refuses_the_request() {
     let ingest = now_ns();
     let ts = ingest - SECOND;
     let cfg = walk_config(ingest);
-    let one = |r: LogRecord| request(vec![resource_logs(vec![s("host.name", "h")], vec![scope_logs(None, vec![r])])]);
+    let one = |r: LogRecord| {
+        request(vec![resource_logs(
+            vec![s("host.name", "h")],
+            vec![scope_logs(None, vec![r])],
+        )])
+    };
     let mut body_int = record(ts, "", vec![]);
-    body_int.body = Some(AnyValue { value: Some(any_value::Value::IntValue(1)) });
+    body_int.body = Some(AnyValue {
+        value: Some(any_value::Value::IntValue(1)),
+    });
     let mut body_none = record(ts, "", vec![]);
     body_none.body = None;
     let mut bad_trace = record(ts, "x", vec![]);
@@ -389,37 +431,97 @@ fn walker_bails_where_the_row_path_changes_or_refuses_the_request() {
     bad_span.span_id = vec![1; 9];
     let mut bad_sev = record(ts, "x", vec![]);
     bad_sev.severity_number = 256;
-    let array = kv("a", any_value::Value::ArrayValue(ArrayValue { values: vec![] }));
-    let kvlist = kv("a", any_value::Value::KvlistValue(KeyValueList { values: vec![] }));
+    let array = kv(
+        "a",
+        any_value::Value::ArrayValue(ArrayValue { values: vec![] }),
+    );
+    let kvlist = kv(
+        "a",
+        any_value::Value::KvlistValue(KeyValueList { values: vec![] }),
+    );
     let bytes = kv("a", any_value::Value::BytesValue(vec![1]));
-    let no_value = KeyValue { key: "a".to_string(), value: None, ..Default::default() };
+    let no_value = KeyValue {
+        key: "a".to_string(),
+        value: None,
+        ..Default::default()
+    };
     let long_key = s(&"k".repeat(257), "v");
     let long_value = s("k", &"v".repeat(8_193));
     let cases: Vec<(&str, Vec<u8>, Bail)> = vec![
-        ("array attribute", one(record(ts, "x", vec![array])), Bail::UnsupportedValue("array")),
-        ("kvlist attribute", one(record(ts, "x", vec![kvlist])), Bail::UnsupportedValue("kvlist")),
-        ("bytes attribute", one(record(ts, "x", vec![bytes])), Bail::UnsupportedValue("bytes")),
-        ("attribute with no value", one(record(ts, "x", vec![no_value])), Bail::MissingValue),
+        (
+            "array attribute",
+            one(record(ts, "x", vec![array])),
+            Bail::UnsupportedValue("array"),
+        ),
+        (
+            "kvlist attribute",
+            one(record(ts, "x", vec![kvlist])),
+            Bail::UnsupportedValue("kvlist"),
+        ),
+        (
+            "bytes attribute",
+            one(record(ts, "x", vec![bytes])),
+            Bail::UnsupportedValue("bytes"),
+        ),
+        (
+            "attribute with no value",
+            one(record(ts, "x", vec![no_value])),
+            Bail::MissingValue,
+        ),
         ("int body", one(body_int), Bail::NonStringBody),
         ("absent body", one(body_none), Bail::NonStringBody),
-        ("15-byte trace id", one(bad_trace), Bail::IdLength("trace_id")),
+        (
+            "15-byte trace id",
+            one(bad_trace),
+            Bail::IdLength("trace_id"),
+        ),
         ("9-byte span id", one(bad_span), Bail::IdLength("span_id")),
         ("severity 256", one(bad_sev), Bail::Severity),
-        ("event 10 days old", one(record(ingest - 10 * 86_400 * SECOND, "x", vec![])), Bail::Timestamp),
-        ("257-byte key", one(record(ts, "x", vec![long_key])), Bail::Limit("attribute key length")),
-        ("8193-byte value", one(record(ts, "x", vec![long_value])), Bail::Limit("attribute value length")),
-        ("65537-byte body", one(record(ts, &"b".repeat(65_537), vec![])), Bail::Limit("body length")),
+        (
+            "event 10 days old",
+            one(record(ingest - 10 * 86_400 * SECOND, "x", vec![])),
+            Bail::Timestamp,
+        ),
+        (
+            "257-byte key",
+            one(record(ts, "x", vec![long_key])),
+            Bail::Limit("attribute key length"),
+        ),
+        (
+            "8193-byte value",
+            one(record(ts, "x", vec![long_value])),
+            Bail::Limit("attribute value length"),
+        ),
+        (
+            "65537-byte body",
+            one(record(ts, &"b".repeat(65_537), vec![])),
+            Bail::Limit("body length"),
+        ),
         (
             "129 record attributes",
-            one(record(ts, "x", (0..129).map(|n| s(&format!("a{n}"), "v")).collect())),
+            one(record(
+                ts,
+                "x",
+                (0..129).map(|n| s(&format!("a{n}"), "v")).collect(),
+            )),
             Bail::Limit("attributes per record"),
         ),
         (
             "ScopeLogs with no records",
-            request(vec![resource_logs(vec![], vec![scope_logs(None, vec![record(ts, "x", vec![])]), scope_logs(None, vec![])])]),
+            request(vec![resource_logs(
+                vec![],
+                vec![
+                    scope_logs(None, vec![record(ts, "x", vec![])]),
+                    scope_logs(None, vec![]),
+                ],
+            )]),
             Bail::EmptyGroup,
         ),
-        ("ResourceLogs with no scopes", request(vec![resource_logs(vec![], vec![])]), Bail::EmptyGroup),
+        (
+            "ResourceLogs with no scopes",
+            request(vec![resource_logs(vec![], vec![])]),
+            Bail::EmptyGroup,
+        ),
     ];
     let rules = rules();
     let mut row_path_stores = Vec::new();
@@ -482,23 +584,77 @@ fn walker_bails_on_invalid_utf8_in_every_string_field_prost_validates() {
     let mut sl = scope_logs(None, vec![base()]);
     sl.schema_url = MARK.to_string();
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
-        ("LogRecord.severity_text", one(vec![], None, sev), "LogRecord.severity_text"),
-        ("LogRecord.event_name", one(vec![], None, event), "LogRecord.event_name"),
-        ("LogRecord.body", one(vec![], None, record(ts, MARK, vec![])), "AnyValue.string_value"),
-        ("record attribute key", one(vec![], None, record(ts, "b", vec![s(MARK, "v")])), "KeyValue.key"),
-        ("record attribute value", one(vec![], None, record(ts, "b", vec![s("k", MARK)])), "AnyValue.string_value"),
-        ("resource attribute key", one(vec![s(MARK, "v")], None, base()), "KeyValue.key"),
-        ("resource attribute value", one(vec![s("k", MARK)], None, base()), "AnyValue.string_value"),
-        ("scope name", one(vec![], Some(scope(MARK, "", vec![])), base()), "InstrumentationScope.name"),
-        ("scope version", one(vec![], Some(scope("", MARK, vec![])), base()), "InstrumentationScope.version"),
-        ("scope attribute value", one(vec![], Some(scope("", "", vec![s("k", MARK)])), base()), "AnyValue.string_value"),
-        ("ResourceLogs.schema_url", request(vec![rl_schema]), "ResourceLogs.schema_url"),
-        ("ScopeLogs.schema_url", request(vec![resource_logs(vec![], vec![sl])]), "ScopeLogs.schema_url"),
+        (
+            "LogRecord.severity_text",
+            one(vec![], None, sev),
+            "LogRecord.severity_text",
+        ),
+        (
+            "LogRecord.event_name",
+            one(vec![], None, event),
+            "LogRecord.event_name",
+        ),
+        (
+            "LogRecord.body",
+            one(vec![], None, record(ts, MARK, vec![])),
+            "AnyValue.string_value",
+        ),
+        (
+            "record attribute key",
+            one(vec![], None, record(ts, "b", vec![s(MARK, "v")])),
+            "KeyValue.key",
+        ),
+        (
+            "record attribute value",
+            one(vec![], None, record(ts, "b", vec![s("k", MARK)])),
+            "AnyValue.string_value",
+        ),
+        (
+            "resource attribute key",
+            one(vec![s(MARK, "v")], None, base()),
+            "KeyValue.key",
+        ),
+        (
+            "resource attribute value",
+            one(vec![s("k", MARK)], None, base()),
+            "AnyValue.string_value",
+        ),
+        (
+            "scope name",
+            one(vec![], Some(scope(MARK, "", vec![])), base()),
+            "InstrumentationScope.name",
+        ),
+        (
+            "scope version",
+            one(vec![], Some(scope("", MARK, vec![])), base()),
+            "InstrumentationScope.version",
+        ),
+        (
+            "scope attribute value",
+            one(vec![], Some(scope("", "", vec![s("k", MARK)])), base()),
+            "AnyValue.string_value",
+        ),
+        (
+            "ResourceLogs.schema_url",
+            request(vec![rl_schema]),
+            "ResourceLogs.schema_url",
+        ),
+        (
+            "ScopeLogs.schema_url",
+            request(vec![resource_logs(vec![], vec![sl])]),
+            "ScopeLogs.schema_url",
+        ),
     ];
     for (what, valid, field) in cases {
-        assert!(walk_request(&valid, &cfg).is_ok(), "{what}: valid form bailed");
+        assert!(
+            walk_request(&valid, &cfg).is_ok(),
+            "{what}: valid form bailed"
+        );
         let invalid = with_invalid_utf8(&valid);
-        assert!(ExportLogsServiceRequest::decode(&invalid[..]).is_err(), "{what}: prost accepted");
+        assert!(
+            ExportLogsServiceRequest::decode(&invalid[..]).is_err(),
+            "{what}: prost accepted"
+        );
         assert_eq!(bail_of(&invalid, &cfg), Bail::InvalidUtf8(field), "{what}");
     }
 }
@@ -528,7 +684,10 @@ fn mutated_requests_bail_or_equal_the_row_path() {
             }
         }
         Ok(_) => {
-            assert!(row_path(mutated, &cfg, &rules).is_ok(), "{what}: walker accepted what the row path does not store unchanged");
+            assert!(
+                row_path(mutated, &cfg, &rules).is_ok(),
+                "{what}: walker accepted what the row path does not store unchanged"
+            );
             assert_walk_equals_row_path(mutated, &cfg, &what);
             accepted += 1;
         }
@@ -543,7 +702,10 @@ fn mutated_requests_bail_or_equal_the_row_path() {
             check(&m, format!("byte {at} xor {mask:#04x}"));
         }
     }
-    println!("{} mutations: {accepted} walked equal, {bailed} bailed ({stricter} the row path stores unchanged)", body.len() * 4);
+    println!(
+        "{} mutations: {accepted} walked equal, {bailed} bailed ({stricter} the row path stores unchanged)",
+        body.len() * 4
+    );
     assert!(accepted > body.len() / 2, "accepted {accepted}");
     assert!(bailed > body.len(), "bailed {bailed}");
 }
@@ -573,7 +735,10 @@ fn harness_arms_write_byte_equal_objects_and_pass_every_check() {
     for c in &results {
         assert!(c.pass, "{}: {}", c.name, c.detail);
     }
-    assert_eq!(runs[0].objects.iter().flatten().count(), 2 * SHARDS as usize);
+    assert_eq!(
+        runs[0].objects.iter().flatten().count(),
+        2 * SHARDS as usize
+    );
     for run in &runs {
         assert_eq!(run.lines_sent, 8_000);
         assert!(run.stages.whole >= run.stages.staged(), "{:?}", run.arm);
@@ -597,7 +762,10 @@ fn a_fixture_build_inside_an_arm_timer_fails_the_check() {
     }
     assert_eq!(runs[1].builds_in_timer, 1);
     let results = checks(&runs).unwrap();
-    let c = results.iter().find(|c| c.name == "no fixture build inside an arm's timer").unwrap();
+    let c = results
+        .iter()
+        .find(|c| c.name == "no fixture build inside an arm's timer")
+        .unwrap();
     assert!(!c.pass, "{}", c.detail);
     assert!(results.iter().filter(|c| !c.pass).count() == 1);
 }

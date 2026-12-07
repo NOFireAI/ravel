@@ -19,9 +19,8 @@ use ravel_ingest::IngestConfig;
 use ravel_ipcrypt::rules::TenantRules;
 use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder};
 use ravel_logseg::{
-    AttrValue, Bitmap, ColumnarLogBatch, DynCells, DynColumn,
-    FieldType, LogStreamId, ObjectIdentity, RlogConfig, RlogReader, RlogWriter, VarBytes,
-    stream_attrs_bytes,
+    AttrValue, Bitmap, ColumnarLogBatch, DynCells, DynColumn, FieldType, LogStreamId,
+    ObjectIdentity, RlogConfig, RlogReader, RlogWriter, VarBytes, stream_attrs_bytes,
 };
 use ravel_otlp::{
     LogIngestLimits, NormalizedLogRecord, RESOLVED_LABEL_OVERHEAD_BYTES, normalize_logs_projected,
@@ -404,7 +403,9 @@ struct AttrSet {
 
 impl AttrSet {
     fn push(&mut self, key: &str, v: Val<'_>) {
-        self.stored = self.stored.saturating_add(label_bytes(key.len(), v.payload()));
+        self.stored = self
+            .stored
+            .saturating_add(label_bytes(key.len(), v.payload()));
         self.encoded = self
             .encoded
             .saturating_add(encoded_bytes_len(key.len()))
@@ -587,7 +588,10 @@ impl Walk<'_> {
         let id = log_stream_id_from_preimage(&preimage);
         let shard = shard_for_log(&id, self.cfg.shards) as usize;
         let cfg = self.cfg;
-        let builder = self.shards.get_mut(shard).ok_or(Bail::StreamCollision)?;
+        let builder = self
+            .shards
+            .get_mut(shard)
+            .ok_or(Bail::Limit("shard count"))?;
         let stream = builder.stream(id, preimage)?;
         let mut charge = 0usize;
         let mut w = Wire::new(buf);
@@ -596,12 +600,8 @@ impl Walk<'_> {
             match tag {
                 2 => {
                     let rec = w.bytes()?;
-                    charge = charge.saturating_add(builder.record(
-                        rec,
-                        stream,
-                        stream_encoded,
-                        cfg,
-                    )?);
+                    charge =
+                        charge.saturating_add(builder.record(rec, stream, stream_encoded, cfg)?);
                 }
                 _ => w.skip(wt)?,
             }
@@ -719,7 +719,11 @@ impl ShardBuilder {
                 }
                 7 => {
                     expect(wt, VARINT, "LogRecord.dropped_attributes_count")?;
-                    once(&mut dropped, w.varint()?, "LogRecord.dropped_attributes_count")?;
+                    once(
+                        &mut dropped,
+                        w.varint()?,
+                        "LogRecord.dropped_attributes_count",
+                    )?;
                 }
                 8 => {
                     expect(wt, I32, "LogRecord.flags")?;
@@ -801,7 +805,14 @@ impl ShardBuilder {
 
     /// Appends attribute `j` of row `row` to its `(key, type)` column, or to
     /// the row's residuals when the row already filled that column.
-    fn cell(&mut self, stream: u32, j: usize, row: usize, key: &str, v: Val<'_>) -> Result<(), Bail> {
+    fn cell(
+        &mut self,
+        stream: u32,
+        j: usize,
+        row: usize,
+        key: &str,
+        v: Val<'_>,
+    ) -> Result<(), Bail> {
         let ty = v.field_type();
         let cols = &self.cols;
         let hints = &mut self.hints[stream as usize];
@@ -1039,7 +1050,7 @@ pub fn encode(
     window: usize,
     batches: impl IntoIterator<Item = ColumnarLogBatch>,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut writer = RlogWriter::new(cfg.clone(), identity(shard, window));
+    let mut writer = RlogWriter::new(*cfg, identity(shard, window));
     for batch in batches {
         writer
             .push_columnar(batch)
@@ -1281,7 +1292,11 @@ pub fn checks(runs: &[ArmRun]) -> anyhow::Result<Vec<Check>> {
 
     let bails: Vec<String> = runs
         .iter()
-        .flat_map(|r| r.bails.iter().map(move |(i, b)| format!("{} request {i}: {b:?}", r.arm.name())))
+        .flat_map(|r| {
+            r.bails
+                .iter()
+                .map(move |(i, b)| format!("{} request {i}: {b:?}", r.arm.name()))
+        })
         .collect();
     out.push(Check {
         name: "walker bails on no request",
