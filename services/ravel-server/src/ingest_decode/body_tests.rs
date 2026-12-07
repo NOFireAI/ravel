@@ -442,6 +442,39 @@ fn outcome<M: Message>(result: Result<M, prost::DecodeError>) -> Result<M, Strin
     result.map_err(|err| err.to_string())
 }
 
+/// Walks the chunked body cut at `cuts` twice, once with advances of one to
+/// seven bytes (which end inside chunks, at their ends and past them) and
+/// once a whole chunk at a time (which always ends at a chunk's end), and
+/// asserts after every advance that `chunk` is a non-empty run of the bytes
+/// at the walk's position and `remaining` counts the rest. A `Buf` that broke
+/// this would send prost's copy loops round an empty chunk forever, so this
+/// runs before any decode and fails instead.
+fn assert_walks_as_slice(body: &[u8], cuts: &[usize]) {
+    for whole_chunks in [false, true] {
+        let mut buf = ChunkedBody::new(pieces(body, cuts));
+        let mut position = 0;
+        for step in (1..=7).cycle() {
+            assert_eq!(buf.remaining(), body.len() - position, "cuts {cuts:?}");
+            let chunk = buf.chunk();
+            if position == body.len() {
+                assert!(chunk.is_empty(), "cuts {cuts:?}");
+                break;
+            }
+            assert!(
+                !chunk.is_empty() && body[position..].starts_with(chunk),
+                "cuts {cuts:?}: chunk at {position} is not the body's next bytes"
+            );
+            let step = if whole_chunks {
+                chunk.len()
+            } else {
+                step.min(body.len() - position)
+            };
+            buf.advance(step);
+            position += step;
+        }
+    }
+}
+
 /// Decodes `body` from its contiguous slice and through the chunked body cut
 /// at `cuts`, asserts the two agree (message and re-encoding, or error
 /// text), and returns the contiguous result.
@@ -449,6 +482,7 @@ fn assert_paths_agree<M>(body: &[u8], cuts: &[usize]) -> Result<M, String>
 where
     M: Message + Default + PartialEq,
 {
+    assert_walks_as_slice(body, cuts);
     let contiguous = outcome(OtlpBody::Contiguous(Bytes::copy_from_slice(body)).decode::<M>());
     let chunked = outcome(OtlpBody::Chunked(ChunkedBody::new(pieces(body, cuts))).decode::<M>());
     let agree = match (&contiguous, &chunked) {
