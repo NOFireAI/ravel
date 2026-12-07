@@ -110,8 +110,19 @@ pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
 /// rows per size-triggered object.
 pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
-/// The pre-stated expectation for total process CPU per line, in µs.
-pub const EXPECTED_CPU_US_PER_LINE: (f64, f64) = (20.0, 45.0);
+/// Expected process CPU per line for the cluster shape at the default flags,
+/// in µs. The runs of 2026-12-07 recorded in
+/// benchmarks/logs-ingest-cpu/README.md measured 33.17 to 35.66; the band
+/// leaves at least 12% on each side of that range for a shared host.
+pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (27.0, 40.0);
+
+/// The same for the grouped shape, measured at 13.18 to 14.09 in those runs.
+pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (11.0, 16.0);
+
+/// Whether every value lies inside the inclusive band.
+pub fn inside_band((lo, hi): (f64, f64), values: &[f64]) -> bool {
+    !values.is_empty() && values.iter().all(|v| *v >= lo && *v <= hi)
+}
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -152,6 +163,15 @@ impl RequestShape {
         match self {
             RequestShape::Cluster => CLUSTER_ROWS_PER_OBJECT_BAND,
             RequestShape::Grouped => GROUPED_ROWS_PER_OBJECT_BAND,
+        }
+    }
+
+    /// The process CPU per line, in µs, a healthy run of this shape lands in
+    /// at the default flags.
+    pub fn expected_cpu_us_per_line(self) -> (f64, f64) {
+        match self {
+            RequestShape::Cluster => CLUSTER_EXPECTED_CPU_US_PER_LINE,
+            RequestShape::Grouped => GROUPED_EXPECTED_CPU_US_PER_LINE,
         }
     }
 }
@@ -2177,6 +2197,205 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
 }
 
 // ---------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------
+
+/// The thread-CPU rows, summed against process CPU.
+pub const CPU_ACCOUNT_ROWS: [&str; 5] = [
+    "request_decode",
+    "projection",
+    "normalize",
+    "stream_admission",
+    "content_hash",
+];
+
+/// The flush-phase rows, disjoint phases inside each flush's `flush_total`
+/// envelope, summed against that envelope. `flush_encode_phase` stands for
+/// `encode` and `encode_bloom`, which run inside it.
+pub const FLUSH_ACCOUNT_ROWS: [&str; 6] = [
+    "flush_permit_wait",
+    "flush_resolve",
+    "flush_encode_phase",
+    "put",
+    "commit_build",
+    "commit_publish",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountRow {
+    pub name: &'static str,
+    /// The stage row's clock, or "missing" when the report has no measured
+    /// row of that name.
+    pub clock: &'static str,
+    /// Rounded to whole ns so the printed µs figures add up exactly.
+    pub ns_per_line: u64,
+}
+
+/// A set of stage rows on one clock, summed and compared with a total on a
+/// comparable clock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub name: &'static str,
+    /// The clock every row must have.
+    pub row_clock: &'static str,
+    pub rows: Vec<AccountRow>,
+    pub sum_ns_per_line: u64,
+    pub total_name: &'static str,
+    pub total_clock: &'static str,
+    pub total_ns_per_line: u64,
+}
+
+impl Account {
+    /// Total minus the rows' sum, in ns per line; negative when the rows
+    /// exceed the total.
+    pub fn remainder_ns_per_line(&self) -> i64 {
+        self.total_ns_per_line as i64 - self.sum_ns_per_line as i64
+    }
+
+    /// Why the account does not reconcile; empty when it does.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for row in &self.rows {
+            if row.clock != self.row_clock {
+                out.push(format!(
+                    "{}: {} row {} has clock {}",
+                    self.name, self.row_clock, row.name, row.clock
+                ));
+            }
+        }
+        let sum: u64 = self.rows.iter().map(|r| r.ns_per_line).sum();
+        if sum != self.sum_ns_per_line {
+            out.push(format!(
+                "{}: printed sum {} ns/line, rows sum to {sum}",
+                self.name, self.sum_ns_per_line
+            ));
+        }
+        out
+    }
+}
+
+fn ns_per_line(us_per_line: f64) -> u64 {
+    (us_per_line * 1_000.0).round().max(0.0) as u64
+}
+
+fn account(
+    r: &RunReport,
+    name: &'static str,
+    row_clock: &'static str,
+    row_names: &[&'static str],
+    total: (&'static str, &'static str, f64),
+) -> Account {
+    let rows: Vec<AccountRow> = row_names
+        .iter()
+        .map(|&n| {
+            let found = r
+                .stages
+                .iter()
+                .find(|s| s.name == n)
+                .and_then(|s| Some((s.source.clock(), s.us_per_line()?)));
+            match found {
+                Some((clock, v)) => AccountRow {
+                    name: n,
+                    clock,
+                    ns_per_line: ns_per_line(v),
+                },
+                None => AccountRow {
+                    name: n,
+                    clock: "missing",
+                    ns_per_line: 0,
+                },
+            }
+        })
+        .collect();
+    Account {
+        name,
+        row_clock,
+        sum_ns_per_line: rows.iter().map(|r| r.ns_per_line).sum(),
+        rows,
+        total_name: total.0,
+        total_clock: total.1,
+        total_ns_per_line: ns_per_line(total.2),
+    }
+}
+
+/// The run's two stage accounts: thread-CPU rows against process CPU, and
+/// flush-phase wall rows against the wall-clock flush envelope.
+pub fn accounts(r: &RunReport) -> Vec<Account> {
+    let flush_total = r
+        .stages
+        .iter()
+        .find(|s| s.name == "flush_total")
+        .and_then(StageFigure::us_per_line)
+        .unwrap_or(0.0);
+    vec![
+        account(
+            r,
+            "cpu",
+            "thread_cpu",
+            &CPU_ACCOUNT_ROWS,
+            ("process_cpu", "process_cpu", r.cpu_us_per_line()),
+        ),
+        account(
+            r,
+            "flush_wall",
+            "wall",
+            &FLUSH_ACCOUNT_ROWS,
+            ("flush_total", "wall", flush_total),
+        ),
+    ]
+}
+
+fn us(ns: u64) -> String {
+    format!("{}.{:03}", ns / 1_000, ns % 1_000)
+}
+
+fn signed_us(ns: i64) -> String {
+    let sign = if ns < 0 { "-" } else { "" };
+    format!("{sign}{}", us(ns.unsigned_abs()))
+}
+
+pub fn account_json(a: &Account) -> Value {
+    json!({
+        "name": a.name,
+        "row_clock": a.row_clock,
+        "rows": a.rows.iter().map(|r| json!({
+            "name": r.name,
+            "clock": r.clock,
+            "ns_per_line": r.ns_per_line,
+        })).collect::<Vec<_>>(),
+        "sum_ns_per_line": a.sum_ns_per_line,
+        "total": a.total_name,
+        "total_clock": a.total_clock,
+        "total_ns_per_line": a.total_ns_per_line,
+        "remainder_ns_per_line": a.remainder_ns_per_line(),
+    })
+}
+
+/// The account as text: one line per row, then the sum, the total and the
+/// remainder, all in µs per line.
+pub fn account_table(a: &Account) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "account {}: {} rows against {} ({})",
+        a.name, a.row_clock, a.total_name, a.total_clock
+    );
+    for r in &a.rows {
+        let _ = writeln!(s, "  {:<22} {:>10} {}", r.name, us(r.ns_per_line), r.clock);
+    }
+    let _ = writeln!(s, "  {:<22} {:>10}", "sum", us(a.sum_ns_per_line));
+    let _ = writeln!(s, "  {:<22} {:>10}", a.total_name, us(a.total_ns_per_line));
+    let _ = writeln!(
+        s,
+        "  {:<22} {:>10}",
+        "remainder",
+        signed_us(a.remainder_ns_per_line())
+    );
+    s
+}
+
+// ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
 
@@ -2251,6 +2470,16 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
             format!("{} stages", r.stages.len())
         } else {
             stage_problems.join("; ")
+        },
+    );
+    let account_problems: Vec<String> = accounts(r).iter().flat_map(Account::problems).collect();
+    push(
+        "stage_accounts_reconcile",
+        account_problems.is_empty(),
+        if account_problems.is_empty() {
+            "every account row on its account's clock, sums equal their rows".to_string()
+        } else {
+            account_problems.join("; ")
         },
     );
     let rpo = r.rows_per_object();
@@ -2344,6 +2573,7 @@ pub fn report_json(r: &RunReport) -> Value {
         "loadavg_before": r.loadavg_before,
         "loadavg_after": r.loadavg_after,
         "stages": r.stages.iter().map(stage_json).collect::<Vec<_>>(),
+        "accounts": accounts(r).iter().map(account_json).collect::<Vec<_>>(),
         "checks": checks(r).iter().map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
     })
 }
@@ -2401,6 +2631,9 @@ pub fn report_table(r: &RunReport) -> String {
             st.source.name(),
             st.note
         );
+    }
+    for a in accounts(r) {
+        s.push_str(&account_table(&a));
     }
     for c in checks(r) {
         let _ = writeln!(

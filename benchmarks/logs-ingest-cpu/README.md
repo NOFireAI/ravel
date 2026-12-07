@@ -38,7 +38,7 @@ CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --features stage-timing \
 | `--mode strict\|buffered` | strict | strict sends no ingest-mode header, the server default; buffered sends `buffered` and flushes at the end |
 | `--rows-per-object-band LO,HI` | per shape: 5000,20000 cluster, 2000,10000 grouped | band for the rows-per-object check |
 | `--replay-requests N` | 200 | requests the request-side replay times |
-| `--enforce-cpu-band` | off | fail the run when CPU per line is outside 20 to 45 µs |
+| `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 27 to 40 µs cluster, 11 to 16 µs grouped |
 
 The bench prints the fixture's measured shape, then a text table per
 repetition and a summary on stderr, and one JSON object on stdout. It exits 1
@@ -162,6 +162,29 @@ concurrent tasks, so they count waiting as well as work; `flush_encode_phase`
 and `encode` overlap, `encode_bloom` sits inside `encode`, and `flush_total`
 contains every flush row, so the rows do not add up to the CPU total.
 
+### Accounts
+
+After the stage rows, each repetition prints two accounts, and the JSON
+carries them under `accounts`. Each sums a fixed list of rows that share one
+clock and compares the sum with a total on a comparable clock. Rows are
+rounded to whole ns per line before they are summed, so the printed figures
+add up exactly; the remainder is the total minus the sum.
+
+| Account | Rows summed | Row clock | Compared with |
+|---|---|---|---|
+| `cpu` | `request_decode`, `projection`, `normalize`, `stream_admission`, `content_hash` | thread CPU | process CPU per line |
+| `flush_wall` | `flush_permit_wait`, `flush_resolve`, `flush_encode_phase`, `put`, `commit_build`, `commit_publish` | wall | `flush_total` |
+
+No wall-clock row enters the `cpu` account. The stage-clock rows (`admit`,
+`route`, `buffer_merge`, `encode`, `encode_bloom`) are in neither account:
+they are wall time, so they cannot be subtracted from a CPU total, and no
+clock measures a wall total over the same tasks. `encode` and `encode_bloom`
+run inside `flush_encode_phase`, which the `flush_wall` account covers.
+
+The check `stage_accounts_reconcile` fails when a named row is missing or has no
+figure, when a row's clock differs from its account's, or when the printed
+sum differs from the sum of the rows.
+
 ### Hooks the ingest path does not have
 
 These rows read n/a, or are replayed rather than measured in place, because
@@ -206,18 +229,25 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
 - mean records per `ResourceLogs` over the fixture are within the shape's
   band: at least 1 and below 2 for cluster, 40 for grouped;
 - every `ResourceLogs` carries exactly the shape's resource attribute count:
-  2 for cluster, 27 for grouped.
+  2 for cluster, 27 for grouped;
+- the stage accounts reconcile (see Accounts).
 
-The pre-stated expectation for process CPU is 20 to 45 µs per line with the
-encode stage largest. The summary says whether every repetition fell inside
-it; `--enforce-cpu-band` makes that a check.
+Process CPU per line has an expected band per shape, stated for the default
+flags: 27 to 40 µs for cluster and 11 to 16 µs for grouped. Their source is
+the runs of 2026-12-07 below, all on one x86_64 16 vCPU host: seven cluster
+runs measured 33.17 to 35.66 and seven grouped runs 13.18 to 14.09. Each band
+leaves at least 12% on either side of its measured range. The grouped band
+also holds the first round's default, `--declare-typed-columns` and
+`stage-timing` repetitions (13.42 to 13.98) and its `--gzip` ones (14.79 to
+15.93). The summary names the shape and its band and says whether every
+repetition fell inside it; `--enforce-cpu-band` makes that a check.
 
-## Run of 2026-12-07, both shapes
+## Runs of 2026-12-07, both shapes
 
 x86_64, 16 vCPU, 30 GB, `cargo bench` profile, 2,000,000 lines, strict mode,
 32 clients, default seed. The two shapes ran interleaved from one binary, one
 repetition per invocation, grouped first. The host is shared; the one-minute
-load average before each run is given.
+load average before each run's timed window is given.
 
 Expectation, written before the first cluster-shape run: 22 to 32 µs per line
 for cluster against 13.5 for grouped, below the cluster's 34, with encode
@@ -226,57 +256,118 @@ still the largest stage at 14 to 20 µs, `encode_bloom` 5 to 8,
 2.5, `projection` about 0.3, `stream_admission` 0.5 to 1.0, `put` 1.5 to 2.5,
 and fewer rows per object than grouped.
 
-| Run | Shape | CPU µs/line | Wall | Objects (rows/object) | Load average |
-|---|---|---|---|---|---|
-| 1 | grouped | 13.18 | 5.08 s | 344 (5,814) | 2.84 |
-| 1 | cluster | 33.18 | 14.22 s | 198 (10,101) | 3.59 |
-| 2 | grouped | 13.21 | 5.29 s | 343 (5,831) | 3.17 |
-| 2 | cluster | 33.23 | 14.30 s | 198 (10,101) | 2.91 |
-| 3 | grouped | 13.26 | 5.27 s | 344 (5,814) | 3.36 |
-| 3 | cluster | 33.42 | 14.32 s | 198 (10,101) | 4.72 |
-| `stage-timing` | grouped | 13.43 | 5.26 s | 344 (5,814) | 9.55 |
-| `stage-timing` | cluster | 33.17 | 14.36 s | 198 (10,101) | 9.73 |
+The first set ran with the first published version of the bench. The re-run
+ran with the version that prints the accounts, built with `--features
+stage-timing`:
+
+| Set | Run | Shape | CPU µs/line | Wall | Objects (rows/object) | Load average |
+|---|---|---|---|---|---|---|
+| first | 1 | grouped | 13.18 | 5.08 s | 344 (5,814) | 2.84 |
+| first | 1 | cluster | 33.18 | 14.22 s | 198 (10,101) | 3.59 |
+| first | 2 | grouped | 13.21 | 5.29 s | 343 (5,831) | 3.17 |
+| first | 2 | cluster | 33.23 | 14.30 s | 198 (10,101) | 2.91 |
+| first | 3 | grouped | 13.26 | 5.27 s | 344 (5,814) | 3.36 |
+| first | 3 | cluster | 33.42 | 14.32 s | 198 (10,101) | 4.72 |
+| first | `stage-timing` | grouped | 13.43 | 5.26 s | 344 (5,814) | 9.55 |
+| first | `stage-timing` | cluster | 33.17 | 14.36 s | 198 (10,101) | 9.73 |
+| re-run | 1 | grouped | 14.09 | 5.45 s | 345 (5,797) | 8.33 |
+| re-run | 1 | cluster | 35.66 | 16.51 s | 197 (10,152) | 9.15 |
+| re-run | 2 | grouped | 13.43 | 5.28 s | 344 (5,814) | 7.77 |
+| re-run | 2 | cluster | 33.62 | 14.71 s | 198 (10,101) | 8.37 |
+| re-run | 3 | grouped | 13.46 | 5.30 s | 343 (5,831) | 7.22 |
+| re-run | 3 | cluster | 33.28 | 14.42 s | 198 (10,101) | 6.94 |
 
 Every check passed in every run, and every run stored 2,000,000 lines over
-5,000 streams.
+5,000 streams. The re-run's medians, 13.46 for grouped and 33.62 for cluster,
+are 1.9% and 1.2% above the medians of the first set's runs 1 to 3 (13.21 and
+33.23). Its first pair ran at a load average
+of 8 to 9 and is the slowest of either set: cluster at 35.66 is 7% above the
+first set's median, grouped at 14.09 also 7%.
 
-Stage figures, µs per line. The plain columns are the median of runs 1 to 3;
-stage-clock rows come from the `stage-timing` pair:
+Stage figures, µs per line, copied from the re-run's median repetition of
+each shape by process CPU (grouped run 3, cluster run 2). `encode` without
+`encode_bloom` is the difference of the two rows above it:
 
-| Stage | grouped | cluster | Difference | Ratio |
-|---|---|---|---|---|
-| `request_decode` | 0.961 | 3.551 | +2.590 | 3.7 |
-| `projection` | 0.056 | 0.208 | +0.152 | 3.7 |
-| `normalize` | 0.540 | 2.270 | +1.730 | 4.2 |
-| `stream_admission` | 0.033 | 0.134 | +0.101 | 4.1 |
-| `admit` (stage-timing) | 0.045 | 0.259 | +0.214 | 5.8 |
-| `route` (stage-timing) | 0.087 | 0.087 | 0 | 1.0 |
-| `buffer_merge` (stage-timing) | 0.661 | 1.607 | +0.946 | 2.4 |
-| `encode` (stage-timing) | 8.488 | 17.789 | +9.301 | 2.1 |
-| `encode_bloom` (stage-timing, inside `encode`) | 3.504 | 5.277 | +1.773 | 1.5 |
-| `encode` without `encode_bloom` (stage-timing) | 4.984 | 12.512 | +7.528 | 2.5 |
-| `flush_encode_phase` | 8.469 | 17.855 | +9.386 | 2.1 |
-| `content_hash` | 0.019 | 0.021 | +0.002 | 1.1 |
-| `put` | 1.087 | 1.097 | +0.010 | 1.0 |
-| `commit_build` | 0.001 | 0.000 | -0.001 | |
-| `commit_publish` | 0.296 | 0.236 | -0.060 | 0.8 |
-| `flush_total` | 10.166 | 19.491 | +9.325 | 1.9 |
-| process CPU | 13.21 | 33.23 | +20.02 | 2.5 |
+| Stage | Clock | grouped | cluster | Difference | Ratio |
+|---|---|---|---|---|---|
+| `request_decode` | thread CPU | 0.941 | 3.611 | +2.670 | 3.8 |
+| `projection` | thread CPU | 0.057 | 0.214 | +0.157 | 3.8 |
+| `normalize` | thread CPU | 0.540 | 2.313 | +1.773 | 4.3 |
+| `stream_admission` | thread CPU | 0.032 | 0.138 | +0.106 | 4.3 |
+| `admit` | wall | 0.050 | 0.269 | +0.219 | 5.4 |
+| `route` | wall | 0.093 | 0.087 | -0.006 | 0.9 |
+| `buffer_merge` | wall | 0.683 | 1.571 | +0.888 | 2.3 |
+| `flush_permit_wait` | wall | 0.000 | 0.000 | 0 | |
+| `flush_resolve` | wall | 0.000 | 0.000 | 0 | |
+| `encode` | wall | 8.533 | 18.080 | +9.547 | 2.1 |
+| `encode_bloom` (inside `encode`) | wall | 3.409 | 5.258 | +1.849 | 1.5 |
+| `encode` without `encode_bloom` | wall | 5.124 | 12.822 | +7.698 | 2.5 |
+| `flush_encode_phase` | wall | 8.640 | 18.111 | +9.471 | 2.1 |
+| `content_hash` | thread CPU | 0.020 | 0.021 | +0.001 | 1.1 |
+| `put` | wall | 1.151 | 1.074 | -0.077 | 0.9 |
+| `commit_build` | wall | 0.001 | 0.000 | -0.001 | |
+| `commit_publish` | wall | 0.371 | 0.200 | -0.171 | 0.5 |
+| `flush_total` | wall | 10.468 | 19.784 | +9.316 | 1.9 |
+| process CPU | process CPU | 13.46 | 33.62 | +20.16 | 2.5 |
 
-The non-overlapping rows of the `stage-timing` pair (every row except
-`encode_bloom`, `flush_encode_phase` and `flush_total`) sum to 12.25 µs per
-line for grouped against 13.43 of process CPU, and to 27.38 for cluster
-against 33.17. About 15.1 of the 19.7 µs difference lands in a stage row;
-the other 4.6 has no row (see below).
+Against the first publication's stage table, every row moved by less than 4%
+except these, all in rows below 1.2 µs per line: grouped `admit` +11% (0.045
+to 0.050), grouped `route` +7% (0.087 to 0.093), grouped `put` +6% (1.087 to
+1.151), grouped `content_hash` +5% (0.019 to 0.020), and `commit_publish`,
++25% for grouped (0.296 to 0.371) and -15% for cluster (0.236 to 0.200).
+
+The accounts of the same two repetitions, as printed:
+
+| `cpu` account | Clock | grouped | cluster |
+|---|---|---|---|
+| `request_decode` | thread CPU | 0.941 | 3.611 |
+| `projection` | thread CPU | 0.057 | 0.214 |
+| `normalize` | thread CPU | 0.540 | 2.313 |
+| `stream_admission` | thread CPU | 0.032 | 0.138 |
+| `content_hash` | thread CPU | 0.020 | 0.021 |
+| sum | thread CPU | 1.590 | 6.297 |
+| process CPU | process CPU | 13.459 | 33.616 |
+| remainder | | 11.869 | 27.319 |
+
+| `flush_wall` account | Clock | grouped | cluster |
+|---|---|---|---|
+| `flush_permit_wait` | wall | 0.000 | 0.000 |
+| `flush_resolve` | wall | 0.000 | 0.000 |
+| `flush_encode_phase` | wall | 8.640 | 18.111 |
+| `put` | wall | 1.151 | 1.074 |
+| `commit_build` | wall | 0.001 | 0.000 |
+| `commit_publish` | wall | 0.371 | 0.200 |
+| sum | wall | 10.163 | 19.385 |
+| `flush_total` | wall | 10.468 | 19.784 |
+| remainder | | 0.305 | 0.399 |
+
+What remains unattributed under each account:
+
+- `cpu`: 11.869 µs per line for grouped and 27.319 for cluster, 88% and 81%
+  of process CPU. It is the CPU of everything that has no CPU clock: admit,
+  route, the buffer merge, encode, the PUT and commit work, the HTTP handler
+  around the replayed calls, freeing the decoded requests, the allocator and
+  the runtime. The in-place hooks that cover part of it are wall clocks,
+  which also count time spent waiting or descheduled, so subtracting them
+  from a CPU total would mix clocks; the handler, freeing, allocator and
+  runtime have no hook at all. The replay rows run on one thread after the
+  timed window, so they estimate the in-place CPU of those calls rather than
+  measure it, and the remainder carries that error too.
+- `flush_wall`: 0.305 µs per line for grouped and 0.399 for cluster, 2.9% and
+  2.0% of `flush_total`. It is flush wall time inside the envelope that falls
+  in no phase: from the task's spawn to its first permit request, the floor
+  check, the gaps between phases, and the acknowledgement fan-out. The flush
+  path records no histogram for those intervals.
 
 ### Where the difference goes
 
-Encode is the largest stage in both shapes and takes nearly half the
-difference: +9.3 µs per line, of which `encode_bloom` is +1.8 and the rest of
-the writer and batch build +7.5. Request decode (+2.6), normalize (+1.7) and
-the buffer merge (+0.9) follow. Routing, the content hash, the PUT and the
-commit stay flat, because they run per request or per object, not per
-attribute.
+Encode is the largest stage in both shapes, and its wall time grows by 9.5 µs
+per line, of which `encode_bloom` is +1.8 and the rest of the writer and
+batch build +7.7. Request decode (+2.7, thread CPU), normalize (+1.8, thread
+CPU) and the buffer merge (+0.9, wall) follow. Routing, the content hash, the
+PUT and the commit each change by less than 0.2 µs per line, because they run
+per request or per object, not per attribute. Encode's figure is wall time on
+the flush task; it is not subtracted from the CPU difference of 20.16.
 
 The cluster shape changes more than records per stream, so this bench does
 not isolate that one variable. Against grouped, it also carries 25 to 35
@@ -285,17 +376,17 @@ twice the wire bytes per line. Reading the rows by what each stage iterates
 over:
 
 - The stages that run once per `ResourceLogs` or per stream group grow when
-  records per stream fall from 40 to about 1.2: `projection` (3.7x),
-  `stream_admission` (4.1x) and `admit` (5.8x). There are 33 times more
-  groups per request. Together they add about 0.47 µs per line. Their growth
+  records per stream fall from 40 to about 1.2: `projection` (3.8x),
+  `stream_admission` (4.3x) and `admit` (5.4x). There are 33 times more
+  groups per request. Together they add about 0.48 µs per line. Their growth
   per line is well below 33x because the cost per group fell: in the grouped
   shape each group projects 27 resource attributes, in the cluster shape 2.
-- `normalize` grows 4.2x. It computes a stream id per `ResourceLogs`, so part
+- `normalize` grows 4.3x. It computes a stream id per `ResourceLogs`, so part
   of its growth is the same per-group cost. Most of it follows the record
   attributes it copies: about 30 per record instead of 8.
-- `request_decode` grows 3.7x and follows the wire bytes and key-values per
+- `request_decode` grows 3.8x and follows the wire bytes and key-values per
   record, not the grouping.
-- `buffer_merge` grows 2.4x. It merges each request's records per stream
+- `buffer_merge` grows 2.3x. It merges each request's records per stream
   into the shard's buffer, so it pays for both more groups and wider records.
 - `encode` grows 2.1x, and both effects reach it. Rows per stream inside an
   object fall from about 40 (a grouped object spans about 12 requests, each
@@ -313,15 +404,17 @@ build one.
 
 ### The expectation, against the run
 
-Cluster ran at 33.2 µs per line, above the pre-stated 22 to 32 and within 3%
-of the cluster's 34, so the expectation that it would stay below 34 by a
-clear margin did not hold. Per stage:
+Cluster ran at 33.17 to 33.42 µs per line in the first set and 33.28 to
+35.66 in the re-run: above the pre-stated 22 to 32, and within 5% of the
+cluster's 34 on either side, so the expectation that it would stay below 34
+by a clear margin did not hold. Per stage, from the re-run's median
+repetition:
 
-- held: encode largest at 17.8 (14 to 20), `encode_bloom` 5.3 (5 to 8),
-  `normalize` 2.27 (1.5 to 2.5), `buffer_merge` 1.61 (1.5 to 2.5);
-- about right: `request_decode` 3.55, just above 2.5 to 3.5; `projection`
+- held: encode largest at 18.1 (14 to 20), `encode_bloom` 5.26 (5 to 8),
+  `normalize` 2.31 (1.5 to 2.5), `buffer_merge` 1.57 (1.5 to 2.5);
+- about right: `request_decode` 3.61, just above 2.5 to 3.5; `projection`
   0.21 against about 0.3;
-- wrong: `stream_admission` 0.13, not 0.5 to 1.0; `put` stayed at 1.1, not
+- wrong: `stream_admission` 0.14, not 0.5 to 1.0; `put` stayed at 1.1, not
   1.5 to 2.5; rows per object rose from about 5,800 to 10,101 instead of
   falling, because the size trigger's estimate counts the stream attribute
   blob per row, and the grouped shape's 27 resource attributes outweigh the
@@ -345,11 +438,9 @@ server pays on every line:
   worker and core counts and its concurrent background work (folds,
   compaction, other tenants).
 
-The 4.6 µs per line of cluster-shape CPU that lands in no stage row (1.2 for
-grouped) is also unattributed: it sits outside every stage clock and replay
-here, in the HTTP handler around the replayed calls, freeing the decoded
-requests, allocator contention across threads, and runtime scheduling. The
-bench cannot split it further.
+Inside the process, the `cpu` account's remainder is the CPU the bench cannot
+place in a stage: its only CPU clocks are the replays, and the in-place stage
+hooks measure wall time.
 
 ## Run of 2026-12-07, first round (grouped shape only)
 
@@ -367,6 +458,7 @@ name. Each repetition's one-minute load average before it started is given.
 Every check passed in every repetition: 2,000,000 lines stored, 5,000
 streams at 1,250 per shard, 343 to 346 objects at 5,780 to 5,831 rows each,
 5.1 to 5.7 s of wall time per repetition. Encode was the largest stage, as
-expected, but the total was below the pre-stated 20 to 45 µs band, and the
-non-overlapping stage rows summed to 12.3 to 12.8 µs per line against 13.4 to
-14.0 µs of process CPU.
+expected, but the total was below the 20 to 45 µs band stated then for both
+shapes, which the band per shape under Checks replaces. That run also summed
+stage rows across clocks and compared the sum with process CPU; the accounts
+under What a run reports replace that comparison.

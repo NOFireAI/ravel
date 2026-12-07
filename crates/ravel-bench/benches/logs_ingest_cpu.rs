@@ -17,8 +17,8 @@ mod logs_ingest_cpu;
 use std::time::Duration;
 
 use logs_ingest_cpu::{
-    EXPECTED_CPU_US_PER_LINE, Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig,
-    checks, loadavg, now_ns, report_json, report_table, run,
+    Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig, checks, inside_band,
+    loadavg, now_ns, report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -37,6 +37,8 @@ struct Args {
     seed: u64,
     gzip: bool,
     enforce_cpu_band: bool,
+    /// The shape's expected process CPU per line, in µs.
+    cpu_band: (f64, f64),
     run: RunConfig,
 }
 
@@ -48,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         seed: 0x4956,
         gzip: false,
         enforce_cpu_band: false,
+        cpu_band: RequestShape::Cluster.expected_cpu_us_per_line(),
         run: RunConfig::default(),
     };
     let mut band_given = false;
@@ -95,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
     if args.lines == 0 || args.reps == 0 || args.run.clients == 0 {
         return Err("--lines, --reps and --clients must be non-zero".to_string());
     }
+    args.cpu_band = args.shape.expected_cpu_us_per_line();
     if !band_given {
         args.run.rows_per_object_band = args.shape.rows_per_object_band();
         if args.run.max_flush_delay.is_some() {
@@ -170,12 +174,13 @@ fn main() {
     let mut cpu: Vec<f64> = reports.iter().map(|r| r.cpu_us_per_line()).collect();
     cpu.sort_by(f64::total_cmp);
     let (min, med, max) = (cpu[0], median(&cpu), cpu[cpu.len() - 1]);
-    let (lo, hi) = EXPECTED_CPU_US_PER_LINE;
-    let inside = cpu.iter().all(|v| *v >= lo && *v <= hi);
+    let (lo, hi) = args.cpu_band;
+    let inside = inside_band(args.cpu_band, &cpu);
     eprintln!(
         "--- summary over {} repetitions: process CPU µs/line min {min:.2} median {med:.2} max {max:.2} \
-         | expected [{lo}, {hi}]: {} | loadavg now {}",
+         | expected for the {} shape [{lo}, {hi}]: {} | loadavg now {}",
         reports.len(),
+        args.shape.name(),
         if inside { "inside" } else { "OUTSIDE" },
         loadavg()
     );
