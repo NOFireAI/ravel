@@ -2383,11 +2383,12 @@ pub struct CompactorConfig {
     /// a sort descriptor, a stored-size target below the memory split target,
     /// range cutting off, no [`Self::scratch_dir`], a gathered row with
     /// overflowed dynamic columns, more distinct dynamic column pairs than
-    /// the writer's column cap, a spill row total off the unit's, a window carry over its
-    /// budget, or scratch it cannot admit or write), and the unit then runs
-    /// the two-level merge as if this were `false`. Every refusal comes
-    /// before the first part PUT. Default `false`. No command-line flag sets
-    /// it yet.
+    /// the writer's column cap, a window carry over its budget, or scratch
+    /// it cannot admit or write), and the unit then runs the two-level merge
+    /// as if this were `false`. Every refusal comes before the first part
+    /// PUT. A spilled row total that differs from the inputs' footers is not
+    /// a refusal: the run fails with an invariant error. Default `false`. No
+    /// command-line flag sets it yet.
     pub rlog_scatter_route: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
