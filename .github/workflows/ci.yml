@@ -745,6 +745,9 @@ jobs:
       - name: Searchbench adapter cases (issue #4993)
         if: matrix.suite == 'clickbench-kit'
         run: bash benchmarks/searchbench/searchbench.test.sh
+      - name: Searchbench launch kit cases (issue #4995)
+        if: matrix.suite == 'clickbench-kit'
+        run: bash benchmarks/searchbench/kit/kit.test.sh
       - name: Investigations harness cases (issue #3699)
         id: investigations
         if: matrix.suite == 'investigations'

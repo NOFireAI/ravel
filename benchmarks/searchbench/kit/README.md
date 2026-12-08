@@ -13,6 +13,7 @@ repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
 | `run.example.toml` | Every run key, documented. Copy it and fill it in. |
 | `launch.sh RUN_TOML [--dry-run]` | Checks, uploads, launches, writes the teardown record. |
 | `box/run.sh` | The box's step list, from NVMe mount to self-termination. |
+| `box/body_precheck.py` | On `otel_logs_1b`, before the driver: counts `Body` values over `ravel-cli load`'s 65,536-byte cap. One over the cap fails the box at step `body-precheck`, since the loader would stop the whole load there. |
 | `fetch.sh RUN_ID` | Downloads `out/`, refuses a failed run, runs `judge` and the hits check. |
 | `judge` | Asserts the run's figures against `prereg.toml`. |
 | `prereg.toml` | The pre-registered bands per dataset. |
@@ -65,7 +66,14 @@ benchmarks/searchbench/kit/teardown.sh RUN_ID --yes
 `FAILED` marker. It exits 4 while the box is still running. On
 `otel_logs_1b`, `judge` asserts every band in `prereg.toml`. On the two
 smaller datasets it asserts rows loaded, unsupported statements and errored
-statements, and prints every other figure as REPORT.
+statements, and prints every other figure as REPORT. The hot-cache leak check
+leaves out each try's `resolve` phase bytes: a cold try follows a restart and
+reads the catalog, which hot tries are served from the catalog cache.
+
+A box that fails at step `body-precheck` has found a log body the loader
+refuses. `out/body-precheck.json` holds the count and the longest length.
+The run then needs an owner decision, because dropping or truncating rows
+changes the corpus.
 
 ## Cost estimates
 

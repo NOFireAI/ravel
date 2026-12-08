@@ -354,17 +354,22 @@ for r in (1, 2, 3):
         log += ["===== Q%d (rows: %s) =====" % (q, rows), text, "----- result -----", rows, ""]
         if q not in unsupported and q not in timeouts:
             for k in range(3):
-                nbytes = 1000000
+                # The cold try also pays 200000 resolve bytes the catalog
+                # cache serves on hot tries: that drop is not a leak.
+                resolve = 200000 if k == 0 else 0
+                nbytes = 1000000 + resolve
                 if leak == tag and k == 2:
                     nbytes = 500000
-                stats.append({"query": text, "s3GetRequests": 10 if q in joins else 2000,
-                              "s3GetWireBytes": nbytes, "segmentsPruned": 0})
+                stats.append({"tag": "Q%d" % q, "s3GetRequests": 10 if q in joins else 2000,
+                              "s3GetWireBytes": nbytes, "resolveS3GetWireBytes": resolve,
+                              "segmentsPruned": 0})
     json.dump({"system": "Ravel", "dataset": "otel_logs_1b", "load_time": 6000,
                "data_size": 50000000000, "result": result, "query_tags": tags},
               open(os.path.join(out, "round-%d.json" % r), "w"))
     open(os.path.join(out, "round-%d.results.log" % r), "w").write("\n".join(log) + "\n")
     if opts.get("stray") and r == 1:
-        stats.insert(0, {"query": "SELECT 0", "s3GetRequests": 1, "s3GetWireBytes": 1})
+        stats.insert(0, {"tag": None, "s3GetRequests": 1, "s3GetWireBytes": 1,
+                         "resolveS3GetWireBytes": 0})
     open(os.path.join(out, "round-%d.stats.jsonl" % r), "w").write(
         "".join(json.dumps(s) + "\n" for s in stats))
 load = {"load_time": float(opts.get("load_time", 6000)), "data_size": 50000000000}
@@ -402,9 +407,12 @@ judge_case "judge fails a figure out of band, naming it" 1 '^MISS +load_time_s +
 judge_case "judge fails a missing common-set geomean, naming it" 1 '^MISSING cold_geomean_s' drop=Q05
 judge_case "judge fails a statement that appears twice" 1 '^ERROR +round 1: Q05 appears 2 times' dup=Q06
 judge_case "judge fails a round with 91 statements" 1 '^ERROR +round 2: 91 statements, prereg.toml expects 92' drop=Q05
-judge_case "judge fails a stats line that matches no statement" 1 '^ERROR +round 1 stats line 1: its statement text matches no statement' stray=1
+judge_case "judge fails a stats line that matches no statement" 1 '^ERROR +round 1 stats line 1: its tag matches no statement' stray=1
 judge_case "judge flags a hot-cache leak and fails its band" 1 '^LEAK +round [123] Q07 try 3: 500000 ' leak=Q07
 judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07
+# Catches: a leak check over the whole response's bytes. Every cold try here
+# reads 200000 resolve bytes its hot tries do not, which that check flags.
+judge_case "judge leaves resolve bytes out of the leak check" 0 '^PASS +hot_cache_leaks +0 '
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
 judge_case "judge prints an unrecorded load CPU as ABSENT and passes" 0 '^ABSENT +load_cpu_s' load_cpu=none
 
@@ -473,7 +481,7 @@ printf '#!/bin/sh\necho "$@" >"%s"\n' "$TMP/hits.argv" >"$TMP/check-hits"
 chmod +x "$TMP/check-hits"
 code=0
 SB_KIT_CHECK_HITS="$TMP/check-hits" bash "$KIT_SRC/fetch.sh" "$RUN_ID" >/dev/null 2>&1 || code=$?
-if [ "$code" = 0 ] && grep -q '^--reference /local/only/reference.json .*/out/round-1.json$' "$TMP/hits.argv"; then
+if [ "$code" = 0 ] && grep -q '^--reference /local/only/reference.json .*/out/round-1.results.log$' "$TMP/hits.argv"; then
   pass "fetch runs check-hits --reference with the local hits_reference"
 else
   fail "fetch check-hits" "exit $code; $(cat "$TMP/hits.argv" 2>&1)"

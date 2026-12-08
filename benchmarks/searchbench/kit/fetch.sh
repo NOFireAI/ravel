@@ -7,7 +7,9 @@
 # step) or without a DONE marker, then runs judge against prereg.toml. When
 # the local run.toml sets hits_reference, it then runs
 # benchmarks/searchbench/check-hits --reference <hits_reference> with the
-# round-1 result JSON, and fails clearly when that script is absent.
+# round-1 results log, keeps its output (whose first line names the reference
+# by file name and sha256) in runs/<run-id>/check-hits.txt, and fails clearly
+# when that script is absent.
 #
 # SB_KIT_RUNS_DIR (default runs/ beside this script) relocates the local
 # records, and SB_KIT_CHECK_HITS the check-hits script; kit.test.sh uses both.
@@ -80,7 +82,8 @@ if [ -n "$REFERENCE" ]; then
     exit 5
   fi
   hits=0
-  "$CHECK_HITS" --reference "$REFERENCE" "$DIR/out/round-1.json" || hits=$?
+  "$CHECK_HITS" --reference "$REFERENCE" "$DIR/out/round-1.results.log" >"$DIR/check-hits.txt" || hits=$?
+  cat "$DIR/check-hits.txt"
   if [ "$hits" -ne 0 ]; then
     echo "fetch: check-hits exited $hits" >&2
     [ "$code" -ne 0 ] || code=6
