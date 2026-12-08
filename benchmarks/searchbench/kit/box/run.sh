@@ -239,13 +239,12 @@ copy_adapter() {
   cp -R "$SRC/adapter" "$SB_DIR/ravel" || return 1
   chmod +x "$SB_DIR/ravel"/* 2>/dev/null || true
   mkdir -p "$STATE_DIR" || return 1
-  # The driver records load_cpu only when this cgroup exists. No process joins
-  # it, so its share is 0 and load_cpu is the load's own processes' CPU.
-  if mkdir -p "${KIT_CGROUP_ROOT:-/sys/fs/cgroup}/searchbench.slice" 2>/dev/null; then
-    stamp "cpu-slice ready"
-  else
-    stamp "cpu-slice unavailable: the load record will carry no load_cpu"
-  fi
+  # The driver records load_cpu only when this cgroup exists, and judge
+  # requires load_cpu, so a box that cannot make it stops here. No process
+  # joins it, so its share is 0 and load_cpu is the load's own processes' CPU.
+  mkdir -p "${KIT_CGROUP_ROOT:-/sys/fs/cgroup}/searchbench.slice" 2>/dev/null \
+    || { say "cannot create the searchbench.slice cgroup the driver's load_cpu needs"; return 1; }
+  stamp "cpu-slice ready"
 }
 
 stamp_environment() {
@@ -335,7 +334,9 @@ stamp_slice() {
 
 collect_state() {
   mkdir -p "$OUT/state" || return 1
-  [ ! -d "$STATE_DIR" ] || cp -R "$STATE_DIR"/. "$OUT/state/" 2>/dev/null || true
+  # Everything but the server's bearer token files, which never leave the box.
+  [ ! -d "$STATE_DIR" ] || tar -C "$STATE_DIR" --exclude=./token --exclude=./tenant-tokens -cf - . \
+    | tar -C "$OUT/state" -xf - 2>/dev/null || true
   cp "$KIT/run.log" "$OUT/run.log" 2>/dev/null || true
 }
 

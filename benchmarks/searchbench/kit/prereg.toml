@@ -110,6 +110,11 @@ min = 50000
 max = 1000000
 source = "#4991 pre-registration, predicted"
 
+[band.otel_logs_1b.cold_s3_gets_missing]
+min = 0
+max = 0
+source = "ADR-4991 decision 7: every answered statement reports its S3 figures"
+
 [band.otel_logs_1b.hot_cache_leaks]
 min = 0
 max = 0

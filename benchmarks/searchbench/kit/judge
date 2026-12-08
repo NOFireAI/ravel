@@ -32,8 +32,14 @@ statement). Figures:
   hot_over_cold        hot_geomean_s / cold_geomean_s
   cold_s3_gets_common  sum over the common set of each statement's median
                        across rounds of its cold try's S3 GET requests
-  cold_s3_gets_missing common-set statements with no cold stats line in some
-                       round (left out of the sum above)
+  cold_s3_gets_missing common-set statements that did not time out yet have
+                       no cold stats line in some round (left out of the sum
+                       above). A statement killed at the driver's cap writes
+                       no stats line, so one that timed out in some round is
+                       left out of the sum and counted in
+                       cold_s3_gets_timed_out instead
+  cold_s3_gets_timed_out  common-set statements left out of the sum for a
+                       timeout
   hot_cache_leaks      hot tries whose S3 wire bytes, less the resolve
                        phase's (the catalog reads a hot try is served from
                        the catalog cache), fall below leak_ratio of their
@@ -58,7 +64,8 @@ import sbkit  # noqa: E402
 COUNTS = ("answered", "unsupported", "timeouts", "errored")
 FIGURES = ("rows_loaded", "data_size_bytes", "load_time_s", "load_cpu_s",
            "cold_geomean_s", "hot_geomean_s", "hot_over_cold",
-           "cold_s3_gets_common", "cold_s3_gets_missing", "hot_cache_leaks")
+           "cold_s3_gets_common", "cold_s3_gets_missing", "cold_s3_gets_timed_out",
+           "hot_cache_leaks")
 OPTIONAL = ()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
 
@@ -247,8 +254,11 @@ def geomeans(j, rounds, common, timeout_s):
 
 
 def s3_figures(j, rounds, common, leak_ratio):
-    total, missing = 0, 0
+    total, missing, timed_out = 0, 0, 0
     for tag in common:
+        if any((stmts.get(tag) or {}).get("cls") == "timeouts" for stmts in rounds):
+            timed_out += 1
+            continue
         gets = []
         for stmts in rounds:
             s = stmts.get(tag)
@@ -261,6 +271,7 @@ def s3_figures(j, rounds, common, leak_ratio):
         missing += 1
     j.emit("cold_s3_gets_common", int(total) if total == int(total) else total)
     j.emit("cold_s3_gets_missing", missing)
+    j.emit("cold_s3_gets_timed_out", timed_out)
     leaks = 0
     for n, stmts in enumerate(rounds, 1):
         for tag, s in sorted(stmts.items()):
