@@ -249,7 +249,7 @@ def main(argv):
         if "unsupported" in (ref_note, got_note):
             verdict = "not compared: unsupported on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "unsupported" else "ravel"))
-        elif "rows: timeout" in (ref_note, got_note):
+        elif "rows: timeout" in (ref_note, got_note) and "missing" not in (ref_note, got_note):
             # A statement past the driver's cap returns no rows to compare; the
             # kit's judge bands how many may time out.
             verdict = "not compared: timed out on " + (

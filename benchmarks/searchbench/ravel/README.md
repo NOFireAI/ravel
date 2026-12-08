@@ -36,7 +36,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log` |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
 | `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free |
-| `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` keeps repeating compaction while buckets are unsealed (default 5400) |
+| `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` may spend waiting between compaction passes while buckets are unsealed (default 5400). The passes themselves do not count against it |
 | `RAVEL_SB_SEAL_POLL` | no | Seconds between those compaction passes (default 60) |
 | `RAVEL_SB_DECLARE_WAIT` | no | Seconds `load` waits for the declared columns to become queryable (default 240) |
 | `RAVEL_SB_CURL_MAX_TIME` | no | Per-request ceiling for `query` and `load`, in seconds (default 3600). The driver's own cap kills `query` sooner |

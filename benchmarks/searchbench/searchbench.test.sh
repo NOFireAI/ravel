@@ -210,6 +210,7 @@ cat >"$CMP/ravel-cli" <<'FAKE'
 n=$(($(cat "$FAKE_DIR/calls" 2>/dev/null || echo 0) + 1))
 printf '%s\n' "$n" >"$FAKE_DIR/calls"
 printf '%s\n' "$*" >>"$FAKE_DIR/argv"
+[ -z "${FAKE_SLEEP:-}" ] || sleep "$FAKE_SLEEP"
 cat "$FAKE_DIR/report-$n"
 FAKE
 chmod +x "$CMP/ravel-cli"
@@ -256,7 +257,8 @@ check "compaction: every pass names a 0s flush lifetime and the fence off" \
 check "compaction: RAVEL_SB_SCRATCH_DIR becomes --scratch-dir" \
   grep -q -- "--scratch-dir $CMP/scratch" "$CMP/argv"
 
-for bad in geometry_unsupported failed claim_skipped held_reader_bound; do
+for bad in failed geometry_unsupported claim_skipped claim_cancelled held_out_of_window \
+  held_reader_bound rewrite_present tombstoned; do
   reset_compact
   report "$CMP/report-1" 5 0 "$bad=1"
   run_compact
@@ -278,8 +280,28 @@ check "compaction: says they are unsealed" grep -q 'still unsealed' "$TMP/err"
 reset_compact
 report "$CMP/report-1" 5 0
 printf 'not_sealed: 0\n' >>"$CMP/report-1"
+report "$CMP/report-2" 0 0
 run_compact
 check "compaction: a counter printed twice fails the load" eq "$RC" 1
+check "compaction: names the twice-printed counter, on the first pass" \
+  grep -q 'carries not_sealed 2 times' "$TMP/err"
+check "compaction: stops at the first pass with the twice-printed counter" eq "$(cat "$CMP/calls")" 1
+
+reset_compact
+report "$CMP/report-1" 5 0
+printf 'publish: Abandoned (past lifetime deadline)\n' >>"$CMP/report-1"
+run_compact
+check "compaction: a pass that abandoned a publish fails the load" eq "$RC" 1
+check "compaction: says it abandoned a publish" grep -q 'abandoned a bucket' "$TMP/err"
+
+# A pass longer than RAVEL_SB_SEAL_WAIT must not count against it: the bound
+# is the time spent waiting between passes, and a 1B merge takes as long as it
+# takes.
+reset_compact
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
+check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
 
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
