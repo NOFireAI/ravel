@@ -2072,13 +2072,25 @@ pub struct MaintenanceArgs {
     pub maintain_run_block_records: Option<usize>,
 
     /// Try the one-pass scatter route (ADR-3853 S2) on each RLOG unit bound
-    /// for the two-level merge before that merge runs. The route is off
-    /// unless this flag is given. It spills each input once into extents
-    /// under `--maintain-scratch-dir` and builds the published segments from
-    /// them; a unit it refuses is built by the two-level merge. Without
-    /// `--maintain-scratch-dir` it is refused at startup.
-    #[arg(long = "maintain-rlog-scatter")]
+    /// for the two-level merge before that merge runs. The route is on by
+    /// default; this flag states it explicitly, and the later of it and
+    /// `--no-maintain-rlog-scatter` wins. It spills each input once into
+    /// extents under the scratch directory and builds the published segments
+    /// from them; a unit it refuses is built by the two-level merge. Given
+    /// without `--maintain-scratch-dir` it is refused at startup.
+    #[arg(
+        long = "maintain-rlog-scatter",
+        overrides_with = "no_maintain_rlog_scatter"
+    )]
     pub maintain_rlog_scatter: bool,
+
+    /// Turn the one-pass scatter route off: every RLOG unit bound for the
+    /// two-level merge runs that merge directly.
+    #[arg(
+        long = "no-maintain-rlog-scatter",
+        overrides_with = "maintain_rlog_scatter"
+    )]
+    pub no_maintain_rlog_scatter: bool,
 
     /// The scratch the scatter route reserves before it spills, as a
     /// percentage of the unit's inputs' stored bytes; 130 by default, the
@@ -9766,14 +9778,15 @@ impl Cli {
     /// `--maintain-level1-workers`, `--maintain-level2-workers` and
     /// `--maintain-run-block-records` into `config` (ADR-3853), refusing any of
     /// the last four at zero or without a directory, the rules `ravel-cli
-    /// maintain` applies to its spellings. Also write `--maintain-rlog-scatter`
-    /// and `--maintain-rlog-scatter-scratch-need-percent`, refusing the route
-    /// without a directory and the percent without the route or below 100, as
-    /// `ravel-cli maintain` does for `--scatter` and
-    /// `--scatter-scratch-need-percent`, and
+    /// maintain` applies to its spellings. Also write the scatter route, on
+    /// unless `--no-maintain-rlog-scatter` is the later of it and
+    /// `--maintain-rlog-scatter`, and
+    /// `--maintain-rlog-scatter-scratch-need-percent`, refusing an explicit
+    /// `--maintain-rlog-scatter` without a directory and the percent with the
+    /// route off or below 100, and
     /// `--maintain-rlog-scatter-spill-workers` and
     /// `--maintain-rlog-scatter-group-memory-bytes`, each refused at zero or
-    /// without the route.
+    /// with the route off.
     fn apply_maintain_scratch(
         &self,
         config: &mut ravel_maintain::CompactorConfig,
@@ -9829,11 +9842,12 @@ impl Cli {
                     anyhow::anyhow!("--maintain-run-block-records must be greater than 0: {e}")
                 })?;
         }
+        let route = !m.no_maintain_rlog_scatter;
         if let Some(percent) = m.maintain_rlog_scatter_scratch_need_percent {
-            if !m.maintain_rlog_scatter {
+            if !route {
                 anyhow::bail!(
-                    "--maintain-rlog-scatter-scratch-need-percent has no effect without \
-                     --maintain-rlog-scatter"
+                    "--maintain-rlog-scatter-scratch-need-percent has no effect with \
+                     --no-maintain-rlog-scatter"
                 );
             }
             if percent < 100 {
@@ -9856,8 +9870,8 @@ impl Cli {
                 "--maintain-rlog-scatter-group-memory-bytes",
             ),
         ] {
-            if set && !m.maintain_rlog_scatter {
-                anyhow::bail!("{flag} has no effect without --maintain-rlog-scatter");
+            if set && !route {
+                anyhow::bail!("{flag} has no effect with --no-maintain-rlog-scatter");
             }
             if zero {
                 anyhow::bail!("{flag} must be greater than 0");
@@ -9869,7 +9883,7 @@ impl Cli {
         config.scratch_max_bytes = m.maintain_scratch_max_bytes;
         config.level1_workers = m.maintain_level1_workers;
         config.level2_workers = m.maintain_level2_workers;
-        config.rlog_scatter_route = m.maintain_rlog_scatter;
+        config.rlog_scatter_route = route;
         Ok(())
     }
 
