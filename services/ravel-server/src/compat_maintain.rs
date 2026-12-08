@@ -1135,6 +1135,7 @@ mod tests {
             crate::metrics::render_compat_family(
                 &mut body,
                 mode,
+                mode == crate::config::Mode::Maintain,
                 &crate::metrics::CompatSnapshot::of(&ctx.view, clock.now_ns()),
             );
             body
@@ -1197,6 +1198,8 @@ mod tests {
             vec!["ravel_compat_certify_finalization_pending{mode=\"maintain\",family=\"rseg\"} 0"]
         );
 
+        // `render` passes `runs_maintenance` only for maintain, so this is an
+        // all process started with `--disable-maintenance`.
         let body = render(crate::config::Mode::All);
         for name in [
             "ravel_compat_late_write_watermark_seconds",
@@ -1204,8 +1207,24 @@ mod tests {
             "ravel_compat_certificate_contradicted",
             "ravel_compat_certify_finalization_pending",
         ] {
-            assert!(!body.contains(name), "{name} rendered outside maintain");
+            assert!(
+                !body.contains(name),
+                "{name} rendered outside the maintenance loop"
+            );
         }
+
+        // An all process that runs the loop runs the units, and renders them.
+        let mut body = String::new();
+        crate::metrics::render_compat_family(
+            &mut body,
+            crate::config::Mode::All,
+            true,
+            &crate::metrics::CompatSnapshot::of(&ctx.view, clock.now_ns()),
+        );
+        assert_eq!(
+            sample(&body, "ravel_compat_certificate_contradicted"),
+            vec!["ravel_compat_certificate_contradicted{mode=\"all\",family=\"rseg\"} 1"]
+        );
     }
 
     /// The real `/metrics` handler of a maintain process renders the
@@ -1282,6 +1301,7 @@ mod tests {
         crate::metrics::render_compat_family(
             &mut body,
             crate::config::Mode::Maintain,
+            true,
             &crate::metrics::CompatSnapshot::of(&ctx.view, clock.now_ns()),
         );
         assert!(

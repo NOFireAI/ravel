@@ -4,12 +4,16 @@ Keep a running deployment compact, within retention and readable by current
 builds: compact small segments, delete expired and superseded data, verify
 the catalog and stored objects, and raise on-object format versions.
 
-**Only a `--mode maintain` process runs maintenance**: compaction, retention,
-the sweeper that issues the deletes, and the at-rest integrity scrubber. A
-deployment made only of `--mode all` processes never compacts an object and
+**A `--mode maintain` process, and a `--mode all` process unless it is
+started with `--disable-maintenance`, run maintenance**: compaction,
+retention, the sweeper that issues the deletes, and the at-rest integrity
+scrubber. This guide calls either one a maintaining process. `all` is the
+default mode, so a server started with no `--mode` compacts what it ingests.
+A deployment with no maintaining process, made only of `gateway`, `query`
+and `all --disable-maintenance` processes, never compacts an object and
 never deletes one. Its L0 segments accumulate, retention windows have no
-effect, and nothing reclaims storage. The quickstart is such a deployment. If
-nothing is reclaimed, first make sure that a `maintain` process runs.
+effect, and nothing reclaims storage. If nothing is reclaimed, first make
+sure that a maintaining process runs.
 [Process modes](configuration.md#process-modes) lists what each mode runs,
 and [which processes fold](#which-processes-fold) covers the catalog fold.
 
@@ -38,6 +42,34 @@ It also requires `--maintain-key-file`, the keys that sign and verify the
 registry records maintain processes divide the work through, and refuses to
 start without it; see
 [the maintain key file](deployment.md#the-maintain-key-file).
+
+**In the default mode.** `ravel-server --mode all`, the default, runs the same
+loop beside ingest and the fold, with the same flags, scratch directory,
+pacing, ownership and claims, and so needs the `multipart` capability too.
+Its key works differently:
+
+- With `--maintain-key-file`, it signs and verifies registry records under
+  that file, as a maintain process does. Give every process that maintains
+  one bucket, `all` and `maintain` alike, the same file: they then divide the
+  units between them.
+- Without it, the process generates one random key at startup, keeps it in
+  memory only and never writes it anywhere, and logs one `WARN` line saying
+  the key is ephemeral and that two processes maintaining one bucket need a
+  shared `--maintain-key-file`. No other process can verify its records, so
+  it admits no sibling and maintains every unit itself, which is what a
+  single process needs. A restart generates a new key; the previous
+  process's record fails verification, is counted under
+  `ravel_maintain_worker_record_rejects_total{reason="bad_mac"}` until it
+  ages out of the liveness window, and is then reaped.
+- Two maintaining processes on one bucket without a shared key each treat
+  the other as absent and both maintain every unit. A duplicate compaction
+  converges on one compaction record, so this costs work, not correctness,
+  but it is the case the shared key file exists for.
+
+`--disable-maintenance` turns the loop off in `--mode all`. Set it on every
+`all` process of a deployment that runs a separate `--mode maintain` tier, so
+that only that tier compacts. The flag is refused in every other mode, and
+`--maintain-key-file` is refused with it.
 
 `--maintain-tenant <name>`, repeatable, restricts the loop. With neither it
 nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
@@ -541,7 +573,7 @@ At the same settings it publishes the same segment keys and bytes and the
 same compaction record as the two-level merge.
 
 The compactor setting `rlog_scatter_route` turns the route on, and it is on
-by default. A `--mode maintain` server runs it unless
+by default. A maintaining server runs it unless
 `--no-maintain-rlog-scatter` is given; `--maintain-rlog-scatter` states it
 explicitly, and the later of the two spellings wins. `ravel-cli maintain
 compact-bucket` and `compact-tenant` run it only with `--scatter`.
@@ -549,8 +581,8 @@ compact-bucket` and `compact-tenant` run it only with `--scatter`.
 sets the route's scratch need to `<n>` percent of a unit's stored input
 bytes, 300 by default. Both are refused before any store request when given
 without what they need, and so is a percentage below 100. The server's
-spellings are refused at startup: `--maintain-rlog-scatter` outside `--mode
-maintain` needs `--maintain-scratch-dir`, and
+spellings are refused at startup: `--maintain-rlog-scatter` outside a
+maintaining process needs `--maintain-scratch-dir`, and
 `--maintain-rlog-scatter-scratch-need-percent <n>` is refused with the route
 off or below 100. `--scatter-spill-workers <n>` and
 `--scatter-group-memory-bytes <n>` (on the server,
@@ -1057,13 +1089,13 @@ level-2 workers reach a check past the deadline.
 
 The `after_plan` check runs in every compaction, including
 `maintain compact-bucket` and `compact-tenant`. The two in-merge checks run
-only in `ravel-server --mode maintain`, which installs the shared wall clock
+only in a maintaining `ravel-server`, which installs the shared wall clock
 they read. An in-merge abandon logs a "cancelled at a claim checkpoint" line
 naming the checkpoint (`estimate_after_plan`, `deadline_between_levels` or
 `deadline_before_part_put`) as well.
 
 **Unit admission.** Before a logs or audit unit starts merging,
-`ravel-server --mode maintain` decides how much of the process it gets. It
+a maintaining `ravel-server` decides how much of the process it gets. It
 never refuses a unit: a deferred unit counts as compacted with nothing
 published for that tick, its claim is not taken, and it is planned again on
 the next tick.
@@ -1321,7 +1353,8 @@ are late, and a compaction can again publish next to an erasure rewrite that
 it only partly overlaps. The clock-skew allowance is compiled in. The flush
 lifetime is held at its default while the fence is on:
 
-- `ravel-server --mode maintain` refuses to start with a
+- A maintaining `ravel-server` (`--mode maintain`, or `--mode all` without
+  `--disable-maintenance`) refuses to start with a
   `--gc-max-flush-lifetime` other than the default.
 - `ravel-cli maintain compact-bucket` and `compact-tenant` refuse a
   `--max-flush-lifetime` other than the default.
@@ -2050,8 +2083,9 @@ After step 3:
 The scrubber re-verifies stored bytes on a schedule. Without it, the checksum
 hierarchy (a whole-object hash at write time and per-section checksums on
 read) is verified only when a query touches the covered bytes, and bytes that
-nobody queries are never checked. The scrubber runs only in `--mode maintain`,
-spawned per process alongside the maintenance loop.
+nobody queries are never checked. The scrubber runs only in a maintaining
+process (`--mode maintain`, or `--mode all` without
+`--disable-maintenance`), spawned per process alongside the maintenance loop.
 
 It detects and never repairs. An anomaly is reported. There is no redundant
 copy to repair a corrupt segment from.
@@ -2270,7 +2304,7 @@ walks again. A failed read of that record walks the family.
 
 ### Compat maintenance units
 
-A `--mode maintain` process started with `--tenant-hash-key-file` runs one
+A maintaining process started with `--tenant-hash-key-file` runs one
 `sys/compat` maintenance task beside the maintenance loop. The task waits
 until the process is in the maintain live set, then ticks once an hour,
 starting at once. Each tick reads
@@ -2314,8 +2348,8 @@ tenant whose fold unit this process owns, with a budget of 10,000 L0
 records per tenant and signal. A walk the budget stops resumes from its
 cursor on the next tick. Each walk logs one `INFO` line, or a `WARN` line
 naming the held buckets when some were held; a unit already at the active
-version logs nothing. The flag is refused outside `--mode maintain` and
-without `--tenant-hash-key-file`. It is off by default.
+version logs nothing. The flag is refused outside a maintaining process
+and without `--tenant-hash-key-file`. It is off by default.
 
 ## Format migration
 

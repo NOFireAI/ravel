@@ -5773,8 +5773,15 @@ impl CompatSnapshot {
 }
 
 /// The `sys/compat` families (ADR-4233 decision 3). Rendered only by a process
-/// that installed a write policy, which needs a deployment key.
-pub(crate) fn render_compat_family(out: &mut String, mode: Mode, snapshot: &CompatSnapshot) {
+/// that installed a write policy, which needs a deployment key. The late-write
+/// and finalization families render only where `runs_maintenance`, the
+/// processes that run those units.
+pub(crate) fn render_compat_family(
+    out: &mut String,
+    mode: Mode,
+    runs_maintenance: bool,
+    snapshot: &CompatSnapshot,
+) {
     write_header(
         out,
         "ravel_compat_publish_refused_total",
@@ -5855,8 +5862,9 @@ pub(crate) fn render_compat_family(out: &mut String, mode: Mode, snapshot: &Comp
         );
     }
 
-    // The late-write and finalization units run only in `--mode maintain`.
-    if mode != Mode::Maintain {
+    // The late-write and finalization units run only beside the maintenance
+    // loop: `--mode maintain`, and `--mode all` unless the loop is off.
+    if !runs_maintenance {
         return;
     }
     write_header(
@@ -11502,7 +11510,14 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
                 );
             }
         }
-        render_compat_family(&mut body, state.mode, &snapshot);
+        // `maintenance_ownership` is `Some` exactly where `start` runs the
+        // maintenance loop (`ServerConfig::runs_maintenance`).
+        render_compat_family(
+            &mut body,
+            state.mode,
+            state.maintenance_ownership.is_some(),
+            &snapshot,
+        );
     }
     if let Some(cache) = &state.decoded_cache {
         render_decoded_cache_family(&mut body, state.mode, &DecodedCacheMetrics::of(cache));
@@ -11599,7 +11614,10 @@ pub(crate) mod scrape_test_support {
             catalog,
             tenant_discovery: None,
             maintenance_safety: None,
-            maintenance_ownership: None,
+            // `Some` where `start` runs the maintenance loop, as a maintain
+            // process does.
+            maintenance_ownership: (mode == Mode::Maintain)
+                .then(|| Arc::new(crate::maintain::MaintenanceOwnershipMetrics::new(3))),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,
