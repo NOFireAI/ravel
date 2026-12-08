@@ -1,0 +1,269 @@
+# ADR-4991: run the searchbench log-search benchmark against Ravel on AWS S3
+
+Status: Accepted (2026-12-08). Epic #4991. The number is the epic issue
+number. This ADR changes no format and no production code path. It adds a
+benchmark adapter and a launch kit under `benchmarks/`.
+
+## Context
+
+searchbench (https://github.com/quickwit-oss/searchbench, Apache-2.0,
+pinned here at `1c980fe76da9`) is a log-search benchmark with a
+ClickBench-shaped driver. Each engine supplies seven scripts (`install`,
+`start`, `stop`, `check`, `load`, `query`, `data-size`) and a `queries.sql`
+holding 92 tagged statements. The shared `lib/benchmark.sh` does the rest:
+it loads, then runs every statement three times, and writes one result JSON
+per engine.
+
+The workload:
+
+- **Corpus:** `otel_logs_1b`, one Parquet file
+  (`https://public-pme.s3.eu-west-3.amazonaws.com/text_bench/part_000.parquet`,
+  40,991,166,725 bytes). It holds 1,000,000,000 rows in 1,624 row groups,
+  timestamps 2025-09-23 00:00:00 to 00:29:24 UTC.
+- **Schema:** read from the footer on 2026-12-08:
+  - `Timestamp` `timestamp[ns, UTC]`;
+  - `TraceId` and `SpanId` hex `string`, with TraceId empty on 449,065 of the
+    614,400 rows of row group 0;
+  - `TraceFlags` and `SeverityNumber` `uint8`;
+  - `SeverityText`, `ServiceName`, `Body` and `ScopeName` `string`
+    (plain Utf8, not Utf8View);
+  - `ResourceAttributes`, `ScopeAttributes` and `LogAttributes` as
+    `map<string,string>`.
+
+  The longest body in row group 0 is 1,350 bytes.
+- **Queries:** 92. Q01-Q32 count matches on `Body`: token, AND, OR, phrase,
+  regexp, prefix, fuzzy, substring, negation and time window. Q33-Q53 are
+  BM25 top-k. Q54-Q67 group by severity, scope or minute. Q68-Q83 are
+  "recent" (newest-first or unordered, `LIMIT 100`). Q84-Q92 are self-joins
+  on trace id.
+- **Method of the published S3 run set** (`runs/hippo-20261105`):
+  - one AWS m8gd.4xlarge (16 Graviton4 vCPU, 64 GiB, local NVMe) in
+    us-east-1, data on S3 Standard in the same region;
+  - three tries per query: a cold try after an engine restart and an OS
+    page-cache drop, then two hot tries;
+  - a 60 s cap, with result caches and data caches off and metadata caches
+    on;
+  - timing is the client round trip;
+  - the headline figure is the geomean over the 57 queries every compared
+    engine answers. Load time and data size are reported separately.
+
+What Ravel offers today (research at `52c2b32e4`):
+
+- **Ingest:** `ravel-cli load --parquet --signal logs --mapping` writes
+  through the OTLP router in process (docs/guides/ingest.md:737-762). It
+  ignores map columns on a logs load, refuses Utf8View, and stops the whole
+  load at the first body over 65,536 bytes.
+- **Query:** SQL on `POST /api/v1/sql`, table `logs`. Every request must
+  carry `start` and `end`, or the server reads only the last hour
+  (docs/reference/http-api.md:374).
+- **Text search:**
+  - `has_word(body, 'lit')` is a case-insensitive token or phrase match on
+    the RLOG tokenizer (docs/log-segment-format.md:1768-1800). The server
+    pushes it to the per-block body bloom only as a top-level AND conjunct
+    (crates/ravel-sql/src/logs_pushdown.rs:604-635). The scan still
+    fetches every object in the window (crates/ravel-bench/src/fulltext_sidecar.rs:26-30).
+  - The server does not push down OR, NOT, `regexp_like` or `LIKE` on
+    `body`.
+  - There is no body postings list, no BM25
+    (docs/adrs/0049-rlog-postings.md:148-150), and no function that splits
+    a body into tokens.
+- **Cost reporting:** every SQL response carries `stats.phases[]` with
+  `s3GetRequests` and `s3GetWireBytes` (wire bytes of GETs) per phase
+  (crates/ravel-sql/src/stats_json.rs:39-60).
+- **Caches:** `--cache-max-bytes 0` builds no fetcher cache of data-object
+  bytes. `--decoded-cache-max-bytes` defaults to 0. The catalog byte cache
+  holds metadata and stays on (docs/reference/ravel-server-flags.md:61-71).
+- **Credentials:** `--store s3 --s3-auth instance-role` takes credentials
+  from EC2 instance metadata (ADR-0106).
+
+The ClickBench kit (`benchmarks/clickbench/kit`) launches EC2 boxes, builds
+Ravel at a pinned SHA on the box and self-terminates. It runs its store on
+loopback RustFS, though, and drives its own corpus format, so it does not
+run this benchmark as published.
+
+## Decision
+
+1. **The upstream driver runs, not a re-implementation.** The kit clones
+   searchbench at the pinned commit, copies in a Ravel adapter, and runs
+   `lib/benchmark.sh` unchanged. Tries, cold handling, the 60 s cap,
+   timing and the result JSON are then the same code that produced the
+   published columns. The adapter lives in this repository at
+   `benchmarks/searchbench/ravel/`, laid out so it can be copied into a
+   searchbench checkout as `ravel/` with no edits.
+
+2. **Same box, same region, same store class.** One m8gd.4xlarge
+   (aarch64) in us-east-1:
+   - `ravel-server --store s3 --s3-auth instance-role` on a bucket in
+     us-east-1 (S3 Standard);
+   - AWS account: the `nf-sandbox` profile (owner decision, 2026-12-08:
+     "run it on aws in the same s3 region");
+   - Ravel is built on the box from one pinned `main` SHA:
+     `ravel-server --features sql` and `ravel-cli`, release profile.
+
+3. **Caches: data off, metadata on.** The server runs with
+   `--cache-max-bytes 0` and `--decoded-cache-max-bytes 0`, no
+   `--cache-dir`, and the catalog cache at its default. That matches the
+   published S3 columns, which kept split metadata and marks and dropped
+   data caches. The adapter's `start` script stamps the resolved cache
+   settings from the startup log into the run's evidence. A hot try that
+   reads fewer S3 bytes than its cold try by more than 10% is flagged in
+   the report as a cache leak. It is not a valid hot figure.
+
+4. **The load runs until data is settled.** `./load` runs these steps,
+   synchronously, so `lib/benchmark.sh`'s `load_time` covers all of them:
+   1. `ravel-cli load` with a committed mapping:
+      - `Timestamp` maps to ts, `Body` to body, the severity columns to
+        severity, and `TraceId`/`SpanId` to the trace ids. An empty id
+        becomes NULL.
+      - `ServiceName` maps to resource attribute `service.name`.
+      - `ScopeName` maps to a record attribute.
+      - The three map columns are not loaded. No query reads them; the
+        published lean mappings skipped them too.
+   2. Compaction to settled.
+   3. A fold with writers stopped.
+   4. `typed-attr-column set --from-mapping` for `service.name` and the
+      scope attribute.
+
+   Then `SELECT count(*)` must answer exactly 1,000,000,000 or the run
+   fails. `load-cpu-usage` reports the CPU of the Ravel processes. The
+   client that reads the Parquet file runs inside `ravel-cli` and is
+   counted: no separate client exists to exclude. `data-size` reports the
+   tenant's bucket bytes.
+
+5. **Every query carries an explicit window.** `start` is
+   2025-09-23T00:00:00Z or earlier. `end` is one hour after the load
+   finished, because historical rows are bucketed by load time
+   (services/ravel-cli/src/main.rs:540-548). Statement time filters stay
+   as written.
+
+6. **Translation is literal where Ravel has the operator, and marked
+   unsupported where it does not.** Nothing is approximated.
+   - `hasToken`/`hasAllTokens`/`hasAnyTokens`/`matchPhrase` become
+     `has_word` terms combined with AND/OR/NOT.
+   - Token-level regexp, prefix, suffix and substring (Q16-Q21, Q25-Q27,
+     Q58, Q74, Q82, Q87, Q92) become `regexp_like` on `body`. The pattern
+     is anchored to the RLOG tokenizer's token boundaries: an explicit
+     Unicode alphanumeric class, never `\b`, which also matches `_`.
+   - `toStartOfMinute` becomes `date_trunc('minute', ts)`.
+   - `TraceId != ''` becomes `trace_id IS NOT NULL`.
+   - Unsupported: BM25 top-k Q33-Q53 (21), the fuzzy statements that need
+     a per-token edit distance, Q22-Q24 and Q59 (4), and proximity Q13
+     (1). That is 26 in all.
+
+   The tokenizer differs from the published engines: Ravel's is
+   case-insensitive and splits on non-alphanumerics. Hit counts may
+   therefore differ from the published ones. The report shows them side
+   by side and does not hide them.
+
+7. **Correctness and cost are asserted, not printed.**
+   - `./query` sets `SEARCHBENCH_ROWS` the way the driver defines hits:
+     the count for count queries, the sum of group counts for GROUP BY,
+     and rows returned for top-k and limit queries.
+   - It appends each response's summed `s3GetRequests`, `s3GetWireBytes`
+     and `segmentsPruned` to a stats log. That gives per-query cold and
+     hot S3 GETs and bytes in the published `s3_requests.json` shape.
+   - A `check-hits` step compares Ravel's per-query hits with the
+     reference hits vendored from the pinned searchbench commit. It fails
+     the run on any statement whose ratio falls outside the band
+     pre-registered on #4991. The band file names each statement with a
+     known tokenizer difference.
+
+8. **Scales run in order, each gating the next:** `otel_logs_1m` (adapter
+   smoke, engine warm), `otel_logs_100m`, then `otel_logs_1b`. The 1B run
+   is the result. Three rounds of the 1B query phase on one box, with the
+   per-query median, as the published columns did.
+
+9. **Cost control.** The box self-terminates after uploading. The launch
+   script refuses to start without a teardown path: it records the
+   instance id and bucket prefix in the run's `in/`. The data bucket is
+   deleted after the report is merged, as a confirm-first step.
+
+```mermaid
+flowchart LR
+  subgraph laptop["operator machine"]
+    L["searchbench kit launch.sh<br/>(nf-sandbox, us-east-1)"]
+    F["fetch.sh + check-hits<br/>report on #4991"]
+  end
+  subgraph box["m8gd.4xlarge, us-east-1"]
+    B["box/run.sh<br/>build ravel @SHA (aarch64)"]
+    D["searchbench lib/benchmark.sh<br/>@1c980fe76da9 (unchanged)"]
+    A["ravel adapter<br/>install/start/stop/check/load/query/data-size"]
+    S["ravel-server --store s3<br/>--cache-max-bytes 0"]
+    C["ravel-cli load / compact / fold"]
+  end
+  P[("public Parquet<br/>eu-west-3")]
+  S3[("S3 Standard us-east-1<br/>tenant data")]
+  R[("S3 run prefix<br/>in/ out/")]
+  L -->|run.toml, adapter| R
+  L -->|run-instances| B
+  R --> B
+  B --> D --> A
+  A --> S
+  A --> C
+  P -->|download to NVMe| C
+  C --> S3
+  S <--> S3
+  B -->|results, stats log, stamps| R
+  R --> F
+```
+
+## Rejected alternatives
+
+- **Run on the existing GKE cluster against GCS.** Lost because every
+  published column ran on m8gd.4xlarge against S3 in us-east-1. Another
+  box and another store would leave any ratio unattributable. The owner
+  chose AWS on 2026-12-08.
+- **Extend the ClickBench kit's `box/run.sh` with a searchbench mode.**
+  Lost because that kit's statement loop, corpus format, RustFS store and
+  band judging are its own driver. Running searchbench through it would
+  re-implement the timing and try logic that decision 1 keeps upstream.
+  The new kit reuses `kit/lib/kit.py` only where it fits: run.toml
+  checks, launch and self-terminate.
+- **Time queries in process with `sql_latency_bench`.** Lost because it
+  measures in process, not the client round trip
+  (crates/ravel-bench/src/bin/sql_latency_bench.rs). It would also not
+  produce the driver's result JSON.
+- **Load over OTLP HTTP from a separate client.** Lost because
+  `ravel-cli load` is Ravel's bulk path, the same role as the published
+  server-side Parquet `INSERT`. An extra client would add a conversion
+  cost that has to be excluded and stamped. The adapter can add an OTLP
+  load later as a second column if wanted.
+- **Approximate the fuzzy and BM25 statements** with whole-body
+  `levenshtein` or by ordering on recency. Lost because it violates exact
+  semantics by default. A wrong answer timed fast would be reported as a
+  result.
+- **Add OR pushdown, body postings or BM25 before measuring.** Lost
+  because this epic is the measurement that aims those changes. Building
+  them first would be guessing at the bottleneck.
+
+## Consequences
+
+- The first Ravel figure on this workload, recorded with the published
+  method, gives a follow-up epic its Stage 0 baseline. The
+  pre-registration on #4991 expects most supported statements to be
+  S3-throughput-bound scans of the body column. If that holds, the
+  follow-up epic is about body pushdown (OR, NOT, token regexp) and
+  fetch avoidance, not decode.
+- 26 of 92 statements are reported unsupported, but none of the 57-query
+  common set is among them, so Ravel's geomean is over the same 57.
+- Hit counts can differ because the tokenizer is case-insensitive. A
+  ratio is published only beside the hit comparison.
+- Cost: one m8gd.4xlarge for about 6-10 hours per full run (build, a
+  40 GB download, load, three query rounds), plus 30-60 GB on S3 until
+  teardown.
+- The adapter is upstreamable to searchbench as-is. Whether to submit it,
+  and whether results that name other engines appear in this public
+  repository, is an owner decision outside this ADR. Until then the
+  comparison lives in the run evidence. The issue and this ADR carry only
+  Ravel's own figures.
+
+## Task decomposition
+
+| ID | title | scope | acceptance test | risk |
+|---|---|---|---|---|
+| T1 | searchbench adapter, mapping, queries, hits check, launch kit | `benchmarks/searchbench/**`, one line in `.github/workflows/ci.yml` | `benchmarks/searchbench/searchbench.test.sh`. Cases: 92 tags in upstream order; exactly the 26 unsupported markers; every supported statement carries `has_word`/`regexp_like` forms with no `\b`; `query` against a stub HTTP server sends `start`/`end`, prints the elapsed time as the last stderr line, and sets `SEARCHBENCH_ROWS` per task; the stats log sums phases; `check-hits` fails on an out-of-band row; `launch.sh --dry-run` refuses a missing teardown record and a non-aarch64 instance type | medium |
+| T2 | smoke, 100M and 1B runs; report | run evidence under `benchmarks/searchbench/runs/<date>/` | the end-to-end reachability test: the 1B run itself, which drives every verb through the shipping `ravel-server` binary on S3. The checks: `SELECT count(*)` = 1,000,000,000; the result JSON parsed by upstream `lib/check_results.py`; `check-hits` in band | medium |
+
+T1 and T2 share `benchmarks/searchbench/`, so they run in sequence. T2 is
+run from the operator machine (fleet executors hold no AWS credentials).
+Any Ravel defect it surfaces gets its own sub-issue and fleet task.
