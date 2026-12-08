@@ -243,6 +243,7 @@ ROOT_DEVICE="$(aws ec2 describe-images --region "$REGION" --image-ids "$AMI" \
 # Stage the kit.
 mkdir -p "$STAGE/kit/box" "$STAGE/kit/lib" "$STAGE/in" "$RECORD_DIR"
 cp "$KIT_DIR/box/run.sh" "$STAGE/kit/box/run.sh"
+cp "$KIT_DIR/box/body_precheck.py" "$STAGE/kit/box/body_precheck.py"
 cp "$KIT_DIR/lib/sbkit.py" "$STAGE/kit/lib/sbkit.py"
 cp "$BASE_KIT_PY" "$STAGE/kit/lib/kit.py"
 cp -R "$ADAPTER_DIR" "$STAGE/kit/adapter"

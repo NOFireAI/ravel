@@ -25,8 +25,13 @@
 #               sha256 is stamped
 #   searchbench a clone of searchbench at the pinned commit; `git rev-parse
 #               HEAD` must equal it
-#   pydeps      otel_logs_1m and otel_logs_100m only: a venv with the
-#               driver's lib/requirements.txt, which its slicer needs
+#   pydeps      a venv with the driver's lib/requirements.txt, which its
+#               slicer and the body pre-check need
+#   body-precheck  otel_logs_1b only: the UTF-8 byte length of every Body
+#               value, before the driver and so outside its load_time; any
+#               body over ravel-cli load's 65,536-byte cap fails the step,
+#               since the loader would stop the whole load there. The
+#               result and duration go to out/body-precheck.json
 #   adapter     the kit's adapter copied into the clone as ravel/ (refused if
 #               the clone already has one), and an empty searchbench.slice
 #               cgroup created, without which the driver records no load_cpu
@@ -221,6 +226,15 @@ python_deps() {
   "$VENV/bin/pip" install -q -r "$SB_DIR/lib/requirements.txt" || return 1
 }
 
+body_precheck() {
+  local rc=0
+  "$VENV/bin/python" -I "$SRC/box/body_precheck.py" "$OUT/body-precheck.json" \
+    "$DATA_DIR/otel_logs_1b/part_000.parquet" >>"$PROGRESS" 2>&1 || rc=$?
+  [ "$rc" = 0 ] && return 0
+  [ "$rc" = 1 ] && say "a Body value is over 65,536 bytes: see body-precheck.json; the run needs an owner decision"
+  return 1
+}
+
 copy_adapter() {
   [ ! -e "$SB_DIR/ravel" ] || { say "the searchbench clone already has ravel/"; return 1; }
   cp -R "$SRC/adapter" "$SB_DIR/ravel" || return 1
@@ -390,7 +404,8 @@ main() {
   step build build_ravel
   [ "$DATASET" != otel_logs_1b ] || step corpus fetch_corpus
   step searchbench clone_searchbench
-  [ "$DATASET" = otel_logs_1b ] || step pydeps python_deps
+  step pydeps python_deps
+  [ "$DATASET" != otel_logs_1b ] || step body-precheck body_precheck
   step adapter copy_adapter
   step environment stamp_environment
   local n

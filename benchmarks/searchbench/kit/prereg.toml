@@ -16,12 +16,14 @@ common_count = 57
 leak_ratio = 0.9
 
 [stats]
-# Keys of one line of the adapter's stats.jsonl: the statement text as the
-# adapter received it, the summed S3 GET requests and the summed S3 GET wire
-# bytes of that call.
-query_key = "query"
+# Keys of one line of the adapter's stats.jsonl: the statement's tag (Q01..Q92;
+# "tag" matches by tag, any other key by statement text), the summed S3 GET
+# requests and S3 GET wire bytes of that call, and the resolve phase's share of
+# those bytes, which the leak check leaves out (ADR-4991 decision 3).
+query_key = "tag"
 gets_key = "s3GetRequests"
 bytes_key = "s3GetWireBytes"
+resolve_bytes_key = "resolveS3GetWireBytes"
 
 [band.otel_logs_1m.rows_loaded]
 min = 1000000
