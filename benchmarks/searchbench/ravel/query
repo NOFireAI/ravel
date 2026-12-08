@@ -35,13 +35,21 @@ sb_require RAVEL_SB_STATE_DIR RAVEL_SB_HTTP_PORT
 sb_state
 window="$(sb_window_file)" || exit 1
 
-# The tag line nearest above the statement's own line in queries.sql. The
-# statement goes through the environment: awk -v would expand its backslashes.
-tag_line="$(SB_STATEMENT="$statement" awk '
-  BEGIN { s = ENVIRON["SB_STATEMENT"] }
-  /^[[:space:]]*--.*task=/ { tag = $0; next }
-  { line = $0; sub(/[[:space:]]+$/, "", line); sub(/^[[:space:]]+/, "", line)
-    if (line == s) { print tag; exit } }' "$SB_QUERIES")"
+# The statement's tag line in queries.sql: the one its leading /* QNN */
+# comment names, else the tag line nearest above a line equal to the
+# statement. The statement goes through the environment: awk -v would expand
+# its backslashes.
+tag_line=""
+if [[ "$statement" =~ ^/\*\ (Q[0-9]+)\ \*/ ]]; then
+  tag_line="$(grep -E "^[[:space:]]*--[[:space:]]*${BASH_REMATCH[1]}[[:space:]].*task=" "$SB_QUERIES" | head -n 1)"
+fi
+if [ -z "$tag_line" ]; then
+  tag_line="$(SB_STATEMENT="$statement" awk '
+    BEGIN { s = ENVIRON["SB_STATEMENT"] }
+    /^[[:space:]]*--.*task=/ { tag = $0; next }
+    { line = $0; sub(/[[:space:]]+$/, "", line); sub(/^[[:space:]]+/, "", line)
+      if (line == s) { print tag; exit } }' "$SB_QUERIES")"
+fi
 tag="$(printf '%s' "$tag_line" | grep -oE 'Q[0-9]+' | head -n 1)"
 task="$(printf '%s' "$tag_line" | grep -oE 'task=[a-z_]+' | head -n 1 | cut -d= -f2)"
 

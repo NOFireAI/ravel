@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Compare Ravel's searchbench hits with a reference round log, per statement.
+
+    check-hits --reference PATH [--bands PATH] [--queries PATH] RAVEL_INPUT
+
+RAVEL_INPUT is either the result log lib/benchmark.sh writes
+(results/<engine>_<dataset>.results.log, gzip or plain) or the adapter's
+stats.jsonl. PATH is a round log in the same "===== QN (rows: n) =====" format,
+gzip or plain.
+
+Hits per statement follow the task in the queries file's "-- QNN task=..."
+tags: count and join statements are the one value they return, group_by
+statements the sum of their last column (the count), every other statement
+the rows it returns. From stats.jsonl, the last line per tag gives the hits
+the adapter computed by the same rule.
+
+Each statement's ratio (Ravel / reference) must sit in its band from the band
+file; with no band of its own a statement takes [default], and a band of
+min_ratio = max_ratio = 1 is an exact integer comparison, never a float
+tolerance. A statement either side marks UNSUPPORTED is reported and not
+compared; Ravel's side takes its UNSUPPORTED set from the queries file
+(default ravel/queries.sql), since stats.jsonl carries no line for them.
+
+Exit codes:
+  0  every compared statement is in its band
+  1  a statement is out of band, missing or errored on either side, a side
+     lacks a statement the other has, or the reference parses to no statement
+  2  usage error, or an unreadable input or band file
+  3  no reference: PATH does not exist or is empty. Never a pass.
+"""
+
+import argparse
+import gzip
+import json
+import os
+import re
+import sys
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HEADER = re.compile(r"^===== Q(\d+) \(rows: ([^)]*)\) =====$")
+TAG = re.compile(r"^\s*--\s*Q(\d+)\s.*task=([a-z_]+)")
+
+EXIT_FAIL, EXIT_USAGE, EXIT_NO_REFERENCE = 1, 2, 3
+
+
+class Usage(Exception):
+    pass
+
+
+def read_text(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+
+def tasks_from_queries(path):
+    """({qnum: task}, {qnum the file marks UNSUPPORTED}) from the tag lines."""
+    tasks, unsupported, last = {}, set(), None
+    for line in read_text(path).splitlines():
+        m = TAG.match(line)
+        if m:
+            last = int(m.group(1))
+            tasks[last] = m.group(2)
+        elif last is not None and line.strip() and not line.lstrip().startswith("--"):
+            if line.strip().startswith("UNSUPPORTED:"):
+                unsupported.add(last)
+            last = None
+    if not tasks:
+        raise Usage(f"{path}: no '-- QNN task=' tags")
+    return tasks, unsupported
+
+
+def parse_round_log(text):
+    """{qnum: {"rows": str, "statement": str, "values": [str]}} from a round log."""
+    out = {}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = HEADER.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        q, rows = int(m.group(1)), m.group(2)
+        i += 1
+        stmt = []
+        while i < len(lines) and lines[i] != "----- result -----" and not HEADER.match(lines[i]):
+            stmt.append(lines[i])
+            i += 1
+        if i < len(lines) and lines[i] == "----- result -----":
+            i += 1
+        values = []
+        while i < len(lines) and not HEADER.match(lines[i]):
+            values.append(lines[i])
+            i += 1
+        while values and values[-1] == "":
+            values.pop()
+        out[q] = {"rows": rows, "statement": "\n".join(stmt).strip(), "values": values}
+    return out
+
+
+def hits_from_entry(entry, task):
+    """(hits, note): hits is an int, or None with the reason in note."""
+    stmt = entry["statement"]
+    if stmt.startswith("UNSUPPORTED:"):
+        return None, "unsupported"
+    rows = entry["rows"]
+    if not re.fullmatch(r"\d+", rows):
+        return None, f"rows: {rows}"
+    values = entry["values"]
+    try:
+        if task in ("count", "join"):
+            if len(values) != 1:
+                return None, f"{len(values)} value lines, want 1"
+            return int(values[0].split("\t")[0].strip()), ""
+        if task == "group_by":
+            return sum(int(v.split("\t")[-1].strip()) for v in values), ""
+    except ValueError as e:
+        return None, f"not a count: {e}"
+    return int(rows), ""
+
+
+def hits_from_round_log(text, tasks):
+    parsed = parse_round_log(text)
+    out = {}
+    for q, entry in parsed.items():
+        out[q] = hits_from_entry(entry, tasks.get(q, ""))
+    return out
+
+
+def hits_from_stats(text):
+    out = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise Usage(f"stats line {n} is not JSON: {e}") from e
+        m = re.fullmatch(r"Q(\d+)", str(rec.get("tag") or ""))
+        if not m:
+            continue
+        q = int(m.group(1))
+        if rec.get("ok") and isinstance(rec.get("hits"), int):
+            out[q] = (rec["hits"], "")
+        else:
+            out[q] = (None, f"error (HTTP {rec.get('http_status')})")
+    return out
+
+
+def load_bands(path):
+    if tomllib is None:
+        raise Usage("check-hits needs Python 3.11 or later (tomllib) to read the band file")
+    try:
+        with open(path, "rb") as f:
+            doc = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Usage(f"{path}: {e}") from e
+    default = doc.get("default")
+    if not isinstance(default, dict):
+        raise Usage(f"{path}: no [default] band")
+    bands = {}
+    for key, band in doc.items():
+        if key == "default":
+            continue
+        m = re.fullmatch(r"Q(\d+)", key)
+        if not m or not isinstance(band, dict):
+            raise Usage(f"{path}: unknown section [{key}]")
+        if not str(band.get("reason", "")).strip():
+            raise Usage(f"{path}: [{key}] has no reason")
+        bands[int(m.group(1))] = band
+    for key, band in [("default", default)] + [(f"Q{q}", b) for q, b in bands.items()]:
+        lo, hi = band.get("min_ratio"), band.get("max_ratio")
+        if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)) or lo > hi:
+            raise Usage(f"{path}: [{key}] needs numeric min_ratio <= max_ratio")
+    return default, bands
+
+
+def in_band(ravel, ref, band):
+    lo, hi = band["min_ratio"], band["max_ratio"]
+    if lo == 1 and hi == 1:
+        return ravel == ref
+    if ref == 0:
+        return ravel == 0 or hi == float("inf")
+    ratio = ravel / ref
+    return lo <= ratio <= hi
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="searchbench hits check for Ravel")
+    ap.add_argument("--reference", required=True)
+    ap.add_argument("--bands", default=os.path.join(HERE, "hits-bands.toml"))
+    ap.add_argument("--queries", default=os.path.join(HERE, "ravel", "queries.sql"))
+    ap.add_argument("ravel")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as e:
+        return EXIT_USAGE if e.code else 0
+
+    if not os.path.exists(args.reference) or os.path.getsize(args.reference) == 0:
+        print(f"check-hits: no reference at {args.reference}: hits are unchecked, which is not a pass",
+              file=sys.stderr)
+        return EXIT_NO_REFERENCE
+    try:
+        tasks, unsupported = tasks_from_queries(args.queries)
+        default, bands = load_bands(args.bands)
+        ref_text = read_text(args.reference)
+        if not ref_text.strip():
+            print(f"check-hits: no reference at {args.reference}: hits are unchecked, which is not a pass",
+                  file=sys.stderr)
+            return EXIT_NO_REFERENCE
+        reference = hits_from_round_log(ref_text, tasks)
+        ravel_text = read_text(args.ravel)
+        first = ravel_text.lstrip()[:1]
+        ravel = hits_from_stats(ravel_text) if first == "{" else hits_from_round_log(ravel_text, tasks)
+        # stats.jsonl has no line for a statement the adapter never sends.
+        for q in unsupported:
+            ravel[q] = (None, "unsupported")
+    except (OSError, Usage) as e:
+        print(f"check-hits: {e}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if not reference:
+        print(f"check-hits: {args.reference} parses to no statement", file=sys.stderr)
+        return EXIT_FAIL
+
+    failures = 0
+    print(f"{'stmt':<5} {'reference':>14} {'ravel':>14} {'ratio':>10}  verdict")
+    for q in sorted(set(reference) | set(ravel)):
+        ref, ref_note = reference.get(q, (None, "missing"))
+        got, got_note = ravel.get(q, (None, "missing"))
+        band = bands.get(q, default)
+        ratio = "-"
+        if "unsupported" in (ref_note, got_note):
+            verdict = "not compared: unsupported on " + (
+                "both sides" if ref_note == got_note else ("reference" if ref_note == "unsupported" else "ravel"))
+        elif ref is None or got is None:
+            verdict = f"FAIL: reference {ref_note or 'ok'}, ravel {got_note or 'ok'}"
+            failures += 1
+        else:
+            ratio = f"{got / ref:.6f}" if ref else ("1.000000" if got == 0 else "inf")
+            if in_band(got, ref, band):
+                verdict = "ok" if q not in bands else f"ok (band {band['min_ratio']}..{band['max_ratio']})"
+            else:
+                verdict = f"FAIL: outside {band['min_ratio']}..{band['max_ratio']}"
+                failures += 1
+        print(f"Q{q:<4} {'-' if ref is None else ref:>14} {'-' if got is None else got:>14} {ratio:>10}  {verdict}")
+    print(f"check-hits: {failures} statement(s) failed")
+    return EXIT_FAIL if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
