@@ -1,0 +1,114 @@
+# The figures judge asserts for a searchbench kit run, per dataset. Each band
+# is [min, max], inclusive. A figure a dataset has no band for is printed as
+# REPORT and not judged. judge refuses a band naming a figure it does not
+# emit, and an unknown key.
+
+[meta]
+# Statements the driver runs, in each round's result JSON and results log.
+expected_statements = 92
+# The driver's per-try cap. A timed-out try counts as this many seconds.
+timeout_s = 60
+# The common set the geomeans run over, as inclusive tag ranges.
+common_set = ["Q01-Q12", "Q14-Q21", "Q25-Q32", "Q54-Q58", "Q60-Q83"]
+common_count = 57
+# A hot try whose S3 wire bytes fall below this fraction of its cold try's is
+# a cache leak.
+leak_ratio = 0.9
+
+[stats]
+# Keys of one line of the adapter's stats.jsonl: the statement text as the
+# adapter received it, the summed S3 GET requests and the summed S3 GET wire
+# bytes of that call.
+query_key = "query"
+gets_key = "s3GetRequests"
+bytes_key = "s3GetWireBytes"
+
+[band.otel_logs_1m.rows_loaded]
+min = 1000000
+max = 1000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1m.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1m.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.rows_loaded]
+min = 100000000
+max = 100000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.rows_loaded]
+min = 1000000000
+max = 1000000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.data_size_bytes]
+min = 20000000000
+max = 90000000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.load_time_s]
+min = 3000
+max = 12000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.load_cpu_s]
+min = 50000
+max = 150000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.answered]
+min = 55
+max = 66
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.timeouts]
+min = 0
+max = 40
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.cold_geomean_s]
+min = 2
+max = 60
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.hot_over_cold]
+min = 0.6
+max = 1.05
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.cold_s3_gets_common]
+min = 50000
+max = 1000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.hot_cache_leaks]
+min = 0
+max = 0
+source = "ADR-4991 decision 3: a leaked hot try is not a valid hot figure"
