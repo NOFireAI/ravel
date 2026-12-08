@@ -10,10 +10,19 @@ set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_STATE_DIR
+#
+# ./load restarts the server after declaring the typed columns; before that
+# restart it adds the retiring server's CPU to server-cpu-carry in the state
+# directory, and the reading is the live server's CPU plus that carry.
+# --live-only prints the live server's CPU alone.
 pid="$(sb_server_pid)"
 [ -n "$pid" ] || exit 0
 stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || exit 0
 hz="$(getconf CLK_TCK)"
+carry=0
+if [ "${1:-}" != --live-only ] && [ -f "$RAVEL_SB_STATE_DIR/server-cpu-carry" ]; then
+  carry="$(cat "$RAVEL_SB_STATE_DIR/server-cpu-carry")"
+fi
 # Fields after the parenthesised command name: utime and stime are the 12th
 # and 13th of them (fields 14 and 15 of the whole line).
-printf '%s\n' "${stat##*) }" | awk -v hz="$hz" '{ printf "%.3f\n", ($12 + $13) / hz }'
+printf '%s\n' "${stat##*) }" | awk -v hz="$hz" -v carry="$carry" '{ printf "%.3f\n", ($12 + $13) / hz + carry }'

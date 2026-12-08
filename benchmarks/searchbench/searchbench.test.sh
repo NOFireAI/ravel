@@ -51,7 +51,7 @@ check "queries.sql: every tag line is followed by a statement" \
 check "queries.sql: statement lines are exactly the 92 after the tags" \
   eq "$(grep -cvE '^(--|$)' "$QUERIES")" 92
 
-awk -F'\t' '$2 ~ /^UNSUPPORTED:/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ' >"$TMP/unsupported.txt"
+awk -F'\t' '$2 ~ /^UNSUPPORTED:/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ' - >"$TMP/unsupported.txt"
 want_unsupported="Q13 Q22 Q23 Q24 Q33 Q34 Q35 Q36 Q37 Q38 Q39 Q40 Q41 Q42 Q43 Q44 Q45 Q46 Q47 Q48 Q49 Q50 Q51 Q52 Q53 Q59"
 check "queries.sql: exactly the 26 statements Q13, Q22-Q24, Q33-Q53 and Q59 are UNSUPPORTED" \
   eq "$(cat "$TMP/unsupported.txt")" "$want_unsupported"
@@ -68,14 +68,14 @@ check "queries.sql: no supported statement names a corpus column by its upstream
 check "queries.sql: the statements that share a translation are Q16/Q21, Q18/Q20/Q25 and Q87/Q92" \
   eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ { s = $2; sub(/^\/\* Q[0-9]+ \*\/ /, "", s); print s "\t" $1 }' "$TMP/pairs.tsv" \
     | sort | awk -F'\t' '{ g[$1] = g[$1] (g[$1] == "" ? "" : "/") $2; n[$1]++ }
-        END { for (k in n) if (n[k] > 1) print g[k] }' | sort | paste -sd' ')" "Q16/Q21 Q18/Q20/Q25 Q87/Q92"
+        END { for (k in n) if (n[k] > 1) print g[k] }' | sort | paste -sd' ' -)" "Q16/Q21 Q18/Q20/Q25 Q87/Q92"
 check "queries.sql: each supported statement opens with its own /* QNN */ tag" \
   eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ && index($2, "/* " $1 " */ SELECT ") != 1' "$TMP/pairs.tsv" | wc -l | tr -d ' ')" 0
 check "queries.sql: every regexp_like passes the 'i' flag" \
   eq "$(grep -o "regexp_like(" "$TMP/supported.sql" | wc -l | tr -d ' ')" \
   "$(grep -o "', 'i')" "$TMP/supported.sql" | wc -l | tr -d ' ')"
 check "queries.sql: regexp_like in exactly Q16-Q21, Q25-Q27, Q58, Q74, Q82, Q87 and Q92" \
-  eq "$(awk -F'\t' '$2 ~ /regexp_like/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ')" \
+  eq "$(awk -F'\t' '$2 ~ /regexp_like/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ' -)" \
   "Q16 Q17 Q18 Q19 Q20 Q21 Q25 Q26 Q27 Q58 Q74 Q82 Q87 Q92"
 
 # --- query against a stub /api/v1/sql ---------------------------------------
@@ -124,8 +124,10 @@ check "query count: stats line carries tag, task, hits and rows" \
   eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .ok, .http_status, .call]')" '["Q01","count",42,1,true,200,1]'
 check "query count: stats line sums the phases and segmentsPruned" \
   eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[5,150,1,4]'
+check "query count: stats line keeps the resolve phase's bytes apart" \
+  eq "$(last_stats | jq -c '.resolveS3GetWireBytes')" '100'
 check "query count: stats elapsed equals the timing line" \
-  eq "$(last_stats | jq -r .elapsed)" "$(last_err | sed 's/0*$//; s/\.$//')"
+  eq "$(awk -v a="$(last_stats | jq -r .elapsed)" -v b="$(last_err)" 'BEGIN { print ((a + 0 == b + 0) ? "same" : a " vs " b) }')" same
 
 respond 200 '{"status":"success","data":{"columns":[{"name":"severity_num","type":"Int64"},{"name":"cnt","type":"Int64"}],"rows":[[9,10],[17,5]]},'"$PHASES"'}'
 run_query "$(stmt Q54)"
@@ -197,6 +199,27 @@ check "parquet_rows.py: a file with no Parquet trailer is an error, not a count"
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
     && grep -q "no PAR1 trailer" "$TMP/err" && [ ! -s "$TMP/out" ]'
 
+# --- load-cpu-usage -----------------------------------------------------------
+# Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
+if [ -r /proc/self/stat ]; then
+  CPU_STATE="$TMP/cpu-state"
+  mkdir -p "$CPU_STATE"
+  sleep 300 &
+  CPU_PID=$!
+  printf '%s' "$CPU_PID" >"$CPU_STATE/server.pid"
+  live="$(RAVEL_SB_STATE_DIR="$CPU_STATE" "$ADAPTER/load-cpu-usage" --live-only)"
+  printf '12.5\n' >"$CPU_STATE/server-cpu-carry"
+  with_carry="$(RAVEL_SB_STATE_DIR="$CPU_STATE" "$ADAPTER/load-cpu-usage")"
+  check "load-cpu-usage: the reading is the live server's CPU plus server-cpu-carry" \
+    eq "$(awk -v a="$live" -v b="$with_carry" 'BEGIN { print ((b - a > 12.49 && b - a < 12.51) ? "carried" : a " then " b) }')" carried
+  check "load-cpu-usage: --live-only leaves the carry out" \
+    eq "$(RAVEL_SB_STATE_DIR="$CPU_STATE" "$ADAPTER/load-cpu-usage" --live-only)" "$live"
+  kill "$CPU_PID" 2>/dev/null || true
+  wait "$CPU_PID" 2>/dev/null || true
+else
+  printf 'skip load-cpu-usage: no /proc on this host\n'
+fi
+
 # --- check-hits ---------------------------------------------------------------
 
 CH="$HERE/check-hits"
@@ -250,6 +273,8 @@ run_ch() {
 run_ch --reference "$FIX/ref.log.gz" "$FIX/exact.log"
 check "check-hits: an exact fixture passes (gzip reference)" eq "$RC" 0
 check "check-hits: prints one row per statement" eq "$(grep -cE '^Q[0-9]' "$TMP/out")" 5
+check "check-hits: first line names the reference by file name and sha256" \
+  eq "$(head -n 1 "$TMP/out")" "reference: ref.log.gz sha256=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$FIX/ref.log.gz")"
 check "check-hits: group_by hits are the summed counts" grep -qE '^Q2 +1000 +1000 ' "$TMP/out"
 run_ch --reference "$FIX/ref.log" "$FIX/offbyone.log"
 check "check-hits: one row off on an exact-band statement fails" eq "$RC" 1

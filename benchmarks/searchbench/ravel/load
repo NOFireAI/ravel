@@ -83,9 +83,26 @@ json.dump({"start": start, "end": end}, open(sys.argv[3], "w"))
 ' "$load_start" "$load_end" "$state/window.json" || sb_die "cannot write $state/window.json"
 window="$state/window.json"
 
-# A query-serving process reads a new declaration within its staleness horizon
-# (60 s by default): wait until a statement naming both columns is accepted.
+# A running server reads a new declaration only after its staleness horizon
+# (60 s by default), and a new process resolves it at startup: restart, then
+# prove the declaration with a statement naming both columns.
 t="$(now)"
+# load-cpu-usage reads the live server, and the driver takes its change across
+# ./load: carry the retiring server's CPU forward so the restart loses none of
+# it. Only this script adds to the carry and nothing resets it, so a reading
+# before ./load and one after it differ by the CPU the servers used between.
+retired="$("$SB_HERE/load-cpu-usage" --live-only)" || retired=""
+if [[ "$retired" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  carry="$(cat "$state/server-cpu-carry" 2>/dev/null || echo 0)"
+  awk -v a="$carry" -v b="$retired" 'BEGIN { printf "%.3f\n", a + b }' \
+    >"$state/server-cpu-carry.new" \
+    && mv "$state/server-cpu-carry.new" "$state/server-cpu-carry" \
+    || sb_die "cannot write $state/server-cpu-carry"
+fi
+"$SB_HERE/stop" >"$state/load-restart.out" 2>&1 \
+  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "stop after the declaration failed"; }
+"$SB_HERE/start" >>"$state/load-restart.out" 2>&1 \
+  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "start after the declaration failed"; }
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
 deadline=$(($(date +%s) + ${RAVEL_SB_DECLARE_WAIT:-240}))

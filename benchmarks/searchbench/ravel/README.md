@@ -73,14 +73,17 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   3. Run `maintain compact-tenant`.
   4. Run `catalog fold --writers-stopped`.
   5. Run `typed-attr-column set --from-mapping`.
-  6. Wait until a statement that names `"service.name"` and `"scope.name"`
-     is accepted. A server reads a new declaration within its staleness
-     horizon, 60 s by default.
+  6. Restart the server, then wait until a statement that names
+     `"service.name"` and `"scope.name"` is accepted. A running server reads
+     a new declaration only after its staleness horizon, 60 s by default; a
+     new process resolves it at startup. Before the restart, the retiring
+     server's CPU is added to `server-cpu-carry` in the state directory, and
+     `load-cpu-usage` reports the live server's CPU plus that carry.
   7. Run `SELECT count(*) FROM logs` over the query window, and require it to
      equal the footer total.
 
-  The wait in step 6 falls inside the driver's load time, and `load.json`
-  reports it apart from the other steps.
+  Step 6 falls inside the driver's load time, and `load.json` reports it
+  apart from the other steps.
 - `load-cpu-usage` prints the cumulative user and system CPU seconds of the
   running server, from `/proc/<pid>/stat`. With `SEARCHBENCH_CPU=on`, the
   driver adds this figure's change across `./load` to the CPU of `./load`'s

@@ -71,6 +71,7 @@ stats_line() {
       | {s3GetRequests: ([$s.phases[]?.s3GetRequests // 0] | add),
          s3GetWireBytes: ([$s.phases[]?.s3GetWireBytes // 0] | add),
          s3ListRequests: ([$s.phases[]?.s3ListRequests // 0] | add),
+         resolveS3GetWireBytes: ([$s.phases[]? | select(.phase == "resolve") | .s3GetWireBytes // 0] | add // 0),
          segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}' "$body")" \
       || stats='{}'
   fi
