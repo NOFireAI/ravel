@@ -15328,8 +15328,7 @@ mod tests {
             "{passes} passes must complete, saw {}",
             ends.lock().len()
         );
-        let ends = ends.lock().clone();
-        ends
+        ends.lock().clone()
     }
 
     /// The loop's pacing (issue #3853): a pass that compacted a bucket is
