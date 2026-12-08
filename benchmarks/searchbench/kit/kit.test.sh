@@ -1,0 +1,538 @@
+#!/usr/bin/env bash
+# Cases for the searchbench launch kit: launch.sh, the user-data it writes,
+# box/run.sh, judge, fetch.sh and teardown.sh. Nothing here reaches AWS,
+# clones or builds anything. A stub `aws` first on PATH records its argv in
+# $STUB_LOG and keeps S3 in a local directory ($FAKE_S3); stubs for `dnf`,
+# `curl` (IMDS) and `shutdown` stand in on the box. Each case names the
+# mutation it catches.
+#
+# KIT_TEST_DIR points the cases at another copy of the kit, to show a case
+# failing against a broken one.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+KIT_SRC="${KIT_TEST_DIR:-$HERE}"
+REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
+BASE_KIT_PY="$REPO_ROOT/benchmarks/clickbench/kit/lib/kit.py"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+fails=0
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+
+STUBS="$TMP/stubs"
+mkdir -p "$STUBS"
+export FAKE_S3="$TMP/s3"
+export STUB_DIR="$TMP/stubstate"
+export STUB_LOG="$STUB_DIR/calls.log"
+mkdir -p "$FAKE_S3" "$STUB_DIR"
+
+cat >"$STUBS/aws" <<'STUB'
+#!/usr/bin/env bash
+# STUB_ARCH: describe-instance-types' answer (default arm64).
+# STUB_DENY_ACTION: the IAM action simulate-principal-policy denies.
+# STUB_FAIL_RUN=1: run-instances fails. STUB_TAGGED_ID: the instance a lookup
+# by run tag finds. STUB_FAIL_PUT_KEY: an upload whose key holds it fails.
+# STUB_STATE: describe-instances' state (default running).
+echo "aws $*" >>"$STUB_LOG"
+pos=()
+userdata=""
+action=""
+filters=""
+ids=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region|--query|--output|--instance-profile-name|--policy-source-arn|--name|--image-ids|--instance-types|--client-token|--image-id|--instance-type|--count|--iam-instance-profile|--instance-initiated-shutdown-behavior|--metadata-options|--block-device-mappings|--tag-specifications|--subnet-id|--security-group-ids|--key-name|--resource-arns)
+      shift 2; continue ;;
+    --filters) filters="$2"; shift 2; continue ;;
+    --instance-ids) ids="$2"; shift 2; continue ;;
+    --user-data) userdata="$2"; shift 2; continue ;;
+    --action-names) action="$2"; shift 2; continue ;;
+    --only-show-errors|--recursive|--summarize|--no-sign-request) shift; continue ;;
+  esac
+  pos+=("$1")
+  shift
+done
+s3path() { printf '%s\n' "$FAKE_S3/${1#s3://}"; }
+case "${pos[0]:-} ${pos[1]:-}" in
+  "s3 cp")
+    src="${pos[2]}"
+    dst="${pos[3]}"
+    case "$src" in
+      s3://*) f="$(s3path "$src")"
+        if [ -d "$f" ]; then mkdir -p "$dst" && cp -R "$f"/. "$dst"/
+        elif [ -f "$f" ]; then mkdir -p "$(dirname "$dst")" && cp "$f" "$dst"
+        else echo "fatal error: NoSuchKey $src" >&2; exit 1; fi ;;
+      *) f="$(s3path "$dst")"
+        case "$dst" in *"${STUB_FAIL_PUT_KEY:-/none/}"*) echo "upload failed: 503" >&2; exit 1 ;; esac
+        if [ -d "$src" ]; then mkdir -p "$f" && cp -R "$src"/. "$f"/
+        else mkdir -p "$(dirname "$f")" && cp "$src" "$f"; fi ;;
+    esac
+    ;;
+  "s3 ls") printf '2026-12-08 10:00:00        100 t/abc/x\nTotal Objects: 3\n   Total Size: 300\n' ;;
+  "s3 rm") echo "delete: ${pos[2]}" ;;
+  "ec2 describe-instance-types") echo "${STUB_ARCH:-arm64}" ;;
+  "iam get-instance-profile") echo "arn:aws:iam::123456789012:role/kit-test-role" ;;
+  "iam simulate-principal-policy")
+    if [ "$action" = "${STUB_DENY_ACTION:-none}" ]; then echo implicitDeny; else echo allowed; fi ;;
+  "ssm get-parameter") echo ami-0123456789abcdef0 ;;
+  "ec2 describe-images") echo /dev/xvda ;;
+  "ec2 run-instances")
+    printf '%s' "$userdata" >"$STUB_DIR/userdata"
+    [ -z "${STUB_FAIL_RUN:-}" ] || { echo "InsufficientInstanceCapacity" >&2; exit 255; }
+    echo i-0aaaaaaaaaaaaaaaa ;;
+  "ec2 describe-instances")
+    if [ -n "$ids" ]; then echo "${STUB_STATE:-running}"; else echo "${STUB_TAGGED_ID:-None}"; fi ;;
+  "ec2 terminate-instances") echo "terminating $ids" ;;
+  *) echo "unexpected aws call: ${pos[*]}" >&2; exit 99 ;;
+esac
+STUB
+chmod +x "$STUBS/aws"
+export PATH="$STUBS:$PATH"
+
+reset_stub() { : >"$STUB_LOG"; rm -rf "$FAKE_S3" "$STUB_DIR/userdata"; mkdir -p "$FAKE_S3"; }
+
+# A stand-in for the adapter from issue #4993: launch.sh only checks its verbs.
+ADAPTER="$TMP/adapter"
+mkdir -p "$ADAPTER"
+for v in benchmark.sh install start stop check load query data-size; do
+  printf '#!/bin/sh\nexit 0\n' >"$ADAPTER/$v"
+done
+export SB_KIT_ADAPTER_DIR="$ADAPTER"
+export SB_KIT_RUNS_DIR="$TMP/runs"
+
+SHA=0123456789abcdef0123456789abcdef01234567
+write_toml() {
+  cat >"$1" <<EOF
+ravel_sha = "$SHA"
+dataset = "otel_logs_1b"
+region = "us-east-1"
+bucket = "kit-test-bucket"
+prefix = "searchbench-kit"
+data_bucket = "kit-test-data"
+instance_profile = "kit-test-profile"
+tenant = "sb"
+shards = 8
+hits_reference = "/local/only/reference.json"
+EOF
+}
+RUN_TOML="$TMP/run.toml"
+write_toml "$RUN_TOML"
+
+# --- launch.sh --dry-run ---------------------------------------------------
+
+# Catches: a dry run that launches, uploads, or names another type or region.
+reset_stub
+code=0
+bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >"$TMP/dry.out" 2>"$TMP/dry.err" || code=$?
+if [ "$code" = 0 ] && grep -q '^DRY-RUN: aws ec2 run-instances --region us-east-1 .*--instance-type m8gd.4xlarge' "$TMP/dry.err" \
+  && grep -q -- '--instance-initiated-shutdown-behavior terminate' "$TMP/dry.err" \
+  && ! grep -q 'run-instances\|s3 cp' "$STUB_LOG"; then
+  pass "dry-run prints run-instances with m8gd.4xlarge in us-east-1 and runs no changing call"
+else
+  fail "dry-run" "exit $code; $(tail -n 3 "$TMP/dry.err")"
+fi
+
+# Catches: a dry run that skips the read-only checks it claims to run.
+if grep -q 'ec2 describe-instance-types' "$STUB_LOG" && [ "$(grep -c 'iam simulate-principal-policy' "$STUB_LOG")" = 6 ]; then
+  pass "dry-run runs describe-instance-types and six simulate-principal-policy checks"
+else
+  fail "dry-run checks" "$(cat "$STUB_LOG")"
+fi
+
+# Catches: the watchdog moved after anything that can fail, or a wrong length.
+ud_first="$(sed -n '/^DRY-RUN user-data:$/,/^DRY-RUN end user-data$/p' "$TMP/dry.err" | grep -v '^#\|^DRY-RUN' | head -n 1)"
+if [ "$ud_first" = "shutdown -h +840" ]; then
+  pass "user-data arms the 14 h watchdog before anything else"
+else
+  fail "watchdog" "first user-data command: '$ud_first'"
+fi
+
+# Catches: hits_reference uploaded, or defaults not resolved for the box.
+stage="$(sed -n 's/^launch: staged files and records kept in //p' "$TMP/dry.err")"
+if [ -f "$stage/in/run.toml" ] && ! grep -q hits_reference "$stage/in/run.toml" \
+  && grep -q '^rounds = 3$' "$stage/in/run.toml" && grep -q '^max_hours = 14$' "$stage/in/run.toml"; then
+  pass "uploaded run.toml leaves hits_reference out and fills rounds = 3, max_hours = 14"
+else
+  fail "resolved run.toml" "$(cat "$stage/in/run.toml" 2>&1)"
+fi
+tar -tzf "$stage/in/kit.tgz" >"$TMP/tgz.list" 2>&1
+if grep -q '^kit/adapter/query$' "$TMP/tgz.list" && grep -q '^kit/lib/kit.py$' "$TMP/tgz.list" \
+  && grep -q '^kit/SHA256SUMS$' "$TMP/tgz.list"; then
+  pass "kit.tgz carries the adapter, the imported kit.py and SHA256SUMS"
+else
+  fail "kit.tgz" "$(cat "$TMP/tgz.list")"
+fi
+rm -rf "$stage"
+
+# --- launch.sh refusals ------------------------------------------------------
+
+# refuse NAME WANT_CODE WANT_TEXT [ENV=VALUE...] -- TOML: launch.sh --dry-run
+# must exit WANT_CODE naming WANT_TEXT, and launch nothing.
+refuse() {
+  local name="$1" want="$2" text="$3" toml code=0
+  shift 3
+  local envs=()
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  toml="$2"
+  reset_stub
+  env ${envs[@]+"${envs[@]}"} bash "$KIT_SRC/launch.sh" "$toml" --dry-run >"$TMP/ref.out" 2>"$TMP/ref.err" || code=$?
+  if [ "$code" = "$want" ] && grep -qF -- "$text" "$TMP/ref.err" && [ ! -s "$TMP/ref.out" ] \
+    && ! grep -q 'run-instances' "$TMP/ref.err" "$STUB_LOG"; then
+    pass "$name"
+  else
+    fail "$name" "exit $code (want $want); $(tail -n 2 "$TMP/ref.err")"
+  fi
+}
+
+# Catches: the architecture check removed or matching any answer.
+refuse "refuses an x86_64 instance type" 64 "is not arm64" STUB_ARCH=x86_64 -- "$RUN_TOML"
+
+# Catches: the region check removed.
+sed 's/^region = .*/region = "us-west-2"/' "$RUN_TOML" >"$TMP/west.toml"
+refuse "refuses region us-west-2" 64 "region must be us-east-1" -- "$TMP/west.toml"
+
+# Catches: unknown keys accepted silently.
+{ cat "$RUN_TOML"; echo 'bogus_key = 1'; } >"$TMP/unknown.toml"
+refuse "refuses an unknown key, naming it" 64 "unknown key 'bogus_key'" -- "$TMP/unknown.toml"
+
+# Catches: the tenant's data placed where teardown would empty the runs prefix.
+sed 's/^data_bucket = .*/data_bucket = "kit-test-bucket"/' "$RUN_TOML" >"$TMP/same.toml"
+refuse "refuses data_bucket equal to the runs bucket" 64 "data_bucket must differ from bucket" -- "$TMP/same.toml"
+{ cat "$RUN_TOML"; echo 'data_prefix = "searchbench-kit/runs"'; } >"$TMP/dprefix.toml"
+refuse "refuses data_prefix, naming why" 64 "unknown key 'data_prefix'" -- "$TMP/dprefix.toml"
+
+# Catches: a denied simulate answer ignored, or the delete right not checked.
+refuse "refuses a role denied s3:DeleteObject on the data bucket" 65 "lacks s3:DeleteObject on arn:aws:s3:::kit-test-data/*" \
+  STUB_DENY_ACTION=s3:DeleteObject -- "$RUN_TOML"
+if ! grep -q 's3 cp' "$STUB_LOG"; then
+  pass "a denied role uploads nothing"
+else
+  fail "denied role uploads" "$(grep 's3 cp' "$STUB_LOG")"
+fi
+
+# Catches: a launch with no adapter to run.
+code=0
+SB_KIT_ADAPTER_DIR="$TMP/no-adapter" bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >/dev/null 2>"$TMP/noad.err" || code=$?
+if [ "$code" = 64 ] && grep -q 'no adapter directory' "$TMP/noad.err"; then
+  pass "refuses a missing adapter directory"
+else
+  fail "missing adapter" "exit $code"
+fi
+
+# --- launch.sh for real (stubbed): teardown record before success --------------
+
+# Catches: success claimed when run-instances failed, or a tagged instance left.
+reset_stub
+rm -rf "$SB_KIT_RUNS_DIR"
+code=0
+STUB_FAIL_RUN=1 STUB_TAGGED_ID=i-0ccccccccccccccc0 bash "$KIT_SRC/launch.sh" "$RUN_TOML" >"$TMP/fr.out" 2>"$TMP/fr.err" || code=$?
+if [ "$code" = 1 ] && [ ! -s "$TMP/fr.out" ] && grep -q 'terminate-instances .*i-0ccccccccccccccc0' "$STUB_LOG"; then
+  pass "a failed run-instances exits 1, prints nothing on stdout, terminates any tagged instance"
+else
+  fail "failed run-instances" "exit $code; stdout: $(cat "$TMP/fr.out")"
+fi
+
+# Catches: success reported before the teardown record reaches in/.
+reset_stub
+code=0
+STUB_FAIL_PUT_KEY=in/teardown.json bash "$KIT_SRC/launch.sh" "$RUN_TOML" >"$TMP/ft.out" 2>"$TMP/ft.err" || code=$?
+if [ "$code" = 1 ] && [ ! -s "$TMP/ft.out" ] && grep -q 'terminate-instances .*i-0aaaaaaaaaaaaaaaa' "$STUB_LOG"; then
+  pass "a failed teardown-record upload terminates the instance and claims nothing"
+else
+  fail "teardown upload failure" "exit $code; stdout: $(cat "$TMP/ft.out"); $(tail -n 2 "$TMP/ft.err")"
+fi
+
+# Catches: a record without the instance id, or only one of the two copies.
+reset_stub
+rm -rf "$SB_KIT_RUNS_DIR"
+code=0
+bash "$KIT_SRC/launch.sh" "$RUN_TOML" >"$TMP/ok.out" 2>"$TMP/ok.err" || code=$?
+RUN_ID="$(sed -n 's/^run id: *//p' "$TMP/ok.out")"
+rec="$SB_KIT_RUNS_DIR/$RUN_ID/teardown.json"
+s3rec="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/in/teardown.json"
+if [ "$code" = 0 ] && [ -n "$RUN_ID" ] && grep -q '"instance_id": "i-0aaaaaaaaaaaaaaaa"' "$rec" 2>/dev/null \
+  && cmp -s "$rec" "$s3rec" && grep -q '"data_bucket": "kit-test-data"' "$rec"; then
+  pass "a launch writes the record with the instance id locally and to in/"
+else
+  fail "teardown record" "exit $code; $(cat "$rec" 2>&1)"
+fi
+if [ -f "$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/in/kit.tgz" ] \
+  && ! grep -q 'terminate-instances' "$STUB_LOG"; then
+  pass "a launch uploads kit.tgz and terminates nothing"
+else
+  fail "launch upload" "$(cat "$STUB_LOG")"
+fi
+
+# --- teardown.sh -----------------------------------------------------------
+
+# Catches: a delete without --yes, or a bucket deletion.
+: >"$STUB_LOG"
+code=0
+bash "$KIT_SRC/teardown.sh" "$RUN_ID" >"$TMP/td.out" 2>&1 || code=$?
+if [ "$code" = 0 ] && grep -q 's3://kit-test-data/  3 objects, 300 bytes' "$TMP/td.out" \
+  && ! grep -qE 's3 rm|s3 rb|s3api delete|terminate-instances' "$STUB_LOG"; then
+  pass "teardown without --yes prints count and bytes and deletes nothing"
+else
+  fail "teardown dry" "exit $code; $(cat "$STUB_LOG")"
+fi
+: >"$STUB_LOG"
+code=0
+bash "$KIT_SRC/teardown.sh" "$RUN_ID" --yes >"$TMP/tdy.out" 2>&1 || code=$?
+if [ "$code" = 0 ] && grep -q '^aws s3 rm .*s3://kit-test-data/' "$STUB_LOG" \
+  && grep -q 'terminate-instances .*i-0aaaaaaaaaaaaaaaa' "$STUB_LOG" \
+  && ! grep -qE 's3 rb|kit-test-bucket' "$STUB_LOG"; then
+  pass "teardown --yes empties data_bucket, terminates the running instance, leaves the runs bucket"
+else
+  fail "teardown --yes" "exit $code; $(cat "$STUB_LOG")"
+fi
+: >"$STUB_LOG"
+STUB_STATE=terminated bash "$KIT_SRC/teardown.sh" "$RUN_ID" --yes >/dev/null 2>&1
+if ! grep -q 'terminate-instances' "$STUB_LOG"; then
+  pass "teardown --yes leaves a terminated instance alone"
+else
+  fail "teardown terminated" "$(cat "$STUB_LOG")"
+fi
+
+# --- judge -----------------------------------------------------------------
+
+cat >"$TMP/mkfix.py" <<'PY'
+"""Synthetic fetched out/ for judge: 92 statements, 26 unsupported, 10
+common-set timeouts (Q60-Q69), 47 other common statements at 1.5 s cold
+(median across rounds: one round reads 9.0) and 1.4 s hot, nine joins at
+0.001 s, three rounds."""
+import json, os, sys
+out = sys.argv[1]
+opts = dict(a.split("=", 1) for a in sys.argv[2:])
+os.makedirs(out, exist_ok=True)
+unsupported = {13, 22, 23, 24, 59} | set(range(33, 54))
+timeouts = set(range(60, 70))
+joins = set(range(84, 93))
+leak = opts.get("leak")
+for r in (1, 2, 3):
+    tags, result, log, stats = [], [], [], []
+    for q in range(1, 93):
+        tag = "Q%02d" % q
+        if opts.get("drop") == tag and r == 2:
+            continue
+        if opts.get("dup") == tag and r == 1:
+            tag = "Q%02d" % (q - 1)
+        text = "UNSUPPORTED: no operator" if q in unsupported else "SELECT %d FROM logs" % q
+        if q in unsupported:
+            tries, rows = [None, None, None], "err"
+        elif q in timeouts:
+            tries, rows = [60, 60, 60], "timeout"
+        elif q in joins:
+            tries, rows = [0.001, 0.001, 0.001], "5"
+        else:
+            tries, rows = [{1: 1.5, 2: 9.0, 3: 1.4}[r], 1.4, 1.45], "7"
+        tags.append({"id": tag, "task": "count", "filter": "term", "freq": "hi"})
+        result.append(tries)
+        log += ["===== Q%d (rows: %s) =====" % (q, rows), text, "----- result -----", rows, ""]
+        if q not in unsupported and q not in timeouts:
+            for k in range(3):
+                nbytes = 1000000
+                if leak == tag and k == 2:
+                    nbytes = 500000
+                stats.append({"query": text, "s3GetRequests": 10 if q in joins else 2000,
+                              "s3GetWireBytes": nbytes, "segmentsPruned": 0})
+    json.dump({"system": "Ravel", "dataset": "otel_logs_1b", "load_time": 6000,
+               "data_size": 50000000000, "result": result, "query_tags": tags},
+              open(os.path.join(out, "round-%d.json" % r), "w"))
+    open(os.path.join(out, "round-%d.results.log" % r), "w").write("\n".join(log) + "\n")
+    open(os.path.join(out, "round-%d.stats.jsonl" % r), "w").write(
+        "".join(json.dumps(s) + "\n" for s in stats))
+load = {"load_time": float(opts.get("load_time", 6000)), "data_size": 50000000000}
+if opts.get("load_cpu", "90000") != "none":
+    load["load_cpu"] = float(opts.get("load_cpu", 90000))
+json.dump(load, open(os.path.join(out, "load.json"), "w"))
+open(os.path.join(out, "rows.txt"), "w").write(opts.get("rows", "1000000000") + "\n")
+PY
+
+JUDGE_TOML="$TMP/judge.toml"
+sed '/^hits_reference/d' "$RUN_TOML" >"$JUDGE_TOML"
+
+# judge_case NAME WANT_CODE WANT_LINE FIXTURE_ARGS...
+judge_case() {
+  local name="$1" want="$2" line="$3" dir="$TMP/fix-$RANDOM$RANDOM" code=0
+  shift 3
+  python3 "$TMP/mkfix.py" "$dir" "$@"
+  python3 "$KIT_SRC/judge" --run-toml "$JUDGE_TOML" --out "$dir" >"$TMP/judge.out" 2>&1 || code=$?
+  if [ "$code" = "$want" ] && grep -qE -- "$line" "$TMP/judge.out"; then
+    pass "$name"
+  else
+    fail "$name" "exit $code (want $want), no line /$line/; $(grep -E 'MISS|ERROR|DUPLICATE|judge:' "$TMP/judge.out" | tail -n 6)"
+  fi
+}
+
+# Catches: a band, a count or a geomean computed wrongly on a clean run.
+judge_case "judge passes an in-band 1b result set" 0 '^judge: every figure present once and inside its band$'
+# Catches: a geomean over every answered statement (joins in, timeouts out:
+# 0.4631 s) or one that drops timed-out statements (47 at 1.5 s: 1.5 s). Both
+# fall below the band's 2 s; the correct figure, timeouts at 60 s over the 57
+# common tags, is 2.8652.
+judge_case "judge computes the common-set cold geomean as 2.8652" 0 '^PASS +cold_geomean_s +2\.8652 '
+judge_case "judge computes hot over cold as 0.9447" 0 '^PASS +hot_over_cold +0\.9447 '
+judge_case "judge fails a figure out of band, naming it" 1 '^MISS +load_time_s +20000\.0000 ' load_time=20000
+judge_case "judge fails a missing common-set geomean, naming it" 1 '^MISSING cold_geomean_s' drop=Q05
+judge_case "judge fails a statement that appears twice" 1 '^ERROR +round 1: Q05 appears 2 times' dup=Q06
+judge_case "judge flags a hot-cache leak and fails its band" 1 '^LEAK +round [123] Q07 try 3: 500000 ' leak=Q07
+judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07
+judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
+judge_case "judge prints an unrecorded load CPU as ABSENT and passes" 0 '^ABSENT +load_cpu_s' load_cpu=none
+
+# Catches: a smoke dataset judged on 1b's bands.
+sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$TMP/smoke.toml"
+python3 "$TMP/mkfix.py" "$TMP/smokefix" rows=1000000
+code=0
+python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smokefix" >"$TMP/smoke.out" 2>&1 || code=$?
+# The smoke toml defaults to one round; the fixture's round 1 is what it reads.
+if [ "$code" = 0 ] && grep -q '^REPORT  cold_geomean_s' "$TMP/smoke.out" && grep -q '^PASS    rows_loaded' "$TMP/smoke.out" \
+  && grep -q 'Every other figure is reported, not judged' "$TMP/smoke.out"; then
+  pass "judge on otel_logs_1m judges rows, unsupported and errored and reports the rest"
+else
+  fail "smoke judge" "exit $code; $(tail -n 5 "$TMP/smoke.out")"
+fi
+
+# --- fetch.sh --------------------------------------------------------------
+
+OUTDIR="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/out"
+cp "$JUDGE_TOML" "$SB_KIT_RUNS_DIR/$RUN_ID/run.toml"
+
+# Catches: a failed box judged as if it had finished.
+mkdir -p "$OUTDIR"
+printf 'FAILED step=build at=2026-12-08T10:00:00Z\n' >"$OUTDIR/FAILED"
+code=0
+bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
+if [ "$code" = 3 ] && grep -q 'FAILED step=build' "$TMP/f.err"; then
+  pass "fetch refuses a FAILED run, printing its step"
+else
+  fail "fetch FAILED" "exit $code; $(cat "$TMP/f.err")"
+fi
+
+# Catches: fetch skipping judge, or judging something other than out/.
+rm -rf "$OUTDIR"
+python3 "$TMP/mkfix.py" "$OUTDIR"
+echo "DONE at=x" >"$OUTDIR/DONE"
+code=0
+bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
+if [ "$code" = 0 ] && grep -q '^judge: every figure present' "$TMP/f.out" \
+  && [ -f "$SB_KIT_RUNS_DIR/$RUN_ID/out/round-3.json" ]; then
+  pass "fetch downloads out/ and judges it"
+else
+  fail "fetch judge" "exit $code; $(tail -n 3 "$TMP/f.out") $(cat "$TMP/f.err")"
+fi
+
+# Catches: a set hits_reference ignored when check-hits is missing.
+cp "$RUN_TOML" "$SB_KIT_RUNS_DIR/$RUN_ID/run.toml"
+code=0
+SB_KIT_CHECK_HITS="$TMP/absent/check-hits" bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
+if [ "$code" = 5 ] && grep -q 'check-hits is absent\|absent or not executable' "$TMP/f.err"; then
+  pass "fetch fails clearly when hits_reference is set and check-hits is absent"
+else
+  fail "fetch check-hits absent" "exit $code; $(cat "$TMP/f.err")"
+fi
+printf '#!/bin/sh\necho "$@" >"%s"\n' "$TMP/hits.argv" >"$TMP/check-hits"
+chmod +x "$TMP/check-hits"
+code=0
+SB_KIT_CHECK_HITS="$TMP/check-hits" bash "$KIT_SRC/fetch.sh" "$RUN_ID" >/dev/null 2>&1 || code=$?
+if [ "$code" = 0 ] && grep -q '^--reference /local/only/reference.json .*/out/round-1.json$' "$TMP/hits.argv"; then
+  pass "fetch runs check-hits --reference with the local hits_reference"
+else
+  fail "fetch check-hits" "exit $code; $(cat "$TMP/hits.argv" 2>&1)"
+fi
+
+# --- box/run.sh ----------------------------------------------------------------
+
+BOX="$TMP/box"
+BOXSTUBS="$TMP/boxstubs"
+mkdir -p "$BOX/kit/kit/box" "$BOX/kit/kit/lib" "$BOXSTUBS"
+cp "$KIT_SRC/box/run.sh" "$BOX/kit/kit/box/run.sh"
+cp "$KIT_SRC/lib/sbkit.py" "$BOX/kit/kit/lib/sbkit.py"
+cp "$BASE_KIT_PY" "$BOX/kit/kit/lib/kit.py"
+python3 "$KIT_SRC/lib/sbkit.py" resolved-run "$RUN_TOML" "$BOX/kit/run.toml"
+echo searchbench-20261208T000000Z-1-1 >"$BOX/kit/RUN_ID"
+printf '#!/bin/sh\necho "dnf $*" >>"%s"\nexit 1\n' "$STUB_LOG" >"$BOXSTUBS/dnf"
+printf '#!/bin/sh\necho "shutdown $*" >>"%s"\n' "$STUB_LOG" >"$BOXSTUBS/shutdown"
+cat >"$BOXSTUBS/curl" <<'STUB'
+#!/bin/sh
+for a in "$@"; do case "$a" in http*) url="$a" ;; esac; done
+case "$url" in
+  */api/token) echo token ;;
+  */instance-id) echo i-0bbbbbbbbbbbbbbbb ;;
+  *) echo stub ;;
+esac
+STUB
+chmod +x "$BOXSTUBS"/*
+
+# Catches: a failure that uploads no FAILED, or one that names the wrong step.
+reset_stub
+code=0
+PATH="$BOXSTUBS:$PATH" KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_NVME_SKIP_MOUNT=1 \
+  bash "$BOX/kit/kit/box/run.sh" >"$BOX/kit/run.log" 2>&1 || code=$?
+BOXOUT="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/searchbench-20261208T000000Z-1-1/out"
+if [ "$code" = 1 ] && grep -q '^FAILED step=packages ' "$BOXOUT/FAILED" 2>/dev/null \
+  && grep -q 'terminate-instances --region us-east-1 --instance-ids i-0bbbbbbbbbbbbbbbb' "$STUB_LOG" \
+  && grep -q '^shutdown -h now' "$STUB_LOG" \
+  && grep -qE 'step=nvme state=done wall_s=[0-9]+$' "$BOXOUT/progress.log"; then
+  pass "a failing box step uploads FAILED naming it, its progress with wall times, and terminates"
+else
+  fail "box FAILED" "exit $code; $(cat "$BOXOUT/FAILED" 2>&1); $(cat "$STUB_LOG")"
+fi
+
+# Catches: --index on a later round, a stats line counted in two rounds, or an
+# adapter variable the kit promised and did not set.
+SBD="$BOX/sb/searchbench"
+mkdir -p "$SBD/ravel" "$BOX/sb/state"
+cat >"$SBD/ravel/benchmark.sh" <<'FAKE'
+#!/usr/bin/env bash
+n="${SEARCHBENCH_RESULTS#results/round-}"; n="${n%.json}"
+mkdir -p results/load
+echo "args=$* RES=$SEARCHBENCH_RESULTS SKIP=${SEARCHBENCH_SKIP_DOWNLOAD:-} DATA=$SEARCHBENCH_DATA_DIR CPU=$SEARCHBENCH_CPU" >"results/round-$n.json"
+env | grep '^RAVEL_SB_' | sort >>"results/round-$n.json"
+echo log >"results/round-$n.results.log"
+[ "$*" != --index ] || echo '{"load_time": 1}' >"results/load/$SEARCHBENCH_DATASET.json"
+echo "{\"round\": $n}" >>"$RAVEL_SB_STATE_DIR/stats.jsonl"
+echo "{\"round\": $n}" >>"$RAVEL_SB_STATE_DIR/stats.jsonl"
+FAKE
+chmod +x "$SBD/ravel/benchmark.sh"
+echo '{"other": "line between rounds"}' >"$BOX/sb/state/stats.jsonl"
+code=0
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_RUN_SH_LIB=1
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && run_round 1 && echo '{"rows step": 1}' >>"$STATE_DIR/stats.jsonl" && run_round 2
+) >"$TMP/round.log" 2>&1 || code=$?
+r1="$BOX/kit/out/round-1.json"
+r2="$BOX/kit/out/round-2.json"
+if [ "$code" = 0 ] && grep -q '^args=--index RES=results/round-1.json SKIP=yes ' "$r1" \
+  && grep -q '^args= RES=results/round-2.json' "$r2" \
+  && [ "$(cat "$BOX/kit/out/round-1.stats.jsonl")" = "$(printf '{"round": 1}\n{"round": 1}')" ] \
+  && [ "$(cat "$BOX/kit/out/round-2.stats.jsonl")" = "$(printf '{"round": 2}\n{"round": 2}')" ] \
+  && [ -f "$BOX/kit/out/load.json" ] \
+  && grep -q '^RAVEL_SB_BUCKET=kit-test-data$' "$r1" && grep -q '^RAVEL_SB_REGION=us-east-1$' "$r1" \
+  && grep -q '^RAVEL_SB_TENANT=sb$' "$r1" && grep -q '^RAVEL_SB_SHARDS=8$' "$r1" \
+  && grep -q '^RAVEL_SB_HTTP_PORT=4318$' "$r1" && grep -q "^RAVEL_SB_STATE_DIR=$BOX/sb/state$" "$r1" \
+  && grep -q "^RAVEL_SB_SERVER_BIN=$BOX/sb/bin/ravel-server$" "$r1" \
+  && grep -q "^RAVEL_SB_CLI_BIN=$BOX/sb/bin/ravel-cli$" "$r1" \
+  && ! grep -q 'RAVEL_SB_S3_ENDPOINT\|RAVEL_SB_SERVER_EXTRA_FLAGS\|ACCESS_KEY\|SECRET' "$r1"; then
+  pass "rounds: --index on round 1 only, each round's own stats lines, the adapter's variables set"
+else
+  fail "rounds" "exit $code; $(cat "$TMP/round.log" | tail -n 3); $(cat "$r1" 2>&1)"
+fi
+
+# --- shell syntax ------------------------------------------------------------
+
+for f in launch.sh fetch.sh teardown.sh box/run.sh kit.test.sh; do
+  if bash -n "$KIT_SRC/$f"; then pass "bash -n $f"; else fail "bash -n $f" "syntax"; fi
+done
+
+echo
+if [ "$fails" -ne 0 ]; then
+  echo "kit.test.sh: $fails case(s) failed"
+  exit 1
+fi
+echo "kit.test.sh: all cases passed"
