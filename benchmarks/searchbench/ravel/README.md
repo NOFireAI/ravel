@@ -1,0 +1,202 @@
+# Ravel adapter for searchbench
+
+This directory is a searchbench engine adapter for Ravel
+(https://github.com/quickwit-oss/searchbench, pinned at commit
+`1c980fe76da9`). Copy it unchanged into a searchbench checkout as `ravel/` and
+run the shared driver from there:
+
+```sh
+cp -r benchmarks/searchbench/ravel <searchbench-checkout>/ravel
+cd <searchbench-checkout>/ravel
+SEARCHBENCH_DATA_DIR=/data ./benchmark.sh --index     # load, then query
+SEARCHBENCH_DATA_DIR=/data ./benchmark.sh             # query only
+```
+
+The driver is upstream's `lib/benchmark.sh`. It calls each verb below from
+this directory. Ravel runs as `ravel-server` (built with the `sql` feature)
+and `ravel-cli`, against an S3 bucket.
+
+## Configuration
+
+Every setting comes from the environment. A verb that needs a variable that is
+unset exits non-zero and names it (`sb_require` in `lib.sh`).
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `RAVEL_SB_SERVER_BIN` | yes | Path of a `ravel-server` built with `--features sql` |
+| `RAVEL_SB_CLI_BIN` | yes | Path of `ravel-cli` |
+| `RAVEL_SB_BUCKET` | yes | The bucket that holds the tenant |
+| `RAVEL_SB_REGION` | yes | The bucket's region |
+| `RAVEL_SB_S3_ENDPOINT` | no | An S3-compatible endpoint, for a loopback store. Unset, both binaries take credentials from the instance role (`RAVEL_S3_AUTH=instance-role`) |
+| `RAVEL_SB_S3_ACCESS_KEY`, `RAVEL_SB_S3_SECRET_KEY` | with an endpoint only | Static keys for `RAVEL_SB_S3_ENDPOINT`. Set without an endpoint, they are refused |
+| `RAVEL_SB_TENANT` | yes | The tenant the corpus is loaded into and queried from |
+| `RAVEL_SB_SHARDS` | yes | `--shards` for the server, the load, the compaction and the fold |
+| `RAVEL_SB_HTTP_PORT` | yes | Port of the server's HTTP listener, bound on 127.0.0.1 |
+| `RAVEL_SB_STATE_DIR` | yes | Local directory for the adapter's state and evidence (below) |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log` |
+| `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
+| `RAVEL_SB_DECLARE_WAIT` | no | Seconds `load` waits for the declared columns to become queryable (default 240) |
+| `RAVEL_SB_CURL_MAX_TIME` | no | Per-request ceiling for `query` and `load`, in seconds (default 3600). The driver's own cap kills `query` sooner |
+
+The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
+`install`, the `aws` CLI. `install` checks all of them.
+
+## Verbs
+
+- `install` checks the binaries, the tools and the settings, then measures the
+  tenant's objects with `data-size` and refuses a tenant that already holds
+  any. It does this before it stops or clears anything. Then it stops a
+  server this state directory runs, clears the state directory (it keeps
+  `stamps.log`) and runs `ravel-cli store qualify`, because `ravel-server`
+  refuses a bucket that is not qualified. It skips that step when the bucket
+  already carries `sys/qualification`: each run leaves its probe objects
+  under `sys/qualify/`.
+- `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
+  --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
+  --cache-max-bytes 0`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no
+  `--cache-dir`, and it leaves the decoded-block cache and the catalog cache at
+  their defaults. The server runs with the state directory as its working
+  directory. `start` returns once `check` passes. It fails if the server exits
+  first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
+  already runs is left alone. The bearer token is random, made on the first
+  start and kept in `<state>/token`.
+- `stop` sends SIGTERM, waits up to 60 s, then sends SIGKILL. With no server
+  running it exits 0.
+- `check` exits 0 when `SELECT 1` on `/api/v1/sql` answers HTTP 200 with
+  `"status": "success"`.
+- `load` runs these steps in order, each one to completion:
+  1. Sum the row counts that the footers of `$SEARCHBENCH_DATA_DIR/part_*.parquet`
+     declare (`parquet_rows.py`, standard library only).
+  2. Run `ravel-cli load --parquet <part> --signal logs --mapping
+     otel_logs.mapping.toml` for each file, and require the `rows_written`
+     total to equal the footer total.
+  3. Run `maintain compact-tenant`.
+  4. Run `catalog fold --writers-stopped`.
+  5. Run `typed-attr-column set --from-mapping`.
+  6. Wait until a statement that names `"service.name"` and `"scope.name"`
+     is accepted. A server reads a new declaration within its staleness
+     horizon, 60 s by default.
+  7. Run `SELECT count(*) FROM logs` over the query window, and require it to
+     equal the footer total.
+
+  The wait in step 6 falls inside the driver's load time, and `load.json`
+  reports it apart from the other steps.
+- `load-cpu-usage` prints the cumulative user and system CPU seconds of the
+  running server, from `/proc/<pid>/stat`. With `SEARCHBENCH_CPU=on`, the
+  driver adds this figure's change across `./load` to the CPU of `./load`'s
+  own process tree. That tree already includes every `ravel-cli` step, so this
+  verb covers the one Ravel process outside it: the server, which answers the
+  load's verification statements.
+- `query` reads one statement on stdin and POSTs it to `/api/v1/sql` with the
+  `start` and `end` from `window.json`. It prints each row as tab-separated
+  cells (`NULL` for a null; a tab, newline, carriage return or backslash
+  inside a cell is escaped). On stderr it prints `SEARCHBENCH_ROWS=<hits>`
+  and then, as the last line, curl's `%{time_total}`. Hits depend on the
+  statement's task tag:
+  - `count` and `join`: the count the statement returns.
+  - `group_by`: the sum of its `cnt` column.
+  - Any other task: the rows it returns.
+
+  A non-200 status, or a body whose `status` is not `success`, exits non-zero
+  with the server's message on stderr. A statement that starts
+  `UNSUPPORTED:` sends nothing. Its reason goes to stderr with no timing
+  line, and it exits 0, which the driver records as a null timing.
+- `data-size` resolves the tenant's prefix with `ravel-cli tenancy resolve`.
+  It then sums the sizes of every object under that prefix (data objects,
+  commit records and catalog objects) with `aws s3api list-objects-v2`.
+- `version` prints the server's `/api/v1/status/buildinfo` version and the
+  first 12 hex digits of the server binary's sha256.
+
+## The query window
+
+Ravel buckets rows that `ravel-cli load` writes by load time, not by their own
+`Timestamp`. `load` writes `window.json` with these bounds:
+
+- `start`: 2025-09-23T00:00:00Z, the corpus's first day, or the load's start
+  if that is earlier.
+- `end`: one hour after the load's end.
+
+Every `query` and the load's own count send that window.
+
+## State directory
+
+| File | Written by | Contents |
+|---|---|---|
+| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, every flag), ready, load start and load end |
+| `server-<n>.log` | `start` | The server's own log for its n-th start |
+| `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
+| `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
+| `load-*.out` | `load` | Each step's output |
+| `load.json` | `load` | Load start and end, footer rows, `rows_written`, the counted rows, the window, the CPU seconds of the processes `load` ran, and the seconds of each step |
+| `window.json` | `load` | The query window |
+| `stats.jsonl` | `query` | One line per call that reaches the server |
+
+A `stats.jsonl` line carries these fields:
+
+- `tag` and `task`: from the statement's tag in `queries.sql`.
+- `call`: a counter of calls, kept in `query.calls`. The driver exposes no
+  try index.
+- `elapsed`: the timing line.
+- `http_status` and `ok`.
+- `rows` (rows returned) and `hits`.
+- The sums over `stats.phases[]` of `s3GetRequests`, `s3GetWireBytes` and
+  `s3ListRequests`.
+- `segmentsPruned`, summed over `stats.signals[]`, or null where the
+  response has none.
+
+## Mapping
+
+`otel_logs.mapping.toml` maps the corpus columns to the `logs` signal:
+
+| Corpus column | Ravel |
+|---|---|
+| `Timestamp` | `ts` |
+| `Body` | `body` |
+| `SeverityNumber` | `severity_num` |
+| `SeverityText` | `severity_text` |
+| `TraceId`, `SpanId` | `trace_id`, `span_id`. An empty string stores no id, so it reads as NULL |
+| `ServiceName` | Resource attribute `service.name`, declared as a typed column |
+| `ScopeName` | Record attribute `scope.name`, declared as a typed column |
+
+The three map columns, the schema-URL columns, `ScopeVersion`,
+`TimestampTime` and `TraceFlags` are not loaded. No statement reads them.
+
+## Statements
+
+`queries.sql` holds upstream's 92 statements in upstream order, each under
+upstream's own `-- QNN task=...` tag line. They are translated as follows:
+
+| Upstream construct | Ravel SQL |
+|---|---|
+| Single-token, all-token and any-token matches | `has_word(body, '<token>')` terms joined by `AND`, `OR` and `NOT` |
+| A phrase | One multi-token `has_word` literal. `has_word` matches a contiguous, in-order run of tokens |
+| Token-level regexp, prefix, suffix and substring matches (Q16-Q21, Q25-Q27, Q58, Q74, Q82, Q87, Q92) | `regexp_like(body, '<pattern>', 'i')`, anchored to the token boundaries of the RLOG tokenizer (below) |
+| `toStartOfMinute(Timestamp)` | `date_trunc('minute', ts)` |
+| `ServiceName`, `ScopeName` | `"service.name"`, `"scope.name"` |
+| `SeverityText`, `SeverityNumber` | `severity_text`, `severity_num` |
+| `TraceId != ''` | `trace_id IS NOT NULL` |
+| `count()` | `count(*)`. `count(DISTINCT ...)` is unchanged |
+
+The RLOG tokenizer splits text on every character that is not a Unicode
+alphanumeric (see docs/log-segment-format.md, "Tokenizer"). The `regexp_like`
+patterns therefore never use `\b` or `\w`: both treat `_` as part of a word,
+and the tokenizer splits on it. They use the explicit class
+`[\p{Alphabetic}\p{N}]`. A token starts at the start of the text or after a
+character outside that class, and ends at the end of the text or before one. The substring statement, Q27, needs no anchor, because a
+match made only of letters cannot cross a token boundary.
+
+Each supported statement starts with a `/* QNN */` comment that names its
+own tag. Three groups of upstream statements translate to the same text:
+Q16 and Q21, Q18, Q20 and Q25, and Q87 and Q92. `query` reads the tag from
+the comment.
+
+26 statements are `UNSUPPORTED: <reason>`, and none is approximated:
+
+- Q33-Q53 (21): BM25 top-k. Ravel's SQL has no relevance ranking.
+- Q22, Q23, Q24 and Q59: fuzzy matching. A per-token edit distance needs a
+  function that splits the body into tokens, and the SQL surface has none.
+- Q13: proximity. The SQL surface has no word-distance predicate.
+
+`../searchbench.test.sh` pins the 92 tags against upstream's, the 26
+`UNSUPPORTED` statements by number, and the absence of upstream-only
+constructs from the 66 supported statements.

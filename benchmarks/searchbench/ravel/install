@@ -2,9 +2,10 @@
 # One-time setup before a --index run: check the binaries, the tools and the
 # configuration, stop a server this state directory still runs, clear the
 # previous run's state (stamps.log is kept and appended to), and run
-# `ravel-cli store qualify`. Refuses, before it stops or clears anything, a
-# tenant that already holds objects: a second load into it would count every row
-# twice, which ./load's count check would only report after the whole load.
+# `ravel-cli store qualify` unless the bucket is already qualified. Refuses,
+# before it stops or clears anything, a tenant that already holds objects: a
+# second load into it would count every row twice, which ./load's count check
+# would only report after the whole load.
 set -uo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -35,7 +36,16 @@ printf '%s install server=%s sha256=%s cli=%s sha256=%s\n' "$(sb_utc_now)" \
   "$RAVEL_SB_CLI_BIN" "$(sha256sum "$RAVEL_SB_CLI_BIN" | cut -d' ' -f1)" \
   >>"$RAVEL_SB_STATE_DIR/stamps.log"
 
-# ravel-server refuses a bucket that `store qualify` has not qualified.
-sb_cli store qualify >"$RAVEL_SB_STATE_DIR/qualify.out" 2>&1 \
-  || { tail -n 20 "$RAVEL_SB_STATE_DIR/qualify.out" >&2; sb_die "ravel-cli store qualify failed"; }
+# ravel-server refuses a bucket that `store qualify` has not qualified. Each
+# qualify run leaves its probe objects under sys/qualify/ in the bucket, so a
+# bucket that already carries sys/qualification is not qualified again.
+if sb_aws s3api head-object --bucket "$RAVEL_SB_BUCKET" --key sys/qualification \
+  >"$RAVEL_SB_STATE_DIR/qualify.out" 2>&1; then
+  printf '%s qualify skipped: s3://%s/sys/qualification exists\n' "$(sb_utc_now)" \
+    "$RAVEL_SB_BUCKET" >>"$RAVEL_SB_STATE_DIR/stamps.log"
+else
+  sb_cli store qualify >"$RAVEL_SB_STATE_DIR/qualify.out" 2>&1 \
+    || { tail -n 20 "$RAVEL_SB_STATE_DIR/qualify.out" >&2; sb_die "ravel-cli store qualify failed"; }
+  printf '%s qualify ran\n' "$(sb_utc_now)" >>"$RAVEL_SB_STATE_DIR/stamps.log"
+fi
 

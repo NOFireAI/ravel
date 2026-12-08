@@ -50,6 +50,20 @@ sb_store_env() {
   fi
 }
 
+# sb_aws ARGS...: the AWS CLI against the configured store, in a subshell so
+# the AWS_* variables stay out of the caller. Call sb_store_env first.
+sb_aws() {
+  (
+    export AWS_DEFAULT_REGION="$RAVEL_SB_REGION" AWS_PAGER=""
+    if [ -n "${RAVEL_SB_S3_ENDPOINT:-}" ]; then
+      export AWS_ACCESS_KEY_ID="$RAVEL_SB_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RAVEL_SB_S3_SECRET_KEY" \
+        AWS_EC2_METADATA_DISABLED=true
+      exec aws --endpoint-url "$RAVEL_SB_S3_ENDPOINT" "$@"
+    fi
+    exec aws "$@"
+  )
+}
+
 # sb_cli ARGS...: ravel-cli against the configured store.
 sb_cli() {
   "$RAVEL_SB_CLI_BIN" --store s3 --tenant-hash-unkeyed "$@"
