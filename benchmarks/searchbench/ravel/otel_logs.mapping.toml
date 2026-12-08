@@ -1,0 +1,40 @@
+# searchbench otel_logs corpus to the Ravel logs signal, for
+# `ravel-cli load --parquet --signal logs --mapping otel_logs.mapping.toml`
+# and `ravel-cli typed-attr-column set --from-mapping otel_logs.mapping.toml`.
+#
+# Loaded: Timestamp, Body, SeverityNumber, SeverityText, TraceId, SpanId,
+# ServiceName (resource attribute "service.name") and ScopeName (record
+# attribute "scope.name"). Not loaded: TimestampTime, TraceFlags, the three
+# map columns (ResourceAttributes, ScopeAttributes, LogAttributes),
+# ResourceSchemaUrl, ScopeSchemaUrl and ScopeVersion. No statement in
+# queries.sql reads them.
+#
+# TraceId and SpanId are hex strings, empty on rows that carry no id; the
+# loader stores no id for a string that does not decode to the id's width, so
+# an empty cell reads as NULL in SQL (queries.sql's `trace_id IS NOT NULL`).
+#
+# Both attribute entries are declared as typed str columns by
+# `typed-attr-column set --from-mapping`, so SQL reads them as the columns
+# "service.name" and "scope.name".
+
+[logs]
+ts_column = "Timestamp"
+# Timestamp is a native timestamp[ns, UTC] column: the loader takes the
+# column's own unit and ignores ts_unit for it.
+ts_unit = "nanos"
+
+body_column = "Body"
+severity_number_column = "SeverityNumber"
+severity_text_column = "SeverityText"
+trace_id_column = "TraceId"
+span_id_column = "SpanId"
+
+[[logs.resource_attribute]]
+key = "service.name"
+column = "ServiceName"
+type = "str"
+
+[[logs.attribute]]
+key = "scope.name"
+column = "ScopeName"
+type = "str"

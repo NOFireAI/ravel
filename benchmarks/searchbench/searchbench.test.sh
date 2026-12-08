@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Cases for the searchbench Ravel adapter (benchmarks/searchbench/ravel) and
+# check-hits. Bash, python3, jq and curl; no network beyond a loopback stub,
+# no cargo, no Ravel binary.
+#
+#   bash benchmarks/searchbench/searchbench.test.sh
+#
+# The conditions handed to eval are single-quoted on purpose: eval expands them
+# once, inside check, with their nested quotes intact.
+# shellcheck disable=SC2016
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADAPTER="$HERE/ravel"
+QUERIES="$ADAPTER/queries.sql"
+TMP="$(mktemp -d)"
+STUB_PID=""
+cleanup() {
+  [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '     %s\n' "$2"; }
+# check NAME COND...: COND is a command; its exit status decides.
+check() {
+  local name="$1"
+  shift
+  if "$@"; then ok "$name"; else bad "$name" "$*"; fi
+}
+eq() { [ "$1" = "$2" ] || { printf '     want [%s] got [%s]\n' "$2" "$1"; return 1; }; }
+
+for tool in python3 jq curl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "searchbench.test.sh needs $tool" >&2; exit 1; }
+done
+
+# --- queries.sql -------------------------------------------------------------
+
+# tag task, one per tag line, in file order.
+grep -E '^-- Q[0-9]+ task=' "$QUERIES" | sed -E 's/^-- (Q[0-9]+) task=([a-z_]+).*/\1 \2/' >"$TMP/tags.txt"
+check "queries.sql: 92 tags Q01-Q92 in order with upstream's tasks" \
+  diff -u "$HERE/testdata/upstream-tags.txt" "$TMP/tags.txt"
+
+# tag<TAB>statement: the line right after each tag line.
+awk '/^-- Q[0-9]+ task=/ { tag = $2; getline s; print tag "\t" s }' "$QUERIES" >"$TMP/pairs.tsv"
+check "queries.sql: every tag line is followed by a statement" \
+  eq "$(awk -F'\t' '$2 == "" || $2 ~ /^--/' "$TMP/pairs.tsv" | wc -l | tr -d ' ')" 0
+check "queries.sql: statement lines are exactly the 92 after the tags" \
+  eq "$(grep -cvE '^(--|$)' "$QUERIES")" 92
+
+awk -F'\t' '$2 ~ /^UNSUPPORTED:/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ' >"$TMP/unsupported.txt"
+want_unsupported="Q13 Q22 Q23 Q24 Q33 Q34 Q35 Q36 Q37 Q38 Q39 Q40 Q41 Q42 Q43 Q44 Q45 Q46 Q47 Q48 Q49 Q50 Q51 Q52 Q53 Q59"
+check "queries.sql: exactly the 26 statements Q13, Q22-Q24, Q33-Q53 and Q59 are UNSUPPORTED" \
+  eq "$(cat "$TMP/unsupported.txt")" "$want_unsupported"
+
+awk -F'\t' '$2 !~ /^UNSUPPORTED:/ { print $2 }' "$TMP/pairs.tsv" >"$TMP/supported.sql"
+check "queries.sql: 66 supported statements" eq "$(wc -l <"$TMP/supported.sql" | tr -d ' ')" 66
+for pat in '\\b' '\\w' 'hasToken' 'hasAllTokens' 'hasAnyTokens' 'matchPhrase' 'toStartOfMinute' \
+  "\\[[[:space:]]*'" 'otel_logs' 'count\(\)'; do
+  check "queries.sql: no supported statement contains /$pat/" \
+    eq "$(grep -cE "$pat" "$TMP/supported.sql")" 0
+done
+check "queries.sql: no supported statement names a corpus column by its upstream name" \
+  eq "$(grep -cE '\b(Timestamp|TimestampTime|TraceId|SpanId|TraceFlags|ServiceName|ScopeName|ScopeVersion|SeverityText|SeverityNumber|Body|ResourceAttributes|ScopeAttributes|LogAttributes|ResourceSchemaUrl|ScopeSchemaUrl)\b' "$TMP/supported.sql")" 0
+check "queries.sql: the statements that share a translation are Q16/Q21, Q18/Q20/Q25 and Q87/Q92" \
+  eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ { s = $2; sub(/^\/\* Q[0-9]+ \*\/ /, "", s); print s "\t" $1 }' "$TMP/pairs.tsv" \
+    | sort | awk -F'\t' '{ g[$1] = g[$1] (g[$1] == "" ? "" : "/") $2; n[$1]++ }
+        END { for (k in n) if (n[k] > 1) print g[k] }' | sort | paste -sd' ')" "Q16/Q21 Q18/Q20/Q25 Q87/Q92"
+check "queries.sql: each supported statement opens with its own /* QNN */ tag" \
+  eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ && index($2, "/* " $1 " */ SELECT ") != 1' "$TMP/pairs.tsv" | wc -l | tr -d ' ')" 0
+check "queries.sql: every regexp_like passes the 'i' flag" \
+  eq "$(grep -o "regexp_like(" "$TMP/supported.sql" | wc -l | tr -d ' ')" \
+  "$(grep -o "', 'i')" "$TMP/supported.sql" | wc -l | tr -d ' ')"
+check "queries.sql: regexp_like in exactly Q16-Q21, Q25-Q27, Q58, Q74, Q82, Q87 and Q92" \
+  eq "$(awk -F'\t' '$2 ~ /regexp_like/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ')" \
+  "Q16 Q17 Q18 Q19 Q20 Q21 Q25 Q26 Q27 Q58 Q74 Q82 Q87 Q92"
+
+# --- query against a stub /api/v1/sql ---------------------------------------
+
+STUB="$TMP/stub"
+STATE="$TMP/state"
+mkdir -p "$STUB" "$STATE"
+python3 -I "$HERE/testdata/stub_sql_server.py" "$STUB" &
+STUB_PID=$!
+for _ in $(seq 1 100); do [ -s "$STUB/port" ] && break; sleep 0.05; done
+[ -s "$STUB/port" ] || { echo "the stub server did not start" >&2; exit 1; }
+export RAVEL_SB_STATE_DIR="$STATE" RAVEL_SB_HTTP_PORT
+RAVEL_SB_HTTP_PORT="$(cat "$STUB/port")"
+printf 'testtoken0123' >"$STATE/token"
+printf '{"start": 1758585600, "end": 1796744503}\n' >"$STATE/window.json"
+
+stmt() { awk -v t="-- $1 " 'index($0, t) == 1 { getline s; print s; exit }' "$QUERIES"; }
+respond() { printf '%s' "$2" >"$STUB/response.json"; printf '%s' "$1" >"$STUB/status"; }
+# run_query STATEMENT: stdout to $TMP/out, stderr to $TMP/err, exit code in RC.
+run_query() {
+  RC=0
+  printf '%s\n' "$1" | "$ADAPTER/query" >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+last_err() { tail -n 1 "$TMP/err"; }
+rows_tag() { grep -oE '^SEARCHBENCH_ROWS=[0-9]+$' "$TMP/err" | cut -d= -f2; }
+last_stats() { tail -n 1 "$STATE/stats.jsonl"; }
+requests() { find "$STUB" -name 'request-*.json' | wc -l | tr -d ' '; }
+
+PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"scan","s3GetRequests":3,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
+
+q01="$(stmt Q01)"
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
+run_query "$q01"
+check "query count: exits 0" eq "$RC" 0
+check "query count: prints the count on stdout" eq "$(cat "$TMP/out")" 42
+check "query count: SEARCHBENCH_ROWS is the count, not the one row" eq "$(rows_tag)" 42
+check "query count: the last stderr line is the elapsed seconds" \
+  grep -qE '^[0-9]+(\.[0-9]+)?$' <(last_err)
+n="$(requests)"
+check "query count: sends the statement" eq "$(jq -r .query "$STUB/request-$n.json")" "$q01"
+check "query count: sends start from window.json" eq "$(jq -c .start "$STUB/request-$n.json")" 1758585600
+check "query count: sends end from window.json" eq "$(jq -c .end "$STUB/request-$n.json")" 1796744503
+check "query count: sends the state directory's bearer token" eq "$(cat "$STUB/auth-$n.txt")" "Bearer testtoken0123"
+check "query count: appends one stats line" eq "$(wc -l <"$STATE/stats.jsonl" | tr -d ' ')" 1
+check "query count: stats line carries tag, task, hits and rows" \
+  eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .ok, .http_status, .call]')" '["Q01","count",42,1,true,200,1]'
+check "query count: stats line sums the phases and segmentsPruned" \
+  eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[5,150,1,4]'
+check "query count: stats elapsed equals the timing line" \
+  eq "$(last_stats | jq -r .elapsed)" "$(last_err | sed 's/0*$//; s/\.$//')"
+
+respond 200 '{"status":"success","data":{"columns":[{"name":"severity_num","type":"Int64"},{"name":"cnt","type":"Int64"}],"rows":[[9,10],[17,5]]},'"$PHASES"'}'
+run_query "$(stmt Q54)"
+check "query group_by: exits 0" eq "$RC" 0
+check "query group_by: SEARCHBENCH_ROWS sums the cnt column only (15, not 2 rows or 41)" eq "$(rows_tag)" 15
+check "query group_by: prints one tab-separated line per group" eq "$(cat "$TMP/out")" "$(printf '9\t10\n17\t5')"
+check "query group_by: stats line" eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .call]')" '["Q54","group_by",15,2,2]'
+
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c\tx"],[2,null],[1,"a"]]},'"$PHASES"'}'
+run_query "$(stmt Q68)"
+check "query recent: SEARCHBENCH_ROWS is the rows returned" eq "$(rows_tag)" 3
+check "query recent: escapes a tab and prints NULL for a null" \
+  eq "$(cat "$TMP/out")" "$(printf '3\tc\\tx\n2\tNULL\n1\ta')"
+
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(DISTINCT a.trace_id)","type":"Int64"}],"rows":[[7]]},'"$PHASES"'}'
+run_query "$(stmt Q92)"
+check "query join: SEARCHBENCH_ROWS is the count" eq "$(rows_tag)" 7
+check "query join: the /* Q92 */ comment labels the stats line, not Q87's same text" \
+  eq "$(last_stats | jq -r .tag)" Q92
+
+respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
+run_query "$q01"
+check "query 4xx: exits non-zero" test "$RC" -ne 0
+check "query 4xx: stderr carries the server's message" grep -q 'unknown column nosuch' "$TMP/err"
+check "query 4xx: prints no SEARCHBENCH_ROWS" eq "$(rows_tag)" ""
+check "query 4xx: stats line marks the call failed" eq "$(last_stats | jq -c '[.ok, .http_status]')" '[false,400]'
+
+respond 503 '{"status":"error","errorType":"unavailable","error":"over capacity"}'
+run_query "$q01"
+check "query 5xx: exits non-zero with the message" \
+  eval '[ "$RC" -ne 0 ] && grep -q "over capacity" "$TMP/err"'
+
+respond 200 '{"status":"error","errorType":"execution","error":"boom at scan"}'
+run_query "$q01"
+check "query error body on 200: exits non-zero with the message" \
+  eval '[ "$RC" -ne 0 ] && grep -q "boom at scan" "$TMP/err"'
+
+before="$(requests)"
+lines="$(wc -l <"$STATE/stats.jsonl")"
+run_query "$(stmt Q13)"
+check "query UNSUPPORTED: exits 0" eq "$RC" 0
+check "query UNSUPPORTED: prints nothing on stdout" eq "$(cat "$TMP/out")" ""
+check "query UNSUPPORTED: no numeric stderr line, so the driver records null" \
+  eq "$(grep -cE '^[[:space:]]*[0-9]+(\.[0-9]+)?[[:space:]]*$' "$TMP/err")" 0
+check "query UNSUPPORTED: sends no request and writes no stats line" \
+  eq "$(requests) $(wc -l <"$STATE/stats.jsonl")" "$before $lines"
+
+rm "$STATE/window.json"
+respond 200 '{"status":"success","data":{"columns":[],"rows":[[1]]}}'
+run_query "$q01"
+check "query without window.json: exits non-zero before any request" \
+  eval '[ "$RC" -ne 0 ] && [ "$(requests)" = "$before" ]'
+printf '{"start": 1758585600, "end": 1796744503}\n' >"$STATE/window.json"
+
+# --- check, stop, start ----------------------------------------------------
+
+respond 200 '{"status":"success","data":{"columns":[{"name":"Int64(1)","type":"Int64"}],"rows":[[1]]}}'
+check "check: exits 0 on a success answer to SELECT 1" "$ADAPTER/check"
+check "check: sent SELECT 1" eq "$(jq -r .query "$STUB/request-$(requests).json")" "SELECT 1"
+respond 500 '{"status":"error","error":"not ready"}'
+check "check: exits non-zero on a 500" eval '! "$ADAPTER/check"'
+check "stop: with no server is a success" "$ADAPTER/stop"
+check "start: refuses static keys without RAVEL_SB_S3_ENDPOINT, and launches nothing" eval '
+  ! RAVEL_SB_SERVER_BIN=/bin/true RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+    RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT= RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+    "$ADAPTER/start" 2>"$TMP/err" && grep -q "only read with RAVEL_SB_S3_ENDPOINT" "$TMP/err" \
+    && [ ! -e "$STATE/server.pid" ]'
+check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
+  ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
+    && grep -q "no PAR1 trailer" "$TMP/err" && [ ! -s "$TMP/out" ]'
+
+# --- check-hits ---------------------------------------------------------------
+
+CH="$HERE/check-hits"
+FIX="$TMP/hits"
+mkdir -p "$FIX"
+cat >"$FIX/queries.sql" <<'EOF'
+-- Q01 task=count filter=term
+SELECT 1;
+-- Q02 task=group_by filter=term
+SELECT 2;
+-- Q03 task=recent filter=term
+SELECT 3;
+-- Q04 task=join filter=term
+SELECT 4;
+-- Q05 task=top_k filter=term
+UNSUPPORTED: fixture
+EOF
+cat >"$FIX/bands.toml" <<'EOF'
+[default]
+min_ratio = 1
+max_ratio = 1
+
+[Q2]
+min_ratio = 0.9
+max_ratio = 1.1
+reason = "fixture band"
+EOF
+# round_log FILE Q1 Q2A Q2B Q3ROWS Q4: a round log in the driver's format.
+round_log() {
+  {
+    printf '===== Q1 (rows: 1) =====\nSELECT 1;\n----- result -----\n%s\n\n' "$2"
+    printf '===== Q2 (rows: 2) =====\nSELECT 2;\n----- result -----\nerror\t%s\n\t%s\n\n' "$3" "$4"
+    printf '===== Q3 (rows: %s) =====\nSELECT 3;\n----- result -----\n' "$5"
+    seq 1 "$5"
+    printf '\n===== Q4 (rows: 1) =====\nSELECT 4;\n----- result -----\n%s\n\n' "$6"
+    printf '===== Q5 (rows: 0) =====\nUNSUPPORTED: fixture\n----- result -----\n\n'
+  } >"$1"
+}
+round_log "$FIX/ref.log" 1000000 600 400 100 77
+gzip -c "$FIX/ref.log" >"$FIX/ref.log.gz"
+round_log "$FIX/exact.log" 1000000 600 400 100 77
+round_log "$FIX/offbyone.log" 1000001 600 400 100 77
+round_log "$FIX/inband.log" 1000000 560 400 100 77
+round_log "$FIX/outband.log" 1000000 300 400 100 77
+sed '/^===== Q4 /,/^$/d' "$FIX/exact.log" >"$FIX/missing.log"
+# run_ch ARGS...: check-hits with the fixture queries and bands; exit code in RC.
+run_ch() {
+  RC=0
+  "$CH" --queries "$FIX/queries.sql" --bands "$FIX/bands.toml" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+run_ch --reference "$FIX/ref.log.gz" "$FIX/exact.log"
+check "check-hits: an exact fixture passes (gzip reference)" eq "$RC" 0
+check "check-hits: prints one row per statement" eq "$(grep -cE '^Q[0-9]' "$TMP/out")" 5
+check "check-hits: group_by hits are the summed counts" grep -qE '^Q2 +1000 +1000 ' "$TMP/out"
+run_ch --reference "$FIX/ref.log" "$FIX/offbyone.log"
+check "check-hits: one row off on an exact-band statement fails" eq "$RC" 1
+check "check-hits: names the statement that is off" grep -qE '^Q1 +1000000 +1000001 .*FAIL' "$TMP/out"
+run_ch --reference "$FIX/ref.log" "$FIX/inband.log"
+check "check-hits: a statement inside its own band passes" eq "$RC" 0
+run_ch --reference "$FIX/ref.log" "$FIX/outband.log"
+check "check-hits: a statement outside its own band fails" eq "$RC" 1
+run_ch --reference "$FIX/ref.log" "$FIX/missing.log"
+check "check-hits: a statement missing from Ravel's side fails" eq "$RC" 1
+run_ch --reference "$FIX/missing.log" "$FIX/exact.log"
+check "check-hits: a statement missing from the reference fails" eq "$RC" 1
+: >"$FIX/empty.log"
+run_ch --reference "$FIX/empty.log" "$FIX/exact.log"
+check "check-hits: an empty reference is the no-reference code 3" eq "$RC" 3
+check "check-hits: says so" grep -q 'no reference' "$TMP/err"
+run_ch --reference "$FIX/nosuch.log" "$FIX/exact.log"
+check "check-hits: a missing reference is the no-reference code 3" eq "$RC" 3
+RC=0
+"$CH" "$FIX/exact.log" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "check-hits: no --reference is a usage error, code 2" eq "$RC" 2
+printf '[default]\nmin_ratio = 2\nmax_ratio = 1\n' >"$FIX/badbands.toml"
+RC=0
+"$CH" --queries "$FIX/queries.sql" --bands "$FIX/badbands.toml" --reference "$FIX/ref.log" \
+  "$FIX/exact.log" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "check-hits: a band with min_ratio above max_ratio is a usage error, code 2" eq "$RC" 2
+printf 'not a round log\n' >"$FIX/junk.log"
+run_ch --reference "$FIX/junk.log" "$FIX/exact.log"
+check "check-hits: a reference that parses to no statement fails" eq "$RC" 1
+{
+  printf '{"tag":"Q01","ok":true,"hits":1000000}\n{"tag":"Q02","ok":true,"hits":1000}\n'
+  printf '{"tag":"Q03","ok":true,"hits":100}\n{"tag":"Q04","ok":true,"hits":77}\n'
+} >"$FIX/stats.jsonl"
+run_ch --reference "$FIX/ref.log" "$FIX/stats.jsonl"
+check "check-hits: reads stats.jsonl, Q05 unsupported from the queries file" eq "$RC" 0
+check "check-hits: the default band file is exact by default" \
+  eval 'python3 -I -c "import tomllib, sys; d = tomllib.load(open(sys.argv[1], \"rb\"))[\"default\"]; sys.exit(0 if (d[\"min_ratio\"], d[\"max_ratio\"]) == (1, 1) else 1)" "$HERE/hits-bands.toml"'
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" = 0 ]
