@@ -24,7 +24,9 @@ compared; Ravel's side takes its UNSUPPORTED set from the queries file
 Exit codes:
   0  every compared statement is in its band
   1  a statement is out of band, missing or errored on either side, a side
-     lacks a statement the other has, or the reference parses to no statement
+     lacks a statement the other has, or the reference parses to no statement.
+     A statement either side logged as "rows: timeout" is reported, not
+     compared, and does not fail
   2  usage error, or an unreadable input or band file
   3  no reference: PATH does not exist or is empty. Never a pass.
 
@@ -237,7 +239,7 @@ def main(argv):
     with open(args.reference, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()
     print(f"reference: {os.path.basename(args.reference)} sha256={digest}")
-    failures = 0
+    failures = timeouts = 0
     print(f"{'stmt':<5} {'reference':>14} {'ravel':>14} {'ratio':>10}  verdict")
     for q in sorted(set(reference) | set(ravel)):
         ref, ref_note = reference.get(q, (None, "missing"))
@@ -247,6 +249,12 @@ def main(argv):
         if "unsupported" in (ref_note, got_note):
             verdict = "not compared: unsupported on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "unsupported" else "ravel"))
+        elif "rows: timeout" in (ref_note, got_note):
+            # A statement past the driver's cap returns no rows to compare; the
+            # kit's judge bands how many may time out.
+            verdict = "not compared: timed out on " + (
+                "both sides" if ref_note == got_note else ("reference" if ref_note == "rows: timeout" else "ravel"))
+            timeouts += 1
         elif ref is None or got is None:
             verdict = f"FAIL: reference {ref_note or 'ok'}, ravel {got_note or 'ok'}"
             failures += 1
@@ -258,7 +266,7 @@ def main(argv):
                 verdict = f"FAIL: outside {band['min_ratio']}..{band['max_ratio']}"
                 failures += 1
         print(f"Q{q:<4} {'-' if ref is None else ref:>14} {'-' if got is None else got:>14} {ratio:>10}  {verdict}")
-    print(f"check-hits: {failures} statement(s) failed")
+    print(f"check-hits: {failures} statement(s) failed, {timeouts} not compared for a timeout")
     return EXIT_FAIL if failures else 0
 
 

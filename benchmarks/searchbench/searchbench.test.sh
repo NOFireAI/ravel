@@ -199,6 +199,88 @@ check "parquet_rows.py: a file with no Parquet trailer is an error, not a count"
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
     && grep -q "no PAR1 trailer" "$TMP/err" && [ ! -s "$TMP/out" ]'
 
+# --- compaction loop (sb_compact_until_sealed) -------------------------------
+# A fake ravel-cli prints the next canned compact-tenant report from a list and
+# records its argv, so the loop's handling of each counter is pinned without a
+# store.
+CMP="$TMP/compact"
+mkdir -p "$CMP"
+cat >"$CMP/ravel-cli" <<'FAKE'
+#!/usr/bin/env bash
+n=$(($(cat "$FAKE_DIR/calls" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$n" >"$FAKE_DIR/calls"
+printf '%s\n' "$*" >>"$FAKE_DIR/argv"
+cat "$FAKE_DIR/report-$n"
+FAKE
+chmod +x "$CMP/ravel-cli"
+# report FILE COMPACTED NOT_SEALED [KEY=VALUE...]: a compact-tenant summary.
+report() {
+  local f="$1" compacted="$2" not_sealed="$3" k
+  shift 3
+  {
+    for k in compacted already rewrite_present not_sealed below_min tombstoned claim_skipped \
+      claim_cancelled held_out_of_window geometry_unsupported held_reader_bound failed; do
+      case "$k" in
+        compacted) printf 'compacted: %s\n' "$compacted" ;;
+        not_sealed) printf 'not_sealed: %s\n' "$not_sealed" ;;
+        *) printf '%s: 0\n' "$k" ;;
+      esac
+    done
+  } >"$f"
+  for k in "$@"; do
+    sed -i.bak "s/^${k%%=*}: .*/${k%%=*}: ${k#*=}/" "$f" && rm -f "$f.bak"
+  done
+}
+# run_compact: the loop in a subshell; RC, and PASSES/COMPACTED when it passed.
+run_compact() {
+  RC=0
+  (
+    export RAVEL_SB_CLI_BIN="$CMP/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 \
+      RAVEL_SB_SEAL_POLL=0 FAKE_DIR="$CMP"
+    # shellcheck source=ravel/lib.sh
+    . "$ADAPTER/lib.sh"
+    sb_compact_until_sealed "$CMP"
+    printf '%s %s %s\n' "$SB_COMPACT_PASSES" "$SB_COMPACTED" "$SB_BELOW_MIN" >"$CMP/result"
+  ) >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+reset_compact() { rm -f "$CMP"/report-* "$CMP/calls" "$CMP/argv" "$CMP/result"; }
+
+reset_compact
+report "$CMP/report-1" 5 2
+report "$CMP/report-2" 3 0
+RAVEL_SB_SCRATCH_DIR="$CMP/scratch" run_compact
+check "compaction: repeats while buckets are unsealed, then passes" eq "$RC" 0
+check "compaction: two passes, buckets compacted summed over both" eq "$(cat "$CMP/result" 2>/dev/null)" "2 8 0"
+check "compaction: every pass names a 0s flush lifetime and the fence off" \
+  eq "$(grep -c -- '--max-flush-lifetime 0s --late-commit-fence off' "$CMP/argv")" 2
+check "compaction: RAVEL_SB_SCRATCH_DIR becomes --scratch-dir" \
+  grep -q -- "--scratch-dir $CMP/scratch" "$CMP/argv"
+
+for bad in geometry_unsupported failed claim_skipped held_reader_bound; do
+  reset_compact
+  report "$CMP/report-1" 5 0 "$bad=1"
+  run_compact
+  check "compaction: a pass reporting $bad fails the load" eq "$RC" 1
+  check "compaction: names $bad" grep -q "reports $bad: 1" "$TMP/err"
+done
+
+reset_compact
+report "$CMP/report-1" 0 0
+run_compact
+check "compaction: a walk that compacted no bucket fails the load" eq "$RC" 1
+
+reset_compact
+report "$CMP/report-1" 0 1
+RAVEL_SB_SEAL_WAIT=0 run_compact
+check "compaction: buckets still unsealed past RAVEL_SB_SEAL_WAIT fail the load" eq "$RC" 1
+check "compaction: says they are unsealed" grep -q 'still unsealed' "$TMP/err"
+
+reset_compact
+report "$CMP/report-1" 5 0
+printf 'not_sealed: 0\n' >>"$CMP/report-1"
+run_compact
+check "compaction: a counter printed twice fails the load" eq "$RC" 1
+
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
 if [ -r /proc/self/stat ]; then
@@ -279,6 +361,10 @@ check "check-hits: group_by hits are the summed counts" grep -qE '^Q2 +1000 +100
 run_ch --reference "$FIX/ref.log" "$FIX/offbyone.log"
 check "check-hits: one row off on an exact-band statement fails" eq "$RC" 1
 check "check-hits: names the statement that is off" grep -qE '^Q1 +1000000 +1000001 .*FAIL' "$TMP/out"
+sed 's/^===== Q4 (rows: 1) =====$/===== Q4 (rows: timeout) =====/' "$FIX/exact.log" >"$FIX/timeout.log"
+run_ch --reference "$FIX/ref.log.gz" "$FIX/timeout.log"
+check "check-hits: a statement Ravel timed out on is not compared and does not fail" eq "$RC" 0
+check "check-hits: says it timed out" grep -qE '^Q4 .*not compared: timed out on ravel' "$TMP/out"
 run_ch --reference "$FIX/ref.log" "$FIX/inband.log"
 check "check-hits: a statement inside its own band passes" eq "$RC" 0
 run_ch --reference "$FIX/ref.log" "$FIX/outband.log"

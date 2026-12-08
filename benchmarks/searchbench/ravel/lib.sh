@@ -73,6 +73,63 @@ sb_cli() {
   "$RAVEL_SB_CLI_BIN" --store s3 --tenant-hash-unkeyed "$@"
 }
 
+# sb_compact_until_sealed STATE_DIR: maintain compact-tenant, repeated until no
+# bucket is unsealed. A bucket seals only after its hour ends plus the
+# compactor's seal margin, and compact-tenant reports an unsealed bucket as
+# not_sealed and still exits 0. The tenant is quiescent once ravel-cli load
+# has exited, so the flush lifetime is 0s (which needs the late-commit fence
+# off); the clock-skew allowance still applies, so the hour the load ended in
+# seals only after it ends. Any pass reporting a bucket failed, refused or held
+# is fatal, as is a final pass that compacted nothing. Sets SB_COMPACT_S (time
+# in passes), SB_SEAL_WAIT_S (time waiting between them), SB_COMPACT_PASSES,
+# SB_COMPACTED (buckets compacted over all passes) and SB_BELOW_MIN.
+# RAVEL_SB_SEAL_WAIT bounds the whole loop (default 5400 s) and
+# RAVEL_SB_SEAL_POLL the wait between passes (default 60 s).
+sb_compact_counter() {
+  local n
+  n="$(grep -c "^$1: " "$2")"
+  [ "$n" = 1 ] || sb_die "$2 carries $1 $n times, not once"
+  sed -n "s/^$1: //p" "$2"
+}
+
+sb_compact_until_sealed() {
+  local state="$1" out t k v deadline already
+  local args=(maintain compact-tenant --tenant "$RAVEL_SB_TENANT" --signal logs
+    --shards "$RAVEL_SB_SHARDS" --max-flush-lifetime 0s --late-commit-fence off)
+  if [ -n "${RAVEL_SB_SCRATCH_DIR:-}" ]; then
+    mkdir -p "$RAVEL_SB_SCRATCH_DIR" || sb_die "cannot create RAVEL_SB_SCRATCH_DIR $RAVEL_SB_SCRATCH_DIR"
+    args+=(--scratch-dir "$RAVEL_SB_SCRATCH_DIR")
+  fi
+  SB_COMPACT_S=0 SB_SEAL_WAIT_S=0 SB_COMPACT_PASSES=0 SB_COMPACTED=0 SB_BELOW_MIN=0
+  deadline=$(($(date +%s) + ${RAVEL_SB_SEAL_WAIT:-5400}))
+  while :; do
+    SB_COMPACT_PASSES=$((SB_COMPACT_PASSES + 1))
+    out="$state/load-compact-$SB_COMPACT_PASSES.out"
+    t="$(date +%s.%N)"
+    sb_cli "${args[@]}" >"$out" 2>&1 \
+      || { tail -n 20 "$out" >&2; sb_die "maintain compact-tenant failed (pass $SB_COMPACT_PASSES); see $out"; }
+    SB_COMPACT_S="$(awk -v a="$SB_COMPACT_S" -v t="$t" -v n="$(date +%s.%N)" 'BEGIN { printf "%.3f", a + n - t }')"
+    for k in failed geometry_unsupported claim_skipped claim_cancelled held_out_of_window \
+      held_reader_bound rewrite_present tombstoned; do
+      v="$(sb_compact_counter "$k" "$out")"
+      [ "$v" = 0 ] || sb_die "compaction pass $SB_COMPACT_PASSES reports $k: $v; see $out"
+    done
+    v="$(sb_compact_counter compacted "$out")"
+    [[ "$v" =~ ^[0-9]+$ ]] || sb_die "compacted in $out is not a whole number: $v"
+    SB_COMPACTED=$((SB_COMPACTED + v))
+    [ "$(sb_compact_counter not_sealed "$out")" = 0 ] && break
+    [ "$(date +%s)" -lt "$deadline" ] \
+      || sb_die "buckets still unsealed after ${RAVEL_SB_SEAL_WAIT:-5400}s of compaction passes; see $out"
+    t="$(date +%s.%N)"
+    sleep "${RAVEL_SB_SEAL_POLL:-60}"
+    SB_SEAL_WAIT_S="$(awk -v a="$SB_SEAL_WAIT_S" -v t="$t" -v n="$(date +%s.%N)" 'BEGIN { printf "%.3f", a + n - t }')"
+  done
+  already="$(sb_compact_counter already "$out")"
+  SB_BELOW_MIN="$(sb_compact_counter below_min "$out")"
+  [ $((SB_COMPACTED + already)) -gt 0 ] \
+    || sb_die "compaction compacted no bucket (below_min: $SB_BELOW_MIN); see $out"
+}
+
 sb_sql_url() {
   sb_require RAVEL_SB_HTTP_PORT
   printf 'http://127.0.0.1:%s/api/v1/sql' "$RAVEL_SB_HTTP_PORT"
