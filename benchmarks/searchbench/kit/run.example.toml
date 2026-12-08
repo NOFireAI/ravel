@@ -1,0 +1,73 @@
+# One searchbench kit run: copy this file, fill it in, and pass it to
+# benchmarks/searchbench/kit/launch.sh. A key not marked optional is required.
+# A key or table not named here is refused, naming it. Arrays sit on one line.
+# No key here is a credential: the instance role carries every permission the
+# box needs.
+
+# The Ravel commit the box builds, as a full 40-character SHA. The box checks
+# `git rev-parse HEAD` against it after the checkout.
+ravel_sha = "FILL-IN-40-HEX-COMMIT"
+
+# otel_logs_1m, otel_logs_100m or otel_logs_1b. Run them in that order: each
+# scale gates the next. The driver slices 1m and 100m itself; for 1b the box
+# downloads the whole 40,991,166,725-byte file and checks its size.
+dataset = "otel_logs_1m"
+
+# Optional: query rounds. Round 1 loads and queries (--index), rounds 2..N
+# query only. Default 3 for otel_logs_1b, 1 for the other datasets. 1 to 10.
+# rounds = 3
+
+# Optional: the instance type, default m8gd.4xlarge. launch.sh refuses a type
+# whose architectures do not include arm64, and one with no instance-store
+# NVMe fails the box at step nvme.
+# instance_type = "m8gd.4xlarge"
+
+# Must be us-east-1: the box, its run prefix and the tenant's data stay in the
+# region the published runs used.
+region = "us-east-1"
+
+# Where the run's in/ and out/ live: s3://<bucket>/<prefix>/runs/<run-id>/.
+bucket = "FILL-IN-RUNS-BUCKET"
+prefix = "searchbench-kit"
+
+# The bucket Ravel stores the tenant's data in. It must differ from bucket:
+# Ravel writes its objects at the bucket root, and teardown.sh empties this
+# bucket (it never deletes the bucket itself). Use one dedicated to the kit.
+data_bucket = "FILL-IN-DATA-BUCKET"
+
+# The instance profile the box runs as. launch.sh checks with
+# simulate-principal-policy that its role may s3:GetObject, s3:PutObject and
+# s3:DeleteObject on data_bucket's objects, s3:ListBucket on data_bucket,
+# s3:GetObject under the run's in/ and s3:PutObject under its out/. With
+# ec2:TerminateInstances as well the box terminates itself through the API;
+# without it, it shuts down, which terminates it too.
+instance_profile = "ravel-searchbench-instance-profile"
+
+# Optional: subnet, security_group, key_name (only to log in and watch), and
+# ami (default: the latest Amazon Linux 2023 arm64 image from SSM).
+# subnet = "subnet-..."
+# security_group = "sg-..."
+# key_name = "..."
+# ami = "ami-..."
+
+# The tenant the adapter loads into and queries, and the server's shard count
+# (RAVEL_SB_TENANT and RAVEL_SB_SHARDS).
+tenant = "searchbench"
+shards = 8
+
+# Optional: extra ravel-server flags, passed to the adapter as
+# RAVEL_SB_SERVER_EXTRA_FLAGS joined by single spaces. An entry holding
+# whitespace, a quote, a backslash, $ or a backtick is refused. Default none.
+# server_extra_flags = ["--fetch-concurrency", "64"]
+
+# Optional: hours after boot at which the box powers off whatever is running
+# (it terminates on shutdown). Default 14, 1 to 48.
+# max_hours = 14
+
+# Optional: where the box clones Ravel from. Default the public repository.
+# repo_url = "https://github.com/NOFireAI/ravel.git"
+
+# Optional: a local path to the reference hits file for ../check-hits.
+# fetch.sh reads it on this machine; launch.sh leaves it out of the run.toml
+# it uploads. Keep it out of the repository.
+# hits_reference = "/path/to/reference-hits.json"

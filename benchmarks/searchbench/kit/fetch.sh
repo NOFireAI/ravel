@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Collect and judge a searchbench kit run (ADR-4991).
+#
+# It reads the run's local record (runs/<run-id>/teardown.json and run.toml,
+# written by launch.sh), downloads s3://<bucket>/<prefix>/runs/<run-id>/out/
+# to runs/<run-id>/out/, refuses a run with a FAILED marker (printing its
+# step) or without a DONE marker, then runs judge against prereg.toml. When
+# the local run.toml sets hits_reference, it then runs
+# benchmarks/searchbench/check-hits --reference <hits_reference> with the
+# round-1 result JSON, and fails clearly when that script is absent.
+#
+# SB_KIT_RUNS_DIR (default runs/ beside this script) relocates the local
+# records, and SB_KIT_CHECK_HITS the check-hits script; kit.test.sh uses both.
+#
+# Exit codes:
+#   0   judged: every figure present once and inside its band (and the hits
+#       check passed, when hits_reference is set)
+#   1   judge found a figure outside its band, missing or duplicated
+#   3   the run failed on the box: FAILED is in out/ (its step is printed)
+#   4   the run has not finished: no DONE in out/
+#   5   hits_reference is set and check-hits is absent or not executable
+#   6   check-hits failed
+#   64  bad usage, or no local record for the run
+#   65  the download failed
+set -uo pipefail
+
+usage() {
+  cat <<'EOF'
+usage: benchmarks/searchbench/kit/fetch.sh RUN_ID
+
+Downloads the run's out/ to runs/RUN_ID/out/ and judges it against
+prereg.toml.
+EOF
+}
+
+KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RUNS_DIR="${SB_KIT_RUNS_DIR:-$KIT_DIR/runs}"
+CHECK_HITS="${SB_KIT_CHECK_HITS:-$KIT_DIR/../check-hits}"
+
+case "${1:-}" in
+  --help|-h) usage; exit 0 ;;
+  ""|-*) usage >&2; exit 64 ;;
+esac
+[ $# -eq 1 ] || { usage >&2; exit 64; }
+RUN_ID="$1"
+[[ "$RUN_ID" =~ ^searchbench-[0-9TZ-]+$ ]] || { echo "fetch: '$RUN_ID' is not a run id" >&2; exit 64; }
+DIR="$RUNS_DIR/$RUN_ID"
+RECORD="$DIR/teardown.json"
+[ -f "$RECORD" ] && [ -f "$DIR/run.toml" ] \
+  || { echo "fetch: no local record for $RUN_ID in $DIR (launch.sh writes teardown.json and run.toml there)" >&2; exit 64; }
+
+field() {
+  python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$RECORD" "$1"
+}
+
+REGION="$(field region)" || exit 64
+BUCKET="$(field bucket)" || exit 64
+PREFIX="$(field prefix)" || exit 64
+OUT_URI="s3://$BUCKET/$PREFIX/runs/$RUN_ID/out/"
+
+rm -rf "$DIR/out"
+mkdir -p "$DIR/out"
+aws s3 cp --region "$REGION" --only-show-errors --recursive "$OUT_URI" "$DIR/out/" \
+  || { echo "fetch: download of $OUT_URI failed" >&2; exit 65; }
+
+if [ -f "$DIR/out/FAILED" ]; then
+  echo "fetch: run $RUN_ID FAILED on the box: $(head -n 1 "$DIR/out/FAILED")" >&2
+  exit 3
+fi
+[ -f "$DIR/out/DONE" ] || { echo "fetch: run $RUN_ID has not finished (no DONE in $OUT_URI)" >&2; exit 4; }
+
+code=0
+python3 -B "$KIT_DIR/judge" --prereg "$KIT_DIR/prereg.toml" --run-toml "$DIR/run.toml" --out "$DIR/out" || code=$?
+[ "$code" -eq 0 ] || code=1
+
+REFERENCE="$(python3 -B "$KIT_DIR/lib/sbkit.py" get "$DIR/run.toml" hits_reference 2>/dev/null || true)"
+if [ -n "$REFERENCE" ]; then
+  if [ ! -x "$CHECK_HITS" ]; then
+    echo "fetch: hits_reference is set but $CHECK_HITS is absent or not executable (it comes from issue #4993)" >&2
+    exit 5
+  fi
+  hits=0
+  "$CHECK_HITS" --reference "$REFERENCE" "$DIR/out/round-1.json" || hits=$?
+  if [ "$hits" -ne 0 ]; then
+    echo "fetch: check-hits exited $hits" >&2
+    [ "$code" -ne 0 ] || code=6
+  fi
+fi
+exit "$code"
