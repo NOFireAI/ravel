@@ -195,6 +195,26 @@ check "start: refuses static keys without RAVEL_SB_S3_ENDPOINT, and launches not
     RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT= RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
     "$ADAPTER/start" 2>"$TMP/err" && grep -q "only read with RAVEL_SB_S3_ENDPOINT" "$TMP/err" \
     && [ ! -e "$STATE/server.pid" ]'
+# A relative RAVEL_SB_SERVER_BIN is hashed as the binary that start launched,
+# not resolved against the state directory start runs the server from.
+mkdir -p "$TMP/srvbin"
+printf '#!/bin/sh\nexec sleep 30\n' >"$TMP/srvbin/fake-server"
+chmod +x "$TMP/srvbin/fake-server"
+respond 200 '{"status":"success","data":{"columns":[{"name":"Int64(1)","type":"Int64"}],"rows":[[1]]}}'
+RC=0
+(cd "$TMP/srvbin" && RAVEL_SB_SERVER_BIN=./fake-server RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 \
+  RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k \
+  RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start") >"$TMP/out" 2>"$TMP/err" || RC=$?
+want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/srvbin/fake-server")"
+check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
+check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
+"$ADAPTER/stop"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/no-such-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: refuses a binary it cannot hash, and launches nothing" eval '[ "$RC" = 1 ] && [ ! -e "$STATE/server.pid" ]'
+
 check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
     && grep -q "no PAR1 trailer" "$TMP/err" && [ ! -s "$TMP/out" ]'
@@ -385,7 +405,10 @@ check "check-hits: one row off on an exact-band statement fails" eq "$RC" 1
 check "check-hits: names the statement that is off" grep -qE '^Q1 +1000000 +1000001 .*FAIL' "$TMP/out"
 sed 's/^===== Q4 (rows: 1) =====$/===== Q4 (rows: timeout) =====/' "$FIX/exact.log" >"$FIX/timeout.log"
 run_ch --reference "$FIX/ref.log.gz" "$FIX/timeout.log"
-check "check-hits: a statement Ravel timed out on is not compared and does not fail" eq "$RC" 0
+check "check-hits: a timed-out statement fails under the default --max-timeouts 0" eq "$RC" 1
+check "check-hits: says how many timed out" grep -q '1 statement(s) timed out, more than --max-timeouts 0' "$TMP/out"
+run_ch --max-timeouts 1 --reference "$FIX/ref.log.gz" "$FIX/timeout.log"
+check "check-hits: a timed-out statement within --max-timeouts is not compared and passes" eq "$RC" 0
 check "check-hits: says it timed out" grep -qE '^Q4 .*not compared: timed out on ravel' "$TMP/out"
 run_ch --reference "$FIX/ref.log" "$FIX/inband.log"
 check "check-hits: a statement inside its own band passes" eq "$RC" 0

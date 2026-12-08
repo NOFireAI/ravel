@@ -42,6 +42,9 @@ fi
 
 server_bin="$RAVEL_SB_SERVER_BIN"
 [[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"
+# The digest is the per-start record of which binary produced a run's figures.
+sha="$(sha256sum "$server_bin")" || sb_die "cannot hash $server_bin"
+sha="${sha%% *}"
 n=$(($(cat "$state/server.count" 2>/dev/null || echo 0) + 1))
 printf '%s\n' "$n" >"$state/server.count"
 log="$state/server-$n.log"
@@ -51,9 +54,8 @@ cd "$state" || sb_die "cannot enter $state"
 nohup "$server_bin" "${flags[@]}" ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
 pid=$!
 printf '%s\n' "$pid" >"$state/server.pid"
-sha="$(sha256sum "$RAVEL_SB_SERVER_BIN" | cut -d' ' -f1)"
 printf '%s start n=%s pid=%s bin=%s sha256=%s flags=%q extra=%q\n' \
-  "$(sb_utc_now)" "$n" "$pid" "$RAVEL_SB_SERVER_BIN" "$sha" "${flags[*]}" \
+  "$(sb_utc_now)" "$n" "$pid" "$server_bin" "$sha" "${flags[*]}" \
   "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" >>"$state/stamps.log"
 
 deadline=$(($(date +%s) + ${RAVEL_SB_START_TIMEOUT:-180}))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare Ravel's searchbench hits with a reference round log, per statement.
 
-    check-hits --reference PATH [--bands PATH] [--queries PATH] RAVEL_INPUT
+    check-hits --reference PATH [--max-timeouts N] [--bands PATH] [--queries PATH] RAVEL_INPUT
 
 RAVEL_INPUT is either the result log lib/benchmark.sh writes
 (results/<engine>_<dataset>.results.log, gzip or plain) or the adapter's
@@ -25,8 +25,8 @@ Exit codes:
   0  every compared statement is in its band
   1  a statement is out of band, missing or errored on either side, a side
      lacks a statement the other has, or the reference parses to no statement.
-     A statement either side logged as "rows: timeout" is reported, not
-     compared, and does not fail
+     A statement either side logged as "rows: timeout" is reported and not
+     compared; more of them than --max-timeouts (default 0) fails
   2  usage error, or an unreadable input or band file
   3  no reference: PATH does not exist or is empty. Never a pass.
 
@@ -201,6 +201,7 @@ def in_band(ravel, ref, band):
 def main(argv):
     ap = argparse.ArgumentParser(description="searchbench hits check for Ravel")
     ap.add_argument("--reference", required=True)
+    ap.add_argument("--max-timeouts", type=int, default=0)
     ap.add_argument("--bands", default=os.path.join(HERE, "hits-bands.toml"))
     ap.add_argument("--queries", default=os.path.join(HERE, "ravel", "queries.sql"))
     ap.add_argument("ravel")
@@ -250,8 +251,8 @@ def main(argv):
             verdict = "not compared: unsupported on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "unsupported" else "ravel"))
         elif "rows: timeout" in (ref_note, got_note) and "missing" not in (ref_note, got_note):
-            # A statement past the driver's cap returns no rows to compare; the
-            # kit's judge bands how many may time out.
+            # A statement past the driver's cap returns no rows to compare;
+            # --max-timeouts bounds how many may be left uncompared.
             verdict = "not compared: timed out on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "rows: timeout" else "ravel"))
             timeouts += 1
@@ -267,6 +268,9 @@ def main(argv):
                 failures += 1
         print(f"Q{q:<4} {'-' if ref is None else ref:>14} {'-' if got is None else got:>14} {ratio:>10}  {verdict}")
     print(f"check-hits: {failures} statement(s) failed, {timeouts} not compared for a timeout")
+    if timeouts > args.max_timeouts:
+        print(f"check-hits: {timeouts} statement(s) timed out, more than --max-timeouts {args.max_timeouts}")
+        return EXIT_FAIL
     return EXIT_FAIL if failures else 0
 
 
