@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Load $SEARCHBENCH_DATA_DIR/part_*.parquet into the tenant, synchronously and
+# in order: ravel-cli load per file, maintain compact-tenant, catalog fold
+# --writers-stopped, typed-attr-column set --from-mapping, then
+# SELECT count(*) FROM logs over the query window. Fails unless the count, and
+# the loader's own rows_written total, equal the rows the files' Parquet
+# footers declare.
+#
+# Writes into the state directory: load-<step>.out per step, window.json (the
+# window every query sends) and load.json (wall times, row figures and the CPU
+# seconds of the processes this script ran).
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS SEARCHBENCH_DATA_DIR
+sb_state
+sb_store_env
+[ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
+state="$RAVEL_SB_STATE_DIR"
+
+shopt -s nullglob
+parts=("$SEARCHBENCH_DATA_DIR"/part_*.parquet)
+shopt -u nullglob
+[ "${#parts[@]}" -gt 0 ] || sb_die "no part_*.parquet under $SEARCHBENCH_DATA_DIR"
+expected="$(python3 -I "$SB_HERE/parquet_rows.py" "${parts[@]}")" \
+  || sb_die "could not read the Parquet footers' row counts"
+[[ "$expected" =~ ^[0-9]+$ ]] || sb_die "footer row count is not a whole number: $expected"
+
+now() { date +%s.%N; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }'; }
+
+rm -f "$state/window.json" "$state/load.json"
+load_start="$(now)"
+printf '%s load start files=%s expected_rows=%s\n' "$(sb_utc_now)" "${#parts[@]}" "$expected" >>"$state/stamps.log"
+
+written=0
+t="$(now)"
+i=0
+for part in "${parts[@]}"; do
+  i=$((i + 1))
+  out="$state/load-ingest-$i.out"
+  sb_cli load --parquet "$part" --signal logs --tenant "$RAVEL_SB_TENANT" \
+    --mapping "$SB_MAPPING" --shards "$RAVEL_SB_SHARDS" >"$out" 2>&1 \
+    || { tail -n 20 "$out" >&2; sb_die "ravel-cli load failed on $part; see $out"; }
+  n="$(grep -c '^[[:space:]]*rows_written[[:space:]]*:' "$out")"
+  [ "$n" = 1 ] || sb_die "$out carries rows_written $n times, not once"
+  rows="$(sed -n 's/^[[:space:]]*rows_written[[:space:]]*:[[:space:]]*//p' "$out")"
+  [[ "$rows" =~ ^[0-9]+$ ]] || sb_die "rows_written in $out is not a whole number: $rows"
+  written=$((written + rows))
+done
+ingest_s="$(since "$t")"
+[ "$written" = "$expected" ] \
+  || sb_die "ravel-cli load wrote $written rows; the Parquet footers declare $expected"
+
+t="$(now)"
+sb_cli maintain compact-tenant --tenant "$RAVEL_SB_TENANT" --signal logs \
+  --shards "$RAVEL_SB_SHARDS" >"$state/load-compact.out" 2>&1 \
+  || { tail -n 20 "$state/load-compact.out" >&2; sb_die "maintain compact-tenant failed"; }
+compact_s="$(since "$t")"
+
+t="$(now)"
+sb_cli catalog fold --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --signal logs \
+  --writers-stopped >"$state/load-fold.out" 2>&1 \
+  || { tail -n 20 "$state/load-fold.out" >&2; sb_die "catalog fold failed"; }
+fold_s="$(since "$t")"
+
+t="$(now)"
+sb_cli typed-attr-column set "$RAVEL_SB_TENANT" --from-mapping "$SB_MAPPING" \
+  >"$state/load-declare.out" 2>&1 \
+  || { tail -n 20 "$state/load-declare.out" >&2; sb_die "typed-attr-column set failed"; }
+declare_s="$(since "$t")"
+load_end="$(now)"
+
+# Rows bucket by load time, not by their own Timestamp, so the window reaches
+# from the corpus's first day, or the load's start if earlier, to an hour past
+# the load's end.
+python3 -I -c '
+import json, math, sys
+corpus_start = 1758585600  # 2025-09-23T00:00:00Z
+start = min(corpus_start, math.floor(float(sys.argv[1])))
+end = math.ceil(float(sys.argv[2])) + 3600
+json.dump({"start": start, "end": end}, open(sys.argv[3], "w"))
+' "$load_start" "$load_end" "$state/window.json" || sb_die "cannot write $state/window.json"
+window="$state/window.json"
+
+# A query-serving process reads a new declaration within its staleness horizon
+# (60 s by default): wait until a statement naming both columns is accepted.
+t="$(now)"
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+deadline=$(($(date +%s) + ${RAVEL_SB_DECLARE_WAIT:-240}))
+while :; do
+  res="$(sb_post_sql 'SELECT "service.name", "scope.name" FROM logs LIMIT 1' "$body" "$window")" || res="000 0"
+  [ "${res%% *}" = 200 ] && break
+  [ "$(date +%s)" -lt "$deadline" ] \
+    || sb_die "the declared columns are not queryable after ${RAVEL_SB_DECLARE_WAIT:-240}s: HTTP ${res%% *} $(head -c 400 "$body")"
+  sleep 2
+done
+visible_s="$(since "$t")"
+
+t="$(now)"
+res="$(sb_post_sql 'SELECT count(*) FROM logs' "$body" "$window")" \
+  || sb_die "count(*) request failed"
+[ "${res%% *}" = 200 ] || sb_die "count(*) answered HTTP ${res%% *}: $(head -c 400 "$body")"
+counted="$(jq -r '.data.rows[0][0] // empty' "$body")"
+verify_s="$(since "$t")"
+[[ "$counted" =~ ^[0-9]+$ ]] || sb_die "count(*) returned no whole number: $(head -c 400 "$body")"
+[ "$counted" = "$expected" ] \
+  || sb_die "SELECT count(*) FROM logs answers $counted; the Parquet footers declare $expected"
+
+# CPU of the processes this script waited for (every ravel-cli step, and the
+# curl, jq and python3 calls), from the shell's own children accounting. The
+# builtin runs in this shell, not in a pipeline: a forked subshell starts with
+# no children accounted.
+times >"$body"
+cpu="$(sed -n 2p "$body" | awk '{ t = 0; for (i = 1; i <= 2; i++) { split($i, a, /m|s/); t += a[1] * 60 + a[2] } printf "%.3f", t }')"
+
+jq -n --arg start "$load_start" --arg end "$load_end" --argjson files "${#parts[@]}" \
+  --argjson expected "$expected" --argjson written "$written" --argjson counted "$counted" \
+  --arg cpu "$cpu" --arg ingest "$ingest_s" --arg compact "$compact_s" --arg fold "$fold_s" \
+  --arg declare "$declare_s" --arg visible "$visible_s" --arg verify "$verify_s" \
+  --slurpfile w "$window" \
+  '{load_start: ($start | tonumber), load_end: ($end | tonumber), files: $files,
+    rows_expected: $expected, rows_written: $written, rows_counted: $counted,
+    window: $w[0], load_process_cpu_seconds: ($cpu | tonumber),
+    phases: {ingest: ($ingest | tonumber), compact: ($compact | tonumber),
+             fold: ($fold | tonumber), declare: ($declare | tonumber),
+             declared_visible: ($visible | tonumber), verify: ($verify | tonumber)}}' \
+  >"$state/load.json" || sb_die "cannot write $state/load.json"
+if [ -n "${SEARCHBENCH_LOAD_PHASES_FILE:-}" ]; then
+  jq -c .phases "$state/load.json" >"$SEARCHBENCH_LOAD_PHASES_FILE" || true
+fi
+printf '%s load end rows=%s window=%s\n' "$(sb_utc_now)" "$counted" "$(jq -c . "$window")" >>"$state/stamps.log"

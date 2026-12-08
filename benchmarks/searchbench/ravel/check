@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Exit 0 once ravel-server answers SELECT 1 on /api/v1/sql with a success body.
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_STATE_DIR RAVEL_SB_HTTP_PORT
+[ -s "$RAVEL_SB_STATE_DIR/token" ] || exit 1
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+out="$(RAVEL_SB_CURL_MAX_TIME=5 sb_post_sql 'SELECT 1' "$body")" || exit 1
+[ "${out%% *}" = 200 ] || exit 1
+[ "$(jq -r '.status // empty' "$body" 2>/dev/null)" = success ] || exit 1
