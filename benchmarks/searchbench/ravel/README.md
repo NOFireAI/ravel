@@ -159,6 +159,10 @@ A `stats.jsonl` line carries these fields:
 - `rows` (rows returned) and `hits`.
 - The sums over `stats.phases[]` of `s3GetRequests`, `s3GetWireBytes` and
   `s3ListRequests`.
+- `resolveS3GetWireBytes`: the `resolve` phase's `s3GetWireBytes`, which the
+  sum above also includes. Those are the catalog's commit-record reads, which a
+  cold try after a restart pays and a hot try is served from the catalog
+  cache, so a cache-leak check subtracts them.
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
 
