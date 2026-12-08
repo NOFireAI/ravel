@@ -429,7 +429,8 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
 
 /// Without a scratch directory the same bucket is refused under ADR-3853 D0:
 /// `reason="geometry"` moves by one, no other reason moves, and nothing is
-/// published.
+/// published. A `--mode maintain` server always resolves a directory, so the
+/// test clears it on the resolved config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let _serial = SERIAL.lock().await;
@@ -437,8 +438,10 @@ async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let store = Arc::new(MemoryStore::new());
     let hour = sealed_hour();
     publish_inputs(store.as_ref(), &tenant, hour).await;
-    let config = compactor(&[]);
-    assert_eq!(config.scratch_dir, None);
+    let config = ravel_maintain::CompactorConfig {
+        scratch_dir: None,
+        ..compactor(&[])
+    };
     let before = refused_now_plus(&[]);
     let expected = refused_now_plus(&[CompactionRefusedReason::Geometry]);
 
@@ -513,7 +516,8 @@ const RANGES: u64 = 4;
 const LEVEL2_WORKERS_FLAG: &str = "8";
 
 /// ADR-3853 phase B through `Mode::Maintain`: with `--maintain-scratch-dir`,
-/// `--maintain-level1-workers 1` and `--maintain-level2-workers 8`, the tick
+/// the scatter route off, `--maintain-level1-workers 1` and
+/// `--maintain-level2-workers 8`, the tick
 /// publishes one compaction record and the unit's request ledger shows level
 /// 2 ran on 4 workers over 4 ranges: the flag reached the merge, capped at
 /// the range count. The range quantum has no server flag, so the test sets
@@ -539,6 +543,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         ..compactor(&[
             "--maintain-scratch-dir",
             scratch_dir,
+            "--no-maintain-rlog-scatter",
             "--maintain-level1-workers",
             "1",
             "--maintain-level2-workers",
@@ -547,28 +552,41 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
     };
     let expected = refused_now_plus(&[]);
 
-    // The ledger is reset when the next tick opens a run on the bucket, so it
-    // is read as soon as the record is published.
-    let mut seen = None;
+    // The ledger is reset when the next pass opens a run on the bucket, and
+    // a pass that compacted is followed by the next one at once, so a thread
+    // samples it throughout and keeps the last report that had level 2 ranges.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let ledger = ledger.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut last = None;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let report = ledger.report();
+                if report.level2_ranges > 0 {
+                    last = Some((
+                        report.level1_workers,
+                        report.level2_workers,
+                        report.level2_ranges,
+                    ));
+                }
+                std::thread::yield_now();
+            }
+            last
+        })
+    };
     let body = run_until(
         &store,
         &tenant,
         config,
         "a compaction record or a refusal counter to move",
         async |store, body| {
-            if !compaction_records(store, &tenant, hour).await.is_empty() {
-                let report = ledger.report();
-                seen = Some((
-                    report.level1_workers,
-                    report.level2_workers,
-                    report.level2_ranges,
-                ));
-                return true;
-            }
-            refused(body) != expected
+            !compaction_records(store, &tenant, hour).await.is_empty() || refused(body) != expected
         },
     )
     .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = sampler.join().expect("the ledger sampler joins");
 
     assert_eq!(
         compaction_records(store.as_ref(), &tenant, hour)
@@ -579,7 +597,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         refused(&body)
     );
     let (level1_workers, level2_workers, level2_ranges) =
-        seen.expect("the ledger was read when the record appeared");
+        seen.expect("the sampler saw level 2 report its ranges");
     println!(
         "range-worker e2e: level1_workers={level1_workers} level2_workers={level2_workers} \
          level2_ranges={level2_ranges}"
