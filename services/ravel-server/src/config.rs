@@ -140,8 +140,9 @@ impl Mode {
     /// Whether this mode runs a producer of declared-column stamps, and so
     /// reads `--no-declared-stat-aggregates`: the logs ingest router
     /// ([`Mode::holds_ingest_buffer`]) or the maintenance loop and its
-    /// background migrate, which [`crate::start`] spawns only in
-    /// [`Mode::Maintain`]. [`Mode::Query`] runs neither.
+    /// background migrate, which [`crate::start`] spawns in
+    /// [`Mode::Maintain`] and, unless `--disable-maintenance` is set, in
+    /// [`Mode::All`]. [`Mode::Query`] runs neither.
     pub fn writes_declared_column_stamps(self) -> bool {
         self.holds_ingest_buffer() || matches!(self, Mode::Maintain)
     }
@@ -1130,6 +1131,15 @@ pub struct Cli {
     #[arg(long)]
     pub disable_fold: bool,
 
+    /// Turns off the maintenance loop (compaction, age-based retention, the
+    /// sweeps and the at-rest scrubber) in `--mode all`, which runs it by
+    /// default. Set it on an all process that shares its bucket with a
+    /// separate `--mode maintain` tier, so that only that tier compacts.
+    /// Refused in every other mode: `--mode maintain` exists to run the
+    /// loop, and `gateway` and `query` never run it.
+    #[arg(long)]
+    pub disable_maintenance: bool,
+
     /// How often each tenant's fold task wakes up to check for newly sealed
     /// hours, in seconds. Read only in the modes that run that task, and
     /// refused at startup in the two that do not. Zero is refused at startup.
@@ -1190,7 +1200,8 @@ pub struct Cli {
     /// 8, ADR-4628 decision 8) from the logs commit records this process's
     /// ingest role (`--mode all` and `gateway`) flushes and from the logs
     /// compaction, migrate and force 2 output parts its maintain role
-    /// (`--mode maintain`) writes. The min, max and null count are still
+    /// (`--mode maintain`, and `--mode all` without `--disable-maintenance`)
+    /// writes. The min, max and null count are still
     /// written. On an unfolded catalog, SUM, AVG and a `<> 0` count where 0
     /// lies inside a segment's min and max then scan those segments; on a
     /// folded one the `.cstat` statistics can still answer them. A process
@@ -1203,7 +1214,8 @@ pub struct Cli {
     #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
     pub emit_declared_stat_aggregates: bool,
 
-    /// How long the maintenance loop (`--mode maintain`) sleeps, in seconds,
+    /// How long the maintenance loop (`--mode maintain`, and `--mode all`
+    /// without `--disable-maintenance`) sleeps, in seconds,
     /// after a pass of retention, compaction, and the sweeper over every
     /// shard that compacted nothing. A pass that compacted a bucket is
     /// followed at once; so is one that compacted nothing, failed nowhere and
@@ -1214,7 +1226,8 @@ pub struct Cli {
     pub maintain_interval_secs: u64,
 
     /// Bounded intra-process unit concurrency for the maintenance supervisor
-    /// (`--mode maintain`): the maximum number of owned `(signal, shard)` units
+    /// (`--mode maintain`, and `--mode all` without `--disable-maintenance`):
+    /// the maximum number of owned `(signal, shard)` units
     /// maintained at once within a tenant's tick, replacing the pre-ADR-0065
     /// strictly-sequential per-shard walk so one pathological unit cannot starve
     /// the rest of this process's ownership (ADR-0065 decision 2's stuck-owner
@@ -1256,8 +1269,9 @@ pub struct Cli {
     #[arg(long, default_value_t = 3)]
     pub maintain_stalled_after_intervals: u32,
 
-    /// Run the background `migrate` unit in `--mode maintain` (ADR-4233
-    /// decision 6): every compat maintenance tick, walk each owned tenant's
+    /// Run the background `migrate` unit in the maintenance loop (`--mode
+    /// maintain`, and `--mode all` without `--disable-maintenance`; refused
+    /// elsewhere) (ADR-4233 decision 6): every compat maintenance tick, walk each owned tenant's
     /// metrics, logs and spans buckets toward the family's active write
     /// version under a fixed record budget, and raise the format floor when
     /// none is left below it. The walk also runs, despite a raised floor,
@@ -2024,7 +2038,7 @@ pub struct MaintenanceArgs {
     pub maintain_l1_part_memory_target_bytes: Option<u64>,
 
     /// The local directory the two-level RLOG merge and the scatter route
-    /// (`--mode maintain`, ADR-3853) write their scratch under. It is a
+    /// (the maintenance loop, ADR-3853) write their scratch under. It is a
     /// cache: each unit's scratch goes in its own subdirectory, wiped when
     /// the unit ends, and nothing durable is read from it, so durability
     /// never depends on this disk and an `emptyDir` serves. The first merge
@@ -2032,10 +2046,12 @@ pub struct MaintenanceArgs {
     /// process, so each process needs its own directory. Size it at about 3
     /// times the input bytes of the largest bucket it merges: the scatter
     /// route admits a unit only when 300 percent of its inputs' stored bytes
-    /// are free, the two-level merge when 130 percent are. Omitted in `--mode
-    /// maintain`, the process uses `ravel-maintain-scratch-<pid>` under the
-    /// system temporary directory, created at startup; the resolved directory
-    /// is logged once at startup. Omitted in another mode, there is none.
+    /// are free, the two-level merge when 130 percent are. Omitted in a
+    /// process that runs the maintenance loop (`--mode maintain`, and `--mode
+    /// all` without `--disable-maintenance`), the process uses
+    /// `ravel-maintain-scratch-<pid>` under the system temporary directory,
+    /// created at startup; the resolved directory is logged once at startup.
+    /// Omitted in any other process, there is none.
     #[arg(long = "maintain-scratch-dir", value_name = "PATH")]
     pub maintain_scratch_dir: Option<std::path::PathBuf>,
 
@@ -2047,7 +2063,7 @@ pub struct MaintenanceArgs {
     /// directory past the cap stops before that write and is refused under
     /// `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`.
     /// Omitted, the volume's free bytes alone decide. Zero, or a value
-    /// outside `--mode maintain` without `--maintain-scratch-dir`, is refused
+    /// outside the maintenance loop without `--maintain-scratch-dir`, is refused
     /// at startup.
     #[arg(long = "maintain-scratch-max-bytes", value_name = "BYTES")]
     pub maintain_scratch_max_bytes: Option<u64>,
@@ -2056,7 +2072,7 @@ pub struct MaintenanceArgs {
     /// many level-1 groups of one bucket merge at once, each under its share
     /// of the unit's memory ceiling. Omitted, it is derived per bucket from the
     /// unit's share of the usable cores and the largest count whose groups
-    /// still fit. Zero, or a value outside `--mode maintain` without
+    /// still fit. Zero, or a value outside the maintenance loop without
     /// `--maintain-scratch-dir`, is refused at startup.
     #[arg(long = "maintain-level1-workers", value_name = "N")]
     pub maintain_level1_workers: Option<usize>,
@@ -2067,14 +2083,14 @@ pub struct MaintenanceArgs {
     /// level-1 count from the unit's share of the usable cores. No more
     /// workers run than the bucket has ranges, and a count whose level-2 read
     /// side does not fit the ceiling is refused. Zero, or a value outside
-    /// `--mode maintain` without `--maintain-scratch-dir`, is refused at
+    /// the maintenance loop without `--maintain-scratch-dir`, is refused at
     /// startup.
     #[arg(long = "maintain-level2-workers", value_name = "N")]
     pub maintain_level2_workers: Option<usize>,
 
     /// The records per block a level-1 run is written at (ADR-3853 D2), 1,024
     /// by default. It changes the runs' blocks, and so what level 2 reads and
-    /// holds per run. Zero, or a value outside `--mode maintain` without
+    /// holds per run. Zero, or a value outside the maintenance loop without
     /// `--maintain-scratch-dir`, is refused at startup.
     #[arg(long = "maintain-run-block-records", value_name = "N")]
     pub maintain_run_block_records: Option<usize>,
@@ -2085,7 +2101,7 @@ pub struct MaintenanceArgs {
     /// `--no-maintain-rlog-scatter` wins. It spills each input once into
     /// extents under the scratch directory and builds the published segments
     /// from them; a unit it refuses is built by the two-level merge. Given
-    /// outside `--mode maintain` without `--maintain-scratch-dir` it is
+    /// outside the maintenance loop without `--maintain-scratch-dir` it is
     /// refused at startup.
     #[arg(
         long = "maintain-rlog-scatter",
@@ -2166,7 +2182,8 @@ pub struct MaintenanceArgs {
     /// counts it under `ravel_maintain_late_commit_records_total`. The cutoff
     /// is derived from `--gc-max-flush-lifetime` and the clock-skew allowance,
     /// so while the fence is on every maintainer of a store must use the same
-    /// values, and `--mode maintain` refuses to start with a
+    /// values, and a process that runs the maintenance loop refuses to start
+    /// with a
     /// `--gc-max-flush-lifetime` other than the default. `off` plans from
     /// every listed commit record once the bucket seals.
     #[arg(long = "late-commit-fence", value_enum, default_value_t = LateCommitFenceArg::On)]
@@ -3373,7 +3390,8 @@ pub struct IngestArgs {
     /// whole object corpus once per `P`, so sustained scrub read bandwidth is
     /// bounded at `corpus_bytes / P` bytes/sec: an operator sizes this against
     /// their own corpus the same way `--admission-reconcile-interval` (`R`) is
-    /// sized. Runs only in `--mode maintain`, the one mode that runs background
+    /// sized. Runs only beside the maintenance loop (`--mode maintain`, and
+    /// `--mode all` without `--disable-maintenance`), the background
     /// housekeeping over durable objects. Matches the humantime-duration
     /// convention of `--store-probe-interval`. Omitted defaults to
     /// [`crate::scrub::DEFAULT_SCRUB_PERIOD`] (7 days); a zero or unparseable
@@ -4140,8 +4158,10 @@ pub struct GcArgs {
     /// tenant an operator has confirmed quiescent, this flag governs a live
     /// process's compactor for every tenant it serves, so there is no
     /// per-invocation "this tenant is quiescent" case that makes a lower
-    /// value safe here. With `--late-commit-fence on`, the default,
-    /// `--mode maintain` also refuses any value other than the default: the
+    /// value safe here. With `--late-commit-fence on`, the default, a process
+    /// that runs the maintenance loop (`--mode maintain`, and `--mode all`
+    /// without `--disable-maintenance`) also refuses any value other than the
+    /// default: the
     /// late-commit cutoff is derived from it, and `ravel-cli maintain` refuses
     /// any other value under the fence too (ADR-4561).
     #[arg(long, value_name = "DURATION")]
@@ -4266,8 +4286,13 @@ pub struct DistribArgs {
     /// and ALL keys verify. Every maintain process in one cluster reads the same
     /// file. Rotate in three rolls: append the new key and roll, move it to the
     /// first line and roll, then drop the old key and roll. Required with
-    /// `--mode maintain` and refused in every other mode, `all` included: no
-    /// other mode writes or reads the registry.
+    /// `--mode maintain`. Optional with `--mode all`, which runs the
+    /// maintenance loop by default: omitted there, the process generates a
+    /// random key at startup, keeps it in memory only, and logs one warning,
+    /// so it never admits a sibling and owns every unit itself. Two processes
+    /// that maintain one bucket need this shared file. Refused in `gateway`
+    /// and `query`, and in `all` with `--disable-maintenance`: those never
+    /// write or read the registry.
     #[arg(long = "maintain-key-file", value_name = "PATH")]
     pub maintain_key_file: Option<PathBuf>,
 
@@ -7928,6 +7953,20 @@ impl Cli {
                 }
             }
         }
+        if passed("disable_maintenance") && cli.mode != Mode::All {
+            let why = if cli.mode == Mode::Maintain {
+                "--mode maintain exists to run that loop. Drop the flag, or stop the process"
+            } else {
+                "only --mode all and --mode maintain run that loop. Drop the flag"
+            };
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "--disable-maintenance turns off the maintenance loop of --mode all, and \
+                     {why}."
+                ),
+            ));
+        }
         if cli.store == StoreKind::Gcs && cli.object_store.gcs_bucket.is_none() {
             return Err(Self::command().error(
                 clap::error::ErrorKind::MissingRequiredArgument,
@@ -8629,6 +8668,20 @@ impl Cli {
     /// pipeline only when both hold.
     pub fn query_audit_enabled(&self) -> bool {
         self.audit.audit_mode != AuditModeArg::Off
+    }
+
+    /// Whether this process runs the maintenance loop (compaction, retention,
+    /// the sweeps and the scrubber): always in [`Mode::Maintain`], in
+    /// [`Mode::All`] unless `--disable-maintenance` is set, and never in
+    /// [`Mode::Gateway`] or [`Mode::Query`]. `main` writes it into
+    /// `MaintenanceTaskConfig::enabled`, and every maintain-only startup
+    /// check and default reads it.
+    pub fn runs_maintenance(&self) -> bool {
+        match self.mode {
+            Mode::Maintain => true,
+            Mode::All => !self.disable_maintenance,
+            Mode::Gateway | Mode::Query => false,
+        }
     }
 
     /// Resolve `--audit-mode`, `--audit-max-batch`, and `--audit-max-age` into
@@ -9769,10 +9822,11 @@ impl Cli {
             max_l1_part_bytes = config.max_l1_part_bytes,
             "performance default resolved"
         );
-        // Only a maintain process runs compaction (`MaintenanceTaskConfig::
-        // enabled`), so only there is a fallback target worth a warning.
+        // Only a process that runs the maintenance loop compacts
+        // (`MaintenanceTaskConfig::enabled`), so only there is a fallback
+        // target worth a warning.
         if memory_target.source == ravel_maintain::L1PartMemoryTargetSource::Fallback
-            && matches!(self.mode, Mode::Maintain)
+            && self.runs_maintenance()
         {
             tracing::warn!(
                 value = memory_target.bytes,
@@ -9785,8 +9839,8 @@ impl Cli {
     }
 
     /// The maintain scratch directory and where it came from:
-    /// `--maintain-scratch-dir` when given; otherwise, in `--mode maintain`,
-    /// the one mode that runs the maintenance loop,
+    /// `--maintain-scratch-dir` when given; otherwise, in a process that runs
+    /// the maintenance loop ([`Self::runs_maintenance`]),
     /// [`default_maintain_scratch_dir`] under the system temporary directory
     /// for this process; otherwise none.
     pub fn resolve_maintain_scratch_dir(
@@ -9795,7 +9849,7 @@ impl Cli {
         if let Some(dir) = &self.maintenance.maintain_scratch_dir {
             return Some((dir.clone(), MaintainScratchDirSource::Configured));
         }
-        matches!(self.mode, Mode::Maintain).then(|| {
+        self.runs_maintenance().then(|| {
             (
                 default_maintain_scratch_dir(&std::env::temp_dir(), std::process::id()),
                 MaintainScratchDirSource::Default,
@@ -9808,8 +9862,8 @@ impl Cli {
     /// `--maintain-run-block-records` into `config` (ADR-3853), refusing any of
     /// the last four at zero or without a directory, the rules `ravel-cli
     /// maintain` applies to its spellings. The directory is
-    /// [`Self::resolve_maintain_scratch_dir`]'s, so in `--mode maintain` there
-    /// always is one. Also write the scatter route, on
+    /// [`Self::resolve_maintain_scratch_dir`]'s, so in a process that runs the
+    /// maintenance loop there always is one. Also write the scatter route, on
     /// unless `--no-maintain-rlog-scatter` is the later of it and
     /// `--maintain-rlog-scatter`, and
     /// `--maintain-rlog-scatter-scratch-need-percent`, refusing an explicit
@@ -10476,8 +10530,10 @@ impl Cli {
             );
         }
         // ADR-3130 decision 1: the maintain-worker registry is written and read
-        // only by `--mode maintain`, so its key file is required there and
-        // refused everywhere else rather than left inert.
+        // only by a process that runs the maintenance loop, so its key file is
+        // refused everywhere else rather than left inert. `--mode maintain`
+        // requires it; `--mode all` without it maintains under a key it
+        // generates at startup (`ravel_server::start`).
         if matches!(self.mode, Mode::Maintain) && self.distrib.maintain_key_file.is_none() {
             anyhow::bail!(
                 "--mode maintain requires --maintain-key-file (ADR-3130): a maintain process \
@@ -10486,11 +10542,11 @@ impl Cli {
                  the cluster shares."
             );
         }
-        if self.background_migrate && !matches!(self.mode, Mode::Maintain) {
+        if self.background_migrate && !self.runs_maintenance() {
             anyhow::bail!(
-                "--background-migrate was set with --mode {:?}: only --mode maintain runs \
-                 maintenance units, so the flag would be inert. Drop --background-migrate, or \
-                 run --mode maintain.",
+                "--background-migrate was set with --mode {:?}: only --mode maintain and \
+                 --mode all without --disable-maintenance run maintenance units, so the flag \
+                 would be inert. Drop --background-migrate, or run the maintenance loop.",
                 self.mode
             );
         }
@@ -10501,11 +10557,12 @@ impl Cli {
                  process holding the deployment key can authenticate."
             );
         }
-        if self.distrib.maintain_key_file.is_some() && !matches!(self.mode, Mode::Maintain) {
+        if self.distrib.maintain_key_file.is_some() && !self.runs_maintenance() {
             anyhow::bail!(
-                "--maintain-key-file was set with --mode {:?}: only --mode maintain writes or \
-                 reads maintain-worker registry records, so the key file would be inert. Drop \
-                 --maintain-key-file, or run --mode maintain.",
+                "--maintain-key-file was set with --mode {:?}: only a process that runs the \
+                 maintenance loop (--mode maintain, or --mode all without \
+                 --disable-maintenance) writes or reads maintain-worker registry records, so the \
+                 key file would be inert. Drop --maintain-key-file, or run the maintenance loop.",
                 self.mode
             );
         }
@@ -10918,7 +10975,7 @@ impl Cli {
         };
         check_gc_max_flush_lifetime_floor(self.gc.gc_max_flush_lifetime.as_deref(), configured_ns)?;
         check_fenced_gc_max_flush_lifetime(
-            self.mode,
+            self.runs_maintenance(),
             self.maintenance.late_commit_fence,
             self.gc.gc_max_flush_lifetime.as_deref(),
             configured_ns,
@@ -11166,24 +11223,25 @@ fn check_gc_max_flush_lifetime_floor(s: Option<&str>, configured_ns: i64) -> any
     Ok(())
 }
 
-/// Refuse a `--mode maintain` process whose resolved `max_flush_lifetime_ns`
-/// is not the default while `--late-commit-fence` is on (ADR-4561, server
-/// flush-lifetime refusal amendment). The late-commit cutoff is derived from
-/// it, and `ravel-cli maintain compact-bucket` and `compact-tenant` refuse any
-/// other value under the fence, so a different value here would draw a
-/// different cutoff for the same bucket than they do. Only `--mode maintain`
-/// plans compactions and rewrites, so no other mode is refused.
+/// Refuse a process that runs the maintenance loop ([`Cli::runs_maintenance`])
+/// whose resolved `max_flush_lifetime_ns` is not the default while
+/// `--late-commit-fence` is on (ADR-4561, server flush-lifetime refusal
+/// amendment). The late-commit cutoff is derived from it, and `ravel-cli
+/// maintain compact-bucket` and `compact-tenant` refuse any other value under
+/// the fence, so a different value here would draw a different cutoff for the
+/// same bucket than they do. Only the maintenance loop plans compactions and
+/// rewrites, so no other process is refused.
 fn check_fenced_gc_max_flush_lifetime(
-    mode: Mode,
+    runs_maintenance: bool,
     fence: LateCommitFenceArg,
     s: Option<&str>,
     configured_ns: i64,
 ) -> anyhow::Result<()> {
     let default_ns = ravel_maintain::config::DEFAULT_MAX_FLUSH_LIFETIME_NS;
-    if mode == Mode::Maintain && fence == LateCommitFenceArg::On && configured_ns != default_ns {
+    if runs_maintenance && fence == LateCommitFenceArg::On && configured_ns != default_ns {
         let given = s.unwrap_or("(unset)");
         anyhow::bail!(
-            "--mode maintain with --late-commit-fence on (the default) cannot be combined with \
+            "the maintenance loop with --late-commit-fence on (the default) cannot be combined with \
              --gc-max-flush-lifetime {given} ({configured_ns} ns; the default is {default_ns} ns): \
              an hour's late-commit cutoff is its end plus max_flush_lifetime plus \
              clock_skew_allowance, and ravel-cli maintain refuses any value but the default \

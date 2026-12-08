@@ -1533,8 +1533,9 @@ pub struct MaintenanceTaskConfig {
     pub heartbeat_interval: Duration,
     /// The `--maintain-key-file` keys that sign this process's registry
     /// record and verify its siblings' (ADR-3130 decision 3).
-    /// `ravel_server::start` refuses `Mode::Maintain` when this is `None`;
-    /// every other mode ignores it.
+    /// `ravel_server::start` refuses `Mode::Maintain` when this is `None`, and
+    /// a maintaining `Mode::All` process generates an in-memory key in its
+    /// place; a process that runs no maintenance loop ignores it.
     pub worker_record_keys: Option<MaintainRecordKeys>,
     /// The `sys/compat` late-write, finalization and background migrate
     /// units ([`crate::compat_maintain`]). Spawned only with `keys` set and a

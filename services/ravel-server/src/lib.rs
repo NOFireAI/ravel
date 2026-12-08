@@ -630,8 +630,9 @@ pub struct ServerConfig {
     pub fold: FoldTaskConfig,
     /// Background maintenance (compaction, retention, sweep) config. Its
     /// tenant set is storage-discovered each cycle, restricted by
-    /// `fold_tenants` when non-empty (ADR-0048 decision 3). Only spawned in
-    /// [`Mode::Maintain`]; `enabled` gates it.
+    /// `fold_tenants` when non-empty (ADR-0048 decision 3). Spawned in
+    /// [`Mode::Maintain`] and [`Mode::All`] only; `enabled` gates it
+    /// ([`ServerConfig::runs_maintenance`]).
     pub maintain: MaintenanceTaskConfig,
     /// Background alert-rule evaluation (ADR-0043). Its tenant list is the key
     /// set of its own rule map, loaded from `--alert-rules-file`, independent
@@ -742,8 +743,9 @@ pub struct ServerConfig {
     pub query_budgets: crate::config::QueryBudgets,
     /// The at-rest scrub period `P` (ADR-0059 decision 1), from `--scrub-period`
     /// (default 7 days). [`start`] spawns one scrub task per process at a
-    /// cadence derived from this, only in [`Mode::Maintain`] (the one mode that
-    /// runs background housekeeping over durable objects); it rotates the
+    /// cadence derived from this, only where the maintenance loop runs
+    /// ([`ServerConfig::runs_maintenance`], the background housekeeping over
+    /// durable objects); it rotates the
     /// content-tier integrity check through the whole object corpus once per
     /// `P`, so sustained scrub read bandwidth is bounded at `corpus_bytes / P`.
     /// Not spawned in ingest/query modes, whose job is the hot path. Zero is
@@ -991,6 +993,44 @@ impl ServerConfig {
         let background_task = self.mode.runs_scheduled_fold() && self.fold.enabled;
         background_task || self.mode.mounts_on_demand_fold()
     }
+
+    /// Whether [`start`] builds the maintenance membership, metrics and
+    /// scrubber and hands the loop to [`maintain::spawn`]: always in
+    /// [`Mode::Maintain`], whose `maintain.enabled` then only gates the loop
+    /// itself, and in [`Mode::All`] when `maintain.enabled` is set, which
+    /// `main` does unless `--disable-maintenance` is given
+    /// ([`config::Cli::runs_maintenance`]). Never in [`Mode::Gateway`] or
+    /// [`Mode::Query`].
+    pub fn runs_maintenance(&self) -> bool {
+        match self.mode {
+            Mode::Maintain => true,
+            Mode::All => self.maintain.enabled,
+            Mode::Gateway | Mode::Query => false,
+        }
+    }
+}
+
+/// The warning [`start`] logs once when a [`Mode::All`] process maintains
+/// without `--maintain-key-file`.
+pub const EPHEMERAL_MAINTAIN_KEY_WARNING: &str = "maintenance: no --maintain-key-file, so this \
+     --mode all process signs its maintain-worker records with an ephemeral key it generated at \
+     startup and keeps in memory only. It admits no sibling and maintains every unit itself; two \
+     processes maintaining one bucket need a shared --maintain-key-file";
+
+/// One random maintain key for a [`Mode::All`] process started without
+/// `--maintain-key-file`. [`start`] calls it once per process and logs
+/// [`EPHEMERAL_MAINTAIN_KEY_WARNING`] beside it; the key is never written
+/// anywhere. A sibling cannot hold it, so the process's live set stays
+/// `{self}`: it owns every unit, as a single process should.
+fn ephemeral_maintain_record_keys() -> anyhow::Result<ravel_maintain::worker_set::MaintainRecordKeys>
+{
+    use ring::rand::SecureRandom;
+    let mut key = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| anyhow::anyhow!("failed to generate an ephemeral maintain key"))?;
+    ravel_maintain::worker_set::MaintainRecordKeys::from_file_keys(&[key])
+        .map_err(|e| anyhow::anyhow!("failed to build the ephemeral maintain key: {e}"))
 }
 
 /// Default `--shutdown-timeout`: the ceiling on the graceful-shutdown drain.
@@ -3395,30 +3435,34 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         )?)
     };
 
-    // Built in every mode, `Some` only in Mode::Maintain (the one mode that
-    // spawns `maintain::spawn` below and therefore has discovery counters to
-    // render). Constructed here so both the `/metrics` state and the
-    // maintenance supervisor share the same instance.
-    let tenant_discovery_metrics = matches!(config.mode, Mode::Maintain)
+    // Whether this process runs the maintenance loop: Mode::Maintain, and
+    // Mode::All unless `--disable-maintenance` turned it off.
+    let runs_maintenance = config.runs_maintenance();
+
+    // Built in every mode, `Some` only where the maintenance loop runs (the
+    // processes that spawn `maintain::spawn` below and therefore have
+    // discovery counters to render). Constructed here so both the `/metrics`
+    // state and the maintenance supervisor share the same instance.
+    let tenant_discovery_metrics = runs_maintenance
         .then(|| Arc::new(tenant_discovery::TenantDiscoveryMetrics::default()));
 
     // Same sharing rationale as `tenant_discovery_metrics` above, for the
     // maintenance safety counters (ADR-0048 decisions 1, 4, 6).
-    let maintenance_safety_metrics = matches!(config.mode, Mode::Maintain)
-        .then(|| Arc::new(maintain::MaintenanceSafetyMetrics::default()));
+    let maintenance_safety_metrics =
+        runs_maintenance.then(|| Arc::new(maintain::MaintenanceSafetyMetrics::default()));
 
     // Same sharing rationale as `maintenance_safety_metrics` above, for the
-    // at-rest scrubber counters (ADR-0059 decisions 1, 3). `Some`
-    // only in Mode::Maintain, the one mode that spawns `scrub::spawn` below and
-    // therefore has scrub anomalies and a cursor position to render. Built here
-    // so both the `/metrics` state and the scrub task share the same instance.
-    let scrub_metrics =
-        matches!(config.mode, Mode::Maintain).then(|| Arc::new(scrub::ScrubMetrics::default()));
+    // at-rest scrubber counters (ADR-0059 decisions 1, 3). `Some` only where
+    // the maintenance loop runs, the processes that spawn `scrub::spawn` below
+    // and therefore have scrub anomalies and a cursor position to render. Built
+    // here so both the `/metrics` state and the scrub task share the same
+    // instance.
+    let scrub_metrics = runs_maintenance.then(|| Arc::new(scrub::ScrubMetrics::default()));
 
     // Same sharing rationale as `maintenance_safety_metrics` above, for the
     // ADR-0065 stuck-owner mitigation counters: workers live,
     // units owned, warm-started units, full-sweep passes, and stalled units.
-    let maintenance_ownership_metrics = matches!(config.mode, Mode::Maintain).then(|| {
+    let maintenance_ownership_metrics = runs_maintenance.then(|| {
         Arc::new(maintain::MaintenanceOwnershipMetrics::new(
             config.maintain.stalled_after_intervals,
         ))
@@ -3428,18 +3472,31 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // under (ADR-3130 decision 3), shared by the heartbeat task and scrub and
     // counting rejects into the ownership family above. A maintain process
     // without them refuses to start: an unauthenticated live set is the gap
-    // the ADR closes.
+    // the ADR closes. An all process without them generates one key here,
+    // once, and keeps it in memory: no sibling holds it, so its live set stays
+    // `{self}` and it owns every unit.
     let maintain_membership = match (
         &maintenance_ownership_metrics,
         &config.maintain.worker_record_keys,
     ) {
-        (Some(ownership), Some(keys)) => Some(
-            ravel_maintain::worker_set::MaintainMembership::new(keys.clone())
-                .with_record_rejects(Arc::clone(ownership.worker_record_rejects())),
-        ),
-        (Some(_), None) => anyhow::bail!(
-            "--mode maintain needs maintain-worker record keys (--maintain-key-file, ADR-3130)"
-        ),
+        (Some(ownership), keys) => {
+            let keys = match (keys, config.mode) {
+                (Some(keys), _) => keys.clone(),
+                (None, Mode::All) => {
+                    let keys = ephemeral_maintain_record_keys()?;
+                    tracing::warn!("{EPHEMERAL_MAINTAIN_KEY_WARNING}");
+                    keys
+                }
+                (None, _) => anyhow::bail!(
+                    "--mode maintain needs maintain-worker record keys (--maintain-key-file, \
+                     ADR-3130)"
+                ),
+            };
+            Some(
+                ravel_maintain::worker_set::MaintainMembership::new(keys)
+                    .with_record_rejects(Arc::clone(ownership.worker_record_rejects())),
+            )
+        }
         (None, _) => None,
     };
 
@@ -3447,10 +3504,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // before `config.maintain` is handed to `maintain::spawn` below, and
     // assigned onto the compactor config in place so the maintenance
     // supervisor's real merge call sites (`ravel_maintain::rlog`) start
-    // recording into the same handle `/metrics` reads. `None` outside
-    // Mode::Maintain: no maintenance supervisor runs, so there is nothing to
-    // track.
-    let merge_memory_tracker = matches!(config.mode, Mode::Maintain).then(|| {
+    // recording into the same handle `/metrics` reads. `None` where the
+    // maintenance loop does not run: no maintenance supervisor runs, so there
+    // is nothing to track.
+    let merge_memory_tracker = runs_maintenance.then(|| {
         let tracker = ravel_maintain::MergeMemoryTracker::new();
         config.maintain.compactor.merge_memory_tracker = Some(tracker.clone());
         tracker
@@ -3462,12 +3519,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // bucket before the first object above a family baseline, and refuse a run
     // whose publish lifetime exceeds the recorded P. Assigned in place for the
     // same reason as the tracker above: every compactor config the maintenance
-    // supervisor derives is a clone of this one. `Some` only in Mode::Maintain,
-    // the one mode that runs those writers, and only on a keyed bucket where
-    // the view is `Some`; elsewhere `None`, writing the build's current
-    // versions with no checks, as before the policy existed.
-    if matches!(config.mode, Mode::Maintain)
-        && let Some(view) = compat_view.clone()
+    // supervisor derives is a clone of this one. `Some` only where the
+    // maintenance loop runs, the processes that run those writers, and only on
+    // a keyed bucket where the view is `Some`; elsewhere `None`, writing the
+    // build's current versions with no checks, as before the policy existed.
+    if runs_maintenance && let Some(view) = compat_view.clone()
     {
         config.maintain.compactor.compat_policy = Some(ravel_maintain::MaintainCompatPolicy::new(
             view,
@@ -3630,8 +3686,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // to the next fold of the same pair (ADR-0063 section 4). Built in every
     // mode so `/metrics` can read its eviction count. Only the maintain loop
     // feeds it, and only when this process also runs the scheduled fold that
-    // takes from it, so outside `Mode::Maintain`, and in a maintain process
-    // whose fold is disabled, it stays empty.
+    // takes from it, so where the maintenance loop does not run, and in a
+    // maintaining process whose fold is disabled, it stays empty.
     let refold_queue = Arc::new(fold::RefoldQueue::default());
 
     // Mounted unconditionally: the store and catalog above are built in every
@@ -4512,8 +4568,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
 
     // Fold is scheduled work over the same tenant/signal pairs the maintenance
     // loop walks, so it runs where those pairs are already partitioned:
-    // `Mode::Maintain` (sharing the membership below) and `Mode::All` (a solo
-    // process that owns everything). A gateway or query process scales on
+    // `Mode::Maintain` and `Mode::All` (both sharing the membership below when
+    // the maintenance loop runs). A gateway or query process scales on
     // request load, and an extra replica there used to mean another full copy
     // of the fold; it keeps only the on-demand route (ADR-1693 decisions 1
     // to 3). Both share `maintain_worker`, built above.
@@ -4522,8 +4578,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // heartbeat task publishes every freshly computed live set here; the fold
     // reads the latest value at the top of each tick. It starts as this
     // process's solo set, which is also the value it keeps for the whole
-    // lifetime of a `Mode::All` process (nothing publishes there), so that
-    // process owns every unit and folds everything (ADR-1693 decision 3).
+    // lifetime of a process that runs no maintenance loop (nothing publishes
+    // there) and of a `Mode::All` process on an ephemeral maintain key (no
+    // sibling verifies), so that process owns every unit and folds everything
+    // (ADR-1693 decision 3).
     let (live_set_tx, live_set_rx) = tokio::sync::watch::channel(maintain_worker.solo_live_set());
     let live_set_tx = Arc::new(live_set_tx);
     // The one blessed wall clock for both loops: the fold reads the same
@@ -5136,10 +5194,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         query_admission_reconcile::QueryAdmissionReconcileTask::none()
     };
 
-    // At-rest integrity scrubber (ADR-0059): one task per process,
-    // only in Mode::Maintain. Scrubbing is background housekeeping over durable
-    // objects, the same class as compaction/retention/sweep (which lib gates on
-    // Mode::Maintain just above), and independent of ingest/query traffic. It
+    // At-rest integrity scrubber (ADR-0059): one task per process, only where
+    // the maintenance loop runs. Scrubbing is background housekeeping over
+    // durable objects, the same class as compaction/retention/sweep (which lib
+    // gates on `runs_maintenance` just above), and independent of ingest/query traffic. It
     // shares the same store handle and storage-derived tenant restriction the
     // maintenance loop uses, and the scrub metrics instance the `/metrics`
     // state above holds. See scrub.rs's module docs for why its persisted

@@ -434,7 +434,7 @@ async fn main() -> anyhow::Result<()> {
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
     let compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
-    if matches!(cli.mode, Mode::Maintain)
+    if cli.runs_maintenance()
         && let Some((dir, source)) = cli.resolve_maintain_scratch_dir()
     {
         ravel_server::config::prepare_maintain_scratch_dir(&dir)?;
@@ -481,7 +481,7 @@ async fn main() -> anyhow::Result<()> {
     // (ADR-0050 section 4, EC4). Only a present object this mode really
     // violates refuses here. The Flight SQL ceiling is sourced and validated
     // in `ravel_server::start` (it is `flight-sql`-feature-gated).
-    if matches!(cli.mode, Mode::Maintain) {
+    if cli.runs_maintenance() {
         ravel_server::gc_config::validate_maintain(&gc, &compactor).map_err(|e| {
             anyhow::anyhow!("maintain GC-config validation failed against sys/gc: {e}")
         })?;
@@ -651,7 +651,7 @@ async fn main() -> anyhow::Result<()> {
         fold_tenants,
         fold: cli.fold_task_config(),
         maintain: MaintenanceTaskConfig {
-            enabled: matches!(cli.mode, Mode::Maintain),
+            enabled: cli.runs_maintenance(),
             interval: Duration::from_secs(cli.maintain_interval_secs),
             shard_count: cli.shards,
             compactor,

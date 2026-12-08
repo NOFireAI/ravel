@@ -125,8 +125,17 @@ impl std::error::Error for UnsatisfiedCapabilities {}
 /// S3-compatible endpoint in every mode. Read-time integrity still comes
 /// from the segment crc32c hierarchy and `put()`'s local pre-flight check.
 pub fn required_capabilities(mode: Mode) -> Capabilities {
+    required_capabilities_for(matches!(mode, Mode::Maintain))
+}
+
+/// The capability set a process requires: [`Capabilities::mandatory`], plus
+/// `multipart` when it runs the maintenance loop. That is [`Mode::Maintain`]
+/// and [`Mode::All`] without `--disable-maintenance`
+/// ([`Cli::runs_maintenance`]), so this is what startup checks; the per-mode
+/// [`required_capabilities`] is the `--mode maintain` view of it.
+pub fn required_capabilities_for(runs_maintenance: bool) -> Capabilities {
     let mut required = Capabilities::mandatory();
-    if matches!(mode, Mode::Maintain) {
+    if runs_maintenance {
         required.multipart = true;
     }
     required
@@ -176,7 +185,16 @@ pub fn check_capabilities(
     backend: &dyn ObjectStoreBackend,
     mode: Mode,
 ) -> Result<(), UnsatisfiedCapabilities> {
-    let required = required_capabilities(mode);
+    check_required_capabilities(backend, &required_capabilities(mode))
+}
+
+/// [`check_capabilities`] against an explicit `required` set, such as
+/// [`required_capabilities_for`]'s.
+pub fn check_required_capabilities(
+    backend: &dyn ObjectStoreBackend,
+    required: &Capabilities,
+) -> Result<(), UnsatisfiedCapabilities> {
+    let required = *required;
     let caps = backend.capabilities();
     if caps.satisfies(&required) {
         Ok(())
@@ -636,7 +654,10 @@ pub async fn build_store(cli: &Cli, cache_max_bytes: u64) -> anyhow::Result<Buil
     // `ClassedStore` handles also pass `capabilities()` straight through
     // (passthrough returns the inner store verbatim, and each scheduled handle
     // delegates), so the class wrapping does not hide the backend's real caps.
-    check_capabilities(store.as_ref(), cli.mode)?;
+    check_required_capabilities(
+        store.as_ref(),
+        &required_capabilities_for(cli.runs_maintenance()),
+    )?;
 
     // Two-class request scheduling (ADR-0070). The `ClassedStore` wraps the
     // fully-instrumented backend chain, preserving the KMS-routing and
