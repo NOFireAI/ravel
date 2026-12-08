@@ -63,6 +63,12 @@ for pat in '\\b' '\\w' 'hasToken' 'hasAllTokens' 'hasAnyTokens' 'matchPhrase' 't
   check "queries.sql: no supported statement contains /$pat/" \
     eq "$(grep -cE "$pat" "$TMP/supported.sql")" 0
 done
+check "queries.sql: no supported statement names a corpus column by its upstream name" \
+  eq "$(grep -cE '\b(Timestamp|TimestampTime|TraceId|SpanId|TraceFlags|ServiceName|ScopeName|ScopeVersion|SeverityText|SeverityNumber|Body|ResourceAttributes|ScopeAttributes|LogAttributes|ResourceSchemaUrl|ScopeSchemaUrl)\b' "$TMP/supported.sql")" 0
+check "queries.sql: the statements that share a translation are Q16/Q21, Q18/Q20/Q25 and Q87/Q92" \
+  eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ { s = $2; sub(/^\/\* Q[0-9]+ \*\/ /, "", s); print s "\t" $1 }' "$TMP/pairs.tsv" \
+    | sort | awk -F'\t' '{ g[$1] = g[$1] (g[$1] == "" ? "" : "/") $2; n[$1]++ }
+        END { for (k in n) if (n[k] > 1) print g[k] }' | sort | paste -sd' ')" "Q16/Q21 Q18/Q20/Q25 Q87/Q92"
 check "queries.sql: each supported statement opens with its own /* QNN */ tag" \
   eq "$(awk -F'\t' '$2 !~ /^UNSUPPORTED:/ && index($2, "/* " $1 " */ SELECT ") != 1' "$TMP/pairs.tsv" | wc -l | tr -d ' ')" 0
 check "queries.sql: every regexp_like passes the 'i' flag" \
@@ -262,6 +268,14 @@ check "check-hits: an empty reference is the no-reference code 3" eq "$RC" 3
 check "check-hits: says so" grep -q 'no reference' "$TMP/err"
 run_ch --reference "$FIX/nosuch.log" "$FIX/exact.log"
 check "check-hits: a missing reference is the no-reference code 3" eq "$RC" 3
+RC=0
+"$CH" "$FIX/exact.log" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "check-hits: no --reference is a usage error, code 2" eq "$RC" 2
+printf '[default]\nmin_ratio = 2\nmax_ratio = 1\n' >"$FIX/badbands.toml"
+RC=0
+"$CH" --queries "$FIX/queries.sql" --bands "$FIX/badbands.toml" --reference "$FIX/ref.log" \
+  "$FIX/exact.log" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "check-hits: a band with min_ratio above max_ratio is a usage error, code 2" eq "$RC" 2
 printf 'not a round log\n' >"$FIX/junk.log"
 run_ch --reference "$FIX/junk.log" "$FIX/exact.log"
 check "check-hits: a reference that parses to no statement fails" eq "$RC" 1
