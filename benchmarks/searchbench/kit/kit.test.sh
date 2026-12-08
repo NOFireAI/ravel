@@ -397,7 +397,7 @@ for r in (1, 2, 3):
         tags.append({"id": tag, "task": "count", "filter": "term", "freq": "hi"})
         result.append(tries)
         log += ["===== Q%d (rows: %s) =====" % (q, rows), text, "----- result -----", rows, ""]
-        if q not in unsupported and q not in timeouts:
+        if q not in unsupported and q not in timeouts and opts.get("nostats") != tag:
             for k in range(3):
                 # The cold try also pays 200000 resolve bytes the catalog
                 # cache serves on hot tries: that drop is not a leak.
@@ -458,6 +458,11 @@ judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3
 # Catches: a leak check over the whole response's bytes. Every cold try here
 # reads 200000 resolve bytes its hot tries do not, which that check flags.
 judge_case "judge leaves resolve bytes out of the leak check" 0 '^PASS +hot_cache_leaks +0 '
+# Catches: an answered common-set statement with no S3 figures left out of the
+# GET sum silently, or timed-out statements (which write no stats line)
+# counted as missing.
+judge_case "judge counts timed-out statements apart from missing S3 figures" 0 '^REPORT +cold_s3_gets_timed_out +10 '
+judge_case "judge fails an answered statement with no S3 figures" 1 '^MISS +cold_s3_gets_missing +1 ' nostats=Q07
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
 judge_case "judge fails a 1b run whose load record has no load CPU" 1 '^MISSING load_cpu_s' load_cpu=none
 
@@ -640,6 +645,37 @@ if [ "$code" = 1 ] && grep -q 'already has ravel/' "$TMP/adapter.log"; then
   pass "the box refuses to copy the adapter over an existing ravel/"
 else
   fail "adapter copy" "exit $code; $(cat "$TMP/adapter.log")"
+fi
+
+# Catches: a box that goes on without the cgroup the driver's load_cpu needs,
+# which judge would then fail only after the whole run.
+code=0
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_RUN_SH_LIB=1 KIT_CGROUP_ROOT="$TMP/no-such-root/file"
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && rm -rf "$SB_DIR/ravel" && mkdir -p "$SRC/adapter" && : >"$TMP/no-such-root" && copy_adapter
+) >"$TMP/cgroup.log" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -q 'searchbench.slice cgroup' "$TMP/cgroup.log"; then
+  pass "the box stops when it cannot create the searchbench.slice cgroup"
+else
+  fail "cgroup" "exit $code; $(cat "$TMP/cgroup.log")"
+fi
+
+# Catches: the server's bearer token uploaded with the run's evidence.
+code=0
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_RUN_SH_LIB=1
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && printf 'secret' >"$STATE_DIR/token" && printf 'secret=t' >"$STATE_DIR/tenant-tokens" \
+    && mkdir -p "$STATE_DIR/sub" && printf 'kept' >"$STATE_DIR/sub/stamps.log" && collect_state
+) >"$TMP/collect.log" 2>&1 || code=$?
+if [ "$code" = 0 ] && [ -f "$BOX/kit/out/state/sub/stamps.log" ] && [ -f "$BOX/kit/out/state/stats.jsonl" ] \
+  && [ ! -e "$BOX/kit/out/state/token" ] && [ ! -e "$BOX/kit/out/state/tenant-tokens" ]; then
+  pass "the box's evidence carries the state directory without the bearer token files"
+else
+  fail "collect_state" "exit $code; $(ls -R "$BOX/kit/out/state" 2>&1 | head -n 20)"
 fi
 
 # Catches: the box deleting the tenant's data or a bucket.
