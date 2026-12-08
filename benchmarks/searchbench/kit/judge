@@ -19,9 +19,9 @@ statement). Figures:
   rows_loaded          the integer line of rows.txt
   data_size_bytes      load.json data_size
   load_time_s          load.json load_time
-  load_cpu_s           load.json load_cpu; judged like every other figure
-                       where prereg.toml bands it (1b), so a load record
-                       without it fails there
+  load_cpu_s           load.json load_cpu; required on every dataset like
+                       the other figures, and judged where prereg.toml
+                       bands it (1b)
   answered.roundN      statements with a time on every try
   unsupported.roundN   statements whose text starts with UNSUPPORTED:
   timeouts.roundN      statements the driver logged with rows: timeout

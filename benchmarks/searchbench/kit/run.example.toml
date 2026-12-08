@@ -62,7 +62,7 @@ shards = 8
 # server_extra_flags = ["--fetch-concurrency", "64"]
 
 # Optional: hours after boot at which the box powers off whatever is running
-# (it terminates on shutdown). Default 14, 1 to 48.
+# (it terminates on shutdown). Default 24, 1 to 48.
 # max_hours = 24
 
 # Optional: where the box clones Ravel from. Default the public repository.
