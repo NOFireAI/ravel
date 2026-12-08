@@ -60,11 +60,14 @@ Its key works differently:
   single process needs. A restart generates a new key; the previous
   process's record fails verification, is counted under
   `ravel_maintain_worker_record_rejects_total{reason="bad_mac"}` until it
-  ages out of the liveness window, and is then reaped.
+  ages out of the liveness window, and is reaped once it passes the reap
+  horizon, as any dead worker's record is.
 - Two maintaining processes on one bucket without a shared key each treat
-  the other as absent and both maintain every unit. A duplicate compaction
-  converges on one compaction record, so this costs work, not correctness,
-  but it is the case the shared key file exists for.
+  the other as absent and both maintain every unit, the same overlap two
+  maintain processes have while one misses heartbeats. Two compactions of
+  one bucket converge on one compaction record, so for compaction this costs
+  work rather than correctness, but it is the case the shared key file
+  exists for.
 
 `--disable-maintenance` turns the loop off in `--mode all`. Set it on every
 `all` process of a deployment that runs a separate `--mode maintain` tier, so
