@@ -8,9 +8,10 @@ benchmark adapter and a launch kit under `benchmarks/`.
 
 searchbench (https://github.com/quickwit-oss/searchbench, Apache-2.0,
 pinned here at `1c980fe76da9`) is a log-search benchmark with a
-ClickBench-shaped driver. Each engine supplies seven scripts (`install`,
-`start`, `stop`, `check`, `load`, `query`, `data-size`) and a `queries.sql`
-holding 92 tagged statements. The shared `lib/benchmark.sh` does the rest:
+ClickBench-shaped driver. Each engine supplies seven required scripts
+(`install`, `start`, `stop`, `check`, `load`, `query`, `data-size`), the
+optional `version` and `load-cpu-usage`, and a `queries.sql` holding 92
+tagged statements. The shared `lib/benchmark.sh` does the rest:
 it loads, then runs every statement three times, and writes one result JSON
 per engine.
 
@@ -105,12 +106,27 @@ run this benchmark as published.
    `--cache-dir`, and the catalog cache at its default. That matches the
    published S3 columns, which kept split metadata and marks and dropped
    data caches. The adapter's `start` script stamps the resolved cache
-   settings from the startup log into the run's evidence. A hot try that
-   reads fewer S3 bytes than its cold try by more than 10% is flagged in
-   the report as a cache leak. It is not a valid hot figure.
+   settings from the startup log into the run's evidence.
+
+   The leak check reads the data phases only. A cold try follows a
+   restart, so it pays the catalog's resolve and plan GETs, and a hot try
+   is served those from the catalog cache by design. The check therefore
+   sums `s3GetWireBytes` over the `probe`, `scan`, `keyIndex` and `fetch`
+   phases (crates/ravel-query/src/phase_accounting.rs:98-103), not over
+   the whole response. A hot try whose data-phase bytes fall more than 10%
+   below its cold try's is flagged in the report as a cache leak, and it
+   is not a valid hot figure.
 
 4. **The load runs until data is settled.** `./load` runs these steps,
    synchronously, so `lib/benchmark.sh`'s `load_time` covers all of them:
+   0. A body-length pre-check reads the `Body` column of every input file.
+      The loader stops the whole load at the first body over 65,536 bytes
+      (services/ravel-cli/src/load/logs.rs:2217-2221), with no flag to skip
+      the row. The footer read covered only row group 0 of 1,624. If any
+      body is over the cap, `./load` fails before writing anything and
+      reports the count and the longest length. The run then stops for an
+      owner decision: dropping or truncating rows would change the corpus,
+      and a loader change is its own ticket.
    1. `ravel-cli load` with a committed mapping:
       - `Timestamp` maps to ts, `Body` to body, the severity columns to
         severity, and `TraceId`/`SpanId` to the trace ids. An empty id
@@ -123,6 +139,11 @@ run this benchmark as published.
    3. A fold with writers stopped.
    4. `typed-attr-column set --from-mapping` for `service.name` and the
       scope attribute.
+   5. A server restart. A running server sees a new declaration only
+      after a 60 s staleness horizon (docs/guides/query.md:1072-1076). The
+      driver starts querying as soon as `./load` returns, so `./load`
+      ends with `stop` and `start`, and `start` stamps the declaration the
+      new process resolved.
 
    Then `SELECT count(*)` must answer exactly 1,000,000,000 or the run
    fails. `load-cpu-usage` reports the CPU of the Ravel processes. The
@@ -143,7 +164,9 @@ run this benchmark as published.
    - Token-level regexp, prefix, suffix and substring (Q16-Q21, Q25-Q27,
      Q58, Q74, Q82, Q87, Q92) become `regexp_like` on `body`. The pattern
      is anchored to the RLOG tokenizer's token boundaries: an explicit
-     Unicode alphanumeric class, never `\b`, which also matches `_`.
+     Unicode alphanumeric class, never `\b`. Regex word characters
+     include `_` and the tokenizer splits on it, so `\bcharg` misses
+     `x_charge`, which the tokenizer reads as the token `charge`.
    - `toStartOfMinute` becomes `date_trunc('minute', ts)`.
    - `TraceId != ''` becomes `trace_id IS NOT NULL`.
    - Unsupported: BM25 top-k Q33-Q53 (21), the fuzzy statements that need
@@ -162,16 +185,23 @@ run this benchmark as published.
    - It appends each response's summed `s3GetRequests`, `s3GetWireBytes`
      and `segmentsPruned` to a stats log. That gives per-query cold and
      hot S3 GETs and bytes in the published `s3_requests.json` shape.
-   - A `check-hits` step compares Ravel's per-query hits with the
-     reference hits vendored from the pinned searchbench commit. It fails
+   - A `check-hits` step compares Ravel's per-query hits with reference
+     answers taken from the pinned searchbench commit's published round
+     logs. The operator supplies the reference as a local path, and the
+     repository carries none (owner decision, 2026-12-08). It fails
      the run on any statement whose ratio falls outside the band
      pre-registered on #4991. The band file names each statement with a
      known tokenizer difference.
 
 8. **Scales run in order, each gating the next:** `otel_logs_1m` (adapter
    smoke, engine warm), `otel_logs_100m`, then `otel_logs_1b`. The 1B run
-   is the result. Three rounds of the 1B query phase on one box, with the
-   per-query median, as the published columns did.
+   is the result. The 1B query phase runs three rounds on one box, and
+   each round is the driver's full three tries per statement. Figures are
+   computed as the published set computed them
+   (`runs/hippo-20261105/README.md`): per statement and per round, cold is
+   try 1 and hot is the faster of tries 2 and 3. The statement's figure
+   is the median of those across the three rounds. The geomean is then
+   taken over those medians.
 
 9. **Cost control.** The box self-terminates after uploading. The launch
    script refuses to start without a teardown path: it records the
