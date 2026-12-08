@@ -28,7 +28,8 @@
 #   pydeps      otel_logs_1m and otel_logs_100m only: a venv with the
 #               driver's lib/requirements.txt, which its slicer needs
 #   adapter     the kit's adapter copied into the clone as ravel/ (refused if
-#               the clone already has one)
+#               the clone already has one), and an empty searchbench.slice
+#               cgroup created, without which the driver records no load_cpu
 #   environment out/environment.txt and out/environment.json: uname -a,
 #               lscpu, /proc/meminfo, instance type, id, AZ and AMI from
 #               IMDSv2, rustc -V, the Ravel and searchbench SHAs, the corpus
@@ -225,6 +226,13 @@ copy_adapter() {
   cp -R "$SRC/adapter" "$SB_DIR/ravel" || return 1
   chmod +x "$SB_DIR/ravel"/* 2>/dev/null || true
   mkdir -p "$STATE_DIR" || return 1
+  # The driver records load_cpu only when this cgroup exists. No process joins
+  # it, so its share is 0 and load_cpu is the load's own processes' CPU.
+  if mkdir -p "${KIT_CGROUP_ROOT:-/sys/fs/cgroup}/searchbench.slice" 2>/dev/null; then
+    stamp "cpu-slice ready"
+  else
+    stamp "cpu-slice unavailable: the load record will carry no load_cpu"
+  fi
 }
 
 stamp_environment() {
