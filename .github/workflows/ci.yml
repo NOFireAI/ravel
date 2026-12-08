@@ -747,7 +747,12 @@ jobs:
         run: bash benchmarks/searchbench/searchbench.test.sh
       - name: Searchbench launch kit cases (issue #4995)
         if: matrix.suite == 'clickbench-kit'
-        run: bash benchmarks/searchbench/kit/kit.test.sh
+        # The body pre-check cases need pyarrow, pinned to the version the
+        # searchbench driver's lib/requirements.txt pins.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyarrow"
+          "$RUNNER_TEMP/pyarrow/bin/pip" install -q pyarrow==24.0.0
+          SB_KIT_PYARROW_PYTHON="$RUNNER_TEMP/pyarrow/bin/python" bash benchmarks/searchbench/kit/kit.test.sh
       - name: Investigations harness cases (issue #3699)
         id: investigations
         if: matrix.suite == 'investigations'

@@ -150,7 +150,7 @@ fi
 # Catches: the watchdog moved after anything that can fail, or a wrong length.
 ud_first="$(sed -n '/^DRY-RUN user-data:$/,/^DRY-RUN end user-data$/p' "$TMP/dry.err" | grep -v '^#\|^DRY-RUN' | head -n 1)"
 if [ "$ud_first" = "shutdown -h +1440" ]; then
-  pass "user-data arms the 14 h watchdog before anything else"
+  pass "user-data arms the 24 h watchdog before anything else"
 else
   fail "watchdog" "first user-data command: '$ud_first'"
 fi
@@ -322,6 +322,44 @@ if ! grep -q 'terminate-instances' "$STUB_LOG"; then
   pass "teardown --yes leaves a terminated instance alone"
 else
   fail "teardown terminated" "$(cat "$STUB_LOG")"
+fi
+
+# --- box/body_precheck.py ------------------------------------------------------
+# It needs pyarrow. CI's kit leg makes a venv with it and names that python in
+# SB_KIT_PYARROW_PYTHON; a host without it says so and skips these cases.
+PA_PY="${SB_KIT_PYARROW_PYTHON:-}"
+if [ -n "$PA_PY" ] && "$PA_PY" -c 'import pyarrow' 2>/dev/null; then
+  "$PA_PY" -I -c '
+import sys, pyarrow as pa, pyarrow.parquet as pq
+d = sys.argv[1]
+pq.write_table(pa.table({"Body": ["a" * 65536, "\u00e9" * 10, "x"]}), d + "/ok.parquet", row_group_size=2)
+pq.write_table(pa.table({"Body": ["a" * 65537, "b", "\u00e9" * 32769]}), d + "/bad.parquet", row_group_size=1)
+pq.write_table(pa.table({"Message": ["x"]}), d + "/nobody.parquet")
+' "$TMP"
+  code=0
+  "$PA_PY" -I "$KIT_SRC/box/body_precheck.py" "$TMP/ok.json" "$TMP/ok.parquet" >/dev/null 2>&1 || code=$?
+  if [ "$code" = 0 ] && [ "$(jq -c '[.rows, .over_cap, .max_bytes, .cap]' "$TMP/ok.json")" = '[3,0,65536,65536]' ] \
+    && jq -e '.seconds >= 0' "$TMP/ok.json" >/dev/null; then
+    pass "body pre-check passes a body of exactly 65,536 bytes and stamps rows, count, longest and seconds"
+  else
+    fail "body pre-check ok" "exit $code; $(cat "$TMP/ok.json" 2>&1)"
+  fi
+  code=0
+  "$PA_PY" -I "$KIT_SRC/box/body_precheck.py" "$TMP/bad.json" "$TMP/bad.parquet" >/dev/null 2>&1 || code=$?
+  if [ "$code" = 1 ] && [ "$(jq -c '[.rows, .over_cap, .max_bytes]' "$TMP/bad.json")" = '[3,2,65538]' ]; then
+    pass "body pre-check fails on bodies over the cap in bytes, across row groups, and stamps the count and longest"
+  else
+    fail "body pre-check over cap" "exit $code; $(cat "$TMP/bad.json" 2>&1)"
+  fi
+  code=0
+  "$PA_PY" -I "$KIT_SRC/box/body_precheck.py" "$TMP/nobody.json" "$TMP/nobody.parquet" >/dev/null 2>&1 || code=$?
+  if [ "$code" = 2 ]; then
+    pass "body pre-check refuses a file with no Body column"
+  else
+    fail "body pre-check no Body" "exit $code"
+  fi
+else
+  printf 'skip body pre-check: no python with pyarrow (set SB_KIT_PYARROW_PYTHON)\n'
 fi
 
 # --- judge -----------------------------------------------------------------

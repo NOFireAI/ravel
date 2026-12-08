@@ -51,7 +51,10 @@ repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
 
 Run `otel_logs_1m`, then `otel_logs_100m`, then `otel_logs_1b`. Each scale
 gates the next: do not launch a scale until `fetch.sh` has passed on the one
-before it.
+before it. For `otel_logs_1m` and `otel_logs_100m` the driver writes a slice
+of the first rows of the corpus file as its own Parquet file, so the load's
+row check compares against the slice's own footer (1,000,000 or
+100,000,000 rows).
 
 ```sh
 cp benchmarks/searchbench/kit/run.example.toml run-1m.toml   # fill it in
@@ -102,3 +105,9 @@ deletes a bucket or anything under the run prefix. `launch.sh` writes the
 teardown record (`runs/<run-id>/teardown.json` locally and `in/teardown.json`
 in S3) before it reports success. If it cannot write the record, it
 terminates the instance and exits 1.
+
+A run's evidence (`out/`: result JSON, results logs, stats lines, the load
+record, `body-precheck.json`, the server stamps, the environment) stays under
+`s3://<bucket>/<prefix>/runs/<run-id>/`. No kit script deletes it, and the
+bucket needs no lifecycle rule that expires it: a report cites that prefix,
+and `fetch.sh` keeps a local copy under `runs/<run-id>/`.
