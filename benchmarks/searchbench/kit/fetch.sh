@@ -7,9 +7,10 @@
 # step) or without a DONE marker, then runs judge against prereg.toml. When
 # the local run.toml sets hits_reference, it then runs
 # benchmarks/searchbench/check-hits --reference <hits_reference> with the
-# round-1 results log, keeps its output (whose first line names the reference
-# by file name and sha256) in runs/<run-id>/check-hits.txt, and fails clearly
-# when that script is absent.
+# round-1 results log and --max-timeouts from the dataset's timeouts band in
+# prereg.toml (or the room its answered band leaves). It keeps that output,
+# whose first line names the reference by file name and sha256, in
+# runs/<run-id>/check-hits.txt, and fails clearly when check-hits is absent.
 #
 # SB_KIT_RUNS_DIR (default runs/ beside this script) relocates the local
 # records, and SB_KIT_CHECK_HITS the check-hits script; kit.test.sh uses both.
@@ -81,8 +82,27 @@ if [ -n "$REFERENCE" ]; then
     echo "fetch: hits_reference is set but $CHECK_HITS is absent or not executable (it comes from issue #4993)" >&2
     exit 5
   fi
+  # The timeouts check-hits may leave uncompared: the dataset's timeouts band
+  # in prereg.toml, or the room its answered band leaves, or none.
+  MAX_TIMEOUTS="$(python3 -B - "$KIT_DIR/lib" "$KIT_DIR/prereg.toml" "$DIR/run.toml" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import sbkit
+prereg = sbkit.parse_toml(sys.argv[2])
+ds = sbkit.parse_toml(sys.argv[3])["dataset"]
+timeouts = prereg.get("band.%s.timeouts" % ds)
+answered = prereg.get("band.%s.answered" % ds)
+if timeouts:
+    print(timeouts["max"])
+elif answered:
+    print(66 - answered["min"])
+else:
+    print(0)
+PY
+)" || { echo "fetch: cannot read the timeouts band from prereg.toml" >&2; exit 2; }
   hits=0
-  "$CHECK_HITS" --reference "$REFERENCE" "$DIR/out/round-1.results.log" >"$DIR/check-hits.txt" || hits=$?
+  "$CHECK_HITS" --reference "$REFERENCE" --max-timeouts "$MAX_TIMEOUTS" "$DIR/out/round-1.results.log" \
+    >"$DIR/check-hits.txt" || hits=$?
   cat "$DIR/check-hits.txt"
   if [ "$hits" -ne 0 ]; then
     echo "fetch: check-hits exited $hits" >&2
