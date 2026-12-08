@@ -8,7 +8,7 @@
 # and appends one line to stamps.log: the binary, its sha256 and the full flag
 # list.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_HTTP_PORT
 sb_state

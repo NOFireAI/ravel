@@ -4,6 +4,10 @@
 # no cargo, no Ravel binary.
 #
 #   bash benchmarks/searchbench/searchbench.test.sh
+#
+# The conditions handed to eval are single-quoted on purpose: eval expands them
+# once, inside check, with their nested quotes intact.
+# shellcheck disable=SC2016
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

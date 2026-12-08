@@ -7,7 +7,7 @@
 # second load into it would count every row twice, which ./load's count check
 # would only report after the whole load.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS \
   RAVEL_SB_HTTP_PORT

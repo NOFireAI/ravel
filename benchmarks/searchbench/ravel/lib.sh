@@ -6,7 +6,10 @@
 # fails the verb before it does anything.
 
 SB_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Read by the verbs that source this file.
+# shellcheck disable=SC2034
 SB_MAPPING="$SB_HERE/otel_logs.mapping.toml"
+# shellcheck disable=SC2034
 SB_QUERIES="$SB_HERE/queries.sql"
 
 sb_die() {
@@ -36,6 +39,7 @@ sb_store_env() {
   sb_require RAVEL_SB_BUCKET RAVEL_SB_REGION
   unset RAVEL_S3_ENDPOINT RAVEL_S3_ACCESS_KEY RAVEL_S3_SECRET_KEY RAVEL_S3_AUTH \
     RAVEL_S3_SESSION_TOKEN RAVEL_S3_CREDENTIALS_FILE
+  # shellcheck disable=SC2153 # RAVEL_SB_* come from the caller's environment
   export RAVEL_S3_BUCKET="$RAVEL_SB_BUCKET" RAVEL_S3_REGION="$RAVEL_SB_REGION"
   if [ -n "${RAVEL_SB_S3_ENDPOINT:-}" ]; then
     sb_require RAVEL_SB_S3_ACCESS_KEY RAVEL_SB_S3_SECRET_KEY

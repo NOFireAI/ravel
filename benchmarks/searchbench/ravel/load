@@ -10,7 +10,7 @@
 # window every query sends) and load.json (wall times, row figures and the CPU
 # seconds of the processes this script ran).
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS SEARCHBENCH_DATA_DIR
 sb_state

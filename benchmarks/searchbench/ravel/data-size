@@ -5,7 +5,7 @@
 # the AWS CLI's list-objects-v2 (every page), against RAVEL_SB_S3_ENDPOINT when
 # one is set.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT
 sb_store_env

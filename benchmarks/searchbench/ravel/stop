@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stop the ravel-server ./start launched. Idempotent: no server is success.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_state
 pid="$(sb_server_pid)"

@@ -7,7 +7,7 @@
 # that answers the load's verification queries. Prints nothing when no server
 # runs, which the driver records as no reading.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_STATE_DIR
 pid="$(sb_server_pid)"

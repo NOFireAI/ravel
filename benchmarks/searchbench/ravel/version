@@ -3,7 +3,7 @@
 # /api/v1/status/buildinfo version, and the first 12 hex digits of the
 # server binary's sha256, which tells two builds of one version apart.
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_HTTP_PORT
 v="$(curl -sS --max-time 5 "http://127.0.0.1:$RAVEL_SB_HTTP_PORT/api/v1/status/buildinfo" \

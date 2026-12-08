@@ -19,7 +19,7 @@
 # Every call that reaches the server appends one JSON line to
 # $RAVEL_SB_STATE_DIR/stats.jsonl (see README.md for its fields).
 set -uo pipefail
-# shellcheck source=lib.sh
+# shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
 statement="$(cat)"
