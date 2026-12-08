@@ -78,9 +78,9 @@ Consequences section. The smaller ones are rough guesses.
 | `otel_logs_100m` | about 2 | a few GB |
 | `otel_logs_1b`, 3 rounds | about 6 to 10 | about 30 to 60 GB |
 
-The watchdog bounds every run to `max_hours` (default 14) instance hours.
-The user-data arms `shutdown -h` before it does anything else, and the
-instance terminates on shutdown.
+The user-data's first command arms `shutdown -h +<max_hours * 60>` (default
+14 hours), and the instance terminates on shutdown, so a stuck run costs at
+most `max_hours` plus the boot time.
 
 ## Teardown rule
 

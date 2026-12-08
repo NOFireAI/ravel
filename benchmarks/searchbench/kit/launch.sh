@@ -90,7 +90,7 @@ done
 command -v python3 >/dev/null || die64 "python3 is required"
 # The kit.py lib/sbkit.py imports (beside it, else the existing launch kit's).
 BASE_KIT_PY="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sbkit; print(sbkit.base.__file__)' "$KIT_DIR/lib")" \
-  || die64 "lib/sbkit.py cannot import kit.py (benchmarks/clickbench/kit/lib/kit.py)"
+  || die64 "lib/sbkit.py cannot import the kit.py it parses TOML with"
 
 sbkit() {
   python3 -B "$KIT_DIR/lib/sbkit.py" "$@"

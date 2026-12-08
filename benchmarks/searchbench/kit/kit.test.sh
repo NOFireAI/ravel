@@ -12,8 +12,8 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 KIT_SRC="${KIT_TEST_DIR:-$HERE}"
-REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
-BASE_KIT_PY="$REPO_ROOT/benchmarks/clickbench/kit/lib/kit.py"
+# The kit.py lib/sbkit.py imports, staged beside it on the box.
+BASE_KIT_PY="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sbkit; print(sbkit.base.__file__)' "$KIT_SRC/lib")"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
@@ -133,8 +133,8 @@ bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >"$TMP/dry.out" 2>"$TMP/dry.err"
 if [ "$code" = 0 ] && grep -q '^DRY-RUN: aws ec2 run-instances --region us-east-1 .*--instance-type m8gd.4xlarge' "$TMP/dry.err" \
   && grep -q -- '--instance-initiated-shutdown-behavior terminate' "$TMP/dry.err" \
   && grep -q -- '--metadata-options HttpTokens=required' "$TMP/dry.err" \
-  && ! grep -q 'run-instances\|s3 cp' "$STUB_LOG"; then
-  pass "dry-run prints run-instances with m8gd.4xlarge in us-east-1 and runs no changing call"
+  && ! grep -q 'run-instances\|s3 cp' "$STUB_LOG" && [ ! -e "$SB_KIT_RUNS_DIR" ]; then
+  pass "dry-run prints run-instances with m8gd.4xlarge in us-east-1, runs no changing call, writes no runs/"
 else
   fail "dry-run" "exit $code; $(tail -n 3 "$TMP/dry.err")"
 fi
@@ -221,6 +221,10 @@ fi
 refuse "refuses an unreadable instance profile" 65 "cannot read instance profile kit-test-profile" \
   STUB_NO_PROFILE=1 -- "$RUN_TOML"
 
+# Catches: a server flag that would split or expand on the box.
+{ cat "$RUN_TOML"; echo 'server_extra_flags = ["--fetch-concurrency 64"]'; } >"$TMP/flag.toml"
+refuse "refuses a server_extra_flags entry holding whitespace" 64 "server_extra_flags entry '--fetch-concurrency 64'" -- "$TMP/flag.toml"
+
 # Catches: a launch with no adapter to run.
 code=0
 SB_KIT_ADAPTER_DIR="$TMP/no-adapter" bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >/dev/null 2>"$TMP/noad.err" || code=$?
@@ -242,6 +246,13 @@ if [ "$code" = 1 ] && [ ! -s "$TMP/fr.out" ] && grep -q 'terminate-instances .*i
   pass "a failed run-instances exits 1, prints nothing on stdout, terminates any tagged instance"
 else
   fail "failed run-instances" "exit $code; stdout: $(cat "$TMP/fr.out")"
+fi
+# Catches: no record on disk when the launch dies between run-instances and the
+# record update.
+if grep -q '"instance_id": ""' "$SB_KIT_RUNS_DIR"/searchbench-*/teardown.json 2>/dev/null; then
+  pass "the local record exists before run-instances, with an empty instance id"
+else
+  fail "record before run-instances" "$(cat "$SB_KIT_RUNS_DIR"/searchbench-*/teardown.json 2>&1)"
 fi
 
 # Catches: success reported before the teardown record reaches in/.
@@ -268,9 +279,10 @@ if [ "$code" = 0 ] && [ -n "$RUN_ID" ] && grep -q '"instance_id": "i-0aaaaaaaaaa
 else
   fail "teardown record" "exit $code; $(cat "$rec" 2>&1)"
 fi
-if [ -f "$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/in/kit.tgz" ] \
+inp="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/in"
+if [ -f "$inp/kit.tgz" ] && [ -f "$inp/kit.sha256" ] && [ -f "$inp/run.toml" ] && ! grep -q hits_reference "$inp/run.toml" \
   && ! grep -q 'terminate-instances' "$STUB_LOG"; then
-  pass "a launch uploads kit.tgz and terminates nothing"
+  pass "a launch uploads kit.tgz, kit.sha256 and run.toml (no hits_reference) and terminates nothing"
 else
   fail "launch upload" "$(cat "$STUB_LOG")"
 fi
@@ -351,6 +363,8 @@ for r in (1, 2, 3):
                "data_size": 50000000000, "result": result, "query_tags": tags},
               open(os.path.join(out, "round-%d.json" % r), "w"))
     open(os.path.join(out, "round-%d.results.log" % r), "w").write("\n".join(log) + "\n")
+    if opts.get("stray") and r == 1:
+        stats.insert(0, {"query": "SELECT 0", "s3GetRequests": 1, "s3GetWireBytes": 1})
     open(os.path.join(out, "round-%d.stats.jsonl" % r), "w").write(
         "".join(json.dumps(s) + "\n" for s in stats))
 load = {"load_time": float(opts.get("load_time", 6000)), "data_size": 50000000000}
@@ -387,6 +401,8 @@ judge_case "judge computes hot over cold as 0.9447" 0 '^PASS +hot_over_cold +0\.
 judge_case "judge fails a figure out of band, naming it" 1 '^MISS +load_time_s +20000\.0000 ' load_time=20000
 judge_case "judge fails a missing common-set geomean, naming it" 1 '^MISSING cold_geomean_s' drop=Q05
 judge_case "judge fails a statement that appears twice" 1 '^ERROR +round 1: Q05 appears 2 times' dup=Q06
+judge_case "judge fails a round with 91 statements" 1 '^ERROR +round 2: 91 statements, prereg.toml expects 92' drop=Q05
+judge_case "judge fails a stats line that matches no statement" 1 '^ERROR +round 1 stats line 1: its statement text matches no statement' stray=1
 judge_case "judge flags a hot-cache leak and fails its band" 1 '^LEAK +round [123] Q07 try 3: 500000 ' leak=Q07
 judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
