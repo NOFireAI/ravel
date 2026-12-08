@@ -17940,6 +17940,7 @@ mod tests {
                 rlog_run_block_target_records: TWO_LEVEL_RUN_BLOCK,
                 scratch_dir,
                 geometry_floor_decoded_rows: 0,
+                rlog_scatter_route: false,
                 ..CompactorConfig::default()
             }
         }
