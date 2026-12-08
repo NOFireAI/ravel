@@ -1761,10 +1761,11 @@ pub enum AdmissionMode {
 /// the logs-benchmark hour level 3 cut merge wall time 24% against level 9 for
 /// 1.8% more L1 bytes; readers are indifferent to the level.
 pub const DEFAULT_RLOG_ZSTD_LEVEL: i32 = 3;
-/// Default `rlog_scatter_scratch_need_percent`: 130, the two-level merge's
-/// scratch need over its inputs' stored bytes (ADR-3853 D2), not a figure
-/// measured for the scatter route.
-pub const DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT: u32 = 130;
+/// Default `rlog_scatter_scratch_need_percent`: 300. A real shard-hour of the
+/// logs benchmark spilled 1.62 times its stored bytes with zstd scratch
+/// pieces, and lz4 pieces measured 1.4 times larger on the fixture; 300
+/// leaves room for both. The two-level merge keeps its own 130.
+pub const DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT: u32 = 300;
 /// Lowest accepted `rlog_zstd_level`. zstd's negative "fast" levels are refused.
 pub const MIN_RLOG_ZSTD_LEVEL: i32 = 1;
 /// Highest accepted `rlog_zstd_level`: zstd's maximum level.
@@ -2395,8 +2396,8 @@ pub struct CompactorConfig {
     /// and `compact-tenant` set it with `--scatter`.
     pub rlog_scatter_route: bool,
     /// Scratch the scatter route reserves before it spills, as a percentage of
-    /// its inputs' stored bytes. The default is the two-level merge's figure,
-    /// not a measurement of the spill.
+    /// its inputs' stored bytes. Default
+    /// [`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT`], 300.
     pub rlog_scatter_scratch_need_percent: u32,
     /// The scatter route's spill group share in bytes: the inputs' summed
     /// decode ceilings one group may hold. `None` derives it as

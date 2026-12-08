@@ -2093,9 +2093,10 @@ pub struct MaintenanceArgs {
     pub no_maintain_rlog_scatter: bool,
 
     /// The scratch the scatter route reserves before it spills, as a
-    /// percentage of the unit's inputs' stored bytes; 130 by default, the
-    /// two-level merge's figure, not a measurement of the spill. Below 100,
-    /// or without `--maintain-rlog-scatter`, it is refused at startup.
+    /// percentage of the unit's inputs' stored bytes; 300 by default, room
+    /// for a measured logs-benchmark spill of 1.62 times its stored bytes
+    /// with zstd scratch pieces and for lz4 pieces 1.4 times larger. Below
+    /// 100, or with `--no-maintain-rlog-scatter`, it is refused at startup.
     #[arg(long = "maintain-rlog-scatter-scratch-need-percent", value_name = "N")]
     pub maintain_rlog_scatter_scratch_need_percent: Option<u32>,
 

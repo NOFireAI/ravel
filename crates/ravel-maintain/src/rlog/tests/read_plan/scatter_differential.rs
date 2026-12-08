@@ -857,8 +857,8 @@ async fn f6_scatter_refuses_a_stored_target_below_the_memory_target() {
     );
 }
 
-/// F7: F1 under one-byte group memory at D2's default 130% need, with a
-/// scratch cap of 1.5 times that need. The spill writes past the need and
+/// F7: F1 under one-byte group memory at D2's 130% need, set on the route
+/// too, with a scratch cap of 1.5 times that need. The spill writes past the need and
 /// the route refuses the unit. The two-level merge then needs the same
 /// admission, which fits under the cap only once the route's reservation
 /// is released: the cap leaves less than one need beside a second one.
@@ -868,6 +868,7 @@ async fn f7_scatter_releases_its_scratch_before_the_two_level_merge() {
     let need = (stored_bytes(&fixture).await * 130).div_ceil(100);
     let base = CompactorConfig {
         scratch_max_bytes: Some(need + need / 2),
+        rlog_scatter_scratch_need_percent: 130,
         ..f1_config(&fixture).await
     };
     let knobs = Knobs {
