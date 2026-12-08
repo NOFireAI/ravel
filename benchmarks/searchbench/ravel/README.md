@@ -35,6 +35,9 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_STATE_DIR` | yes | Local directory for the adapter's state and evidence (below) |
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log` |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
+| `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free |
+| `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` keeps repeating compaction while buckets are unsealed (default 5400) |
+| `RAVEL_SB_SEAL_POLL` | no | Seconds between those compaction passes (default 60) |
 | `RAVEL_SB_DECLARE_WAIT` | no | Seconds `load` waits for the declared columns to become queryable (default 240) |
 | `RAVEL_SB_CURL_MAX_TIME` | no | Per-request ceiling for `query` and `load`, in seconds (default 3600). The driver's own cap kills `query` sooner |
 
@@ -53,9 +56,9 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 0`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no
-  `--cache-dir`, and it leaves the decoded-block cache and the catalog cache at
-  their defaults. The server runs with the state directory as its working
+  --cache-max-bytes 0 --decoded-cache-max-bytes 0`, then
+  `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no `--cache-dir`, and it leaves the
+  catalog cache at its default. The server runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
   first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
   already runs is left alone. The bearer token is random, made on the first
@@ -70,7 +73,19 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   2. Run `ravel-cli load --parquet <part> --signal logs --mapping
      otel_logs.mapping.toml` for each file, and require the `rows_written`
      total to equal the footer total.
-  3. Run `maintain compact-tenant`.
+  3. Run `maintain compact-tenant --max-flush-lifetime 0s --late-commit-fence
+     off` (with `--scratch-dir` when `RAVEL_SB_SCRATCH_DIR` is set), and
+     repeat it every `RAVEL_SB_SEAL_POLL` seconds until it reports
+     `not_sealed: 0`. A bucket seals only after its hour ends plus the
+     clock-skew allowance, and `compact-tenant` reports an unsealed bucket as
+     `not_sealed` and exits 0, so one pass right after the load can leave
+     most of the data uncompacted. A 0 s flush lifetime is safe here because
+     the tenant has no writer once `ravel-cli load` exits. Any pass that
+     reports a bucket failed, refused for its geometry, claim-skipped or held
+     fails the load, and so does a walk that compacted no bucket. The time
+     spent waiting for the seal between passes is in `load.json` as
+     `phases.seal_wait`, apart from the passes themselves
+     (`phases.compact`); both fall inside the driver's load time.
   4. Run `catalog fold --writers-stopped`.
   5. Run `typed-attr-column set --from-mapping`.
   6. Restart the server, then wait until a statement that names

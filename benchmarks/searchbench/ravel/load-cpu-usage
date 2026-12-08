@@ -13,7 +13,9 @@ sb_require RAVEL_SB_STATE_DIR
 #
 # ./load restarts the server after declaring the typed columns; before that
 # restart it adds the retiring server's CPU to server-cpu-carry in the state
-# directory, and the reading is the live server's CPU plus that carry.
+# directory, and the reading is the live server's CPU plus that carry. The
+# carry is read before that server is stopped, so the CPU it spends shutting
+# down is not counted.
 # --live-only prints the live server's CPU alone.
 pid="$(sb_server_pid)"
 [ -n "$pid" ] || exit 0

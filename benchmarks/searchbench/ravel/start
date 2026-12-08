@@ -34,7 +34,7 @@ fi
 flags=(--store s3 --tenant-hash-unkeyed --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
-  --cache-max-bytes 0)
+  --cache-max-bytes 0 --decoded-cache-max-bytes 0)
 extra=()
 if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
   read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
