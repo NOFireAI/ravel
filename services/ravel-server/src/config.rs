@@ -19446,10 +19446,12 @@ mod tests {
     /// `--maintain-scratch-max-bytes` as `scratch_max_bytes` and
     /// `--maintain-level1-workers` as `level1_workers`. Omitted, all three
     /// stay `None`, so W1 is derived by ravel-maintain. A zero cap or worker
-    /// count, and either without a directory, fail resolution.
+    /// count, and either without a directory, fail resolution. The cases
+    /// without a directory run `--mode all --disable-maintenance`, a process
+    /// with no default scratch directory.
     #[test]
     fn maintain_scratch_flags_reach_the_compactor_config() {
-        let unset = compactor(&[]).expect("resolve");
+        let unset = compactor(&["--disable-maintenance"]).expect("resolve");
         assert_eq!(
             (
                 unset.scratch_dir,
@@ -19515,7 +19517,9 @@ mod tests {
                 "--maintain-level1-workers must be greater than 0",
             ),
         ] {
-            let err = compactor(args).expect_err("refused");
+            let mut args = args.to_vec();
+            args.push("--disable-maintenance");
+            let err = compactor(&args).expect_err("refused");
             assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
         }
     }
@@ -19585,7 +19589,9 @@ mod tests {
                 "--maintain-run-block-records must be greater than 0",
             ),
         ] {
-            let err = compactor(args).expect_err("refused");
+            let mut args = args.to_vec();
+            args.push("--disable-maintenance");
+            let err = compactor(&args).expect_err("refused");
             assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
         }
     }
@@ -19681,7 +19687,7 @@ mod tests {
     }
 
     /// An explicit `--maintain-rlog-scatter` is refused at startup without a
-    /// scratch directory (outside `--mode maintain`, without
+    /// scratch directory (outside the maintenance loop, without
     /// `--maintain-scratch-dir`), the route's need percent with the route off
     /// or below 100, and its spill workers and group memory with the route off
     /// or at zero. The route is off only when `--no-maintain-rlog-scatter` is
@@ -19777,7 +19783,11 @@ mod tests {
                 "--maintain-rlog-scatter-group-memory-bytes must be greater than 0",
             ),
         ] {
-            let err = compactor(args).expect_err("refused");
+            // Without `--mode`, a process whose loop is off, so no default
+            // scratch directory; `--mode maintain` ignores the flag.
+            let mut args = args.to_vec();
+            args.push("--disable-maintenance");
+            let err = compactor(&args).expect_err("refused");
             assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
         }
     }
@@ -19787,8 +19797,10 @@ mod tests {
     /// the system temporary directory as its scratch directory, with the
     /// scatter route on at a 300 percent need; `--no-maintain-rlog-scatter`
     /// turns the route off unless `--maintain-rlog-scatter` comes after it; a
-    /// configured `--maintain-scratch-dir` wins over the default; another mode
-    /// resolves no directory; and the route's knobs are accepted without the
+    /// configured `--maintain-scratch-dir` wins over the default; `--mode all`
+    /// resolves the same default unless `--disable-maintenance` is set; a
+    /// process that runs no maintenance loop resolves no directory; and the
+    /// route's knobs are accepted without the
     /// route flag, since the route is on.
     #[test]
     fn maintain_mode_defaults_to_a_temp_scratch_dir_and_the_scatter_route() {
@@ -19835,11 +19847,26 @@ mod tests {
             ))
         );
 
-        for mode in ["all", "query", "gateway"] {
+        // `--mode all` runs the maintenance loop by default and resolves the
+        // same default directory; with the loop off, like `query` and
+        // `gateway`, it resolves none.
+        assert_eq!(
+            compactor(&["--mode", "all"]).expect("resolve").scratch_dir,
+            Some(want.clone())
+        );
+        assert_eq!(
+            cli(&["--mode", "all"]).resolve_maintain_scratch_dir(),
+            Some((want.clone(), MaintainScratchDirSource::Default))
+        );
+        for args in [
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+        ] {
             assert_eq!(
-                compactor(&["--mode", mode]).expect("resolve").scratch_dir,
+                compactor(args).expect("resolve").scratch_dir,
                 None,
-                "--mode {mode}"
+                "{args:?}"
             );
         }
 
@@ -20181,16 +20208,25 @@ mod tests {
         );
     }
 
-    /// The 256 MiB fallback warning is logged by a maintain process only, the
-    /// one mode that runs compaction (`MaintenanceTaskConfig::enabled`).
+    /// The 256 MiB fallback warning is logged only by a process that runs
+    /// compaction (`MaintenanceTaskConfig::enabled`): `maintain`, and `all`
+    /// unless `--disable-maintenance` is set.
     ///
     /// Distinguishing: the earlier gate (`!memory_budget_not_applicable`) also
-    /// warns in `all` and `query`, whose counts then read 1; no gate at all
-    /// also warns in `gateway`; a dropped warning reads 0 for `maintain`.
+    /// warns in `query` and in `all --disable-maintenance`, whose counts then
+    /// read 1; no gate at all also warns in `gateway`; a dropped warning reads 0
+    /// for `maintain` and `all`.
     #[test]
-    fn fallback_memory_target_warning_is_logged_in_maintain_mode_only() {
-        for (mode, want) in [("maintain", 1), ("all", 0), ("query", 0), ("gateway", 0)] {
-            let cli = cli(&["--mode", mode]);
+    fn fallback_memory_target_warning_is_logged_only_where_maintenance_runs() {
+        for (args, want) in [
+            (&["--mode", "maintain"][..], 1),
+            (&["--mode", "all"][..], 1),
+            (&["--mode", "all", "--disable-maintenance"][..], 0),
+            (&["--mode", "query"][..], 0),
+            (&["--mode", "gateway"][..], 0),
+        ] {
+            let mode = args.join(" ");
+            let cli = cli(args);
             let gc_runtime = cli
                 .resolve_gc_runtime(Duration::from_secs(30))
                 .expect("gc runtime");
@@ -20310,17 +20346,31 @@ mod tests {
             1_000_000_000
         );
         assert_eq!(
-            compactor(&["--audit-retention", "2h", "--gc-max-flush-lifetime", "3h"])
-                .expect("a window below the flush lifetime is accepted")
-                .audit_retention_window_ns,
+            compactor(&[
+                "--audit-retention",
+                "2h",
+                "--gc-max-flush-lifetime",
+                "3h",
+                "--late-commit-fence",
+                "off",
+            ])
+            .expect("a window below the flush lifetime is accepted")
+            .audit_retention_window_ns,
             2 * 3_600 * 1_000_000_000
         );
         cli(&["--audit-retention", "1s"])
             .validate()
             .expect("validate accepts a one-second window");
-        cli(&["--audit-retention", "0", "--gc-max-flush-lifetime", "2h"])
-            .validate()
-            .expect("validate accepts the keep-forever value");
+        cli(&[
+            "--audit-retention",
+            "0",
+            "--gc-max-flush-lifetime",
+            "2h",
+            "--late-commit-fence",
+            "off",
+        ])
+        .validate()
+        .expect("validate accepts the keep-forever value");
 
         let err = cli(&["--audit-retention", "soon"])
             .validate()
@@ -22615,8 +22665,10 @@ mod tests {
     }
 
     /// ADR-3130 decision 1: `--mode maintain` refuses to start without
-    /// `--maintain-key-file`, and every other mode, `all` included, refuses
-    /// the flag.
+    /// `--maintain-key-file`; `--mode all`, which runs the maintenance loop by
+    /// default, validates with and without it (without it `start` generates
+    /// an in-memory key); and every process that runs no maintenance loop
+    /// (`query`, `gateway`, `all --disable-maintenance`) refuses the flag.
     #[test]
     fn maintain_key_file_is_required_in_maintain_and_refused_elsewhere() {
         let key = fragment_key_tmp();
@@ -22634,14 +22686,73 @@ mod tests {
             .validate()
             .expect("--mode maintain with a key file validates");
 
-        for mode in ["all", "query", "gateway"] {
-            let err = cli(&["--mode", mode, "--maintain-key-file", key_path])
-                .validate()
-                .expect_err("--maintain-key-file outside --mode maintain must refuse startup");
+        cli(&["--mode", "all", "--maintain-key-file", key_path])
+            .validate()
+            .expect("--mode all with a key file validates");
+        cli(&["--mode", "all"])
+            .validate()
+            .expect("--mode all without a key file validates");
+
+        for args in [
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+        ] {
+            let mut args = args.to_vec();
+            args.extend(["--maintain-key-file", key_path]);
+            let err = cli(&args).validate().expect_err(
+                "--maintain-key-file where no maintenance loop runs must refuse startup",
+            );
             assert!(
                 err.to_string()
                     .starts_with("--maintain-key-file was set with --mode"),
-                "{mode}: names the flag: {err}"
+                "{args:?}: names the flag: {err}"
+            );
+        }
+    }
+
+    /// `Cli::runs_maintenance`, which `main` writes into
+    /// `MaintenanceTaskConfig::enabled`: `maintain` always, `all` unless
+    /// `--disable-maintenance`, `query` and `gateway` never.
+    ///
+    /// Distinguishing: the pre-change gate (`matches!(mode, Mode::Maintain)`)
+    /// reads `false` for bare `all`; ignoring the flag reads `true` for
+    /// `all --disable-maintenance`.
+    #[test]
+    fn runs_maintenance_follows_the_mode_and_the_disable_flag() {
+        for (args, want) in [
+            (&["--mode", "maintain"][..], true),
+            (&[][..], true),
+            (&["--mode", "all"][..], true),
+            (&["--mode", "all", "--disable-maintenance"][..], false),
+            (&["--mode", "query"][..], false),
+            (&["--mode", "gateway"][..], false),
+        ] {
+            assert_eq!(cli(args).runs_maintenance(), want, "{args:?}");
+        }
+    }
+
+    /// `--disable-maintenance` is accepted only with `--mode all`, the one
+    /// mode whose loop it turns off; the others refuse it at parse time,
+    /// naming the flag.
+    #[test]
+    fn disable_maintenance_is_refused_outside_mode_all() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["ravel-server"];
+            argv.extend_from_slice(args);
+            Cli::parse_validated_from(argv)
+        };
+        let all = parse(&["--mode", "all", "--disable-maintenance"]).expect("accepted in all");
+        assert!(all.disable_maintenance);
+        assert!(!all.runs_maintenance());
+        parse(&["--disable-maintenance"]).expect("accepted in the default mode");
+        for mode in ["maintain", "query", "gateway"] {
+            let err = parse(&["--mode", mode, "--disable-maintenance"])
+                .expect_err("refused outside --mode all");
+            assert!(
+                err.to_string()
+                    .contains("--disable-maintenance turns off the maintenance loop"),
+                "{mode}: {err}"
             );
         }
     }
@@ -22717,10 +22828,20 @@ mod tests {
             .validate()
             .expect("no --gc-max-flush-lifetime is accepted under the fence");
 
-        for mode in ["all", "query"] {
-            cli(&["--mode", mode, "--gc-max-flush-lifetime", "2h"])
+        // `--mode all` runs the maintenance loop by default and is refused the
+        // same way; with the loop off it plans nothing, like `query`.
+        cli(&["--mode", "all", "--gc-max-flush-lifetime", "2h"])
+            .validate()
+            .expect_err("--mode all maintains by default and is refused like maintain");
+        for args in [
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "query"][..],
+        ] {
+            let mut args = args.to_vec();
+            args.extend(["--gc-max-flush-lifetime", "2h"]);
+            cli(&args)
                 .validate()
-                .unwrap_or_else(|e| panic!("--mode {mode} plans nothing and is not refused: {e}"));
+                .unwrap_or_else(|e| panic!("{args:?} plans nothing and is not refused: {e}"));
         }
     }
 
@@ -22746,14 +22867,31 @@ mod tests {
             "names the missing flag: {err}"
         );
 
-        for mode in ["all", "query", "gateway"] {
-            let err = cli(&["--mode", mode, "--background-migrate"])
-                .validate()
-                .expect_err("--background-migrate outside --mode maintain must refuse startup");
+        // `--mode all` runs the maintenance loop by default, so it reaches the
+        // deployment-key check rather than the mode refusal.
+        let err = cli(&["--mode", "all", "--background-migrate"])
+            .validate()
+            .expect_err("--background-migrate without a deployment key must refuse startup");
+        assert!(
+            err.to_string()
+                .starts_with("--background-migrate requires --tenant-hash-key-file"),
+            "all: names the missing flag: {err}"
+        );
+
+        for args in [
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+        ] {
+            let mut args = args.to_vec();
+            args.push("--background-migrate");
+            let err = cli(&args).validate().expect_err(
+                "--background-migrate where no maintenance loop runs must refuse startup",
+            );
             assert!(
                 err.to_string()
                     .starts_with("--background-migrate was set with --mode"),
-                "{mode}: names the flag: {err}"
+                "{args:?}: names the flag: {err}"
             );
         }
         assert!(

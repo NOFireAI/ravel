@@ -113,8 +113,10 @@ impl std::error::Error for UnsatisfiedCapabilities {}
 /// [`Capabilities::mandatory`]; [`Mode::Maintain`] additionally requires
 /// `multipart`, because compaction is the only path that writes multipart
 /// objects (large L1/L2 parts) and ingest/query never need it. Multipart is
-/// NOT made globally mandatory: a gateway/query/all deployment keeps the base
-/// `mandatory()` set exactly (see `Capabilities::mandatory`).
+/// NOT made globally mandatory: a gateway/query deployment keeps the base
+/// `mandatory()` set exactly (see `Capabilities::mandatory`). This is the
+/// per-mode view; startup checks [`required_capabilities_for`], under which a
+/// `--mode all` process that runs the maintenance loop needs multipart too.
 ///
 /// `upload_checksum` is not required by any mode, including maintain, and no
 /// mode may add it. Unlike `multipart`, which one mode genuinely needs, it is
@@ -1039,6 +1041,36 @@ mod tests {
             required_capabilities(Mode::Maintain).multipart,
             "maintain mode must require multipart"
         );
+    }
+
+    /// `build_store` checks `required_capabilities_for(cli.runs_maintenance())`,
+    /// so a maintaining `--mode all` process needs multipart like `maintain`,
+    /// and one started with `--disable-maintenance` does not.
+    #[test]
+    fn a_process_that_maintains_requires_multipart_whatever_its_mode() {
+        use clap::Parser;
+        let backend = StubBackend {
+            caps: Capabilities::mandatory(),
+        };
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["ravel-server"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv).expect("flags parse")
+        };
+        let all = parse(&["--mode", "all"]);
+        let err = check_required_capabilities(
+            &backend,
+            &required_capabilities_for(all.runs_maintenance()),
+        )
+        .expect_err("a maintaining all process needs multipart");
+        assert!(err.to_string().contains("multipart"), "{err}");
+        let off = parse(&["--mode", "all", "--disable-maintenance"]);
+        check_required_capabilities(&backend, &required_capabilities_for(off.runs_maintenance()))
+            .expect("an all process without the loop does not need multipart");
+        let all_src = include_str!("store.rs");
+        let src = &all_src[..all_src.find("\n#[cfg(test)]").expect("test module present")];
+        let call = concat!("required_capabilities_for(cli.", "runs_maintenance())");
+        assert_eq!(src.matches(call).count(), 1, "build_store's check");
     }
 
     #[tokio::test]

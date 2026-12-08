@@ -1344,6 +1344,41 @@ mod tests {
         assert_eq!(SRC.matches(concat!("worker_record_", "keys:")).count(), 1);
     }
 
+    /// The maintenance loop runs wherever `Cli::runs_maintenance` says
+    /// (`maintain`, and `all` unless `--disable-maintenance`), and so do the
+    /// scratch-directory setup and the maintain `sys/gc` validation beside it:
+    /// `main`'s `enabled` is that call, and no maintain-only gate on the mode
+    /// is left in `main`. `runs_maintenance_follows_the_mode_and_the_disable_flag`
+    /// pins the predicate; this pins that `main` reads it. Needles built with
+    /// `concat!` so this test's own source cannot match itself.
+    ///
+    /// Distinguishing: `enabled: matches!(cli.mode, Mode::Maintain)` reads 0
+    /// for the first count and 1 for the last.
+    #[test]
+    fn mode_all_enables_the_maintenance_task_through_runs_maintenance() {
+        const SRC: &str = include_str!("main.rs");
+        let main_src = &SRC[..SRC.find("\n#[cfg(test)]").expect("test module present")];
+        assert_eq!(
+            main_src
+                .matches(concat!("enabled: cli.", "runs_maintenance(),"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            main_src
+                .matches(concat!("if cli.", "runs_maintenance()"))
+                .count(),
+            2,
+            "the scratch directory setup and the maintain sys/gc validation"
+        );
+        assert_eq!(
+            main_src
+                .matches(concat!("matches!(cli.mode, ", "Mode::Maintain)"))
+                .count(),
+            0
+        );
+    }
+
     /// ADR-4233 decision 7: the retired-reader gate runs on this build's
     /// retired set, in every mode, once per start, before tenancy pinning
     /// writes `sys/tenancy` on a fresh store (after it, a fresh store would

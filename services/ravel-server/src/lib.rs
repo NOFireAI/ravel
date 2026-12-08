@@ -3443,8 +3443,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // processes that spawn `maintain::spawn` below and therefore have
     // discovery counters to render). Constructed here so both the `/metrics`
     // state and the maintenance supervisor share the same instance.
-    let tenant_discovery_metrics = runs_maintenance
-        .then(|| Arc::new(tenant_discovery::TenantDiscoveryMetrics::default()));
+    let tenant_discovery_metrics =
+        runs_maintenance.then(|| Arc::new(tenant_discovery::TenantDiscoveryMetrics::default()));
 
     // Same sharing rationale as `tenant_discovery_metrics` above, for the
     // maintenance safety counters (ADR-0048 decisions 1, 4, 6).
@@ -3523,8 +3523,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // maintenance loop runs, the processes that run those writers, and only on
     // a keyed bucket where the view is `Some`; elsewhere `None`, writing the
     // build's current versions with no checks, as before the policy existed.
-    if runs_maintenance && let Some(view) = compat_view.clone()
-    {
+    if runs_maintenance && let Some(view) = compat_view.clone() {
         config.maintain.compactor.compat_policy = Some(ravel_maintain::MaintainCompatPolicy::new(
             view,
             compat_clock.clone(),
