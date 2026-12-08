@@ -2085,7 +2085,8 @@ pub struct MaintenanceArgs {
     /// `--no-maintain-rlog-scatter` wins. It spills each input once into
     /// extents under the scratch directory and builds the published segments
     /// from them; a unit it refuses is built by the two-level merge. Given
-    /// without `--maintain-scratch-dir` it is refused at startup.
+    /// outside `--mode maintain` without `--maintain-scratch-dir` it is
+    /// refused at startup.
     #[arg(
         long = "maintain-rlog-scatter",
         overrides_with = "no_maintain_rlog_scatter"

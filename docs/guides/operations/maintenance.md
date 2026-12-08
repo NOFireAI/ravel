@@ -600,8 +600,9 @@ The default need is 300 percent. A real shard-hour of the logs benchmark
 spilled 1.62 times its stored bytes with zstd scratch pieces, and lz4 pieces
 measured 1.4 times larger on the fixture; 300 leaves room for both. The
 spill writes one fragment per stream per group of inputs, so a unit whose
-groups each hold one or two inputs can write more than its need. Such a unit
-is refused as `scratch_need` and built by the two-level merge.
+groups each hold one or two inputs writes more: on the test fixtures, about 2
+to 3 times its stored bytes. A unit whose spill would write past its need is
+refused as `scratch_need` and built by the two-level merge.
 `--scatter-scratch-need-percent` (on the server,
 `--maintain-rlog-scatter-scratch-need-percent`) raises the route's need
 alone: the two-level merge that builds a refused unit is still admitted at
