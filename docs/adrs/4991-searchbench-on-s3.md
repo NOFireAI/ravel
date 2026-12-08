@@ -158,7 +158,8 @@ run this benchmark as published.
       ends with `stop` and `start`, and `start` stamps the declaration the
       new process resolved.
 
-   Then `SELECT count(*)` must answer exactly 1,000,000,000 or the run
+   Then `SELECT count(*)` must answer exactly the rows the input files'
+   Parquet footers declare (1,000,000,000 for the 1B corpus), or the run
    fails. `load-cpu-usage` reports the CPU of the Ravel processes. The
    client that reads the Parquet file runs inside `ravel-cli` and is
    counted: no separate client exists to exclude. `data-size` reports the
@@ -310,9 +311,10 @@ flowchart LR
 
 | ID | title | scope | acceptance test | risk |
 |---|---|---|---|---|
-| T1 | searchbench adapter, mapping, queries, hits check, launch kit | `benchmarks/searchbench/**`, one line in `.github/workflows/ci.yml` | `benchmarks/searchbench/searchbench.test.sh`. Cases: 92 tags in upstream order; exactly the 26 unsupported markers; every supported statement carries `has_word`/`regexp_like` forms with no `\b`; `query` against a stub HTTP server sends `start`/`end`, prints the elapsed time as the last stderr line, and sets `SEARCHBENCH_ROWS` per task; the stats log sums phases; `check-hits` fails on an out-of-band row; `launch.sh --dry-run` refuses a missing teardown record and a non-aarch64 instance type | medium |
-| T2 | smoke, 100M and 1B runs; report | run evidence under `benchmarks/searchbench/runs/<date>/` | the end-to-end reachability test: the 1B run itself, which drives every verb through the shipping `ravel-server` binary on S3. The checks: `SELECT count(*)` = 1,000,000,000; the result JSON parsed by upstream `lib/check_results.py`; `check-hits` in band | medium |
+| T1a (#4993) | searchbench adapter, mapping, queries, hits check | `benchmarks/searchbench/` outside `kit/`, one step in `.github/workflows/ci.yml` | `benchmarks/searchbench/searchbench.test.sh`. Cases: 92 tags in upstream order; exactly the 26 unsupported markers; every supported statement carries `has_word`/`regexp_like` forms with no `\b`; `query` against a stub HTTP server sends `start`/`end`, prints the elapsed time as the last stderr line, and sets `SEARCHBENCH_ROWS` per task; the stats log sums phases and keeps the resolve phase's bytes apart; `check-hits` fails on an out-of-band row and names the reference by sha256 | medium |
+| T1b (#4995) | AWS launch kit, judge, body pre-check | `benchmarks/searchbench/kit/`, one step in `.github/workflows/ci.yml` | `benchmarks/searchbench/kit/kit.test.sh`. Cases: `launch.sh --dry-run` refuses a non-aarch64 instance type, a region other than us-east-1, and a run that cannot write its teardown record; `judge` computes decision 8's geomeans and fails a figure out of band, missing or present twice; the leak check leaves out resolve bytes. The body pre-check (`kit/box/body_precheck.py`) needs pyarrow, which the CI leg lacks: it is shown at the cap boundary on synthetic Parquet (65,536 bytes pass; 65,537 bytes and 32,769 two-byte characters fail), and the 1B run's `body-precheck.json` is part of T2's evidence | medium |
+| T2 (#4994) | smoke, 100M and 1B runs; report | run evidence in the run's S3 prefix | the end-to-end reachability test: the 1B run itself, which drives every verb through the shipping `ravel-server` binary on S3. The checks: `body-precheck.json` reports 0 bodies over the cap; `SELECT count(*)` = 1,000,000,000; the result JSON parsed by upstream `lib/check_results.py`; `judge` passes; `check-hits` in band | medium |
 
-T1 and T2 share `benchmarks/searchbench/`, so they run in sequence. T2 is
+T1a and T1b have disjoint files and ran in parallel; T2 needs both. T2 is
 run from the operator machine (fleet executors hold no AWS credentials).
 Any Ravel defect it surfaces gets its own sub-issue and fleet task.
