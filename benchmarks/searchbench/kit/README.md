@@ -1,0 +1,94 @@
+# searchbench launch kit
+
+This kit runs the searchbench log-search benchmark against Ravel on one AWS
+instance, reading and writing S3 in us-east-1, then fetches and judges the
+result (ADR-4991). The upstream driver runs unchanged. The box clones
+https://github.com/quickwit-oss/searchbench at `1c980fe76da9`, copies this
+repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
+`ravel/`, and runs `ravel/benchmark.sh` from there. Round 1 loads and queries
+(`--index`). Rounds 2 to N only query.
+
+| File | What it does |
+|---|---|
+| `run.example.toml` | Every run key, documented. Copy it and fill it in. |
+| `launch.sh RUN_TOML [--dry-run]` | Checks, uploads, launches, writes the teardown record. |
+| `box/run.sh` | The box's step list, from NVMe mount to self-termination. |
+| `fetch.sh RUN_ID` | Downloads `out/`, refuses a failed run, runs `judge` and the hits check. |
+| `judge` | Asserts the run's figures against `prereg.toml`. |
+| `prereg.toml` | The pre-registered bands per dataset. |
+| `teardown.sh RUN_ID [--yes]` | Empties the data bucket and terminates a leftover instance. |
+| `kit.test.sh` | The kit's cases, with a stub `aws`. No network. |
+
+## Prerequisites
+
+- An AWS profile in us-east-1 that may:
+  - read the instance profile and simulate its role's policy
+    (`iam:GetInstanceProfile`, `iam:SimulatePrincipalPolicy`);
+  - describe instance types and images, read the AMI parameter
+    (`ec2:DescribeInstanceTypes`, `ec2:DescribeImages`, `ssm:GetParameter`);
+  - launch, tag, describe and terminate instances and pass the role
+    (`ec2:RunInstances`, `ec2:CreateTags`, `ec2:DescribeInstances`,
+    `ec2:TerminateInstances`, `iam:PassRole`);
+  - write the run prefix and read its `out/`, and list and empty the data
+    bucket (`s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, `s3:DeleteObject`).
+- An instance profile whose role may get, put and delete objects in the data
+  bucket and list it, get objects under the run's `in/` and put objects
+  under its `out/`. `launch.sh` checks each of these with
+  `aws iam simulate-principal-policy` before it uploads anything. With
+  `ec2:TerminateInstances` as well, the box terminates itself through the
+  API. Without it, the box shuts down, and the instance's
+  shutdown behaviour terminates it.
+- Two buckets in us-east-1: one for the run prefix (`bucket`) and one for
+  Ravel's data (`data_bucket`). Ravel writes its objects at the bucket root.
+  `teardown.sh --yes` empties the data bucket, so use a bucket that holds
+  nothing else.
+- `python3` (3.6 or later), `bash` and the AWS CLI on the operator's machine.
+- The adapter directory `benchmarks/searchbench/ravel/` in the checkout.
+  `launch.sh` refuses to launch without it.
+
+## Running the three scales
+
+Run `otel_logs_1m`, then `otel_logs_100m`, then `otel_logs_1b`. Each scale
+gates the next: do not launch a scale until `fetch.sh` has passed on the one
+before it.
+
+```sh
+cp benchmarks/searchbench/kit/run.example.toml run-1m.toml   # fill it in
+benchmarks/searchbench/kit/launch.sh run-1m.toml --dry-run   # checks only
+benchmarks/searchbench/kit/launch.sh run-1m.toml             # prints RUN_ID
+benchmarks/searchbench/kit/fetch.sh RUN_ID                   # once DONE is in out/
+benchmarks/searchbench/kit/teardown.sh RUN_ID                # what --yes would delete
+benchmarks/searchbench/kit/teardown.sh RUN_ID --yes
+```
+
+`fetch.sh` exits 3 if the box failed, and prints the failing step from the
+`FAILED` marker. It exits 4 while the box is still running. On
+`otel_logs_1b`, `judge` asserts every band in `prereg.toml`. On the two
+smaller datasets it asserts rows loaded, unsupported statements and errored
+statements, and prints every other figure as REPORT.
+
+## Cost estimates
+
+These are estimates, not measurements. The 1b figures come from ADR-4991's
+Consequences section. The smaller ones are rough guesses.
+
+| Dataset | Instance hours (one m8gd.4xlarge) | Stored in the data bucket until teardown |
+|---|---|---|
+| `otel_logs_1m` | about 1 (mostly the Ravel build) | under 1 GB |
+| `otel_logs_100m` | about 2 | a few GB |
+| `otel_logs_1b`, 3 rounds | about 6 to 10 | about 30 to 60 GB |
+
+The user-data's first command arms `shutdown -h +<max_hours * 60>` (default
+14 hours), and the instance terminates on shutdown, so a stuck run costs at
+most `max_hours` plus the boot time.
+
+## Teardown rule
+
+The box never deletes the tenant's data: later rounds and reruns query it.
+After each scale's report is written, run `teardown.sh RUN_ID`, read what it
+would delete, then run it again with `--yes`. It deletes the objects in
+`data_bucket` and terminates the instance if it is still running. It never
+deletes a bucket or anything under the run prefix. `launch.sh` writes the
+teardown record (`runs/<run-id>/teardown.json` locally and `in/teardown.json`
+in S3) before it reports success. If it cannot write the record, it
+terminates the instance and exits 1.
