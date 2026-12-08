@@ -34,14 +34,16 @@ For each statement, the hits follow the task in `ravel/queries.sql`:
 hits, the ratio and a verdict. A statement that either side marks
 `UNSUPPORTED` is reported and not compared. So is one that either side logged
 as `rows: timeout`, which has no rows to compare; `--max-timeouts N` (default
-0) is how many of those a pass allows.
+0) is how many Ravel-side timeouts a pass allows. A run that compared no
+statement at all fails.
 
 The exit codes are:
 
 - 0: every compared statement is inside its band.
 - 1: a statement is outside its band, missing or errored on either side,
-  present on one side only, more statements timed out than `--max-timeouts`
-  allows, or the reference parses to no statement.
+  present on one side only, Ravel timed out on more statements than
+  `--max-timeouts` allows, no statement was compared, or the reference parses
+  to no statement.
 - 2: a usage error, or an input or band file that cannot be read.
 - 3: no reference, because the path does not exist or the file is empty. It
   never counts as a pass.

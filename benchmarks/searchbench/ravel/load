@@ -13,11 +13,17 @@
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
-sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS SEARCHBENCH_DATA_DIR
+# The server variables and token are used only after the ingest, compaction
+# and fold (the restart and the count), so they are checked here, before hours
+# of work a missing one would throw away.
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_SERVER_BIN RAVEL_SB_HTTP_PORT RAVEL_SB_TENANT RAVEL_SB_SHARDS \
+  SEARCHBENCH_DATA_DIR
 sb_state
 sb_store_env
 [ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
+[ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
 state="$RAVEL_SB_STATE_DIR"
+[ -s "$state/token" ] || sb_die "no $state/token: start the server (./start) before ./load"
 
 shopt -s nullglob
 parts=("$SEARCHBENCH_DATA_DIR"/part_*.parquet)
