@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Run one statement from stdin on /api/v1/sql, with the "start" and "end" the
+# load wrote to window.json.
+#
+#   stdout  one line per result row, cells tab-separated, NULL for a null.
+#   stderr  SEARCHBENCH_ROWS=<hits>, then, as the LAST line, curl's
+#           %{time_total} for the request (client round-trip seconds).
+#   exit    0 on HTTP 200 with a success body; non-zero, with the server's
+#           message on stderr, on any other status or an error body.
+#
+# Hits follow the statement's task tag in queries.sql: count and join
+# statements report the count they return, group_by statements the sum of
+# their "cnt" column, every other statement the rows it returns.
+#
+# A statement starting "UNSUPPORTED:" sends nothing, prints its reason on
+# stderr with no timing line and exits 0, which the driver records as a null
+# timing.
+#
+# Every call that reaches the server appends one JSON line to
+# $RAVEL_SB_STATE_DIR/stats.jsonl (see README.md for its fields).
+set -uo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+statement="$(cat)"
+statement="${statement%"${statement##*[![:space:]]}"}"
+statement="${statement#"${statement%%[![:space:]]*}"}"
+
+if [[ "$statement" == UNSUPPORTED:* ]]; then
+  printf '%s\n' "$statement" >&2
+  exit 0
+fi
+
+sb_require RAVEL_SB_STATE_DIR RAVEL_SB_HTTP_PORT
+sb_state
+window="$(sb_window_file)" || exit 1
+
+# The tag line nearest above the statement's own line in queries.sql. The
+# statement goes through the environment: awk -v would expand its backslashes.
+tag_line="$(SB_STATEMENT="$statement" awk '
+  BEGIN { s = ENVIRON["SB_STATEMENT"] }
+  /^[[:space:]]*--.*task=/ { tag = $0; next }
+  { line = $0; sub(/[[:space:]]+$/, "", line); sub(/^[[:space:]]+/, "", line)
+    if (line == s) { print tag; exit } }' "$SB_QUERIES")"
+tag="$(printf '%s' "$tag_line" | grep -oE 'Q[0-9]+' | head -n 1)"
+task="$(printf '%s' "$tag_line" | grep -oE 'task=[a-z_]+' | head -n 1 | cut -d= -f2)"
+
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+res="$(sb_post_sql "$statement" "$body" "$window")"
+curl_rc=$?
+code="${res%% *}"
+elapsed="${res#* }"
+
+call=$(($(cat "$RAVEL_SB_STATE_DIR/query.calls" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$call" >"$RAVEL_SB_STATE_DIR/query.calls"
+
+# stats_line OK ROWS HITS: one stats.jsonl line for this call.
+stats_line() {
+  local stats='{}'
+  if jq -e . "$body" >/dev/null 2>&1; then
+    stats="$(jq -c '(.stats // .data.stats // {}) as $s
+      | {s3GetRequests: ([$s.phases[]?.s3GetRequests // 0] | add),
+         s3GetWireBytes: ([$s.phases[]?.s3GetWireBytes // 0] | add),
+         s3ListRequests: ([$s.phases[]?.s3ListRequests // 0] | add),
+         segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}' "$body")" \
+      || stats='{}'
+  fi
+  jq -nc --arg tag "$tag" --arg task "$task" --argjson call "$call" --arg elapsed "$elapsed" \
+    --arg code "$code" --argjson ok "$1" --arg rows "$2" --arg hits "$3" --argjson s "$stats" \
+    '{tag: (if $tag == "" then null else $tag end), task: (if $task == "" then null else $task end),
+      call: $call, elapsed: ($elapsed | tonumber? // null), http_status: ($code | tonumber? // null),
+      ok: $ok, rows: ($rows | tonumber? // null), hits: ($hits | tonumber? // null)} + $s' \
+    >>"$RAVEL_SB_STATE_DIR/stats.jsonl"
+}
+
+if [ "$curl_rc" != 0 ]; then
+  stats_line false "" ""
+  printf 'ravel adapter: request failed (curl exit %s)\n' "$curl_rc" >&2
+  exit 1
+fi
+if [ "$code" != 200 ] || [ "$(jq -r '.status // empty' "$body" 2>/dev/null)" != success ]; then
+  stats_line false "" ""
+  msg="$(jq -r '.error // .message // empty' "$body" 2>/dev/null)"
+  [ -n "$msg" ] || msg="$(head -c 2000 "$body")"
+  printf 'ravel adapter: HTTP %s: %s\n' "$code" "$msg" >&2
+  exit 1
+fi
+
+rows="$(jq '.data.rows | length' "$body")" || { stats_line false "" ""; sb_die "response has no data.rows"; }
+case "$task" in
+  count | join)
+    hits="$(jq -r 'if (.data.rows | length) == 1 and (.data.rows[0] | length) == 1
+      then .data.rows[0][0] else empty end' "$body")" ;;
+  group_by)
+    hits="$(jq -r '([.data.columns[].name] | index("cnt")) as $c
+      | if $c == null then empty else ([.data.rows[][$c]] | add // 0) end' "$body")" ;;
+  *)
+    hits="$rows" ;;
+esac
+if ! [[ "$hits" =~ ^[0-9]+$ ]]; then
+  stats_line false "$rows" ""
+  sb_die "cannot read hits for task '${task:-untagged}' from the response: $(head -c 400 "$body")"
+fi
+stats_line true "$rows" "$hits"
+
+jq -r '.data.rows[] | map(if . == null then "NULL" elif type == "string" then
+  gsub("\\\\"; "\\\\") | gsub("\t"; "\\t") | gsub("\n"; "\\n") | gsub("\r"; "\\r")
+  else tostring end) | join("\t")' "$body"
+printf 'SEARCHBENCH_ROWS=%s\n' "$hits" >&2
+printf '%s\n' "$elapsed" >&2

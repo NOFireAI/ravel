@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Print the total bytes of every object under the tenant's prefix in the
+# bucket (data objects, commit records and catalog objects alike) as one
+# integer. The prefix comes from `ravel-cli tenancy resolve`; the listing from
+# the AWS CLI's list-objects-v2 (every page), against RAVEL_SB_S3_ENDPOINT when
+# one is set.
+set -uo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT
+sb_store_env
+command -v aws >/dev/null 2>&1 || sb_die "data-size needs the aws CLI on PATH"
+
+prefix="$(sb_cli tenancy resolve "$RAVEL_SB_TENANT")" || sb_die "ravel-cli tenancy resolve failed"
+[[ "$prefix" =~ ^t/[0-9a-zA-Z_-]+/$ ]] || sb_die "tenancy resolve printed no t/<hash>/ prefix: $prefix"
+
+aws_args=()
+export AWS_DEFAULT_REGION="$RAVEL_SB_REGION" AWS_PAGER=""
+if [ -n "${RAVEL_SB_S3_ENDPOINT:-}" ]; then
+  aws_args=(--endpoint-url "$RAVEL_SB_S3_ENDPOINT")
+  export AWS_ACCESS_KEY_ID="$RAVEL_SB_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$RAVEL_SB_S3_SECRET_KEY" \
+    AWS_EC2_METADATA_DISABLED=true
+fi
+listing="$(mktemp)"
+trap 'rm -f "$listing"' EXIT
+aws ${aws_args[@]+"${aws_args[@]}"} s3api list-objects-v2 --bucket "$RAVEL_SB_BUCKET" --prefix "$prefix" \
+  --output json >"$listing" || sb_die "listing s3://$RAVEL_SB_BUCKET/$prefix failed"
+# An empty prefix lists no Contents key, or no output at all.
+size="$(jq -s '[.[] | .Contents[]?.Size] | add // 0' "$listing")" \
+  || sb_die "cannot read the listing of s3://$RAVEL_SB_BUCKET/$prefix"
+[[ "$size" =~ ^[0-9]+$ ]] || sb_die "summed object size is not a whole number: $size"
+printf '%s\n' "$size"

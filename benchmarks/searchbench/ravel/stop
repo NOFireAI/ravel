@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Stop the ravel-server ./start launched. Idempotent: no server is success.
+set -uo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_state
+pid="$(sb_server_pid)"
+if [ -n "$pid" ]; then
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 600); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    printf '%s stop pid=%s escalated to SIGKILL\n' "$(sb_utc_now)" "$pid" >>"$RAVEL_SB_STATE_DIR/stamps.log"
+  fi
+fi
+rm -f "$RAVEL_SB_STATE_DIR/server.pid"
+exit 0

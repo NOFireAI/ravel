@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Print the version the driver records in its results: the running server's
+# /api/v1/status/buildinfo version, and the first 12 hex digits of the
+# server binary's sha256, which tells two builds of one version apart.
+set -uo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_HTTP_PORT
+v="$(curl -sS --max-time 5 "http://127.0.0.1:$RAVEL_SB_HTTP_PORT/api/v1/status/buildinfo" \
+  | jq -r '.data.version // empty' 2>/dev/null)"
+sha="$(sha256sum "$RAVEL_SB_SERVER_BIN" | cut -c1-12)" || exit 1
+printf '%s (server sha256 %s)\n' "${v:-unknown}" "$sha"

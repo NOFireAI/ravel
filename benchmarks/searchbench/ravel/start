@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Start ravel-server (sql feature) against the configured store and return once
+# ./check passes. A server this state directory already runs is left alone.
+#
+# Every start writes server-<n>.log (the server's own startup and run log) and
+# settings-<n>.txt (that log's "resolved" lines, ANSI colour removed: each
+# performance default and cache size the server settled on, and its source),
+# and appends one line to stamps.log: the binary, its sha256 and the full flag
+# list.
+set -uo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_HTTP_PORT
+sb_state
+sb_store_env
+[ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
+
+if [ -n "$(sb_server_pid)" ]; then
+  exit 0
+fi
+
+state="$RAVEL_SB_STATE_DIR"
+if [ ! -s "$state/token" ]; then
+  (
+    umask 077
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$state/token"
+  ) || sb_die "cannot write $state/token"
+fi
+(
+  umask 077
+  printf '%s=%s\n' "$(cat "$state/token")" "$RAVEL_SB_TENANT" >"$state/tenant-tokens"
+) || sb_die "cannot write $state/tenant-tokens"
+
+flags=(--store s3 --tenant-hash-unkeyed --shards "$RAVEL_SB_SHARDS"
+  --tenant-token-file "$state/tenant-tokens"
+  --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
+  --cache-max-bytes 0)
+extra=()
+if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
+  read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
+fi
+
+server_bin="$RAVEL_SB_SERVER_BIN"
+[[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"
+n=$(($(cat "$state/server.count" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$n" >"$state/server.count"
+log="$state/server-$n.log"
+# The server runs from the state directory: a cwd-relative default, such as
+# its SQL spill directory, lands there and not in the adapter's directory.
+cd "$state" || sb_die "cannot enter $state"
+nohup "$server_bin" "${flags[@]}" ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
+pid=$!
+printf '%s\n' "$pid" >"$state/server.pid"
+sha="$(sha256sum "$RAVEL_SB_SERVER_BIN" | cut -d' ' -f1)"
+printf '%s start n=%s pid=%s bin=%s sha256=%s flags=%q extra=%q\n' \
+  "$(sb_utc_now)" "$n" "$pid" "$RAVEL_SB_SERVER_BIN" "$sha" "${flags[*]}" \
+  "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" >>"$state/stamps.log"
+
+deadline=$(($(date +%s) + ${RAVEL_SB_START_TIMEOUT:-180}))
+while :; do
+  if "$SB_HERE/check"; then
+    break
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    printf 'ravel adapter: ravel-server exited before it answered SELECT 1; last lines of %s:\n' "$log" >&2
+    tail -n 20 "$log" >&2
+    rm -f "$state/server.pid"
+    exit 1
+  fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    sb_die "ravel-server pid $pid did not answer SELECT 1 within ${RAVEL_SB_START_TIMEOUT:-180}s; see $log"
+  fi
+  sleep 0.5
+done
+sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -E 'resolved' >"$state/settings-$n.txt" || true
+printf '%s ready n=%s pid=%s\n' "$(sb_utc_now)" "$n" "$pid" >>"$state/stamps.log"
