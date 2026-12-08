@@ -14,8 +14,9 @@
 #      data_bucket's objects, s3:ListBucket on data_bucket, s3:GetObject under
 #      the run's in/ and s3:PutObject under its out/, refusing with the role's
 #      name and the action otherwise;
-#   4. uploads kit.tgz (box/run.sh, lib/sbkit.py, the existing launch kit's
-#      lib/kit.py and the adapter directory, with a SHA256SUMS sidecar),
+#   4. uploads kit.tgz (box/run.sh, box/body_precheck.py, lib/sbkit.py, the
+#      existing launch kit's lib/kit.py and the adapter directory, with a
+#      SHA256SUMS sidecar),
 #      kit.sha256 and the resolved run.toml (defaults filled in,
 #      hits_reference left out) to s3://<bucket>/<prefix>/runs/<run-id>/in/;
 #   5. writes the teardown record runs/<run-id>/teardown.json (instance id

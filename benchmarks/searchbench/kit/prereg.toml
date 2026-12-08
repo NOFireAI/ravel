@@ -40,6 +40,18 @@ min = 0
 max = 0
 source = "#4991 pre-registration, predicted"
 
+[band.otel_logs_1m.answered]
+# On 1M rows every supported statement answers well inside the cap; a smoke run
+# where they time out is a broken configuration, not a result.
+min = 66
+max = 66
+source = "predicted: the 66 supported statements of ADR-4991 decision 6, all answered on 1M rows (PR #4997 review)"
+
+[band.otel_logs_1m.timeouts]
+min = 0
+max = 0
+source = "predicted: no 60 s cap reached on 1M rows (PR #4997 review)"
+
 [band.otel_logs_100m.rows_loaded]
 min = 100000000
 max = 100000000
@@ -54,6 +66,11 @@ source = "#4991 pre-registration, predicted"
 min = 0
 max = 0
 source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.answered]
+min = 60
+max = 66
+source = "predicted: at most 6 of the 66 supported statements reach the 60 s cap on 100M rows (PR #4997 review)"
 
 [band.otel_logs_1b.rows_loaded]
 min = 1000000000
