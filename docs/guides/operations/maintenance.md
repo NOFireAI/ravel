@@ -29,7 +29,9 @@ and [which processes fold](#which-processes-fold) covers the catalog fold.
 ## Running the maintenance loop
 
 **Continuously.** `ravel-server --mode maintain` runs the loop per tenant, over
-all three signals and every shard, on `--maintain-interval-secs` (default 300).
+all three signals and every shard. A pass that compacted a bucket is followed
+by the next one at once; a pass that compacted nothing sleeps
+`--maintain-interval-secs` (default 300) first.
 It needs a backend that reports the `multipart` capability. It serves no
 ingest or query routes, and it still binds `--listen-http` for liveness.
 It also requires `--maintain-key-file`, the keys that sign and verify the
@@ -53,15 +55,15 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 
 | Flag | Default | What to change it for |
 |---|---|---|
-| `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
+| `--maintain-interval-secs` | `300` | How long the loop sleeps after a pass that compacted nothing. A pass that compacted a bucket is followed at once. So is a pass that compacted nothing, failed on no unit and left units deferred by admission, but not twice in a row. A pass that compacted nothing and failed on any unit sleeps the interval, so a pass that keeps failing does not spin. `0` is refused at startup. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
-| `--maintain-scratch-dir` | unset | The local directory the two-level RLOG merge writes its level-1 runs under. Set it to compact a log bucket whose cursor merge would decode more than 16 rows per input record and more than 10 million rows in all; without it that bucket is refused and counted under `ravel_maintain_compaction_refused_total{reason="geometry"}`. The directory is a cache: each unit's runs are wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first two-level merge locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 1.3 times the stored input bytes of the largest bucket it merges: a unit is admitted only when that much is free, and is otherwise refused under `reason="scratch_headroom"`. |
-| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>` under the system temporary directory | The local directory the two-level RLOG merge and the scatter route write their scratch under. Omitted, the process creates its own directory under the system temporary directory at startup; either way the resolved directory is logged once at startup with `source` `configured` or `default`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so durability never depends on it and an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 300 percent of its stored input bytes is free and the two-level merge when 130 percent is, and a unit neither can admit is refused under `reason="scratch_headroom"`. Point it at a volume of that size when the temporary directory is smaller. |
+| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. `0` is refused at startup. |
+| `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0` is refused at startup. |
+| `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0` is refused at startup. |
+| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0` is refused at startup. |
 | `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. |
 | `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
 
@@ -529,7 +531,7 @@ level2_workers=<n> level2_ranges=<n>`. The worker counts are the ones the
 merge ran with, after any cap, not the flags' values, and `level2_ranges` is
 the number of ranges level 2 cut. A refused bucket's outcome names the reason.
 
-### One-pass scatter route (off by default)
+### One-pass scatter route (on by default)
 
 The two-level merge decodes and encodes every row twice, once per level. The
 scatter route builds the same unit in one pass instead. It decodes each input
@@ -538,22 +540,24 @@ segment once from them, in the order the two-level merge emits the same rows.
 At the same settings it publishes the same segment keys and bytes and the
 same compaction record as the two-level merge.
 
-The route is off by default. It is turned on by the compactor setting
-`rlog_scatter_route`, which `ravel-cli maintain compact-bucket` and
-`compact-tenant` set with `--scatter`, and a `--mode maintain` server with
-`--maintain-rlog-scatter`. `--scatter` needs `--scratch-dir`, and
-`--scatter-scratch-need-percent <n>` sets the route's scratch need to `<n>`
-percent of a unit's stored input bytes, 130 by default. Both are refused
-before any store request when given without what they need, and so is a
-percentage below 100. The server's spellings follow the same rules and are
-refused at startup: `--maintain-rlog-scatter` needs `--maintain-scratch-dir`,
-and `--maintain-rlog-scatter-scratch-need-percent <n>` needs
-`--maintain-rlog-scatter` and is at least 100. `--scatter-spill-workers <n>`
-and `--scatter-group-memory-bytes <n>` (on the server,
+The compactor setting `rlog_scatter_route` turns the route on, and it is on
+by default. A `--mode maintain` server runs it unless
+`--no-maintain-rlog-scatter` is given; `--maintain-rlog-scatter` states it
+explicitly, and the later of the two spellings wins. `ravel-cli maintain
+compact-bucket` and `compact-tenant` run it only with `--scatter`.
+`--scatter` needs `--scratch-dir`, and `--scatter-scratch-need-percent <n>`
+sets the route's scratch need to `<n>` percent of a unit's stored input
+bytes, 300 by default. Both are refused before any store request when given
+without what they need, and so is a percentage below 100. The server's
+spellings are refused at startup: `--maintain-rlog-scatter` outside `--mode
+maintain` needs `--maintain-scratch-dir`, and
+`--maintain-rlog-scatter-scratch-need-percent <n>` is refused with the route
+off or below 100. `--scatter-spill-workers <n>` and
+`--scatter-group-memory-bytes <n>` (on the server,
 `--maintain-rlog-scatter-spill-workers` and
 `--maintain-rlog-scatter-group-memory-bytes`) set the spill's worker count
-and group memory, described under **Workers and memory** below; each needs
-the route flag and is refused at 0. When the route is
+and group memory, described under **Workers and memory** below; each is
+refused with the route off and at 0. When the route is
 on, only a compaction unit that would otherwise take the two-level merge
 reaches it: a unit that merges in one pass keeps that merge, and rewrites and
 erasure rewrites never reach the route. It uses the two-level merge's scratch
@@ -592,11 +596,12 @@ abandons the run.
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured spill worker count or `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 
-The default need is the two-level merge's figure, not one measured for this
-route. The spill writes one fragment per stream per group of inputs, so a
-unit whose groups each hold one or two inputs can write more than 1.3 times
-its stored bytes. On the test fixtures it wrote 2 to 3 times. Such a unit is
-refused as `scratch_need` and built by the two-level merge.
+The default need is 300 percent. A real shard-hour of the logs benchmark
+spilled 1.62 times its stored bytes with zstd scratch pieces, and lz4 pieces
+measured 1.4 times larger on the fixture; 300 leaves room for both. The
+spill writes one fragment per stream per group of inputs, so a unit whose
+groups each hold one or two inputs can write more than its need. Such a unit
+is refused as `scratch_need` and built by the two-level merge.
 `--scatter-scratch-need-percent` (on the server,
 `--maintain-rlog-scatter-scratch-need-percent`) raises the route's need
 alone: the two-level merge that builds a refused unit is still admitted at

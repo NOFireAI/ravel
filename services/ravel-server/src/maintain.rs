@@ -15338,10 +15338,10 @@ mod tests {
     /// it; a pass that only left units deferred by admission is followed at
     /// once, but a second such pass in a row waits.
     ///
-    /// Non-vacuity, each flip named: make `PassPacer::rerun_now` return
-    /// `false` (a loop that always sleeps the interval) and the first gap is a
-    /// full interval; make it return `true` (a loop that never sleeps) and the
-    /// idle gap is zero.
+    /// Non-vacuity, each flip named: in `run_loop`, replace the condition of
+    /// `let wait = if pacer.rerun_now(pass)` with `false` (a loop that always
+    /// sleeps the interval) and the first gap reads 1.1 s; with `true` (a loop
+    /// that never sleeps) and the idle gap reads 0 ns.
     #[tokio::test(start_paused = true)]
     async fn the_loop_reruns_at_once_after_compacting_and_waits_after_nothing_or_a_failure() {
         let interval = Duration::from_secs(1);

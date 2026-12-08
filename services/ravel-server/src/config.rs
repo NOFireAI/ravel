@@ -2046,8 +2046,9 @@ pub struct MaintenanceArgs {
     /// directory. A running unit whose next run write would take the
     /// directory past the cap stops before that write and is refused under
     /// `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`.
-    /// Omitted, the volume's free bytes alone decide. Zero, or a
-    /// value without `--maintain-scratch-dir`, is refused at startup.
+    /// Omitted, the volume's free bytes alone decide. Zero, or a value
+    /// outside `--mode maintain` without `--maintain-scratch-dir`, is refused
+    /// at startup.
     #[arg(long = "maintain-scratch-max-bytes", value_name = "BYTES")]
     pub maintain_scratch_max_bytes: Option<u64>,
 
@@ -2055,8 +2056,8 @@ pub struct MaintenanceArgs {
     /// many level-1 groups of one bucket merge at once, each under its share
     /// of the unit's memory ceiling. Omitted, it is derived per bucket from the
     /// unit's share of the usable cores and the largest count whose groups
-    /// still fit. Zero, or a value without `--maintain-scratch-dir`, is
-    /// refused at startup.
+    /// still fit. Zero, or a value outside `--mode maintain` without
+    /// `--maintain-scratch-dir`, is refused at startup.
     #[arg(long = "maintain-level1-workers", value_name = "N")]
     pub maintain_level1_workers: Option<usize>,
 
@@ -2065,15 +2066,16 @@ pub struct MaintenanceArgs {
     /// of the unit's memory ceiling. Omitted, it is derived jointly with the
     /// level-1 count from the unit's share of the usable cores. No more
     /// workers run than the bucket has ranges, and a count whose level-2 read
-    /// side does not fit the ceiling is refused. Zero, or a value without
-    /// `--maintain-scratch-dir`, is refused at startup.
+    /// side does not fit the ceiling is refused. Zero, or a value outside
+    /// `--mode maintain` without `--maintain-scratch-dir`, is refused at
+    /// startup.
     #[arg(long = "maintain-level2-workers", value_name = "N")]
     pub maintain_level2_workers: Option<usize>,
 
     /// The records per block a level-1 run is written at (ADR-3853 D2), 1,024
     /// by default. It changes the runs' blocks, and so what level 2 reads and
-    /// holds per run. Zero, or a value without `--maintain-scratch-dir`, is
-    /// refused at startup.
+    /// holds per run. Zero, or a value outside `--mode maintain` without
+    /// `--maintain-scratch-dir`, is refused at startup.
     #[arg(long = "maintain-run-block-records", value_name = "N")]
     pub maintain_run_block_records: Option<usize>,
 
@@ -2111,7 +2113,7 @@ pub struct MaintenanceArgs {
     /// groups fit the unit's merge memory ceiling together. A given count runs
     /// as given, even above the core share, and a unit whose workers do not
     /// fit the ceiling together falls back to the two-level merge
-    /// (`worker_memory`). Zero, or a value without `--maintain-rlog-scatter`,
+    /// (`worker_memory`). Zero, or a value with `--no-maintain-rlog-scatter`,
     /// is refused at startup.
     #[arg(long = "maintain-rlog-scatter-spill-workers", value_name = "N")]
     pub maintain_rlog_scatter_spill_workers: Option<usize>,
@@ -2121,8 +2123,8 @@ pub struct MaintenanceArgs {
     /// ceiling over the spill workers when that is smaller. A given size is
     /// used as given; the derived spill worker count falls until the workers
     /// fit the ceiling with it, and a unit where they cannot falls back to
-    /// the two-level merge (`worker_memory`). Zero, or a value without
-    /// `--maintain-rlog-scatter`, is refused at startup.
+    /// the two-level merge (`worker_memory`). Zero, or a value with
+    /// `--no-maintain-rlog-scatter`, is refused at startup.
     #[arg(long = "maintain-rlog-scatter-group-memory-bytes", value_name = "N")]
     pub maintain_rlog_scatter_group_memory_bytes: Option<u64>,
 
