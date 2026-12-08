@@ -1203,9 +1203,13 @@ pub struct Cli {
     #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
     pub emit_declared_stat_aggregates: bool,
 
-    /// How often each tenant's maintenance task (`--mode maintain`) wakes up to
-    /// run retention, compaction, and the sweeper over every shard, in seconds.
-    /// Zero is refused at startup.
+    /// How long the maintenance loop (`--mode maintain`) sleeps, in seconds,
+    /// after a pass of retention, compaction, and the sweeper over every
+    /// shard that compacted nothing. A pass that compacted a bucket is
+    /// followed at once; so is one that compacted nothing, failed nowhere and
+    /// left units deferred by admission, but not twice in a row. A pass that
+    /// compacted nothing and failed on any unit sleeps this interval. Zero is
+    /// refused at startup.
     #[arg(long, default_value_t = 300)]
     pub maintain_interval_secs: u64,
 
@@ -19528,7 +19532,7 @@ mod tests {
     /// `--maintain-rlog-scatter` reaches `CompactorConfig::rlog_scatter_route`
     /// and `--maintain-rlog-scatter-scratch-need-percent` reaches
     /// `rlog_scatter_scratch_need_percent`. Omitted, both stay at
-    /// `CompactorConfig::default()`'s values (route off, 130 percent), with or
+    /// `CompactorConfig::default()`'s values (route on, 300 percent), with or
     /// without a scratch directory. `--maintain-rlog-scatter-spill-workers`
     /// and `--maintain-rlog-scatter-group-memory-bytes` reach
     /// `rlog_scatter_spill_workers` and `rlog_scatter_group_memory_bytes`,
@@ -19541,7 +19545,7 @@ mod tests {
                 defaults.rlog_scatter_route,
                 defaults.rlog_scatter_scratch_need_percent
             ),
-            (false, 130)
+            (true, 300)
         );
         for args in [&[][..], &["--maintain-scratch-dir", "/scratch"][..]] {
             let unset = compactor(args).expect("resolve");
@@ -19569,7 +19573,7 @@ mod tests {
                 route_only.rlog_scatter_route,
                 route_only.rlog_scatter_scratch_need_percent
             ),
-            (true, 130)
+            (true, 300)
         );
 
         for percent in [100u32, 175] {
@@ -19615,11 +19619,12 @@ mod tests {
         );
     }
 
-    /// The scatter route is refused at startup without
-    /// `--maintain-scratch-dir`, its need percent without
-    /// `--maintain-rlog-scatter` or below 100, and its spill workers and group
-    /// memory without `--maintain-rlog-scatter` or at zero, with the wording
-    /// `ravel-cli maintain` uses for its `--scatter` flags.
+    /// An explicit `--maintain-rlog-scatter` is refused at startup without a
+    /// scratch directory (outside `--mode maintain`, without
+    /// `--maintain-scratch-dir`), the route's need percent with the route off
+    /// or below 100, and its spill workers and group memory with the route off
+    /// or at zero. The route is off only when `--no-maintain-rlog-scatter` is
+    /// the later of the two spellings.
     #[test]
     fn maintain_rlog_scatter_flags_are_refused_without_their_prerequisites() {
         for (args, needle) in [
@@ -19639,16 +19644,24 @@ mod tests {
                 &[
                     "--maintain-scratch-dir",
                     "/scratch",
+                    "--no-maintain-rlog-scatter",
                     "--maintain-rlog-scatter-scratch-need-percent",
                     "150",
                 ][..],
-                "--maintain-rlog-scatter-scratch-need-percent has no effect without \
-                 --maintain-rlog-scatter",
+                "--maintain-rlog-scatter-scratch-need-percent has no effect with \
+                 --no-maintain-rlog-scatter",
             ),
             (
-                &["--maintain-rlog-scatter-scratch-need-percent", "150"][..],
-                "--maintain-rlog-scatter-scratch-need-percent has no effect without \
-                 --maintain-rlog-scatter",
+                &[
+                    "--mode",
+                    "maintain",
+                    "--maintain-rlog-scatter",
+                    "--no-maintain-rlog-scatter",
+                    "--maintain-rlog-scatter-scratch-need-percent",
+                    "150",
+                ][..],
+                "--maintain-rlog-scatter-scratch-need-percent has no effect with \
+                 --no-maintain-rlog-scatter",
             ),
             (
                 &[
@@ -19664,11 +19677,12 @@ mod tests {
                 &[
                     "--maintain-scratch-dir",
                     "/scratch",
+                    "--no-maintain-rlog-scatter",
                     "--maintain-rlog-scatter-spill-workers",
                     "4",
                 ][..],
-                "--maintain-rlog-scatter-spill-workers has no effect without \
-                 --maintain-rlog-scatter",
+                "--maintain-rlog-scatter-spill-workers has no effect with \
+                 --no-maintain-rlog-scatter",
             ),
             (
                 &[
@@ -19684,11 +19698,12 @@ mod tests {
                 &[
                     "--maintain-scratch-dir",
                     "/scratch",
+                    "--no-maintain-rlog-scatter",
                     "--maintain-rlog-scatter-group-memory-bytes",
                     "1073741824",
                 ][..],
-                "--maintain-rlog-scatter-group-memory-bytes has no effect without \
-                 --maintain-rlog-scatter",
+                "--maintain-rlog-scatter-group-memory-bytes has no effect with \
+                 --no-maintain-rlog-scatter",
             ),
             (
                 &[
@@ -19704,6 +19719,106 @@ mod tests {
             let err = compactor(args).expect_err("refused");
             assert!(err.to_string().contains(needle), "{args:?}: {err:#}");
         }
+    }
+
+    /// The proposed defaults (issue #3853): with no maintain flag a
+    /// `--mode maintain` process resolves `ravel-maintain-scratch-<pid>` under
+    /// the system temporary directory as its scratch directory, with the
+    /// scatter route on at a 300 percent need; `--no-maintain-rlog-scatter`
+    /// turns the route off unless `--maintain-rlog-scatter` comes after it; a
+    /// configured `--maintain-scratch-dir` wins over the default; another mode
+    /// resolves no directory; and the route's knobs are accepted without the
+    /// route flag, since the route is on.
+    #[test]
+    fn maintain_mode_defaults_to_a_temp_scratch_dir_and_the_scatter_route() {
+        let want =
+            std::env::temp_dir().join(format!("ravel-maintain-scratch-{}", std::process::id()));
+        assert_eq!(
+            default_maintain_scratch_dir(&std::env::temp_dir(), std::process::id()),
+            want
+        );
+        let bare = compactor(&["--mode", "maintain"]).expect("resolve");
+        assert_eq!(bare.scratch_dir.as_deref(), Some(want.as_path()));
+        assert!(bare.rlog_scatter_route);
+        assert_eq!(bare.rlog_scatter_scratch_need_percent, 300);
+        assert_eq!(
+            cli(&["--mode", "maintain"]).resolve_maintain_scratch_dir(),
+            Some((want.clone(), MaintainScratchDirSource::Default))
+        );
+
+        let off =
+            compactor(&["--mode", "maintain", "--no-maintain-rlog-scatter"]).expect("resolve");
+        assert!(!off.rlog_scatter_route);
+        assert_eq!(off.scratch_dir.as_deref(), Some(want.as_path()));
+        let on_again = compactor(&[
+            "--mode",
+            "maintain",
+            "--no-maintain-rlog-scatter",
+            "--maintain-rlog-scatter",
+        ])
+        .expect("resolve");
+        assert!(on_again.rlog_scatter_route);
+
+        let configured = compactor(&["--mode", "maintain", "--maintain-scratch-dir", "/scratch"])
+            .expect("resolve");
+        assert_eq!(
+            configured.scratch_dir.as_deref(),
+            Some(std::path::Path::new("/scratch"))
+        );
+        assert_eq!(
+            cli(&["--mode", "maintain", "--maintain-scratch-dir", "/scratch"])
+                .resolve_maintain_scratch_dir(),
+            Some((
+                PathBuf::from("/scratch"),
+                MaintainScratchDirSource::Configured
+            ))
+        );
+
+        for mode in ["all", "query", "gateway"] {
+            assert_eq!(
+                compactor(&["--mode", mode]).expect("resolve").scratch_dir,
+                None,
+                "--mode {mode}"
+            );
+        }
+
+        let knobs = compactor(&[
+            "--mode",
+            "maintain",
+            "--maintain-level1-workers",
+            "2",
+            "--maintain-rlog-scatter-scratch-need-percent",
+            "250",
+            "--maintain-rlog-scatter-spill-workers",
+            "8",
+        ])
+        .expect("the default directory and route admit their knobs");
+        assert_eq!(
+            (
+                knobs.level1_workers,
+                knobs.rlog_scatter_scratch_need_percent,
+                knobs.rlog_scatter_spill_workers
+            ),
+            (Some(2), 250, Some(8))
+        );
+    }
+
+    /// The startup step creates a missing scratch directory, accepts an
+    /// existing one, and refuses a path that is a file.
+    #[test]
+    fn prepare_maintain_scratch_dir_creates_the_directory_and_refuses_a_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("a").join("scratch");
+        prepare_maintain_scratch_dir(&dir).expect("creates");
+        assert!(dir.is_dir());
+        prepare_maintain_scratch_dir(&dir).expect("an existing directory is accepted");
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").expect("write");
+        let err = prepare_maintain_scratch_dir(&file).expect_err("a file is refused");
+        assert!(
+            err.to_string().contains("maintain scratch directory"),
+            "{err:#}"
+        );
     }
 
     /// The compactor's memory split target with the flag unset is derived

@@ -1496,7 +1496,8 @@ impl MaintenanceOwnershipMetrics {
 #[derive(Debug, Clone)]
 pub struct MaintenanceTaskConfig {
     pub enabled: bool,
-    /// Pause between maintenance passes (`--maintain-interval-secs`). A zero
+    /// Pause after a maintenance pass that compacted nothing
+    /// (`--maintain-interval-secs`; the loop's `PassPacer` decides). A zero
     /// interval is refused at startup with [`SpawnError::ZeroMaintainInterval`],
     /// whether or not the loop is enabled: `validate_loop_intervals` checks it
     /// regardless of `enabled`, matching `Cli::validate`.
@@ -1904,10 +1905,8 @@ impl PassPacer {
     /// Whether the pass after `pass` starts at once instead of after the
     /// interval.
     fn rerun_now(&mut self, pass: PassPacing) -> bool {
-        let deferred_rerun = pass.compacted == 0
-            && pass.failed == 0
-            && pass.deferred > 0
-            && !self.deferred_rerun;
+        let deferred_rerun =
+            pass.compacted == 0 && pass.failed == 0 && pass.deferred > 0 && !self.deferred_rerun;
         self.deferred_rerun = deferred_rerun;
         pass.compacted > 0 || deferred_rerun
     }
@@ -15296,6 +15295,107 @@ mod tests {
             tokio::task::yield_now().await;
         }
         pred()
+    }
+
+    /// Runs `run_loop` over the liveness context with a 1 s interval, its
+    /// passes replaced by `script` in order (an idle pass once it runs out),
+    /// until `passes` have completed. Returns the virtual instant each pass
+    /// ended at.
+    async fn scripted_pass_ends(
+        script: Vec<PassPacing>,
+        passes: usize,
+    ) -> Vec<tokio::time::Instant> {
+        let clock = ravel_maintain::FixedClock::new(1_700_000_000_000_000_000);
+        let (mut ctx, _ownership, _metrics) = liveness_loop_context(clock, Arc::new(|| {})).await;
+        let ends = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ends);
+        ctx.pass_hook = Arc::new(move |_real| {
+            let mut ends = seen.lock();
+            let pass = script.get(ends.len()).copied().unwrap_or_default();
+            ends.push(tokio::time::Instant::now());
+            pass
+        });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_loop(ctx, shutdown_rx));
+        let done = advance_until(400, Duration::from_millis(100), || {
+            ends.lock().len() >= passes
+        })
+        .await;
+        shutdown_tx.send(()).expect("send shutdown");
+        let _ = handle.await;
+        assert!(
+            done,
+            "{passes} passes must complete, saw {}",
+            ends.lock().len()
+        );
+        let ends = ends.lock().clone();
+        ends
+    }
+
+    /// The loop's pacing (issue #3853): a pass that compacted a bucket is
+    /// followed by the next one without waiting the interval; a pass that
+    /// found nothing waits it; a pass that compacted nothing and failed waits
+    /// it; a pass that only left units deferred by admission is followed at
+    /// once, but a second such pass in a row waits.
+    ///
+    /// Non-vacuity, each flip named: make `PassPacer::rerun_now` return
+    /// `false` (a loop that always sleeps the interval) and the first gap is a
+    /// full interval; make it return `true` (a loop that never sleeps) and the
+    /// idle gap is zero.
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_reruns_at_once_after_compacting_and_waits_after_nothing_or_a_failure() {
+        let interval = Duration::from_secs(1);
+        let compacted = PassPacing {
+            compacted: 1,
+            ..PassPacing::default()
+        };
+        let failed = PassPacing {
+            failed: 1,
+            ..PassPacing::default()
+        };
+        let deferred = PassPacing {
+            deferred: 1,
+            ..PassPacing::default()
+        };
+        let idle = PassPacing::default();
+        let ends =
+            scripted_pass_ends(vec![compacted, idle, failed, deferred, deferred, idle], 7).await;
+        let gaps: Vec<Duration> = ends.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps[0] < interval / 2, "after a compaction: {gaps:?}");
+        assert!(gaps[1] >= interval, "after an idle pass: {gaps:?}");
+        assert!(gaps[2] >= interval, "after a failed pass: {gaps:?}");
+        assert!(gaps[3] < interval / 2, "after a deferral: {gaps:?}");
+        assert!(
+            gaps[4] >= interval,
+            "after a second deferral in a row: {gaps:?}"
+        );
+        assert!(gaps[5] >= interval, "after an idle pass: {gaps:?}");
+    }
+
+    /// The pacer's rules pass by pass: compaction reruns whatever else the
+    /// pass saw, a failure with nothing compacted waits, and a deferral reruns
+    /// once in a row.
+    #[test]
+    fn pass_pacer_reruns_on_compaction_and_bounds_failures_and_deferrals() {
+        let mut pacer = PassPacer::default();
+        let pass = |compacted, deferred, failed| PassPacing {
+            compacted,
+            deferred,
+            failed,
+        };
+        assert!(pacer.rerun_now(pass(1, 0, 0)));
+        assert!(pacer.rerun_now(pass(2, 0, 3)), "compacted and failed");
+        assert!(!pacer.rerun_now(pass(0, 0, 0)), "idle");
+        assert!(!pacer.rerun_now(pass(0, 0, 1)), "failed, nothing compacted");
+        assert!(!pacer.rerun_now(pass(0, 2, 1)), "deferred and failed");
+        assert!(pacer.rerun_now(pass(0, 2, 0)), "first deferral");
+        assert!(!pacer.rerun_now(pass(0, 2, 0)), "second deferral in a row");
+        assert!(pacer.rerun_now(pass(0, 2, 0)), "the wait reset the bound");
+        assert!(pacer.rerun_now(pass(1, 2, 0)), "compacted");
+        assert!(
+            pacer.rerun_now(pass(0, 2, 0)),
+            "deferral after a compaction"
+        );
     }
 
     /// Deliverable 1+2: a completed cycle stamps
