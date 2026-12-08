@@ -87,12 +87,14 @@ Consequences section. The smaller ones are rough guesses.
 | `otel_logs_1b`, 3 rounds | about 6 to 10 | about 30 to 60 GB |
 
 The user-data's first command arms `shutdown -h +<max_hours * 60>` (default
-14 hours), and the instance terminates on shutdown, so a stuck run costs at
+24 hours), and the instance terminates on shutdown, so a stuck run costs at
 most `max_hours` plus the boot time.
 
 ## Teardown rule
 
-The box never deletes the tenant's data: later rounds and reruns query it.
+The box never deletes the tenant's data: rounds 2 to N query it. Each run
+needs its own empty data bucket, and `launch.sh` refuses one that holds any
+object, so one run's teardown cannot empty another run's tenant.
 After each scale's report is written, run `teardown.sh RUN_ID`, read what it
 would delete, then run it again with `--yes`. It deletes the objects in
 `data_bucket` and terminates the instance if it is still running. It never

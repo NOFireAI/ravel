@@ -53,8 +53,7 @@
 # role, falling back to `shutdown -h now`. A failing step writes FAILED
 # (`FAILED step=<name> at=<UTC>`, then the last 20 lines of run.log), uploads
 # out/ and FAILED, and terminates the same way. The tenant's data in
-# data_bucket stays: later rounds and reruns query it, and teardown.sh
-# deletes it.
+# data_bucket stays: rounds 2 to N query it, and teardown.sh deletes it.
 #
 # KIT_ROOT (default /root) and KIT_SB_ROOT (default /mnt/sb) relocate every
 # path; KIT_IMDS relocates the instance metadata service; KIT_NVME_DEV names
@@ -284,6 +283,7 @@ run_round() {
     export RAVEL_SB_SERVER_BIN="$BIN_DIR/ravel-server" RAVEL_SB_CLI_BIN="$BIN_DIR/ravel-cli"
     export RAVEL_SB_BUCKET="$DATA_BUCKET" RAVEL_SB_REGION="$REGION" RAVEL_SB_TENANT="$TENANT"
     export RAVEL_SB_SHARDS="$SHARDS" RAVEL_SB_HTTP_PORT="$HTTP_PORT" RAVEL_SB_STATE_DIR="$STATE_DIR"
+    export RAVEL_SB_SCRATCH_DIR="$SB_ROOT/scratch"
     [ -z "$EXTRA_FLAGS" ] || export RAVEL_SB_SERVER_EXTRA_FLAGS="$EXTRA_FLAGS"
     export SEARCHBENCH_DATA_DIR="$DATA_DIR" SEARCHBENCH_DATASET="$DATASET" SEARCHBENCH_CPU=on
     export SEARCHBENCH_RESULTS="results/round-$n.json" SEARCHBENCH_PYTHON="$VENV/bin/python"
@@ -310,6 +310,7 @@ count_rows() {
     export RAVEL_SB_SERVER_BIN="$BIN_DIR/ravel-server" RAVEL_SB_CLI_BIN="$BIN_DIR/ravel-cli"
     export RAVEL_SB_BUCKET="$DATA_BUCKET" RAVEL_SB_REGION="$REGION" RAVEL_SB_TENANT="$TENANT"
     export RAVEL_SB_SHARDS="$SHARDS" RAVEL_SB_HTTP_PORT="$HTTP_PORT" RAVEL_SB_STATE_DIR="$STATE_DIR"
+    export RAVEL_SB_SCRATCH_DIR="$SB_ROOT/scratch"
     [ -z "$EXTRA_FLAGS" ] || export RAVEL_SB_SERVER_EXTRA_FLAGS="$EXTRA_FLAGS"
     ./start >/dev/null 2>&1 || true
     local i ok=0

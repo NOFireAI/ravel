@@ -32,7 +32,8 @@ prefix = "searchbench-kit"
 
 # The bucket Ravel stores the tenant's data in. It must differ from bucket:
 # Ravel writes its objects at the bucket root, and teardown.sh empties this
-# bucket (it never deletes the bucket itself). Use one dedicated to the kit.
+# bucket (it never deletes the bucket itself). Use a new, empty bucket for each
+# run: launch.sh refuses one that holds any object.
 data_bucket = "FILL-IN-DATA-BUCKET"
 
 # The instance profile the box runs as. launch.sh checks with
@@ -62,7 +63,7 @@ shards = 8
 
 # Optional: hours after boot at which the box powers off whatever is running
 # (it terminates on shutdown). Default 14, 1 to 48.
-# max_hours = 14
+# max_hours = 24
 
 # Optional: where the box clones Ravel from. Default the public repository.
 # repo_url = "https://github.com/NOFireAI/ravel.git"
@@ -70,4 +71,4 @@ shards = 8
 # Optional: a local path to the reference hits file for ../check-hits.
 # fetch.sh reads it on this machine; launch.sh leaves it out of the run.toml
 # it uploads. Keep it out of the repository.
-# hits_reference = "/path/to/reference-hits.json"
+# hits_reference = "/path/to/round-1.results.log.gz"

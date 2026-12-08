@@ -45,7 +45,7 @@ filters=""
 ids=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --region|--query|--output|--instance-profile-name|--policy-source-arn|--name|--image-ids|--instance-types|--client-token|--image-id|--instance-type|--count|--iam-instance-profile|--instance-initiated-shutdown-behavior|--metadata-options|--block-device-mappings|--tag-specifications|--subnet-id|--security-group-ids|--key-name|--resource-arns)
+    --region|--query|--output|--instance-profile-name|--policy-source-arn|--name|--image-ids|--instance-types|--client-token|--image-id|--instance-type|--count|--iam-instance-profile|--instance-initiated-shutdown-behavior|--metadata-options|--block-device-mappings|--tag-specifications|--subnet-id|--security-group-ids|--key-name|--resource-arns|--bucket|--max-keys)
       shift 2; continue ;;
     --filters) filters="$2"; shift 2; continue ;;
     --instance-ids) ids="$2"; shift 2; continue ;;
@@ -72,6 +72,7 @@ case "${pos[0]:-} ${pos[1]:-}" in
         else mkdir -p "$(dirname "$f")" && cp "$src" "$f"; fi ;;
     esac
     ;;
+  "s3api list-objects-v2") echo "${STUB_DATA_KEYS:-0}" ;;
   "s3 ls") printf '2026-12-08 10:00:00        100 t/abc/x\nTotal Objects: 3\n   Total Size: 300\n' ;;
   "s3 rm") echo "delete: ${pos[2]}" ;;
   "ec2 describe-instance-types") echo "${STUB_ARCH:-arm64}" ;;
@@ -148,7 +149,7 @@ fi
 
 # Catches: the watchdog moved after anything that can fail, or a wrong length.
 ud_first="$(sed -n '/^DRY-RUN user-data:$/,/^DRY-RUN end user-data$/p' "$TMP/dry.err" | grep -v '^#\|^DRY-RUN' | head -n 1)"
-if [ "$ud_first" = "shutdown -h +840" ]; then
+if [ "$ud_first" = "shutdown -h +1440" ]; then
   pass "user-data arms the 14 h watchdog before anything else"
 else
   fail "watchdog" "first user-data command: '$ud_first'"
@@ -157,8 +158,8 @@ fi
 # Catches: hits_reference uploaded, or defaults not resolved for the box.
 stage="$(sed -n 's/^launch: staged files and records kept in //p' "$TMP/dry.err")"
 if [ -f "$stage/in/run.toml" ] && ! grep -q hits_reference "$stage/in/run.toml" \
-  && grep -q '^rounds = 3$' "$stage/in/run.toml" && grep -q '^max_hours = 14$' "$stage/in/run.toml"; then
-  pass "uploaded run.toml leaves hits_reference out and fills rounds = 3, max_hours = 14"
+  && grep -q '^rounds = 3$' "$stage/in/run.toml" && grep -q '^max_hours = 24$' "$stage/in/run.toml"; then
+  pass "uploaded run.toml leaves hits_reference out and fills rounds = 3, max_hours = 24"
 else
   fail "resolved run.toml" "$(cat "$stage/in/run.toml" 2>&1)"
 fi
@@ -207,6 +208,11 @@ sed 's/^data_bucket = .*/data_bucket = "kit-test-bucket"/' "$RUN_TOML" >"$TMP/sa
 refuse "refuses data_bucket equal to the runs bucket" 64 "data_bucket must differ from bucket" -- "$TMP/same.toml"
 { cat "$RUN_TOML"; echo 'data_prefix = "searchbench-kit/runs"'; } >"$TMP/dprefix.toml"
 refuse "refuses data_prefix, naming why" 64 "unknown key 'data_prefix'" -- "$TMP/dprefix.toml"
+
+# Catches: a data bucket shared with another run, which this run's teardown
+# would empty.
+refuse "refuses a data_bucket that is not empty" 64 "data_bucket kit-test-data is not empty" \
+  STUB_DATA_KEYS=1 -- "$RUN_TOML"
 
 # Catches: a denied simulate answer ignored, or the delete right not checked.
 refuse "refuses a role denied s3:DeleteObject on the data bucket" 65 "lacks s3:DeleteObject on arn:aws:s3:::kit-test-data/*" \
@@ -304,8 +310,9 @@ code=0
 bash "$KIT_SRC/teardown.sh" "$RUN_ID" --yes >"$TMP/tdy.out" 2>&1 || code=$?
 if [ "$code" = 0 ] && grep -q '^aws s3 rm .*s3://kit-test-data/' "$STUB_LOG" \
   && grep -q 'terminate-instances .*i-0aaaaaaaaaaaaaaaa' "$STUB_LOG" \
+  && [ "$(grep -nE 'terminate-instances|s3 rm' "$STUB_LOG" | head -n 1 | grep -c terminate-instances)" = 1 ] \
   && ! grep -qE 's3 rb|kit-test-bucket' "$STUB_LOG"; then
-  pass "teardown --yes empties data_bucket, terminates the running instance, leaves the runs bucket"
+  pass "teardown --yes terminates the running instance, then empties data_bucket, and leaves the runs bucket"
 else
   fail "teardown --yes" "exit $code; $(cat "$STUB_LOG")"
 fi
@@ -414,7 +421,7 @@ judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3
 # reads 200000 resolve bytes its hot tries do not, which that check flags.
 judge_case "judge leaves resolve bytes out of the leak check" 0 '^PASS +hot_cache_leaks +0 '
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
-judge_case "judge prints an unrecorded load CPU as ABSENT and passes" 0 '^ABSENT +load_cpu_s' load_cpu=none
+judge_case "judge fails a 1b run whose load record has no load CPU" 1 '^MISSING load_cpu_s' load_cpu=none
 
 # Catches: a smoke dataset judged on 1b's bands.
 sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$TMP/smoke.toml"
