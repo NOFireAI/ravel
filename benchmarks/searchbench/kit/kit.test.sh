@@ -374,7 +374,7 @@ out = sys.argv[1]
 opts = dict(a.split("=", 1) for a in sys.argv[2:])
 os.makedirs(out, exist_ok=True)
 unsupported = {13, 22, 23, 24, 59} | set(range(33, 54))
-timeouts = set(range(60, 70))
+timeouts = set() if opts.get("notimeouts") else set(range(60, 70))
 joins = set(range(84, 93))
 leak = opts.get("leak")
 for r in (1, 2, 3):
@@ -468,15 +468,26 @@ judge_case "judge fails a 1b run whose load record has no load CPU" 1 '^MISSING 
 
 # Catches: a smoke dataset judged on 1b's bands.
 sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$TMP/smoke.toml"
-python3 "$TMP/mkfix.py" "$TMP/smokefix" rows=1000000
+python3 "$TMP/mkfix.py" "$TMP/smokefix" rows=1000000 notimeouts=1
 code=0
 python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smokefix" >"$TMP/smoke.out" 2>&1 || code=$?
 # The smoke toml defaults to one round; the fixture's round 1 is what it reads.
 if [ "$code" = 0 ] && grep -q '^REPORT  cold_geomean_s' "$TMP/smoke.out" && grep -q '^PASS    rows_loaded' "$TMP/smoke.out" \
   && grep -q 'Every other figure is reported, not judged' "$TMP/smoke.out"; then
-  pass "judge on otel_logs_1m judges rows, unsupported and errored and reports the rest"
+  pass "judge on otel_logs_1m judges rows, unsupported, errored, answered and timeouts and reports the rest"
 else
   fail "smoke judge" "exit $code; $(tail -n 5 "$TMP/smoke.out")"
+fi
+# Catches: a smoke run whose statements time out judged green, which would let
+# a broken configuration through to the 100m and 1b runs.
+python3 "$TMP/mkfix.py" "$TMP/smoketo" rows=1000000
+code=0
+python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketo" >"$TMP/smoketo.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^MISS +answered.round1 +56 ' "$TMP/smoketo.out" \
+  && grep -qE '^MISS +timeouts.round1 +10 ' "$TMP/smoketo.out"; then
+  pass "judge on otel_logs_1m fails a run whose statements time out"
+else
+  fail "smoke timeouts" "exit $code; $(grep -E 'answered|timeouts' "$TMP/smoketo.out")"
 fi
 
 # --- fetch.sh --------------------------------------------------------------

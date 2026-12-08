@@ -68,8 +68,9 @@ benchmarks/searchbench/kit/teardown.sh RUN_ID --yes
 `fetch.sh` exits 3 if the box failed, and prints the failing step from the
 `FAILED` marker. It exits 4 while the box is still running. On
 `otel_logs_1b`, `judge` asserts every band in `prereg.toml`. On the two
-smaller datasets it asserts rows loaded, unsupported statements and errored
-statements, and prints every other figure as REPORT. The hot-cache leak check
+smaller datasets it asserts rows loaded, unsupported, errored and answered
+statements (all 66 supported ones on 1M with no timeout, at least 60 on
+100M), and prints every other figure as REPORT. The hot-cache leak check
 leaves out each try's `resolve` phase bytes: a cold try follows a restart and
 reads the catalog, which hot tries are served from the catalog cache.
 
