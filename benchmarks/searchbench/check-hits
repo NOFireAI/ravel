@@ -27,9 +27,13 @@ Exit codes:
      lacks a statement the other has, or the reference parses to no statement
   2  usage error, or an unreadable input or band file
   3  no reference: PATH does not exist or is empty. Never a pass.
+
+The first output line names the reference by file name and sha256, so a run's
+saved output says which reference it was judged against.
 """
 
 import argparse
+import hashlib
 import gzip
 import json
 import os
@@ -230,6 +234,9 @@ def main(argv):
         print(f"check-hits: {args.reference} parses to no statement", file=sys.stderr)
         return EXIT_FAIL
 
+    with open(args.reference, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    print(f"reference: {os.path.basename(args.reference)} sha256={digest}")
     failures = 0
     print(f"{'stmt':<5} {'reference':>14} {'ravel':>14} {'ratio':>10}  verdict")
     for q in sorted(set(reference) | set(ravel)):
