@@ -8,7 +8,10 @@
 # the local run.toml sets hits_reference, it then runs
 # benchmarks/searchbench/check-hits --reference <hits_reference> with the
 # round-1 results log and --max-timeouts from the dataset's timeouts band in
-# prereg.toml (or the room its answered band leaves). It keeps that output,
+# prereg.toml (or the room its answered band leaves under the supported
+# statement count, expected_statements less the unsupported band). That budget
+# covers Ravel's timeouts only: check-hits does not charge a reference-side
+# timeout to it. It keeps that output,
 # whose first line names the reference by file name and sha256, in
 # runs/<run-id>/check-hits.txt, and fails clearly when check-hits is absent.
 #
@@ -92,10 +95,12 @@ prereg = sbkit.parse_toml(sys.argv[2])
 ds = sbkit.parse_toml(sys.argv[3])["dataset"]
 timeouts = prereg.get("band.%s.timeouts" % ds)
 answered = prereg.get("band.%s.answered" % ds)
+unsupported = prereg.get("band.%s.unsupported" % ds)
 if timeouts:
     print(timeouts["max"])
-elif answered:
-    print(66 - answered["min"])
+elif answered and unsupported:
+    supported = prereg["meta"]["expected_statements"] - unsupported["max"]
+    print(supported - answered["min"])
 else:
     print(0)
 PY
