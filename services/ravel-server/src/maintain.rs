@@ -1764,6 +1764,7 @@ pub fn spawn(
         // Production has no test seam, so the per-cycle hook is a no-op. Tests
         // pass a closure that panics to exercise the supervisor's restart path.
         cycle_hook: Arc::new(|| {}),
+        pass_hook: Arc::new(|pass| pass),
     };
     let handle = tokio::spawn(run_supervisor(
         ctx,
@@ -1868,6 +1869,57 @@ struct LoopContext {
     /// boundary. A no-op in production; a test seam for driving a panic through
     /// the supervisor.
     cycle_hook: Arc<dyn Fn() + Send + Sync>,
+    /// Maps each completed pass's [`PassPacing`] before the loop reads it to
+    /// pick the next pass's start. The identity in production; a test seam for
+    /// driving the pacing with scripted passes.
+    pass_hook: Arc<dyn Fn(PassPacing) -> PassPacing + Send + Sync>,
+}
+
+/// What one completed maintenance pass did, as far as the loop's pacing
+/// reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PassPacing {
+    /// Buckets the pass compacted ([`MaintainReport::compacted`]).
+    pub(crate) compacted: usize,
+    /// Units compaction admission deferred to a later pass during this one.
+    pub(crate) deferred: u64,
+    /// Owned units whose scan failed this pass.
+    pub(crate) failed: u64,
+}
+
+/// Picks when the next maintenance pass starts. A pass that compacted a
+/// bucket is followed at once, since more sealed work may be waiting. A pass
+/// that compacted nothing waits the interval when any unit failed, so a pass
+/// that keeps failing cannot spin, and when it found nothing to do. One that
+/// only left units deferred by admission is followed at once, but not twice
+/// in a row: a deferral that a pass with nothing running does not clear waits
+/// the interval.
+#[derive(Debug, Default)]
+struct PassPacer {
+    /// The previous pass was rerun at once for deferred units alone.
+    deferred_rerun: bool,
+}
+
+impl PassPacer {
+    /// Whether the pass after `pass` starts at once instead of after the
+    /// interval.
+    fn rerun_now(&mut self, pass: PassPacing) -> bool {
+        let deferred_rerun = pass.compacted == 0
+            && pass.failed == 0
+            && pass.deferred > 0
+            && !self.deferred_rerun;
+        self.deferred_rerun = deferred_rerun;
+        pass.compacted > 0 || deferred_rerun
+    }
+}
+
+/// Units this process's compaction admission has deferred since it started,
+/// over every reason.
+fn admission_deferred_total() -> u64 {
+    ravel_maintain::compact::AdmissionDeferReason::ALL
+        .into_iter()
+        .map(ravel_maintain::compact::compaction_admission_deferred_total)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Backoff before the first restart after a panic. Doubles up to
@@ -2002,6 +2054,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         live_tx,
         refold,
         cycle_hook,
+        pass_hook,
     } = ctx;
     // One memo for the whole process, held across every tick and every
     // discovered tenant until shutdown. Its key includes
@@ -2150,6 +2203,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
     let discovery_sleep = tokio::time::sleep(jittered(interval, rng.as_ref()));
     tokio::pin!(discovery_sleep);
     let mut completed_cycles: u64 = 0;
+    let mut pacer = PassPacer::default();
     let exit = loop {
         tokio::select! {
             () = &mut discovery_sleep => {
@@ -2225,7 +2279,8 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         }
                     }
 
-                    run_discovery_cycle(
+                    let deferred_before = admission_deferred_total();
+                    let report = run_discovery_cycle(
                         store.as_ref(),
                         fallback_allow.as_deref(),
                         &compactor,
@@ -2241,6 +2296,14 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         refold.as_deref(),
                     )
                     .await;
+                    let pass = PassPacing {
+                        compacted: report.compacted,
+                        deferred: admission_deferred_total().saturating_sub(deferred_before),
+                        failed: MAINTAINED_SIGNALS
+                            .iter()
+                            .map(|signal| safety.units_scan_failed(*signal))
+                            .sum(),
+                    };
 
                     // Persist the updated memo, debounced (ADR-0065 decision 3): a
                     // tick whose terminal set and verify times are unchanged writes
@@ -2255,19 +2318,25 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         MemoSnapshotLimits::DEFAULT,
                     )
                     .await;
+                    (*pass_hook)(pass)
                 });
 
                 match cycle.catch_unwind().await {
-                    Ok(()) => {
+                    Ok(pass) => {
                         // The liveness stamp is written only on a cycle that
                         // actually completed, from the same injected clock the
                         // rest of the loop reads (issue #1683, mirroring
                         // `ravel_catalog_fold_last_success_timestamp_seconds`).
                         ownership.set_last_cycle_completed(clock.now_ns());
                         completed_cycles = completed_cycles.saturating_add(1);
+                        let wait = if pacer.rerun_now(pass) {
+                            Duration::ZERO
+                        } else {
+                            jittered(interval, rng.as_ref())
+                        };
                         discovery_sleep
                             .as_mut()
-                            .reset(tokio::time::Instant::now() + jittered(interval, rng.as_ref()));
+                            .reset(tokio::time::Instant::now() + wait);
                     }
                     Err(_panic) => {
                         // Count the panic and end this attempt; the supervisor
@@ -12343,6 +12412,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass| pass),
             },
             shutdown_rx,
         ));
@@ -14922,6 +14992,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass| pass),
             },
             shutdown_rx,
         ));
@@ -15014,6 +15085,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass| pass),
             },
             shutdown_rx,
         ));
@@ -15100,6 +15172,7 @@ mod tests {
                 worker,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass| pass),
             }
         };
 
@@ -15206,6 +15279,7 @@ mod tests {
             worker,
             refold: Some(Arc::new(RefoldQueue::default())),
             cycle_hook,
+            pass_hook: Arc::new(|pass| pass),
         };
         (ctx, ownership, metrics)
     }
