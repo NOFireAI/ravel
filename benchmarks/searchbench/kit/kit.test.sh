@@ -35,7 +35,8 @@ cat >"$STUBS/aws" <<'STUB'
 # STUB_DENY_ACTION: the IAM action simulate-principal-policy denies.
 # STUB_FAIL_RUN=1: run-instances fails. STUB_TAGGED_ID: the instance a lookup
 # by run tag finds. STUB_FAIL_PUT_KEY: an upload whose key holds it fails.
-# STUB_STATE: describe-instances' state (default running).
+# STUB_STATE: describe-instances' state (default running). STUB_NO_PROFILE=1:
+# the instance profile cannot be read.
 echo "aws $*" >>"$STUB_LOG"
 pos=()
 userdata=""
@@ -74,7 +75,9 @@ case "${pos[0]:-} ${pos[1]:-}" in
   "s3 ls") printf '2026-12-08 10:00:00        100 t/abc/x\nTotal Objects: 3\n   Total Size: 300\n' ;;
   "s3 rm") echo "delete: ${pos[2]}" ;;
   "ec2 describe-instance-types") echo "${STUB_ARCH:-arm64}" ;;
-  "iam get-instance-profile") echo "arn:aws:iam::123456789012:role/kit-test-role" ;;
+  "iam get-instance-profile")
+    [ -z "${STUB_NO_PROFILE:-}" ] || { echo "NoSuchEntity" >&2; exit 254; }
+    echo "arn:aws:iam::123456789012:role/kit-test-role" ;;
   "iam simulate-principal-policy")
     if [ "$action" = "${STUB_DENY_ACTION:-none}" ]; then echo implicitDeny; else echo allowed; fi ;;
   "ssm get-parameter") echo ami-0123456789abcdef0 ;;
@@ -129,6 +132,7 @@ code=0
 bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >"$TMP/dry.out" 2>"$TMP/dry.err" || code=$?
 if [ "$code" = 0 ] && grep -q '^DRY-RUN: aws ec2 run-instances --region us-east-1 .*--instance-type m8gd.4xlarge' "$TMP/dry.err" \
   && grep -q -- '--instance-initiated-shutdown-behavior terminate' "$TMP/dry.err" \
+  && grep -q -- '--metadata-options HttpTokens=required' "$TMP/dry.err" \
   && ! grep -q 'run-instances\|s3 cp' "$STUB_LOG"; then
   pass "dry-run prints run-instances with m8gd.4xlarge in us-east-1 and runs no changing call"
 else
@@ -213,6 +217,10 @@ else
   fail "denied role uploads" "$(grep 's3 cp' "$STUB_LOG")"
 fi
 
+# Catches: an unreadable instance profile treated as readable.
+refuse "refuses an unreadable instance profile" 65 "cannot read instance profile kit-test-profile" \
+  STUB_NO_PROFILE=1 -- "$RUN_TOML"
+
 # Catches: a launch with no adapter to run.
 code=0
 SB_KIT_ADAPTER_DIR="$TMP/no-adapter" bash "$KIT_SRC/launch.sh" "$RUN_TOML" --dry-run >/dev/null 2>"$TMP/noad.err" || code=$?
@@ -229,7 +237,8 @@ reset_stub
 rm -rf "$SB_KIT_RUNS_DIR"
 code=0
 STUB_FAIL_RUN=1 STUB_TAGGED_ID=i-0ccccccccccccccc0 bash "$KIT_SRC/launch.sh" "$RUN_TOML" >"$TMP/fr.out" 2>"$TMP/fr.err" || code=$?
-if [ "$code" = 1 ] && [ ! -s "$TMP/fr.out" ] && grep -q 'terminate-instances .*i-0ccccccccccccccc0' "$STUB_LOG"; then
+if [ "$code" = 1 ] && [ ! -s "$TMP/fr.out" ] && grep -q 'terminate-instances .*i-0ccccccccccccccc0' "$STUB_LOG" \
+  && grep -q 'describe-instances .*Name=tag:ravel-searchbench-run,Values=searchbench-' "$STUB_LOG"; then
   pass "a failed run-instances exits 1, prints nothing on stdout, terminates any tagged instance"
 else
   fail "failed run-instances" "exit $code; stdout: $(cat "$TMP/fr.out")"
@@ -412,6 +421,16 @@ else
   fail "fetch FAILED" "exit $code; $(cat "$TMP/f.err")"
 fi
 
+# Catches: an unfinished run judged.
+rm -f "$OUTDIR/FAILED"
+code=0
+bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
+if [ "$code" = 4 ] && grep -q 'has not finished' "$TMP/f.err"; then
+  pass "fetch exits 4 on a run with no DONE"
+else
+  fail "fetch unfinished" "exit $code; $(cat "$TMP/f.err")"
+fi
+
 # Catches: fetch skipping judge, or judging something other than out/.
 rm -rf "$OUTDIR"
 python3 "$TMP/mkfix.py" "$OUTDIR"
@@ -522,6 +541,43 @@ if [ "$code" = 0 ] && grep -q '^args=--index RES=results/round-1.json SKIP=yes '
   pass "rounds: --index on round 1 only, each round's own stats lines, the adapter's variables set"
 else
   fail "rounds" "exit $code; $(cat "$TMP/round.log" | tail -n 3); $(cat "$r1" 2>&1)"
+fi
+
+# Catches: a corpus of the wrong size accepted, or an adapter copied over an
+# upstream ravel/.
+mkdir -p "$FAKE_S3/public-pme/text_bench"
+printf '0123456789' >"$FAKE_S3/public-pme/text_bench/part_000.parquet"
+code=0
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_RUN_SH_LIB=1
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && fetch_corpus
+) >"$TMP/corpus.log" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -q 'corpus is 10 bytes, expected 40991166725' "$TMP/corpus.log" \
+  && grep -q 's3 cp --no-sign-request --region eu-west-3 .*s3://public-pme/text_bench/part_000.parquet .*/otel_logs_1b/part_000.parquet' "$STUB_LOG"; then
+  pass "the box downloads the corpus to the driver's path and refuses a wrong size"
+else
+  fail "corpus size" "exit $code; $(cat "$TMP/corpus.log")"
+fi
+code=0
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$BOX/sb" KIT_RUN_SH_LIB=1
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && copy_adapter
+) >"$TMP/adapter.log" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -q 'already has ravel/' "$TMP/adapter.log"; then
+  pass "the box refuses to copy the adapter over an existing ravel/"
+else
+  fail "adapter copy" "exit $code; $(cat "$TMP/adapter.log")"
+fi
+
+# Catches: the box deleting the tenant's data or a bucket.
+if ! grep -nE 'aws s3 (rm|rb)|s3api delete' "$KIT_SRC/box/run.sh" >/dev/null; then
+  pass "box/run.sh issues no S3 delete"
+else
+  fail "box delete" "$(grep -nE 'aws s3 (rm|rb)|s3api delete' "$KIT_SRC/box/run.sh")"
 fi
 
 # --- shell syntax ------------------------------------------------------------

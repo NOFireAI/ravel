@@ -68,7 +68,6 @@ die64() {
 
 KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$KIT_DIR/../../.." && pwd)"
-BASE_KIT_PY="$REPO_ROOT/benchmarks/clickbench/kit/lib/kit.py"
 ADAPTER_DIR="${SB_KIT_ADAPTER_DIR:-$REPO_ROOT/benchmarks/searchbench/ravel}"
 RUNS_DIR="${SB_KIT_RUNS_DIR:-$KIT_DIR/runs}"
 ROOT_GB=30
@@ -89,7 +88,9 @@ done
 [ -n "$RUN_TOML" ] || { usage >&2; die64 "missing RUN_TOML"; }
 [ -f "$RUN_TOML" ] || die64 "no such file: $RUN_TOML"
 command -v python3 >/dev/null || die64 "python3 is required"
-[ -f "$BASE_KIT_PY" ] || die64 "missing $BASE_KIT_PY (the TOML parser this kit imports)"
+# The kit.py lib/sbkit.py imports (beside it, else the existing launch kit's).
+BASE_KIT_PY="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sbkit; print(sbkit.base.__file__)' "$KIT_DIR/lib")" \
+  || die64 "lib/sbkit.py cannot import kit.py (benchmarks/clickbench/kit/lib/kit.py)"
 
 sbkit() {
   python3 -B "$KIT_DIR/lib/sbkit.py" "$@"
