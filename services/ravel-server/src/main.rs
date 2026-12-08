@@ -434,6 +434,16 @@ async fn main() -> anyhow::Result<()> {
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
     let compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
+    if matches!(cli.mode, Mode::Maintain)
+        && let Some((dir, source)) = cli.resolve_maintain_scratch_dir()
+    {
+        ravel_server::config::prepare_maintain_scratch_dir(&dir)?;
+        tracing::info!(
+            dir = %dir.display(),
+            source = source.name(),
+            "maintenance: scratch directory resolved"
+        );
+    }
     let claim_lease_duration = compactor.claim_lease_duration;
     // ADR-1029 decision 3: a lease shorter than twice the time to encode and
     // PUT the largest L1 part at a conservative rate can expire, and be

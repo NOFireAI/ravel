@@ -2019,17 +2019,19 @@ pub struct MaintenanceArgs {
     #[arg(long = "maintain-l1-part-memory-target-bytes", value_name = "BYTES")]
     pub maintain_l1_part_memory_target_bytes: Option<u64>,
 
-    /// The local directory the two-level RLOG merge (`--mode maintain`,
-    /// ADR-3853) writes its level-1 runs under. It is a cache: each unit's
-    /// runs go in their own subdirectory, wiped when the unit ends, and
-    /// nothing durable is read from it, so an `emptyDir` serves. The first
-    /// two-level merge locks `ravel-scratch.lock` in it for the life of the
-    /// process, so each process needs its own directory. Size it at about
-    /// 1.3 times the input bytes of the largest bucket it merges: a unit is
-    /// admitted only when that much is free. Omitted, a bucket whose cursor
-    /// merge would decode more than 16 rows per input record and more than
-    /// 10 million rows in all is refused and counted under
-    /// `ravel_maintain_compaction_refused_total{reason="geometry"}`.
+    /// The local directory the two-level RLOG merge and the scatter route
+    /// (`--mode maintain`, ADR-3853) write their scratch under. It is a
+    /// cache: each unit's scratch goes in its own subdirectory, wiped when
+    /// the unit ends, and nothing durable is read from it, so durability
+    /// never depends on this disk and an `emptyDir` serves. The first merge
+    /// that uses it locks `ravel-scratch.lock` in it for the life of the
+    /// process, so each process needs its own directory. Size it at about 3
+    /// times the input bytes of the largest bucket it merges: the scatter
+    /// route admits a unit only when 300 percent of its inputs' stored bytes
+    /// are free, the two-level merge when 130 percent are. Omitted in `--mode
+    /// maintain`, the process uses `ravel-maintain-scratch-<pid>` under the
+    /// system temporary directory, created at startup; the resolved directory
+    /// is logged once at startup. Omitted in another mode, there is none.
     #[arg(long = "maintain-scratch-dir", value_name = "PATH")]
     pub maintain_scratch_dir: Option<std::path::PathBuf>,
 
@@ -9775,11 +9777,32 @@ impl Cli {
         Ok(config)
     }
 
+    /// The maintain scratch directory and where it came from:
+    /// `--maintain-scratch-dir` when given; otherwise, in `--mode maintain`,
+    /// the one mode that runs the maintenance loop,
+    /// [`default_maintain_scratch_dir`] under the system temporary directory
+    /// for this process; otherwise none.
+    pub fn resolve_maintain_scratch_dir(
+        &self,
+    ) -> Option<(std::path::PathBuf, MaintainScratchDirSource)> {
+        if let Some(dir) = &self.maintenance.maintain_scratch_dir {
+            return Some((dir.clone(), MaintainScratchDirSource::Configured));
+        }
+        matches!(self.mode, Mode::Maintain).then(|| {
+            (
+                default_maintain_scratch_dir(&std::env::temp_dir(), std::process::id()),
+                MaintainScratchDirSource::Default,
+            )
+        })
+    }
+
     /// Write `--maintain-scratch-dir`, `--maintain-scratch-max-bytes`,
     /// `--maintain-level1-workers`, `--maintain-level2-workers` and
     /// `--maintain-run-block-records` into `config` (ADR-3853), refusing any of
     /// the last four at zero or without a directory, the rules `ravel-cli
-    /// maintain` applies to its spellings. Also write the scatter route, on
+    /// maintain` applies to its spellings. The directory is
+    /// [`Self::resolve_maintain_scratch_dir`]'s, so in `--mode maintain` there
+    /// always is one. Also write the scatter route, on
     /// unless `--no-maintain-rlog-scatter` is the later of it and
     /// `--maintain-rlog-scatter`, and
     /// `--maintain-rlog-scatter-scratch-need-percent`, refusing an explicit
@@ -9793,7 +9816,8 @@ impl Cli {
         config: &mut ravel_maintain::CompactorConfig,
     ) -> anyhow::Result<()> {
         let m = &self.maintenance;
-        if m.maintain_scratch_dir.is_none() {
+        let scratch_dir = self.resolve_maintain_scratch_dir().map(|(dir, _)| dir);
+        if scratch_dir.is_none() {
             for (set, flag) in [
                 (m.maintain_rlog_scatter, "--maintain-rlog-scatter"),
                 (
@@ -9880,7 +9904,7 @@ impl Cli {
         }
         config.rlog_scatter_spill_workers = m.maintain_rlog_scatter_spill_workers;
         config.rlog_scatter_group_memory_bytes = m.maintain_rlog_scatter_group_memory_bytes;
-        config.scratch_dir = m.maintain_scratch_dir.clone();
+        config.scratch_dir = scratch_dir;
         config.scratch_max_bytes = m.maintain_scratch_max_bytes;
         config.level1_workers = m.maintain_level1_workers;
         config.level2_workers = m.maintain_level2_workers;
@@ -11998,6 +12022,41 @@ pub mod limits {
             parse_limits_file(text).expect_err("a negative byte budget must fail startup");
         }
     }
+}
+
+/// Where [`Cli::resolve_maintain_scratch_dir`] found the maintain scratch
+/// directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintainScratchDirSource {
+    /// `--maintain-scratch-dir`.
+    Configured,
+    /// [`default_maintain_scratch_dir`], `--mode maintain` without the flag.
+    Default,
+}
+
+impl MaintainScratchDirSource {
+    /// The `source` field value of the startup log line.
+    pub fn name(self) -> &'static str {
+        match self {
+            MaintainScratchDirSource::Configured => "configured",
+            MaintainScratchDirSource::Default => "default",
+        }
+    }
+}
+
+/// The scratch directory a maintain process with no `--maintain-scratch-dir`
+/// uses: `ravel-maintain-scratch-<pid>` under `temp_dir`. The process id keeps
+/// two processes on one host out of each other's scratch lock.
+pub fn default_maintain_scratch_dir(temp_dir: &Path, pid: u32) -> PathBuf {
+    temp_dir.join(format!("ravel-maintain-scratch-{pid}"))
+}
+
+/// Create the maintain scratch directory at startup, so a path that cannot
+/// be a directory stops the process before its first merge rather than
+/// failing every unit that would use it.
+pub fn prepare_maintain_scratch_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("maintain scratch directory {}: {e}", dir.display()))
 }
 
 #[cfg(test)]
