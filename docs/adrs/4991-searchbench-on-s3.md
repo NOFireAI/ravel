@@ -108,25 +108,38 @@ run this benchmark as published.
    data caches. The adapter's `start` script stamps the resolved cache
    settings from the startup log into the run's evidence.
 
-   The leak check reads the data phases only. A cold try follows a
-   restart, so it pays the catalog's resolve and plan GETs, and a hot try
-   is served those from the catalog cache by design. The check therefore
-   sums `s3GetWireBytes` over the `probe`, `scan`, `keyIndex` and `fetch`
-   phases (crates/ravel-query/src/phase_accounting.rs:98-103), not over
-   the whole response. A hot try whose data-phase bytes fall more than 10%
-   below its cold try's is flagged in the report as a cache leak, and it
-   is not a valid hot figure.
+   The leak check leaves out the `resolve` phase only. That phase covers
+   the catalog's commit-record GETs (crates/ravel-query/src/phase_accounting.rs:20-21).
+   A cold try follows a restart and pays them, while a hot try is served
+   them from the catalog cache by design. Every other phase reads data
+   objects, and with both data caches off those bytes come from S3 on
+   every try. That includes `plan`, which reads the object's footer,
+   metadata and block index (phase_accounting.rs:22-23;
+   crates/ravel-query/src/log_fetcher.rs:4807-4809). The check therefore
+   sums `s3GetWireBytes` over `plan`, `probe`, `scan`, `keyIndex` and
+   `fetch`. A hot try whose sum is more than 10% below its cold try's is
+   flagged in the report as a cache leak, and it is not a valid hot
+   figure.
 
-4. **The load runs until data is settled.** `./load` runs these steps,
-   synchronously, so `lib/benchmark.sh`'s `load_time` covers all of them:
-   0. A body-length pre-check reads the `Body` column of every input file.
-      The loader stops the whole load at the first body over 65,536 bytes
-      (services/ravel-cli/src/load/logs.rs:2217-2221), with no flag to skip
-      the row. The footer read covered only row group 0 of 1,624. If any
-      body is over the cap, `./load` fails before writing anything and
-      reports the count and the longest length. The run then stops for an
-      owner decision: dropping or truncating rows would change the corpus,
-      and a loader change is its own ticket.
+4. **The load runs until data is settled.**
+
+   Before the driver starts, the kit runs a body-length pre-check over the
+   `Body` column of the whole 1B corpus. It is outside the timed load,
+   because no compared engine's load does this pass. The loader stops the
+   whole load at the first body over 65,536 bytes
+   (services/ravel-cli/src/load/logs.rs:2217-2221), with no flag to skip
+   the row. The footer read covered only row group 0 of 1,624, and Parquet
+   string statistics give a lexicographic maximum, not a length, so the
+   pass has to read the column. Its result (over-cap count, longest
+   length) and its duration are stamped in the run's evidence. If any body
+   is over the cap, the box stops before the driver runs, and the run
+   waits for an owner decision: dropping or truncating rows would change
+   the corpus, and a loader change is its own ticket. The 1M and 100M
+   smoke slices are prefixes of the same file, so the 1B pre-check covers
+   them too.
+
+   `./load` runs these steps, synchronously, so `lib/benchmark.sh`'s
+   `load_time` covers all of them:
    1. `ravel-cli load` with a committed mapping:
       - `Timestamp` maps to ts, `Body` to body, the severity columns to
         severity, and `TraceId`/`SpanId` to the trace ids. An empty id
@@ -188,7 +201,10 @@ run this benchmark as published.
    - A `check-hits` step compares Ravel's per-query hits with reference
      answers taken from the pinned searchbench commit's published round
      logs. The operator supplies the reference as a local path, and the
-     repository carries none (owner decision, 2026-12-08). It fails
+     repository carries none (owner decision, 2026-12-08). `check-hits`
+     writes the reference's file name and sha256 into the run's evidence,
+     so a reader can tell which reference a run was judged against. Its
+     own test uses a synthetic fixture. It fails
      the run on any statement whose ratio falls outside the band
      pre-registered on #4991. The band file names each statement with a
      known tokenizer difference.
@@ -200,8 +216,11 @@ run this benchmark as published.
    computed as the published set computed them
    (`runs/hippo-20261105/README.md`): per statement and per round, cold is
    try 1 and hot is the faster of tries 2 and 3. The statement's figure
-   is the median of those across the three rounds. The geomean is then
-   taken over those medians.
+   is the median of those across the three rounds. Two headline geomeans
+   are reported, cold and hot, each over its own medians of the 57 common
+   statements, as the published set reports "median cold / hot". A ratio
+   against a published column pairs cold with cold and hot with hot,
+   never across.
 
 9. **Cost control.** The box self-terminates after uploading. The launch
    script refuses to start without a teardown path: it records the
