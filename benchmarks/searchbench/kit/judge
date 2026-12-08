@@ -19,8 +19,9 @@ statement). Figures:
   rows_loaded          the integer line of rows.txt
   data_size_bytes      load.json data_size
   load_time_s          load.json load_time
-  load_cpu_s           load.json load_cpu; optional: printed ABSENT, not
-                       judged, when the load record does not carry it
+  load_cpu_s           load.json load_cpu; judged like every other figure
+                       where prereg.toml bands it (1b), so a load record
+                       without it fails there
   answered.roundN      statements with a time on every try
   unsupported.roundN   statements whose text starts with UNSUPPORTED:
   timeouts.roundN      statements the driver logged with rows: timeout
@@ -58,7 +59,7 @@ COUNTS = ("answered", "unsupported", "timeouts", "errored")
 FIGURES = ("rows_loaded", "data_size_bytes", "load_time_s", "load_cpu_s",
            "cold_geomean_s", "hot_geomean_s", "hot_over_cold",
            "cold_s3_gets_common", "cold_s3_gets_missing", "hot_cache_leaks")
-OPTIONAL = ("load_cpu_s",)
+OPTIONAL = ()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
 
 

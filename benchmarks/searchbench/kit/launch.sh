@@ -43,8 +43,9 @@
 #   0   the instance launched and both teardown records were written (or,
 #       under --dry-run, every check passed and every command was printed)
 #   1   an aws call failed; anything launched was terminated
-#   64  bad usage, run.toml refused, instance type not arm64, or no adapter
-#       directory; nothing was uploaded or launched
+#   64  bad usage, run.toml refused, instance type not arm64, a data_bucket
+#       that is not empty, or no adapter directory; nothing was uploaded or
+#       launched
 #   65  the instance profile cannot be read or its role lacks an action
 #       listed in step 3; nothing was uploaded or launched
 set -euo pipefail
@@ -230,6 +231,15 @@ for check in \
     exit 65
   fi
 done
+
+# One data bucket per run: teardown.sh empties the whole bucket, so a bucket
+# holding another run's tenant would lose it to this run's teardown.
+DATA_KEYS="$(aws s3api list-objects-v2 --region "$REGION" --bucket "$DATA_BUCKET" --max-keys 1 \
+  --query KeyCount --output text)" || { echo "launch: cannot list s3://$DATA_BUCKET/" >&2; exit 1; }
+if [ "$DATA_KEYS" != 0 ]; then
+  echo "launch: data_bucket $DATA_BUCKET is not empty; each run needs its own empty data bucket (teardown.sh empties it)" >&2
+  exit 64
+fi
 
 if [ -z "$AMI" ]; then
   AMI="$(aws ssm get-parameter --region "$REGION" --name "$AMI_PARAM" \

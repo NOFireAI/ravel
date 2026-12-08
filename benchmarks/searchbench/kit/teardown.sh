@@ -89,11 +89,7 @@ if [ "$YES" != 1 ]; then
   exit 0
 fi
 
-if [ "$OBJECTS" -gt 0 ]; then
-  aws s3 rm --region "$REGION" --only-show-errors --recursive "s3://$DATA_BUCKET/" \
-    || { echo "teardown: deleting the objects in s3://$DATA_BUCKET/ failed" >&2; exit 1; }
-  echo "teardown: deleted $OBJECTS objects ($BYTES bytes) from s3://$DATA_BUCKET/"
-fi
+# The instance first: a delete that fails must not leave a box running.
 case "$STATE" in
   pending|running|stopping|stopped)
     aws ec2 terminate-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --output text >/dev/null \
@@ -101,4 +97,9 @@ case "$STATE" in
     echo "teardown: terminated $INSTANCE_ID"
     ;;
 esac
+if [ "$OBJECTS" -gt 0 ]; then
+  aws s3 rm --region "$REGION" --only-show-errors --recursive "s3://$DATA_BUCKET/" \
+    || { echo "teardown: deleting the objects in s3://$DATA_BUCKET/ failed" >&2; exit 1; }
+  echo "teardown: deleted $OBJECTS objects ($BYTES bytes) from s3://$DATA_BUCKET/"
+fi
 exit 0

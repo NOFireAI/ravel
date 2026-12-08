@@ -56,7 +56,7 @@ REQUIRED = ("ravel_sha", "dataset", "region", "bucket", "prefix", "data_bucket",
             "instance_profile", "tenant", "shards")
 DEFAULTS = (
     ("instance_type", "m8gd.4xlarge"),
-    ("max_hours", 14),
+    ("max_hours", 24),
     ("repo_url", "https://github.com/NOFireAI/ravel.git"),
     ("server_extra_flags", []),
 )
