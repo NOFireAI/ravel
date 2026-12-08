@@ -209,11 +209,33 @@ want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
+# An executable it cannot read passes start's -x check and fails only the hash.
+# Root reads any file, so the case needs an unprivileged user (CI's runner).
+if [ "$(id -u)" != 0 ]; then
+  printf '#!/bin/sh\nexec sleep 30\n' >"$TMP/srvbin/unreadable"
+  chmod 111 "$TMP/srvbin/unreadable"
+  RC=0
+  RAVEL_SB_SERVER_BIN="$TMP/srvbin/unreadable" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+    RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+    "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  check "start: refuses a binary it cannot hash, and launches nothing" \
+    eval '[ "$RC" = 1 ] && [ ! -e "$STATE/server.pid" ] && grep -q "cannot hash" "$TMP/err"'
+  "$ADAPTER/stop"
+else
+  printf 'skip start hash refusal: running as root, which reads any file\n'
+fi
+
+# load checks what its last steps need before it ingests anything.
+mkdir -p "$TMP/loaddata"
+cp "$HERE/testdata/upstream-tags.txt" "$TMP/loaddata/part_000.parquet"
+printf '#!/bin/sh\necho called >>"%s"\n' "$TMP/loadcli.calls" >"$TMP/loadcli"
+chmod +x "$TMP/loadcli"
 RC=0
-RAVEL_SB_SERVER_BIN="$TMP/srvbin/no-such-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
-  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
-  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
-check "start: refuses a binary it cannot hash, and launches nothing" eval '[ "$RC" = 1 ] && [ ! -e "$STATE/server.pid" ]'
+(unset RAVEL_SB_SERVER_BIN; RAVEL_SB_CLI_BIN="$TMP/loadcli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 \
+  RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k \
+  RAVEL_SB_S3_SECRET_KEY=s SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$ADAPTER/load") >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "load: refuses an unset RAVEL_SB_SERVER_BIN before calling ravel-cli" \
+  eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_BIN "$TMP/err" && [ ! -e "$TMP/loadcli.calls" ]'
 
 check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
@@ -406,7 +428,15 @@ check "check-hits: names the statement that is off" grep -qE '^Q1 +1000000 +1000
 sed 's/^===== Q4 (rows: 1) =====$/===== Q4 (rows: timeout) =====/' "$FIX/exact.log" >"$FIX/timeout.log"
 run_ch --reference "$FIX/ref.log.gz" "$FIX/timeout.log"
 check "check-hits: a timed-out statement fails under the default --max-timeouts 0" eq "$RC" 1
-check "check-hits: says how many timed out" grep -q '1 statement(s) timed out, more than --max-timeouts 0' "$TMP/out"
+check "check-hits: says how many timed out" grep -q 'Ravel timed out on 1 statement(s), more than --max-timeouts 0' "$TMP/out"
+sed 's/^===== Q4 (rows: 1) =====$/===== Q4 (rows: timeout) =====/' "$FIX/ref.log" >"$FIX/ref-timeout.log"
+run_ch --reference "$FIX/ref-timeout.log" "$FIX/exact.log"
+check "check-hits: a timeout on the reference side only costs Ravel's budget nothing" eq "$RC" 0
+check "check-hits: reports it as the reference's" grep -qE '^Q4 .*not compared: timed out on reference' "$TMP/out"
+sed 's/^\(===== Q[0-9]* (rows: [0-9]*) =====\)$/\1/; /^SELECT/s/^SELECT.*/UNSUPPORTED: fixture/' "$FIX/ref.log" >"$FIX/ref-nothing.log"
+run_ch --reference "$FIX/ref-nothing.log" "$FIX/exact.log"
+check "check-hits: a run that compared no statement fails" eq "$RC" 1
+check "check-hits: says so" grep -q 'no statement was compared' "$TMP/out"
 run_ch --max-timeouts 1 --reference "$FIX/ref.log.gz" "$FIX/timeout.log"
 check "check-hits: a timed-out statement within --max-timeouts is not compared and passes" eq "$RC" 0
 check "check-hits: says it timed out" grep -qE '^Q4 .*not compared: timed out on ravel' "$TMP/out"

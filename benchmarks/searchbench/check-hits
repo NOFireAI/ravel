@@ -26,7 +26,8 @@ Exit codes:
   1  a statement is out of band, missing or errored on either side, a side
      lacks a statement the other has, or the reference parses to no statement.
      A statement either side logged as "rows: timeout" is reported and not
-     compared; more of them than --max-timeouts (default 0) fails
+     compared; more of them on Ravel's side than --max-timeouts (default 0)
+     fails, and so does a run that compared no statement at all
   2  usage error, or an unreadable input or band file
   3  no reference: PATH does not exist or is empty. Never a pass.
 
@@ -240,7 +241,7 @@ def main(argv):
     with open(args.reference, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()
     print(f"reference: {os.path.basename(args.reference)} sha256={digest}")
-    failures = timeouts = 0
+    failures = timeouts = ravel_timeouts = compared = 0
     print(f"{'stmt':<5} {'reference':>14} {'ravel':>14} {'ratio':>10}  verdict")
     for q in sorted(set(reference) | set(ravel)):
         ref, ref_note = reference.get(q, (None, "missing"))
@@ -251,15 +252,19 @@ def main(argv):
             verdict = "not compared: unsupported on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "unsupported" else "ravel"))
         elif "rows: timeout" in (ref_note, got_note) and "missing" not in (ref_note, got_note):
-            # A statement past the driver's cap returns no rows to compare;
-            # --max-timeouts bounds how many may be left uncompared.
+            # A statement past the driver's cap returns no rows to compare.
+            # --max-timeouts bounds Ravel's own timeouts; one on the reference
+            # side only is reported and costs Ravel nothing.
             verdict = "not compared: timed out on " + (
                 "both sides" if ref_note == got_note else ("reference" if ref_note == "rows: timeout" else "ravel"))
             timeouts += 1
+            if got_note == "rows: timeout":
+                ravel_timeouts += 1
         elif ref is None or got is None:
             verdict = f"FAIL: reference {ref_note or 'ok'}, ravel {got_note or 'ok'}"
             failures += 1
         else:
+            compared += 1
             ratio = f"{got / ref:.6f}" if ref else ("1.000000" if got == 0 else "inf")
             if in_band(got, ref, band):
                 verdict = "ok" if q not in bands else f"ok (band {band['min_ratio']}..{band['max_ratio']})"
@@ -267,9 +272,13 @@ def main(argv):
                 verdict = f"FAIL: outside {band['min_ratio']}..{band['max_ratio']}"
                 failures += 1
         print(f"Q{q:<4} {'-' if ref is None else ref:>14} {'-' if got is None else got:>14} {ratio:>10}  {verdict}")
-    print(f"check-hits: {failures} statement(s) failed, {timeouts} not compared for a timeout")
-    if timeouts > args.max_timeouts:
-        print(f"check-hits: {timeouts} statement(s) timed out, more than --max-timeouts {args.max_timeouts}")
+    print(f"check-hits: {compared} compared, {failures} failed, {timeouts} not compared for a timeout"
+          f" ({ravel_timeouts} on Ravel's side)")
+    if ravel_timeouts > args.max_timeouts:
+        print(f"check-hits: Ravel timed out on {ravel_timeouts} statement(s), more than --max-timeouts {args.max_timeouts}")
+        return EXIT_FAIL
+    if compared == 0:
+        print("check-hits: no statement was compared, which is not a pass")
         return EXIT_FAIL
     return EXIT_FAIL if failures else 0
 
