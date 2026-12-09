@@ -72,7 +72,10 @@ smaller datasets it asserts rows loaded, unsupported, errored and answered
 statements (all 66 supported ones on 1M with no timeout, at least 60 on
 100M), and prints every other figure as REPORT. The hot-cache leak check
 leaves out each try's `resolve` phase bytes: a cold try follows a restart and
-reads the catalog, which hot tries are served from the catalog cache.
+reads the catalog, which hot tries are served from the catalog cache. It
+also leaves out statements with a LIMIT and no ORDER BY, whose read set varies
+from try to try, and reports how many it left out as `leak_unchecked`
+(ADR-4991, LIMIT leak-check amendment).
 
 A box that fails at step `body-precheck` has found a log body the loader
 refuses. `out/body-precheck.json` holds the count and the longest length.

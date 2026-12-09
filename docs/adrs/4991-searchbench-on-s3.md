@@ -119,7 +119,8 @@ run this benchmark as published.
    sums `s3GetWireBytes` over `plan`, `probe`, `scan`, `keyIndex` and
    `fetch`. A hot try whose sum is more than 10% below its cold try's is
    flagged in the report as a cache leak, and it is not a valid hot
-   figure.
+   figure. The judge leaves statements with a LIMIT and no ORDER BY out of
+   this check (see the LIMIT leak-check amendment below).
 
 4. **The load runs until data is settled.**
 
@@ -318,3 +319,28 @@ flowchart LR
 T1a and T1b have disjoint files and ran in parallel; T2 needs both. T2 is
 run from the operator machine (fleet executors hold no AWS credentials).
 Any Ravel defect it surfaces gets its own sub-issue and fleet task.
+
+## Amendment (2026-12-09): the leak check leaves out a LIMIT with no ORDER BY
+
+<!-- amendment-applies: sections="Decision" pointer="LIMIT leak-check amendment" -->
+
+Decision 3 says that with both data caches off, every phase past `resolve`
+reads its bytes from S3 on every try. That holds for the bytes a try reads,
+but not for which objects it reads. A statement with a LIMIT and no ORDER BY
+stops at whichever rows arrive first, so the objects its concurrent fetches
+reach before the limit is met change from try to try. The 1M smoke run
+(`searchbench-20261209T005340Z-44076-7813`, one round, main 53e8507fe)
+showed this on 4 of the 8 such statements in the 66 supported ones: their
+hot tries read from 0.63 to 4.61 times their cold try's bytes past
+`resolve`, both below and above it. All 58 other statements read within 2%
+of their cold try on both hot tries. A cache can only lower a hot try's
+bytes, so a hot try that reads more than its cold try is not a leak. The
+one LEAK line that run printed (Q79 try 2, at 0.63 of cold) came from this
+variation and not from a cache.
+
+`judge` therefore leaves statements with a LIMIT and no ORDER BY out of the
+leak check and reports how many it left out, per round, as
+`leak_unchecked`. A LIMIT with an ORDER BY returns the same rows on every
+try and stays in the check. The caches are configured per server and not
+per statement, so a leak would still show on the 58 statements the check
+covers. The `hot_cache_leaks` band on 1B stays [0, 0].

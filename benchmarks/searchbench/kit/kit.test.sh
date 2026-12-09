@@ -386,6 +386,10 @@ for r in (1, 2, 3):
         if opts.get("dup") == tag and r == 1:
             tag = "Q%02d" % (q - 1)
         text = "UNSUPPORTED: no operator" if q in unsupported else "SELECT %d FROM logs" % q
+        if opts.get("limit") == tag:
+            text += " limit 100"
+        if opts.get("ordered") == tag:
+            text += " ORDER BY ts DESC LIMIT 100"
         if q in unsupported:
             tries, rows = [None, None, None], "err"
         elif q in timeouts:
@@ -458,6 +462,13 @@ judge_case "judge reports the leak count as a miss" 1 '^MISS +hot_cache_leaks +3
 # Catches: a leak check over the whole response's bytes. Every cold try here
 # reads 200000 resolve bytes its hot tries do not, which that check flags.
 judge_case "judge leaves resolve bytes out of the leak check" 0 '^PASS +hot_cache_leaks +0 '
+# Catches: a leak check over a LIMIT with no ORDER BY, whose read set varies
+# from try to try with no cache involved (1M run: 0.63x to 4.6x of cold).
+judge_case "judge leaves a LIMIT without ORDER BY out of the leak check" 0 '^PASS +hot_cache_leaks +0 ' leak=Q07 limit=Q07
+judge_case "judge reports the statements the leak check left out" 0 '^REPORT +leak_unchecked +3 ' leak=Q07 limit=Q07
+# Catches: every LIMIT left out, ordered or not. An ORDER BY fixes the rows,
+# so a drop in bytes there is still a leak.
+judge_case "judge still flags a leak on a LIMIT with ORDER BY" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 ordered=Q07
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)
 # counted as missing.
