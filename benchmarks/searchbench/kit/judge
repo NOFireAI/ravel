@@ -43,7 +43,13 @@ statement). Figures:
   hot_cache_leaks      hot tries whose S3 wire bytes, less the resolve
                        phase's (the catalog reads a hot try is served from
                        the catalog cache), fall below leak_ratio of their
-                       cold try's (each also printed as a LEAK line)
+                       cold try's (each also printed as a LEAK line).
+                       Statements with a LIMIT and no ORDER BY are left
+                       out: which objects they read before the limit is met
+                       varies from try to try, so their bytes move in both
+                       directions with no cache involved
+  leak_unchecked       statements the leak check left out for that reason,
+                       one count per statement per round
 
 A timed-out try counts as timeout_s seconds. A common-set statement with no
 time in some round (errored or unsupported) leaves both geomeans missing.
@@ -65,9 +71,16 @@ COUNTS = ("answered", "unsupported", "timeouts", "errored")
 FIGURES = ("rows_loaded", "data_size_bytes", "load_time_s", "load_cpu_s",
            "cold_geomean_s", "hot_geomean_s", "hot_over_cold",
            "cold_s3_gets_common", "cold_s3_gets_missing", "cold_s3_gets_timed_out",
-           "hot_cache_leaks")
+           "hot_cache_leaks", "leak_unchecked")
 OPTIONAL = ()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
+LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
+ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+
+
+def read_set_varies(query):
+    """A LIMIT with no ORDER BY stops at whichever rows arrive first."""
+    return bool(LIMIT.search(query)) and not ORDER_BY.search(query)
 
 
 class Judge:
@@ -272,10 +285,13 @@ def s3_figures(j, rounds, common, leak_ratio):
     j.emit("cold_s3_gets_common", int(total) if total == int(total) else total)
     j.emit("cold_s3_gets_missing", missing)
     j.emit("cold_s3_gets_timed_out", timed_out)
-    leaks = 0
+    leaks, unchecked = 0, 0
     for n, stmts in enumerate(rounds, 1):
         for tag, s in sorted(stmts.items()):
             if len(s["stats"]) < 2:
+                continue
+            if read_set_varies(s["query"]):
+                unchecked += 1
                 continue
             cold_bytes = s["stats"][0][1]
             for k, (_, hot_bytes) in enumerate(s["stats"][1:], 2):
@@ -285,6 +301,7 @@ def s3_figures(j, rounds, common, leak_ratio):
                           "(below %.0f%%): a cache leak, not a valid hot figure"
                           % (n, tag, k, hot_bytes, cold_bytes, leak_ratio * 100))
     j.emit("hot_cache_leaks", leaks)
+    j.emit("leak_unchecked", unchecked)
 
 
 def load_figures(j, out):
