@@ -22,8 +22,8 @@
 //!   [`ScatterBuildError::CarryOverBudget`] rather than held.
 //!
 //! Emitted rows are appended into a [`ColumnarBatchBuilder`], taken as a
-//! batch of at least [`EMIT_BATCH_ROWS`] rows and at the stream's end, and
-//! cut into parts by [`PartCutter`], which closes each part at the row
+//! batch at [`EMIT_BATCH_ROWS`] rows and at each window's end, and cut into
+//! parts by [`PartCutter`], which closes each part at the row
 //! `PartSink` closes it at. Closed parts encode on their own tasks through
 //! the read gate, at most `max(E - 1, 1)` per worker waiting beside the open
 //! part as `PartSink`'s pipeline allows, and land through `finalize_part` in
@@ -72,7 +72,7 @@ use crate::rlog_scratch_extent::{
 use ravel_cpu_gate::ReadSite;
 
 /// Rows at which the build takes the batch it is appending into and hands it
-/// to the part cutter. A batch also ends at each stream's end, and one append
+/// to the part cutter. A batch also ends at each window's end, and one append
 /// may take it past this.
 pub(super) const EMIT_BATCH_ROWS: usize = 8192;
 
@@ -1426,13 +1426,16 @@ impl Emitter<'_> {
         self.drain().await
     }
 
-    /// Queue every part the cutter closed and charge the open one.
+    /// Charge the open part and queue every part the cutter closed.
     async fn drain(&mut self) -> Result<(), ScatterBuildError> {
-        for part in self.cutter.take_closed() {
-            self.landing.queue(part).await?;
-        }
+        let closed = self.cutter.take_closed();
+        // The open part is charged before the closed ones queue, so a closed
+        // part's rows are not also charged as the open part's.
         if let Some(t) = self.tracker {
             t.set_writer_bytes(self.cutter.open_estimate());
+        }
+        for part in closed {
+            self.landing.queue(part).await?;
         }
         Ok(())
     }
@@ -1656,6 +1659,9 @@ async fn build_stream(
                 true
             }
         });
+        // Taken once the window's spent fragments are released, so the batch
+        // holds at most what one window emitted.
+        emit.take_and_push().await?;
         if next >= pending.len() {
             if !held.is_empty() {
                 return Err(invariant(format!(
@@ -2655,7 +2661,8 @@ mod tests {
 
     /// A window budget of 8 fragments' bytes builds what one window per
     /// stream builds, over more windows than streams, and no window holds
-    /// more than the budget plus one fragment.
+    /// more than the budget plus one fragment. The emit batch ends at each
+    /// window's end, so the small budget cuts more batches than streams.
     #[tokio::test]
     async fn a_small_window_builds_what_one_window_per_stream_builds() {
         let fx = fixture(&Spec::cross(23));
@@ -2698,6 +2705,12 @@ mod tests {
         );
         assert!(small.stats.peak_held_bytes <= budget + largest);
         assert!(small.stats.peak_carried_bytes > 0);
+        assert_eq!(whole.stats.batches, streams);
+        assert!(
+            small.stats.batches > streams,
+            "{} batches for {streams} streams",
+            small.stats.batches
+        );
         assert_same(&whole.parts, &small.parts, "small window");
     }
 

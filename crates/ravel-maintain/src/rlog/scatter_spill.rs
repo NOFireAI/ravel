@@ -272,12 +272,11 @@ fn plan_input(
     let block_rows = &catalog.pricing.block_rows;
     let mut first_rows = Vec::with_capacity(block_rows.len());
     let mut at = 0u64;
-    let mut estimate = 0u64;
-    for (block, &rows) in block_rows.iter().enumerate() {
+    for &rows in block_rows {
         first_rows.push(at);
         at = at.saturating_add(u64::from(rows));
-        estimate = estimate.saturating_add(block_decode_ceiling_bytes(&catalog.pricing, block)?);
     }
+    let estimate = input_estimate(catalog)?;
     Ok(InputPlan {
         groups: groups
             .into_values()
@@ -286,6 +285,14 @@ fn plan_input(
         ordinals,
         first_rows,
         estimate,
+    })
+}
+
+/// What a group prices `catalog`'s input at ([`InputPlan::estimate`]): each
+/// block's decoded ceiling ([`block_decode_ceiling_bytes`]), summed.
+pub(super) fn input_estimate(catalog: &RlogInputCatalog) -> Result<u64, MaintainError> {
+    (0..catalog.pricing.block_rows.len()).try_fold(0u64, |a, block| {
+        Ok(a.saturating_add(block_decode_ceiling_bytes(&catalog.pricing, block)?))
     })
 }
 

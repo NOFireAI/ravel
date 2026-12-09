@@ -574,6 +574,7 @@ such an error, not a refusal.
 | `column_overflow` | A gathered row carries a residual attribute with no column in its input object. |
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
+| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 
 The need is the two-level merge's figure, not one measured for this route.
 The spill writes one fragment per stream per group of inputs, so a unit whose
@@ -584,16 +585,39 @@ real shard-hour of the logs benchmark (117.5 million records) wrote 1.62
 times its stored bytes and a synthetic bucket of the same width 3.3 times,
 so at the default need the route refuses units of that shape.
 
-**Known limit: workers against memory.** The route sizes its range workers
-from the unit's cores and gives each an equal share of the unit's memory.
-When a share is smaller than what one worker's segments reserve, the window
-budget falls to 1 byte. On a real shard-hour with 32 workers the route then
-refused the unit as `carry_over_budget` after its spill had run. On a
-synthetic bucket with 16 workers it built the unit, but peak tracked memory
-reached 2.4 times the unit's ceiling. With 8 workers and the same memory it
-built the real shard-hour in 1,256 windows. Until the derivation bounds the
-worker count by memory, do not turn the route on where the unit's memory is
-small against its cores.
+**Why the worker count is bounded by memory.** When a range worker's share
+of the unit's memory is smaller than what its segments reserve, the window
+budget falls to 1 byte. Measured on 2026-12-07, before the sizing below,
+with one range worker per core: a real shard-hour with 32 workers was
+refused as `carry_over_budget` after its spill had run, and a synthetic
+bucket with 16 workers was built at a peak tracked memory of 2.4 times the
+unit's ceiling. With 8 workers and the same memory the route built
+the real shard-hour in 1,256 windows.
+
+**Workers and memory.** The route sizes its workers from the unit's core
+share and the merge's resident ceiling `U` before it reserves scratch. The
+spill runs the largest number of workers, up to the core share, whose group
+memory, or the largest input's decode estimate when that is larger, fits `U`
+between them. The build gives each range worker an equal share `U / W`.
+A quarter of that share is kept for the ordering window, and the rest must
+hold at least two segments at the memory split target: one being filled and
+one being encoded. The encode tasks per worker are the segments that rest
+holds, up to the core share, and the window budget is the share less two
+segments or the encode tasks' segments, whichever is more. `W` is the core
+share when that fits, and otherwise falls to the largest count that does,
+down to one. A worker needs `8/3` times the memory split target:
+715,827,883 bytes at a 256 MiB target, and 3,093,824,854 bytes at the
+1,160,184,320-byte target of the measured shard-hour run. A configured
+`level2_workers` count is used as given. When one worker cannot fit, or the configured count does not, the
+route refuses the unit as `worker_memory` before the spill. The `scatter
+route built the unit` line reports the plan: `spill_workers`,
+`group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
+and `worker_share_bytes`, and `spill_worker_bound` and `range_worker_bound`,
+each `cores`, `memory` or `configured`, for what set that worker count.
+Tracked memory covers the ordering window and each worker's open and
+encoding segments. The batch of rows between them is not tracked while it
+fills, and is handed on at the end of each window. A window can pass its
+budget by its last fragment and a segment its target by its last row.
 
 **Counters.** Two log lines carry three figures for the run: `compaction merge
 ended` and `compaction store requests by phase`. `scatter_rows` counts the
