@@ -74,6 +74,57 @@ Its key works differently:
 that only that tier compacts. The flag is refused in every other mode, and
 `--maintain-key-file` is refused with it.
 
+**The maintenance CPU share in the default mode.** An `all` process
+ingests on the same cores its compaction units run on, and a unit sized for
+the whole machine takes the CPU ingest needs: on one 8-core node ingesting a
+ramp up to 180,000 lines per second, the stored rate fell to 98,000 at a
+110,000 step, with 8.5 million lines dropped, while units of a light hour ran
+at the whole-machine derivation; between units ingest tracked its target up
+to 160,000 with no drops. So while an `all` process ingests, its units
+together get `--maintain-cpu-share` of the usable cores, default 0.25,
+rounded up to whole cores (2 of 8, 4 of 16, 1 of 4). The share applies where
+a unit derives work from cores:
+
+- Each unit's core share, which sizes the scatter route's spill decode
+  workers, range workers and encode tasks per range worker, and the
+  two-level merge's level-1 and level-2 workers, divides the share's cores
+  instead of the host's.
+- At most as many units run at once as the share has cores, since a unit
+  needs at least one: logs and query-audit units through admission, which
+  admits at most that many, and every unit of a tick's fan-out, which starts
+  at most that many `(signal, shard)` units at once, sweeps included, below
+  `--maintain-unit-concurrency`. With the default 4 units and a share of 2,
+  two units run at once on one core each, or one alone on two.
+
+When the process has seen no ingest request for `--maintain-ingest-idle-secs`
+(default 60), units planned after that use the whole machine, as in `--mode
+maintain`. Idle is the time since the last ingest request that asked the
+process-wide in-flight ingest limit for a permit, admitted or shed: every
+OTLP and Remote Write request and every OTAP batch. A process counts its own
+start as a request. A unit keeps the share it
+was planned under for its whole run: a unit started while idle keeps the
+whole machine after ingest resumes, and units planned after that wait for a
+slot under the share. `--maintain-cpu-share 1.0` restores the whole-machine
+derivation; values outside 0.1 to 1 are refused at startup. `--mode maintain`
+ignores the flag, since it ingests nothing.
+
+Each unit that runs logs `compaction unit planned under a CPU share` with
+`cpu_share_reason` (`share`, `idle_widening` or `maintain_mode`),
+`cpu_share_cores`, `usable_cores` and the unit's own `unit_core_share`; the
+two-level merge and scatter route plan lines carry `cpu_share_reason` and
+`cpu_share_cores` too.
+
+What the share does not bound: a worker count set by flag
+(`--maintain-level1-workers`, `--maintain-level2-workers`,
+`--maintain-rlog-scatter-spill-workers`) runs as given. Encode tasks are
+sized per range worker, so a unit with two range workers of two encode tasks
+each can have four encodes in flight beside its workers, and a level-2
+worker keeps at least two part builders. A unit's decode runs on the read
+gate's blocking pool, which query shares. All of this runs on the runtime
+threads ingest uses, so the share bounds how much work is started, not which
+threads it runs on. With `--no-maintain-unit-admission` only the fan-out
+bounds the logs units.
+
 `--maintain-tenant <name>`, repeatable, restricts the loop. With neither it
 nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
 tenant that storage holds data for, so a deployment that authenticates
@@ -91,6 +142,8 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How long the loop sleeps after a pass that compacted nothing. A pass that compacted a bucket is followed at once. So is a pass that compacted nothing, failed on no unit and left units deferred by admission, but not twice in a row. A pass that compacted nothing and failed on any unit sleeps the interval, so a pass that keeps failing does not spin. `0` is refused at startup. |
+| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, the compaction units of an `all` process may use together while it ingests. Raise it on a node with headroom beyond its ingest peak; `1.0` gives the units the whole machine. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#running-the-maintenance-loop). |
+| `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |

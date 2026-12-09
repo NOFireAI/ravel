@@ -2731,6 +2731,12 @@ pub struct CompactorConfig {
     /// [`Self::unit_pacing`], like [`Self::claim_guard`]. Callers leave it
     /// `None`.
     pub run_deadline: Option<crate::compact::RunDeadline>,
+    /// The CPU plan of the run in flight (issue #3853), fixed when the unit
+    /// was planned and set per run on a clone from [`Self::unit_pacing`],
+    /// like [`Self::run_deadline`]. A limited plan bounds the cores
+    /// [`Self::unit_core_share`] divides. Callers leave it `None`, which
+    /// derives on the whole machine.
+    pub unit_cpu: Option<crate::cpu_share::UnitCpuPlan>,
 }
 
 impl Default for CompactorConfig {
@@ -2796,6 +2802,7 @@ impl Default for CompactorConfig {
             emit_declared_stat_aggregates: true,
             unit_pacing: None,
             run_deadline: None,
+            unit_cpu: None,
         }
     }
 }
@@ -2824,8 +2831,12 @@ impl CompactorConfig {
 
     /// The cores one merge unit may use (ADR-3853 D4, core share amendment):
     /// the host's `cores` divided by [`Self::unit_concurrency`], at least 1.
-    /// [`Self::level1_workers`] derives `W1` at or under it.
+    /// Under a limited [`Self::unit_cpu`] plan (issue #3853) the plan's cores
+    /// are divided instead of the host's. [`Self::level1_workers`] derives
+    /// `W1` at or under it, and the scatter route its spill, range and
+    /// encode counts.
     pub fn unit_core_share(&self, cores: usize) -> usize {
+        let cores = self.unit_cpu.map_or(cores, |plan| plan.bound_cores(cores));
         (cores / self.unit_concurrency.max(1)).max(1)
     }
 

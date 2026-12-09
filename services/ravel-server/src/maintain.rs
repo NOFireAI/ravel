@@ -145,6 +145,20 @@ impl Clock for WallClock {
     }
 }
 
+/// How many `(signal, shard)` units one fan-out runs at once: `configured`
+/// (`--maintain-unit-concurrency`), held under a limited maintenance CPU
+/// share (issue #3853) to the share's cores, so a fan-out started while the
+/// process ingests runs at most one unit per core of the share. The bound is
+/// taken when the fan-out starts and kept for all of it.
+pub(crate) fn unit_fan_out(compactor: &CompactorConfig, configured: usize) -> usize {
+    compactor
+        .unit_pacing
+        .as_ref()
+        .map_or(configured.max(1), |pacing| {
+            pacing.unit_fan_out(configured).0
+        })
+}
+
 /// The loop context's injected `Arc<dyn Clock>` as the cloneable concrete
 /// clock [`run_tick_with_clock`] takes. Clones share the one underlying clock.
 #[derive(Clone)]
@@ -3073,7 +3087,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         let hold_ref = &hold;
         let ownership_ref = ownership;
         let unit_results = run_bounded(
-            worker.unit_concurrency(),
+            unit_fan_out(compactor, worker.unit_concurrency()),
             units,
             move |(shard, owned, mut unit_memo)| async move {
                 let scan = if owned {

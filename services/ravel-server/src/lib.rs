@@ -3125,9 +3125,21 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // gRPC, and both listeners draw down the same ceiling. Unlike
     // `query_admission` above, this is never fleet-reconciled: each process
     // sheds independently against its own local bound.
-    let ingest_concurrency = ingest_concurrency::IngestConcurrencyController::shared_with_hold(
-        config.ingest_concurrency_limit,
-        ingest_hold::IngestHoldGate::new(config.ingest_hold.max_wait),
+    // Issue #3853: every ingest request the controller sees resets the idle
+    // time the maintenance CPU share widens after, when one is installed.
+    let maintain_ingest_activity = config
+        .maintain
+        .compactor
+        .unit_pacing
+        .as_ref()
+        .and_then(|pacing| pacing.cpu_share())
+        .map(|policy| Arc::clone(policy.activity()));
+    let ingest_concurrency = Arc::new(
+        ingest_concurrency::IngestConcurrencyController::with_hold(
+            config.ingest_concurrency_limit,
+            ingest_hold::IngestHoldGate::new(config.ingest_hold.max_wait),
+        )
+        .with_ingest_activity(maintain_ingest_activity),
     );
 
     // ADR-3718, flush-backlog hold amendment: the detector samples each
