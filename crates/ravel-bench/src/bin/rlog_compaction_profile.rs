@@ -328,7 +328,7 @@ struct Args {
     drop_constant_fields: bool,
     /// MIN,MAX: the run exits non-zero unless the bucket's records per
     /// (object, stream) pair fall inside the band.
-    #[arg(long, value_delimiter = ',', num_args = 2)]
+    #[arg(long, value_delimiter = ',', value_name = "MIN,MAX")]
     expect_rows_per_stream_per_object: Option<Vec<f64>>,
 }
 
