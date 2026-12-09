@@ -66,7 +66,9 @@ benchmarks/searchbench/kit/teardown.sh RUN_ID --yes
 ```
 
 `fetch.sh` exits 3 if the box failed, and prints the failing step from the
-`FAILED` marker. It exits 4 while the box is still running. On
+`FAILED` marker. It exits 4 while the box is still running. It exits 7 on an
+`otel_logs_1b` run whose local `run.toml` sets no `hits_reference`, after
+judging it; on the smaller datasets it skips the hits check and says so. On
 `otel_logs_1b`, `judge` asserts every band in `prereg.toml`. On the two
 smaller datasets it asserts rows loaded, unsupported, errored and answered
 statements (all 66 supported ones on 1M with no timeout, at least 60 on
