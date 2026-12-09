@@ -136,3 +136,8 @@ source = "ADR-4991 decision 7: every answered statement reports its S3 figures"
 min = 0
 max = 0
 source = "ADR-4991 decision 3: a leaked hot try is not a valid hot figure"
+
+[band.otel_logs_1b.leak_unchecked]
+min = 0
+max = 24
+source = "ADR-4991 LIMIT leak-check amendment: Q76-Q83 are the 8 statements with a LIMIT and no ORDER BY, at most once each in each of 3 rounds"
