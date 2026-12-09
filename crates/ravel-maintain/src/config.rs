@@ -2379,15 +2379,20 @@ pub struct CompactorConfig {
     /// one-pass scatter route (ADR-3853 S2): every input decoded once into
     /// scratch extents, then the published parts built from them in the
     /// order the two-level merge emits the same rows, with the same bytes and
-    /// keys. The route refuses a unit it cannot build exactly (an input with
-    /// a sort descriptor, a stored-size target below the memory split target,
-    /// range cutting off, no [`Self::scratch_dir`], a gathered row with
-    /// overflowed dynamic columns, more distinct dynamic column pairs than
-    /// the writer's column cap, a window carry over its budget, or scratch
-    /// it cannot admit or write), and the unit then runs the two-level merge
-    /// as if this were `false`. Every refusal comes before the first part
-    /// PUT. A spilled row total that differs from the inputs' footers is not
-    /// a refusal: the run fails with an invariant error. Default `false`. No
+    /// keys. The route refuses a unit in these cases, and the unit then runs
+    /// the two-level merge as if this were `false`: an input with a sort
+    /// descriptor, a stored-size target below the memory split target,
+    /// range cutting off, no [`Self::scratch_dir`], one spill or range
+    /// worker (or a configured [`Self::level2_workers`] count) that does not
+    /// fit the unit's resident ceiling, an estimated finish past the
+    /// compaction lifetime at the route's worker counts with admission on,
+    /// scratch it cannot admit or write, a gathered row with overflowed
+    /// dynamic columns, more distinct dynamic column pairs than the writer's
+    /// column cap, or a window carry over its budget. `ScatterRefusal::label`
+    /// in `rlog::scatter` and the maintenance guide's `reason` table name
+    /// each case's label. Every refusal comes before the first part PUT. A
+    /// spilled row total that differs from the inputs' footers is not a
+    /// refusal: the run fails with an invariant error. Default `false`. No
     /// command-line flag sets it yet.
     pub rlog_scatter_route: bool,
     /// The number of merge units that run at once and share the usable cores

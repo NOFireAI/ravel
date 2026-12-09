@@ -575,6 +575,7 @@ such an error, not a refusal.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
+| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the estimate of the deadline section below, at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
 
 The need is the two-level merge's figure, not one measured for this route.
 The spill writes one fragment per stream per group of inputs, so a unit whose
@@ -632,9 +633,13 @@ two-level merge's runs. A spill that completes also logs its own total as
 `scratch_bytes` on its `scatter spill wrote the unit's rows to scratch` line.
 
 The deadline checks of the next section apply to the route as well:
-`estimate_after_plan` once its worker counts are settled, `between_levels`
-after the spill and before the build, and `before_part_put` before each
-segment PUT.
+`between_levels` after the spill and before the build, and
+`before_part_put` before each segment PUT. The after-plan estimate is a
+refusal on the route, not an abandon: once its worker counts are sized, and
+before it reserves scratch, a unit whose estimate passes the lifetime is
+refused as `estimate_over_lifetime`. That refusal counts no abandon, so the
+two-level merge then runs its own `estimate_after_plan` check at its own
+worker counts, and builds the unit or abandons the run there.
 
 ### Compaction cost report
 
