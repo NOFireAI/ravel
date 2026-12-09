@@ -32,7 +32,7 @@ such a path, not its prediction.
 
 | What | Value |
 |---|---|
-| Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 7R13, `MemTotal` 32,132,612 kB, kernel 7.0.0-1011-aws; fleet executor, shared with other sessions' builds and tests during the runs |
+| Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 7R13, `MemTotal` 32,132,612 kB, kernel 7.0.0-1011-aws; fleet executor, shared during the runs with other sessions' builds and tests and with another executor's scratch read-back measurement |
 | Toolchain | rustc 1.100.0 (0ef1bc386 2026-11-09) |
 | Binary | `CARGO_BUILD_JOBS=4 cargo build --release -p ravel-bench --bin rlog_compaction_profile` at commit 140858674bf1 (a merge rewrites commit ids), copied to `.gate-logs/bin/rlog_compaction_profile-release-140858674bf1`. Later commits change only tests, comments and docs |
 | Store | in-memory `MemoryStore` behind the binary's timing wrapper; scratch on the local disk under `.gate-logs/scratch/<arm>-<rep>`, fresh per run and removed after it |
@@ -75,7 +75,9 @@ rows-per-stream band.
 ## What the binary asserts
 
 Each run exits non-zero, after printing its document, unless all of these
-hold. Each figure must be present exactly once.
+hold. The run figures (`RUN_FIGURES`, among them rows in and out and CPU per
+input row) and the workload figures (`WORKLOAD_FIGURES`) must each be present
+exactly once.
 
 - `scatter_rows` equals `records_in` and `fallback_rows` is 0
   (`check_route`). A fallback prints `fallback_reason`.
@@ -137,7 +139,7 @@ the route's events (`run.scatter.stages`). Spill runs from the read-mode
 event to the spill event: read, decode, partition and push to scratch. Build
 runs from the spill event to the built event: read back, order, append, cut
 and encode the parts. The route covered 0.984 to 0.997 of the call's process
-CPU in every run.
+CPU in every A, B and C run.
 
 | Arm | CPU us/row | Pre-route | Spill | Build | L1 parts | Spill groups | Fragments | Scratch bytes |
 |---|---|---|---|---|---|---|---|---|

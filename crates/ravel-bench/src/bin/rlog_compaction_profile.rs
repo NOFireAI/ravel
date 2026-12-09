@@ -47,7 +47,8 @@
 //!
 //! `--shape cluster` (issue #3853) gives each stream one field set, drawn by
 //! the cluster rule of the logs ingest CPU bench: its host's 3 fields plus
-//! 22 to 32 drawn fields, of which 10 % per-record enum fields, as many
+//! 22 to 32 drawn fields, of which 10 % (rounded half up) per-record enum
+//! fields, as many
 //! per-record high-cardinality fields, and the rest constant for the stream
 //! over the whole bucket; bodies run 100 to 200 bytes.
 //! `--drop-constant-fields` builds the same records without the constant

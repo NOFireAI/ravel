@@ -72,9 +72,10 @@ objects one at a time, not the whole 230-input bucket.
 
 ### Cluster shape
 
-`--shape cluster` (issue #3853) keeps the streams, record counts,
-timestamps and severities of the default shape and changes the record
-attributes and body. Each stream draws one field set, by the cluster rule in
+`--shape cluster` (issue #3853) keeps each object's record count and
+streams from the default shape. Timestamps and severities follow the same
+distributions, but not the same values, because the attribute draws share
+their random stream. The record attributes and bodies change. Each stream draws one field set, by the cluster rule in
 `crates/ravel-bench/benches/common/logs_ingest_cpu.rs`:
 
 - the 3 fields of its host (`zone`, `instance_type`, `os_image`), one value
