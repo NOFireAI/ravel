@@ -1780,7 +1780,9 @@ runs).** Two statements above are narrower than they read.
   bucket of the same width (5,979,022 records, 600 inputs) spilled 3.275
   times. Both are above D2's 1.3, so at the default need the route refuses
   such a unit with `scratch_need` and the two-level merge builds it. The
-  runs that built through the route set a larger need.
+  runs that built through the route set a larger need. Both factors were
+  measured with zstd scratch pieces; the lz4 scratch amendment below gives
+  the factors with lz4 pieces.
 - *The memory ceiling.* S2's "rather than running over the ceiling" holds
   only while each range worker's share of the unit's memory covers what its
   segments reserve. The route derives its range workers from the unit's
@@ -1893,3 +1895,30 @@ Measured on the differential fixture F9
 At twice that `U` the derivation still picks 3 range workers, with 40
 windows, one per stream, and a peak of 734,382 against `U` of 1,129,334.
 These are test fixtures; the shard-hour figures above are from the issue.
+
+## Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)
+
+<!-- amendment-applies: sections="Correction (2026-12-07): the #4963 correction, the scatter route as built" pointer="lz4 scratch amendment" -->
+
+Issue #4976 made scratch frames lz4 blocks by default instead of zstd
+level 1, as S4 lets the scratch format change in any release. An lz4 piece
+is larger than a zstd one, so the scratch factors of the #4963
+correction's "Measured after the route was built" bullet move.
+
+- *The synthetic bucket* (5,979,022 records, 600 inputs, 57 attribute
+  fields, one worker) spilled 5.213 times its stored bytes at 256 MiB
+  groups, up from the 3.275 the #4963 correction gives, and 3.148 times at
+  4 GiB groups, up from 2.245. Source:
+  `benchmarks/rlog-compaction/scatter-scratch-2026-12-07.md`, Result table.
+- *The real shard-hour's 1.62 times* was measured with zstd pieces and has
+  not been measured with lz4 pieces. It is stale. The synthetic bucket's
+  factor rose 1.59 times at 256 MiB groups (5.213 over 3.275) and 1.40
+  times at 4 GiB groups (3.148 over 2.245). The shard-hour's factor is
+  expected to rise by a similar ratio, to about 2.3 to 2.6 times; that
+  range is predicted, not measured.
+
+An operator sizing the scratch the route needs, the scratch volume and
+`--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
+hour allows for the 1.62 rising by a similar ratio until it is measured
+again. Every factor here is above D2's 1.3, so at the default need the
+route still refuses such a unit with `scratch_need`.

@@ -1171,14 +1171,24 @@ pub struct ExtentReader {
     dir: Option<PathBuf>,
     ranges: Vec<Range<u32>>,
     state: Mutex<ReaderState>,
-    /// Read buffers between calls, one set per call that was in flight at
-    /// once, each at most [`READ_SCRATCH_KEEP_BYTES`].
+    /// Read buffers kept between calls: at most [`READ_SCRATCH_KEEP_SETS`]
+    /// sets, each at most [`READ_SCRATCH_KEEP_BYTES`].
     scratch: Mutex<Vec<ReadScratch>>,
 }
 
 /// The most bytes of buffers a set kept between read calls may hold; a
 /// larger set, grown by a long region, is freed when its call returns.
 const READ_SCRATCH_KEEP_BYTES: usize = 16 << 20;
+
+/// The most read buffer sets a reader keeps between calls. A call takes a
+/// kept set or starts an empty one, and on return gives it back only while
+/// fewer than this many are kept; any other set is freed. Threads that call
+/// one reader at once each hold their own set while the call runs, but
+/// between calls a reader retains at most `READ_SCRATCH_KEEP_SETS *
+/// READ_SCRATCH_KEEP_BYTES` (32 MiB). The scatter route holds one reader per
+/// spill worker, so at 16 spill workers its readers retain at most 16 * 2 *
+/// 16 MiB = 512 MiB between calls, however many range workers read them.
+const READ_SCRATCH_KEEP_SETS: usize = 2;
 
 /// One read call's buffers: the region its frames are read into, the
 /// decompression context and output buffer every frame goes through, and
@@ -1305,9 +1315,9 @@ impl ExtentReader {
     /// Memory: the call holds the decoded fragments of the given entries,
     /// one file handle per entry, and one read buffer set: the largest
     /// region of given frames contiguous in one extent, as stored, and the
-    /// largest payload decompressed. The reader keeps that set for its next
-    /// call when it holds at most [`READ_SCRATCH_KEEP_BYTES`], one set per
-    /// call that was in flight at once. Once the ranges are listed by
+    /// largest payload decompressed. The reader keeps that set for a later
+    /// call when it holds at most [`READ_SCRATCH_KEEP_BYTES`] and fewer than
+    /// [`READ_SCRATCH_KEEP_SETS`] sets are kept already. Once the ranges are listed by
     /// [`Self::entries`] it reads no other chunk and allocates nothing in
     /// proportion to the rest of a range, so a caller bounds a window by
     /// the entries it passes. (A range not yet listed has its spilled
@@ -1384,11 +1394,9 @@ impl ExtentReader {
     ) -> Result<Vec<ScratchFragment>> {
         let mut calls = 0u64;
         let mut bytes = 0u64;
-        let mut scratch = lock_scratch(&self.scratch).pop().unwrap_or_default();
+        let mut scratch = self.take_read_scratch();
         let out = decode_frames(entries, files, &mut scratch, &mut calls, &mut bytes);
-        if scratch.bytes() <= READ_SCRATCH_KEEP_BYTES {
-            lock_scratch(&self.scratch).push(scratch);
-        }
+        self.keep_read_scratch(scratch);
         let mut state = self.lock();
         state.counters.read_calls += calls;
         state.counters.bytes_read += bytes;
@@ -1400,6 +1408,24 @@ impl ExtentReader {
             }
         }
         out
+    }
+
+    /// A kept read buffer set, or an empty one when none is kept.
+    fn take_read_scratch(&self) -> ReadScratch {
+        lock_scratch(&self.scratch).pop().unwrap_or_default()
+    }
+
+    /// Keep `scratch` for a later call, or free it when it is over
+    /// [`READ_SCRATCH_KEEP_BYTES`] or [`READ_SCRATCH_KEEP_SETS`] sets are
+    /// kept already.
+    fn keep_read_scratch(&self, scratch: ReadScratch) {
+        if scratch.bytes() > READ_SCRATCH_KEEP_BYTES {
+            return;
+        }
+        let mut kept = lock_scratch(&self.scratch);
+        if kept.len() < READ_SCRATCH_KEEP_SETS {
+            kept.push(scratch);
+        }
     }
 }
 
@@ -3837,7 +3863,92 @@ mod tests {
         );
         assert_eq!(c1.bytes_read - c0.bytes_read, ROUNDS as u64 * stored);
         assert_eq!(c1.pieces_read - c0.pieces_read, ROUNDS as u64 * pieces);
+        let kept = lock_scratch(&r.scratch).len();
+        assert!(
+            (1..=READ_SCRATCH_KEEP_SETS).contains(&kept),
+            "{kept} sets kept"
+        );
         drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    #[test]
+    fn a_reader_keeps_at_most_two_read_buffer_sets_however_many_calls_ran_at_once() {
+        assert_eq!(READ_SCRATCH_KEEP_SETS, 2);
+        let unit = unit_dir();
+        let (ranges, frags) = generated();
+        let r = build_reader(&unit, generated_config(), ranges, &frags);
+
+        // Eight calls in flight at once each hold a set; when all return,
+        // the reader keeps two of them and frees the rest.
+        let held: Vec<ReadScratch> = (0..8)
+            .map(|_| {
+                let mut s = r.take_read_scratch();
+                s.region.reserve(4096);
+                s
+            })
+            .collect();
+        assert_eq!(lock_scratch(&r.scratch).len(), 0);
+        for s in held {
+            r.keep_read_scratch(s);
+        }
+        let kept = lock_scratch(&r.scratch);
+        assert_eq!(kept.len(), READ_SCRATCH_KEEP_SETS);
+        assert!(kept.iter().all(|s| s.region.capacity() >= 4096));
+        drop(kept);
+
+        // A set over the byte cap is freed even with room for it.
+        lock_scratch(&r.scratch).clear();
+        let mut big = ReadScratch::default();
+        big.region.reserve(READ_SCRATCH_KEEP_BYTES + 1);
+        r.keep_read_scratch(big);
+        assert_eq!(lock_scratch(&r.scratch).len(), 0);
+
+        // Sixteen threads calling read_entries on the reader at once.
+        const THREADS: usize = 16;
+        const ROUNDS: usize = 32;
+        let entries = r.entries(0).expect("entries");
+        let barrier = std::sync::Barrier::new(THREADS);
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let most_in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let most_kept = std::sync::atomic::AtomicUsize::new(0);
+        let fragments = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let (r, entries, barrier) = (&r, &entries, &barrier);
+                let (in_flight, most_in_flight) = (&in_flight, &most_in_flight);
+                let (most_kept, fragments) = (&most_kept, &fragments);
+                scope.spawn(move || {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    // No assertion in here: a panicking thread would leave
+                    // the others waiting at the barrier.
+                    for _ in 0..ROUNDS {
+                        barrier.wait();
+                        let now = in_flight.fetch_add(1, SeqCst) + 1;
+                        most_in_flight.fetch_max(now, SeqCst);
+                        let got = r.read_entries(entries).map_or(0, |f| f.len());
+                        in_flight.fetch_sub(1, SeqCst);
+                        fragments.fetch_add(got, SeqCst);
+                        most_kept.fetch_max(lock_scratch(&r.scratch).len(), SeqCst);
+                    }
+                });
+            }
+        });
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(fragments.load(SeqCst), THREADS * ROUNDS * entries.len());
+        let most = most_in_flight.load(SeqCst);
+        assert!(
+            most > READ_SCRATCH_KEEP_SETS,
+            "at most {most} calls overlapped"
+        );
+        let most_kept = most_kept.load(SeqCst);
+        assert!(most_kept <= READ_SCRATCH_KEEP_SETS, "{most_kept} sets kept");
+        let kept = lock_scratch(&r.scratch).len();
+        assert!(
+            (1..=READ_SCRATCH_KEEP_SETS).contains(&kept),
+            "{kept} sets kept"
+        );
+        drop(r);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 

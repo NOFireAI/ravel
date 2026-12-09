@@ -13,8 +13,8 @@ time on the same fixture. The route's output must not change by one byte.
 |---|---|---|---|---|---|
 | Push + read back, 4 GiB (profile build) | 5.73 | 4.17 | -1.56 | 3.0-4.0 | above the band by 0.17, under the 4.5 miss line |
 | Push + read back, 256 MiB (profile build) | 7.40 | 6.12 | -1.28 | not set | - |
-| Process CPU, 4 GiB (release build) | 37.30 | 35.39 | -1.91 | -1.7 to -2.7 | in the band |
-| Process CPU, 256 MiB (release build) | 39.79 | 38.12 | -1.67 | -1.7 to -2.7 | 0.03 under the band |
+| Process CPU, 4 GiB (release build) | 37.30 | 35.39 | -1.91 | -1.7 to -2.6 (pre-registered) | in the band |
+| Process CPU, 256 MiB (release build) | 39.79 | 38.12 | -1.67 | not set | - |
 | Scratch over stored, 4 GiB | 2.245 | 3.148 | | 2.2-5 | in the band |
 | Scratch over stored, 256 MiB | 3.275 | 5.213 | | 2.2-5 | above the band, under the 6 miss line |
 | Output identity | | | | equal | equal in all 28 completed runs |
@@ -153,7 +153,7 @@ The reader keeps up to one set of read buffers per concurrent caller (the
 region read from the extent, the decompression context and output, the
 frame lengths) while a set holds at most 16 MiB. The region and the lz4
 output buffer grow only when a read needs more, and only the growth is
-zero-filled.
+zero-filled. The fix round below caps the kept sets at two per reader.
 
 | Run | Load before/after | Push | Read back | Push + read back | Process CPU | Scratch / stored | Identity |
 |---|---|---|---|---|---|---|---|
@@ -251,6 +251,55 @@ and record blake3
 `4aaeeca60062fbe20095d2bc2cfeb9717b706549aa5c652c78b0f4c0db7e52f3`, the
 baseline's. The raw-frame run produced the two-level route's output and is
 not counted.
+
+## Fix round: at most two kept read buffer sets per reader (2026-12-09)
+
+Change 2 kept one buffer set per read call that had been in flight at once
+and never freed one under 16 MiB. The route holds one `ExtentReader` per
+spill worker and every range worker reads those readers, so a reader could
+keep up to one set per range worker. At 16 spill workers and 16 range
+workers that is up to 16 * 16 = 256 sets of up to 16 MiB, 4 GiB, retained
+between calls. A reader now keeps at most two sets
+(`READ_SCRATCH_KEEP_SETS`) and frees any other set when its call returns,
+so at 16 spill workers the readers retain at most 16 * 2 * 16 MiB = 512 MiB
+between calls. A call in flight still holds its own set while it runs.
+
+With one range worker a reader has at most one call in flight, so the cap
+frees nothing on this fixture and read back should not move beyond
+run-to-run noise. That expectation was not written down before these runs.
+
+Source: before is 14899d0 (the measured change), after is a2f9db0 (the
+cap). Main's `rlog_compaction_profile` has no scatter flags, so both
+profile binaries were built with the same temporary, uncommitted
+environment switch: `RAVEL_TMP_SCATTER` sets
+`CompactorConfig::rlog_scatter_route`, `RAVEL_TMP_SCRATCH_NEED_PERCENT=600`
+sets the scratch need, and `RAVEL_TMP_SPILL_WORKERS=1` and
+`RAVEL_TMP_GROUP_MEMORY_BYTES=4294967296` set the route's spill workers and
+group memory. Range workers come from `--level2-workers 1` and the encode
+tasks from the one-core share `taskset` leaves. The fixture and the other
+flags are those of Commands above, at 4 GiB only. Same host as Stamp,
+rustc 1.100.0, profile build as Stamp. The two arms ran at once in each
+batch, one on vCPU 2 and one on vCPU 4, swapping cores between batches,
+beside another session's benchmark on other cores.
+
+| Run | Load before/after | Push | Read back | Push + read back | Process CPU (profile build) |
+|---|---|---|---|---|---|
+| before-4g-a | 8.90 / 5.29 | 2.47 | 1.62 | 4.09 | 33.91 |
+| after-4g-a | 8.90 / 5.29 | 2.48 | 1.48 | 3.95 | 34.17 |
+| before-4g-b | 5.11 / 2.91 | 2.39 | 1.56 | 3.95 | 31.96 |
+| after-4g-b | 5.11 / 3.08 | 2.39 | 1.50 | 3.90 | 31.53 |
+
+Means: read back 1.59 before and 1.49 after (-0.10), push + read back 4.02
+and 3.93. The difference is inside run-to-run noise (change 3's two 4 GiB
+runs read back 1.56 and 1.83), as expected, so the cap keeps change 2's
+and change 3's read back. The before arm reproduces change 3 (read back
+1.70, push + read back 4.17 there). Stage figures are the inclusive
+samples of `ExtentWriter::push_pieces` and `ExtentReader::read_entries` in
+each run's flamegraph over records in. Main's bench reports neither
+`scratch_over_stored` nor `output_identity`; every run published 19 L1
+parts, 813,975,271 L1 bytes and 5,979,022 records out, the same in all
+four. Its checks fail each run only on the two-level route figures it
+expects, since the scatter route ran.
 
 ## Against the issue's figures
 
