@@ -343,4 +343,7 @@ leak check and reports how many it left out, per round, as
 `leak_unchecked`. A LIMIT with an ORDER BY returns the same rows on every
 try and stays in the check. The caches are configured per server and not
 per statement, so a leak would still show on the 58 statements the check
-covers. The `hot_cache_leaks` band on 1B stays [0, 0].
+covers. The `hot_cache_leaks` band on 1B stays [0, 0]. `leak_unchecked`
+gets a 1B band of [0, 24], which is Q76 to Q83 over 3 rounds, so an
+exclusion that grows past those 8 statements fails the run. A LIMIT or an
+ORDER BY inside a string literal does not count.

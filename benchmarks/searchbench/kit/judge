@@ -76,11 +76,14 @@ OPTIONAL = ()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
 LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
 
 
 def read_set_varies(query):
-    """A LIMIT with no ORDER BY stops at whichever rows arrive first."""
-    return bool(LIMIT.search(query)) and not ORDER_BY.search(query)
+    """A LIMIT with no ORDER BY stops at whichever rows arrive first. Keywords
+    inside a string literal do not count."""
+    code = STRING_LITERAL.sub("''", query)
+    return bool(LIMIT.search(code)) and not ORDER_BY.search(code)
 
 
 class Judge:

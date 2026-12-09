@@ -386,8 +386,10 @@ for r in (1, 2, 3):
         if opts.get("dup") == tag and r == 1:
             tag = "Q%02d" % (q - 1)
         text = "UNSUPPORTED: no operator" if q in unsupported else "SELECT %d FROM logs" % q
-        if opts.get("limit") == tag:
+        if opts.get("limit") in (tag, "all"):
             text += " limit 100"
+        if opts.get("quoted") == tag:
+            text += " WHERE body = 'LIMIT 5'"
         if opts.get("ordered") == tag:
             text += " ORDER BY ts DESC LIMIT 100"
         if q in unsupported:
@@ -465,7 +467,12 @@ judge_case "judge leaves resolve bytes out of the leak check" 0 '^PASS +hot_cach
 # Catches: a leak check over a LIMIT with no ORDER BY, whose read set varies
 # from try to try with no cache involved (1M run: 0.63x to 4.6x of cold).
 judge_case "judge leaves a LIMIT without ORDER BY out of the leak check" 0 '^PASS +hot_cache_leaks +0 ' leak=Q07 limit=Q07
-judge_case "judge reports the statements the leak check left out" 0 '^REPORT +leak_unchecked +3 ' leak=Q07 limit=Q07
+judge_case "judge reports the statements the leak check left out" 0 '^PASS +leak_unchecked +3 ' leak=Q07 limit=Q07
+# Catches: an exclusion that widens past the 8 statements, leaving the leak
+# check vacuous while hot_cache_leaks still reads 0.
+judge_case "judge fails more statements left out of the leak check than its band" 1 '^MISS +leak_unchecked +168 ' limit=all
+# Catches: a LIMIT inside a string literal read as the statement's own.
+judge_case "judge ignores LIMIT inside a string literal" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 quoted=Q07
 # Catches: every LIMIT left out, ordered or not. An ORDER BY fixes the rows,
 # so a drop in bytes there is still a leak.
 judge_case "judge still flags a leak on a LIMIT with ORDER BY" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 ordered=Q07
