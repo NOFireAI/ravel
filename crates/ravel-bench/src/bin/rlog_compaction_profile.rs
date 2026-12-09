@@ -45,6 +45,15 @@
 //! heap and the scratch bytes. Under `profiling` it lists the top 12 leaf
 //! frames of each scatter stage.
 //!
+//! `--shape cluster` (issue #3853) gives each stream one field set, drawn by
+//! the cluster rule of the logs ingest CPU bench: its host's 3 fields plus
+//! 22 to 32 drawn fields, of which 10 % per-record enum fields, as many
+//! per-record high-cardinality fields, and the rest constant for the stream
+//! over the whole bucket; bodies run 100 to 200 bytes.
+//! `--drop-constant-fields` builds the same records without the constant
+//! fields. Every run reports fields per record, the constant-cell share and
+//! rows per stream per object under `workload`, and CPU us per input row.
+//!
 //! Measurement only: it changes no library behaviour. One JSON document goes
 //! to stdout, a human table to stderr.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -1280,7 +1289,7 @@ const WORKLOAD_FIGURES: [&str; 5] = [
 
 /// What the cluster rule builds: 3 host fields plus 22 to 32 drawn, of which
 /// 2 to 3 per-record enum and as many high-cardinality fields, so each
-/// stream's constant share lies in 0.786..=0.846.
+/// stream's constant share lies in 22/28 (0.786) to 23/27 (0.852).
 const CLUSTER_FIELDS_PER_RECORD_BAND: (f64, f64) = (25.0, 35.0);
 const CLUSTER_CONSTANT_SHARE_BAND: (f64, f64) = (0.78, 0.86);
 

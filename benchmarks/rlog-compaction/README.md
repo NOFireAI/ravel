@@ -70,6 +70,31 @@ The test `synthetic_bucket_matches_the_hour_498274_shape` checks the stream
 count, the field set and types, and the block spans. It builds 8 full-size
 objects one at a time, not the whole 230-input bucket.
 
+### Cluster shape
+
+`--shape cluster` (issue #3853) keeps the streams, record counts,
+timestamps and severities of the default shape and changes the record
+attributes and body. Each stream draws one field set, by the cluster rule in
+`crates/ravel-bench/benches/common/logs_ingest_cpu.rs`:
+
+- the 3 fields of its host (`zone`, `instance_type`, `os_image`), one value
+  per host;
+- n fields drawn per stream, n from 22 to 32: k = (n + 5) / 10 (integer
+  division) per-record enum fields, k per-record high-cardinality fields,
+  and n - 2k fields from the 48-field constant pool, each with one value for
+  the stream over the whole bucket.
+
+So a record carries 25 to 35 fields, of which 21 to 29 are constant for its
+stream. Bodies run 100 to 200 bytes. `--drop-constant-fields` builds the same
+records with the host and constant-pool fields left out. `--fields` applies
+to the default shape only.
+
+`cluster_shape_draws_one_field_set_per_stream_with_constant_values` checks
+the per-stream field set, the constant count, one value per constant field
+per stream, and the body length on a small bucket.
+`drop_constant_fields_keeps_the_records_and_omits_only_constant_fields`
+checks that the drop changes nothing else.
+
 ## Commands
 
 The plain build is used for timing:
@@ -151,13 +176,19 @@ Other knobs: `--streams`, `--min-streams-per-object`,
   Also `records_per_stream_per_object_x100`, `objects_consecutive_in_time`,
   and `first_object_fields`, with each field's type, null share and
   distinct count.
+- `workload`: cells counted by the generator over every record:
+  `records_counted`, `cells`, `constant_cells`, `omitted_constant_cells`,
+  `fields_per_record`, `constant_cell_share`, the same two
+  `_before_drop`, and `rows_per_stream_per_object` (records over (object,
+  stream) pairs). Only the cluster shape has constant cells.
 - `run`:
   - `config`: the resolved compactor settings, including
     `rlog_zstd_level` and `rlog_l1_part_memory_target_bytes`.
   - Counts and sizes: `records_in`, `records_out`, `l0_objects`,
     `l0_bytes`, `l1_bytes`, `l1_l0_ratio`, `l1_parts`, `l1_part_bytes`,
     `l1_parts_reported_by_outcome`, `publish_outcome`, `merge_read_mode`.
-  - CPU and time: `wall_s`, `process_cpu_s`, `cores_busy (cpu/wall)`,
+  - CPU and time: `wall_s`, `process_cpu_s`, `cpu_us_per_input_row`,
+    `cores_busy (cpu/wall)`,
     `records_per_s_wall`, `records_per_s_per_core (records / process cpu)`,
     `busiest_thread_cpu_s`, `threads_cpu_s`.
   - Memory: `peaks`, `memory_target_flushes`.
@@ -214,10 +245,19 @@ The bin exits 1, after printing the document, when any of these is true:
   Outside that range, the run is not profiling the production compactor:
   either the compactor is broken, or the host is starved. At any other
   `--inputs` the band is not applied, and `checks.realism` says so.
-- **A figure is missing or duplicated.** The 10 figures in `RUN_FIGURES`
+- **A figure is missing or duplicated.** The 11 figures in `RUN_FIGURES`
   (records in and out, L0 and L1 bytes, L1/L0, parts, read mode, wall,
-  process CPU, records/s per core) must each appear exactly once in the
-  serialized `run`, with a non-null value.
+  process CPU, CPU us per input row, records/s per core) must each appear
+  exactly once in the serialized `run`, with a non-null value. The 5
+  `WORKLOAD_FIGURES` must each appear exactly once in `workload` as a
+  number.
+- `workload.records_counted` differs from `records_in`.
+- Under `--shape cluster`, fields per record falls outside **25 to 35** or
+  the constant-cell share outside **0.78 to 0.86** (the `_before_drop`
+  figures with `--drop-constant-fields`). With the drop, a constant cell
+  was written or none was omitted; without it, one was omitted.
+- With `--expect-rows-per-stream-per-object MIN,MAX`, rows per stream per
+  object falls outside the band.
 - `records_in` differs from `records_out`.
 - `l1_parts` (from the compaction record) differs from
   `l1_parts_reported_by_outcome` (from the compaction outcome).
@@ -406,3 +446,8 @@ census of one log bucket").
   level 2. A single-level merge costs 53.8 us/record (reference arm S: 230
   inputs, 2.74M records, resident read mode, so not the same bucket or read
   mode as the two-level arms).
+- [run-space-ablation-2026-12-09.md](run-space-ablation-2026-12-09.md):
+  stream-constant cells on the scatter route, one worker, cluster shape
+  (issue #3853). Dropping the constant fields (82 % of cells) takes the
+  median CPU from 20.39 to 10.50 us per input row (0.515); 49 rows per
+  stream per object instead of 7.7 costs 18.40 (0.902).
