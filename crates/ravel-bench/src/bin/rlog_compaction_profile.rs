@@ -4043,6 +4043,253 @@ mod tests {
         }
     }
 
+    /// A small cluster bucket: 200 streams, about 17 records per stream per
+    /// object, so a per-record field shows more than one value per stream.
+    fn cluster_args(extra: &[&str]) -> Args {
+        let base = [
+            "rlog_compaction_profile",
+            "--shape",
+            "cluster",
+            "--inputs",
+            "2",
+            "--streams",
+            "200",
+            "--min-streams-per-object",
+            "150",
+            "--max-streams-per-object",
+            "200",
+            "--median-records",
+            "3000",
+            "--min-records",
+            "2000",
+            "--max-records",
+            "4000",
+        ];
+        Args::parse_from(base.iter().chain(extra))
+    }
+
+    fn decoded(bytes: &[u8]) -> Vec<LogRecord> {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open L0");
+        let (mut recs, _) = reader.scan(&Predicate::And(Vec::new())).expect("scan L0");
+        recs.sort_by(|a, b| (a.stream_id, a.ts_ns, &a.body).cmp(&(b.stream_id, b.ts_ns, &b.body)));
+        recs
+    }
+
+    fn is_constant_field(name: &str) -> bool {
+        CLUSTER_HOST_FIELDS.iter().any(|(n, _)| *n == name)
+            || CLUSTER_CONSTANT_FIELDS.contains(&name)
+    }
+
+    #[test]
+    fn cluster_shape_draws_one_field_set_per_stream_with_constant_values() {
+        let args = cluster_args(&[]);
+        let objects = build_objects(&args, Uuid::nil(), 1);
+        // Per stream: its field names, and each constant field's values.
+        let mut names: HashMap<_, BTreeSet<String>> = HashMap::new();
+        let mut constants: HashMap<_, BTreeMap<String, HashSet<String>>> = HashMap::new();
+        let mut per_record_values: HashMap<_, HashSet<String>> = HashMap::new();
+        let (mut cells, mut constant_cells, mut records) = (0u64, 0u64, 0u64);
+        for obj in &objects {
+            let recs = decoded(&obj.bytes);
+            assert_eq!(recs.len() as u64, obj.records);
+            for r in &recs {
+                records += 1;
+                assert!(
+                    (CLUSTER_BODY_BYTES.0..=CLUSTER_BODY_BYTES.1).contains(&r.body.len()),
+                    "body {} bytes",
+                    r.body.len()
+                );
+                let got: BTreeSet<String> = r.attrs.iter().map(|(k, _)| k.clone()).collect();
+                assert_eq!(got.len(), r.attrs.len(), "a field twice in one record");
+                let want = names.entry(r.stream_id).or_insert_with(|| got.clone());
+                assert_eq!(&got, want, "stream {:?} changed its field set", r.stream_id);
+                for (k, v) in &r.attrs {
+                    cells += 1;
+                    let text = format!("{v:?}");
+                    if is_constant_field(k) {
+                        constant_cells += 1;
+                        constants
+                            .entry(r.stream_id)
+                            .or_default()
+                            .entry(k.clone())
+                            .or_default()
+                            .insert(text);
+                    } else {
+                        per_record_values
+                            .entry(r.stream_id)
+                            .or_default()
+                            .insert(format!("{k}={text}"));
+                    }
+                }
+            }
+        }
+        for (stream, set) in &names {
+            let constant = set.iter().filter(|n| is_constant_field(n)).count();
+            let n = set.len() - 3;
+            let k = per_line_fields_of_each_kind(n);
+            assert!((25..=35).contains(&set.len()), "{stream:?}: {set:?}");
+            assert_eq!(constant, 3 + n - 2 * k, "{stream:?}: {set:?}");
+        }
+        for (stream, fields) in &constants {
+            for (field, values) in fields {
+                assert_eq!(values.len(), 1, "{stream:?} {field}: {values:?}");
+            }
+        }
+        // Per-record fields do vary within a stream.
+        let varied = per_record_values
+            .values()
+            .filter(|v| v.len() > 2 * 3)
+            .count();
+        assert!(
+            varied * 10 >= names.len() * 9,
+            "{varied} of {}",
+            names.len()
+        );
+        let mut tally = CellTally::default();
+        for o in &objects {
+            tally.add(o.cells);
+        }
+        assert_eq!(
+            tally,
+            CellTally {
+                records,
+                cells,
+                constant_cells,
+                omitted_constant_cells: 0
+            }
+        );
+    }
+
+    #[test]
+    fn drop_constant_fields_keeps_the_records_and_omits_only_constant_fields() {
+        let full = build_objects(&cluster_args(&[]), Uuid::nil(), 1);
+        let dropped = build_objects(&cluster_args(&["--drop-constant-fields"]), Uuid::nil(), 1);
+        assert_eq!(full.len(), dropped.len());
+        for (index, (f, d)) in full.iter().zip(&dropped).enumerate() {
+            assert_eq!(d.records, f.records, "object {index}");
+            assert_eq!(d.streams, f.streams, "object {index}");
+            assert_eq!(
+                d.cells,
+                CellTally {
+                    records: f.cells.records,
+                    cells: f.cells.cells - f.cells.constant_cells,
+                    constant_cells: 0,
+                    omitted_constant_cells: f.cells.constant_cells,
+                },
+                "object {index}"
+            );
+            let (fr, dr) = (decoded(&f.bytes), decoded(&d.bytes));
+            assert_eq!(fr.len(), dr.len(), "object {index}");
+            for (a, b) in fr.iter().zip(&dr) {
+                assert_eq!(
+                    (
+                        a.stream_id,
+                        a.ts_ns,
+                        a.observed_ts_ns,
+                        a.severity_num,
+                        &a.body
+                    ),
+                    (
+                        b.stream_id,
+                        b.ts_ns,
+                        b.observed_ts_ns,
+                        b.severity_num,
+                        &b.body
+                    )
+                );
+                let kept: Vec<_> = a
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| !is_constant_field(k))
+                    .collect();
+                let got: Vec<_> = b.attrs.iter().collect();
+                assert_eq!(got, kept, "object {index}");
+                assert!(kept.len() < a.attrs.len());
+            }
+        }
+    }
+
+    fn workload_doc(share: f64, fields: f64, rows: f64, constant: u64, omitted: u64) -> Value {
+        json!({
+            "workload": {
+                "records_counted": 100,
+                "constant_cells": constant,
+                "omitted_constant_cells": omitted,
+                "fields_per_record": fields,
+                "constant_cell_share": share,
+                "fields_per_record_before_drop": fields,
+                "constant_cell_share_before_drop": share,
+                "rows_per_stream_per_object": rows,
+            },
+            "run": {"records_in": 100},
+        })
+    }
+
+    #[test]
+    fn check_workload_holds_the_cluster_bands_and_the_rows_band() {
+        let args = cluster_args(&["--expect-rows-per-stream-per-object", "6,9"]);
+        assert_eq!(
+            check_workload(&workload_doc(0.82, 30.0, 7.7, 2_460, 0), &args),
+            Vec::<String>::new()
+        );
+        for (doc, want) in [
+            (
+                workload_doc(0.87, 30.0, 7.7, 2_610, 0),
+                "workload constant_cell_share 0.8700, band [0.78, 0.86]",
+            ),
+            (
+                workload_doc(0.77, 30.0, 7.7, 2_310, 0),
+                "workload constant_cell_share 0.7700, band [0.78, 0.86]",
+            ),
+            (
+                workload_doc(0.82, 24.0, 7.7, 1_968, 0),
+                "workload fields_per_record 24.0000, band [25, 35]",
+            ),
+            (
+                workload_doc(0.82, 30.0, 9.5, 2_460, 0),
+                "workload rows_per_stream_per_object 9.5000, band [6, 9]",
+            ),
+            (
+                workload_doc(0.82, 30.0, 7.7, 2_460, 5),
+                "workload constant_cells 2460 omitted_constant_cells 5 with --drop-constant-fields false",
+            ),
+        ] {
+            assert_eq!(check_workload(&doc, &args), vec![want.to_string()]);
+        }
+        let mut short = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        short["run"]["records_in"] = json!(101);
+        assert_eq!(
+            check_workload(&short, &args),
+            vec!["workload records_counted 100 != records_in 101".to_string()]
+        );
+        let mut missing = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        missing["workload"]["constant_cell_share"] = Value::Null;
+        assert_eq!(
+            check_workload(&missing, &args),
+            vec!["workload constant_cell_share: reported 1 times, value null".to_string()]
+        );
+        let mut twice = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        twice["workload"]["nested"] = json!({"fields_per_record": 30.0});
+        assert_eq!(
+            check_workload(&twice, &args),
+            vec!["workload fields_per_record: reported 2 times, value 30.0".to_string()]
+        );
+        // With the drop, the bands apply to the before-drop figures and no
+        // constant cell may be written.
+        let drop = cluster_args(&["--drop-constant-fields"]);
+        let mut dropped = workload_doc(0.82, 30.0, 7.7, 0, 2_460);
+        dropped["workload"]["fields_per_record"] = json!(5.4);
+        dropped["workload"]["constant_cell_share"] = json!(0.0);
+        assert_eq!(check_workload(&dropped, &drop), Vec::<String>::new());
+        assert_eq!(
+            check_workload(&workload_doc(0.82, 30.0, 7.7, 2_460, 0), &drop),
+            vec![
+                "workload constant_cells 2460 omitted_constant_cells 0 with --drop-constant-fields true"
+                    .to_string()
+            ]
+        );
+    }
+
     #[test]
     fn realism_band_refuses_outside_8k_to_70k() {
         assert!(check_realism(7_999.0).is_err());
