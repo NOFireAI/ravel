@@ -424,8 +424,8 @@ for r in (1, 2, 3):
     open(os.path.join(out, "round-%d.stats.jsonl" % r), "w").write(
         "".join(json.dumps(s) + "\n" for s in stats))
 load = {"load_time": float(opts.get("load_time", 6000)), "data_size": 50000000000}
-if opts.get("load_cpu", "90000") != "none":
-    load["load_cpu"] = float(opts.get("load_cpu", 90000))
+if opts.get("load_cpu", "9000") != "none":
+    load["load_cpu"] = float(opts.get("load_cpu", 9000))
 json.dump(load, open(os.path.join(out, "load.json"), "w"))
 open(os.path.join(out, "rows.txt"), "w").write(opts.get("rows", "1000000000") + "\n")
 PY
@@ -483,6 +483,9 @@ judge_case "judge counts timed-out statements apart from missing S3 figures" 0 '
 judge_case "judge fails an answered statement with no S3 figures" 1 '^MISS +cold_s3_gets_missing +1 ' nostats=Q07
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
 judge_case "judge fails a 1b run whose load record has no load CPU" 1 '^MISSING load_cpu_s' load_cpu=none
+# Catches: a 1b load CPU at the 100M figure (527.6 s) passing, which is what a
+# count that missed the load's processes would read.
+judge_case "judge fails a 1b load CPU at the 100M figure" 1 '^MISS +load_cpu_s +527\.6000 ' load_cpu=527.6
 
 # Catches: a smoke dataset judged on 1b's bands.
 sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$TMP/smoke.toml"

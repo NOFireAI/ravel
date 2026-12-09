@@ -88,14 +88,14 @@ max = 12000
 source = "#4991 pre-registration, predicted"
 
 [band.otel_logs_1b.load_cpu_s]
-min = 50000
-max = 150000
-source = "#4991 pre-registration, predicted"
+min = 2500
+max = 20000
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
 
 [band.otel_logs_1b.answered]
-min = 55
+min = 30
 max = 66
-source = "#4991 pre-registration, predicted"
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
 
 [band.otel_logs_1b.unsupported]
 min = 26
@@ -123,9 +123,9 @@ max = 1.05
 source = "#4991 pre-registration, predicted"
 
 [band.otel_logs_1b.cold_s3_gets_common]
-min = 50000
+min = 10000
 max = 1000000
-source = "#4991 pre-registration, predicted"
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
 
 [band.otel_logs_1b.cold_s3_gets_missing]
 min = 0
