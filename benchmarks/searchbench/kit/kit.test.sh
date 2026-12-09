@@ -563,7 +563,7 @@ printf '#!/bin/sh\necho "$@" >"%s"\n' "$TMP/hits.argv" >"$TMP/check-hits"
 chmod +x "$TMP/check-hits"
 code=0
 SB_KIT_CHECK_HITS="$TMP/check-hits" bash "$KIT_SRC/fetch.sh" "$RUN_ID" >/dev/null 2>&1 || code=$?
-if [ "$code" = 0 ] && grep -q '^--reference /local/only/reference.json --max-timeouts 40 .*/out/round-1.results.log$' "$TMP/hits.argv"; then
+if [ "$code" = 0 ] && grep -q '^--reference /local/only/reference.json --max-timeouts 36 .*/out/round-1.results.log$' "$TMP/hits.argv"; then
   pass "fetch runs check-hits --reference with the local hits_reference"
 else
   fail "fetch check-hits" "exit $code; $(cat "$TMP/hits.argv" 2>&1)"
