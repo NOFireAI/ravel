@@ -316,6 +316,26 @@ struct Args {
     /// and its streams.
     #[arg(long)]
     fields: Option<usize>,
+    /// Record attribute model. `profile`: the 57 field specs, each null in
+    /// 40 to 70 % of records. `cluster`: each stream draws its field set
+    /// once by the logs ingest CPU bench's cluster rule; stream-constant
+    /// fields hold one value per stream for the whole bucket.
+    #[arg(long, value_enum, default_value_t = Shape::Profile)]
+    shape: Shape,
+    /// With `--shape cluster`: build the same records with every
+    /// stream-constant field omitted.
+    #[arg(long)]
+    drop_constant_fields: bool,
+    /// MIN,MAX: the run exits non-zero unless the bucket's records per
+    /// (object, stream) pair fall inside the band.
+    #[arg(long, value_delimiter = ',', num_args = 2)]
+    expect_rows_per_stream_per_object: Option<Vec<f64>>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Profile,
+    Cluster,
 }
 
 impl Args {
@@ -365,6 +385,19 @@ impl Args {
             if value == Some(0) {
                 return Err(format!("{flag} must be at least 1, got 0"));
             }
+        }
+        if self.shape == Shape::Cluster && self.fields.is_some() {
+            return Err("--fields needs --shape profile".to_string());
+        }
+        if self.drop_constant_fields && self.shape != Shape::Cluster {
+            return Err("--drop-constant-fields needs --shape cluster".to_string());
+        }
+        if let Some(band) = &self.expect_rows_per_stream_per_object
+            && !(band.len() == 2 && band[0] <= band[1])
+        {
+            return Err(format!(
+                "--expect-rows-per-stream-per-object takes MIN,MAX with MIN <= MAX, got {band:?}"
+            ));
         }
         if let Some(n) = self.fields
             && n > FIELDS.len()
@@ -508,8 +541,12 @@ fn field_value(kind: &FieldKind, rng: &mut StdRng) -> AttrValue {
     }
 }
 
-fn body(rng: &mut StdRng) -> String {
-    let target = rng.random_range(60..=200);
+/// Body length bounds in bytes, inclusive, of each shape.
+const PROFILE_BODY_BYTES: (usize, usize) = (60, 200);
+const CLUSTER_BODY_BYTES: (usize, usize) = (100, 200);
+
+fn body(rng: &mut StdRng, (min, max): (usize, usize)) -> String {
+    let target = rng.random_range(min..=max);
     let mut out = String::with_capacity(target + 40);
     let method = METHODS[rng.random_range(0..METHODS.len())];
     let _ = write!(
@@ -542,6 +579,289 @@ fn body(rng: &mut StdRng) -> String {
     out
 }
 
+// The cluster shape's field rule, copied from the cluster fleet in
+// benches/common/logs_ingest_cpu.rs (a bench module this binary cannot
+// import): host fields, the constant pool, the per-line enum and
+// high-cardinality pools, the app field count and the per-line split.
+
+const CLUSTER_ZONES: [&str; 10] = [
+    "us-east1-b",
+    "us-east1-c",
+    "us-east1-d",
+    "us-central1-a",
+    "us-central1-b",
+    "us-central1-f",
+    "us-west1-a",
+    "us-west1-b",
+    "europe-west1-b",
+    "europe-west1-c",
+];
+const CLUSTER_INSTANCE_TYPES: [&str; 6] = [
+    "n2d-standard-8",
+    "n2d-standard-16",
+    "n2-standard-8",
+    "e2-standard-4",
+    "c2-standard-8",
+    "n2d-highmem-8",
+];
+const CLUSTER_OS_IMAGES: [&str; 4] = [
+    "cos-109-lts",
+    "cos-105-lts",
+    "cos-113-lts",
+    "ubuntu-2204-lts",
+];
+
+/// Fields every host carries, one value picked per host.
+const CLUSTER_HOST_FIELDS: [(&str, &[&str]); 3] = [
+    ("zone", &CLUSTER_ZONES),
+    ("instance_type", &CLUSTER_INSTANCE_TYPES),
+    ("os_image", &CLUSTER_OS_IMAGES),
+];
+
+/// Fields that hold one value per stream; `replicas` is the numeric one.
+const CLUSTER_CONSTANT_FIELDS: [&str; 48] = [
+    "namespace",
+    "team",
+    "env",
+    "tier",
+    "component",
+    "app_version",
+    "runtime",
+    "cpu_request",
+    "memory_request",
+    "cpu_limit",
+    "memory_limit",
+    "cluster",
+    "region",
+    "owner",
+    "cost_center",
+    "product",
+    "release_channel",
+    "deploy_strategy",
+    "language",
+    "framework",
+    "build_id",
+    "git_branch",
+    "base_image",
+    "log_format",
+    "service_mesh",
+    "ingress_class",
+    "storage_class",
+    "queue_name",
+    "db_engine",
+    "cache_backend",
+    "feature_set",
+    "oncall_rotation",
+    "slo_tier",
+    "compliance",
+    "data_class",
+    "partner",
+    "locale",
+    "timezone",
+    "scheduler",
+    "autoscaler",
+    "network_policy",
+    "secret_backend",
+    "config_source",
+    "tracing_backend",
+    "metrics_backend",
+    "alert_channel",
+    "rollout_group",
+    "replicas",
+];
+const CLUSTER_CONSTANT_INT_FIELD: &str = "replicas";
+
+/// Fields that take one of a handful of values per record.
+const CLUSTER_ENUM_FIELDS: [(&str, &[&str]); 6] = [
+    ("http_method", &["GET", "POST", "PUT", "DELETE", "PATCH"]),
+    ("status_class", &["2xx", "3xx", "4xx", "5xx"]),
+    ("cache_result", &["hit", "miss", "stale"]),
+    ("outcome", &["success", "failure", "retry", "timeout"]),
+    ("protocol", &["http1", "http2", "grpc"]),
+    ("auth_method", &["token", "mtls", "anonymous"]),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum HighKind {
+    Hex32,
+    Path,
+    UserId,
+    Millis,
+    Bytes,
+}
+
+/// Fields that take a fresh high-cardinality value per record.
+const CLUSTER_HIGH_FIELDS: [(&str, HighKind); 6] = [
+    ("request_id", HighKind::Hex32),
+    ("trace_id", HighKind::Hex32),
+    ("path", HighKind::Path),
+    ("user_id", HighKind::UserId),
+    ("duration_ms", HighKind::Millis),
+    ("response_bytes", HighKind::Bytes),
+];
+
+/// Fields each stream draws from the constant, enum and high pools,
+/// inclusive; the host fields come on top.
+const CLUSTER_APP_FIELDS: (usize, usize) = (22, 32);
+
+/// Enum fields a stream with `n` drawn fields takes, and as many
+/// high-cardinality fields: 10 percent each, rounded half up.
+fn per_line_fields_of_each_kind(n: usize) -> usize {
+    (n + 5) / 10
+}
+
+/// Distinct hosts the streams sit on.
+const HOSTS: usize = 180;
+
+fn host_of(stream: usize) -> usize {
+    (stream * 7_919) % HOSTS
+}
+
+#[derive(Clone, Debug)]
+enum ClusterField {
+    /// One value for every record of the stream.
+    Constant(&'static str, AttrValue),
+    Enum(&'static str, &'static [&'static str]),
+    High(&'static str, HighKind),
+}
+
+impl ClusterField {
+    fn name(&self) -> &'static str {
+        match self {
+            ClusterField::Constant(n, _) | ClusterField::Enum(n, _) | ClusterField::High(n, _) => n,
+        }
+    }
+}
+
+/// `k` distinct indices below `n`, in draw order.
+fn pick_distinct(rng: &mut StdRng, n: usize, k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..n).collect();
+    for i in 0..k {
+        let j = rng.random_range(i..n);
+        idx.swap(i, j);
+    }
+    idx.truncate(k);
+    idx
+}
+
+/// Each stream's field set under `--shape cluster`, in name order, indexed
+/// like [`streams`].
+fn cluster_fields(seed: u64, count: usize) -> Vec<Vec<ClusterField>> {
+    let mut rng = StdRng::seed_from_u64(seed ^ 0xC1A5_7E25_F1E1);
+    // Each constant field's choices, shared by every stream: 2 to 10 values.
+    let choices: Vec<Vec<AttrValue>> = CLUSTER_CONSTANT_FIELDS
+        .iter()
+        .map(|&name| {
+            let n = rng.random_range(2..=10);
+            (0..n)
+                .map(|_| {
+                    if name == CLUSTER_CONSTANT_INT_FIELD {
+                        AttrValue::I64(rng.random_range(1..=12))
+                    } else {
+                        let len = rng.random_range(2..=16);
+                        AttrValue::Str(token(&mut rng, len))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let hosts: Vec<Vec<ClusterField>> = (0..HOSTS)
+        .map(|_| {
+            CLUSTER_HOST_FIELDS
+                .iter()
+                .map(|(name, values)| {
+                    let v = values[rng.random_range(0..values.len())];
+                    ClusterField::Constant(name, AttrValue::Str(v.to_string()))
+                })
+                .collect()
+        })
+        .collect();
+    (0..count)
+        .map(|s| {
+            let n = rng.random_range(CLUSTER_APP_FIELDS.0..=CLUSTER_APP_FIELDS.1);
+            let k = per_line_fields_of_each_kind(n);
+            let mut fields = hosts[host_of(s)].clone();
+            for f in pick_distinct(&mut rng, CLUSTER_CONSTANT_FIELDS.len(), n - 2 * k) {
+                let options = &choices[f];
+                let v = options[rng.random_range(0..options.len())].clone();
+                fields.push(ClusterField::Constant(CLUSTER_CONSTANT_FIELDS[f], v));
+            }
+            for f in pick_distinct(&mut rng, CLUSTER_ENUM_FIELDS.len(), k) {
+                let (name, values) = CLUSTER_ENUM_FIELDS[f];
+                fields.push(ClusterField::Enum(name, values));
+            }
+            for f in pick_distinct(&mut rng, CLUSTER_HIGH_FIELDS.len(), k) {
+                let (name, kind) = CLUSTER_HIGH_FIELDS[f];
+                fields.push(ClusterField::High(name, kind));
+            }
+            fields.sort_by_key(ClusterField::name);
+            fields
+        })
+        .collect()
+}
+
+fn high_value(kind: HighKind, rng: &mut StdRng) -> AttrValue {
+    match kind {
+        HighKind::Hex32 => AttrValue::Str(format!(
+            "{:016x}{:016x}",
+            rng.random::<u64>(),
+            rng.random::<u64>()
+        )),
+        HighKind::Path => AttrValue::Str(format!(
+            "/api/v{}/{}/{}",
+            rng.random_range(1..=3),
+            BODY_WORDS[rng.random_range(0..BODY_WORDS.len())],
+            rng.random_range(0..100_000)
+        )),
+        HighKind::UserId => AttrValue::Str(format!("user-{:06}", rng.random_range(0..1_000_000))),
+        HighKind::Millis => AttrValue::I64(rng.random_range(0..30_000)),
+        HighKind::Bytes => AttrValue::I64(rng.random_range(0..2_000_000)),
+    }
+}
+
+/// The record attribute model of a bucket.
+enum Fields {
+    Profile(Vec<FieldSpec>),
+    /// Per stream, and whether the constant fields are omitted.
+    Cluster(Vec<Vec<ClusterField>>, bool),
+}
+
+fn fields_of(args: &Args) -> Fields {
+    match args.shape {
+        Shape::Profile => {
+            let mut specs = field_specs(args.seed);
+            specs.truncate(args.fields.unwrap_or(FIELDS.len()));
+            Fields::Profile(specs)
+        }
+        Shape::Cluster => Fields::Cluster(
+            cluster_fields(args.seed, args.streams),
+            args.drop_constant_fields,
+        ),
+    }
+}
+
+/// Attribute cells the generator wrote, counted over every record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CellTally {
+    records: u64,
+    /// Attribute cells written, stream-constant ones included.
+    cells: u64,
+    /// Written cells of a stream-constant field.
+    constant_cells: u64,
+    /// Cells of a stream-constant field left out by
+    /// `--drop-constant-fields`.
+    omitted_constant_cells: u64,
+}
+
+impl CellTally {
+    fn add(&mut self, other: CellTally) {
+        self.records += other.records;
+        self.cells += other.cells;
+        self.constant_cells += other.constant_cells;
+        self.omitted_constant_cells += other.omitted_constant_cells;
+    }
+}
+
 struct Stream {
     id: ravel_types::logstream::LogStreamId,
     blob: Vec<u8>,
@@ -551,7 +871,7 @@ fn streams(count: usize) -> Vec<Stream> {
     (0..count)
         .map(|s| {
             let app = format!("app-{:02}", s / 31);
-            let host = format!("node-{:03}", (s * 7_919) % 180);
+            let host = format!("node-{:03}", host_of(s));
             let pod = format!("{app}-{:05x}-{:05x}", (s * 104_729) % 0xF_FFFF, s);
             let res = vec![
                 ("app".to_string(), AttrValue::Str(app)),
@@ -573,14 +893,15 @@ struct L0Object {
     streams: u64,
     min_ts: i64,
     max_ts: i64,
+    cells: CellTally,
 }
 
 fn object_records(
     args: &Args,
     index: usize,
-    specs: &[FieldSpec],
+    fields: &Fields,
     all: &[Stream],
-) -> Vec<LogRecord> {
+) -> (Vec<LogRecord>, CellTally) {
     let mut rng =
         StdRng::seed_from_u64(args.seed ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let median = args.median_records as f64;
@@ -601,6 +922,11 @@ fn object_records(
     }
     let window_start = i64::from(HOUR) * NS_PER_HOUR + index as i64 * OBJECT_SPAN_NS;
     let mut records = Vec::with_capacity(n);
+    let mut tally = CellTally::default();
+    let body_bytes = match fields {
+        Fields::Profile(_) => PROFILE_BODY_BYTES,
+        Fields::Cluster(..) => CLUSTER_BODY_BYTES,
+    };
     for (slot, &s) in chosen.iter().enumerate() {
         let stream = &all[s];
         for _ in 0..per_stream[slot] {
@@ -613,11 +939,37 @@ fn object_records(
                 _ => (17, "ERROR"),
             };
             let mut attrs = Vec::new();
-            for spec in specs {
-                if rng.random::<f64>() >= spec.null_p {
-                    attrs.push((spec.name.to_string(), field_value(&spec.kind, &mut rng)));
+            match fields {
+                Fields::Profile(specs) => {
+                    for spec in specs {
+                        if rng.random::<f64>() >= spec.null_p {
+                            attrs.push((spec.name.to_string(), field_value(&spec.kind, &mut rng)));
+                        }
+                    }
+                }
+                Fields::Cluster(per_stream_fields, drop_constant) => {
+                    for field in &per_stream_fields[s] {
+                        match field {
+                            ClusterField::Constant(_, _) if *drop_constant => {
+                                tally.omitted_constant_cells += 1;
+                            }
+                            ClusterField::Constant(name, v) => {
+                                tally.constant_cells += 1;
+                                attrs.push((name.to_string(), v.clone()));
+                            }
+                            ClusterField::Enum(name, values) => {
+                                let v = values[rng.random_range(0..values.len())];
+                                attrs.push((name.to_string(), AttrValue::Str(v.to_string())));
+                            }
+                            ClusterField::High(name, kind) => {
+                                attrs.push((name.to_string(), high_value(*kind, &mut rng)));
+                            }
+                        }
+                    }
                 }
             }
+            tally.records += 1;
+            tally.cells += attrs.len() as u64;
             records.push(LogRecord {
                 stream_id: stream.id,
                 stream_attrs: stream.blob.clone(),
@@ -625,7 +977,7 @@ fn object_records(
                 observed_ts_ns: ts + rng.random_range(0..50 * NS_PER_MS),
                 severity_num,
                 severity_text: severity_text.to_string(),
-                body: body(&mut rng),
+                body: body(&mut rng, body_bytes),
                 trace_id: None,
                 span_id: None,
                 flags: 0,
@@ -634,7 +986,7 @@ fn object_records(
         }
     }
     records.sort_by_key(|r| (r.stream_id, r.ts_ns));
-    records
+    (records, tally)
 }
 
 /// Builds L0 object `index` of the bucket on its own, so a caller (the shape
@@ -642,12 +994,12 @@ fn object_records(
 fn build_object(
     args: &Args,
     index: usize,
-    specs: &[FieldSpec],
+    fields: &Fields,
     all: &[Stream],
     writer_id: Uuid,
     epoch: u64,
 ) -> L0Object {
-    let records = object_records(args, index, specs, all);
+    let (records, cells) = object_records(args, index, fields, all);
     let seq = index as u64 + 1;
     let identity = ObjectIdentity {
         tenant_hash: TenantId::new(TENANT).hash().0,
@@ -672,12 +1024,12 @@ fn build_object(
         streams: streams.len() as u64,
         min_ts,
         max_ts,
+        cells,
     }
 }
 
 fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
-    let mut specs = field_specs(args.seed);
-    specs.truncate(args.fields.unwrap_or(FIELDS.len()));
+    let fields = fields_of(args);
     let all = streams(args.streams);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -687,14 +1039,14 @@ fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
-                let specs = &specs;
+                let fields = &fields;
                 let all = &all;
                 scope.spawn(move || {
                     let mut built = Vec::new();
                     for index in (t..args.inputs).step_by(threads) {
                         built.push((
                             index,
-                            build_object(args, index, specs, all, writer_id, epoch),
+                            build_object(args, index, fields, all, writer_id, epoch),
                         ));
                     }
                     built
@@ -884,6 +1236,121 @@ fn verify_shape(objects: &[L0Object]) -> Value {
         "objects_consecutive_in_time": contiguous,
         "first_object_fields": sample,
     })
+}
+
+/// The bucket's attribute workload: cells counted by the generator over
+/// every record it wrote, and records per (object, stream) pair. Only the
+/// cluster shape has stream-constant fields, so the profile shape's constant
+/// share is zero.
+fn workload(args: &Args, objects: &[L0Object]) -> Value {
+    let mut t = CellTally::default();
+    for o in objects {
+        t.add(o.cells);
+    }
+    let ratio = |num: u64, den: u64| (den > 0).then(|| num as f64 / den as f64);
+    let before = t.cells + t.omitted_constant_cells;
+    let pairs: u64 = objects.iter().map(|o| o.streams).sum();
+    let records: u64 = objects.iter().map(|o| o.records).sum();
+    json!({
+        "shape": match args.shape {
+            Shape::Profile => "profile",
+            Shape::Cluster => "cluster",
+        },
+        "constant_fields_dropped": args.drop_constant_fields,
+        "records_counted": t.records,
+        "cells": t.cells,
+        "constant_cells": t.constant_cells,
+        "omitted_constant_cells": t.omitted_constant_cells,
+        "fields_per_record": ratio(t.cells, t.records),
+        "constant_cell_share": ratio(t.constant_cells, t.cells),
+        "fields_per_record_before_drop": ratio(before, t.records),
+        "constant_cell_share_before_drop": ratio(t.constant_cells + t.omitted_constant_cells, before),
+        "rows_per_stream_per_object": ratio(records, pairs),
+    })
+}
+
+/// The workload figures every run reports, each exactly once.
+const WORKLOAD_FIGURES: [&str; 5] = [
+    "fields_per_record",
+    "constant_cell_share",
+    "fields_per_record_before_drop",
+    "constant_cell_share_before_drop",
+    "rows_per_stream_per_object",
+];
+
+/// What the cluster rule builds: 3 host fields plus 22 to 32 drawn, of which
+/// 2 to 3 per-record enum and as many high-cardinality fields, so each
+/// stream's constant share lies in 0.786..=0.846.
+const CLUSTER_FIELDS_PER_RECORD_BAND: (f64, f64) = (25.0, 35.0);
+const CLUSTER_CONSTANT_SHARE_BAND: (f64, f64) = (0.78, 0.86);
+
+/// Every `WORKLOAD_FIGURES` key present exactly once and a number; the
+/// generator's record count equal to the run's `records_in`. Under
+/// `--shape cluster`, fields per record and the constant-cell share (before
+/// the drop, with `--drop-constant-fields`) inside their bands, and with the
+/// drop no constant cell written and some omitted. With
+/// `--expect-rows-per-stream-per-object`, that figure inside the band.
+fn check_workload(doc: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
+    let w = &doc["workload"];
+    let text = serde_json::to_string(w).unwrap_or_default();
+    for key in WORKLOAD_FIGURES {
+        let count = text.matches(&format!("\"{key}\":")).count();
+        if count != 1 || w[key].as_f64().is_none() {
+            failures.push(format!(
+                "workload {key}: reported {count} times, value {}",
+                w[key]
+            ));
+        }
+    }
+    if w["records_counted"].as_u64().is_none()
+        || w["records_counted"].as_u64() != doc["run"]["records_in"].as_u64()
+    {
+        failures.push(format!(
+            "workload records_counted {} != records_in {}",
+            w["records_counted"], doc["run"]["records_in"]
+        ));
+    }
+    let mut band = |key: &str, (lo, hi): (f64, f64)| {
+        if let Some(v) = w[key].as_f64()
+            && !(lo..=hi).contains(&v)
+        {
+            failures.push(format!("workload {key} {v:.4}, band [{lo}, {hi}]"));
+        }
+    };
+    if args.shape == Shape::Cluster {
+        let (fields, share) = if args.drop_constant_fields {
+            (
+                "fields_per_record_before_drop",
+                "constant_cell_share_before_drop",
+            )
+        } else {
+            ("fields_per_record", "constant_cell_share")
+        };
+        band(fields, CLUSTER_FIELDS_PER_RECORD_BAND);
+        band(share, CLUSTER_CONSTANT_SHARE_BAND);
+    }
+    if let Some(b) = &args.expect_rows_per_stream_per_object
+        && let [lo, hi] = b[..]
+    {
+        band("rows_per_stream_per_object", (lo, hi));
+    }
+    let (constant, omitted) = (
+        w["constant_cells"].as_u64(),
+        w["omitted_constant_cells"].as_u64(),
+    );
+    let dropped_ok = if args.drop_constant_fields {
+        constant == Some(0) && omitted.is_some_and(|n| n > 0)
+    } else {
+        omitted == Some(0)
+    };
+    if !dropped_ok {
+        failures.push(format!(
+            "workload constant_cells {} omitted_constant_cells {} with --drop-constant-fields {}",
+            w["constant_cells"], w["omitted_constant_cells"], args.drop_constant_fields
+        ));
+    }
+    failures
 }
 
 /// The shape of one written L0 object, read back from its bytes.
@@ -2539,6 +3006,7 @@ async fn run_tuned(
         },
         "wall_s": wall_s,
         "process_cpu_s": cpu_s,
+        "cpu_us_per_input_row": cpu_s * 1e6 / l0_records.max(1) as f64,
         "user_s (proc ticks)": ticks_elapsed_s(u0, u1),
         "sys_s (proc ticks)": ticks_elapsed_s(s0, s1),
         "cores_busy (cpu/wall)": cpu_s / wall_s,
@@ -2672,6 +3140,18 @@ fn print_table(doc: &Value) {
         s["blocks_per_object"],
         s["row_groups_per_object"]
     );
+    let w = &doc["workload"];
+    let _ = writeln!(
+        out,
+        "workload: shape {} constant fields dropped {} | fields/record {} (before drop {}) | constant-cell share {} (before drop {}) | rows/stream/object {}",
+        f(&w["shape"]),
+        f(&w["constant_fields_dropped"]),
+        f(&w["fields_per_record"]),
+        f(&w["fields_per_record_before_drop"]),
+        f(&w["constant_cell_share"]),
+        f(&w["constant_cell_share_before_drop"]),
+        f(&w["rows_per_stream_per_object"])
+    );
     let _ = writeln!(
         out,
         "records {} | L0 bytes {} | L1 bytes {} | L1/L0 {} | L1 parts {} | mode {}",
@@ -2684,9 +3164,10 @@ fn print_table(doc: &Value) {
     );
     let _ = writeln!(
         out,
-        "wall {} s | process CPU {} s | busiest thread {} s | records/s/core {}",
+        "wall {} s | process CPU {} s ({} us/input row) | busiest thread {} s | records/s/core {}",
         f(&r["wall_s"]),
         f(&r["process_cpu_s"]),
+        f(&r["cpu_us_per_input_row"]),
         f(&r["busiest_thread_cpu_s"]),
         f(&r["records_per_s_per_core (records / process cpu)"])
     );
@@ -3047,6 +3528,7 @@ fn main() {
     let objects = build_objects(&args, writer_id, 1);
     let gen_s = gen_start.elapsed().as_secs_f64();
     let shape = verify_shape(&objects);
+    let workload = workload(&args, &objects);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3082,6 +3564,7 @@ fn main() {
         "host": host_info(),
         "generate_wall_s": gen_s,
         "shape": shape,
+        "workload": workload,
         "run": compacted.report,
         "page_choice_ab": page_choice_ab,
         "copy_census": compacted.census,
@@ -3091,6 +3574,7 @@ fn main() {
     let mut failures = check_figures(&doc, args.inputs, args.page_choice_ab, profiled);
     failures.extend(check_route(&doc, &args));
     failures.extend(check_two_level(&doc, &args));
+    failures.extend(check_workload(&doc, &args));
     failures.extend(check_copy_census(&doc, args.copy_census));
     let rate = doc["run"][RATE_KEY].as_f64().unwrap_or(f64::NAN);
     let realism = if args.inputs == REALISM_INPUTS {
@@ -3144,7 +3628,7 @@ fn check_realism(records_per_s_per_core: f64) -> Result<(), String> {
 }
 
 /// The figures every run reports under `run`, each exactly once.
-const RUN_FIGURES: [&str; 10] = [
+const RUN_FIGURES: [&str; 11] = [
     "records_in",
     "records_out",
     "l0_bytes",
@@ -3154,6 +3638,7 @@ const RUN_FIGURES: [&str; 10] = [
     "merge_read_mode",
     "wall_s",
     "process_cpu_s",
+    "cpu_us_per_input_row",
     RATE_KEY,
 ];
 
@@ -3489,7 +3974,7 @@ mod tests {
     #[test]
     fn synthetic_bucket_matches_the_hour_498274_shape() {
         let args = Args::parse_from(["rlog_compaction_profile", "--inputs", "8"]);
-        let specs = field_specs(args.seed);
+        let specs = fields_of(&args);
         let all = streams(args.streams);
         let block_target = RlogConfig::default().block_target_records;
 
@@ -3791,6 +4276,18 @@ mod tests {
             (
                 &["--fields", "58"][..],
                 "--fields must be at most 57, got 58",
+            ),
+            (
+                &["--shape", "cluster", "--fields", "10"][..],
+                "--fields needs --shape profile",
+            ),
+            (
+                &["--drop-constant-fields"][..],
+                "--drop-constant-fields needs --shape cluster",
+            ),
+            (
+                &["--expect-rows-per-stream-per-object", "9,6"][..],
+                "--expect-rows-per-stream-per-object takes MIN,MAX with MIN <= MAX, got [9.0, 6.0]",
             ),
         ] {
             assert_eq!(
