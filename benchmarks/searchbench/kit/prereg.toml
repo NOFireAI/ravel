@@ -109,8 +109,8 @@ source = "#4991 pre-registration, predicted"
 
 [band.otel_logs_1b.timeouts]
 min = 0
-max = 40
-source = "#4991 pre-registration, predicted"
+max = 36
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584): 66 supported less the answered minimum of 30, predicted 23"
 
 [band.otel_logs_1b.cold_geomean_s]
 min = 2
