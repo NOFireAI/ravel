@@ -522,12 +522,34 @@ python3 "$TMP/mkfix.py" "$OUTDIR"
 echo "DONE at=x" >"$OUTDIR/DONE"
 code=0
 bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
-if [ "$code" = 0 ] && grep -q '^judge: every figure present' "$TMP/f.out" \
+if [ "$code" = 7 ] && grep -q '^judge: every figure present' "$TMP/f.out" \
   && [ -f "$SB_KIT_RUNS_DIR/$RUN_ID/out/round-3.json" ]; then
   pass "fetch downloads out/ and judges it"
 else
   fail "fetch judge" "exit $code; $(tail -n 3 "$TMP/f.out") $(cat "$TMP/f.err")"
 fi
+# Catches: a 1b run with no hits_reference passing with its hits unchecked.
+if [ "$code" = 7 ] && grep -q 'otel_logs_1b needs hits_reference' "$TMP/f.err"; then
+  pass "fetch fails a 1b run whose run.toml sets no hits_reference"
+else
+  fail "fetch 1b no reference" "exit $code; $(cat "$TMP/f.err")"
+fi
+# Catches: a smoke run failed for want of a reference that only covers 1b, or
+# its skipped hits check left unsaid.
+sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$SB_KIT_RUNS_DIR/$RUN_ID/run.toml"
+rm -rf "$OUTDIR"
+python3 "$TMP/mkfix.py" "$OUTDIR" rows=1000000 notimeouts=1
+echo "DONE at=x" >"$OUTDIR/DONE"
+code=0
+bash "$KIT_SRC/fetch.sh" "$RUN_ID" >"$TMP/f.out" 2>"$TMP/f.err" || code=$?
+if [ "$code" = 0 ] && grep -q '^fetch: hits check skipped: run.toml sets no hits_reference$' "$TMP/f.out"; then
+  pass "fetch skips the hits check on a smoke run with no hits_reference, and says so"
+else
+  fail "fetch smoke no reference" "exit $code; $(tail -n 3 "$TMP/f.out") $(cat "$TMP/f.err")"
+fi
+rm -rf "$OUTDIR"
+python3 "$TMP/mkfix.py" "$OUTDIR"
+echo "DONE at=x" >"$OUTDIR/DONE"
 
 # Catches: a set hits_reference ignored when check-hits is missing.
 cp "$RUN_TOML" "$SB_KIT_RUNS_DIR/$RUN_ID/run.toml"

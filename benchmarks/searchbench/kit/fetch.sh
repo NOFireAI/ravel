@@ -14,6 +14,9 @@
 # timeout to it. It keeps that output,
 # whose first line names the reference by file name and sha256, in
 # runs/<run-id>/check-hits.txt, and fails clearly when check-hits is absent.
+# An otel_logs_1b run whose run.toml sets no hits_reference fails with exit 7
+# after judging; on the smaller datasets the hits check is skipped, and fetch
+# prints that it was.
 #
 # SB_KIT_RUNS_DIR (default runs/ beside this script) relocates the local
 # records, and SB_KIT_CHECK_HITS the check-hits script; kit.test.sh uses both.
@@ -26,6 +29,7 @@
 #   4   the run has not finished: no DONE in out/
 #   5   hits_reference is set and check-hits is absent or not executable
 #   6   check-hits failed
+#   7   an otel_logs_1b run with no hits_reference: judged, hits not checked
 #   64  bad usage, or no local record for the run
 #   65  the download failed
 set -uo pipefail
@@ -80,7 +84,16 @@ python3 -B "$KIT_DIR/judge" --prereg "$KIT_DIR/prereg.toml" --run-toml "$DIR/run
 [ "$code" -eq 0 ] || code=1
 
 REFERENCE="$(python3 -B "$KIT_DIR/lib/sbkit.py" get "$DIR/run.toml" hits_reference 2>/dev/null || true)"
-if [ -n "$REFERENCE" ]; then
+if [ -z "$REFERENCE" ]; then
+  DATASET="$(python3 -B "$KIT_DIR/lib/sbkit.py" get "$DIR/run.toml" dataset)" \
+    || { echo "fetch: cannot read dataset from runs/$RUN_ID/run.toml" >&2; exit 64; }
+  if [ "$DATASET" = otel_logs_1b ]; then
+    echo "fetch: $DATASET needs hits_reference in runs/$RUN_ID/run.toml; set it and run fetch.sh again" >&2
+    [ "$code" -ne 0 ] || code=7
+  else
+    echo "fetch: hits check skipped: run.toml sets no hits_reference"
+  fi
+else
   if [ ! -x "$CHECK_HITS" ]; then
     echo "fetch: hits_reference is set but $CHECK_HITS is absent or not executable (it comes from issue #4993)" >&2
     exit 5
