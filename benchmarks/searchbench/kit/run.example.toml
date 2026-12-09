@@ -68,7 +68,10 @@ shards = 8
 # Optional: where the box clones Ravel from. Default the public repository.
 # repo_url = "https://github.com/NOFireAI/ravel.git"
 
-# Optional: a local path to the reference hits file for ../check-hits.
-# fetch.sh reads it on this machine; launch.sh leaves it out of the run.toml
-# it uploads. Keep it out of the repository.
+# A local path to the reference hits file for ../check-hits. Required to judge
+# an otel_logs_1b run: fetch.sh exits 7 without it. Optional on the smaller
+# datasets, where fetch.sh skips the hits check and says so. fetch.sh reads it
+# on this machine (it may be added to runs/<run-id>/run.toml after launch);
+# launch.sh leaves it out of the run.toml it uploads. Keep it out of the
+# repository.
 # hits_reference = "/path/to/round-1.results.log.gz"
