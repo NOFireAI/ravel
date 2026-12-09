@@ -18,9 +18,11 @@
 //!    worker count to fit it. One worker of either stage that does not fit,
 //!    or a configured range worker count that does not, refuses.
 //! 3. With the worker counts known,
-//!    [`crate::compact::check_unit_estimate_after_plan`] (issue #4927): a
-//!    unit the model says cannot publish inside its lifetime stops with an
-//!    error, not a refusal.
+//!    [`crate::compact::unit_estimate_past_lifetime`] (issue #4927): a unit
+//!    the model says cannot publish inside its lifetime at these counts
+//!    refuses. The check records no abandon on the run's deadline, so the
+//!    two-level merge's own after-plan estimate check, at its own worker
+//!    counts, decides whether the unit runs or is abandoned.
 //! 4. Before the first block GET, the unit reserves the two-level merge's
 //!    scratch need ([`scratch_need_percent`] of its inputs' stored bytes,
 //!    ADR-3853 D2). A refused admission is a refusal.
@@ -138,6 +140,18 @@ pub(super) enum ScatterRefusal {
         need: u64,
         ceiling: u64,
     },
+    /// At the plan's worker counts, the unit's estimated finish passes its
+    /// lifetime ([`crate::compact::unit_estimate_past_lifetime`]).
+    #[error(
+        "at {spill_workers} spill and {range_workers} range workers the unit's estimated finish \
+         of {finish_ms} ms passes its lifetime of {lifetime_ms} ms"
+    )]
+    EstimateOverLifetime {
+        spill_workers: usize,
+        range_workers: usize,
+        finish_ms: u64,
+        lifetime_ms: u64,
+    },
 }
 
 impl ScatterRefusal {
@@ -155,6 +169,7 @@ impl ScatterRefusal {
             ScatterRefusal::ColumnPairs { .. } => "column_pairs",
             ScatterRefusal::CarryOverBudget { .. } => "carry_over_budget",
             ScatterRefusal::WorkerMemory { .. } => "worker_memory",
+            ScatterRefusal::EstimateOverLifetime { .. } => "estimate_over_lifetime",
         }
     }
 }
@@ -667,14 +682,23 @@ pub(super) async fn scatter_merge(
         Ok(plan) => plan,
         Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
     };
-    crate::compact::check_unit_estimate_after_plan(
+    // Recording nothing on the run's deadline, so the two-level merge's own
+    // estimate check after a refusal still counts the run's first abandon.
+    if let Some(past) = crate::compact::unit_estimate_past_lifetime(
         config,
-        None,
         unit_rows,
         plan.spill.decode_workers,
         plan.range_workers,
         plan.share,
-    )?;
+    ) {
+        let refusal = ScatterRefusal::EstimateOverLifetime {
+            spill_workers: plan.spill.decode_workers,
+            range_workers: plan.range_workers,
+            finish_ms: past.finish_ms,
+            lifetime_ms: past.lifetime_ms,
+        };
+        return Ok(fall_back(unit, refusal, unit_rows, Some(0)));
+    }
     let ranges = spill_ranges(unit.catalogs, unit.stream_ids, config.rlog_range_records)?;
 
     let stored = unit
@@ -1156,6 +1180,12 @@ mod tests {
                 workers: 1,
                 need: 2,
                 ceiling: 1,
+            },
+            ScatterRefusal::EstimateOverLifetime {
+                spill_workers: 1,
+                range_workers: 1,
+                finish_ms: 2,
+                lifetime_ms: 1,
             },
         ];
         let labels: std::collections::BTreeSet<&str> =

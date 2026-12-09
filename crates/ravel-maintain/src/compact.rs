@@ -791,15 +791,15 @@ pub(crate) fn check_unit_estimate_after_plan(
         ),
         _ => level2_workers,
     };
-    let now_ns = deadline.clock.now_ns();
-    let elapsed_ns = now_ns.saturating_sub(deadline.start_ns);
-    let remaining_secs =
-        estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share);
-    let finish_secs = elapsed_ns as f64 / 1e9 + remaining_secs;
-    let lifetime_secs = deadline.lifetime_ns as f64 / 1e9;
-    if finish_secs <= lifetime_secs {
+    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    if !estimate.past_lifetime() {
         return Ok(());
     }
+    let FinishEstimate {
+        elapsed_ns,
+        remaining_secs,
+        ..
+    } = estimate;
     let reason = DeadlineAbandonReason::EstimateAfterPlan;
     if !deadline.first_abandon() {
         return Err(MaintainError::ClaimLost {
@@ -826,6 +826,71 @@ pub(crate) fn check_unit_estimate_after_plan(
     );
     Err(MaintainError::ClaimLost {
         at: reason.checkpoint(),
+    })
+}
+
+/// A unit's elapsed time and its estimated remaining levels against its
+/// lifetime ([`finish_estimate`]).
+#[derive(Debug, Clone, Copy)]
+struct FinishEstimate {
+    elapsed_ns: i64,
+    remaining_secs: f64,
+    lifetime_ns: i64,
+}
+
+impl FinishEstimate {
+    fn finish_secs(&self) -> f64 {
+        self.elapsed_ns as f64 / 1e9 + self.remaining_secs
+    }
+
+    fn past_lifetime(&self) -> bool {
+        self.finish_secs() > self.lifetime_ns as f64 / 1e9
+    }
+}
+
+/// The elapsed time of `deadline`'s run plus [`estimate_unit_levels_secs`]
+/// over `rows` at the given worker counts.
+fn finish_estimate(
+    deadline: &RunDeadline,
+    rows: u64,
+    level1_workers: usize,
+    level2_workers: usize,
+    core_share: usize,
+) -> FinishEstimate {
+    let elapsed_ns = deadline.clock.now_ns().saturating_sub(deadline.start_ns);
+    FinishEstimate {
+        elapsed_ns,
+        remaining_secs: estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share),
+        lifetime_ns: deadline.lifetime_ns,
+    }
+}
+
+/// An estimated finish past the run's lifetime, in whole milliseconds since
+/// the run started ([`unit_estimate_past_lifetime`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EstimatePastLifetime {
+    pub(crate) finish_ms: u64,
+    pub(crate) lifetime_ms: u64,
+}
+
+/// The after-plan estimate of [`check_unit_estimate_after_plan`] at
+/// `level1_workers` and `level2_workers` on `core_share` cores, without its
+/// effects: it records no abandon on the run's [`RunDeadline`], counts
+/// nothing, logs nothing and keeps no shape. `Some` when, with admission on,
+/// the estimated finish passes the lifetime. A caller that declines the
+/// unit on it leaves the run's first abandon to a later check.
+pub(crate) fn unit_estimate_past_lifetime(
+    config: &CompactorConfig,
+    rows: u64,
+    level1_workers: usize,
+    level2_workers: usize,
+    core_share: usize,
+) -> Option<EstimatePastLifetime> {
+    let (_, deadline) = run_admission(config)?;
+    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    estimate.past_lifetime().then(|| EstimatePastLifetime {
+        finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
+        lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
     })
 }
 

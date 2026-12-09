@@ -1835,6 +1835,14 @@ range worker's share `U / W` and `P` the memory split target.
   decode estimate when that is larger, fits `U` across the count. When the
   largest input alone passes `U`, the route refuses with `worker_memory`
   for the spill stage.
+- **The after-plan estimate.** The sized counts can be lower than the core
+  share, so the estimate of issue #4927 at those counts can pass the
+  lifetime where it did not before. With unit admission on, such a unit is
+  refused before any scratch is created, with the label
+  `estimate_over_lifetime`. The route's check records no abandon on the
+  run's deadline and counts nothing, so the two-level merge's own
+  after-plan check, at its own worker counts, either builds the unit or
+  counts the run's abandon as `estimate_after_plan`.
 - **The log line.** `scatter route built the unit` reports `spill_workers`,
   `group_memory_bytes`, `range_workers`, `encode_tasks`,
   `window_budget_bytes` and `worker_share_bytes`, and for each stage

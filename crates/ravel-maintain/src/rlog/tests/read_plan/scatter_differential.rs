@@ -16,7 +16,11 @@
 //! scratch need under a cap that leaves no room for a second need, and more
 //! dynamic column pairs than the route's cap. F9 runs 16 cores under a
 //! ceiling that covers 3 range workers, and the route sizes its workers,
-//! encode tasks and window budget under it.
+//! encode tasks and window budget under it; under a ceiling just under one
+//! range worker's need it falls back with `worker_memory`. F1 with unit
+//! admission on falls back with `estimate_over_lifetime` when the route's
+//! after-plan estimate passes the lifetime and the two-level merge's does
+//! not, and with both past it the two-level merge's check abandons the run.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -220,6 +224,9 @@ struct Knobs {
     need_percent: Option<u64>,
     /// The cores the leg sees in place of [`CORES`].
     cores: Option<usize>,
+    /// Unit admission on, with a fresh pacing per leg, and this compaction
+    /// lifetime.
+    lifetime_ns: Option<i64>,
 }
 
 impl Settings {
@@ -248,6 +255,7 @@ impl Settings {
             part_keys: None,
             need_percent: self.group_memory.map(|_| 400),
             cores: None,
+            lifetime_ns: None,
         }
     }
 }
@@ -266,20 +274,30 @@ struct Leg {
 }
 
 /// Seeds `fixture` on a fresh store and compacts it under `config` with the
-/// scratch directory `dir` and `knobs`, which must publish.
-async fn leg(
+/// scratch directory `dir` and `knobs`, whatever the outcome.
+async fn run_leg(
     fixture: &[Seeded],
     config: &CompactorConfig,
-    dir: std::path::PathBuf,
+    dir: &std::path::Path,
     knobs: Knobs,
-) -> Leg {
+) -> (Result<CompactionOutcome>, Leg) {
     let store = MemoryStore::new();
     seed_fixture(&store, fixture).await;
-    let config = CompactorConfig {
-        scratch_dir: Some(dir.clone()),
+    let cores = knobs.cores.unwrap_or(CORES);
+    let mut config = CompactorConfig {
+        scratch_dir: Some(dir.to_path_buf()),
         ..config.clone()
     };
-    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(knobs.cores.unwrap_or(CORES))));
+    if let Some(lifetime_ns) = knobs.lifetime_ns {
+        let clock = FixedClock::new(sealed_now_ns());
+        let pacing = crate::compact::UnitPacing::new(Arc::new(clock)).with_admission(
+            crate::compact::DEFAULT_ADMISSION_SAFETY_FRACTION,
+            Some(cores),
+        );
+        config.max_compaction_lifetime_ns = lifetime_ns;
+        config.unit_pacing = Some(Arc::new(pacing));
+    }
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(cores)));
     scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
     PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
     SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
@@ -288,18 +306,35 @@ async fn leg(
     PART_KEYS_OVERRIDE.with(|o| o.set(None));
     scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
     USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    (outcome, Leg { store, run })
+}
+
+/// [`run_leg`], which must publish.
+async fn leg(
+    fixture: &[Seeded],
+    config: &CompactorConfig,
+    dir: std::path::PathBuf,
+    knobs: Knobs,
+) -> Leg {
+    let (outcome, leg) = run_leg(fixture, config, &dir, knobs).await;
     assert!(
-        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
         "{}: {outcome:?}\n{}",
         dir.display(),
-        run.log
+        leg.run.log
     );
     assert!(
         scratch_entries(&dir).is_empty(),
         "{}: scratch left behind",
         dir.display()
     );
-    Leg { store, run }
+    leg
 }
 
 /// What a leg pair measured, for the fixtures that size a setting from it.
@@ -773,8 +808,7 @@ async fn f3_scatter_numbers_a_stream_past_the_quantum_as_two_level_does() {
                 ..scatter::RouteTuning::default()
             },
             part_keys: Some(240),
-            need_percent: None,
-            cores: None,
+            ..Knobs::default()
         };
         let name = format!("scatter-f3-{spill_workers}-{range_workers}");
         let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
@@ -1036,4 +1070,147 @@ async fn f9_scatter_sizes_its_workers_under_the_ceiling() {
             "{built}"
         );
     }
+}
+
+/// F9 under its scale-1 two-level ceiling `U`, with the memory split target
+/// the least `P` at which one range worker needs more than `U`: a ceiling
+/// just under one worker's need. The route refuses the unit as
+/// `worker_memory` for the build stage before its spill, leaves no scratch
+/// behind, and the two-level merge builds the unit.
+#[tokio::test]
+async fn f9_scatter_refuses_a_range_worker_over_the_ceiling() {
+    let fixture = f9();
+    let ceiling = two_level_ceiling(&fixture, 12, 1).await;
+    let part = (1..ceiling)
+        .find(|p| (p * 8).div_ceil(3) > ceiling)
+        .expect("a part target past the ceiling");
+    let need = (part * 8).div_ceil(3);
+    assert!(need > ceiling && need - ceiling <= 3, "{need} {ceiling}");
+    let config = CompactorConfig {
+        rlog_l1_part_memory_target_bytes: Some(part),
+        rlog_max_l1_part_bytes: Some(ceiling),
+        rlog_range_records: RANGE_QUANTUM,
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+    };
+    let knobs = Knobs {
+        need_percent: Some(400),
+        cores: Some(16),
+        ..Knobs::default()
+    };
+    let pair = differential(
+        "scatter-f9-worker-memory-refused",
+        &fixture,
+        &config,
+        knobs,
+        Expect::Fallback("worker_memory"),
+    )
+    .await;
+    let log = &pair.candidate.run.log;
+    let line = pair.candidate.run.line("scatter route refused the unit");
+    assert!(line.contains("1 build workers need"), "{line}");
+    assert_eq!(log_field(&line, "rows_read"), 0, "{line}");
+    assert!(!log.contains("scatter spill"), "{log}");
+    assert_eq!(
+        pair.candidate.run.report.scratch_write_bytes, pair.oracle.run.report.scratch_write_bytes,
+        "the route wrote no scratch"
+    );
+}
+
+/// F1 with unit admission on, the spill pinned to one worker and one range
+/// worker configured: the route's after-plan estimate, at one level-1 and
+/// one level-2 worker, sits above the two-level merge's, whose level 1 runs
+/// more workers. Under a lifetime between the two, the route refuses the
+/// unit as `estimate_over_lifetime` before any scratch is created, and the
+/// two-level merge builds it with the oracle's output. Under a lifetime
+/// below both, the route still refuses, and the two-level merge's own check
+/// is the run's first abandon: it logs the abandon line once, and the run
+/// is abandoned with nothing published.
+#[tokio::test]
+async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    let base = f1_config(&fixture).await;
+    let base = CompactorConfig {
+        level2_workers: Some(1),
+        merge_cursor_budget_bytes: base.merge_resident_ceiling_bytes.expect("ceiling"),
+        ..base
+    };
+    let probe = leg(
+        &fixture,
+        &base,
+        fresh_scratch("scatter-f1-estimate-probe"),
+        Knobs::default(),
+    )
+    .await;
+    let line = probe.run.line("rlog two-level merge (ADR-3853)");
+    let level1_workers = log_field(&line, "level1_workers") as usize;
+    let share = log_field(&line, "cores_per_unit") as usize;
+    assert_eq!(log_field(&line, "level2_workers"), 1, "{line}");
+    assert!(level1_workers > 1, "{line}");
+    let route_secs = crate::compact::estimate_unit_levels_secs(rows, 1, 1, share);
+    let two_level_secs = crate::compact::estimate_unit_levels_secs(rows, level1_workers, 1, share);
+    assert!(two_level_secs < route_secs, "{two_level_secs} {route_secs}");
+
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(1),
+            ..scatter::RouteTuning::default()
+        },
+        lifetime_ns: Some(((route_secs + two_level_secs) / 2.0 * 1e9) as i64),
+        ..Knobs::default()
+    };
+    let pair = differential(
+        "scatter-f1-estimate",
+        &fixture,
+        &base,
+        knobs,
+        Expect::Fallback("estimate_over_lifetime"),
+    )
+    .await;
+    let log = &pair.candidate.run.log;
+    let line = pair.candidate.run.line("scatter route refused the unit");
+    assert!(line.contains("at 1 spill and 1 range workers"), "{line}");
+    assert_eq!(log_field(&line, "rows_read"), 0, "{line}");
+    assert!(!log.contains("scatter spill"), "{log}");
+    assert!(!log.contains("compaction abandoned"), "{log}");
+    assert_eq!(
+        pair.candidate.run.report.scratch_write_bytes, pair.oracle.run.report.scratch_write_bytes,
+        "the route wrote no scratch"
+    );
+
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        ..base
+    };
+    let knobs = Knobs {
+        lifetime_ns: Some((two_level_secs / 2.0 * 1e9) as i64),
+        ..knobs
+    };
+    let dir = fresh_scratch("scatter-f1-estimate-abandoned");
+    let (outcome, abandoned) = run_leg(&fixture, &on, &dir, knobs).await;
+    let log = &abandoned.run.log;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{log}"
+    );
+    let line = abandoned.run.line("scatter route refused the unit");
+    assert!(line.contains("reason=\"estimate_over_lifetime\""), "{line}");
+    let abandon = abandoned.run.line("compaction abandoned after its plan");
+    assert!(
+        abandon.contains("reason=\"estimate_after_plan\""),
+        "{abandon}"
+    );
+    assert_eq!(
+        log_field(&abandon, "level1_workers") as usize,
+        level1_workers,
+        "the two-level merge's check abandoned: {abandon}"
+    );
+    assert_eq!(abandoned.run.report.scratch_write_bytes, 0, "{log}");
+    assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
 }
