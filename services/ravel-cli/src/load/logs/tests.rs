@@ -611,6 +611,7 @@ async fn production_dealer_rlog_bytes_do_not_depend_on_reader_batch_size() {
 
 mod decode_workers;
 mod pre_2613;
+mod map_key;
 
 /// Deal `k` cursors over `groups` row groups of `group_rows` rows each at
 /// `batch_rows` until they are exhausted, with the readers `load` opens, and
