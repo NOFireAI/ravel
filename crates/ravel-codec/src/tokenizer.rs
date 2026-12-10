@@ -5,6 +5,8 @@
 //! identically on the write path (bloom insertion) and the read path (word
 //! match), so the two can never disagree about what a "word" is.
 
+use std::ops::ControlFlow;
+
 /// Byte cap on a single token (docs/log-segment-format.md constant).
 const TOKEN_MAX_BYTES: usize = 64;
 
@@ -37,10 +39,22 @@ pub fn tokens(text: &str) -> Vec<Vec<u8>> {
 /// and `char::to_lowercase` agree with their ASCII forms; any byte at or
 /// above 0x80 sends the whole text through the Unicode path.
 pub fn for_each_token(text: &str, mut f: impl FnMut(&[u8])) {
+    let _ = try_for_each_token::<()>(text, |tok| {
+        f(tok);
+        ControlFlow::Continue(())
+    });
+}
+
+/// [`for_each_token`] that stops at the first token for which `f` returns
+/// `ControlFlow::Break`, and returns that break. Allocates nothing.
+pub fn try_for_each_token<B>(
+    text: &str,
+    mut f: impl FnMut(&[u8]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     if text.is_ascii() {
-        ascii_tokens(text.as_bytes(), &mut f);
+        ascii_tokens(text.as_bytes(), &mut f)
     } else {
-        unicode_tokens(text, &mut f);
+        unicode_tokens(text, &mut f)
     }
 }
 
@@ -53,14 +67,29 @@ pub fn for_each_token(text: &str, mut f: impl FnMut(&[u8])) {
 /// the whole value through `std::str::from_utf8` and the Unicode path, so an
 /// invalid value yields no token, not even from an all-ASCII prefix.
 pub fn for_each_token_bytes(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    let _ = try_for_each_token_bytes::<()>(bytes, |tok| {
+        f(tok);
+        ControlFlow::Continue(())
+    });
+}
+
+/// [`for_each_token_bytes`] that stops at the first token for which `f`
+/// returns `ControlFlow::Break`, and returns that break. Invalid UTF-8 yields
+/// no token and returns `Continue`. Allocates nothing.
+pub fn try_for_each_token_bytes<B>(
+    bytes: &[u8],
+    mut f: impl FnMut(&[u8]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     if bytes.is_ascii() {
-        ascii_tokens(bytes, &mut f);
+        ascii_tokens(bytes, &mut f)
     } else if let Ok(text) = std::str::from_utf8(bytes) {
-        unicode_tokens(text, &mut f);
+        unicode_tokens(text, &mut f)
+    } else {
+        ControlFlow::Continue(())
     }
 }
 
-fn ascii_tokens(text: &[u8], f: &mut impl FnMut(&[u8])) {
+fn ascii_tokens<B>(text: &[u8], f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> ControlFlow<B> {
     let mut buf = [0u8; TOKEN_MAX_BYTES];
     let mut len = 0;
     for &b in text {
@@ -72,16 +101,17 @@ fn ascii_tokens(text: &[u8], f: &mut impl FnMut(&[u8])) {
                 len += 1;
             }
         } else if len > 0 {
-            f(&buf[..len]);
+            f(&buf[..len])?;
             len = 0;
         }
     }
     if len > 0 {
-        f(&buf[..len]);
+        f(&buf[..len])?;
     }
+    ControlFlow::Continue(())
 }
 
-fn unicode_tokens(text: &str, f: &mut impl FnMut(&[u8])) {
+fn unicode_tokens<B>(text: &str, f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> ControlFlow<B> {
     let mut buf = [0u8; TOKEN_MAX_BYTES];
     let mut len = 0;
     // Set once appending the next folded character would pass the cap: the
@@ -109,15 +139,16 @@ fn unicode_tokens(text: &str, f: &mut impl FnMut(&[u8])) {
             }
         } else {
             if len > 0 {
-                f(&buf[..len]);
+                f(&buf[..len])?;
             }
             len = 0;
             truncated = false;
         }
     }
     if len > 0 {
-        f(&buf[..len]);
+        f(&buf[..len])?;
     }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]

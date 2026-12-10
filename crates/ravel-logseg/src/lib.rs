@@ -26,6 +26,7 @@ mod gather;
 pub mod key_index;
 pub mod page;
 pub mod page_dir;
+pub mod phrase;
 pub mod postings;
 pub mod ranged;
 pub mod reader;
