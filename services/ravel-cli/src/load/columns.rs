@@ -15,11 +15,12 @@ pub(super) struct ColumnIndex {
     pub(super) resource: Vec<(usize, usize)>,
     /// `(index, &AttrMap)` for each record attribute column.
     pub(super) record: Vec<(usize, usize)>,
-    /// One `Utf8` column per attribute entry with a `map_key`, projected out
-    /// of its `Map<Utf8, Utf8>` column by [`project_map_key`]. Column index
+    /// One projection per attribute entry with a `map_key`, read out of its
+    /// `Map<Utf8, Utf8>` column by [`project_map_key`]. Column index
     /// `batch.num_columns() + k` in `resource` or `record` names entry `k`;
-    /// read every attribute column through [`ColumnIndex::column`].
-    projected: Vec<ArrayRef>,
+    /// read every attribute column through [`ColumnIndex::column`] and check
+    /// each cell against [`ColumnIndex::map_key_refusal`].
+    projected: Vec<MapKeyProjection>,
     /// The batch's column count, where the projected indices start.
     batch_columns: usize,
     /// The batch's columns with every mapped dictionary column resolved once.
@@ -62,7 +63,7 @@ impl ColumnIndex {
             }
         };
         let batch_columns = batch.num_columns();
-        let mut projected: Vec<ArrayRef> = Vec::new();
+        let mut projected: Vec<MapKeyProjection> = Vec::new();
         let mut attr_column = |a: &AttrMap| -> Result<usize, String> {
             let i = idx(&a.column)?;
             let Some(key) = &a.map_key else {
@@ -106,11 +107,27 @@ impl ColumnIndex {
 
     /// Column `i` of `batch`, or the projected map-key column `i` names when it
     /// is past the batch's own columns.
-    pub(super) fn column<'a>(&'a self, batch: &'a RecordBatch, i: usize) -> &'a ArrayRef {
+    pub(super) fn column<'a>(
+        &'a self,
+        batch: &'a RecordBatch,
+        i: usize,
+    ) -> Result<&'a ArrayRef, String> {
         match i.checked_sub(self.batch_columns) {
-            Some(k) => self.projected.get(k).unwrap_or_else(|| batch.column(i)),
-            None => batch.column(i),
+            Some(k) => self
+                .projected
+                .get(k)
+                .map(|p| &p.values)
+                .ok_or_else(|| format!("no projected map_key column at index {i}")),
+            None => Ok(batch.column(i)),
         }
+    }
+
+    /// Why row `row` (batch-relative) of column `i` cannot be read, when `i`
+    /// is a projected map-key column whose map at that row holds the key
+    /// twice or a null key. `None` for every other cell.
+    pub(super) fn map_key_refusal(&self, i: usize, row: usize) -> Option<&str> {
+        let k = i.checked_sub(self.batch_columns)?;
+        self.projected.get(k)?.refusal(row)
     }
 
     /// The array and index the row path reads the cell at (`row`, column `i`)
@@ -123,11 +140,14 @@ impl ColumnIndex {
         row: usize,
     ) -> Result<(&'a ArrayRef, usize), String> {
         if let Some(k) = i.checked_sub(self.batch_columns) {
-            let arr = self
+            let projection = self
                 .projected
                 .get(k)
                 .ok_or_else(|| format!("no projected map_key column at index {i}"))?;
-            return Ok((arr, row));
+            if let Some(reason) = projection.refusal(row) {
+                return Err(reason.to_string());
+            }
+            return Ok((&projection.values, row));
         }
         self.columns.cell(batch, i, row)
     }
@@ -156,13 +176,43 @@ fn is_map_string(ty: &DataType) -> bool {
     }
 }
 
-/// Project the `Utf8` column a `map_key` attribute entry reads out of the
-/// `Map` column `arr` (named `column`): row `r` holds the value of the first
-/// entry of row `r`'s map whose key equals `key`, or null when the map is
-/// null, lacks the key, or holds a null value there. Keys and values may each
-/// be `Utf8`, `LargeUtf8`, or dictionary-encoded `Utf8`/`LargeUtf8`; any other
-/// column type is refused, naming the column and its Arrow type.
-pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result<ArrayRef, String> {
+/// One `map_key` entry's projection out of a `Map` column: the value each
+/// row reads, and the rows whose map cannot be read.
+pub(super) struct MapKeyProjection {
+    /// A `LargeUtf8` column, one cell per row: its `i64` offsets address every
+    /// byte the map's values can hold, however often a dictionary value
+    /// repeats across rows. A refused row holds null.
+    pub(super) values: ArrayRef,
+    /// `(batch-relative row, reason)` for each row whose map holds the key
+    /// more than once or a null key, in ascending row order. Reading such a
+    /// row's cell is a row rejection on both load paths.
+    pub(super) refusals: Vec<(usize, String)>,
+}
+
+impl MapKeyProjection {
+    /// Why `row` cannot be read, or `None` when its cell is readable.
+    pub(super) fn refusal(&self, row: usize) -> Option<&str> {
+        self.refusals
+            .binary_search_by_key(&row, |(r, _)| *r)
+            .ok()
+            .and_then(|at| self.refusals.get(at))
+            .map(|(_, reason)| reason.as_str())
+    }
+}
+
+/// Project the column a `map_key` attribute entry reads out of the `Map`
+/// column `arr` (named `column`): row `r` holds the value of the one entry of
+/// row `r`'s map whose key equals `key`, or null when the map is null, lacks
+/// the key, or holds a null value there. A map that holds `key` more than once,
+/// or any null key, is refused for that row: which value reached the record
+/// would otherwise be decided silently. Keys and values may each be `Utf8`,
+/// `LargeUtf8`, or dictionary-encoded `Utf8`/`LargeUtf8`; any other column
+/// type is refused, naming the column and its Arrow type.
+pub(super) fn project_map_key(
+    arr: &ArrayRef,
+    column: &str,
+    key: &str,
+) -> Result<MapKeyProjection, String> {
     let refuse = || {
         format!(
             "mapped column {column:?} is read with map_key {key:?}, which needs a Map<Utf8, Utf8> \
@@ -186,7 +236,8 @@ pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result
     let keys = str_src(map.keys());
     let values = str_src(map.values());
     let offsets = map.value_offsets();
-    let mut out = arrow::array::StringBuilder::with_capacity(map.len(), 0);
+    let mut out = arrow::array::LargeStringBuilder::with_capacity(map.len(), 0);
+    let mut refusals = Vec::new();
     for row in 0..map.len() {
         if map.is_null(row) {
             out.append_null();
@@ -203,16 +254,44 @@ pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result
                 ));
             }
         };
+        let mut seen = false;
         let mut found = None;
+        let mut refusal = None;
         for entry in start..end {
-            if keys.get_ref(entry)? == Some(key) {
-                found = values.get_ref(entry)?;
-                break;
+            match keys.get_ref(entry)? {
+                None => {
+                    refusal = Some(format!(
+                        "mapped column {column:?}, read with map_key {key:?}, holds a null key"
+                    ));
+                    break;
+                }
+                Some(k) if k == key => {
+                    if seen {
+                        refusal = Some(format!(
+                            "mapped column {column:?} holds the map_key {key:?} more than once \
+                             in one map, so which value reached the record would be decided \
+                             silently"
+                        ));
+                        break;
+                    }
+                    seen = true;
+                    found = values.get_ref(entry)?;
+                }
+                Some(_) => {}
             }
         }
-        out.append_option(found);
+        match refusal {
+            Some(reason) => {
+                refusals.push((row, reason));
+                out.append_null();
+            }
+            None => out.append_option(found),
+        }
     }
-    Ok(Arc::new(out.finish()))
+    Ok(MapKeyProjection {
+        values: Arc::new(out.finish()),
+        refusals,
+    })
 }
 
 /// Build one [`NormalizedLogRecord`] from row `row` of `batch`, applying the

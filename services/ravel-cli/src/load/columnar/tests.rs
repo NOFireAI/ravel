@@ -512,29 +512,33 @@ fn build_columnar_batch_reference(
         let sev_text = cols.severity_text.map(|i| str_src(span.column(i)));
         let trace = cols.trace_id.map(|i| id_src(span.column(i)));
         let span_id_src = cols.span_id.map(|i| id_src(span.column(i)));
-        let resource: Vec<(usize, AttrSrc)> = cols
+        let resource: Vec<(usize, usize, AttrSrc)> = cols
             .resource
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
+                    *ci,
                     *mi,
                     attr_src(
-                        span.column(*ci),
+                        cols.column(span, *ci)?,
                         mapping.resource_attributes[*mi].value_type,
                     ),
-                )
+                ))
             })
-            .collect();
-        let record: Vec<(usize, AttrSrc)> = cols
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
+        let record: Vec<(usize, usize, AttrSrc)> = cols
             .record
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
+                    *ci,
                     *mi,
-                    attr_src(span.column(*ci), mapping.attributes[*mi].value_type),
-                )
+                    attr_src(cols.column(span, *ci)?, mapping.attributes[*mi].value_type),
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
 
         for local in 0..span.num_rows() {
             let file_row = file_base + local as u64;
@@ -617,8 +621,11 @@ fn build_columnar_batch_reference(
             // 6. resource attributes (stream identity), checked in mapping
             // order.
             let mut resource_attrs: Vec<(String, AttrValue)> = Vec::with_capacity(resource.len());
-            for (mi, src) in &resource {
+            for (ci, mi, src) in &resource {
                 let spec = &mapping.resource_attributes[*mi];
+                if let Some(reason) = cols.map_key_refusal(*ci, local) {
+                    return Err(row_err(reason.to_string()));
+                }
                 if let Some(v) = src.get(local).map_err(row_err)? {
                     check_attr(&spec.key, &v, limits).map_err(row_err)?;
                     resource_attrs.push((spec.key.clone(), v));
@@ -630,8 +637,11 @@ fn build_columnar_batch_reference(
             // exactly as `from_records`.
             let mut present_record = 0usize;
             let mut taken: HashSet<(String, u8)> = HashSet::new();
-            for (mi, src) in &record {
+            for (ci, mi, src) in &record {
                 let spec = &mapping.attributes[*mi];
+                if let Some(reason) = cols.map_key_refusal(*ci, local) {
+                    return Err(row_err(reason.to_string()));
+                }
                 if let Some(v) = src.get(local).map_err(row_err)? {
                     check_attr(&spec.key, &v, limits).map_err(row_err)?;
                     present_record += 1;
@@ -751,7 +761,13 @@ struct GenCol {
     key: String,
     ty: ColType,
     dict: bool,
+    /// A `Str` column generated as a `Map<Utf8, Utf8>` and read through
+    /// `map_key = "mk"`.
+    map_key: bool,
 }
+
+/// The key a generated map column's mapping entry reads.
+const GEN_MAP_KEY: &str = "mk";
 
 /// Derive `n` attribute columns from a seed. Keys are drawn from a pool of
 /// `key_span` names, so distinct source columns collide on one
@@ -769,11 +785,13 @@ fn gen_cols(n: usize, seed: u64, key_span: usize) -> Vec<GenCol> {
                 3 => ColType::Bool,
                 _ => ColType::Bytes,
             };
+            let dict = matches!(ty, ColType::Str) && (h >> 20).is_multiple_of(3);
             GenCol {
                 column: format!("c{i}"),
                 key: format!("k{}", (h >> 8) as usize % key_span.max(1)),
                 ty,
-                dict: matches!(ty, ColType::Str) && (h >> 20).is_multiple_of(3),
+                dict,
+                map_key: matches!(ty, ColType::Str) && !dict && (h >> 26).is_multiple_of(2),
             }
         })
         .collect()
@@ -811,6 +829,29 @@ fn gen_array(
                 .map(|k| present(start + k).then(|| cell(start + k).is_multiple_of(2)))
                 .collect::<Vec<Option<bool>>>(),
         )),
+        ColType::Str if col.map_key => {
+            use arrow::array::{MapBuilder, StringBuilder};
+            // A present cell is a map holding the key among other entries; an
+            // absent one is a null map or a map without the key.
+            let mut b = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+            for k in 0..len {
+                let row = start + k;
+                if present(row) {
+                    b.keys().append_value("other");
+                    b.values().append_value(format!("o{}", cell(row) % 13));
+                    b.keys().append_value(GEN_MAP_KEY);
+                    b.values().append_value(text(row));
+                    b.append(true).expect("append map");
+                } else if cell(row).is_multiple_of(2) {
+                    b.append(false).expect("append null map");
+                } else {
+                    b.keys().append_value("other");
+                    b.values().append_value("x");
+                    b.append(true).expect("append map");
+                }
+            }
+            Arc::new(b.finish())
+        }
         ColType::Str => {
             let vals: Vec<Option<String>> = (0..len)
                 .map(|k| present(start + k).then(|| text(start + k)))
@@ -894,7 +935,7 @@ fn gen_spans_and_mapping(
             key: c.key.clone(),
             column: c.column.clone(),
             value_type: c.ty,
-            map_key: None,
+            map_key: c.map_key.then(|| GEN_MAP_KEY.to_string()),
         })
         .collect();
     (spans, mapping)

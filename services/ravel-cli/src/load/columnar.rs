@@ -133,8 +133,10 @@ pub(super) fn build_columnar_batch(
             continue;
         };
         for (ci, mi) in &cols.record {
-            let (cells, bytes) =
-                cell_capacity_hint(cols.column(span, *ci), mapping.attributes[*mi].value_type);
+            let Ok(arr) = cols.column(span, *ci) else {
+                continue;
+            };
+            let (cells, bytes) = cell_capacity_hint(arr, mapping.attributes[*mi].value_type);
             let hint = &mut slot_hint[slot_of_attr[*mi]];
             hint.0 = hint.0.saturating_add(cells);
             hint.1 = hint.1.saturating_add(bytes);
@@ -197,32 +199,38 @@ pub(super) fn build_columnar_batch(
             .map_err(ColBuildError::Batch)?;
         let trace = trace_col.as_ref().map(id_column_src);
         let span_id_src = span_id_col.as_ref().map(id_column_src);
-        let resource: Vec<(usize, AttrSrc)> = cols
+        // The first element is the column index, kept to look up a map_key
+        // projection's refused rows.
+        let resource: Vec<(usize, usize, AttrSrc)> = cols
             .resource
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
+                    *ci,
                     *mi,
                     attr_src(
-                        cols.column(span, *ci),
+                        cols.column(span, *ci)?,
                         mapping.resource_attributes[*mi].value_type,
                     ),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
         // The third element is the destination slot, resolved here from the
         // record batch's column index once per span, never per cell.
-        let record: Vec<(usize, usize, AttrSrc)> = cols
+        let record: Vec<(usize, usize, usize, AttrSrc)> = cols
             .record
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
+                    *ci,
                     *mi,
                     slot_of_attr[*mi],
-                    attr_src(cols.column(span, *ci), mapping.attributes[*mi].value_type),
-                )
+                    attr_src(cols.column(span, *ci)?, mapping.attributes[*mi].value_type),
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
 
         for local in 0..span.num_rows() {
             let file_row = file_base + local as u64;
@@ -303,8 +311,11 @@ pub(super) fn build_columnar_batch(
 
             // 6. resource attributes (stream identity), checked in mapping order.
             resource_attrs.clear();
-            for (mi, src) in &resource {
+            for (ci, mi, src) in &resource {
                 let spec = &mapping.resource_attributes[*mi];
+                if let Some(reason) = cols.map_key_refusal(*ci, local) {
+                    return Err(row_err(reason.to_string()));
+                }
                 if let Some(mut v) = src.get(local).map_err(row_err)? {
                     encrypt_attr(rules, &spec.key, &mut v);
                     check_attr(&spec.key, &v, limits).map_err(row_err)?;
@@ -317,8 +328,11 @@ pub(super) fn build_columnar_batch(
             // `from_records`.
             let mut present_record = 0usize;
             let row_stamp = grow as u64 + 1;
-            for (mi, slot, src) in &record {
+            for (ci, mi, slot, src) in &record {
                 let spec = &mapping.attributes[*mi];
+                if let Some(reason) = cols.map_key_refusal(*ci, local) {
+                    return Err(row_err(reason.to_string()));
+                }
                 if let Some(cell) = src.get_ref(local).map_err(row_err)? {
                     let encrypted = match cell {
                         CellRef::Str(s) if attr_ruled[*mi] => encrypt_str(rules, &spec.key, s),
