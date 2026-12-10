@@ -1857,6 +1857,7 @@ dependencies = [
  "crc32c",
  "futures",
  "hex",
+ "lz4_flex",
  "prost",
  "ravel-alerting",
  "ravel-catalog",
