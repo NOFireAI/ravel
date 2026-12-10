@@ -26,6 +26,7 @@ import argparse
 import collections
 import os
 import re
+import shlex
 import sys
 import xml.etree.ElementTree as ET
 
@@ -698,6 +699,77 @@ def features_available():
     return names
 
 
+def dockerfile_features():
+    """Features passed to ``cargo build -p ravel-server`` in ``Dockerfile``."""
+    dockerfile = os.path.join(REPO_ROOT, "Dockerfile")
+    if not os.path.isfile(dockerfile):
+        raise CheckError(f"cannot read Dockerfile: {dockerfile} missing")
+
+    logical_lines = []
+    cur = ""
+    with open(dockerfile, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            stripped = raw.strip()
+            if stripped.startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                cur += stripped[:-1] + " "
+            else:
+                cur += stripped
+                if cur:
+                    logical_lines.append(cur)
+                cur = ""
+    if cur:
+        logical_lines.append(cur)
+
+    features = set()
+    found_server_build = False
+    for line in logical_lines:
+        for subcmd in re.split(r"&&|;", line):
+            cmd = subcmd.strip()
+            if cmd.startswith("RUN "):
+                cmd = cmd[4:].strip()
+            if "cargo" not in cmd or "ravel-server" not in cmd:
+                continue
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError:
+                continue
+            if len(tokens) < 2 or tokens[0] != "cargo" or tokens[1] != "build":
+                continue
+            is_server = False
+            cmd_features = set()
+            i = 2
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in ("-p", "--package") and i + 1 < len(tokens):
+                    if tokens[i + 1] == "ravel-server":
+                        is_server = True
+                    i += 2
+                    continue
+                if tok in ("-p=ravel-server", "--package=ravel-server"):
+                    is_server = True
+                elif tok in ("--features", "-F") and i + 1 < len(tokens):
+                    cmd_features.update(
+                        f for f in re.split(r"[,\s]+", tokens[i + 1]) if f
+                    )
+                    i += 2
+                    continue
+                elif tok.startswith("--features=") or tok.startswith("-F="):
+                    val = tok.split("=", 1)[1]
+                    cmd_features.update(f for f in re.split(r"[,\s]+", val) if f)
+                i += 1
+            if is_server:
+                found_server_build = True
+                features.update(cmd_features)
+
+    if not found_server_build:
+        raise CheckError(
+            f"no 'cargo build ... -p ravel-server' command found in {dockerfile}"
+        )
+    return features
+
+
 def _split_row(row):
     cells = row.strip().strip("|").split("|")
     return [c.strip() for c in cells]
@@ -716,12 +788,16 @@ def check_feature(repo):
     if not rows:
         return findings
     header = _split_row(rows[0])
+    pub_idx = None
     if "In published image" not in header:
         findings.append(Finding(rel, "FEATURE", "table missing 'In published image' column"))
+    else:
+        pub_idx = header.index("In published image")
     if "Feature gate" not in header:
         return findings
     gate_idx = header.index("Feature gate")
     available = features_available()
+    published = dockerfile_features() if pub_idx is not None else None
     for row in rows[1:]:
         cells = _split_row(row)
         if all(set(c) <= set("-: ") for c in cells):
@@ -733,6 +809,26 @@ def check_feature(repo):
             continue
         if value != "none" and value not in available:
             findings.append(Finding(rel, "FEATURE", value))
+        if pub_idx is not None and pub_idx < len(cells):
+            pub = cells[pub_idx].strip().strip("`").lower()
+            if pub == "yes":
+                if value != "none" and value not in published:
+                    findings.append(
+                        Finding(rel, "FEATURE", f"{value} (In published image=yes, absent from Dockerfile)")
+                    )
+            elif pub == "no":
+                if value == "none" or value in published:
+                    findings.append(
+                        Finding(rel, "FEATURE", f"{value} (In published image=no, built in Dockerfile)")
+                    )
+            else:
+                findings.append(
+                    Finding(rel, "FEATURE", f"{value} (invalid 'In published image': {pub!r})")
+                )
+        elif pub_idx is not None:
+            findings.append(
+                Finding(rel, "FEATURE", f"{value} (missing 'In published image' cell)")
+            )
     return findings
 
 
