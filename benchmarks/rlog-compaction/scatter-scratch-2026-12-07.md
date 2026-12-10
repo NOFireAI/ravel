@@ -319,3 +319,71 @@ The miss at 4 GiB has two parts: lz4's push cost (2.54, pre-registered
 1.5-2.0) and change 2, which saved nothing measurable against a
 pre-registered 0.6-1.0. Change 3 saved more than pre-registered and
 covered part of both.
+
+## Run-form scratch fix round (2026-12-10, #5032)
+
+Scratch FORMAT 4 (#5032) carries run-form batches. Its first head read
+each fragment back through `RunLogBatch::new`, which runs the cell tier's
+content pass that change 3 had dropped, and expanded it with
+`RunLogBatch::to_columnar(&self)`, which clones the cell tier and then
+each unlisted dynamic column again. The fix decodes through
+`RunLogBatch::new_trusted` (structural checks only; `RunLogBatch::validate`
+runs the content pass on write, in `ExtentWriter::push_run_pieces`) and
+expands with `RunLogBatch::into_columnar(self)`, which moves the cell tier
+and returns it as it is when there are no run columns.
+
+Arms: main is 0718925 (the merge base of #5032), head is f3b106d (#5032
+before the fix), fix is 63ae079 (the fix; the commits after it on #5032
+change only comments, tests and this file). Same host as Stamp (kernel 7.0.0-1014-aws), rustc
+1.100.0, profile build and Commands as above at 4 GiB only, one worker.
+Main's profile binary has the scatter flags, so no environment switch was
+used. The three arms ran at once in each batch, on vCPU 2, 4 and 6, and
+moved cores between batches. Read back and push are the stage samples
+over records in, as above.
+
+Pre-registration, written to `.gate-logs/expectation.txt` at 20:14 UTC,
+before the first run at 20:24 UTC:
+
+```text
+Stage: "build: read back (load_window, ExtentReader)", us/record, profile
+build, 4 GiB group memory, one worker.
+Expected read back (mean of two runs):
+  main: 1.45-1.75 (the 2026-12-09 fix round measured 1.49 and 1.59 on main's code)
+  head: main + 0.8 or more
+  fix:  main +- 0.15
+Miss: fix more than 0.15 above main's mean; head less than 0.5 above main's
+mean (the finding's cost would then not reproduce); any change in the
+published L1 parts, L1 bytes or records out between arms.
+```
+
+| Run | Load before/after | Push | Read back | Process CPU (profile build) |
+|---|---|---|---|---|
+| main-4g-a (vCPU 2) | 1.91 / 4.95 | 2.38 | 1.77 | 32.76 |
+| head-4g-a (vCPU 4) | 1.91 / 4.21 | 2.38 | 3.36 | 34.22 |
+| fix-4g-a (vCPU 6) | 1.91 / 4.79 | 2.39 | 1.63 | 32.85 |
+| main-4g-b (vCPU 4) | 3.01 / 4.17 | 2.38 | 1.55 | 32.67 |
+| head-4g-b (vCPU 6) | 3.01 / 3.68 | 2.39 | 3.86 | 34.70 |
+| fix-4g-b (vCPU 2) | 3.01 / 4.36 | 2.38 | 1.58 | 32.57 |
+
+| Arm | Read back, mean | Against main | Band | Verdict |
+|---|---|---|---|---|
+| main | 1.66 | | 1.45-1.75 | in the band |
+| head | 3.61 | +1.95 | +0.8 or more | in the band |
+| fix | 1.61 | -0.06 | -0.15 to +0.15 | in the band |
+
+Push stayed at 2.38-2.39 in every run: the columnar push path did not
+change. Head's read back spent its extra time in allocation and copying
+(`malloc` 32.7%, `copy_nonoverlapping` 10.2% and `cfree` 7.5% of the stage
+in head-4g-a) and in the content pass (`run_utf8_validation` 5.6%); in
+fix-4g-a the top leaf frames are `malloc` (23.8%), `Dec::bitmap` (12.0%)
+and `copy_nonoverlapping` (6.6%), and `run_utf8_validation` is not in the
+top twelve.
+
+All six runs published 19 L1 parts, 813,978,521 L1 bytes and 5,979,022
+records out, scratch over stored 3.148 (main) and 3.149 (head, fix), L1
+segments blake3 `86719cdc9c856114a9b495203e6fdf3585e1439609821898a80b308f0bcf1de3`
+and record blake3
+`78b059b73aa78b9e37a13ee47b4fbab44198c18ef860e34a54a6758004560b01`. That
+is not the identity in Identity above, which was taken on 1de2ac2f4e8a:
+the main arm, 0718925, already differs from it, and the three arms agree
+with each other.

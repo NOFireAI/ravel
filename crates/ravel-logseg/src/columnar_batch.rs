@@ -780,7 +780,7 @@ impl ColumnarLogBatch {
     /// [`Self::validate`], or with `content` false only its structural
     /// checks: everything but the UTF-8 of `Str` cells, the canonical bytes
     /// of nested cells, and dictionary entries against cell bytes.
-    fn check(&self, content: bool) -> Result<(), LogSegError> {
+    pub(crate) fn check(&self, content: bool) -> Result<(), LogSegError> {
         let malformed = |message: String| Err(LogSegError::MalformedColumnarBatch(message));
         let n = self.num_rows;
         let per_row = [

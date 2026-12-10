@@ -23,7 +23,7 @@ use crate::columnar_batch::{
     Bitmap, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, VarBytes,
 };
 use crate::error::LogSegError;
-use crate::record::FieldType;
+use crate::record::{FieldType, canonical_value_bytes};
 
 /// One run-form dynamic column: an attribute name, its type, and a table of
 /// values that constant sets refer to by entry. The table may repeat values
@@ -60,7 +60,8 @@ impl RunColumn {
 /// Why [`RunLogBatch::new`] or [`RunLogBatch::from_cells`] refused its input.
 #[derive(Debug, thiserror::Error)]
 pub enum RunBatchError {
-    /// The cell tier fails [`ColumnarLogBatch::validate`].
+    /// The cell tier fails [`ColumnarLogBatch::validate`] (its structural
+    /// checks alone, for [`RunLogBatch::new_trusted`]).
     #[error("cell tier: {0}")]
     Cells(LogSegError),
     /// The batch has more rows than a `u32` run end can address.
@@ -71,7 +72,8 @@ pub enum RunBatchError {
     #[error("run column {index} is not strictly after run column {} in (name, type) order", index - 1)]
     RunColumnOrder { index: usize },
     /// Run column `index`'s name or a table value is one the cell tier
-    /// refuses as a dynamic column.
+    /// refuses as a dynamic column (on structural grounds alone, for
+    /// [`RunLogBatch::new_trusted`]).
     #[error("run column {index}: {source}")]
     RunColumnRefused { index: usize, source: LogSegError },
     /// `set_ends` is empty, does not start with the empty set 0, decreases,
@@ -179,7 +181,75 @@ impl RunLogBatch {
         run_sets: Vec<u32>,
         run_ends: Vec<u32>,
     ) -> Result<Self, RunBatchError> {
-        cells.validate().map_err(RunBatchError::Cells)?;
+        Self::build(
+            cells,
+            run_columns,
+            set_pairs,
+            set_ends,
+            run_sets,
+            run_ends,
+            true,
+        )
+    }
+
+    /// [`Self::new`] for parts whose content was already validated: every
+    /// check `new` makes except the content pass of
+    /// [`ColumnarLogBatch::validate`], over the cell tier and over each run
+    /// column's table. It skips exactly the UTF-8 of `Str` cells, the
+    /// canonical bytes of nested `List`/`Map` cells against their stored
+    /// bytes, and dictionary entries against cell bytes. It still refuses,
+    /// as `new` does, everything an index, a length or the batch's meaning
+    /// depends on: the cell tier's structural checks (lengths, offsets,
+    /// validity counts, column types, repeated columns, nested slot order,
+    /// dictionary id ranges), run column order, set ends, pair and entry
+    /// ranges, run ends and set ids, and a `(name, type)` in both tiers on
+    /// one row.
+    ///
+    /// Only for bytes a reader can prove are bytes a writer produced from a
+    /// batch it validated, such as a checksummed local spill read back by
+    /// the process that wrote it. [`Self::validate`] runs the skipped pass.
+    pub fn new_trusted(
+        cells: ColumnarLogBatch,
+        run_columns: Vec<RunColumn>,
+        set_pairs: Vec<(u32, u32)>,
+        set_ends: Vec<u32>,
+        run_sets: Vec<u32>,
+        run_ends: Vec<u32>,
+    ) -> Result<Self, RunBatchError> {
+        Self::build(
+            cells,
+            run_columns,
+            set_pairs,
+            set_ends,
+            run_sets,
+            run_ends,
+            false,
+        )
+    }
+
+    /// The content pass [`Self::new_trusted`] skips:
+    /// [`ColumnarLogBatch::validate`] of the cell tier, then each run
+    /// column's table validated as [`Self::new`] validates it. A batch
+    /// [`Self::new`] built passes.
+    pub fn validate(&self) -> Result<(), RunBatchError> {
+        self.cells.validate().map_err(RunBatchError::Cells)?;
+        for (index, column) in self.run_columns.iter().enumerate() {
+            check_run_values(&column.values)
+                .map_err(|source| RunBatchError::RunColumnRefused { index, source })?;
+        }
+        Ok(())
+    }
+
+    fn build(
+        cells: ColumnarLogBatch,
+        run_columns: Vec<RunColumn>,
+        set_pairs: Vec<(u32, u32)>,
+        set_ends: Vec<u32>,
+        run_sets: Vec<u32>,
+        run_ends: Vec<u32>,
+        content: bool,
+    ) -> Result<Self, RunBatchError> {
+        cells.check(content).map_err(RunBatchError::Cells)?;
         let n = cells.num_rows;
         if u32::try_from(n).is_err() {
             return Err(RunBatchError::TooManyRows(n));
@@ -192,7 +262,7 @@ impl RunLogBatch {
             {
                 return Err(RunBatchError::RunColumnOrder { index });
             }
-            let column = check_run_column(column)
+            let column = check_run_column(column, content)
                 .map_err(|source| RunBatchError::RunColumnRefused { index, source })?;
             checked.push(column);
         }
@@ -433,6 +503,58 @@ impl RunLogBatch {
         Ok(out)
     }
 
+    /// [`Self::to_columnar`], consuming the batch, with the same result.
+    /// With no run columns the cell tier is returned as it is. Otherwise the
+    /// cell tier moves into the result: its fixed columns and every dynamic
+    /// column no run's set lists, dictionary included, are not copied, and
+    /// only a column some set lists is rebuilt, from its cells and the run
+    /// values.
+    pub fn into_columnar(mut self) -> Result<ColumnarLogBatch, LogSegError> {
+        if self.run_columns.is_empty() {
+            return Ok(self.cells);
+        }
+        let entries = self.entry_table();
+        let listed = self.listed_in(&entries, 0..self.num_rows());
+        let cell_of = self.cell_column_of_run_column();
+        let cell_columns = std::mem::take(&mut self.cells.dyn_columns);
+        let cell_dicts = std::mem::take(&mut self.cells.dyn_col_dicts);
+        let has_dicts = !cell_dicts.is_empty();
+        let mut run_of: HashMap<(&str, u8), usize> = HashMap::new();
+        for (rc, c) in self.run_columns.iter().enumerate() {
+            run_of.insert(column_key(c), rc);
+        }
+
+        let mut columns = Vec::with_capacity(cell_columns.len());
+        let mut dicts = Vec::with_capacity(cell_columns.len());
+        let mut cell_dicts = cell_dicts.into_iter();
+        for c in cell_columns {
+            let dict = cell_dicts.next().flatten();
+            let rc = run_of
+                .get(&(c.name.as_str(), c.field_type.to_u8()))
+                .copied();
+            match rc {
+                Some(rc) if listed[rc] => {
+                    let merged = self.expand(Some(&c), rc, &entries[rc])?;
+                    dicts.push(sorted_dict(&merged.cells, dict.is_some()));
+                    columns.push(merged);
+                }
+                _ => {
+                    dicts.push(dict);
+                    columns.push(c);
+                }
+            }
+        }
+        for rc in 0..self.run_columns.len() {
+            if cell_of[rc].is_none() && listed[rc] {
+                columns.push(self.expand(None, rc, &entries[rc])?);
+                dicts.push(None);
+            }
+        }
+        self.cells.dyn_columns = columns;
+        self.cells.dyn_col_dicts = if has_dicts { dicts } else { Vec::new() };
+        Ok(self.cells)
+    }
+
     /// Rows `range` of this batch as a run batch of their own, in order:
     /// runs are clipped to `range` and rebased to its start, never
     /// reordered or joined, and the run columns and sets are kept whole.
@@ -665,10 +787,11 @@ fn sorted_dict(cells: &DynCells, had: bool) -> Option<StrColumnDict> {
     })
 }
 
-/// Validates `column` the way the cell tier validates a dynamic column: as
-/// the only one of a batch with one row per table entry, every row present.
-/// Hands the column back unless refused.
-fn check_run_column(column: RunColumn) -> Result<RunColumn, LogSegError> {
+/// Checks `column` the way the cell tier checks a dynamic column, with
+/// [`ColumnarLogBatch::validate`] when `content` and with its structural
+/// checks alone otherwise: as the only one of a batch with one row per
+/// table entry, every row present. Hands the column back unless refused.
+fn check_run_column(column: RunColumn, content: bool) -> Result<RunColumn, LogSegError> {
     let n = column.values.len();
     let mut empty = VarBytes::with_capacity(n, 0);
     for _ in 0..n {
@@ -705,7 +828,7 @@ fn check_run_column(column: RunColumn) -> Result<RunColumn, LogSegError> {
         dyn_col_dicts: Vec::new(),
         residual_attrs: vec![Vec::new(); n],
     };
-    probe.validate()?;
+    probe.check(content)?;
     let mut columns = probe.dyn_columns;
     let c = columns.pop().ok_or_else(|| {
         LogSegError::MalformedColumnarBatch("run column probe lost its column".into())
@@ -714,6 +837,31 @@ fn check_run_column(column: RunColumn) -> Result<RunColumn, LogSegError> {
         name: c.name,
         values: c.cells,
     })
+}
+
+/// The content checks [`check_run_column`] adds when `content` is set, over
+/// a table that already passed its structural checks: every `Str` value is
+/// UTF-8 and every nested original's canonical bytes are its stored bytes.
+fn check_run_values(values: &DynCells) -> Result<(), LogSegError> {
+    let malformed = |why: String| Err(LogSegError::MalformedColumnarBatch(why));
+    match values {
+        DynCells::Str(v) => {
+            if let Some(entry) = (0..v.len()).find(|&i| std::str::from_utf8(v.get(i)).is_err()) {
+                return malformed(format!("table entry {entry} is not UTF-8"));
+            }
+        }
+        DynCells::Bytes(b) => {
+            for (slot, value) in &b.nested {
+                if canonical_value_bytes(value) != b.values.get(*slot as usize) {
+                    return malformed(format!(
+                        "table entry {slot} differs from its nested value's canonical bytes"
+                    ));
+                }
+            }
+        }
+        DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -940,7 +1088,19 @@ mod tests {
         run_sets: Vec<u32>,
         run_ends: Vec<u32>,
     ) -> RunBatchError {
-        RunLogBatch::new(cells, columns, pairs, set_ends, run_sets, run_ends).expect_err("refused")
+        let trusted = RunLogBatch::new_trusted(
+            cells.clone(),
+            columns.clone(),
+            pairs.clone(),
+            set_ends.clone(),
+            run_sets.clone(),
+            run_ends.clone(),
+        )
+        .expect_err("refused by new_trusted");
+        let e = RunLogBatch::new(cells, columns, pairs, set_ends, run_sets, run_ends)
+            .expect_err("refused by new");
+        assert_eq!(trusted.to_string(), e.to_string());
+        e
     }
 
     fn one_column() -> Vec<RunColumn> {
@@ -998,18 +1158,92 @@ mod tests {
         });
         for values in [DynCells::Str(not_utf8), nested_mismatch] {
             let column = vec![RunColumn::new("a".into(), values)];
-            let e = try_new(four_rows(), column, vec![], vec![0], vec![0], vec![4]);
-            assert!(
+            let refused = |e: &RunBatchError| {
                 matches!(
                     e,
                     RunBatchError::RunColumnRefused {
                         index: 0,
                         source: LogSegError::MalformedColumnarBatch(_)
                     }
-                ),
-                "{e}"
-            );
+                )
+            };
+            let e = RunLogBatch::new(
+                four_rows(),
+                column.clone(),
+                vec![],
+                vec![0],
+                vec![0],
+                vec![4],
+            )
+            .expect_err("refused");
+            assert!(refused(&e), "{e}");
+            let trusted =
+                RunLogBatch::new_trusted(four_rows(), column, vec![], vec![0], vec![0], vec![4])
+                    .expect("new_trusted skips the content pass");
+            let e = trusted.validate().expect_err("validate runs it");
+            assert!(refused(&e), "{e}");
         }
+    }
+
+    #[test]
+    fn new_trusted_skips_only_the_cell_tier_content_pass() {
+        let mut b = four_rows();
+        let ci = b
+            .dyn_columns
+            .iter()
+            .position(|c| matches!(c.cells, DynCells::Str(_)))
+            .expect("a Str column");
+        let DynCells::Str(v) = &mut b.dyn_columns[ci].cells else {
+            unreachable!("matched above")
+        };
+        let mut bad = VarBytes::new();
+        for i in 0..v.len() {
+            bad.push(if i == 0 { &[0xFF] } else { v.get(i) });
+        }
+        *v = bad;
+        let e = RunLogBatch::new(b.clone(), vec![], vec![], vec![0], vec![0], vec![4])
+            .expect_err("new runs the content pass");
+        assert!(
+            matches!(
+                e,
+                RunBatchError::Cells(LogSegError::MalformedColumnarBatch(_))
+            ),
+            "{e}"
+        );
+        let trusted = RunLogBatch::new_trusted(b, vec![], vec![], vec![0], vec![0], vec![4])
+            .expect("new_trusted skips it");
+        let e = trusted.validate().expect_err("validate runs it");
+        assert!(
+            matches!(
+                e,
+                RunBatchError::Cells(LogSegError::MalformedColumnarBatch(_))
+            ),
+            "{e}"
+        );
+        mixed().validate().expect("a batch new built validates");
+    }
+
+    #[test]
+    fn into_columnar_moves_an_unlisted_cell_tier_without_copying() {
+        let i64_ptr = |b: &ColumnarLogBatch| match &column(b, "k", FieldType::I64).cells {
+            DynCells::I64(v) => v.as_ptr(),
+            other => panic!("k/I64 holds {other:?}"),
+        };
+        let b = four_rows();
+        let (ts, k) = (b.ts_ns.as_ptr(), i64_ptr(&b));
+        let out = RunLogBatch::from_cells(b)
+            .expect("from_cells")
+            .into_columnar()
+            .expect("into_columnar");
+        assert_eq!((out.ts_ns.as_ptr(), i64_ptr(&out)), (ts, k));
+
+        // `mixed` lists k/Str and r/Str; the cell tier's k/I64 is unlisted.
+        let r = mixed();
+        let expected = r.to_columnar().expect("to_columnar");
+        let (ts, k) = (r.cells().ts_ns.as_ptr(), i64_ptr(r.cells()));
+        let out = r.into_columnar().expect("into_columnar");
+        assert_eq!((out.ts_ns.as_ptr(), i64_ptr(&out)), (ts, k));
+        assert_eq!(out, expected);
     }
 
     #[test]
