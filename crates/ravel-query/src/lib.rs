@@ -65,7 +65,7 @@ pub use fetcher::{
 pub use limiter::{GetLimiter, GetLimiterClosed};
 pub use log_fetcher::{
     AssemblyBufferStats, BlockRangeFetcher, BlockRangeStats, BlockStatsReport, CarriedFooter,
-    CarriedWholeObject, ColumnarBlockOutcome, DEFAULT_LOG_COALESCE_GAP,
+    CarriedPlanSections, CarriedWholeObject, ColumnarBlockOutcome, DEFAULT_LOG_COALESCE_GAP,
     DEFAULT_LOG_COVERAGE_THRESHOLD, DEFAULT_LOG_MAX_CONCURRENT_GETS,
     DEFAULT_LOG_REQUEST_COST_BYTES, DEFAULT_LOG_SUFFIX_LEN, DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
     KeyEquals, KeyIn, KeyedSegmentPlan, LOG_SUFFIX_FLOOR_BYTES, LOG_SUFFIX_SIZE_DIVISOR,
