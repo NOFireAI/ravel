@@ -12,7 +12,7 @@ time on the same fixture. The route's output must not change by one byte.
 | Figure | Baseline | After | Change | Target (#4976) | Verdict |
 |---|---|---|---|---|---|
 | Push + read back, 4 GiB (profile build) | 5.73 | 4.17 | -1.56 | 3.0-4.0 | above the band by 0.17, under the 4.5 miss line |
-| Push + read back, 256 MiB (profile build) | 7.40 | 6.12 | -1.28 | not set | - |
+| Push + read back, 256 MiB (profile build) | 7.40 | 6.12 | -1.28 | 4.4-5.4 (pre-registered) | above the band by 0.72; no miss line was registered at this size |
 | Process CPU, 4 GiB (release build) | 37.30 | 35.39 | -1.91 | -1.7 to -2.6 (pre-registered) | in the band |
 | Process CPU, 256 MiB (release build) | 39.79 | 38.12 | -1.67 | not set | - |
 | Scratch over stored, 4 GiB | 2.245 | 3.148 | | 2.2-5 | in the band |
@@ -21,7 +21,9 @@ time on the same fixture. The route's output must not change by one byte.
 
 Figures are us/record, each the mean of two runs (tables below). No miss
 line was crossed: push + read back at 4 GiB stayed under 4.5, scratch
-stayed under 6, and the output was byte-identical in every run.
+stayed under 6, and the output was byte-identical in every run. Push +
+read back at 256 MiB missed its pre-registered band (6.12 against
+4.4-5.4); the pre-registration set no miss line at that size.
 
 ## Stamp
 

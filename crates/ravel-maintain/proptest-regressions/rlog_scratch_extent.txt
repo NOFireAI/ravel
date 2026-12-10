@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 03deb5dc4b76ad3af9d121e3e9758682b6c7a3a4bacc4d3f86daf1d6caf0d04e # shrinks to fragments = [(0, 0, [(1, [(0, 1, "", None, None, 0, [])]), (1, [(0, 1, "", None, None, 0, [])])], false)], zstd = false, budget = 1, spill = false
+cc 08463976da9928f16d8e1fdff9497b00c13790cd0903fb109d6a90791f8aa660 # shrinks to gen_pieces = [(1, [[]])], columns = [("a", [List([])])], sets = [[Some(0)]], runs = [(1, 5)], dict = false
