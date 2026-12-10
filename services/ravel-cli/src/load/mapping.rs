@@ -36,8 +36,9 @@ impl TsUnit {
 }
 
 /// Declared type for a mapped attribute column, one of the scalar
-/// [`AttrValue`] kinds. (Lists and maps have no Parquet-column source and are
-/// not producible by this path.)
+/// [`AttrValue`] kinds. A list or map attribute value is not producible by
+/// this path; a `Map<Utf8, Utf8>` column is read only one entry at a time,
+/// through [`AttrMap::map_key`], as a `str` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColType {
@@ -46,6 +47,19 @@ pub enum ColType {
     F64,
     Bool,
     Bytes,
+}
+
+impl ColType {
+    /// The spelling a mapping writes this type as.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ColType::Str => "str",
+            ColType::I64 => "i64",
+            ColType::F64 => "f64",
+            ColType::Bool => "bool",
+            ColType::Bytes => "bytes",
+        }
+    }
 }
 
 /// One mapped attribute: a source Parquet column, the record/resource key it
@@ -60,6 +74,14 @@ pub struct AttrMap {
     /// Declared value type, used to build the typed [`AttrValue`].
     #[serde(rename = "type")]
     pub value_type: ColType,
+    /// Read one entry of a `Map<Utf8, Utf8>` column rather than a scalar
+    /// column (logs only, ADR-5008): the attribute's value for a row is the
+    /// value of the map entry whose key equals this string. A null map, a map
+    /// without the key, or a null value gives the row no attribute of this
+    /// name, as a null scalar cell does. A map holding the key twice, or a
+    /// null key, rejects the row. Requires `type = "str"`.
+    #[serde(default)]
+    pub map_key: Option<String>,
 }
 
 /// The `--mapping` TOML: source Parquet columns to record fields.
@@ -78,6 +100,14 @@ pub struct AttrMap {
 /// [[resource_attribute]]
 /// key = "service.name"
 /// column = "svc"
+/// type = "str"
+///
+/// # One entry of a Map<Utf8, Utf8> column: the value under map_key, or no
+/// # attribute when the map is null or lacks the key. Requires type = "str".
+/// [[resource_attribute]]
+/// key = "k8s.pod.name"
+/// column = "ResourceAttributes"
+/// map_key = "k8s.pod.name"
 /// type = "str"
 ///
 /// # Record attributes: typed values in `attrs`, NOT part of stream identity.
@@ -116,6 +146,31 @@ pub struct Mapping {
     /// read this column back. A mapping that never sets it is unaffected.
     #[serde(default)]
     pub attrs_map_column: Option<String>,
+}
+
+impl Mapping {
+    /// The checks a logs mapping fails before any Parquet byte is read: an
+    /// entry with `map_key` must declare `type = "str"`, since a map entry's
+    /// value is a string.
+    pub fn validate(&self) -> Result<(), LoadError> {
+        let lists = [
+            ("resource_attribute", &self.resource_attributes),
+            ("attribute", &self.attributes),
+        ];
+        for (list, attrs) in lists {
+            for attr in attrs {
+                if attr.map_key.is_some() && attr.value_type != ColType::Str {
+                    return Err(LoadError::Setup(format!(
+                        "--mapping [[{list}]] key {:?} sets map_key with type = {:?}; map_key \
+                         reads a Map<Utf8, Utf8> entry and requires type = \"str\"",
+                        attr.key,
+                        attr.value_type.as_str()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parse the logs section of a `--mapping` TOML document.
@@ -304,12 +359,16 @@ fn deserialize_section(
         None => LoadError::Setup(format!("invalid --mapping TOML: {e}")),
     };
     match (signal, section) {
-        (SignalArg::Logs, None) => toml::from_str::<Mapping>(text)
-            .map(MappingSection::Logs)
-            .map_err(bad),
-        (SignalArg::Logs, Some(_)) => toml::from_str::<LogsSection>(text)
-            .map(|doc| MappingSection::Logs(doc.logs))
-            .map_err(bad),
+        (SignalArg::Logs, None) => {
+            let mapping = toml::from_str::<Mapping>(text).map_err(bad)?;
+            mapping.validate()?;
+            Ok(MappingSection::Logs(mapping))
+        }
+        (SignalArg::Logs, Some(_)) => {
+            let mapping = toml::from_str::<LogsSection>(text).map_err(bad)?.logs;
+            mapping.validate()?;
+            Ok(MappingSection::Logs(mapping))
+        }
         (SignalArg::Metrics, _) => {
             reject_native_histogram_keys(value)?;
             let mapping = toml::from_str::<MetricsSection>(text).map_err(bad)?.metrics;
@@ -866,6 +925,14 @@ impl SpansMapping {
             if is_reserved_key(&attr.key) {
                 return Err(span_shape_rejected(&format!(
                     "the reserved attribute key {:?}",
+                    attr.key
+                )));
+            }
+            if attr.map_key.is_some() {
+                return Err(LoadError::Setup(format!(
+                    "--mapping [[spans.{list}]] key {:?} sets map_key, which only the logs \
+                     section reads; a spans mapping reads Map<Utf8, Utf8> entries through \
+                     attrs_map_column",
                     attr.key
                 )));
             }

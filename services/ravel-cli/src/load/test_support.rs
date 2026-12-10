@@ -41,6 +41,7 @@ pub(super) fn attr(key: &str, column: &str, ty: ColType) -> AttrMap {
         key: key.to_string(),
         column: column.to_string(),
         value_type: ty,
+        map_key: None,
     }
 }
 

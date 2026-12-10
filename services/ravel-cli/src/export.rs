@@ -2027,6 +2027,19 @@ struct ExportRow<'a> {
 /// `str` attributes, `FixedSizeBinary` of the id width for trace and span ids,
 /// `Float64`/`Boolean`/`Binary` for the remaining attribute types.
 fn build_batch(mapping: &Mapping, rows: &[ExportRow<'_>]) -> anyhow::Result<RecordBatch> {
+    if let Some(spec) = mapping
+        .resource_attributes
+        .iter()
+        .chain(&mapping.attributes)
+        .find(|spec| spec.map_key.is_some())
+    {
+        anyhow::bail!(
+            "the mapping reads key {:?} out of the map column {:?} with map_key, which export \
+             does not write; drop map_key and give the key a column of its own",
+            spec.key,
+            spec.column
+        );
+    }
     let mut columns: Vec<(String, ArrayRef)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
 
@@ -2498,6 +2511,22 @@ mod tests {
             err.to_string(),
             "the mapping writes two different fields to the output column \"same\"; give each \
              one its own column name"
+        );
+    }
+
+    #[test]
+    fn a_map_key_entry_is_refused_by_export() {
+        let m = mapping(
+            "ts_column = \"ts\"\nts_unit = \"nanos\"\n\n\
+             [[resource_attribute]]\nkey = \"k8s.pod.name\"\ncolumn = \"ResourceAttributes\"\n\
+             map_key = \"k8s.pod.name\"\ntype = \"str\"\n",
+        );
+        let err = build_batch(&m, &[]).expect_err("export refuses map_key");
+        assert_eq!(
+            err.to_string(),
+            "the mapping reads key \"k8s.pod.name\" out of the map column \"ResourceAttributes\" \
+             with map_key, which export does not write; drop map_key and give the key a column of \
+             its own"
         );
     }
 
