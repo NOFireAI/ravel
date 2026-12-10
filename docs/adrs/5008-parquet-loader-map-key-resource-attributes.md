@@ -42,9 +42,17 @@ The skew is the corpus's service mix, flattened by the loader's mapping.
 
 The corpus carries more resource identity than that. Its `ResourceAttributes`
 column is a `map<string, string>` holding `k8s.pod.name`, `host.name`,
-`k8s.pod.uid` and others. The loader cannot read it: a mapped attribute is a
-scalar column, and "lists and maps have no Parquet-column source"
-(services/ravel-cli/src/load/mapping.rs:38-40).
+`k8s.pod.uid` and others. The logs loader cannot read it: a mapped logs
+attribute is a scalar column, and "lists and maps have no Parquet-column
+source" (services/ravel-cli/src/load/mapping.rs:38-40).
+
+The spans loader already reads a map column. Its `attrs_map_column`
+resolution (services/ravel-cli/src/load/spans.rs:164-167, :597-620, :742-810)
+refuses a null key, a duplicate key, a reserved key and an over-cap key, and
+resolves dictionary-encoded children. The logs section also has a key named
+`attrs_map_column`, but there it is export-only: `ravel-cli export` writes
+unmapped record attributes into it, and `load` never reads it back
+(docs/guides/ingest.md, the export mapping section).
 
 Ravel's own guidance already names the cause and the fix.
 docs/guides/ingest.md, "Per-pod resource attributes and shard spread", says
@@ -71,8 +79,20 @@ The sampling script and its output are in the epic body (#5008).
    `[[logs.attribute]]` entry may name `map_key`. The entry's `column` is then
    a `Map<Utf8, Utf8>` Parquet column, and the attribute's value for a row is
    that row's entry under `map_key`, typed as `type` (which must be `str`).
-   - A row whose map lacks the key, or whose map is null, gets no attribute
-     of that name. This is the rule a null scalar cell follows today.
+   - A row whose map lacks the key, or whose map is null, or whose entry
+     under the key has a null value, gets no attribute of that name. This is
+     the rule a null scalar cell follows today.
+   - A row whose map holds `map_key` more than once, or holds a null key, is
+     refused with a typed error naming the column, the key and the row. That
+     is the spans reader's rule, so the two readers cannot diverge. Stream
+     identity never rests on which of two entries was kept.
+   - Dictionary-encoded and large-string children are read, as the spans
+     reader reads them.
+   - The logs `attrs_map_column` key keeps its export-only meaning. `map_key`
+     selects one entry of a map column as one mapped attribute; it does not
+     make the logs loader read `attrs_map_column`. `ravel-cli export` refuses
+     a mapping with a `map_key` entry, because export cannot write the map
+     back.
    - `map_key` on a column that is not a string-keyed, string-valued map is
      refused at mapping resolution, naming the column and its Arrow type.
    - Without `map_key`, an entry behaves exactly as now.
@@ -144,6 +164,20 @@ flowchart LR
 
 ## Consequences
 
+- **A declared typed column on the benchmark tenant.** The searchbench load
+  runs `typed-attr-column set --from-mapping` on its mapping
+  (benchmarks/searchbench/ravel/load), and `derive_columns_from_mapping`
+  declares every non-f64 mapped attribute (services/ravel-cli/src/typed_attr_column.rs).
+  So the `k8s.pod.name` entry also declares `k8s.pod.name` as a typed string
+  column. Later searchbench objects then carry declared-field statistics for
+  it, and it is eligible for the key index (docs/log-segment-format.md,
+  declared fields).
+  - This is accepted. A resource attribute that is part of stream identity is
+    a sensible declared column.
+  - It moves the per-object bytes, so T3 reports the 100M data size beside
+    the shard balance, and the 1B data-size band is re-checked after T3.
+  - T2's test pins that the declaration includes `k8s.pod.name`.
+
 - **Mappings.** A mapping can carry identity out of a map column. Existing
   mappings and their stream ids are unchanged.
 - **The searchbench tenant has more streams.** About 948 identities instead
@@ -171,7 +205,7 @@ flowchart LR
 | ID | Title | Paths | Acceptance test | Risk |
 |---|---|---|---|---|
 | T1 | `map_key` in the Parquet loader | services/ravel-cli/src/load/mapping.rs, columns.rs, columnar.rs, services/ravel-cli/tests/, docs/guides/ingest.md (loader mapping section), CHANGELOG fragment | `ravel-cli` test `load_map_key_resource_attribute_splits_streams`: a Parquet file with a `Map<Utf8,Utf8>` column and two pods of one service loads as two stream ids, both paths give the same ids, a row without the key gets no attribute, and a non-map column with `map_key` is refused naming it | medium |
-| T2 | searchbench mapping | benchmarks/searchbench/ravel/otel_logs.mapping.toml, searchbench.test.sh | `searchbench.test.sh` case: the mapping names `k8s.pod.name` from `ResourceAttributes` with `map_key` | low |
+| T2 | searchbench mapping | benchmarks/searchbench/ravel/otel_logs.mapping.toml, searchbench.test.sh | `searchbench.test.sh` case: the mapping names `k8s.pod.name` from `ResourceAttributes` with `map_key`, and the typed columns derived from the mapping include `k8s.pod.name` | low |
 | T3 | 100M check | operator machine, kit | the 100M run's per-shard rows: busiest shard within the predicted band | low |
 
 T2 depends on T1. T3 depends on T1 and T2 landing on main.
