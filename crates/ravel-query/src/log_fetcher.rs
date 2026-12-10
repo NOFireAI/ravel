@@ -78,9 +78,9 @@ use ravel_logseg::skip_index::{Level0Entry, NumArm, SkipIndex, merge_stats};
 use ravel_logseg::stream_dir::StreamDir;
 use ravel_logseg::{
     AttrValue, BlockScan, ByteSource, ColumnSelection, ColumnarBlockView, FieldSel,
-    FilterSectionReads, LogRecord, LogSegError, LogStreamId, Predicate, RlogConfig, RlogReader, RowBlock, ScanStats,
-    SegmentDirectories, SparseObject, SuffixOutcome, decode_section_accounted, open_from_suffix,
-    read_section_accounted_from,
+    FilterSectionReads, LogRecord, LogSegError, LogStreamId, Predicate, RlogConfig, RlogReader,
+    RowBlock, ScanStats, SegmentDirectories, SparseObject, SuffixOutcome, decode_section_accounted,
+    open_from_suffix, read_section_accounted_from,
 };
 use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{Etag, GetOutcome, GetRange, ObjectStoreBackend, StoreError};
@@ -2624,7 +2624,10 @@ impl LogSegmentFetcher {
             // Fallback: a predicate the skip index cannot decide (a `has_word`/`equals`
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
-            // `plan_whole_object_bound`. Read as before --
+            // `plan_whole_object_bound`. `plan_segment_keyed` plans a `has_word`-only
+            // query above the bound with an ordered span from BLOOM instead
+            // (ADR-5009 decision 1), so such a query reaches here only from a direct
+            // `plan_segment` call. Read as before --
             // the survivor count then needs the reader's full prune over the fetched
             // buffer -- and hand no footer forward. This whole-object plan read is the
             // amplification #761 could not remove for these shapes; the caller counts
@@ -2773,8 +2776,15 @@ impl LogSegmentFetcher {
     /// overlaps the query window, whatever the projection break-even; every
     /// other segment, and every query with no arm, is planned by
     /// `plan_segment` over the query without its arms, with nothing
-    /// restricted. The probe's reads are charged to `key_index_accounting`,
-    /// the rest to `plan_accounting`.
+    /// restricted, except a `has_word`-only query
+    /// ([`plans_from_blooms`](Self::plans_from_blooms)) on an object above
+    /// [`plan_whole_object_bound`](Self::plan_whole_object_bound) whose span
+    /// is ordered and overlaps the window (ADR-5009 decision 1). That one is
+    /// planned from the footer probe, the four directories and BLOOM, with no
+    /// BLOCKS byte read: its survivors are the reader's own prune, nothing is
+    /// restricted, and the tail bytes it read are returned in
+    /// [`KeyedSegmentPlan::sections`] for the scan to place. The probe's reads
+    /// are charged to `key_index_accounting`, the rest to `plan_accounting`.
     ///
     /// An absent arm returns no plan: no block of the object is read, and
     /// `key_index.segments_pruned` is 1. Above
@@ -3790,11 +3800,12 @@ impl LogSegmentFetcher {
                 probe_misses = tracing::field::Empty,
             );
             // What the plan read that produced this footer already counted
-            // (#883, issue #885 review). `plan_segment` has exactly two
-            // footer-carrying branches, and since ADR-2414 decision A1 both
-            // read the segment's directories through
-            // `fetch_plan_directories`, which counts the SKIP_IDX and PAGE_DIR
-            // probe misses into the plan phase. A footer
+            // (#883, issue #885 review). Every footer-carrying plan read (the
+            // two footer-carrying branches of `plan_segment`, and the keyed
+            // and `has_word`-only plans of `plan_segment_keyed`) reads the
+            // segment's directories through `plan_directories_after_probe`,
+            // which counts the SKIP_IDX and PAGE_DIR probe misses into the
+            // plan phase. A footer
             // carried for this (segment, query) pair therefore always
             // arrives with its tail misses already counted.
             let carried = footer.map(|f| CarriedFooter {
@@ -5409,26 +5420,28 @@ pub struct KeyedSegmentPlan {
 /// them. The fetch memory budget's reservation for them is held for as long
 /// as any clone lives.
 #[derive(Clone)]
-pub struct CarriedPlanSections {
-    regions: Arc<[(u64, Bytes)]>,
+pub struct CarriedPlanSections(Arc<PlanSectionsInner>);
+
+struct PlanSectionsInner {
+    regions: Vec<(u64, Bytes)>,
     source_key: String,
     source_tenant: TenantHash,
-    _reservation: Arc<ravel_memory::Reservation>,
+    _reservation: ravel_memory::Reservation,
 }
 
 impl CarriedPlanSections {
     /// The summed length of the carried regions.
     #[must_use]
     pub fn byte_len(&self) -> u64 {
-        self.regions.iter().map(|(_, b)| b.len() as u64).sum()
+        self.0.regions.iter().map(|(_, b)| b.len() as u64).sum()
     }
 }
 
 impl std::fmt::Debug for CarriedPlanSections {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CarriedPlanSections")
-            .field("source_key", &self.source_key)
-            .field("regions", &self.regions.len())
+            .field("source_key", &self.0.source_key)
+            .field("regions", &self.0.regions.len())
             .field("bytes", &self.byte_len())
             .finish()
     }
@@ -7211,7 +7224,14 @@ impl BlockRangeFetcher {
             )
             .await?;
         let sections = if unrestricted {
-            self.carry_plan_sections(seg_ref, tenant_hash, &footer, probed, &resident, &extra_tail)
+            self.carry_plan_sections(
+                seg_ref,
+                tenant_hash,
+                &footer,
+                probed,
+                &resident,
+                &extra_tail,
+            )
         } else {
             None
         };
@@ -7288,12 +7308,12 @@ impl BlockRangeFetcher {
         }
         let len = regions.iter().map(|(_, b)| b.len() as u64).sum();
         let reservation = self.reserve_fetch(len).ok()?;
-        Some(CarriedPlanSections {
-            regions: regions.into(),
+        Some(CarriedPlanSections(Arc::new(PlanSectionsInner {
+            regions,
             source_key: seg_ref.data_object_key.clone(),
             source_tenant: tenant_hash,
-            _reservation: Arc::new(reservation),
-        })
+            _reservation: reservation,
+        })))
     }
 
     /// The KEY_IDX probe of [`Self::fetch_keyed_plan`] alone, for an object
@@ -7967,7 +7987,9 @@ impl BlockRangeFetcher {
         let mut asm = ObjectAssembler::new(&self.assembly_gauge, total_size);
         // ADR-5009 decision 1: the tail regions the plan read already holds
         // are placed before any GET, so the reads below find them covered.
-        if let Some(sections) = plan_footer.and_then(|carried| carried.sections) {
+        if let Some(CarriedPlanSections(sections)) =
+            plan_footer.and_then(|carried| carried.sections)
+        {
             if sections.source_key != seg_ref.data_object_key
                 || sections.source_tenant != tenant_hash
             {

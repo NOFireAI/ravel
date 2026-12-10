@@ -44,8 +44,8 @@ use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
-    AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader,
-    RlogWriter, read_section, stream_attrs_bytes,
+    AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
+    read_section, stream_attrs_bytes,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -109,7 +109,7 @@ fn terms(b: usize, i: usize) -> &'static str {
         (4, 0) => "error connection",
         (6, 0) => "error timeout disk",
         (2, 0) => "disk",
-        (7, 0) if i % 20 == 0 => "connection timeout",
+        (7, 0) if i.is_multiple_of(20) => "connection timeout",
         _ => "",
     }
 }
@@ -395,7 +395,11 @@ impl Fixture {
     /// The shortest object tail: a probe of this length holds no BLOCKS byte
     /// of any object.
     fn suffix(&self) -> u64 {
-        self.layouts.values().map(Layout::tail).min().expect("objects")
+        self.layouts
+            .values()
+            .map(Layout::tail)
+            .min()
+            .expect("objects")
     }
 }
 
@@ -683,7 +687,10 @@ fn assert_planned_reads(fx: &Fixture, shape: &Shape, run: &Run) {
             let (start, end) = l.group_span(g);
             upper += end - start;
         }
-        lower += survivors.iter().map(|&b| l.page(b, shape.column)).sum::<u64>();
+        lower += survivors
+            .iter()
+            .map(|&b| l.page(b, shape.column))
+            .sum::<u64>();
         survivors_total += survivors.len();
         survivor_groups.insert(k, groups);
     }
@@ -782,7 +789,10 @@ async fn non_has_word_statements_keep_their_route() {
             let l = &fx.layouts[&g.key];
             g.start < l.blocks.1 && l.blocks.0 < g.end
         });
-        assert!(reads_blocks, "{label}: the fallback plan reads BLOCKS bytes");
+        assert!(
+            reads_blocks,
+            "{label}: the fallback plan reads BLOCKS bytes"
+        );
         let whole = run(&fx, Route::WholeObject, &sql).await;
         assert_eq!(
             count(&planned.batches),

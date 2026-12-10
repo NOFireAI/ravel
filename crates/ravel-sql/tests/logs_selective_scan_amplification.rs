@@ -1189,7 +1189,11 @@ async fn text_predicate_falls_back_to_full_object_read() {
     );
     assert_eq!(text.full_gets, 0, "no whole-object GET in either phase");
     assert_eq!(
-        (text.suffix_gets, text.plan_phase_gets, text.probe_phase_gets),
+        (
+            text.suffix_gets,
+            text.plan_phase_gets,
+            text.probe_phase_gets
+        ),
         (SEGMENTS as u64, SEGMENTS as u64, 0),
         "one plan probe per segment and none in the scan"
     );
@@ -1379,13 +1383,7 @@ async fn text_predicate_no_second_wire_read_regardless_of_cache() {
     report(&uncached);
 
     for cache in [Some(128 << 10), None] {
-        let only = measure_opt(
-            "has_word only",
-            &[has_word(MARKER_FEW)],
-            cache,
-            PARTS,
-        )
-        .await;
+        let only = measure_opt("has_word only", &[has_word(MARKER_FEW)], cache, PARTS).await;
         report(&only);
         assert_eq!(
             (only.plan_full_reads, only.full_gets, only.acc_bytes_reused),
@@ -2261,7 +2259,11 @@ async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
     // read the object whole and carried it to the first open (4 GETs: that
     // read, then the reopen's own probe and two block ranges).
     assert_eq!(
-        (counting.gets(), counting.suffix_gets(), counting.full_gets()),
+        (
+            counting.gets(),
+            counting.suffix_gets(),
+            counting.full_gets()
+        ),
         (3, 1, 2),
         "the plan's probe and one block-data read per open, and nothing else"
     );

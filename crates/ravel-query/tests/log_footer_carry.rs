@@ -702,7 +702,10 @@ async fn has_word_plan_carries_its_tail_into_the_scan() {
     );
     let (survivors, dirs, stats, footer, whole) = keyed.plan.expect("relevant");
     let footer = footer.expect("the plan carries its footer");
-    assert!(whole.is_none(), "no whole object is read, so none is carried");
+    assert!(
+        whole.is_none(),
+        "no whole object is read, so none is carried"
+    );
     assert_eq!(keyed.key_blocks, None);
     let sections = keyed.sections.expect("the plan carries its tail bytes");
     assert_eq!(sections.byte_len(), tail, "the carried tail is the probe");
@@ -796,10 +799,7 @@ async fn carried_plan_sections_are_refused_for_another_segment_or_tenant() {
     let (survivors, dirs, _, footer, _) = keyed.plan.expect("relevant");
     let footer = footer.expect("footer");
 
-    for (seg, tenant) in [
-        (&target_seg, TENANT),
-        (&carried_seg, TenantHash([8u8; 16])),
-    ] {
+    for (seg, tenant) in [(&target_seg, TENANT), (&carried_seg, TenantHash([8u8; 16]))] {
         let refused = fetcher
             .scan_accounted_with_tenant_subset_carried(
                 seg,
