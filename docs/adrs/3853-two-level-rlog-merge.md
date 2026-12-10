@@ -1946,9 +1946,13 @@ cells are constant over a stream's run of rows within one input (R0). This
 amendment replaces the route's batch with a run-form batch, in which a cell
 constant over a run is held once for the run, and replaces the writer's
 entry point with `RlogWriter::push_runs`. Published objects stay byte for
-byte what they are today. None of it is built yet; tasks L1 to L6, S1 to S3
-and M0, M1 of the #3853 run-space plan build it, and S6 of the scatter route
-amendment still governs when the route turns on.
+byte what they are today. None of it is built yet; the #3853 run-space plan
+builds it, and S6 of the scatter route amendment still governs when the
+route turns on. This amendment names the plan's tasks RS-L1 to RS-L6,
+RS-S1 to RS-S3, RS-M0 and RS-M1 (L1, S1, M0 and so on in the plan), so that
+none reads as a section label of this ADR, a level-1 object or the earlier
+M1 (#3961); RS-M0 is the census of pull request #5010's
+`run-census-2026-12-10.md`.
 
 **No persistent format changes.** The RLOG layout
 (docs/log-segment-format.md), the proto schemas, series identity, commit
@@ -2092,15 +2096,22 @@ identical to `push_columnar` of the expanded batch.
 3. **Block cut.** The writer cuts blocks on the same per-row estimate
    (`writer.rs:1806-1838`), fed from the same per-row figure.
 4. **Column assignment and overflow.** The distinct `(name, type)` set is
-   taken over both tiers into the same `BTreeSet` and truncated at the same
-   budget (`writer.rs:1479-1510`). A run column past the budget is expanded
-   to cells before the build, so overflow sees what it sees today.
+   taken into the same `BTreeSet` over both tiers of every batch pushed
+   into the object, plus the stream-level-only columns the build grants
+   (`writer.rs:1485-1492`), and truncated at the same budget
+   (`writer.rs:1479-1510`). That set is known only inside
+   `build_object_columnar`, once every batch is pushed, so a run column
+   past the budget is expanded to cells at the start of the build, after
+   the object-wide set is known, and never per batch at push time: a
+   column inside the budget for the batch that carries it can fall past it
+   once later batches or the stream grants join the set. Overflow then sees
+   what it sees today.
 5. **Page choice.** Pages are chosen on exact candidate sizes, the earlier
    candidate winning a tie (`crates/ravel-logseg/src/rlog_codec.rs:370-381`),
    with the string candidates ordered by the dictionary heuristic over
    present values (`rlog_codec.rs:495-497`). The first version fills value
    vectors per run and calls the existing stagers, so they see identical
-   inputs. A run-aware stager (task L6) must join equal runs that become
+   inputs. A run-aware stager (task RS-L6) must join equal runs that become
    adjacent once absent rows drop out.
 6. **Group dictionary.** A column keeps its group dictionary when
    `2 * distinct <= present` (`writer.rs:3978`) and the dictionary form is
@@ -2134,16 +2145,33 @@ identical to `push_columnar` of the expanded batch.
 14. **Window count.** Windows move only where fragments are read; output
     does not depend on them (the #4982 correction above: identical output at
     108,750 windows and at 1,250).
+15. **FIELD_DIR counters.** A column's `present` count rises once per
+    present cell (`writer.rs:1975`), and `null_count` is the row count less
+    it (`writer.rs:2245-2246`); a run charges `present` by its run length.
+    `present_blocks` rises once per block in which the column has at least
+    one present cell (`writer.rs:2173`); a block counts once whether its
+    rows carry the column run-form, cell-form or both.
 
 ### R5. The proofs
 
 - **Writer level.** A new proptest,
   `crates/ravel-logseg/tests/rlog_run_parity.rs`, asserts that
   `push_runs(b)` and `push_columnar(b.to_columnar())` write identical bytes,
-  under both `PageChoice` values (`Exhaustive` and `Estimated`), over
-  non-canonical batches (R2 item 8), with its seed file checked in. Its
-  model is `crates/ravel-logseg/tests/rlog_columnar_row_parity.rs`. It runs
-  in `ravel-logseg`'s gate.
+  with its seed file checked in. Its required corpus, which ADR-0109's
+  run-space input amendment points to rather than repeats:
+  - both `PageChoice` values (`Exhaustive` and `Estimated`);
+  - non-canonical batches (R2 item 8): equal adjacent runs, duplicate
+    table values and unreferenced entries;
+  - a column run-form on some rows and cell-form on others (R2 item 3);
+  - a run column past the column budget (R4 item 4);
+  - several batches pushed into one object, each arm pushing the same
+    sequence, including a run column inside the budget within its own
+    batch that falls past it only once the other batches and the
+    stream-level-only columns join the object-wide set (R4 item 4);
+  - batches at and past the per-batch distinct-set cap (R6).
+
+  Its model is `crates/ravel-logseg/tests/rlog_columnar_row_parity.rs`. It
+  runs in `ravel-logseg`'s gate.
 - **Route level.** The scatter differential
   (`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
   fixtures F1 to F9, which compare segment keys, segment bytes and
@@ -2170,20 +2198,67 @@ from the first version, not added after a measurement:
   cells cell-form.
 - **Cell-form fallback.** Both fall back to the cell tier, which means the
   same rows (R2 item 1), so the bound changes cost and never bytes; the
-  writer-level parity proptest covers batches at and past the cap.
+  writer-level parity proptest covers batches at and past the cap (R5).
 
-The values are set from task M0's census. The starting values are a
+The values are set from task RS-M0's census. The starting values are a
 minimum run length of 4 and a cap of 256 distinct sets per 8,192 rows
 (predicted, the #3853 run-space design review).
 
-The same review predicts the CPU ratio against the full bucket as
-`1 - 0.485 x (a / 0.82) x (1 - 1/L)`, with `a` the share of attribute cells
-admitted run-form and `L` the mean admitted run length; 0.485 is one minus
-the measured 0.515 of R0. At `a` = 0.82 and `L` = 7.5 it gives 0.58
-(predicted). The plan stops and re-plans when M0's census puts the ratio
-above 0.75, that is `a x (1 - 1/L)` below 0.42, or above 256 distinct sets
-per 8,192 output rows; and task M1 holds the route between 10.5 and 13.3
-us/row (predicted band, the same review), failing on either side.
+**The CPU model.** The predicted CPU ratio against the full bucket is
+
+`1 - s x min(1, a / d) x (1 - 1/L)`
+
+with `a` the share of attribute cells admitted run-form, `L` the mean
+admitted run length, and `s` and `d` taken from one dropping arm on one
+data set: `s` is one minus that arm's measured B over A, and `d` is the
+share of attribute cells that arm dropped. Both arms drop the cells
+constant over their whole stream: the real arm through
+`drop_stream_constant_cells` (`crates/ravel-bench/src/run_census.rs:479` on
+pull request #5010), the synthetic arm by leaving out the cluster rule's
+fields constant for the stream over the whole bucket. So `d` is the
+whole-stream share, not the share constant over a run. The ratio `a / d`
+is capped at 1: a run-form cell that the arm did not drop (constant over
+its run but not over its whole stream) has no measured saving behind it,
+so the saving is not extrapolated past what was dropped. With the cap, the
+model never predicts below the arm's own B over A.
+
+For the real L0 objects, `s` = 0.479 (one minus 0.521) and `d` = 0.705
+(6,925,504 of 9,821,340 cells), both measured in
+`run-census-2026-12-10.md` on pull request #5010. For a synthetic bucket of
+the cluster shape, `s` = 0.485 (one minus 0.515) and `d` = 0.819, measured
+in `run-space-ablation-2026-12-09.md` on the same pull request. The real
+form, at the census's own `a` and `L` (measured, the census table of
+`run-census-2026-12-10.md`):
+
+| m | `a` | `L` | `min(1, a / 0.705)` | `1 - 1/L` | Predicted CPU ratio | 0.82 form | Source |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.728 | 9.15 | 1 (capped, 1.033) | 0.891 | 0.573 | 0.617 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
+| 2 | 0.728 | 9.16 | 1 (capped, 1.033) | 0.891 | 0.573 | 0.617 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
+| 4 | 0.723 | 9.29 | 1 (capped, 1.026) | 0.892 | 0.573 | 0.618 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
+| 8 | 0.588 | 10.64 | 0.834 | 0.906 | 0.638 | 0.685 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
+
+The predicted ratio is `1 - 0.479 x min(1, a / 0.705) x (1 - 1/L)`; the
+0.82 column is `1 - 0.485 x (a / 0.82) x (1 - 1/L)`, the census's own
+predicted column. At m = 1 to 4 the cap binds, so the prediction is
+`1 - 0.479 x (1 - 1/L)`, above the measured floor of 0.521 by the run
+form's one value per run.
+
+RS-M0's pre-registration used the earlier form,
+`1 - 0.485 x (a / 0.82) x (1 - 1/L)`, which divided by the synthetic
+cluster shape's share and was evaluated at `a` = 0.82, a share the real
+census does not reach; its verdict, no kill, holds under the corrected
+form too: the highest corrected prediction is 0.638 (m = 8), below the
+0.75 re-plan line, and the set count and B over A kills do not depend on
+the model.
+
+The plan stops and re-plans when RS-M0's census puts the predicted ratio
+above 0.75 at every m, that is `min(1, a / 0.705) x (1 - 1/L)` below 0.522
+(derived: 0.25 / 0.479), which for `a` at or below 0.705 is
+`a x (1 - 1/L)` below 0.368 (derived: 0.705 x 0.522); or above 256 distinct
+sets per 8,192 output rows. Task RS-M1 holds the route between 10.5 and
+13.3 us/row (predicted band, the #3853 run-space design review), failing
+on either side; the corrected 0.573 at m = 4 applied to the census's arm A
+mean of 19.418 us/row gives 11.1 us/row (predicted), inside it.
 
 ### R7. The scratch format
 
