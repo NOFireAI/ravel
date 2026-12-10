@@ -28,6 +28,7 @@ use crate::field_dir::FieldDir;
 use crate::footer::{COMP_ZSTD, LogFooter, SectionDesc, kind, open_source};
 use crate::page::{DEFAULT_MAX_UNCOMP, read_page};
 use crate::page_dir::{PageDir, PageLoc};
+pub use crate::phrase::{PhraseMatcher, phrase_match};
 use crate::postings::{POSTINGS_VERSION_V1, PostingsSection, term_key};
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
@@ -2302,10 +2303,10 @@ enum Arm {
         col: u32,
         target: bool,
     },
-    /// `HasWord` on a string column.
+    /// `HasWord` on a string column, its query tokenized once per scan.
     Word {
         col: u32,
-        word: String,
+        matcher: PhraseMatcher,
     },
     /// `Contains` on attribute `key`: `col` is its FIELD_DIR `Str` column, if
     /// any, and `others` its columns of every other type, whose present cell
@@ -2322,6 +2323,12 @@ enum Arm {
     /// An attribute arm whose field has no FIELD_DIR column of the type the
     /// value resolves to: evaluated per row against `attrs_raw`.
     Overflow(Predicate),
+    /// `HasWord` on attribute `name` with no FIELD_DIR `Str` column: evaluated
+    /// per row against `attrs_raw`, with its query tokenized once per scan.
+    OverflowWord {
+        name: String,
+        matcher: PhraseMatcher,
+    },
 }
 
 /// Resolves the flattened exact arms. `NumRange` is prune-only and matches
@@ -2348,18 +2355,21 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
             Predicate::HasWord { field, word } => match field {
                 FieldSel::Body => Arm::Word {
                     col: COL_BODY,
-                    word: word.clone(),
+                    matcher: PhraseMatcher::new(word),
                 },
                 FieldSel::SeverityText => Arm::Word {
                     col: COL_SEVERITY_TEXT,
-                    word: word.clone(),
+                    matcher: PhraseMatcher::new(word),
                 },
                 FieldSel::Attr(name) => match field_dir.column(name, FieldType::Str) {
                     Some(e) => Arm::Word {
                         col: e.column_id,
-                        word: word.clone(),
+                        matcher: PhraseMatcher::new(word),
                     },
-                    None => Arm::Overflow(p.clone()),
+                    None => Arm::OverflowWord {
+                        name: name.clone(),
+                        matcher: PhraseMatcher::new(word),
+                    },
                 },
             },
             Predicate::Equals { field, value } => match field {
@@ -2491,13 +2501,13 @@ thread_local! {
     static KERNEL_ARMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Dictionary entries a `BytesEq` arm compared with its target.
     static DICT_ENTRY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `phrase_match` memos a `Word` arm allocated over a dictionary.
+    /// Match memos a `Word` arm allocated over a dictionary.
     static DICT_WORD_MEMOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What each dictionary arm learned about the dictionary it last ran over,
 /// so the blocks of a row group, which share one dictionary, pay for it once:
-/// the keys a `BytesEq` target equals, and a `Word` arm's `phrase_match`
+/// the keys a `BytesEq` target equals, and a `Word` arm's phrase match
 /// result per entry so far. Indexed by the arm's position in the scan.
 ///
 /// A `Contains` arm keeps its needle test per entry in `contains`, and its
@@ -2597,12 +2607,14 @@ fn block_survivors(
     let mut sel = RowSelection::all(n);
     // Without a decoded `attrs_raw` column an overflow arm matches no row
     // (`overflow_attr` reads `None`), so it clears the selection in place.
-    let attrs_raw = live.iter().any(|(_, a)| matches!(a, Arm::Overflow(_)))
+    let attrs_raw = live
+        .iter()
+        .any(|(_, a)| matches!(a, Arm::Overflow(_) | Arm::OverflowWord { .. }))
         && block.str_column(COL_ATTRS_RAW).is_some();
-    let mut deferred: Vec<&Predicate> = Vec::new();
+    let mut deferred: Vec<&Arm> = Vec::new();
     for (i, arm) in live {
         match arm {
-            Arm::Overflow(p) if attrs_raw => deferred.push(p),
+            Arm::Overflow(_) | Arm::OverflowWord { .. } if attrs_raw => deferred.push(arm),
             _ => {
                 if sel.is_empty() {
                     break;
@@ -2613,11 +2625,19 @@ fn block_survivors(
             }
         }
     }
-    for p in deferred {
+    for arm in deferred {
         if sel.is_empty() {
             break;
         }
-        sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?;
+        match arm {
+            Arm::OverflowWord { name, matcher } => sel.retain(|row| {
+                Ok(overflow_attr(block, row, name)?.is_some_and(
+                    |v| matches!(v, AttrValue::Str(s) if matcher.matches(s.as_bytes())),
+                ))
+            })?,
+            Arm::Overflow(p) => sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?,
+            _ => {}
+        }
     }
     sel.extend_rows(out);
     Ok(())
@@ -2720,12 +2740,12 @@ fn apply_arm(
                 Ok(())
             }
         },
-        Arm::Word { col, word } => match block.str_column(*col) {
+        Arm::Word { col, matcher } => match block.str_column(*col) {
             Some(StrColumn::Plain(cells)) => {
-                sel.retain(|row| Ok(cells.cell(row).is_some_and(|c| phrase_match(c, word))))
+                sel.retain(|row| Ok(cells.cell(row).is_some_and(|c| matcher.matches(c))))
             }
             Some(StrColumn::Dict(d)) => {
-                // One `phrase_match` per dictionary entry a selected row uses,
+                // One match per dictionary entry a selected row uses,
                 // over every block sharing the dictionary.
                 let values = d.values();
                 let memo = dict_slot(&mut memo.words, index, values, |values| {
@@ -2741,7 +2761,7 @@ fn apply_arm(
                     Ok(match memo.get(k).copied().flatten() {
                         Some(hit) => hit,
                         None => {
-                            let hit = values.entry(k).is_some_and(|c| phrase_match(c, word));
+                            let hit = values.entry(k).is_some_and(|c| matcher.matches(c));
                             if let Some(slot) = memo.get_mut(k) {
                                 *slot = Some(hit);
                             }
@@ -2755,7 +2775,7 @@ fn apply_arm(
                 Ok(())
             }
         },
-        Arm::Never | Arm::Overflow(_) => {
+        Arm::Never | Arm::Overflow(_) | Arm::OverflowWord { .. } => {
             sel.clear();
             Ok(())
         }
@@ -3894,28 +3914,6 @@ fn attr_value_eq(a: &AttrValue, b: &AttrValue) -> bool {
         }
         _ => a == b,
     }
-}
-
-/// Phrase/word match: `word` tokenizes to one or more query tokens; a single
-/// token requires containment, multiple tokens require an in-order contiguous
-/// run in the tokenized value (docs/log-segment-format.md "Tokenizer").
-///
-/// `pub` so `ravel-sql`'s `has_word` UDF calls this directly instead of
-/// keeping its own copy: the pushed `Predicate::HasWord` filter here and the
-/// UDF re-applied above the scan must agree on every row for the pushdown to
-/// stay sound, and two independently maintained implementations can drift
-/// without either crate's own tests noticing.
-pub fn phrase_match(value: &[u8], word: &str) -> bool {
-    let query = tokens(word);
-    if query.is_empty() {
-        return true;
-    }
-    let text = match std::str::from_utf8(value) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let toks = tokens(text);
-    toks.windows(query.len()).any(|w| w == query.as_slice())
 }
 
 /// The resource and scope attribute `(name, value)` pairs a STREAM_DIR blob
