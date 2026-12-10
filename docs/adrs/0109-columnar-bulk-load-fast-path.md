@@ -190,7 +190,8 @@ is now.
 
 The obligations are not dropped; they move from per cell to per column or
 per distinct value. Row-granular *reporting* survives even where the
-*check* is vectorized.
+*check* is vectorized. The compaction route's run-form input adds a column
+to this table, per constant set; see the run-space input amendment below.
 
 | Obligation (row path) | Columnar equivalent |
 |---|---|
@@ -240,6 +241,10 @@ corpus it can actually reach:
   all-null attribute columns, and `RowRejected` index parity live. The
   loader's `ColType` admits scalars only, so `List`/`Map` values have no
   Parquet source and are covered at the writer level instead.
+
+A third leg, at the writer level, holds the run-form input of the RLOG
+compaction route to the columnar entry point; see the run-space input
+amendment below.
 
 Decoded equality is a fallback only if a specific chunking input turns out
 not to be reproducible column-wise, and that would be recorded here as an
@@ -446,5 +451,60 @@ full: the row builder and the columnar builder are both production paths,
 and both differential tests compare them as they always have. The row
 builder is not behind a cargo feature. ADR-2467 records what would have to
 be true before the routing is proposed again.
+
+## Amendment (2026-12-10): the run-space input amendment, a run-form input for the RLOG compaction route (ADR-3853)
+
+<!-- amendment-applies: sections="6. Every per-row obligation gets a stated columnar equivalent|7. Byte-identical output is the acceptance anchor, at two levels" pointer="run-space input amendment" -->
+
+ADR-3853's run-space input amendment gives the writer a second columnar
+input, `RlogWriter::push_runs` over a `RunLogBatch`: a `ColumnarLogBatch`
+plus a run tier, in which an attribute cell constant over a run of rows is
+held once per run as a member of the run's constant set. `push_columnar(b)`
+becomes `push_runs` of `b` with an empty run tier, so there is still one
+columnar build function. The RLOG compaction route's scatter build is its
+only producer. None of it is built yet; ADR-3853's amendment names the
+tasks.
+
+Decision 5 is untouched. Ingest, bulk load and OTLP alike, does not build
+run batches, and a tenant's shard buffer stays columnar or row-major as
+decision 5 says.
+
+### Decision 6: the run-form column
+
+A run batch means exactly its expansion to a `ColumnarLogBatch`
+(`to_columnar()`), so each obligation's run-form equivalent must produce
+the columnar equivalent's result for that expansion. Where a row below says
+"per set", a slot that any cell-form, overflow or residual occurrence
+touches anywhere in the object stays per row.
+
+| Obligation (row path) | Columnar equivalent | Run-form equivalent |
+|---|---|---|
+| Loader admission (future skew, type coercion, length caps, per-record attribute cap) | Vectorized per column, as above | Not reached: only the compaction route builds a run batch, from rows an L0 object already holds. A value the batch validation refuses as a cell is refused as a table entry |
+| Stream identity, `InconsistentStreamAttrs` | One blob per distinct stream id | Unchanged: the streams live in the wrapped batch |
+| Dynamic column assignment | Distinct `(name, type)` set, sorted and truncated at `max_dynamic_columns` | The same set, taken over the run tier and the cell tier together. A run column past the budget is expanded to cells before the build |
+| `attrs_raw` overflow | Static per `(name, type)`, row order and duplicate folding kept | Reached only through cells: an overflowed run column is expanded first, so the canonical bytes come from the columnar path |
+| Value gather | Deleted; columns are contiguous | First version: a run fills its constant into the value vector and the existing stagers run. A run-aware stager must join equal runs left adjacent by absent rows |
+| Token bloom | Once per distinct value per block on a dictionary column | Once per (set, block) for a constant cell; staging is a set, so the bits are the same |
+| POSTINGS and NumStat merged view | One resolution, per column | The same resolution, stamped once per (set, stream, block) |
+| Byte budget (`est_record_bytes`, ADR-0069) | Column-wise, equal to the row path | Not reached: a run batch does not pass through the ingest router |
+| Block chunking | Column-wise per-row estimate, equal to the row path | The same per-row estimate: a set adds its byte sum to every row of its run |
+| `WriteStats` reporting | Populated by the columnar writer | Populated by the same build function |
+
+### Decision 7: the third differential leg
+
+Decision 7's two tests stay as they are. A third, at the writer level in
+`ravel-logseg` (`tests/rlog_run_parity.rs`), is a proptest that writes
+`push_runs(b)` and `push_columnar(b.to_columnar())` and compares the
+objects byte for byte, under both page choices (`Exhaustive` and
+`Estimated`), over non-canonical run batches (equal adjacent runs,
+duplicate table values, unreferenced entries), a column run-form on some
+rows and cell-form on others, a run column past the column budget, and a
+batch past ADR-3853's per-batch set cap. Its seed file is checked in.
+
+What it anchors is narrower than the first leg: both of its arms reach one
+build function, so it holds the run tier to the cell tier, not one object
+builder to another. The first leg still holds the columnar builder to the
+row builder, and ADR-3853's scatter differential holds the compaction route
+to the two-level merge.
 
 Refs: #586, #519, #541, #560, #570, #584, #585, #660
