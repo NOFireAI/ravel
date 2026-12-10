@@ -2501,13 +2501,13 @@ thread_local! {
     static KERNEL_ARMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Dictionary entries a `BytesEq` arm compared with its target.
     static DICT_ENTRY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `phrase_match` memos a `Word` arm allocated over a dictionary.
+    /// Match memos a `Word` arm allocated over a dictionary.
     static DICT_WORD_MEMOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What each dictionary arm learned about the dictionary it last ran over,
 /// so the blocks of a row group, which share one dictionary, pay for it once:
-/// the keys a `BytesEq` target equals, and a `Word` arm's `phrase_match`
+/// the keys a `BytesEq` target equals, and a `Word` arm's phrase match
 /// result per entry so far. Indexed by the arm's position in the scan.
 ///
 /// A `Contains` arm keeps its needle test per entry in `contains`, and its

@@ -224,6 +224,34 @@ mod tests {
         }
     }
 
+    /// The `try_` variants stop at the first break and return it; invalid
+    /// UTF-8 yields no token and continues.
+    #[test]
+    fn try_variants_stop_at_first_break() {
+        for text in ["a B c d", "a É c d"] {
+            let mut seen = Vec::new();
+            let flow = try_for_each_token_bytes(text.as_bytes(), |t| {
+                seen.push(t.to_vec());
+                if seen.len() == 2 {
+                    ControlFlow::Break(seen.len())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            assert_eq!(flow, ControlFlow::Break(2), "{text:?}");
+            assert_eq!(seen, toks(text)[..2].to_vec(), "{text:?}");
+            let mut n = 0;
+            let flow = try_for_each_token(text, |_| {
+                n += 1;
+                ControlFlow::<()>::Continue(())
+            });
+            assert_eq!(flow, ControlFlow::Continue(()));
+            assert_eq!(n, 4);
+        }
+        let flow = try_for_each_token_bytes(b"a \xff b", |_| ControlFlow::Break(()));
+        assert_eq!(flow, ControlFlow::Continue(()));
+    }
+
     #[test]
     fn splits_and_lowercases() {
         assert_eq!(
