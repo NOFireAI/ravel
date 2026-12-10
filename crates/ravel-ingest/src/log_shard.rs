@@ -521,6 +521,61 @@ fn take_rows_as_batch(
     Ok(batch)
 }
 
+/// Bounds on [`StoredSizeRatio`]: the ratio never scales the size trigger's
+/// estimate below one sixteenth of the raw figure, nor above it.
+const STORED_SIZE_RATIO_MIN_DIVISOR: u64 = 16;
+
+/// One tenant's stored object length over the raw [`est_record_object_bytes`]
+/// figure its flush was opened at (issue #3853), learned per (shard, tenant)
+/// from the last flush whose raw estimate reached `min_flush_bytes` and
+/// clamped to `[1/16, 1]`. The log size trigger compares the raw estimate
+/// scaled by this ratio against `target_bytes`, so an object comes out near
+/// `target_bytes` stored rather than near `target_bytes` of uncompressed key
+/// and value bytes. A tenant with no such flush yet is unscaled.
+///
+/// Kept as the clamped pair rather than a float so the scaled figure is exact
+/// integer arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredSizeRatio {
+    stored: u64,
+    estimated: u64,
+    /// The flush's `seq`, so a sample reaped out of order never replaces a
+    /// later flush's.
+    seq: u64,
+}
+
+impl StoredSizeRatio {
+    /// The ratio one flush teaches: `None` for a zero estimate, which has no
+    /// ratio to give.
+    fn learn(estimated: usize, stored: u64, seq: u64) -> Option<Self> {
+        let estimated = u64::try_from(estimated).ok().filter(|&e| e > 0)?;
+        let floor = (estimated / STORED_SIZE_RATIO_MIN_DIVISOR).max(1);
+        Some(StoredSizeRatio {
+            stored: stored.clamp(floor, estimated),
+            estimated,
+            seq,
+        })
+    }
+
+    /// `flush_est_bytes` scaled by this ratio, rounded down. Never above
+    /// `flush_est_bytes`, since `stored <= estimated`.
+    fn scale(&self, flush_est_bytes: usize) -> usize {
+        let scaled = u128::from(self.stored).saturating_mul(flush_est_bytes as u128)
+            / u128::from(self.estimated);
+        usize::try_from(scaled).unwrap_or(flush_est_bytes)
+    }
+}
+
+/// What a finished flush task reports back to its actor for
+/// [`StoredSizeRatio`]: the raw estimate it opened at (only when that reached
+/// `min_flush_bytes`) and the length of the object it encoded.
+struct FlushSizeSample {
+    tenant_hash: TenantHash,
+    seq: u64,
+    estimated: usize,
+    stored: u64,
+}
+
 /// A tenant's buffered payload: one representation at a time (ADR-0109 decision
 /// 5). `Empty` is the pre-first-write state that accepts either shape; once a
 /// write lands, the buffer is `Rows` or `Columnar` until it flushes, and the
@@ -892,7 +947,16 @@ impl LogFlushCtx {
     /// [`LogWriteError::SegmentBuild`]. This is the only site that constructs
     /// `StreamIdCollision`, because the collision check itself lives in
     /// `finish()`, not in this module.
-    async fn run_flush(&self, pinned: LogPinnedFlush, grant: PublishGrant) {
+    ///
+    /// `stored_len` receives the encoded object's length once the encode
+    /// succeeds, whatever the PUT and publish then do, for the actor's
+    /// [`StoredSizeRatio`].
+    async fn run_flush(
+        &self,
+        pinned: LogPinnedFlush,
+        grant: PublishGrant,
+        stored_len: &mut Option<u64>,
+    ) {
         let LogPinnedFlush {
             tenant_hash,
             seq,
@@ -1154,6 +1218,7 @@ impl LogFlushCtx {
         self.stage_timings.record_encode(encode_split);
 
         let data = Bytes::from(bytes);
+        *stored_len = Some(data.len() as u64);
 
         let data_key = match keys::data_key(
             &tenant_hash,
@@ -1555,16 +1620,20 @@ impl LogFlushCtx {
 /// mailbox and reports `ShardUnavailable`. A task ending by cancellation (never
 /// triggered in today's code; `flushes` is never explicitly aborted) is merely
 /// logged, since it carries no panic payload to propagate.
-fn handle_flush_join_result(shard: u32, result: Result<(), tokio::task::JoinError>) {
-    if let Err(join_err) = result {
-        if join_err.is_panic() {
-            std::panic::resume_unwind(join_err.into_panic());
+fn handle_flush_join_result<T>(shard: u32, result: Result<T, tokio::task::JoinError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(join_err) => {
+            if join_err.is_panic() {
+                std::panic::resume_unwind(join_err.into_panic());
+            }
+            tracing::error!(
+                shard,
+                error = %join_err,
+                "ravel-ingest: log flush task ended abnormally (cancelled)"
+            );
+            None
         }
-        tracing::error!(
-            shard,
-            error = %join_err,
-            "ravel-ingest: log flush task ended abnormally (cancelled)"
-        );
     }
 }
 
@@ -1635,9 +1704,13 @@ pub(crate) struct LogShardActor {
     /// before `FlushNow`/`Shutdown`/the channel-close drain return, and so the
     /// actor loop can opportunistically reap finished ones (the `select!` branch
     /// in `run`) rather than growing this set for the shard's whole lifetime.
-    flushes: JoinSet<()>,
+    flushes: JoinSet<Option<FlushSizeSample>>,
     rx: mpsc::Receiver<LogShardMsg>,
     tenants: HashMap<TenantId, LogTenantBuf>,
+    /// Each tenant's [`StoredSizeRatio`] on this shard, learned when a flush
+    /// task is reaped. It outlives the buffer, which a flush removes, so the
+    /// next buffer starts from the last flush's ratio.
+    size_ratios: HashMap<TenantHash, StoredSizeRatio>,
     /// The configured ADR-0069 ceiling, shared live with the router so the
     /// per-buffer memory backstop is a fraction of the limit the operator set.
     /// Read at trigger time rather than resolved once, because the router
@@ -1719,6 +1792,7 @@ impl LogShardActor {
             flushes: JoinSet::new(),
             rx,
             tenants: HashMap::new(),
+            size_ratios: HashMap::new(),
             backstop_ceiling,
             deferral_cap_ns: config.flush_deferral_cap_ns(),
             oldest_deferral_ns: None,
@@ -1820,7 +1894,7 @@ impl LogShardActor {
                     next_tick_ns = clock.now_ns().saturating_add(flush_tick_ns);
                 }
                 Some(result) = self.flushes.join_next(), if !self.flushes.is_empty() => {
-                    handle_flush_join_result(self.shard, result);
+                    self.reap_flush(result);
                     self.shares.prune();
                     self.flush_arrival_pending().await;
                     self.record_queued_flushes();
@@ -1911,7 +1985,7 @@ impl LogShardActor {
             .get(&tenant)
             .map(|b| {
                 size_trigger_fires(
-                    b.flush_est_bytes,
+                    self.size_trigger_est(&tenant, b),
                     b.est_bytes,
                     &self.config,
                     self.backstop_ceiling.get(),
@@ -1944,7 +2018,7 @@ impl LogShardActor {
         }
         let should_flush = self.tenants.get(&tenant).is_some_and(|buf| {
             size_trigger_fires(
-                buf.flush_est_bytes,
+                self.size_trigger_est(&tenant, buf),
                 buf.est_bytes,
                 &self.config,
                 self.backstop_ceiling.get(),
@@ -2292,7 +2366,7 @@ impl LogShardActor {
             .get(&tenant)
             .map(|b| {
                 size_trigger_fires(
-                    b.flush_est_bytes,
+                    self.size_trigger_est(&tenant, b),
                     b.est_bytes,
                     &self.config,
                     self.backstop_ceiling.get(),
@@ -2359,6 +2433,37 @@ impl LogShardActor {
             }
         }
         self.refresh_oldest_deferral();
+    }
+
+    /// The object figure the size trigger compares against `target_bytes`:
+    /// `buf.flush_est_bytes` scaled by the tenant's [`StoredSizeRatio`]
+    /// (issue #3853), or unscaled before the tenant has one. Only the size
+    /// trigger reads it; `min_flush_bytes`, the idle floor and the object
+    /// backstop keep the raw figure.
+    fn size_trigger_est(&self, tenant: &TenantId, buf: &LogTenantBuf) -> usize {
+        match self.size_ratios.get(&tenant.hash()) {
+            Some(ratio) => ratio.scale(buf.flush_est_bytes),
+            None => buf.flush_est_bytes,
+        }
+    }
+
+    /// Joins one finished flush task and learns its [`StoredSizeRatio`] when
+    /// it reported one, unless a later flush of the same tenant already
+    /// taught a ratio.
+    fn reap_flush(&mut self, result: Result<Option<FlushSizeSample>, tokio::task::JoinError>) {
+        let Some(Some(sample)) = handle_flush_join_result(self.shard, result) else {
+            return;
+        };
+        let Some(learned) = StoredSizeRatio::learn(sample.estimated, sample.stored, sample.seq)
+        else {
+            return;
+        };
+        match self.size_ratios.get(&sample.tenant_hash) {
+            Some(current) if current.seq > learned.seq => {}
+            _ => {
+                self.size_ratios.insert(sample.tenant_hash, learned);
+            }
+        }
     }
 
     /// The log counterpart of `crate::shard::ShardActor::take_for_flush`.
@@ -2592,7 +2697,7 @@ impl LogShardActor {
     /// loss, not a graceful shutdown racing its own flushes.
     async fn join_all_flushes(&mut self) {
         while let Some(result) = self.flushes.join_next().await {
-            handle_flush_join_result(self.shard, result);
+            self.reap_flush(result);
             self.record_queued_flushes();
         }
         self.shares.prune();
@@ -3120,6 +3225,7 @@ impl LogShardActor {
         let LogTenantBuf {
             content,
             est_bytes,
+            flush_est_bytes,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             waiters,
@@ -3228,6 +3334,14 @@ impl LogShardActor {
         let metrics = Arc::clone(&self.metrics);
         let scope = Arc::clone(&self.scope);
         let shard = self.shard;
+        // Issue #3853: a flush opened at `min_flush_bytes` or more of raw
+        // estimate reports its object length back for the tenant's
+        // `StoredSizeRatio`; a smaller one's fixed overhead would skew it.
+        let size_sample_est = (flush_est_bytes >= self.config.min_flush_bytes).then_some((
+            tenant_hash,
+            seq,
+            flush_est_bytes,
+        ));
         // Issue #3533: the spawn reading closes every carried waiter's `queued`
         // span and opens the flush's `total`, which the task records on
         // whichever exit it takes.
@@ -3240,6 +3354,7 @@ impl LogShardActor {
         }
         self.flushes.spawn(async move {
             let _guard = guard;
+            let mut stored_len = None;
             let flush = async {
                 let slot = slot;
                 let mut pinned = pinned;
@@ -3353,12 +3468,19 @@ impl LogShardActor {
                     }
                 }
                 let started_ns = clock.now_ns();
-                ctx.run_flush(pinned, grant).await;
+                ctx.run_flush(pinned, grant, &mut stored_len).await;
                 let off_actor_ns = clock.now_ns().saturating_sub(started_ns).max(0) as u64;
                 metrics.record_shard_off_actor_ns(shard, off_actor_ns);
             };
             flush.await;
             metrics.record_flush_phase(FlushPhase::Total, elapsed_ns(spawn_ns, clock.now_ns()));
+            let (tenant_hash, seq, estimated) = size_sample_est?;
+            Some(FlushSizeSample {
+                tenant_hash,
+                seq,
+                estimated,
+                stored: stored_len?,
+            })
         });
         self.record_queued_flushes();
     }
@@ -3502,6 +3624,24 @@ mod tests {
             clock: Arc<TestClock>,
             phase_hook: Option<PhaseHook>,
         ) -> Self {
+            Self::spawn_under_ceiling(
+                config,
+                store,
+                clock,
+                phase_hook,
+                BufferBudgetCeiling::unlimited(),
+            )
+        }
+
+        /// [`Self::spawn_on_clock`] with the ADR-0069 ceiling the memory
+        /// backstop takes its share of.
+        fn spawn_under_ceiling(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            clock: Arc<TestClock>,
+            phase_hook: Option<PhaseHook>,
+            ceiling: BufferBudgetCeiling,
+        ) -> Self {
             let metrics = Arc::new(LogIngestMetrics::default());
             let (tx, rx) = mpsc::channel(64);
             let actor = LogShardActor::new(
@@ -3517,7 +3657,7 @@ mod tests {
                 Arc::new(IndexedFieldsOverlay::new(Arc::new(
                     crate::log_router::NoIndexedFields,
                 ))),
-                BufferBudgetCeiling::unlimited(),
+                ceiling,
                 DeferralCapFlag::new(config.flush_deferral_cap_ns()),
                 Arc::new(crate::generation::AlwaysInScope),
                 WriteGateSlot::default(),
@@ -7771,6 +7911,397 @@ mod tests {
                 ("total", 1),
             ]
         );
+    }
+
+    /// splitmix64, the fixed-seed generator behind [`thirty_attr_rows`].
+    fn mix64(x: u64) -> u64 {
+        let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Rows `start..start + n` of a fixed-seed service-log shape with 30
+    /// attributes per row (20 low-cardinality strings, 10 integers) over four
+    /// streams: each row is a pure function of its ordinal. Its key names and
+    /// stream blob repeat on every row, which the raw object estimate counts
+    /// per row and the RLOG object stores once.
+    fn thirty_attr_rows(start: usize, n: usize) -> Vec<NormalizedLogRecord> {
+        const STRING_KEYS: [&str; 20] = [
+            "http.request.method",
+            "http.route",
+            "url.scheme",
+            "network.protocol.version",
+            "user_agent.original",
+            "client.address",
+            "user.id",
+            "session.id",
+            "cloud.region",
+            "cloud.availability_zone",
+            "deployment.environment.name",
+            "service.version",
+            "log.logger.name",
+            "thread.name",
+            "code.function.name",
+            "code.file.path",
+            "feature_flag.key",
+            "messaging.destination.name",
+            "db.system.name",
+            "trace.sampled",
+        ];
+        const INT_KEYS: [&str; 10] = [
+            "http.response.status_code",
+            "http.request.body.size",
+            "http.response.body.size",
+            "request.duration_us",
+            "server.port",
+            "thread.id",
+            "code.line.number",
+            "retry.count",
+            "queue.depth",
+            "db.response.returned_rows",
+        ];
+        let streams: Vec<(LogStreamId, Arc<[u8]>)> = (0..4)
+            .map(|s| {
+                let res = vec![
+                    (
+                        "service.name".to_string(),
+                        AttrValue::Str(format!("svc-{s}")),
+                    ),
+                    (
+                        "k8s.pod.name".to_string(),
+                        AttrValue::Str(format!("svc-{s}-7d9f8c-0000{s}")),
+                    ),
+                ];
+                let scope: Vec<(String, AttrValue)> = Vec::new();
+                (
+                    log_stream_id(&res, "otel-scope", "1.0", &scope),
+                    stream_attrs_bytes(&res, "otel-scope", "1.0", &scope).into(),
+                )
+            })
+            .collect();
+        (start..start + n)
+            .map(|k| {
+                let r = |salt: u64| mix64(((k as u64) << 8) | salt);
+                let (stream_id, stream_attrs) = streams[(r(0) % 4) as usize].clone();
+                let mut attrs: Vec<(String, AttrValue)> = STRING_KEYS
+                    .iter()
+                    .enumerate()
+                    .map(|(j, key)| {
+                        (
+                            (*key).to_string(),
+                            AttrValue::Str(if j < 10 {
+                                format!("{:016x}", r(10 + j as u64))
+                            } else {
+                                format!("v{}", r(10 + j as u64) % 6)
+                            }),
+                        )
+                    })
+                    .collect();
+                attrs.extend(INT_KEYS.iter().enumerate().map(|(j, key)| {
+                    (
+                        (*key).to_string(),
+                        AttrValue::I64((r(40 + j as u64) >> 16) as i64),
+                    )
+                }));
+                let ts_ns = 1_000_000 + k as i64 * 1_000_000;
+                NormalizedLogRecord {
+                    stream_id,
+                    stream_attrs,
+                    ts_ns,
+                    observed_ts_ns: ts_ns,
+                    severity_num: 9,
+                    severity_text: "INFO".to_string(),
+                    body: format!(
+                        "GET /api/v2/items/{} completed status=200 in {}us req={:016x}",
+                        r(1) % 50,
+                        r(2) % 9_000,
+                        r(3)
+                    ),
+                    trace_id: None,
+                    span_id: None,
+                    flags: 0,
+                    attrs,
+                }
+            })
+            .collect()
+    }
+
+    /// The number of leading rows whose running sum of `per_row` first
+    /// satisfies `crossed`.
+    fn rows_to_cross(per_row: &[usize], crossed: impl Fn(usize) -> bool) -> usize {
+        let mut sum = 0usize;
+        for (i, bytes) in per_row.iter().enumerate() {
+            sum += bytes;
+            if crossed(sum) {
+                return i + 1;
+            }
+        }
+        panic!("{} rows never cross", per_row.len());
+    }
+
+    /// Buffered (no-ack) write of rows `start..start + n` of
+    /// [`thirty_attr_rows`], returned once the actor has merged them. The size
+    /// trigger is decided in the same actor step as the merge, with no await
+    /// that can pend under `AlwaysInScope`, so on this single-threaded test
+    /// runtime the decision is made by the time the merge is visible here.
+    async fn write_thirty_attr_rows(h: &Harness, tenant: &TenantId, start: usize, n: usize) {
+        let before = h.metrics.snapshot().buffered_records_total;
+        h.tx.send(LogShardMsg::Write {
+            arrival: false,
+            tenant: tenant.clone(),
+            records: thirty_attr_rows(start, n).into(),
+            ack: None,
+            charge: None,
+        })
+        .await
+        .expect("send write");
+        let want = before + n as u64;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while h.metrics.snapshot().buffered_records_total < want {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the actor merged the write");
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Waits until `flushes` flushes have been opened and every one of them
+    /// has been reaped by the actor (which is where it learns the ratio), then
+    /// returns the stored data objects by key.
+    async fn reaped_data_objects(h: &Harness, flushes: u64) -> HashMap<String, u64> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let snap = h.metrics.snapshot();
+                let opened = snap.flushes_by_size + snap.flushes_by_age;
+                if opened == flushes && snap.flushes_queued_total == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every opened flush was reaped");
+        list_all(h.store.as_ref(), "")
+            .await
+            .expect("list store")
+            .into_iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .map(|o| (o.key, o.size))
+            .collect()
+    }
+
+    /// Issue #3853, case 1: the first flush of a tenant, with no ratio yet,
+    /// fires at the exact row where the raw object estimate crosses
+    /// `target_bytes`; it teaches the ratio stored / raw, and the second
+    /// flush fires at the exact row where the raw estimate scaled by that
+    /// ratio crosses, writing an object within 0.75 to 1.25 of the target.
+    #[tokio::test]
+    async fn the_second_size_flush_fires_where_the_scaled_estimate_crosses() {
+        const TARGET: usize = 64 * 1024;
+        let h = Harness::spawn(IngestConfig {
+            shard_count: 1,
+            target_bytes: TARGET,
+            min_flush_bytes: TARGET / 2,
+            max_flush_delay: Duration::from_secs(3600),
+            max_flush_delay_idle: Duration::from_secs(3600),
+            flush_tick: Duration::from_millis(10),
+            put_retry_base_delay: Duration::from_millis(1),
+            put_retry_max_delay: Duration::from_millis(5),
+            ..IngestConfig::default()
+        });
+        let tenant = TenantId::new("acme");
+        let est: Vec<usize> = thirty_attr_rows(0, 2_000)
+            .iter()
+            .map(est_record_object_bytes)
+            .collect();
+
+        let n1 = rows_to_cross(&est, |sum| sum >= TARGET);
+        write_thirty_attr_rows(&h, &tenant, 0, n1 - 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            0,
+            "{} rows stay under the raw target",
+            n1 - 1
+        );
+        write_thirty_attr_rows(&h, &tenant, n1 - 1, 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            1,
+            "row {n1} crosses the raw target with no ratio learned"
+        );
+        let first = reaped_data_objects(&h, 1).await;
+        assert_eq!(first.len(), 1);
+        let stored1 = *first.values().next().expect("one object");
+        let raw1 = est[..n1].iter().sum::<usize>() as u64;
+        assert!(
+            stored1 * 2 < raw1 && stored1 > raw1 / 16,
+            "the shape stores {stored1} of {raw1} raw bytes: well under the raw figure \
+             and above the 1/16 clamp, so the unclamped ratio decides the next trigger"
+        );
+
+        let rest = &est[n1..];
+        let raw_n2 = rows_to_cross(rest, |sum| sum >= TARGET);
+        let n2 = rows_to_cross(rest, |sum| {
+            (sum as u128) * u128::from(stored1) / u128::from(raw1) >= TARGET as u128
+        });
+        assert!(
+            raw_n2 < n2 - 1,
+            "the raw estimate alone would fire at row {raw_n2}, before the scaled one at {n2}"
+        );
+        write_thirty_attr_rows(&h, &tenant, n1, n2 - 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            1,
+            "{} rows stay under the target once scaled by {stored1}/{raw1}",
+            n2 - 1
+        );
+        write_thirty_attr_rows(&h, &tenant, n1 + n2 - 1, 1).await;
+        let snap = h.metrics.snapshot();
+        assert_eq!(
+            snap.flushes_by_size, 2,
+            "row {n2} of the second buffer crosses the scaled target"
+        );
+        assert_eq!(snap.flushes_by_age, 0, "both flushes are size flushes");
+        let second = reaped_data_objects(&h, 2).await;
+        let stored2 = second
+            .iter()
+            .find(|(key, _)| !first.contains_key(*key))
+            .map(|(_, size)| *size)
+            .expect("the second object");
+        let target = TARGET as u64;
+        assert!(
+            stored2 * 4 >= target * 3 && stored2 * 4 <= target * 5,
+            "the second object stores {stored2} bytes, within 0.75 to 1.25 of {target}"
+        );
+        h.shutdown().await;
+    }
+
+    /// Issue #3853, case 2: at the default 8 MiB target under the default
+    /// `Bounded(512 MiB)` ceiling, a tenant that has learned its ratio flushes
+    /// at the exact row where the memory charge crosses the 64 MiB backstop,
+    /// because the scaled object estimate is still under the target there.
+    /// The ratio scales the object figure only, never the memory one.
+    #[tokio::test]
+    async fn a_learned_ratio_leaves_the_memory_backstop_binding() {
+        let config = IngestConfig {
+            shard_count: 1,
+            max_flush_delay: Duration::from_secs(3600),
+            max_flush_delay_idle: Duration::from_secs(3600),
+            flush_tick: Duration::from_millis(10),
+            put_retry_base_delay: Duration::from_millis(1),
+            put_retry_max_delay: Duration::from_millis(5),
+            ..IngestConfig::default()
+        };
+        let ceiling_limit = IngestByteBudgetLimit::Bounded(512 * 1024 * 1024);
+        let backstop = crate::config::buffer_memory_backstop_bytes(&config, ceiling_limit);
+        assert_eq!(backstop, 64 * 1024 * 1024);
+        let ceiling = BufferBudgetCeiling::unlimited();
+        ceiling.set(ceiling_limit);
+        let h = Harness::spawn_under_ceiling(
+            config,
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+            None,
+            ceiling,
+        );
+        let tenant = TenantId::new("acme");
+        let rows = thirty_attr_rows(0, 40_000);
+        let est: Vec<usize> = rows.iter().map(est_record_object_bytes).collect();
+        let mem: Vec<usize> = rows.iter().map(est_record_bytes).collect();
+        drop(rows);
+        let target = config.target_bytes;
+
+        let n1 = rows_to_cross(&est, |sum| sum >= target);
+        assert!(
+            mem[..n1].iter().sum::<usize>() < backstop,
+            "the first buffer reaches the raw target before the backstop"
+        );
+        write_thirty_attr_rows(&h, &tenant, 0, n1).await;
+        assert_eq!(h.metrics.snapshot().flushes_by_size, 1);
+        let first = reaped_data_objects(&h, 1).await;
+        let stored1 = *first.values().next().expect("one object");
+        let raw1 = est[..n1].iter().sum::<usize>() as u64;
+
+        let n2 = rows_to_cross(&mem[n1..], |sum| sum >= backstop);
+        let raw2: usize = est[n1..n1 + n2].iter().sum();
+        let scaled2 = (raw2 as u128) * u128::from(stored1) / u128::from(raw1);
+        assert!(
+            scaled2 < target as u128 && raw2 >= target,
+            "at the backstop row the scaled estimate ({scaled2}) is under the target and \
+             the raw one ({raw2}) is past it, so only the memory backstop can fire there \
+             under the ratio"
+        );
+        write_thirty_attr_rows(&h, &tenant, n1, n2 - 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            1,
+            "{} rows stay under both the scaled target and the backstop",
+            n2 - 1
+        );
+        write_thirty_attr_rows(&h, &tenant, n1 + n2 - 1, 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            2,
+            "row {n2} crosses the {backstop}-byte memory backstop"
+        );
+        h.shutdown().await;
+    }
+
+    /// Issue #3853, case 3: an age flush whose raw estimate is under
+    /// `min_flush_bytes` teaches no ratio, so the next buffer's size flush
+    /// still fires at the exact row where the raw estimate crosses.
+    #[tokio::test]
+    async fn an_age_flush_under_min_flush_bytes_teaches_no_ratio() {
+        const TARGET: usize = 64 * 1024;
+        let delay = Duration::from_secs(1);
+        let h = Harness::spawn(IngestConfig {
+            shard_count: 1,
+            target_bytes: TARGET,
+            min_flush_bytes: TARGET / 2,
+            max_flush_delay: delay,
+            max_flush_delay_idle: delay,
+            flush_tick: Duration::from_millis(10),
+            put_retry_base_delay: Duration::from_millis(1),
+            put_retry_max_delay: Duration::from_millis(5),
+            ..IngestConfig::default()
+        });
+        let tenant = TenantId::new("acme");
+        let est: Vec<usize> = thirty_attr_rows(0, 2_000)
+            .iter()
+            .map(est_record_object_bytes)
+            .collect();
+
+        const SMALL: usize = 10;
+        let raw0: usize = est[..SMALL].iter().sum();
+        assert!(
+            raw0 < TARGET / 2,
+            "{raw0} raw bytes are under min_flush_bytes"
+        );
+        write_thirty_attr_rows(&h, &tenant, 0, SMALL).await;
+        h.clock.advance_ns(2 * duration_nanos_saturating(delay));
+        let tiny = reaped_data_objects(&h, 1).await;
+        assert_eq!(h.metrics.snapshot().flushes_by_age, 1);
+        let stored0 = *tiny.values().next().expect("one object");
+        assert!(
+            (stored0 as usize) * 3 < raw0 * 2,
+            "the tiny object stores {stored0} of {raw0} raw bytes, so a ratio learned from \
+             it would move the next trigger"
+        );
+
+        let n = rows_to_cross(&est[SMALL..], |sum| sum >= TARGET);
+        write_thirty_attr_rows(&h, &tenant, SMALL, n - 1).await;
+        assert_eq!(h.metrics.snapshot().flushes_by_size, 0);
+        write_thirty_attr_rows(&h, &tenant, SMALL + n - 1, 1).await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            1,
+            "row {n} crosses the raw target: the tiny age flush left the ratio at 1"
+        );
+        h.shutdown().await;
     }
 }
 
