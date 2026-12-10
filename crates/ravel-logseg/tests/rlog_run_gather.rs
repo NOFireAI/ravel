@@ -19,6 +19,7 @@ use std::ops::Range;
 
 use parity::write_versions;
 use proptest::prelude::*;
+use ravel_logseg::SetCap;
 use ravel_logseg::footer::kind;
 use ravel_logseg::footer::{WriteVersion, open};
 use ravel_logseg::ranged::{GatheredRows, GatheredRunRows, RangedGatherer, RunGatherConfig};
@@ -213,7 +214,7 @@ fn assert_runs(
             used.insert(*set);
         }
     }
-    let limit = config.set_limit(range.len());
+    let limit = config.set_cap.sets_for(range.len());
     prop_assert!(
         used.len() <= limit,
         "{}: {} sets past {}",
@@ -234,13 +235,17 @@ fn configs() -> Vec<RunGatherConfig> {
         RunGatherConfig::default(),
         RunGatherConfig {
             min_run_rows: 1,
-            max_sets: 1,
-            set_cap_rows: 0,
+            set_cap: SetCap {
+                sets: 1,
+                per_rows: 0,
+            },
         },
         RunGatherConfig {
             min_run_rows: 2,
-            max_sets: 0,
-            set_cap_rows: 0,
+            set_cap: SetCap {
+                sets: 0,
+                per_rows: 0,
+            },
         },
     ]
 }
@@ -524,7 +529,10 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
         let v = only_block(&reader, &object);
         let g = v.gatherer();
         let flat = RunGatherConfig {
-            set_cap_rows: 0,
+            set_cap: SetCap {
+                sets: 256,
+                per_rows: 0,
+            },
             ..RunGatherConfig::default()
         };
         let got = g.gather_runs(0..14, &flat).expect("gather_runs");
@@ -560,9 +568,36 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
         assert_eq!(cells("code"), 3, "{page_choice:?}");
         assert_eq!(cells("ratio"), 0, "{page_choice:?}");
 
-        // The default cap admits one set in 14 rows: stream 2 stays
-        // cell-form.
-        let capped = RunGatherConfig::default();
+        // The default cap is the builder's: 14 rows admit
+        // `SetCap::DEFAULT.sets_for(14)` = 256 sets, so both streams' sets
+        // stay run-form, as under the flat cap.
+        let default = RunGatherConfig::default();
+        assert_eq!(default.set_cap, SetCap::DEFAULT);
+        assert_eq!(default.set_cap.sets_for(14), 256);
+        let got = g.gather_runs(0..14, &default).expect("gather_runs");
+        assert_runs(
+            &got,
+            &want,
+            &(0..14),
+            &default,
+            "default",
+            &mut Seen::default(),
+        )
+        .expect("parity");
+        let sets: Vec<u32> = (0..3).map(|k| got.batch.run(k).expect("run").1).collect();
+        assert_eq!(sets, vec![1, 2, 0], "{page_choice:?}");
+        assert_eq!(run_form_cells(&got.batch), 39, "{page_choice:?}");
+
+        // A cap of one set per 8,192 rows admits one set in 14 rows: the
+        // second distinct set falls back and stream 2 stays cell-form.
+        let capped = RunGatherConfig {
+            set_cap: SetCap {
+                sets: 1,
+                per_rows: 8_192,
+            },
+            ..RunGatherConfig::default()
+        };
+        assert_eq!(capped.set_cap.sets_for(14), 1);
         let got = g.gather_runs(0..14, &capped).expect("gather_runs");
         assert_runs(
             &got,
@@ -574,13 +609,8 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
         )
         .expect("parity");
         let sets: Vec<u32> = (0..3).map(|k| got.batch.run(k).expect("run").1).collect();
-        assert_eq!(sets, vec![1, 0, 0]);
-        assert_eq!(run_form_cells(&got.batch), 24);
-
-        // At 256 per 8,192 rows, 14 rows admit one set.
-        assert_eq!(RunGatherConfig::default().set_limit(14), 1);
-        assert_eq!(RunGatherConfig::default().set_limit(8_192), 256);
-        assert_eq!(RunGatherConfig::default().set_limit(8_193), 257);
+        assert_eq!(sets, vec![1, 0, 0], "{page_choice:?}");
+        assert_eq!(run_form_cells(&got.batch), 24, "{page_choice:?}");
     }
 }
 

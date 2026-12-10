@@ -536,8 +536,8 @@ impl<'b> BlockPlan<'b> {
     /// `bool`) joins the run's constant set; a `Str` value must be UTF-8. A
     /// plain string page and everything else stays cell-form. Each run is
     /// one run of the batch, of set 0 when nothing joins. A run whose set
-    /// would be a new distinct one past [`RunGatherConfig::set_limit`] keeps
-    /// set 0 and its cells cell-form.
+    /// would be a new distinct one past [`crate::SetCap::sets_for`] the rows
+    /// keeps set 0 and its cells cell-form.
     pub(crate) fn gather_runs<R: BlockRow>(
         &self,
         rows: &[R],
@@ -585,7 +585,7 @@ impl<'b> BlockPlan<'b> {
             .iter()
             .map(|e| !std::mem::replace(&mut seen_col[e.col], true))
             .collect();
-        let limit = config.set_limit(n);
+        let limit = config.set_cap.sets_for(n);
         let min_rows = config.min_run_rows.max(1);
 
         let mut set_of: HashMap<Vec<(usize, RunValue)>, u32> = HashMap::new();
