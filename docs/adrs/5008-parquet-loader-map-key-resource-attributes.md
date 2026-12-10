@@ -48,8 +48,9 @@ source" (services/ravel-cli/src/load/mapping.rs:38-40).
 
 The spans loader already reads a map column. Its `attrs_map_column`
 resolution (services/ravel-cli/src/load/spans.rs:164-167, :597-620, :742-810)
-refuses a null key, a duplicate key, a reserved key and an over-cap key, and
-resolves dictionary-encoded children. The logs section also has a key named
+refuses a null key, a duplicate key and a reserved key, drops an over-cap
+key or value (counted, keeping the span), refuses a row over the per-record
+attribute cap, and resolves dictionary-encoded children. The logs section also has a key named
 `attrs_map_column`, but there it is export-only: `ravel-cli export` writes
 unmapped record attributes into it, and `load` never reads it back
 (docs/guides/ingest.md, the export mapping section).
@@ -204,8 +205,8 @@ flowchart LR
 
 | ID | Title | Paths | Acceptance test | Risk |
 |---|---|---|---|---|
-| T1 | `map_key` in the Parquet loader | services/ravel-cli/src/load/mapping.rs, columns.rs, columnar.rs, services/ravel-cli/tests/, docs/guides/ingest.md (loader mapping section), CHANGELOG fragment | `ravel-cli` test `load_map_key_resource_attribute_splits_streams`: a Parquet file with a `Map<Utf8,Utf8>` column and two pods of one service loads as two stream ids, both paths give the same ids, a row without the key gets no attribute, and a non-map column with `map_key` is refused naming it | medium |
-| T2 | searchbench mapping | benchmarks/searchbench/ravel/otel_logs.mapping.toml, searchbench.test.sh | `searchbench.test.sh` case: the mapping names `k8s.pod.name` from `ResourceAttributes` with `map_key`, and the typed columns derived from the mapping include `k8s.pod.name` | low |
+| T1 | `map_key` in the Parquet loader, and export's refusal of it | services/ravel-cli/src/load/mapping.rs, columns.rs, columnar.rs, services/ravel-cli/src/export.rs, services/ravel-cli/tests/, docs/guides/ingest.md (loader mapping section), CHANGELOG fragment | `ravel-cli` test `load_map_key_resource_attribute_splits_streams`: a Parquet file with a `Map<Utf8,Utf8>` column and two pods of one service loads as two stream ids, and both paths give the same ids. A row without the key gets no attribute, and a null value gives none either. A duplicate `map_key` entry and a null key are each refused, naming column, key and row. Dictionary-encoded and large-string children are read. A non-map column with `map_key` is refused, naming it. Plus `a_map_key_entry_is_refused_by_export`: export refuses a mapping with a `map_key` entry before any store read | medium |
+| T2 | searchbench mapping | benchmarks/searchbench/ravel/otel_logs.mapping.toml, searchbench.test.sh, a ravel-cli test over that mapping file | `searchbench.test.sh` case: the mapping names `k8s.pod.name` from `ResourceAttributes` with `map_key`. A `ravel-cli` test runs `derive_columns_from_mapping` over benchmarks/searchbench/ravel/otel_logs.mapping.toml and asserts the declared columns include `k8s.pod.name` as a string | low |
 | T3 | 100M check | operator machine, kit | the 100M run's per-shard rows: busiest shard within the predicted band | low |
 
 T2 depends on T1. T3 depends on T1 and T2 landing on main.
