@@ -1008,10 +1008,54 @@ is resolved against the object's own FIELD_DIR
   and `plan_segment_block_stats` do, so no plan-phase GET on the query path is
   invisible to a trace over the statement that took it.
 
-A predicate the skip index cannot decide (a `has_word`/text arm, which bloom
-prunes only at decode; an `attrs['k']='v'` POSTINGS equality; a stream filter)
-still reads the whole object in the plan phase and is counted in the
-`plan_full_reads` metric, so a report can see which statements still pay it.
+A statement whose block predicate is `has_word` arms only (ADR-5009 decision
+1: one or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
+included, with no other content arm, no prune arm, no stream filter and no
+KEY_IDX arm; `LogQuery::plan_has_word_only`) is planned from the object's tail
+above `plan_whole_object_bound`. `plan_segment_keyed` reads the suffix probe,
+then whichever of SKIP_IDX, PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe
+missed, and no BLOCKS byte; the survivors are the reader's own prune
+(`RlogReader::scan_blocks`: the skip step, then the per-block BLOOM check) over
+those sections. The footer and the four decoded directories are carried to
+every subset open of the segment. The tail bytes the plan read (the probe's
+extents, and BLOOM when the probe did not hold it: `ravel_query::PlanSections`)
+are carried too for the first `plan_concurrency` segments with a surviving
+block to complete their plan (the cap and the budget rules are below, with
+the whole-object carry's). A subset open places a carried tail before it reads
+anything: the scan issues no suffix probe, no directory read, no footer or
+trailer read and no BLOOM read for the segment, only the survivors' projected
+pages. A segment that carries its footer and directories alone reads the
+footer and trailer (the bytes after the last section) and BLOOM in its scan,
+one GET each without a read cache, and no directory. This holds for every
+object the route plans: the plan's directory decode
+(`RlogReader::decode_directories`) refuses an object without PAGE_DIR as
+corrupt, so a carried footer never reaches the pre-version-4 branch of the
+scan's ranged read, which locates blocks through SKIP_IDX and would place it
+(and STREAM_DIR and FIELD_DIR) again. Such a segment is not counted in
+`plan_full_reads`, and a segment the bloom prune empties is not opened by the
+scan or counted in `data_objects_touched`. A segment at or under the bound, a
+segment whose catalog span is unordered, and every other predicate shape, is
+planned as before. `crates/ravel-sql/tests/logs_has_word_plan_bytes.rs` pins
+the plan and scan reads.
+
+Every other predicate the skip index cannot decide still reads the whole
+object in the plan phase above the bound and is counted in the
+`plan_full_reads` metric, so a report can see which statements still pay it:
+a `has_word` arm beside a `LIKE` (`Contains`) arm, a prune arm (an
+`attrs['k']='v'` POSTINGS equality, a declared-column comparison) or a stream
+filter; an `attrs['k']='v'` equality on its own; and a stream filter. A
+`LogQuery` built directly with a lone `has_word` on an attribute
+(`FieldSel::Attr`) does too. SQL never builds one: `has_word` over any column
+but `body` or `severity_text` pushes no arm and stays a residual filter above
+the scan, and so do `has_word` arms under `OR`, so such a statement has no
+block predicate at all and takes the predicate-free route
+(`has_word_arms_under_or_keep_their_route`). A `has_word` arm beside a
+KEY_IDX equality takes the keyed route below (`plan_segment_keyed`): the plan
+probes KEY_IDX, drops the segment when a key is absent, and when the probe
+names a present block set on an object above `plan_whole_object_bound` it
+plans from the directories and BLOOM restricted to that set, reading no BLOCKS
+byte and carrying no tail bytes. A probe that prunes nothing (no KEY_IDX
+section, or every arm declined) falls back to the whole-object plan read.
 
 A content list of only `Contains` arms (`col LIKE '%lit%'` on a declared Str
 column) no longer takes that fallback above the bound (ADR-4203 decision 1).
@@ -1075,12 +1119,48 @@ it whole.
 
 That plan-phase whole-object read is carried forward into the scan
 (`ravel_query::CarriedWholeObject`) for the first `plan_concurrency`
-segments whose plan completes: those objects cross the wire once. Every
+segments whose plan completes: those objects cross the wire once. A
+`has_word`-only statement above the bound reads no whole object, so it has
+nothing of this kind to carry: its scan reuses the carried footer and
+directories, and the tail bytes described above where the segment kept them,
+and fetches the survivors' pages. Every
 other relevant segment is re-fetched by the scan, a real GET unless the
 cache still holds the object when the scan reaches it, so a corpus larger
 than the cache pays the double read for those segments. The peak retained
-bytes are bounded by the plan fan-out times object size, not by corpus
-size. Removing the remaining duplicate reads needs the plan carry to stream
+whole-object bytes are bounded by the plan fan-out times object size, not by
+corpus size.
+
+The tail bytes of a `has_word`-only plan are bounded the same way, by a count
+of their own: the first `plan_concurrency` segments with a surviving block to
+complete their plan keep them, and every later segment carries its footer and
+directories alone. A kept tail is the footer probe's extents (the suffix probe,
+and the footer read when the probe did not reach the footer) plus BLOOM when no
+probe extent holds it. BLOOM is kept in a buffer of its own length (the run
+it was read in when that run is BLOOM alone, otherwise a copy), since the run
+can be one coalesced GET holding SKIP_IDX and PAGE_DIR too, so a kept
+tail keeps alive exactly the bytes it reserves and the plan barrier holds at
+most `plan_concurrency` times the largest kept tail in tail bytes
+(`a_bloom_cut_from_a_coalesced_tail_run_retains_only_its_reserved_bytes`).
+The plan read reserves nothing for its tail; the plan barrier reserves a
+segment's directories first and its tail after, so a tail the fetch memory
+budget refuses is dropped the same way. Tails give way to directories: when a
+segment's directories reservation is refused, the tails already kept are
+released, latest first, until it fits, and no later segment keeps one, so the
+plan pass fails only when the directories alone do not fit. A kept tail stays
+reserved until the segment's last owner finishes it, as the directories do,
+so under a budget close to the scan's own needs it can still refuse a later
+open's page or tail read, which a smaller budget, keeping no tail, would not
+have. The kept whole objects and tails are both counted in the plan phase's
+peak intermediate bytes (`observe_intermediate_bytes`: the largest total the
+pass retained at once), and every
+subset open that places a kept tail charges its length to
+`QueryAccounting::add_bytes_reused` and reserves nothing for it, sharing the
+plan barrier's one reservation
+(`a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry`,
+`subset_opens_share_the_carried_sections_reservation`,
+`a_refused_directories_reservation_releases_the_latest_kept_tail_alone`).
+
+Removing the remaining duplicate reads needs the plan carry to stream
 per partition instead of being held at the plan barrier. Reuse needs no
 etag re-check: the plan and scan of one statement
 share the same immutable `SegmentRef` out of one resolved snapshot, and the

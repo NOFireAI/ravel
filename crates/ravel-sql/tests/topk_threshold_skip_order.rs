@@ -29,8 +29,8 @@
 //! - planned: `has_word(body, 'line')`, which every record matches, is a block
 //!   predicate and rejects the fast path, and with a block-range threshold of
 //!   0 every segment is above the plan bound, so the plan phase reads all
-//!   three segments before the scan emits a row and the scan then opens each
-//!   planned subset;
+//!   three segments' footers, directories and BLOOM (ADR-5009 decision 1)
+//!   before the scan emits a row and the scan then opens each planned subset;
 //! - unplanned (ADR-2677 decision 2): the same predicate over the default
 //!   fetcher, where every segment is at or under the plan bound, so nothing is
 //!   planned and the scan opens each segment with one whole-object read.
@@ -395,11 +395,13 @@ impl RouteMetrics {
                 fast_path_ranged_segments: opened,
                 ..none
             },
-            // `has_word` is decided per row, not from the skip index, so the
-            // plan reads each of the three segments whole.
+            // A `has_word`-only statement is planned from each segment's
+            // directories and BLOOM (ADR-5009 decision 1), so the plan reads
+            // all three segments' tails and none of them whole. Before, it
+            // read each whole and counted three plan_full_reads.
             Route::Planned => RouteMetrics {
                 fast_path_rejected_block_predicate: 1,
-                plan_full_reads: 3,
+                plan_full_reads: 0,
                 ..none
             },
             Route::Unplanned => RouteMetrics {
