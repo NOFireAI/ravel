@@ -3,7 +3,9 @@
 //!
 //! The route scatters each L0 input's rows by stream into *fragments* and
 //! later reads them back one output stream range at a time. A fragment is
-//! one stream's rows carried as one [`ColumnarLogBatch`], split into
+//! one stream's rows carried as one [`RunLogBatch`] (a [`ColumnarLogBatch`]
+//! with a run tier of constant sets; a columnar push carries
+//! [`RunLogBatch::from_cells`] of its batch), split into
 //! *pieces*: a piece is one input's rows, sorted by `(ts, source row
 //! ordinal)`, and the pieces follow each other in strictly ascending input
 //! ordinal ([`Piece`], [`ExtentWriter::push_pieces`]). Across pieces
@@ -42,8 +44,9 @@
 //! The payload opens with the piece table: the piece count, then for each
 //! piece its input ordinal (the first as it is, each later one as its
 //! difference from the one before, so at least 1) and its row count, all
-//! unsigned LEB128. The rest is a flat, single-pass serialization of the
-//! batch's own buffers: unsigned LEB128 for counts, lengths, flags and ids;
+//! unsigned LEB128. Then the cell section, a flat, single-pass
+//! serialization of the cell tier's own buffers (only cell-form cells):
+//! unsigned LEB128 for counts, lengths, flags and ids;
 //! zigzag LEB128 deltas for `ts_ns` (sorted within a piece, so deltas are
 //! small), and `observed_ts_ns` as its difference from `ts_ns`; packed
 //! bitmaps for validity and `Bool` cells; raw bytes for string data, trace
@@ -58,11 +61,21 @@
 //! piece, repeats or lowers an input ordinal, or whose row counts do not
 //! sum to the batch's.
 //!
-//! A decode checks the batch's structure, everything an index or a length
-//! depends on, and not its content (the UTF-8 of `Str` cells, nested cells
-//! against their bytes, dictionary entries against cell bytes): the writer
-//! validated the batch before encoding it, and the frame's crc32c proves
-//! the bytes read are the bytes it wrote.
+//! The payload ends with the run tier: the run column count, then each run
+//! column's name, type byte, table entry count and table, its cells laid
+//! out as a column's present cells are (nested originals included); the set
+//! count, then each set's pair count and `(run column, entry)` pairs, set 0
+//! first; then, piece by piece, the piece's run count and each run's set id
+//! and row end relative to the piece's first row. A run that spans a piece
+//! boundary is written once per piece, clipped as [`RunLogBatch::slice`]
+//! clips it, so every piece's runs are whole within it and end at its row
+//! count, which a decode checks.
+//!
+//! A decode checks the structure everything an index or a length depends
+//! on, then builds the batch through [`RunLogBatch::new`]: the cell tier
+//! through [`ColumnarLogBatch::validate`] (UTF-8 of `Str` cells, nested
+//! cells against their bytes, dictionaries against cell bytes), each run
+//! column's table entries the same way, and each set and run.
 //!
 //! Why this and not the RLOG block codec or Arrow IPC: the round trip must
 //! reproduce the batch exactly (dictionary shape, residuals, nested
@@ -73,8 +86,11 @@
 //! body is one lz4 block, or one standalone zstd frame when
 //! [`ExtentConfig::zstd_level`] names a level; a frame keeps the raw body
 //! when compression does not make it smaller. The writer compresses zstd
-//! through one context it keeps. A reader keeps its read buffers and
-//! decompression contexts between calls, one set per call in flight.
+//! through one context it keeps. Each read call takes a set of read buffers
+//! and a decompression context; between calls a reader keeps at most
+//! `READ_SCRATCH_KEEP_SETS` (two) such sets, each of at most
+//! `READ_SCRATCH_KEEP_BYTES` (16 MiB), and frees any other when its call
+//! returns.
 //!
 //! # Chunk directory
 //!
@@ -97,6 +113,11 @@
 //! batch, exactly one stream and that stream's id, `(ts, source row)`
 //! strictly increasing inside each piece, and a stream ordinal inside one of
 //! the writer's ranges. A refused fragment writes nothing.
+//! [`ExtentWriter::push_run_pieces`] checks the same, except that a
+//! [`RunLogBatch`] was validated when [`RunLogBatch::new`] built it.
+//! [`ExtentReader::read_range`] and [`ExtentReader::read_entries`] hand back
+//! [`RunLogBatch::to_columnar`] of each fragment; their `_runs` forms hand
+//! back the run batch.
 //!
 //! The writer encodes each fragment on [`ExtentWriter::push_pieces`] into
 //! its range's pending buffer and issues one `write_all` per flush, when the
@@ -123,14 +144,16 @@ use ravel_logseg::columnar_batch::{
     Bitmap, BytesCells, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, VarBytes,
 };
 use ravel_logseg::record::FieldType;
+use ravel_logseg::run_batch::{RunColumn, RunLogBatch};
 use ravel_logseg::{AttrValue, LogStreamId};
 
 /// The first four bytes of every scratch frame.
 pub const MAGIC: [u8; 4] = *b"RvSx";
 /// The scratch layout this build writes and reads: 2 carries a piece table
 /// in every fragment payload and piece bounds in every spilled directory
-/// entry; 3 adds lz4 block bodies ([`FLAG_LZ4`]).
-pub const FORMAT: u8 = 3;
+/// entry; 3 adds lz4 block bodies ([`FLAG_LZ4`]); 4 adds the run tier to
+/// every fragment payload.
+pub const FORMAT: u8 = 4;
 /// The frame kind of a fragment.
 const KIND_FRAGMENT: u8 = 1;
 /// The frame kind of a spilled chunk-directory segment.
@@ -228,6 +251,18 @@ pub enum ExtentError {
     /// every range, or a row count that disagrees with its batch.
     #[error("scratch fragment refused: {0}")]
     InvalidFragment(String),
+    /// A fragment read back whole and checked whose run tier
+    /// [`RunLogBatch::to_columnar`] refuses to expand (a column past the
+    /// byte limit), so only the run-form reads can return it.
+    #[error("scratch fragment in {path:?} at offset {offset} does not expand to columnar: {why}")]
+    Expand {
+        /// The extent file.
+        path: PathBuf,
+        /// The frame's byte offset in it.
+        offset: u64,
+        /// Why the expansion refused it.
+        why: String,
+    },
     /// The writer's configuration or ranges are unusable.
     #[error("scratch extent configuration refused: {0}")]
     InvalidConfig(String),
@@ -393,27 +428,26 @@ impl ChunkEntry {
 /// splits them by input. Each piece's rows are a sorted run by `(ts, source
 /// row)`; [`Self::piece_rows`] gives a piece's rows as a range of the
 /// batch's rows, without copying them.
+///
+/// `B` is the batch form: a [`ColumnarLogBatch`] from [`ExtentReader::read_range`]
+/// and [`ExtentReader::read_entries`], a [`RunLogBatch`] from their `_runs`
+/// forms.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScratchFragment {
+pub struct ScratchFragment<B = ColumnarLogBatch> {
     /// The fragment's stream.
     pub stream: StreamKey,
     /// Each row's ordinal in its piece's input.
     pub source_rows: Vec<u64>,
     /// The rows.
-    pub batch: ColumnarLogBatch,
+    pub batch: B,
     pieces: Vec<Piece>,
     /// `starts[k]` is piece `k`'s first row; one more entry than pieces,
     /// the last the row count.
     starts: Vec<usize>,
 }
 
-impl ScratchFragment {
-    fn new(
-        stream: StreamKey,
-        pieces: Vec<Piece>,
-        source_rows: Vec<u64>,
-        batch: ColumnarLogBatch,
-    ) -> Self {
+impl<B> ScratchFragment<B> {
+    fn new(stream: StreamKey, pieces: Vec<Piece>, source_rows: Vec<u64>, batch: B) -> Self {
         let mut starts = Vec::with_capacity(pieces.len() + 1);
         let mut at = 0usize;
         starts.push(at);
@@ -590,6 +624,8 @@ pub struct ExtentWriter {
     pending_bytes: usize,
     flush_buf: Vec<u8>,
     payload_buf: Vec<u8>,
+    /// The fragment being pushed's runs, `(row end, set)`.
+    run_buf: Vec<(u32, u32)>,
     /// How every frame is compressed, into `compressed_buf`; `None` writes
     /// raw frames, which only tests ask for.
     compressor: Option<Compressor>,
@@ -659,6 +695,7 @@ impl ExtentWriter {
             pending_bytes: 0,
             flush_buf: Vec::new(),
             payload_buf: Vec::new(),
+            run_buf: Vec::new(),
             compressor: Some(compressor),
             compressed_buf: Vec::new(),
             extents: Vec::new(),
@@ -727,6 +764,9 @@ impl ExtentWriter {
     /// batch's, a batch that fails [`ColumnarLogBatch::validate`] or does
     /// not carry exactly `stream`, rows not strictly increasing by `(ts,
     /// source row)` inside a piece, or a stream outside every range.
+    ///
+    /// It is [`Self::push_run_pieces`] of [`RunLogBatch::from_cells`] of
+    /// `batch`, and writes the same bytes, without copying the batch.
     pub fn push_pieces(
         &mut self,
         stream: StreamKey,
@@ -737,6 +777,50 @@ impl ExtentWriter {
         if self.failed {
             return Err(ExtentError::WriterFailed);
         }
+        self.run_buf.clear();
+        self.run_buf
+            .push((u32::try_from(batch.num_rows).unwrap_or(u32::MAX), 0));
+        self.push_checked(stream, pieces, source_rows, batch, None)
+    }
+
+    /// Buffer one run-form fragment: [`Self::push_pieces`] with `batch`'s
+    /// run tier carried as it is, refused on the same grounds except
+    /// [`ColumnarLogBatch::validate`], which [`RunLogBatch::new`] ran when
+    /// `batch` was built. The frame carries `batch`'s runs clipped to each
+    /// piece as [`RunLogBatch::slice`] clips them, so a run that spans a
+    /// piece boundary reads back as one run per piece.
+    pub fn push_run_pieces(
+        &mut self,
+        stream: StreamKey,
+        pieces: &[Piece],
+        source_rows: &[u64],
+        batch: &RunLogBatch,
+    ) -> Result<()> {
+        if self.failed {
+            return Err(ExtentError::WriterFailed);
+        }
+        self.run_buf.clear();
+        for k in 0..batch.num_runs() {
+            if let Some((rows, set)) = batch.run(k) {
+                self.run_buf
+                    .push((u32::try_from(rows.end).unwrap_or(u32::MAX), set));
+            }
+        }
+        self.push_checked(stream, pieces, source_rows, batch.cells(), Some(batch))
+    }
+
+    /// The checks and the append of [`Self::push_pieces`]: `batch` is the
+    /// cell tier, `runs` the run batch it belongs to (`None` for a columnar
+    /// push, whose cells are then validated here), and `run_buf` holds the
+    /// runs as `(row end, set)`.
+    fn push_checked(
+        &mut self,
+        stream: StreamKey,
+        pieces: &[Piece],
+        source_rows: &[u64],
+        batch: &ColumnarLogBatch,
+        runs: Option<&RunLogBatch>,
+    ) -> Result<()> {
         let invalid = |why: String| Err(ExtentError::InvalidFragment(why));
         let n = batch.num_rows;
         if n == 0 {
@@ -778,9 +862,11 @@ impl ExtentWriter {
                 source_rows.len()
             ));
         }
-        batch
-            .validate()
-            .map_err(|e| ExtentError::InvalidFragment(e.to_string()))?;
+        if runs.is_none() {
+            batch
+                .validate()
+                .map_err(|e| ExtentError::InvalidFragment(e.to_string()))?;
+        }
         if batch.stream_ids.as_slice() != [stream.id] {
             return invalid(format!(
                 "a fragment carries exactly stream {}, the batch lists {} streams",
@@ -819,6 +905,7 @@ impl ExtentWriter {
 
         self.payload_buf.clear();
         encode_payload(&mut self.payload_buf, pieces, source_rows, batch)?;
+        encode_run_tier(&mut self.payload_buf, pieces, runs, &self.run_buf)?;
         let raw_len = u32::try_from(self.payload_buf.len()).map_err(|_| {
             ExtentError::InvalidFragment(format!(
                 "a {}-byte payload does not fit a frame",
@@ -1274,7 +1361,29 @@ impl ExtentReader {
     /// table against the entry). One read per extent region the range occupies. A range
     /// is read once; on success it is released as by
     /// [`Self::release_range`].
+    ///
+    /// Each batch is [`RunLogBatch::to_columnar`] of what
+    /// [`Self::read_range_runs`] returns; a fragment whose run tier does not
+    /// expand is [`ExtentError::Expand`].
     pub fn read_range(&self, range: usize) -> Result<Vec<ScratchFragment>> {
+        self.read_range_as(range, expand)
+    }
+
+    /// [`Self::read_range`] with each batch in run form, as
+    /// [`ExtentWriter::push_run_pieces`] wrote it with its runs clipped to
+    /// each piece ([`RunLogBatch::from_cells`] of the batch for a fragment
+    /// [`ExtentWriter::push_pieces`] wrote, one run per piece). Read back
+    /// through [`RunLogBatch::new`], so every table entry, set and run is
+    /// checked.
+    pub fn read_range_runs(&self, range: usize) -> Result<Vec<ScratchFragment<RunLogBatch>>> {
+        self.read_range_as(range, Ok)
+    }
+
+    fn read_range_as<B>(
+        &self,
+        range: usize,
+        convert: Convert<B>,
+    ) -> Result<Vec<ScratchFragment<B>>> {
         let (entries, files) = {
             let mut state = self.lock();
             state.check_readable(range)?;
@@ -1287,7 +1396,7 @@ impl ExtentReader {
                 .collect::<Result<Vec<_>>>()?;
             (entries, files)
         };
-        let out = self.read_frames(&entries, &files)?;
+        let out = self.read_frames(&entries, &files, convert)?;
         self.lock().release(range);
         Ok(out)
     }
@@ -1312,8 +1421,9 @@ impl ExtentReader {
     /// given entries contiguous in one extent; the lock is held to check the
     /// entries and to add to the counters, never across a frame read.
     ///
-    /// Memory: the call holds the decoded fragments of the given entries,
-    /// one file handle per entry, and one read buffer set: the largest
+    /// Memory: the call holds the decoded fragments of the given entries
+    /// (and, while it expands one, that fragment's run batch beside its
+    /// columnar copy), one file handle per entry, and one read buffer set: the largest
     /// region of given frames contiguous in one extent, as stored, and the
     /// largest payload decompressed. The reader keeps that set for a later
     /// call when it holds at most [`READ_SCRATCH_KEEP_BYTES`] and fewer than
@@ -1322,7 +1432,28 @@ impl ExtentReader {
     /// proportion to the rest of a range, so a caller bounds a window by
     /// the entries it passes. (A range not yet listed has its spilled
     /// directory decoded on first touch, as [`Self::entries`] would.)
+    ///
+    /// Each batch is [`RunLogBatch::to_columnar`] of what
+    /// [`Self::read_entries_runs`] returns; a fragment whose run tier does
+    /// not expand is [`ExtentError::Expand`] for the whole call.
     pub fn read_entries(&self, entries: &[ChunkEntry]) -> Result<Vec<ScratchFragment>> {
+        self.read_entries_as(entries, expand)
+    }
+
+    /// [`Self::read_entries`] with each batch in run form, as
+    /// [`Self::read_range_runs`] returns it.
+    pub fn read_entries_runs(
+        &self,
+        entries: &[ChunkEntry],
+    ) -> Result<Vec<ScratchFragment<RunLogBatch>>> {
+        self.read_entries_as(entries, Ok)
+    }
+
+    fn read_entries_as<B>(
+        &self,
+        entries: &[ChunkEntry],
+        convert: Convert<B>,
+    ) -> Result<Vec<ScratchFragment<B>>> {
         let files = {
             let mut state = self.lock();
             let mut files = Vec::with_capacity(entries.len());
@@ -1349,7 +1480,7 @@ impl ExtentReader {
             }
             files
         };
-        self.read_frames(entries, &files)
+        self.read_frames(entries, &files, convert)
     }
 
     /// Tell the reader range `range` is consumed, so its scratch can go. Its
@@ -1387,15 +1518,23 @@ impl ExtentReader {
 
     /// Read and check the frames of `entries`, `files[i]` holding
     /// `entries[i]`, and return their fragments in the order given.
-    fn read_frames(
+    fn read_frames<B>(
         &self,
         entries: &[ChunkEntry],
         files: &[Arc<ExtentFile>],
-    ) -> Result<Vec<ScratchFragment>> {
+        convert: Convert<B>,
+    ) -> Result<Vec<ScratchFragment<B>>> {
         let mut calls = 0u64;
         let mut bytes = 0u64;
         let mut scratch = self.take_read_scratch();
-        let out = decode_frames(entries, files, &mut scratch, &mut calls, &mut bytes);
+        let out = decode_frames(
+            entries,
+            files,
+            &mut scratch,
+            &mut calls,
+            &mut bytes,
+            convert,
+        );
         self.keep_read_scratch(scratch);
         let mut state = self.lock();
         state.counters.read_calls += calls;
@@ -1404,7 +1543,7 @@ impl ExtentReader {
             state.counters.fragments_read += out.len() as u64;
             for f in out {
                 state.counters.pieces_read += f.pieces.len() as u64;
-                state.counters.rows_read += f.batch.num_rows as u64;
+                state.counters.rows_read += f.source_rows.len() as u64;
             }
         }
         out
@@ -1429,6 +1568,14 @@ impl ExtentReader {
     }
 }
 
+/// How a read hands back a checked run batch: as it is, or expanded.
+type Convert<B> = fn(RunLogBatch) -> std::result::Result<B, String>;
+
+/// The columnar reads' conversion: [`RunLogBatch::to_columnar`].
+fn expand(batch: RunLogBatch) -> std::result::Result<ColumnarLogBatch, String> {
+    batch.to_columnar().map_err(|e| e.to_string())
+}
+
 /// The reader's kept read buffer sets. Nothing in them outlives a call's
 /// use of it, so a poisoned lock is used as it is.
 fn lock_scratch(scratch: &Mutex<Vec<ReadScratch>>) -> MutexGuard<'_, Vec<ReadScratch>> {
@@ -1438,20 +1585,21 @@ fn lock_scratch(scratch: &Mutex<Vec<ReadScratch>>) -> MutexGuard<'_, Vec<ReadScr
 /// Fetch the frames of `entries`, one positioned read per run of them
 /// contiguous in one extent (a region) into `scratch`'s region buffer,
 /// check and decode each region's frames before the next is read, and
-/// return the fragments in the order given. `calls` and `bytes` count the
-/// reads issued, failed calls aside.
-fn decode_frames(
+/// return the fragments in the order given, each batch passed through
+/// `convert`. `calls` and `bytes` count the reads issued, failed calls aside.
+fn decode_frames<B>(
     entries: &[ChunkEntry],
     files: &[Arc<ExtentFile>],
     scratch: &mut ReadScratch,
     calls: &mut u64,
     bytes: &mut u64,
-) -> Result<Vec<ScratchFragment>> {
+    convert: Convert<B>,
+) -> Result<Vec<ScratchFragment<B>>> {
     // Real frames never partly overlap, so a frame starting inside a
     // region is the same frame given twice.
     let mut by_position: Vec<usize> = (0..entries.len()).collect();
     by_position.sort_by_key(|&i| (entries[i].extent, entries[i].offset));
-    let mut decoded: Vec<(usize, ScratchFragment)> = Vec::with_capacity(entries.len());
+    let mut decoded: Vec<(usize, ScratchFragment<B>)> = Vec::with_capacity(entries.len());
     let mut first = 0;
     while let Some(&head) = by_position.get(first) {
         let (extent, lo) = (entries[head].extent, entries[head].offset);
@@ -1501,7 +1649,12 @@ fn decode_frames(
             };
             let (pieces, source_rows, batch) =
                 decode_payload(payload, &mut scratch.lens).map_err(corrupt)?;
-            check_decoded(e, &pieces, &source_rows, &batch).map_err(corrupt)?;
+            check_decoded(e, &pieces, &source_rows, batch.cells()).map_err(corrupt)?;
+            let batch = convert(batch).map_err(|why| ExtentError::Expand {
+                path: path.clone(),
+                offset: e.offset,
+                why,
+            })?;
             decoded.push((
                 i,
                 ScratchFragment::new(e.stream, pieces, source_rows, batch),
@@ -2036,6 +2189,101 @@ fn put_attr(out: &mut Vec<u8>, value: &AttrValue) {
     }
 }
 
+/// A column's cells, one per present row or table entry: length-prefixed
+/// bytes (and, for `Bytes`, the nested originals by slot), zigzag `i64`s,
+/// `f64` bit patterns, or packed bools.
+fn put_cells(out: &mut Vec<u8>, cells: &DynCells) {
+    match cells {
+        DynCells::Str(v) => put_var_bytes(out, v),
+        DynCells::Bytes(cells) => {
+            put_var_bytes(out, &cells.values);
+            put_uvar(out, cells.nested.len() as u64);
+            for (slot, value) in &cells.nested {
+                put_uvar(out, u64::from(*slot));
+                put_attr(out, value);
+            }
+        }
+        DynCells::I64(v) => v.iter().for_each(|&x| put_ivar(out, x)),
+        DynCells::F64(v) => v
+            .iter()
+            .for_each(|x| out.extend_from_slice(&x.to_bits().to_le_bytes())),
+        DynCells::Bool(v) => {
+            let start = out.len();
+            out.resize(start + v.len().div_ceil(8), 0);
+            for (i, &x) in v.iter().enumerate() {
+                if x {
+                    out[start + i / 8] |= 1 << (i % 8);
+                }
+            }
+        }
+    }
+}
+
+/// Serialize the run tier after the cell section: the run columns, each
+/// its name, type byte, entry count and table; the sets, each its pair
+/// count and `(run column, entry)` pairs; then, piece by piece, the runs
+/// clipped to the piece, each its set id and its row end relative to the
+/// piece's first row. `runs` is `None` for a columnar batch, whose tier is
+/// no run columns and the empty set 0. `run_list` is the batch's runs as
+/// `(row end, set)`, ends strictly ascending to the batch's row count, which
+/// the checked piece table sums to.
+fn encode_run_tier(
+    out: &mut Vec<u8>,
+    pieces: &[Piece],
+    runs: Option<&RunLogBatch>,
+    run_list: &[(u32, u32)],
+) -> Result<()> {
+    match runs {
+        None => {
+            put_uvar(out, 0);
+            put_uvar(out, 1);
+            put_uvar(out, 0);
+        }
+        Some(b) => {
+            put_uvar(out, b.run_columns().len() as u64);
+            for c in b.run_columns() {
+                put_bytes(out, c.name().as_bytes());
+                out.push(c.field_type().to_u8());
+                put_uvar(out, c.values().len() as u64);
+                put_cells(out, c.values());
+            }
+            put_uvar(out, b.num_sets() as u64);
+            for s in 0..b.num_sets() {
+                let set = b.set(s);
+                put_uvar(out, set.len() as u64);
+                for &(column, entry) in set {
+                    put_uvar(out, u64::from(column));
+                    put_uvar(out, u64::from(entry));
+                }
+            }
+        }
+    }
+    let mut k = 0usize;
+    let mut start = 0u32;
+    for (piece, p) in pieces.iter().enumerate() {
+        let end = start.saturating_add(p.rows);
+        let first = k;
+        while run_list.get(k).is_some_and(|&(e, _)| e < end) {
+            k += 1;
+        }
+        let Some(&(last_end, _)) = run_list.get(k) else {
+            return Err(ExtentError::InvalidFragment(format!(
+                "the runs end before piece {piece} does"
+            )));
+        };
+        put_uvar(out, (k - first + 1) as u64);
+        for &(e, set) in &run_list[first..=k] {
+            put_uvar(out, u64::from(set));
+            put_uvar(out, u64::from(e.min(end).saturating_sub(start)));
+        }
+        if last_end == end {
+            k += 1;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// Serialize a checked piece table, then a validated single-stream batch
 /// and its source row ordinals.
 fn encode_payload(
@@ -2089,30 +2337,7 @@ fn encode_payload(
         put_bytes(out, c.name.as_bytes());
         out.push(c.field_type.to_u8());
         put_bitmap(out, &c.validity, n);
-        match &c.cells {
-            DynCells::Str(v) => put_var_bytes(out, v),
-            DynCells::Bytes(cells) => {
-                put_var_bytes(out, &cells.values);
-                put_uvar(out, cells.nested.len() as u64);
-                for (slot, value) in &cells.nested {
-                    put_uvar(out, u64::from(*slot));
-                    put_attr(out, value);
-                }
-            }
-            DynCells::I64(v) => v.iter().for_each(|&x| put_ivar(out, x)),
-            DynCells::F64(v) => v
-                .iter()
-                .for_each(|x| out.extend_from_slice(&x.to_bits().to_le_bytes())),
-            DynCells::Bool(v) => {
-                let start = out.len();
-                out.resize(start + v.len().div_ceil(8), 0);
-                for (i, &x) in v.iter().enumerate() {
-                    if x {
-                        out[start + i / 8] |= 1 << (i % 8);
-                    }
-                }
-            }
-        }
+        put_cells(out, &c.cells);
     }
 
     if b.dyn_col_dicts.is_empty() {
@@ -2289,6 +2514,64 @@ impl<'a> Dec<'a> {
         Ok(out)
     }
 
+    /// `present` cells of `field_type`, as [`put_cells`] wrote them.
+    fn cells(
+        &mut self,
+        field_type: FieldType,
+        present: usize,
+        lens: &mut Vec<usize>,
+    ) -> DecResult<DynCells> {
+        Ok(match field_type {
+            FieldType::Str => DynCells::Str(self.var_bytes(present, lens)?),
+            FieldType::Bytes => {
+                let values = self.var_bytes(present, lens)?;
+                let nested_count = self.count(2)?;
+                let mut nested = Vec::with_capacity(nested_count);
+                let mut floor = 0u32;
+                for _ in 0..nested_count {
+                    let slot = self.u32var()?;
+                    if slot < floor || slot as usize >= present {
+                        return Err(format!(
+                            "nested slot {slot} is out of order or past {present} cells"
+                        ));
+                    }
+                    floor = slot + 1;
+                    let value = self.attr(0)?;
+                    if !matches!(value, AttrValue::List(_) | AttrValue::Map(_)) {
+                        return Err(format!("nested slot {slot} is not a List or Map"));
+                    }
+                    nested.push((slot, value));
+                }
+                DynCells::Bytes(BytesCells { values, nested })
+            }
+            FieldType::I64 => {
+                let mut v = Vec::with_capacity(present.min(self.remaining()));
+                for _ in 0..present {
+                    v.push(self.ivar()?);
+                }
+                DynCells::I64(v)
+            }
+            FieldType::F64 => {
+                let raw = self.take(present.checked_mul(8).ok_or("f64 cells overflow")?)?;
+                DynCells::F64(
+                    raw.as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|c| f64::from_bits(u64::from_le_bytes(*c)))
+                        .collect(),
+                )
+            }
+            FieldType::Bool => {
+                let bits = self.take(present.div_ceil(8))?;
+                DynCells::Bool(
+                    (0..present)
+                        .map(|i| (bits[i / 8] >> (i % 8)) & 1 == 1)
+                        .collect(),
+                )
+            }
+        })
+    }
+
     fn attr(&mut self, depth: usize) -> DecResult<AttrValue> {
         if depth > MAX_ATTR_DEPTH {
             return Err("attribute nesting too deep".into());
@@ -2326,7 +2609,7 @@ impl<'a> Dec<'a> {
 }
 
 /// The piece table, source row ordinals and batch of a fragment payload.
-type Decoded = (Vec<Piece>, Vec<u64>, ColumnarLogBatch);
+type Decoded = (Vec<Piece>, Vec<u64>, RunLogBatch);
 
 /// Decode a fragment payload, `lens` a buffer for value lengths.
 fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
@@ -2401,56 +2684,7 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
         let field_type =
             FieldType::from_u8(type_byte).ok_or_else(|| format!("field type {type_byte}"))?;
         let validity = d.bitmap(n)?;
-        let present = validity.count_present();
-        let cells = match field_type {
-            FieldType::Str => DynCells::Str(d.var_bytes(present, lens)?),
-            FieldType::Bytes => {
-                let values = d.var_bytes(present, lens)?;
-                let nested_count = d.count(2)?;
-                let mut nested = Vec::with_capacity(nested_count);
-                let mut floor = 0u32;
-                for _ in 0..nested_count {
-                    let slot = d.u32var()?;
-                    if slot < floor || slot as usize >= present {
-                        return Err(format!(
-                            "nested slot {slot} is out of order or past {present} cells"
-                        ));
-                    }
-                    floor = slot + 1;
-                    let value = d.attr(0)?;
-                    if !matches!(value, AttrValue::List(_) | AttrValue::Map(_)) {
-                        return Err(format!("nested slot {slot} is not a List or Map"));
-                    }
-                    nested.push((slot, value));
-                }
-                DynCells::Bytes(BytesCells { values, nested })
-            }
-            FieldType::I64 => {
-                let mut v = Vec::with_capacity(present.min(d.remaining()));
-                for _ in 0..present {
-                    v.push(d.ivar()?);
-                }
-                DynCells::I64(v)
-            }
-            FieldType::F64 => {
-                let raw = d.take(present.checked_mul(8).ok_or("f64 cells overflow")?)?;
-                DynCells::F64(
-                    raw.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|c| f64::from_bits(u64::from_le_bytes(*c)))
-                        .collect(),
-                )
-            }
-            FieldType::Bool => {
-                let bits = d.take(present.div_ceil(8))?;
-                DynCells::Bool(
-                    (0..present)
-                        .map(|i| (bits[i / 8] >> (i % 8)) & 1 == 1)
-                        .collect(),
-                )
-            }
-        };
+        let cells = d.cells(field_type, validity.count_present(), lens)?;
         b.dyn_columns.push(DynColumn {
             name,
             field_type,
@@ -2512,10 +2746,60 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
         }
         b.residual_attrs.push(row);
     }
+
+    let run_column_count = d.count(3)?;
+    let mut run_columns = Vec::with_capacity(run_column_count);
+    for _ in 0..run_column_count {
+        let name = d.string()?;
+        let type_byte = d.u8()?;
+        let field_type =
+            FieldType::from_u8(type_byte).ok_or_else(|| format!("field type {type_byte}"))?;
+        let entries = d.count(0)?;
+        run_columns.push(RunColumn::new(name, d.cells(field_type, entries, lens)?));
+    }
+    let set_count = d.count(1)?;
+    let mut set_ends = Vec::with_capacity(set_count);
+    let mut set_pairs = Vec::new();
+    for _ in 0..set_count {
+        let pairs = d.count(2)?;
+        set_pairs.reserve(pairs);
+        for _ in 0..pairs {
+            set_pairs.push((d.u32var()?, d.u32var()?));
+        }
+        set_ends.push(u32::try_from(set_pairs.len()).map_err(|_| "set pairs pass u32")?);
+    }
+    let mut run_sets = Vec::new();
+    let mut run_ends = Vec::new();
+    let mut start = 0u64;
+    for (k, p) in pieces.iter().enumerate() {
+        let runs = d.count(2)?;
+        let mut end = 0u32;
+        for _ in 0..runs {
+            run_sets.push(d.u32var()?);
+            let rel = d.u32var()?;
+            if rel <= end || rel > p.rows {
+                return Err(format!(
+                    "piece {k} has a run ending at {rel} after {end}, in {} rows",
+                    p.rows
+                ));
+            }
+            end = rel;
+            run_ends.push(u32::try_from(start + u64::from(rel)).map_err(|_| "run end passes u32")?);
+        }
+        if end != p.rows {
+            return Err(format!(
+                "piece {k}'s runs end at {end}, the piece at {}",
+                p.rows
+            ));
+        }
+        start += u64::from(p.rows);
+    }
     if d.remaining() != 0 {
         return Err(format!("{} trailing bytes", d.remaining()));
     }
-    Ok((pieces, source_rows, b))
+    let batch = RunLogBatch::new(b, run_columns, set_pairs, set_ends, run_sets, run_ends)
+        .map_err(|e| format!("run batch: {e}"))?;
+    Ok((pieces, source_rows, batch))
 }
 
 /// Decode a spilled directory segment of writer `writer`'s entries.
@@ -4641,6 +4925,11 @@ mod tests {
     /// input 1 of 2 rows, input 1 + 2 of 3 rows, input 3 + 1 of 2 rows.
     const THREE_PIECE_TABLE: [u8; 7] = [3, 1, 2, 2, 3, 1, 2];
 
+    /// The run tier ending [`three_piece_reader`]'s payload: no run
+    /// columns, one set (the empty set 0), then per piece one run of set 0
+    /// ending at the piece's row count.
+    const THREE_PIECE_RUN_TIER: [u8; 12] = [0, 1, 0, 1, 0, 2, 1, 0, 3, 1, 0, 2];
+
     /// Rewrite the extent holding only `e`'s frame: its payload passed
     /// through `edit`, under format byte `format`, compressed again when it
     /// was, with a crc of its own. The reader lists the rewritten frame in
@@ -4725,7 +5014,7 @@ mod tests {
     #[test]
     fn a_piece_table_that_disagrees_with_its_entry_is_corrupt() {
         type Edit = fn(&mut Vec<u8>);
-        let cases: [(&str, Edit, &str); 4] = [
+        let cases: [(&str, Edit, &str); 5] = [
             (
                 "last input 4 to 5",
                 |p| p[5] += 1,
@@ -4741,8 +5030,20 @@ mod tests {
                 |p| {
                     p[2] += 1;
                     p[4] -= 1;
+                    let tier = p.len() - THREE_PIECE_RUN_TIER.len();
+                    assert_eq!(p[tier..], THREE_PIECE_RUN_TIER);
+                    p[tier + 5] += 1;
+                    p[tier + 8] -= 1;
                 },
                 "piece 0's rows are not sorted",
+            ),
+            (
+                "piece 1's first row moved to piece 0, runs as written",
+                |p| {
+                    p[2] += 1;
+                    p[4] -= 1;
+                },
+                "piece 0's runs end at 2, the piece at 3",
             ),
             (
                 "middle input 3 to 2",
@@ -4787,35 +5088,71 @@ mod tests {
         }
     }
 
-    /// A frame of the previous format, its payload without a piece table and
-    /// its crc matching, is stale, not corrupt; so is a current frame whose
-    /// format byte says the previous one.
+    /// A frame of an earlier format with its crc matching is stale, not
+    /// corrupt, through every read: format 3, the payload without its run
+    /// tier, and format 2, without its piece table either. So is a current
+    /// frame whose format byte says 3. The format 3 payload under this
+    /// build's format byte is corrupt, so the byte is what tells them apart.
     #[test]
-    fn a_frame_of_the_previous_format_is_stale() {
+    fn a_frame_of_an_earlier_format_is_stale() {
+        assert_eq!(FORMAT, 4);
+        let drop_run_tier = |p: &mut Vec<u8>| {
+            let tier = p.len() - THREE_PIECE_RUN_TIER.len();
+            assert_eq!(p[tier..], THREE_PIECE_RUN_TIER);
+            p.truncate(tier);
+        };
         for codec in CODECS {
+            for format in [3u8, 2] {
+                let unit = unit_dir();
+                let (r, path, e) = three_piece_reader(&unit, codec);
+                let old = forge(&r, &path, e, format, |p| {
+                    drop_run_tier(p);
+                    if format == 2 {
+                        p.drain(..THREE_PIECE_TABLE.len());
+                    }
+                });
+                let frame = std::fs::read(&path).expect("extent");
+                assert_eq!(crc32c::crc32c(&frame), old.crc);
+                let stale = |res: Result<usize>| match res {
+                    Err(ExtentError::StaleFormat { offset, why, .. }) => {
+                        assert_eq!(offset, 0);
+                        assert!(why.contains(&format!("format {format}")), "{why}");
+                    }
+                    other => panic!("{codec:?} {format}: expected StaleFormat, got {other:?}"),
+                };
+                stale(r.read_entries(&[old]).map(|f| f.len()));
+                stale(r.read_entries_runs(&[old]).map(|f| f.len()));
+                // A range is read once, even when the read fails.
+                if format == 3 {
+                    stale(r.read_range_runs(0).map(|f| f.len()));
+                } else {
+                    stale(r.read_range(0).map(|f| f.len()));
+                }
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+
             let unit = unit_dir();
             let (r, path, e) = three_piece_reader(&unit, codec);
-            let old = forge(&r, &path, e, FORMAT - 1, |p| {
-                p.drain(..THREE_PIECE_TABLE.len());
-            });
-            let frame = std::fs::read(&path).expect("extent");
-            assert_eq!(crc32c::crc32c(&frame), old.crc);
-            let stale = |res: Result<Vec<ScratchFragment>>| match res {
-                Err(ExtentError::StaleFormat { offset, why, .. }) => {
-                    assert_eq!(offset, 0);
-                    assert!(why.contains(&format!("format {}", FORMAT - 1)), "{why}");
+            patch(&path, 4, |_| 3);
+            match r.read_entries(&[e]) {
+                Err(ExtentError::StaleFormat { why, .. }) => {
+                    assert!(why.contains("format 3"), "{why}");
                 }
                 other => panic!("{codec:?}: expected StaleFormat, got {other:?}"),
-            };
-            stale(r.read_entries(&[old]));
-            stale(r.read_range(0));
+            }
             drop(r);
             std::fs::remove_dir_all(&unit).expect("cleanup");
 
             let unit = unit_dir();
             let (r, path, e) = three_piece_reader(&unit, codec);
-            patch(&path, 4, |_| FORMAT - 1);
-            stale(r.read_entries(&[e]));
+            let unversioned = forge(&r, &path, e, FORMAT, drop_run_tier);
+            match r.read_entries(&[unversioned]) {
+                Err(ExtentError::Corrupt { why, .. }) => {
+                    assert!(why.contains("wanted"), "{codec:?}: {why}");
+                }
+                other => panic!("{codec:?}: expected Corrupt, got {other:?}"),
+            }
             drop(r);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
@@ -4842,6 +5179,8 @@ mod tests {
                 let frame = &bytes[e.offset as usize..(e.offset + u64::from(e.len)) as usize];
                 let mut payload = Vec::new();
                 encode_payload(&mut payload, pieces, src, b).expect("encode");
+                encode_run_tier(&mut payload, pieces, None, &[(b.num_rows as u32, 0)])
+                    .expect("run tier");
                 let raw_len = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
                 assert_eq!(raw_len as usize, payload.len());
                 let body = &frame[FRAME_HEADER_BYTES..];
@@ -5409,6 +5748,493 @@ mod tests {
                 built.push((stream(s), table, ordinals, b));
             }
             built
+        }
+    }
+
+    /// The run tier through scratch: a run batch pushed with
+    /// `push_run_pieces` reads back with its runs clipped to each piece.
+    mod runs {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A run column's table: `values` as the cells of a one-column
+        /// batch, so a nested `List` or `Map` keeps its original as a cell
+        /// does.
+        fn table(values: &[AttrValue]) -> DynCells {
+            let recs: Vec<_> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| record(stream(0), i as i64, "", vec![("t".into(), v.clone())]))
+                .collect();
+            let mut b = batch_of(&recs);
+            assert_eq!(b.dyn_columns.len(), 1, "one column of one type");
+            let c = b.dyn_columns.pop().expect("column");
+            assert_eq!(c.cells.len(), values.len(), "every value a cell");
+            c.cells
+        }
+
+        /// The batch's runs as (rows, set).
+        fn runs_of(b: &RunLogBatch) -> Vec<(Range<usize>, u32)> {
+            (0..b.num_runs()).map(|k| b.run(k).expect("run")).collect()
+        }
+
+        /// `b`'s runs clipped to each piece, in the batch's rows.
+        fn clipped(b: &RunLogBatch, pieces: &[Piece]) -> Vec<(Range<usize>, u32)> {
+            let mut out = Vec::new();
+            let mut start = 0;
+            for p in pieces {
+                let end = start + p.rows as usize;
+                for (rows, set) in runs_of(b) {
+                    let (lo, hi) = (rows.start.max(start), rows.end.min(end));
+                    if lo < hi {
+                        out.push((lo..hi, set));
+                    }
+                }
+                start = end;
+            }
+            out
+        }
+
+        /// `b` with its runs replaced by `runs`.
+        fn with_runs(b: &RunLogBatch, runs: &[(Range<usize>, u32)]) -> RunLogBatch {
+            let mut pairs = Vec::new();
+            let mut ends = Vec::new();
+            for s in 0..b.num_sets() {
+                pairs.extend_from_slice(b.set(s));
+                ends.push(pairs.len() as u32);
+            }
+            RunLogBatch::new(
+                b.cells().clone(),
+                b.run_columns().to_vec(),
+                pairs,
+                ends,
+                runs.iter().map(|r| r.1).collect(),
+                runs.iter().map(|r| r.0.end as u32).collect(),
+            )
+            .expect("the same batch with other runs")
+        }
+
+        /// `b` as the payload of a fragment of `pieces`: every byte of both
+        /// tiers, `f64` bit patterns and nested originals included.
+        fn payload(pieces: &[Piece], src: &[u64], b: &RunLogBatch) -> Vec<u8> {
+            let mut out = Vec::new();
+            encode_payload(&mut out, pieces, src, b.cells()).expect("cells");
+            let list: Vec<(u32, u32)> = runs_of(b)
+                .into_iter()
+                .map(|(rows, set)| (rows.end as u32, set))
+                .collect();
+            encode_run_tier(&mut out, pieces, Some(b), &list).expect("runs");
+            out
+        }
+
+        /// The run columns as (name, type, cells), `f64` cells by bit
+        /// pattern, nested originals included, without the payload encoder.
+        fn tables(b: &RunLogBatch) -> Vec<(String, u8, String)> {
+            b.run_columns()
+                .iter()
+                .map(|c| {
+                    let cells = match c.values() {
+                        DynCells::F64(v) => {
+                            format!("{:x?}", v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+                        }
+                        other => format!("{other:?}"),
+                    };
+                    (c.name().to_string(), c.field_type().to_u8(), cells)
+                })
+                .collect()
+        }
+
+        fn whole(rows: usize) -> [Piece; 1] {
+            [Piece {
+                input_ordinal: 0,
+                rows: rows as u32,
+            }]
+        }
+
+        /// Push `b` as one fragment of `pieces` under every codec and read it
+        /// back through every read. The run-form reads give `b` with its
+        /// runs clipped to the pieces, byte for byte, and each piece's slice
+        /// equals `b`'s; the columnar read gives `b.to_columnar()`.
+        fn round_trip(
+            s: StreamKey,
+            pieces: &[Piece],
+            src: &[u64],
+            b: &RunLogBatch,
+        ) -> std::result::Result<(), TestCaseError> {
+            let want_runs = clipped(b, pieces);
+            let want = payload(pieces, src, &with_runs(b, &want_runs));
+            let expanded = b.to_columnar().expect("expand");
+            for codec in CODECS {
+                let unit = unit_dir();
+                let mut w =
+                    codec_writer(&unit, one_range(s.ordinal..s.ordinal + 1), 1 << 20, codec);
+                w.push_run_pieces(s, pieces, src, b).expect("push");
+                let r = w.finish().expect("finish");
+                let entries = r.entries(0).expect("entries");
+                let by_entry = r.read_entries_runs(&entries).expect("read_entries_runs");
+                let columnar = r.read_entries(&entries).expect("read_entries");
+                let by_range = r.read_range_runs(0).expect("read_range_runs");
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+                prop_assert_eq!((by_entry.len(), by_range.len(), columnar.len()), (1, 1, 1));
+                for g in [&by_entry[0], &by_range[0]] {
+                    prop_assert_eq!(g.stream, s);
+                    prop_assert_eq!(g.pieces(), pieces);
+                    prop_assert_eq!(&g.source_rows[..], src);
+                    prop_assert_eq!(runs_of(&g.batch), want_runs.clone());
+                    prop_assert_eq!(tables(&g.batch), tables(b));
+                    prop_assert_eq!(payload(pieces, src, &g.batch), want.clone(), "{:?}", codec);
+                    for k in 0..pieces.len() {
+                        let rows = g.piece_rows(k).expect("piece");
+                        let at = &src[rows.clone()];
+                        let got = g.batch.slice(rows.clone()).expect("slice read");
+                        let exp = b.slice(rows.clone()).expect("slice pushed");
+                        prop_assert_eq!(runs_of(&got), runs_of(&exp));
+                        prop_assert_eq!(
+                            payload(&whole(rows.len()), at, &got),
+                            payload(&whole(rows.len()), at, &exp)
+                        );
+                    }
+                }
+                let got = &columnar[0].batch;
+                prop_assert_eq!(encoded(src, got), encoded(src, &expanded));
+                prop_assert_eq!(format!("{got:?}"), format!("{expanded:?}"));
+            }
+            Ok(())
+        }
+
+        /// Stream 2's fragment of pieces from inputs 1, 3 and 4 (2, 3 and 2
+        /// rows). Run columns `host` (Str, with an empty string), `n` (F64:
+        /// -0.0 and a NaN payload) and `nest` (Bytes: a List and a Map
+        /// original); a cell column `c` on rows 0 and 6. Run 0 (rows 0..4,
+        /// set 1: `a`, the NaN, the List) spans the piece 0/1 bound, run 1
+        /// (rows 4..7, set 2: the empty string, -0.0, the Map) the piece 1/2
+        /// bound.
+        fn spanning() -> (StreamKey, Vec<Piece>, Vec<u64>, RunLogBatch) {
+            let s = stream(2);
+            let mut recs = Vec::new();
+            for (i, ts) in [10, 20, 5, 6, 7, 30, 40].into_iter().enumerate() {
+                let attrs = if i == 0 || i == 6 {
+                    vec![("c".to_string(), AttrValue::Str(format!("cell{i}")))]
+                } else {
+                    vec![]
+                };
+                recs.push(record(s, ts, "row", attrs));
+            }
+            let cells = batch_of(&recs);
+            let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+            let columns = vec![
+                RunColumn::new(
+                    "host".into(),
+                    table(&["a", "b", ""].map(|v| AttrValue::Str(v.into()))),
+                ),
+                RunColumn::new(
+                    "n".into(),
+                    table(&[AttrValue::F64(-0.0), AttrValue::F64(nan)]),
+                ),
+                RunColumn::new(
+                    "nest".into(),
+                    table(&[
+                        AttrValue::List(vec![AttrValue::I64(1), AttrValue::Str(String::new())]),
+                        AttrValue::Map(vec![("k".into(), AttrValue::F64(-0.0))]),
+                    ]),
+                ),
+            ];
+            let b = RunLogBatch::new(
+                cells,
+                columns,
+                vec![(0, 0), (1, 1), (2, 0), (0, 2), (1, 0), (2, 1)],
+                vec![0, 3, 6],
+                vec![1, 2],
+                vec![4, 7],
+            )
+            .expect("valid");
+            let pieces = [(1, 2), (3, 3), (4, 2)]
+                .map(|(input_ordinal, rows)| Piece {
+                    input_ordinal,
+                    rows,
+                })
+                .to_vec();
+            (s, pieces, vec![0, 1, 0, 1, 2, 0, 1], b)
+        }
+
+        /// Runs spanning piece bounds read back split at each bound, with
+        /// ends relative to their piece in the payload; the values (an
+        /// empty string, -0.0, a NaN payload, nested originals) survive.
+        #[test]
+        fn a_run_spanning_a_piece_bound_reads_back_clipped_to_each_piece() {
+            let (s, pieces, src, b) = spanning();
+            round_trip(s, &pieces, &src, &b).expect("round trip");
+
+            // Per piece: run count, then (set, end in the piece) per run.
+            let tail = [1, 1, 2, 2, 1, 2, 2, 3, 1, 2, 2];
+            let bytes = payload(&pieces, &src, &b);
+            assert_eq!(bytes[bytes.len() - tail.len()..], tail);
+
+            let unit = unit_dir();
+            let mut w = codec_writer(&unit, one_range(0..10), 1 << 20, Codec::Raw);
+            w.push_run_pieces(s, &pieces, &src, &b).expect("push");
+            let r = w.finish().expect("finish");
+            let got = r.read_range_runs(0).expect("read");
+            let runs = runs_of(&got[0].batch);
+            assert_eq!(runs, vec![(0..2, 1), (2..4, 1), (4..5, 2), (5..7, 2)]);
+            let expanded = got[0].batch.to_columnar().expect("expand");
+            let n = expanded
+                .dyn_columns
+                .iter()
+                .find(|c| c.name == "n")
+                .expect("n");
+            let DynCells::F64(v) = &n.cells else {
+                panic!("n is F64");
+            };
+            let bits: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(
+                bits,
+                [vec![0x7ff8_0000_dead_beef; 4], vec![(-0.0f64).to_bits(); 3]].concat()
+            );
+            let nest = expanded
+                .dyn_columns
+                .iter()
+                .find(|c| c.name == "nest")
+                .expect("nest");
+            let DynCells::Bytes(cells) = &nest.cells else {
+                panic!("nest is Bytes");
+            };
+            assert_eq!(
+                cells
+                    .nested
+                    .iter()
+                    .map(|(slot, _)| *slot)
+                    .collect::<Vec<_>>(),
+                (0..7).collect::<Vec<u32>>()
+            );
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+
+        /// `push_pieces(b)` writes the bytes `push_run_pieces(from_cells(b))`
+        /// writes, and the run-form read of it is one run of set 0 per piece.
+        #[test]
+        fn a_columnar_push_is_the_run_push_of_from_cells() {
+            let (ranges, frags) = generated_pieced();
+            let mut files = Vec::new();
+            for run_form in [false, true] {
+                let unit = unit_dir();
+                let mut w = writer(&unit, ranges.clone(), generated_config());
+                w.compressor = None;
+                for (s, pieces, src, b) in &frags {
+                    if run_form {
+                        let rb = RunLogBatch::from_cells(b.clone()).expect("from_cells");
+                        w.push_run_pieces(*s, pieces, src, &rb).expect("push runs");
+                    } else {
+                        w.push_pieces(*s, pieces, src, b).expect("push");
+                    }
+                }
+                let dir = w.dir().expect("dir").to_path_buf();
+                let r = w.finish().expect("finish");
+                let mut bytes = Vec::new();
+                for id in 0.. {
+                    match std::fs::read(extent_path(&dir, id)) {
+                        Ok(b) => bytes.push(b),
+                        Err(_) => break,
+                    }
+                }
+                assert!(!bytes.is_empty());
+                files.push(bytes);
+                for i in 0..ranges.len() {
+                    for f in r.read_range_runs(i).expect("read") {
+                        assert_eq!(f.batch.run_columns().len(), 0);
+                        let starts: Vec<_> = (0..f.pieces().len())
+                            .map(|k| (f.piece_rows(k).expect("piece"), 0))
+                            .collect();
+                        assert_eq!(runs_of(&f.batch), starts);
+                    }
+                }
+                drop(r);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+            assert_eq!(files[0], files[1]);
+        }
+
+        fn f64_value() -> impl Strategy<Value = f64> {
+            prop_oneof![
+                any::<u64>().prop_map(f64::from_bits),
+                Just(-0.0),
+                Just(0.0),
+                Just(f64::from_bits(0x7ff8_0000_0000_0001)),
+                Just(f64::from_bits(0xfff4_0000_dead_beef)),
+            ]
+        }
+
+        fn leaf() -> impl Strategy<Value = AttrValue> {
+            prop_oneof![
+                "[xy]{0,2}".prop_map(AttrValue::Str),
+                any::<i64>().prop_map(AttrValue::I64),
+                f64_value().prop_map(AttrValue::F64),
+                any::<bool>().prop_map(AttrValue::Bool),
+                proptest::collection::vec(any::<u8>(), 0..3).prop_map(AttrValue::Bytes),
+            ]
+        }
+
+        fn nested() -> impl Strategy<Value = AttrValue> {
+            let inner = leaf().prop_recursive(2, 6, 3, |inner| {
+                prop_oneof![
+                    proptest::collection::vec(inner.clone(), 0..3).prop_map(AttrValue::List),
+                    proptest::collection::vec(("[xy]", inner), 0..3).prop_map(AttrValue::Map),
+                ]
+            });
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..3).prop_map(AttrValue::List),
+                proptest::collection::vec(("[xy]", inner), 0..3).prop_map(AttrValue::Map),
+            ]
+        }
+
+        fn attr_value() -> impl Strategy<Value = AttrValue> {
+            prop_oneof![3 => leaf(), 1 => nested()]
+        }
+
+        /// A run column's table values, all of one cell type.
+        fn table_values() -> impl Strategy<Value = Vec<AttrValue>> {
+            use proptest::collection::vec;
+            prop_oneof![
+                vec("[xy]{0,2}".prop_map(AttrValue::Str), 1..4),
+                vec(any::<i64>().prop_map(AttrValue::I64), 1..4),
+                vec(f64_value().prop_map(AttrValue::F64), 1..4),
+                vec(any::<bool>().prop_map(AttrValue::Bool), 1..4),
+                vec(
+                    prop_oneof![vec(any::<u8>(), 0..3).prop_map(AttrValue::Bytes), nested(),],
+                    1..4
+                ),
+            ]
+        }
+
+        /// Pieces as (input delta, rows of cell attributes).
+        type GenPieces = Vec<(u32, Vec<Vec<(String, AttrValue)>>)>;
+
+        /// A run batch over generated pieces: cell attributes and run
+        /// columns share the names `a` to `c`, so one name can be run-form
+        /// on some rows and cell-form on others, or both under two types.
+        /// A run whose set lists a column the cell tier has on one of its
+        /// rows takes set 0 instead.
+        fn build(
+            gen_pieces: GenPieces,
+            columns: Vec<(String, Vec<AttrValue>)>,
+            sets: Vec<Vec<Option<u8>>>,
+            runs: Vec<(usize, u8)>,
+            dict: bool,
+        ) -> (StreamKey, Vec<Piece>, Vec<u64>, RunLogBatch) {
+            let s = stream(3);
+            let mut pieces = Vec::new();
+            let mut recs = Vec::new();
+            let mut src = Vec::new();
+            let mut input = 0;
+            for (delta, rows) in gen_pieces {
+                input += delta;
+                pieces.push(Piece {
+                    input_ordinal: input,
+                    rows: rows.len() as u32,
+                });
+                for (i, attrs) in rows.into_iter().enumerate() {
+                    recs.push(record(s, 100 + i as i64, "", attrs));
+                    src.push(i as u64);
+                }
+            }
+            let mut cells = batch_of(&recs);
+            if dict {
+                cells = cells.with_dictionaries();
+            }
+            let n = cells.num_rows;
+
+            let mut run_columns: Vec<RunColumn> = columns
+                .into_iter()
+                .map(|(name, values)| RunColumn::new(name, table(&values)))
+                .collect();
+            run_columns.sort_by(|x, y| {
+                (x.name(), x.field_type().to_u8()).cmp(&(y.name(), y.field_type().to_u8()))
+            });
+            run_columns.dedup_by(|x, y| x.name() == y.name() && x.field_type() == y.field_type());
+
+            let mut set_list: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
+            for set in sets {
+                set_list.push(
+                    set.iter()
+                        .zip(&run_columns)
+                        .enumerate()
+                        .filter_map(|(c, (entry, col))| {
+                            entry.map(|e| (c as u32, u32::from(e) % col.values().len() as u32))
+                        })
+                        .collect(),
+                );
+            }
+            let present = |pair: &(u32, u32), rows: Range<usize>| {
+                let col = &run_columns[pair.0 as usize];
+                cells.dyn_columns.iter().any(|c| {
+                    c.name == col.name()
+                        && c.field_type == col.field_type()
+                        && rows.clone().any(|r| c.validity.get(r))
+                })
+            };
+            let mut run_sets = Vec::new();
+            let mut run_ends = Vec::new();
+            let mut at = 0;
+            for (len, set) in runs {
+                if at >= n {
+                    break;
+                }
+                let end = (at + len).min(n);
+                let mut set = usize::from(set) % set_list.len();
+                if set_list[set].iter().any(|p| present(p, at..end)) {
+                    set = 0;
+                }
+                run_sets.push(set as u32);
+                run_ends.push(end as u32);
+                at = end;
+            }
+            if at < n {
+                run_sets.push(0);
+                run_ends.push(n as u32);
+            }
+            let mut pairs = Vec::new();
+            let mut ends = Vec::new();
+            for set in &set_list {
+                pairs.extend_from_slice(set);
+                ends.push(pairs.len() as u32);
+            }
+            let b = RunLogBatch::new(cells, run_columns, pairs, ends, run_sets, run_ends)
+                .expect("generated run batch");
+            (s, pieces, src, b)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+            /// Generated run batches over one to three pieces (every cell
+            /// type, -0.0, NaN payloads, nested originals, empty strings,
+            /// non-canonical runs and tables) round-trip through push and
+            /// every read.
+            #[test]
+            fn run_batches_round_trip_through_push_and_read(
+                gen_pieces in proptest::collection::vec(
+                    (
+                        1u32..3,
+                        proptest::collection::vec(
+                            proptest::collection::vec(("[a-c]", attr_value()), 0..3),
+                            1..6,
+                        ),
+                    ),
+                    1..4,
+                ),
+                columns in proptest::collection::vec(("[a-c]", table_values()), 0..4),
+                sets in proptest::collection::vec(
+                    proptest::collection::vec(any::<Option<u8>>(), 0..5),
+                    0..4,
+                ),
+                runs in proptest::collection::vec((1usize..6, any::<u8>()), 1..12),
+                dict in any::<bool>(),
+            ) {
+                let (s, pieces, src, b) = build(gen_pieces, columns, sets, runs, dict);
+                round_trip(s, &pieces, &src, &b)?;
+            }
         }
     }
 }
