@@ -481,8 +481,8 @@ touches anywhere in the object stays per row.
 |---|---|---|
 | Loader admission (future skew, type coercion, length caps, per-record attribute cap) | Vectorized per column, as above | Not reached: only the compaction route builds a run batch, from rows an L0 object already holds. A value the batch validation refuses as a cell is refused as a table entry |
 | Stream identity, `InconsistentStreamAttrs` | One blob per distinct stream id | Unchanged: the streams live in the wrapped batch |
-| Dynamic column assignment | Distinct `(name, type)` set, sorted and truncated at `max_dynamic_columns` | The same set, taken over the run tier and the cell tier together. A run column past the budget is expanded to cells before the build |
-| `attrs_raw` overflow | Static per `(name, type)`, row order and duplicate folding kept | Reached only through cells: an overflowed run column is expanded first, so the canonical bytes come from the columnar path |
+| Dynamic column assignment | Distinct `(name, type)` set, sorted and truncated at `max_dynamic_columns` | The same set, taken over the run tier and the cell tier of every batch pushed into the object plus the stream-level-only columns the build grants. A run column past the budget is expanded to cells at the start of the build, once that object-wide set is known, never per batch at push time (ADR-3853, R4 item 4) |
+| `attrs_raw` overflow | Static per `(name, type)`, row order and duplicate folding kept | Reached only through cells: an overflowed run column is expanded at the start of the build, so the canonical bytes come from the columnar path |
 | Value gather | Deleted; columns are contiguous | First version: a run fills its constant into the value vector and the existing stagers run. A run-aware stager must join equal runs left adjacent by absent rows |
 | Token bloom | Once per distinct value per block on a dictionary column | Once per (set, block) for a constant cell; staging is a set, so the bits are the same |
 | POSTINGS and NumStat merged view | One resolution, per column | The same resolution, stamped once per (set, stream, block) |
@@ -495,11 +495,10 @@ touches anywhere in the object stays per row.
 Decision 7's two tests stay as they are. A third, at the writer level in
 `ravel-logseg` (`tests/rlog_run_parity.rs`), is a proptest that writes
 `push_runs(b)` and `push_columnar(b.to_columnar())` and compares the
-objects byte for byte, under both page choices (`Exhaustive` and
-`Estimated`), over non-canonical run batches (equal adjacent runs,
-duplicate table values, unreferenced entries), a column run-form on some
-rows and cell-form on others, a run column past the column budget, and a
-batch past ADR-3853's per-batch set cap. Its seed file is checked in.
+objects byte for byte. Its required corpus is listed once, in ADR-3853's
+run-space input amendment (R5); it includes several batches pushed into
+one object, since the column budget is applied to the object-wide set.
+Its seed file is checked in.
 
 What it anchors is narrower than the first leg: both of its arms reach one
 build function, so it holds the run tier to the cell tier, not one object
