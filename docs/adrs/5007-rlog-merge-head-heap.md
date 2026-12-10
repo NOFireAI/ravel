@@ -77,7 +77,10 @@ exactly.
    `run_stream_pass` and `merge_cursor_batch`. Refill, decode, rebuild, part
    sizing and the record-count conservation gate are untouched. An exhausted
    head leaves the heap. A head whose next row belongs to a later stream stays
-   out until its stream's pass, exactly as `peek` returns `None` today.
+   out until its stream's pass, exactly as `peek` returns `None` today. A
+   head whose next row belongs to an earlier stream, which means that
+   stream's rows were not all emitted, still fails the pass with the same
+   invariant error `peek` raises today.
 4. **A pinned order.** A test builds merges over inputs with heavy timestamp
    overlap, ties, equal buckets and empty inputs, and compares the output rows
    and part bytes of the heap merge with the linear-scan merge it replaces.
@@ -145,7 +148,7 @@ Each band would count as a miss outside it.
 
 | ID | Title | Crates | Acceptance test | Risk | Deps |
 |---|---|---|---|---|---|
-| T1 | Heap head selection in both RLOG merge loops | ravel-maintain (rlog.rs, tests), crates/ravel-bench (overlapping-input generator option for `rlog_compaction_profile`) | `ravel-maintain` test `heap_merge_output_identical_to_scan_merge`: output rows and part bytes equal to the test-only linear-scan reference over overlapping, tied, equal-bucket and empty inputs at k = 1, 2, 64 and 1,024. Plus a selection-count test: key computations per emitted row ≤ 2 + 2·⌈log2 k⌉ | high | none |
+| T1 | Heap head selection in both RLOG merge loops | ravel-maintain (rlog.rs, tests), crates/ravel-bench (overlapping-input generator option for `rlog_compaction_profile`) | `ravel-maintain` test `heap_merge_output_identical_to_scan_merge`: output rows and part bytes equal to the test-only linear-scan reference over overlapping, tied, equal-bucket and empty inputs at k = 1, 2, 64 and 1,024. Plus a key-count test: no head key is recomputed for each emitted row (it counts key computations, not heap comparisons; cost per row against input count is pinned by T2) | high | none |
 | T2 | Re-measure profa and profb on the box | operator, AWS | The Consequences bands. For the byte-identical row: load once, copy the tenant's L0 objects to a second scratch bucket before any compaction, compact one copy with the pre-change binary and one with the new, and compare the L1 parts' bytes. | low | T1 |
 
 T1 is high risk: compaction writes the objects that replace L0 data. It rides
