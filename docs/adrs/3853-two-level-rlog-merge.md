@@ -1854,6 +1854,11 @@ range worker's share `U / W` and `P` the memory split target.
   whether the core share, the ceiling or a configured count set its worker
   count (`spill_worker_bound`, `range_worker_bound`).
 
+The encode task, spill worker and group memory counts above are what the
+route derives when no knob is set; a configured spill worker count, group
+memory or encode task count replaces the derived one, as the measurement
+knobs amendment below states.
+
 Why a quarter: it is the largest floor that keeps the measured run on the
 route at one worker. At `U` = 4,294,967,296 and `P` = 1,160,184,320 the
 derivation gives one range worker of two encode tasks and a window budget
@@ -2274,7 +2279,7 @@ another build's frames.
 
 ## Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)
 
-<!-- amendment-applies: none reason="adds four measurement knobs that default to the #4982 correction's derivation and two log fields; it retires no earlier wording" -->
+<!-- amendment-applies: sections="Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling" pointer="measurement knobs amendment" -->
 
 `CompactorConfig` carries four knobs for the scatter route: the spill's
 worker count (`rlog_scatter_spill_workers`) and group memory
