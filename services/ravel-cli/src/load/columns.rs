@@ -15,6 +15,13 @@ pub(super) struct ColumnIndex {
     pub(super) resource: Vec<(usize, usize)>,
     /// `(index, &AttrMap)` for each record attribute column.
     pub(super) record: Vec<(usize, usize)>,
+    /// One `Utf8` column per attribute entry with a `map_key`, projected out
+    /// of its `Map<Utf8, Utf8>` column by [`project_map_key`]. Column index
+    /// `batch.num_columns() + k` in `resource` or `record` names entry `k`;
+    /// read every attribute column through [`ColumnIndex::column`].
+    projected: Vec<ArrayRef>,
+    /// The batch's column count, where the projected indices start.
+    batch_columns: usize,
     /// The batch's columns with every mapped dictionary column resolved once.
     /// Read by the row path ([`build_record`]). Empty for an index built by
     /// [`ColumnIndex::locate`], whose columnar caller reads a dictionary
@@ -54,17 +61,27 @@ impl ColumnIndex {
                 None => Ok(None),
             }
         };
+        let batch_columns = batch.num_columns();
+        let mut projected: Vec<ArrayRef> = Vec::new();
+        let mut attr_column = |a: &AttrMap| -> Result<usize, String> {
+            let i = idx(&a.column)?;
+            let Some(key) = &a.map_key else {
+                return Ok(i);
+            };
+            projected.push(project_map_key(batch.column(i), &a.column, key)?);
+            Ok(batch_columns + projected.len() - 1)
+        };
         let resource = mapping
             .resource_attributes
             .iter()
             .enumerate()
-            .map(|(i, a)| Ok((idx(&a.column)?, i)))
+            .map(|(i, a)| Ok((attr_column(a)?, i)))
             .collect::<Result<Vec<_>, String>>()?;
         let record = mapping
             .attributes
             .iter()
             .enumerate()
-            .map(|(i, a)| Ok((idx(&a.column)?, i)))
+            .map(|(i, a)| Ok((attr_column(a)?, i)))
             .collect::<Result<Vec<_>, String>>()?;
         let ts = idx(&mapping.ts_column)?;
         let body = opt(&mapping.body_column)?;
@@ -81,8 +98,19 @@ impl ColumnIndex {
             span_id,
             resource,
             record,
+            projected,
+            batch_columns,
             columns: ResolvedColumns::none(),
         })
+    }
+
+    /// Column `i` of `batch`, or the projected map-key column `i` names when it
+    /// is past the batch's own columns.
+    pub(super) fn column<'a>(&'a self, batch: &'a RecordBatch, i: usize) -> &'a ArrayRef {
+        match i.checked_sub(self.batch_columns) {
+            Some(k) => self.projected.get(k).unwrap_or_else(|| batch.column(i)),
+            None => batch.column(i),
+        }
     }
 
     /// The array and index the row path reads the cell at (`row`, column `i`)
@@ -94,6 +122,13 @@ impl ColumnIndex {
         i: usize,
         row: usize,
     ) -> Result<(&'a ArrayRef, usize), String> {
+        if let Some(k) = i.checked_sub(self.batch_columns) {
+            let arr = self
+                .projected
+                .get(k)
+                .ok_or_else(|| format!("no projected map_key column at index {i}"))?;
+            return Ok((arr, row));
+        }
         self.columns.cell(batch, i, row)
     }
 
@@ -106,8 +141,74 @@ impl ColumnIndex {
         row: usize,
         read: impl FnOnce(&ArrayRef, usize) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.columns.read(batch, i, row, read)
+        let (arr, at) = self.cell(batch, i, row)?;
+        read(arr, at)
     }
+}
+
+/// Whether `ty` is a string type a `map_key` entry's map may carry as its key
+/// or value: `Utf8`, `LargeUtf8`, or either dictionary-encoded.
+fn is_map_string(ty: &DataType) -> bool {
+    match ty {
+        DataType::Utf8 | DataType::LargeUtf8 => true,
+        DataType::Dictionary(_, value) => matches!(**value, DataType::Utf8 | DataType::LargeUtf8),
+        _ => false,
+    }
+}
+
+/// Project the `Utf8` column a `map_key` attribute entry reads out of the
+/// `Map` column `arr` (named `column`): row `r` holds the value of the first
+/// entry of row `r`'s map whose key equals `key`, or null when the map is
+/// null, lacks the key, or holds a null value there. Keys and values may each
+/// be `Utf8`, `LargeUtf8`, or dictionary-encoded `Utf8`/`LargeUtf8`; any other
+/// column type is refused, naming the column and its Arrow type.
+pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result<ArrayRef, String> {
+    let refuse = || {
+        format!(
+            "mapped column {column:?} is read with map_key {key:?}, which needs a Map<Utf8, Utf8> \
+             column, but its Arrow type is {:?}",
+            arr.data_type()
+        )
+    };
+    let DataType::Map(entries, _) = arr.data_type() else {
+        return Err(refuse());
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return Err(refuse());
+    };
+    let [key_field, value_field] = fields.iter().collect::<Vec<_>>()[..] else {
+        return Err(refuse());
+    };
+    if !is_map_string(key_field.data_type()) || !is_map_string(value_field.data_type()) {
+        return Err(refuse());
+    }
+    let map = arr.as_any().downcast_ref::<MapArray>().ok_or_else(refuse)?;
+    let keys = str_src(map.keys());
+    let values = str_src(map.values());
+    let offsets = map.value_offsets();
+    let mut out = arrow::array::StringBuilder::with_capacity(map.len(), 0);
+    for row in 0..map.len() {
+        if map.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let (start, end) = match (offsets.get(row), offsets.get(row + 1)) {
+            (Some(s), Some(e)) => (
+                usize::try_from(*s).map_err(|_| refuse())?,
+                usize::try_from(*e).map_err(|_| refuse())?,
+            ),
+            _ => return Err(format!("map column {column:?} has no offsets for row {row}")),
+        };
+        let mut found = None;
+        for entry in start..end {
+            if keys.get_ref(entry)? == Some(key) {
+                found = values.get_ref(entry)?;
+                break;
+            }
+        }
+        out.append_option(found);
+    }
+    Ok(Arc::new(out.finish()))
 }
 
 /// Build one [`NormalizedLogRecord`] from row `row` of `batch`, applying the

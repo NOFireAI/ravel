@@ -134,7 +134,7 @@ pub(super) fn build_columnar_batch(
         };
         for (ci, mi) in &cols.record {
             let (cells, bytes) =
-                cell_capacity_hint(span.column(*ci), mapping.attributes[*mi].value_type);
+                cell_capacity_hint(cols.column(span, *ci), mapping.attributes[*mi].value_type);
             let hint = &mut slot_hint[slot_of_attr[*mi]];
             hint.0 = hint.0.saturating_add(cells);
             hint.1 = hint.1.saturating_add(bytes);
@@ -204,7 +204,7 @@ pub(super) fn build_columnar_batch(
                 (
                     *mi,
                     attr_src(
-                        span.column(*ci),
+                        cols.column(span, *ci),
                         mapping.resource_attributes[*mi].value_type,
                     ),
                 )
@@ -219,7 +219,7 @@ pub(super) fn build_columnar_batch(
                 (
                     *mi,
                     slot_of_attr[*mi],
-                    attr_src(span.column(*ci), mapping.attributes[*mi].value_type),
+                    attr_src(cols.column(span, *ci), mapping.attributes[*mi].value_type),
                 )
             })
             .collect();

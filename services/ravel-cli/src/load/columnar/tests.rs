@@ -886,6 +886,7 @@ fn gen_spans_and_mapping(
         key: "service.name".to_string(),
         column: "res".to_string(),
         value_type: ColType::Str,
+        map_key: None,
     }];
     mapping.attributes = cols
         .iter()
@@ -893,6 +894,7 @@ fn gen_spans_and_mapping(
             key: c.key.clone(),
             column: c.column.clone(),
             value_type: c.ty,
+            map_key: None,
         })
         .collect();
     (spans, mapping)
