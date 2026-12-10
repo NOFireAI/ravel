@@ -76,9 +76,10 @@ pub struct AttrMap {
     pub value_type: ColType,
     /// Read one entry of a `Map<Utf8, Utf8>` column rather than a scalar
     /// column (logs only, ADR-5008): the attribute's value for a row is the
-    /// value of the first map entry whose key equals this string. A null map,
-    /// a map without the key, or a null value gives the row no attribute of
-    /// this name, as a null scalar cell does. Requires `type = "str"`.
+    /// value of the map entry whose key equals this string. A null map, a map
+    /// without the key, or a null value gives the row no attribute of this
+    /// name, as a null scalar cell does. A map holding the key more than once,
+    /// or a null key, is a row rejection. Requires `type = "str"`.
     #[serde(default)]
     pub map_key: Option<String>,
 }

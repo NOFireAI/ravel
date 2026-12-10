@@ -1080,7 +1080,47 @@ fn a_dynamic_cell_past_the_column_byte_limit_is_a_load_error_naming_the_column()
 /// proptest budget below.
 #[test]
 fn slot_table_build_matches_map_build_48_columns() {
-    assert_same_batch(1_000, 3, 48, 20, 20, 0x5EED_0000_0000_0001);
+    let seed = 0x5EED_0000_0000_0001;
+    assert!(
+        gen_cols(48, seed, 20).iter().any(|c| c.map_key),
+        "the case compares at least one map_key column"
+    );
+    assert_same_batch(1_000, 3, 48, 20, 20, seed);
+}
+
+/// A generated map_key column reads through the reference build too: the two
+/// builds agree on a batch of map_key columns alone, and the reference reads
+/// the projected values, not the map column.
+#[test]
+fn the_reference_build_reads_map_key_columns_like_production() {
+    let cols: Vec<GenCol> = (0..4)
+        .map(|i| GenCol {
+            column: format!("c{i}"),
+            key: format!("k{}", i % 2),
+            ty: ColType::Str,
+            dict: false,
+            map_key: true,
+        })
+        .collect();
+    let seed = 0x5EED_0000_0000_0002;
+    let (spans, mapping) = gen_spans_and_mapping(200, 2, &cols, seed, 30);
+    let want = build_columnar_batch_reference(&spans, &mapping, &LogIngestLimits::default(), NOW_NS)
+        .unwrap_or_else(|_| panic!("reference build"));
+    let names: Vec<&str> = want.dyn_columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["k0", "k1"],
+        "the reference materialized the projected map values"
+    );
+    let got = build_columnar_batch(
+        &spans,
+        &mapping,
+        &LogIngestLimits::default(),
+        &TenantRules::none(),
+        NOW_NS,
+    )
+    .unwrap_or_else(|_| panic!("production build"));
+    assert_eq!(got, want);
 }
 
 /// Every attribute column null across the whole batch: the map held no entry

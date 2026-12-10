@@ -1053,8 +1053,12 @@ map_key = "k8s.pod.name"
 type = "str"
 ```
 
-- For each row, the value is the value of the first map entry whose key
-  equals `map_key`.
+- For each row, the value is the value of the map entry whose key equals
+  `map_key`.
+- A row whose map holds `map_key` more than once, even with equal values, or
+  holds a null key, is refused: the load stops at that row, and the error
+  names the row, the column and the key. Both are refused because which
+  value reached the record would otherwise be decided silently.
 - A row whose map is null, whose map lacks the key, or whose entry holds a
   null value gets no attribute of that name, the same as a null scalar cell.
   Its stream id is the one its other resource attributes give.
