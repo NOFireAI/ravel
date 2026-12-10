@@ -16629,6 +16629,7 @@ mod tests {
         use crate::clock::Clock;
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
 
+        mod heap_merge;
         mod scatter_differential;
 
         /// The rlog memory target (pass floor) of the unkeyed fixtures. A pass
