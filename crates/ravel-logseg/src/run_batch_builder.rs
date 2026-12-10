@@ -369,11 +369,13 @@ impl RunBatchBuilder {
     /// The built batch, leaving this builder empty. Refused, and the
     /// builder left refusing, after a failed append; refused too when a
     /// column's cell-form run values pass its byte limit, or the batch fails
-    /// [`RunLogBatch::new`].
+    /// [`RunLogBatch::new`]. A refused take has already moved the rows out,
+    /// so it too leaves the builder refusing every later append and take.
     pub fn take(&mut self) -> Result<RunLogBatch, LogSegError> {
         if self.poisoned {
             return Err(poisoned());
         }
+        self.poisoned = true;
         let cells = self.cells.take()?;
         let columns = std::mem::take(&mut self.columns);
         let mut set_pairs = std::mem::take(&mut self.set_pairs);
@@ -413,8 +415,9 @@ impl RunBatchBuilder {
             .filter_map(|&c| columns[c].take())
             .map(|c| RunColumn::new(c.name, c.values))
             .collect();
-        RunLogBatch::new(cells, run_columns, set_pairs, set_ends, run_sets, run_ends)
-            .map_err(LogSegError::from)
+        let batch = RunLogBatch::new(cells, run_columns, set_pairs, set_ends, run_sets, run_ends)?;
+        self.poisoned = false;
+        Ok(batch)
     }
 
     /// The built batch; see [`Self::take`].
@@ -848,10 +851,81 @@ fn content_hash(batch: &RunLogBatch, s: usize) -> u64 {
 
 fn poisoned() -> LogSegError {
     LogSegError::LimitExceeded(
-        "an earlier append failed partway, so the builder holds a partial row set".into(),
+        "an earlier append or take failed partway, so the builder holds an incomplete row set"
+            .into(),
     )
 }
 
 fn unmapped() -> LogSegError {
     LogSegError::MalformedColumnarBatch("a source set was left unmapped".into())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use ravel_types::logstream::LogStreamId;
+
+    use super::*;
+    use crate::record::LogRecord;
+
+    /// `n` rows of one stream, no attributes, as one run of the empty set.
+    fn source(n: usize) -> RunLogBatch {
+        let records: Vec<LogRecord> = (0..n as i64)
+            .map(|ts_ns| LogRecord {
+                stream_id: LogStreamId([0; 16]),
+                stream_attrs: vec![0],
+                ts_ns,
+                observed_ts_ns: ts_ns,
+                severity_num: 0,
+                severity_text: "INFO".into(),
+                body: format!("b{ts_ns}"),
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: Vec::new(),
+            })
+            .collect();
+        RunLogBatch::new(
+            ColumnarLogBatch::from_records(&records),
+            Vec::new(),
+            Vec::new(),
+            vec![0],
+            vec![0],
+            vec![n as u32],
+        )
+        .expect("source")
+    }
+
+    fn assert_poisoned<T: std::fmt::Debug>(result: Result<T, LogSegError>, what: &str) {
+        match result {
+            Err(LogSegError::LimitExceeded(msg)) => {
+                assert!(msg.contains("failed partway"), "{what}: {msg}")
+            }
+            other => panic!("{what} after a failed take: {other:?}"),
+        }
+    }
+
+    /// A take that fails after moving the rows out, here at
+    /// [`RunLogBatch::new`] over a run naming a set that does not exist,
+    /// leaves the builder refusing the next take and the next append instead
+    /// of returning a batch without the appended rows.
+    #[test]
+    fn a_failed_take_refuses_every_later_take_and_append() {
+        let src_batch = source(3);
+        let mut src = RunAppendSource::new(&src_batch).expect("source");
+        let mut b = RunBatchBuilder::new();
+        b.append_rows(&mut src, 0..3).expect("append");
+        assert_eq!(b.run_sets.len(), 1, "one run");
+        b.run_sets[0] = 99;
+
+        match b.take() {
+            Err(LogSegError::MalformedColumnarBatch(msg)) => {
+                assert!(msg.contains("99"), "the refusal names the set: {msg}")
+            }
+            other => panic!("take over a run of set 99: {other:?}"),
+        }
+        assert_poisoned(b.take(), "take");
+        assert_poisoned(b.append_rows(&mut src, 0..1), "append");
+        assert_poisoned(b.take(), "take after the refused append");
+    }
 }
