@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2cd00211a0beb8cfbc8183c8312b7ab70379fdc4b212e6a5ee3cb3c7e80a7abb # shrinks to ([BatchSpec { rows: [(0, 0, []), (0, 0, [(0, I64(0))]), (0, 0, []), (0, 0, [(0, I64(0))]), (0, 0, [(0, List([])), (0, I64(0))]), (0, 0, [(1, F64(0.0))]), (0, 0, []), (0, 0, []), (0, 0, [(1, Str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), (3, Str("a")), (1, Str(""))]), (0, 0, [(1, Str(""))]), (0, 0, [(0, Str("")), (3, F64(0.0))]), (0, 0, []), (0, 0, [(0, Str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), (1, Str(""))]), (0, 0, [(0, Str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]), (0, 0, []), (0, 0, []), (0, 0, [])], tables: [(0, Str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), (0, Str(""))], sets: [[], [(0, 5608920491866099058)]], runs: [(2, 110845720987415321), (8, 16955307432942856370)], dicts: false }], Index(0), 1024, 1, 300, 1, false)
+cc 1d14dd6e16198886520e15ef760a10952da87627596ab70c24354914f6ac7163 # shrinks to ([BatchSpec { rows: [(1, 0, []), (0, 0, []), (0, 0, []), (2, 8042228712768, []), (1, 0, []), (0, 0, []), (0, 0, []), (0, 0, []), (0, 0, []), (0, 0, [])], tables: [(0, Str(""))], sets: [[(0, 0)]], runs: [(4, 1201560907549429)], dicts: false }], Index(0), 2, 1, 300, 1, false)

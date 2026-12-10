@@ -763,7 +763,22 @@ impl BlockEncoder<'_> {
         zstd_level: i32,
         choice: PageChoice,
     ) -> Result<BlockWriteOut, LogSegError> {
-        self.encode(zstd_level, choice, |pages| stage_borrowed(input, pages))
+        self.borrowed_runs(input, &[], zstd_level, choice)
+    }
+
+    /// [`BlockEncoder::borrowed`] with `runs` adding run-form cells: the
+    /// block encodes as if each run's cell were in `input.cells` on every
+    /// row of its range.
+    pub(crate) fn borrowed_runs(
+        &mut self,
+        input: &BorrowedBlockInput<'_>,
+        runs: &[RunCell<'_>],
+        zstd_level: i32,
+        choice: PageChoice,
+    ) -> Result<BlockWriteOut, LogSegError> {
+        self.encode(zstd_level, choice, |pages| {
+            stage_borrowed(input, runs, pages)
+        })
     }
 
     fn encode(
@@ -1483,10 +1498,23 @@ fn malformed_input(what: &str, detail: String) -> LogSegError {
     LogSegError::MalformedColumnarBatch(format!("block input {what}: {detail}"))
 }
 
-/// Stages `input`'s pages in [`write_block`]'s column order. The input is
-/// checked before any page is staged.
+/// One run-form cell of a block: column `column_id` holds `cell` on every
+/// block row in `rows` (ADR-3853, run-space input amendment).
+#[derive(Clone, Debug)]
+pub(crate) struct RunCell<'a> {
+    pub(crate) column_id: u32,
+    pub(crate) cell: CellRef<'a>,
+    pub(crate) rows: std::ops::Range<usize>,
+}
+
+/// Stages `input`'s pages, with `runs`' cells filled in row by row, in
+/// [`write_block`]'s column order. The input is checked before any page is
+/// staged; a run cell is refused when its column has no plan, its type is not
+/// its plan's, its rows are empty or pass the block, or one of its rows
+/// already holds its column.
 fn stage_borrowed(
     input: &BorrowedBlockInput<'_>,
+    runs: &[RunCell<'_>],
     pages: &mut Stager,
 ) -> Result<BlockMeta, LogSegError> {
     let n = input.n;
@@ -1524,6 +1552,37 @@ fn stage_borrowed(
         |_, _| true,
         |winner| winner,
     )?;
+    let mut plan_segments: Vec<Vec<(std::ops::Range<usize>, CellRef<'_>)>> =
+        vec![Vec::new(); input.plans.len()];
+    for r in runs {
+        let Some((pos, plan)) = plan_pos
+            .get(r.column_id)
+            .and_then(|pos| input.plans.get(pos).map(|plan| (pos, plan)))
+        else {
+            return Err(malformed_input(
+                "run cells",
+                format!("column {} has no plan", r.column_id),
+            ));
+        };
+        if r.cell.field_type() != plan.ty {
+            return Err(malformed_input(
+                "run cells",
+                format!("column {} is not of type {:?}", r.column_id, plan.ty),
+            ));
+        }
+        if r.rows.is_empty() || r.rows.end > n {
+            return Err(malformed_input(
+                "run cells",
+                format!(
+                    "column {} rows {:?} outside the block's {n}",
+                    r.column_id, r.rows
+                ),
+            ));
+        }
+        if let Some(segments) = plan_segments.get_mut(pos) {
+            segments.push((r.rows.clone(), r.cell));
+        }
+    }
 
     let fixed = ColumnarBlockInput {
         n,
@@ -1548,11 +1607,26 @@ fn stage_borrowed(
     let mut meta = stage_columnar(&fixed, pages)?;
 
     let mut present = vec![false; n];
+    let mut merged: Vec<CellRef<'_>> = Vec::new();
     for (pos, plan) in input.plans.iter().enumerate() {
         let run = cells.run(pos);
         present.fill(false);
         for &(row, _) in run {
             present[row] = true;
+        }
+        let segments = plan_segments
+            .get_mut(pos)
+            .map_or(&mut [][..], Vec::as_mut_slice);
+        segments.sort_by_key(|(rows, _)| rows.start);
+        for (rows, _) in segments.iter() {
+            for row in rows.clone() {
+                if std::mem::replace(&mut present[row], true) {
+                    return Err(malformed_input(
+                        "run cells",
+                        format!("row {row} has column {} twice", plan.column_id),
+                    ));
+                }
+            }
         }
         let mut row_winners = winners.run(pos).iter().peekable();
         let stat_cells = (0..n).map(move |row| {
@@ -1560,14 +1634,38 @@ fn stage_borrowed(
                 .next_if(|(r, _)| *r == row)
                 .map(|&(_, v)| CellRef::from(v))
         });
+        let dict = input.str_dicts.get(pos).and_then(Option::as_ref);
+        if segments.is_empty() {
+            stage_plan(
+                pages,
+                &mut meta.stats,
+                plan,
+                &present,
+                run.iter().map(|&(_, c)| c),
+                stat_cells,
+                dict,
+            );
+            continue;
+        }
+        // The plan's values in row order: each run's value repeated over its
+        // rows, between the cells of the rows around it.
+        merged.clear();
+        let mut cell_iter = run.iter().peekable();
+        for (rows, cell) in segments.iter() {
+            while let Some(&(_, c)) = cell_iter.next_if(|(row, _)| *row < rows.start) {
+                merged.push(c);
+            }
+            merged.extend(std::iter::repeat_n(*cell, rows.len()));
+        }
+        merged.extend(cell_iter.map(|&(_, c)| c));
         stage_plan(
             pages,
             &mut meta.stats,
             plan,
             &present,
-            run.iter().map(|&(_, c)| c),
+            merged.iter().copied(),
             stat_cells,
-            input.str_dicts.get(pos).and_then(Option::as_ref),
+            dict,
         );
     }
     Ok(meta)
@@ -5778,5 +5876,146 @@ mod tests {
             matches!(&refused, Err(LogSegError::PageEncode(m)) if m.contains("0 pages and 1 dictionary entries")),
             "{refused:?}"
         );
+    }
+
+    /// Six rows of one block; `plans` and `cells` as the run-cell tests give
+    /// them, no stat winners, the fixed columns constant.
+    fn run_cell_block(
+        runs: &[RunCell<'_>],
+        plans: &[ColumnPlan],
+        cells: &[(u32, CellRef<'_>)],
+        cell_ends: &[u32],
+        choice: PageChoice,
+    ) -> Result<BlockWriteOut, LogSegError> {
+        let n = 6;
+        let ts: Vec<i64> = (0..n as i64).collect();
+        let zeros_u32 = vec![0u32; n];
+        let zeros_u8 = vec![0u8; n];
+        let text: Vec<&[u8]> = vec![b"t"; n];
+        let absent = vec![false; n];
+        let stat_ends = vec![0u32; n];
+        let str_dicts: Vec<Option<BlockStrDict<'_>>> = plans.iter().map(|_| None).collect();
+        let input = BorrowedBlockInput {
+            n,
+            ts: &ts,
+            observed_ts: &ts,
+            stream_ref: &zeros_u32,
+            severity_num: &zeros_u8,
+            flags: &zeros_u32,
+            severity_text: &text,
+            body: &text,
+            trace_present: &absent,
+            trace_vals: &[],
+            span_present: &absent,
+            span_vals: &[],
+            attrs_raw_present: &absent,
+            attrs_raw_vals: &[],
+            plans,
+            cells,
+            cell_ends,
+            stat_cells: &[],
+            stat_ends: &stat_ends,
+            str_dicts: &str_dicts,
+        };
+        BlockEncoder::Inline.borrowed_runs(&input, runs, 3, choice)
+    }
+
+    /// Run cells encode the block their per-row expansion does: column 10
+    /// holds "x" on rows 0..3 and 4..5 as runs, and cells on rows 3 and 5 on
+    /// either side; column 11 holds a run of 7 on rows 1..4 among cells.
+    #[test]
+    fn run_cells_encode_as_their_expansion() {
+        let plans = [
+            ColumnPlan {
+                column_id: 10,
+                ty: FieldType::Str,
+            },
+            ColumnPlan {
+                column_id: 11,
+                ty: FieldType::I64,
+            },
+        ];
+        let x = CellRef::Str(b"x");
+        let expanded: Vec<(u32, CellRef<'_>)> = vec![
+            (10, x),
+            (11, CellRef::I64(-1)),
+            (10, x),
+            (11, CellRef::I64(7)),
+            (10, x),
+            (11, CellRef::I64(7)),
+            (10, CellRef::Str(b"y")),
+            (11, CellRef::I64(7)),
+            (10, x),
+            (10, CellRef::Str(b"z")),
+            (11, CellRef::I64(3)),
+        ];
+        let expanded_ends = [2, 4, 6, 8, 9, 11];
+        let split: Vec<(u32, CellRef<'_>)> = vec![
+            (11, CellRef::I64(-1)),
+            (10, CellRef::Str(b"y")),
+            (10, CellRef::Str(b"z")),
+            (11, CellRef::I64(3)),
+        ];
+        let split_ends = [1, 1, 1, 2, 2, 4];
+        let runs = [
+            RunCell {
+                column_id: 10,
+                cell: x,
+                rows: 4..5,
+            },
+            RunCell {
+                column_id: 11,
+                cell: CellRef::I64(7),
+                rows: 1..4,
+            },
+            RunCell {
+                column_id: 10,
+                cell: x,
+                rows: 0..3,
+            },
+        ];
+        for choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+            let want = run_cell_block(&[], &plans, &expanded, &expanded_ends, choice)
+                .expect("expanded block");
+            let got =
+                run_cell_block(&runs, &plans, &split, &split_ends, choice).expect("run block");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{choice:?}");
+        }
+    }
+
+    /// A run cell with no plan, of another type than its plan, with an empty
+    /// range or one past the block, or on a row that already holds its column
+    /// is refused before any page is staged.
+    #[test]
+    fn malformed_run_cells_are_refused() {
+        let plans = [ColumnPlan {
+            column_id: 10,
+            ty: FieldType::Str,
+        }];
+        let cells = [(10, CellRef::Str(b"y"))];
+        let ends = [0, 0, 0, 1, 1, 1];
+        let run = |column_id, cell, rows| RunCell {
+            column_id,
+            cell,
+            rows,
+        };
+        let x = CellRef::Str(b"x");
+        for (runs, needle) in [
+            (vec![run(12, x, 0..2)], "has no plan"),
+            (vec![run(10, CellRef::I64(1), 0..2)], "is not of type"),
+            (vec![run(10, x, 2..2)], "outside the block"),
+            (vec![run(10, x, 4..7)], "outside the block"),
+            (vec![run(10, x, 2..4)], "row 3 has column 10 twice"),
+            (
+                vec![run(10, x, 0..2), run(10, x, 1..3)],
+                "row 1 has column 10 twice",
+            ),
+        ] {
+            let refused = run_cell_block(&runs, &plans, &cells, &ends, PageChoice::Exhaustive);
+            assert!(
+                matches!(&refused, Err(LogSegError::MalformedColumnarBatch(m)) if m.contains(needle)),
+                "{needle}: {refused:?}"
+            );
+        }
     }
 }
