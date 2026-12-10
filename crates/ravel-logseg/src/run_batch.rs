@@ -356,6 +356,16 @@ impl RunLogBatch {
         Some((self.run_rows(k), set))
     }
 
+    /// The exclusive row end of each run, strictly ascending.
+    pub(crate) fn run_ends(&self) -> &[u32] {
+        &self.run_ends
+    }
+
+    /// The set id of each run, parallel to [`Self::run_ends`].
+    pub(crate) fn run_sets(&self) -> &[u32] {
+        &self.run_sets
+    }
+
     /// Heap bytes allocated by the cell tier ([`ColumnarLogBatch::heap_bytes`])
     /// and the run tier (capacity, not length).
     pub fn heap_bytes(&self) -> usize {

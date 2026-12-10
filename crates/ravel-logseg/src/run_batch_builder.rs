@@ -1,0 +1,744 @@
+//! Building a [`RunLogBatch`] from row ranges of other run batches (ADR-3853,
+//! run-space input amendment, task RS-L2).
+//!
+//! [`RunBatchBuilder`] is the run-form counterpart of
+//! [`ColumnarBatchBuilder`]: the cell tier of every appended row moves
+//! through a `ColumnarBatchBuilder`, and the run tier is rebuilt at the
+//! destination. A constant set is identified by its content, the
+//! `(name, type, value)` of each pair, values compared by bytes and `F64` by
+//! bit pattern, never by a source's set id, so equal sets from different
+//! sources become one destination set and equal adjacent runs join.
+//! [`RunAppendSource`] holds the per-source maps, so a source set is mapped
+//! once per source and batch, not once per row or run.
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ravel_types::logstream::AttrValue;
+
+use crate::columnar_batch::{
+    AppendSource, Bitmap, ColumnarBatchBuilder, ColumnarLogBatch, DynCells, DynColumn,
+};
+use crate::error::LogSegError;
+use crate::run_batch::{RunColumn, RunLogBatch};
+
+/// The bound on distinct constant sets in one built batch (ADR-3853 R6): a
+/// batch of `rows` rows holds at most [`Self::sets_for`]`(rows)` non-empty
+/// sets. A run whose set would pass it is appended cell-form instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetCap {
+    /// Distinct non-empty sets allowed per `per_rows` rows, and at least
+    /// this many in any batch.
+    pub sets: usize,
+    /// The row count `sets` is stated for; 0 means a flat cap of `sets`.
+    pub per_rows: usize,
+}
+
+impl SetCap {
+    /// The starting value of ADR-3853 R6: 256 distinct sets per 8,192 rows.
+    pub const DEFAULT: SetCap = SetCap {
+        sets: 256,
+        per_rows: 8_192,
+    };
+
+    /// Distinct non-empty sets a batch of `rows` rows may hold: `sets`
+    /// scaled to `rows`, rounded up, and never below `sets`.
+    pub fn sets_for(&self, rows: usize) -> usize {
+        if self.per_rows == 0 {
+            return self.sets;
+        }
+        let scaled = (self.sets as u128 * rows as u128).div_ceil(self.per_rows as u128);
+        self.sets.max(usize::try_from(scaled).unwrap_or(usize::MAX))
+    }
+}
+
+impl Default for SetCap {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+const UNMAPPED: u32 = u32::MAX;
+
+static NEXT_BUILDER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// What a source set maps to in the destination batch being built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mapped {
+    Unmapped,
+    /// A destination set id.
+    Set(u32),
+    /// Appended cell-form: index into [`RunAppendSource::fallback`].
+    Fallback(u32),
+}
+
+/// A [`RunLogBatch`] prepared for [`RunBatchBuilder`] appends: its cell tier
+/// as an [`AppendSource`], and the maps from its run columns, value entries
+/// and sets to the destination's, filled lazily, so each is resolved once per
+/// source and built batch. The maps belong to one builder and one built
+/// batch; appending to another builder, or after [`RunBatchBuilder::take`],
+/// starts them afresh.
+#[derive(Debug)]
+pub struct RunAppendSource<'a> {
+    batch: &'a RunLogBatch,
+    cells: AppendSource<'a>,
+    /// The builder id and batch epoch the maps below hold for.
+    mapped_for: (u64, u64),
+    /// Source run column to destination run column, or [`UNMAPPED`].
+    columns: Vec<u32>,
+    /// Per source run column, source entry to destination entry, or
+    /// [`UNMAPPED`]; empty until the column is first used.
+    entries: Vec<Vec<u32>>,
+    sets: Vec<Mapped>,
+    /// Destination `(run column, entry)` pairs of each set appended
+    /// cell-form.
+    fallback: Vec<Vec<(u32, u32)>>,
+}
+
+impl<'a> RunAppendSource<'a> {
+    /// Prepares `batch`; refused as [`AppendSource::new`] refuses its cell
+    /// tier.
+    pub fn new(batch: &'a RunLogBatch) -> Result<Self, LogSegError> {
+        Ok(RunAppendSource {
+            batch,
+            cells: AppendSource::new(batch.cells())?,
+            mapped_for: (0, 0),
+            columns: Vec::new(),
+            entries: Vec::new(),
+            sets: Vec::new(),
+            fallback: Vec::new(),
+        })
+    }
+
+    /// The prepared batch.
+    pub fn batch(&self) -> &'a RunLogBatch {
+        self.batch
+    }
+
+    /// The prepared batch's row count.
+    pub fn num_rows(&self) -> usize {
+        self.batch.num_rows()
+    }
+
+    fn sync(&mut self, builder: u64, epoch: u64) {
+        if self.mapped_for == (builder, epoch) {
+            return;
+        }
+        let columns = self.batch.run_columns().len();
+        self.mapped_for = (builder, epoch);
+        self.columns.clear();
+        self.columns.resize(columns, UNMAPPED);
+        self.entries.clear();
+        self.entries.resize(columns, Vec::new());
+        self.sets.clear();
+        self.sets.resize(self.batch.num_sets(), Mapped::Unmapped);
+        self.fallback.clear();
+    }
+
+    fn entry_slot(&mut self, c: usize) -> &mut Vec<u32> {
+        let entries = &mut self.entries[c];
+        if entries.is_empty() {
+            entries.resize(self.batch.run_columns()[c].values().len(), UNMAPPED);
+        }
+        entries
+    }
+}
+
+/// One destination run column and its value index.
+#[derive(Debug)]
+struct DestColumn {
+    name: String,
+    values: DynCells,
+    /// [`value_hash`] to the entries of that hash.
+    index: HashMap<u64, Vec<u32>>,
+}
+
+/// Builds a [`RunLogBatch`] from rows of any number of source run batches,
+/// moved in the order given, as [`ColumnarBatchBuilder`] does for
+/// [`ColumnarLogBatch`]: [`Self::append_rows`] moves one row range,
+/// [`Self::append_row_runs`] a list of them.
+///
+/// The built batch's [`RunLogBatch::to_columnar`] carries, row for row, the
+/// cells `ColumnarBatchBuilder` gives for the same appends of the sources'
+/// `to_columnar` batches. Its cell tier is what `ColumnarBatchBuilder` builds
+/// from the sources' cell tiers, plus the cells of runs appended cell-form.
+/// Its run tier:
+///
+/// - interns each source run column by `(name, type)` and each value entry
+///   by content (bytes for `Str` and `Bytes`, the nested original too for a
+///   nested `Bytes` value, the bit pattern for `F64`), so destination tables
+///   hold distinct values;
+/// - maps a source set to the destination set of equal content, compared
+///   first against the set of the last run appended and only then by hash,
+///   adding the set when no equal one exists;
+/// - joins a run to the last one when both carry the same destination set,
+///   whichever source each came from;
+/// - holds at most [`SetCap::sets_for`] of the rows held distinct non-empty
+///   sets. A source set whose content is not already a destination set once
+///   that many exist is appended cell-form, as cells of its run's rows, and
+///   stays cell-form for that source for the rest of the batch; a set whose
+///   content is already a destination set stays run-form past the cap;
+/// - lists only run columns some set names, in `(name, type)` order.
+///
+/// A cell-tier column that receives cell-form run values loses its
+/// dictionary. Appends refuse what [`ColumnarBatchBuilder::append_row_runs`]
+/// refuses, and a batch past `u32::MAX` rows. A failure in the run tier
+/// leaves the builder refusing every later append and [`Self::take`]; a
+/// column whose cell-form run values pass its byte limit is refused at
+/// [`Self::take`].
+#[derive(Debug)]
+pub struct RunBatchBuilder {
+    id: u64,
+    epoch: u64,
+    cap: SetCap,
+    cells: ColumnarBatchBuilder,
+    columns: Vec<DestColumn>,
+    /// Name to `(type, destination run column)`.
+    column_of: HashMap<String, Vec<(u8, u32)>>,
+    /// Each set's pairs, ascending by destination run column.
+    set_pairs: Vec<(u32, u32)>,
+    set_ends: Vec<u32>,
+    /// [`pairs_hash`] to the sets of that hash.
+    set_index: HashMap<u64, Vec<u32>>,
+    run_sets: Vec<u32>,
+    run_ends: Vec<u32>,
+    /// `(first row, end row, run column, entry)` of each cell-form run value.
+    fallback: Vec<(u32, u32, u32, u32)>,
+    poisoned: bool,
+}
+
+impl Default for RunBatchBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RunBatchBuilder {
+    /// A builder holding zero rows, with [`SetCap::DEFAULT`].
+    pub fn new() -> Self {
+        Self::with_set_cap(SetCap::DEFAULT)
+    }
+
+    /// A builder holding zero rows, with distinct sets bounded by `cap`.
+    pub fn with_set_cap(cap: SetCap) -> Self {
+        RunBatchBuilder {
+            id: NEXT_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
+            epoch: 0,
+            cap,
+            cells: ColumnarBatchBuilder::new(),
+            columns: Vec::new(),
+            column_of: HashMap::new(),
+            set_pairs: Vec::new(),
+            set_ends: vec![0],
+            set_index: HashMap::new(),
+            run_sets: Vec::new(),
+            run_ends: Vec::new(),
+            fallback: Vec::new(),
+            poisoned: false,
+        }
+    }
+
+    /// The set cap.
+    pub fn set_cap(&self) -> SetCap {
+        self.cap
+    }
+
+    /// Rows appended so far.
+    pub fn num_rows(&self) -> usize {
+        self.cells.num_rows()
+    }
+
+    /// Whether no row has been appended.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Destination sets so far, the empty set 0 included.
+    pub fn num_sets(&self) -> usize {
+        self.set_ends.len()
+    }
+
+    /// Appends rows `rows` of `src`, in order.
+    pub fn append_rows(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        rows: Range<usize>,
+    ) -> Result<(), LogSegError> {
+        self.append_row_runs(src, std::slice::from_ref(&rows))
+    }
+
+    /// Appends rows `runs[0]`, then `runs[1]`, and so on, of `src`. Runs may
+    /// be single rows, in any order, and may repeat rows.
+    pub fn append_row_runs(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        runs: &[Range<usize>],
+    ) -> Result<(), LogSegError> {
+        if self.poisoned {
+            return Err(poisoned());
+        }
+        let n = src.num_rows();
+        let mut added = 0usize;
+        for r in runs {
+            if r.start > r.end || r.end > n {
+                return Err(LogSegError::LimitExceeded(format!(
+                    "rows {r:?} of a source of {n} rows"
+                )));
+            }
+            added += r.len();
+        }
+        let base = self.cells.num_rows();
+        base.checked_add(added)
+            .filter(|t| u32::try_from(*t).is_ok())
+            .ok_or_else(|| LogSegError::LimitExceeded("batch rows past u32::MAX".into()))?;
+        if added == 0 {
+            return Ok(());
+        }
+        src.sync(self.id, self.epoch);
+        self.cells.append_row_runs(&src.cells, runs)?;
+
+        self.poisoned = true;
+        let ends = src.batch.run_ends();
+        let sets = src.batch.run_sets();
+        let mut at = base;
+        for r in runs {
+            let mut k = ends.partition_point(|&e| e as usize <= r.start);
+            let mut row = r.start;
+            while row < r.end {
+                let end = (ends[k] as usize).min(r.end);
+                let dest_end = at + (end - row);
+                match self.map_set(src, sets[k] as usize, dest_end)? {
+                    Mapped::Set(d) => self.push_run(dest_end, d),
+                    Mapped::Fallback(f) => {
+                        self.push_run(dest_end, 0);
+                        for &(c, e) in &src.fallback[f as usize] {
+                            self.fallback.push((at as u32, dest_end as u32, c, e));
+                        }
+                    }
+                    Mapped::Unmapped => return Err(unmapped()),
+                }
+                at = dest_end;
+                row = end;
+                k += 1;
+            }
+        }
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// The built batch, leaving this builder empty. Refused, and the
+    /// builder left refusing, after a failed append; refused too when a
+    /// column's cell-form run values pass its byte limit, or the batch fails
+    /// [`RunLogBatch::new`].
+    pub fn take(&mut self) -> Result<RunLogBatch, LogSegError> {
+        if self.poisoned {
+            return Err(poisoned());
+        }
+        let cells = self.cells.take()?;
+        let columns = std::mem::take(&mut self.columns);
+        let mut set_pairs = std::mem::take(&mut self.set_pairs);
+        let set_ends = std::mem::replace(&mut self.set_ends, vec![0]);
+        let run_sets = std::mem::take(&mut self.run_sets);
+        let run_ends = std::mem::take(&mut self.run_ends);
+        let fallback = std::mem::take(&mut self.fallback);
+        self.column_of.clear();
+        self.set_index.clear();
+        self.epoch += 1;
+
+        let cells = merge_fallback(cells, &columns, &fallback)?;
+
+        let mut used = vec![false; columns.len()];
+        for &(c, _) in &set_pairs {
+            used[c as usize] = true;
+        }
+        let mut order: Vec<usize> = (0..columns.len()).filter(|&c| used[c]).collect();
+        order.sort_by(|&a, &b| dest_key(&columns[a]).cmp(&dest_key(&columns[b])));
+        let mut remap = vec![UNMAPPED; columns.len()];
+        for (to, &from) in order.iter().enumerate() {
+            remap[from] = to as u32;
+        }
+        for p in &mut set_pairs {
+            p.0 = remap[p.0 as usize];
+        }
+        let mut start = 0;
+        for &end in &set_ends {
+            set_pairs[start..end as usize].sort_unstable();
+            start = end as usize;
+        }
+        let mut columns: Vec<Option<DestColumn>> = columns.into_iter().map(Some).collect();
+        let run_columns = order
+            .iter()
+            .filter_map(|&c| columns[c].take())
+            .map(|c| RunColumn::new(c.name, c.values))
+            .collect();
+        RunLogBatch::new(cells, run_columns, set_pairs, set_ends, run_sets, run_ends)
+            .map_err(LogSegError::from)
+    }
+
+    /// The built batch; see [`Self::take`].
+    pub fn finish(mut self) -> Result<RunLogBatch, LogSegError> {
+        self.take()
+    }
+
+    fn push_run(&mut self, end: usize, set: u32) {
+        let end = end as u32;
+        match (self.run_sets.last(), self.run_ends.last_mut()) {
+            (Some(&last), Some(e)) if last == set => *e = end,
+            _ => {
+                self.run_sets.push(set);
+                self.run_ends.push(end);
+            }
+        }
+    }
+
+    /// The destination of source set `s`, mapped on first use: the empty set
+    /// for an empty one, the last run's set when equal, else the equal set
+    /// found by hash, else a new set while the cap for `rows` rows allows,
+    /// else cell-form.
+    fn map_set(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        s: usize,
+        rows: usize,
+    ) -> Result<Mapped, LogSegError> {
+        if src.sets[s] != Mapped::Unmapped {
+            return Ok(src.sets[s]);
+        }
+        let mapped = if src.batch.set(s).is_empty() {
+            Mapped::Set(0)
+        } else if let Some(d) = self.match_last_set(src, s) {
+            Mapped::Set(d)
+        } else {
+            let pairs = self.resolve_pairs(src, s)?;
+            match self.find_set(&pairs) {
+                Some(d) => Mapped::Set(d),
+                None if self.set_ends.len() - 1 < self.cap.sets_for(rows) => {
+                    Mapped::Set(self.add_set(pairs)?)
+                }
+                None => {
+                    let f = u32::try_from(src.fallback.len()).map_err(|_| {
+                        LogSegError::LimitExceeded("more than u32::MAX cell-form sets".into())
+                    })?;
+                    src.fallback.push(pairs);
+                    Mapped::Fallback(f)
+                }
+            }
+        };
+        src.sets[s] = mapped;
+        Ok(mapped)
+    }
+
+    /// The last run's set when source set `s` has its content, comparing
+    /// values directly; records the entry maps it proves on a match.
+    fn match_last_set(&self, src: &mut RunAppendSource<'_>, s: usize) -> Option<u32> {
+        let &last = self.run_sets.last()?;
+        if last == 0 {
+            return None;
+        }
+        let held = set_of(&self.set_pairs, &self.set_ends, last as usize);
+        let pairs = src.batch.set(s);
+        if held.len() != pairs.len() {
+            return None;
+        }
+        let mut proven = Vec::with_capacity(pairs.len());
+        for &(c, e) in pairs {
+            let dc = self.lookup_column(src, c as usize)?;
+            let i = held.binary_search_by_key(&dc, |p| p.0).ok()?;
+            let de = held[i].1;
+            let values = src.batch.run_columns()[c as usize].values();
+            if !same_value(
+                values,
+                e as usize,
+                &self.columns[dc as usize].values,
+                de as usize,
+            ) {
+                return None;
+            }
+            proven.push((c as usize, e as usize, de));
+        }
+        for (c, e, de) in proven {
+            src.entry_slot(c)[e] = de;
+        }
+        Some(last)
+    }
+
+    /// The destination run column of source run column `c`, without adding
+    /// one.
+    fn lookup_column(&self, src: &mut RunAppendSource<'_>, c: usize) -> Option<u32> {
+        if src.columns[c] != UNMAPPED {
+            return Some(src.columns[c]);
+        }
+        let column = &src.batch.run_columns()[c];
+        let ft = column.field_type().to_u8();
+        let (_, dc) = *self
+            .column_of
+            .get(column.name())?
+            .iter()
+            .find(|(t, _)| *t == ft)?;
+        src.columns[c] = dc;
+        Some(dc)
+    }
+
+    fn intern_column(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        c: usize,
+    ) -> Result<u32, LogSegError> {
+        if let Some(dc) = self.lookup_column(src, c) {
+            return Ok(dc);
+        }
+        let column = &src.batch.run_columns()[c];
+        let dc = u32::try_from(self.columns.len())
+            .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX run columns".into()))?;
+        self.columns.push(DestColumn {
+            name: column.name().to_string(),
+            values: DynCells::new(column.field_type()),
+            index: HashMap::new(),
+        });
+        self.column_of
+            .entry(column.name().to_string())
+            .or_default()
+            .push((column.field_type().to_u8(), dc));
+        src.columns[c] = dc;
+        Ok(dc)
+    }
+
+    fn intern_entry(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        c: usize,
+        dc: u32,
+        e: usize,
+    ) -> Result<u32, LogSegError> {
+        let held = src.entry_slot(c)[e];
+        if held != UNMAPPED {
+            return Ok(held);
+        }
+        let values = src.batch.run_columns()[c].values();
+        let dest = &mut self.columns[dc as usize];
+        let hash = value_hash(values, e);
+        let found = dest.index.get(&hash).and_then(|candidates| {
+            candidates
+                .iter()
+                .copied()
+                .find(|&de| same_value(values, e, &dest.values, de as usize))
+        });
+        let de = match found {
+            Some(de) => de,
+            None => {
+                let de = u32::try_from(dest.values.len()).map_err(|_| {
+                    LogSegError::LimitExceeded("more than u32::MAX run values".into())
+                })?;
+                dest.values.push_from(values, e)?;
+                dest.index.entry(hash).or_default().push(de);
+                de
+            }
+        };
+        src.entry_slot(c)[e] = de;
+        Ok(de)
+    }
+
+    /// Source set `s` as destination pairs, ascending by run column,
+    /// interning its columns and values.
+    fn resolve_pairs(
+        &mut self,
+        src: &mut RunAppendSource<'_>,
+        s: usize,
+    ) -> Result<Vec<(u32, u32)>, LogSegError> {
+        let batch = src.batch;
+        let mut pairs = Vec::with_capacity(batch.set(s).len());
+        for &(c, e) in batch.set(s) {
+            let dc = self.intern_column(src, c as usize)?;
+            let de = self.intern_entry(src, c as usize, dc, e as usize)?;
+            pairs.push((dc, de));
+        }
+        pairs.sort_unstable();
+        Ok(pairs)
+    }
+
+    fn find_set(&self, pairs: &[(u32, u32)]) -> Option<u32> {
+        self.set_index
+            .get(&pairs_hash(pairs))?
+            .iter()
+            .copied()
+            .find(|&d| set_of(&self.set_pairs, &self.set_ends, d as usize) == pairs)
+    }
+
+    fn add_set(&mut self, pairs: Vec<(u32, u32)>) -> Result<u32, LogSegError> {
+        let d = u32::try_from(self.set_ends.len())
+            .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX sets".into()))?;
+        self.set_pairs.extend_from_slice(&pairs);
+        let end = u32::try_from(self.set_pairs.len())
+            .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX set pairs".into()))?;
+        self.set_ends.push(end);
+        self.set_index
+            .entry(pairs_hash(&pairs))
+            .or_default()
+            .push(d);
+        Ok(d)
+    }
+}
+
+fn set_of<'p>(pairs: &'p [(u32, u32)], ends: &[u32], s: usize) -> &'p [(u32, u32)] {
+    let start = if s == 0 { 0 } else { ends[s - 1] as usize };
+    &pairs[start..ends[s] as usize]
+}
+
+fn dest_key(c: &DestColumn) -> (&str, u8) {
+    (c.name.as_str(), c.values.field_type().to_u8())
+}
+
+/// `cells` with each cell-form run value of `fallback` placed on its rows,
+/// in the cell-tier column of its `(name, type)`, added at the end when
+/// missing. A column that receives one loses its dictionary.
+fn merge_fallback(
+    mut cells: ColumnarLogBatch,
+    columns: &[DestColumn],
+    fallback: &[(u32, u32, u32, u32)],
+) -> Result<ColumnarLogBatch, LogSegError> {
+    let mut by_column: BTreeMap<u32, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for &(start, end, c, e) in fallback {
+        by_column
+            .entry(c)
+            .or_default()
+            .push((start as usize, end as usize, e as usize));
+    }
+    let n = cells.num_rows;
+    for (c, spans) in by_column {
+        let run = &columns[c as usize];
+        let ft = run.values.field_type();
+        let at = cells
+            .dyn_columns
+            .iter()
+            .position(|d| d.name == run.name && d.field_type == ft);
+        let merged = {
+            let old = at.map(|i| &cells.dyn_columns[i]);
+            let mut out = DynCells::new(ft);
+            let mut validity = Bitmap::with_capacity(n);
+            let mut slot = 0usize;
+            let mut copy_old = |rows: Range<usize>,
+                                out: &mut DynCells,
+                                validity: &mut Bitmap|
+             -> Result<(), LogSegError> {
+                for row in rows {
+                    match old {
+                        Some(o) if o.validity.get(row) => {
+                            out.push_from(&o.cells, slot)?;
+                            slot += 1;
+                            validity.push(true);
+                        }
+                        _ => validity.push(false),
+                    }
+                }
+                Ok(())
+            };
+            let mut row = 0;
+            for (start, end, e) in spans {
+                copy_old(row..start, &mut out, &mut validity)?;
+                for _ in start..end {
+                    out.push_from(&run.values, e)?;
+                    validity.push(true);
+                }
+                row = end;
+            }
+            copy_old(row..n, &mut out, &mut validity)?;
+            DynColumn {
+                name: run.name.clone(),
+                field_type: ft,
+                cells: out,
+                validity,
+            }
+        };
+        let has_dicts = !cells.dyn_col_dicts.is_empty();
+        match at {
+            Some(i) => {
+                cells.dyn_columns[i] = merged;
+                if has_dicts {
+                    cells.dyn_col_dicts[i] = None;
+                }
+            }
+            None => {
+                cells.dyn_columns.push(merged);
+                if has_dicts {
+                    cells.dyn_col_dicts.push(None);
+                }
+            }
+        }
+    }
+    if cells.dyn_col_dicts.iter().all(Option::is_none) {
+        cells.dyn_col_dicts.clear();
+    }
+    Ok(cells)
+}
+
+/// Whether cell `i` of `a` and cell `j` of `b` hold the same value: equal
+/// bytes for `Str`, equal bytes and equal nested original (or neither) for
+/// `Bytes`, equal bit patterns for `F64`.
+fn same_value(a: &DynCells, i: usize, b: &DynCells, j: usize) -> bool {
+    match (a, b) {
+        (DynCells::Str(x), DynCells::Str(y)) => x.get(i) == y.get(j),
+        (DynCells::Bytes(x), DynCells::Bytes(y)) => {
+            x.values.get(i) == y.values.get(j)
+                && match (x.nested_at(i), y.nested_at(j)) {
+                    (None, None) => true,
+                    (Some(p), Some(q)) => attr_bits_eq(p, q),
+                    _ => false,
+                }
+        }
+        (DynCells::I64(x), DynCells::I64(y)) => x[i] == y[j],
+        (DynCells::F64(x), DynCells::F64(y)) => x[i].to_bits() == y[j].to_bits(),
+        (DynCells::Bool(x), DynCells::Bool(y)) => x[i] == y[j],
+        _ => false,
+    }
+}
+
+/// Structural equality with floats compared by bit pattern.
+fn attr_bits_eq(a: &AttrValue, b: &AttrValue) -> bool {
+    match (a, b) {
+        (AttrValue::F64(x), AttrValue::F64(y)) => x.to_bits() == y.to_bits(),
+        (AttrValue::List(x), AttrValue::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| attr_bits_eq(p, q))
+        }
+        (AttrValue::Map(x), AttrValue::Map(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((kp, p), (kq, q))| kp == kq && attr_bits_eq(p, q))
+        }
+        _ => a == b,
+    }
+}
+
+/// A hash equal for every two cells [`same_value`] calls equal.
+fn value_hash(cells: &DynCells, i: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    match cells {
+        DynCells::Str(v) => v.get(i).hash(&mut h),
+        DynCells::Bytes(b) => {
+            b.nested_at(i).is_some().hash(&mut h);
+            b.values.get(i).hash(&mut h);
+        }
+        DynCells::I64(v) => v[i].hash(&mut h),
+        DynCells::F64(v) => v[i].to_bits().hash(&mut h),
+        DynCells::Bool(v) => v[i].hash(&mut h),
+    }
+    h.finish()
+}
+
+fn pairs_hash(pairs: &[(u32, u32)]) -> u64 {
+    let mut h = DefaultHasher::new();
+    pairs.hash(&mut h);
+    h.finish()
+}
+
+fn poisoned() -> LogSegError {
+    LogSegError::LimitExceeded(
+        "an earlier append failed partway, so the builder holds a partial row set".into(),
+    )
+}
+
+fn unmapped() -> LogSegError {
+    LogSegError::MalformedColumnarBatch("a source set was left unmapped".into())
+}
