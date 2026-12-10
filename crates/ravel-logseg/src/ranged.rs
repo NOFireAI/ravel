@@ -36,6 +36,7 @@ use crate::reader::{
     located_block_pages, rebuild_record,
 };
 use crate::record::{COL_STREAM_REF, COL_TS, LogRecord};
+use crate::run_batch::RunLogBatch;
 use crate::skip_index::SkipIndex;
 use crate::stream_dir::StreamDir;
 
@@ -959,6 +960,108 @@ impl RangedGatherer<'_> {
             batch_stream_refs: gathered.stream_refs,
             overflow_rows: gathered.overflow_rows,
         })
+    }
+
+    /// The view's rows `range` as a [`RunLogBatch`] whose
+    /// [`RunLogBatch::to_columnar`] equals the batch [`Self::gather`] returns
+    /// for `range`, apart from the dictionary shape; the other fields equal
+    /// [`Self::gather`]'s.
+    ///
+    /// Each maximal run of consecutive rows of one stream is one run of the
+    /// batch. On a run of at least [`RunGatherConfig::min_run_rows`] rows, a
+    /// column of the object's FIELD_DIR whose value is present and the same
+    /// on every row of the run (a dictionary key, an `i64`, an `f64` bit
+    /// pattern, a `bool`) is carried once in the run's constant set instead
+    /// of per row. A plain string page stays cell-form, as does a column
+    /// whose `(name, type)` an earlier FIELD_DIR column of the block also
+    /// holds, and every `attrs_raw` attribute. A run whose set would be a
+    /// distinct set past [`RunGatherConfig::set_limit`] for the range keeps
+    /// all its cells cell-form. Each run column value is copied once per
+    /// decoded value within the call.
+    ///
+    /// Refused with [`LogSegError::LimitExceeded`] for a range past
+    /// [`StreamBlockRows::row_count`].
+    pub fn gather_runs(
+        &self,
+        range: Range<usize>,
+        config: &RunGatherConfig,
+    ) -> Result<GatheredRunRows, LogSegError> {
+        let rows = self.rows.get(range.clone()).ok_or_else(|| {
+            LogSegError::LimitExceeded(format!(
+                "gather range {range:?} past {} view rows",
+                self.rows.len()
+            ))
+        })?;
+        let gathered = self.plan.gather_runs(rows, config)?;
+        Ok(GatheredRunRows {
+            batch: gathered.batch,
+            block_rows: rows.to_vec(),
+            batch_stream_refs: gathered.stream_refs,
+            overflow_rows: gathered.overflow_rows,
+        })
+    }
+}
+
+/// How [`RangedGatherer::gather_runs`] admits run-form columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunGatherConfig {
+    /// The fewest rows a stream run needs for its constant columns to join
+    /// its set; shorter runs stay cell-form. 0 acts as 1.
+    pub min_run_rows: usize,
+    /// Distinct non-empty constant sets a batch may hold per
+    /// [`Self::set_cap_rows`] rows; see [`Self::set_limit`].
+    pub max_sets: usize,
+    /// The row count [`Self::max_sets`] is stated per; 0 makes
+    /// [`Self::max_sets`] a cap per batch whatever its size.
+    pub set_cap_rows: usize,
+}
+
+impl Default for RunGatherConfig {
+    /// A minimum run of 4 rows and 256 sets per 8,192 rows, ADR-3853's
+    /// starting values (run-space input amendment, R6).
+    fn default() -> Self {
+        RunGatherConfig {
+            min_run_rows: 4,
+            max_sets: 256,
+            set_cap_rows: 8_192,
+        }
+    }
+}
+
+impl RunGatherConfig {
+    /// The distinct non-empty sets a batch of `rows` rows may hold:
+    /// `max_sets * rows / set_cap_rows` rounded up, or `max_sets` when
+    /// `set_cap_rows` is 0.
+    pub fn set_limit(&self, rows: usize) -> usize {
+        if self.set_cap_rows == 0 {
+            return self.max_sets;
+        }
+        let limit = (self.max_sets as u128 * rows as u128).div_ceil(self.set_cap_rows as u128);
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    }
+}
+
+/// Rows of a [`StreamBlockRows`] gathered by [`RangedGatherer::gather_runs`]:
+/// [`GatheredRows`] with a [`RunLogBatch`] in place of the batch.
+#[derive(Clone, Debug)]
+pub struct GatheredRunRows {
+    /// The rows, in the view's order.
+    pub batch: RunLogBatch,
+    /// As [`GatheredRows::block_rows`].
+    pub block_rows: Vec<u32>,
+    /// The object-local stream ref of each batch stream, parallel to the
+    /// cell tier's `stream_ids`.
+    pub batch_stream_refs: Vec<u32>,
+    /// As [`GatheredRows::overflow_rows`].
+    pub overflow_rows: usize,
+}
+
+impl GatheredRunRows {
+    /// The object-local stream ref of batch row `row`, or `None` past the
+    /// batch.
+    pub fn stream_ref(&self, row: usize) -> Option<u32> {
+        let local = *self.batch.cells().stream_refs.get(row)?;
+        self.batch_stream_refs.get(local as usize).copied()
     }
 }
 

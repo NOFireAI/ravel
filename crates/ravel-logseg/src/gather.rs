@@ -12,6 +12,11 @@
 //!
 //! A non-UTF-8 cell in a dynamic `Str` column is an absent attribute here, as
 //! it is to `rebuild_record`, whether it would be a column cell or a residual.
+//!
+//! [`BlockPlan::gather_runs`] yields the same rows as a [`RunLogBatch`]: a
+//! FIELD_DIR column it admits for a stream run (one value on every row of a
+//! long enough run, under the set cap) is held once in that run's constant
+//! set, and its cells there stay out of the cell tier.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,11 +30,13 @@ use crate::columnar_batch::{
 use crate::dict_values::DictValues;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
+use crate::ranged::RunGatherConfig;
 use crate::reader::decode_canonical_attrs_into;
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
     COL_SPAN_ID, COL_STREAM_REF, COL_TRACE_ID, COL_TS, FieldType,
 };
+use crate::run_batch::{RunColumn, RunLogBatch};
 use crate::stream_dir::StreamDir;
 
 /// A dictionary-shaped column under construction: the block dictionary it
@@ -161,6 +168,9 @@ struct ColBuild {
     taken: usize,
     /// Output rows of the call.
     rows: usize,
+    /// Whether some row carries this column run-form, so the cell tier keeps
+    /// the column, empty or not, at its `(name, type)` place.
+    run_form: bool,
 }
 
 impl ColBuild {
@@ -173,7 +183,15 @@ impl ColBuild {
             dict: None,
             taken: 0,
             rows,
+            run_form: false,
         }
+    }
+
+    /// Output row `row` carries this column run-form: no cell, but a later
+    /// attribute of the same `(name, type)` in the row is a residual.
+    fn take_run(&mut self, row: usize) {
+        self.taken = row + 1;
+        self.run_form = true;
     }
 
     fn mark(&mut self, row: usize) {
@@ -354,6 +372,47 @@ pub(crate) struct Gathered {
     pub(crate) overflow_rows: usize,
 }
 
+/// One run-form gather's output.
+pub(crate) struct GatheredRuns {
+    pub(crate) batch: RunLogBatch,
+    /// The object's stream ref of each batch stream, parallel to the cell
+    /// tier's `stream_ids`.
+    pub(crate) stream_refs: Vec<u32>,
+    /// As [`Gathered::overflow_rows`].
+    pub(crate) overflow_rows: usize,
+}
+
+/// The value a FIELD_DIR column holds on every row of a stream run, as the
+/// decoded column holds it: a dictionary key, or the value itself (an `f64`
+/// by bit pattern).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RunValue {
+    Key(usize),
+    I64(i64),
+    F64(u64),
+    Bool(bool),
+}
+
+/// The run tier of one gather, laid out as [`RunLogBatch::new`] takes it,
+/// plus which [`BlockPlan::entries`] each set takes run-form.
+struct RunPlan {
+    columns: Vec<RunColumn>,
+    set_pairs: Vec<(u32, u32)>,
+    set_ends: Vec<u32>,
+    run_sets: Vec<u32>,
+    run_ends: Vec<u32>,
+    /// Per set, the indexes into [`BlockPlan::entries`] it takes run-form.
+    set_entries: Vec<Vec<usize>>,
+}
+
+/// One run column under construction: the values its sets name, and the
+/// table entry each decoded value took, so a value is copied once per
+/// column and dictionary key within one gather.
+struct TableBuild {
+    values: DynCells,
+    entry_of: HashMap<RunValue, u32>,
+}
+
 /// The output columns of one gather. A column is created when a row first
 /// gives it a value, so a gather over a few rows of a wide object pays for
 /// the columns those rows use, not for every FIELD_DIR entry.
@@ -457,11 +516,173 @@ impl<'b> BlockPlan<'b> {
         out.num_rows = n;
         let stream_refs = self.gather_streams(rows, &mut out)?;
         self.gather_fixed(rows, &mut out)?;
-        let overflow_rows = self.gather_dynamic(rows, &mut out)?;
+        let overflow_rows = self.gather_dynamic(rows, &mut out, None)?;
         Ok(Gathered {
             batch: out,
             stream_refs,
             overflow_rows,
+        })
+    }
+
+    /// Block rows `rows`, in that order, as a [`RunLogBatch`] whose
+    /// [`RunLogBatch::to_columnar`] equals [`Self::gather`] of the same rows
+    /// apart from the dictionary shape.
+    ///
+    /// Rows are split into stream runs, maximal runs of consecutive rows of
+    /// one stream. On a run of at least `config.min_run_rows` rows, a
+    /// FIELD_DIR column that is the first of its `(name, type)` the block
+    /// holds and holds one value on every row of the run (a present
+    /// dictionary key compared by key, an `i64`, an `f64` by bit pattern, a
+    /// `bool`) joins the run's constant set; a `Str` value must be UTF-8. A
+    /// plain string page and everything else stays cell-form. Each run is
+    /// one run of the batch, of set 0 when nothing joins. A run whose set
+    /// would be a new distinct one past [`RunGatherConfig::set_limit`] keeps
+    /// set 0 and its cells cell-form.
+    pub(crate) fn gather_runs<R: BlockRow>(
+        &self,
+        rows: &[R],
+        config: &RunGatherConfig,
+    ) -> Result<GatheredRuns, LogSegError> {
+        let n = rows.len();
+        let mut out = ColumnarLogBatch::new();
+        out.num_rows = n;
+        let stream_refs = self.gather_streams(rows, &mut out)?;
+        self.gather_fixed(rows, &mut out)?;
+        let plan = self.plan_runs(rows, &out.stream_refs, config)?;
+        let overflow_rows = self.gather_dynamic(rows, &mut out, Some(&plan))?;
+        let batch = RunLogBatch::new(
+            out,
+            plan.columns,
+            plan.set_pairs,
+            plan.set_ends,
+            plan.run_sets,
+            plan.run_ends,
+        )?;
+        Ok(GatheredRuns {
+            batch,
+            stream_refs,
+            overflow_rows,
+        })
+    }
+
+    /// The run tier of [`Self::gather_runs`] over `rows`, whose batch-local
+    /// stream refs are `local_refs`.
+    fn plan_runs<R: BlockRow>(
+        &self,
+        rows: &[R],
+        local_refs: &[u32],
+        config: &RunGatherConfig,
+    ) -> Result<RunPlan, LogSegError> {
+        let n = rows.len();
+        let to_u32 = |v: usize| {
+            u32::try_from(v).map_err(|_| LogSegError::LimitExceeded(format!("{v} past u32")))
+        };
+        // Only the first entry of a `(name, type)` the block holds takes the
+        // column cell on every row it is present on.
+        let mut seen_col = vec![false; self.template.len()];
+        let first: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|e| !std::mem::replace(&mut seen_col[e.col], true))
+            .collect();
+        let limit = config.set_limit(n);
+        let min_rows = config.min_run_rows.max(1);
+
+        let mut set_of: HashMap<Vec<(usize, RunValue)>, u32> = HashMap::new();
+        let mut sets: Vec<Vec<(usize, u32)>> = vec![Vec::new()];
+        let mut tables: Vec<Option<TableBuild>> = (0..self.entries.len()).map(|_| None).collect();
+        let mut run_sets = Vec::new();
+        let mut run_ends = Vec::new();
+        let mut content: Vec<(usize, RunValue)> = Vec::new();
+        let mut start = 0usize;
+        while start < n {
+            let sref = local_refs[start];
+            let end = start
+                + local_refs[start..]
+                    .iter()
+                    .take_while(|&&r| r == sref)
+                    .count();
+            let mut set = 0u32;
+            if end - start >= min_rows {
+                content.clear();
+                for (ei, e) in self.entries.iter().enumerate() {
+                    if first[ei]
+                        && let Some(v) = run_constant(e, &rows[start..end])
+                    {
+                        content.push((ei, v));
+                    }
+                }
+                if !content.is_empty() {
+                    if let Some(&id) = set_of.get(&content) {
+                        set = id;
+                    } else if set_of.len() < limit {
+                        let mut pairs = Vec::with_capacity(content.len());
+                        for &(ei, v) in &content {
+                            let table = tables[ei].get_or_insert_with(|| TableBuild {
+                                values: DynCells::new(self.entries[ei].ty),
+                                entry_of: HashMap::new(),
+                            });
+                            let entry = match table.entry_of.get(&v) {
+                                Some(&entry) => entry,
+                                None => {
+                                    let entry = to_u32(table.values.len())?;
+                                    push_run_value(&mut table.values, &self.entries[ei], v)?;
+                                    table.entry_of.insert(v, entry);
+                                    entry
+                                }
+                            };
+                            pairs.push((ei, entry));
+                        }
+                        set = to_u32(sets.len())?;
+                        sets.push(pairs);
+                        set_of.insert(content.clone(), set);
+                    }
+                }
+            }
+            run_sets.push(set);
+            run_ends.push(to_u32(end)?);
+            start = end;
+        }
+
+        // Run columns in `(name, type)` order, as `RunLogBatch::new` takes
+        // them; entries holding a table are distinct `(name, type)`s.
+        let mut order: Vec<usize> = (0..tables.len())
+            .filter(|&ei| tables[ei].is_some())
+            .collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&self.entries[a], &self.entries[b]);
+            a.name
+                .cmp(b.name)
+                .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
+        });
+        let mut rc_of = vec![u32::MAX; tables.len()];
+        let mut columns = Vec::with_capacity(order.len());
+        for (rc, &ei) in order.iter().enumerate() {
+            rc_of[ei] = to_u32(rc)?;
+            if let Some(t) = tables[ei].take() {
+                columns.push(RunColumn::new(self.entries[ei].name.to_string(), t.values));
+            }
+        }
+        let mut set_pairs = Vec::new();
+        let mut set_ends = Vec::with_capacity(sets.len());
+        let mut set_entries = Vec::with_capacity(sets.len());
+        for pairs in sets {
+            let mut mapped: Vec<(u32, u32)> = pairs
+                .iter()
+                .map(|&(ei, entry)| (rc_of[ei], entry))
+                .collect();
+            mapped.sort_unstable();
+            set_pairs.extend(mapped);
+            set_ends.push(to_u32(set_pairs.len())?);
+            set_entries.push(pairs.into_iter().map(|(ei, _)| ei).collect());
+        }
+        Ok(RunPlan {
+            columns,
+            set_pairs,
+            set_ends,
+            run_sets,
+            run_ends,
+            set_entries,
         })
     }
 
@@ -578,10 +799,14 @@ impl<'b> BlockPlan<'b> {
     /// occurrence of a `(name, type)` takes the column cell; a later one in the
     /// same row is a residual. Returns how many rows hold an `attrs_raw` pair
     /// with no FIELD_DIR entry.
+    ///
+    /// Under a `runs` plan, an entry its row's set takes run-form gives the
+    /// row no cell but still takes the `(name, type)` for the row.
     fn gather_dynamic<R: BlockRow>(
         &self,
         rows: &[R],
         out: &mut ColumnarLogBatch,
+        runs: Option<&RunPlan>,
     ) -> Result<usize, LogSegError> {
         let n = rows.len();
         let mut columns = CallColumns {
@@ -593,9 +818,36 @@ impl<'b> BlockPlan<'b> {
         out.residual_attrs = vec![Vec::new(); n];
         let mut raw_pairs: Vec<(String, AttrValue)> = Vec::new();
         let mut overflow_rows = 0usize;
+        // Whether each entry is run-form on the current run, and where that
+        // run ends.
+        let mut run_form = vec![false; self.entries.len()];
+        let mut run = 0usize;
+        let mut run_end = 0usize;
         for (out_row, &row) in rows.iter().enumerate() {
             let row = row.at();
-            for e in &self.entries {
+            if let Some(plan) = runs
+                && out_row >= run_end
+            {
+                run_form.fill(false);
+                while plan
+                    .run_ends
+                    .get(run)
+                    .is_some_and(|&e| e as usize <= out_row)
+                {
+                    run += 1;
+                }
+                run_end = plan.run_ends.get(run).map_or(n, |&e| e as usize);
+                let set = plan.run_sets.get(run).copied().unwrap_or(0) as usize;
+                for &ei in plan.set_entries.get(set).map_or(&[][..], Vec::as_slice) {
+                    run_form[ei] = true;
+                }
+            }
+            for (ei, e) in self.entries.iter().enumerate() {
+                if run_form[ei] {
+                    let ci = columns.template_col(template, e.col, n);
+                    columns.cols[ci].take_run(out_row);
+                    continue;
+                }
                 let first = !columns.taken(e.col, out_row);
                 match e.cells {
                     EntryCells::Str(sc) => match sc {
@@ -677,9 +929,9 @@ impl<'b> BlockPlan<'b> {
 
         // Columns in `(name, type)` order, as `from_records` lists them; a
         // column no kept row has a cell in is left out, since the writer would
-        // give it a FIELD_DIR entry.
+        // give it a FIELD_DIR entry, unless some row carries it run-form.
         let mut cols = columns.cols;
-        cols.retain(|c| !c.cells.is_empty());
+        cols.retain(|c| !c.cells.is_empty() || c.run_form);
         cols.sort_by(|a, b| {
             a.name
                 .cmp(&b.name)
@@ -716,6 +968,91 @@ pub(crate) fn gather_rows(
     BlockPlan::new(stream_dir, field_dir, block)
         .gather(rows)
         .map(|g| g.batch)
+}
+
+/// The value entry `e` holds on every one of block rows `rows`, or `None`
+/// when a row lacks it, two rows differ, the column is a plain string page,
+/// or a `Str` dictionary entry is not UTF-8 (an absent cell to
+/// `rebuild_record`).
+fn run_constant<R: BlockRow>(e: &EntryPlan<'_>, rows: &[R]) -> Option<RunValue> {
+    let (head, rest) = rows.split_first()?;
+    match e.cells {
+        EntryCells::Str(StrColumn::Dict(d)) => {
+            let key = d.key(head.at())?;
+            if rest.iter().any(|r| d.key(r.at()) != Some(key)) {
+                return None;
+            }
+            let key = usize::try_from(key).ok()?;
+            let bytes = d.values().entry(key)?;
+            if e.ty == FieldType::Str && std::str::from_utf8(bytes).is_err() {
+                return None;
+            }
+            Some(RunValue::Key(key))
+        }
+        EntryCells::Str(StrColumn::Plain(_)) => None,
+        EntryCells::I64(c) => {
+            let v = c.get(head.at())?;
+            rest.iter()
+                .all(|r| c.get(r.at()) == Some(v))
+                .then_some(RunValue::I64(v))
+        }
+        EntryCells::F64(c) => {
+            let v = c.get(head.at()).copied().flatten()?;
+            rest.iter()
+                .all(|r| c.get(r.at()).copied().flatten() == Some(v))
+                .then_some(RunValue::F64(v))
+        }
+        EntryCells::Bool(c) => {
+            let v = c.get(head.at()).copied().flatten()?;
+            rest.iter()
+                .all(|r| c.get(r.at()).copied().flatten() == Some(v))
+                .then_some(RunValue::Bool(v))
+        }
+    }
+}
+
+/// Appends `v`, a value of entry `e`'s decoded column, to `values`.
+fn push_run_value(
+    values: &mut DynCells,
+    e: &EntryPlan<'_>,
+    v: RunValue,
+) -> Result<(), LogSegError> {
+    match (values, v) {
+        (values, RunValue::Key(key)) => {
+            let EntryCells::Str(StrColumn::Dict(d)) = e.cells else {
+                return Err(LogSegError::Corrupted(
+                    "run key of a non-dictionary column".into(),
+                ));
+            };
+            let bytes = d.values().entry(key).ok_or_else(|| {
+                LogSegError::Corrupted(format!("dictionary key {key} out of range"))
+            })?;
+            match values {
+                DynCells::Str(s) => s.try_push(bytes),
+                DynCells::Bytes(b) => b.values.try_push(bytes),
+                other => Err(LogSegError::Corrupted(format!(
+                    "a byte value cannot be a cell of a {:?} column",
+                    other.field_type()
+                ))),
+            }
+        }
+        (DynCells::I64(c), RunValue::I64(x)) => {
+            c.push(x);
+            Ok(())
+        }
+        (DynCells::F64(c), RunValue::F64(bits)) => {
+            c.push(f64::from_bits(bits));
+            Ok(())
+        }
+        (DynCells::Bool(c), RunValue::Bool(x)) => {
+            c.push(x);
+            Ok(())
+        }
+        (other, _) => Err(LogSegError::Corrupted(format!(
+            "run value does not match a {:?} column",
+            other.field_type()
+        ))),
+    }
 }
 
 /// The attribute value a `Str` or `Bytes` column's stored bytes rebuild to;
