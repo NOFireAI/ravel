@@ -509,10 +509,9 @@ const ORDER_PART_HASH: &str = "1591e5c0b5cb61a79a6c986d488343124919077756e122c6e
 /// whose day-bucket stored order starts at 13:00. A zero resident ceiling
 /// puts every stream on the cursor merge, the only path admission gates.
 ///
-/// Demonstrated red by keying the cursor merge's heads by raw ts: in
-/// `merge_cursor_batch`, `let key = (ts.div_euclid(width_ns),
-/// cursor.input_index)` changed to `let key = (ts, cursor.input_index)` fails
-/// the reference assertion in both modes.
+/// Demonstrated red by keying the merge's heads by raw ts: in
+/// `HeadHeap::push`, `head_bucket(ts, width_ns)` changed to `ts` fails the
+/// reference assertion in both modes.
 #[tokio::test]
 async fn merge_order_is_bucket_then_input_index() {
     let inputs = order_inputs();
