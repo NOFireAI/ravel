@@ -135,7 +135,7 @@ impl PlannedBlocks {
         dirs: Arc<SegmentDirectories>,
         reservation: ravel_memory::Reservation,
     ) -> Self {
-        Self::restricted(indices, None, dirs, reservation, None)
+        Self::restricted(indices, None, dirs, reservation, None, None)
     }
 
     /// A segment's plan with no owners counted yet: until
@@ -149,6 +149,7 @@ impl PlannedBlocks {
         dirs: Arc<SegmentDirectories>,
         reservation: ravel_memory::Reservation,
         whole_object: Option<CarriedWholeObject>,
+        sections: Option<ravel_query::CarriedPlanSections>,
     ) -> Self {
         let groups = row_groups(dealt.unwrap_or(&indices), dirs.page_dir());
         let l0 = &dirs.skip_index().l0;
@@ -174,6 +175,7 @@ impl PlannedBlocks {
             carried: CarrySlot::new(
                 CarriedDirs {
                     dirs,
+                    sections,
                     _reservation: reservation,
                 },
                 whole_object,
@@ -191,6 +193,10 @@ impl PlannedBlocks {
 /// when the last handle drops.
 pub(super) struct CarriedDirs {
     pub(super) dirs: Arc<SegmentDirectories>,
+    /// The tail regions a `has_word`-only plan read holds (ADR-5009 decision
+    /// 1), placed by every subset open of the segment so none reads them
+    /// again. `None` on every other plan route.
+    pub(super) sections: Option<ravel_query::CarriedPlanSections>,
     _reservation: ravel_memory::Reservation,
 }
 
@@ -830,8 +836,9 @@ async fn compute_plan_counts(
             // The blocks some partition reads: the KEY_IDX probe's subset of
             // the survivors when it named one.
             let survivors = keyed.key_blocks.as_ref().map_or(indices.len(), Vec::len);
-            // A relevant segment planned from the skip index carries its
-            // footer forward; the whole-object fallback (#761) carries none.
+            // A relevant segment planned from the skip index, or from its
+            // directories and BLOOM (ADR-5009 decision 1), carries its footer
+            // forward; the whole-object fallback (#761) carries none.
             if footer.is_none() {
                 full_reads += 1;
             }
@@ -881,6 +888,7 @@ async fn compute_plan_counts(
                     dirs,
                     reservation,
                     whole_object,
+                    keyed.sections,
                 ))
             } else {
                 None

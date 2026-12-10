@@ -217,7 +217,7 @@ fn open_segment_subset(
     survivors: Option<Arc<Vec<usize>>>,
     footer: Option<LogFooter>,
     whole_object: Option<CarriedWholeObject>,
-    dirs: Option<Arc<SegmentDirectories>>,
+    dirs: Option<Arc<CarriedDirs>>,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
@@ -226,7 +226,7 @@ fn open_segment_subset(
         })?;
         let mut scan = ctx
             .fetcher
-            .scan_accounted_with_tenant_subset_raw(
+            .scan_accounted_with_tenant_subset_carried(
                 &seg,
                 ctx.tenant_hash,
                 &ctx.query,
@@ -234,8 +234,9 @@ fn open_segment_subset(
                 &indices,
                 &survivors,
                 footer.as_ref(),
+                dirs.as_ref().and_then(|c| c.sections.as_ref()),
                 whole_object,
-                dirs.as_ref(),
+                dirs.as_ref().map(|c| &c.dirs),
                 ctx.phase_accounting.scan(),
             )
             .await
@@ -1522,7 +1523,7 @@ impl LogScanStream {
                 self.current_survivors.clone(),
                 self.current_footer.clone(),
                 self.current_whole_object.take(),
-                self.current_dirs.as_ref().map(|c| Arc::clone(&c.dirs)),
+                self.current_dirs.clone(),
             )
         }
     }
@@ -2223,7 +2224,7 @@ impl LogScanStream {
                             this.current_indices = indices.clone();
                             this.current_survivors = survivors.clone();
                             this.current_footer = footer.clone();
-                            let open_dirs = dirs.as_ref().map(|c| Arc::clone(&c.dirs));
+                            let open_dirs = dirs.clone();
                             this.current_dirs = dirs;
                             // Moved, not cloned: this `OwnedSeg` open consumes its
                             // carried whole object exactly once, by whichever open
