@@ -497,11 +497,17 @@ async fn conjunct_has_word_predicate_takes_striped_path() {
     use datafusion::logical_expr::{col, lit};
     // `has_word(body, 's0-r0')` -> a content predicate, so not predicate-free.
     let expr = ravel_sql::has_word_udf().call(vec![col("body"), lit("s0-r0")]);
-    let probes = assert_takes_striped_path(&[expr], PARTS, Vec::new()).await;
+    let (probes, plan) = run_striped(&[expr], PARTS, Vec::new()).await;
     assert_eq!(
         probes, SEGMENTS as u64,
         "a content predicate runs the plan phase: one suffix probe per segment"
     );
+    // ADR-5009 decision 1: the plan of a has_word-only statement reads the
+    // directories and BLOOM, never the whole object, and the scan places the
+    // carried tail bytes instead of probing again, so the probe count above
+    // is the plan's alone. Before, the plan read each object through the
+    // whole-object fallback and counted it in plan_full_reads.
+    assert_eq!(sum_metric(&plan, "plan_full_reads"), 0);
 }
 
 #[tokio::test]
@@ -895,17 +901,24 @@ async fn planned_route_records_nothing_at_the_fast_path_site() {
         0,
         "no fast-path open ran, so the fast path's recorder was never reached"
     );
+    // Since ADR-5009 decision 1 this `has_word`-only statement is planned
+    // from each object's directories and BLOOM, so a segment whose bloom
+    // prune leaves no block has none of its blocks read and is not touched.
+    // `s0-r0` survives in segment 0 alone. Before, the plan read every
+    // object whole and so touched all SEGMENTS of them.
     assert_eq!(
-        snap.data_objects_touched, SEGMENTS as u64,
-        "the planned route records once per segment via 996-3's plan_segment \
-         recorder (merged after this test was written); the zero fast-path \
-         opens above pin that THIS crate's site never fired"
+        snap.data_objects_touched, 1,
+        "the planned route records each segment whose blocks it reads, once, \
+         via the plan recorder; the zero fast-path opens above pin that THIS \
+         crate's site never fired"
     );
+    assert_eq!(sum_metric(&plan, "plan_full_reads"), 0);
 }
 
 /// What one statement's run reveals about which route it took.
 struct RouteObservation {
-    /// `data_objects_touched`, recorded only by the fast path's site.
+    /// `data_objects_touched`: one per object whose blocks the statement
+    /// reads, from whichever route it took.
     touched: u64,
     /// Fast-path opens by either read shape, recorded only by the fast path.
     fast_opens: u64,
@@ -970,13 +983,28 @@ async fn one_statement_takes_exactly_one_route() {
         ..Default::default()
     }];
 
-    let cases: Vec<(&str, Vec<Expr>, usize, Vec<_>, bool)> = vec![
+    // The last field is the objects whose blocks the statement reads: every
+    // segment, except for the `has_word`-only statement, which is planned from
+    // the directories and BLOOM (ADR-5009 decision 1) and reads the blocks of
+    // segment 0 alone, the one segment `s0-r0` survives in.
+    // (label, filters, partitions, pending erasure, takes the fast path,
+    // objects whose blocks it reads)
+    type Case = (
+        &'static str,
+        Vec<Expr>,
+        usize,
+        Vec<ravel_proto::commit::v1::ErasureRequest>,
+        bool,
+        u64,
+    );
+    let cases: Vec<Case> = vec![
         (
             "predicate-free full window",
             Vec::new(),
             PARTS,
             Vec::new(),
             true,
+            SEGMENTS as u64,
         ),
         (
             "content predicate",
@@ -984,6 +1012,7 @@ async fn one_statement_takes_exactly_one_route() {
             PARTS,
             Vec::new(),
             false,
+            1,
         ),
         (
             "segment-cutting ts bound",
@@ -994,18 +1023,27 @@ async fn one_statement_takes_exactly_one_route() {
             PARTS,
             Vec::new(),
             false,
+            SEGMENTS as u64,
         ),
-        ("pending erasure", Vec::new(), PARTS, erasure, false),
+        (
+            "pending erasure",
+            Vec::new(),
+            PARTS,
+            erasure,
+            false,
+            SEGMENTS as u64,
+        ),
         (
             "fewer segments than partitions",
             Vec::new(),
             SEGMENTS * 2,
             Vec::new(),
             false,
+            SEGMENTS as u64,
         ),
     ];
 
-    for (label, filters, parts, pending_erasure, expect_fast) in cases {
+    for (label, filters, parts, pending_erasure, expect_fast, read) in cases {
         let obs = observe_route(&filters, parts, pending_erasure).await;
         if expect_fast {
             assert_eq!(
@@ -1030,19 +1068,19 @@ async fn one_statement_takes_exactly_one_route() {
                 "{label}: the plan phase probes once per segment"
             );
             assert_eq!(
-                obs.touched, SEGMENTS as u64,
-                "{label}: the planned route records once per segment via \
-                 plan_segment (996-3), never via this site"
+                obs.touched, read,
+                "{label}: the planned route records once per segment it reads \
+                 via the plan recorder (996-3), never via this site"
             );
         }
-        // Route exclusivity: each statement records exactly SEGMENTS touches
-        // from exactly one recorder. Fast statements record at this crate's
-        // site (touches == fast opens); planned statements record at
-        // plan_segment with zero fast opens. Double-recording would show as
-        // touched == 2 x SEGMENTS on either arm.
+        // Route exclusivity: each statement records exactly one touch per
+        // object it reads, from exactly one recorder. Fast statements record
+        // at this crate's site (touches == fast opens); planned statements
+        // record at the plan with zero fast opens. Double-recording would show
+        // as touched == 2 x read on either arm.
         assert_eq!(
-            obs.touched, SEGMENTS as u64,
-            "{label}: exactly one touch per segment, from exactly one route"
+            obs.touched, read,
+            "{label}: exactly one touch per object read, from exactly one route"
         );
         if expect_fast {
             assert_eq!(

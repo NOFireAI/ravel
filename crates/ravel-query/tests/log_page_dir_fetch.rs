@@ -2515,6 +2515,7 @@ async fn a_carried_footer_that_counted_nothing_leaves_the_scan_to_count() {
             Some(CarriedFooter {
                 footer: &footer,
                 tail_misses_counted: false,
+                sections: None,
             }),
             ReadPhases::SCAN,
             &acc,
@@ -2578,6 +2579,7 @@ async fn a_carried_footer_that_already_counted_is_not_counted_again() {
             Some(CarriedFooter {
                 footer: &footer,
                 tail_misses_counted: true,
+                sections: None,
             }),
             ReadPhases::SCAN,
             &acc,

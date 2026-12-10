@@ -731,6 +731,28 @@ fn code_le(v: i64) -> Expr {
     col(CODE_COL).lt_eq(lit(v))
 }
 
+/// `has_word(marker) AND code <= 5`: the `code` arm keeps every block of
+/// these fixtures, so the survivors and rows are `has_word(marker)`'s, but the
+/// statement is not `has_word`-only, so its plan keeps the whole-object
+/// fallback (ADR-5009 decision 1 routes only `has_word`-only statements
+/// through the directories and BLOOM). The tests of that fallback's carry
+/// (issue #835) use it.
+fn has_word_with_numeric_arm(marker: &str) -> Vec<Expr> {
+    vec![has_word(marker), code_le((BLOCKS_PER_SEG - 1) as i64)]
+}
+
+/// Plan-phase bytes of a `has_word`-only statement over [`build_snapshot`]
+/// (ADR-5009 decision 1): one [`SUFFIX_LEN`] probe per segment, which covers
+/// the footer, SKIP_IDX, PAGE_DIR and BLOOM of every fixture object, and
+/// nothing else.
+const HAS_WORD_PLAN_BYTES: u64 = SEGMENTS as u64 * SUFFIX_LEN;
+
+/// Scan-phase bytes of segment 0's block 0 in [`build_snapshot`]: its pages
+/// of every projected column, in [`RUNS_PER_REOPENED_SEGMENT`] runs.
+/// Measured on version-5 objects; the `body` page (~12.4 KB of
+/// incompressible filler) dominates it.
+const BLOCK0_SCAN_BYTES_SEG0: u64 = 12_403;
+
 /// One measured shape.
 struct Shape {
     label: &'static str,
@@ -1145,17 +1167,16 @@ async fn selective_numeric_reads_only_surviving_blocks() {
     assert_eq!(high.rows, SEGMENTS * 5, "high coverage returns 40 records");
 }
 
-/// A text predicate (`has_word`) is bloom-pruned only at DECODE: the skip index
-/// cannot decide it, so #761's fetch-side pruning does not apply. The plan phase
-/// falls back to a whole-object read per segment (`plan_full_reads`), and since
-/// #835 the scan reuses that plan-carried whole object rather than reading it
-/// again, so only the byte-decode is reduced (bloom leaves one block per
-/// segment). This pins the fallback the fix deliberately keeps for shapes the
-/// skip index cannot prune. The 64 MiB cache here is far larger than this
-/// fixture's ~650 KB corpus, which is exactly the configuration that used to
-/// mask issue #835's double wire GET as a cache hit -- see
-/// `text_predicate_no_second_wire_read_regardless_of_cache` below for the
-/// cache-size-independent assertion this test cannot make on its own.
+/// A text predicate (`has_word`) is one the skip index cannot decide. Since
+/// ADR-5009 decision 1, a statement whose block predicate is `has_word` arms
+/// only is planned from each object's footer, directories and BLOOM: the plan
+/// reads one suffix probe per segment (which on this fixture holds BLOOM) and
+/// no BLOCKS byte, the reader's bloom prune names one surviving block per
+/// segment, and the scan reads only that block's projected pages, with no
+/// probe of its own because the plan's footer, directories and tail bytes are
+/// carried. Before, this test pinned a whole-object plan read per segment
+/// (695,969 bytes, `plan_full_reads == SEGMENTS`); the same figures are still
+/// pinned here for `has_word` with a numeric arm, which keeps that fallback.
 #[tokio::test]
 async fn text_predicate_falls_back_to_full_object_read() {
     let cache = 64 << 20;
@@ -1163,35 +1184,79 @@ async fn text_predicate_falls_back_to_full_object_read() {
     report(&text);
 
     assert_eq!(
-        text.plan_full_reads, SEGMENTS,
-        "every relevant segment's plan phase read the whole object: the skip \
-         index cannot decide a text predicate"
+        text.plan_full_reads, 0,
+        "a has_word-only statement plans from the directories and BLOOM"
+    );
+    assert_eq!(text.full_gets, 0, "no whole-object GET in either phase");
+    assert_eq!(
+        (
+            text.suffix_gets,
+            text.plan_phase_gets,
+            text.probe_phase_gets
+        ),
+        (SEGMENTS as u64, SEGMENTS as u64, 0),
+        "one plan probe per segment and none in the scan"
     );
     assert_eq!(
-        text.full_gets, SEGMENTS as u64,
-        "the whole-object read the plan fallback issues, one per segment"
+        text.scan_phase_gets,
+        RUNS_PER_REOPENED_SEGMENT * SEGMENTS as u64,
+        "the scan reads only the surviving block's chunk runs"
     );
     assert_eq!(
         text.blocks_scanned, SEGMENTS,
-        "bloom still prunes to one block per segment at decode"
+        "bloom prunes to one block per segment in the plan"
     );
     assert_eq!(text.rows, SEGMENTS, "one matching record per segment");
-    // The whole objects are read: bytes ~ a full scan plus the probes, the
-    // amplification #761 cannot remove for a text predicate. 695,969 = 630,433
-    // object bytes + 65,536 probe bytes (8 x 8 KiB). The 176 FIELD_DIR bytes
-    // (8 x 22) this figure carried before #835 were the scan open's, not the
-    // plan's: the plan fallback selects every column, while the scan's
-    // selection is built from fixed-only builders and so is not `is_all()`,
-    // which is what makes `place_and_decode_field_dir` fire. The carry
-    // short-circuits that open, so the read goes with it.
+    // 164,721 = 65,536 plan probe bytes (8 x 8 KiB) + 99,185 bytes of the
+    // eight surviving blocks' pages (measured; segment 0's is 12,403).
+    assert_eq!(
+        text.bytes,
+        HAS_WORD_PLAN_BYTES + 99_185,
+        "the plan probes plus the surviving blocks' pages"
+    );
+    assert_eq!(
+        (text.acc_bytes_reused, text.acc_peak_intermediate_bytes),
+        (HAS_WORD_PLAN_BYTES, HAS_WORD_PLAN_BYTES),
+        "no whole object is carried: with PARTS >= SEGMENTS every segment \
+         keeps its probed tail and its one open reuses it"
+    );
+
+    // The fallback a has_word arm with any other arm keeps. The whole objects
+    // are read: bytes ~ a full scan plus the probes. 695,969 = 630,433 object
+    // bytes + 65,536 probe bytes (8 x 8 KiB). The 176 FIELD_DIR bytes (8 x 22)
+    // this figure carried before #835 were the scan open's, not the plan's:
+    // the carry short-circuits that open, so the read goes with it.
+    let mixed = measure(
+        "text_fallback (has_word and code)",
+        &has_word_with_numeric_arm(MARKER_FEW),
+        cache,
+    )
+    .await;
+    report(&mixed);
+    assert_eq!(
+        mixed.plan_full_reads, SEGMENTS,
+        "every relevant segment's plan phase read the whole object"
+    );
+    assert_eq!(
+        mixed.full_gets, SEGMENTS as u64,
+        "the whole-object read the plan fallback issues, one per segment"
+    );
+    assert_eq!(mixed.blocks_scanned, SEGMENTS);
+    assert_eq!(mixed.row_lines, text.row_lines, "the same rows");
     let full = measure("full_scan", &[], cache).await;
     assert_eq!(
-        text.bytes, 695_969,
+        mixed.bytes, 695_969,
         "text fallback: the whole objects plus one plan probe each"
     );
     assert!(
-        text.bytes >= full.bytes,
-        "text predicate still moves the full-object bytes ({} vs {})",
+        mixed.bytes >= full.bytes,
+        "the fallback still moves the full-object bytes ({} vs {})",
+        mixed.bytes,
+        full.bytes
+    );
+    assert!(
+        text.bytes * 3 < full.bytes,
+        "the has_word-only statement moves under a third of a full scan ({} vs {})",
         text.bytes,
         full.bytes
     );
@@ -1295,26 +1360,62 @@ async fn selective_third_no_partition_multiplication_under_cache_pressure() {
 /// every carry survives. A snapshot with more segments than partitions pays a
 /// second read for the surplus, which
 /// [`plan_carry_peak_bytes_bounded_by_plan_concurrency`] pins.
+///
+/// Since ADR-5009 decision 1 a `has_word`-only statement reads no whole
+/// object, so this test measures the fallback's carry with
+/// [`has_word_with_numeric_arm`], which keeps it, and pins the `has_word`-only
+/// statement's figures beside it: the same GETs and bytes with a small cache
+/// and with none, and no whole-object GET in either.
 #[tokio::test]
 async fn text_predicate_no_second_wire_read_regardless_of_cache() {
     // Below the ~650 KB corpus: without the carry, at least some plan-phase
     // entries would not survive to be reused by the scan.
     let small = measure_opt(
         "text_fallback (small cache)",
-        &[has_word(MARKER_FEW)],
+        &has_word_with_numeric_arm(MARKER_FEW),
         Some(128 << 10),
         PARTS,
     )
     .await;
     let uncached = measure_opt(
         "text_fallback (no cache)",
-        &[has_word(MARKER_FEW)],
+        &has_word_with_numeric_arm(MARKER_FEW),
         None,
         PARTS,
     )
     .await;
     report(&small);
     report(&uncached);
+
+    for cache in [Some(128 << 10), None] {
+        let only = measure_opt("has_word only", &[has_word(MARKER_FEW)], cache, PARTS).await;
+        report(&only);
+        assert_eq!(
+            (only.plan_full_reads, only.full_gets, only.acc_bytes_reused),
+            (0, 0, HAS_WORD_PLAN_BYTES),
+            "{cache:?}: no whole-object read; each segment's open reuses its \
+             carried tail"
+        );
+        assert_eq!(
+            (
+                only.plan_phase_gets,
+                only.probe_phase_gets,
+                only.scan_phase_gets
+            ),
+            (
+                SEGMENTS as u64,
+                0,
+                RUNS_PER_REOPENED_SEGMENT * SEGMENTS as u64
+            ),
+            "{cache:?}: one plan probe per segment, the surviving block's runs in the scan"
+        );
+        assert_eq!(
+            only.bytes,
+            HAS_WORD_PLAN_BYTES + 99_185,
+            "{cache:?}: the figure `text_predicate_falls_back_to_full_object_read` pins"
+        );
+        assert_eq!(only.row_lines, small.row_lines, "{cache:?}: the same rows");
+    }
 
     for s in [&small, &uncached] {
         assert_eq!(
@@ -1404,15 +1505,15 @@ async fn text_predicate_no_second_wire_read_regardless_of_cache() {
 }
 
 /// Issue #835, the q37-style "prunes most" shape: `MARKER_RARE` is confined to
-/// one block of one segment out of `SEGMENTS`. The skip index still cannot
-/// decide a text predicate whether or not it ultimately matches, so EVERY
-/// relevant segment's plan phase reads the whole object to find out
-/// (`plan_full_reads == SEGMENTS`) -- but only the one segment containing the
-/// marker has a surviving block, so `PlanCounts::publish` publishes no unit
-/// for the other `SEGMENTS - 1` segments and the scan phase never opens
-/// them. The one surviving segment's scan reuses its plan-carried bytes (no
-/// second GET), so the total wire GET count is exactly `SEGMENTS`: the plan
-/// pass moves every object once, and the scan adds nothing.
+/// one block of one segment out of `SEGMENTS`. Since ADR-5009 decision 1 the
+/// plan reads one suffix probe per segment (which holds BLOOM here) and the
+/// bloom prune leaves one survivor in segment 0 and none elsewhere, so the
+/// scan opens only segment 0 and reads only its surviving block's pages,
+/// with no probe of its own. Before, every segment's plan read the whole
+/// object (`plan_full_reads == SEGMENTS`, `SEGMENTS` whole-object GETs) and
+/// the scan reused segment 0's carried 78,744 bytes; the plan now moves
+/// `SEGMENTS * SUFFIX_LEN` bytes instead of the corpus, and the scan adds
+/// `RUNS_PER_REOPENED_SEGMENT` range GETs.
 #[tokio::test]
 async fn text_predicate_prunes_most_scan_adds_no_gets() {
     let cache = 128 << 10; // below the ~650 KB corpus
@@ -1425,34 +1526,40 @@ async fn text_predicate_prunes_most_scan_adds_no_gets() {
     report(&s);
 
     assert_eq!(
-        s.plan_full_reads, SEGMENTS,
-        "every relevant segment's plan phase reads the whole object -- the \
-         skip index cannot decide a text predicate whether or not it matches"
+        (s.plan_full_reads, s.full_gets),
+        (0, 0),
+        "no segment's plan reads the whole object, and neither does the scan"
     );
     assert_eq!(
-        s.full_gets, SEGMENTS as u64,
-        "exactly one whole-object GET per segment (the plan pass); the scan \
-         adds zero GETs for the surviving segment and none of the other \
-         SEGMENTS - 1 segments are ever opened"
+        (s.suffix_gets, s.plan_phase_gets, s.probe_phase_gets),
+        (SEGMENTS as u64, SEGMENTS as u64, 0),
+        "one plan probe per segment; the scan probes nothing"
+    );
+    assert_eq!(
+        s.scan_phase_gets, RUNS_PER_REOPENED_SEGMENT,
+        "the scan opens only segment 0 and reads its surviving block's runs"
     );
     assert_eq!(
         s.gets,
-        2 * SEGMENTS as u64,
-        "one suffix probe plus one whole-object GET per segment (the plan \
-         pass over every segment); no GET of any shape beyond that"
+        SEGMENTS as u64 + RUNS_PER_REOPENED_SEGMENT,
+        "no GET of any other shape"
     );
     assert_eq!(
         s.blocks_scanned, 1,
         "only the one segment carrying the marker survives"
     );
     assert_eq!(s.rows, 1, "exactly one matching record, from segment 0");
-    // 78,744: segment 0's whole-object size (its block 0 carries
-    // `MARKER_RARE` in addition to `MARKER_FEW`) -- the only segment whose
-    // carry the scan ever reuses.
+    // 77,939 = 65,536 plan probe bytes + 12,403 bytes of segment 0's block 0.
     assert_eq!(
-        s.acc_bytes_reused, 78_744,
-        "the one surviving segment's scan reuses its plan-carried bytes \
-         rather than issuing a second GET"
+        s.bytes,
+        HAS_WORD_PLAN_BYTES + BLOCK0_SCAN_BYTES_SEG0,
+        "the plan probes plus one block's pages"
+    );
+    assert_eq!(
+        (s.acc_bytes_reused, s.acc_peak_intermediate_bytes),
+        (SUFFIX_LEN, SUFFIX_LEN),
+        "no whole object is carried, and only segment 0, the one a partition \
+         opens, keeps its probed tail"
     );
 }
 
@@ -1485,6 +1592,12 @@ async fn text_predicate_prunes_most_scan_adds_no_gets() {
 /// fetcher here sets the bound to 0 so every object is planned. The second
 /// half runs the same query with the bound at exactly `S`, where no object is
 /// planned, and asserts no key is GET twice and nothing is carried.
+///
+/// Since ADR-5009 decision 1 a `has_word`-only statement is planned from the
+/// directories and BLOOM and carries no whole object, so the budget is
+/// measured with [`has_word_with_numeric_arm`] (same survivors and rows), and
+/// the `has_word`-only statement is pinned beside it: the same cap keeps the
+/// tail bytes of `BUDGET` segments and no more.
 #[tokio::test]
 async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
     const BUDGET: usize = 2;
@@ -1501,9 +1614,44 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
          same stored size"
     );
 
+    // `has_word_with_numeric_arm`: a `has_word`-only statement reads no
+    // whole object since ADR-5009 decision 1 (pinned below), and this budget
+    // is measured on the fallback that remains.
+    let only = measure_with_snapshot(
+        "has_word only (no carry)",
+        &[has_word(MARKER_FEW)],
+        None,
+        BUDGET,
+        Arc::clone(&base),
+        snapshot.clone(),
+    )
+    .await;
+    report(&only);
+    // The same cap bounds the sections carry: `BUDGET` segments keep their
+    // probed tail (BLOOM sits inside the `SUFFIX_LEN` probe on this
+    // fixture), each opened once; the rest read their trailer and BLOOM in
+    // the scan, two Probe-phase GETs each.
+    let kept = BUDGET as u64 * SUFFIX_LEN;
+    assert_eq!(
+        (
+            only.plan_full_reads,
+            only.acc_bytes_reused,
+            only.acc_peak_intermediate_bytes
+        ),
+        (0, kept, kept),
+        "a has_word-only plan reads no whole object and retains only the \
+         first BUDGET segments' tails"
+    );
+    assert_eq!(
+        (only.plan_phase_gets, only.probe_phase_gets),
+        (SEGMENTS as u64, 2 * (SEGMENTS - BUDGET) as u64),
+        "one plan probe per segment; a segment past the cap reads its \
+         trailer and BLOOM in the scan"
+    );
+
     let s = measure_with_snapshot(
         "text_fallback (budgeted carry)",
-        &[has_word(MARKER_FEW)],
+        &has_word_with_numeric_arm(MARKER_FEW),
         None,
         BUDGET,
         base,
@@ -1511,6 +1659,7 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
     )
     .await;
     report(&s);
+    assert_eq!(s.row_lines, only.row_lines, "the same rows");
 
     assert_eq!(
         s.plan_full_reads, SEGMENTS,
@@ -1910,6 +2059,10 @@ async fn fewer_sub_break_even_segments_than_partitions_keep_the_plan() {
 /// `BUDGET - 1` real segments would be carried; after it, segment 0 is
 /// skipped for having no survivors and the full `BUDGET` real segments (1
 /// and 2) are carried.
+///
+/// Since ADR-5009 decision 1 a `has_word`-only statement carries no whole
+/// object, so the budget is measured with [`has_word_with_numeric_arm`] (same
+/// survivors and rows), and the `has_word`-only statement is pinned beside it.
 #[tokio::test]
 async fn plan_carry_skips_zero_survivor_segment_budget() {
     const BUDGET: usize = 2;
@@ -1925,9 +2078,46 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
          the exact same stored size"
     );
 
+    // `has_word_with_numeric_arm`: a `has_word`-only statement reads no
+    // whole object since ADR-5009 decision 1 (pinned below), so the budget
+    // is measured on the fallback that remains.
+    let only = measure_with_snapshot(
+        "has_word only (zero-survivor segment)",
+        &[has_word(MARKER_FEW)],
+        None,
+        BUDGET,
+        Arc::clone(&base),
+        snapshot.clone(),
+    )
+    .await;
+    report(&only);
+    // The tail carry skips the zero-survivor segment as the whole-object
+    // carry does: BUDGET survivor segments keep their tail, and the other
+    // SEGMENTS - 1 - BUDGET read their trailer and BLOOM in the scan.
+    assert_eq!(
+        (only.plan_full_reads, only.acc_peak_intermediate_bytes),
+        (0, BUDGET as u64 * SUFFIX_LEN),
+        "a has_word-only plan reads no whole object, segment 0 included, \
+         and keeps BUDGET tails"
+    );
+    assert_eq!(
+        (
+            only.plan_phase_gets,
+            only.probe_phase_gets,
+            only.scan_phase_gets
+        ),
+        (
+            SEGMENTS as u64,
+            2 * (SEGMENTS - 1 - BUDGET) as u64,
+            RUNS_PER_REOPENED_SEGMENT * (SEGMENTS - 1) as u64
+        ),
+        "one plan probe per segment; the scan opens only the SEGMENTS - 1 \
+         segments with a survivor, and probes only those past the cap"
+    );
+
     let s = measure_with_snapshot(
         "text_fallback (zero-survivor budget skip)",
-        &[has_word(MARKER_FEW)],
+        &has_word_with_numeric_arm(MARKER_FEW),
         None,
         BUDGET,
         base,
@@ -1935,6 +2125,7 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
     )
     .await;
     report(&s);
+    assert_eq!(s.row_lines, only.row_lines, "the same rows");
 
     assert_eq!(
         s.plan_full_reads, SEGMENTS,
@@ -2033,8 +2224,15 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
 /// the reopen needs a projection of only `ts` and the declared `code`
 /// column, so this test drives `TableProvider::scan` directly instead
 /// (same pattern `logs_fast_path_projection_routing.rs` uses).
+///
+/// Since ADR-5009 decision 1 this fixture's `has_word`-only statement is
+/// planned from the directories and BLOOM, so no whole object is carried
+/// and `bytes_reused` is the carried tail once per open; what the test still
+/// pins is that the mid-segment reopen loses or repeats no row and, like the
+/// first open, issues no probe of its own (it places the plan's carried tail
+/// bytes).
 #[tokio::test]
-async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
+async fn each_open_of_a_reopened_segment_charges_the_carried_tail_to_bytes_reused_once() {
     let base = Arc::new(MemoryStore::new());
     let snapshot = build_snapshot_reopen(base.as_ref()).await;
     let object_size = snapshot.segments[0].object_size;
@@ -2074,25 +2272,34 @@ async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
         sum_metric(&plan, "rowpath_batches"),
     );
 
-    // 4: the plan phase's one whole-object GET for the segment, plus the
-    // attrs_raw reopen's own suffix probe and BLOCKS-range GETs for block 1 --
-    // block 0's fast columnar open pays none of these, since it opens from
-    // the carry. The reopen takes the directories from the plan phase's
-    // decode, so it no longer fetches the front sections (ADR-2414 decision
-    // A1). If the reopen ever started drawing from the carried buffer
-    // instead of paying for its own re-fetch, this count would drop and
-    // `bytes_reused` above would grow past `object_size`.
+    // Since ADR-5009 decision 1 this `has_word`-only statement plans the
+    // segment from its directories and BLOOM: 3 GETs, the plan's one suffix
+    // probe, then one block-data read for block 0's fast columnar open and
+    // one for the attrs_raw reopen of block 1. Neither open probes: each
+    // places the plan's carried footer, directories and tail bytes. On this
+    // two-block object each open's projected pages pass the coverage
+    // crossover, so each block-data read is the whole object. There is no
+    // carried whole object, so neither open can draw on one. Before, the plan
+    // read the object whole and carried it to the first open (4 GETs: that
+    // read, then the reopen's own probe and two block ranges).
     assert_eq!(
-        counting.gets(),
-        4,
-        "the attrs_raw reopen re-fetches its own metadata and block data \
-         rather than drawing a second time on the carried buffer"
+        (
+            counting.gets(),
+            counting.suffix_gets(),
+            counting.full_gets()
+        ),
+        (3, 1, 2),
+        "the plan's probe and one block-data read per open, and nothing else"
+    );
+    assert_eq!(
+        counting.bytes(),
+        SUFFIX_LEN + 2 * object_size,
+        "the probe, then the object once per open"
     );
     assert_eq!(
         sum_metric(&plan, "plan_full_reads"),
-        1,
-        "one segment, its has_word predicate forces exactly one plan-phase \
-         whole-object read"
+        0,
+        "the has_word-only plan reads no whole object"
     );
     assert_eq!(
         sum_metric(&plan, "columnar_batches"),
@@ -2112,11 +2319,10 @@ async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
          mid-segment attrs_raw reopen must lose or repeat none of them"
     );
     assert_eq!(
-        snap.bytes_reused, object_size,
-        "the carried whole object is reused exactly once, by the fast \
-         columnar open of block 0 -- the attrs_raw reopen of block 1 must \
-         pay for its own re-fetch instead of double-charging the same \
-         buffer as reused a second time"
+        snap.bytes_reused,
+        2 * SUFFIX_LEN,
+        "no whole object is carried (the object is {object_size} bytes); \
+         each open charges the carried tail, the plan's probe, once"
     );
 }
 
