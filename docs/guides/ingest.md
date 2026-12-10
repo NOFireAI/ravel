@@ -1034,6 +1034,40 @@ one map column, and `ravel-cli load` ignores it (see
 [What round-trips](#what-round-trips)). The `[spans]` section takes the same
 key, and a spans load reads it back (see [Loading spans](#loading-spans)).
 
+**Map columns (`map_key`).** A logs `[[resource_attribute]]` or
+`[[attribute]]` entry can read one entry of a `Map<Utf8, Utf8>` column
+instead of a scalar column. Set `map_key` to the map key to read, and
+`type = "str"`. For example, to give each Kubernetes pod of a service its
+own stream, read `k8s.pod.name` out of a `ResourceAttributes` map column:
+
+```toml
+[[logs.resource_attribute]]
+key = "service.name"
+column = "ServiceName"
+type = "str"
+
+[[logs.resource_attribute]]
+key = "k8s.pod.name"
+column = "ResourceAttributes"
+map_key = "k8s.pod.name"
+type = "str"
+```
+
+- For each row, the value is the value of the first map entry whose key
+  equals `map_key`.
+- A row whose map is null, whose map lacks the key, or whose entry holds a
+  null value gets no attribute of that name, the same as a null scalar cell.
+  Its stream id is the one its other resource attributes give.
+- The map's keys and values may each be `Utf8`, `LargeUtf8`, or
+  dictionary-encoded `Utf8` or `LargeUtf8`. A load refuses `map_key` on any
+  other column type and names the column and its Arrow type.
+- A mapping refuses `map_key` with a `type` other than `str`. A `[spans]`
+  mapping refuses `map_key`; spans read a map column through
+  `attrs_map_column`. `ravel-cli export` refuses a mapping that uses
+  `map_key`.
+- A mapping that sets no `map_key` loads the same stream ids and records as
+  before.
+
 **Date columns.** Map an Arrow `Date32` or `Date64` source column with
 `type = "i64"`. The value is stored in its native unit, unchanged: a
 `Date32` stores **days since the Unix epoch**, and a `Date64` stores
@@ -2445,7 +2479,8 @@ attribute and typed attribute column. A record that has no value for a
 mapped attribute key gets a null in that column, and a later load reads the
 null back as the same absent attribute. An attribute stored under a type
 that the mapping does not declare for that key is refused by name, not
-written as a null.
+written as a null. An export refuses a logs mapping with a `map_key` entry,
+because it does not write map columns.
 
 A logs round trip has four limits. Only the last applies to metrics as well:
 

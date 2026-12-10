@@ -80,10 +80,7 @@ const MAPPING: &str = "ts_column = \"ts\"\nts_unit = \"nanos\"\n\n\
      map_key = \"k8s.pod.name\"\ntype = \"str\"\n";
 
 fn resource(pod: Option<&str>) -> Vec<(String, AttrValue)> {
-    let mut r = vec![(
-        "service.name".to_string(),
-        AttrValue::Str(SVC.to_string()),
-    )];
+    let mut r = vec![("service.name".to_string(), AttrValue::Str(SVC.to_string()))];
     if let Some(pod) = pod {
         r.push(("k8s.pod.name".to_string(), AttrValue::Str(pod.to_string())));
     }
@@ -159,7 +156,11 @@ async fn load_map_key_resource_attribute_splits_streams() {
         let pod = EXPECTED_POD[i];
         // (a) and (c): each row's stream is log_stream_id over service.name
         // plus the pod its map holds, or over service.name alone.
-        assert_eq!(rec.stream_id, expected_id(pod), "row {i} (ts {ts}) stream id");
+        assert_eq!(
+            rec.stream_id,
+            expected_id(pod),
+            "row {i} (ts {ts}) stream id"
+        );
         assert_eq!(
             rec.stream_attrs,
             ravel_logseg::stream_attrs_bytes(&resource(pod), "", "", &[]),
@@ -172,8 +173,7 @@ async fn load_map_key_resource_attribute_splits_streams() {
         assert_eq!(rec.attrs, want_attrs, "row {i} record attrs");
     }
 
-    let ids: std::collections::BTreeSet<LogStreamId> =
-        row.values().map(|r| r.stream_id).collect();
+    let ids: std::collections::BTreeSet<LogStreamId> = row.values().map(|r| r.stream_id).collect();
     let want: std::collections::BTreeSet<LogStreamId> = [
         expected_id(Some("pod-a")),
         expected_id(Some("pod-b")),
@@ -239,8 +239,12 @@ fn map_key_on_a_map_with_non_string_values_is_refused() {
         ("ts", i64_col(vec![NOW_NS])),
         ("ResourceAttributes", Arc::new(b.finish()) as ArrayRef),
     ]);
-    let m = parse_mapping(MAPPING.replace("ServiceName", "ResourceAttributes").as_str())
-        .expect("valid mapping");
+    let m = parse_mapping(
+        MAPPING
+            .replace("ServiceName", "ResourceAttributes")
+            .as_str(),
+    )
+    .expect("valid mapping");
     let err = match ColumnIndex::locate(&rb, &m) {
         Ok(_) => panic!("a Map<Utf8, Int64> must be refused"),
         Err(e) => e,
@@ -299,10 +303,7 @@ async fn mapping_without_map_key_keeps_the_scalar_stream_id() {
     assert!(m.resource_attributes.iter().all(|a| a.map_key.is_none()));
     let (_dir, pq) = write_parquet(&fixture_batch());
     let want = log_stream_id(
-        &[(
-            "service.name".to_string(),
-            AttrValue::Str(SVC.to_string()),
-        )],
+        &[("service.name".to_string(), AttrValue::Str(SVC.to_string()))],
         "",
         "",
         &[],
@@ -312,8 +313,38 @@ async fn mapping_without_map_key_keeps_the_scalar_stream_id() {
         let recs = records_by_ts(store.as_ref()).await;
         assert_eq!(recs.len(), EXPECTED_POD.len());
         assert!(
-            recs.values().all(|r| r.stream_id == want && r.attrs.is_empty()),
+            recs.values()
+                .all(|r| r.stream_id == want && r.attrs.is_empty()),
             "every row keeps the service-only stream id"
         );
     }
+}
+
+/// The other accepted shapes: `LargeUtf8` keys with dictionary-encoded
+/// `Utf8` values project the same values as a plain `Map<Utf8, Utf8>`.
+#[test]
+fn map_key_reads_large_utf8_keys_and_dictionary_values() {
+    use arrow::array::{LargeStringBuilder, StringDictionaryBuilder};
+    let mut b = MapBuilder::new(
+        None,
+        LargeStringBuilder::new(),
+        StringDictionaryBuilder::<Int32Type>::new(),
+    );
+    b.keys().append_value("other");
+    b.values().append_value("x");
+    b.keys().append_value("k8s.pod.name");
+    b.values().append_value("pod-a");
+    b.append(true).expect("append");
+    b.append(false).expect("append null map");
+    b.keys().append_value("other");
+    b.values().append_value("y");
+    b.append(true).expect("append");
+    let arr: ArrayRef = Arc::new(b.finish());
+    let got = project_map_key(&arr, "ResourceAttributes", "k8s.pod.name").expect("accepted");
+    let got = got
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("a Utf8 projection");
+    let got: Vec<Option<&str>> = got.iter().collect();
+    assert_eq!(got, vec![Some("pod-a"), None, None]);
 }

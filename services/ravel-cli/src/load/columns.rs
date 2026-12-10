@@ -197,7 +197,11 @@ pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result
                 usize::try_from(*s).map_err(|_| refuse())?,
                 usize::try_from(*e).map_err(|_| refuse())?,
             ),
-            _ => return Err(format!("map column {column:?} has no offsets for row {row}")),
+            _ => {
+                return Err(format!(
+                    "map column {column:?} has no offsets for row {row}"
+                ));
+            }
         };
         let mut found = None;
         for entry in start..end {
