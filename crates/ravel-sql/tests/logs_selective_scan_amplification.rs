@@ -1214,7 +1214,12 @@ async fn text_predicate_falls_back_to_full_object_read() {
         HAS_WORD_PLAN_BYTES + 99_185,
         "the plan probes plus the surviving blocks' pages"
     );
-    assert_eq!(text.acc_bytes_reused, 0, "no whole object is carried");
+    assert_eq!(
+        (text.acc_bytes_reused, text.acc_peak_intermediate_bytes),
+        (HAS_WORD_PLAN_BYTES, HAS_WORD_PLAN_BYTES),
+        "no whole object is carried: with PARTS >= SEGMENTS every segment \
+         keeps its probed tail and its one open reuses it"
+    );
 
     // The fallback a has_word arm with any other arm keeps. The whole objects
     // are read: bytes ~ a full scan plus the probes. 695,969 = 630,433 object
@@ -1387,8 +1392,9 @@ async fn text_predicate_no_second_wire_read_regardless_of_cache() {
         report(&only);
         assert_eq!(
             (only.plan_full_reads, only.full_gets, only.acc_bytes_reused),
-            (0, 0, 0),
-            "{cache:?}: no whole-object read, so nothing to carry"
+            (0, 0, HAS_WORD_PLAN_BYTES),
+            "{cache:?}: no whole-object read; each segment's open reuses its \
+             carried tail"
         );
         assert_eq!(
             (
@@ -1549,7 +1555,12 @@ async fn text_predicate_prunes_most_scan_adds_no_gets() {
         HAS_WORD_PLAN_BYTES + BLOCK0_SCAN_BYTES_SEG0,
         "the plan probes plus one block's pages"
     );
-    assert_eq!(s.acc_bytes_reused, 0, "no whole object is carried");
+    assert_eq!(
+        (s.acc_bytes_reused, s.acc_peak_intermediate_bytes),
+        (SUFFIX_LEN, SUFFIX_LEN),
+        "no whole object is carried, and only segment 0, the one a partition \
+         opens, keeps its probed tail"
+    );
 }
 
 /// Issue #835's memory-bound requirement, honestly measured: peak carried-
@@ -1585,7 +1596,8 @@ async fn text_predicate_prunes_most_scan_adds_no_gets() {
 /// Since ADR-5009 decision 1 a `has_word`-only statement is planned from the
 /// directories and BLOOM and carries no whole object, so the budget is
 /// measured with [`has_word_with_numeric_arm`] (same survivors and rows), and
-/// the `has_word`-only statement is pinned beside it at zero retained bytes.
+/// the `has_word`-only statement is pinned beside it: the same cap keeps the
+/// tail bytes of `BUDGET` segments and no more.
 #[tokio::test]
 async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
     const BUDGET: usize = 2;
@@ -1603,8 +1615,8 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
     );
 
     // `has_word_with_numeric_arm`: a `has_word`-only statement reads no
-    // whole object since ADR-5009 decision 1, so it carries none (pinned
-    // below), and this budget is measured on the fallback that remains.
+    // whole object since ADR-5009 decision 1 (pinned below), and this budget
+    // is measured on the fallback that remains.
     let only = measure_with_snapshot(
         "has_word only (no carry)",
         &[has_word(MARKER_FEW)],
@@ -1615,19 +1627,26 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
     )
     .await;
     report(&only);
+    // The same cap bounds the sections carry: `BUDGET` segments keep their
+    // probed tail (BLOOM sits inside the `SUFFIX_LEN` probe on this
+    // fixture), each opened once; the rest read their trailer and BLOOM in
+    // the scan, two Probe-phase GETs each.
+    let kept = BUDGET as u64 * SUFFIX_LEN;
     assert_eq!(
         (
             only.plan_full_reads,
             only.acc_bytes_reused,
             only.acc_peak_intermediate_bytes
         ),
-        (0, 0, 0),
-        "a has_word-only plan reads no whole object, so none is retained"
+        (0, kept, kept),
+        "a has_word-only plan reads no whole object and retains only the \
+         first BUDGET segments' tails"
     );
     assert_eq!(
         (only.plan_phase_gets, only.probe_phase_gets),
-        (SEGMENTS as u64, 0),
-        "one plan probe per segment, none in the scan, whatever the budget"
+        (SEGMENTS as u64, 2 * (SEGMENTS - BUDGET) as u64),
+        "one plan probe per segment; a segment past the cap reads its \
+         trailer and BLOOM in the scan"
     );
 
     let s = measure_with_snapshot(
@@ -2072,10 +2091,14 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
     )
     .await;
     report(&only);
+    // The tail carry skips the zero-survivor segment as the whole-object
+    // carry does: BUDGET survivor segments keep their tail, and the other
+    // SEGMENTS - 1 - BUDGET read their trailer and BLOOM in the scan.
     assert_eq!(
         (only.plan_full_reads, only.acc_peak_intermediate_bytes),
-        (0, 0),
-        "a has_word-only plan reads no whole object, segment 0 included"
+        (0, BUDGET as u64 * SUFFIX_LEN),
+        "a has_word-only plan reads no whole object, segment 0 included, \
+         and keeps BUDGET tails"
     );
     assert_eq!(
         (
@@ -2085,11 +2108,11 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
         ),
         (
             SEGMENTS as u64,
-            0,
+            2 * (SEGMENTS - 1 - BUDGET) as u64,
             RUNS_PER_REOPENED_SEGMENT * (SEGMENTS - 1) as u64
         ),
         "one plan probe per segment; the scan opens only the SEGMENTS - 1 \
-         segments with a survivor, and probes none of them"
+         segments with a survivor, and probes only those past the cap"
     );
 
     let s = measure_with_snapshot(
@@ -2204,9 +2227,10 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
 ///
 /// Since ADR-5009 decision 1 this fixture's `has_word`-only statement is
 /// planned from the directories and BLOOM, so no whole object is carried
-/// and `bytes_reused` stays zero; what the test still pins is that the
-/// mid-segment reopen loses or repeats no row and, like the first open,
-/// issues no probe of its own (it places the plan's carried tail bytes).
+/// and `bytes_reused` is the carried tail once per open; what the test still
+/// pins is that the mid-segment reopen loses or repeats no row and, like the
+/// first open, issues no probe of its own (it places the plan's carried tail
+/// bytes).
 #[tokio::test]
 async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
     let base = Arc::new(MemoryStore::new());
@@ -2295,9 +2319,10 @@ async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
          mid-segment attrs_raw reopen must lose or repeat none of them"
     );
     assert_eq!(
-        snap.bytes_reused, 0,
-        "no whole object is carried, so no open charges reused bytes (the \
-         object is {object_size} bytes)"
+        snap.bytes_reused,
+        2 * SUFFIX_LEN,
+        "no whole object is carried (the object is {object_size} bytes); \
+         each open charges the carried tail, the plan's probe, once"
     );
 }
 

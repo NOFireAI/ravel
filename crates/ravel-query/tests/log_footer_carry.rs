@@ -707,7 +707,9 @@ async fn has_word_plan_carries_its_tail_into_the_scan() {
         "no whole object is read, so none is carried"
     );
     assert_eq!(keyed.key_blocks, None);
-    let sections = keyed.sections.expect("the plan carries its tail bytes");
+    let sections = fetcher
+        .reserve_carried_sections(keyed.sections.expect("the plan offers its tail bytes"))
+        .expect("an unlimited budget keeps them");
     assert_eq!(sections.byte_len(), tail, "the carried tail is the probe");
     assert_eq!(survivors, vec![3], "bloom leaves the one matching block");
     assert_eq!(
@@ -795,7 +797,9 @@ async fn carried_plan_sections_are_refused_for_another_segment_or_tenant() {
         .plan_segment_keyed(&carried_seg, TENANT, &query, &acc, &acc)
         .await
         .expect("plan");
-    let sections = keyed.sections.expect("the plan carries its tail bytes");
+    let sections = fetcher
+        .reserve_carried_sections(keyed.sections.expect("the plan offers its tail bytes"))
+        .expect("an unlimited budget keeps them");
     let (survivors, dirs, _, footer, _) = keyed.plan.expect("relevant");
     let footer = footer.expect("footer");
 
@@ -826,4 +830,282 @@ async fn carried_plan_sections_are_refused_for_another_segment_or_tenant() {
             refused.as_ref().err()
         );
     }
+}
+
+/// The `has_word(body, '3')` plan of [`build_object`] through `fetcher`, its
+/// offered tail bytes reserved: the survivors, directories, footer and carry.
+async fn planned_has_word_3(
+    fetcher: &LogSegmentFetcher,
+    seg: &SegmentRef,
+    query: &LogQuery,
+) -> (
+    Vec<usize>,
+    Arc<ravel_logseg::SegmentDirectories>,
+    footer::LogFooter,
+    ravel_query::PlanSections,
+) {
+    let acc = QueryAccounting::new();
+    let keyed = fetcher
+        .plan_segment_keyed(seg, TENANT, query, &acc, &acc)
+        .await
+        .expect("plan");
+    let offered = keyed.sections.expect("the plan offers its tail bytes");
+    let (survivors, dirs, _, footer, _) = keyed.plan.expect("relevant");
+    (survivors, dirs, footer.expect("footer"), offered)
+}
+
+fn has_word_3() -> LogQuery {
+    LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::HasWord {
+        field: FieldSel::Body,
+        word: "3".to_string(),
+    })
+}
+
+/// Two subset opens of one segment that both place the carried tail charge
+/// the fetch memory budget for it once. The plan read reserves nothing for
+/// its tail; reserving the carry takes exactly its length; while both opens
+/// live the budget holds that length once plus the BLOCKS bytes each open
+/// read, and each open charges the tail to `bytes_reused`. The carry's
+/// reservation outlives the opens and is released with the carry.
+///
+/// Fails against an open that reserves the carried regions again (the
+/// budget holds the tail three times while both opens live) and against an
+/// open that does not charge them as reused (`bytes_reused` is 0).
+#[tokio::test]
+async fn subset_opens_share_the_carried_sections_reservation() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let end = blocks_end(&bytes);
+    let seg = seg_ref(total);
+    let query = has_word_3();
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let fetcher = ranged_fetcher(store, tail).with_memory_budget(Arc::clone(&budget));
+
+    let (survivors, dirs, footer, offered) = planned_has_word_3(&fetcher, &seg, &query).await;
+    assert_eq!(
+        budget.reserved(),
+        0,
+        "the plan read reserves nothing for its tail"
+    );
+    let sections = fetcher
+        .reserve_carried_sections(offered)
+        .expect("an unlimited budget keeps them");
+    assert_eq!(
+        budget.reserved(),
+        tail,
+        "the carry reserves its length once"
+    );
+    recording.take();
+
+    let all = ColumnSelection::all();
+    let open = |acc| {
+        fetcher.scan_accounted_with_tenant_subset_carried(
+            &seg,
+            TENANT,
+            &query,
+            &all,
+            &survivors,
+            &survivors,
+            Some(&footer),
+            Some(&sections),
+            None,
+            Some(&dirs),
+            acc,
+        )
+    };
+    let (acc_a, acc_b) = (QueryAccounting::new(), QueryAccounting::new());
+    let (a, b) = tokio::join!(open(&acc_a), open(&acc_b));
+    let mut a = a.expect("open a").expect("relevant");
+    let mut b = b.expect("open b").expect("relevant");
+    let gets = recording.take();
+    assert!(
+        !gets.is_empty() && gets.iter().all(|(_, e)| *e <= end),
+        "both opens read BLOCKS and nothing else: {gets:?}"
+    );
+    let read: u64 = gets.iter().map(|(s, e)| e - s).sum();
+    assert_eq!(
+        budget.reserved(),
+        tail + read,
+        "the tail once, plus the BLOCKS bytes each open read"
+    );
+    for acc in [&acc_a, &acc_b] {
+        assert_eq!(
+            acc.snapshot().bytes_reused,
+            tail,
+            "each open reuses the tail"
+        );
+    }
+    let mut rows = 0;
+    for scan in [&mut a, &mut b] {
+        while let Some(block) = scan.next_block().expect("decode") {
+            rows += block.len();
+        }
+    }
+    assert_eq!(rows, 2, "one matching row per open");
+    drop((a, b));
+    assert_eq!(budget.reserved(), tail, "the carry outlives the opens");
+    drop(sections);
+    assert_eq!(budget.reserved(), 0, "and is released with the carry");
+}
+
+/// A probe that holds the footer but not BLOOM (the probe starts where BLOOM
+/// ends): the plan reads BLOOM by its own GET, and `carry_plan_sections`
+/// offers it as a second region beside the probe. A scan carrying both reads
+/// nothing outside BLOCKS and finds the one matching row.
+///
+/// Fails against carrying the probe's extents alone (the offer is the probe's
+/// length, and the scan reads BLOOM again).
+#[tokio::test]
+async fn a_bloom_outside_the_probe_is_carried_as_its_own_region() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let end = blocks_end(&bytes);
+    let f = footer::open(&bytes).expect("footer");
+    let bloom = *f.section(kind::BLOOM).expect("BLOOM");
+    let suffix = total - (bloom.offset + bloom.len);
+    assert!(bloom.offset >= end, "BLOOM sits in the tail");
+    let seg = seg_ref(total);
+    let query = has_word_3();
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = ranged_fetcher(store, suffix);
+
+    let (survivors, dirs, footer, offered) = planned_has_word_3(&fetcher, &seg, &query).await;
+    let plan_gets = recording.take();
+    assert!(
+        plan_gets.contains(&(total - suffix, total))
+            && plan_gets.contains(&(bloom.offset, bloom.offset + bloom.len)),
+        "the plan reads the probe and BLOOM: {plan_gets:?}"
+    );
+    assert_eq!(
+        (offered.region_count(), offered.byte_len()),
+        (2, suffix + bloom.len),
+        "the probe and BLOOM, as two regions"
+    );
+    let sections = fetcher
+        .reserve_carried_sections(offered)
+        .expect("an unlimited budget keeps them");
+    let acc = QueryAccounting::new();
+    let mut scan = fetcher
+        .scan_accounted_with_tenant_subset_carried(
+            &seg,
+            TENANT,
+            &query,
+            &ColumnSelection::all(),
+            &survivors,
+            &survivors,
+            Some(&footer),
+            Some(&sections),
+            None,
+            Some(&dirs),
+            &acc,
+        )
+        .await
+        .expect("subset scan")
+        .expect("relevant");
+    let mut rows = 0;
+    while let Some(block) = scan.next_block().expect("decode") {
+        rows += block.len();
+    }
+    assert_eq!(rows, 1);
+    let gets = recording.take();
+    assert!(
+        !gets.is_empty() && gets.iter().all(|(_, e)| *e <= end),
+        "the scan reads only BLOCKS: {gets:?}"
+    );
+}
+
+/// With a read cache wired, the version-4 read of a footer-carried open asks
+/// the cache for the probe extent unless the read already holds it. A carried
+/// tail holds it, so the scan makes no cache lookup for it: no cache hit,
+/// and only BLOCKS GETs. The same scan with the footer and directories but
+/// no carried tail (a refused or capped carry) places the probe from the
+/// cache the plan filled: one cache hit of the probe's length, and the same
+/// BLOCKS GETs. Each variant runs on its own cache, so neither warms the
+/// other's blocks; the plan reads the probe alone in both.
+///
+/// Fails against dropping the `!asm.covers` guard in `fetch_object_v4` (the
+/// carried variant also takes the cache hit) and against not placing the
+/// carry (the carried variant's lookup shows up the same way).
+#[tokio::test]
+async fn a_carried_tail_skips_the_cached_probe_placement() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let end = blocks_end(&bytes);
+    let seg = seg_ref(total);
+    let query = has_word_3();
+    let mut block_gets = Vec::new();
+    for carried in [true, false] {
+        let recording = Arc::new(RangeRecordingStore {
+            inner: store_with_object(bytes.clone()).await,
+            gets: Mutex::new(Vec::new()),
+        });
+        let store: Arc<dyn ObjectStoreBackend> =
+            Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+        let cache: Arc<ravel_cache::Cache<ravel_query::CacheFetchError>> = Arc::new(
+            ravel_cache::Cache::new(ravel_cache::CacheLimits::new(64 << 20, 4096, 64 << 20)),
+        );
+        let fetcher = ranged_fetcher(store, tail).with_cache(cache);
+        let (survivors, dirs, footer, offered) = planned_has_word_3(&fetcher, &seg, &query).await;
+        assert_eq!(
+            recording.take(),
+            vec![(total - tail, total)],
+            "carried {carried}: the plan reads the probe alone"
+        );
+        let sections = carried.then(|| {
+            fetcher
+                .reserve_carried_sections(offered)
+                .expect("an unlimited budget keeps them")
+        });
+        let acc = QueryAccounting::new();
+        let mut scan = fetcher
+            .scan_accounted_with_tenant_subset_carried(
+                &seg,
+                TENANT,
+                &query,
+                &ColumnSelection::all(),
+                &survivors,
+                &survivors,
+                Some(&footer),
+                sections.as_ref(),
+                None,
+                Some(&dirs),
+                &acc,
+            )
+            .await
+            .expect("subset scan")
+            .expect("relevant");
+        let mut rows = 0;
+        while let Some(block) = scan.next_block().expect("decode") {
+            rows += block.len();
+        }
+        assert_eq!(rows, 1, "carried {carried}");
+        let gets = recording.take();
+        assert!(
+            !gets.is_empty() && gets.iter().all(|(_, e)| *e <= end),
+            "carried {carried}: the scan GETs only BLOCKS: {gets:?}"
+        );
+        let snap = acc.snapshot();
+        let expected = if carried { (0, 0, tail) } else { (1, tail, 0) };
+        assert_eq!(
+            (snap.cache_hits, snap.cache_bytes, snap.bytes_reused),
+            expected,
+            "carried {carried}: (cache hits, cache bytes, reused bytes)"
+        );
+        block_gets.push(gets);
+    }
+    assert_eq!(
+        block_gets[0], block_gets[1],
+        "the same BLOCKS GETs either way"
+    );
 }

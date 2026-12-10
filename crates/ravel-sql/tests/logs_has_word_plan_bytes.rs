@@ -1,8 +1,12 @@
 //! Issue #5019 (ADR-5009 decision 1): a logs statement whose block predicate
 //! is `has_word` arms only plans each segment above the whole-object bound
 //! from its footer, directories and BLOOM, reads no BLOCKS byte in the plan
-//! phase, and carries the footer, directories and tail bytes into the scan,
-//! which then reads only BLOCKS.
+//! phase, and carries the footer and directories into the scan. The first
+//! plan-concurrency segments to plan also carry their tail bytes, and their
+//! scan reads only BLOCKS; every other segment's scan reads its own footer and
+//! trailer and BLOOM. The fix round's tests pin that cap under a finite fetch
+//! memory budget, the refusal fallback, the peak and reuse figures, the `OR`
+//! route and the projection.
 //!
 //! The fixture: six objects of sixteen blocks of a hundred rows in four row
 //! groups, more objects than the scan's two partitions, every object above
@@ -33,32 +37,38 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::array::Int64Array;
+use datafusion::arrow::array::{Int64Array, TimestampNanosecondArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect};
+use futures::TryStreamExt;
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::page_dir::PageDir;
-use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT};
+use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT, COL_TS};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
     read_section, stream_attrs_bytes,
 };
+use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_query::{
-    BlockRangeFetcher, EngineConfig, LogSegmentFetcher, PhaseWireByteCounts, QueryPhase,
-    SegmentFetcher,
+    BlockRangeFetcher, EngineConfig, LogFetchError, LogSegmentFetcher, PhaseAccounting,
+    PhaseWireByteCounts, QueryPhase, SegmentFetcher,
 };
-use ravel_sql::{DeclaredColumn, DeclaredType, SpanSegmentFetcher, SqlConfig, SqlExecutor};
+use ravel_sql::{
+    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SpanSegmentFetcher, SqlConfig,
+    SqlError, SqlExecutor, logs_schema_with_declared,
+};
 use ravel_types::TenantHash;
-use ravel_types::accounting::QueryAccounting;
+use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
 use uuid::Uuid;
 
 const TENANT: TenantHash = TenantHash([44u8; 16]);
@@ -279,6 +289,12 @@ struct Layout {
     blocks: (u64, u64),
     /// Every section the plan places, `(start, len)`.
     plan_sections: Vec<(u64, u64)>,
+    /// The end of the last section the footer lists: the footer and trailer
+    /// follow it.
+    sections_end: u64,
+    /// The decoded length of the four directory sections: what the plan
+    /// barrier reserves for them.
+    dirs_decoded: u64,
     page_dir: PageDir,
 }
 
@@ -303,6 +319,21 @@ impl Layout {
                     (s.offset, s.len)
                 })
                 .collect(),
+            sections_end: f
+                .sections
+                .iter()
+                .map(|s| s.offset + s.len)
+                .max()
+                .expect("sections"),
+            dirs_decoded: [
+                kind::STREAM_DIR,
+                kind::FIELD_DIR,
+                kind::SKIP_IDX,
+                kind::PAGE_DIR,
+            ]
+            .iter()
+            .map(|&k| section(k).uncomp_len)
+            .sum(),
             page_dir,
         }
     }
@@ -323,6 +354,30 @@ impl Layout {
                 .filter(|(start, _)| *start < probe_start)
                 .map(|(_, len)| len)
                 .sum::<u64>()
+    }
+
+    /// BLOOM, `(start, len)`.
+    fn bloom(&self) -> (u64, u64) {
+        self.plan_sections[4]
+    }
+
+    /// The tail reads, as `(GETs, bytes)`, of a scan that carries this
+    /// object's footer and directories but not its tail bytes: the footer and
+    /// trailer after the last section, then BLOOM.
+    fn scan_tail_reads(&self) -> (u64, u64) {
+        (2, self.size - self.sections_end + self.bloom().1)
+    }
+
+    /// The tail bytes a plan with a `suffix`-byte probe offers its scan
+    /// (`ravel_query::PlanSections`): the probe, and BLOOM when the probe
+    /// does not hold all of it.
+    fn carry_bytes(&self, suffix: u64) -> u64 {
+        let (start, len) = self.bloom();
+        if start < self.size - suffix {
+            suffix + len
+        } else {
+            suffix
+        }
     }
 
     /// The `[start, end)` byte span of row group `g` in BLOCKS.
@@ -459,7 +514,11 @@ struct Run {
 }
 
 async fn run(fx: &Fixture, route: Route, sql: &str) -> Run {
-    let fetcher = log_fetcher(fx, route);
+    run_on(fx, log_fetcher(fx, route), route, sql).await
+}
+
+/// [`run`] through `fetcher`, which gives the objects `route`.
+async fn run_on(fx: &Fixture, fetcher: LogSegmentFetcher, route: Route, sql: &str) -> Run {
     for seg in &fx.snapshot.segments {
         assert_eq!(
             seg.object_size > fetcher.plan_whole_object_bound(),
@@ -614,9 +673,11 @@ const SHAPES: [Shape; 4] = [
 /// The plan and scan reads of one `has_word`-only statement on the planned
 /// route, asserted against the layouts: (a) the plan reads its probe and the
 /// plan sections it misses, no BLOCKS byte, and less than BLOCKS; (b) no plan
-/// whole-object read; (c) no scan probe and no scan GET outside BLOCKS; (d)
-/// the scan reads at most the survivors' row-group spans and at least their
-/// `body` pages, and decodes exactly the survivor blocks.
+/// whole-object read; (c) no scan probe, no scan GET outside BLOCKS on the
+/// `PARTITIONS` objects that kept their tail, and exactly the footer and
+/// trailer and BLOOM on every other; (d) the scan's BLOCKS reads lie inside
+/// the survivors' row-group spans and hold at least their tested column's
+/// pages, and the scan decodes exactly the survivor blocks.
 fn assert_planned_reads(fx: &Fixture, shape: &Shape, run: &Run) {
     let label = shape.label;
     let plan_requests = run.phases.phase_requests(QueryPhase::Plan) as usize;
@@ -651,16 +712,62 @@ fn assert_planned_reads(fx: &Fixture, shape: &Shape, run: &Run) {
     // (b)
     assert_eq!(run.plan_full_reads, 0, "{label}: plan_full_reads");
 
-    // (c) The scan places the plan's carried footer, directories and tail
-    // bytes: no probe, nothing outside BLOCKS.
-    assert_eq!(run.phases.phase_requests(QueryPhase::Probe), 0, "{label}");
-    for g in scan {
-        let l = &fx.layouts[&g.key];
+    // (c) The first `PARTITIONS` objects to plan (the plan concurrency) keep
+    // their tail bytes, and their scan places the carried footer, directories
+    // and tail: no probe, nothing outside BLOCKS. Every other object carries
+    // its footer and directories alone, and its scan reads the probe and the
+    // BLOOM section the probe misses, and nothing else outside BLOCKS.
+    assert!(scan.iter().all(|g| !g.suffix), "{label}: no scan probe");
+    let tail_reader: BTreeSet<&String> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            !(l.blocks.0 <= g.start && g.end <= l.blocks.1)
+        })
+        .map(|g| &g.key)
+        .collect();
+    assert_eq!(
+        tail_reader.len(),
+        OBJECTS - PARTITIONS,
+        "{label}: objects past the sections cap read their own tail"
+    );
+    let mut tail_gets = 0;
+    let mut tail_bytes = 0;
+    for k in &tail_reader {
+        let (gets, bytes) = fx.layouts[*k].scan_tail_reads();
+        tail_gets += gets;
+        tail_bytes += bytes;
+    }
+    assert_eq!(
+        (
+            run.phases.phase_requests(QueryPhase::Probe),
+            run.phases.phase(QueryPhase::Probe)
+        ),
+        (tail_gets, tail_bytes),
+        "{label}: the capped objects' tail reads"
+    );
+    let scan_tail: Vec<&Get> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            !(l.blocks.0 <= g.start && g.end <= l.blocks.1)
+        })
+        .collect();
+    assert_eq!(scan_tail.len() as u64, tail_gets, "{label}: {scan_tail:?}");
+    for g in &scan_tail {
         assert!(
-            !g.suffix && l.blocks.0 <= g.start && g.end <= l.blocks.1,
-            "{label}: scan GET {g:?} is not a BLOCKS read"
+            tail_reader.contains(&g.key),
+            "{label}: scan GET {g:?} outside BLOCKS on an object that kept its tail"
         );
     }
+    let scan: Vec<Get> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            l.blocks.0 <= g.start && g.end <= l.blocks.1
+        })
+        .cloned()
+        .collect();
 
     // (d) The scan's runs, however coalesced or bridged, lie inside the
     // row groups of the reader's survivors, and they hold at least each
@@ -800,4 +907,505 @@ async fn non_has_word_statements_keep_their_route() {
             "{label}: the same answer either way"
         );
     }
+}
+
+/// `has_word` arms under `OR` are not `has_word`-only: the pushdown extracts
+/// no content arm from an `OR`, so the scan holds no block predicate and
+/// DataFusion's residual filter decides every row. Over the full window that
+/// is the predicate-free fast path: no plan pass at all (no plan GET, nothing
+/// in `plan_full_reads`), every block read, GET for GET what a statement
+/// whose only filter is a residual on `body` reads. The answer is the
+/// whole-object route's: the rows of blocks 2, 4 and 6.
+#[tokio::test]
+async fn has_word_arms_under_or_keep_their_route() {
+    let fx = fixture().await;
+    let or_sql =
+        "SELECT COUNT(*) FROM logs WHERE has_word(body, 'error') OR has_word(body, 'disk')";
+    let planned = run(&fx, Route::Planned, or_sql).await;
+    let residual = run(
+        &fx,
+        Route::Planned,
+        "SELECT COUNT(*) FROM logs WHERE length(body) > 0",
+    )
+    .await;
+    let shape = |r: &Run| {
+        let mut gets: Vec<(String, u64, u64)> = r
+            .gets
+            .iter()
+            .map(|g| (g.key.clone(), g.start, g.end))
+            .collect();
+        gets.sort();
+        (
+            r.plan_full_reads,
+            r.unplanned,
+            r.phases.phase_requests(QueryPhase::Plan),
+            r.phases.phase(QueryPhase::Plan),
+            r.phases.phase(QueryPhase::Scan),
+            gets,
+        )
+    };
+    assert_eq!(
+        shape(&planned),
+        shape(&residual),
+        "the OR statement reads what a residual-only statement reads"
+    );
+    assert_eq!(
+        (
+            planned.plan_full_reads,
+            planned.phases.phase_requests(QueryPhase::Plan)
+        ),
+        (0, 0),
+        "no plan pass"
+    );
+    assert_eq!(
+        planned.blocks_scanned,
+        OBJECTS * BLOCKS_PER_OBJECT,
+        "no block is pruned"
+    );
+    let whole = run(&fx, Route::WholeObject, or_sql).await;
+    // `error` in blocks 4 and 6 (20 rows), `disk` in 2 and 6 (20 rows), 10
+    // rows of block 6 holding both.
+    assert_eq!(count(&planned.batches), OBJECTS as i64 * 30);
+    assert_eq!(count(&planned.batches), count(&whole.batches));
+}
+
+/// The scan of a `has_word`-only statement applies the projection: with no
+/// coalesce gap every surviving `(row group, column)` chunk is its own range,
+/// so `SELECT ts, body` reads exactly the survivors' `body` pages more than
+/// `COUNT(*)` does under the same `severity_text` arm. (Under a `body` arm
+/// the two read the same bytes: the arm needs `body`, and `ts` is always
+/// decoded.)
+#[tokio::test]
+async fn the_scan_reads_only_the_projected_pages() {
+    let fx = fixture().await;
+    let content = word(FieldSel::SeverityText, "error");
+    let gapless = || {
+        let backend: Arc<dyn ObjectStoreBackend> =
+            Arc::clone(&fx.store) as Arc<dyn ObjectStoreBackend>;
+        let threshold = fx
+            .snapshot
+            .segments
+            .iter()
+            .map(|s| s.object_size)
+            .min()
+            .expect("segments")
+            / 2;
+        LogSegmentFetcher::new(Arc::clone(&backend))
+            .with_block_range(
+                BlockRangeFetcher::new(backend)
+                    .with_suffix_len(fx.suffix())
+                    .with_coalesce_gap(0),
+            )
+            .with_block_range_threshold(threshold)
+    };
+    let pages = |columns: &[u32]| -> u64 {
+        fx.layouts
+            .values()
+            .map(|l| {
+                l.survivors(&content)
+                    .iter()
+                    .map(|&b| columns.iter().map(|&c| l.page(b, c)).sum::<u64>())
+                    .sum::<u64>()
+            })
+            .sum()
+    };
+    let counted = run_on(
+        &fx,
+        gapless(),
+        Route::Planned,
+        "SELECT COUNT(*) FROM logs WHERE has_word(severity_text, 'error')",
+    )
+    .await;
+    let selected = run_on(
+        &fx,
+        gapless(),
+        Route::Planned,
+        "SELECT ts, body FROM logs WHERE has_word(severity_text, 'error')",
+    )
+    .await;
+    let body = pages(&[COL_BODY]);
+    let counted_bytes = counted.phases.phase(QueryPhase::Scan);
+    assert!(
+        counted_bytes >= pages(&[COL_TS, COL_SEVERITY_TEXT]) && counted_bytes < body,
+        "COUNT(*) reads the survivors' ts and severity_text pages and no body page: \
+         {counted_bytes}"
+    );
+    assert_eq!(
+        selected.phases.phase(QueryPhase::Scan) - counted.phases.phase(QueryPhase::Scan),
+        body,
+        "SELECT ts, body reads the survivors' body pages on top of what COUNT(*) reads"
+    );
+    assert_eq!(count(&counted.batches), OBJECTS as i64 * 4);
+    assert_eq!(sorted_rows(&selected.batches).len(), OBJECTS * 4);
+}
+
+/// The fetch reservations of one `LogsScanExec`, the scan a `logs` statement
+/// plans, over every fixture object for `content`, projecting `ts`.
+struct ExecRun {
+    /// Every row's `ts`, sorted.
+    ts: Vec<i64>,
+    plan: QueryAccountingSnapshot,
+    scan: QueryAccountingSnapshot,
+    /// Every data-object GET, in issue order.
+    gets: Vec<Get>,
+    phases: PhaseWireByteCounts,
+}
+
+impl ExecRun {
+    /// The objects whose scan read nothing outside BLOCKS: the ones that kept
+    /// their tail bytes.
+    fn kept<'a>(&self, fx: &'a Fixture) -> Vec<&'a String> {
+        fx.layouts
+            .iter()
+            .filter(|(k, l)| {
+                self.gets.iter().any(|g| &g.key == *k)
+                    && !self.gets[self.plan_gets()..]
+                        .iter()
+                        .any(|g| &g.key == *k && !(l.blocks.0 <= g.start && g.end <= l.blocks.1))
+            })
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    fn plan_gets(&self) -> usize {
+        self.phases.phase_requests(QueryPhase::Plan) as usize
+    }
+}
+
+/// [`ExecRun`] at `partitions` partitions (the plan concurrency, so the
+/// sections cap) under a fetch memory budget of `limit` bytes, or the error
+/// the statement ended with. Every reservation is checked released first.
+async fn exec_run(
+    fx: &Fixture,
+    content: Predicate,
+    partitions: usize,
+    limit: u64,
+) -> Result<ExecRun, DataFusionError> {
+    exec_attempt(fx, content, partitions, limit).await.0
+}
+
+/// [`exec_run`], with the statement's per-phase wire figures whether or not
+/// it failed.
+async fn exec_attempt(
+    fx: &Fixture,
+    content: Predicate,
+    partitions: usize,
+    limit: u64,
+) -> (Result<ExecRun, DataFusionError>, PhaseWireByteCounts) {
+    let budget = Arc::new(MemoryBudget::new(limit));
+    let fetcher = log_fetcher(fx, Route::Planned).with_memory_budget(Arc::clone(&budget));
+    let wire = fetcher.phase_wire_byte_counter();
+    let accounting = PhaseAccounting::new();
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(
+        LogsScanExec::new(
+            TENANT,
+            fetcher,
+            &fx.snapshot.segments,
+            partitions,
+            i64::MIN,
+            i64::MAX,
+            Arc::new(vec![content]),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Some(&vec![LOG_COL_TS]),
+            accounting.clone(),
+            logs_schema_with_declared(&[]),
+            Arc::new(Vec::new()),
+        )
+        .expect("scan"),
+    );
+    fx.store.take();
+    let before = wire.snapshot();
+    // Every partition is polled on this task, so each has ended and dropped
+    // its stream when the join returns, error or not.
+    let task_ctx = Arc::new(TaskContext::default());
+    let drained = futures::future::join_all((0..partitions).map(|p| {
+        let stream = exec.execute(p, Arc::clone(&task_ctx));
+        async move { stream?.try_collect::<Vec<RecordBatch>>().await }
+    }))
+    .await;
+    let collected: Result<Vec<RecordBatch>, DataFusionError> =
+        drained.into_iter().try_fold(Vec::new(), |mut all, part| {
+            all.extend(part?);
+            Ok(all)
+        });
+    let phases = wire.snapshot().saturating_sub(&before);
+    let gets: Vec<Get> = fx
+        .store
+        .take()
+        .into_iter()
+        .filter(|g| fx.layouts.contains_key(&g.key))
+        .collect();
+    drop(exec);
+    assert_eq!(budget.reserved(), 0, "every fetch reservation is released");
+    let run = collected.map(|batches| {
+        let mut ts: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .expect("ts")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ts.sort_unstable();
+        ExecRun {
+            ts,
+            plan: accounting.plan().snapshot(),
+            scan: accounting.scan().snapshot(),
+            gets,
+            phases,
+        }
+    });
+    (run, phases)
+}
+
+/// Whether `err`'s chain holds the fetch layer's typed memory refusal.
+fn is_fetch_memory_refusal(err: &DataFusionError) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if matches!(
+            e.downcast_ref::<SqlError>(),
+            Some(SqlError::LogFetch(
+                LogFetchError::FetchMemoryExhausted { .. }
+            ))
+        ) || matches!(
+            e.downcast_ref::<LogFetchError>(),
+            Some(LogFetchError::FetchMemoryExhausted { .. })
+        ) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// The smallest fetch budget, to within one byte, `run` completes under.
+async fn smallest_budget<F, Fut>(run: F) -> u64
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let (mut lo, mut hi) = (0u64, 1u64 << 26);
+    assert!(run(hi).await, "the ceiling fits");
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if run(mid).await {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Deliverable 1 of the #5019 fix round: a fetch memory budget smaller than
+/// the summed tail carries of the window does not fail the statement. The
+/// sections carry is capped at the plan concurrency and gives way to the
+/// directories, so the smallest budget the statement completes in is below
+/// the six objects' summed tail carries, and under it the statement returns
+/// the unlimited run's rows; one byte less fails with the typed refusal.
+/// Either way the first `PARTITIONS` objects to plan keep their tail and the
+/// rest read their own, the plan phase's peak intermediate bytes is exactly
+/// the kept carries, within the cap, and the scan charges exactly those bytes
+/// as reused, once per open.
+///
+/// The `severity_text` arm keeps each open's page reads small beside a tail
+/// carry, so the plan barrier is where the budget binds.
+///
+/// Fails against the pre-fix carry (every object's tail reserved during the
+/// plan read and again by each open: the statement needs more than the
+/// summed carries), against a cap that still reserves a capped segment's tail
+/// before its directories (the smallest budget grows by a tail), and against
+/// a peak figure that counts the carried bytes twice.
+#[tokio::test]
+async fn a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry() {
+    let fx = fixture().await;
+    let content = || word(FieldSel::SeverityText, "error");
+    let suffix = fx.suffix();
+    let carries: BTreeMap<&String, u64> = fx
+        .layouts
+        .iter()
+        .map(|(k, l)| (k, l.carry_bytes(suffix)))
+        .collect();
+    let summed: u64 = carries.values().sum();
+    let cap: u64 = {
+        let mut sizes: Vec<u64> = carries.values().copied().collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        sizes.iter().take(PARTITIONS).sum()
+    };
+    // `capped`: the cap, not the budget, decides, so exactly `PARTITIONS`
+    // objects keep their tail and nothing kept is released again.
+    let check = |label: &str, run: &ExecRun, capped: bool| {
+        let kept = run.kept(&fx);
+        let kept_bytes: u64 = kept.iter().map(|k| carries[k]).sum();
+        if capped {
+            assert_eq!(kept.len(), PARTITIONS, "{label}: kept {kept:?}");
+            assert_eq!(
+                run.plan.peak_intermediate_bytes, kept_bytes,
+                "{label}: the plan's peak is the kept carries"
+            );
+        } else {
+            assert!(kept.len() <= PARTITIONS, "{label}: kept {kept:?}");
+            assert!(
+                kept_bytes <= run.plan.peak_intermediate_bytes,
+                "{label}: the plan's peak holds the kept carries"
+            );
+        }
+        assert!(
+            run.plan.peak_intermediate_bytes <= cap,
+            "{label}: the plan holds at most the cap's carries"
+        );
+        assert_eq!(
+            run.scan.bytes_reused, kept_bytes,
+            "{label}: each kept carry is reused by its one open"
+        );
+        let (gets, bytes) = fx
+            .layouts
+            .iter()
+            .filter(|(k, _)| !kept.contains(k))
+            .map(|(_, l)| l.scan_tail_reads())
+            .fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
+        assert_eq!(
+            (
+                run.phases.phase_requests(QueryPhase::Probe),
+                run.phases.phase(QueryPhase::Probe)
+            ),
+            (gets, bytes),
+            "{label}: the other objects read their own tails"
+        );
+    };
+
+    let unlimited = exec_run(&fx, content(), PARTITIONS, u64::MAX)
+        .await
+        .expect("no budget pressure");
+    assert_eq!(
+        unlimited.ts.len(),
+        OBJECTS * 4,
+        "four ERROR rows per object"
+    );
+    check("unlimited", &unlimited, true);
+
+    let below = exec_run(&fx, content(), PARTITIONS, summed - 1)
+        .await
+        .expect("a budget one byte below the summed carries fits");
+    assert_eq!(below.ts, unlimited.ts, "the unlimited run's rows");
+    check("below the summed carries", &below, true);
+
+    let fits = smallest_budget(|limit| {
+        let fx = &fx;
+        async move { exec_run(fx, content(), PARTITIONS, limit).await.is_ok() }
+    })
+    .await;
+    assert!(
+        fits < summed,
+        "the statement completes under {fits} bytes, below the {summed} summed tail carries"
+    );
+    let budgeted = exec_run(&fx, content(), PARTITIONS, fits)
+        .await
+        .expect("the smallest budget fits");
+    assert_eq!(budgeted.ts, unlimited.ts, "the unlimited run's rows");
+    check("smallest budget", &budgeted, false);
+    let err = exec_run(&fx, content(), PARTITIONS, fits - 1)
+        .await
+        .err()
+        .expect("one byte less refuses");
+    assert!(is_fetch_memory_refusal(&err), "the typed refusal: {err}");
+
+    // No budget from the smallest up to the summed carries fails at the plan
+    // barrier, in steps finer than any object's directories: a tail held
+    // while the directories reserve fails a band of budgets above the
+    // smallest, which the bisection above cannot see. A refusal there would
+    // end the statement before any partition drains, with no scan or probe
+    // GET. A kept carry can still squeeze a later open's own reads under some
+    // of these budgets, which ends the statement after the barrier.
+    let step = fx
+        .layouts
+        .values()
+        .map(|l| l.dirs_decoded)
+        .min()
+        .expect("objects")
+        / 2;
+    assert!(step > 0);
+    let mut completed = 0;
+    for limit in (fits..summed).step_by(step as usize) {
+        let (run, phases) = exec_attempt(&fx, content(), PARTITIONS, limit).await;
+        match run {
+            Ok(run) => {
+                assert_eq!(run.ts, unlimited.ts, "{limit}: the unlimited run's rows");
+                completed += 1;
+            }
+            Err(e) => {
+                assert!(is_fetch_memory_refusal(&e), "{limit}: {e}");
+                assert!(
+                    phases.phase_requests(QueryPhase::Scan)
+                        + phases.phase_requests(QueryPhase::Probe)
+                        > 0,
+                    "a budget of {limit} bytes, above {fits}, fails at the plan barrier: {e}"
+                );
+            }
+        }
+    }
+    assert!(completed > 0);
+}
+
+/// A sections carry the fetch budget refuses carries the footer and
+/// directories alone: at as many partitions as objects the cap keeps every
+/// tail, so under the smallest budget the statement completes in, every
+/// object that kept none was refused. Some object is refused, the refused
+/// ones read their own tails (the footer and trailer, then BLOOM), the kept
+/// ones read only BLOCKS, the plan's peak and the scan's reused bytes are
+/// the kept carries, and the rows are the unlimited run's.
+///
+/// Fails against failing the statement on the refusal, and against a refused
+/// carry that still reaches the scan (the scan reads no tail for it and
+/// charges it as reused).
+#[tokio::test]
+async fn a_refused_sections_carry_leaves_the_scan_its_own_tail() {
+    let fx = fixture().await;
+    let content = || word(FieldSel::SeverityText, "error");
+    let suffix = fx.suffix();
+    let unlimited = exec_run(&fx, content(), OBJECTS, u64::MAX)
+        .await
+        .expect("no budget pressure");
+    assert_eq!(
+        unlimited.kept(&fx).len(),
+        OBJECTS,
+        "the cap keeps every tail"
+    );
+    assert_eq!(unlimited.phases.phase_requests(QueryPhase::Probe), 0);
+
+    let fits = smallest_budget(|limit| {
+        let fx = &fx;
+        async move { exec_run(fx, content(), OBJECTS, limit).await.is_ok() }
+    })
+    .await;
+    let run = exec_run(&fx, content(), OBJECTS, fits)
+        .await
+        .expect("the smallest budget fits");
+    assert_eq!(run.ts, unlimited.ts, "the unlimited run's rows");
+    let kept = run.kept(&fx);
+    assert!(kept.len() < OBJECTS, "some carry is refused: kept {kept:?}");
+    let kept_bytes: u64 = kept
+        .iter()
+        .map(|k| fx.layouts[*k].carry_bytes(suffix))
+        .sum();
+    assert_eq!(run.plan.peak_intermediate_bytes, kept_bytes);
+    assert_eq!(run.scan.bytes_reused, kept_bytes);
+    let (gets, bytes) = fx
+        .layouts
+        .iter()
+        .filter(|(k, _)| !kept.contains(k))
+        .map(|(_, l)| l.scan_tail_reads())
+        .fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
+    assert_eq!(
+        (
+            run.phases.phase_requests(QueryPhase::Probe),
+            run.phases.phase(QueryPhase::Probe)
+        ),
+        (gets, bytes),
+        "the refused objects read their own tails"
+    );
 }

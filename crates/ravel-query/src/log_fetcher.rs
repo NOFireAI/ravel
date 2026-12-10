@@ -1634,6 +1634,25 @@ impl LogSegmentFetcher {
         self.reserve_fetch(dirs.decoded_bytes())
     }
 
+    /// Reserves [`PlanSections::byte_len`] of `sections` against the budget
+    /// [`Self::reserve_carried_directories`] reserves against, for a caller
+    /// that keeps a `has_word`-only plan's tail bytes for the scan of the
+    /// segment (ADR-5009 decision 1). The reservation lives as long as the
+    /// returned carry or any clone of it, so every subset open that places the
+    /// carry shares it instead of reserving the bytes again. A refusal is
+    /// [`LogFetchError::FetchMemoryExhausted`]; the caller then drops the
+    /// sections and the scan reads its own tail.
+    pub fn reserve_carried_sections(
+        &self,
+        sections: PlanSections,
+    ) -> Result<CarriedPlanSections, LogFetchError> {
+        let reservation = self.reserve_fetch(sections.byte_len())?;
+        Ok(CarriedPlanSections(Arc::new(PlanSectionsInner {
+            sections,
+            _reservation: reservation,
+        })))
+    }
+
     /// This fetcher's own limiter (bounds `fetch_accounted` and
     /// `whole_object_bytes`), for a test to `Arc::ptr_eq` against another
     /// fetcher's or an engine's, proving two fetchers actually share one
@@ -2625,9 +2644,10 @@ impl LogSegmentFetcher {
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
             // `plan_whole_object_bound`. `plan_segment_keyed` plans a `has_word`-only
-            // query above the bound with an ordered span from BLOOM instead
-            // (ADR-5009 decision 1), so such a query reaches here only from a direct
-            // `plan_segment` call. Read as before --
+            // query from BLOOM instead (ADR-5009 decision 1) only for an object
+            // above the bound whose event span is ordered and overlaps the window;
+            // it falls back here for every other segment, and a direct
+            // `plan_segment` call always does. Read as before --
             // the survivor count then needs the reader's full prune over the fetched
             // buffer -- and hand no footer forward. This whole-object plan read is the
             // amplification #761 could not remove for these shapes; the caller counts
@@ -2966,7 +2986,7 @@ impl LogSegmentFetcher {
                 plan: Some((survivors, dirs, stats, Some(*footer), None)),
                 key_blocks: None,
                 key_index: KeyIndexPruning::default(),
-                sections,
+                sections: sections.map(|boxed| *boxed),
             });
         };
         let kept: Vec<usize> = survivors
@@ -5403,46 +5423,80 @@ pub struct KeyedSegmentPlan {
     pub key_blocks: Option<Vec<usize>>,
     /// What the probe pruned.
     pub key_index: KeyIndexPruning,
-    /// The tail bytes a `has_word`-only plan read (ADR-5009 decision 1), for
-    /// the scan of this segment to place instead of reading them again. `None`
-    /// on every other route, and when the fetch memory budget refused them.
-    pub sections: Option<CarriedPlanSections>,
+    /// The tail bytes a `has_word`-only plan read (ADR-5009 decision 1), not
+    /// yet reserved: a caller that keeps them for the scan of this segment
+    /// reserves them with [`LogSegmentFetcher::reserve_carried_sections`].
+    /// `None` on every other route.
+    pub sections: Option<PlanSections>,
 }
 
 /// The object regions a `has_word`-only plan read already holds (ADR-5009
 /// decision 1): the footer probe's extents, which hold the footer and
-/// trailer, and the BLOOM section. A subset open carrying them with the
-/// plan's footer and directories places them before it reads anything, so it
-/// issues no suffix probe, no tail read and no BLOOM read for the segment.
+/// trailer, and the BLOOM section when the probe missed it. Nothing is
+/// reserved for them: [`LogSegmentFetcher::reserve_carried_sections`] turns
+/// them into the [`CarriedPlanSections`] a subset open places, and dropping
+/// them instead leaves the scan to read its own tail.
+#[derive(Clone)]
+pub struct PlanSections {
+    regions: Vec<(u64, Bytes)>,
+    source_key: String,
+    source_tenant: TenantHash,
+}
+
+impl PlanSections {
+    /// The summed length of the regions.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        self.regions.iter().map(|(_, b)| b.len() as u64).sum()
+    }
+
+    /// How many separate object regions they hold.
+    #[must_use]
+    pub fn region_count(&self) -> usize {
+        self.regions.len()
+    }
+}
+
+impl std::fmt::Debug for PlanSections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanSections")
+            .field("source_key", &self.source_key)
+            .field("regions", &self.regions.len())
+            .field("bytes", &self.byte_len())
+            .finish()
+    }
+}
+
+/// [`PlanSections`] reserved against the fetch memory budget
+/// ([`LogSegmentFetcher::reserve_carried_sections`]). A subset open carrying
+/// them with the plan's footer and directories places them before it reads
+/// anything, so it issues no suffix probe, no tail read and no BLOOM read for
+/// the segment.
 ///
 /// Like [`CarriedWholeObject`], the regions travel with the identity of the
 /// read that produced them, and a consumer proves the pairing before placing
-/// them. The fetch memory budget's reservation for them is held for as long
-/// as any clone lives.
+/// them. The one reservation is held for as long as any clone lives, the
+/// opens that placed them included; an open does not reserve them again.
 #[derive(Clone)]
 pub struct CarriedPlanSections(Arc<PlanSectionsInner>);
 
 struct PlanSectionsInner {
-    regions: Vec<(u64, Bytes)>,
-    source_key: String,
-    source_tenant: TenantHash,
+    sections: PlanSections,
     _reservation: ravel_memory::Reservation,
 }
 
 impl CarriedPlanSections {
-    /// The summed length of the carried regions.
+    /// The summed length of the carried regions: the bytes reserved for them.
     #[must_use]
     pub fn byte_len(&self) -> u64 {
-        self.0.regions.iter().map(|(_, b)| b.len() as u64).sum()
+        self.0.sections.byte_len()
     }
 }
 
 impl std::fmt::Debug for CarriedPlanSections {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CarriedPlanSections")
-            .field("source_key", &self.0.source_key)
-            .field("regions", &self.0.regions.len())
-            .field("bytes", &self.byte_len())
+        f.debug_tuple("CarriedPlanSections")
+            .field(&self.0.sections)
             .finish()
     }
 }
@@ -5475,7 +5529,7 @@ pub(crate) enum KeyedPlanRead {
         /// `None` under [`PlanKeys::Unrestricted`].
         key_blocks: Option<Vec<u32>>,
         /// The tail regions to carry, under [`PlanKeys::Unrestricted`] only.
-        sections: Option<CarriedPlanSections>,
+        sections: Option<Box<PlanSections>>,
     },
     /// The probe pruned nothing (no KEY_IDX section, every arm declined, or
     /// a corrupt section), or found a present set on an object the caller
@@ -5613,6 +5667,9 @@ impl AssemblyGauge {
 struct PlacedObject {
     regions: SparseObject,
     reservations: Vec<ravel_memory::Reservation>,
+    /// Carried plan sections whose regions are placed here: their own
+    /// reservation covers those regions for as long as this object lives.
+    carries: Vec<CarriedPlanSections>,
     gauge: Arc<AssemblyGauge>,
     fetched_dirs: Option<FetchedDirectories>,
 }
@@ -5756,6 +5813,7 @@ impl ObjectAssembler {
             placed: PlacedObject {
                 regions: SparseObject::new(total_size),
                 reservations: Vec::new(),
+                carries: Vec::new(),
                 gauge: Arc::clone(gauge),
                 fetched_dirs: None,
             },
@@ -5791,6 +5849,12 @@ impl ObjectAssembler {
     /// Keeps `reservation` for as long as the placed bytes are held.
     fn hold(&mut self, reservation: ravel_memory::Reservation) {
         self.placed.reservations.push(reservation);
+    }
+
+    /// Keeps `carry` alive with the placed bytes, in place of a reservation
+    /// for the regions of it [`place`](Self::place) was given.
+    fn hold_carry(&mut self, carry: CarriedPlanSections) {
+        self.placed.carries.push(carry);
     }
 
     /// The fetch-layer bytes this assembler holds reserved.
@@ -7224,7 +7288,7 @@ impl BlockRangeFetcher {
             )
             .await?;
         let sections = if unrestricted {
-            self.carry_plan_sections(
+            Self::carry_plan_sections(
                 seg_ref,
                 tenant_hash,
                 &footer,
@@ -7275,24 +7339,24 @@ impl BlockRangeFetcher {
             stats: plan_stats,
             fetch: stats,
             key_blocks,
-            sections,
+            sections: sections.map(Box::new),
         })
     }
 
-    /// The regions a [`PlanKeys::Unrestricted`] plan read carries to the
+    /// The regions a [`PlanKeys::Unrestricted`] plan read offers the
     /// segment's scan: the footer probe's extents (`probed`), then each of
     /// the `filter` sections the probe did not hold, sliced from `resident`.
-    /// `None` when the fetch memory budget refuses their length, so the scan
-    /// reads them itself.
+    /// Nothing is reserved here: the caller decides whether to keep them
+    /// ([`LogSegmentFetcher::reserve_carried_sections`]). `None` when a
+    /// `filter` section is not resident, so the scan reads the tail itself.
     fn carry_plan_sections(
-        &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
         footer: &footer::LogFooter,
         probed: Vec<(u64, Bytes)>,
         resident: &[(u64, Bytes)],
         filter: &[u32],
-    ) -> Option<CarriedPlanSections> {
+    ) -> Option<PlanSections> {
         let mut regions = probed;
         for &k in filter {
             let Some(desc) = footer.section(k) else {
@@ -7306,14 +7370,11 @@ impl BlockRangeFetcher {
                 resident_slice(resident, desc.offset, desc.len)?,
             ));
         }
-        let len = regions.iter().map(|(_, b)| b.len() as u64).sum();
-        let reservation = self.reserve_fetch(len).ok()?;
-        Some(CarriedPlanSections(Arc::new(PlanSectionsInner {
+        Some(PlanSections {
             regions,
             source_key: seg_ref.data_object_key.clone(),
             source_tenant: tenant_hash,
-            _reservation: reservation,
-        })))
+        })
     }
 
     /// The KEY_IDX probe of [`Self::fetch_keyed_plan`] alone, for an object
@@ -7987,9 +8048,11 @@ impl BlockRangeFetcher {
         let mut asm = ObjectAssembler::new(&self.assembly_gauge, total_size);
         // ADR-5009 decision 1: the tail regions the plan read already holds
         // are placed before any GET, so the reads below find them covered.
-        if let Some(CarriedPlanSections(sections)) =
-            plan_footer.and_then(|carried| carried.sections)
-        {
+        // They are reserved once, by the plan barrier that kept them: the
+        // assembler holds the carry itself, not a second reservation, and the
+        // bytes are charged as reused rather than read.
+        if let Some(carry) = plan_footer.and_then(|carried| carried.sections) {
+            let sections = &carry.0.sections;
             if sections.source_key != seg_ref.data_object_key
                 || sections.source_tenant != tenant_hash
             {
@@ -8000,11 +8063,11 @@ impl BlockRangeFetcher {
                     carried_tenant: sections.source_tenant,
                 });
             }
-            for (start, bytes) in sections.regions.iter() {
-                let reservation = self.reserve_fetch(bytes.len() as u64)?;
-                asm.hold(reservation);
+            for (start, bytes) in &sections.regions {
                 asm.place(key, *start, bytes.clone())?;
             }
+            accounting.add_bytes_reused(sections.byte_len());
+            asm.hold_carry(carry.clone());
         }
 
         // Footer: reused from the plan phase when carried (deliverable 2), else

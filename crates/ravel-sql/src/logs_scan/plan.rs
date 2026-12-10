@@ -286,6 +286,43 @@ pub(super) struct PlannedUnit {
     footer: Option<LogFooter>,
 }
 
+/// A [`PlannedUnit`] while the plan pass runs: its sections carry is decided
+/// only once the pass is over, since a later segment's directories can take
+/// it back ([`compute_plan_counts`]).
+struct PendingUnit {
+    planned: Option<PendingPlanned>,
+    stats: ScanStats,
+    footer: Option<LogFooter>,
+}
+
+/// The parts of a [`PlannedBlocks`] the plan pass has settled.
+struct PendingPlanned {
+    indices: Vec<usize>,
+    dealt: Option<Vec<usize>>,
+    dirs: Arc<SegmentDirectories>,
+    reservation: ravel_memory::Reservation,
+    whole_object: Option<CarriedWholeObject>,
+}
+
+impl PendingUnit {
+    fn seal(self, sections: Option<ravel_query::CarriedPlanSections>) -> PlannedUnit {
+        PlannedUnit {
+            planned: self.planned.map(|p| {
+                PlannedBlocks::restricted(
+                    p.indices,
+                    p.dealt.as_deref(),
+                    p.dirs,
+                    p.reservation,
+                    p.whole_object,
+                    sections,
+                )
+            }),
+            stats: self.stats,
+            footer: self.footer,
+        }
+    }
+}
+
 pub(super) type CountsFuture = Pin<Box<dyn Future<Output = DFResult<Arc<PlanCounts>>> + Send>>;
 
 /// A future resolving the shared [`PlanCounts`] through `cell`: the first
@@ -705,6 +742,18 @@ enum PlanPassRead {
 /// subset open pays a real re-fetch in the scan phase instead of holding
 /// bytes the rest of the pass has not yet caught up to consuming. See this
 /// module's doc, "Whole-object fallback carry, and its memory bound".
+///
+/// The tail bytes a `has_word`-only plan read offers (ADR-5009 decision 1,
+/// [`ravel_query::PlanSections`]) are bounded the same way, by a count of
+/// their own: the first `plan_concurrency` segments with a surviving block to
+/// complete with them keep them, reserved here only after the segment's
+/// directories are, and every later one carries its footer and directories
+/// alone, so its scan reads its own tail. A refused reservation drops them
+/// the same way. Sections give way to directories: when a segment's
+/// directories reservation is refused, the sections already kept are
+/// released, latest first, until it fits, and no later segment keeps any;
+/// the statement fails only when the directories do not fit with no sections
+/// held.
 // Issue #693 part 3: the predicate-free full-window fast path in `execute`
 // skips this whole pass; see `owned_whole_segments` and `plan_segment_fast`.
 async fn compute_plan_counts(
@@ -800,16 +849,26 @@ async fn compute_plan_counts(
     }
     let budget = plan_concurrency.max(1);
     let mut stream = futures::stream::iter(prunes).buffer_unordered(budget);
-    let mut segs: Vec<Option<PlannedUnit>> = std::iter::repeat_with(|| None)
+    let mut pending: Vec<Option<PendingUnit>> = std::iter::repeat_with(|| None)
         .take(segments.len())
         .collect();
+    let mut sections: Vec<Option<ravel_query::CarriedPlanSections>> =
+        std::iter::repeat_with(|| None)
+            .take(segments.len())
+            .collect();
+    // Positions holding a sections carry, in the order they were kept: the
+    // order a refused directories reservation releases them in, latest first.
+    let mut sections_kept: Vec<usize> = Vec::new();
+    let mut sections_seen = 0usize;
+    let mut sections_closed = false;
     let mut full_reads = 0usize;
     // Only the RETAINED carried bytes -- the first `budget` segments to
-    // complete with a whole object -- are summed here, so this is the true
-    // peak `compute_plan_counts` holds at once, not the whole corpus. A
-    // dropped whole object never reaches this sum: its `whole_object` is
-    // `None` before `PlannedUnit` is built below.
+    // complete with a whole object, and the first `budget` with tail sections
+    // -- are summed here, so `carried_peak` is the true peak
+    // `compute_plan_counts` holds at once, not the whole corpus. A dropped
+    // carry never reaches this sum; a released sections carry leaves it.
     let mut carried_bytes = 0u64;
+    let mut carried_peak = 0u64;
     let mut carried_seen = 0usize;
     let mut skip_idx_dropped = 0u64;
     let deferred_cap = deferred_cap(ctx);
@@ -852,6 +911,7 @@ async fn compute_plan_counts(
                 Some(w) if survivors > 0 && carried_seen < budget => {
                     carried_seen += 1;
                     carried_bytes += w.byte_len();
+                    carried_peak = carried_peak.max(carried_bytes);
                     Some(w)
                 }
                 // Either no whole object to begin with, no surviving block to
@@ -878,38 +938,64 @@ async fn compute_plan_counts(
                 deferred_estimate = deferred_estimate.saturating_add(estimate);
             }
             let planned = if survivors > 0 {
-                let reservation = ctx
-                    .fetcher
-                    .reserve_carried_directories(&dirs)
-                    .map_err(SqlError::from)?;
-                Some(PlannedBlocks::restricted(
+                // The directories first: a sections carry is an optimisation
+                // and gives way, latest first, before a refusal here can fail
+                // the statement.
+                let reservation = loop {
+                    match ctx.fetcher.reserve_carried_directories(&dirs) {
+                        Ok(reservation) => break reservation,
+                        Err(refused) => {
+                            sections_closed = true;
+                            let Some(released) = sections_kept.pop() else {
+                                return Err(SqlError::from(refused).into());
+                            };
+                            if let Some(carry) = sections[released].take() {
+                                carried_bytes -= carry.byte_len();
+                            }
+                        }
+                    }
+                };
+                // Then the tail bytes, never reserved for a segment past the
+                // cap or after a release: such a segment carries its footer
+                // and directories alone. A refusal drops them the same way.
+                if let Some(offered) = keyed.sections
+                    && !sections_closed
+                    && sections_seen < budget
+                    && let Ok(carry) = ctx.fetcher.reserve_carried_sections(offered)
+                {
+                    sections_seen += 1;
+                    carried_bytes += carry.byte_len();
+                    carried_peak = carried_peak.max(carried_bytes);
+                    sections[idx] = Some(carry);
+                    sections_kept.push(idx);
+                }
+                Some(PendingPlanned {
                     indices,
-                    keyed.key_blocks.as_deref(),
+                    dealt: keyed.key_blocks,
                     dirs,
                     reservation,
                     whole_object,
-                    keyed.sections,
-                ))
+                })
             } else {
                 None
             };
-            segs[idx] = Some(PlannedUnit {
+            pending[idx] = Some(PendingUnit {
                 planned,
                 stats,
                 footer,
             });
         }
     }
-    // A single call with the final sum is only correct because `carried_bytes`
-    // is monotonically non-decreasing across this loop: nothing here ever
-    // releases a retained buffer mid-pass, so the last value is also the
-    // peak. If a future change lets retention shrink before this function
-    // returns (an eviction, an early release), this call must move inside
-    // the loop so `observe_intermediate_bytes` sees every local maximum, not
-    // just the end state.
+    let segs: Vec<Option<PlannedUnit>> = pending
+        .into_iter()
+        .zip(sections)
+        .map(|(unit, sections)| unit.map(|unit| unit.seal(sections)))
+        .collect();
+    // `carried_bytes` can shrink inside the loop (a sections carry released
+    // for a directories reservation), so the peak is tracked at every growth.
     ctx.phase_accounting
         .plan()
-        .observe_intermediate_bytes(carried_bytes);
+        .observe_intermediate_bytes(carried_peak);
     let deferred = deferred_cap.map(|cap| {
         let verdict = deferred_verdict(deferred_estimate, cap, skip_sub_bound);
         ctx.phase_accounting
