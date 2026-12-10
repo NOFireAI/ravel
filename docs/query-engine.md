@@ -1008,9 +1008,32 @@ is resolved against the object's own FIELD_DIR
   and `plan_segment_block_stats` do, so no plan-phase GET on the query path is
   invisible to a trace over the statement that took it.
 
-A predicate the skip index cannot decide (a `has_word`/text arm, which bloom
-prunes only at decode; an `attrs['k']='v'` POSTINGS equality; a stream filter)
-still reads the whole object in the plan phase and is counted in the
+A statement whose block predicate is `has_word` arms only (ADR-5009 decision
+1: one or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
+included, with no other content arm, no prune arm, no stream filter and no
+KEY_IDX arm; `LogQuery::plan_has_word_only`) is planned from the object's tail
+above `plan_whole_object_bound`. `plan_segment_keyed` reads the suffix probe,
+then whichever of SKIP_IDX, PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe
+missed, and no BLOCKS byte; the survivors are the reader's own prune
+(`RlogReader::scan_blocks`: the skip step, then the per-block BLOOM check) over
+those sections. The footer, the four decoded directories and the tail bytes the
+plan read (the probe's extents and BLOOM, `ravel_query::CarriedPlanSections`)
+are carried to every subset open of the segment, which places them before it
+reads anything: the scan issues no suffix probe, no directory read, no footer
+or trailer read and no BLOOM read for the segment, only the survivors'
+projected pages. Such a segment is not counted in `plan_full_reads`, and a
+segment the bloom prune empties is not opened by the scan or counted in
+`data_objects_touched`. The carried tail bytes are reserved against the fetch
+memory budget for as long as an owner of the segment holds them; when the
+budget refuses them the plan carries the footer and directories alone and the
+scan reads the tail sections itself. A segment at or under the bound, and
+every other predicate shape, is planned as before.
+`crates/ravel-sql/tests/logs_has_word_plan_bytes.rs` pins the plan and scan
+reads.
+
+Any other predicate the skip index cannot decide (a `has_word` arm beside
+another arm; an `attrs['k']='v'` POSTINGS equality; a stream filter) still
+reads the whole object in the plan phase and is counted in the
 `plan_full_reads` metric, so a report can see which statements still pay it.
 
 A content list of only `Contains` arms (`col LIKE '%lit%'` on a declared Str
@@ -1075,7 +1098,11 @@ it whole.
 
 That plan-phase whole-object read is carried forward into the scan
 (`ravel_query::CarriedWholeObject`) for the first `plan_concurrency`
-segments whose plan completes: those objects cross the wire once. Every
+segments whose plan completes: those objects cross the wire once. A
+`has_word`-only statement above the bound reads no whole object, so it has
+nothing of this kind to carry: its scan reuses the carried footer,
+directories and tail bytes described above and fetches only the survivors'
+pages. Every
 other relevant segment is re-fetched by the scan, a real GET unless the
 cache still holds the object when the scan reaches it, so a corpus larger
 than the cache pays the double read for those segments. The peak retained

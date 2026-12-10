@@ -987,7 +987,17 @@ async fn one_statement_takes_exactly_one_route() {
     // segment, except for the `has_word`-only statement, which is planned from
     // the directories and BLOOM (ADR-5009 decision 1) and reads the blocks of
     // segment 0 alone, the one segment `s0-r0` survives in.
-    let cases: Vec<(&str, Vec<Expr>, usize, Vec<_>, bool, u64)> = vec![
+    // (label, filters, partitions, pending erasure, takes the fast path,
+    // objects whose blocks it reads)
+    type Case = (
+        &'static str,
+        Vec<Expr>,
+        usize,
+        Vec<ravel_proto::commit::v1::ErasureRequest>,
+        bool,
+        u64,
+    );
+    let cases: Vec<Case> = vec![
         (
             "predicate-free full window",
             Vec::new(),
