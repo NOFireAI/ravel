@@ -1852,18 +1852,7 @@ range worker's share `U / W` and `P` the memory split target.
   `group_memory_bytes`, `range_workers`, `encode_tasks`,
   `window_budget_bytes` and `worker_share_bytes`, and for each stage
   whether the core share, the ceiling or a configured count set its worker
-  count (`spill_worker_bound`, `range_worker_bound`), and what set the
-  group memory and the encode tasks (`group_memory_bound`,
-  `encode_task_bound`).
-- **The measurement knobs (issue #4976).** `CompactorConfig` carries the
-  spill's worker count and group memory, the encode tasks per range worker
-  and the scratch need percentage, each unset by default so the derivation
-  above holds. A set spill worker count runs as given, even above the core
-  share, and is refused as `worker_memory` when its workers do not fit `U`
-  together; a set group memory bounds a derived spill worker count; a set
-  encode task count lowers a derived range worker count until each share
-  holds that many parts above the window floor. No command-line flag sets
-  them; the profile binary does.
+  count (`spill_worker_bound`, `range_worker_bound`).
 
 Why a quarter: it is the largest floor that keeps the measured run on the
 route at one worker. At `U` = 4,294,967,296 and `P` = 1,160,184,320 the
@@ -2282,3 +2271,28 @@ the record. A frame of an older format is refused as
 `ExtentError::StaleFormat` (`rlog_scratch_extent.rs:219`, the check at
 1833), and scratch is wiped at process start (D2), so no process reads
 another build's frames.
+
+## Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)
+
+<!-- amendment-applies: none reason="adds four measurement knobs that default to the #4982 correction's derivation and two log fields; it retires no earlier wording" -->
+
+`CompactorConfig` carries four knobs for the scatter route: the spill's
+worker count (`rlog_scatter_spill_workers`) and group memory
+(`rlog_scatter_group_memory_bytes`), the encode tasks per range worker
+(`rlog_scatter_encode_tasks`) and the scratch need percentage
+(`rlog_scatter_scratch_need_percent`). The first three are unset by
+default and the fourth defaults to D2's 130, so the #4982 correction's
+derivation holds as written unless one is set.
+
+- A set spill worker count runs as given, even above the core share, and
+  the route refuses the unit as `worker_memory` when those workers do not
+  fit `U` together.
+- A set group memory bounds a derived spill worker count.
+- A set encode task count lowers a derived range worker count until each
+  share holds that many parts above the window floor.
+- The log line `scatter route built the unit` also reports what set the
+  group memory and the encode tasks (`group_memory_bound`,
+  `encode_task_bound`).
+
+No command-line flag or server option sets the knobs; the profile binary
+`rlog_compaction_profile` does.
