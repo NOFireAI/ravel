@@ -347,7 +347,8 @@ fn rows(b: &ColumnarLogBatch) -> Vec<Row> {
 }
 
 /// Asserts the run tier is canonical: distinct table values per column,
-/// distinct set contents, no two adjacent runs on one set, and at most
+/// every table entry referenced by some set, distinct set contents, no two
+/// adjacent runs on one set, and at most
 /// `cap.sets_for(rows)` non-empty sets.
 fn assert_canonical(b: &RunLogBatch, cap: SetCap) {
     for c in b.run_columns() {
@@ -364,9 +365,15 @@ fn assert_canonical(b: &RunLogBatch, cap: SetCap) {
     }
     let mut contents = HashSet::new();
     let mut named = vec![false; b.run_columns().len()];
+    let mut referenced: Vec<Vec<bool>> = b
+        .run_columns()
+        .iter()
+        .map(|c| vec![false; c.values().len()])
+        .collect();
     for s in 0..b.num_sets() {
-        for &(c, _) in b.set(s) {
+        for &(c, e) in b.set(s) {
             named[c as usize] = true;
+            referenced[c as usize][e as usize] = true;
         }
         let mut set = b.set(s).to_vec();
         set.sort_unstable();
@@ -376,6 +383,15 @@ fn assert_canonical(b: &RunLogBatch, cap: SetCap) {
         );
     }
     assert!(named.iter().all(|n| *n), "a run column no set names");
+    for (c, entries) in referenced.iter().enumerate() {
+        for (e, r) in entries.iter().enumerate() {
+            assert!(
+                *r,
+                "entry {e} of run column {:?} no set references",
+                b.run_columns()[c].name()
+            );
+        }
+    }
     for k in 1..b.num_runs() {
         assert_ne!(
             b.run(k - 1).unwrap().1,
@@ -443,6 +459,7 @@ fn caps() -> impl Strategy<Value = SetCap> {
     prop_oneof![
         (0usize..4).prop_map(|sets| SetCap { sets, per_rows: 0 }),
         Just(SetCap::DEFAULT),
+        (1usize..3, 1usize..6).prop_map(|(sets, per_rows)| SetCap { sets, per_rows }),
     ]
 }
 
@@ -573,8 +590,8 @@ fn a_nested_original_is_part_of_identity() {
 }
 
 /// With a cap of one set, the first set is run-form, a second new set is
-/// appended cell-form, and a later run of the first set's content stays
-/// run-form.
+/// appended cell-form without entering the run table, and a later run of
+/// the first set's content stays run-form.
 #[test]
 fn a_run_past_the_set_cap_is_appended_cell_form() {
     let x = AttrValue::Str("x".into());
@@ -589,16 +606,104 @@ fn a_run_past_the_set_cap_is_appended_cell_form() {
     assert_eq!(built.num_sets(), 2);
     assert_eq!(set_value(&built, 1), x);
     assert_eq!(runs_of(&built), [(0..2, 1), (2..4, 0), (4..6, 1)]);
-    let cells = built.cells();
+    let [column] = built.run_columns() else {
+        panic!("not one run column")
+    };
+    assert_eq!(
+        column.values().len(),
+        1,
+        "a cell-form value in the run table"
+    );
+    let (present, values) = cell_form(&built, "a");
+    assert_eq!(present, [false, false, true, true, false, false]);
+    assert_eq!(values, [y.clone(), y]);
+}
+
+/// The cell-tier column `name` of type `Str` in `b`: which of its rows hold
+/// a value, and the values held.
+fn cell_form(b: &RunLogBatch, name: &str) -> (Vec<bool>, Vec<AttrValue>) {
+    let cells = b.cells();
     let column = cells
         .dyn_columns
         .iter()
-        .find(|c| c.name == "a" && c.field_type == FieldType::Str)
+        .find(|c| c.name == name && c.field_type == FieldType::Str)
         .expect("cell-form column");
-    let present: Vec<bool> = (0..6).map(|r| column.validity.get(r)).collect();
-    assert_eq!(present, [false, false, true, true, false, false]);
-    assert_eq!(column.cells.value(0).unwrap(), y);
-    assert_eq!(column.cells.value(1).unwrap(), y);
+    let present = (0..b.num_rows()).map(|r| column.validity.get(r)).collect();
+    let values = (0..column.cells.len())
+        .map(|s| column.cells.value(s).unwrap())
+        .collect();
+    (present, values)
+}
+
+/// Under a cap of one set per 4 rows, source `b`'s set `{a: y}` falls back
+/// at row 1; source `a` then adds `{a: y}` once the batch has 5 rows and
+/// the cap is 2. `b`'s later run of `{a: y}` looks its content up again
+/// and is run-form on that set.
+#[test]
+fn a_cell_form_set_turns_run_form_once_another_source_adds_it() {
+    let x = AttrValue::Str("x".into());
+    let y = AttrValue::Str("y".into());
+    let a = one_column(3, "a", std::slice::from_ref(&y), &[(3, 1)]);
+    let b = one_column(
+        5,
+        "a",
+        &[x.clone(), y.clone()],
+        &[(2, 1), (3, 2), (4, 1), (5, 2)],
+    );
+    let cap = SetCap {
+        sets: 1,
+        per_rows: 4,
+    };
+    let calls: Vec<Call> = vec![
+        (1, vec![0..1]),
+        (1, vec![2..3]),
+        (0, vec![0..3]),
+        (1, vec![3..5]),
+    ];
+    let built = check(&[a, b], &calls, cap, usize::MAX).pop().unwrap();
+    assert_eq!(
+        runs_of(&built),
+        [(0..1, 1), (1..2, 0), (2..5, 2), (5..6, 1), (6..7, 2)]
+    );
+    assert_eq!(set_value(&built, 1), x);
+    assert_eq!(set_value(&built, 2), y);
+    let (present, values) = cell_form(&built, "a");
+    assert_eq!(present, [false, true, false, false, false, false, false]);
+    assert_eq!(values, [y]);
+}
+
+/// Under a cap of one set per 4 rows, `{a: y}` falls back at row 1 of a
+/// 2-row batch; its next run ends at row 8, where the cap is 2, and is
+/// admitted run-form.
+#[test]
+fn a_cell_form_set_turns_run_form_once_the_cap_grows() {
+    let x = AttrValue::Str("x".into());
+    let y = AttrValue::Str("y".into());
+    let b = one_column(
+        8,
+        "a",
+        &[x.clone(), y.clone()],
+        &[(1, 1), (2, 2), (6, 1), (8, 2)],
+    );
+    let cap = SetCap {
+        sets: 1,
+        per_rows: 4,
+    };
+    let built = check(&[b], &[(0, vec![0..8])], cap, usize::MAX)
+        .pop()
+        .unwrap();
+    assert_eq!(
+        runs_of(&built),
+        [(0..1, 1), (1..2, 0), (2..6, 1), (6..8, 2)]
+    );
+    assert_eq!(set_value(&built, 1), x);
+    assert_eq!(set_value(&built, 2), y);
+    let (present, values) = cell_form(&built, "a");
+    assert_eq!(
+        present,
+        [false, true, false, false, false, false, false, false]
+    );
+    assert_eq!(values, [y]);
 }
 
 /// Cell-form run values merge into the cell-tier column of their
@@ -685,4 +790,24 @@ fn the_default_cap_scales_with_rows() {
         per_rows: 0,
     };
     assert_eq!(flat.sets_for(1_000_000), 3);
+}
+
+/// `sets_for(rows) = max(sets, ceil(sets * rows / per_rows))`: a batch
+/// smaller than `per_rows` still gets `sets`, never a scaled-down share.
+#[test]
+fn the_cap_never_falls_below_sets() {
+    let cap = SetCap {
+        sets: 4,
+        per_rows: 8,
+    };
+    assert_eq!(cap.sets_for(0), 4);
+    assert_eq!(cap.sets_for(1), 4);
+    assert_eq!(cap.sets_for(8), 4);
+    assert_eq!(cap.sets_for(9), 5);
+    assert_eq!(cap.sets_for(17), 9);
+    let dense = SetCap {
+        sets: 4,
+        per_rows: 1,
+    };
+    assert_eq!(dense.sets_for(usize::MAX), usize::MAX);
 }

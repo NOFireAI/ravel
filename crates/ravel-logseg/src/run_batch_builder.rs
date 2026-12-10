@@ -9,7 +9,8 @@
 //! bit pattern, never by a source's set id, so equal sets from different
 //! sources become one destination set and equal adjacent runs join.
 //! [`RunAppendSource`] holds the per-source maps, so a source set is mapped
-//! once per source and batch, not once per row or run.
+//! once per source and batch, not once per row or run; a set appended
+//! cell-form is looked up again, by its kept content hash, at each later run.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -24,9 +25,17 @@ use crate::columnar_batch::{
 use crate::error::LogSegError;
 use crate::run_batch::{RunColumn, RunLogBatch};
 
-/// The bound on distinct constant sets in one built batch (ADR-3853 R6): a
-/// batch of `rows` rows holds at most [`Self::sets_for`]`(rows)` non-empty
-/// sets. A run whose set would pass it is appended cell-form instead.
+/// The bound on distinct non-empty constant sets in one run-form batch
+/// (ADR-3853 R6). A batch of `rows` rows may hold
+///
+/// ```text
+/// sets_for(rows) = max(sets, ceil(sets * rows / per_rows))
+/// ```
+///
+/// non-empty sets, and `sets` flat when `per_rows` is 0. The cap scales with
+/// the batch and never falls below `sets`, whatever the row count. This is
+/// the one statement of the rule; [`RunBatchBuilder`] appends a run whose
+/// new set would pass it cell-form instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetCap {
     /// Distinct non-empty sets allowed per `per_rows` rows, and at least
@@ -43,8 +52,9 @@ impl SetCap {
         per_rows: 8_192,
     };
 
-    /// Distinct non-empty sets a batch of `rows` rows may hold: `sets`
-    /// scaled to `rows`, rounded up, and never below `sets`.
+    /// Distinct non-empty sets a batch of `rows` rows may hold:
+    /// `max(sets, ceil(sets * rows / per_rows))`, or `sets` when `per_rows`
+    /// is 0. Saturates at `usize::MAX`.
     pub fn sets_for(&self, rows: usize) -> usize {
         if self.per_rows == 0 {
             return self.sets;
@@ -74,10 +84,21 @@ enum Mapped {
     Fallback(u32),
 }
 
+/// A source set appended cell-form.
+#[derive(Clone, Debug)]
+struct FallbackSet {
+    /// The set's [`content_hash`].
+    hash: u64,
+    /// `(cell-form column, entry)` of each pair, in the builder's
+    /// cell-form value store.
+    cells: Vec<(u32, u32)>,
+}
+
 /// A [`RunLogBatch`] prepared for [`RunBatchBuilder`] appends: its cell tier
 /// as an [`AppendSource`], and the maps from its run columns, value entries
 /// and sets to the destination's, filled lazily, so each is resolved once per
-/// source and built batch. The maps belong to one builder and one built
+/// source and built batch; a set mapped cell-form is checked again at each
+/// later run of it. The maps belong to one builder and one built
 /// batch; appending to another builder, or after [`RunBatchBuilder::take`],
 /// starts them afresh.
 #[derive(Debug)]
@@ -92,9 +113,7 @@ pub struct RunAppendSource<'a> {
     /// [`UNMAPPED`]; empty until the column is first used.
     entries: Vec<Vec<u32>>,
     sets: Vec<Mapped>,
-    /// Destination `(run column, entry)` pairs of each set appended
-    /// cell-form.
-    fallback: Vec<Vec<(u32, u32)>>,
+    fallback: Vec<FallbackSet>,
 }
 
 impl<'a> RunAppendSource<'a> {
@@ -155,6 +174,14 @@ struct DestColumn {
     index: HashMap<u64, Vec<u32>>,
 }
 
+/// The values of cell-form sets for one `(name, type)`, kept apart from the
+/// run tables until [`RunBatchBuilder::take`] merges them into the cell tier.
+#[derive(Debug)]
+struct CellFormColumn {
+    name: String,
+    values: DynCells,
+}
+
 /// Builds a [`RunLogBatch`] from rows of any number of source run batches,
 /// moved in the order given, as [`ColumnarBatchBuilder`] does for
 /// [`ColumnarLogBatch`]: [`Self::append_rows`] moves one row range,
@@ -171,16 +198,21 @@ struct DestColumn {
 ///   nested `Bytes` value, the bit pattern for `F64`), so destination tables
 ///   hold distinct values;
 /// - maps a source set to the destination set of equal content, compared
-///   first against the set of the last run appended and only then by hash,
-///   adding the set when no equal one exists;
+///   first against the set of the last run appended and only then by a
+///   content hash, adding the set when no equal one exists;
 /// - joins a run to the last one when both carry the same destination set,
 ///   whichever source each came from;
 /// - holds at most [`SetCap::sets_for`] of the rows held distinct non-empty
-///   sets. A source set whose content is not already a destination set once
-///   that many exist is appended cell-form, as cells of its run's rows, and
-///   stays cell-form for that source for the rest of the batch; a set whose
-///   content is already a destination set stays run-form past the cap;
-/// - lists only run columns some set names, in `(name, type)` order.
+///   sets. The cap is tested before a new set's columns and values are
+///   interned: a source set whose content is not already a destination set
+///   once that many exist is appended cell-form, as cells of its run's rows,
+///   and adds nothing to the run tables. Each later run of that source set
+///   looks its content up again, and is run-form once the content is a
+///   destination set or the cap for the grown batch admits a new set. A set
+///   whose content is already a destination set stays run-form past the
+///   cap;
+/// - lists only run columns some set names, in `(name, type)` order, each
+///   holding only values some set references.
 ///
 /// A cell-tier column that receives cell-form run values loses its
 /// dictionary. Appends refuse what [`ColumnarBatchBuilder::append_row_runs`]
@@ -200,11 +232,15 @@ pub struct RunBatchBuilder {
     /// Each set's pairs, ascending by destination run column.
     set_pairs: Vec<(u32, u32)>,
     set_ends: Vec<u32>,
-    /// [`pairs_hash`] to the sets of that hash.
+    /// [`content_hash`] to the sets of that hash.
     set_index: HashMap<u64, Vec<u32>>,
     run_sets: Vec<u32>,
     run_ends: Vec<u32>,
-    /// `(first row, end row, run column, entry)` of each cell-form run value.
+    cell_form: Vec<CellFormColumn>,
+    /// Name to `(type, cell-form column)`.
+    cell_form_of: HashMap<String, Vec<(u8, u32)>>,
+    /// `(first row, end row, cell-form column, entry)` of each cell-form run
+    /// value.
     fallback: Vec<(u32, u32, u32, u32)>,
     poisoned: bool,
 }
@@ -235,6 +271,8 @@ impl RunBatchBuilder {
             set_index: HashMap::new(),
             run_sets: Vec::new(),
             run_ends: Vec::new(),
+            cell_form: Vec::new(),
+            cell_form_of: HashMap::new(),
             fallback: Vec::new(),
             poisoned: false,
         }
@@ -313,7 +351,7 @@ impl RunBatchBuilder {
                     Mapped::Set(d) => self.push_run(dest_end, d),
                     Mapped::Fallback(f) => {
                         self.push_run(dest_end, 0);
-                        for &(c, e) in &src.fallback[f as usize] {
+                        for &(c, e) in &src.fallback[f as usize].cells {
                             self.fallback.push((at as u32, dest_end as u32, c, e));
                         }
                     }
@@ -342,12 +380,14 @@ impl RunBatchBuilder {
         let set_ends = std::mem::replace(&mut self.set_ends, vec![0]);
         let run_sets = std::mem::take(&mut self.run_sets);
         let run_ends = std::mem::take(&mut self.run_ends);
+        let cell_form = std::mem::take(&mut self.cell_form);
         let fallback = std::mem::take(&mut self.fallback);
         self.column_of.clear();
+        self.cell_form_of.clear();
         self.set_index.clear();
         self.epoch += 1;
 
-        let cells = merge_fallback(cells, &columns, &fallback)?;
+        let cells = merge_fallback(cells, &cell_form, &fallback)?;
 
         let mut used = vec![false; columns.len()];
         for &(c, _) in &set_pairs {
@@ -393,59 +433,85 @@ impl RunBatchBuilder {
         }
     }
 
-    /// The destination of source set `s`, mapped on first use: the empty set
-    /// for an empty one, the last run's set when equal, else the equal set
-    /// found by hash, else a new set while the cap for `rows` rows allows,
-    /// else cell-form.
+    /// The destination of source set `s` for a run ending at row `rows`:
+    /// the empty set for an empty one, the last run's set when equal, else
+    /// the equal set found by content hash, else a new set while the cap for
+    /// `rows` rows allows, else cell-form. A run-form mapping is kept for
+    /// the batch; a cell-form one is looked up again at the next run, with
+    /// no table writes until the set is admitted.
     fn map_set(
         &mut self,
         src: &mut RunAppendSource<'_>,
         s: usize,
         rows: usize,
     ) -> Result<Mapped, LogSegError> {
-        if src.sets[s] != Mapped::Unmapped {
-            return Ok(src.sets[s]);
-        }
-        let mapped = if src.batch.set(s).is_empty() {
-            Mapped::Set(0)
-        } else if let Some(d) = self.match_last_set(src, s) {
-            Mapped::Set(d)
-        } else {
-            let pairs = self.resolve_pairs(src, s)?;
-            match self.find_set(&pairs) {
-                Some(d) => Mapped::Set(d),
-                None if self.set_ends.len() - 1 < self.cap.sets_for(rows) => {
-                    Mapped::Set(self.add_set(pairs)?)
+        let cached = src.sets[s];
+        let hash = match cached {
+            Mapped::Set(_) => return Ok(cached),
+            Mapped::Fallback(f) => src.fallback[f as usize].hash,
+            Mapped::Unmapped => {
+                if src.batch.set(s).is_empty() {
+                    src.sets[s] = Mapped::Set(0);
+                    return Ok(Mapped::Set(0));
                 }
-                None => {
-                    let f = u32::try_from(src.fallback.len()).map_err(|_| {
-                        LogSegError::LimitExceeded("more than u32::MAX cell-form sets".into())
-                    })?;
-                    src.fallback.push(pairs);
-                    Mapped::Fallback(f)
+                if let Some(d) = self.match_last_set(src, s) {
+                    src.sets[s] = Mapped::Set(d);
+                    return Ok(Mapped::Set(d));
                 }
+                content_hash(src.batch, s)
             }
+        };
+        let mapped = if let Some(d) = self.find_set(src, s, hash) {
+            Mapped::Set(d)
+        } else if self.set_ends.len() - 1 < self.cap.sets_for(rows) {
+            let pairs = self.resolve_pairs(src, s)?;
+            Mapped::Set(self.add_set(pairs, hash)?)
+        } else if let Mapped::Fallback(_) = cached {
+            cached
+        } else {
+            let f = u32::try_from(src.fallback.len()).map_err(|_| {
+                LogSegError::LimitExceeded("more than u32::MAX cell-form sets".into())
+            })?;
+            let cells = self.cell_form_cells(src, s)?;
+            src.fallback.push(FallbackSet { hash, cells });
+            Mapped::Fallback(f)
         };
         src.sets[s] = mapped;
         Ok(mapped)
     }
 
-    /// The last run's set when source set `s` has its content, comparing
-    /// values directly; records the entry maps it proves on a match.
+    /// The last run's set when source set `s` has its content.
     fn match_last_set(&self, src: &mut RunAppendSource<'_>, s: usize) -> Option<u32> {
         let &last = self.run_sets.last()?;
-        if last == 0 {
-            return None;
-        }
-        let held = set_of(&self.set_pairs, &self.set_ends, last as usize);
+        (last != 0 && self.same_content(src, s, last)).then_some(last)
+    }
+
+    /// The destination set with source set `s`'s content, `hash` being its
+    /// [`content_hash`], found without interning anything.
+    fn find_set(&self, src: &mut RunAppendSource<'_>, s: usize, hash: u64) -> Option<u32> {
+        self.set_index
+            .get(&hash)?
+            .iter()
+            .copied()
+            .find(|&d| self.same_content(src, s, d))
+    }
+
+    /// Whether destination set `d` has source set `s`'s content, comparing
+    /// values directly; records the entry maps it proves on a match.
+    fn same_content(&self, src: &mut RunAppendSource<'_>, s: usize, d: u32) -> bool {
+        let held = set_of(&self.set_pairs, &self.set_ends, d as usize);
         let pairs = src.batch.set(s);
         if held.len() != pairs.len() {
-            return None;
+            return false;
         }
         let mut proven = Vec::with_capacity(pairs.len());
         for &(c, e) in pairs {
-            let dc = self.lookup_column(src, c as usize)?;
-            let i = held.binary_search_by_key(&dc, |p| p.0).ok()?;
+            let Some(dc) = self.lookup_column(src, c as usize) else {
+                return false;
+            };
+            let Ok(i) = held.binary_search_by_key(&dc, |p| p.0) else {
+                return false;
+            };
             let de = held[i].1;
             let values = src.batch.run_columns()[c as usize].values();
             if !same_value(
@@ -454,14 +520,58 @@ impl RunBatchBuilder {
                 &self.columns[dc as usize].values,
                 de as usize,
             ) {
-                return None;
+                return false;
             }
             proven.push((c as usize, e as usize, de));
         }
         for (c, e, de) in proven {
             src.entry_slot(c)[e] = de;
         }
-        Some(last)
+        true
+    }
+
+    /// Source set `s`'s values copied into the cell-form store, one
+    /// `(cell-form column, entry)` per pair.
+    fn cell_form_cells(
+        &mut self,
+        src: &RunAppendSource<'_>,
+        s: usize,
+    ) -> Result<Vec<(u32, u32)>, LogSegError> {
+        let batch = src.batch;
+        let mut cells = Vec::with_capacity(batch.set(s).len());
+        for &(c, e) in batch.set(s) {
+            let column = &batch.run_columns()[c as usize];
+            let ft = column.field_type();
+            let held = self
+                .cell_form_of
+                .get(column.name())
+                .and_then(|v| v.iter().find(|(t, _)| *t == ft.to_u8()))
+                .map(|&(_, fc)| fc);
+            let fc = match held {
+                Some(fc) => fc,
+                None => {
+                    let fc = u32::try_from(self.cell_form.len()).map_err(|_| {
+                        LogSegError::LimitExceeded("more than u32::MAX cell-form columns".into())
+                    })?;
+                    self.cell_form.push(CellFormColumn {
+                        name: column.name().to_string(),
+                        values: DynCells::new(ft),
+                    });
+                    self.cell_form_of
+                        .entry(column.name().to_string())
+                        .or_default()
+                        .push((ft.to_u8(), fc));
+                    fc
+                }
+            };
+            let values = &mut self.cell_form[fc as usize].values;
+            let fe = u32::try_from(values.len()).map_err(|_| {
+                LogSegError::LimitExceeded("more than u32::MAX cell-form values".into())
+            })?;
+            values.push_from(column.values(), e as usize)?;
+            cells.push((fc, fe));
+        }
+        Ok(cells)
     }
 
     /// The destination run column of source run column `c`, without adding
@@ -558,25 +668,15 @@ impl RunBatchBuilder {
         Ok(pairs)
     }
 
-    fn find_set(&self, pairs: &[(u32, u32)]) -> Option<u32> {
-        self.set_index
-            .get(&pairs_hash(pairs))?
-            .iter()
-            .copied()
-            .find(|&d| set_of(&self.set_pairs, &self.set_ends, d as usize) == pairs)
-    }
-
-    fn add_set(&mut self, pairs: Vec<(u32, u32)>) -> Result<u32, LogSegError> {
+    /// Adds a set of `pairs`, `hash` being its [`content_hash`].
+    fn add_set(&mut self, pairs: Vec<(u32, u32)>, hash: u64) -> Result<u32, LogSegError> {
         let d = u32::try_from(self.set_ends.len())
             .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX sets".into()))?;
         self.set_pairs.extend_from_slice(&pairs);
         let end = u32::try_from(self.set_pairs.len())
             .map_err(|_| LogSegError::LimitExceeded("more than u32::MAX set pairs".into()))?;
         self.set_ends.push(end);
-        self.set_index
-            .entry(pairs_hash(&pairs))
-            .or_default()
-            .push(d);
+        self.set_index.entry(hash).or_default().push(d);
         Ok(d)
     }
 }
@@ -595,7 +695,7 @@ fn dest_key(c: &DestColumn) -> (&str, u8) {
 /// missing. A column that receives one loses its dictionary.
 fn merge_fallback(
     mut cells: ColumnarLogBatch,
-    columns: &[DestColumn],
+    columns: &[CellFormColumn],
     fallback: &[(u32, u32, u32, u32)],
 ) -> Result<ColumnarLogBatch, LogSegError> {
     let mut by_column: BTreeMap<u32, Vec<(usize, usize, usize)>> = BTreeMap::new();
@@ -727,9 +827,22 @@ fn value_hash(cells: &DynCells, i: usize) -> u64 {
     h.finish()
 }
 
-fn pairs_hash(pairs: &[(u32, u32)]) -> u64 {
+/// A hash of source set `s`'s content, equal for every two sets whose pairs
+/// match by `(name, type)` and [`same_value`], in any pair order.
+fn content_hash(batch: &RunLogBatch, s: usize) -> u64 {
+    let pairs = batch.set(s);
+    let mut sum = 0u64;
+    for &(c, e) in pairs {
+        let column = &batch.run_columns()[c as usize];
+        let mut h = DefaultHasher::new();
+        column.name().hash(&mut h);
+        column.field_type().to_u8().hash(&mut h);
+        value_hash(column.values(), e as usize).hash(&mut h);
+        sum = sum.wrapping_add(h.finish());
+    }
     let mut h = DefaultHasher::new();
-    pairs.hash(&mut h);
+    pairs.len().hash(&mut h);
+    sum.hash(&mut h);
     h.finish()
 }
 
