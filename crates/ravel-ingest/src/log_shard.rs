@@ -3616,6 +3616,8 @@ mod tests {
         store: Arc<dyn ObjectStoreBackend>,
         metrics: Arc<LogIngestMetrics>,
         clock: Arc<TestClock>,
+        /// The actor's ADR-0069 ceiling cell, `Unlimited` until a test sets it.
+        ceiling: BufferBudgetCeiling,
     }
 
     impl Harness {
@@ -3637,6 +3639,7 @@ mod tests {
         ) -> Self {
             let metrics = Arc::new(LogIngestMetrics::default());
             let (tx, rx) = mpsc::channel(64);
+            let ceiling = BufferBudgetCeiling::unlimited();
             let actor = LogShardActor::new(
                 0,
                 Uuid::new_v4(),
@@ -3650,7 +3653,7 @@ mod tests {
                 Arc::new(IndexedFieldsOverlay::new(Arc::new(
                     crate::log_router::NoIndexedFields,
                 ))),
-                BufferBudgetCeiling::unlimited(),
+                ceiling.clone(),
                 DeferralCapFlag::new(config.flush_deferral_cap_ns()),
                 Arc::new(crate::generation::AlwaysInScope),
                 WriteGateSlot::default(),
@@ -3667,6 +3670,7 @@ mod tests {
                 store,
                 metrics,
                 clock,
+                ceiling,
             }
         }
 
@@ -7904,6 +7908,323 @@ mod tests {
                 ("total", 1),
             ]
         );
+    }
+
+    /// Issue #3853's row shape: the ADR-3492 ingest-shape records cut to their
+    /// first 30 attributes, each stream's records sharing one blob as a buffer
+    /// holds them. A pure function of `n` (the shape's fixed-seed generator).
+    fn thirty_attr_records(n: usize) -> Vec<NormalizedLogRecord> {
+        let mut blobs: HashMap<LogStreamId, Arc<[u8]>> = HashMap::new();
+        bench_corpus::ingest_shape::ingest_records(n)
+            .into_iter()
+            .map(|rec| {
+                let mut norm = from_logseg_record(rec);
+                norm.attrs.truncate(30);
+                norm.stream_attrs = Arc::clone(
+                    blobs
+                        .entry(norm.stream_id)
+                        .or_insert_with(|| Arc::clone(&norm.stream_attrs)),
+                );
+                norm
+            })
+            .collect()
+    }
+
+    /// The 1-based row of `records` at which `fires`, given the running sum of
+    /// `per_row` over the rows so far, first holds.
+    fn crossing_row(
+        records: &[NormalizedLogRecord],
+        per_row: fn(&NormalizedLogRecord) -> usize,
+        fires: impl Fn(u128) -> bool,
+    ) -> usize {
+        let mut sum = 0u128;
+        for (i, rec) in records.iter().enumerate() {
+            sum += per_row(rec) as u128;
+            if fires(sum) {
+                return i + 1;
+            }
+        }
+        panic!("no row of {} crosses", records.len());
+    }
+
+    /// Yields until `cond` holds, failing after 120 s of wall time rather than
+    /// hanging when it never does.
+    async fn settle(what: &str, cond: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(120), async {
+            while !cond() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "timed out waiting for {what}");
+    }
+
+    /// The lengths of the RLOG data objects in the store, sorted by key; one
+    /// writer's keys sort by its flush sequence.
+    async fn data_object_lens(store: &dyn ObjectStoreBackend) -> Vec<u64> {
+        let mut objects: Vec<_> = list_all(store, "t/")
+            .await
+            .expect("list")
+            .into_iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .collect();
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        objects.into_iter().map(|o| o.size).collect()
+    }
+
+    impl Harness {
+        /// Buffers `records` for `tenant` as one no-ack write and returns once
+        /// the actor has merged them and evaluated their size trigger.
+        async fn buffer_rows(&self, tenant: &TenantId, records: &[NormalizedLogRecord]) {
+            let want = self.metrics.snapshot().buffered_records_total + records.len() as u64;
+            self.tx
+                .send(LogShardMsg::Write {
+                    arrival: false,
+                    tenant: tenant.clone(),
+                    records: records.to_vec().into(),
+                    ack: None,
+                    charge: None,
+                })
+                .await
+                .expect("send buffered write");
+            let metrics = Arc::clone(&self.metrics);
+            settle("the write to merge", || {
+                metrics.snapshot().buffered_records_total >= want
+            })
+            .await;
+            // The trigger runs on the actor in the same turn as the merge;
+            // these yields let any flush open it started run up to its spawn.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Waits until `objects` data objects are stored and every spawned
+        /// flush task has been reaped, so the actor has learned from each.
+        async fn settle_flushes(&self, objects: usize) {
+            let store = Arc::clone(&self.store);
+            let reaped = tokio::time::timeout(Duration::from_secs(300), async {
+                while data_object_lens(store.as_ref()).await.len() < objects
+                    || self.metrics.snapshot().flushes_queued_total != 0
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(reaped.is_ok(), "timed out waiting for {objects} flushes");
+        }
+    }
+
+    /// Never ages a buffer out: both age clocks are an hour and the injected
+    /// clock never moves unless a test moves it.
+    fn size_only(target_bytes: usize, min_flush_bytes: usize) -> IngestConfig {
+        IngestConfig {
+            shard_count: 1,
+            target_bytes,
+            min_flush_bytes,
+            max_flush_delay: Duration::from_secs(3600),
+            max_flush_delay_idle: Duration::from_secs(3600),
+            flush_tick: Duration::from_millis(10),
+            put_retry_base_delay: Duration::from_millis(1),
+            put_retry_max_delay: Duration::from_millis(5),
+            ..IngestConfig::default()
+        }
+    }
+
+    /// Issue #3853: the clamp and the exact fraction of [`SizeRatio`].
+    #[test]
+    fn size_ratio_is_the_stored_fraction_clamped_to_a_sixteenth_and_one() {
+        assert_eq!(SizeRatio::learned(70, 892).scale(892_000), 70_000);
+        assert_eq!(SizeRatio::learned(900, 892), SizeRatio::ONE);
+        assert_eq!(SizeRatio::learned(1, 1_000), SizeRatio::FLOOR);
+        assert_eq!(SizeRatio::FLOOR.scale(16 * 1024), 1024);
+        assert_eq!(SizeRatio::ONE.scale(12_345), 12_345);
+    }
+
+    /// Issue #3853 case 1, at `target_bytes` 256 KiB on the 30-attribute shape:
+    /// the first flush, with nothing learned, fires on the exact row where the
+    /// raw object estimate reaches the target; the second fires on the exact
+    /// row where that estimate scaled by the first flush's stored-over-raw
+    /// ratio does, and stores within a quarter of the target. Both are size
+    /// flushes.
+    ///
+    /// 256 KiB rather than 64 KiB: an object of this shape carries about 5 KB
+    /// that does not grow with its rows, which inflates a ratio learned from a
+    /// 64 KiB-estimate first flush enough that the second object stores about
+    /// 0.68 of a 64 KiB target.
+    #[tokio::test]
+    async fn the_second_size_flush_fires_where_the_scaled_estimate_crosses() {
+        const TARGET: usize = 256 * 1024;
+        let h = Harness::spawn(size_only(TARGET, TARGET / 4));
+        let tenant = TenantId::new("acme");
+        let rows = thirty_attr_records(4_000);
+
+        let first = crossing_row(&rows, est_record_object_bytes, |sum| sum >= TARGET as u128);
+        let raw_first: usize = rows[..first].iter().map(est_record_object_bytes).sum();
+        h.buffer_rows(&tenant, &rows[..first - 1]).await;
+        assert_eq!(h.shard0_mix().size, 0, "one row short of the raw crossing");
+        h.buffer_rows(&tenant, &rows[first - 1..first]).await;
+        assert_eq!(h.shard0_mix().size, 1, "the raw crossing row fires");
+        h.settle_flushes(1).await;
+        let stored_first = data_object_lens(h.store.as_ref()).await[0];
+        assert!(
+            stored_first * 16 > raw_first as u64 && (stored_first as usize) < raw_first,
+            "the learned ratio {stored_first}/{raw_first} lies inside the clamp"
+        );
+
+        let rest = &rows[first..];
+        let second = crossing_row(rest, est_record_object_bytes, |sum| {
+            sum * u128::from(stored_first) / raw_first as u128 >= TARGET as u128
+        });
+        let raw_second = crossing_row(rest, est_record_object_bytes, |sum| sum >= TARGET as u128);
+        assert!(second > raw_second, "the scaled crossing is a later row");
+        h.buffer_rows(&tenant, &rest[..second - 1]).await;
+        assert_eq!(
+            h.shard0_mix().size,
+            1,
+            "one row short of the scaled crossing, {} rows past the raw one",
+            second - 1 - raw_second
+        );
+        h.buffer_rows(&tenant, &rest[second - 1..second]).await;
+        assert_eq!(h.shard0_mix().size, 2, "the scaled crossing row fires");
+        h.settle_flushes(2).await;
+        let stored_second = data_object_lens(h.store.as_ref()).await[1];
+        assert!(
+            (TARGET as u64 * 3 / 4..=TARGET as u64 * 5 / 4).contains(&stored_second),
+            "the second object stores {stored_second} bytes against a {TARGET}-byte target"
+        );
+        assert_eq!(
+            h.shard0_mix(),
+            FlushTriggerMix {
+                size: 2,
+                arrival: 0,
+                age: 0,
+                final_drain: 0,
+            }
+        );
+        h.shutdown().await;
+    }
+
+    /// Issue #3853 case 2, at the default 8 MiB target under a
+    /// `Bounded(512 MiB)` ceiling, whose per-buffer memory backstop is 64 MiB:
+    /// once a ratio is learned, the next flush fires on the exact row where the
+    /// buffered-memory estimate reaches 64 MiB, before the scaled object
+    /// estimate reaches the target. The ratio scales the object figure only.
+    #[tokio::test]
+    async fn the_memory_backstop_reads_the_unscaled_memory_estimate() {
+        let config = size_only(8 * 1024 * 1024, 256 * 1024);
+        let h = Harness::spawn(config);
+        h.ceiling
+            .set(IngestByteBudgetLimit::Bounded(512 * 1024 * 1024));
+        let backstop = crate::config::buffer_memory_backstop_bytes(
+            &config,
+            IngestByteBudgetLimit::Bounded(512 * 1024 * 1024),
+        );
+        assert_eq!(backstop, 64 * 1024 * 1024);
+        let tenant = TenantId::new("acme");
+        let rows = thirty_attr_records(40_000);
+
+        let first = crossing_row(&rows, est_record_object_bytes, |sum| {
+            sum >= config.target_bytes as u128
+        });
+        h.buffer_rows(&tenant, &rows[..first]).await;
+        assert_eq!(h.shard0_mix().size, 1, "the raw crossing flushes first");
+        h.settle_flushes(1).await;
+        let raw_first: usize = rows[..first].iter().map(est_record_object_bytes).sum();
+        let stored_first = data_object_lens(h.store.as_ref()).await[0];
+
+        let rest = &rows[first..];
+        let at_backstop = crossing_row(rest, est_record_bytes, |sum| sum >= backstop as u128);
+        let scaled_at_backstop: usize = rest[..at_backstop]
+            .iter()
+            .map(est_record_object_bytes)
+            .sum::<usize>()
+            * stored_first as usize
+            / raw_first;
+        assert!(
+            scaled_at_backstop < config.target_bytes,
+            "the scaled object estimate ({scaled_at_backstop}) is still under the target"
+        );
+        h.buffer_rows(&tenant, &rest[..at_backstop - 1]).await;
+        assert_eq!(
+            h.shard0_mix().size,
+            1,
+            "one row short of the memory backstop"
+        );
+        h.buffer_rows(&tenant, &rest[at_backstop - 1..at_backstop])
+            .await;
+        assert_eq!(h.shard0_mix().size, 2, "the memory backstop row fires");
+        h.shutdown().await;
+    }
+
+    /// Issue #3853 case 3: an age flush whose raw estimate is under
+    /// `min_flush_bytes` teaches no ratio, so the next size flush fires on the
+    /// exact row where the raw estimate reaches the target, as for a tenant
+    /// that never flushed.
+    #[tokio::test]
+    async fn an_age_flush_under_min_flush_bytes_leaves_the_ratio_at_one() {
+        const TARGET: usize = 64 * 1024;
+        let config = IngestConfig {
+            max_flush_delay: Duration::from_millis(50),
+            max_flush_delay_idle: Duration::from_millis(50),
+            ..size_only(TARGET, TARGET / 2)
+        };
+        let h = Harness::spawn(config);
+        let tenant = TenantId::new("acme");
+        let rows = thirty_attr_records(10_000);
+
+        // The largest prefix still under `min_flush_bytes`.
+        let small = crossing_row(&rows, est_record_object_bytes, |sum| {
+            sum >= config.min_flush_bytes as u128
+        }) - 1;
+        let raw_small: usize = rows[..small].iter().map(est_record_object_bytes).sum();
+        h.buffer_rows(&tenant, &rows[..small]).await;
+        h.clock.advance_ns(100_000_000);
+        h.settle_flushes(1).await;
+        assert_eq!(h.shard0_mix().age, 1, "the small buffer aged out");
+        let stored_small = data_object_lens(h.store.as_ref()).await[0];
+        assert!(
+            stored_small * 4 < raw_small as u64 * 3,
+            "learning from this flush would scale the trigger by \
+             {stored_small}/{raw_small}, so the test can tell"
+        );
+
+        let rest = &rows[small..];
+        let raw_crossing = crossing_row(rest, est_record_object_bytes, |sum| sum >= TARGET as u128);
+        h.buffer_rows(&tenant, &rest[..raw_crossing - 1]).await;
+        assert_eq!(h.shard0_mix().size, 0, "one row short of the raw crossing");
+        h.buffer_rows(&tenant, &rest[raw_crossing - 1..raw_crossing])
+            .await;
+        assert_eq!(h.shard0_mix().size, 1, "the raw crossing row fires");
+        h.shutdown().await;
+    }
+
+    /// Issue #3853 measurement probe: the 30-attribute shape's per-row
+    /// figures and stored bytes per row at several object sizes.
+    #[test]
+    #[ignore = "measurement probe for issue #3853"]
+    fn size_ratio_probe() {
+        let rows = thirty_attr_records(30_000);
+        let n = rows.len();
+        let obj: usize = rows.iter().map(est_record_object_bytes).sum();
+        let mem: usize = rows.iter().map(est_record_bytes).sum();
+        let attrs: usize = rows.iter().map(|r| r.attrs.len()).sum();
+        println!(
+            "rows {n} attrs/row {:.2} object-est/row {:.1} memory-est/row {:.1}",
+            attrs as f64 / n as f64,
+            obj as f64 / n as f64,
+            mem as f64 / n as f64
+        );
+        let cfg = flush_rlog_config(&IngestConfig::default());
+        for k in [20, 40, 80, 160, 320, 640, 1_280, 2_560, 9_400, 26_000] {
+            let est: usize = rows[..k].iter().map(est_record_object_bytes).sum();
+            let stored = flush_written(cfg, None, rows[..k].to_vec()).len();
+            println!(
+                "k {k} est {est} stored {stored} stored/row {:.1} ratio {:.4}",
+                stored as f64 / k as f64,
+                stored as f64 / est as f64
+            );
+        }
     }
 }
 
