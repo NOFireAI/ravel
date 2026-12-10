@@ -639,16 +639,23 @@ Single task per shard. No locks on the hot path; all state actor-local:
   the 200 it counts, so the process-wide memory budget below would fire late
   on exactly the label-heavy workloads it exists to bound.
 - `flush_est_bytes`: running estimate of what the OBJECT will hold, the figure
-  the size trigger reads. Same points, different model: label and attribute
-  text once per series, no struct headers, 16 bytes per scalar sample, and a
-  per-series and per-record fixed term for the columns a writer always
-  emits. The two estimates are not interchangeable. On a ten-label series the
+  the size trigger reads. Same points, different model: label text once per
+  series, no struct headers, 16 bytes per scalar sample, and a per-series
+  fixed term for the columns a writer always emits. The two estimates are
+  not interchangeable. On a ten-label series the
   buffered figure is roughly 750 bytes per sample against the object figure's
   16 to 210, so a size trigger reading `est_bytes` fires at a few percent of
   `target_bytes` and writes objects that multiply the request cost of every
   stored terabyte. The same split applies on all three signals
   (`est_record_bytes`/`est_record_object_bytes` for logs,
-  `est_span_bytes`/`est_span_object_bytes` for spans).
+  `est_span_bytes`/`est_span_object_bytes` for spans), but only metrics
+  count text once per series. The log object estimate counts, for every
+  record, the body, the severity text, the stream attribute blob, and every
+  attribute's key name and uncompressed value, plus 48 fixed bytes; the span
+  estimate likewise counts every attribute's key and value per span. Both
+  are upper bounds on the stored object, whose writer dictionary-encodes
+  repeated key names and compresses its blocks. On logs the size trigger therefore scales the
+  estimate by a learned ratio (below); spans compare it unscaled.
 - `oldest_ns`: ingest-arrival time of the oldest buffered point
 - `waiters: Vec<oneshot::Sender<...>>` for strict-mode acks in this flush window
 - writer identity: (writer_id uuid, epoch, next_seq) owned by the process
@@ -674,6 +681,40 @@ Loop over `select!`:
   backstop fires is the one trigger the queued-flush cap never refuses
   ("Pipelined flushes (ADR-0067)" below): the backstop is the
   only bound on one buffer's resident memory, so it spawns even at the cap.
+  The log actor compares a scaled figure against `target_bytes`. Per
+  (shard, tenant) it keeps a ratio r = stored object length /
+  `flush_est_bytes`, clamped to [1/16, 1], learned when the actor reaps the
+  task of that tenant's last flush whose raw `flush_est_bytes` reached
+  `min_flush_bytes` and whose encode finished; the size trigger reads
+  `flush_est_bytes * r`. A tenant starts at r = 1, so its first flush on a
+  shard after the actor starts sizes on the raw estimate. A smaller flush
+  teaches nothing, because its fixed overhead would skew the ratio. The ratio
+  outlives the buffer and is kept for the actor's lifetime, one entry per
+  tenant whose flush taught one. Only the size trigger scales: the memory
+  backstop reads `est_bytes`, and `min_flush_bytes`, the idle floor and the
+  object backstop read the raw `flush_est_bytes`, so a low-volume tenant
+  keeps its age clocks and the memory charge is unchanged.
+  Consequences, worked for a measured 30-attribute benchmark log shape
+  (about 892 estimated and 70 stored bytes per row, about 9,400 rows per 0.3
+  s per shard; those three inputs are that measurement's, the rest is
+  arithmetic). Before the ratio, the raw estimate reached 8 MiB at 8,388,608
+  / 892 = 9,405 rows, an object of about 658 KB, about 12.7 times under the
+  target. A log row's memory charge is its object estimate minus 16 plus 56
+  per attribute (the 48 fixed object bytes against 32 buffered, and the
+  `(String, AttrValue)` header, 56 bytes on a 64-bit build), so 892 - 16 +
+  30 * 56 = 2,556 bytes. With r = 70 / 892, about 0.078 (inside the clamp),
+  the scaled estimate would reach 8 MiB only at about 119,800 rows, about
+  306 MB of charge, so the 64 MiB memory backstop (`max(8 MiB, min(64 MiB,
+  512 MiB / 8))` at the defaults) binds first: at 67,108,864 / 2,556 =
+  26,256 rows, an object of about 1.84 MB holding about 0.84 s of that
+  shard's data. Objects come out about 2.8 times larger than before, not 8
+  MiB. The peak charge of one busy buffer rises from 9,405 * 2,556 bytes,
+  about 22.9 MiB, to 64 MiB, so about 8 busy buffers fit under the 512 MiB
+  default ceiling before admission sheds, against about 22 before. The
+  worst age at flush open for a buffer filling at that rate rises from about
+  0.3 s to 0.84 s, still inside `max_flush_delay` plus one tick (2.2 s at
+  the defaults), and the wait before a strict write is acknowledged rises
+  the same way.
   Before merging, each point's series_id is checked against the
   canonical label set that id already claims in the buffer; a mismatch
   (hash collision) rejects the point with a typed error and increments

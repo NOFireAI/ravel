@@ -465,6 +465,8 @@ pub(crate) fn grant_deadline_ns(
 /// buffered-memory figure the ADR-0069 ceiling charges and gates only the
 /// memory backstop, whose bound comes from `ceiling`. Keeping both here keeps
 /// one rule in one place rather than three copies that drift (issue #1305).
+/// The log actor passes its object estimate already scaled by the tenant's
+/// learned stored-size ratio (issue #3853); `est_bytes` is never scaled.
 ///
 /// The backstop can only pre-empt the target when a buffer holds more memory
 /// than the object bytes it would write, which is the case it exists for. The
@@ -664,6 +666,12 @@ pub struct IngestConfig {
     /// to get larger objects no longer weakens the memory ceiling.
     /// [`buffer_memory_backstop_bytes`] is what bounds the memory a single
     /// buffer may hold while filling toward this target.
+    ///
+    /// The log shard actor compares its object estimate scaled by the
+    /// tenant's learned stored-to-estimated ratio (issue #3853,
+    /// docs/ingest.md "Shard actor"), so once a tenant has a ratio its log
+    /// objects aim at this many stored bytes rather than this many raw
+    /// estimated bytes. The memory backstop can still fire first.
     pub target_bytes: usize,
     /// Flush a tenant's buffer once its oldest point is at least this old.
     pub max_flush_delay: Duration,
