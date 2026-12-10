@@ -358,7 +358,8 @@ fn attr_value_object_len(value: &AttrValue) -> usize {
 /// Direction: an upper bound on the bytes the flush writes, for the reason
 /// [`crate::value::IngestPoint::est_object_sample_bytes`] states. RLOG
 /// dictionary-encodes repeated attribute keys and zstd-compresses its column
-/// blocks, both strictly below the raw bytes counted here.
+/// blocks, both strictly below the raw bytes counted here. That gap is why
+/// the size trigger compares this estimate scaled by a learned [`SizeRatio`].
 pub(crate) fn est_record_object_bytes(rec: &NormalizedLogRecord) -> usize {
     let attr_bytes: usize = rec
         .attrs
@@ -8199,32 +8200,72 @@ mod tests {
         h.shutdown().await;
     }
 
-    /// Issue #3853 measurement probe: the 30-attribute shape's per-row
-    /// figures and stored bytes per row at several object sizes.
+    /// Issue #3853: the figures docs/ingest.md ("Log size trigger") states for
+    /// the 30-attribute shape at the default 8 MiB target and 64 MiB memory
+    /// backstop, each asserted inside a band. Ignored because it encodes about
+    /// 35,000 rows; run with `--ignored --nocapture`.
     #[test]
     #[ignore = "measurement probe for issue #3853"]
     fn size_ratio_probe() {
+        const TARGET: u128 = 8 * 1024 * 1024;
+        const BACKSTOP: u128 = 64 * 1024 * 1024;
         let rows = thirty_attr_records(30_000);
-        let n = rows.len();
-        let obj: usize = rows.iter().map(est_record_object_bytes).sum();
-        let mem: usize = rows.iter().map(est_record_bytes).sum();
-        let attrs: usize = rows.iter().map(|r| r.attrs.len()).sum();
-        println!(
-            "rows {n} attrs/row {:.2} object-est/row {:.1} memory-est/row {:.1}",
-            attrs as f64 / n as f64,
-            obj as f64 / n as f64,
-            mem as f64 / n as f64
-        );
-        let cfg = flush_rlog_config(&IngestConfig::default());
-        for k in [20, 40, 80, 160, 320, 640, 1_280, 2_560, 9_400, 26_000] {
-            let est: usize = rows[..k].iter().map(est_record_object_bytes).sum();
-            let stored = flush_written(cfg, None, rows[..k].to_vec()).len();
-            println!(
-                "k {k} est {est} stored {stored} stored/row {:.1} ratio {:.4}",
-                stored as f64 / k as f64,
-                stored as f64 / est as f64
+        let n = rows.len() as f64;
+        for rec in &rows {
+            assert_eq!(rec.attrs.len(), 30);
+            assert_eq!(
+                est_record_bytes(rec),
+                est_record_object_bytes(rec) - 16 + 56 * 30,
+                "memory charge per row is the object estimate minus 16 plus 56 per attribute"
             );
         }
+        let obj = rows.iter().map(est_record_object_bytes).sum::<usize>() as f64 / n;
+        let mem = rows.iter().map(est_record_bytes).sum::<usize>() as f64 / n;
+        println!("object-est/row {obj:.1} memory-est/row {mem:.1}");
+        assert!(
+            (930.0..950.0).contains(&obj),
+            "object estimate per row {obj}"
+        );
+        assert!(
+            (2_590.0..2_620.0).contains(&mem),
+            "memory charge per row {mem}"
+        );
+
+        let raw_rows = crossing_row(&rows, est_record_object_bytes, |s| s >= TARGET);
+        let backstop_rows = crossing_row(&rows, est_record_bytes, |s| s >= BACKSTOP);
+        let cfg = flush_rlog_config(&IngestConfig::default());
+        let raw_stored = flush_written(cfg, None, rows[..raw_rows].to_vec()).len();
+        let backstop_stored = flush_written(cfg, None, rows[..backstop_rows].to_vec()).len();
+        let raw_est: usize = rows[..raw_rows].iter().map(est_record_object_bytes).sum();
+        let backstop_est: usize = rows[..backstop_rows]
+            .iter()
+            .map(est_record_object_bytes)
+            .sum();
+        let scaled_at_backstop = backstop_est as u128 * raw_stored as u128 / raw_est as u128;
+        println!(
+            "raw crossing {raw_rows} rows stored {raw_stored} ({:.1}/row); backstop crossing \
+             {backstop_rows} rows stored {backstop_stored} ({:.1}/row); scaled estimate at the \
+             backstop {scaled_at_backstop}",
+            raw_stored as f64 / raw_rows as f64,
+            backstop_stored as f64 / backstop_rows as f64,
+        );
+        assert!(
+            (8_900..8_960).contains(&raw_rows),
+            "raw crossing {raw_rows}"
+        );
+        assert!(
+            (25_700..25_850).contains(&backstop_rows),
+            "backstop {backstop_rows}"
+        );
+        assert!((900_000..1_000_000).contains(&raw_stored), "{raw_stored}");
+        assert!(
+            (2_600_000..2_800_000).contains(&backstop_stored),
+            "{backstop_stored}"
+        );
+        assert!(
+            scaled_at_backstop < TARGET,
+            "the memory backstop binds before the scaled target"
+        );
     }
 }
 

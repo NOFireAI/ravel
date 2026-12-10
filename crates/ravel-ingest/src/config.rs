@@ -461,7 +461,9 @@ pub(crate) fn grant_deadline_ns(
 
 /// The size trigger, shared by the metrics, log, and span shard actors:
 /// `flush_est_bytes` is the object-bytes estimate for the flush this buffer
-/// would write and gates `target_bytes`; `est_bytes` is the conservative
+/// would write (on the log actor, scaled by the tenant's learned
+/// stored-over-estimated ratio, issue #3853) and gates `target_bytes`;
+/// `est_bytes` is the conservative
 /// buffered-memory figure the ADR-0069 ceiling charges and gates only the
 /// memory backstop, whose bound comes from `ceiling`. Keeping both here keeps
 /// one rule in one place rather than three copies that drift (issue #1305).
@@ -664,6 +666,12 @@ pub struct IngestConfig {
     /// to get larger objects no longer weakens the memory ceiling.
     /// [`buffer_memory_backstop_bytes`] is what bounds the memory a single
     /// buffer may hold while filling toward this target.
+    ///
+    /// The log actor compares this against its object estimate scaled by the
+    /// stored-over-estimated ratio of the tenant's last flush whose estimate
+    /// reached `min_flush_bytes`, clamped to `[1/16, 1]` (issue #3853), since
+    /// the log estimate counts key names and values uncompressed on every row.
+    /// The metrics and span actors compare the estimate unscaled.
     pub target_bytes: usize,
     /// Flush a tenant's buffer once its oldest point is at least this old.
     pub max_flush_delay: Duration,
@@ -686,7 +694,8 @@ pub struct IngestConfig {
     /// waiter: it is already worth the PUT cost `max_flush_delay` pays for.
     /// Same estimator and same units as `target_bytes` (issue #1305): "worth a
     /// PUT" is a statement about the object, not about the RAM the buffer
-    /// occupies while building it.
+    /// occupies while building it. The log actor reads its estimate unscaled
+    /// here, not scaled as for `target_bytes`.
     pub min_flush_bytes: usize,
     /// Opt-in third age tier (ADR-1737). When non-zero, a buffer with no
     /// strict-mode waiter whose flush would write fewer than this many object

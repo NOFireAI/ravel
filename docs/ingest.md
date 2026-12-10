@@ -639,16 +639,22 @@ Single task per shard. No locks on the hot path; all state actor-local:
   the 200 it counts, so the process-wide memory budget below would fire late
   on exactly the label-heavy workloads it exists to bound.
 - `flush_est_bytes`: running estimate of what the OBJECT will hold, the figure
-  the size trigger reads. Same points, different model: label and attribute
-  text once per series, no struct headers, 16 bytes per scalar sample, and a
-  per-series and per-record fixed term for the columns a writer always
-  emits. The two estimates are not interchangeable. On a ten-label series the
+  the size trigger reads. Same points, different model: no struct headers,
+  and a fixed term for the columns a writer always emits. Metrics count
+  label text once per series and 16 bytes per scalar sample. Logs and spans
+  have no per-series term: the log estimate counts the body, severity text,
+  stream attribute blob and every attribute key name and value once per
+  record, uncompressed, plus 48 fixed bytes per record, and the span estimate
+  counts the name, status message and every attribute key and value once per
+  span. The two estimates are not interchangeable. On a ten-label series the
   buffered figure is roughly 750 bytes per sample against the object figure's
   16 to 210, so a size trigger reading `est_bytes` fires at a few percent of
   `target_bytes` and writes objects that multiply the request cost of every
   stored terabyte. The same split applies on all three signals
   (`est_record_bytes`/`est_record_object_bytes` for logs,
-  `est_span_bytes`/`est_span_object_bytes` for spans).
+  `est_span_bytes`/`est_span_object_bytes` for spans). The log object
+  estimate is itself many times the stored size, so the log actor scales it
+  before comparing it with `target_bytes` ("Log size trigger" below).
 - `oldest_ns`: ingest-arrival time of the oldest buffered point
 - `waiters: Vec<oneshot::Sender<...>>` for strict-mode acks in this flush window
 - writer identity: (writer_id uuid, epoch, next_seq) owned by the process
@@ -709,7 +715,8 @@ Loop over `select!`:
   older than an age threshold, and buffer non-empty. The threshold is `max_flush_delay`
   (default 2 s) when the buffer has a strict-mode waiter or already holds
   at least `min_flush_bytes` (default 256 KiB) of object bytes, on the same
-  `flush_est_bytes` estimate the size trigger reads; otherwise the buffer is idle
+  `flush_est_bytes` estimate the size trigger reads (unscaled on the log
+  actor, "Log size trigger" below); otherwise the buffer is idle
   and the threshold is `max_flush_delay_idle` (default 40 s) instead
   (ADR-0051 section 7). Strict-mode ack latency is unaffected, since a
   strict write always leaves a waiter in the buffer for its whole flush
@@ -886,6 +893,61 @@ floor still applies on them, which is also what decides how many over-bound
 backwards steps teardown residue now takes; the ADR-1685 teardown amendment
 carries that argument. Either way: fix
 the host clock before restarting a writer that is refusing flushes.
+
+### Log size trigger
+
+The log object estimate counts every attribute key name, every value and the
+stream attribute blob once per record, uncompressed. RLOG stores keys once per
+column and compresses the values, so on an attribute-heavy record the estimate
+is many times the stored size, and a size trigger reading it raw writes
+objects far below `target_bytes`. The log actor therefore keeps,
+per (shard, tenant), a ratio `r = encoded object length / flush_est_bytes`,
+clamped to `[1/16, 1]`. The actor learns it when it reaps a flush task, from
+the tenant's most recently finished flush whose raw `flush_est_bytes` reached
+`min_flush_bytes` and that encoded an object; until then `r` is 1. The size
+trigger fires when `flush_est_bytes * r` reaches `target_bytes`. Everything
+else reads the raw figures: `min_flush_bytes`, the idle floor and the object
+backstop read the raw `flush_est_bytes`, so a low-volume tenant keeps its age
+clocks, and the memory backstop and the ADR-0069 ceiling read `est_bytes`, so
+memory accounting is unchanged. A flush under `min_flush_bytes` teaches
+nothing, because a small object is dominated by bytes that do not grow with
+its rows (a few kilobytes per object on the shape below). The same fixed bytes
+make a ratio learned at a small target overstate the next object's ratio: on
+the shape below, the second object stored 0.68 of a 64 KiB target and 0.82 of
+a 256 KiB one. The ratio is actor memory only: a restarted writer starts every
+tenant at 1 again, and a log shard holding ratios for 4,096 tenants drops
+those without a buffer before it learns a new tenant's. The metrics and span
+actors compare their estimates unscaled.
+
+The consequence at the defaults (8 MiB `target_bytes`, 512 MiB
+`--max-ingest-buffer-bytes`, so a 64 MiB memory backstop), on a 30-attribute
+record shape (the ADR-3492 ingest shape cut to 30 attributes; figures from
+`size_ratio_probe` in `log_shard.rs`, run with `--ignored`):
+
+- The raw object estimate is about 940 bytes per row and the stored object
+  about 105 to 106 bytes per row, so `r` is about 0.11. The memory charge per
+  row is the object estimate minus 16 (32 fixed bytes against 48) plus 56 per
+  attribute (the `(String, AttrValue)` header), about 2,604 bytes at 30
+  attributes.
+- Before this change the size trigger fired at 8,928 rows, an object of
+  about 0.95 MB, about 8.9 times smaller than the target, with about 22 MiB
+  of memory charged.
+- Now the scaled estimate would reach 8 MiB only near 79,000 rows, so the
+  memory backstop binds first, not the target: it fires at 25,776 rows
+  (64 MiB at about 2,604 bytes per row), an object of about 2.7 MB, about
+  2.9 times the object before and still about a third of 8 MiB. Objects of
+  this shape do not reach `target_bytes` at the default backstop.
+- Peak memory charged per busy buffer rises from about 22 MiB to 64 MiB, so
+  about 8 saturated buffers fit under the 512 MiB ceiling before admission
+  sheds, instead of about 23.
+- A saturated buffer is older when its flush opens: rows at flush divided by
+  the shard's arrival rate. At 31,000 rows per second per shard that is about
+  0.29 s before and 0.83 s now. A buffer at or above `min_flush_bytes` also
+  has the `max_flush_delay` age trigger, so unless the queued-flush cap defers
+  it the age at flush open stays within `max_flush_delay` plus one tick
+  (2.2 s at the defaults) at any rate. Strict
+  acknowledgement latency on a saturated buffer rises by the same amount,
+  since a strict write is acknowledged after the flush that holds it commits.
 
 ### Pipelined flushes (ADR-0067)
 
