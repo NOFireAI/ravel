@@ -2232,7 +2232,7 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
 /// first open, issues no probe of its own (it places the plan's carried tail
 /// bytes).
 #[tokio::test]
-async fn carried_object_reopen_does_not_double_charge_reused_bytes() {
+async fn each_open_of_a_reopened_segment_charges_the_carried_tail_to_bytes_reused_once() {
     let base = Arc::new(MemoryStore::new());
     let snapshot = build_snapshot_reopen(base.as_ref()).await;
     let object_size = snapshot.segments[0].object_size;

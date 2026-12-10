@@ -1132,9 +1132,15 @@ corpus size.
 
 The tail bytes of a `has_word`-only plan are bounded the same way, by a count
 of their own: the first `plan_concurrency` segments with a surviving block to
-complete their plan keep them, so the plan barrier holds at most
-`plan_concurrency` times the largest tail (the probe, plus BLOOM when the probe
-missed it), and every later segment carries its footer and directories alone.
+complete their plan keep them, and every later segment carries its footer and
+directories alone. A kept tail is the footer probe's extents (the suffix probe,
+and the footer read when the probe did not reach the footer) plus BLOOM when no
+probe extent holds it. BLOOM is kept in a buffer of its own length (the run
+it was read in when that run is BLOOM alone, otherwise a copy), since the run
+can be one coalesced GET holding SKIP_IDX and PAGE_DIR too, so a kept
+tail keeps alive exactly the bytes it reserves and the plan barrier holds at
+most `plan_concurrency` times the largest kept tail in tail bytes
+(`a_bloom_cut_from_a_coalesced_tail_run_retains_only_its_reserved_bytes`).
 The plan read reserves nothing for its tail; the plan barrier reserves a
 segment's directories first and its tail after, so a tail the fetch memory
 budget refuses is dropped the same way. Tails give way to directories: when a
@@ -1151,7 +1157,8 @@ subset open that places a kept tail charges its length to
 `QueryAccounting::add_bytes_reused` and reserves nothing for it, sharing the
 plan barrier's one reservation
 (`a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry`,
-`subset_opens_share_the_carried_sections_reservation`).
+`subset_opens_share_the_carried_sections_reservation`,
+`a_refused_directories_reservation_releases_the_latest_kept_tail_alone`).
 
 Removing the remaining duplicate reads needs the plan carry to stream
 per partition instead of being held at the plan barrier. Reuse needs no

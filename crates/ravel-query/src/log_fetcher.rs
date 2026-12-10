@@ -2643,11 +2643,14 @@ impl LogSegmentFetcher {
             // Fallback: a predicate the skip index cannot decide (a `has_word`/`equals`
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
-            // `plan_whole_object_bound`. `plan_segment_keyed` plans a `has_word`-only
-            // query from BLOOM instead (ADR-5009 decision 1) only for an object
-            // above the bound whose event span is ordered and overlaps the window;
-            // it falls back here for every other segment, and a direct
-            // `plan_segment` call always does. Read as before --
+            // `plan_whole_object_bound`. `plan_segment_keyed` plans from BLOOM
+            // instead (ADR-5009 decision 1) only a query that passes
+            // `LogQuery::plan_has_word_only`, on an object above the bound whose
+            // event span is ordered and overlaps the window. Such a query reaches
+            // this fallback only for an object at or under the bound or with an
+            // inverted span: a span that misses the window returns `None` from
+            // `tenant_bytes_with_footer` before any read. A direct `plan_segment`
+            // call always comes here. Read as before --
             // the survivor count then needs the reader's full prune over the fetched
             // buffer -- and hand no footer forward. This whole-object plan read is the
             // amplification #761 could not remove for these shapes; the caller counts
