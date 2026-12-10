@@ -381,10 +381,19 @@ class TestFeature(RepoCase):
             body += f"{name} = []\n"
         return body
 
+    def _dockerfile(self, features):
+        flag = f" --features {','.join(features)}" if features else ""
+        return (
+            "FROM rust:1.100.0-bookworm AS builder\n"
+            f"RUN cargo build --release --locked -p ravel-server{flag} \\\n"
+            "    && cargo build --release --locked -p ravel-cli\n"
+        )
+
     def test_unknown_gate_fires(self):
         f = self.findings({
             "README.md": self.MATRIX.format(gate="flight-sql"),
             "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile([]),
         })
         self.assertIn("flight-sql", [x.key for x in self.rules(f, "FEATURE")])
 
@@ -392,6 +401,7 @@ class TestFeature(RepoCase):
         f = self.findings({
             "README.md": self.MATRIX.format(gate="sql"),
             "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile([]),
         })
         self.assertEqual(self.rules(f, "FEATURE"), [])
 
@@ -408,6 +418,89 @@ class TestFeature(RepoCase):
         self.assertTrue(
             any("In published image" in x.key for x in self.rules(f, "FEATURE"))
         )
+
+    def test_published_yes_absent_from_dockerfile_fires(self):
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql | yes |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix,
+            "crates/foo/Cargo.toml": self._cargo(["sql", "otap"]),
+            "Dockerfile": self._dockerfile(["otap"]),
+        })
+        self.assertEqual(len(self.rules(f, "FEATURE")), 1)
+        self.assertIn("sql", self.rules(f, "FEATURE")[0].key)
+
+    def test_published_yes_present_in_dockerfile_clean(self):
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| Metrics | none | yes |\n"
+            "| SQL | sql | yes |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix,
+            "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile(["sql"]),
+        })
+        self.assertEqual(self.rules(f, "FEATURE"), [])
+
+    def test_published_no_present_in_dockerfile_fires(self):
+        f = self.findings({
+            "README.md": self.MATRIX.format(gate="sql"),
+            "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile(["sql"]),
+        })
+        self.assertEqual(len(self.rules(f, "FEATURE")), 1)
+        self.assertIn("sql", self.rules(f, "FEATURE")[0].key)
+
+    def test_published_no_for_ungated_surface_fires(self):
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| Metrics | none | no |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix,
+            "Dockerfile": self._dockerfile([]),
+        })
+        self.assertEqual(len(self.rules(f, "FEATURE")), 1)
+        self.assertIn("none", self.rules(f, "FEATURE")[0].key)
+
+    def test_published_invalid_value_fires(self):
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql | maybe |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix,
+            "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile(["sql"]),
+        })
+        self.assertEqual(len(self.rules(f, "FEATURE")), 1)
+        self.assertIn("maybe", self.rules(f, "FEATURE")[0].key)
+
+    def test_missing_dockerfile_raises(self):
+        with self.assertRaises(check_docs.CheckError):
+            self.findings({
+                "README.md": self.MATRIX.format(gate="sql"),
+                "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            })
 
 
 # --------------------------------------------------------------------------
