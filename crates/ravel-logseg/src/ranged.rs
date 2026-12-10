@@ -37,6 +37,7 @@ use crate::reader::{
 };
 use crate::record::{COL_STREAM_REF, COL_TS, LogRecord};
 use crate::run_batch::RunLogBatch;
+use crate::run_batch_builder::SetCap;
 use crate::skip_index::SkipIndex;
 use crate::stream_dir::StreamDir;
 
@@ -975,7 +976,7 @@ impl RangedGatherer<'_> {
     /// of per row. A plain string page stays cell-form, as does a column
     /// whose `(name, type)` an earlier FIELD_DIR column of the block also
     /// holds, and every `attrs_raw` attribute. A run whose set would be a
-    /// distinct set past [`RunGatherConfig::set_limit`] for the range keeps
+    /// distinct set past [`SetCap::sets_for`] the range's rows keeps
     /// all its cells cell-form. Each run column value is copied once per
     /// decoded value within the call.
     ///
@@ -1008,36 +1009,20 @@ pub struct RunGatherConfig {
     /// The fewest rows a stream run needs for its constant columns to join
     /// its set; shorter runs stay cell-form. 0 acts as 1.
     pub min_run_rows: usize,
-    /// Distinct non-empty constant sets a batch may hold per
-    /// [`Self::set_cap_rows`] rows; see [`Self::set_limit`].
-    pub max_sets: usize,
-    /// The row count [`Self::max_sets`] is stated per; 0 makes
-    /// [`Self::max_sets`] a cap per batch whatever its size.
-    pub set_cap_rows: usize,
+    /// The bound on distinct non-empty constant sets in the batch: a range
+    /// of `rows` rows holds at most [`SetCap::sets_for`] of `rows`, the
+    /// rule [`crate::RunBatchBuilder`] applies.
+    pub set_cap: SetCap,
 }
 
 impl Default for RunGatherConfig {
-    /// A minimum run of 4 rows and 256 sets per 8,192 rows, ADR-3853's
-    /// starting values (run-space input amendment, R6).
+    /// A minimum run of 4 rows and [`SetCap::DEFAULT`], ADR-3853's starting
+    /// values (run-space input amendment, R6).
     fn default() -> Self {
         RunGatherConfig {
             min_run_rows: 4,
-            max_sets: 256,
-            set_cap_rows: 8_192,
+            set_cap: SetCap::DEFAULT,
         }
-    }
-}
-
-impl RunGatherConfig {
-    /// The distinct non-empty sets a batch of `rows` rows may hold:
-    /// `max_sets * rows / set_cap_rows` rounded up, or `max_sets` when
-    /// `set_cap_rows` is 0.
-    pub fn set_limit(&self, rows: usize) -> usize {
-        if self.set_cap_rows == 0 {
-            return self.max_sets;
-        }
-        let limit = (self.max_sets as u128 * rows as u128).div_ceil(self.set_cap_rows as u128);
-        usize::try_from(limit).unwrap_or(usize::MAX)
     }
 }
 
