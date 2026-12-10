@@ -1053,14 +1053,20 @@ map_key = "k8s.pod.name"
 type = "str"
 ```
 
-- For each row, the value is the value of the first map entry whose key
-  equals `map_key`.
+- For each row, the value is the value of the map entry whose key equals
+  `map_key`.
+- A row whose map holds `map_key` more than once, or holds a null key, stops
+  the load at that row. The error names the column, the `map_key` and the
+  file row, as for any other rejected row.
 - A row whose map is null, whose map lacks the key, or whose entry holds a
   null value gets no attribute of that name, the same as a null scalar cell.
   Its stream id is the one its other resource attributes give.
 - The map's keys and values may each be `Utf8`, `LargeUtf8`, or
   dictionary-encoded `Utf8` or `LargeUtf8`. A load refuses `map_key` on any
   other column type and names the column and its Arrow type.
+- One batch's projected values for one `map_key` entry may hold at most
+  2 GiB minus one byte. A batch past that fails the load naming the column
+  and the `map_key`; rerun with a smaller `--batch-rows`.
 - A mapping refuses `map_key` with a `type` other than `str`. A `[spans]`
   mapping refuses `map_key`; spans read a map column through
   `attrs_map_column`. `ravel-cli export` refuses a mapping that uses

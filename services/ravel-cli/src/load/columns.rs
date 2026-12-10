@@ -74,10 +74,10 @@ impl ColumnIndex {
                 return Ok(i);
             };
             let projection = project_map_key(batch.column(i), &a.column, key)?;
-            if let Some((row, reason)) = projection.refusal {
-                if map_key_refusal.as_ref().is_none_or(|(r, _)| row < *r) {
-                    map_key_refusal = Some((row, reason));
-                }
+            if let Some((row, reason)) = projection.refusal
+                && map_key_refusal.as_ref().is_none_or(|(r, _)| row < *r)
+            {
+                map_key_refusal = Some((row, reason));
             }
             projected.push(projection.values);
             Ok(batch_columns + projected.len() - 1)
