@@ -366,7 +366,9 @@ struct Args {
     #[arg(long)]
     l0_reencode: bool,
     /// Print the run-space census (issue #3853, M0) of the input objects,
-    /// as the run would compact them, and exit without compacting.
+    /// as the run would compact them, and exit without compacting. The
+    /// workload bands (--expect-rows-per-stream-per-object, and the cluster
+    /// bands under --shape cluster) still apply.
     #[arg(long)]
     census: bool,
     /// Sets `CompactorConfig::rlog_l1_part_memory_target_bytes` and
@@ -420,6 +422,10 @@ impl Args {
             }
         }
         for (value, flag) in [
+            (
+                self.scatter_scratch_need_percent.map(u64::from),
+                "--scatter-scratch-need-percent",
+            ),
             (
                 self.scatter_group_memory_bytes,
                 "--scatter-group-memory-bytes",
@@ -1426,6 +1432,7 @@ fn workload(args: &Args, objects: &[L0Object]) -> Value {
             (false, Shape::Cluster) => "cluster",
         },
         "constant_fields_dropped": args.drop_constant_fields,
+        "drop_arm_empty": args.drop_constant_fields && t.omitted_constant_cells == 0,
         "records_counted": t.records,
         "cells": t.cells,
         "constant_cells": t.constant_cells,
@@ -1454,11 +1461,11 @@ const CLUSTER_FIELDS_PER_RECORD_BAND: (f64, f64) = (25.0, 35.0);
 const CLUSTER_CONSTANT_SHARE_BAND: (f64, f64) = (0.78, 0.86);
 
 /// Every `WORKLOAD_FIGURES` key present exactly once and a number; the
-/// generator's record count equal to the run's `records_in`. Under
-/// `--shape cluster`, fields per record and the constant-cell share (before
-/// the drop, with `--drop-constant-fields`) inside their bands, and with the
-/// drop no constant cell written and some omitted. With
-/// `--expect-rows-per-stream-per-object`, that figure inside the band.
+/// generator's record count equal to the run's `records_in`; the bands of
+/// [`check_workload_bands`]. With `--drop-constant-fields`, no constant cell
+/// written and, for a generated bucket, some omitted: `--l0-dir` objects with
+/// no cell constant over its whole stream make an empty arm, which
+/// `workload.drop_arm_empty` reports, not a failure.
 fn check_workload(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
     let w = &doc["workload"];
@@ -1480,6 +1487,31 @@ fn check_workload(doc: &Value, args: &Args) -> Vec<String> {
             w["records_counted"], doc["run"]["records_in"]
         ));
     }
+    failures.extend(check_workload_bands(w, args));
+    let (constant, omitted) = (
+        w["constant_cells"].as_u64(),
+        w["omitted_constant_cells"].as_u64(),
+    );
+    let dropped_ok = if args.drop_constant_fields {
+        constant == Some(0) && omitted.is_some_and(|n| n > 0 || args.l0_dir.is_some())
+    } else {
+        omitted == Some(0)
+    };
+    if !dropped_ok {
+        failures.push(format!(
+            "workload constant_cells {} omitted_constant_cells {} with --drop-constant-fields {}",
+            w["constant_cells"], w["omitted_constant_cells"], args.drop_constant_fields
+        ));
+    }
+    failures
+}
+
+/// The workload bands, on the `workload` section `w` of a run or census
+/// document. Under `--shape cluster`, fields per record and the constant-cell
+/// share (before the drop, with `--drop-constant-fields`) inside their bands.
+/// With `--expect-rows-per-stream-per-object`, that figure inside the band.
+fn check_workload_bands(w: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
     let mut band = |key: &str, (lo, hi): (f64, f64)| {
         if let Some(v) = w[key].as_f64()
             && !(lo..=hi).contains(&v)
@@ -1504,22 +1536,32 @@ fn check_workload(doc: &Value, args: &Args) -> Vec<String> {
     {
         band("rows_per_stream_per_object", (lo, hi));
     }
-    let (constant, omitted) = (
-        w["constant_cells"].as_u64(),
-        w["omitted_constant_cells"].as_u64(),
-    );
-    let dropped_ok = if args.drop_constant_fields {
-        constant == Some(0) && omitted.is_some_and(|n| n > 0)
-    } else {
-        omitted == Some(0)
-    };
-    if !dropped_ok {
+    failures
+}
+
+/// The workload checks a `--census` run applies, on its `workload` section:
+/// the bands of [`check_workload_bands`], and with
+/// `--expect-rows-per-stream-per-object` that figure present as a number.
+fn check_census_workload(w: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
+    if args.expect_rows_per_stream_per_object.is_some()
+        && w["rows_per_stream_per_object"].as_f64().is_none()
+    {
         failures.push(format!(
-            "workload constant_cells {} omitted_constant_cells {} with --drop-constant-fields {}",
-            w["constant_cells"], w["omitted_constant_cells"], args.drop_constant_fields
+            "workload rows_per_stream_per_object {}, want a number for --expect-rows-per-stream-per-object",
+            w["rows_per_stream_per_object"]
         ));
     }
+    failures.extend(check_workload_bands(w, args));
     failures
+}
+
+/// The note a `--drop-constant-fields` run prints when it omitted nothing.
+fn drop_arm_note(w: &Value) -> Option<&'static str> {
+    (w["drop_arm_empty"] == true).then_some(
+        "--drop-constant-fields omitted no cell: no cell of these objects is constant \
+         over its whole stream, so this arm is empty",
+    )
 }
 
 /// The shape of one written L0 object, read back from its bytes.
@@ -3805,6 +3847,24 @@ fn check_census(census: &Value, records: u64) -> Vec<String> {
     failures
 }
 
+/// The `--census` document and its check failures: [`check_census`] on the
+/// census and [`check_census_workload`] on the workload.
+fn census_report(args: &Args, objects: &[L0Object], l0_source: Value) -> (Value, Vec<String>) {
+    let records: u64 = objects.iter().map(|o| o.records).sum();
+    let census = run_census_doc(objects);
+    let workload = workload(args, objects);
+    let mut failures = check_census(&census, records);
+    failures.extend(check_census_workload(&workload, args));
+    let doc = json!({
+        "host": host_info(),
+        "l0_source": l0_source,
+        "workload": workload,
+        "census": census,
+        "checks": {"failures": failures},
+    });
+    (doc, failures)
+}
+
 fn print_census_table(c: &Value) {
     let mut out = String::new();
     let _ = writeln!(
@@ -3879,16 +3939,10 @@ fn main() {
     let inputs = objects.len();
     let gen_s = gen_start.elapsed().as_secs_f64();
     if args.census {
-        let records: u64 = objects.iter().map(|o| o.records).sum();
-        let census = run_census_doc(&objects);
-        let failures = check_census(&census, records);
-        let doc = json!({
-            "host": host_info(),
-            "l0_source": l0_source,
-            "workload": workload(&args, &objects),
-            "census": census,
-            "checks": {"failures": failures},
-        });
+        let (doc, failures) = census_report(&args, &objects, l0_source);
+        if let Some(note) = drop_arm_note(&doc["workload"]) {
+            eprintln!("rlog_compaction_profile: {note}");
+        }
         print_census_table(&doc["census"]);
         println!("{}", serde_json::to_string_pretty(&doc).expect("json"));
         if !failures.is_empty() {
@@ -3901,6 +3955,9 @@ fn main() {
     }
     let shape = verify_shape(&objects);
     let workload = workload(&args, &objects);
+    if let Some(note) = drop_arm_note(&workload) {
+        eprintln!("rlog_compaction_profile: {note}");
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -4118,8 +4175,12 @@ fn check_figures(doc: &Value, inputs: usize, page_choice_ab: bool, profiled: boo
         ));
     }
     if doc["shape"]["objects"].as_u64() != Some(inputs as u64) {
+        let source = match doc["l0_source"]["dir"].as_str() {
+            Some(dir) => format!("the {inputs} objects read from --l0-dir {dir}"),
+            None => format!("--inputs {inputs}"),
+        };
         failures.push(format!(
-            "shape.objects {} != --inputs {inputs}",
+            "shape.objects {} != {source}",
             doc["shape"]["objects"]
         ));
     }
@@ -4663,6 +4724,82 @@ mod tests {
         );
     }
 
+    /// `--census` exits before the run, so its document has no `run`; the
+    /// rows band and the cluster bands still apply to its `workload`.
+    #[test]
+    fn census_applies_the_workload_bands() {
+        let args = cluster_args(&["--expect-rows-per-stream-per-object", "6,9"]);
+        let inside = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        assert_eq!(
+            check_census_workload(&inside["workload"], &args),
+            Vec::<String>::new()
+        );
+        let outside = workload_doc(0.82, 30.0, 9.5, 2_460, 0);
+        assert_eq!(
+            check_census_workload(&outside["workload"], &args),
+            ["workload rows_per_stream_per_object 9.5000, band [6, 9]"]
+        );
+        let share = workload_doc(0.87, 30.0, 7.7, 2_610, 0);
+        assert_eq!(
+            check_census_workload(&share["workload"], &args),
+            ["workload constant_cell_share 0.8700, band [0.78, 0.86]"]
+        );
+        let mut absent = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        absent["workload"]["rows_per_stream_per_object"] = Value::Null;
+        assert_eq!(
+            check_census_workload(&absent["workload"], &args),
+            [
+                "workload rows_per_stream_per_object null, want a number for \
+                 --expect-rows-per-stream-per-object"
+            ]
+        );
+        // Without the band flag an absent figure is not the census's to check.
+        assert_eq!(
+            check_census_workload(&absent["workload"], &cluster_args(&[])),
+            Vec::<String>::new()
+        );
+    }
+
+    /// `--l0-dir --drop-constant-fields` over objects with no stream-constant
+    /// cell is an empty arm the run reports, not a failed check; a generated
+    /// cluster bucket that omitted nothing still fails.
+    #[test]
+    fn an_l0_dir_drop_that_omits_nothing_is_an_empty_arm() {
+        let l0_drop = parse(&["--l0-dir", "/l0", "--drop-constant-fields"]);
+        let object = L0Object {
+            seq: 1,
+            bytes: Bytes::new(),
+            records: 100,
+            streams: 13,
+            min_ts: 0,
+            max_ts: 0,
+            cells: CellTally {
+                records: 100,
+                cells: 3_000,
+                constant_cells: 0,
+                omitted_constant_cells: 0,
+            },
+        };
+        let w = workload(&l0_drop, std::slice::from_ref(&object));
+        assert_eq!(w["drop_arm_empty"], true);
+        assert!(drop_arm_note(&w).is_some());
+        let mut doc = json!({"workload": w, "run": {"records_in": 100}});
+        assert_eq!(check_workload(&doc, &l0_drop), Vec::<String>::new());
+
+        let mut some = object;
+        some.cells.omitted_constant_cells = 5;
+        doc["workload"] = workload(&l0_drop, std::slice::from_ref(&some));
+        assert_eq!(doc["workload"]["drop_arm_empty"], false);
+        assert_eq!(drop_arm_note(&doc["workload"]), None);
+        assert_eq!(check_workload(&doc, &l0_drop), Vec::<String>::new());
+
+        let generated = workload_doc(0.82, 30.0, 7.7, 0, 0);
+        assert_eq!(
+            check_workload(&generated, &cluster_args(&["--drop-constant-fields"])),
+            ["workload constant_cells 0 omitted_constant_cells 0 with --drop-constant-fields true"]
+        );
+    }
+
     #[test]
     fn realism_band_refuses_outside_8k_to_70k() {
         assert!(check_realism(7_999.0).is_err());
@@ -4732,6 +4869,27 @@ mod tests {
         assert_eq!(
             failures,
             ["figure wall_s: reported 0 times, value null".to_string()]
+        );
+    }
+
+    #[test]
+    fn check_figures_names_where_the_input_count_came_from() {
+        let mut doc = figures_doc();
+        doc["shape"]["objects"] = json!(FIGURE_INPUTS + 1);
+        assert_eq!(
+            check_figures(&doc, FIGURE_INPUTS, false, false),
+            [format!(
+                "shape.objects {} != --inputs {FIGURE_INPUTS}",
+                FIGURE_INPUTS + 1
+            )]
+        );
+        doc["l0_source"] = json!({"dir": "/l0"});
+        assert_eq!(
+            check_figures(&doc, FIGURE_INPUTS, false, false),
+            [format!(
+                "shape.objects {} != the {FIGURE_INPUTS} objects read from --l0-dir /l0",
+                FIGURE_INPUTS + 1
+            )]
         );
     }
 
@@ -4891,6 +5049,16 @@ mod tests {
                     "0",
                 ][..],
                 "--scatter-spill-workers must be at least 1, got 0",
+            ),
+            (
+                &[
+                    "--scratch-dir",
+                    "s",
+                    "--scatter",
+                    "--scatter-scratch-need-percent",
+                    "0",
+                ][..],
+                "--scatter-scratch-need-percent must be at least 1, got 0",
             ),
             (&["--fields", "0"][..], "--fields must be at least 1, got 0"),
             (
@@ -5552,6 +5720,20 @@ mod tests {
         assert_eq!(check_census(&census, records), Vec::<String>::new());
         assert_eq!(census_keys().len(), 13 + 8 * 4);
         assert_eq!(census["rows"].as_u64(), Some(records));
+
+        let (doc, failures) = census_report(&args, &objects, Value::Null);
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(doc["checks"]["failures"], json!([]));
+        let rows = doc["workload"]["rows_per_stream_per_object"]
+            .as_f64()
+            .expect("rows per stream per object");
+        let banded = cluster_args(&["--expect-rows-per-stream-per-object", "1000,2000"]);
+        let (doc, failures) = census_report(&banded, &objects, Value::Null);
+        let want = [format!(
+            "workload rows_per_stream_per_object {rows:.4}, band [1000, 2000]"
+        )];
+        assert_eq!(failures, want);
+        assert_eq!(doc["checks"]["failures"], json!(want));
 
         assert_eq!(
             check_census(&census, records + 1),

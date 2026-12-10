@@ -8,7 +8,9 @@ L0 -> L1 compaction goes. It changes no library behaviour.
 
 1. Generates one sealed logs bucket (one tenant, one shard, one ingest hour)
    of synthetic L0 objects on an in-memory `MemoryStore`, together with
-   their commit records. Generation runs on every core and is not measured.
+   their commit records, or with `--l0-dir` reads the objects from a
+   directory (see "Objects from a directory and the run census").
+   Generation runs on every core and is not measured.
 2. Reads the shape back from the written objects (see "Bucket shape").
 3. Runs `ravel_maintain::compact_bucket` over the bucket once, with the
    configuration `ravel-cli maintain compact-bucket` resolves when no knob is
@@ -44,6 +46,14 @@ L0 -> L1 compaction goes. It changes no library behaviour.
    rows and stored bytes that could reach L1 as whole copied blocks, gives
    each other block its first failing reason, and adds two what-if tables.
    It reads the store and writes nothing. See "Copy census".
+9. With `--scatter` (issue #4976), a unit bound for the two-level merge
+   first tries the one-pass scatter route (ADR-3853 S2). Every run reports
+   which route built the bucket under `run.route`, read from the request
+   ledger and the two-level events, never from the flags: `scatter` when the
+   route published records, `two_level` when the two-level merge ran,
+   `single_level` otherwise. It also reports the route's counters and stage
+   split under `run.scatter` and an output identity under
+   `run.output_identity` for a text diff between runs.
 
 One JSON document goes to stdout. A human-readable table goes to stderr.
 
@@ -108,10 +118,18 @@ and tenant, with their bytes unchanged. `--drop-constant-fields` re-encodes
 them with this build's writer and without every cell whose `(name, type,
 value)` holds over every row of its stream in every object; `--l0-reencode`
 re-encodes them with nothing dropped, as the control for that writer
-change.
+change. When no cell of the objects is constant over its whole stream, the
+drop omits nothing: the run says so on stderr and in
+`workload.drop_arm_empty` and does not count it as a failed check. With
+`--l0-dir` the generator flags (`--inputs`, `--streams`, the per-object
+stream and record counts and `--records-sigma`) are ignored; `--seed` still
+sets the writer id the objects are keyed under. The realism band is not
+applied.
 
 `--census` prints the run-space census of the inputs and exits without
-compacting. A run is the consecutive rows of one stream inside one object.
+compacting. Its document holds `host`, `l0_source`, `workload`, `census`
+and `checks.failures`. A run is the consecutive rows of one stream inside
+one object.
 It reports rows, streams, objects, runs, rows per stream per object (mean,
 nearest-rank median and p90), attribute fields per row, the share of cells
 constant over their run and over their whole stream and, for each minimum
@@ -120,8 +138,10 @@ the mean admitted run length `L`, `a x (1 - 1/L)`, the predicted CPU ratio
 `1 - 0.485 x (a / 0.82) x (1 - 1/L)` and the most and mean distinct constant
 sets per 8,192 rows in `(stream, ts)` order. The module doc of
 `crates/ravel-bench/src/run_census.rs` defines each figure. Every figure
-must appear exactly once, and the census rows must equal the objects'
-records, or the run exits 1. `census_pins_the_seeded_bucket` pins the
+must appear exactly once, the census rows must equal the objects'
+records, and the workload bands of "Bands and exit status" must hold
+(`--expect-rows-per-stream-per-object` and, under `--shape cluster`, the
+cluster bands), or the run exits 1. `census_pins_the_seeded_bucket` pins the
 figures of a seeded bucket and `census_matches_a_hand_worked_bucket` a
 bucket worked by hand.
 
@@ -160,20 +180,63 @@ $B ... --level2-workers 1   # one level-2 worker, pipelined encode
 $B ... --range-records 1000000000000   # one range
 ```
 
-| Flag | `CompactorConfig` field | Needs `--scratch-dir` |
+To try the scatter route first, add `--scatter`. The route's knobs need
+it, and it needs `--scratch-dir`. To bring a bucket of a few dozen objects
+onto the route, lower the part and run targets (see "Objects from a
+directory and the run census"):
+
+```sh
+$B ... --scatter --scatter-scratch-need-percent 600
+$B ... --scatter --scatter-spill-workers 8 --scatter-group-memory-bytes 268435456
+$B ... --scatter --scatter-encode-tasks 2 --level2-workers 1
+```
+
+| Flag | `CompactorConfig` field | Needs |
 |---|---|---|
 | `--scratch-dir` | `scratch_dir` | |
-| `--merge-resident-ceiling-bytes` | `merge_resident_ceiling_bytes` | no |
-| `--level1-workers` | `level1_workers` | yes |
-| `--level2-workers` | `level2_workers` | yes |
-| `--run-block-records` | `rlog_run_block_target_records` | yes |
-| `--range-records` | `rlog_range_records` | no |
+| `--merge-resident-ceiling-bytes` | `merge_resident_ceiling_bytes` | |
+| `--level1-workers` | `level1_workers` | `--scratch-dir` |
+| `--level2-workers` | `level2_workers` (the scatter route's range workers too) | `--scratch-dir` |
+| `--run-block-records` | `rlog_run_block_target_records` | `--scratch-dir` |
+| `--range-records` | `rlog_range_records` | |
+| `--scatter` | `rlog_scatter_route` | `--scratch-dir` |
+| `--scatter-scratch-need-percent` | `rlog_scatter_scratch_need_percent` | `--scatter` |
+| `--scatter-group-memory-bytes` | `rlog_scatter_group_memory_bytes` | `--scatter` |
+| `--scatter-spill-workers` | `rlog_scatter_spill_workers` | `--scatter` |
+| `--scatter-encode-tasks` | `rlog_scatter_encode_tasks` | `--scatter` |
+| `--l1-part-memory-target-bytes` | `rlog_l1_part_memory_target_bytes` and `rlog_max_l1_part_bytes` | |
+| `--run-memory-target-bytes` | `rlog_run_memory_target_bytes` | |
+| `--geometry-floor-decoded-rows` | `geometry_floor_decoded_rows` | |
+| `--zstd-level` | `rlog_zstd_level` | |
 
-The bin refuses (exit 2) a flag that needs a scratch directory without one,
-and a zero worker count, run block or range quantum, the same way the CLI
-does. Pinning one worker count leaves the other derived, and the joint
-derivation can move it: `--level2-workers 1` alone derives W1 = 2 on the
-460-input bucket. To change W2 alone, pin both.
+An unset knob keeps the compactor default, or for the part target the
+host-derived one. Pinning one worker count leaves the other derived, and the
+joint derivation can move it: `--level2-workers 1` alone derives W1 = 2 on
+the 460-input bucket. To change W2 alone, pin both. `--scatter-spill-workers`
+runs as given, even above the unit's core share; the route refuses the unit
+as `worker_memory` when those workers do not fit the resident ceiling
+together.
+
+The bin refuses (exit 2, before it builds or reads the bucket) any of
+these:
+
+- a flag of the table without the flag in its "Needs" column;
+- `--level1-workers`, `--level2-workers`, `--run-block-records`,
+  `--range-records`, `--scatter-scratch-need-percent`,
+  `--scatter-group-memory-bytes`, `--scatter-spill-workers`,
+  `--scatter-encode-tasks`, `--l1-part-memory-target-bytes`,
+  `--run-memory-target-bytes` or `--fields` at 0;
+- `--fields` above 57, or with `--shape cluster`;
+- `--drop-constant-fields` without `--shape cluster` or `--l0-dir`;
+- `--l0-dir` with `--shape cluster` or `--fields`; `--l0-reencode` without
+  `--l0-dir`, or with `--drop-constant-fields`;
+- `--expect-rows-per-stream-per-object` not given as `MIN,MAX` with MIN at
+  most MAX.
+
+It also exits 2 when `--l0-dir` names a directory that cannot be read, that
+holds no `.rseg` file, or whose `.rseg` files are not all RLOG level-0
+objects of one tenant and shard (`run_census::L0DirError`), and when this
+build's writer refuses a row of a re-encode.
 
 The profiled build needs frame pointers. Build it from `crates/ravel-bench`
 with `RUSTFLAGS` unset (see `crates/ravel-bench/PROFILING.md`):
@@ -197,14 +260,36 @@ To compare against jemalloc, the allocator ravel-cli installs:
 cargo build --release -p ravel-bench --features compaction-jemalloc --bin rlog_compaction_profile
 ```
 
-Other knobs: `--streams`, `--min-streams-per-object`,
-`--max-streams-per-object`, `--median-records`, `--min-records`,
-`--max-records`, `--records-sigma`, `--seed`.
+The other flags:
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--inputs` | 230 | L0 objects generated |
+| `--streams` | 2,477 | distinct streams in the bucket |
+| `--min-streams-per-object`, `--max-streams-per-object` | 2,200, 2,480 | streams one object carries (the most capped at `--streams`) |
+| `--median-records`, `--min-records`, `--max-records` | 10,900, 5,000, 29,000 | records per object, log-normal around the median, clamped |
+| `--records-sigma` | 0.35 | log-normal sigma of records per object |
+| `--seed` | 3819 | the generator's seed and the objects' writer id |
+| `--shape` | `profile` | `profile` or `cluster` (see "Cluster shape") |
+| `--fields N` | all 57 | the first N attribute field specs only (profile shape) |
+| `--drop-constant-fields` | off | omit the stream-constant cells (cluster shape or `--l0-dir`) |
+| `--expect-rows-per-stream-per-object MIN,MAX` | none | exit 1 unless rows per (object, stream) pair fall in the band |
+| `--l0-dir DIR` | none | read the L0 objects from DIR |
+| `--l0-reencode` | off | with `--l0-dir`, re-encode the objects with nothing dropped |
+| `--census` | off | print the run-space census and exit without compacting |
+| `--page-choice-ab` | off | the Exhaustive / Estimated re-encode |
+| `--copy-census` | off | run the copy census before compacting |
+| `--census-min-rows` | 1,024 | the copy census's minimum rows per copyable block |
 
 ## Output (stdout JSON)
 
 - `host`: arch, kernel, `available_parallelism`, `mem_total_kib`.
-- `generate_wall_s`: time spent building the bucket (not measured).
+- `generate_wall_s`: time spent building or reading the bucket (not
+  measured).
+- `l0_source`: null for a generated bucket. With `--l0-dir`: `dir`,
+  `files`, `skipped` (entries without the `.rseg` extension),
+  `stored_bytes`, `footer_records`, `writer_seq_first`, `writer_seq_last`,
+  `stream_constant_cells` and `reencoded`.
 - `shape`: values read back from the objects: `objects`,
   `distinct_streams_in_bucket`, and min/median/max/mean/sum spreads for
   `records_per_object`, `streams_per_object`, `blocks_per_object`,
@@ -212,11 +297,15 @@ Other knobs: `--streams`, `--min-streams-per-object`,
   Also `records_per_stream_per_object_x100`, `objects_consecutive_in_time`,
   and `first_object_fields`, with each field's type, null share and
   distinct count.
-- `workload`: cells counted by the generator over every record:
+- `workload`: cells counted by the generator over every record, or with
+  `--l0-dir` from the decoded rows: `shape` (`profile`, `cluster` or
+  `l0_dir`), `constant_fields_dropped`, `drop_arm_empty`,
   `records_counted`, `cells`, `constant_cells`, `omitted_constant_cells`,
   `fields_per_record`, `constant_cell_share`, the same two
   `_before_drop`, and `rows_per_stream_per_object` (records over (object,
-  stream) pairs). Only the cluster shape has constant cells.
+  stream) pairs). Of the generated shapes only the cluster shape has
+  constant cells; for `--l0-dir` objects they are the cells constant over
+  their whole stream.
 - `run`:
   - `config`: the resolved compactor settings, including
     `rlog_zstd_level` and `rlog_l1_part_memory_target_bytes`.
@@ -230,14 +319,42 @@ Other knobs: `--streams`, `--min-streams-per-object`,
   - Memory: `peaks`, `memory_target_flushes`.
   - `timeline`: event times and store-operation unions per phase.
   - `request_ledger`: requests and wire bytes per phase.
+  - `route`: `scatter`, `two_level` or `single_level`, from the request
+    ledger and the two-level events (see "What it does", item 9).
+  - `scatter`: the route's figures, null where the event that carries them
+    did not fire.
+    - From the request ledger: `scatter_rows`, `fallback_rows`,
+      `fallback_reason`.
+    - Event counts: `spill_events`, `built_events`, `refused_events`, and
+      the refusal's `refusal_detail` and `refusal_rows_read`.
+    - From the spill event: `spill_groups`, `inputs_per_group`,
+      `spill_workers`, `spill_rows`, `spill_fragments`,
+      `spill_scratch_bytes`, `spill_peak_tracked_bytes`, and
+      `scratch_over_stored` (scratch bytes over `inputs_stored_bytes`).
+      `spill_shape` holds the spill's group memory, estimates, heap and
+      fragment figures and their per-row ratios. The spill event on `main`
+      carries only the scratch bytes of them, so every `spill_shape` figure
+      but `scratch_per_row` prints null.
+    - From the built event: `group_memory_bytes`, `range_workers`,
+      `encode_tasks`, `window_budget_bytes`, `windows`,
+      `scratch_need_bytes`.
+    - `stages`: process CPU per record before the route, in the spill
+      (read-mode event to spill event), in the build (spill event to built
+      event) and after it, their wall, `route_share_of_process_cpu`, the
+      build's own read, order, append, cut and encode timers as wall per
+      record, and `part_put_wall_us_per_record`.
+  - `output_identity`: `l1_segment_keys` sorted, `l1_segments_blake3` over
+    every key and its bytes in that order, `compaction_record_key` and
+    `compaction_record_blake3`. Two runs that published the same objects
+    print the same values.
   - `two_level`:
-    - `route`: `two-level` or `single-level`.
     - `two_level_events`: the count of "rlog two-level merge (ADR-3853)"
       events.
     - `event_fields`: that event's fields, among them W1, W2, group size,
       runs, run blocks, ranges and encode builders.
     - `ledger`: the request ledger's level-1 groups and workers, level-2
-      workers and ranges, and encode builders.
+      workers and ranges, encode builders, and scratch bytes written and
+      read.
     - `split`: `level1_wall_s`, `level1_cpu_s`, `level1_cpu_us_per_record`,
       the same three for level 2, `plan_*`, `publish_*` and
       `levels_share_of_process_cpu`. Level 1 runs from the first read-mode
@@ -247,8 +364,11 @@ Other knobs: `--streams`, `--min-streams-per-object`,
       figures are null.
   - `profile`: null unless the run is profiled. When profiled, it holds
     `samples`, `phases`, `levels` (samples per merge level, each with its
-    own top 15 exclusive leaves), `leaf_exclusive_top15`,
-    `inclusive_top10_distinct_below_95pct` and the other profile fields.
+    own top 15 exclusive leaves), `scatter_stages` (samples per scatter
+    route stage by stack marker, 11 rows from "spill: partition" to "not
+    on a scatter stack", each with its top 12 exclusive leaves),
+    `leaf_exclusive_top15`, `inclusive_top10_distinct_below_95pct` and the
+    other profile fields.
 - `page_choice_ab`: null, or two rows (Exhaustive, then Estimated). Each row
   has `bytes`, `l1_l0_ratio`, `encode_thread_cpu_s`, `encode_wall_s`,
   `decode_thread_cpu_s` and `parts_byte_identical_to_published`.
@@ -276,11 +396,12 @@ Other knobs: `--streams`, `--min-streams-per-object`,
 
 The bin exits 1, after printing the document, when any of these is true:
 
-- **Realism band missed.** At `--inputs 230`, records/s per core (records
-  divided by process CPU) must fall within **8,000 to 70,000** inclusive.
-  Outside that range, the run is not profiling the production compactor:
-  either the compactor is broken, or the host is starved. At any other
-  `--inputs` the band is not applied, and `checks.realism` says so.
+- **Realism band missed.** At `--inputs 230` on a generated bucket,
+  records/s per core (records divided by process CPU) must fall within
+  **8,000 to 70,000** inclusive. Outside that range, the run is not
+  profiling the production compactor: either the compactor is broken, or
+  the host is starved. At any other bucket size, and with `--l0-dir`, the
+  band is not applied, and `checks.realism` says so.
 - **A figure is missing or duplicated.** The 11 figures in `RUN_FIGURES`
   (records in and out, L0 and L1 bytes, L1/L0, parts, read mode, wall,
   process CPU, CPU us per input row, records/s per core) must each appear
@@ -290,22 +411,40 @@ The bin exits 1, after printing the document, when any of these is true:
 - `workload.records_counted` differs from `records_in`.
 - Under `--shape cluster`, fields per record falls outside **25 to 35** or
   the constant-cell share outside **0.78 to 0.86** (the `_before_drop`
-  figures with `--drop-constant-fields`). With the drop, a constant cell
-  was written or none was omitted; without it, one was omitted.
+  figures with `--drop-constant-fields`).
+- With `--drop-constant-fields`, a constant cell was written, or on a
+  generated bucket none was omitted. Without the drop, one was omitted. An
+  `--l0-dir` drop that omitted nothing is an empty arm, reported in
+  `workload.drop_arm_empty`, not a failure.
 - With `--expect-rows-per-stream-per-object MIN,MAX`, rows per stream per
   object falls outside the band.
 - `records_in` differs from `records_out`.
 - `l1_parts` (from the compaction record) differs from
   `l1_parts_reported_by_outcome` (from the compaction outcome).
 - `publish_outcome` is anything other than `Published`.
-- `shape.objects` differs from `--inputs`.
+- `shape.objects` differs from `--inputs`, or with `--l0-dir` from the
+  count of objects read.
 - With `--page-choice-ab`: the rows are not Exhaustive then Estimated, or a
   row has no bytes, ratio or encode CPU.
 - On a profiled run: there are no samples, or the phase, leaf or inclusive
   table is empty, or attribution failed (`ravel_bench::profiling`).
-- With `--scratch-dir` (`check_two_level`), any of these:
-  - the route is not two-level, or the two-level event did not fire exactly
-    once;
+- With `--scatter` (`check_route`), any of these:
+  - `run.scatter.scatter_rows` differs from `records_in`, or
+    `fallback_rows` is not 0: the route did not build every record;
+  - `run.config.rlog_scatter_route` is not true, or a given
+    `--scatter-scratch-need-percent` differs from
+    `run.config.rlog_scatter_scratch_need_percent`;
+  - when the built event fired, a given `--scatter-group-memory-bytes`,
+    `--scatter-spill-workers`, `--scatter-encode-tasks` or
+    `--level2-workers` differs from the event's `group_memory_bytes`,
+    `spill_workers`, `encode_tasks` or `range_workers`.
+- With `--scratch-dir` and `--merge-resident-ceiling-bytes` and without
+  `--scatter` (`check_route`): the ledger's `level1_groups` is 0 or
+  missing.
+- With `--scratch-dir` and without `--scatter` (`check_two_level`), any of
+  these:
+  - `run.route` is not `two_level`, or the two-level event did not fire
+    exactly once;
   - one of the 7 `TWO_LEVEL_FIGURES` in `two_level.split` is not reported
     exactly once with a positive value;
   - the levels cover less than **0.80** of the process CPU, or more than
@@ -323,8 +462,19 @@ The bin exits 1, after printing the document, when any of these is true:
     bytes;
   - `overlap_cross_check_mismatches` is not 0.
 
-`realism_band_refuses_outside_8k_to_70k` checks the band's edges, and
-`check_copy_census_refuses_totals_off_by_one` the census checks.
+- With `--census`, which exits before compacting, so only these apply: a
+  census figure is missing or duplicated, the census rows differ from the
+  objects' records (`check_census`), or a workload band above is missed
+  (`check_census_workload`: the cluster bands and
+  `--expect-rows-per-stream-per-object`, whose figure must then be
+  present).
+
+`realism_band_refuses_outside_8k_to_70k` checks the band's edges,
+`check_copy_census_refuses_totals_off_by_one` the copy census checks, the
+`check_route_*` and `check_two_level_*` tests the route checks,
+`census_applies_the_workload_bands` and
+`census_reports_every_figure_once_and_checks_the_rows` the census checks,
+and `an_l0_dir_drop_that_omits_nothing_is_an_empty_arm` the empty arm.
 
 ## Copy census
 
@@ -486,7 +636,8 @@ census of one log bucket").
   stream-constant cells on the scatter route, one worker, cluster shape
   (issue #3853). Dropping the constant fields (82 % of cells) takes the
   median CPU from 20.39 to 10.50 us per input row (0.515); 49 rows per
-  stream per object instead of 7.7 costs 18.40 (0.902).
+  stream per object instead of 7.7 costs 18.40 (0.902 as the ratio of the
+  medians, 0.908 as the median of the per-repetition ratios).
 - [run-census-2026-12-10.md](run-census-2026-12-10.md): the run-space
   census (M0, issue #3853) of thirty consecutive L0 objects of one shard from
   a logs benchmark run. At m = 4, a = 0.723 and L = 9.29, a predicted CPU

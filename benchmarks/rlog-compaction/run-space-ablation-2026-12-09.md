@@ -33,12 +33,16 @@ B is the bucket with the constant cells removed entirely. A run-space path
 that still carries them would not make them free, so 0.515 is a floor for
 such a path, not its prediction.
 
-| Ratio | Measured (median of 3) | Per repetition | Pre-registered | Outcome |
+| Figure | Measured | Per repetition | Pre-registered | Outcome |
 |---|---|---|---|---|
-| A, us per row | 20.39 | 20.39, 22.11, 20.27 | 18 to 35 | inside |
-| B / A | 0.515 | 0.515, 0.565, 0.505 | 0.40 to 0.55; go at or below 0.55, kill at or above 0.70 | inside, go |
-| C / A | 0.902 | 0.935, 0.778, 0.908 | 0.85 to 1.00 | inside |
+| A, us per row | 20.39, the median of the 3 runs | 20.39, 22.11, 20.27 | 18 to 35 | inside |
+| B / A | 0.515, both as the ratio of the per-arm medians and as the median of the per-repetition ratios | 0.515, 0.565, 0.505 | 0.40 to 0.55; go at or below 0.55, kill at or above 0.70 | inside, go |
+| C / A | 0.902 as the ratio of the per-arm medians (18.40 over 20.39); 0.908 as the median of the per-repetition ratios | 0.935, 0.778, 0.908 | 0.85 to 1.00 | inside on both |
 | D / C | not measured | - | 0.35 to 0.50 | precondition failed, see "Arm D" |
+
+Every ratio here and under "Results" is computed from the two-decimal
+figures of the run table at the end of this file. The per-repetition ratio
+divides one repetition's arm by the same repetition's A.
 
 ## Stamp
 
@@ -159,11 +163,14 @@ CPU in every A, B and C run.
 | B | 10.50 | 0.16 | 1.91 | 8.42 | 11 | 39 | 48,750 | 1,331,457,090 |
 | C | 18.40 | 0.05 | 4.23 | 14.12 | 28 | 144 | 176,366 | 1,590,767,153 |
 
-| Stage | B / A | C / A |
-|---|---|---|
-| Spill | 0.309 | 0.686 |
-| Build | 0.603 | 1.011 |
-| Whole call | 0.515 | 0.902 |
+Each ratio is given on two bases: the ratio of the per-arm medians above,
+and the median of the three per-repetition ratios.
+
+| Stage | B / A, ratio of medians | B / A, median of ratios | C / A, ratio of medians | C / A, median of ratios |
+|---|---|---|---|---|
+| Spill | 0.309 | 0.311 | 0.684 | 0.689 |
+| Build | 0.603 | 0.603 | 1.011 | 1.016 |
+| Whole call | 0.515 | 0.515 | 0.902 | 0.908 |
 
 The build's own wall timers, in us per input row (median), are below. They
 are wall, not CPU, and the read-back timer varied from 2.23 to 8.37 across
@@ -177,17 +184,18 @@ A's three runs:
 
 Where the drop's saving lands:
 
-- Spill CPU fell to 0.31 of A's. The spill decodes, gathers and pushes
+- Spill CPU fell to 0.31 of A's on either basis. The spill decodes, gathers and pushes
   every cell, so this stage scales most directly with the cell count.
-- Build CPU fell to 0.60 of A's and is about four fifths of B's remaining
-  CPU. Its wall time is mostly encode, which still pays for the body, the
+- Build CPU fell to 0.60 of A's on either basis and is about four fifths
+  of B's remaining CPU. Its wall time is mostly encode, which still pays for the body, the
   timestamps, the severity and the per-record fields.
 - The L0 bytes hardly moved: 961,185,534 for A against 884,559,530 for B.
   Constant columns compress to almost nothing at rest, so their cost is CPU
   spent on decoded cells, not stored bytes.
 
 Longer runs per stream (C against A, at about the same rows) cut spill CPU to
-0.69 of A's and left build CPU unchanged (1.01).
+0.68 of A's as the ratio of medians (0.69 as the median of the
+per-repetition ratios) and left build CPU unchanged (1.01; 1.02).
 
 ### Arm D
 
