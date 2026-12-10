@@ -126,9 +126,7 @@ async fn records_by_ts(
 }
 
 async fn load_path(pq: &Path, m: &Mapping, path: LoadPath) -> Arc<dyn ObjectStoreBackend> {
-    load_rows(pq, m, path, 10_000)
-        .await
-        .expect("load succeeds")
+    load_rows(pq, m, path, 10_000).await.expect("load succeeds")
 }
 
 /// Load `pq` through `path`, reading `batch_rows` rows per Parquet batch.
@@ -165,12 +163,15 @@ async fn load_rows(
 }
 
 /// The row a load refused and its reason, for a load expected to stop at a
-/// row rejection.
-fn row_rejection(result: Result<Arc<dyn ObjectStoreBackend>, LoadError>) -> (u64, String) {
+/// row rejection. `what` names the load in a failure.
+fn row_rejection(
+    result: Result<Arc<dyn ObjectStoreBackend>, LoadError>,
+    what: &str,
+) -> (u64, String) {
     match result {
         Err(LoadError::RowRejected { row, reason, .. }) => (row, reason),
-        Err(other) => panic!("expected a row rejection, got: {other}"),
-        Ok(_) => panic!("expected a row rejection, the load succeeded"),
+        Err(other) => panic!("{what}: expected a row rejection, got: {other}"),
+        Ok(_) => panic!("{what}: expected a row rejection, the load succeeded"),
     }
 }
 
@@ -498,9 +499,9 @@ async fn load_map_key_reads_dictionary_encoded_keys_on_both_paths() {
 
 /// A `MapArray` sliced at a non-zero offset projects the rows of the slice,
 /// not the rows at the start of the map's children, and a refused row is
-/// named by its index in the slice. The Parquet reader does not hand the
-/// loader a sliced map, so this builds one in memory and runs both build
-/// paths on it.
+/// named by its index in the slice. No Parquet load option forces the reader
+/// to hand the loader a sliced map, so this builds one in memory and runs
+/// both build paths on it.
 #[test]
 fn map_key_projects_a_map_sliced_at_a_non_zero_offset() {
     let m = parse_mapping(MAPPING).expect("valid mapping");
@@ -538,7 +539,10 @@ fn map_key_projects_a_map_sliced_at_a_non_zero_offset() {
     let full_map = map_col(&rows);
     let got = project_map_key(&full_map.slice(2, 3), "ResourceAttributes", "k8s.pod.name")
         .expect("accepted");
-    assert_eq!(projected(&got.values), vec![Some("pod-a"), None, Some("pod-c")]);
+    assert_eq!(
+        projected(&got.values),
+        vec![Some("pod-a"), None, Some("pod-c")]
+    );
     assert_eq!(got.refusals, vec![(1, REPEATED_KEY.to_string())]);
 
     let sliced = batch_of(full_map).slice(2, 3);
@@ -617,7 +621,8 @@ async fn a_map_holding_map_key_twice_is_refused_naming_column_key_and_row() {
     let (_dir, pq) = write_parquet(&batch_of(map_col(&rows)));
     for path in [LoadPath::Row, LoadPath::Columnar] {
         for batch_rows in [10_000, 2] {
-            let got = row_rejection(load_rows(&pq, &m, path, batch_rows).await);
+            let what = format!("{path:?} batch_rows {batch_rows}");
+            let got = row_rejection(load_rows(&pq, &m, path, batch_rows).await, &what);
             assert_eq!(
                 got,
                 (3, REPEATED_KEY.to_string()),
@@ -709,7 +714,8 @@ async fn a_map_holding_a_null_key_is_refused_naming_column_key_and_row() {
     let m = parse_mapping(MAPPING).expect("valid mapping");
     for path in [LoadPath::Row, LoadPath::Columnar] {
         for batch_rows in [10_000, 2] {
-            let got = row_rejection(load_rows(&pq, &m, path, batch_rows).await);
+            let what = format!("{path:?} batch_rows {batch_rows}");
+            let got = row_rejection(load_rows(&pq, &m, path, batch_rows).await, &what);
             assert_eq!(
                 got,
                 (2, NULL_KEY.to_string()),

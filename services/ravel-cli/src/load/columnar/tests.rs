@@ -1104,8 +1104,9 @@ fn the_reference_build_reads_map_key_columns_like_production() {
         .collect();
     let seed = 0x5EED_0000_0000_0002;
     let (spans, mapping) = gen_spans_and_mapping(200, 2, &cols, seed, 30);
-    let want = build_columnar_batch_reference(&spans, &mapping, &LogIngestLimits::default(), NOW_NS)
-        .unwrap_or_else(|_| panic!("reference build"));
+    let want =
+        build_columnar_batch_reference(&spans, &mapping, &LogIngestLimits::default(), NOW_NS)
+            .unwrap_or_else(|_| panic!("reference build"));
     let names: Vec<&str> = want.dyn_columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
