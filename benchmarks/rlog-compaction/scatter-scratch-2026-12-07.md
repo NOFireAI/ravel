@@ -333,8 +333,10 @@ expands with `RunLogBatch::into_columnar(self)`, which moves the cell tier
 and returns it as it is when there are no run columns.
 
 Arms: main is 0718925 (the merge base of #5032), head is f3b106d (#5032
-before the fix), fix is 63ae079 (the fix; the commits after it on #5032
-change only comments, tests and this file). Same host as Stamp (kernel 7.0.0-1014-aws), rustc
+before the fix), fix is a79cf9e (#5032 with the fix). The fix arm was built
+from the fix round's first commit, which was later squashed into a79cf9e;
+a79cf9e's crates/ tree differs from that commit only in comments, test code
+and rustfmt layout, so building a79cf9e reproduces the fix arm. Same host as Stamp (kernel 7.0.0-1014-aws), rustc
 1.100.0, profile build and Commands as above at 4 GiB only, one worker.
 Main's profile binary has the scatter flags, so no environment switch was
 used. The three arms ran at once in each batch, on vCPU 2, 4 and 6, and
