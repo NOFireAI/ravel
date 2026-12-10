@@ -1190,7 +1190,8 @@ enum Command {
         /// `attrs_map_column` carries the unreserved attributes the mapping
         /// does not name up to the load's per-span attribute cap, and a span
         /// losing what the file cannot carry is counted as
-        /// `spans_with_unwritten_data`.
+        /// `spans_with_unwritten_data`. A logs mapping with a `map_key` entry
+        /// is refused.
         #[arg(long, value_name = "TOML")]
         mapping: std::path::PathBuf,
         /// Configured shard count, used to resolve the catalog. The tenant's

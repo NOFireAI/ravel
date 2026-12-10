@@ -133,8 +133,10 @@ pub(super) fn build_columnar_batch(
             continue;
         };
         for (ci, mi) in &cols.record {
-            let (cells, bytes) =
-                cell_capacity_hint(span.column(*ci), mapping.attributes[*mi].value_type);
+            let Ok(arr) = cols.column(span, *ci) else {
+                continue;
+            };
+            let (cells, bytes) = cell_capacity_hint(arr, mapping.attributes[*mi].value_type);
             let hint = &mut slot_hint[slot_of_attr[*mi]];
             hint.0 = hint.0.saturating_add(cells);
             hint.1 = hint.1.saturating_add(bytes);
@@ -201,28 +203,30 @@ pub(super) fn build_columnar_batch(
             .resource
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
                     *mi,
                     attr_src(
-                        span.column(*ci),
+                        cols.column(span, *ci)?,
                         mapping.resource_attributes[*mi].value_type,
                     ),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
         // The third element is the destination slot, resolved here from the
         // record batch's column index once per span, never per cell.
         let record: Vec<(usize, usize, AttrSrc)> = cols
             .record
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
                     *mi,
                     slot_of_attr[*mi],
-                    attr_src(span.column(*ci), mapping.attributes[*mi].value_type),
-                )
+                    attr_src(cols.column(span, *ci)?, mapping.attributes[*mi].value_type),
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
 
         for local in 0..span.num_rows() {
             let file_row = file_base + local as u64;
@@ -230,6 +234,10 @@ pub(super) fn build_columnar_batch(
                 row: file_row,
                 reason,
             };
+
+            // 0. a map_key projection's refusal of this row's map, as
+            // build_record checks it first.
+            cols.map_key_refusal(local).map_err(row_err)?;
 
             // 1. ts (required), not negative, and 2. future-skew bound, in
             // build_record order.
