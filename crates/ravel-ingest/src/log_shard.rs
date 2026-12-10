@@ -892,7 +892,11 @@ impl LogFlushCtx {
     /// [`LogWriteError::SegmentBuild`]. This is the only site that constructs
     /// `StreamIdCollision`, because the collision check itself lives in
     /// `finish()`, not in this module.
-    async fn run_flush(&self, pinned: LogPinnedFlush, grant: PublishGrant) {
+    ///
+    /// Returns the length of the RLOG object the flush encoded, whether or not
+    /// its PUTs then landed, or `None` when it encoded none. The actor learns
+    /// its size-trigger ratio from it ([`SizeRatio`]).
+    async fn run_flush(&self, pinned: LogPinnedFlush, grant: PublishGrant) -> Option<u64> {
         let LogPinnedFlush {
             tenant_hash,
             seq,
@@ -913,7 +917,7 @@ impl LogFlushCtx {
         let Ok(write_version) = WriteVersion::new(grant.version()) else {
             self.refuse_compat(tenant_hash, waiters, grant.unencodable());
             drop(charges);
-            return;
+            return None;
         };
         // One pass over the payload computes the commit-record fields
         // RlogWriter does not surface after `finish()`: the distinct stream
@@ -1091,7 +1095,7 @@ impl LogFlushCtx {
                     "ravel-ingest: write gate returned no log flush encode result"
                 );
                 self.ack_waiters(waiters, Err(LogWriteError::ShardUnavailable));
-                return;
+                return None;
             }
             None => {
                 // Deadline: see `GATE_DEADLINE_MESSAGE`.
@@ -1100,7 +1104,7 @@ impl LogFlushCtx {
                     waiters,
                     Err(LogWriteError::Abandoned(GATE_DEADLINE_MESSAGE.into())),
                 );
-                return;
+                return None;
             }
         };
         // Held to this flush's terminal outcome (every early `return` below is
@@ -1135,12 +1139,12 @@ impl LogFlushCtx {
             Err(RlogEncodeError::Finish(LogSegError::InconsistentStreamAttrs(msg))) => {
                 self.metrics.record_stream_id_collision();
                 self.ack_waiters(waiters, Err(LogWriteError::StreamIdCollision(msg)));
-                return;
+                return None;
             }
             Err(RlogEncodeError::Push(e) | RlogEncodeError::Finish(e)) => {
                 self.metrics.record_abandoned_input_rejected();
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
-                return;
+                return None;
             }
         };
         // Counted only once the encode completed: a refused object folded
@@ -1154,6 +1158,7 @@ impl LogFlushCtx {
         self.stage_timings.record_encode(encode_split);
 
         let data = Bytes::from(bytes);
+        let object_len = data.len() as u64;
 
         let data_key = match keys::data_key(
             &tenant_hash,
@@ -1168,7 +1173,7 @@ impl LogFlushCtx {
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
-                return;
+                return Some(object_len);
             }
         };
 
@@ -1185,7 +1190,7 @@ impl LogFlushCtx {
             .await
         {
             self.refuse_compat(tenant_hash, waiters, refused);
-            return;
+            return Some(object_len);
         }
 
         let data_put_start_ns = self.clock.now_ns();
@@ -1200,7 +1205,7 @@ impl LogFlushCtx {
             Ok(()) => {}
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, waiters, refused);
-                return;
+                return Some(object_len);
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
@@ -1211,7 +1216,7 @@ impl LogFlushCtx {
                             .into(),
                     )),
                 );
-                return;
+                return Some(object_len);
             }
         }
 
@@ -1269,7 +1274,7 @@ impl LogFlushCtx {
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
-                return;
+                return Some(object_len);
             }
         };
 
@@ -1306,6 +1311,7 @@ impl LogFlushCtx {
                 );
             }
         }
+        Some(object_len)
     }
 
     #[cfg(test)]
@@ -1555,17 +1561,92 @@ impl LogFlushCtx {
 /// mailbox and reports `ShardUnavailable`. A task ending by cancellation (never
 /// triggered in today's code; `flushes` is never explicitly aborted) is merely
 /// logged, since it carries no panic payload to propagate.
-fn handle_flush_join_result(shard: u32, result: Result<(), tokio::task::JoinError>) {
-    if let Err(join_err) = result {
-        if join_err.is_panic() {
-            std::panic::resume_unwind(join_err.into_panic());
+///
+/// Returns the task's [`FlushSizeSample`], if it produced one.
+fn handle_flush_join_result(
+    shard: u32,
+    result: Result<Option<FlushSizeSample>, tokio::task::JoinError>,
+) -> Option<FlushSizeSample> {
+    match result {
+        Ok(sample) => sample,
+        Err(join_err) => {
+            if join_err.is_panic() {
+                std::panic::resume_unwind(join_err.into_panic());
+            }
+            tracing::error!(
+                shard,
+                error = %join_err,
+                "ravel-ingest: log flush task ended abnormally (cancelled)"
+            );
+            None
         }
-        tracing::error!(
-            shard,
-            error = %join_err,
-            "ravel-ingest: log flush task ended abnormally (cancelled)"
-        );
     }
+}
+
+/// Most tenants one log shard keeps a learned [`SizeRatio`] for. A new tenant
+/// arriving at the limit first drops every tenant not holding a buffer, then
+/// clears the map if that is still too many; a forgotten tenant restarts at
+/// ratio 1, the unscaled trigger.
+const SIZE_RATIO_ENTRIES_MAX: usize = 4_096;
+
+/// One tenant's ratio of stored object bytes to the size trigger's raw
+/// object estimate ([`est_record_object_bytes`]), learned from its last flush
+/// whose raw estimate reached `min_flush_bytes` (issue #3853).
+///
+/// The raw estimate counts every key name and the stream blob once per row and
+/// every value uncompressed, so it runs many times the stored length on an
+/// attribute-heavy record. The size trigger compares the estimate times this
+/// ratio against `target_bytes`, so a flush fires near the stored size the
+/// target names. The ratio is held as the exact fraction `stored / estimated`,
+/// clamped to `[1/16, 1]`: at most 1, so the scaled trigger never fires on
+/// fewer rows than the raw one, and at least 1/16, so one highly compressible
+/// flush cannot stretch the next past sixteen times the raw estimate. The
+/// memory backstop, `min_flush_bytes`, the idle floor and the object backstop
+/// read the raw figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SizeRatio {
+    stored: u64,
+    estimated: u64,
+}
+
+impl SizeRatio {
+    const ONE: SizeRatio = SizeRatio {
+        stored: 1,
+        estimated: 1,
+    };
+    const FLOOR: SizeRatio = SizeRatio {
+        stored: 1,
+        estimated: 16,
+    };
+
+    /// The ratio of a flush that encoded `stored` bytes from a raw estimate of
+    /// `estimated`, clamped to `[1/16, 1]`.
+    fn learned(stored: u64, estimated: u64) -> SizeRatio {
+        if stored >= estimated {
+            SizeRatio::ONE
+        } else if u128::from(stored) * 16 <= u128::from(estimated) {
+            SizeRatio::FLOOR
+        } else {
+            SizeRatio { stored, estimated }
+        }
+    }
+
+    /// `flush_est_bytes` scaled by this ratio, rounded down.
+    fn scale(self, flush_est_bytes: usize) -> usize {
+        let scaled =
+            flush_est_bytes as u128 * u128::from(self.stored) / u128::from(self.estimated.max(1));
+        usize::try_from(scaled).unwrap_or(usize::MAX)
+    }
+}
+
+/// What a finished log flush task hands back to its actor: the raw size
+/// estimate its buffer flushed at and the length of the object it encoded.
+/// Produced only for a flush whose raw estimate reached `min_flush_bytes`.
+#[derive(Debug)]
+struct FlushSizeSample {
+    tenant: TenantId,
+    estimated: u64,
+    stored: u64,
 }
 
 /// RAII in-flight-flush accounting, the log-pipeline counterpart of
@@ -1635,9 +1716,12 @@ pub(crate) struct LogShardActor {
     /// before `FlushNow`/`Shutdown`/the channel-close drain return, and so the
     /// actor loop can opportunistically reap finished ones (the `select!` branch
     /// in `run`) rather than growing this set for the shard's whole lifetime.
-    flushes: JoinSet<()>,
+    flushes: JoinSet<Option<FlushSizeSample>>,
     rx: mpsc::Receiver<LogShardMsg>,
     tenants: HashMap<TenantId, LogTenantBuf>,
+    /// Each tenant's learned size-trigger ratio on this shard (issue #3853).
+    /// A tenant absent here has ratio 1.
+    size_ratios: HashMap<TenantId, SizeRatio>,
     /// The configured ADR-0069 ceiling, shared live with the router so the
     /// per-buffer memory backstop is a fraction of the limit the operator set.
     /// Read at trigger time rather than resolved once, because the router
@@ -1719,6 +1803,7 @@ impl LogShardActor {
             flushes: JoinSet::new(),
             rx,
             tenants: HashMap::new(),
+            size_ratios: HashMap::new(),
             backstop_ceiling,
             deferral_cap_ns: config.flush_deferral_cap_ns(),
             oldest_deferral_ns: None,
@@ -1820,7 +1905,9 @@ impl LogShardActor {
                     next_tick_ns = clock.now_ns().saturating_add(flush_tick_ns);
                 }
                 Some(result) = self.flushes.join_next(), if !self.flushes.is_empty() => {
-                    handle_flush_join_result(self.shard, result);
+                    if let Some(sample) = handle_flush_join_result(self.shard, result) {
+                        self.learn_size_ratio(sample);
+                    }
                     self.shares.prune();
                     self.flush_arrival_pending().await;
                     self.record_queued_flushes();
@@ -1911,7 +1998,7 @@ impl LogShardActor {
             .get(&tenant)
             .map(|b| {
                 size_trigger_fires(
-                    b.flush_est_bytes,
+                    self.size_trigger_est(&tenant, b),
                     b.est_bytes,
                     &self.config,
                     self.backstop_ceiling.get(),
@@ -1944,7 +2031,7 @@ impl LogShardActor {
         }
         let should_flush = self.tenants.get(&tenant).is_some_and(|buf| {
             size_trigger_fires(
-                buf.flush_est_bytes,
+                self.size_trigger_est(&tenant, buf),
                 buf.est_bytes,
                 &self.config,
                 self.backstop_ceiling.get(),
@@ -2231,7 +2318,8 @@ impl LogShardActor {
     /// The columnar counterpart of [`Self::handle_write`] (ADR-0109 decision 5):
     /// buffers one already-partitioned [`ColumnarLogBatch`] for `tenant`,
     /// refusing fail-loud if the buffer already holds row-major records. The
-    /// flush-trigger accounting (`flush_est_bytes >= target_bytes`, or
+    /// flush-trigger accounting (`flush_est_bytes` scaled by the tenant's
+    /// [`SizeRatio`] reaching `target_bytes`, or
     /// `est_bytes` past the memory backstop), the charge and waiter handling,
     /// and the size-flush path are identical to the row path.
     ///
@@ -2292,7 +2380,7 @@ impl LogShardActor {
             .get(&tenant)
             .map(|b| {
                 size_trigger_fires(
-                    b.flush_est_bytes,
+                    self.size_trigger_est(&tenant, b),
                     b.est_bytes,
                     &self.config,
                     self.backstop_ceiling.get(),
@@ -2592,10 +2680,40 @@ impl LogShardActor {
     /// loss, not a graceful shutdown racing its own flushes.
     async fn join_all_flushes(&mut self) {
         while let Some(result) = self.flushes.join_next().await {
-            handle_flush_join_result(self.shard, result);
+            if let Some(sample) = handle_flush_join_result(self.shard, result) {
+                self.learn_size_ratio(sample);
+            }
             self.record_queued_flushes();
         }
         self.shares.prune();
+    }
+
+    /// Records the ratio a finished flush measured as its tenant's size-trigger
+    /// ratio ([`SizeRatio`]), replacing the previous one.
+    fn learn_size_ratio(&mut self, sample: FlushSizeSample) {
+        let ratio = SizeRatio::learned(sample.stored, sample.estimated);
+        if self.size_ratios.len() >= SIZE_RATIO_ENTRIES_MAX
+            && !self.size_ratios.contains_key(&sample.tenant)
+        {
+            let tenants = &self.tenants;
+            self.size_ratios.retain(|t, _| tenants.contains_key(t));
+            if self.size_ratios.len() >= SIZE_RATIO_ENTRIES_MAX {
+                self.size_ratios.clear();
+            }
+        }
+        self.size_ratios.insert(sample.tenant, ratio);
+    }
+
+    /// The object figure the size trigger compares against `target_bytes`:
+    /// the buffer's raw object estimate scaled by its tenant's learned
+    /// [`SizeRatio`] (issue #3853). Every other reader of `flush_est_bytes`
+    /// takes the raw figure.
+    fn size_trigger_est(&self, tenant: &TenantId, buf: &LogTenantBuf) -> usize {
+        self.size_ratios
+            .get(tenant)
+            .copied()
+            .unwrap_or(SizeRatio::ONE)
+            .scale(buf.flush_est_bytes)
     }
 
     /// Whether `trigger` must be refused because this shard already has
@@ -3120,6 +3238,7 @@ impl LogShardActor {
         let LogTenantBuf {
             content,
             est_bytes,
+            flush_est_bytes,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             waiters,
@@ -3127,6 +3246,12 @@ impl LogShardActor {
             charges,
             ..
         } = buf;
+        // Issue #3853: only a flush whose raw estimate reached
+        // `min_flush_bytes` teaches its tenant a size-trigger ratio. A smaller
+        // object is dominated by fixed per-object bytes, so its ratio would
+        // overstate what a target-sized object stores per estimated byte.
+        let size_probe = (flush_est_bytes >= self.config.min_flush_bytes)
+            .then(|| (tenant.clone(), flush_est_bytes as u64));
         let payload = match content {
             BufContent::Rows(records) => FlushPayload::Rows(records),
             BufContent::Columnar(batches) => FlushPayload::Columnar(batches),
@@ -3257,7 +3382,7 @@ impl LogShardActor {
                     .is_none()
                 {
                     ctx.abandon_in_queue(pinned);
-                    return;
+                    return None;
                 }
                 // Wait for a flush permit here, off the actor. At the bound this task
                 // parks; the actor does not. The wait is this shard's
@@ -3308,7 +3433,7 @@ impl LogShardActor {
                             Some(deadline_ns) => deadline_ns,
                             None => {
                                 ctx.abandon_hour_bound(pinned);
-                                return;
+                                return None;
                             }
                         },
                     };
@@ -3322,12 +3447,12 @@ impl LogShardActor {
                             drop(permit);
                             if !stale_view_wait(clock.as_ref(), pinned.deadline_ns).await {
                                 ctx.abandon_compat(pinned, refused);
-                                return;
+                                return None;
                             }
                         }
                         Err(refused) => {
                             ctx.abandon_compat(pinned, refused);
-                            return;
+                            return None;
                         }
                     }
                 };
@@ -3348,17 +3473,25 @@ impl LogShardActor {
                         }
                         FloorCheck::Refuse(refused) => {
                             ctx.abandon_below_floor(pinned, refused);
-                            return;
+                            return None;
                         }
                     }
                 }
                 let started_ns = clock.now_ns();
-                ctx.run_flush(pinned, grant).await;
+                let object_len = ctx.run_flush(pinned, grant).await;
                 let off_actor_ns = clock.now_ns().saturating_sub(started_ns).max(0) as u64;
                 metrics.record_shard_off_actor_ns(shard, off_actor_ns);
+                object_len
             };
-            flush.await;
+            let object_len = flush.await;
             metrics.record_flush_phase(FlushPhase::Total, elapsed_ns(spawn_ns, clock.now_ns()));
+            size_probe
+                .zip(object_len)
+                .map(|((tenant, estimated), stored)| FlushSizeSample {
+                    tenant,
+                    estimated,
+                    stored,
+                })
         });
         self.record_queued_flushes();
     }
