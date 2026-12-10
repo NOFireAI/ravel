@@ -18,10 +18,10 @@ use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 use crate::block::PageEncodeJob;
 use crate::block::{
     BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
-    ColumnPlan, FastMap, FastSet, PageChoice, PageEncodeExecutor,
+    ColumnPlan, FastMap, FastSet, PageChoice, PageEncodeExecutor, RunCell,
 };
 use crate::bloom::BloomBuilder;
-use crate::columnar_batch::ColumnarLogBatch;
+use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn};
 use crate::encoding::Enc;
 use crate::error::LogSegError;
 use crate::field_dir::{FieldDir, FieldEntry};
@@ -42,6 +42,7 @@ use crate::record::{
 };
 use crate::rlog_bloom::encode_rlog_bloom_section;
 use crate::rlog_codec::{MAX_DICT_ENTRIES, encode_dict_ids, encode_dict_page};
+use crate::run_batch::RunLogBatch;
 use crate::skip_index::{Level0Entry, SkipIndex};
 use crate::stream_dir::{BorrowedStreamEntry, StreamDir};
 
@@ -129,10 +130,12 @@ pub struct RlogWriter {
     cfg: RlogConfig,
     identity: ObjectIdentity,
     records: Vec<LogRecord>,
-    /// Accumulated columnar batches (ADR-0109). A writer is row-major or
-    /// columnar for its lifetime, never both (decision 5): `push` and
-    /// `push_columnar` each refuse if the other has already been used.
-    batches: Vec<ColumnarLogBatch>,
+    /// Accumulated columnar batches (ADR-0109), each with its run tier
+    /// (ADR-3853, run-space input amendment). A writer is row-major or
+    /// columnar for its lifetime, never both (decision 5): `push` refuses once
+    /// a non-empty batch is buffered here, and `push_columnar` and `push_runs`
+    /// refuse once `push` has buffered a record.
+    batches: Vec<RunLogBatch>,
     indexed_fields: Vec<String>,
     /// The exact-key fields KEY_IDX indexes ([`RlogWriter::with_key_index_fields`]).
     key_index_fields: Vec<(String, KeyType)>,
@@ -502,14 +505,28 @@ impl RlogWriter {
     /// span every `push`. A writer that has already taken a row-major `push`
     /// refuses this (decision 5: a buffer is columnar or row, never both).
     pub fn push_columnar(&mut self, batch: ColumnarLogBatch) -> Result<(), LogSegError> {
+        self.refuse_row_major()?;
+        self.push_runs(RunLogBatch::from_cells(batch)?)
+    }
+
+    /// Buffers one run-form batch (ADR-3853, run-space input amendment). The
+    /// object is the one [`RlogWriter::push_columnar`] of
+    /// [`RunLogBatch::to_columnar`] writes, byte for byte; `push_columnar(b)`
+    /// is this call on [`RunLogBatch::from_cells`]`(b)`. A writer that has
+    /// already taken a row-major `push` refuses this.
+    pub fn push_runs(&mut self, batch: RunLogBatch) -> Result<(), LogSegError> {
+        self.refuse_row_major()?;
+        if batch.num_rows() > 0 {
+            self.batches.push(batch);
+        }
+        Ok(())
+    }
+
+    fn refuse_row_major(&self) -> Result<(), LogSegError> {
         if !self.records.is_empty() {
             return Err(LogSegError::LimitExceeded(
                 "columnar push into a row-major writer".into(),
             ));
-        }
-        batch.validate()?;
-        if !batch.is_empty() {
-            self.batches.push(batch);
         }
         Ok(())
     }
@@ -1383,17 +1400,17 @@ impl RlogWriter {
         mut encoder: BlockEncoder<'_>,
     ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
         let mut clock = SectionClock::start();
-        let batches = &self.batches;
-        let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
+        let run_batches = &self.batches;
+        let total_rows: usize = run_batches.iter().map(RunLogBatch::num_rows).sum();
         if total_rows == 0 {
             return Err(LogSegError::LimitExceeded("empty object".into()));
         }
-        let mut bases = Vec::with_capacity(batches.len());
+        let mut bases = Vec::with_capacity(run_batches.len());
         {
             let mut acc = 0usize;
-            for b in batches {
+            for b in run_batches {
                 bases.push(acc);
-                acc += b.num_rows;
+                acc += b.num_rows();
             }
         }
 
@@ -1401,13 +1418,12 @@ impl RlogWriter {
         // with the blob from the first batch that carried it; a second batch
         // claiming the same id with different bytes fails the whole object.
         let mut streams: BTreeMap<LogStreamId, &[u8]> = BTreeMap::new();
-        for b in batches {
+        for b in run_batches.iter().map(RunLogBatch::cells) {
             // `stream_attrs` must run parallel to `stream_ids` (the struct's own
-            // doc comment); `push_columnar` already enforces it via
-            // `ColumnarLogBatch::validate`, so this is redundant for every batch
-            // that reached `self.batches` that way. It stays as the refusal for a
-            // batch placed in `self.batches` without going through
-            // `push_columnar`: zipping the two unequal-length would silently drop
+            // doc comment); `RunLogBatch::new` already enforces it via
+            // `ColumnarLogBatch::validate`, so no batch in `self.batches` fails
+            // this. It stays as a typed refusal rather than an assumption:
+            // zipping the two unequal-length would silently drop
             // whichever ids or blobs fall past the shorter one's end, and a
             // dropped id is one the directory below never learns about, so it
             // would later miss the stream-ref remap built from `sorted_ids`
@@ -1448,13 +1464,6 @@ impl RlogWriter {
             }
         }
         let sorted_ids: Vec<LogStreamId> = streams.keys().copied().collect();
-
-        // Each clustering key's value per global row, read from the same
-        // first per-record occurrence the row path reads.
-        let key_values: Vec<Vec<Option<KeyValue>>> = match &cluster {
-            None => Vec::new(),
-            Some(order) => columnar_key_values(order, batches, &bases, total_rows),
-        };
         clock.lap(Section::SortGroup);
 
         let indexed_names: std::collections::HashSet<&str> =
@@ -1472,14 +1481,20 @@ impl RlogWriter {
             .collect();
 
         // Dynamic column assignment: distinct (name, type) over every batch's
-        // dynamic columns (each is one (name, type) pair), plus the
+        // dynamic columns (each is one (name, type) pair) in both tiers, a run
+        // column counting once some run's set lists it, plus the
         // stream-level-only columns build_object grants, sorted by
         // (name bytes, type), reordered by `chunk_order` and truncated at
         // max_dynamic_columns.
         let mut distinct: BTreeSet<(String, u8)> = BTreeSet::new();
-        for b in batches {
-            for c in &b.dyn_columns {
+        for b in run_batches {
+            for c in &b.cells().dyn_columns {
                 distinct.insert((c.name.clone(), c.field_type.to_u8()));
+            }
+            for (c, listed) in b.run_columns().iter().zip(listed_run_columns(b)) {
+                if listed {
+                    distinct.insert((c.name().to_string(), c.field_type().to_u8()));
+                }
             }
         }
         for blob in streams.values() {
@@ -1558,6 +1573,26 @@ impl RlogWriter {
             }
         }
 
+        // Each batch's run tier, resolved against the object-wide column set
+        // only now that it is known: whether a run column fits the budget
+        // depends on every batch and on the stream grants, not on its own
+        // batch. A run column past the budget reaches `attrs_raw` cell by
+        // cell, as its expansion would; one inside it stays run-form.
+        let tiers: Vec<RunTier<'_>> = run_batches
+            .iter()
+            .map(|b| RunTier::new(b, &column_of, &tracked_slot))
+            .collect();
+        let batch_refs: Vec<&ColumnarLogBatch> =
+            run_batches.iter().map(RunLogBatch::cells).collect();
+        let batches: &[&ColumnarLogBatch] = &batch_refs;
+
+        // Each clustering key's value per global row, read from the same
+        // first per-record occurrence the row path reads.
+        let key_values: Vec<Vec<Option<KeyValue>>> = match &cluster {
+            None => Vec::new(),
+            Some(order) => columnar_key_values(order, &tiers, &bases, total_rows),
+        };
+
         clock.lap(Section::ColumnBuild);
 
         // Per-global-row fixed columns and derived data, built column by column
@@ -1627,6 +1662,23 @@ impl RlogWriter {
             }
         }
 
+        // One object-wide constant set id per global row: batch `bi`'s set `s`
+        // is `set_base[bi] + s`.
+        let mut set_base: Vec<u32> = Vec::with_capacity(tiers.len());
+        let mut g_set: Vec<u32> = Vec::with_capacity(total_rows);
+        {
+            let mut next = 0u32;
+            for t in &tiers {
+                set_base.push(next);
+                for k in 0..t.batch.num_runs() {
+                    if let Some((rows, set)) = t.batch.run(k) {
+                        g_set.extend(std::iter::repeat_n(next + set, rows.len()));
+                    }
+                }
+                next = next.saturating_add(t.batch.num_sets() as u32);
+            }
+        }
+
         clock.lap(Section::SortGroup);
 
         // Per (batch, dyn column) constants the per-row loop below would
@@ -1672,12 +1724,26 @@ impl RlogWriter {
         // estimate reads source cell sizes without copying any value. An
         // overflowed cell is rebuilt as the attribute the row path held (the
         // original `List`/`Map` for a nested `Bytes` cell).
+        //
+        // A run column inside the budget adds its value's estimate once per
+        // set; each row of a run then takes its set's sum. One past the budget
+        // folds into `attrs_raw` at the place its expansion has: a cell-tier
+        // column of its `(name, type)` holds it there, else it follows every
+        // cell-tier column.
         let mut g_overflow: Vec<Vec<(String, AttrValue)>> = vec![Vec::new(); total_rows];
         let mut g_est_dyn: Vec<usize> = vec![0; total_rows];
         for (bi, b) in batches.iter().enumerate() {
             let base = bases[bi];
-            for c in &b.dyn_columns {
+            let t = &tiers[bi];
+            for (ci, c) in b.dyn_columns.iter().enumerate() {
                 let in_budget = column_lookup(&column_of, &c.name, c.field_type.to_u8()).is_some();
+                if let (false, Some(rc)) = (in_budget, t.cell_run[ci]) {
+                    t.for_each_cell(Some(c), rc, |row, cells, slot| {
+                        g_overflow[base + row].push((c.name.clone(), cells.value(slot)?));
+                        Ok(())
+                    })?;
+                    continue;
+                }
                 let mut slot = 0usize;
                 for row in 0..b.num_rows {
                     if !c.validity.get(row) {
@@ -1690,6 +1756,39 @@ impl RlogWriter {
                         g_est_dyn[grow] += c.cells.estimate(cell);
                     } else {
                         g_overflow[grow].push((c.name.clone(), c.cells.value(cell)?));
+                    }
+                }
+            }
+            for &rc in &t.run_only {
+                if t.meta[rc].column_id.is_none() {
+                    let name = t.batch.run_columns()[rc].name();
+                    t.for_each_cell(None, rc, |row, cells, slot| {
+                        g_overflow[base + row].push((name.to_string(), cells.value(slot)?));
+                        Ok(())
+                    })?;
+                }
+            }
+            let set_estimates: Vec<usize> = (0..t.batch.num_sets())
+                .map(|s| {
+                    t.batch
+                        .set(s)
+                        .iter()
+                        .filter(|(rc, _)| t.meta[*rc as usize].column_id.is_some())
+                        .map(|&(rc, entry)| {
+                            t.batch.run_columns()[rc as usize]
+                                .values()
+                                .estimate(entry as usize)
+                        })
+                        .sum()
+                })
+                .collect();
+            for k in 0..t.batch.num_runs() {
+                if let Some((rows, set)) = t.batch.run(k) {
+                    let est = set_estimates[set as usize];
+                    if est > 0 {
+                        for e in &mut g_est_dyn[base + rows.start..base + rows.end] {
+                            *e += est;
+                        }
                     }
                 }
             }
@@ -1726,7 +1825,7 @@ impl RlogWriter {
             // Which plans keep the dictionary path is decided over every
             // contributor before any per-row id table is allocated, so a plan
             // with a plain contributor never pays for one.
-            for b in batches {
+            for (b, t) in batches.iter().zip(&tiers) {
                 for (ci, c) in b.dyn_columns.iter().enumerate() {
                     if !matches!(c.field_type, FieldType::Str | FieldType::Bytes) {
                         continue;
@@ -1736,6 +1835,16 @@ impl RlogWriter {
                     };
                     if b.dyn_col_dicts.get(ci).and_then(Option::as_ref).is_none() {
                         plan_uses_dict[plan_of_cid[&cid]] = false; // plain contributor
+                    }
+                }
+                // A run column with no cell-tier column of its (name, type)
+                // expands with no dictionary: a plain contributor.
+                for &rc in &t.run_only {
+                    let column = &t.batch.run_columns()[rc];
+                    if let (Some(cid), FieldType::Str | FieldType::Bytes) =
+                        (t.meta[rc].column_id, column.field_type())
+                    {
+                        plan_uses_dict[plan_of_cid[&cid]] = false;
                     }
                 }
             }
@@ -1761,19 +1870,61 @@ impl RlogWriter {
                     let Some(d) = b.dyn_col_dicts.get(ci).and_then(Option::as_ref) else {
                         continue;
                     };
-                    let mut slot = 0usize;
-                    for row in 0..b.num_rows {
-                        if !c.validity.get(row) {
-                            continue;
-                        }
-                        let val = &d.distinct[d.ids[slot] as usize];
-                        slot += 1;
+                    let mut intern = |val: &[u8]| -> u32 {
                         let next = global_dict[pi].len() as u32;
-                        let gid = *interners[pi].entry(val.clone()).or_insert_with(|| {
-                            global_dict[pi].push(val.clone());
+                        *interners[pi].entry(val.to_vec()).or_insert_with(|| {
+                            global_dict[pi].push(val.to_vec());
                             next
-                        });
-                        col_dict_ids[pi][base + row] = Some(gid);
+                        })
+                    };
+                    let Some(rc) = tiers[bi].cell_run[ci] else {
+                        let mut slot = 0usize;
+                        for row in 0..b.num_rows {
+                            if !c.validity.get(row) {
+                                continue;
+                            }
+                            let val = &d.distinct[d.ids[slot] as usize];
+                            slot += 1;
+                            col_dict_ids[pi][base + row] = Some(intern(val));
+                        }
+                        continue;
+                    };
+                    // The run values of this column are probed once per table
+                    // entry, in the order the expansion first meets them.
+                    let t = &tiers[bi];
+                    let table = t.batch.run_columns()[rc].values();
+                    let mut entry_gid: Vec<Option<u32>> = vec![None; table.len()];
+                    let mut slot = 0usize;
+                    for k in 0..t.batch.num_runs() {
+                        let Some((rows, set)) = t.batch.run(k) else {
+                            continue;
+                        };
+                        match t.entry(rc, set) {
+                            Some(entry) => {
+                                let gid = match entry_gid[entry] {
+                                    Some(gid) => gid,
+                                    None => {
+                                        let gid = intern(table.bytes_at(entry).unwrap_or_default());
+                                        entry_gid[entry] = Some(gid);
+                                        gid
+                                    }
+                                };
+                                for id in &mut col_dict_ids[pi][base + rows.start..base + rows.end]
+                                {
+                                    *id = Some(gid);
+                                }
+                            }
+                            None => {
+                                for row in rows {
+                                    if !c.validity.get(row) {
+                                        continue;
+                                    }
+                                    let val = &d.distinct[d.ids[slot] as usize];
+                                    slot += 1;
+                                    col_dict_ids[pi][base + row] = Some(intern(val));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1872,6 +2023,9 @@ impl RlogWriter {
         // batches, and the end offset of each block row's cells.
         let mut blk_cells: Vec<(u32, CellRef<'_>)> = Vec::new();
         let mut blk_cell_ends: Vec<u32> = Vec::new();
+        // One block's in-budget run-form cells, one per (stretch of
+        // consecutive block rows on one constant set, set pair).
+        let mut blk_runs: Vec<RunCell<'_>> = Vec::new();
         // Whether a dynamic column's cells feed the token bloom one by one,
         // indexed by `column id - FIRST_DYNAMIC_COL`: a plain-path Str column
         // the bloom scope covers.
@@ -1901,6 +2055,30 @@ impl RlogWriter {
             // No cell value is copied for the page (#682, #4969).
             blk_cells.clear();
             blk_cell_ends.clear();
+            blk_runs.clear();
+            {
+                let mut li = 0usize;
+                while li < block_rows.len() {
+                    let set_id = g_set[block_rows[li]];
+                    let mut end = li + 1;
+                    while end < block_rows.len() && g_set[block_rows[end]] == set_id {
+                        end += 1;
+                    }
+                    let bi = g_batch[block_rows[li]] as usize;
+                    let t = &tiers[bi];
+                    for &(rc, entry) in t.batch.set(set_id.wrapping_sub(set_base[bi]) as usize) {
+                        let (rc, entry) = (rc as usize, entry as usize);
+                        if let Some(cid) = t.meta[rc].column_id {
+                            blk_runs.push(RunCell {
+                                column_id: cid,
+                                cell: CellRef::of(t.batch.run_columns()[rc].values(), entry),
+                                rows: li..end,
+                            });
+                        }
+                    }
+                    li = end;
+                }
+            }
             blk_indexed.clear();
             blk_indexed_ends.clear();
             blk_stat.clear();
@@ -1938,6 +2116,26 @@ impl RlogWriter {
                         }
                     }
                 }
+                // The row's run-form cells reach the page through `blk_runs`;
+                // only the tracked ones are stamped here, row by row.
+                let t = &tiers[bi];
+                let set = g_set[grow].wrapping_sub(set_base[bi]) as usize;
+                for &(rc, entry) in &t.tracked[set] {
+                    let values = t.batch.run_columns()[rc].values();
+                    let meta = &t.meta[rc];
+                    let Some(slot) = meta.slot else {
+                        continue;
+                    };
+                    if meta.column_id.is_some() {
+                        stamp.push_columnar(
+                            slot,
+                            values.field_type().to_u8(),
+                            values.column_value(entry),
+                        );
+                    } else {
+                        stamp.push_overflow(slot, values.value(entry)?);
+                    }
+                }
                 for (k, v) in &b.residual_attrs[local] {
                     if let Some(&slot) = tracked_slot.get(k.as_str()) {
                         stamp.push_overflow(slot, v.clone());
@@ -1973,6 +2171,10 @@ impl RlogWriter {
             for (cid, _) in &blk_cells {
                 present_cols.insert(*cid);
                 *col_present.entry(*cid).or_insert(0) += 1;
+            }
+            for r in &blk_runs {
+                present_cols.insert(r.column_id);
+                *col_present.entry(r.column_id).or_insert(0) += r.rows.len() as u64;
             }
             let mut plan_cols: BTreeSet<u32> = present_cols.clone();
             for (cid, _) in &blk_stat {
@@ -2058,7 +2260,12 @@ impl RlogWriter {
                 str_dicts: &str_dicts_v,
             };
             clock.lap(Section::ColumnBuild);
-            let out = encoder.borrowed(&input, self.cfg.zstd_level, self.cfg.page_choice)?;
+            let out = encoder.borrowed_runs(
+                &input,
+                &blk_runs,
+                self.cfg.zstd_level,
+                self.cfg.page_choice,
+            )?;
             clock.lap(Section::PageEncode);
 
             // POSTINGS over each row's merged-view indexed terms, in its own
@@ -2116,6 +2323,15 @@ impl RlogWriter {
                         && let Some(vals) = bloom_cells.get_mut(col)
                     {
                         vals.push(bytes);
+                    }
+                }
+                for r in &blk_runs {
+                    let col = r.column_id.wrapping_sub(FIRST_DYNAMIC_COL) as usize;
+                    if let CellRef::Str(bytes) = r.cell
+                        && cell_bloom.get(col).copied().unwrap_or(false)
+                        && let Some(vals) = bloom_cells.get_mut(col)
+                    {
+                        vals.extend(std::iter::repeat_n(bytes, r.rows.len()));
                     }
                 }
                 for ((_, _, cid), vals) in columns.iter().zip(bloom_cells.iter_mut()) {
@@ -2190,6 +2406,7 @@ impl RlogWriter {
         drop(g_span);
         drop(g_stream_id);
         drop(g_batch);
+        drop(g_set);
         drop(g_stream_ref);
         drop(g_body);
         drop(g_sevtext);
@@ -2414,6 +2631,146 @@ impl RlogWriter {
             },
             clock,
         ))
+    }
+}
+
+/// For each run column of `b`, whether the set of some run lists it.
+fn listed_run_columns(b: &RunLogBatch) -> Vec<bool> {
+    let mut listed = vec![false; b.run_columns().len()];
+    for k in 0..b.num_runs() {
+        if let Some((_, set)) = b.run(k) {
+            for &(column, _) in b.set(set as usize) {
+                if let Some(l) = listed.get_mut(column as usize) {
+                    *l = true;
+                }
+            }
+        }
+    }
+    listed
+}
+
+const NO_RUN_ENTRY: u32 = u32::MAX;
+
+/// One pushed batch's run tier as the columnar build reads it: the dynamic
+/// columns of [`RunLogBatch::to_columnar`] without expanding them. Expansion
+/// keeps each cell-tier column in place, holding the run values of its
+/// `(name, type)` too, and appends the run columns some run's set lists and
+/// no cell-tier column shares, in `(name, type)` order.
+struct RunTier<'a> {
+    batch: &'a RunLogBatch,
+    /// `entries[rc][s]`: the table entry set `s` gives run column `rc`, or
+    /// [`NO_RUN_ENTRY`].
+    entries: Vec<Vec<u32>>,
+    /// Per cell-tier column, the run column of its `(name, type)` that some
+    /// run's set lists.
+    cell_run: Vec<Option<usize>>,
+    /// The run columns some run's set lists and no cell-tier column shares,
+    /// ascending.
+    run_only: Vec<usize>,
+    /// Per run column, its in-budget dynamic column and tracked slot.
+    meta: Vec<DynColMeta>,
+    /// Per set, its `(run column, entry)` pairs whose name has a tracked
+    /// slot: the ones the per-row stamp reads.
+    tracked: Vec<Vec<(usize, usize)>>,
+}
+
+impl<'a> RunTier<'a> {
+    fn new(
+        batch: &'a RunLogBatch,
+        column_of: &ColumnIndex,
+        tracked_slot: &HashMap<&str, u32>,
+    ) -> Self {
+        let columns = batch.run_columns();
+        let mut entries = vec![vec![NO_RUN_ENTRY; batch.num_sets()]; columns.len()];
+        for s in 0..batch.num_sets() {
+            for &(rc, entry) in batch.set(s) {
+                if let Some(e) = entries.get_mut(rc as usize).and_then(|e| e.get_mut(s)) {
+                    *e = entry;
+                }
+            }
+        }
+        let listed = listed_run_columns(batch);
+        let cells = &batch.cells().dyn_columns;
+        let mut cell_run = vec![None; cells.len()];
+        let mut run_only = Vec::new();
+        for (rc, column) in columns.iter().enumerate() {
+            if !listed[rc] {
+                continue;
+            }
+            match cells
+                .iter()
+                .position(|c| c.name == column.name() && c.field_type == column.field_type())
+            {
+                Some(ci) => cell_run[ci] = Some(rc),
+                None => run_only.push(rc),
+            }
+        }
+        let meta: Vec<DynColMeta> = columns
+            .iter()
+            .map(|c| DynColMeta {
+                column_id: column_lookup(column_of, c.name(), c.field_type().to_u8()),
+                slot: tracked_slot.get(c.name()).copied(),
+            })
+            .collect();
+        let tracked = (0..batch.num_sets())
+            .map(|s| {
+                batch
+                    .set(s)
+                    .iter()
+                    .map(|&(rc, entry)| (rc as usize, entry as usize))
+                    .filter(|&(rc, _)| meta.get(rc).is_some_and(|m| m.slot.is_some()))
+                    .collect()
+            })
+            .collect();
+        RunTier {
+            batch,
+            entries,
+            cell_run,
+            run_only,
+            meta,
+            tracked,
+        }
+    }
+
+    /// The table entry set `set` gives run column `rc`.
+    fn entry(&self, rc: usize, set: u32) -> Option<usize> {
+        match self.entries[rc][set as usize] {
+            NO_RUN_ENTRY => None,
+            e => Some(e as usize),
+        }
+    }
+
+    /// Calls `f(row, cells, slot)` for every present cell of the expanded
+    /// column of run column `rc`, merged with `cell`'s cells, in row order.
+    fn for_each_cell(
+        &self,
+        cell: Option<&'a DynColumn>,
+        rc: usize,
+        mut f: impl FnMut(usize, &'a DynCells, usize) -> Result<(), LogSegError>,
+    ) -> Result<(), LogSegError> {
+        let table = self.batch.run_columns()[rc].values();
+        let mut slot = 0usize;
+        for k in 0..self.batch.num_runs() {
+            let Some((rows, set)) = self.batch.run(k) else {
+                continue;
+            };
+            if let Some(entry) = self.entry(rc, set) {
+                for row in rows {
+                    f(row, table, entry)?;
+                }
+                continue;
+            }
+            let Some(c) = cell else {
+                continue;
+            };
+            for row in rows {
+                if c.validity.get(row) {
+                    f(row, &c.cells, slot)?;
+                    slot += 1;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3615,7 +3972,7 @@ fn record_key_value(attrs: &[(String, AttrValue)], name: &str, ty: FieldType) ->
 /// residual attributes hold only later ones.
 fn columnar_key_values(
     order: &ClusterOrder,
-    batches: &[ColumnarLogBatch],
+    tiers: &[RunTier<'_>],
     bases: &[usize],
     total_rows: usize,
 ) -> Vec<Vec<Option<KeyValue>>> {
@@ -3624,7 +3981,27 @@ fn columnar_key_values(
         .iter()
         .map(|(name, ty)| {
             let mut values: Vec<Option<KeyValue>> = vec![None; total_rows];
-            for (b, &base) in batches.iter().zip(bases) {
+            for (t, &base) in tiers.iter().zip(bases) {
+                let b = t.batch.cells();
+                // A row holds a (name, type) in one tier at most, so its run
+                // value, where its set lists one, is its first occurrence.
+                for (rc, column) in t.batch.run_columns().iter().enumerate() {
+                    if column.name() != name.as_str() || column.field_type() != *ty {
+                        continue;
+                    }
+                    for k in 0..t.batch.num_runs() {
+                        let Some((rows, set)) = t.batch.run(k) else {
+                            continue;
+                        };
+                        let Some(entry) = t.entry(rc, set) else {
+                            continue;
+                        };
+                        let key = column_key_value(column.values().column_value(entry));
+                        for v in &mut values[base + rows.start..base + rows.end] {
+                            *v = key.clone();
+                        }
+                    }
+                }
                 for c in b
                     .dyn_columns
                     .iter()
@@ -5162,16 +5539,8 @@ mod tests {
         );
         let mut w = RlogWriter::new(RlogConfig::default(), identity());
         let err = w
-            .push_columnar(batch.clone())
+            .push_columnar(batch)
             .expect_err("a stream id with no stream_attrs blob must be refused at push");
-        assert_malformed(err, &uncovered.to_hex());
-
-        // The build step keeps its own check for a batch that bypassed push.
-        let mut w = RlogWriter::new(RlogConfig::default(), identity());
-        w.batches.push(batch);
-        let err = w
-            .finish()
-            .expect_err("a stream id with no stream_attrs blob must be refused at build");
         assert_malformed(err, &uncovered.to_hex());
     }
 
@@ -5205,15 +5574,8 @@ mod tests {
         );
         let mut w = RlogWriter::new(RlogConfig::default(), identity());
         let err = w
-            .push_columnar(batch.clone())
+            .push_columnar(batch)
             .expect_err("an uncovered stream id must be refused at push even if unreferenced");
-        assert_malformed(err, &uncovered.to_hex());
-
-        let mut w = RlogWriter::new(RlogConfig::default(), identity());
-        w.batches.push(batch);
-        let err = w
-            .finish()
-            .expect_err("an uncovered stream id must be refused at build even if unreferenced");
         assert_malformed(err, &uncovered.to_hex());
     }
 
