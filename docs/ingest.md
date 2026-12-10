@@ -648,7 +648,18 @@ Single task per shard. No locks on the hot path; all state actor-local:
   `target_bytes` and writes objects that multiply the request cost of every
   stored terabyte. The same split applies on all three signals
   (`est_record_bytes`/`est_record_object_bytes` for logs,
-  `est_span_bytes`/`est_span_object_bytes` for spans).
+  `est_span_bytes`/`est_span_object_bytes` for spans), but counting text
+  once per series is the metrics model only. The log object estimate counts,
+  for every record, the body, the severity text, the stream attribute blob
+  and every attribute's key name and value bytes, plus 48 fixed bytes. The
+  span object estimate counts, for every span, the name, the status message
+  and every attribute's key and value bytes, plus 64 fixed bytes. Both are
+  upper bounds on the stored object, because the writers dictionary-encode or
+  intern repeated keys and compress their blocks. On a measured log shape of
+  about 30 attributes per record the estimate was about 12 times the stored
+  bytes, so size-triggered objects came out at 0.7 to 0.8 MB against the
+  8 MiB default `target_bytes`. The span estimate has not been measured
+  against stored bytes.
 - `oldest_ns`: ingest-arrival time of the oldest buffered point
 - `waiters: Vec<oneshot::Sender<...>>` for strict-mode acks in this flush window
 - writer identity: (writer_id uuid, epoch, next_seq) owned by the process
