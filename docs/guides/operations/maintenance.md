@@ -613,8 +613,18 @@ down to one. A worker needs `8/3` times the memory split target:
 route refuses the unit as `worker_memory` before the spill. The `scatter
 route built the unit` line reports the plan: `spill_workers`,
 `group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
-and `worker_share_bytes`, and `spill_worker_bound` and `range_worker_bound`,
-each `cores`, `memory` or `configured`, for what set that worker count.
+and `worker_share_bytes`, and `spill_worker_bound`, `group_memory_bound`,
+`encode_task_bound` and `range_worker_bound`, each `cores`, `memory` or
+`configured` (`group_memory_bound` is `default` at the 256 MiB cap), for
+what set that figure. The line also carries `stored_bytes`, the inputs'
+stored bytes the scratch need is taken from, and the build's wall timers
+summed over its tasks: `read_ns`, `order_ns`, `append_ns`, `cut_ns` and
+`encode_ns`. The spill workers, group memory, encode tasks and scratch need
+percentage can also be set by compactor settings that no command-line flag
+reaches yet (the profile binary `rlog_compaction_profile` sets them); a set
+spill worker count runs as given, even above the core share, and the route
+refuses the unit as `worker_memory` when those workers do not fit `U`
+together.
 Tracked memory covers the ordering window and each worker's open and
 encoding segments. The batch of rows between them is not tracked while it
 fills, and is handed on at the end of each window. A window can pass its

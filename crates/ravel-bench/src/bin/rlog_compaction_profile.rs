@@ -25,6 +25,49 @@
 //! set. A two-level run reports level-1 and level-2 wall, process CPU and CPU
 //! per record, split at the compactor's own tracing events.
 //!
+//! `--scatter` adds the one-pass scatter route (ADR-3853 S2, issue #4976)
+//! and `--scatter-scratch-need-percent` sets its scratch need. Every run
+//! reports which route built the bucket from the request ledger
+//! (`two_level`, `scatter` or `single_level`), the route's counters and stage
+//! split, and an output identity (the sorted L1 segment keys and blake3
+//! hashes of the segments and the compaction record) for a text diff
+//! between runs. With `--scatter` the run exits non-zero unless the route
+//! built every record; without it, a scratch directory and a resident
+//! ceiling must have produced level-1 groups.
+//!
+//! `--scatter-group-memory-bytes`, `--scatter-spill-workers` and
+//! `--scatter-encode-tasks` set the route's spill group share, spill workers
+//! and part encode tasks; its range workers follow `--level2-workers`.
+//! `--fields N` builds the bucket with only the first N attribute field
+//! specs. A scatter run reports the spill's shape from the spill event:
+//! rows and pieces per fragment, and per row the decode-ceiling estimate
+//! the groups are priced by, the decoded and gathered heap, the fragment
+//! heap and the scratch bytes. The spill event on `main` carries only the
+//! scratch bytes of those, so every other `spill_shape` figure prints null
+//! (the route's built event still reports the group memory). Under
+//! `profiling` it lists the top 12 leaf
+//! frames of each scatter stage.
+//!
+//! `--shape cluster` (issue #3853) gives each stream one field set, drawn by
+//! the cluster rule of the logs ingest CPU bench: its host's 3 fields plus
+//! 22 to 32 drawn fields, of which 10 % (rounded half up) per-record enum
+//! fields, as many
+//! per-record high-cardinality fields, and the rest constant for the stream
+//! over the whole bucket; bodies run 100 to 200 bytes.
+//! `--drop-constant-fields` builds the same records without the constant
+//! fields. Every run reports fields per record, the constant-cell share and
+//! rows per stream per object under `workload`, and CPU us per input row.
+//!
+//! `--l0-dir DIR` (issue #3853, M0) reads the bucket's L0 objects from the
+//! `.rseg` files of a directory instead of generating them, keeping their
+//! bytes; with `--drop-constant-fields` it re-encodes them without the cells
+//! constant over their whole stream, and `--l0-reencode` re-encodes them
+//! unchanged as the control. `--census` prints the run-space census of the
+//! inputs ([`ravel_bench::run_census`]) and exits without compacting.
+//! `--l1-part-memory-target-bytes`, `--run-memory-target-bytes` and
+//! `--geometry-floor-decoded-rows` let a small bucket reach the scatter
+//! route.
+//!
 //! Measurement only: it changes no library behaviour. One JSON document goes
 //! to stdout, a human table to stderr.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -40,6 +83,7 @@ use bytes::Bytes;
 use clap::Parser;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use ravel_bench::run_census;
 use ravel_commit::keys;
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_logseg::{
@@ -51,9 +95,10 @@ use ravel_maintain::rlog_copy_census::{
 };
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
-    RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket, detect_host_memory_total_bytes,
-    host_memory_budget_bytes, merge_memory_budget_bytes, validate_rlog_level2_settings,
-    validate_rlog_run_block_target_records, validate_rlog_zstd_level,
+    RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport, compact_bucket,
+    detect_host_memory_total_bytes, host_memory_budget_bytes, merge_memory_budget_bytes,
+    validate_rlog_level2_settings, validate_rlog_run_block_target_records,
+    validate_rlog_zstd_level,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -263,15 +308,181 @@ struct Args {
     /// The copy census's minimum rows for a copyable block (rule f).
     #[arg(long, default_value_t = 1_024)]
     census_min_rows: u32,
+    /// Sets `CompactorConfig::rlog_scatter_route`: a unit bound for the
+    /// two-level merge first tries the one-pass scatter route (ADR-3853 S2).
+    /// Off unless given. Needs --scratch-dir. The run exits non-zero unless
+    /// the route built every record of the bucket.
+    #[arg(long)]
+    scatter: bool,
+    /// Sets `CompactorConfig::rlog_scatter_scratch_need_percent`, the scatter
+    /// route's scratch need in percent of its inputs' stored bytes. Unless
+    /// given, the compactor default (130, the two-level merge's figure).
+    /// Needs --scatter.
+    #[arg(long)]
+    scatter_scratch_need_percent: Option<u32>,
+    /// Sets `CompactorConfig::rlog_scatter_group_memory_bytes`, the spill's
+    /// group share. Unless given, the route derives it. Needs --scatter.
+    #[arg(long)]
+    scatter_group_memory_bytes: Option<u64>,
+    /// Sets `CompactorConfig::rlog_scatter_spill_workers`, run as given even
+    /// above the unit's core share. Unless given, one per core of the unit's
+    /// share, fewer when that many do not fit the resident ceiling. Needs
+    /// --scatter. The route's range workers follow --level2-workers.
+    #[arg(long)]
+    scatter_spill_workers: Option<usize>,
+    /// Sets `CompactorConfig::rlog_scatter_encode_tasks`, part encode tasks
+    /// per range worker. Unless given, the route derives them. Needs
+    /// --scatter.
+    #[arg(long)]
+    scatter_encode_tasks: Option<usize>,
+    /// Build the bucket with only the first N of its 57 attribute field
+    /// specs; unset keeps all of them. Each object keeps its record count
+    /// and its streams.
+    #[arg(long)]
+    fields: Option<usize>,
+    /// Record attribute model. `profile`: the 57 field specs, each null in
+    /// 40 to 70 % of records. `cluster`: each stream draws its field set
+    /// once by the logs ingest CPU bench's cluster rule; stream-constant
+    /// fields hold one value per stream for the whole bucket.
+    #[arg(long, value_enum, default_value_t = Shape::Profile)]
+    shape: Shape,
+    /// With `--shape cluster`: build the same records with every
+    /// stream-constant field omitted.
+    #[arg(long)]
+    drop_constant_fields: bool,
+    /// MIN,MAX: the run exits non-zero unless the bucket's records per
+    /// (object, stream) pair fall inside the band.
+    #[arg(long, value_delimiter = ',', value_name = "MIN,MAX")]
+    expect_rows_per_stream_per_object: Option<Vec<f64>>,
+    /// Read the bucket's L0 objects from the `.rseg` files of DIR instead of
+    /// generating them: RLOG level-0 objects of one tenant and shard, in
+    /// writer sequence order. Other files are skipped and named in the
+    /// document. The objects keep their bytes unless --drop-constant-fields
+    /// or --l0-reencode re-encodes them. The generator flags are ignored.
+    #[arg(long, value_name = "DIR")]
+    l0_dir: Option<PathBuf>,
+    /// With --l0-dir: re-encode every object with this build's RLOG writer
+    /// and nothing dropped, the control arm for --drop-constant-fields.
+    #[arg(long)]
+    l0_reencode: bool,
+    /// Print the run-space census (issue #3853, M0) of the input objects,
+    /// as the run would compact them, and exit without compacting.
+    #[arg(long)]
+    census: bool,
+    /// Sets `CompactorConfig::rlog_l1_part_memory_target_bytes` and
+    /// `rlog_max_l1_part_bytes` in place of the host-derived target, so a
+    /// small bucket can reach the scatter route.
+    #[arg(long)]
+    l1_part_memory_target_bytes: Option<u64>,
+    /// Sets `CompactorConfig::rlog_run_memory_target_bytes`.
+    #[arg(long)]
+    run_memory_target_bytes: Option<u64>,
+    /// Sets `CompactorConfig::geometry_floor_decoded_rows`, the predicted
+    /// decoded rows at or below which a cursor plan never takes the
+    /// two-level merge.
+    #[arg(long)]
+    geometry_floor_decoded_rows: Option<u64>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Profile,
+    Cluster,
 }
 
 impl Args {
     /// Refuses the knob combinations `ravel-cli`'s `ScratchOptions::validate`
     /// refuses: a worker count or run block target without a scratch
-    /// directory, and any of them or the range quantum at zero.
+    /// directory, and any of them or the range quantum at zero. Also refuses
+    /// --scatter without a scratch directory, where the route can only
+    /// refuse, and a scatter need percent without --scatter.
     fn validate_knobs(&self) -> Result<(), String> {
+        for (set, flag) in [
+            (
+                self.scatter_scratch_need_percent.is_some(),
+                "--scatter-scratch-need-percent",
+            ),
+            (
+                self.scatter_group_memory_bytes.is_some(),
+                "--scatter-group-memory-bytes",
+            ),
+            (
+                self.scatter_spill_workers.is_some(),
+                "--scatter-spill-workers",
+            ),
+            (
+                self.scatter_encode_tasks.is_some(),
+                "--scatter-encode-tasks",
+            ),
+        ] {
+            if set && !self.scatter {
+                return Err(format!("{flag} needs --scatter"));
+            }
+        }
+        for (value, flag) in [
+            (
+                self.scatter_group_memory_bytes,
+                "--scatter-group-memory-bytes",
+            ),
+            (
+                self.scatter_spill_workers.map(|n| n as u64),
+                "--scatter-spill-workers",
+            ),
+            (
+                self.scatter_encode_tasks.map(|n| n as u64),
+                "--scatter-encode-tasks",
+            ),
+            (self.fields.map(|n| n as u64), "--fields"),
+        ] {
+            if value == Some(0) {
+                return Err(format!("{flag} must be at least 1, got 0"));
+            }
+        }
+        if self.shape == Shape::Cluster && self.fields.is_some() {
+            return Err("--fields needs --shape profile".to_string());
+        }
+        if self.drop_constant_fields && self.shape != Shape::Cluster && self.l0_dir.is_none() {
+            return Err("--drop-constant-fields needs --shape cluster or --l0-dir".to_string());
+        }
+        if self.l0_dir.is_some() {
+            if self.shape != Shape::Profile || self.fields.is_some() {
+                return Err("--l0-dir reads its objects; --shape and --fields do not apply".into());
+            }
+            if self.l0_reencode && self.drop_constant_fields {
+                return Err("--drop-constant-fields already re-encodes; drop --l0-reencode".into());
+            }
+        } else if self.l0_reencode {
+            return Err("--l0-reencode needs --l0-dir".to_string());
+        }
+        for (value, flag) in [
+            (
+                self.l1_part_memory_target_bytes,
+                "--l1-part-memory-target-bytes",
+            ),
+            (self.run_memory_target_bytes, "--run-memory-target-bytes"),
+        ] {
+            if value == Some(0) {
+                return Err(format!("{flag} must be at least 1, got 0"));
+            }
+        }
+        if let Some(band) = &self.expect_rows_per_stream_per_object
+            && !(band.len() == 2 && band[0] <= band[1])
+        {
+            return Err(format!(
+                "--expect-rows-per-stream-per-object takes MIN,MAX with MIN <= MAX, got {band:?}"
+            ));
+        }
+        if let Some(n) = self.fields
+            && n > FIELDS.len()
+        {
+            return Err(format!(
+                "--fields must be at most {}, got {n}",
+                FIELDS.len()
+            ));
+        }
         if self.scratch_dir.is_none() {
             for (set, flag) in [
+                (self.scatter, "--scatter"),
                 (self.level1_workers.is_some(), "--level1-workers"),
                 (self.level2_workers.is_some(), "--level2-workers"),
                 (self.run_block_records.is_some(), "--run-block-records"),
@@ -403,8 +614,12 @@ fn field_value(kind: &FieldKind, rng: &mut StdRng) -> AttrValue {
     }
 }
 
-fn body(rng: &mut StdRng) -> String {
-    let target = rng.random_range(60..=200);
+/// Body length bounds in bytes, inclusive, of each shape.
+const PROFILE_BODY_BYTES: (usize, usize) = (60, 200);
+const CLUSTER_BODY_BYTES: (usize, usize) = (100, 200);
+
+fn body(rng: &mut StdRng, (min, max): (usize, usize)) -> String {
+    let target = rng.random_range(min..=max);
     let mut out = String::with_capacity(target + 40);
     let method = METHODS[rng.random_range(0..METHODS.len())];
     let _ = write!(
@@ -437,6 +652,289 @@ fn body(rng: &mut StdRng) -> String {
     out
 }
 
+// The cluster shape's field rule, copied from the cluster fleet in
+// benches/common/logs_ingest_cpu.rs (a bench module this binary cannot
+// import): host fields, the constant pool, the per-line enum and
+// high-cardinality pools, the app field count and the per-line split.
+
+const CLUSTER_ZONES: [&str; 10] = [
+    "us-east1-b",
+    "us-east1-c",
+    "us-east1-d",
+    "us-central1-a",
+    "us-central1-b",
+    "us-central1-f",
+    "us-west1-a",
+    "us-west1-b",
+    "europe-west1-b",
+    "europe-west1-c",
+];
+const CLUSTER_INSTANCE_TYPES: [&str; 6] = [
+    "n2d-standard-8",
+    "n2d-standard-16",
+    "n2-standard-8",
+    "e2-standard-4",
+    "c2-standard-8",
+    "n2d-highmem-8",
+];
+const CLUSTER_OS_IMAGES: [&str; 4] = [
+    "cos-109-lts",
+    "cos-105-lts",
+    "cos-113-lts",
+    "ubuntu-2204-lts",
+];
+
+/// Fields every host carries, one value picked per host.
+const CLUSTER_HOST_FIELDS: [(&str, &[&str]); 3] = [
+    ("zone", &CLUSTER_ZONES),
+    ("instance_type", &CLUSTER_INSTANCE_TYPES),
+    ("os_image", &CLUSTER_OS_IMAGES),
+];
+
+/// Fields that hold one value per stream; `replicas` is the numeric one.
+const CLUSTER_CONSTANT_FIELDS: [&str; 48] = [
+    "namespace",
+    "team",
+    "env",
+    "tier",
+    "component",
+    "app_version",
+    "runtime",
+    "cpu_request",
+    "memory_request",
+    "cpu_limit",
+    "memory_limit",
+    "cluster",
+    "region",
+    "owner",
+    "cost_center",
+    "product",
+    "release_channel",
+    "deploy_strategy",
+    "language",
+    "framework",
+    "build_id",
+    "git_branch",
+    "base_image",
+    "log_format",
+    "service_mesh",
+    "ingress_class",
+    "storage_class",
+    "queue_name",
+    "db_engine",
+    "cache_backend",
+    "feature_set",
+    "oncall_rotation",
+    "slo_tier",
+    "compliance",
+    "data_class",
+    "partner",
+    "locale",
+    "timezone",
+    "scheduler",
+    "autoscaler",
+    "network_policy",
+    "secret_backend",
+    "config_source",
+    "tracing_backend",
+    "metrics_backend",
+    "alert_channel",
+    "rollout_group",
+    "replicas",
+];
+const CLUSTER_CONSTANT_INT_FIELD: &str = "replicas";
+
+/// Fields that take one of a handful of values per record.
+const CLUSTER_ENUM_FIELDS: [(&str, &[&str]); 6] = [
+    ("http_method", &["GET", "POST", "PUT", "DELETE", "PATCH"]),
+    ("status_class", &["2xx", "3xx", "4xx", "5xx"]),
+    ("cache_result", &["hit", "miss", "stale"]),
+    ("outcome", &["success", "failure", "retry", "timeout"]),
+    ("protocol", &["http1", "http2", "grpc"]),
+    ("auth_method", &["token", "mtls", "anonymous"]),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum HighKind {
+    Hex32,
+    Path,
+    UserId,
+    Millis,
+    Bytes,
+}
+
+/// Fields that take a fresh high-cardinality value per record.
+const CLUSTER_HIGH_FIELDS: [(&str, HighKind); 6] = [
+    ("request_id", HighKind::Hex32),
+    ("trace_id", HighKind::Hex32),
+    ("path", HighKind::Path),
+    ("user_id", HighKind::UserId),
+    ("duration_ms", HighKind::Millis),
+    ("response_bytes", HighKind::Bytes),
+];
+
+/// Fields each stream draws from the constant, enum and high pools,
+/// inclusive; the host fields come on top.
+const CLUSTER_APP_FIELDS: (usize, usize) = (22, 32);
+
+/// Enum fields a stream with `n` drawn fields takes, and as many
+/// high-cardinality fields: 10 percent each, rounded half up.
+fn per_line_fields_of_each_kind(n: usize) -> usize {
+    (n + 5) / 10
+}
+
+/// Distinct hosts the streams sit on.
+const HOSTS: usize = 180;
+
+fn host_of(stream: usize) -> usize {
+    (stream * 7_919) % HOSTS
+}
+
+#[derive(Clone, Debug)]
+enum ClusterField {
+    /// One value for every record of the stream.
+    Constant(&'static str, AttrValue),
+    Enum(&'static str, &'static [&'static str]),
+    High(&'static str, HighKind),
+}
+
+impl ClusterField {
+    fn name(&self) -> &'static str {
+        match self {
+            ClusterField::Constant(n, _) | ClusterField::Enum(n, _) | ClusterField::High(n, _) => n,
+        }
+    }
+}
+
+/// `k` distinct indices below `n`, in draw order.
+fn pick_distinct(rng: &mut StdRng, n: usize, k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..n).collect();
+    for i in 0..k {
+        let j = rng.random_range(i..n);
+        idx.swap(i, j);
+    }
+    idx.truncate(k);
+    idx
+}
+
+/// Each stream's field set under `--shape cluster`, in name order, indexed
+/// like [`streams`].
+fn cluster_fields(seed: u64, count: usize) -> Vec<Vec<ClusterField>> {
+    let mut rng = StdRng::seed_from_u64(seed ^ 0xC1A5_7E25_F1E1);
+    // Each constant field's choices, shared by every stream: 2 to 10 values.
+    let choices: Vec<Vec<AttrValue>> = CLUSTER_CONSTANT_FIELDS
+        .iter()
+        .map(|&name| {
+            let n = rng.random_range(2..=10);
+            (0..n)
+                .map(|_| {
+                    if name == CLUSTER_CONSTANT_INT_FIELD {
+                        AttrValue::I64(rng.random_range(1..=12))
+                    } else {
+                        let len = rng.random_range(2..=16);
+                        AttrValue::Str(token(&mut rng, len))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let hosts: Vec<Vec<ClusterField>> = (0..HOSTS)
+        .map(|_| {
+            CLUSTER_HOST_FIELDS
+                .iter()
+                .map(|(name, values)| {
+                    let v = values[rng.random_range(0..values.len())];
+                    ClusterField::Constant(name, AttrValue::Str(v.to_string()))
+                })
+                .collect()
+        })
+        .collect();
+    (0..count)
+        .map(|s| {
+            let n = rng.random_range(CLUSTER_APP_FIELDS.0..=CLUSTER_APP_FIELDS.1);
+            let k = per_line_fields_of_each_kind(n);
+            let mut fields = hosts[host_of(s)].clone();
+            for f in pick_distinct(&mut rng, CLUSTER_CONSTANT_FIELDS.len(), n - 2 * k) {
+                let options = &choices[f];
+                let v = options[rng.random_range(0..options.len())].clone();
+                fields.push(ClusterField::Constant(CLUSTER_CONSTANT_FIELDS[f], v));
+            }
+            for f in pick_distinct(&mut rng, CLUSTER_ENUM_FIELDS.len(), k) {
+                let (name, values) = CLUSTER_ENUM_FIELDS[f];
+                fields.push(ClusterField::Enum(name, values));
+            }
+            for f in pick_distinct(&mut rng, CLUSTER_HIGH_FIELDS.len(), k) {
+                let (name, kind) = CLUSTER_HIGH_FIELDS[f];
+                fields.push(ClusterField::High(name, kind));
+            }
+            fields.sort_by_key(ClusterField::name);
+            fields
+        })
+        .collect()
+}
+
+fn high_value(kind: HighKind, rng: &mut StdRng) -> AttrValue {
+    match kind {
+        HighKind::Hex32 => AttrValue::Str(format!(
+            "{:016x}{:016x}",
+            rng.random::<u64>(),
+            rng.random::<u64>()
+        )),
+        HighKind::Path => AttrValue::Str(format!(
+            "/api/v{}/{}/{}",
+            rng.random_range(1..=3),
+            BODY_WORDS[rng.random_range(0..BODY_WORDS.len())],
+            rng.random_range(0..100_000)
+        )),
+        HighKind::UserId => AttrValue::Str(format!("user-{:06}", rng.random_range(0..1_000_000))),
+        HighKind::Millis => AttrValue::I64(rng.random_range(0..30_000)),
+        HighKind::Bytes => AttrValue::I64(rng.random_range(0..2_000_000)),
+    }
+}
+
+/// The record attribute model of a bucket.
+enum Fields {
+    Profile(Vec<FieldSpec>),
+    /// Per stream, and whether the constant fields are omitted.
+    Cluster(Vec<Vec<ClusterField>>, bool),
+}
+
+fn fields_of(args: &Args) -> Fields {
+    match args.shape {
+        Shape::Profile => {
+            let mut specs = field_specs(args.seed);
+            specs.truncate(args.fields.unwrap_or(FIELDS.len()));
+            Fields::Profile(specs)
+        }
+        Shape::Cluster => Fields::Cluster(
+            cluster_fields(args.seed, args.streams),
+            args.drop_constant_fields,
+        ),
+    }
+}
+
+/// Attribute cells the generator wrote, counted over every record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CellTally {
+    records: u64,
+    /// Attribute cells written, stream-constant ones included.
+    cells: u64,
+    /// Written cells of a stream-constant field.
+    constant_cells: u64,
+    /// Cells of a stream-constant field left out by
+    /// `--drop-constant-fields`.
+    omitted_constant_cells: u64,
+}
+
+impl CellTally {
+    fn add(&mut self, other: CellTally) {
+        self.records += other.records;
+        self.cells += other.cells;
+        self.constant_cells += other.constant_cells;
+        self.omitted_constant_cells += other.omitted_constant_cells;
+    }
+}
+
 struct Stream {
     id: ravel_types::logstream::LogStreamId,
     blob: Vec<u8>,
@@ -446,7 +944,7 @@ fn streams(count: usize) -> Vec<Stream> {
     (0..count)
         .map(|s| {
             let app = format!("app-{:02}", s / 31);
-            let host = format!("node-{:03}", (s * 7_919) % 180);
+            let host = format!("node-{:03}", host_of(s));
             let pod = format!("{app}-{:05x}-{:05x}", (s * 104_729) % 0xF_FFFF, s);
             let res = vec![
                 ("app".to_string(), AttrValue::Str(app)),
@@ -468,14 +966,15 @@ struct L0Object {
     streams: u64,
     min_ts: i64,
     max_ts: i64,
+    cells: CellTally,
 }
 
 fn object_records(
     args: &Args,
     index: usize,
-    specs: &[FieldSpec],
+    fields: &Fields,
     all: &[Stream],
-) -> Vec<LogRecord> {
+) -> (Vec<LogRecord>, CellTally) {
     let mut rng =
         StdRng::seed_from_u64(args.seed ^ (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let median = args.median_records as f64;
@@ -496,6 +995,11 @@ fn object_records(
     }
     let window_start = i64::from(HOUR) * NS_PER_HOUR + index as i64 * OBJECT_SPAN_NS;
     let mut records = Vec::with_capacity(n);
+    let mut tally = CellTally::default();
+    let body_bytes = match fields {
+        Fields::Profile(_) => PROFILE_BODY_BYTES,
+        Fields::Cluster(..) => CLUSTER_BODY_BYTES,
+    };
     for (slot, &s) in chosen.iter().enumerate() {
         let stream = &all[s];
         for _ in 0..per_stream[slot] {
@@ -508,11 +1012,37 @@ fn object_records(
                 _ => (17, "ERROR"),
             };
             let mut attrs = Vec::new();
-            for spec in specs {
-                if rng.random::<f64>() >= spec.null_p {
-                    attrs.push((spec.name.to_string(), field_value(&spec.kind, &mut rng)));
+            match fields {
+                Fields::Profile(specs) => {
+                    for spec in specs {
+                        if rng.random::<f64>() >= spec.null_p {
+                            attrs.push((spec.name.to_string(), field_value(&spec.kind, &mut rng)));
+                        }
+                    }
+                }
+                Fields::Cluster(per_stream_fields, drop_constant) => {
+                    for field in &per_stream_fields[s] {
+                        match field {
+                            ClusterField::Constant(_, _) if *drop_constant => {
+                                tally.omitted_constant_cells += 1;
+                            }
+                            ClusterField::Constant(name, v) => {
+                                tally.constant_cells += 1;
+                                attrs.push((name.to_string(), v.clone()));
+                            }
+                            ClusterField::Enum(name, values) => {
+                                let v = values[rng.random_range(0..values.len())];
+                                attrs.push((name.to_string(), AttrValue::Str(v.to_string())));
+                            }
+                            ClusterField::High(name, kind) => {
+                                attrs.push((name.to_string(), high_value(*kind, &mut rng)));
+                            }
+                        }
+                    }
                 }
             }
+            tally.records += 1;
+            tally.cells += attrs.len() as u64;
             records.push(LogRecord {
                 stream_id: stream.id,
                 stream_attrs: stream.blob.clone(),
@@ -520,7 +1050,7 @@ fn object_records(
                 observed_ts_ns: ts + rng.random_range(0..50 * NS_PER_MS),
                 severity_num,
                 severity_text: severity_text.to_string(),
-                body: body(&mut rng),
+                body: body(&mut rng, body_bytes),
                 trace_id: None,
                 span_id: None,
                 flags: 0,
@@ -529,7 +1059,7 @@ fn object_records(
         }
     }
     records.sort_by_key(|r| (r.stream_id, r.ts_ns));
-    records
+    (records, tally)
 }
 
 /// Builds L0 object `index` of the bucket on its own, so a caller (the shape
@@ -537,12 +1067,12 @@ fn object_records(
 fn build_object(
     args: &Args,
     index: usize,
-    specs: &[FieldSpec],
+    fields: &Fields,
     all: &[Stream],
     writer_id: Uuid,
     epoch: u64,
 ) -> L0Object {
-    let records = object_records(args, index, specs, all);
+    let (records, cells) = object_records(args, index, fields, all);
     let seq = index as u64 + 1;
     let identity = ObjectIdentity {
         tenant_hash: TenantId::new(TENANT).hash().0,
@@ -567,11 +1097,12 @@ fn build_object(
         streams: streams.len() as u64,
         min_ts,
         max_ts,
+        cells,
     }
 }
 
 fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
-    let specs = field_specs(args.seed);
+    let fields = fields_of(args);
     let all = streams(args.streams);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -581,14 +1112,14 @@ fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
-                let specs = &specs;
+                let fields = &fields;
                 let all = &all;
                 scope.spawn(move || {
                     let mut built = Vec::new();
                     for index in (t..args.inputs).step_by(threads) {
                         built.push((
                             index,
-                            build_object(args, index, specs, all, writer_id, epoch),
+                            build_object(args, index, fields, all, writer_id, epoch),
                         ));
                     }
                     built
@@ -604,6 +1135,99 @@ fn build_objects(args: &Args, writer_id: Uuid, epoch: u64) -> Vec<L0Object> {
     out.into_iter()
         .map(|o| o.expect("every object built"))
         .collect()
+}
+
+/// The bucket read from `--l0-dir`: its objects in writer sequence order,
+/// renumbered from 1 under the run's own writer, and a `l0_source` section
+/// naming the files. Each object's cells are counted from its decoded rows;
+/// its constant cells are the cells constant over their whole stream across
+/// every object of the directory ([`run_census::drop_stream_constant_cells`]),
+/// omitted and re-encoded with `--drop-constant-fields`.
+fn load_l0_objects(args: &Args, dir: &std::path::Path) -> Result<(Vec<L0Object>, Value), String> {
+    let (files, skipped) = run_census::load_l0_dir(dir).map_err(|e| e.to_string())?;
+    let rows: Vec<Vec<LogRecord>> = files
+        .iter()
+        .map(run_census::decode_rows)
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let (dropped_rows, stream_constant) = run_census::drop_stream_constant_cells(&rows);
+    let attr_cells = |o: &[LogRecord]| o.iter().map(|r| r.attrs.len() as u64).sum::<u64>();
+    // The constant cells of each object are the ones the drop removed from it.
+    let constant_per_object: Vec<u64> = rows
+        .iter()
+        .zip(&dropped_rows)
+        .map(|(a, b)| attr_cells(a) - attr_cells(b))
+        .collect();
+    let reencode = args.drop_constant_fields || args.l0_reencode;
+    let used = if args.drop_constant_fields {
+        dropped_rows
+    } else {
+        rows
+    };
+    let mut objects = Vec::with_capacity(files.len());
+    for (i, ((file, records), constant)) in
+        files.iter().zip(used).zip(constant_per_object).enumerate()
+    {
+        let streams: HashSet<_> = records.iter().map(|r| r.stream_id).collect();
+        let cells = attr_cells(&records);
+        let bytes = if reencode {
+            let f = &file.footer;
+            let mut w = RlogWriter::new(
+                RlogConfig::default(),
+                ObjectIdentity {
+                    tenant_hash: f.tenant_hash,
+                    shard: f.shard,
+                    writer_id: f.writer_id,
+                    writer_epoch: f.writer_epoch,
+                    writer_seq: f.writer_seq,
+                },
+            );
+            for r in &records {
+                w.push(r.clone())
+                    .map_err(|e| format!("re-encode {}: {e}", file.path.display()))?;
+            }
+            Bytes::from(
+                w.finish()
+                    .map_err(|e| format!("re-encode {}: {e}", file.path.display()))?,
+            )
+        } else {
+            Bytes::from(file.bytes.clone())
+        };
+        objects.push(L0Object {
+            seq: i as u64 + 1,
+            bytes,
+            records: records.len() as u64,
+            streams: streams.len() as u64,
+            min_ts: records.iter().map(|r| r.ts_ns).min().unwrap_or(0),
+            max_ts: records.iter().map(|r| r.ts_ns).max().unwrap_or(0),
+            cells: CellTally {
+                records: records.len() as u64,
+                cells,
+                constant_cells: if args.drop_constant_fields {
+                    0
+                } else {
+                    constant
+                },
+                omitted_constant_cells: if args.drop_constant_fields {
+                    constant
+                } else {
+                    0
+                },
+            },
+        });
+    }
+    let source = json!({
+        "dir": dir.display().to_string(),
+        "files": files.iter().map(|f| f.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect::<Vec<_>>(),
+        "skipped": skipped.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "stored_bytes": files.iter().map(|f| f.bytes.len() as u64).sum::<u64>(),
+        "footer_records": files.iter().map(|f| f.footer.record_count).sum::<u64>(),
+        "writer_seq_first": files.first().map(|f| f.footer.writer_seq),
+        "writer_seq_last": files.last().map(|f| f.footer.writer_seq),
+        "stream_constant_cells": stream_constant,
+        "reencoded": reencode,
+    });
+    Ok((objects, source))
 }
 
 fn data_key_of(obj: &L0Object, writer_id: Uuid, epoch: u64) -> String {
@@ -778,6 +1402,124 @@ fn verify_shape(objects: &[L0Object]) -> Value {
         "objects_consecutive_in_time": contiguous,
         "first_object_fields": sample,
     })
+}
+
+/// The bucket's attribute workload: cells counted by the generator over
+/// every record it wrote, and records per (object, stream) pair. Of the
+/// generated shapes only the cluster shape has stream-constant fields, so
+/// the profile shape's constant share is zero. With `--l0-dir` the cells are
+/// counted from the decoded rows and the constant cells are the ones
+/// constant over their whole stream ([`load_l0_objects`]).
+fn workload(args: &Args, objects: &[L0Object]) -> Value {
+    let mut t = CellTally::default();
+    for o in objects {
+        t.add(o.cells);
+    }
+    let ratio = |num: u64, den: u64| (den > 0).then(|| num as f64 / den as f64);
+    let before = t.cells + t.omitted_constant_cells;
+    let pairs: u64 = objects.iter().map(|o| o.streams).sum();
+    let records: u64 = objects.iter().map(|o| o.records).sum();
+    json!({
+        "shape": match (args.l0_dir.is_some(), args.shape) {
+            (true, _) => "l0_dir",
+            (false, Shape::Profile) => "profile",
+            (false, Shape::Cluster) => "cluster",
+        },
+        "constant_fields_dropped": args.drop_constant_fields,
+        "records_counted": t.records,
+        "cells": t.cells,
+        "constant_cells": t.constant_cells,
+        "omitted_constant_cells": t.omitted_constant_cells,
+        "fields_per_record": ratio(t.cells, t.records),
+        "constant_cell_share": ratio(t.constant_cells, t.cells),
+        "fields_per_record_before_drop": ratio(before, t.records),
+        "constant_cell_share_before_drop": ratio(t.constant_cells + t.omitted_constant_cells, before),
+        "rows_per_stream_per_object": ratio(records, pairs),
+    })
+}
+
+/// The workload figures every run reports, each exactly once.
+const WORKLOAD_FIGURES: [&str; 5] = [
+    "fields_per_record",
+    "constant_cell_share",
+    "fields_per_record_before_drop",
+    "constant_cell_share_before_drop",
+    "rows_per_stream_per_object",
+];
+
+/// What the cluster rule builds: 3 host fields plus 22 to 32 drawn, of which
+/// 2 to 3 per-record enum and as many high-cardinality fields, so each
+/// stream's constant share lies in 22/28 (0.786) to 23/27 (0.852).
+const CLUSTER_FIELDS_PER_RECORD_BAND: (f64, f64) = (25.0, 35.0);
+const CLUSTER_CONSTANT_SHARE_BAND: (f64, f64) = (0.78, 0.86);
+
+/// Every `WORKLOAD_FIGURES` key present exactly once and a number; the
+/// generator's record count equal to the run's `records_in`. Under
+/// `--shape cluster`, fields per record and the constant-cell share (before
+/// the drop, with `--drop-constant-fields`) inside their bands, and with the
+/// drop no constant cell written and some omitted. With
+/// `--expect-rows-per-stream-per-object`, that figure inside the band.
+fn check_workload(doc: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
+    let w = &doc["workload"];
+    let text = serde_json::to_string(w).unwrap_or_default();
+    for key in WORKLOAD_FIGURES {
+        let count = text.matches(&format!("\"{key}\":")).count();
+        if count != 1 || w[key].as_f64().is_none() {
+            failures.push(format!(
+                "workload {key}: reported {count} times, value {}",
+                w[key]
+            ));
+        }
+    }
+    if w["records_counted"].as_u64().is_none()
+        || w["records_counted"].as_u64() != doc["run"]["records_in"].as_u64()
+    {
+        failures.push(format!(
+            "workload records_counted {} != records_in {}",
+            w["records_counted"], doc["run"]["records_in"]
+        ));
+    }
+    let mut band = |key: &str, (lo, hi): (f64, f64)| {
+        if let Some(v) = w[key].as_f64()
+            && !(lo..=hi).contains(&v)
+        {
+            failures.push(format!("workload {key} {v:.4}, band [{lo}, {hi}]"));
+        }
+    };
+    if args.shape == Shape::Cluster {
+        let (fields, share) = if args.drop_constant_fields {
+            (
+                "fields_per_record_before_drop",
+                "constant_cell_share_before_drop",
+            )
+        } else {
+            ("fields_per_record", "constant_cell_share")
+        };
+        band(fields, CLUSTER_FIELDS_PER_RECORD_BAND);
+        band(share, CLUSTER_CONSTANT_SHARE_BAND);
+    }
+    if let Some(b) = &args.expect_rows_per_stream_per_object
+        && let [lo, hi] = b[..]
+    {
+        band("rows_per_stream_per_object", (lo, hi));
+    }
+    let (constant, omitted) = (
+        w["constant_cells"].as_u64(),
+        w["omitted_constant_cells"].as_u64(),
+    );
+    let dropped_ok = if args.drop_constant_fields {
+        constant == Some(0) && omitted.is_some_and(|n| n > 0)
+    } else {
+        omitted == Some(0)
+    };
+    if !dropped_ok {
+        failures.push(format!(
+            "workload constant_cells {} omitted_constant_cells {} with --drop-constant-fields {}",
+            w["constant_cells"], w["omitted_constant_cells"], args.drop_constant_fields
+        ));
+    }
+    failures
 }
 
 /// The shape of one written L0 object, read back from its bytes.
@@ -1255,6 +1997,51 @@ mod prof {
         }
     }
 
+    /// Scatter route stages (ADR-3853 S2) by stack marker; the first row
+    /// that matches wins. Part encode runs on its own task, so it carries no
+    /// build frame and is matched by the writer and zstd frames alone.
+    pub const SCATTER_STAGES: [&str; 11] = [
+        "spill: partition (scatter_spill::partition_group)",
+        "spill: push (ExtentWriter::push_pieces)",
+        "spill: read + decode + gather (other scatter_spill)",
+        "build: part PUT",
+        "build: part build + encode (writer, zstd)",
+        "build: read back (load_window, ExtentReader)",
+        "build: order (order_window)",
+        "build: append (append_row_runs, batch take)",
+        "build: cut and other (other scatter_build)",
+        "route other (rlog::scatter)",
+        "not on a scatter stack",
+    ];
+
+    fn scatter_stage_of(names: &[String]) -> &'static str {
+        let spill = any(names, &["scatter_spill::"]);
+        let build = any(names, &["scatter_build::"]);
+        if spill && any(names, &["push_pieces", "ExtentWriter"]) {
+            SCATTER_STAGES[1]
+        } else if spill && any(names, &["partition_group"]) {
+            SCATTER_STAGES[0]
+        } else if spill {
+            SCATTER_STAGES[2]
+        } else if any(names, ENCODE) || (zstd(names, false) && !zstd(names, true)) {
+            SCATTER_STAGES[4]
+        } else if any(names, PUT) {
+            SCATTER_STAGES[3]
+        } else if build && any(names, &["load_window", "ExtentReader"]) {
+            SCATTER_STAGES[5]
+        } else if build && any(names, &["order_window", "WindowOrder"]) {
+            SCATTER_STAGES[6]
+        } else if build && any(names, &["append_row_runs", "ColumnarBatchBuilder"]) {
+            SCATTER_STAGES[7]
+        } else if build {
+            SCATTER_STAGES[8]
+        } else if any(names, &["rlog::scatter::"]) {
+            SCATTER_STAGES[9]
+        } else {
+            SCATTER_STAGES[10]
+        }
+    }
+
     fn zstd(names: &[String], decompress: bool) -> bool {
         names.iter().any(|n| {
             let l = n.to_ascii_lowercase();
@@ -1416,6 +2203,8 @@ mod prof {
         let mut resolved_leaf_samples: u64 = 0;
         let mut level_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut level_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
+        let mut scatter_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut scatter_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
         let unnamed: BTreeSet<usize> = report
             .data
             .keys()
@@ -1463,6 +2252,13 @@ mod prof {
             }
             let level = level_of(&names);
             *level_samples.entry(level).or_default() += count;
+            let stage = scatter_stage_of(&names);
+            *scatter_samples.entry(stage).or_default() += count;
+            *scatter_leaf
+                .entry(stage)
+                .or_default()
+                .entry(leaf_name.clone())
+                .or_default() += count;
             *level_leaf
                 .entry(level)
                 .or_default()
@@ -1547,6 +2343,29 @@ mod prof {
                 json!({"level": l, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top15": top})
             })
             .collect();
+        let scatter_rows: Vec<Value> = SCATTER_STAGES
+            .iter()
+            .map(|s| {
+                let c = scatter_samples.get(s).copied().unwrap_or(0);
+                let mut leaves: Vec<(&String, u64)> = scatter_leaf
+                    .get(s)
+                    .map(|m| m.iter().map(|(k, v)| (k, *v)).collect())
+                    .unwrap_or_default();
+                leaves.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                let top: Vec<Value> = leaves
+                    .into_iter()
+                    .take(12)
+                    .map(|(name, n)| {
+                        json!({
+                            "function": name,
+                            "samples": n,
+                            "share_of_stage_pct": if c == 0 { 0.0 } else { n as f64 * 100.0 / c as f64 },
+                        })
+                    })
+                    .collect();
+                json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top12": top})
+            })
+            .collect();
         let mut thread_rows: Vec<(String, u64)> = threads.into_iter().collect();
         thread_rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         json!({
@@ -1565,6 +2384,7 @@ mod prof {
             "inclusive_top100": top(&inclusive, 100, f64::INFINITY),
             "phases": phase_rows,
             "levels": level_rows,
+            "scatter_stages": scatter_rows,
             "zstd_decompress_samples_in_block_decode": zstd_decompress,
             "samples_by_thread": thread_rows.iter().take(12).map(|(t, c)| json!({"thread": t, "samples": c, "share_pct": pct(*c)})).collect::<Vec<_>>(),
         })
@@ -1593,6 +2413,13 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
     if let Some(records) = args.range_records {
         config.rlog_range_records = records;
     }
+    config.rlog_scatter_route = args.scatter;
+    if let Some(percent) = args.scatter_scratch_need_percent {
+        config.rlog_scatter_scratch_need_percent = percent;
+    }
+    config.rlog_scatter_group_memory_bytes = args.scatter_group_memory_bytes;
+    config.rlog_scatter_spill_workers = args.scatter_spill_workers;
+    config.rlog_scatter_encode_tasks = args.scatter_encode_tasks;
     let host_total = detect_host_memory_total_bytes();
     let budget = host_total.map(|total| {
         merge_memory_budget_bytes(
@@ -1607,6 +2434,16 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
     );
     target.apply_to(&mut config);
+    if let Some(bytes) = args.l1_part_memory_target_bytes {
+        config.rlog_l1_part_memory_target_bytes = Some(bytes);
+        config.rlog_max_l1_part_bytes = Some(bytes);
+    }
+    if let Some(bytes) = args.run_memory_target_bytes {
+        config.rlog_run_memory_target_bytes = bytes;
+    }
+    if let Some(rows) = args.geometry_floor_decoded_rows {
+        config.geometry_floor_decoded_rows = rows;
+    }
     if let Some(level) = args.zstd_level {
         config.rlog_zstd_level = validate_rlog_zstd_level(level).expect("valid zstd level");
     }
@@ -1631,6 +2468,14 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         "rlog_run_memory_target_bytes": config.rlog_run_memory_target_bytes,
         "geometry_floor_decoded_rows": config.geometry_floor_decoded_rows,
         "unit_concurrency": config.unit_concurrency,
+        "rlog_scatter_route": config.rlog_scatter_route,
+        "rlog_scatter_scratch_need_percent": config.rlog_scatter_scratch_need_percent,
+        "rlog_scatter_group_memory_bytes": config.rlog_scatter_group_memory_bytes,
+        "rlog_scatter_spill_workers": config.rlog_scatter_spill_workers,
+        "rlog_scatter_encode_tasks": config.rlog_scatter_encode_tasks,
+        "attribute_fields": args.fields.unwrap_or(FIELDS.len()),
+        "rlog_stored_target_bytes": config.rlog_stored_target_bytes(),
+        "rlog_memory_target_bytes": config.rlog_memory_target_bytes(),
         "page_choice": "Exhaustive (RlogConfig::default(); CompactorConfig has no page_choice)",
     });
     (config, resolved)
@@ -1715,6 +2560,130 @@ fn two_level_report(
         "publish_wall_s": wall(window(ended, Some(end))),
         "publish_cpu_s": cpu(window(ended, Some(end))),
         "levels_share_of_process_cpu": share,
+    })
+}
+
+/// The event the scatter route's spill emits once every input is in scratch.
+const SPILL_EVENT: &str = "scatter spill wrote the unit's rows to scratch";
+/// The event the scatter route emits once it has built the unit.
+const BUILT_EVENT: &str = "scatter route built the unit";
+/// The event the scatter route emits when it refuses the unit.
+const REFUSED_EVENT: &str = "scatter route refused the unit";
+
+/// Which merge built the bucket, read from the run's request ledger and
+/// two-level events, never from the flags: `scatter` when the route published
+/// records, `two_level` when the two-level merge ran, `single_level`
+/// otherwise.
+fn route_of(report: &RunRequestReport, two_level_events: usize) -> &'static str {
+    if report.scatter_rows > 0 {
+        "scatter"
+    } else if report.level1_groups > 0 || two_level_events > 0 {
+        "two_level"
+    } else {
+        "single_level"
+    }
+}
+
+/// The build's own timers from the route's built event, in nanoseconds of
+/// wall summed over the tasks that ran them.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuildTimers {
+    read_ns: Option<u64>,
+    order_ns: Option<u64>,
+    append_ns: Option<u64>,
+    cut_ns: Option<u64>,
+    encode_ns: Option<u64>,
+}
+
+impl BuildTimers {
+    fn from_event(e: Option<&CapturedEvent>) -> Self {
+        let get = |key: &str| {
+            e.and_then(|e| e.fields.get(key))
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        BuildTimers {
+            read_ns: get("read_ns"),
+            order_ns: get("order_ns"),
+            append_ns: get("append_ns"),
+            cut_ns: get("cut_ns"),
+            encode_ns: get("encode_ns"),
+        }
+    }
+}
+
+/// The scatter route's stages, split at its events: the spill (read-mode
+/// event to the spill event: the route's checks and reservation, then
+/// fetch, decode, gather, partition and push to scratch), the build (spill
+/// event to the built event: the post-spill checks, the window plan, read
+/// back, order, append, part build, encode and part PUT, and the scratch
+/// release) and the publish after the merge. Process CPU per record for each
+/// window; the build's own timers are wall, summed over its tasks, per
+/// record. A missing event leaves its windows null.
+fn scatter_stages(
+    plan: Option<Mark>,
+    spill: Option<Mark>,
+    built: Option<Mark>,
+    ended: Option<Mark>,
+    end: Mark,
+    timers: BuildTimers,
+    records: u64,
+) -> Value {
+    let window = |a: Option<Mark>, b: Option<Mark>| match (a, b) {
+        (Some(a), Some(b)) => Some((b.wall_s - a.wall_s, b.cpu_s - a.cpu_s)),
+        _ => None,
+    };
+    let per_record_us = |s: f64| (records > 0).then(|| s * 1e6 / records as f64);
+    let cpu_us = |w: Option<(f64, f64)>| w.and_then(|w| per_record_us(w.1));
+    let wall = |w: Option<(f64, f64)>| w.map(|w| w.0);
+    let ns_us = |ns: Option<u64>| ns.and_then(|ns| per_record_us(ns as f64 * 1e-9));
+    let spill_w = built.and(window(plan, spill));
+    let build_w = window(spill, built);
+    let share = match (spill_w, build_w) {
+        (Some(a), Some(b)) if end.cpu_s > 0.0 => Some((a.1 + b.1) / end.cpu_s),
+        _ => None,
+    };
+    json!({
+        "cpu_us_per_record": per_record_us(end.cpu_s),
+        "pre_route_cpu_us_per_record": cpu_us(window(Some(Mark { wall_s: 0.0, cpu_s: 0.0 }), plan)),
+        "spill_wall_s": wall(spill_w),
+        "spill_cpu_us_per_record": cpu_us(spill_w),
+        "build_wall_s": wall(build_w),
+        "build_cpu_us_per_record": cpu_us(build_w),
+        "after_build_cpu_us_per_record": cpu_us(window(built, Some(end))),
+        "merge_ended_to_end_wall_s": wall(window(ended, Some(end))),
+        "route_share_of_process_cpu": share,
+        "build_read_wall_us_per_record": ns_us(timers.read_ns),
+        "build_order_wall_us_per_record": ns_us(timers.order_ns),
+        "build_append_wall_us_per_record": ns_us(timers.append_ns),
+        "build_cut_wall_us_per_record": ns_us(timers.cut_ns),
+        "build_encode_wall_us_per_record": ns_us(timers.encode_ns),
+    })
+}
+
+/// The published output's identity: the L1 segment keys sorted, a blake3
+/// over every `(key, bytes)` of them in that order, and one over the
+/// compaction record's key and bytes. Two runs that published the same
+/// objects print the same lines.
+fn output_identity(parts: &[(String, Bytes)], record_key: &str, record: &[u8]) -> Value {
+    let mut sorted: Vec<&(String, Bytes)> = parts.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut segments = blake3::Hasher::new();
+    for (key, data) in &sorted {
+        segments.update(&(key.len() as u64).to_le_bytes());
+        segments.update(key.as_bytes());
+        segments.update(&(data.len() as u64).to_le_bytes());
+        segments.update(data);
+    }
+    let mut rec = blake3::Hasher::new();
+    rec.update(&(record_key.len() as u64).to_le_bytes());
+    rec.update(record_key.as_bytes());
+    rec.update(&(record.len() as u64).to_le_bytes());
+    rec.update(record);
+    json!({
+        "l1_segment_keys": sorted.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        "l1_segments_blake3": segments.finalize().to_hex().to_string(),
+        "compaction_record_key": record_key,
+        "compaction_record_blake3": rec.finalize().to_hex().to_string(),
     })
 }
 
@@ -1875,6 +2844,17 @@ async fn run(
     objects: &[L0Object],
     events: Arc<Mutex<Vec<CapturedEvent>>>,
 ) -> Compacted {
+    run_tuned(args, objects, events, |_| {}).await
+}
+
+/// [`run`] with `tune` applied to the compactor config `args` resolve to,
+/// for a test that needs a setting no flag carries.
+async fn run_tuned(
+    args: &Args,
+    objects: &[L0Object],
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+    tune: impl FnOnce(&mut CompactorConfig),
+) -> Compacted {
     let store = Arc::new(TimingStore::new());
     let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
     let seed_start = Instant::now();
@@ -1891,7 +2871,8 @@ async fn run(
     let bucket = Bucket::new(th, Signal::Logs, SHARD, HOUR);
     let clock = FixedClock::new((i64::from(HOUR) + 1) * NS_PER_HOUR + SEAL_PADDING_NS);
     let ledger = RequestLedger::new();
-    let (config, resolved) = compactor_config(args, ledger.clone());
+    let (mut config, resolved) = compactor_config(args, ledger.clone());
+    tune(&mut config);
 
     events.lock().expect("events lock").clear();
     store.armed.store(true, Ordering::Relaxed);
@@ -1934,6 +2915,7 @@ async fn run(
         .expect("get record");
     let crec = record::decode_compaction(got.data.as_ref()).expect("decode compaction record");
     let mut parts = Vec::new();
+    let mut keyed = Vec::new();
     for p in &crec.parts {
         let key = keys::reconstruct_l1_part_key(&crec, p).expect("part key");
         let data = store
@@ -1941,8 +2923,11 @@ async fn run(
             .await
             .expect("get part")
             .data;
+        keyed.push((key, data.clone()));
         parts.push((p.clone(), data));
     }
+    let identity = output_identity(&keyed, &rec_key, got.data.as_ref());
+    drop(keyed);
     let l0_bytes: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
     let l0_records: u64 = objects.iter().map(|o| o.records).sum();
     let l1_bytes: u64 = crec.parts.iter().map(|p| p.object_size).sum();
@@ -1974,8 +2959,86 @@ async fn run(
         l0_records,
     );
     let lr = ledger.report();
+    let route = route_of(&lr, two_level_events.len());
+    let spill_event = find(SPILL_EVENT);
+    let built_event = find(BUILT_EVENT);
+    let refused_event = find(REFUSED_EVENT);
+    let field_u64 = |e: Option<&CapturedEvent>, key: &str| {
+        e.and_then(|e| e.fields.get(key))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let l0_stored: u64 = objects.iter().map(|o| o.bytes.len() as u64).sum();
+    let spill_groups = field_u64(spill_event, "groups");
+    let spill_rows = field_u64(spill_event, "rows").filter(|r| *r > 0);
+    let per_row = |key: &str| {
+        field_u64(spill_event, key)
+            .zip(spill_rows)
+            .map(|(v, rows)| v as f64 / rows as f64)
+    };
+    let spill_shape = json!({
+        "group_memory_bytes": field_u64(spill_event, "group_memory_bytes"),
+        "estimate_bytes": field_u64(spill_event, "estimate_bytes"),
+        "group_estimate_max_bytes": field_u64(spill_event, "group_estimate_max_bytes"),
+        "decoded_heap_bytes": field_u64(spill_event, "decoded_heap_bytes"),
+        "gathered_heap_bytes": field_u64(spill_event, "gathered_heap_bytes"),
+        "gathered_len_bytes": field_u64(spill_event, "gathered_len_bytes"),
+        "peak_group_held_bytes": field_u64(spill_event, "peak_group_held_bytes"),
+        "fragment_heap_bytes": field_u64(spill_event, "fragment_heap_bytes"),
+        "fragment_len_bytes": field_u64(spill_event, "fragment_len_bytes"),
+        "pieces_written": field_u64(spill_event, "pieces_written"),
+        "fragment_rows_min": field_u64(spill_event, "fragment_rows_min"),
+        "fragment_rows_median": field_u64(spill_event, "fragment_rows_median"),
+        "fragment_rows_max": field_u64(spill_event, "fragment_rows_max"),
+        "fragment_pieces_min": field_u64(spill_event, "fragment_pieces_min"),
+        "fragment_pieces_median": field_u64(spill_event, "fragment_pieces_median"),
+        "fragment_pieces_max": field_u64(spill_event, "fragment_pieces_max"),
+        "estimate_per_row": per_row("estimate_bytes"),
+        "decoded_heap_per_row": per_row("decoded_heap_bytes"),
+        "gathered_heap_per_row": per_row("gathered_heap_bytes"),
+        "gathered_len_per_row": per_row("gathered_len_bytes"),
+        "fragment_heap_per_row": per_row("fragment_heap_bytes"),
+        "fragment_len_per_row": per_row("fragment_len_bytes"),
+        "scratch_per_row": per_row("scratch_bytes"),
+    });
+    let scatter = json!({
+        "spill_shape": spill_shape,
+        "scatter_rows": lr.scatter_rows,
+        "fallback_rows": lr.fallback_rows,
+        "fallback_reason": lr.fallback_reason,
+        "spill_events": evs.iter().filter(|e| e.message.contains(SPILL_EVENT)).count(),
+        "built_events": evs.iter().filter(|e| e.message.contains(BUILT_EVENT)).count(),
+        "refused_events": evs.iter().filter(|e| e.message.contains(REFUSED_EVENT)).count(),
+        "refusal_detail": refused_event.and_then(|e| e.fields.get("detail").cloned()),
+        "refusal_rows_read": refused_event.and_then(|e| e.fields.get("rows_read").cloned()),
+        "spill_groups": spill_groups,
+        "inputs_per_group": spill_groups
+            .filter(|g| *g > 0)
+            .map(|g| objects.len() as f64 / g as f64),
+        "spill_workers": field_u64(spill_event, "workers"),
+        "spill_rows": field_u64(spill_event, "rows"),
+        "spill_fragments": field_u64(spill_event, "fragments"),
+        "spill_scratch_bytes": field_u64(spill_event, "scratch_bytes"),
+        "spill_peak_tracked_bytes": field_u64(spill_event, "peak_tracked_bytes"),
+        "group_memory_bytes": field_u64(built_event, "group_memory_bytes"),
+        "range_workers": field_u64(built_event, "range_workers"),
+        "encode_tasks": field_u64(built_event, "encode_tasks"),
+        "window_budget_bytes": field_u64(built_event, "window_budget_bytes"),
+        "windows": field_u64(built_event, "windows"),
+        "scratch_need_bytes": field_u64(built_event, "scratch_need_bytes"),
+        "inputs_stored_bytes": l0_stored,
+        "scratch_over_stored": field_u64(spill_event, "scratch_bytes")
+            .map(|b| b as f64 / l0_stored.max(1) as f64),
+        "stages": scatter_stages(
+            mode_event.map(mark),
+            spill_event.map(mark),
+            built_event.map(mark),
+            find("compaction merge ended").map(mark),
+            Mark { wall_s, cpu_s },
+            BuildTimers::from_event(built_event),
+            l0_records,
+        ),
+    });
     let two_level = json!({
-        "route": if two_level_events.is_empty() { "single-level" } else { "two-level" },
         "two_level_events": two_level_events.len(),
         "event_fields": two_level_events.first().map(|e| e.fields.clone()),
         "split": two_level,
@@ -1985,6 +3048,8 @@ async fn run(
             "level2_workers": lr.level2_workers,
             "level2_ranges": lr.level2_ranges,
             "encode_builders": lr.encode_builders,
+            "scratch_write_bytes": lr.scratch_write_bytes,
+            "scratch_read_bytes": lr.scratch_read_bytes,
         },
     });
     let warnings: Vec<String> = evs
@@ -2020,7 +3085,15 @@ async fn run(
     let record_puts = spans(&|o: &Op| o.kind == OpKind::Put && o.key.starts_with(&record_prefix));
     let other_ops =
         spans(&|o: &Op| rel(o.start) >= ms && !matches!(o.kind, OpKind::Get | OpKind::Put));
+    let part_put_sum_s: f64 = ops
+        .iter()
+        .filter(|o| o.kind == OpKind::Put && !o.key.starts_with(&record_prefix))
+        .map(|o| o.end.saturating_duration_since(o.start).as_secs_f64())
+        .sum();
     drop(ops);
+    let mut scatter = scatter;
+    scatter["stages"]["part_put_wall_us_per_record"] =
+        json!((l0_records > 0).then(|| part_put_sum_s * 1e6 / l0_records as f64));
 
     // The window from the read-mode decision to the last part PUT: fetch,
     // decode, merge, encode, zstd and PUT all run inside it.
@@ -2112,6 +3185,7 @@ async fn run(
         },
         "wall_s": wall_s,
         "process_cpu_s": cpu_s,
+        "cpu_us_per_input_row": cpu_s * 1e6 / l0_records.max(1) as f64,
         "user_s (proc ticks)": ticks_elapsed_s(u0, u1),
         "sys_s (proc ticks)": ticks_elapsed_s(s0, s1),
         "cores_busy (cpu/wall)": cpu_s / wall_s,
@@ -2120,6 +3194,9 @@ async fn run(
         "busiest_thread_cpu_s": busiest,
         "threads_cpu_s": thread_rows.iter().take(8).map(|r| json!({"tid": r.0, "comm": r.1, "cpu_s": r.2})).collect::<Vec<_>>(),
         "timeline": timeline,
+        "route": route,
+        "scatter": scatter,
+        "output_identity": identity,
         "two_level": two_level,
         "request_ledger": ledger_json,
         "warnings": warnings,
@@ -2242,6 +3319,18 @@ fn print_table(doc: &Value) {
         s["blocks_per_object"],
         s["row_groups_per_object"]
     );
+    let w = &doc["workload"];
+    let _ = writeln!(
+        out,
+        "workload: shape {} constant fields dropped {} | fields/record {} (before drop {}) | constant-cell share {} (before drop {}) | rows/stream/object {}",
+        f(&w["shape"]),
+        f(&w["constant_fields_dropped"]),
+        f(&w["fields_per_record"]),
+        f(&w["fields_per_record_before_drop"]),
+        f(&w["constant_cell_share"]),
+        f(&w["constant_cell_share_before_drop"]),
+        f(&w["rows_per_stream_per_object"])
+    );
     let _ = writeln!(
         out,
         "records {} | L0 bytes {} | L1 bytes {} | L1/L0 {} | L1 parts {} | mode {}",
@@ -2254,9 +3343,10 @@ fn print_table(doc: &Value) {
     );
     let _ = writeln!(
         out,
-        "wall {} s | process CPU {} s | busiest thread {} s | records/s/core {}",
+        "wall {} s | process CPU {} s ({} us/input row) | busiest thread {} s | records/s/core {}",
         f(&r["wall_s"]),
         f(&r["process_cpu_s"]),
+        f(&r["cpu_us_per_input_row"]),
         f(&r["busiest_thread_cpu_s"]),
         f(&r["records_per_s_per_core (records / process cpu)"])
     );
@@ -2265,7 +3355,7 @@ fn print_table(doc: &Value) {
     let _ = writeln!(
         out,
         "route {} | level 1 wall {} s cpu {} s ({} us/record) | level 2 wall {} s cpu {} s ({} us/record) | levels share of CPU {}",
-        f(&tl["route"]),
+        f(&r["route"]),
         f(&split["level1_wall_s"]),
         f(&split["level1_cpu_s"]),
         f(&split["level1_cpu_us_per_record"]),
@@ -2277,6 +3367,94 @@ fn print_table(doc: &Value) {
     if let Some(fields) = tl["event_fields"].as_object() {
         let _ = writeln!(out, "two-level event: {}", Value::Object(fields.clone()));
     }
+    let lg = &tl["ledger"];
+    let sc = &r["scatter"];
+    let st = &sc["stages"];
+    let _ = writeln!(
+        out,
+        "route proof: scatter_rows {} fallback_rows {} fallback_reason {} | level-1 groups {} | spill groups {} inputs/group {} spill workers {} | range workers {} (two-level {}) encode tasks {} | scratch written {} (ledger {}) over stored input {} = {} | peak tracked {} (spill {})",
+        f(&sc["scatter_rows"]),
+        f(&sc["fallback_rows"]),
+        f(&sc["fallback_reason"]),
+        f(&lg["level1_groups"]),
+        f(&sc["spill_groups"]),
+        f(&sc["inputs_per_group"]),
+        f(&sc["spill_workers"]),
+        f(&sc["range_workers"]),
+        f(&lg["level2_workers"]),
+        f(&sc["encode_tasks"]),
+        f(&sc["spill_scratch_bytes"]),
+        f(&lg["scratch_write_bytes"]),
+        f(&sc["inputs_stored_bytes"]),
+        f(&sc["scratch_over_stored"]),
+        f(&r["peaks"]["total_bytes"]),
+        f(&sc["spill_peak_tracked_bytes"]),
+    );
+    if !sc["refusal_detail"].is_null() {
+        let _ = writeln!(
+            out,
+            "scatter refusal: {} (rows read {})",
+            f(&sc["refusal_detail"]),
+            f(&sc["refusal_rows_read"])
+        );
+    }
+    let sh = &sc["spill_shape"];
+    if !sh["estimate_bytes"].is_null() {
+        let _ = writeln!(
+            out,
+            "spill shape: attribute fields {} (read back {}) | group memory {} | fragments {} rows/fragment min {} median {} max {} | pieces/fragment min {} median {} max {} | per row: charge estimate {} decoded heap {} gathered heap {} gathered len {} fragment heap {} fragment len {} scratch {} | largest group estimate {} peak group held {}",
+            f(&r["config"]["attribute_fields"]),
+            f(&doc["shape"]["first_object_fields"]["fields_present"]),
+            f(&sh["group_memory_bytes"]),
+            f(&sc["spill_fragments"]),
+            f(&sh["fragment_rows_min"]),
+            f(&sh["fragment_rows_median"]),
+            f(&sh["fragment_rows_max"]),
+            f(&sh["fragment_pieces_min"]),
+            f(&sh["fragment_pieces_median"]),
+            f(&sh["fragment_pieces_max"]),
+            f(&sh["estimate_per_row"]),
+            f(&sh["decoded_heap_per_row"]),
+            f(&sh["gathered_heap_per_row"]),
+            f(&sh["gathered_len_per_row"]),
+            f(&sh["fragment_heap_per_row"]),
+            f(&sh["fragment_len_per_row"]),
+            f(&sh["scratch_per_row"]),
+            f(&sh["group_estimate_max_bytes"]),
+            f(&sh["peak_group_held_bytes"]),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "scatter stages (us/record): process CPU {} | spill CPU {} (wall {} s) | build CPU {} (wall {} s) | after build CPU {} | build wall timers: read {} order {} append {} cut {} encode {} | part PUT wall {}",
+        f(&st["cpu_us_per_record"]),
+        f(&st["spill_cpu_us_per_record"]),
+        f(&st["spill_wall_s"]),
+        f(&st["build_cpu_us_per_record"]),
+        f(&st["build_wall_s"]),
+        f(&st["after_build_cpu_us_per_record"]),
+        f(&st["build_read_wall_us_per_record"]),
+        f(&st["build_order_wall_us_per_record"]),
+        f(&st["build_append_wall_us_per_record"]),
+        f(&st["build_cut_wall_us_per_record"]),
+        f(&st["build_encode_wall_us_per_record"]),
+        f(&st["part_put_wall_us_per_record"]),
+    );
+    let id = &r["output_identity"];
+    for key in id["l1_segment_keys"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "identity: segment {}", f(key));
+    }
+    let _ = writeln!(
+        out,
+        "identity: segments blake3 {}",
+        f(&id["l1_segments_blake3"])
+    );
+    let _ = writeln!(
+        out,
+        "identity: record {} blake3 {}",
+        f(&id["compaction_record_key"]),
+        f(&id["compaction_record_blake3"])
+    );
     let t = &r["timeline"];
     let _ = writeln!(out, "timeline (s from call start):");
     for k in [
@@ -2326,6 +3504,35 @@ fn print_table(doc: &Value) {
                 f(&row["share_pct"]),
                 f(&row["cpu_s_est"])
             );
+        }
+        if r["route"] == "scatter" {
+            for row in p["scatter_stages"].as_array().into_iter().flatten() {
+                let _ = writeln!(
+                    out,
+                    "  {:<46} {:>6} {:>7}",
+                    f(&row["stage"]),
+                    f(&row["share_pct"]),
+                    f(&row["cpu_s_est"])
+                );
+            }
+            for row in p["scatter_stages"].as_array().into_iter().flatten() {
+                if row["samples"].as_u64().unwrap_or(0) == 0 {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "top leaf functions of {} (exclusive, % of stage):",
+                    f(&row["stage"])
+                );
+                for leaf in row["leaf_exclusive_top12"].as_array().into_iter().flatten() {
+                    let _ = writeln!(
+                        out,
+                        "  {:>6}%  {}",
+                        f(&leaf["share_of_stage_pct"]),
+                        f(&leaf["function"])
+                    );
+                }
+            }
         }
         let _ = writeln!(out, "top leaf functions (exclusive):");
         for row in p["leaf_exclusive_top15"].as_array().into_iter().flatten() {
@@ -2481,6 +3688,168 @@ fn print_census(out: &mut String, cc: &Value) {
     }
 }
 
+/// The figures `--census` reports once per minimum run length, suffixed
+/// `_at_m<m>`.
+const CENSUS_PER_M_FIGURES: [&str; 8] = [
+    "admitted_cells",
+    "admitted_column_runs",
+    "a",
+    "mean_run_length",
+    "a_times_saving",
+    "predicted_cpu_ratio",
+    "constant_sets_per_8192_rows_max",
+    "constant_sets_per_8192_rows_mean",
+];
+
+/// The figures `--census` reports once for the input set.
+const CENSUS_FIGURES: [&str; 13] = [
+    "objects",
+    "rows",
+    "streams",
+    "stream_object_pairs",
+    "runs",
+    "rows_per_stream_per_object_mean",
+    "rows_per_stream_per_object_median",
+    "rows_per_stream_per_object_p90",
+    "attribute_fields_per_row_mean",
+    "run_constant_cell_share",
+    "stream_constant_cell_share",
+    "window_rows",
+    "windows",
+];
+
+/// Every census key: [`CENSUS_FIGURES`], then each of
+/// [`CENSUS_PER_M_FIGURES`] at each of [`run_census::MIN_RUN_LENGTHS`].
+fn census_keys() -> Vec<String> {
+    let mut keys: Vec<String> = CENSUS_FIGURES.iter().map(|k| k.to_string()).collect();
+    for m in run_census::MIN_RUN_LENGTHS {
+        keys.extend(CENSUS_PER_M_FIGURES.iter().map(|k| format!("{k}_at_m{m}")));
+    }
+    keys
+}
+
+/// The run-space census of the objects as the run would compact them,
+/// decoded from their bytes, with each figure under its own key.
+fn run_census_doc(objects: &[L0Object]) -> Value {
+    let rows: Vec<Vec<LogRecord>> = objects
+        .iter()
+        .map(|o| {
+            let reader = RlogReader::new(&o.bytes[..], &RlogConfig::default()).expect("open L0");
+            reader.scan(&Predicate::And(Vec::new())).expect("scan L0").0
+        })
+        .collect();
+    let c = run_census::census(
+        &rows,
+        &run_census::MIN_RUN_LENGTHS,
+        run_census::SET_WINDOW_ROWS,
+    );
+    let spread = c.rows_per_stream_per_object;
+    let mut doc = json!({
+        "objects": c.objects,
+        "rows": c.rows,
+        "streams": c.streams,
+        "stream_object_pairs": c.stream_object_pairs,
+        "runs": c.runs,
+        "rows_per_stream_per_object_mean": spread.map(|s| s.mean),
+        "rows_per_stream_per_object_median": spread.map(|s| s.median),
+        "rows_per_stream_per_object_p90": spread.map(|s| s.p90),
+        "cells": c.cells,
+        "attribute_fields_per_row_mean": c.fields_per_row,
+        "run_constant_cells": c.run_constant_cells,
+        "run_constant_cell_share": c.run_constant_share,
+        "stream_constant_cells": c.stream_constant_cells,
+        "stream_constant_cell_share": c.stream_constant_share,
+        "window_rows": c.window_rows,
+        "windows": c.windows,
+        "model": {
+            "formula": "1 - ablation_saving x (a / ablation_constant_share) x (1 - 1 / L)",
+            "ablation_saving": run_census::ABLATION_SAVING,
+            "ablation_constant_share": run_census::ABLATION_CONSTANT_SHARE,
+        },
+    });
+    for f in &c.by_min_run {
+        let m = f.min_run;
+        doc[format!("admitted_cells_at_m{m}")] = json!(f.admitted_cells);
+        doc[format!("admitted_column_runs_at_m{m}")] = json!(f.admitted_column_runs);
+        doc[format!("a_at_m{m}")] = json!(f.a);
+        doc[format!("mean_run_length_at_m{m}")] = json!(f.mean_run_length);
+        doc[format!("a_times_saving_at_m{m}")] = json!(f.a_times_saving);
+        doc[format!("predicted_cpu_ratio_at_m{m}")] = json!(f.predicted_cpu_ratio);
+        doc[format!("constant_sets_per_8192_rows_max_at_m{m}")] = json!(f.sets_per_window_max);
+        doc[format!("constant_sets_per_8192_rows_mean_at_m{m}")] = json!(f.sets_per_window_mean);
+    }
+    doc
+}
+
+/// Every census key present exactly once in `census` as a number (a mean
+/// run length may be null when its `m` admits nothing), and the census's
+/// rows equal to the objects' record count, so no decoded row went missing.
+fn check_census(census: &Value, records: u64) -> Vec<String> {
+    let mut failures = Vec::new();
+    let text = serde_json::to_string(census).unwrap_or_default();
+    for key in census_keys() {
+        let count = text.matches(&format!("\"{key}\":")).count();
+        let v = &census[&key];
+        let null_ok = key.starts_with("mean_run_length_at_m")
+            && census[key.replace("mean_run_length", "admitted_column_runs")].as_u64() == Some(0);
+        if count != 1 || !(v.is_number() || (v.is_null() && null_ok)) {
+            failures.push(format!("census {key}: reported {count} times, value {v}"));
+        }
+    }
+    if census["rows"].as_u64() != Some(records) {
+        failures.push(format!(
+            "census rows {} != the objects' records {records}",
+            census["rows"]
+        ));
+    }
+    failures
+}
+
+fn print_census_table(c: &Value) {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "census: {} objects, {} rows, {} streams, {} (object, stream) pairs, {} runs",
+        f(&c["objects"]),
+        f(&c["rows"]),
+        f(&c["streams"]),
+        f(&c["stream_object_pairs"]),
+        f(&c["runs"])
+    );
+    let _ = writeln!(
+        out,
+        "  rows per stream per object mean {} median {} p90 {}; fields per row {}",
+        f(&c["rows_per_stream_per_object_mean"]),
+        f(&c["rows_per_stream_per_object_median"]),
+        f(&c["rows_per_stream_per_object_p90"]),
+        f(&c["attribute_fields_per_row_mean"])
+    );
+    let _ = writeln!(
+        out,
+        "  constant-cell share: per run {}, per whole stream {}",
+        f(&c["run_constant_cell_share"]),
+        f(&c["stream_constant_cell_share"])
+    );
+    let _ = writeln!(
+        out,
+        "  m   a       L       a(1-1/L) ratio   sets/8192 max mean"
+    );
+    for m in run_census::MIN_RUN_LENGTHS {
+        let g = |k: &str| f(&c[format!("{k}_at_m{m}")]);
+        let _ = writeln!(
+            out,
+            "  {m:<3} {:<7} {:<7} {:<8} {:<7} {} {}",
+            g("a"),
+            g("mean_run_length"),
+            g("a_times_saving"),
+            g("predicted_cpu_ratio"),
+            g("constant_sets_per_8192_rows_max"),
+            g("constant_sets_per_8192_rows_mean")
+        );
+    }
+    eprint!("{out}");
+}
+
 fn main() {
     let args = Args::parse();
     if let Err(e) = args.validate_knobs() {
@@ -2497,9 +3866,41 @@ fn main() {
 
     let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
     let gen_start = Instant::now();
-    let objects = build_objects(&args, writer_id, 1);
+    let (objects, l0_source) = match &args.l0_dir {
+        Some(dir) => match load_l0_objects(&args, dir) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!("rlog_compaction_profile: --l0-dir {}: {e}", dir.display());
+                std::process::exit(2);
+            }
+        },
+        None => (build_objects(&args, writer_id, 1), Value::Null),
+    };
+    let inputs = objects.len();
     let gen_s = gen_start.elapsed().as_secs_f64();
+    if args.census {
+        let records: u64 = objects.iter().map(|o| o.records).sum();
+        let census = run_census_doc(&objects);
+        let failures = check_census(&census, records);
+        let doc = json!({
+            "host": host_info(),
+            "l0_source": l0_source,
+            "workload": workload(&args, &objects),
+            "census": census,
+            "checks": {"failures": failures},
+        });
+        print_census_table(&doc["census"]);
+        println!("{}", serde_json::to_string_pretty(&doc).expect("json"));
+        if !failures.is_empty() {
+            for f in &failures {
+                eprintln!("check failed: {f}");
+            }
+            std::process::exit(1);
+        }
+        return;
+    }
     let shape = verify_shape(&objects);
+    let workload = workload(&args, &objects);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2534,18 +3935,22 @@ fn main() {
     let mut doc = json!({
         "host": host_info(),
         "generate_wall_s": gen_s,
+        "l0_source": l0_source,
         "shape": shape,
+        "workload": workload,
         "run": compacted.report,
         "page_choice_ab": page_choice_ab,
         "copy_census": compacted.census,
     });
     let profiled = cfg!(feature = "profiling")
         && std::env::var_os(ravel_bench::profiling::PROFILE_ENV).is_some_and(|p| !p.is_empty());
-    let mut failures = check_figures(&doc, args.inputs, args.page_choice_ab, profiled);
+    let mut failures = check_figures(&doc, inputs, args.page_choice_ab, profiled);
+    failures.extend(check_route(&doc, &args));
     failures.extend(check_two_level(&doc, &args));
+    failures.extend(check_workload(&doc, &args));
     failures.extend(check_copy_census(&doc, args.copy_census));
     let rate = doc["run"][RATE_KEY].as_f64().unwrap_or(f64::NAN);
-    let realism = if args.inputs == REALISM_INPUTS {
+    let realism = if inputs == REALISM_INPUTS && args.l0_dir.is_none() {
         match check_realism(rate) {
             Ok(()) => "pass".to_string(),
             Err(e) => {
@@ -2556,7 +3961,7 @@ fn main() {
     } else {
         format!(
             "not applied: the band is calibrated at --inputs {REALISM_INPUTS}, this run has {}",
-            args.inputs
+            inputs
         )
     };
     if !doc["run"]["profile"]["attribution_error"].is_null() {
@@ -2596,7 +4001,7 @@ fn check_realism(records_per_s_per_core: f64) -> Result<(), String> {
 }
 
 /// The figures every run reports under `run`, each exactly once.
-const RUN_FIGURES: [&str; 10] = [
+const RUN_FIGURES: [&str; 11] = [
     "records_in",
     "records_out",
     "l0_bytes",
@@ -2606,6 +4011,7 @@ const RUN_FIGURES: [&str; 10] = [
     "merge_read_mode",
     "wall_s",
     "process_cpu_s",
+    "cpu_us_per_input_row",
     RATE_KEY,
 ];
 
@@ -2776,22 +4182,94 @@ const TWO_LEVEL_FIGURES: [&str; 7] = [
 /// event.
 const LEVELS_SHARE_BAND: (f64, f64) = (0.80, 1.0);
 
+/// The route the run report says built the bucket, against the flags. With
+/// `--scatter`, the scatter route must have published every record of the
+/// bucket (`scatter_rows` equal to `records_in`, `fallback_rows` zero) and the
+/// resolved config must carry the route switch and the need percent given.
+/// Without it, a scratch directory and a resident ceiling must have sent the
+/// bucket through level 1 (`level1_groups` above zero). The figures are the
+/// request ledger's, so a run whose route fell back fails whatever the flags
+/// asked for.
+fn check_route(doc: &Value, args: &Args) -> Vec<String> {
+    let mut failures = Vec::new();
+    let run = &doc["run"];
+    let sc = &run["scatter"];
+    if args.scatter {
+        let records = run["records_in"].as_u64();
+        let scatter_rows = sc["scatter_rows"].as_u64();
+        let fallback_rows = sc["fallback_rows"].as_u64();
+        if records.is_none() || scatter_rows != records || fallback_rows != Some(0) {
+            failures.push(format!(
+                "route {}: scatter_rows {} fallback_rows {} fallback_reason {} for {} records, want every record built by the scatter route",
+                run["route"],
+                sc["scatter_rows"],
+                sc["fallback_rows"],
+                sc["fallback_reason"],
+                run["records_in"]
+            ));
+        }
+        if run["config"]["rlog_scatter_route"] != true {
+            failures.push(format!(
+                "config rlog_scatter_route {}, want true",
+                run["config"]["rlog_scatter_route"]
+            ));
+        }
+        if let Some(want) = args.scatter_scratch_need_percent
+            && run["config"]["rlog_scatter_scratch_need_percent"].as_u64() != Some(u64::from(want))
+        {
+            failures.push(format!(
+                "config rlog_scatter_scratch_need_percent {}, want {want}",
+                run["config"]["rlog_scatter_scratch_need_percent"]
+            ));
+        }
+        // The route's own events, not the config, say which knobs it ran. A
+        // run without a tracing capture has no events to check.
+        let captured = sc["built_events"].as_u64().is_some_and(|n| n > 0);
+        for (key, want) in [
+            ("group_memory_bytes", args.scatter_group_memory_bytes),
+            (
+                "spill_workers",
+                args.scatter_spill_workers.map(|n| n as u64),
+            ),
+            ("encode_tasks", args.scatter_encode_tasks.map(|n| n as u64)),
+            ("range_workers", args.level2_workers.map(|n| n as u64)),
+        ] {
+            if let Some(want) = want
+                && captured
+                && sc[key].as_u64() != Some(want)
+            {
+                failures.push(format!("scatter {key} {}, want {want}", sc[key]));
+            }
+        }
+    } else if args.scratch_dir.is_some() && args.merge_resident_ceiling_bytes.is_some() {
+        let groups = run["two_level"]["ledger"]["level1_groups"].as_u64();
+        if groups.is_none_or(|g| g == 0) {
+            failures.push(format!(
+                "route {}: level1_groups {}, want above zero",
+                run["route"], run["two_level"]["ledger"]["level1_groups"]
+            ));
+        }
+    }
+    failures
+}
+
 /// With `--scratch-dir` set the run must have taken the two-level route
 /// once, report every `TWO_LEVEL_FIGURES` key exactly once and positive, have
 /// its levels cover `LEVELS_SHARE_BAND` of the process CPU, and carry every
 /// knob it was given in the resolved config and, for the worker counts, in
-/// the two-level event. Without a scratch directory nothing is checked.
+/// the two-level event. Without a scratch directory, or with `--scatter`
+/// (which [`check_route`] checks instead), nothing is checked.
 fn check_two_level(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
-    if args.scratch_dir.is_none() {
+    if args.scratch_dir.is_none() || args.scatter {
         return failures;
     }
     let run = &doc["run"];
     let tl = &run["two_level"];
-    if tl["route"] != "two-level" || tl["two_level_events"] != 1 {
+    if run["route"] != "two_level" || tl["two_level_events"] != 1 {
         failures.push(format!(
-            "route {} with {} two-level events, want two-level with 1",
-            tl["route"], tl["two_level_events"]
+            "route {} with {} two-level events, want two_level with 1",
+            run["route"], tl["two_level_events"]
         ));
     }
     let text = serde_json::to_string(run).unwrap_or_default();
@@ -2869,7 +4347,7 @@ mod tests {
     #[test]
     fn synthetic_bucket_matches_the_hour_498274_shape() {
         let args = Args::parse_from(["rlog_compaction_profile", "--inputs", "8"]);
-        let specs = field_specs(args.seed);
+        let specs = fields_of(&args);
         let all = streams(args.streams);
         let block_target = RlogConfig::default().block_target_records;
 
@@ -2918,6 +4396,271 @@ mod tests {
             }
         }
         assert!(full_blocks >= args.inputs, "only {full_blocks} full blocks");
+    }
+
+    #[test]
+    fn fields_keeps_the_first_n_attribute_fields_and_the_record_counts() {
+        let all = Args::parse_from(["rlog_compaction_profile", "--inputs", "3"]);
+        let narrow =
+            Args::parse_from(["rlog_compaction_profile", "--inputs", "3", "--fields", "10"]);
+        let wide = build_objects(&all, Uuid::nil(), 1);
+        let objects = build_objects(&narrow, Uuid::nil(), 1);
+        let mut want: BTreeSet<String> = FIELDS[..10].iter().map(|f| f.to_string()).collect();
+        want.insert("body".to_string());
+        for (index, (w, n)) in wide.iter().zip(&objects).enumerate() {
+            assert_eq!(n.records, w.records, "object {index}");
+            assert_eq!(n.streams, w.streams, "object {index}");
+            let shape = object_shape(&n.bytes);
+            let got: BTreeSet<String> = shape.fields.keys().cloned().collect();
+            assert_eq!(got, want, "object {index} field set");
+        }
+    }
+
+    /// A small cluster bucket: 200 streams, about 17 records per stream per
+    /// object, so a per-record field shows more than one value per stream.
+    fn cluster_args(extra: &[&str]) -> Args {
+        let base = [
+            "rlog_compaction_profile",
+            "--shape",
+            "cluster",
+            "--inputs",
+            "2",
+            "--streams",
+            "200",
+            "--min-streams-per-object",
+            "150",
+            "--max-streams-per-object",
+            "200",
+            "--median-records",
+            "3000",
+            "--min-records",
+            "2000",
+            "--max-records",
+            "4000",
+        ];
+        Args::parse_from(base.iter().chain(extra))
+    }
+
+    fn decoded(bytes: &[u8]) -> Vec<LogRecord> {
+        let reader = RlogReader::new(bytes, &RlogConfig::default()).expect("open L0");
+        let (mut recs, _) = reader.scan(&Predicate::And(Vec::new())).expect("scan L0");
+        recs.sort_by(|a, b| (a.stream_id, a.ts_ns, &a.body).cmp(&(b.stream_id, b.ts_ns, &b.body)));
+        recs
+    }
+
+    fn is_constant_field(name: &str) -> bool {
+        CLUSTER_HOST_FIELDS.iter().any(|(n, _)| *n == name)
+            || CLUSTER_CONSTANT_FIELDS.contains(&name)
+    }
+
+    #[test]
+    fn cluster_shape_draws_one_field_set_per_stream_with_constant_values() {
+        let args = cluster_args(&[]);
+        let objects = build_objects(&args, Uuid::nil(), 1);
+        // Per stream: its field names, and each constant field's values.
+        let mut names: HashMap<_, BTreeSet<String>> = HashMap::new();
+        let mut constants: HashMap<_, BTreeMap<String, HashSet<String>>> = HashMap::new();
+        let mut per_record_values: HashMap<_, HashSet<String>> = HashMap::new();
+        let (mut cells, mut constant_cells, mut records) = (0u64, 0u64, 0u64);
+        for obj in &objects {
+            let recs = decoded(&obj.bytes);
+            assert_eq!(recs.len() as u64, obj.records);
+            for r in &recs {
+                records += 1;
+                assert!(
+                    (CLUSTER_BODY_BYTES.0..=CLUSTER_BODY_BYTES.1).contains(&r.body.len()),
+                    "body {} bytes",
+                    r.body.len()
+                );
+                let got: BTreeSet<String> = r.attrs.iter().map(|(k, _)| k.clone()).collect();
+                assert_eq!(got.len(), r.attrs.len(), "a field twice in one record");
+                let want = names.entry(r.stream_id).or_insert_with(|| got.clone());
+                assert_eq!(&got, want, "stream {:?} changed its field set", r.stream_id);
+                for (k, v) in &r.attrs {
+                    cells += 1;
+                    let text = format!("{v:?}");
+                    if is_constant_field(k) {
+                        constant_cells += 1;
+                        constants
+                            .entry(r.stream_id)
+                            .or_default()
+                            .entry(k.clone())
+                            .or_default()
+                            .insert(text);
+                    } else {
+                        per_record_values
+                            .entry(r.stream_id)
+                            .or_default()
+                            .insert(format!("{k}={text}"));
+                    }
+                }
+            }
+        }
+        for (stream, set) in &names {
+            let constant = set.iter().filter(|n| is_constant_field(n)).count();
+            let n = set.len() - 3;
+            let k = per_line_fields_of_each_kind(n);
+            assert!((25..=35).contains(&set.len()), "{stream:?}: {set:?}");
+            assert_eq!(constant, 3 + n - 2 * k, "{stream:?}: {set:?}");
+        }
+        for (stream, fields) in &constants {
+            for (field, values) in fields {
+                assert_eq!(values.len(), 1, "{stream:?} {field}: {values:?}");
+            }
+        }
+        // Per-record fields do vary within a stream.
+        let varied = per_record_values
+            .values()
+            .filter(|v| v.len() > 2 * 3)
+            .count();
+        assert!(
+            varied * 10 >= names.len() * 9,
+            "{varied} of {}",
+            names.len()
+        );
+        let mut tally = CellTally::default();
+        for o in &objects {
+            tally.add(o.cells);
+        }
+        assert_eq!(
+            tally,
+            CellTally {
+                records,
+                cells,
+                constant_cells,
+                omitted_constant_cells: 0
+            }
+        );
+    }
+
+    #[test]
+    fn drop_constant_fields_keeps_the_records_and_omits_only_constant_fields() {
+        let full = build_objects(&cluster_args(&[]), Uuid::nil(), 1);
+        let dropped = build_objects(&cluster_args(&["--drop-constant-fields"]), Uuid::nil(), 1);
+        assert_eq!(full.len(), dropped.len());
+        for (index, (f, d)) in full.iter().zip(&dropped).enumerate() {
+            assert_eq!(d.records, f.records, "object {index}");
+            assert_eq!(d.streams, f.streams, "object {index}");
+            assert_eq!(
+                d.cells,
+                CellTally {
+                    records: f.cells.records,
+                    cells: f.cells.cells - f.cells.constant_cells,
+                    constant_cells: 0,
+                    omitted_constant_cells: f.cells.constant_cells,
+                },
+                "object {index}"
+            );
+            let (fr, dr) = (decoded(&f.bytes), decoded(&d.bytes));
+            assert_eq!(fr.len(), dr.len(), "object {index}");
+            for (a, b) in fr.iter().zip(&dr) {
+                assert_eq!(
+                    (
+                        a.stream_id,
+                        a.ts_ns,
+                        a.observed_ts_ns,
+                        a.severity_num,
+                        &a.body
+                    ),
+                    (
+                        b.stream_id,
+                        b.ts_ns,
+                        b.observed_ts_ns,
+                        b.severity_num,
+                        &b.body
+                    )
+                );
+                let kept: Vec<_> = a
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| !is_constant_field(k))
+                    .collect();
+                let got: Vec<_> = b.attrs.iter().collect();
+                assert_eq!(got, kept, "object {index}");
+                assert!(kept.len() < a.attrs.len());
+            }
+        }
+    }
+
+    fn workload_doc(share: f64, fields: f64, rows: f64, constant: u64, omitted: u64) -> Value {
+        json!({
+            "workload": {
+                "records_counted": 100,
+                "constant_cells": constant,
+                "omitted_constant_cells": omitted,
+                "fields_per_record": fields,
+                "constant_cell_share": share,
+                "fields_per_record_before_drop": fields,
+                "constant_cell_share_before_drop": share,
+                "rows_per_stream_per_object": rows,
+            },
+            "run": {"records_in": 100},
+        })
+    }
+
+    #[test]
+    fn check_workload_holds_the_cluster_bands_and_the_rows_band() {
+        let args = cluster_args(&["--expect-rows-per-stream-per-object", "6,9"]);
+        assert_eq!(
+            check_workload(&workload_doc(0.82, 30.0, 7.7, 2_460, 0), &args),
+            Vec::<String>::new()
+        );
+        for (doc, want) in [
+            (
+                workload_doc(0.87, 30.0, 7.7, 2_610, 0),
+                "workload constant_cell_share 0.8700, band [0.78, 0.86]",
+            ),
+            (
+                workload_doc(0.77, 30.0, 7.7, 2_310, 0),
+                "workload constant_cell_share 0.7700, band [0.78, 0.86]",
+            ),
+            (
+                workload_doc(0.82, 24.0, 7.7, 1_968, 0),
+                "workload fields_per_record 24.0000, band [25, 35]",
+            ),
+            (
+                workload_doc(0.82, 30.0, 9.5, 2_460, 0),
+                "workload rows_per_stream_per_object 9.5000, band [6, 9]",
+            ),
+            (
+                workload_doc(0.82, 30.0, 7.7, 2_460, 5),
+                "workload constant_cells 2460 omitted_constant_cells 5 with --drop-constant-fields false",
+            ),
+        ] {
+            assert_eq!(check_workload(&doc, &args), vec![want.to_string()]);
+        }
+        let mut short = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        short["run"]["records_in"] = json!(101);
+        assert_eq!(
+            check_workload(&short, &args),
+            vec!["workload records_counted 100 != records_in 101".to_string()]
+        );
+        let mut missing = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        missing["workload"]["constant_cell_share"] = Value::Null;
+        assert_eq!(
+            check_workload(&missing, &args),
+            vec!["workload constant_cell_share: reported 1 times, value null".to_string()]
+        );
+        let mut twice = workload_doc(0.82, 30.0, 7.7, 2_460, 0);
+        twice["workload"]["nested"] = json!({"fields_per_record": 30.0});
+        assert_eq!(
+            check_workload(&twice, &args),
+            vec!["workload fields_per_record: reported 2 times, value 30.0".to_string()]
+        );
+        // With the drop, the bands apply to the before-drop figures and no
+        // constant cell may be written.
+        let drop = cluster_args(&["--drop-constant-fields"]);
+        let mut dropped = workload_doc(0.82, 30.0, 7.7, 0, 2_460);
+        dropped["workload"]["fields_per_record"] = json!(5.4);
+        dropped["workload"]["constant_cell_share"] = json!(0.0);
+        assert_eq!(check_workload(&dropped, &drop), Vec::<String>::new());
+        assert_eq!(
+            check_workload(&workload_doc(0.82, 30.0, 7.7, 2_460, 0), &drop),
+            vec![
+                "workload constant_cells 2460 omitted_constant_cells 0 with --drop-constant-fields true"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
@@ -3117,6 +4860,55 @@ mod tests {
                 &["--range-records", "0"][..],
                 "rlog_range_records must be at least 1, got 0",
             ),
+            (&["--scatter"][..], "--scatter needs --scratch-dir"),
+            (
+                &[
+                    "--scratch-dir",
+                    "s",
+                    "--scatter-scratch-need-percent",
+                    "600",
+                ][..],
+                "--scatter-scratch-need-percent needs --scatter",
+            ),
+            (
+                &["--scratch-dir", "s", "--scatter-group-memory-bytes", "1"][..],
+                "--scatter-group-memory-bytes needs --scatter",
+            ),
+            (
+                &["--scratch-dir", "s", "--scatter-spill-workers", "1"][..],
+                "--scatter-spill-workers needs --scatter",
+            ),
+            (
+                &["--scratch-dir", "s", "--scatter-encode-tasks", "1"][..],
+                "--scatter-encode-tasks needs --scatter",
+            ),
+            (
+                &[
+                    "--scratch-dir",
+                    "s",
+                    "--scatter",
+                    "--scatter-spill-workers",
+                    "0",
+                ][..],
+                "--scatter-spill-workers must be at least 1, got 0",
+            ),
+            (&["--fields", "0"][..], "--fields must be at least 1, got 0"),
+            (
+                &["--fields", "58"][..],
+                "--fields must be at most 57, got 58",
+            ),
+            (
+                &["--shape", "cluster", "--fields", "10"][..],
+                "--fields needs --shape profile",
+            ),
+            (
+                &["--drop-constant-fields"][..],
+                "--drop-constant-fields needs --shape cluster or --l0-dir",
+            ),
+            (
+                &["--expect-rows-per-stream-per-object", "9,6"][..],
+                "--expect-rows-per-stream-per-object takes MIN,MAX with MIN <= MAX, got [9.0, 6.0]",
+            ),
         ] {
             assert_eq!(
                 parse(flags).validate_knobs(),
@@ -3127,6 +4919,284 @@ mod tests {
         // The range quantum applies to the single-level route too, so it
         // needs no scratch directory, as in ravel-cli.
         assert_eq!(parse(&["--range-records", "5"]).validate_knobs(), Ok(()));
+    }
+
+    #[test]
+    fn scatter_flags_set_the_route_and_its_need() {
+        let args = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-scratch-need-percent",
+            "600",
+        ]);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        let (config, resolved) = compactor_config(&args, RequestLedger::new());
+        assert!(config.rlog_scatter_route);
+        assert_eq!(config.rlog_scatter_scratch_need_percent, 600);
+        assert_eq!(resolved["rlog_scatter_route"], true);
+        assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 600);
+
+        let (config, resolved) = compactor_config(&parse(&[]), RequestLedger::new());
+        assert!(!config.rlog_scatter_route);
+        assert_eq!(
+            config.rlog_scatter_scratch_need_percent,
+            ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT
+        );
+        assert_eq!(resolved["rlog_scatter_route"], false);
+        assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 130);
+        assert_eq!(config.rlog_scatter_group_memory_bytes, None);
+        assert_eq!(config.rlog_scatter_spill_workers, None);
+        assert_eq!(config.rlog_scatter_encode_tasks, None);
+        assert_eq!(resolved["attribute_fields"], 57);
+    }
+
+    #[test]
+    fn scatter_knob_flags_set_the_config() {
+        let args = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-group-memory-bytes",
+            "1073741824",
+            "--scatter-spill-workers",
+            "1",
+            "--scatter-encode-tasks",
+            "2",
+            "--fields",
+            "10",
+        ]);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        let (config, resolved) = compactor_config(&args, RequestLedger::new());
+        assert_eq!(config.rlog_scatter_group_memory_bytes, Some(1 << 30));
+        assert_eq!(config.rlog_scatter_spill_workers, Some(1));
+        assert_eq!(config.rlog_scatter_encode_tasks, Some(2));
+        assert_eq!(resolved["rlog_scatter_group_memory_bytes"], 1u64 << 30);
+        assert_eq!(resolved["rlog_scatter_spill_workers"], 1);
+        assert_eq!(resolved["rlog_scatter_encode_tasks"], 2);
+        assert_eq!(resolved["attribute_fields"], 10);
+    }
+
+    fn scatter_doc() -> Value {
+        json!({"run": {
+            "route": "scatter",
+            "records_in": 1_000,
+            "config": {
+                "rlog_scatter_route": true,
+                "rlog_scatter_scratch_need_percent": 600,
+            },
+            "scatter": {"scatter_rows": 1_000, "fallback_rows": 0, "fallback_reason": null},
+            "two_level": {"ledger": {"level1_groups": 0}},
+        }})
+    }
+
+    fn scatter_args() -> Args {
+        parse(&[
+            "--scratch-dir",
+            "s",
+            "--merge-resident-ceiling-bytes",
+            "4294967296",
+            "--scatter",
+            "--scatter-scratch-need-percent",
+            "600",
+        ])
+    }
+
+    #[test]
+    fn check_route_passes_a_scatter_run_that_built_every_record() {
+        assert_eq!(
+            check_route(&scatter_doc(), &scatter_args()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_that_ignored_a_knob() {
+        let mut args = scatter_args();
+        args.scatter_group_memory_bytes = Some(1 << 30);
+        args.scatter_spill_workers = Some(1);
+        args.scatter_encode_tasks = Some(1);
+        args.level2_workers = Some(1);
+        let mut doc = scatter_doc();
+        for key in ["spill_workers", "encode_tasks", "range_workers"] {
+            doc["run"]["scatter"][key] = json!(1);
+        }
+        doc["run"]["scatter"]["group_memory_bytes"] = json!(1u64 << 30);
+        doc["run"]["scatter"]["built_events"] = json!(1);
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+        doc["run"]["scatter"]["group_memory_bytes"] = json!(268_435_456);
+        doc["run"]["scatter"]["range_workers"] = json!(4);
+        assert_eq!(
+            check_route(&doc, &args),
+            [
+                "scatter group_memory_bytes 268435456, want 1073741824",
+                "scatter range_workers 4, want 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_with_any_fallback_rows() {
+        let mut doc = scatter_doc();
+        doc["run"]["scatter"]["fallback_rows"] = json!(1);
+        assert_eq!(
+            check_route(&doc, &scatter_args()),
+            [
+                "route \"scatter\": scatter_rows 1000 fallback_rows 1 fallback_reason null for 1000 records, want every record built by the scatter route"
+            ]
+        );
+    }
+
+    #[test]
+    fn check_route_refuses_a_scatter_run_that_fell_back() {
+        let mut doc = scatter_doc();
+        doc["run"]["route"] = json!("two_level");
+        doc["run"]["scatter"] =
+            json!({"scatter_rows": 0, "fallback_rows": 1_000, "fallback_reason": "scratch_need"});
+        doc["run"]["two_level"]["ledger"]["level1_groups"] = json!(4);
+        doc["run"]["config"]["rlog_scatter_scratch_need_percent"] = json!(130);
+        assert_eq!(
+            check_route(&doc, &scatter_args()),
+            [
+                "route \"two_level\": scatter_rows 0 fallback_rows 1000 fallback_reason \"scratch_need\" for 1000 records, want every record built by the scatter route",
+                "config rlog_scatter_scratch_need_percent 130, want 600",
+            ]
+        );
+        doc["run"]["config"]["rlog_scatter_route"] = json!(false);
+        assert_eq!(
+            check_route(&doc, &scatter_args())[1],
+            "config rlog_scatter_route false, want true"
+        );
+    }
+
+    #[test]
+    fn check_route_wants_level1_groups_with_a_scratch_dir_and_a_ceiling() {
+        let mut doc = two_level_doc();
+        doc["run"]["two_level"]["ledger"] = json!({"level1_groups": 12});
+        assert_eq!(check_route(&doc, &parse(&ALL_KNOBS)), Vec::<String>::new());
+        doc["run"]["route"] = json!("single_level");
+        doc["run"]["two_level"]["ledger"]["level1_groups"] = json!(0);
+        assert_eq!(
+            check_route(&doc, &parse(&ALL_KNOBS)),
+            ["route \"single_level\": level1_groups 0, want above zero"]
+        );
+        // Without a ceiling the bucket may plan resident, so nothing is checked.
+        assert_eq!(
+            check_route(&doc, &parse(&["--scratch-dir", "s"])),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn route_of_reads_the_ledger_not_the_flags() {
+        let mut report = RunRequestReport::default();
+        assert_eq!(route_of(&report, 0), "single_level");
+        assert_eq!(route_of(&report, 1), "two_level");
+        report.level1_groups = 3;
+        assert_eq!(route_of(&report, 0), "two_level");
+        report.scatter_rows = 10;
+        assert_eq!(route_of(&report, 0), "scatter");
+    }
+
+    /// A bucket small enough for a debug build that still plans cursor mode
+    /// under a 64 MiB ceiling, with the part and run targets lowered to fit it.
+    fn small_bucket(scratch: &std::path::Path, extra: &[&str]) -> Args {
+        let dir = scratch.to_str().expect("utf-8 scratch path");
+        let mut flags = vec![
+            "--inputs",
+            "6",
+            "--median-records",
+            "3000",
+            "--min-records",
+            "2000",
+            "--max-records",
+            "4000",
+            "--streams",
+            "300",
+            "--min-streams-per-object",
+            "250",
+            "--max-streams-per-object",
+            "300",
+            "--scratch-dir",
+            dir,
+            "--merge-resident-ceiling-bytes",
+            "67108864",
+            "--level1-workers",
+            "1",
+            "--level2-workers",
+            "1",
+        ];
+        flags.extend_from_slice(extra);
+        let args = parse(&flags);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        args
+    }
+
+    fn compact_small(args: &Args) -> Compacted {
+        let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
+        let objects = build_objects(args, writer_id, 1);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(run_tuned(
+            args,
+            &objects,
+            Arc::new(Mutex::new(Vec::new())),
+            |config| {
+                config.geometry_floor_decoded_rows = 0;
+                config.rlog_l1_part_memory_target_bytes = Some(4 << 20);
+                config.rlog_max_l1_part_bytes = Some(4 << 20);
+                config.rlog_run_memory_target_bytes = 1 << 20;
+            },
+        ))
+    }
+
+    #[test]
+    fn scatter_route_builds_what_the_two_level_merge_builds() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let two_level = compact_small(&small_bucket(scratch.path(), &[]));
+        let r = &two_level.report;
+        assert_eq!(r["route"], "two_level", "{}", r["two_level"]);
+        assert!(r["two_level"]["ledger"]["level1_groups"].as_u64() > Some(0));
+
+        let args = small_bucket(
+            scratch.path(),
+            &["--scatter", "--scatter-scratch-need-percent", "1000"],
+        );
+        let scatter = compact_small(&args);
+        let s = &scatter.report;
+        let records = s["records_in"].as_u64().expect("records_in");
+        assert!(records > 0);
+        assert_eq!(s["route"], "scatter", "{}", s["scatter"]);
+        assert_eq!(s["scatter"]["scatter_rows"].as_u64(), Some(records));
+        assert_eq!(s["scatter"]["fallback_rows"].as_u64(), Some(0));
+        assert_eq!(s["output_identity"], r["output_identity"]);
+        let doc = json!({"run": s});
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+    }
+
+    #[test]
+    fn check_route_fails_a_scatter_run_that_fell_back_to_two_level() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let args = small_bucket(
+            scratch.path(),
+            &["--scatter", "--scatter-scratch-need-percent", "1"],
+        );
+        let fell_back = compact_small(&args);
+        let s = &fell_back.report;
+        let records = s["records_in"].as_u64().expect("records_in");
+        assert_eq!(s["route"], "two_level", "{}", s["scatter"]);
+        assert_eq!(s["scatter"]["scatter_rows"].as_u64(), Some(0));
+        assert_eq!(s["scatter"]["fallback_rows"].as_u64(), Some(records));
+        assert!(s["scatter"]["fallback_reason"].is_string());
+        let failures = check_route(&json!({"run": s}), &args);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with("route \"two_level\": scatter_rows 0 fallback_rows"),
+            "{failures:?}"
+        );
     }
 
     fn mark(wall_s: f64, cpu_s: f64) -> Option<Mark> {
@@ -3202,6 +5272,7 @@ mod tests {
             1_000_000,
         );
         json!({"run": {
+            "route": "two_level",
             "config": {
                 "level1_workers": 3,
                 "level2_workers": 1,
@@ -3210,7 +5281,6 @@ mod tests {
                 "merge_resident_ceiling_bytes": 4_294_967_296u64,
             },
             "two_level": {
-                "route": "two-level",
                 "two_level_events": 1,
                 "event_fields": {"level1_workers": "3", "level2_workers": "1"},
                 "split": split,
@@ -3237,7 +5307,7 @@ mod tests {
     #[test]
     fn check_two_level_refuses_a_single_level_route() {
         let mut doc = two_level_doc();
-        doc["run"]["two_level"]["route"] = json!("single-level");
+        doc["run"]["route"] = json!("single_level");
         doc["run"]["two_level"]["two_level_events"] = json!(0);
         doc["run"]["two_level"]["event_fields"] = Value::Null;
         doc["run"]["two_level"]["split"]["level2_cpu_s"] = Value::Null;
@@ -3245,7 +5315,7 @@ mod tests {
         assert_eq!(
             failures,
             [
-                "route \"single-level\" with 0 two-level events, want two-level with 1",
+                "route \"single_level\" with 0 two-level events, want two_level with 1",
                 "figure level2_cpu_s: reported 1 times, value null",
                 "two-level event level1_workers null, want 3",
                 "two-level event level2_workers null, want 1",
@@ -3366,6 +5436,144 @@ mod tests {
         assert_eq!(
             check_copy_census(&doc, true)[0],
             "copy census classified_bytes: reported 0 times, value null"
+        );
+    }
+
+    /// Writes `objects` as `.rseg` files, plus a manifest the loader skips.
+    fn write_l0_dir(dir: &std::path::Path, objects: &[L0Object]) {
+        for (i, o) in objects.iter().enumerate() {
+            std::fs::write(dir.join(format!("{i:04}.rseg")), &o.bytes).expect("write object");
+        }
+        std::fs::write(dir.join("MANIFEST.txt"), b"manifest").expect("write manifest");
+    }
+
+    #[test]
+    fn l0_dir_flags_are_validated() {
+        let dir = ["--l0-dir", "/nonexistent"];
+        assert_eq!(parse(&dir).validate_knobs(), Ok(()));
+        let with = |extra: &[&str]| {
+            let mut flags = dir.to_vec();
+            flags.extend_from_slice(extra);
+            parse(&flags).validate_knobs()
+        };
+        assert_eq!(with(&["--drop-constant-fields"]), Ok(()));
+        assert_eq!(with(&["--l0-reencode"]), Ok(()));
+        assert!(with(&["--shape", "cluster"]).is_err());
+        assert!(with(&["--fields", "3"]).is_err());
+        assert!(with(&["--l0-reencode", "--drop-constant-fields"]).is_err());
+        assert!(parse(&["--l0-reencode"]).validate_knobs().is_err());
+        assert!(parse(&["--drop-constant-fields"]).validate_knobs().is_err());
+        assert!(
+            parse(&["--l1-part-memory-target-bytes", "0"])
+                .validate_knobs()
+                .is_err()
+        );
+        assert!(
+            parse(&["--run-memory-target-bytes", "0"])
+                .validate_knobs()
+                .is_err()
+        );
+        let args = parse(&[
+            "--l1-part-memory-target-bytes",
+            "16777216",
+            "--run-memory-target-bytes",
+            "1048576",
+            "--geometry-floor-decoded-rows",
+            "0",
+        ]);
+        let (config, _) = compactor_config(&args, RequestLedger::new());
+        assert_eq!(
+            (
+                config.rlog_l1_part_memory_target_bytes,
+                config.rlog_max_l1_part_bytes,
+                config.rlog_run_memory_target_bytes,
+                config.geometry_floor_decoded_rows,
+            ),
+            (Some(16_777_216), Some(16_777_216), 1_048_576, 0)
+        );
+    }
+
+    /// A directory of generated cluster objects loads with its bytes kept,
+    /// and with `--drop-constant-fields` re-encodes without any cell the
+    /// generator made stream-constant, counting at least those as omitted.
+    #[test]
+    fn l0_dir_loads_the_objects_and_drops_stream_constant_cells() {
+        let args = cluster_args(&[]);
+        let writer_id = Uuid::from_u128(7);
+        let generated = build_objects(&args, writer_id, 1);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_l0_dir(dir.path(), &generated);
+
+        let (kept, source) = load_l0_objects(&parse(&[]), dir.path()).expect("load");
+        assert_eq!(source["skipped"].as_array().map(Vec::len), Some(1));
+        assert_eq!(source["reencoded"], false);
+        assert_eq!(kept.len(), generated.len());
+        let generator_constant: u64 = generated.iter().map(|o| o.cells.constant_cells).sum();
+        let loaded_constant: u64 = kept.iter().map(|o| o.cells.constant_cells).sum();
+        assert!(loaded_constant >= generator_constant && generator_constant > 0);
+        for (k, g) in kept.iter().zip(&generated) {
+            assert_eq!(k.bytes, g.bytes);
+            assert_eq!(
+                (k.records, k.streams, k.min_ts, k.max_ts),
+                (g.records, g.streams, g.min_ts, g.max_ts)
+            );
+            assert_eq!(k.cells.cells, g.cells.cells);
+        }
+
+        let drop_args = parse(&["--drop-constant-fields"]);
+        let (dropped, source) = load_l0_objects(&drop_args, dir.path()).expect("load");
+        assert_eq!(source["reencoded"], true);
+        let omitted: u64 = dropped.iter().map(|o| o.cells.omitted_constant_cells).sum();
+        assert_eq!(omitted, loaded_constant);
+        for (d, k) in dropped.iter().zip(&kept) {
+            assert_eq!(d.records, k.records);
+            assert_eq!(d.cells.constant_cells, 0);
+            assert_eq!(
+                d.cells.cells + d.cells.omitted_constant_cells,
+                k.cells.cells
+            );
+            let rows = decoded(&d.bytes);
+            assert_eq!(rows.len() as u64, d.records);
+            assert!(
+                rows.iter()
+                    .all(|r| r.attrs.iter().all(|(n, _)| !is_constant_field(n)))
+            );
+        }
+    }
+
+    /// `--census` reports every figure once, and the check refuses a
+    /// missing or duplicated figure and a row count off the objects'.
+    #[test]
+    fn census_reports_every_figure_once_and_checks_the_rows() {
+        let args = cluster_args(&[]);
+        let objects = build_objects(&args, Uuid::from_u128(7), 1);
+        let records: u64 = objects.iter().map(|o| o.records).sum();
+        let census = run_census_doc(&objects);
+        assert_eq!(check_census(&census, records), Vec::<String>::new());
+        assert_eq!(census_keys().len(), 13 + 8 * 4);
+        assert_eq!(census["rows"].as_u64(), Some(records));
+
+        assert_eq!(
+            check_census(&census, records + 1),
+            [format!(
+                "census rows {records} != the objects' records {}",
+                records + 1
+            )]
+        );
+        let mut missing = census.clone();
+        missing.as_object_mut().expect("object").remove("a_at_m4");
+        assert_eq!(
+            check_census(&missing, records),
+            ["census a_at_m4: reported 0 times, value null"]
+        );
+        let mut doubled = census.clone();
+        doubled["model"]["a_at_m4"] = json!(0.5);
+        assert_eq!(
+            check_census(&doubled, records)[0],
+            format!(
+                "census a_at_m4: reported 2 times, value {}",
+                census["a_at_m4"]
+            )
         );
     }
 }
