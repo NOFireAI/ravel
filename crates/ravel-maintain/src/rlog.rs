@@ -8350,7 +8350,8 @@ async fn merge_cursor_batch(
     loop {
         // Admission (ADR-0979 decision 2): open every queued cursor the
         // invariant requires before the next emit. The frontier is the min
-        // coarse bucket of peek_ts over open cursors; under `Overlap` a queued
+        // coarse bucket of peek_ts over open cursors, the heap's minimum; under
+        // `Overlap` a queued
         // cursor is admitted when its lower bound's coarse bucket is at or
         // below the frontier (with a single bootstrap open when nothing is open
         // yet so a frontier exists), under `EagerAll` every remaining cursor is
@@ -17429,10 +17430,9 @@ mod tests {
         ///   in locs` in [`run_stream_pass`] changed to `for loc in
         ///   locs.into_iter().take(1)`): the run aborts with
         ///   `ConservationViolation` (200 input samples, 72 written);
-        /// - a pass that merges by raw ts (`let key = (ts.div_euclid(width_ns),
-        ///   input_index)` in [`run_stream_pass`] changed to `let key = (ts,
-        ///   input_index)`): the keyed one-pass parts differ from the cursor
-        ///   merge's.
+        /// - a pass that merges by raw ts (the `queue.push(ts, width_ns, ..)`
+        ///   calls in [`run_stream_pass`] given a width of 1): the keyed
+        ///   one-pass parts differ from the cursor merge's.
         #[tokio::test]
         async fn every_read_mode_writes_the_cursor_merges_bytes_across_blocks_and_groups() {
             for keyed in [false, true] {

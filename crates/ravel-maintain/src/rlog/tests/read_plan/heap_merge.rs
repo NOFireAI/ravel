@@ -188,13 +188,14 @@ async fn seeded(inputs: &[L0Input]) -> (MemoryStore, Vec<RlogInputCatalog>) {
 ///
 /// Demonstrated red against:
 /// - a heap keyed by the raw timestamp (`head_bucket(ts, width_ns)` in
-///   [`HeadHeap::push`] changed to `ts`): the keyed fixture's rows of one
-///   hour come out in descending input order;
-/// - a heap that is pushed at admission only (the `queue.push` after
-///   `input.pop` in [`run_stream_pass`] and the `heads.push` after the
-///   refill in [`merge_cursor_batch`] removed): the stream pass fails with
-///   "stream pass ended with decoded rows it never emitted", and the cursor
-///   merge emits one row per input and stream.
+///   [`HeadHeap::push`] changed to `ts`, or only the stream pass's pushes
+///   given a width of 1): the keyed sequences differ at k = 2, on the cursor
+///   route and on the pass route respectively;
+/// - a heap that is pushed at admission only (the `heads.push` after the
+///   refill in [`merge_cursor_batch`] removed): at k = 1 the cursor merge
+///   emits 3 rows of 12, one per stream; with only the `queue.push` after
+///   `input.pop` in [`run_stream_pass`] removed, the pass fails with "stream
+///   pass left rows of an earlier stream unemitted".
 #[tokio::test]
 async fn heap_merge_output_identical_to_scan_merge() {
     for k in [1u32, 2, 64, 1_024] {
