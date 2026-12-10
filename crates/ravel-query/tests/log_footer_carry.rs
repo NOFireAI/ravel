@@ -15,18 +15,26 @@
 //!    GET, so an object replaced mid-sequence surfaces the typed
 //!    [`LogFetchError::EtagChanged`] rather than assembling bytes from two object
 //!    states -- fail-closed, never mixed rows.
+//!
+//! ADR-5009 decision 1 adds a third: a `has_word`-only plan
+//! ([`LogSegmentFetcher::plan_segment_keyed`]) reads no BLOCKS byte and
+//! carries its footer, directories and tail bytes
+//! ([`ravel_query::CarriedPlanSections`]), and a subset open handed all three
+//! reads nothing outside BLOCKS. Before, that statement's plan read the object
+//! through the fallback and carried no footer.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ravel_catalog::{SegmentLevel, SegmentRef};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
-    AttrValue, ColumnSelection, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes,
+    AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogWriter,
+    stream_attrs_bytes,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -597,4 +605,225 @@ async fn a_carried_whole_object_is_refused_for_another_segment_or_tenant() {
         carried_rows, target_rows,
         "the fixtures must disagree on row count, or the guard's absence would be invisible"
     );
+}
+
+/// Records every GET as `(start, end)`, a suffix resolved to its absolute
+/// range.
+struct RangeRecordingStore {
+    inner: Arc<MemoryStore>,
+    gets: Mutex<Vec<(u64, u64)>>,
+}
+
+impl RangeRecordingStore {
+    fn take(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut *self.gets.lock().expect("gets"))
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for RangeRecordingStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        let got = self.inner.get(key, range).await?;
+        let len = got.data.len() as u64;
+        let extent = match range {
+            GetRange::Full => (0, got.total_size),
+            GetRange::Range(s, e) => (s, e),
+            GetRange::Suffix(_) => (got.total_size - len, got.total_size),
+        };
+        self.gets.lock().expect("gets").push(extent);
+        Ok(got)
+    }
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            multipart: false,
+            ..self.inner.capabilities()
+        }
+    }
+}
+
+/// ADR-5009 decision 1: a `has_word`-only plan of an object above the
+/// whole-object bound reads only the tail (the probe holds SKIP_IDX, PAGE_DIR,
+/// BLOOM and the footer here), names the reader's own survivors, and carries
+/// its footer, directories and tail bytes. A subset open handed all three
+/// reads only BLOCKS; handed the footer and directories without the tail
+/// bytes, it reads the tail again (the footer and trailer, and BLOOM).
+#[tokio::test]
+async fn has_word_plan_carries_its_tail_into_the_scan() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let end = blocks_end(&bytes);
+    let seg = seg_ref(total);
+    // `request 3 ok` is block 3's body alone.
+    let query = LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::HasWord {
+        field: FieldSel::Body,
+        word: "3".to_string(),
+    });
+    assert!(query.plan_has_word_only());
+
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = ranged_fetcher(store, tail);
+    assert!(fetcher.plans_from_blooms(&seg, &query));
+    let acc = QueryAccounting::new();
+
+    let keyed = fetcher
+        .plan_segment_keyed(&seg, TENANT, &query, &acc, &acc)
+        .await
+        .expect("plan");
+    let plan_gets = recording.take();
+    assert_eq!(
+        plan_gets,
+        vec![(total - tail, total)],
+        "the plan reads the tail probe and nothing else"
+    );
+    let (survivors, dirs, stats, footer, whole) = keyed.plan.expect("relevant");
+    let footer = footer.expect("the plan carries its footer");
+    assert!(whole.is_none(), "no whole object is read, so none is carried");
+    assert_eq!(keyed.key_blocks, None);
+    let sections = keyed.sections.expect("the plan carries its tail bytes");
+    assert_eq!(sections.byte_len(), tail, "the carried tail is the probe");
+    assert_eq!(survivors, vec![3], "bloom leaves the one matching block");
+    assert_eq!(
+        (stats.blocks_total, stats.blocks_after_bloom),
+        (N as u32, 1)
+    );
+
+    // The reference: the whole-object route on the same object names the same
+    // survivors.
+    let (reference, ..) = fetcher
+        .plan_segment(&seg, TENANT, &query, &acc)
+        .await
+        .expect("plan")
+        .expect("relevant");
+    assert_eq!(survivors, reference);
+    recording.take();
+
+    let mut rows = Vec::new();
+    for carried in [Some(&sections), None] {
+        let mut scan = fetcher
+            .scan_accounted_with_tenant_subset_carried(
+                &seg,
+                TENANT,
+                &query,
+                &ColumnSelection::all(),
+                &survivors,
+                &survivors,
+                Some(&footer),
+                carried,
+                None,
+                Some(&dirs),
+                &acc,
+            )
+            .await
+            .expect("subset scan")
+            .expect("relevant");
+        let mut n = 0usize;
+        while let Some(block) = scan.next_block().expect("decode") {
+            n += block.len();
+        }
+        rows.push(n);
+        let gets = recording.take();
+        let outside: Vec<_> = gets.iter().filter(|(s, _)| *s >= end).collect();
+        if carried.is_some() {
+            assert!(!gets.is_empty(), "the scan reads the surviving block");
+            assert!(
+                outside.is_empty(),
+                "with the carried tail the scan reads only BLOCKS: {gets:?}"
+            );
+        } else {
+            assert_eq!(
+                outside.len(),
+                2,
+                "without it the scan reads the footer and trailer and BLOOM: {gets:?}"
+            );
+        }
+    }
+    assert_eq!(rows, vec![1, 1], "one matching row either way");
+}
+
+/// [`ravel_query::CarriedPlanSections`] is bound to the object and tenant its
+/// plan read fetched: a subset open handed them for another object or tenant
+/// is refused before it places a byte.
+#[tokio::test]
+async fn carried_plan_sections_are_refused_for_another_segment_or_tenant() {
+    let carried_bytes = build_object();
+    let target_bytes = build_other_object();
+    let tail = tail_len(&carried_bytes);
+    let carried_seg = seg_ref(carried_bytes.len() as u64);
+    let target_seg = other_seg_ref(target_bytes.len() as u64);
+    let query = LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::HasWord {
+        field: FieldSel::Body,
+        word: "3".to_string(),
+    });
+    let store = Arc::new(MemoryStore::new());
+    for (key, bytes) in [(KEY, carried_bytes), (OTHER_KEY, target_bytes)] {
+        store
+            .put(key, bytes::Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put");
+    }
+    let fetcher = ranged_fetcher(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>, tail);
+    let acc = QueryAccounting::new();
+    let keyed = fetcher
+        .plan_segment_keyed(&carried_seg, TENANT, &query, &acc, &acc)
+        .await
+        .expect("plan");
+    let sections = keyed.sections.expect("the plan carries its tail bytes");
+    let (survivors, dirs, _, footer, _) = keyed.plan.expect("relevant");
+    let footer = footer.expect("footer");
+
+    for (seg, tenant) in [
+        (&target_seg, TENANT),
+        (&carried_seg, TenantHash([8u8; 16])),
+    ] {
+        let refused = fetcher
+            .scan_accounted_with_tenant_subset_carried(
+                seg,
+                tenant,
+                &query,
+                &ColumnSelection::all(),
+                &survivors,
+                &survivors,
+                Some(&footer),
+                Some(&sections),
+                None,
+                Some(&dirs),
+                &acc,
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ravel_query::LogFetchError::CarryMismatch { carried_key, carried_tenant, .. })
+                    if carried_key == KEY && *carried_tenant == TENANT
+            ),
+            "{}: expected CarryMismatch, got {:?}",
+            seg.data_object_key,
+            refused.as_ref().err()
+        );
+    }
 }
