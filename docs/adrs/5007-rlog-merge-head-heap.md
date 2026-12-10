@@ -1,0 +1,152 @@
+# ADR-5007: the RLOG merge picks its next row from a heap, not a scan of every input
+
+Status: Accepted (2026-12-10). Epic #5007, from finding #5003. The number is
+the epic issue number. This ADR changes no persistent format and no merge
+output byte. It changes how the logs compaction merge finds its next row, so
+that its cost per row stops growing with the bucket's input count.
+
+## Context
+
+In the searchbench 1B load (#4994), `maintain compact-tenant` was 10,685.7 s
+of a 13,603.8 s load. Wall time per shard bucket, from the compaction output
+(epic #5007 body):
+
+| run | shard | inputs | records | µs/row |
+|---|---|---|---|---|
+| 100M | 1 | 162 | 44,161,325 | 2.82 |
+| 1B | 3 | 401 | 16,532,534 | 4.44 |
+| 1B | 7 | 801 | 89,370,113 | 7.86 |
+| 1B | 5 | 1,478 | 318,767,262 | 11.80 |
+| 1B | 1 | 1,601 | 428,637,901 | 12.76 |
+
+**Controlled Stage 0 measurement** (2026-12-10, box `i-0012c6f122ba66b8a`,
+main 560809fee, m8gd.4xlarge, S3 us-east-1):
+- **Setup.** One 100,000,000-row slice of the same corpus, loaded twice into
+  a scratch bucket and compacted under `perf record -F 499`:
+  - `profa` at the loader defaults;
+  - `profb` with `--target-bytes 1 --batch-rows 62500`, which writes 1,604
+    inputs per shard bucket.
+- **Result.** Each shard holds the same rows in both tenants. The input count rises about 11×, so rows per input fall by the same factor. Every bucket merged in resident mode.
+
+| tenant | shard | streams | inputs | records | wall | µs/row |
+|---|---|---|---|---|---|---|
+| profa | 1 | 1 | 162 | 44,161,325 | 130 s | 2.94 |
+| profb | 1 | 1 | 1,604 | 44,161,325 | 608 s | 13.76 |
+| profa | 5 | 3 | 140 | 30,669,629 | 91 s | 2.98 |
+| profb | 5 | 3 | 1,604 | 30,669,629 | 580 s | 18.91 |
+
+Shard 1 at 1,604 inputs (13.76 µs/row) reproduces the 1B run's shard 1 at 1,601 inputs (12.76 µs/row).
+
+**Where the time goes.** With 1,604 inputs, 84% of CPU self time is in two
+merge loops: `run_stream_pass` (51.3%) and `cursor_merge_one_stream` (32.6%).
+By source line:
+- 38.9% is attributed to `int_macros.rs:3213`, the standard library's integer-method source. The head key's `div_euclid` call inlines from there; perf's line attribution does not separate it further;
+- 17.5% is `HeldBlocks::peek` (crates/ravel-maintain/src/rlog.rs:5395);
+- 5.6% and 4.7% are the head-pick comparisons at rlog.rs:8345 and :5702.
+
+With 140 inputs, the same loops are 21.8%.
+
+**The cause.** For every output row, each merge loop scans every input head,
+computing `(ts.div_euclid(width_ns), input_index)` and keeping the least:
+- `run_stream_pass`, rlog.rs:5695-5706;
+- `merge_cursor_batch`, rlog.rs:8343-8350.
+
+The `Overlap` admission frontier rescans the open cursors the same way
+(rlog.rs:8228-8232). The work per row is linear in the number of inputs.
+
+That order is a contract. Records leave the merge in `(stream, ts bucket,
+input index)` order, with the input-index tie-break making it total and
+deterministic (rlog.rs:8331-8340; ADR-0032, a deterministic k-way merge whose
+bytes do not depend on concurrency; ADR-3853 S2). Any change must reproduce it
+exactly.
+
+## Decision
+
+1. **A min-heap of heads.** Each merge loop keeps its live heads in a binary
+   min-heap keyed by `(ts.div_euclid(width_ns), input_index)`.
+   - The key is computed once, when a head's next row becomes visible: after
+     a refill or an emit.
+   - Taking the next row is a pop. Refilling the winner and pushing its new
+     key is O(log k).
+   - Because `input_index` is unique per head, the heap's minimum is the same
+     row the linear scan picks. The output is byte-identical.
+2. **The frontier comes from the heap.** The `Overlap` admission frontier is
+   the heap's minimum bucket, read in O(1), instead of a scan of the open
+   cursors.
+3. **Both loops, and only the selection.** The change covers
+   `run_stream_pass` and `merge_cursor_batch`. Refill, decode, rebuild, part
+   sizing and the record-count conservation gate are untouched. An exhausted
+   head leaves the heap. A head whose next row belongs to a later stream stays
+   out until its stream's pass, exactly as `peek` returns `None` today.
+4. **A pinned order.** A test builds merges over inputs with heavy timestamp
+   overlap, ties, equal buckets and empty inputs, and compares the output rows
+   and part bytes of the heap merge with the linear-scan merge it replaces.
+   The linear scan is kept as a test-only reference.
+
+```mermaid
+flowchart LR
+  subgraph today["today: O(k) per row"]
+    A["every head: peek ts, div_euclid, compare"] --> B["least (bucket, input)"]
+  end
+  subgraph heap["decision: O(log k) per row"]
+    C["heap min (bucket, input)"] --> D["emit row"]
+    D --> E["refill winner, compute key once, push"]
+    E --> C
+  end
+```
+
+## Rejected alternatives
+
+1. **Run more buckets at once (`--bucket-concurrency`).**
+   - Buckets are already independent (services/ravel-cli/src/maintain.rs
+     `run_bucket_walk`).
+   - It splits the 20 GiB merge budget N ways, and it does nothing for one
+     hot bucket. Shard 1's 5,470 s bucket stays one task.
+   - It is the right setting once rows are spread, which ADR-5008 does for
+     the benchmark, but it does not remove the per-row growth.
+2. **Parallelize within one bucket** (decode, rebuild and encode on separate
+   tasks, or the two-level merge for resident single-stream buckets).
+   - It hides the O(k) cost behind more cores rather than removing it. At
+     1,604 inputs, the selection's own source lines (the division, `peek`
+     and the two comparisons) hold about 67% of CPU samples; decode, rebuild
+     and encode hold a few percent each.
+   - Worth measuring again after this change, against a profile with the
+     selection gone.
+3. **Keep the scan and drop `div_euclid` when `width_ns` is 1.** It removes
+   the 38.9% division cost on unkeyed buckets. It keeps the scan linear in k,
+   and keyed buckets keep the division.
+4. **A loser tree instead of a binary heap.** It makes fewer comparisons per
+   pop, but needs more code. A heap reaches O(log k), and the measured gap is
+   linear against logarithmic. The two are interchangeable behind the same
+   selection function if a later profile shows a difference.
+
+## Consequences
+
+Pre-registered for the re-measure (task T2: same box type, slice and flags).
+Each band would count as a miss outside it.
+
+| figure | today | predicted band |
+|---|---|---|
+| profb shard 1 µs/row (1,604 inputs) | 13.76 | 2.0 to 4.5, predicted |
+| profb shard 5 µs/row (1,604 inputs) | 18.91 | 2.0 to 4.5, predicted |
+| profa shard 1 µs/row (162 inputs) | 2.94 | 1.8 to 3.2, predicted |
+| profb/profa µs/row ratio, shard 1 | 4.7 | 0.9 to 1.6, predicted |
+| merge-loop self time at 1,604 inputs | 84% | under 20%, predicted |
+| compacted output vs pre-change | | byte-identical parts, predicted |
+
+- **1B compaction.** Shard 1's 428.6M-row bucket is predicted at 3 to
+  4.5 µs/row, so 1,300 to 1,950 s instead of 5,470 s. With ADR-5008's spread
+  and `--bucket-concurrency 8`, the 1B compaction phase is then bounded by
+  the largest bucket rather than by the sum of buckets.
+- **Memory.** The heap holds one `(i64, usize, usize)` per open head: a few
+  tens of kilobytes at 1,604 inputs.
+
+## Task decomposition
+
+| ID | Title | Crates | Acceptance test | Risk | Deps |
+|---|---|---|---|---|---|
+| T1 | Heap head selection in both RLOG merge loops | ravel-maintain (rlog.rs, tests), crates/ravel-bench (overlapping-input generator option for `rlog_compaction_profile`) | `ravel-maintain` test `heap_merge_output_identical_to_scan_merge`: output rows and part bytes equal to the test-only linear-scan reference over overlapping, tied, equal-bucket and empty inputs at k = 1, 2, 64 and 1,024. Plus a selection-count test: key computations per emitted row ≤ 2 + 2·⌈log2 k⌉ | high | none |
+| T2 | Re-measure profa and profb on the box | operator, AWS | The Consequences bands. For the byte-identical row: load once, copy the tenant's L0 objects to a second scratch bucket before any compaction, compact one copy with the pre-change binary and one with the new, and compare the L1 parts' bytes. | low | T1 |
+
+T1 is high risk: compaction writes the objects that replace L0 data. It rides
+alone in its wave and dispatches at `effort: high`.
