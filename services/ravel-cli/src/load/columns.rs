@@ -20,6 +20,10 @@ pub(super) struct ColumnIndex {
     /// `batch.num_columns() + k` in `resource` or `record` names entry `k`;
     /// read every attribute column through [`ColumnIndex::column`].
     projected: Vec<ArrayRef>,
+    /// The lowest batch row whose map a projection refused (a repeated or
+    /// null key), with the reason. [`ColumnIndex::map_key_refusal`] raises it
+    /// as that row's rejection on both the row and the columnar path.
+    map_key_refusal: Option<(usize, String)>,
     /// The batch's column count, where the projected indices start.
     batch_columns: usize,
     /// The batch's columns with every mapped dictionary column resolved once.
@@ -63,12 +67,19 @@ impl ColumnIndex {
         };
         let batch_columns = batch.num_columns();
         let mut projected: Vec<ArrayRef> = Vec::new();
+        let mut map_key_refusal: Option<(usize, String)> = None;
         let mut attr_column = |a: &AttrMap| -> Result<usize, String> {
             let i = idx(&a.column)?;
             let Some(key) = &a.map_key else {
                 return Ok(i);
             };
-            projected.push(project_map_key(batch.column(i), &a.column, key)?);
+            let projection = project_map_key(batch.column(i), &a.column, key)?;
+            if let Some((row, reason)) = projection.refusal {
+                if map_key_refusal.as_ref().is_none_or(|(r, _)| row < *r) {
+                    map_key_refusal = Some((row, reason));
+                }
+            }
+            projected.push(projection.values);
             Ok(batch_columns + projected.len() - 1)
         };
         let resource = mapping
@@ -99,6 +110,7 @@ impl ColumnIndex {
             resource,
             record,
             projected,
+            map_key_refusal,
             batch_columns,
             columns: ResolvedColumns::none(),
         })
@@ -106,10 +118,27 @@ impl ColumnIndex {
 
     /// Column `i` of `batch`, or the projected map-key column `i` names when it
     /// is past the batch's own columns.
-    pub(super) fn column<'a>(&'a self, batch: &'a RecordBatch, i: usize) -> &'a ArrayRef {
+    pub(super) fn column<'a>(
+        &'a self,
+        batch: &'a RecordBatch,
+        i: usize,
+    ) -> Result<&'a ArrayRef, String> {
         match i.checked_sub(self.batch_columns) {
-            Some(k) => self.projected.get(k).unwrap_or_else(|| batch.column(i)),
-            None => batch.column(i),
+            Some(k) => self
+                .projected
+                .get(k)
+                .ok_or_else(|| format!("no projected map_key column at index {i}")),
+            None => Ok(batch.column(i)),
+        }
+    }
+
+    /// The rejection of batch row `row` when a `map_key` projection refused
+    /// its map (a repeated or null key). Both build paths check it before any
+    /// other field of the row.
+    pub(super) fn map_key_refusal(&self, row: usize) -> Result<(), String> {
+        match &self.map_key_refusal {
+            Some((r, reason)) if *r == row => Err(reason.clone()),
+            _ => Ok(()),
         }
     }
 
@@ -156,13 +185,43 @@ fn is_map_string(ty: &DataType) -> bool {
     }
 }
 
+/// The most value bytes one `map_key` projection may hold: its `Utf8` output
+/// addresses them with `i32` offsets.
+const MAP_KEY_PROJECTION_MAX_BYTES: usize = i32::MAX as usize;
+
+/// The output of [`project_map_key`]: the projected column and, when a row's
+/// map was refused, the first such row and the reason.
+pub(super) struct MapKeyProjection {
+    pub(super) values: ArrayRef,
+    pub(super) refusal: Option<(usize, String)>,
+}
+
 /// Project the `Utf8` column a `map_key` attribute entry reads out of the
-/// `Map` column `arr` (named `column`): row `r` holds the value of the first
-/// entry of row `r`'s map whose key equals `key`, or null when the map is
-/// null, lacks the key, or holds a null value there. Keys and values may each
-/// be `Utf8`, `LargeUtf8`, or dictionary-encoded `Utf8`/`LargeUtf8`; any other
-/// column type is refused, naming the column and its Arrow type.
-pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result<ArrayRef, String> {
+/// `Map` column `arr` (named `column`): row `r` holds the value of the entry
+/// of row `r`'s map whose key equals `key`, or null when the map is null,
+/// lacks the key, or holds a null value there. A map that holds `key` more
+/// than once, or holds a null key, is refused: the first such row and its
+/// reason come back in [`MapKeyProjection::refusal`], and that row and every
+/// later one project null. Keys and values may each be `Utf8`, `LargeUtf8`,
+/// or dictionary-encoded `Utf8`/`LargeUtf8`; any other column type is
+/// refused, naming the column and its Arrow type, and so is a projection
+/// whose values would pass the `Utf8` byte limit.
+pub(super) fn project_map_key(
+    arr: &ArrayRef,
+    column: &str,
+    key: &str,
+) -> Result<MapKeyProjection, String> {
+    project_map_key_limited(arr, column, key, MAP_KEY_PROJECTION_MAX_BYTES)
+}
+
+/// [`project_map_key`] with the byte limit given, so a test can cross it
+/// without building 2 GiB.
+pub(super) fn project_map_key_limited(
+    arr: &ArrayRef,
+    column: &str,
+    key: &str,
+    max_bytes: usize,
+) -> Result<MapKeyProjection, String> {
     let refuse = || {
         format!(
             "mapped column {column:?} is read with map_key {key:?}, which needs a Map<Utf8, Utf8> \
@@ -187,6 +246,8 @@ pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result
     let values = str_src(map.values());
     let offsets = map.value_offsets();
     let mut out = arrow::array::StringBuilder::with_capacity(map.len(), 0);
+    let mut bytes = 0usize;
+    let mut refusal = None;
     for row in 0..map.len() {
         if map.is_null(row) {
             out.append_null();
@@ -203,16 +264,53 @@ pub(super) fn project_map_key(arr: &ArrayRef, column: &str, key: &str) -> Result
                 ));
             }
         };
-        let mut found = None;
+        let mut found: Option<Option<&str>> = None;
+        let mut bad = None;
         for entry in start..end {
-            if keys.get_ref(entry)? == Some(key) {
-                found = values.get_ref(entry)?;
-                break;
+            match keys.get_ref(entry)? {
+                None => {
+                    bad = Some(format!(
+                        "mapped column {column:?}, read with map_key {key:?}, holds a null key \
+                         in this row's map"
+                    ));
+                    break;
+                }
+                Some(k) if k == key => {
+                    if found.is_some() {
+                        bad = Some(format!(
+                            "mapped column {column:?} holds the map_key {key:?} more than once \
+                             in this row's map, so the row has no single value for it"
+                        ));
+                        break;
+                    }
+                    found = Some(values.get_ref(entry)?);
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(reason) = bad {
+            refusal = Some((row, reason));
+            for _ in row..map.len() {
+                out.append_null();
+            }
+            break;
+        }
+        let found = found.flatten();
+        if let Some(v) = found {
+            bytes = bytes.saturating_add(v.len());
+            if bytes > max_bytes {
+                return Err(format!(
+                    "mapped column {column:?}, read with map_key {key:?}, projects more than \
+                     {max_bytes} value bytes for one batch; rerun with a smaller --batch-rows"
+                ));
             }
         }
         out.append_option(found);
     }
-    Ok(Arc::new(out.finish()))
+    Ok(MapKeyProjection {
+        values: Arc::new(out.finish()),
+        refusal,
+    })
 }
 
 /// Build one [`NormalizedLogRecord`] from row `row` of `batch`, applying the
@@ -226,6 +324,7 @@ pub(super) fn build_record(
     now_ns: i64,
     row: usize,
 ) -> Result<NormalizedLogRecord, String> {
+    cols.map_key_refusal(row)?;
     // Timestamp is required; a null or unreadable ts is a row rejection.
     let (ts_col, ts_at) = cols.cell(batch, cols.ts, row)?;
     let raw_ts = read_ts(ts_col, ts_at, mapping.ts_unit)?

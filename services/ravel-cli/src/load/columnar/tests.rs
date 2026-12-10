@@ -516,25 +516,27 @@ fn build_columnar_batch_reference(
             .resource
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
                     *mi,
                     attr_src(
-                        span.column(*ci),
+                        cols.column(span, *ci)?,
                         mapping.resource_attributes[*mi].value_type,
                     ),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
         let record: Vec<(usize, AttrSrc)> = cols
             .record
             .iter()
             .map(|(ci, mi)| {
-                (
+                Ok((
                     *mi,
-                    attr_src(span.column(*ci), mapping.attributes[*mi].value_type),
-                )
+                    attr_src(cols.column(span, *ci)?, mapping.attributes[*mi].value_type),
+                ))
             })
-            .collect();
+            .collect::<Result<_, String>>()
+            .map_err(ColBuildError::Batch)?;
 
         for local in 0..span.num_rows() {
             let file_row = file_base + local as u64;
@@ -542,6 +544,8 @@ fn build_columnar_batch_reference(
                 row: file_row,
                 reason,
             };
+
+            cols.map_key_refusal(local).map_err(row_err)?;
 
             // 1. ts (required), not negative, and 2. future-skew bound, in
             // build_record order.
@@ -743,15 +747,20 @@ fn mix(seed: u64, col: usize, row: usize) -> u64 {
 }
 
 /// One generated attribute column: its source Parquet column, the record key
-/// it maps to, its declared type, and whether the Arrow array arrives
-/// dictionary-encoded (which selects the `StrSrc::Dict` read).
+/// it maps to, its declared type, whether the Arrow array arrives
+/// dictionary-encoded (which selects the `StrSrc::Dict` read), and whether it
+/// is a `Map<Utf8, Utf8>` column read through a `map_key` entry.
 #[derive(Debug, Clone)]
 struct GenCol {
     column: String,
     key: String,
     ty: ColType,
     dict: bool,
+    map: bool,
 }
+
+/// The map key a generated `map_key` column's mapping entry reads.
+const GEN_MAP_KEY: &str = "mk";
 
 /// Derive `n` attribute columns from a seed. Keys are drawn from a pool of
 /// `key_span` names, so distinct source columns collide on one
@@ -774,6 +783,7 @@ fn gen_cols(n: usize, seed: u64, key_span: usize) -> Vec<GenCol> {
                 key: format!("k{}", (h >> 8) as usize % key_span.max(1)),
                 ty,
                 dict: matches!(ty, ColType::Str) && (h >> 20).is_multiple_of(3),
+                map: matches!(ty, ColType::Str) && (h >> 24).is_multiple_of(2),
             }
         })
         .collect()
@@ -793,6 +803,9 @@ fn gen_array(
     let present = |row: usize| mix(seed, ci, row) % 100 >= u64::from(null_pct);
     let cell = |row: usize| mix(seed, ci.wrapping_add(7), row.wrapping_add(1));
     let text = |row: usize| format!("v{}", cell(row) % 997);
+    if col.map {
+        return gen_map_array(col.dict, start, len, present, cell, text);
+    }
     match col.ty {
         ColType::I64 => Arc::new(Int64Array::from(
             (0..len)
@@ -831,6 +844,63 @@ fn gen_array(
                 .map(|k| present(start + k).then(|| text(start + k).into_bytes()))
                 .collect::<BinaryArray>(),
         ),
+    }
+}
+
+/// A `Map<Utf8, Utf8>` span array for a generated `map_key` column. A row
+/// whose cell is absent is a null map or a map without [`GEN_MAP_KEY`]; a
+/// present row's map holds the key once, among other entries, with its value
+/// null for one cell in seven. `dict` dictionary-encodes the values.
+fn gen_map_array(
+    dict: bool,
+    start: usize,
+    len: usize,
+    present: impl Fn(usize) -> bool,
+    cell: impl Fn(usize) -> u64,
+    text: impl Fn(usize) -> String,
+) -> ArrayRef {
+    use arrow::array::{ArrayBuilder, MapBuilder, StringBuilder, StringDictionaryBuilder};
+    fn fill<V: ArrayBuilder>(
+        b: &mut MapBuilder<StringBuilder, V>,
+        start: usize,
+        len: usize,
+        present: impl Fn(usize) -> bool,
+        cell: impl Fn(usize) -> u64,
+        text: impl Fn(usize) -> String,
+        mut push: impl FnMut(&mut V, Option<&str>),
+    ) {
+        for row in start..start + len {
+            let c = cell(row);
+            if !present(row) && c.is_multiple_of(2) {
+                b.append(false).expect("append null map");
+                continue;
+            }
+            b.keys().append_value("other");
+            push(b.values(), Some("o"));
+            if present(row) {
+                b.keys().append_value(GEN_MAP_KEY);
+                let v = text(row);
+                push(b.values(), (!c.is_multiple_of(7)).then_some(v.as_str()));
+            }
+            b.append(true).expect("append map");
+        }
+    }
+    if dict {
+        let mut b = MapBuilder::new(
+            None,
+            StringBuilder::new(),
+            StringDictionaryBuilder::<Int32Type>::new(),
+        );
+        fill(&mut b, start, len, present, cell, text, |v, x| {
+            v.append_option(x)
+        });
+        Arc::new(b.finish())
+    } else {
+        let mut b = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        fill(&mut b, start, len, present, cell, text, |v, x| {
+            v.append_option(x)
+        });
+        Arc::new(b.finish())
     }
 }
 
@@ -894,7 +964,7 @@ fn gen_spans_and_mapping(
             key: c.key.clone(),
             column: c.column.clone(),
             value_type: c.ty,
-            map_key: None,
+            map_key: c.map.then(|| GEN_MAP_KEY.to_string()),
         })
         .collect();
     (spans, mapping)
