@@ -2745,7 +2745,7 @@ fn apply_arm(
                 sel.retain(|row| Ok(cells.cell(row).is_some_and(|c| matcher.matches(c))))
             }
             Some(StrColumn::Dict(d)) => {
-                // One `phrase_match` per dictionary entry a selected row uses,
+                // One match per dictionary entry a selected row uses,
                 // over every block sharing the dictionary.
                 let values = d.values();
                 let memo = dict_slot(&mut memo.words, index, values, |values| {
