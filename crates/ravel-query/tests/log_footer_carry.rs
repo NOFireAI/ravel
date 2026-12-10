@@ -1109,3 +1109,170 @@ async fn a_carried_tail_skips_the_cached_probe_placement() {
         "the same BLOCKS GETs either way"
     );
 }
+
+/// Hands out every GET's bytes in an allocation of their own and keeps the
+/// summed length of the allocations still alive, so a test reads how many
+/// fetched bytes something it holds keeps resident. Records every GET as
+/// `(start, end)` too.
+struct LiveBytesStore {
+    inner: Arc<MemoryStore>,
+    live: Arc<AtomicU64>,
+    gets: Mutex<Vec<(u64, u64)>>,
+}
+
+/// One GET's allocation: adds its length to the store's live figure while it
+/// exists.
+struct Tracked {
+    buf: Vec<u8>,
+    live: Arc<AtomicU64>,
+}
+
+impl AsRef<[u8]> for Tracked {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.buf.len() as u64, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for LiveBytesStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        let mut got = self.inner.get(key, range).await?;
+        let len = got.data.len() as u64;
+        let extent = match range {
+            GetRange::Full => (0, got.total_size),
+            GetRange::Range(s, e) => (s, e),
+            GetRange::Suffix(_) => (got.total_size - len, got.total_size),
+        };
+        self.gets.lock().expect("gets").push(extent);
+        self.live.fetch_add(len, Ordering::SeqCst);
+        got.data = bytes::Bytes::from_owner(Tracked {
+            buf: got.data.to_vec(),
+            live: Arc::clone(&self.live),
+        });
+        Ok(got)
+    }
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            multipart: false,
+            ..self.inner.capabilities()
+        }
+    }
+}
+
+/// A probe that holds the footer and trailer and no section misses SKIP_IDX,
+/// PAGE_DIR and BLOOM, which sit side by side, so the plan reads all three in
+/// one coalesced GET. The carry offers the probe and BLOOM, and once
+/// everything else the plan returned is dropped the only GET allocation it
+/// keeps alive is the probe's: the run BLOOM was cut from is freed, so the
+/// bytes it retains, the probe and BLOOM's own buffer, are exactly the bytes
+/// it reserves.
+///
+/// Fails against carrying BLOOM as a slice of that run (the carry keeps the
+/// whole run's SKIP_IDX and PAGE_DIR bytes alive on top of what it reserves).
+#[tokio::test]
+async fn a_bloom_cut_from_a_coalesced_tail_run_retains_only_its_reserved_bytes() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let f = footer::open(&bytes).expect("footer");
+    let section = |k: u32| *f.section(k).unwrap_or_else(|| panic!("section {k}"));
+    let (skip, page, bloom) = (
+        section(kind::SKIP_IDX),
+        section(kind::PAGE_DIR),
+        section(kind::BLOOM),
+    );
+    let sections_end = f
+        .sections
+        .iter()
+        .map(|s| s.offset + s.len)
+        .max()
+        .expect("sections");
+    let suffix = total - sections_end;
+    let run_start = skip.offset.min(page.offset).min(bloom.offset);
+    let run_end = [skip, page, bloom]
+        .iter()
+        .map(|s| s.offset + s.len)
+        .max()
+        .expect("three sections");
+    assert_eq!(
+        run_end - run_start,
+        skip.len + page.len + bloom.len,
+        "SKIP_IDX, PAGE_DIR and BLOOM are contiguous"
+    );
+    let seg = seg_ref(total);
+    let query = has_word_3();
+    let live = Arc::new(AtomicU64::new(0));
+    let store = Arc::new(LiveBytesStore {
+        inner: store_with_object(bytes).await,
+        live: Arc::clone(&live),
+        gets: Mutex::new(Vec::new()),
+    });
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let fetcher = ranged_fetcher(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>, suffix)
+        .with_memory_budget(Arc::clone(&budget));
+
+    let (survivors, dirs, footer, offered) = planned_has_word_3(&fetcher, &seg, &query).await;
+    let gets = std::mem::take(&mut *store.gets.lock().expect("gets"));
+    assert!(
+        gets.contains(&(total - suffix, total)) && gets.contains(&(run_start, run_end)),
+        "the probe, then SKIP_IDX, PAGE_DIR and BLOOM in one GET: {gets:?}"
+    );
+    assert!(
+        !gets
+            .iter()
+            .any(|&(s, e)| (s, e) == (bloom.offset, bloom.offset + bloom.len)),
+        "BLOOM is not read on its own: {gets:?}"
+    );
+    assert_eq!(
+        (offered.region_count(), offered.byte_len()),
+        (2, suffix + bloom.len),
+        "the probe and BLOOM, as two regions"
+    );
+    drop((survivors, dirs, footer));
+    let sections = fetcher
+        .reserve_carried_sections(offered)
+        .expect("an unlimited budget keeps them");
+    assert_eq!(budget.reserved(), suffix + bloom.len);
+    // Of the GET allocations only the probe's stays alive: the coalesced run
+    // is freed, so BLOOM sits in a buffer of its own length.
+    let fetched_alive = live.load(Ordering::SeqCst);
+    assert_eq!(
+        fetched_alive,
+        suffix,
+        "the carry keeps the probe's allocation and not the {}-byte run",
+        run_end - run_start
+    );
+    assert_eq!(
+        fetched_alive + bloom.len,
+        budget.reserved(),
+        "the carry keeps alive exactly the bytes it reserves"
+    );
+    drop(sections);
+    assert_eq!(budget.reserved(), 0);
+    assert_eq!(live.load(Ordering::SeqCst), 0, "and releases them");
+}

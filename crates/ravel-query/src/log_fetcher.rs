@@ -5891,6 +5891,21 @@ fn resident_slice(regions: &[(u64, Bytes)], offset: u64, len: u64) -> Option<Byt
     })
 }
 
+/// [`resident_slice`] holding only `[offset, offset + len)`: the run itself
+/// when it is exactly that region, otherwise a copy. A slice shares its run's
+/// allocation, and a coalesced tail run holds BLOOM beside SKIP_IDX and
+/// PAGE_DIR, so a carry reserved for the slice's length would keep the whole
+/// run alive.
+fn owned_resident_region(regions: &[(u64, Bytes)], offset: u64, len: u64) -> Option<Bytes> {
+    if let Some((_, run)) = regions
+        .iter()
+        .find(|(start, run)| *start == offset && run.len() as u64 == len)
+    {
+        return Some(run.clone());
+    }
+    resident_slice(regions, offset, len).map(|slice| Bytes::copy_from_slice(&slice))
+}
+
 fn corrupt_range(key: &str) -> LogFetchError {
     LogFetchError::Corrupt {
         key: key.to_string(),
@@ -7345,9 +7360,10 @@ impl BlockRangeFetcher {
 
     /// The regions a [`PlanKeys::Unrestricted`] plan read offers the
     /// segment's scan: the footer probe's extents (`probed`), then each of
-    /// the `filter` sections the probe did not hold, sliced from `resident`.
-    /// Nothing is reserved here: the caller decides whether to keep them
-    /// ([`LogSegmentFetcher::reserve_carried_sections`]). `None` when a
+    /// the `filter` sections the probe did not hold, taken from `resident`
+    /// by [`owned_resident_region`] so a region keeps alive only its own
+    /// bytes. Nothing is reserved here: the caller decides whether to keep
+    /// them ([`LogSegmentFetcher::reserve_carried_sections`]). `None` when a
     /// `filter` section is not resident, so the scan reads the tail itself.
     fn carry_plan_sections(
         seg_ref: &SegmentRef,
@@ -7367,7 +7383,7 @@ impl BlockRangeFetcher {
             }
             regions.push((
                 desc.offset,
-                resident_slice(resident, desc.offset, desc.len)?,
+                owned_resident_region(resident, desc.offset, desc.len)?,
             ));
         }
         Some(PlanSections {
