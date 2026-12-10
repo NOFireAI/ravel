@@ -4654,7 +4654,8 @@ mod tests {
     /// object; asserted below), the uncached arm's store GETs per phase are:
     ///
     /// - plan: two per object, the probe and then `plan_segment`'s
-    ///   whole-object fallback, since `has_word` is not skip-decidable.
+    ///   whole-object fallback, since the statement's block predicate is
+    ///   neither skip-decidable nor `has_word` arms only (asserted below).
     /// - probe and scan: one each per segment the carry budget does not cover
     ///   (issue #835). The first [`CARRY_BUDGET`] segments to finish planning
     ///   hand their plan bytes to the scan; each of the `SURPLUS_SEGMENTS`
@@ -4682,11 +4683,18 @@ mod tests {
     /// split fails first, and of the three totals checks only the exact
     /// difference would, since the cache still cuts GETs and adds hits.
     ///
-    /// The `has_word` predicate keeps the query off `LogsScanExec`'s
+    /// The predicate is `has_word(body, 'timeout') AND attrs['service.name'] =
+    /// 'api'`. The `has_word` arm keeps the query off `LogsScanExec`'s
     /// predicate-free whole-segment fast path (issue #739), which reads each
-    /// segment exactly once. Every object holds the same
-    /// `request 0 timeout after 30s` body, so the predicate matches all of them
-    /// and every segment reaches the scan.
+    /// segment exactly once. A `has_word`-only statement no longer re-reads
+    /// either: above the bound it plans each segment from its directories and
+    /// BLOOM and reads no whole object (ADR-5009 decision 1,
+    /// `LogQuery::plan_has_word_only`). The `attrs` equality pushes as a prune
+    /// arm, which keeps the statement on the whole-object plan fallback
+    /// (docs/query-engine.md lists the shapes that still take it). Every object
+    /// holds the same `request 0 timeout after 30s` body under the resource
+    /// `service.name = api`, so both arms match every row and every segment
+    /// reaches the scan.
     #[tokio::test]
     async fn cache_flag_cuts_store_gets_within_a_run() {
         use ravel_types::accounting::AccountedOp;
@@ -4726,7 +4734,9 @@ mod tests {
              the scan plans it; got {object_len} bytes"
         );
         let req = SqlRequest {
-            sql: "SELECT body FROM logs WHERE has_word(body, 'timeout')".to_string(),
+            sql: "SELECT body FROM logs WHERE has_word(body, 'timeout') \
+                  AND attrs['service.name'] = 'api'"
+                .to_string(),
             window: TimeRange {
                 start_ns: 0,
                 end_ns: NOW_NS,
@@ -4738,6 +4748,38 @@ mod tests {
             max_rows: None,
             budgets: None,
         };
+        // The statement's pushdown, run through the scan's own route decision:
+        // the prune arm keeps it on the whole-object plan fallback, where the
+        // `has_word` arm alone would take the bloom-guided plan.
+        let fetch_query = |filters: &[datafusion::prelude::Expr]| {
+            let pushdown = ravel_sql::extract_logs(filters, &[]);
+            let mut query = ravel_query::LogQuery::new(0, NOW_NS);
+            for c in pushdown.content {
+                query = query.with_content(c);
+            }
+            for p in pushdown.prune {
+                query = query.with_prune(p);
+            }
+            query
+        };
+        let has_word_arm = ravel_sql::has_word_udf().call(vec![
+            datafusion::prelude::col("body"),
+            datafusion::prelude::lit("timeout"),
+        ]);
+        let attrs_arm = datafusion::functions::core::expr_fn::get_field(
+            datafusion::prelude::col("attrs"),
+            "service.name",
+        )
+        .eq(datafusion::prelude::lit("api"));
+        assert!(
+            fetch_query(std::slice::from_ref(&has_word_arm)).plan_has_word_only(),
+            "fixture: has_word alone takes the bloom-guided plan, which re-reads nothing"
+        );
+        assert!(
+            !fetch_query(&[has_word_arm, attrs_arm]).plan_has_word_only(),
+            "fixture: the attrs prune arm must keep the statement on the whole-object \
+             plan fallback, the route that re-reads"
+        );
 
         // Fetcher cache ON: a fresh executor (cold catalog byte cache, cold
         // fetcher cache), one run.
