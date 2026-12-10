@@ -275,7 +275,8 @@
 //! `sum(part.series_count)`, which counts a straddling stream once per part it
 //! appears in; it is reported, never used as a gate.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -5425,6 +5426,121 @@ impl<'r> HeldBlocks<'r> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Head keys [`head_bucket`] computed on this thread since the last reset.
+    static HEAD_KEY_COMPUTATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// When set, the merges on this thread pick heads with the linear-scan
+    /// reference instead of [`HeadHeap`].
+    static SCAN_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The coarse bucket of a head's next row, the first half of the merge key
+/// `(ts.div_euclid(W), input_index)`.
+fn head_bucket(ts: i64, width_ns: i64) -> i64 {
+    #[cfg(test)]
+    HEAD_KEY_COMPUTATIONS.with(|n| n.set(n.get() + 1));
+    ts.div_euclid(width_ns)
+}
+
+/// A merge's heads that have a next row, keyed `(bucket, input_index, slot)`
+/// with `slot` the head's place in the caller's own head list. A head is
+/// pushed when its next row becomes visible (admission, and after each emit
+/// that leaves it a row), so each emitted row costs one key computation and a
+/// pop and push, and the minimum bucket is the `Overlap` admission frontier.
+/// `input_index` is unique per head, so the order is total.
+struct HeadHeap {
+    heap: BinaryHeap<Reverse<(i64, usize, usize)>>,
+    /// The linear-scan reference selects instead, and the heap stays empty.
+    #[cfg(test)]
+    scan: bool,
+}
+
+impl HeadHeap {
+    fn new() -> Self {
+        HeadHeap {
+            heap: BinaryHeap::new(),
+            #[cfg(test)]
+            scan: SCAN_REFERENCE.with(std::cell::Cell::get),
+        }
+    }
+
+    fn push(&mut self, ts: i64, width_ns: i64, input_index: usize, slot: usize) {
+        #[cfg(test)]
+        if self.scan {
+            return;
+        }
+        self.heap
+            .push(Reverse((head_bucket(ts, width_ns), input_index, slot)));
+    }
+
+    /// The minimum bucket over every head with a next row.
+    fn frontier(&self) -> Option<i64> {
+        self.heap.peek().map(|Reverse((bucket, _, _))| *bucket)
+    }
+
+    /// The slot of the head whose next row is emitted next.
+    fn pop(&mut self) -> Option<usize> {
+        self.heap.pop().map(|Reverse((_, _, slot))| slot)
+    }
+}
+
+/// The per-row linear scans [`HeadHeap`] replaced, kept as the differential
+/// tests' reference: every call computes the key of every head.
+#[cfg(test)]
+mod scan_reference {
+    use super::*;
+
+    /// The slot of the minimum `(bucket, input_index)` over `heads`, each a
+    /// head's `(ts, input_index)` or `None` when it has no next row.
+    fn pick(heads: impl Iterator<Item = Option<(i64, usize)>>, width_ns: i64) -> Option<usize> {
+        let mut best: Option<(usize, i64, usize)> = None;
+        for (i, head) in heads.enumerate() {
+            if let Some((ts, input_index)) = head {
+                let key = (head_bucket(ts, width_ns), input_index);
+                match best {
+                    Some((_, bbucket, bidx)) if (bbucket, bidx) <= key => {}
+                    _ => best = Some((i, key.0, key.1)),
+                }
+            }
+        }
+        best.map(|(i, _, _)| i)
+    }
+
+    fn cursor_heads<'a>(
+        open: &'a [Option<StreamCursor<'_>>],
+    ) -> impl Iterator<Item = Option<(i64, usize)>> + 'a {
+        open.iter().map(|c| {
+            c.as_ref()
+                .and_then(|c| c.peek_ts().map(|ts| (ts, c.input_index)))
+        })
+    }
+
+    pub(super) fn cursor_frontier(open: &[Option<StreamCursor<'_>>], width_ns: i64) -> Option<i64> {
+        cursor_heads(open)
+            .flatten()
+            .map(|(ts, _)| head_bucket(ts, width_ns))
+            .min()
+    }
+
+    pub(super) fn cursor_pick(open: &[Option<StreamCursor<'_>>], width_ns: i64) -> Option<usize> {
+        pick(cursor_heads(open), width_ns)
+    }
+
+    pub(super) fn pass_pick(
+        heads: &[(usize, u32, usize)],
+        held: &[HeldBlocks<'_>],
+        width_ns: i64,
+    ) -> Result<Option<usize>> {
+        let mut keyed = Vec::with_capacity(heads.len());
+        for &(w, sref, input_index) in heads {
+            let ts = held.get(w).map(|b| b.peek(sref)).transpose()?.flatten();
+            keyed.push(ts.map(|ts| (ts, input_index)));
+        }
+        Ok(pick(keyed.into_iter(), width_ns))
+    }
+}
+
 /// Merge the contiguous stream range `range` in one pass (ADR-3819 D2): decode each input's candidate blocks of the
 /// range once for all of its streams and hold them in columnar form, then emit
 /// stream by stream exactly as the cursor merge would, materializing one record
@@ -5692,25 +5808,36 @@ async fn run_stream_pass<'c>(
                     heads.push((w, sref, p.input_index));
                 }
             }
-            loop {
-                let mut best: Option<(usize, i64, usize)> = None;
-                for (h, &(w, sref, input_index)) in heads.iter().enumerate() {
-                    let Some(ts) = held.get(w).map(|b| b.peek(sref)).transpose()?.flatten() else {
-                        continue;
-                    };
-                    let key = (ts.div_euclid(width_ns), input_index);
-                    match best {
-                        Some((_, bbucket, bidx)) if (bbucket, bidx) <= key => {}
-                        _ => best = Some((h, key.0, key.1)),
-                    }
+            // A head whose next row belongs to a later stream, or that is
+            // drained, stays out of the heap; one of an earlier stream fails
+            // here, before the batch emits a row.
+            let mut queue = HeadHeap::new();
+            for (h, &(w, sref, input_index)) in heads.iter().enumerate() {
+                if let Some(ts) = held.get(w).map(|b| b.peek(sref)).transpose()?.flatten() {
+                    queue.push(ts, width_ns, input_index, h);
                 }
-                let Some((h, _, _)) = best else {
+            }
+            loop {
+                let winner = queue.pop();
+                #[cfg(test)]
+                let winner = if queue.scan {
+                    scan_reference::pass_pick(&heads, &held, width_ns)?
+                } else {
+                    winner
+                };
+                let Some(h) = winner else {
                     break;
                 };
-                let Some(input) = heads.get(h).and_then(|&(w, _, _)| held.get_mut(w)) else {
+                let Some(&(w, sref, input_index)) = heads.get(h) else {
+                    break;
+                };
+                let Some(input) = held.get_mut(w) else {
                     break;
                 };
                 let rec = input.pop(&mut charges)?;
+                if let Some(ts) = input.peek(sref)? {
+                    queue.push(ts, width_ns, input_index, h);
+                }
                 counts.add_input()?;
                 if keep(&rec)? {
                     counts.add_output(first + s)?;
@@ -8212,24 +8339,31 @@ async fn merge_cursor_batch(
     type CursorFuture<'f, 'a> =
         Pin<Box<dyn Future<Output = Result<Option<StreamCursor<'a>>>> + Send + 'f>>;
 
-    let mut open: Vec<StreamCursor> = Vec::new();
+    // Every cursor admitted, at a fixed slot; a drained cursor's slot is
+    // emptied. `live` counts the slots still holding a cursor.
+    let mut open: Vec<Option<StreamCursor>> = Vec::new();
+    let mut live = 0usize;
+    let mut heads = HeadHeap::new();
     let mut charged: u64 = 0;
     let mut pos = 0usize;
 
     loop {
         // Admission (ADR-0979 decision 2): open every queued cursor the
         // invariant requires before the next emit. The frontier is the min
-        // coarse bucket of peek_ts over open cursors; under `Overlap` a queued
+        // coarse bucket of peek_ts over open cursors, the heap's minimum; under
+        // `Overlap` a queued
         // cursor is admitted when its lower bound's coarse bucket is at or
         // below the frontier (with a single bootstrap open when nothing is open
         // yet so a frontier exists), under `EagerAll` every remaining cursor is
         // admitted regardless.
         loop {
-            let frontier = open
-                .iter()
-                .filter_map(|c| c.peek_ts())
-                .map(|ts| ts.div_euclid(width_ns))
-                .min();
+            let frontier = heads.frontier();
+            #[cfg(test)]
+            let frontier = if heads.scan {
+                scan_reference::cursor_frontier(&open, width_ns)
+            } else {
+                frontier
+            };
             // The prefix of `pending` (sorted by lower bound) to admit this
             // round.
             let mut batch_len = 0usize;
@@ -8271,7 +8405,7 @@ async fn merge_cursor_batch(
                 if required > budget {
                     return Err(MaintainError::MergeCursorBudgetExceeded {
                         stream_id: stream_id.to_hex(),
-                        open_cursors: open.len(),
+                        open_cursors: live,
                         charged_bytes: open_charge,
                         budget_bytes: budget,
                         required_bytes: required,
@@ -8314,7 +8448,11 @@ async fn merge_cursor_batch(
                         // the ceiling down to it before the next admission round
                         // reads the charge.
                         reconcile_cursor_charge(&mut cursor, &mut charged);
-                        open.push(cursor);
+                        if let Some(ts) = cursor.peek_ts() {
+                            heads.push(ts, width_ns, cursor.input_index, open.len());
+                        }
+                        open.push(Some(cursor));
+                        live += 1;
                     }
                     // Carried the stream in STREAM_DIR but materialized no row
                     // (its candidate blocks were all a neighbour's boundary
@@ -8324,38 +8462,41 @@ async fn merge_cursor_batch(
             }
             pos += batch_len;
             if let Some(t) = tracker {
-                t.note_open_cursors(open.len() as u64);
+                t.note_open_cursors(live as u64);
             }
         }
 
         // Pick the cursor whose next row has the minimum (ts_ns.div_euclid(W),
-        // input_index).
+        // input_index): the heap's minimum, since every open cursor with a next
+        // row was pushed when that row became visible (admission, or the refill
+        // after its last emit) and only the winner's row changes per emit.
         // input_index is unique per cursor, so the key is a total order and the
         // tie-break is deterministic. peek_ts is only valid immediately after a
-        // refill: every open cursor was refilled when it was admitted or after
-        // it last emitted, so the column read here is live. Skipping a refill
+        // refill, which is why a key is computed only then. Skipping a refill
         // would leave a drained block reading as exhausted and silently drop the
         // records behind it; the record-count conservation gate downstream is
-        // what fails closed if that protocol is ever broken. The comparison
-        // reads each cursor's decoded ts column and materializes nothing
-        // (ADR-0979 decision 1); only the winner rebuilds a record.
-        let mut best: Option<(usize, i64, usize)> = None;
-        for (i, cursor) in open.iter().enumerate() {
-            if let Some(ts) = cursor.peek_ts() {
-                let key = (ts.div_euclid(width_ns), cursor.input_index);
-                match best {
-                    Some((_, bbucket, bidx)) if (bbucket, bidx) <= key => {}
-                    _ => best = Some((i, key.0, key.1)),
-                }
-            }
-        }
+        // what fails closed if that protocol is ever broken. The key reads the
+        // cursor's decoded ts column and materializes nothing (ADR-0979
+        // decision 1); only the winner rebuilds a record.
+        let winner = heads.pop();
+        #[cfg(test)]
+        let winner = if heads.scan {
+            scan_reference::cursor_pick(&open, width_ns)
+        } else {
+            winner
+        };
         // No open cursor has a record: since admission above opens every queued
         // cursor the invariant needs (and bootstraps when nothing is open),
-        // reaching here with an empty best means the queue is drained too.
-        let Some((bi, _, _)) = best else {
+        // reaching here with no winner means the queue is drained too.
+        let Some(bi) = winner else {
             break;
         };
-        if let Some(rec) = open[bi].next_record()? {
+        let Some(cursor) = open.get_mut(bi).and_then(Option::as_mut) else {
+            return Err(MaintainError::Invariant(
+                "cursor merge picked a drained cursor".to_string(),
+            ));
+        };
+        if let Some(rec) = cursor.next_record()? {
             counts.add_input()?;
             if keep(&rec)? {
                 counts.add_output(position)?;
@@ -8373,27 +8514,34 @@ async fn merge_cursor_batch(
             budget,
             charged: &mut charged,
             stream_id,
-            open_cursors: open.len(),
+            open_cursors: live,
             inputs_carrying_stream,
         };
-        open[bi]
+        cursor
             .refill(store, tracker, ledger, Some(&mut cursor_budget))
             .await?;
         // A drained cursor releases its residency (refill already dropped its
         // last block) and its charge, so both the open-cursor high-water and the
         // budget charge track the concurrent overlap `D`, not `n`. A cursor that
         // is still live may have crossed into a new block or a new row group in
-        // that refill, so its charge is re-derived from what it now holds.
-        if open[bi].peek_ts().is_none() {
-            let cursor = open.swap_remove(bi);
-            charged = charged.saturating_sub(cursor.charged);
-        } else {
-            reconcile_cursor_charge(&mut open[bi], &mut charged);
+        // that refill, so its charge is re-derived from what it now holds, and
+        // its next row's key goes back on the heap.
+        match cursor.peek_ts() {
+            Some(ts) => {
+                reconcile_cursor_charge(cursor, &mut charged);
+                heads.push(ts, width_ns, cursor.input_index, bi);
+            }
+            None => {
+                charged = charged.saturating_sub(cursor.charged);
+                if let Some(slot) = open.get_mut(bi) {
+                    *slot = None;
+                }
+                live = live.saturating_sub(1);
+            }
         }
     }
     Ok(())
 }
-
 /// Reconcile one cursor's budget charge to what it actually holds resident
 /// (ADR-0979 decision 4 as amended), updating the stream's running `charged`
 /// total by the difference.
@@ -16482,6 +16630,7 @@ mod tests {
         use crate::clock::Clock;
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
 
+        mod heap_merge;
         mod scatter_differential;
 
         /// The rlog memory target (pass floor) of the unkeyed fixtures. A pass
@@ -17281,10 +17430,9 @@ mod tests {
         ///   in locs` in [`run_stream_pass`] changed to `for loc in
         ///   locs.into_iter().take(1)`): the run aborts with
         ///   `ConservationViolation` (200 input samples, 72 written);
-        /// - a pass that merges by raw ts (`let key = (ts.div_euclid(width_ns),
-        ///   input_index)` in [`run_stream_pass`] changed to `let key = (ts,
-        ///   input_index)`): the keyed one-pass parts differ from the cursor
-        ///   merge's.
+        /// - a pass that merges by raw ts (the `queue.push(ts, width_ns, ..)`
+        ///   calls in [`run_stream_pass`] given a width of 1): the keyed
+        ///   one-pass parts differ from the cursor merge's.
         #[tokio::test]
         async fn every_read_mode_writes_the_cursor_merges_bytes_across_blocks_and_groups() {
             for keyed in [false, true] {
