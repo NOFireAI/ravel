@@ -289,6 +289,9 @@ struct Layout {
     /// The end of the last section the footer lists: the footer and trailer
     /// follow it.
     sections_end: u64,
+    /// The decoded length of the four directory sections: what the plan
+    /// barrier reserves for them.
+    dirs_decoded: u64,
     page_dir: PageDir,
 }
 
@@ -319,6 +322,15 @@ impl Layout {
                 .map(|s| s.offset + s.len)
                 .max()
                 .expect("sections"),
+            dirs_decoded: [
+                kind::STREAM_DIR,
+                kind::FIELD_DIR,
+                kind::SKIP_IDX,
+                kind::PAGE_DIR,
+            ]
+            .iter()
+            .map(|&k| section(k).uncomp_len)
+            .sum(),
             page_dir,
         }
     }
@@ -1064,25 +1076,39 @@ async fn exec_run(
     partitions: usize,
     limit: u64,
 ) -> Result<ExecRun, DataFusionError> {
+    exec_attempt(fx, content, partitions, limit).await.0
+}
+
+/// [`exec_run`], with the statement's per-phase wire figures whether or not
+/// it failed.
+async fn exec_attempt(
+    fx: &Fixture,
+    content: Predicate,
+    partitions: usize,
+    limit: u64,
+) -> (Result<ExecRun, DataFusionError>, PhaseWireByteCounts) {
     let budget = Arc::new(MemoryBudget::new(limit));
     let fetcher = log_fetcher(fx, Route::Planned).with_memory_budget(Arc::clone(&budget));
     let wire = fetcher.phase_wire_byte_counter();
     let accounting = PhaseAccounting::new();
-    let exec: Arc<dyn ExecutionPlan> = Arc::new(LogsScanExec::new(
-        TENANT,
-        fetcher,
-        &fx.snapshot.segments,
-        partitions,
-        i64::MIN,
-        i64::MAX,
-        Arc::new(vec![content]),
-        Arc::new(Vec::new()),
-        Arc::new(Vec::new()),
-        Some(&vec![LOG_COL_TS]),
-        accounting.clone(),
-        logs_schema_with_declared(&[]),
-        Arc::new(Vec::new()),
-    )?);
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(
+        LogsScanExec::new(
+            TENANT,
+            fetcher,
+            &fx.snapshot.segments,
+            partitions,
+            i64::MIN,
+            i64::MAX,
+            Arc::new(vec![content]),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Some(&vec![LOG_COL_TS]),
+            accounting.clone(),
+            logs_schema_with_declared(&[]),
+            Arc::new(Vec::new()),
+        )
+        .expect("scan"),
+    );
     fx.store.take();
     let before = wire.snapshot();
     // Every partition is polled on this task, so each has ended and dropped
@@ -1107,25 +1133,28 @@ async fn exec_run(
         .collect();
     drop(exec);
     assert_eq!(budget.reserved(), 0, "every fetch reservation is released");
-    let mut ts: Vec<i64> = collected?
-        .iter()
-        .flat_map(|b| {
-            b.column(0)
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .expect("ts")
-                .values()
-                .to_vec()
-        })
-        .collect();
-    ts.sort_unstable();
-    Ok(ExecRun {
-        ts,
-        plan: accounting.plan().snapshot(),
-        scan: accounting.scan().snapshot(),
-        gets,
-        phases,
-    })
+    let run = collected.map(|batches| {
+        let mut ts: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .expect("ts")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ts.sort_unstable();
+        ExecRun {
+            ts,
+            plan: accounting.plan().snapshot(),
+            scan: accounting.scan().snapshot(),
+            gets,
+            phases,
+        }
+    });
+    (run, phases)
 }
 
 /// Whether `err`'s chain holds the fetch layer's typed memory refusal.
@@ -1273,6 +1302,41 @@ async fn a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry() 
         .err()
         .expect("one byte less refuses");
     assert!(is_fetch_memory_refusal(&err), "the typed refusal: {err}");
+
+    // No budget from the smallest up to the summed carries fails at the plan
+    // barrier, in steps finer than any object's directories: a tail held
+    // while the directories reserve fails a band of budgets above the
+    // smallest, which the bisection above cannot see. A refusal there would
+    // end the statement before any partition drains, with no scan or probe
+    // GET. A kept carry can still squeeze a later open's own reads under some
+    // of these budgets, which ends the statement after the barrier.
+    let step = fx
+        .layouts
+        .values()
+        .map(|l| l.dirs_decoded)
+        .min()
+        .expect("objects")
+        / 2;
+    assert!(step > 0);
+    let mut completed = 0;
+    for limit in (fits..summed).step_by(step as usize) {
+        let (run, phases) = exec_attempt(&fx, content(), PARTITIONS, limit).await;
+        match run {
+            Ok(run) => {
+                assert_eq!(run.ts, unlimited.ts, "{limit}: the unlimited run's rows");
+                completed += 1;
+            }
+            Err(e) => {
+                assert!(is_fetch_memory_refusal(&e), "{limit}: {e}");
+                assert!(
+                    phases.phase_requests(QueryPhase::Scan) + phases.phase_requests(QueryPhase::Probe)
+                        > 0,
+                    "a budget of {limit} bytes, above {fits}, fails at the plan barrier: {e}"
+                );
+            }
+        }
+    }
+    assert!(completed > 0);
 }
 
 /// A sections carry the fetch budget refuses carries the footer and
