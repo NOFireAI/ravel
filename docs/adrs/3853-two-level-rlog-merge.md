@@ -1527,7 +1527,8 @@ and 2:
    are not eligible. Duplicates are kept: two rows with equal content are
    two records, as everywhere else in compaction.
 4. **Encode.** Each range is encoded once through the existing
-   `RlogWriter::push_columnar` (`crates/ravel-logseg/src/writer.rs`) and
+   `RlogWriter::push_columnar` (`crates/ravel-logseg/src/writer.rs`; now
+   `push_runs` on that writer, see the run-space input amendment below) and
    published by the existing part sink and compaction record path.
 
 Step 3's order is the order the existing merger already pushes for an
@@ -1583,10 +1584,12 @@ needed a bespoke encode path that would fork the one writer ADR-0032
 shares between L0 and L1: FIELD_DIR rebuild under the 1,000-column cap,
 `attrs_raw` overflow, Bloom sizing and the POSTINGS rebuild. The scatter
 route has no separate encoder. Its only encoder is `push_columnar` on the
-same `RlogWriter`, so field assignment, overflow, Bloom, POSTINGS,
-SKIP_IDX and KEY_IDX stay in the shared writer. What the route adds is the
-read side (gather into fragments) and the ordering of fragments, neither of
-which writes a published byte.
+same `RlogWriter` (see the run-space input amendment below: now `push_runs`
+on that writer, with the single-writer argument restated there), so field
+assignment, overflow, Bloom, POSTINGS, SKIP_IDX and KEY_IDX stay in the
+shared writer. What the route adds is the read side (gather into
+fragments) and the ordering of fragments, neither of which writes a
+published byte.
 
 Two per-part figures are not the writer's today: the merge's part builder
 computes the part-cut estimate (`estimate_record`) and accumulates the
@@ -1922,3 +1925,274 @@ An operator sizing the scratch the route needs, the scratch volume and
 hour allows for the 1.62 rising by a similar ratio until it is measured
 again. Every factor here is above D2's 1.3, so at the default need the
 route still refuses such a unit with `scratch_need`.
+
+## Amendment (2026-12-10): the run-space input amendment, the scatter route's writer takes constant cells once per run (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)" pointer="run-space input amendment" -->
+<!-- amendment-supersedes: phrase="encoded once through the existing `RlogWriter::push_columnar`" pointer="run-space input amendment" -->
+<!-- amendment-supersedes: phrase="Its only encoder is `push_columnar`" pointer="run-space input amendment" -->
+
+The scatter route amendment's S1 step 4 encodes each range through
+`RlogWriter::push_columnar`, and S3 rests the single-writer argument on
+that entry point being the route's only encoder. As built, the emit stage
+calls `push_columnar` once per emitted slice
+(`crates/ravel-maintain/src/rlog/scatter_emit.rs:732`), and the gather,
+the spill's partition builder and the emit stage's append before it handle
+each attribute cell of each row separately
+(`crates/ravel-logseg/src/ranged.rs:948`,
+`crates/ravel-maintain/src/rlog/scatter_spill.rs:698-701`,
+`crates/ravel-maintain/src/rlog/scatter_build.rs:1641`). Most of those
+cells are constant over a stream's run of rows within one input (R0). This
+amendment replaces the route's batch with a run-form batch, in which a cell
+constant over a run is held once for the run, and replaces the writer's
+entry point with `RlogWriter::push_runs`. Published objects stay byte for
+byte what they are today. None of it is built yet; tasks L1 to L6, S1 to S3
+and M0, M1 of the #3853 run-space plan build it, and S6 of the scatter route
+amendment still governs when the route turns on.
+
+**No persistent format changes.** The RLOG layout
+(docs/log-segment-format.md), the proto schemas, series identity, commit
+tokens and the object key layout are untouched, and no version is bumped.
+The only byte layout that changes is the private scratch extent (R7 below),
+which S4 already places outside the frozen formats.
+
+### R0. Why: the measured go decision
+
+Every figure here is marked measured, with its source, derived from
+measured figures, with the arithmetic, or predicted.
+
+- **Dropping constant cells halves the route's CPU per row.** With every
+  stream-constant attribute cell dropped from the input, the scatter route's
+  CPU per row was 0.515 of the full bucket's on a synthetic bucket of the
+  benchmark's shape, and 0.521 on 30 real L0 objects from a 120k benchmark
+  step (measured, the `benchmarks/rlog-compaction/` reports of pull request
+  #5010). A run-form batch keeps the cells but pays for a constant cell
+  once per run, so it is expected to approach that ratio from above, the
+  closer the longer the runs (predicted; R6 gives the model).
+- **Constant cells are the bulk, and runs are short.** Over a stream's run
+  of rows within one input, 0.728 of attribute cells were constant; a stream
+  carried 9.2 rows per object on average; and an 8,192-row batch held up to
+  247 distinct sets of constant values at a minimum run length of 1 to 4
+  rows (measured, the census in the same #5010 reports). On the real hour
+  of the scatter route amendment (114,276,494 rows, 12,405 inputs, 1,221
+  streams; measured, #3853 comment 7461435549) a stream has about 7.5 rows
+  per input if every stream appears in every input (derived:
+  114,276,494 / 12,405 / 1,221 = 7.55), and about 93,600 rows per published
+  stream-hour on average (derived: 114,276,494 / 1,221 = 93,592).
+
+So the input side sees short runs and many sets, and the writer sees long
+runs and few. R6 exists because of the first.
+
+### R1. One writer, one build function
+
+S3's argument stands on a narrower claim than "the only entry point is
+`push_columnar`": it needs one writer and one build function, so that
+ADR-0979's bespoke encode path does not come back. This amendment keeps
+both.
+
+- **One `RlogWriter`, one build function.** `push_runs` and
+  `push_columnar` feed the same columnar build, today
+  `build_object_columnar` (`crates/ravel-logseg/src/writer.rs:1376`).
+  `push_columnar(b)` becomes `push_runs(RunLogBatch::from_cells(b))`, a
+  batch with an empty run tier, so there is one code path, not two kept
+  equal by tests.
+- **The same helpers, called per set instead of per row.** Field
+  assignment (the distinct `(name, type)` set truncated at
+  `max_dynamic_columns`, `writer.rs:1479-1510`), `attrs_raw` overflow,
+  Bloom sizing and staging, POSTINGS, SKIP_IDX and KEY_IDX come from the
+  helpers the columnar build uses today. A constant cell reaches each of
+  them once per constant set (per set, per stream and block for the stamped
+  sections) instead of once per row. A slot that any cell-form, overflow or
+  residual occurrence touches anywhere in the object stays per row.
+- **The proof sits in the gate.** The writer-level parity proptest of R5
+  runs in `ravel-logseg`'s gate, so a divergence between the run tier and
+  the cell tier fails there.
+
+The row path (`push`, `build_object`) is unchanged and outside this
+amendment; ADR-0109 decision 5 keeps ingest off run batches (the run-space
+input amendment of ADR-0109).
+
+### R2. The `RunLogBatch` contract
+
+`RunLogBatch` (new module `crates/ravel-logseg/src/run_batch.rs`) wraps a
+`ColumnarLogBatch` and adds a run tier. It is a wrapper because
+`ColumnarLogBatch` is built by struct literal outside its crate and cannot
+gain fields (`crates/ravel-logseg/src/columnar_batch.rs:2048-2052`). Its
+fields are private behind a validating constructor, so it can gain fields
+later. The run tier holds run columns (each a `(name, type)` with a table
+of distinct present values), constant sets (one value entry per run column
+the set names; set 0 is empty), and a run list (a set id and an exclusive
+row end per run, ascending, the last equal to the row count). All run
+columns share one run list: an input boundary then costs one set-id compare,
+not one compare per column.
+
+1. **Meaning is `to_columnar()`.** A row in run `k` carries, for each pair
+   of `k`'s set, the cell `(name, type)` with that table value, plus its
+   cell-tier cells. Every consumer must produce exactly what it produces
+   for `to_columnar()` of the batch.
+2. **Presence.** A cell is present when its `(name, type)` is in the row's
+   set or its cell-tier validity bit is set, and never both for one
+   `(name, type)` on one row. Absent means neither. A present empty string
+   is a zero-length table entry.
+3. **Mixing.** A column may be run-form on some rows and cell-form on others
+   in one batch. One name with two types counts as two `(name, type)`
+   occurrences, as it does today.
+4. **Sparse columns** stay cell-form with their validity bitmap
+   (`DynColumn::validity`, `columnar_batch.rs:605`) unless constant over a
+   run.
+5. **Dictionary columns.** A cell-form column keeps its `StrColumnDict`
+   (`columnar_batch.rs:620`); a run column's table is its dictionary.
+6. **Typed columns.** A table is I64, F64, Bool or bytes, as a cell column
+   is. F64 identity is by `to_bits`. A bytes entry keeps a nested `List` or
+   `Map` original as a cell does.
+7. **Residual attributes** stay per row in the wrapped batch, unchanged.
+8. **Non-canonical input is legal.** Equal adjacent runs, duplicate table
+   values and unreferenced entries are all valid, and mean what their
+   expansion means. `from_cells(b)` has no run columns and one run of set 0.
+
+### R3. Where a constant cell is paid once per run
+
+Decode keeps today's decoded arrays and detects runs on them, one integer
+compare per cell (a constant page, an RLE run or a one-entry dictionary
+yields a run directly). The ranged gatherer gains `gather_runs` beside
+`gather` (`crates/ravel-logseg/src/ranged.rs:948`): within a stream run of a
+block, a column constant and present on every row joins that run's set when
+the run reaches the minimum run length (R6); otherwise it stays cell-form.
+The spill's partition builder, today a `ColumnarBatchBuilder`
+(`crates/ravel-maintain/src/rlog/scatter_spill.rs:698-701`), becomes a
+`RunBatchBuilder`, and the scratch payload carries the run tier (R7).
+Read-back returns a `RunLogBatch`, validated per table entry and per run.
+
+The ordering iterator is unchanged: it reads only an input ordinal, a ts
+and a row ordinal per row and yields row ranges
+(`crates/ravel-maintain/src/rlog_scatter_order.rs:97-137`). A set's identity
+is its content, interned at the destination, so equal sets from different
+inputs form one output run. The emit stage maps each fragment set once,
+and the part cutter takes the byte sum and cell count per set. The writer
+gives every row one object-wide set id after its stable sort, then probes
+the object dictionary once per table entry and stamps constant slots once
+per (set, stream, block). Fixed columns, the sort, the cut scans, body and
+severity blooms, id bit-packing and cell-form cells stay per row.
+
+### R4. Byte identity
+
+Each item names what keeps the published bytes, or the compaction record,
+identical to `push_columnar` of the expanded batch.
+
+1. **Row order and ties.** The route's order (S1 step 3) and the writer's
+   stable sort by `(stream_ref, ts)`, ties kept in push order
+   (`crates/ravel-logseg/src/writer.rs:1783-1796`), are untouched. Slicing
+   clips runs and never reorders rows.
+2. **Part cut.** The per-row part estimate is reproduced exactly, row by
+   row, including the attribute-slot term, which is not linear in the cell
+   count (`crates/ravel-maintain/src/rlog/scatter_emit.rs:252-309`, the
+   slot term at 305-307). A set contributes its byte sum and cell count to
+   every row of the run; the slot term is computed per row. Saturating adds
+   of non-negative terms do not depend on their order.
+3. **Block cut.** The writer cuts blocks on the same per-row estimate
+   (`writer.rs:1806-1838`), fed from the same per-row figure.
+4. **Column assignment and overflow.** The distinct `(name, type)` set is
+   taken over both tiers into the same `BTreeSet` and truncated at the same
+   budget (`writer.rs:1479-1510`). A run column past the budget is expanded
+   to cells before the build, so overflow sees what it sees today.
+5. **Page choice.** Pages are chosen on exact candidate sizes, the earlier
+   candidate winning a tie (`crates/ravel-logseg/src/rlog_codec.rs:370-381`),
+   with the string candidates ordered by the dictionary heuristic over
+   present values (`rlog_codec.rs:495-497`). The first version fills value
+   vectors per run and calls the existing stagers, so they see identical
+   inputs. A run-aware stager (task L6) must join equal runs that become
+   adjacent once absent rows drop out.
+6. **Group dictionary.** A column keeps its group dictionary when
+   `2 * distinct <= present` (`writer.rs:3978`) and the dictionary form is
+   strictly smaller (`writer.rs:4032`), under the entry cap and the
+   dictionary budget, past which the column's dictionary is dropped
+   (`writer.rs:3940-3949`). A run charges `present` and the id bytes by its
+   run length, at the same check points.
+7. **Dictionary order.** Entries are sorted bytewise before ids are
+   assigned (`writer.rs:3981-3982`), so intern order, which a run tier
+   changes, does not reach the bytes.
+8. **Statistics.** NumStat values fold in the same order within a slot, so
+   -0.0 and NaN payloads land as they do today; `null_count` is charged by
+   run length.
+9. **POSTINGS.** A term maps to a set of blocks and the per-field cap test
+   is monotone in distinct terms (`writer.rs:2077-2089`), so stamping a
+   term once per block adds what stamping it per row adds. The hazard is a
+   constant stamp on a row whose slot another occurrence overrides, which
+   would add a term; the slot mask of R1 keeps those slots per row.
+10. **KEY_IDX.** Keys are sorted and deduplicated per block
+    (`crates/ravel-logseg/src/key_index.rs:176-185`).
+11. **BLOOM.** The builder stages a set of distinct keys
+    (`writer.rs:2104-2111`), so staging a key once per (set, block) sets the
+    same bits, and `m_bits` comes from the block's distinct
+    `(column_id, token)` count (docs/log-segment-format.md, BLOOM), which
+    staging once per set does not change.
+12. **Validation.** A value `ColumnarLogBatch::validate`
+    (`columnar_batch.rs:776`) refuses as a cell is refused as a table entry.
+13. **Compaction record.** Declared-column stats are folded per set, per
+    part, to the figures the per-row fold gives (`DeclaredCells` and
+    `DeclaredStatAccum::observe_batch`, `scatter_emit.rs:315` and 453).
+14. **Window count.** Windows move only where fragments are read; output
+    does not depend on them (the #4982 correction above: identical output at
+    108,750 windows and at 1,250).
+
+### R5. The proofs
+
+- **Writer level.** A new proptest,
+  `crates/ravel-logseg/tests/rlog_run_parity.rs`, asserts that
+  `push_runs(b)` and `push_columnar(b.to_columnar())` write identical bytes,
+  under both `PageChoice` values (`Exhaustive` and `Estimated`), over
+  non-canonical batches (R2 item 8), with its seed file checked in. Its
+  model is `crates/ravel-logseg/tests/rlog_columnar_row_parity.rs`. It runs
+  in `ravel-logseg`'s gate.
+- **Route level.** The scatter differential
+  (`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
+  fixtures F1 to F9, which compare segment keys, segment bytes and
+  compaction record bytes against the two-level merge) runs over the
+  run-form route, plus fixtures shaped for runs: values constant per
+  stream, one column changing mid-run, one column absent in some inputs, a
+  name run-form in one stream and cell-form or overflowed in another. The
+  build's row-path comparison
+  (`crates/ravel-maintain/src/rlog/scatter_build.rs:2507` and its cross
+  test at 2595) stays as the third leg.
+
+### R6. The set-count bound
+
+A run-form batch is cheaper only while sets are few against rows. The
+census measured up to 247 distinct sets per 8,192 rows at a minimum run
+length of 1 to 4 (R0), about one set per 33 rows, where per-set interning
+and per-set stamps stop paying for themselves. So the bound is required
+from the first version, not added after a measurement:
+
+- **Minimum run length.** A column joins a run's set only when the run has
+  at least the minimum number of rows; shorter runs stay cell-form.
+- **Per-batch distinct-set cap.** A builder that would pass the cap of
+  distinct sets in one batch carries the rest of that batch's constant
+  cells cell-form.
+- **Cell-form fallback.** Both fall back to the cell tier, which means the
+  same rows (R2 item 1), so the bound changes cost and never bytes; the
+  writer-level parity proptest covers batches at and past the cap.
+
+The values are set from task M0's census. The starting values are a
+minimum run length of 4 and a cap of 256 distinct sets per 8,192 rows
+(predicted, the #3853 run-space design review).
+
+The same review predicts the CPU ratio against the full bucket as
+`1 - 0.485 x (a / 0.82) x (1 - 1/L)`, with `a` the share of attribute cells
+admitted run-form and `L` the mean admitted run length; 0.485 is one minus
+the measured 0.515 of R0. At `a` = 0.82 and `L` = 7.5 it gives 0.58
+(predicted). The plan stops and re-plans when M0's census puts the ratio
+above 0.75, that is `a x (1 - 1/L)` below 0.42, or above 256 distinct sets
+per 8,192 output rows; and task M1 holds the route between 10.5 and 13.3
+us/row (predicted band, the same review), failing on either side.
+
+### R7. The scratch format
+
+The scratch payload gains the run tier: run-column tables, sets and a run
+list addressed by row, so a piece read clips runs. That is a new scratch
+FORMAT, the next after the one this tree writes (`FORMAT` is 3,
+`crates/ravel-maintain/src/rlog_scratch_extent.rs:133`), so 4. S4 lets the
+scratch format change in any release without an ADR; it is stated here for
+the record. A frame of an older format is refused as
+`ExtentError::StaleFormat` (`rlog_scratch_extent.rs:219`, the check at
+1833), and scratch is wiped at process start (D2), so no process reads
+another build's frames.
