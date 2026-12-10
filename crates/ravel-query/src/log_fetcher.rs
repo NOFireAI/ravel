@@ -2986,7 +2986,7 @@ impl LogSegmentFetcher {
                 plan: Some((survivors, dirs, stats, Some(*footer), None)),
                 key_blocks: None,
                 key_index: KeyIndexPruning::default(),
-                sections,
+                sections: sections.map(|boxed| *boxed),
             });
         };
         let kept: Vec<usize> = survivors
@@ -5529,7 +5529,7 @@ pub(crate) enum KeyedPlanRead {
         /// `None` under [`PlanKeys::Unrestricted`].
         key_blocks: Option<Vec<u32>>,
         /// The tail regions to carry, under [`PlanKeys::Unrestricted`] only.
-        sections: Option<PlanSections>,
+        sections: Option<Box<PlanSections>>,
     },
     /// The probe pruned nothing (no KEY_IDX section, every arm declined, or
     /// a corrupt section), or found a present set on an object the caller
@@ -7339,7 +7339,7 @@ impl BlockRangeFetcher {
             stats: plan_stats,
             fetch: stats,
             key_blocks,
-            sections,
+            sections: sections.map(Box::new),
         })
     }
 

@@ -71,9 +71,8 @@ pub use log_fetcher::{
     KeyEquals, KeyIn, KeyedSegmentPlan, LOG_SUFFIX_FLOOR_BYTES, LOG_SUFFIX_SIZE_DIVISOR,
     LogFetchError, LogFetchOutput, LogLeafRangeReader, LogObjectBytes, LogQuery, LogSegmentFetcher,
     LogSegmentScan, PlanSections, ProbeMissCounter, ProbeMissCounts, ProbePhase, ReadPhases,
-    RowBlockOutcome,
-    SegmentPlan, StreamAttrEquals, WHOLE_OBJECT_REQUEST_MULTIPLE, derive_suffix_len,
-    log_key_in_set, log_key_set,
+    RowBlockOutcome, SegmentPlan, StreamAttrEquals, WHOLE_OBJECT_REQUEST_MULTIPLE,
+    derive_suffix_len, log_key_in_set, log_key_set,
 };
 pub use phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts, QueryPhase,

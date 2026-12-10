@@ -1,8 +1,12 @@
 //! Issue #5019 (ADR-5009 decision 1): a logs statement whose block predicate
 //! is `has_word` arms only plans each segment above the whole-object bound
 //! from its footer, directories and BLOOM, reads no BLOCKS byte in the plan
-//! phase, and carries the footer, directories and tail bytes into the scan,
-//! which then reads only BLOCKS.
+//! phase, and carries the footer and directories into the scan. The first
+//! plan-concurrency segments to plan also carry their tail bytes, and their
+//! scan reads only BLOCKS; every other segment's scan reads its own footer and
+//! trailer and BLOOM. The fix round's tests pin that cap under a finite fetch
+//! memory budget, the refusal fallback, the peak and reuse figures, the `OR`
+//! route and the projection.
 //!
 //! The fixture: six objects of sixteen blocks of a hundred rows in four row
 //! groups, more objects than the scan's two partitions, every object above
@@ -33,23 +37,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use datafusion::arrow::array::{Int64Array, TimestampNanosecondArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect};
+use futures::TryStreamExt;
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT, COL_TS};
-use ravel_memory::MemoryBudget;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
     read_section, stream_attrs_bytes,
 };
+use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
@@ -57,12 +61,11 @@ use ravel_object_store::{
 };
 use ravel_query::{
     BlockRangeFetcher, EngineConfig, LogFetchError, LogSegmentFetcher, PhaseAccounting,
-    PhaseWireByteCounts,
-    QueryPhase, SegmentFetcher,
+    PhaseWireByteCounts, QueryPhase, SegmentFetcher,
 };
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SpanSegmentFetcher, SqlConfig, SqlError,
-    SqlExecutor, logs_schema_with_declared,
+    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SpanSegmentFetcher, SqlConfig,
+    SqlError, SqlExecutor, logs_schema_with_declared,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
@@ -670,9 +673,11 @@ const SHAPES: [Shape; 4] = [
 /// The plan and scan reads of one `has_word`-only statement on the planned
 /// route, asserted against the layouts: (a) the plan reads its probe and the
 /// plan sections it misses, no BLOCKS byte, and less than BLOCKS; (b) no plan
-/// whole-object read; (c) no scan probe and no scan GET outside BLOCKS; (d)
-/// the scan reads at most the survivors' row-group spans and at least their
-/// `body` pages, and decodes exactly the survivor blocks.
+/// whole-object read; (c) no scan probe, no scan GET outside BLOCKS on the
+/// `PARTITIONS` objects that kept their tail, and exactly the footer and
+/// trailer and BLOOM on every other; (d) the scan's BLOCKS reads lie inside
+/// the survivors' row-group spans and hold at least their tested column's
+/// pages, and the scan decodes exactly the survivor blocks.
 fn assert_planned_reads(fx: &Fixture, shape: &Shape, run: &Run) {
     let label = shape.label;
     let plan_requests = run.phases.phase_requests(QueryPhase::Plan) as usize;
@@ -1163,7 +1168,9 @@ fn is_fetch_memory_refusal(err: &DataFusionError) -> bool {
     while let Some(e) = cur {
         if matches!(
             e.downcast_ref::<SqlError>(),
-            Some(SqlError::LogFetch(LogFetchError::FetchMemoryExhausted { .. }))
+            Some(SqlError::LogFetch(
+                LogFetchError::FetchMemoryExhausted { .. }
+            ))
         ) || matches!(
             e.downcast_ref::<LogFetchError>(),
             Some(LogFetchError::FetchMemoryExhausted { .. })
@@ -1274,7 +1281,11 @@ async fn a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry() 
     let unlimited = exec_run(&fx, content(), PARTITIONS, u64::MAX)
         .await
         .expect("no budget pressure");
-    assert_eq!(unlimited.ts.len(), OBJECTS * 4, "four ERROR rows per object");
+    assert_eq!(
+        unlimited.ts.len(),
+        OBJECTS * 4,
+        "four ERROR rows per object"
+    );
     check("unlimited", &unlimited, true);
 
     let below = exec_run(&fx, content(), PARTITIONS, summed - 1)
@@ -1329,7 +1340,8 @@ async fn a_fetch_budget_below_the_summed_tail_carries_caps_the_sections_carry() 
             Err(e) => {
                 assert!(is_fetch_memory_refusal(&e), "{limit}: {e}");
                 assert!(
-                    phases.phase_requests(QueryPhase::Scan) + phases.phase_requests(QueryPhase::Probe)
+                    phases.phase_requests(QueryPhase::Scan)
+                        + phases.phase_requests(QueryPhase::Probe)
                         > 0,
                     "a budget of {limit} bytes, above {fits}, fails at the plan barrier: {e}"
                 );
@@ -1358,7 +1370,11 @@ async fn a_refused_sections_carry_leaves_the_scan_its_own_tail() {
     let unlimited = exec_run(&fx, content(), OBJECTS, u64::MAX)
         .await
         .expect("no budget pressure");
-    assert_eq!(unlimited.kept(&fx).len(), OBJECTS, "the cap keeps every tail");
+    assert_eq!(
+        unlimited.kept(&fx).len(),
+        OBJECTS,
+        "the cap keeps every tail"
+    );
     assert_eq!(unlimited.phases.phase_requests(QueryPhase::Probe), 0);
 
     let fits = smallest_budget(|limit| {
@@ -1372,7 +1388,10 @@ async fn a_refused_sections_carry_leaves_the_scan_its_own_tail() {
     assert_eq!(run.ts, unlimited.ts, "the unlimited run's rows");
     let kept = run.kept(&fx);
     assert!(kept.len() < OBJECTS, "some carry is refused: kept {kept:?}");
-    let kept_bytes: u64 = kept.iter().map(|k| fx.layouts[*k].carry_bytes(suffix)).sum();
+    let kept_bytes: u64 = kept
+        .iter()
+        .map(|k| fx.layouts[*k].carry_bytes(suffix))
+        .sum();
     assert_eq!(run.plan.peak_intermediate_bytes, kept_bytes);
     assert_eq!(run.scan.bytes_reused, kept_bytes);
     let (gets, bytes) = fx

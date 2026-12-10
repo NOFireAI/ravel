@@ -888,11 +888,19 @@ async fn subset_opens_share_the_carried_sections_reservation() {
     let fetcher = ranged_fetcher(store, tail).with_memory_budget(Arc::clone(&budget));
 
     let (survivors, dirs, footer, offered) = planned_has_word_3(&fetcher, &seg, &query).await;
-    assert_eq!(budget.reserved(), 0, "the plan read reserves nothing for its tail");
+    assert_eq!(
+        budget.reserved(),
+        0,
+        "the plan read reserves nothing for its tail"
+    );
     let sections = fetcher
         .reserve_carried_sections(offered)
         .expect("an unlimited budget keeps them");
-    assert_eq!(budget.reserved(), tail, "the carry reserves its length once");
+    assert_eq!(
+        budget.reserved(),
+        tail,
+        "the carry reserves its length once"
+    );
     recording.take();
 
     let all = ColumnSelection::all();
@@ -927,7 +935,11 @@ async fn subset_opens_share_the_carried_sections_reservation() {
         "the tail once, plus the BLOCKS bytes each open read"
     );
     for acc in [&acc_a, &acc_b] {
-        assert_eq!(acc.snapshot().bytes_reused, tail, "each open reuses the tail");
+        assert_eq!(
+            acc.snapshot().bytes_reused,
+            tail,
+            "each open reuses the tail"
+        );
     }
     let mut rows = 0;
     for scan in [&mut a, &mut b] {
@@ -1092,5 +1104,8 @@ async fn a_carried_tail_skips_the_cached_probe_placement() {
         );
         block_gets.push(gets);
     }
-    assert_eq!(block_gets[0], block_gets[1], "the same BLOCKS GETs either way");
+    assert_eq!(
+        block_gets[0], block_gets[1],
+        "the same BLOCKS GETs either way"
+    );
 }

@@ -323,7 +323,7 @@ impl PendingUnit {
     }
 }
 
-pub(super) type CountsFuture =Pin<Box<dyn Future<Output = DFResult<Arc<PlanCounts>>> + Send>>;
+pub(super) type CountsFuture = Pin<Box<dyn Future<Output = DFResult<Arc<PlanCounts>>> + Send>>;
 
 /// A future resolving the shared [`PlanCounts`] through `cell`: the first
 /// partition to poll computes it (pruning every segment once), the rest await
