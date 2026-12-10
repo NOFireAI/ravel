@@ -279,6 +279,9 @@ struct Layout {
     blocks: (u64, u64),
     /// Every section the plan places, `(start, len)`.
     plan_sections: Vec<(u64, u64)>,
+    /// The end of the last section the footer lists: the footer and trailer
+    /// follow it.
+    sections_end: u64,
     page_dir: PageDir,
 }
 
@@ -303,6 +306,12 @@ impl Layout {
                     (s.offset, s.len)
                 })
                 .collect(),
+            sections_end: f
+                .sections
+                .iter()
+                .map(|s| s.offset + s.len)
+                .max()
+                .expect("sections"),
             page_dir,
         }
     }
@@ -323,6 +332,30 @@ impl Layout {
                 .filter(|(start, _)| *start < probe_start)
                 .map(|(_, len)| len)
                 .sum::<u64>()
+    }
+
+    /// BLOOM, `(start, len)`.
+    fn bloom(&self) -> (u64, u64) {
+        self.plan_sections[4]
+    }
+
+    /// The tail reads, as `(GETs, bytes)`, of a scan that carries this
+    /// object's footer and directories but not its tail bytes: the footer and
+    /// trailer after the last section, then BLOOM.
+    fn scan_tail_reads(&self) -> (u64, u64) {
+        (2, self.size - self.sections_end + self.bloom().1)
+    }
+
+    /// The tail bytes a plan with a `suffix`-byte probe offers its scan
+    /// (`ravel_query::PlanSections`): the probe, and BLOOM when the probe
+    /// does not hold all of it.
+    fn carry_bytes(&self, suffix: u64) -> u64 {
+        let (start, len) = self.bloom();
+        if start < self.size - suffix {
+            suffix + len
+        } else {
+            suffix
+        }
     }
 
     /// The `[start, end)` byte span of row group `g` in BLOCKS.
@@ -651,16 +684,62 @@ fn assert_planned_reads(fx: &Fixture, shape: &Shape, run: &Run) {
     // (b)
     assert_eq!(run.plan_full_reads, 0, "{label}: plan_full_reads");
 
-    // (c) The scan places the plan's carried footer, directories and tail
-    // bytes: no probe, nothing outside BLOCKS.
-    assert_eq!(run.phases.phase_requests(QueryPhase::Probe), 0, "{label}");
-    for g in scan {
-        let l = &fx.layouts[&g.key];
+    // (c) The first `PARTITIONS` objects to plan (the plan concurrency) keep
+    // their tail bytes, and their scan places the carried footer, directories
+    // and tail: no probe, nothing outside BLOCKS. Every other object carries
+    // its footer and directories alone, and its scan reads the probe and the
+    // BLOOM section the probe misses, and nothing else outside BLOCKS.
+    assert!(scan.iter().all(|g| !g.suffix), "{label}: no scan probe");
+    let tail_reader: BTreeSet<&String> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            !(l.blocks.0 <= g.start && g.end <= l.blocks.1)
+        })
+        .map(|g| &g.key)
+        .collect();
+    assert_eq!(
+        tail_reader.len(),
+        OBJECTS - PARTITIONS,
+        "{label}: objects past the sections cap read their own tail"
+    );
+    let mut tail_gets = 0;
+    let mut tail_bytes = 0;
+    for k in &tail_reader {
+        let (gets, bytes) = fx.layouts[*k].scan_tail_reads();
+        tail_gets += gets;
+        tail_bytes += bytes;
+    }
+    assert_eq!(
+        (
+            run.phases.phase_requests(QueryPhase::Probe),
+            run.phases.phase(QueryPhase::Probe)
+        ),
+        (tail_gets, tail_bytes),
+        "{label}: the capped objects' tail reads"
+    );
+    let scan_tail: Vec<&Get> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            !(l.blocks.0 <= g.start && g.end <= l.blocks.1)
+        })
+        .collect();
+    assert_eq!(scan_tail.len() as u64, tail_gets, "{label}: {scan_tail:?}");
+    for g in &scan_tail {
         assert!(
-            !g.suffix && l.blocks.0 <= g.start && g.end <= l.blocks.1,
-            "{label}: scan GET {g:?} is not a BLOCKS read"
+            tail_reader.contains(&g.key),
+            "{label}: scan GET {g:?} outside BLOCKS on an object that kept its tail"
         );
     }
+    let scan: Vec<Get> = scan
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            l.blocks.0 <= g.start && g.end <= l.blocks.1
+        })
+        .cloned()
+        .collect();
 
     // (d) The scan's runs, however coalesced or bridged, lie inside the
     // row groups of the reader's survivors, and they hold at least each
