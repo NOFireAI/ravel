@@ -10,7 +10,11 @@
 //! - every row of `to_columnar()` carries exactly its cell-tier cells plus
 //!   its set's run values, compared by bit pattern, as separate occurrences
 //!   where a name has two types;
-//! - `slice(r).to_columnar()` equals `to_columnar().slice(r)`.
+//! - `slice(r).to_columnar()` equals `to_columnar().slice(r)`;
+//! - `into_columnar()` equals `to_columnar()`, for the batch and for
+//!   `from_cells` of its cell tier;
+//! - `new_trusted` of the same parts builds a batch that expands to the same
+//!   batch and passes `validate`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
@@ -136,6 +140,7 @@ fn arb_case() -> impl Strategy<Value = Case> {
 
 struct Built {
     batch: RunLogBatch,
+    trusted: RunLogBatch,
     cells: ColumnarLogBatch,
     range: Range<usize>,
 }
@@ -230,11 +235,21 @@ fn build(case: &Case) -> Built {
     if case.dicts {
         cells = cells.with_dictionaries();
     }
+    let trusted = RunLogBatch::new_trusted(
+        cells.clone(),
+        columns.clone(),
+        pairs.clone(),
+        set_ends.clone(),
+        run_sets.clone(),
+        run_ends.clone(),
+    )
+    .expect("generated batch is structurally valid");
     let batch = RunLogBatch::new(cells.clone(), columns, pairs, set_ends, run_sets, run_ends)
         .expect("generated batch is valid");
     let (x, y) = (case.cut.0 % (n + 1), case.cut.1 % (n + 1));
     Built {
         batch,
+        trusted,
         cells,
         range: x.min(y)..x.max(y),
     }
@@ -302,6 +317,28 @@ proptest! {
         out.validate().expect("expansion validates");
         prop_assert_eq!(out.num_rows, built.batch.num_rows());
         prop_assert_eq!(row_cells(&out), expected_cells(&built.batch));
+    }
+
+    #[test]
+    fn into_columnar_equals_to_columnar(case in arb_case()) {
+        let built = build(&case);
+        let expected = built.batch.to_columnar().expect("to_columnar");
+        prop_assert_eq!(built.batch.into_columnar().expect("into_columnar"), expected);
+        let r = RunLogBatch::from_cells(built.cells.clone()).expect("from_cells");
+        prop_assert_eq!(r.into_columnar().expect("into_columnar"), built.cells);
+    }
+
+    #[test]
+    fn new_trusted_builds_what_new_builds(case in arb_case()) {
+        let built = build(&case);
+        built.trusted.validate().expect("trusted batch validates");
+        prop_assert_eq!(built.trusted.num_runs(), built.batch.num_runs());
+        prop_assert_eq!(built.trusted.num_sets(), built.batch.num_sets());
+        prop_assert_eq!(built.trusted.run_columns(), built.batch.run_columns());
+        prop_assert_eq!(
+            built.trusted.to_columnar().expect("trusted to_columnar"),
+            built.batch.to_columnar().expect("to_columnar")
+        );
     }
 
     #[test]

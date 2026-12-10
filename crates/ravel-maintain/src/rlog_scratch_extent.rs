@@ -71,11 +71,14 @@
 //! clips it, so every piece's runs are whole within it and end at its row
 //! count, which a decode checks.
 //!
-//! A decode checks the structure everything an index or a length depends
-//! on, then builds the batch through [`RunLogBatch::new`]: the cell tier
-//! through [`ColumnarLogBatch::validate`] (UTF-8 of `Str` cells, nested
-//! cells against their bytes, dictionaries against cell bytes), each run
-//! column's table entries the same way, and each set and run.
+//! A decode checks the structure, everything an index or a length depends
+//! on, and builds the batch through [`RunLogBatch::new_trusted`], which
+//! checks the cell tier's structure, each run column's, and each set and
+//! run, and not their content (the UTF-8 of `Str` cells and table entries,
+//! nested cells and entries against their bytes, dictionary entries against
+//! cell bytes): the writer validated the batch, run tier included, before
+//! encoding it, and the frame's crc32c proves the bytes read are the bytes
+//! it wrote.
 //!
 //! Why this and not the RLOG block codec or Arrow IPC: the round trip must
 //! reproduce the batch exactly (dictionary shape, residuals, nested
@@ -113,10 +116,11 @@
 //! batch, exactly one stream and that stream's id, `(ts, source row)`
 //! strictly increasing inside each piece, and a stream ordinal inside one of
 //! the writer's ranges. A refused fragment writes nothing.
-//! [`ExtentWriter::push_run_pieces`] checks the same, except that a
-//! [`RunLogBatch`] was validated when [`RunLogBatch::new`] built it.
+//! [`ExtentWriter::push_run_pieces`] checks the same, with
+//! [`RunLogBatch::validate`] in place of [`ColumnarLogBatch::validate`], so
+//! the run tier's table entries are validated once too, on write.
 //! [`ExtentReader::read_range`] and [`ExtentReader::read_entries`] hand back
-//! [`RunLogBatch::to_columnar`] of each fragment; their `_runs` forms hand
+//! [`RunLogBatch::into_columnar`] of each fragment; their `_runs` forms hand
 //! back the run batch.
 //!
 //! The writer encodes each fragment on [`ExtentWriter::push_pieces`] into
@@ -252,7 +256,7 @@ pub enum ExtentError {
     #[error("scratch fragment refused: {0}")]
     InvalidFragment(String),
     /// A fragment read back whole and checked whose run tier
-    /// [`RunLogBatch::to_columnar`] refuses to expand (a column past the
+    /// [`RunLogBatch::into_columnar`] refuses to expand (a column past the
     /// byte limit), so only the run-form reads can return it.
     #[error("scratch fragment in {path:?} at offset {offset} does not expand to columnar: {why}")]
     Expand {
@@ -481,11 +485,17 @@ impl<B> ScratchFragment<B> {
     }
 
     /// Each piece as its input ordinal and its rows' range, in piece order.
-    pub fn runs(&self) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
+    pub fn piece_ranges(&self) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
         self.pieces
             .iter()
             .zip(self.starts.windows(2))
             .map(|(p, w)| (p.input_ordinal, w[0]..w[1]))
+    }
+
+    /// [`Self::piece_ranges`], under the name the scatter route's callers
+    /// use. Each item is a piece, not a run of the run tier.
+    pub fn runs(&self) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
+        self.piece_ranges()
     }
 }
 
@@ -507,8 +517,8 @@ pub struct ExtentCounters {
     pub bytes_written: u64,
     /// Directory spills.
     pub directory_spills: u64,
-    /// Fragments read back, by [`ExtentReader::read_range`] and
-    /// [`ExtentReader::read_entries`].
+    /// Fragments read back, by [`ExtentReader::read_range`],
+    /// [`ExtentReader::read_entries`] and their `_runs` forms.
     pub fragments_read: u64,
     /// Pieces of the fragments read back.
     pub pieces_read: u64,
@@ -784,11 +794,12 @@ impl ExtentWriter {
     }
 
     /// Buffer one run-form fragment: [`Self::push_pieces`] with `batch`'s
-    /// run tier carried as it is, refused on the same grounds except
-    /// [`ColumnarLogBatch::validate`], which [`RunLogBatch::new`] ran when
-    /// `batch` was built. The frame carries `batch`'s runs clipped to each
-    /// piece as [`RunLogBatch::slice`] clips them, so a run that spans a
-    /// piece boundary reads back as one run per piece.
+    /// run tier carried as it is, refused on the same grounds with
+    /// [`RunLogBatch::validate`] in place of [`ColumnarLogBatch::validate`],
+    /// so a table entry the cell tier would refuse is refused here. The
+    /// frame carries `batch`'s runs clipped to each piece as
+    /// [`RunLogBatch::slice`] clips them, so a run that spans a piece
+    /// boundary reads back as one run per piece.
     pub fn push_run_pieces(
         &mut self,
         stream: StreamKey,
@@ -811,8 +822,8 @@ impl ExtentWriter {
 
     /// The checks and the append of [`Self::push_pieces`]: `batch` is the
     /// cell tier, `runs` the run batch it belongs to (`None` for a columnar
-    /// push, whose cells are then validated here), and `run_buf` holds the
-    /// runs as `(row end, set)`.
+    /// push), and `run_buf` holds the runs as `(row end, set)`. The cells,
+    /// and a run batch's table entries, are validated here, once.
     fn push_checked(
         &mut self,
         stream: StreamKey,
@@ -862,11 +873,11 @@ impl ExtentWriter {
                 source_rows.len()
             ));
         }
-        if runs.is_none() {
-            batch
-                .validate()
-                .map_err(|e| ExtentError::InvalidFragment(e.to_string()))?;
+        match runs {
+            None => batch.validate().map_err(|e| e.to_string()),
+            Some(r) => r.validate().map_err(|e| e.to_string()),
         }
+        .map_err(ExtentError::InvalidFragment)?;
         if batch.stream_ids.as_slice() != [stream.id] {
             return invalid(format!(
                 "a fragment carries exactly stream {}, the batch lists {} streams",
@@ -1238,7 +1249,8 @@ struct ReaderState {
     /// The directory spill file with the count of ranges whose spilled
     /// segments are not yet decoded.
     spill: Option<(Extent, usize)>,
-    /// [`ExtentReader::read_range`] was called on the range.
+    /// [`ExtentReader::read_range`] or [`ExtentReader::read_range_runs`]
+    /// was called on the range.
     read: Vec<bool>,
     /// The range's frames are released.
     released: Vec<bool>,
@@ -1327,8 +1339,8 @@ impl ExtentReader {
     /// The chunk directory entries of range `range`, in directory order:
     /// stream, lowest input, first key. The first call reads the range's spilled
     /// segments, verifying each, and keeps the decoded entries, so each
-    /// segment is read once. A range already read by [`Self::read_range`],
-    /// or released, is an error.
+    /// segment is read once. A range already read by [`Self::read_range`]
+    /// or [`Self::read_range_runs`], or released, is an error.
     ///
     /// It takes a shared borrow: the decoded entries are kept behind the
     /// reader's lock.
@@ -1362,7 +1374,7 @@ impl ExtentReader {
     /// is read once; on success it is released as by
     /// [`Self::release_range`].
     ///
-    /// Each batch is [`RunLogBatch::to_columnar`] of what
+    /// Each batch is [`RunLogBatch::into_columnar`] of what
     /// [`Self::read_range_runs`] returns; a fragment whose run tier does not
     /// expand is [`ExtentError::Expand`].
     pub fn read_range(&self, range: usize) -> Result<Vec<ScratchFragment>> {
@@ -1373,8 +1385,9 @@ impl ExtentReader {
     /// [`ExtentWriter::push_run_pieces`] wrote it with its runs clipped to
     /// each piece ([`RunLogBatch::from_cells`] of the batch for a fragment
     /// [`ExtentWriter::push_pieces`] wrote, one run per piece). Read back
-    /// through [`RunLogBatch::new`], so every table entry, set and run is
-    /// checked.
+    /// through [`RunLogBatch::new_trusted`], so the structure of the cell
+    /// tier and of every table entry, set and run is checked, and their
+    /// content, validated on write, is not.
     pub fn read_range_runs(&self, range: usize) -> Result<Vec<ScratchFragment<RunLogBatch>>> {
         self.read_range_as(range, Ok)
     }
@@ -1422,10 +1435,11 @@ impl ExtentReader {
     /// entries and to add to the counters, never across a frame read.
     ///
     /// Memory: the call holds the decoded fragments of the given entries
-    /// (and, while it expands one, that fragment's run batch beside its
-    /// columnar copy), one file handle per entry, and one read buffer set: the largest
-    /// region of given frames contiguous in one extent, as stored, and the
-    /// largest payload decompressed. The reader keeps that set for a later
+    /// (and, while it expands one, that fragment's run tier and each cell
+    /// column a run lists beside the column it expands to), one file handle
+    /// per entry, and one read buffer set: the largest region of given
+    /// frames contiguous in one extent, as stored, and the largest payload
+    /// decompressed. The reader keeps that set for a later
     /// call when it holds at most [`READ_SCRATCH_KEEP_BYTES`] and fewer than
     /// [`READ_SCRATCH_KEEP_SETS`] sets are kept already. Once the ranges are listed by
     /// [`Self::entries`] it reads no other chunk and allocates nothing in
@@ -1433,7 +1447,7 @@ impl ExtentReader {
     /// the entries it passes. (A range not yet listed has its spilled
     /// directory decoded on first touch, as [`Self::entries`] would.)
     ///
-    /// Each batch is [`RunLogBatch::to_columnar`] of what
+    /// Each batch is [`RunLogBatch::into_columnar`] of what
     /// [`Self::read_entries_runs`] returns; a fragment whose run tier does
     /// not expand is [`ExtentError::Expand`] for the whole call.
     pub fn read_entries(&self, entries: &[ChunkEntry]) -> Result<Vec<ScratchFragment>> {
@@ -1485,11 +1499,12 @@ impl ExtentReader {
 
     /// Tell the reader range `range` is consumed, so its scratch can go. Its
     /// frames come off [`ExtentCounters::live_bytes`] at once, and a later
-    /// [`Self::entries`], [`Self::read_range`] or [`Self::read_entries`] on
-    /// it is [`ExtentError::Range`]. Releasing a range again, including one
-    /// [`Self::read_range`] read, does nothing. Call it once every read of
-    /// the range has returned: a read still in flight may otherwise fail
-    /// with [`ExtentError::Corrupt`].
+    /// [`Self::entries`], [`Self::read_range`], [`Self::read_entries`] or
+    /// their `_runs` forms on it is [`ExtentError::Range`]. Releasing a range
+    /// again, including one [`Self::read_range`] or [`Self::read_range_runs`]
+    /// read, does nothing. Call it once every read of the range has
+    /// returned: a read still in flight may otherwise fail with
+    /// [`ExtentError::Corrupt`].
     ///
     /// File space, on every platform: an extent no unreleased range uses is
     /// deleted, and an extent still in use is truncated to the end of the
@@ -1571,9 +1586,9 @@ impl ExtentReader {
 /// How a read hands back a checked run batch: as it is, or expanded.
 type Convert<B> = fn(RunLogBatch) -> std::result::Result<B, String>;
 
-/// The columnar reads' conversion: [`RunLogBatch::to_columnar`].
+/// The columnar reads' conversion: [`RunLogBatch::into_columnar`].
 fn expand(batch: RunLogBatch) -> std::result::Result<ColumnarLogBatch, String> {
-    batch.to_columnar().map_err(|e| e.to_string())
+    batch.into_columnar().map_err(|e| e.to_string())
 }
 
 /// The reader's kept read buffer sets. Nothing in them outlives a call's
@@ -2797,7 +2812,7 @@ fn decode_payload(buf: &[u8], lens: &mut Vec<usize>) -> DecResult<Decoded> {
     if d.remaining() != 0 {
         return Err(format!("{} trailing bytes", d.remaining()));
     }
-    let batch = RunLogBatch::new(b, run_columns, set_pairs, set_ends, run_sets, run_ends)
+    let batch = RunLogBatch::new_trusted(b, run_columns, set_pairs, set_ends, run_sets, run_ends)
         .map_err(|e| format!("run batch: {e}"))?;
     Ok((pieces, source_rows, batch))
 }
@@ -3799,8 +3814,8 @@ mod tests {
                 "fragment {k}"
             );
             assert_eq!(
-                g.runs().collect::<Vec<_>>(),
-                w.runs().collect::<Vec<_>>(),
+                g.piece_ranges().collect::<Vec<_>>(),
+                w.piece_ranges().collect::<Vec<_>>(),
                 "fragment {k}"
             );
             assert_eq!(
@@ -3948,7 +3963,7 @@ mod tests {
             (g.piece_rows(pieces.len()), g.piece_input(pieces.len())),
             (None, None)
         );
-        assert_eq!(g.runs().collect::<Vec<_>>(), runs);
+        assert_eq!(g.piece_ranges().collect::<Vec<_>>(), runs);
         assert_eq!(&g.source_rows, src);
         assert_eq!(&g.batch, b);
         assert_eq!(encoded(&g.source_rows, &g.batch), encoded(src, b));
@@ -5608,8 +5623,10 @@ mod tests {
                         prop_assert_eq!(got.len(), want.len());
                         for (g, (s, pieces, src, b)) in got.iter().zip(&want) {
                             prop_assert_eq!((g.stream, g.pieces()), (*s, &pieces[..]));
-                            let runs: Vec<(u32, usize)> =
-                                g.runs().map(|(input, rows)| (input, rows.len())).collect();
+                            let runs: Vec<(u32, usize)> = g
+                                .piece_ranges()
+                                .map(|(input, rows)| (input, rows.len()))
+                                .collect();
                             let expected: Vec<(u32, usize)> = pieces
                                 .iter()
                                 .map(|p| (p.input_ordinal, p.rows as usize))
@@ -6010,6 +6027,114 @@ mod tests {
             );
             drop(r);
             std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+
+        /// `RunLogBatch::new` or `RunLogBatch::new_trusted`.
+        type BuildRunBatch =
+            fn(
+                ColumnarLogBatch,
+                Vec<RunColumn>,
+                Vec<(u32, u32)>,
+                Vec<u32>,
+                Vec<u32>,
+                Vec<u32>,
+            )
+                -> std::result::Result<RunLogBatch, ravel_logseg::run_batch::RunBatchError>;
+
+        /// Two rows of stream 2 with a cell column `c` (`cellvalue` on row
+        /// 0) and a run column `host` (`hostvalue`) listed by set 1, one run
+        /// over both rows; built with `build`, so the content may be forged.
+        fn markers(cell: &[u8], host: &[u8], build: BuildRunBatch) -> RunLogBatch {
+            let s = stream(2);
+            let c = vec![("c".to_string(), AttrValue::Str("cellvalue".into()))];
+            let mut cells = batch_of(&[record(s, 10, "row", c), record(s, 20, "row", vec![])]);
+            let mut values = VarBytes::new();
+            values.push(cell);
+            cells.dyn_columns[0].cells = DynCells::Str(values);
+            let mut table = VarBytes::new();
+            table.push(host);
+            let columns = vec![RunColumn::new("host".into(), DynCells::Str(table))];
+            build(cells, columns, vec![(0, 0)], vec![0, 1], vec![1], vec![2]).expect("structure")
+        }
+
+        const ONE_PIECE: [Piece; 1] = [Piece {
+            input_ordinal: 1,
+            rows: 2,
+        }];
+
+        /// A read back checks structure, not content: a frame forged under a
+        /// valid crc whose cell-tier `Str` cell and run table entry are not
+        /// UTF-8 reads back through the run-form and the columnar read, with
+        /// the bytes as forged.
+        #[test]
+        fn a_read_back_checks_structure_not_content() {
+            let b = markers(b"cellvalue", b"hostvalue", RunLogBatch::new);
+            let unit = unit_dir();
+            let mut w = codec_writer(&unit, one_range(0..10), 1 << 20, Codec::Lz4);
+            w.push_run_pieces(stream(2), &ONE_PIECE, &[0, 1], &b)
+                .expect("push");
+            let path = extent_path(w.dir().expect("dir"), 0);
+            let r = w.finish().expect("finish");
+            let e = r.entries(0).expect("entries")[0];
+            let e = forge(&r, &path, e, FORMAT, |p| {
+                for marker in [&b"cellvalue"[..], b"hostvalue"] {
+                    let at = p
+                        .windows(marker.len())
+                        .position(|w| w == marker)
+                        .expect("marker in the payload");
+                    p[at] = 0xFF;
+                }
+            });
+
+            let runs = r.read_entries_runs(&[e]).expect("content is not checked");
+            let got = &runs[0].batch;
+            assert!(got.validate().is_err(), "the forged content reads back");
+            assert_eq!(
+                got.run_columns()[0].values().bytes_at(0),
+                Some(&b"\xffostvalue"[..])
+            );
+            let columnar = r.read_entries(&[e]).expect("content is not checked");
+            let cells = |name: &str| {
+                let c = columnar[0]
+                    .batch
+                    .dyn_columns
+                    .iter()
+                    .find(|c| c.name == name)
+                    .expect("column");
+                (0..c.cells.len())
+                    .map(|i| c.cells.bytes_at(i).expect("Str").to_vec())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(cells("c"), vec![b"\xffellvalue".to_vec()]);
+            assert_eq!(cells("host"), vec![b"\xffostvalue".to_vec(); 2]);
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+
+        /// The write validates what the read back does not: a run batch
+        /// built by `new_trusted` whose run table entry, or cell-tier cell,
+        /// is not UTF-8 is refused by `push_run_pieces` with nothing written.
+        #[test]
+        fn a_run_push_validates_both_tiers() {
+            for (cell, host) in [
+                (&b"cellvalue"[..], &b"\xffostvalue"[..]),
+                (b"\xffellvalue", b"hostvalue"),
+            ] {
+                let b = markers(cell, host, RunLogBatch::new_trusted);
+                let unit = unit_dir();
+                let mut w = codec_writer(&unit, one_range(0..10), 1 << 20, Codec::Lz4);
+                let refused = w.push_run_pieces(stream(2), &ONE_PIECE, &[0, 1], &b);
+                assert!(
+                    matches!(refused, Err(ExtentError::InvalidFragment(_))),
+                    "{refused:?}"
+                );
+                assert_eq!(w.counters().fragments_written, 0);
+                let ok = markers(b"cellvalue", b"hostvalue", RunLogBatch::new_trusted);
+                w.push_run_pieces(stream(2), &ONE_PIECE, &[0, 1], &ok)
+                    .expect("the writer is still usable");
+                drop(w);
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
         }
 
         /// `push_pieces(b)` writes the bytes `push_run_pieces(from_cells(b))`
