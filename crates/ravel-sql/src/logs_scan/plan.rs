@@ -708,6 +708,36 @@ enum PlanPassRead {
     Probed(KeyIndexPruning),
 }
 
+/// The directories reservation `reserve` takes, with the sections carries
+/// already kept giving way to it: while it is refused, the latest position in
+/// `kept` releases its carry from `sections` and leaves `carried_bytes`, and
+/// `reserve` is asked again, so only as many carries are released as the
+/// directories need. Any refusal sets `closed`. The refusal is returned once
+/// no kept carry is left.
+fn reserve_giving_way<R, C, E>(
+    kept: &mut Vec<usize>,
+    sections: &mut [Option<C>],
+    carried_bytes: &mut u64,
+    closed: &mut bool,
+    byte_len: impl Fn(&C) -> u64,
+    mut reserve: impl FnMut() -> Result<R, E>,
+) -> Result<R, E> {
+    loop {
+        match reserve() {
+            Ok(reservation) => return Ok(reservation),
+            Err(refused) => {
+                *closed = true;
+                let Some(released) = kept.pop() else {
+                    return Err(refused);
+                };
+                if let Some(carry) = sections.get_mut(released).and_then(Option::take) {
+                    *carried_bytes -= byte_len(&carry);
+                }
+            }
+        }
+    }
+}
+
 /// Prune every segment once (no block decode) to build the shared block plan.
 ///
 /// The prunes run `plan_concurrency` at a time (`buffer_unordered`, consumed
@@ -941,19 +971,16 @@ async fn compute_plan_counts(
                 // The directories first: a sections carry is an optimisation
                 // and gives way, latest first, before a refusal here can fail
                 // the statement.
-                let reservation = loop {
-                    match ctx.fetcher.reserve_carried_directories(&dirs) {
-                        Ok(reservation) => break reservation,
-                        Err(refused) => {
-                            sections_closed = true;
-                            let Some(released) = sections_kept.pop() else {
-                                return Err(SqlError::from(refused).into());
-                            };
-                            if let Some(carry) = sections[released].take() {
-                                carried_bytes -= carry.byte_len();
-                            }
-                        }
-                    }
+                let reservation = match reserve_giving_way(
+                    &mut sections_kept,
+                    &mut sections,
+                    &mut carried_bytes,
+                    &mut sections_closed,
+                    ravel_query::CarriedPlanSections::byte_len,
+                    || ctx.fetcher.reserve_carried_directories(&dirs),
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(refused) => return Err(SqlError::from(refused).into()),
                 };
                 // Then the tail bytes, never reserved for a segment past the
                 // cap or after a release: such a segment carries its footer
@@ -4773,5 +4800,95 @@ mod carried_directory_reservation_tests {
             2,
             "each segment opened once"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod give_way_tests {
+    //! The order kept sections carries give way to a refused directories
+    //! reservation in `compute_plan_counts`: latest kept first, and only as
+    //! many as the directories need.
+
+    use super::*;
+    use ravel_memory::{MemoryBudget, Reservation};
+
+    /// Three segments keep their tails, in the order 1, 3, 0, under a budget
+    /// of 1000 bytes: 300, 200 and 250 bytes, leaving 250 free. A 400-byte
+    /// directories reservation fits after any one release, so exactly one
+    /// gives way, and it is segment 0, the latest kept. Segments 1 and 3 keep
+    /// theirs, the carried bytes drop by 250, the budget holds the two kept
+    /// tails and the directories, and later segments keep no tail.
+    ///
+    /// Fails against an earliest-first release (segment 1 gives way and
+    /// segment 0 keeps its tail) and against releasing every kept tail
+    /// (segments 1 and 3 lose theirs too).
+    #[test]
+    fn a_refused_directories_reservation_releases_the_latest_kept_tail_alone() {
+        let budget = Arc::new(MemoryBudget::new(1000));
+        let mut sections: Vec<Option<Reservation>> =
+            std::iter::repeat_with(|| None).take(4).collect();
+        let mut kept = Vec::new();
+        let mut carried_bytes = 0u64;
+        for (idx, len) in [(1usize, 300u64), (3, 200), (0, 250)] {
+            sections[idx] = Some(budget.reserve(len).expect("a tail fits"));
+            kept.push(idx);
+            carried_bytes += len;
+        }
+        let mut closed = false;
+
+        let mut asks = 0;
+        let dirs = reserve_giving_way(
+            &mut kept,
+            &mut sections,
+            &mut carried_bytes,
+            &mut closed,
+            Reservation::size,
+            || {
+                asks += 1;
+                budget.reserve(400)
+            },
+        )
+        .expect("the directories fit after one release");
+
+        assert_eq!(dirs.size(), 400);
+        assert_eq!(asks, 2, "refused once, then fits");
+        assert!(
+            sections[0].is_none(),
+            "segment 0, the latest kept, gave way"
+        );
+        assert_eq!(
+            [1, 3].map(|i| sections[i].as_ref().map(Reservation::size)),
+            [Some(300), Some(200)],
+            "segments 1 and 3 keep their tails"
+        );
+        assert_eq!(kept, vec![1, 3]);
+        assert_eq!(carried_bytes, 500);
+        assert!(closed, "no later segment keeps a tail");
+        assert_eq!(budget.reserved(), 900);
+    }
+
+    /// A refusal with no kept tail left is the statement's: every kept tail
+    /// is released first, and the refusal is returned.
+    #[test]
+    fn a_refusal_with_no_kept_tail_left_is_returned() {
+        let budget = Arc::new(MemoryBudget::new(1000));
+        let mut sections: Vec<Option<Reservation>> =
+            vec![Some(budget.reserve(300).expect("a tail fits"))];
+        let mut kept = vec![0];
+        let mut carried_bytes = 300u64;
+        let mut closed = false;
+        let refused = reserve_giving_way(
+            &mut kept,
+            &mut sections,
+            &mut carried_bytes,
+            &mut closed,
+            Reservation::size,
+            || budget.reserve(1001),
+        );
+        assert!(refused.is_err());
+        assert!(kept.is_empty() && sections[0].is_none());
+        assert_eq!((carried_bytes, budget.reserved()), (0, 0));
+        assert!(closed);
     }
 }
