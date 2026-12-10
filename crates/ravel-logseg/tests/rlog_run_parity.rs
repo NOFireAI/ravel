@@ -83,6 +83,7 @@ struct Case {
     settings: Settings,
     block_max_bytes: usize,
     max_dynamic_columns: usize,
+    postings_max_distinct: usize,
 }
 
 fn writer(c: &Case) -> RlogWriter {
@@ -94,6 +95,7 @@ fn writer(c: &Case) -> RlogWriter {
         block_target_records: s.block_target_records,
         block_max_bytes: c.block_max_bytes,
         max_dynamic_columns: c.max_dynamic_columns,
+        postings_max_distinct: c.postings_max_distinct,
         ..RlogConfig::default()
     };
     RlogWriter::new(cfg, parity::identity())
@@ -369,6 +371,7 @@ fn random_run_batches_write_the_expanded_objects() {
                 },
                 block_max_bytes,
                 max_dynamic_columns: max_cols,
+                postings_max_distinct: RlogConfig::default().postings_max_distinct,
             };
             let batches: Vec<RunLogBatch> = specs.iter().map(build).collect();
             let built = assert_parity(&case, &batches).map_err(TestCaseError::fail)?;
@@ -435,6 +438,7 @@ fn settings(page_choice: PageChoice) -> Case {
         },
         block_max_bytes: 8 << 20,
         max_dynamic_columns: 1000,
+        postings_max_distinct: RlogConfig::default().postings_max_distinct,
     }
 }
 
@@ -759,4 +763,211 @@ fn run_rows_charge_the_group_dictionary_budget_per_row() {
     assert!(has_group_dict(&tight, COL_BODY));
     assert!(has_group_dict(&tight, COL_SEVERITY_TEXT));
     assert!(has_group_dict(&group_dict_object(8 << 20), column_a));
+}
+
+// ---- constant slots stamped once per set (RS-L4) ---------------------------
+
+fn typed_column(name: &str, ft: FieldType, values: &[AttrValue]) -> RunColumn {
+    RunColumn::new(name.into(), DynCells::from_values(ft, values).unwrap())
+}
+
+/// One set per entry of run column 0: set `k` (from 1) names entry `k - 1`.
+fn one_set_per_entry(entries: u32) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let pairs: Vec<(u32, u32)> = (0..entries).map(|e| (0, e)).collect();
+    let set_ends: Vec<u32> = (0..=entries).collect();
+    (pairs, set_ends)
+}
+
+/// `region` (indexed, KEY_IDX) is run-form on stream 0's rows and reaches
+/// stream 2's rows only as a residual attribute, so it folds into
+/// `attrs_raw` there and its slot is stamped row by row everywhere. Run rows
+/// 0 to 3 also carry a residual `region`, which overrides their run value,
+/// and fill or end a four-row block whichever stream sorts first: a constant
+/// stamp there would add the run value's term to a block without it.
+#[test]
+fn a_name_run_form_in_one_stream_and_overflowed_in_another() {
+    for dicts in [false, true] {
+        let mut records = Vec::new();
+        for i in 0..6 {
+            records.push(rec(0, T0 + i, format!("s0 {i}"), vec![]));
+        }
+        for i in 0..6 {
+            records.push(rec(2, T0 + i, format!("s2 {i}"), vec![]));
+        }
+        let mut cells = cells_of(&records, dicts);
+        for (row, extras) in cells.residual_attrs.iter_mut().enumerate() {
+            if row != 4 && row != 5 {
+                extras.push((
+                    "region".to_string(),
+                    AttrValue::Str(["eu", "us"][row % 2].to_string()),
+                ));
+            }
+        }
+        let batch = RunLogBatch::new(
+            cells,
+            vec![str_column("region", &["ap"])],
+            vec![(0, 0)],
+            vec![0, 1],
+            vec![1, 0],
+            vec![6, 12],
+        )
+        .expect("batch");
+        let (bytes, _) = both_choices(settings(PageChoice::Exhaustive), &[batch]);
+        assert!(footer_shape(&bytes).expect("shape").0 > 1);
+    }
+}
+
+/// Stream 0's resource carries `region = "seed"` (indexed, KEY_IDX) and
+/// `a = 1` (NumStat). Rows 0-3 and 12-15 override both from the run tier
+/// (`region = "ap"`, `a = 2`); rows 4-7 keep the stream values; rows 8-11
+/// override `region` cell-form (`"eu"`) and row 9 also overrides `code`
+/// (stream value 5, run value 9) cell-form. `region` and `code` have a cell-form
+/// occurrence, so their slots are stamped row by row; `a` has none, so it is
+/// stamped once per (set, stream, block) and its stream value overridden on
+/// the run rows only. With four rows per block, block 2 holds only the
+/// cell-form override rows: a constant stamp of `region` there would add the
+/// stream's `"seed"` term to that block.
+#[test]
+fn a_record_overriding_the_stream_value_on_some_rows() {
+    let blob = stream_attrs_bytes(
+        &[
+            ("service.name".to_string(), AttrValue::Str("svc-0".into())),
+            ("region".to_string(), AttrValue::Str("seed".into())),
+            ("a".to_string(), AttrValue::I64(1)),
+            ("code".to_string(), AttrValue::I64(5)),
+        ],
+        "scope",
+        "1.0",
+        &[],
+    );
+    for dicts in [false, true] {
+        let records: Vec<LogRecord> = (0..16)
+            .map(|i| {
+                let mut attrs = Vec::new();
+                if (8..12).contains(&i) {
+                    attrs.push(("region".to_string(), AttrValue::Str("eu".into())));
+                }
+                if i == 9 {
+                    attrs.push(("code".to_string(), AttrValue::I64(11)));
+                }
+                let mut r = rec(0, T0 + i, format!("o {i}"), attrs);
+                r.stream_attrs = blob.clone();
+                r
+            })
+            .collect();
+        let batch = RunLogBatch::new(
+            cells_of(&records, dicts),
+            vec![
+                typed_column("a", FieldType::I64, &[AttrValue::I64(2)]),
+                typed_column("code", FieldType::I64, &[AttrValue::I64(9)]),
+                str_column("region", &["ap"]),
+            ],
+            vec![(0, 0), (1, 0), (2, 0)],
+            vec![0, 3],
+            vec![1, 0, 1],
+            vec![4, 12, 16],
+        )
+        .expect("batch");
+        // Without KEY_IDX first, so a stray term is the first section to
+        // differ rather than a stray key.
+        for key_index in [false, true] {
+            let mut case = settings(PageChoice::Exhaustive);
+            if !key_index {
+                case.settings.key_index_fields.clear();
+            }
+            let (bytes, _) = both_choices(case, std::slice::from_ref(&batch));
+            assert_eq!(footer_shape(&bytes).expect("shape").0, 4);
+        }
+    }
+}
+
+/// F64 run column `f` and I64 run column `code`, run-form only, so their
+/// slots are stamped once per (set, stream, block) and every row of a run
+/// takes the winner: -0.0, +0.0 and three NaN payloads over two streams,
+/// each stream ending in a four-row set 0 run whose rows count in the
+/// NumStat `null_count`. With four-row blocks, each stream's first block
+/// holds set 1, set 2 and set 1 again, and set 1 recurs in a later block.
+#[test]
+fn negative_zero_and_nan_in_a_run_column_feeding_numstat() {
+    let floats = [
+        -0.0,
+        0.0,
+        f64::NAN,
+        f64::from_bits(0x7FF8_0000_0000_0001),
+        f64::from_bits(0xFFF0_0000_0000_0002),
+    ];
+    let f_values: Vec<AttrValue> = floats.iter().map(|&f| AttrValue::F64(f)).collect();
+    let code_values: Vec<AttrValue> = (0..floats.len() as i64).map(AttrValue::I64).collect();
+    let records: Vec<LogRecord> = (0..40)
+        .map(|i| rec((i / 20) as usize, T0 + i, format!("f {i}"), vec![]))
+        .collect();
+    let mut pairs = Vec::new();
+    let mut set_ends = vec![0u32];
+    for e in 0..floats.len() as u32 {
+        pairs.extend([(0, e), (1, e)]);
+        set_ends.push(pairs.len() as u32);
+    }
+    // Per stream of 20 rows: `(set, rows)` runs, ending at row 16, then a
+    // four-row run of set 0.
+    let mut run_sets = Vec::new();
+    let mut run_ends = Vec::new();
+    for stream in 0..2u32 {
+        let mut end = stream * 20;
+        for (set, rows) in [(1u32, 1u32), (2, 2), (1, 1), (3, 3), (4, 3), (5, 3), (1, 3)] {
+            end += rows;
+            run_sets.push(set);
+            run_ends.push(end);
+        }
+        run_sets.push(0);
+        run_ends.push(stream * 20 + 20);
+    }
+    for dicts in [false, true] {
+        let batch = RunLogBatch::new(
+            cells_of(&records, dicts),
+            vec![
+                typed_column("code", FieldType::I64, &code_values),
+                typed_column("f", FieldType::F64, &f_values),
+            ],
+            pairs.clone(),
+            set_ends.clone(),
+            run_sets.clone(),
+            run_ends.clone(),
+        )
+        .expect("batch");
+        both_choices(settings(PageChoice::Exhaustive), &[batch]);
+    }
+}
+
+/// `region`, indexed and run-form only, takes `distinct` values in runs of
+/// two rows, each value twice; the POSTINGS cap is three distinct terms.
+/// Three values stay under it; four cross it, in the block that meets the
+/// fourth, and the field is reported capped.
+#[test]
+fn a_run_form_term_past_the_postings_cap() {
+    for (distinct, capped) in [(3u32, 0u32), (4, 1)] {
+        let values: Vec<String> = (0..distinct).map(|v| format!("r{v}")).collect();
+        let table: Vec<&str> = values.iter().map(String::as_str).collect();
+        let rows = 4 * distinct as usize;
+        let records: Vec<LogRecord> = (0..rows)
+            .map(|i| rec(0, T0 + i as i64, format!("p {i}"), vec![]))
+            .collect();
+        let (pairs, set_ends) = one_set_per_entry(distinct);
+        let run_sets: Vec<u32> = (0..2 * distinct).map(|k| 1 + k % distinct).collect();
+        let run_ends: Vec<u32> = (1..=2 * distinct).map(|k| 2 * k).collect();
+        let batch = RunLogBatch::new(
+            cells_of(&records, false),
+            vec![str_column("region", &table)],
+            pairs,
+            set_ends,
+            run_sets,
+            run_ends,
+        )
+        .expect("batch");
+        let mut case = settings(PageChoice::Exhaustive);
+        case.postings_max_distinct = 3;
+        let (_, stats) = both_choices(case, &[batch]);
+        assert_eq!(stats.0, capped, "capped fields at {distinct} terms");
+        let expected_total = if capped == 0 { u64::from(distinct) } else { 0 };
+        assert_eq!(stats.3, expected_total, "distinct terms at {distinct}");
+    }
 }

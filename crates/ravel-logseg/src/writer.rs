@@ -1564,12 +1564,18 @@ impl RlogWriter {
             &column_of,
         );
 
-        let mut stream_seeds: HashMap<LogStreamId, StreamSeed> = HashMap::new();
+        let per_row = per_row_slots(run_batches, &column_of, &tracked_slot, stamp_index.slots());
+        let has_const_slots = per_row.iter().any(|p| !p);
+
+        // Each stream's seed split by `per_row`, indexed by stream ref
+        // (`streams` iterates in `sorted_ids` order): `.0` feeds the per-row
+        // stamp, `.1` the once-per-(set, stream, block) stamp.
+        let mut stream_seeds: Vec<(StreamSeed, StreamSeed)> = Vec::new();
         if !tracked_names.is_empty() {
-            for (id, blob) in &streams {
+            for blob in streams.values() {
                 let seed =
                     StreamSeed::build(self.stream_pairs(blob)?, &tracked_slot, stamp_index.slots());
-                stream_seeds.insert(*id, seed);
+                stream_seeds.push(seed.split(&per_row));
             }
         }
 
@@ -1580,7 +1586,7 @@ impl RlogWriter {
         // cell, as its expansion would; one inside it stays run-form.
         let tiers: Vec<RunTier<'_>> = run_batches
             .iter()
-            .map(|b| RunTier::new(b, &column_of, &tracked_slot))
+            .map(|b| RunTier::new(b, &column_of, &tracked_slot, &per_row))
             .collect();
         let batch_refs: Vec<&ColumnarLogBatch> =
             run_batches.iter().map(RunLogBatch::cells).collect();
@@ -1605,7 +1611,6 @@ impl RlogWriter {
         let mut g_body: Vec<&[u8]> = Vec::with_capacity(total_rows);
         let mut g_trace: Vec<Option<&[u8]>> = Vec::with_capacity(total_rows);
         let mut g_span: Vec<Option<&[u8]>> = Vec::with_capacity(total_rows);
-        let mut g_stream_id: Vec<LogStreamId> = Vec::with_capacity(total_rows);
         let mut g_stream_ref: Vec<u32> = Vec::with_capacity(total_rows);
         // Source batch of each global row, so a block can map a scattered `grow`
         // back to its source cells when it materializes its rows (#682).
@@ -1657,7 +1662,6 @@ impl RlogWriter {
                 // `push_columnar` (via `ColumnarLogBatch::validate`) guarantees
                 // every `stream_refs` value is below `stream_ids.len()`.
                 let local_ref = b.stream_refs[row] as usize;
-                g_stream_id.push(b.stream_ids[local_ref]);
                 g_stream_ref.push(batch_remap[local_ref]);
             }
         }
@@ -2019,6 +2023,19 @@ impl RlogWriter {
         let mut blk_stat: Vec<(u32, ColumnValue)> = Vec::new();
         let mut blk_stat_ends: Vec<u32> = Vec::new();
         let mut row_keys: Vec<(u32, Key8)> = Vec::new();
+        // One block's stamp outputs of the constant slots, one stamp per
+        // (set, stream ref) the block meets: the POSTINGS terms, and the
+        // NumStat winners every row of that (set, stream) takes, at the range
+        // `const_of` holds for it.
+        let mut const_terms: Vec<(u32, ColumnValue)> = Vec::new();
+        let mut const_stat: Vec<(u32, ColumnValue)> = Vec::new();
+        let mut const_of: FastMap<(u32, u32), std::ops::Range<usize>> = FastMap::default();
+        // Per object-wide set id, one past the last block whose bloom took
+        // the set's run cells.
+        let mut set_bloomed: Vec<u32> = vec![0; g_set.iter().max().map_or(0, |&s| s as usize + 1)];
+        // One block's run cells the bloom takes: `blk_runs[i]` for each `i`
+        // listed, the cells of each set's first stretch in the block.
+        let mut blk_bloom_runs: Vec<usize> = Vec::new();
         // One block's present in-budget cells, row by row, borrowed from the
         // batches, and the end offset of each block row's cells.
         let mut blk_cells: Vec<(u32, CellRef<'_>)> = Vec::new();
@@ -2056,6 +2073,7 @@ impl RlogWriter {
             blk_cells.clear();
             blk_cell_ends.clear();
             blk_runs.clear();
+            blk_bloom_runs.clear();
             {
                 let mut li = 0usize;
                 while li < block_rows.len() {
@@ -2066,9 +2084,15 @@ impl RlogWriter {
                     }
                     let bi = g_batch[block_rows[li]] as usize;
                     let t = &tiers[bi];
+                    let bloom = set_bloomed
+                        .get_mut(set_id as usize)
+                        .is_some_and(|b| std::mem::replace(b, blk_idx_u32 + 1) != blk_idx_u32 + 1);
                     for &(rc, entry) in t.batch.set(set_id.wrapping_sub(set_base[bi]) as usize) {
                         let (rc, entry) = (rc as usize, entry as usize);
                         if let Some(cid) = t.meta[rc].column_id {
+                            if bloom {
+                                blk_bloom_runs.push(blk_runs.len());
+                            }
                             blk_runs.push(RunCell {
                                 column_id: cid,
                                 cell: CellRef::of(t.batch.run_columns()[rc].values(), entry),
@@ -2083,10 +2107,71 @@ impl RlogWriter {
             blk_indexed_ends.clear();
             blk_stat.clear();
             blk_stat_ends.clear();
+            const_terms.clear();
+            const_stat.clear();
+            const_of.clear();
+            let mut last_const: Option<((u32, u32), std::ops::Range<usize>)> = None;
             for &grow in block_rows {
                 let bi = g_batch[grow] as usize;
                 let b = &batches[bi];
                 let local = grow - bases[bi];
+                let t = &tiers[bi];
+                let set = g_set[grow].wrapping_sub(set_base[bi]) as usize;
+                let sref = g_stream_ref[grow];
+                let seeds = stream_seeds.get(sref as usize);
+
+                // The constant slots, stamped once per (set, stream) in this
+                // block: their KEY_IDX keys go straight to the block's key
+                // set and their POSTINGS terms to the block's term pass, each
+                // a set per block, so one stamp adds what one per row adds.
+                // Their NumStat winners are copied onto every row below, so
+                // the block's stat fold and `null_count` see each row.
+                let const_key = (g_set[grow], sref);
+                let const_range = match &last_const {
+                    Some((key, range)) if *key == const_key => range.clone(),
+                    _ => {
+                        let range = match const_of.get(&const_key) {
+                            Some(range) => range.clone(),
+                            None => {
+                                let start = const_stat.len();
+                                if has_const_slots {
+                                    stamp.begin();
+                                    for &(rc, entry) in &t.tracked_const[set] {
+                                        let values = t.batch.run_columns()[rc].values();
+                                        let Some(slot) = t.meta[rc].slot else {
+                                            continue;
+                                        };
+                                        stamp.push_columnar(
+                                            slot,
+                                            values.field_type().to_u8(),
+                                            values.column_value(entry),
+                                        );
+                                    }
+                                    stamp.finish(
+                                        &stamp_index,
+                                        seeds.map_or(&EMPTY_STREAM_SEED, |s| &s.1),
+                                        &mut StampOut {
+                                            indexed: &mut const_terms,
+                                            stat: &mut const_stat,
+                                            key: &mut row_keys,
+                                        },
+                                    );
+                                    if let Some(plan) = key_plan.as_mut() {
+                                        for (field, key8) in row_keys.drain(..) {
+                                            plan.push(field, key8);
+                                        }
+                                    }
+                                }
+                                let range = start..const_stat.len();
+                                const_of.insert(const_key, range.clone());
+                                range
+                            }
+                        };
+                        last_const = Some((const_key, range.clone()));
+                        range
+                    }
+                };
+
                 stamp.begin();
                 for (ci, c) in b.dyn_columns.iter().enumerate() {
                     if !c.validity.get(local) {
@@ -2117,10 +2202,8 @@ impl RlogWriter {
                     }
                 }
                 // The row's run-form cells reach the page through `blk_runs`;
-                // only the tracked ones are stamped here, row by row.
-                let t = &tiers[bi];
-                let set = g_set[grow].wrapping_sub(set_base[bi]) as usize;
-                for &(rc, entry) in &t.tracked[set] {
+                // only those of a per-row slot are stamped here, row by row.
+                for &(rc, entry) in &t.tracked_row[set] {
                     let values = t.batch.run_columns()[rc].values();
                     let meta = &t.meta[rc];
                     let Some(slot) = meta.slot else {
@@ -2144,15 +2227,14 @@ impl RlogWriter {
                 blk_cell_ends.push(blk_cells.len() as u32);
                 stamp.finish(
                     &stamp_index,
-                    stream_seeds
-                        .get(&g_stream_id[grow])
-                        .unwrap_or(&EMPTY_STREAM_SEED),
+                    seeds.map_or(&EMPTY_STREAM_SEED, |s| &s.0),
                     &mut StampOut {
                         indexed: &mut blk_indexed,
                         stat: &mut blk_stat,
                         key: &mut row_keys,
                     },
                 );
+                blk_stat.extend_from_slice(const_stat.get(const_range).unwrap_or(&[]));
                 if let Some(plan) = key_plan.as_mut() {
                     for (field, key8) in row_keys.drain(..) {
                         plan.push(field, key8);
@@ -2273,14 +2355,20 @@ impl RlogWriter {
             // for the same reason as the row path: `bloom_total_ns` reports
             // bloom construction alone (issue #1516). Same unconditional
             // second traversal, same "not yet measured against #1511" caveat
-            // as `build_object`'s POSTINGS pass.
+            // as `build_object`'s POSTINGS pass. A term maps to a set of
+            // blocks and the cap test is monotone in distinct terms, so the
+            // constant slots' terms, stamped once per (set, stream), go in
+            // after the rows' own (ADR-3853 R4 item 9).
             let mut terms_start = 0usize;
-            for li in 0..block_rows.len() {
+            let row_terms = (0..block_rows.len()).map(|li| {
                 let terms_end = blk_indexed_ends
                     .get(li)
                     .map_or(terms_start, |end| *end as usize);
                 let terms = blk_indexed.get(terms_start..terms_end).unwrap_or(&[]);
                 terms_start = terms_end;
+                terms
+            });
+            for terms in row_terms.chain(std::iter::once(const_terms.as_slice())) {
                 for (cid, v) in terms {
                     if postings_capped.contains(cid) {
                         continue;
@@ -2325,13 +2413,15 @@ impl RlogWriter {
                         vals.push(bytes);
                     }
                 }
-                for r in &blk_runs {
+                // Run cells once per (set, block): every stretch of a set
+                // holds the same cells, so its first stretch stages them all.
+                for r in blk_bloom_runs.iter().filter_map(|&i| blk_runs.get(i)) {
                     let col = r.column_id.wrapping_sub(FIRST_DYNAMIC_COL) as usize;
                     if let CellRef::Str(bytes) = r.cell
                         && cell_bloom.get(col).copied().unwrap_or(false)
                         && let Some(vals) = bloom_cells.get_mut(col)
                     {
-                        vals.extend(std::iter::repeat_n(bytes, r.rows.len()));
+                        vals.push(bytes);
                     }
                 }
                 for ((_, _, cid), vals) in columns.iter().zip(bloom_cells.iter_mut()) {
@@ -2404,7 +2494,6 @@ impl RlogWriter {
         drop(g_flags);
         drop(g_trace);
         drop(g_span);
-        drop(g_stream_id);
         drop(g_batch);
         drop(g_set);
         drop(g_stream_ref);
@@ -2649,6 +2738,50 @@ fn listed_run_columns(b: &RunLogBatch) -> Vec<bool> {
     listed
 }
 
+/// Slot-indexed: the tracked slots the stamp resolves row by row. A slot is
+/// per row when some occurrence of its name anywhere in the object varies by
+/// row or folds into `attrs_raw`: a cell-tier column with a present cell, a
+/// listed run column past the column budget, or a residual attribute. Every
+/// other slot takes its occurrences from constant sets and the stream layer
+/// only, so its stamp outputs are a function of (set, stream) and are stamped
+/// once per (set, stream, block). A per-row slot stamped once per set instead
+/// would, on a row whose occurrence another tier overrides, emit the set's or
+/// the stream's value as a POSTINGS term, KEY_IDX key or NumStat winner the
+/// expansion does not have there (ADR-3853 R4 item 9).
+fn per_row_slots(
+    batches: &[RunLogBatch],
+    column_of: &ColumnIndex,
+    tracked_slot: &HashMap<&str, u32>,
+    slots: usize,
+) -> Vec<bool> {
+    let mut per_row = vec![false; slots];
+    let mut mark = |name: &str| {
+        if let Some(&slot) = tracked_slot.get(name)
+            && let Some(m) = per_row.get_mut(slot as usize)
+        {
+            *m = true;
+        }
+    };
+    for b in batches {
+        for c in &b.cells().dyn_columns {
+            if !c.cells.is_empty() {
+                mark(&c.name);
+            }
+        }
+        for (c, listed) in b.run_columns().iter().zip(listed_run_columns(b)) {
+            if listed && column_lookup(column_of, c.name(), c.field_type().to_u8()).is_none() {
+                mark(c.name());
+            }
+        }
+        for extras in &b.cells().residual_attrs {
+            for (k, _) in extras {
+                mark(k);
+            }
+        }
+    }
+    per_row
+}
+
 const NO_RUN_ENTRY: u32 = u32::MAX;
 
 /// One pushed batch's run tier as the columnar build reads it: the dynamic
@@ -2670,8 +2803,11 @@ struct RunTier<'a> {
     /// Per run column, its in-budget dynamic column and tracked slot.
     meta: Vec<DynColMeta>,
     /// Per set, its `(run column, entry)` pairs whose name has a tracked
-    /// slot: the ones the per-row stamp reads.
-    tracked: Vec<Vec<(usize, usize)>>,
+    /// slot the stamp resolves row by row (`per_row` in [`per_row_slots`]).
+    tracked_row: Vec<Vec<(usize, usize)>>,
+    /// Per set, its `(run column, entry)` pairs whose name has any other
+    /// tracked slot: stamped once per (set, stream, block).
+    tracked_const: Vec<Vec<(usize, usize)>>,
 }
 
 impl<'a> RunTier<'a> {
@@ -2679,6 +2815,7 @@ impl<'a> RunTier<'a> {
         batch: &'a RunLogBatch,
         column_of: &ColumnIndex,
         tracked_slot: &HashMap<&str, u32>,
+        per_row: &[bool],
     ) -> Self {
         let columns = batch.run_columns();
         let mut entries = vec![vec![NO_RUN_ENTRY; batch.num_sets()]; columns.len()];
@@ -2712,23 +2849,29 @@ impl<'a> RunTier<'a> {
                 slot: tracked_slot.get(c.name()).copied(),
             })
             .collect();
-        let tracked = (0..batch.num_sets())
-            .map(|s| {
-                batch
-                    .set(s)
-                    .iter()
-                    .map(|&(rc, entry)| (rc as usize, entry as usize))
-                    .filter(|&(rc, _)| meta.get(rc).is_some_and(|m| m.slot.is_some()))
-                    .collect()
-            })
-            .collect();
+        let mut tracked_row = vec![Vec::new(); batch.num_sets()];
+        let mut tracked_const = vec![Vec::new(); batch.num_sets()];
+        for s in 0..batch.num_sets() {
+            for &(rc, entry) in batch.set(s) {
+                let (rc, entry) = (rc as usize, entry as usize);
+                let Some(slot) = meta.get(rc).and_then(|m| m.slot) else {
+                    continue;
+                };
+                if per_row.get(slot as usize).copied().unwrap_or(true) {
+                    tracked_row[s].push((rc, entry));
+                } else {
+                    tracked_const[s].push((rc, entry));
+                }
+            }
+        }
         RunTier {
             batch,
             entries,
             cell_run,
             run_only,
             meta,
-            tracked,
+            tracked_row,
+            tracked_const,
         }
     }
 
@@ -3117,6 +3260,32 @@ impl StreamSeed {
             has_slot,
             has_view_slot,
         }
+    }
+
+    /// Splits the seed by slot into the entries of the `per_row` slots and
+    /// the rest. Both halves keep the whole seed's `has_slot` and
+    /// `has_view_slot`, and each entry its first-of-slot marks, so a stamp
+    /// fed one half and occurrences of that half's slots only emits, for
+    /// those slots, the outputs the whole seed emits, in the same order among
+    /// themselves: every output of [`StampScratch::finish`] depends on its
+    /// own slot's entries and occurrences alone.
+    fn split(self, per_row: &[bool]) -> (StreamSeed, StreamSeed) {
+        let (row, constant): (Vec<SeedEntry>, Vec<SeedEntry>) = self
+            .entries
+            .into_iter()
+            .partition(|e| per_row.get(e.slot as usize).copied().unwrap_or(true));
+        (
+            StreamSeed {
+                entries: row,
+                has_slot: self.has_slot.clone(),
+                has_view_slot: self.has_view_slot.clone(),
+            },
+            StreamSeed {
+                entries: constant,
+                has_slot: self.has_slot,
+                has_view_slot: self.has_view_slot,
+            },
+        )
     }
 
     fn carries(&self, slot: u32) -> bool {
