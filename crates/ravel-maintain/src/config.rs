@@ -1761,6 +1761,10 @@ pub enum AdmissionMode {
 /// the logs-benchmark hour level 3 cut merge wall time 24% against level 9 for
 /// 1.8% more L1 bytes; readers are indifferent to the level.
 pub const DEFAULT_RLOG_ZSTD_LEVEL: i32 = 3;
+/// Default `rlog_scatter_scratch_need_percent`: 130, the two-level merge's
+/// scratch need over its inputs' stored bytes (ADR-3853 D2), not a figure
+/// measured for the scatter route.
+pub const DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT: u32 = 130;
 /// Lowest accepted `rlog_zstd_level`. zstd's negative "fast" levels are refused.
 pub const MIN_RLOG_ZSTD_LEVEL: i32 = 1;
 /// Highest accepted `rlog_zstd_level`: zstd's maximum level.
@@ -2395,6 +2399,35 @@ pub struct CompactorConfig {
     /// refusal: the run fails with an invariant error. Default `false`. No
     /// command-line flag sets it yet.
     pub rlog_scatter_route: bool,
+    /// Scratch the scatter route reserves before it spills, as a percentage of
+    /// its inputs' stored bytes. The default is the two-level merge's figure,
+    /// not a measurement of the spill. A measurement knob (issue #4976); no
+    /// command-line flag sets it.
+    pub rlog_scatter_scratch_need_percent: u32,
+    /// The scatter route's spill group share in bytes: the inputs' summed
+    /// decode ceilings one group may hold. `None` derives it as
+    /// `min(256 MiB, resident ceiling / spill workers)`. A set value is used
+    /// as given: a derived spill worker count falls until its workers fit
+    /// the resident ceiling together, and the unit refuses the route with
+    /// `worker_memory` when one worker does not, or when a configured count
+    /// does not. A measurement knob (issue #4976); no command-line flag sets
+    /// it.
+    pub rlog_scatter_group_memory_bytes: Option<u64>,
+    /// The scatter route's spill decode workers. `None` runs one per core of
+    /// the unit's core share, fewer when that many do not fit the resident
+    /// ceiling. A set value runs that many as given, even above the core
+    /// share, since the spill waits on object-store fetches more than on
+    /// cores; the unit refuses the route with `worker_memory` when they do
+    /// not fit the ceiling together. A measurement knob (issue #4976); no
+    /// command-line flag sets it.
+    pub rlog_scatter_spill_workers: Option<usize>,
+    /// Part encode tasks per scatter range worker. `None` derives them as
+    /// level 2 does. A set value is used as given: a derived range worker
+    /// count falls until each worker's share holds that many parts, and the
+    /// unit refuses the route with `worker_memory` when a configured
+    /// [`Self::level2_workers`] does not. A measurement knob (issue #4976);
+    /// no command-line flag sets it.
+    pub rlog_scatter_encode_tasks: Option<usize>,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2725,6 +2758,10 @@ impl Default for CompactorConfig {
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
             rlog_scatter_route: false,
+            rlog_scatter_scratch_need_percent: DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
+            rlog_scatter_group_memory_bytes: None,
+            rlog_scatter_spill_workers: None,
+            rlog_scatter_encode_tasks: None,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,

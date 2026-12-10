@@ -1852,7 +1852,18 @@ range worker's share `U / W` and `P` the memory split target.
   `group_memory_bytes`, `range_workers`, `encode_tasks`,
   `window_budget_bytes` and `worker_share_bytes`, and for each stage
   whether the core share, the ceiling or a configured count set its worker
-  count (`spill_worker_bound`, `range_worker_bound`).
+  count (`spill_worker_bound`, `range_worker_bound`), and what set the
+  group memory and the encode tasks (`group_memory_bound`,
+  `encode_task_bound`).
+- **The measurement knobs (issue #4976).** `CompactorConfig` carries the
+  spill's worker count and group memory, the encode tasks per range worker
+  and the scratch need percentage, each unset by default so the derivation
+  above holds. A set spill worker count runs as given, even above the core
+  share, and is refused as `worker_memory` when its workers do not fit `U`
+  together; a set group memory bounds a derived spill worker count; a set
+  encode task count lowers a derived range worker count until each share
+  holds that many parts above the window floor. No command-line flag sets
+  them; the profile binary does.
 
 Why a quarter: it is the largest floor that keeps the measured run on the
 route at one worker. At `U` = 4,294,967,296 and `P` = 1,160,184,320 the

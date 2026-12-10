@@ -65,6 +65,7 @@ pub mod query_latency;
 pub mod read_accounting;
 pub mod report;
 pub mod report_schema;
+pub mod run_census;
 pub mod saturation;
 #[cfg(any(feature = "saturation", test))]
 pub mod saturation_run;
