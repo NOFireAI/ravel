@@ -32,6 +32,7 @@ pub mod reader;
 pub mod record;
 pub mod rlog_bloom;
 pub mod rlog_codec;
+pub mod run_batch;
 pub mod skip_index;
 pub mod source;
 pub mod stream_dir;
@@ -78,6 +79,7 @@ pub use record::{
     FieldSel, FieldType, LogRecord, MAX_ATTR_DEPTH, MAX_ATTR_ENTRIES, Predicate,
     attr_value_fits_storage, stream_attrs_bytes,
 };
+pub use run_batch::{RunBatchError, RunColumn, RunLogBatch};
 pub use source::{ByteSource, SparseObject};
 pub use writer::{BloomScope, ObjectIdentity, RlogConfig, RlogWriter};
 

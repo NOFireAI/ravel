@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8dde39aa1f0c0e8d91321728c0b325b824ccb4998827523faa9ea0d7f7ff1f64 # shrinks to case = Case { rows: [(0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, [])], tables: [], sets: [], runs: [(1, 0)], dicts: false, cut: (205484997310729492, 852287194601) }
+cc 6b05b979629c822a6039b79511f1909e208fc3d5f4b83eb60d292edbc5864075 # shrinks to case = Case { rows: [(0, []), (0, []), (0, [(2, Str(""))]), (0, [])], tables: [(2, I64(0))], sets: [[(0, 0)]], runs: [(1, 889952357214546703)], dicts: false, cut: (0, 0) }
+cc 3cb2325717357cdf72570174ab97ed65423e8f0d22f27946ecfc5c32062f3681 # shrinks to case = Case { rows: [(0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, []), (0, [(1, F64(0.0)), (1, Str(""))])], tables: [(1, Str(""))], sets: [[(0, 0)]], runs: [(5, 5315623217161140127)], dicts: false, cut: (596287716867054029, 19944415370425929) }
