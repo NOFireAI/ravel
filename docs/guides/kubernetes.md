@@ -662,6 +662,15 @@ and `--maintain-scratch-max-bytes` yourself): a mounted volume with
 gives the scatter route and the two-level merge room, and a cap the kubelet's
 eviction agrees with.
 
+Where the temporary directory outlives the container (a volume mounted at
+`/tmp` or `TMPDIR` lives as long as the pod, and must pass the mode check
+above), a restarted container reclaims its previous run's default directory
+at startup, crashed units' scratch included, although it usually runs under
+the same process id as before: the directory's owner lock, released when the
+previous run exited, decides, not the id in the name, and the startup line
+`maintenance: reclaimed stale default scratch directories` lists what it
+removed (`removed_dirs`).
+
 ### Distributed query
 
 `spec.query.distributedQuery` turns on distributed PromQL fan-out across the

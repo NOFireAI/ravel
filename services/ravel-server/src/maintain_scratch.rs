@@ -24,10 +24,11 @@
 //! reads such a refusal back and establishes a fresh directory
 //! ([`DefaultScratch::recover`]).
 //!
-//! A process restarted under a new id names a new directory, so each restart
-//! would leave the old one behind. Once its own directory is secured, the
-//! process removes every sibling the default naming produced that this user
-//! owns and whose owner lock it can take
+//! A restarted process names a new directory, so each restart would leave
+//! the old one behind. Once its own directory is secured, the process removes
+//! every sibling the default naming produced that this user owns and whose
+//! owner lock it can take, whatever process id the sibling's name carries: a
+//! restarted container usually runs under the id its previous run had
 //! ([`sweep_stale_default_scratch_dirs`]).
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -48,16 +49,23 @@ pub const DEFAULT_SCRATCH_DIR_PREFIX: &str = "ravel-maintain-scratch-";
 /// 64 bits.
 pub const DEFAULT_SCRATCH_SUFFIX_DIGITS: usize = 16;
 
-/// The lock file a process holds in its default scratch directory from the
-/// moment it secures the directory until it exits or replaces the directory.
-/// A sweep removes a sibling only while holding that sibling's owner lock, so
-/// it never removes a directory a running process holds.
+/// The lock file a process holds in its default scratch directory from
+/// before the directory has its default name until the process exits or
+/// replaces the directory. A sweep removes a sibling only while holding that
+/// sibling's owner lock, so it never removes a directory a running process
+/// holds.
 pub const OWNER_LOCK_FILE: &str = "ravel-scratch-owner.lock";
 
+/// What [`secure_default_scratch_dir`] appends to a default name for the
+/// directory it builds before the directory has that name. No such name
+/// matches [`default_scratch_dir_pid`], so a sweep never examines it.
+pub const STAGING_SUFFIX: &str = ".staging";
+
 /// How many names [`secure_default_scratch_dir`] tries before it gives up:
-/// one per name that already exists, or whose owner lock another process
-/// took, or that was removed before the lock was held. The pause comes
-/// before a try that follows one of the last two.
+/// one per name that already exists, or whose directory was removed, locked
+/// or moved by another process of this user before this one held it under
+/// the name. The pause comes before a try that follows one of the last
+/// kind.
 pub const SECURE_ATTEMPTS: u32 = 8;
 const SECURE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -226,11 +234,10 @@ async fn recover_on_blocking_pool(
 pub enum SkipReason {
     /// The sibling belongs to another user, whose uid this is.
     NotOwned(u32),
-    /// A running process has the id the sibling is named for.
-    ProcessAlive,
-    /// The sibling has no owner lock file. The sweep does not create one, and
-    /// cannot tell a process that died before taking its lock from one that
-    /// is taking it now, so it leaves the sibling.
+    /// The sibling has no owner lock file. [`secure_default_scratch_dir`]
+    /// gives a directory its default name only with the file in it and
+    /// locked, so this one was not made that way; the sweep does not create
+    /// the file and leaves the sibling.
     NoOwnerLock,
     /// Another process holds the sibling's owner lock.
     Locked,
@@ -251,13 +258,12 @@ pub struct ScratchSweepReport {
 }
 
 /// What [`establish_maintain_scratch`] reads from the host, so a test can
-/// stand in for each: this process's id and effective uid, whether a process
-/// id is running, the bytes available on a path's filesystem, and the random
-/// suffix of a default directory's name.
+/// stand in for each: this process's id and effective uid, the bytes
+/// available on a path's filesystem, and the random suffix of a default
+/// directory's name.
 pub struct ScratchHost<'a> {
     pub pid: u32,
     pub uid: u32,
-    pub pid_alive: &'a dyn Fn(u32) -> bool,
     pub available_bytes: &'a dyn Fn(&Path) -> std::io::Result<u64>,
     pub suffix: &'a dyn Fn() -> u64,
 }
@@ -268,7 +274,6 @@ impl ScratchHost<'static> {
         ScratchHost {
             pid: std::process::id(),
             uid: rustix::process::geteuid().as_raw(),
-            pid_alive: &pid_is_alive,
             available_bytes: &available_bytes,
             suffix: &random_suffix,
         }
@@ -300,12 +305,6 @@ pub fn default_scratch_dir_pid(name: &str) -> Option<u32> {
     }
     let pid: u32 = digits.parse().ok()?;
     (pid.to_string() == digits).then_some(pid)
-}
-
-/// Whether a running process has id `pid`, read from `/proc`. Where `/proc`
-/// is not mounted this answers `false` and the owner lock alone decides.
-pub fn pid_is_alive(pid: u32) -> bool {
-    Path::new("/proc/self").exists() && Path::new("/proc").join(pid.to_string()).exists()
 }
 
 /// `f_bavail * f_frsize` of the filesystem holding `path`: the bytes an
@@ -404,9 +403,10 @@ fn establish_default(
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", dir.display()))?
         .to_path_buf();
-    match sweep_stale_default_scratch_dirs(&temp_dir, host.pid, host.uid, host.pid_alive) {
+    match sweep_stale_default_scratch_dirs(&temp_dir, Some(held.identity()), host.uid) {
         Ok(report) => tracing::info!(
             removed = report.removed.len(),
+            removed_dirs = ?report.removed,
             removed_bytes = report.removed_bytes,
             skipped = report.skipped.len(),
             skipped_dirs = ?report.skipped,
@@ -465,17 +465,33 @@ fn establish_default(
 ///
 /// The temporary directory holding `first` must exist and, when other users
 /// may write to it, carry the sticky bit, so no other user can rename or
-/// remove an entry this user owns. The create fails if anything exists at the
-/// path, and a path that exists is never used: the next try takes a fresh
-/// name, up to [`SECURE_ATTEMPTS`] names in all. The new directory is opened
-/// without following a symlink and must be owned by `host.uid` with no group
-/// or other permission bits. The owner lock is opened inside it without
-/// following a symlink. Once it is held, the path must still name the
-/// directory it was taken in; a sweep that removed the directory meanwhile,
-/// or held its lock, sends this to a fresh name after a pause.
+/// remove an entry this user owns. The directory is built under the name
+/// with [`STAGING_SUFFIX`] appended, by a create that fails if anything
+/// exists at that path; it is opened without following a symlink and must
+/// be owned by `host.uid` with no group or other permission bits. The owner
+/// lock is created inside it without following a symlink and taken, and only
+/// then is the directory renamed to the default name, by a rename that fails
+/// if anything exists there. So a directory has its default name only with
+/// its owner lock held, and a sweep, which examines default names only,
+/// never meets one whose lock its creator has yet to take. A path that
+/// exists is never used: the next try takes a fresh name, up to
+/// [`SECURE_ATTEMPTS`] names in all. Once renamed, the path must still name
+/// the directory the lock was taken in; a directory removed, locked or moved
+/// by another process of this user before that sends this to a fresh name
+/// after a pause.
 pub fn secure_default_scratch_dir(
     first: &Path,
     host: &ScratchHost<'_>,
+) -> Result<DefaultScratchDir, String> {
+    secure_default_scratch_dir_with(first, host, &mut || {})
+}
+
+/// [`secure_default_scratch_dir`], calling `before_lock` in each try after
+/// the owner lock file exists and before it is locked.
+fn secure_default_scratch_dir_with(
+    first: &Path,
+    host: &ScratchHost<'_>,
+    before_lock: &mut dyn FnMut(),
 ) -> Result<DefaultScratchDir, String> {
     let temp_dir = first
         .parent()
@@ -489,7 +505,7 @@ pub fn secure_default_scratch_dir(
             candidate =
                 crate::config::default_maintain_scratch_dir(temp_dir, host.pid, (host.suffix)());
         }
-        match secure_once(&candidate, host.uid)? {
+        match secure_once(&candidate, host.uid, before_lock)? {
             Attempt::Secured(held) => return Ok(held),
             Attempt::Existed => existed += 1,
             Attempt::Contended => {
@@ -531,55 +547,85 @@ fn check_temp_dir(temp_dir: &Path) -> Result<(), String> {
 /// One try of [`secure_default_scratch_dir`].
 enum Attempt {
     Secured(DefaultScratchDir),
-    /// Something already existed at the path.
+    /// Something already existed at the path or its staging path.
     Existed,
-    /// The directory was removed, or another process held its owner lock,
-    /// before this one held it.
+    /// The directory was removed, locked or moved by another process before
+    /// this one held it under the path.
     Contended,
 }
 
-fn secure_once(path: &Path, own_uid: u32) -> Result<Attempt, String> {
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+/// `path` with [`STAGING_SUFFIX`] appended to its final component.
+fn staging_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(STAGING_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn secure_once(
+    path: &Path,
+    own_uid: u32,
+    before_lock: &mut dyn FnMut(),
+) -> Result<Attempt, String> {
+    let staging = staging_path(path);
+    match std::fs::DirBuilder::new().mode(0o700).create(&staging) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Attempt::Existed),
-        Err(e) => return Err(format!("create {}: {e}", path.display())),
+        Err(e) => return Err(format!("create {}: {e}", staging.display())),
     }
-    let dir = match open_dir_nofollow(path) {
+    let dir = match open_dir_nofollow(&staging) {
         Ok(dir) => dir,
         Err(e) if e == Errno::NOENT => return Ok(Attempt::Contended),
         Err(e) => {
             return Err(format!(
                 "open {} without following a symlink: {e}",
-                path.display()
+                staging.display()
             ));
         }
     };
     let meta = dir
         .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        .map_err(|e| format!("stat {}: {e}", staging.display()))?;
+    let outcome = lock_and_publish(&dir, &meta, &staging, path, own_uid, before_lock);
+    if !matches!(outcome, Ok(Attempt::Secured(_))) && names_dir(&staging, &meta) {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    outcome
+}
+
+/// The part of [`secure_once`] after the staging directory `dir` (`meta`, at
+/// `staging`) is open: check it, take its owner lock and rename it to `path`.
+fn lock_and_publish(
+    dir: &std::fs::File,
+    meta: &std::fs::Metadata,
+    staging: &Path,
+    path: &Path,
+    own_uid: u32,
+    before_lock: &mut dyn FnMut(),
+) -> Result<Attempt, String> {
     if meta.uid() != own_uid {
         return Err(format!(
             "{} is owned by uid {}, not this process's uid {own_uid}",
-            path.display(),
+            staging.display(),
             meta.uid()
         ));
     }
     if meta.mode() & 0o077 != 0 {
         return Err(format!(
             "{} has mode {:o}: group or other permissions are set",
-            path.display(),
+            staging.display(),
             meta.mode() & 0o7777
         ));
     }
-    let lock_path = path.join(OWNER_LOCK_FILE);
+    let lock_path = staging.join(OWNER_LOCK_FILE);
     let lock = rustix::fs::openat(
-        &dir,
+        dir,
         OWNER_LOCK_FILE,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
     .map(std::fs::File::from)
     .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    before_lock();
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Ok(Attempt::Contended),
@@ -587,12 +633,33 @@ fn secure_once(path: &Path, own_uid: u32) -> Result<Attempt, String> {
             return Err(format!("lock {}: {e}", lock_path.display()));
         }
     }
-    if !names_dir(path, &meta) {
+    if !names_dir(staging, meta) {
+        return Ok(Attempt::Contended);
+    }
+    match rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staging,
+        rustix::fs::CWD,
+        path,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(e) if e == Errno::EXIST => return Ok(Attempt::Existed),
+        Err(e) if e == Errno::NOENT => return Ok(Attempt::Contended),
+        Err(e) => {
+            return Err(format!(
+                "rename {} to {} without replacing: {e}",
+                staging.display(),
+                path.display()
+            ));
+        }
+    }
+    if !names_dir(path, meta) {
         return Ok(Attempt::Contended);
     }
     Ok(Attempt::Secured(DefaultScratchDir {
         path: path.to_path_buf(),
-        identity: ScratchRootIdentity::of(&meta),
+        identity: ScratchRootIdentity::of(meta),
         _owner_lock: lock,
     }))
 }
@@ -615,19 +682,30 @@ fn names_dir(path: &Path, meta: &std::fs::Metadata) -> bool {
 }
 
 /// Remove every directory directly under `temp_dir` named
-/// `ravel-maintain-scratch-<pid>-<suffix>` whose owner is gone, leaving the
-/// ones named for this process's id (`own_pid`) alone.
+/// `ravel-maintain-scratch-<pid>-<suffix>` whose owner is gone, except the
+/// one this process established, `own` (its device and inode; `None` before
+/// the process has one).
 ///
-/// A sibling is examined only through a descriptor opened without following
-/// a symlink, and only when it is a directory owned by `own_uid`; one another
-/// user owns is skipped. A sibling whose id `pid_alive` reports running is
-/// skipped. The sibling's [`OWNER_LOCK_FILE`] is opened without following a
-/// symlink and never created: a sibling without one is skipped. The sibling
-/// is removed only while the sweep holds that lock and its path still names
-/// the directory the lock is in; a process holding the lock is never swept.
+/// The owner lock decides, not the process id in the name: a restarted
+/// container usually runs under the id its previous run had, and an
+/// unrelated process can hold a dead owner's id. A sibling is examined only
+/// through a descriptor opened without following a symlink. The one whose
+/// device and inode are `own`'s is left without its lock being opened and is
+/// not reported. Of the rest, only a directory owned by `own_uid` is
+/// examined further; one another user owns is skipped. The sibling's
+/// [`OWNER_LOCK_FILE`] is opened without following a symlink and never
+/// created: a sibling without one is skipped. A sibling whose lock another
+/// open file holds is skipped. The sibling is removed only while the sweep
+/// holds that lock and its path still names the directory the lock is in.
 /// Entries that are not real directories (files, symlinks) and names that do
 /// not match exactly ([`default_scratch_dir_pid`]) are not touched or
 /// reported.
+///
+/// This is safe against a process starting at the same moment because
+/// [`secure_default_scratch_dir`] takes a directory's owner lock while the
+/// directory still has its staging name, which this sweep never examines,
+/// and gives it the default name only after: every directory under a
+/// default name has either a live owner holding its lock or none.
 ///
 /// An error on one sibling skips that sibling. An error reading one entry of
 /// the listing skips that entry (a directory stream that ends at its first
@@ -635,9 +713,8 @@ fn names_dir(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// sweep.
 pub fn sweep_stale_default_scratch_dirs(
     temp_dir: &Path,
-    own_pid: u32,
+    own: Option<ScratchRootIdentity>,
     own_uid: u32,
-    pid_alive: impl Fn(u32) -> bool,
 ) -> std::io::Result<ScratchSweepReport> {
     let mut report = ScratchSweepReport::default();
     for entry in std::fs::read_dir(temp_dir)? {
@@ -645,14 +722,11 @@ pub fn sweep_stale_default_scratch_dirs(
             continue;
         };
         let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(default_scratch_dir_pid) else {
-            continue;
-        };
-        if pid == own_pid {
+        if name.to_str().and_then(default_scratch_dir_pid).is_none() {
             continue;
         }
         let path = entry.path();
-        match sweep_sibling(&path, pid, own_uid, &pid_alive) {
+        match sweep_sibling(&path, own, own_uid) {
             None => {}
             Some(Ok(bytes)) => {
                 report.removed_bytes = report.removed_bytes.saturating_add(bytes);
@@ -665,12 +739,12 @@ pub fn sweep_stale_default_scratch_dirs(
 }
 
 /// One sibling of [`sweep_stale_default_scratch_dirs`]: `None` when it is not
-/// a real directory, otherwise the bytes removed or why it was left.
+/// a real directory or is `own`, otherwise the bytes removed or why it was
+/// left.
 fn sweep_sibling(
     path: &Path,
-    pid: u32,
+    own: Option<ScratchRootIdentity>,
     own_uid: u32,
-    pid_alive: &impl Fn(u32) -> bool,
 ) -> Option<Result<u64, SkipReason>> {
     let error = |what: &str, e: &dyn std::fmt::Display| SkipReason::Error(format!("{what}: {e}"));
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
@@ -685,11 +759,11 @@ fn sweep_sibling(
         Ok(meta) => meta,
         Err(e) => return Some(Err(error("stat", &e))),
     };
+    if own.is_some_and(|own| own.dev == meta.dev() && own.ino == meta.ino()) {
+        return None;
+    }
     if meta.uid() != own_uid {
         return Some(Err(SkipReason::NotOwned(meta.uid())));
-    }
-    if pid_alive(pid) {
-        return Some(Err(SkipReason::ProcessAlive));
     }
     let lock = match rustix::fs::openat(
         &dir,
@@ -749,10 +823,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-
-    fn nobody_alive(_: u32) -> bool {
-        false
-    }
 
     fn own_uid() -> u32 {
         rustix::process::geteuid().as_raw()
@@ -860,7 +930,6 @@ mod tests {
         ScratchHost {
             pid: PID,
             uid: own_uid(),
-            pid_alive: &nobody_alive,
             available_bytes,
             suffix,
         }
@@ -1014,6 +1083,12 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(&target).expect("list").count(), 0);
+        let staging: Vec<_> = std::fs::read_dir(root.path())
+            .expect("list")
+            .map(|e| file_name(&e.expect("entry").path()))
+            .filter(|name| name.ends_with(STAGING_SUFFIX))
+            .collect();
+        assert!(staging.is_empty(), "staging left behind: {staging:?}");
     }
 
     /// A directory another local user created at the name the previous
@@ -1376,7 +1451,6 @@ mod tests {
         ScratchHost {
             pid: PID,
             uid: own_uid(),
-            pid_alive: &nobody_alive,
             available_bytes: &recording_available,
             suffix: &random_suffix,
         }
@@ -1476,77 +1550,207 @@ mod tests {
         std::fs::write(stale.join("ravel-scratch.lock"), b"").expect("lock file");
         std::fs::write(stale.join("extent"), vec![0u8; 24]).expect("write");
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
-            .expect("sweep");
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
         assert!(!stale.exists());
         assert_eq!(report.removed, vec![stale]);
         assert_eq!(report.removed_bytes, 1024);
         assert!(report.skipped.is_empty(), "{:?}", report.skipped);
     }
 
+    /// The id of a running process: this test process's own, which runs by
+    /// construction.
+    fn running_id() -> u32 {
+        std::process::id()
+    }
+
+    /// An id no running process can have: Linux caps process ids at 2^22.
+    const DEAD_ID: u32 = 4_000_000_002;
+
     /// A sibling whose owner lock is held survives and is reported as
-    /// skipped. flock locks conflict between open file descriptions, so the
-    /// lock this test holds stands for another process's.
+    /// skipped, whatever its name's id: one named for an id no process can
+    /// have, and one named for a running process's id. flock locks conflict
+    /// between open file descriptions, so the locks this test holds stand for
+    /// other processes'.
     ///
-    /// Distinguishing: removing a sibling without taking its lock removes
-    /// this one.
+    /// Distinguishing: a sweep that decides by the id alone, removing a
+    /// sibling whose id is not running without taking its lock, removes the
+    /// first; one that removes without taking the lock removes both.
     #[test]
-    fn a_sibling_whose_owner_lock_is_held_survives() {
+    fn a_sibling_whose_owner_lock_is_held_survives_whatever_its_id() {
         let root = tempfile::tempdir().expect("tempdir");
-        let live = named(root.path(), 4_000_000_002, 2);
         let suffix = counting();
         let none = available(0);
-        let held = secure_default_scratch_dir(&live, &host(&none, &suffix)).expect("secured");
-        assert_eq!(held.path(), live);
-        std::fs::write(live.join("extent"), b"live scratch").expect("write");
+        let mut held = Vec::new();
+        let mut expected = Vec::new();
+        for (pid, n) in [(DEAD_ID, 2), (running_id(), 3)] {
+            let live = named(root.path(), pid, n);
+            let host = ScratchHost {
+                pid,
+                ..host(&none, &suffix)
+            };
+            let owner = secure_default_scratch_dir(&live, &host).expect("secured");
+            assert_eq!(owner.path(), live);
+            std::fs::write(live.join("extent"), b"live scratch").expect("write");
+            held.push(owner);
+            expected.push((live, SkipReason::Locked));
+        }
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
-            .expect("sweep");
-        assert!(live.join("extent").is_file());
+        let mut report =
+            sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
+        report.skipped.sort_by(|a, b| a.0.cmp(&b.0));
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        for (live, _) in &expected {
+            assert!(live.join("extent").is_file(), "{}", live.display());
+        }
         assert!(report.removed.is_empty(), "{:?}", report.removed);
         assert_eq!(report.removed_bytes, 0);
-        assert_eq!(report.skipped, vec![(live, SkipReason::Locked)]);
+        assert_eq!(report.skipped, expected);
         drop(held);
     }
 
-    /// A sibling named for a running process survives without its lock being
-    /// touched. Every directory named for this process's own id survives too,
-    /// whatever its suffix, while a dead owner's directory of the same shape
-    /// is removed.
+    /// A stale sibling named for a running process's id, whose owner lock is
+    /// free, is removed: the id in a name is no veto. The id is this test
+    /// process's own, running by construction, as an unrelated live process
+    /// that took a dead owner's id would be.
     ///
-    /// Distinguishing: a sweep that cannot parse the suffixed names removes
-    /// nothing; one that ignores the id removes the running owner's.
+    /// Distinguishing: a sweep that leaves a sibling whose id `/proc` reports
+    /// running leaves this one and reports it.
     #[test]
-    fn a_sibling_of_a_running_process_and_our_own_survive() {
+    fn a_stale_sibling_named_for_a_running_id_is_removed() {
         let root = tempfile::tempdir().expect("tempdir");
-        let running = stale_sibling(
+        let stale = stale_sibling(
             root.path(),
-            &file_name(&named(root.path(), 4_000_000_003, 3)),
+            &file_name(&named(root.path(), running_id(), 4)),
         );
-        let own = stale_sibling(
-            root.path(),
-            &file_name(&named(root.path(), 4_000_000_004, 4)),
-        );
-        let own_other = stale_sibling(
-            root.path(),
-            &file_name(&named(root.path(), 4_000_000_004, 5)),
-        );
-        let dead = stale_sibling(
-            root.path(),
-            &file_name(&named(root.path(), 4_000_000_005, 6)),
-        );
+        std::fs::write(stale.join("extent"), vec![0u8; 7]).expect("write");
 
-        let report =
-            sweep_stale_default_scratch_dirs(root.path(), 4_000_000_004, own_uid(), |pid| {
-                pid == 4_000_000_003
-            })
-            .expect("sweep");
-        assert!(running.is_dir());
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
+        assert!(!stale.exists());
+        assert_eq!(report.removed, vec![stale]);
+        assert_eq!(report.removed_bytes, 7);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    }
+
+    /// At startup, a stale sibling named for this process's own id, whose
+    /// owner lock is free, is removed, while the directory the process just
+    /// established, named for the same id, stays.
+    ///
+    /// Distinguishing: a sweep that skips every sibling named for its own id
+    /// leaves the stale one.
+    #[test]
+    fn a_stale_sibling_named_for_this_process_id_is_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let stale = stale_sibling(root.path(), &file_name(&named(root.path(), PID, 5)));
+        std::fs::write(stale.join("extent"), b"crashed unit").expect("write");
+
+        let (out, _, _) = establish(default_in(root.path()), None, &available(1 << 30));
+        let scratch = out.expect("startup").expect("established");
+        let own = scratch.path().expect("a directory");
+        assert_eq!(default_scratch_dir_pid(&file_name(&own)), Some(PID));
+        assert!(!stale.exists(), "the stale sibling with this id is removed");
         assert!(own.is_dir());
-        assert!(own_other.is_dir());
-        assert!(!dead.exists());
-        assert_eq!(report.removed, vec![dead]);
-        assert_eq!(report.skipped, vec![(running, SkipReason::ProcessAlive)]);
+        assert!(!lock_is_free(&own.join(OWNER_LOCK_FILE)));
+    }
+
+    /// The directory this process established is left by its own sweep run
+    /// after it was established, without its lock being opened and without
+    /// being reported, while a stale sibling beside it is removed. Before the
+    /// process has a directory there is nothing to skip: a sweep given none
+    /// meets the same directory, finds its lock held and reports it.
+    ///
+    /// Distinguishing: a sweep without the identity skip opens the
+    /// directory's owner lock and reports it as `Locked`.
+    #[test]
+    fn this_process_s_own_directory_is_never_swept_by_its_own_sweep() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (out, _, _) = establish(default_in(root.path()), None, &available(1 << 30));
+        let scratch = out.expect("startup").expect("established");
+        let own = scratch.path().expect("a directory");
+        std::fs::write(own.join("extent"), b"in use").expect("write");
+        let identity = scratch.root().current().expect("a current root").identity;
+        let stale = stale_sibling(root.path(), &file_name(&named(root.path(), PID, 6)));
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), Some(identity), own_uid())
+            .expect("sweep");
+        assert_eq!(report.removed, vec![stale]);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert!(own.join("extent").is_file());
+        assert!(!lock_is_free(&own.join(OWNER_LOCK_FILE)));
+
+        let before = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
+        assert_eq!(before.removed, Vec::<PathBuf>::new());
+        assert_eq!(before.skipped, vec![(own.clone(), SkipReason::Locked)]);
+        assert!(own.join("extent").is_file());
+    }
+
+    /// A sweep that runs while another process is securing a directory,
+    /// after that process created the owner lock file and before it took the
+    /// lock, does not see the directory under a default name, so it neither
+    /// removes nor reports it, and the securing process gets its first name.
+    /// The staging directory does not outlive the secure.
+    ///
+    /// Distinguishing: a secure that creates the directory at its default
+    /// name and locks it there lets the sweep take the free lock and remove
+    /// the directory, and the secure moves to a fresh name.
+    #[test]
+    fn a_directory_being_secured_is_invisible_to_a_sweep_until_locked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let first = named(root.path(), PID, 0xc);
+        let suffix = counting();
+        let none = available(0);
+        let mut seen = None;
+        let held = secure_default_scratch_dir_with(&first, &host(&none, &suffix), &mut || {
+            seen = Some(
+                sweep_stale_default_scratch_dirs(root.path(), None, own_uid())
+                    .expect("sweep mid-secure"),
+            );
+        })
+        .expect("secured");
+        assert_eq!(seen, Some(ScratchSweepReport::default()));
+        assert_eq!(held.path(), first);
+        assert!(!lock_is_free(&first.join(OWNER_LOCK_FILE)));
+        let names: Vec<_> = std::fs::read_dir(root.path())
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec![first.file_name().expect("name").to_owned()]);
+    }
+
+    /// The container shape: a process starts, writes scratch into its default
+    /// directory and stops without cleanup; a process started again under
+    /// the same id removes that directory and reports it on its one startup
+    /// sweep line.
+    ///
+    /// Distinguishing: a sweep that skips every sibling named for its own id
+    /// leaves the first run's directory and reports `removed=0`.
+    #[test]
+    fn a_restarted_container_reclaims_its_previous_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (out, _, _) = establish(default_in(root.path()), None, &available(1 << 30));
+        let first_run = out.expect("startup").expect("established");
+        let first = first_run.path().expect("a directory");
+        std::fs::write(first.join("extent"), vec![0u8; 100]).expect("write");
+        drop(first_run);
+        assert!(first.join("extent").is_file(), "stopped without cleanup");
+
+        let (out, _, log) = establish(default_in(root.path()), None, &available(1 << 30));
+        let second_run = out.expect("startup").expect("established");
+        let second = second_run.path().expect("a directory");
+        assert_ne!(second, first);
+        assert_eq!(default_scratch_dir_pid(&file_name(&second)), Some(PID));
+        assert!(!first.exists(), "the previous run's directory is removed");
+        let sweep_lines: Vec<_> = log
+            .lines("INFO")
+            .into_iter()
+            .filter(|line| line.contains("reclaimed stale default scratch directories"))
+            .collect();
+        assert_eq!(sweep_lines.len(), 1, "{sweep_lines:?}");
+        assert_eq!(field(&sweep_lines[0], "removed"), "1");
+        assert_eq!(field(&sweep_lines[0], "removed_bytes"), "100");
+        assert_eq!(
+            field(&sweep_lines[0], "removed_dirs"),
+            format!("[{:?}]", first)
+        );
     }
 
     /// A sibling with no owner lock file is left, and the sweep creates no
@@ -1563,8 +1767,7 @@ mod tests {
         );
         std::fs::write(bare.join("extent"), b"x").expect("write");
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
-            .expect("sweep");
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
         assert!(bare.join("extent").is_file());
         assert!(!bare.join(OWNER_LOCK_FILE).exists());
         assert!(!bare.join("ravel-scratch.lock").exists());
@@ -1584,8 +1787,7 @@ mod tests {
         );
         let other_uid = own_uid().wrapping_add(1);
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, other_uid, nobody_alive)
-            .expect("sweep");
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, other_uid).expect("sweep");
         assert!(foreign.join(OWNER_LOCK_FILE).is_file());
         assert_eq!(
             report.skipped,
@@ -1610,8 +1812,7 @@ mod tests {
         );
         std::os::unix::fs::symlink(&target, dir.join(OWNER_LOCK_FILE)).expect("symlink");
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
-            .expect("sweep");
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
         assert!(dir.is_dir());
         assert_eq!(std::fs::read(&target).expect("read"), b"keep");
         assert!(lock_is_free(&target));
@@ -1654,8 +1855,7 @@ mod tests {
         let link = named(root.path(), 4_000_000_006, 12);
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
 
-        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
-            .expect("sweep");
+        let report = sweep_stale_default_scratch_dirs(root.path(), None, own_uid()).expect("sweep");
         for path in &kept {
             assert!(path.is_file(), "{}", path.display());
         }

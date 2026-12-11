@@ -216,9 +216,9 @@ without `--disable-maintenance`) given neither `--maintain-scratch-dir` nor
 temporary storage: `ravel-maintain-scratch-<pid>-<suffix>` under `TMPDIR`, or
 `/tmp` when `TMPDIR` is unset, where the suffix is 16 random hex digits (64
 bits). Another local user cannot practically guess the name to create it
-first, and if anything is at the path anyway the process takes another name;
-the process id lets a later process tell a dead owner's directory from a
-running one's. Nothing durable is read from the directory, so
+first, and if anything is at the path anyway the process takes another name.
+The process id is there for whoever reads the listing; no process decides by
+it. Nothing durable is read from the directory, so
 losing it loses no data: a unit whose scratch fails is retried from the
 bucket's objects in object storage on a later pass.
 
@@ -234,19 +234,27 @@ bucket's objects in object storage on a later pass.
 - **Private.** The temporary directory must be a directory, and when group
   or other users may write to it, it must carry the sticky bit, so no other
   user can rename or remove an entry this user owns. The process creates the
-  directory with mode `0700`, using a create call that fails if anything
-  already exists at the path, and never uses a path that already exists: it
-  draws a fresh suffix and tries again. It then opens the new directory with
-  `O_NOFOLLOW` and checks that it is owned by the process's effective uid
-  with no group or other permission bits.
-- **Owned for the life of the process.** Once the directory passes, the
-  process opens `ravel-scratch-owner.lock` inside it, again without following
-  a symlink, takes that file's lock without waiting and holds it until it
-  exits or replaces the directory, then checks that the path still names the
-  directory it locked. A name that already exists, a lock another process
-  holds, or a directory removed in between sends it to a fresh name, up to 8
+  directory with mode `0700` under the name with `.staging` appended, using a
+  create call that fails if anything already exists at the path, and never
+  uses a path that already exists: it draws a fresh suffix and tries again.
+  It then opens the new directory with `O_NOFOLLOW` and checks that it is
+  owned by the process's effective uid with no group or other permission
+  bits.
+- **Owned for the life of the process.** Once the directory passes, and
+  while it still has its `.staging` name, the process creates
+  `ravel-scratch-owner.lock` inside it, again without following a symlink,
+  takes that file's lock without waiting and holds it until it exits or
+  replaces the directory. Only then does it rename the directory to its
+  default name, with a rename that fails if anything is at that name, and
+  check that the name still names the directory it locked. So a directory
+  has a default name only while its owner holds its lock, or after its owner
+  has released it by exiting or by replacing the directory. A name that already exists, a lock another process holds, or a
+  directory removed or moved in between sends it to a fresh name, up to 8
   names in all (with a 100 ms pause after either of the last two), and then
-  to the warning.
+  to the warning; the staging directory of a try that failed is removed. A
+  process killed between creating its staging directory and renaming it
+  leaves that directory, holding at most an empty lock file, until you
+  remove it.
 - **Not created again, not trusted once changed.** The process records the
   directory's device and inode. Compaction does not create the default
   directory: before a unit writes anything under it, the unit opens the path
@@ -310,25 +318,31 @@ bucket's objects in object storage on a later pass.
   is secured it removes the directories earlier processes left. It looks only
   at entries in the temporary directory named exactly
   `ravel-maintain-scratch-<pid>-<suffix>`, with the id in decimal digits, a
-  dash and 16 lowercase hex digits, and nothing after them, other than those
-  named for its own process id. It opens each without following a symlink
-  and skips one that is not a directory or that another user owns, without
-  opening anything inside it. It skips one whose id is a running process
-  (checked where `/proc` is mounted). It opens the entry's
-  `ravel-scratch-owner.lock` without following a symlink and never creates
-  it: an entry with no owner lock file is skipped, because a process that
-  died before creating its lock file cannot be told apart from one creating
-  it now. Such an entry stays until someone removes it by hand. It removes
-  an entry only while holding that lock, taken without waiting, and only
-  when the path still names the directory it opened. The race with a
-  starting process is closed by the same lock: a starting process uses its
-  directory only once it holds the lock and has checked that the path still
-  names the locked directory, so either the sweep holds the lock first and
-  the starter, finding its directory gone, creates one at a fresh name, or
-  the starter holds it and the sweep skips the entry. The startup line `maintenance:
+  dash and 16 lowercase hex digits, and nothing after them. It opens each
+  without following a symlink and leaves one that is not a directory, and
+  the one directory it established itself (the same device and inode),
+  without opening anything inside them; it skips one that another user owns.
+  For every other entry the owner lock decides, whatever process id the name
+  carries. A restarted container usually runs under the process id its
+  previous run had, often 1, and an unrelated live process can have taken a
+  dead owner's id, so the id is no guide: a restarted container whose
+  temporary directory survived the restart reclaims its previous run's
+  directory, crashed units' scratch included. The process
+  opens the entry's `ravel-scratch-owner.lock` without following a symlink
+  and never creates it: an entry with no owner lock file is skipped, because
+  a directory gets its default name only with that file in it, so such an
+  entry was not made that way. Such an entry stays until someone removes it
+  by hand. It removes an entry only while holding that lock, taken without
+  waiting, and only when the path still names the directory it opened; an
+  entry whose lock is held is skipped. A process starting at the same moment
+  is safe: it takes its lock while its directory still has the `.staging`
+  name, which the sweep never looks at, and gives the directory its default
+  name only after, so the sweep never meets a directory whose owner has yet
+  to lock it. The startup line `maintenance:
   reclaimed stale default scratch directories` gives the count removed
-  (`removed`), the bytes their files held (`removed_bytes`) and the
-  directories skipped with the reason (`skipped`, `skipped_dirs`). The sweep
+  (`removed`), the directories removed (`removed_dirs`), the bytes their
+  files held (`removed_bytes`) and the directories skipped with the reason
+  (`skipped`, `skipped_dirs`). The sweep
   runs only when the default directory is in use: with
   `--maintain-scratch-dir` or `--no-maintain-scratch-dir` the process sweeps
   nothing, and leftover unit directories in a configured directory are
