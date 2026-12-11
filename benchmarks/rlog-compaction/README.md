@@ -346,7 +346,11 @@ The other flags:
   - `output_identity`: `l1_segment_keys` sorted, `l1_segments_blake3` over
     every key and its bytes in that order, `compaction_record_key` and
     `compaction_record_blake3`. Two runs that published the same objects
-    print the same values.
+    print the same values. Without `--l1-part-memory-target-bytes` the part
+    target is derived from the host's `MemTotal`, so the same binary and
+    input can print different values on two hosts, or on one host across a
+    kernel update; pass the flag when an identity is compared across hosts
+    (`output-identity-bisect-2026-12-11.md` has the worked case).
   - `two_level`:
     - `two_level_events`: the count of "rlog two-level merge (ADR-3853)"
       events.
