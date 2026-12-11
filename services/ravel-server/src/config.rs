@@ -1295,8 +1295,9 @@ pub struct Cli {
     /// #3853), rounded up to whole cores: the default 0.25 gives 2 of 8. A
     /// unit derives its spill, range, encode and level worker counts from its
     /// part of the share, and at most as many units as the share has cores
-    /// run at once. A logs or audit unit whose estimate fits the admission
-    /// limit at no grant on the share runs alone on the least core count
+    /// run at once. With unit admission on, a logs or audit unit whose
+    /// estimate fits its limit at no grant on the share runs alone on the
+    /// least core count
     /// above the share at which it fits, or on the whole machine when it fits
     /// at none. 1.0 gives the units the whole machine, as before. `--mode
     /// maintain` ignores it and always uses the whole machine.

@@ -85,7 +85,7 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
-| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. With unit admission on, a logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -251,7 +251,9 @@ scatter route plan lines carry `cpu_share_reason` and `cpu_share_cores` too.
 #### Deadline widening
 
 The share is a ceiling that a unit's deadline can raise, by the least amount
-that meets it. Unit admission prices each logs or audit unit with the model
+that meets it. With unit admission on (the default; `--no-maintain-unit-admission`
+turns widening off with it), admission prices each logs or audit unit with
+the model
 in [Compaction lifetime: deadline checks and unit
 admission](#compaction-lifetime-deadline-checks-and-unit-admission). When a
 unit planned under the share fits the admission limit (2,160 s by default)

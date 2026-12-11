@@ -2575,13 +2575,13 @@ usable cores for the smallest count at which a lone unit (`k = 1`, the whole
 merge budget) fits, and plans the unit there with reason
 `deadline_widening`. A unit that fits at no count up to the whole machine is
 force-admitted on the whole machine, the path it took before this amendment,
-so the share never leaves a unit that used to be admitted on the whole
-machine on fewer cores. Without widening, such a unit would be force-admitted
-on the share and, when it merges in two levels, stopped by the after-plan
-estimate check on every tick of a node that never goes idle: the share
-lowers the size at which a unit joins that class by the core ratio. Widening
-straight to the whole machine would bring back the ingest loss the share
-removes.
+with the grant and cores it got then. Without widening, a unit that fits
+only above the share would be force-admitted on the share, and one whose
+estimate there also passes the lifetime, when it merges in two levels,
+stopped by the after-plan estimate check on every tick of a node that never
+goes idle: the share lowers the size at which a unit joins that class by the
+core ratio. Widening straight to the whole machine would bring back the
+ingest loss the share removes.
 
 A widened unit runs alone. It is admitted only when no admitted unit runs,
 it holds the whole merge budget, and admission marks it exclusive, so every
