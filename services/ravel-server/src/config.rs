@@ -3671,7 +3671,8 @@ pub struct CacheArgs {
     /// `--column-stats-cache-max-bytes`: it comes out of the shared SQL and
     /// fetch remainder, and startup refuses a combination of the four that
     /// reaches the memory budget. Unset, it derives at 2% of the memory
-    /// budget and never below 90,000,000 bytes; when the memory budget is
+    /// budget and never below 90,000,000 bytes, except on a memory budget
+    /// below 900,000,000 bytes, where it is 10%; when the memory budget is
     /// unknown there is no process-wide budget, and each tenant's caches are
     /// held to the per-tenant bound of
     /// `--catalog-record-cache-max-bytes-per-tenant` (45 MB by default) as
@@ -12546,6 +12547,76 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{args:?} accepts the budget: {err}"));
         }
         assert!(!Mode::Gateway.reads_record_caches());
+    }
+
+    /// `--catalog-record-cache-max-bytes`'s help states its derivation, the
+    /// floor per cache and per tenant, and the floors-win arithmetic, every
+    /// figure computed from the catalog constants.
+    ///
+    /// RED: change `RECORD_CACHE_PROCESS_MEMORY_PERCENT` to 3 and the short
+    /// help assertion reads "2%" against "3%".
+    #[test]
+    fn process_record_cache_budget_help_states_the_figures_the_constants_derive() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "catalog_record_cache_max_bytes")
+            .expect("--catalog-record-cache-max-bytes is defined on the command");
+        let short = arg.get_help().expect("short help").to_string();
+        let help = arg.get_long_help().expect("long help").to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let grouped = |n: u64| {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let min = ravel_catalog::MIN_RECORD_CACHE_PROCESS_BYTES;
+        let floor = ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE;
+        let tenant_floor = floor * ravel_catalog::RECORD_CACHES_PER_TENANT;
+        let short_needle = format!(
+            "default {}% of the memory budget, at least {} MB ({min})",
+            ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
+            min / 1_000_000
+        );
+        assert!(short.contains(&short_needle), "{short_needle:?}: {short}");
+        for needle in [
+            format!(
+                "floor of {} entries at the {}-byte planning rate ({} bytes per cache, {} per \
+                 tenant)",
+                grouped(ravel_catalog::DEFAULT_CACHE_CAPACITY_PER_TENANT as u64),
+                ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
+                grouped(floor),
+                grouped(tenant_floor)
+            ),
+            format!("its value divided by {}", grouped(tenant_floor)),
+            format!(
+                "the caches hold up to {} bytes per tenant, above the budget",
+                grouped(tenant_floor)
+            ),
+            format!(
+                "derives at {}% of the memory budget and never below {} bytes",
+                ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
+                grouped(min)
+            ),
+            format!(
+                "except on a memory budget below {} bytes, where it is {}%",
+                grouped(min * 100 / ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT),
+                ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT
+            ),
+            "the fourth hard carve".to_owned(),
+            "Startup refuses `0`".to_owned(),
+            "in `--mode gateway`".to_owned(),
+        ] {
+            assert!(help.contains(&needle), "long help must state {needle:?}: {help}");
+        }
     }
 
     /// The process-wide record-cache budget (ADR-3513, process-wide budget

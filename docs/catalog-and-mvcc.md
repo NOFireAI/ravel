@@ -3571,7 +3571,18 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
    defaults the capacity derivation returns the 25,000-entry cap, so the
    budget is 22.5 MB per
    actively-queried tenant; at the 10,000-entry floor (which is also what
-   `--disable-cache` holds) it is 9 MB. `0` disables the cache. On the
+   `--disable-cache` holds) it is 9 MB. `0` disables the cache. Those two
+   bounds are the per-tenant bound. With a process-wide budget
+   (`CatalogConfig::record_cache_budget`, ADR-3513's process-wide budget
+   amendment; on by default in `ravel-server` wherever its memory budget is
+   known) they apply only when `RecordCacheBudget::per_tenant_ceiling` is
+   set. Otherwise a tenant's caches grow until the summed charge of both
+   record caches of every tenant passes the budget, and each admission is
+   followed by evicting, across all tenants and both caches, the least
+   recently used entry of a cache that keeps at least its floor
+   (`floor_bytes_per_cache`, 9,000,000 bytes in `ravel-server`) after
+   giving it up, until the total is inside the budget or no cache can
+   give one up. On the
    listing path each L0 commit record is read at most once per resolve: the
    resolve looks every listed record up in the cache once, before any
    bucket runs (per bucket, one bucket's misses would evict another's
@@ -4258,14 +4269,19 @@ add the cached object's original wire-encoded byte size on a hit; a miss
 does not double-count bytes the funnel GET that filled the cache already
 recorded. The two record caches carry a per-tenant BYTE budget as well as the
 `cache_capacity_per_tenant` entry cap, because neither record type has a
-bounded size, and evict against whichever binds first: `RecordCache` evicts
-least-recently-used under `commit_cache_max_bytes_per_tenant`,
-`CompactionRecordCache` evicts by insertion order under
-`compaction_cache_max_bytes_per_tenant`. The two budgets are equal shares of
-the same per-tenant figure (22.5 MB each at the 25,000-entry cap, 45 MB
-together) at the default; `ravel-server`'s
+bounded size, and evict least-recently-used against whichever binds first:
+`RecordCache` under `commit_cache_max_bytes_per_tenant`,
+`CompactionRecordCache` under `compaction_cache_max_bytes_per_tenant`. The
+two budgets are equal shares of the same per-tenant figure (22.5 MB each at
+the 25,000-entry cap, 45 MB together) at the default;
 `--catalog-record-cache-max-bytes-per-tenant` raises that figure, and the
-entry cap with it (ADR-3513). `PartCache` and `PostingsCache` are bounded by their entry count
+entry cap with it (ADR-3513). Both record caches share one store and one
+recency order, so a process-wide budget (`record_cache_budget`, set from
+`--catalog-record-cache-max-bytes`) covers both caches of every tenant, in
+place of the per-tenant bound unless the per-tenant flag is also set (step 2
+above). Each record cache counts its hits, misses and evictions, the
+evictions by reason (`Catalog::commit_record_cache_counters`,
+`Catalog::compaction_record_cache_counters`). `PartCache` and `PostingsCache` are bounded by their entry count
 alone and evict by insertion order. `HeadCache` additionally carries a
 process-wide capacity bound (`head_cache_capacity`, default 10,000 (tenant,
 signal) entries, FIFO eviction). An entry recording a
