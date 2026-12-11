@@ -18,6 +18,21 @@ proptest = { workspace = true }
 # 0.1.10 the other crates' allocation tests use; the workspace forbids
 # `unsafe_code`, so a hand-rolled counting allocator will not compile.
 stats_alloc = "0.1.10"
+# Thread CPU clock for the bloom staging bench, as ravel-bench reads it.
+rustix = { workspace = true, features = ["time"] }
+
+# The CPU half of the bloom staging bench runs under the allocator the server
+# binaries ship. Kept off msvc, which tikv-jemallocator does not support.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
+
+[[bench]]
+name = "bloom_staging"
+harness = false
+
+[[bench]]
+name = "bloom_staging_cpu"
+harness = false
 
 [lints]
 workspace = true
