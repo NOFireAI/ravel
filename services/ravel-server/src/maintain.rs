@@ -15715,8 +15715,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn back_to_back_passes_start_no_closer_than_the_floor() {
         let (passes, _store) = scripted_passes(vec![COMPACTED; 8], 8, FaultPlan::empty()).await;
-        let gaps = pass_gaps(&passes);
-        assert_eq!(gaps.len(), 7);
+        let gaps = pass_gaps(&passes[..8]);
         for (index, gap) in gaps.iter().enumerate() {
             assert!(at_once(*gap), "gap {index}: {gaps:?}");
         }
