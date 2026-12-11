@@ -45,6 +45,19 @@ count that diagnostic arm reached with a flat cap of 1,000,000 sets.
 | Workers | one: `taskset -c 0`, 1 spill worker, 1 range worker (`--level2-workers 1`), 1 encode task, each read back from the route's events |
 | Load average | `/proc/loadavg` 1-minute figure just before and just after each run (run tables) |
 
+## Tests on the integrated tree
+
+Before measuring, `cargo test -p ravel-maintain --lib scatter` on the
+integrated tree with the cap change: 72 passed, 0 failed, 3 ignored (the
+three release-only measurement probes). Among them every scatter
+differential fixture, F1 to F9, F10 (the spill result's cluster shape in
+run form) and F11 (the build result's run-shaped inputs with a part cut
+inside a stream), each publishing the two-level merge's bytes or falling
+back as its fixture requires, and
+`spill_set_cap_never_binds_below_the_run_bound`, which fails at 1,028 rows
+(cap 256 below 257 runs) when `spill_gather_config` returns
+`SetCap::DEFAULT`.
+
 ## Pre-registration
 
 Quoted from the dispatch spec, which quotes the tracking issue:
@@ -97,9 +110,9 @@ vCPU (8 cores with two threads each; the measured thread's sibling was not
 reserved). Main's CPU per row was 28.60 in repetition 1 and 18.64 in
 repetition 2, a 35 % swing on the same binary and input. Four more
 repetitions were added, in the order both, main, main, both, both, main,
-main, both, to separate the arm from the load drift. The load fell to 9.6
-and then under 6 over them, and each arm's four quiet runs agree within
-1.1 %. The table above uses repetitions 3 to 6; the choice was made after
+main, both, to separate the arm from the load drift. The load fell from
+9.6 to 3.0 over them, and each arm's four quiet runs agree within 2 %
+(route CPU 17.474 to 17.790 for main, 14.648 to 14.801 for both). The table above uses repetitions 3 to 6; the choice was made after
 seeing repetitions 1 and 2. Every run is in the run table.
 
 ### Stage and timer medians, repetitions 3 to 6
@@ -217,8 +230,8 @@ parts of 849,217,141 bytes in total.
 | Build cut (wall) | 1.105 | 0.132 | 0.120 | 0.113, 0.127, 0.117 | 0.117 |
 | Build encode (wall) | 13.914 | 10.410 | 0.748 | 0.752, 0.793, 0.737 | 0.752 |
 
-The read-back wall timer swings from 3.66 to 13.83 over the runs of one
-arm (scratch is 1.55 to 1.60 GB on the local disk per run, read back while
+The read-back wall timer swings from 4.61 to 13.83 over main's runs and
+from 3.66 to 10.79 over both's (scratch is 1.55 to 1.60 GB on the local disk per run, read back while
 other sessions use the same volume), so its ratios say little; the build's
 CPU figure does not include the time the read waits.
 
