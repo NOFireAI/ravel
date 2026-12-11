@@ -651,3 +651,11 @@ census of one log bucket").
   input row and the whole process 1.029, with identical output. At the
   default set cap the gather admits 0.316 of attribute cells run-form; with
   the cap lifted, 0.723 and a spill at 0.926 of main's.
+- [run-form-route-2026-12-11.md](run-form-route-2026-12-11.md): the scatter
+  route with both stages in run form (RS-S2 and RS-S3 integrated, the
+  spill's set cap at its natural bound; issue #3853), one core. On the
+  thirty real objects the route took 0.835 of main's CPU per input row and
+  the build 0.805, with 0.723 of attribute cells run-form at the writer and
+  identical output: inside every registered band, 0.035 above the line at
+  which run-space pays. On the synthetic cluster fixture, 0.770 and 0.766.
+  A flamegraph of the route lists its top exclusive leaves.

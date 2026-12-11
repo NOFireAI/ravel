@@ -17,7 +17,33 @@ per_rows: 4 }` with `min_run_rows` 4). A range of `n` rows holds at most
 `n` up to 40,000 and at 1,048,576). The shipped spill result used
 `RunGatherConfig::default()`, 256 sets per 8,192 rows, which its own
 diagnostic arm showed refusing most of an input block's runs
-(run-form-spill-2026-12-11.md, "Why: a diagnostic arm").
+(run-form-spill-2026-12-11.md, "Why: a diagnostic arm"). On the real
+objects this tree's spill made 7,103,521 attribute cells run-form, the
+count that diagnostic arm reached with a flat cap of 1,000,000 sets.
+
+## Summary
+
+| Figure | Real L0 objects | Synthetic cluster fixture | Registered (real objects) | Outcome |
+|---|---|---|---|---|
+| Route CPU per input row, both / main | 0.835 | 0.770 | 0.82 to 0.95; pays at or below 0.80; does not pay as designed at or above 0.93 | inside, 0.035 above the line at which it pays |
+| Build stage CPU, both / main | 0.805 | 0.766 | 0.75 to 0.95 | inside |
+| Spill stage CPU, both / main | 0.901 | 0.822 | none here | |
+| Attribute cells run-form at the writer | 0.723 | 0.808 | at least 0.60 | inside |
+| Cells that fell back to cell form at the build's set cap | 0 | 0 | the "both-uncapped" arm runs above 10 % | not run |
+| Output identity, both against main | equal | equal | equal | inside |
+
+## Stamp
+
+| What | Value |
+|---|---|
+| Host | x86_64 (`uname -m`), 16 vCPU (`nproc`, 8 cores with two threads each), AMD EPYC 7R13, `MemTotal` 32,132,612 kB, kernel 7.0.0-1011-aws; fleet executor, shared during the runs with other sessions' builds and tests |
+| Toolchain | rustc 1.100.0 (0ef1bc386 2026-11-09) |
+| Binaries | `CARGO_BUILD_JOBS=4 cargo build --locked --release -p ravel-bench --bin rlog_compaction_profile`, copied to `.gate-logs/bin/profile-<arm>`. main: from `git archive` of commit e192948e2 (the merge base). both: the integration tree with the cap change and the run-form printing; the profile binary's later change adds only the whole-route leaf list, which prints under the `profiling` feature |
+| Real input | ref `scratch/3853-m0-l0`, `bench-data/3853-m0-l0/`, read with `git archive` into `/tmp/m0-3853`; 30 objects, 337,100 rows, 23,509,875 stored bytes; never committed here |
+| Synthetic input | generated in-process by the binary, seed 3819; 920 objects, 8,737,484 rows, 961,185,534 stored bytes |
+| Store | in-memory `MemoryStore` behind the binary's timing wrapper; scratch on the local disk under `.gate-logs/scratch/`, fresh per run and removed after it |
+| Workers | one: `taskset -c 0`, 1 spill worker, 1 range worker (`--level2-workers 1`), 1 encode task, each read back from the route's events |
+| Load average | `/proc/loadavg` 1-minute figure just before and just after each run (run tables) |
 
 ## Pre-registration
 
