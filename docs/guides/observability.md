@@ -105,7 +105,7 @@ that has no data source in the current mode is omitted, not rendered as zero:
 |---|---|
 | Ingest and log postings | Absent in `query` and `maintain` mode. |
 | Cache | Absent under `--disable-cache`. |
-| Maintenance: discovery, safety, ownership and concurrency, merge memory, and the at-rest scrubber | Only in a `maintain` mode process, because only that mode runs compaction, retention, the sweep, and the scrubber. A scrape of an `all` mode process never shows those families move. |
+| Maintenance: discovery, safety, ownership and concurrency, merge memory, and the at-rest scrubber | Only in a process that runs the maintenance loop (compaction, retention, the sweep, and the scrubber): a `maintain` mode process, and an `all` mode process not started with `--disable-maintenance`. A `gateway` or `query` process, and an `all` process started with `--disable-maintenance`, omits them. |
 | Alerting | Only when the process built an alert evaluator, which needs `--alert-rules-file` naming at least one rule. That is every `all` or `query` mode process configured with rules, whether or not the process holds a tenant's alert lease. |
 
 The alert rules printed in `yaml` blocks below ship in
@@ -772,8 +772,9 @@ How to read the drop tally:
   through the commit-record reader. A drop on the fold's copy is therefore
   observed under `commit-record`, along with the fold's own reads of commit
   records. Do not build a remediation step on `snapshot-entry`.
-- **It renders in every mode, including `maintain`.** The compaction that
-  only `maintain` runs observes `compaction-part`.
+- **It renders in every mode, including `maintain`.** Compaction, which runs
+  only where the maintenance loop runs (`maintain`, and `all` without
+  `--disable-maintenance`), observes `compaction-part`.
 
 The two fold families are the coverage pair. They show whether a stamp that
 was written reaches the snapshot:
@@ -1021,10 +1022,10 @@ family only a newer release knows.
 | `ravel_compat_view_age_seconds` | Gauge. Seconds since the last successful read started; `+Inf` before the first one. Writers refuse at 600, and at `+Inf` unless the view is blind: no record was seen and the latest failed read, if any, was refused with `AccessDenied`, in which case they still write to a bucket with no activation fence. |
 | `ravel_compat_epoch` | Gauge. The highest store-wide `compat_epoch` this process has seen; 0 before any activation. |
 | `ravel_compat_active_write_version` | Gauge, by `family`. The active write version this process has seen for each family the record names. |
-| `ravel_compat_late_write_watermark_seconds` | Gauge, by `family`; `--mode maintain` only, one series per `rseg`, `rlog` or `rspan` entry that carries a certificate. Unix time in seconds through which the daily late-write pass has found no record below the certified version (`late_writes_verified_through_unix_ns`). The pass runs when the watermark is a day old, checked on an hourly tick, so more than 25 hours behind the clock means passes are not completing. A value at or below the certificate's certified time means no pass that started after certify has completed. See [compat maintenance units](operations/maintenance.md#compat-maintenance-units). |
-| `ravel_compat_late_write_watermark_age_seconds` | Gauge, by `family`; `--mode maintain` only, absent for a family without a certificate. Seconds from the late-write watermark to the scrape, computed at scrape time from the watermark this process last read. A completed pass sets the watermark to its own start time and the next pass runs once it is a day old, checked on an hourly tick, so a value above 25 hours means passes are not completing. A failed pass leaves the watermark, and the next tick reruns it from the start. Alert on this rather than on the watermark itself. In other modes the startup gate only logs a warning when the watermark is older than 7 days. |
-| `ravel_compat_certificate_contradicted` | Gauge, by `family`; `--mode maintain` only. 1 when a late-write pass found a record below the certified version, so the certificate no longer holds and a release that retired the older reader refuses to start; 0 otherwise. Alert on 1. |
-| `ravel_compat_certify_finalization_pending` | Gauge, by `family`; `--mode maintain` only. 1 while an uncontradicted certificate's watermark is not past its certified time, as this process last read `sys/compat`: no late-write pass that started after certify has completed, so the retired-reader startup gate refuses and a `certify` run whose floor raises wait on that pass reports `FinalizationPending`. 0 otherwise. A completed pass clears it. The gauge reads `sys/compat` only, so 0 does not report that certify's floor raises have finished; the maintenance unit logs the finalization (`certify finalization finished the certificate's floor raises`). 1 for longer than a day means passes are not completing. |
+| `ravel_compat_late_write_watermark_seconds` | Gauge, by `family`; only where the maintenance loop runs (`--mode maintain`, and `--mode all` without `--disable-maintenance`), one series per `rseg`, `rlog` or `rspan` entry that carries a certificate. Unix time in seconds through which the daily late-write pass has found no record below the certified version (`late_writes_verified_through_unix_ns`). The pass runs when the watermark is a day old, checked on an hourly tick, so more than 25 hours behind the clock means passes are not completing. A value at or below the certificate's certified time means no pass that started after certify has completed. See [compat maintenance units](operations/maintenance.md#compat-maintenance-units). |
+| `ravel_compat_late_write_watermark_age_seconds` | Gauge, by `family`; only where the maintenance loop runs (`--mode maintain`, and `--mode all` without `--disable-maintenance`), absent for a family without a certificate. Seconds from the late-write watermark to the scrape, computed at scrape time from the watermark this process last read. A completed pass sets the watermark to its own start time and the next pass runs once it is a day old, checked on an hourly tick, so a value above 25 hours means passes are not completing. A failed pass leaves the watermark, and the next tick reruns it from the start. Alert on this rather than on the watermark itself. In other modes the startup gate only logs a warning when the watermark is older than 7 days. |
+| `ravel_compat_certificate_contradicted` | Gauge, by `family`; only where the maintenance loop runs (`--mode maintain`, and `--mode all` without `--disable-maintenance`). 1 when a late-write pass found a record below the certified version, so the certificate no longer holds and a release that retired the older reader refuses to start; 0 otherwise. Alert on 1. |
+| `ravel_compat_certify_finalization_pending` | Gauge, by `family`; only where the maintenance loop runs (`--mode maintain`, and `--mode all` without `--disable-maintenance`). 1 while an uncontradicted certificate's watermark is not past its certified time, as this process last read `sys/compat`: no late-write pass that started after certify has completed, so the retired-reader startup gate refuses and a `certify` run whose floor raises wait on that pass reports `FinalizationPending`. 0 otherwise. A completed pass clears it. The gauge reads `sys/compat` only, so 0 does not report that certify's floor raises have finished; the maintenance unit logs the finalization (`certify finalization finished the certificate's floor raises`). 1 for longer than a day means passes are not completing. |
 
 A `ravel_compat_view_age_seconds` above 120 means no refresh has succeeded
 for two intervals; at 600 every writer that follows the policy refuses. A
@@ -1748,9 +1749,10 @@ The rules ship as the `ravel-maintain-liveness` group.
 ```yaml
 groups:
   - name: ravel-maintain-liveness
-    # These rules assume at least one maintain-mode process is scraped. A
-    # deployment that runs no maintain mode at all (retention, compaction, and
-    # GC disabled by design) has no maintenance loop to be alive, and must drop
+    # These rules assume at least one process that runs the maintenance loop
+    # is scraped: --mode maintain, or --mode all without --disable-maintenance.
+    # A deployment with no such process (retention, compaction, and GC
+    # disabled by design) has no maintenance loop to be alive, and must drop
     # or inhibit this group; the family is absent there and the absent() branch
     # would otherwise fire permanently.
     rules:

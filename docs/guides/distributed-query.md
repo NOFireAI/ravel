@@ -496,7 +496,8 @@ on its next listing, at most one heartbeat interval later, and stops dialing
 it. The record itself stays behind, like the record of a node lost to a crash,
 a kill or a node failure.
 
-**Maintain-mode processes** keep the prefix bounded:
+**Processes that run the maintenance loop** (`--mode maintain`, and
+`--mode all` without `--disable-maintenance`) keep the prefix bounded:
 
 - On each maintain cycle, one maintain process lists `sys/query/workers/` and
   deletes every key whose modification time is older than twice the liveness
