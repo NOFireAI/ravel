@@ -356,11 +356,28 @@ benchmark ramp) ran its compaction passes back to back while work was pending
 (`PassPacer` in `services/ravel-server/src/maintain.rs`):
 
 - A pass that compacted a bucket is followed at once, since more sealed work
-  may be waiting.
+  may be waiting. A bucket compaction admission deferred does not count as
+  compacted.
 - A pass that compacted nothing waits the interval when any owned unit's scan
-  failed, so a failing pass cannot spin, and when it found nothing to do.
+  failed, so a pass that fails and compacts nothing cannot spin, and when it
+  found nothing to do.
 - A pass that compacted nothing, failed nowhere and left units deferred by
   compaction admission is followed at once, but not twice in a row.
+
+**The trade-off a compacting pass makes.** A pass that compacted is followed
+at once even when another unit's scan failed in it, and a tenant whose
+legal-hold refresh fails skips its tick without counting a scan failure at
+all. So while some unit keeps compacting, a failing unit's scan, and a
+failing tenant's legal-hold refresh, are retried on every pass: at most once a
+second per failing unit or tenant, instead of once per interval. The
+back-to-back retries stop once a pass compacts nothing, apart from the one
+extra pass a pass that only deferred units buys when the only failure was a
+legal-hold refresh, which counts no failed scan. This is deliberate: a partial store
+degradation should not hold back the units that still compact. An operator
+sees it as `ravel_maintain_units_scan_failed` above zero, or
+`ravel_maintain_legal_hold_refresh_failures_total` rising, while
+`ravel_maintain_last_cycle_completed_timestamp_seconds` advances about once a
+second.
 
 **The floor.** "At once" is never sooner than one second after the previous
 pass started (`MIN_PASS_SPACING`, fixed, no flag). A loop that compacts one
