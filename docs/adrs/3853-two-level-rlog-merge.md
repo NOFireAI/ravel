@@ -2397,9 +2397,11 @@ a batch, and it was sized from output windows. An input block of the
 benchmark's shape holds about 610 stream runs in about 5,600 rows, each run
 with its own set, so at 256 sets per 8,192 rows the gather refused more
 than half of a block's runs and kept the per-run work for the rest. The
-spill therefore admits every run of at least the minimum length (a block of
-`n` rows holds at most `n / 4` such runs), in its gather and in the
-partition's `RunBatchBuilder` alike: both take the cap of one set per 4
+spill's cap therefore refuses a set to no run of at least the minimum
+length (a block of `n` rows holds at most `n / 4` such runs), in its gather
+and in the partition's `RunBatchBuilder` alike; which columns join a run's
+set stays the gather's admission rule, by default the consistent columns
+rule. Both take the cap of one set per 4
 rows (`spill_gather_config` and `RunBatchBuilder::with_set_cap` in
 `crates/ravel-maintain/src/rlog/scatter_spill.rs`), so a scratch fragment
 may carry up to one set per 4 rows. The build's `RunBatchBuilder`, whose
@@ -2473,16 +2475,25 @@ loaded fragment as the `RunLogBatch` the scratch reader returns and never
 expands it. It charges each fragment, against the window budget and to its
 range worker's tracker alike, the larger of the recorded cost and the same
 figure over the batch it read back (`Held::charge`): the reader allocates
-its own buffers, so the two heaps differ. `window_budget_bytes` therefore
+its own buffers, so the two heaps can differ. `window_budget_bytes` therefore
 counts what a window holds in run form, and the window's tracked decoded
 bytes are exactly what it counts. S5 bounds the route's tracked bytes by
 `U` through that budget, which the route sizes so that a range worker's
 window and parts fit its share of `U` (the #4982 correction), and the
 bound holds for that reason, loose by one fragment per window as the
 #4982 correction states. A fragment read back that holds more than was
-recorded makes its window load fewer fragments than `plan_windows`
-replayed; the build log counts such fragments (`fragments_past_recorded`),
-and every scatter differential fixture asserts zero. The test
+recorded can make its window load fewer fragments than `plan_windows`
+replayed; the build follows its charges, not the plan, and goes on unless
+a carry passes the budget. The build log counts such fragments
+(`fragments_past_recorded`), and every scatter differential fixture
+asserts zero. The unit test
+`each_fragment_is_charged_the_larger_of_recorded_and_read_back`
+(`crates/ravel-maintain/src/rlog/scatter_build.rs`) pins both sides of
+the charge: under recorded costs below what every fragment reads back as,
+each fragment is charged its cost as read back and the build's windows
+outnumber the plan's, and under recorded costs at or above it each is
+charged the recorded cost and the plan's windows and carry are the
+build's. The test
 `scatter_windows_charge_at_most_the_budget_and_one_fragment`
 (`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`)
 pins, on three fixtures (F11's long runs with columns absent on odd
