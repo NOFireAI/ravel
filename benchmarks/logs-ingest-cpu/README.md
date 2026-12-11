@@ -506,18 +506,30 @@ clustering key), timed on the thread CPU clock:
   on all rows with one value moves into the run's constant set.
 - RUN-B: the rows classified in writer order before any cell is built, so a
   run-form cell is never copied into the cell tier.
-- RUN-B-CAP: RUN-B with ADR-3853 R6's starting set cap (256 sets per 8,192
-  rows); later runs stay cell-form.
+- RUN-B-CAP: RUN-B with ADR-3853 R6's starting set cap (256 distinct sets
+  per 8,192 rows). A run whose set content is already held shares that set;
+  a run whose content would be a new set past the cap stays cell-form.
+
+The run arms intern set contents and each run column's values, as
+`plan_runs` in ravel-logseg does: runs with the same constant columns and
+values share one set, and the per-arm table reports both runs formed and
+distinct sets per flush. A `set sharing` line reports, per cluster flush,
+how many contents more than one run carries, the run columns, their
+distinct values, and how many columns hold one value over every run.
 
 Two bypass shapes test the case where nothing qualifies: `bypass-sparse`
 splits each stream's rows into new streams of 2 rows, and `bypass-churn`
-makes every attribute value distinct per row.
+changes every attribute value per row (a boolean alternates over its
+stream's rows instead, since it has only two values).
 
-The bench exits 1 when an arm's object differs from `push_columnar`'s on any
-flush, edge fixture or random flush; when a flush's rows fall outside the
-target plus 1,000; when the cell-only arms report runs, the run arms form none
-on the cluster shape or any on a bypass shape, or RUN-A and RUN-B classify
-differently; and when RUN-B-CAP passes its cap. The test target
+The bench stops with exit 1 before the rounds when the fixture cuts fewer
+cluster flushes than `--bypass-flushes`. It exits 1 when an arm's object
+differs from `push_columnar`'s on any flush, edge fixture or random flush;
+when a flush's rows fall outside the target plus 1,000; when the cell-only
+arms report runs, the run arms form none on the cluster shape or any on a
+bypass shape, or RUN-A and RUN-B classify differently; when RUN-B-CAP holds
+more distinct sets than its cap or forms fewer runs than sets; and when
+RUN-B's runs and sets differ from the set sharing count. The test target
 crates/ravel-bench/tests/logs_flush_runs.rs runs the byte checks small. The
 verdict line applies the kill thresholds of
 [run-form-flush-2026-12-11.md](run-form-flush-2026-12-11.md), which holds the
