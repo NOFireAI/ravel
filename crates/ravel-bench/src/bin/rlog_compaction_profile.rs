@@ -3060,6 +3060,14 @@ async fn run_tuned(
         "spill_rows": field_u64(spill_event, "rows"),
         "spill_fragments": field_u64(spill_event, "fragments"),
         "spill_scratch_bytes": field_u64(spill_event, "scratch_bytes"),
+        "spill_run_form_cells": field_u64(spill_event, "run_form_cells"),
+        "spill_cell_form_cells": field_u64(spill_event, "cell_form_cells"),
+        "spill_runs": field_u64(spill_event, "runs"),
+        "spill_run_sets": field_u64(spill_event, "run_sets"),
+        "spill_fragment_rows_mean": field_u64(spill_event, "fragments")
+            .filter(|f| *f > 0)
+            .zip(spill_rows)
+            .map(|(f, rows)| rows as f64 / f as f64),
         "spill_peak_tracked_bytes": field_u64(spill_event, "peak_tracked_bytes"),
         "group_memory_bytes": field_u64(built_event, "group_memory_bytes"),
         "range_workers": field_u64(built_event, "range_workers"),
@@ -3432,6 +3440,18 @@ fn print_table(doc: &Value) {
         f(&r["peaks"]["total_bytes"]),
         f(&sc["spill_peak_tracked_bytes"]),
     );
+    if !sc["spill_fragments"].is_null() {
+        let _ = writeln!(
+            out,
+            "spill tally: fragments {} rows/fragment mean {} | run-form cells {} cell-form cells {} runs {} sets {}",
+            f(&sc["spill_fragments"]),
+            f(&sc["spill_fragment_rows_mean"]),
+            f(&sc["spill_run_form_cells"]),
+            f(&sc["spill_cell_form_cells"]),
+            f(&sc["spill_runs"]),
+            f(&sc["spill_run_sets"]),
+        );
+    }
     if !sc["refusal_detail"].is_null() {
         let _ = writeln!(
             out,

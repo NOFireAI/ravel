@@ -82,7 +82,8 @@ use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_logseg::ranged::RunGatherConfig;
 use ravel_logseg::{
-    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, StreamBlockLoc,
+    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, SetCap,
+    StreamBlockLoc,
 };
 use ravel_object_store::ObjectStoreBackend;
 
@@ -127,15 +128,32 @@ impl SpillParams {
     /// The defaults for a unit run under `config`: a
     /// [`DEFAULT_GROUP_MEMORY_BYTES`] group share, one decode worker per
     /// core of the unit's share ([`CompactorConfig::unit_core_share`]) and
-    /// [`RunGatherConfig::default`].
+    /// [`spill_gather_config`].
     pub(super) fn for_unit(config: &CompactorConfig) -> Self {
         SpillParams {
             group_memory_bytes: DEFAULT_GROUP_MEMORY_BYTES,
             decode_workers: config.unit_core_share(usable_cores()),
             column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
             extent: ExtentConfig::default(),
-            runs: RunGatherConfig::default(),
+            runs: spill_gather_config(),
         }
+    }
+}
+
+/// The spill's gather configuration: [`RunGatherConfig::default`]'s minimum
+/// run, with a set cap of one set per `min_run_rows` rows. A block of `n`
+/// rows holds at most `n / min_run_rows` runs long enough to carry a set, so
+/// this cap never refuses a set: an input block holds hundreds of short
+/// stream runs, each with its own set, against the 256 per 8,192 rows that
+/// [`SetCap::DEFAULT`] admits.
+pub(super) fn spill_gather_config() -> RunGatherConfig {
+    let base = RunGatherConfig::default();
+    RunGatherConfig {
+        set_cap: SetCap {
+            sets: 1,
+            per_rows: base.min_run_rows.max(1),
+        },
+        ..base
     }
 }
 
@@ -1841,6 +1859,24 @@ mod tests {
                 ..ExtentConfig::default()
             },
             runs: RunGatherConfig::default(),
+        }
+    }
+
+    /// The spill's gather cap admits a set for every run a block can hold:
+    /// a block of `n` rows has at most `n / min_run_rows` runs of
+    /// `min_run_rows` rows or more.
+    #[test]
+    fn spill_gather_cap_admits_every_run_a_block_can_hold() {
+        let config = spill_gather_config();
+        assert_eq!(config.min_run_rows, RunGatherConfig::default().min_run_rows);
+        let min_rows = config.min_run_rows.max(1);
+        for n in (0..=1 << 20).step_by(97).chain([1, 4, 5_618, 8_192, 65_536]) {
+            assert!(
+                config.set_cap.sets_for(n) >= n / min_rows,
+                "{n} rows: cap {}, runs {}",
+                config.set_cap.sets_for(n),
+                n / min_rows
+            );
         }
     }
 
