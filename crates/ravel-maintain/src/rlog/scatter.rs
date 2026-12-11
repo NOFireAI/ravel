@@ -619,6 +619,16 @@ fn precheck(
     if let Some(input) = keyed_input {
         return Err(ScatterRefusal::SortDescriptor { input });
     }
+    config_check(config, range_cut)
+}
+
+/// The part of check 1 the configuration alone decides: everything but the
+/// sort descriptor of an input. Admission reads it, through
+/// [`super::scatter_route_available`], before a unit's catalogs are read.
+pub(super) fn config_check(
+    config: &CompactorConfig,
+    range_cut: RangeCut,
+) -> std::result::Result<&Path, ScatterRefusal> {
     let stored_target = config.rlog_stored_target_bytes();
     let memory_target = config.rlog_memory_target_bytes();
     if stored_target < memory_target {
@@ -913,7 +923,9 @@ pub(super) async fn scatter_merge(
     }
 }
 
-/// Log and count a refusal, after the route's scratch is released.
+/// Log and count a refusal, after the route's scratch is released, and tell
+/// admission the bucket's next attempt cannot count on the route
+/// ([`crate::compact::note_route_refused`]).
 fn fall_back(
     unit: &ScatterUnit<'_>,
     refusal: ScatterRefusal,
@@ -923,6 +935,7 @@ fn fall_back(
     if let Some(ledger) = &unit.config.request_ledger {
         ledger.record_scatter_fallback(unit_rows, refusal.label());
     }
+    crate::compact::note_route_refused(unit.config);
     tracing::info!(
         signal = ?unit.bucket.signal,
         shard = unit.bucket.shard,
