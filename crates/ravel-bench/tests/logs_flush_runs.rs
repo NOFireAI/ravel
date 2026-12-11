@@ -13,7 +13,8 @@ mod logs_ingest_cpu;
 mod flush_runs;
 
 use flush_runs::{
-    Arm, RunCounts, byte_check, churn_shape, edge_rows, fuzz_rows, shard_flushes, sparse_shape,
+    Arm, RunCounts, byte_check, churn_shape, edge_rows, fuzz_rows, many_stream_rows, shard_flushes,
+    sparse_shape,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, now_ns};
 
@@ -40,7 +41,7 @@ const EDGE_COUNTS: RunCounts = RunCounts {
 fn edge_fixture_writes_identical_bytes_and_the_expected_runs() {
     let rows = edge_rows();
     byte_check(&rows, 1).expect("every arm writes push_columnar's object");
-    for arm in [Arm::RunA, Arm::RunB] {
+    for arm in [Arm::RunA, Arm::RunB, Arm::RunBCapped] {
         let out = arm.run(&rows, 1).expect("arm runs");
         assert_eq!(out.counts, EDGE_COUNTS, "{}", arm.name());
     }
@@ -92,12 +93,31 @@ fn cluster_flushes_form_runs_and_write_identical_bytes() {
     }
 }
 
+/// 300 streams of 4 rows: 300 runs qualify, and ADR-3853 R6's starting cap
+/// allows max(256, ceil(256 x 1,200 / 8,192)) = 256 sets, so the capped arm
+/// keeps 256 runs and leaves 44 cell-form, with the same bytes.
+#[test]
+fn set_cap_leaves_runs_past_it_cell_form_with_identical_bytes() {
+    let rows = many_stream_rows(300, 4);
+    byte_check(&rows, 3).expect("every arm writes push_columnar's object");
+    let full = Arm::RunB.run(&rows, 3).expect("RUN-B").counts;
+    let capped = Arm::RunBCapped.run(&rows, 3).expect("RUN-B-CAP").counts;
+    assert_eq!(
+        (full.runs, full.sets, full.run_cells),
+        (300, 300, 300 * 4 * 2)
+    );
+    assert_eq!(
+        (capped.runs, capped.sets, capped.run_cells),
+        (256, 256, 256 * 4 * 2)
+    );
+}
+
 #[test]
 fn bypass_shapes_form_no_runs_and_write_identical_bytes() {
     for (i, rows) in small_cluster_flushes().iter().enumerate() {
         for (name, shaped) in [("sparse", sparse_shape(rows)), ("churn", churn_shape(rows))] {
             byte_check(&shaped, i as u64).unwrap_or_else(|e| panic!("{name} {i}: {e:#}"));
-            for arm in [Arm::RunA, Arm::RunB] {
+            for arm in [Arm::RunA, Arm::RunB, Arm::RunBCapped] {
                 let counts = arm.run(&shaped, i as u64).expect("arm").counts;
                 assert_eq!(counts.runs, 0, "{name} flush {i}, {}", arm.name());
             }

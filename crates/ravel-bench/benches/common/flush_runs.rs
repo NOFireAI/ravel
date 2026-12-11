@@ -25,7 +25,7 @@ use ravel_ingest::IngestConfig;
 use ravel_logseg::{
     AttrValue, Bitmap, BloomScope, ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef,
     LogSegError, LogStreamId, ObjectIdentity, RlogConfig, RlogWriter, RunColumn, RunLogBatch,
-    VarBytes, WriteVersion, stream_attrs_bytes,
+    SetCap, VarBytes, WriteVersion, stream_attrs_bytes,
 };
 use ravel_otlp::{LogIngestLimits, NormalizedLogRecord};
 use ravel_server::ipcrypt::IpcryptPolicy;
@@ -436,10 +436,13 @@ pub enum Arm {
     Sorted,
     RunA,
     RunB,
+    /// RUN-B under ADR-3853 R6's per-batch distinct-set cap at its starting
+    /// value: runs past the cap stay cell-form.
+    RunBCapped,
 }
 
 impl Arm {
-    pub const ALL: [Arm; 4] = [Arm::R, Arm::Sorted, Arm::RunA, Arm::RunB];
+    pub const ALL: [Arm; 5] = [Arm::R, Arm::Sorted, Arm::RunA, Arm::RunB, Arm::RunBCapped];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -447,6 +450,7 @@ impl Arm {
             Arm::Sorted => "R-SORTED",
             Arm::RunA => "RUN-A",
             Arm::RunB => "RUN-B",
+            Arm::RunBCapped => "RUN-B-CAP",
         }
     }
 
@@ -459,7 +463,11 @@ impl Arm {
             Arm::R => arm_r(rows, seq),
             Arm::Sorted => arm_sorted(rows, seq),
             Arm::RunA => arm_run_a(rows, seq),
-            Arm::RunB => arm_run_b(rows, seq),
+            Arm::RunB => arm_run_b(rows, seq, None),
+            Arm::RunBCapped => {
+                let cap = SetCap::DEFAULT.sets_for(rows.len());
+                arm_run_b(rows, seq, Some(cap))
+            }
         }
     }
 }
@@ -782,11 +790,16 @@ struct Col<'a> {
     in_set: u32,
 }
 
-/// RUN-B: rows classified in writer order before any cell is built.
-fn arm_run_b(rows: &[NormalizedLogRecord], seq: u64) -> anyhow::Result<ArmOutput> {
+/// RUN-B: rows classified in writer order before any cell is built, with at
+/// most `set_cap` non-empty sets when one is given.
+fn arm_run_b(
+    rows: &[NormalizedLogRecord],
+    seq: u64,
+    set_cap: Option<usize>,
+) -> anyhow::Result<ArmOutput> {
     let t0 = thread_cpu_ns();
     let order = writer_order(rows);
-    let plan = classify_rows(rows, &order)?;
+    let plan = classify_rows(rows, &order, set_cap)?;
     let t1 = thread_cpu_ns();
     let batch = build_run_batch(rows, &order, plan)?;
     let counts = batch.1;
@@ -819,11 +832,14 @@ struct RowPlan<'a> {
 /// attribute resolved to its column (per stream position hints checked by
 /// name and type, then a map by name, as `try_from_rows` resolves them), and
 /// for each stream of at least [`MIN_RUN_ROWS`] rows the columns whose first
-/// occurrence carries one value on every row.
+/// occurrence carries one value on every row. Past `set_cap` non-empty sets,
+/// in writer order, a stream's rows stay cell-form.
 fn classify_rows<'a>(
     rows: &'a [NormalizedLogRecord],
     order: &[u32],
+    set_cap: Option<usize>,
 ) -> anyhow::Result<RowPlan<'a>> {
+    let mut sets_left = set_cap.unwrap_or(usize::MAX);
     let n = order.len();
     let total_attrs: usize = rows.iter().map(|r| r.attrs.len()).sum();
     let mut plan = RowPlan {
@@ -844,7 +860,7 @@ fn classify_rows<'a>(
             e += 1;
         }
         let g = plan.groups.len() as u32;
-        let classify = e - s >= MIN_RUN_ROWS;
+        let classify = e - s >= MIN_RUN_ROWS && sets_left > 0;
         hints.clear();
         touched.clear();
         for (i, &ri) in order[s..e].iter().enumerate() {
@@ -929,6 +945,7 @@ fn classify_rows<'a>(
                 }
             }
             if !members.is_empty() {
+                sets_left -= 1;
                 let lo = plan.attr_start[s] as usize;
                 let hi = plan.attr_start[e] as usize;
                 for a in &mut plan.attr_col[lo..hi] {
@@ -1261,6 +1278,30 @@ pub fn edge_rows() -> Vec<NormalizedLogRecord> {
                 ("e".to_string(), AttrValue::F64(-0.0)),
             ],
         ));
+    }
+    out
+}
+
+/// `streams` streams of `rows_per_stream` rows each, every attribute
+/// constant over its stream, rows arriving round robin over the streams.
+pub fn many_stream_rows(streams: usize, rows_per_stream: usize) -> Vec<NormalizedLogRecord> {
+    let ids: Vec<_> = (0..streams)
+        .map(|st| stream_identity(&format!("many{st}")))
+        .collect();
+    let mut out = Vec::with_capacity(streams * rows_per_stream);
+    for i in 0..rows_per_stream {
+        for (st, id) in ids.iter().enumerate() {
+            out.push(record(
+                id,
+                i as i64,
+                format!("{st}-{i}"),
+                vec![
+                    ("host".to_string(), AttrValue::Str(format!("h{st}"))),
+                    ("replicas".to_string(), AttrValue::I64(st as i64 % 7)),
+                    ("seq".to_string(), AttrValue::I64(i as i64)),
+                ],
+            ));
+        }
     }
     out
 }

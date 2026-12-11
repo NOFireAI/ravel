@@ -23,6 +23,7 @@ use flush_runs::{
     literal_push_columnar, shard_flushes, sparse_shape,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, loadavg, now_ns};
+use ravel_logseg::SetCap;
 use ravel_otlp::NormalizedLogRecord;
 use serde_json::{Value, json};
 
@@ -294,6 +295,13 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                             ));
                         }
                     }
+                    let cap = SetCap::DEFAULT.sets_for(rows.len()) as u64;
+                    if arm == Arm::RunBCapped && out.counts.sets > cap {
+                        failures.push(format!(
+                            "{} flush {fi}: RUN-B-CAP formed {} sets, cap {cap}",
+                            shape.name, out.counts.sets
+                        ));
+                    }
                     sums[si][a][round].add(&out);
                 }
             }
@@ -414,10 +422,11 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         }
         if cfg!(feature = "stage-timing") {
             eprintln!("encode sections (writer clock, wall on this thread), µs per line:");
-            eprintln!(
-                "  {:<14} {:>9} {:>9} {:>9} {:>9}",
-                "section", "R", "R-SORTED", "RUN-A", "RUN-B"
-            );
+            let header: String = Arm::ALL
+                .iter()
+                .map(|a| format!(" {:>10}", a.name()))
+                .collect();
+            eprintln!("  {:<14}{header}", "section");
             for (k, name) in Sections::NAMES.iter().enumerate() {
                 let v: Vec<f64> = (0..Arm::ALL.len())
                     .map(|a| {
@@ -429,10 +438,8 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                         )
                     })
                     .collect();
-                eprintln!(
-                    "  {:<14} {:>9.3} {:>9.3} {:>9.3} {:>9.3}",
-                    name, v[0], v[1], v[2], v[3]
-                );
+                let cells: String = v.iter().map(|x| format!(" {x:>10.3}")).collect();
+                eprintln!("  {name:<14}{cells}");
             }
         }
         shape_json.push(
@@ -446,7 +453,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         if runs_of(Arm::R) != 0 || runs_of(Arm::Sorted) != 0 {
             failures.push(format!("{}: a cell-only arm reported runs", shape.name));
         }
-        for arm in [Arm::RunA, Arm::RunB] {
+        for arm in [Arm::RunA, Arm::RunB, Arm::RunBCapped] {
             let runs = runs_of(arm);
             let ok = if shape.name == "cluster" {
                 runs > 0
