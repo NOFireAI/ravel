@@ -1168,6 +1168,52 @@ type = "f64"
         );
     }
 
+    /// The searchbench logs mapping (ADR-5008 decision 4) declares exactly
+    /// `service.name`, `k8s.pod.name` and `scope.name` as string columns, in
+    /// schema-append order, and `k8s.pod.name` is a resource attribute read out
+    /// of the `ResourceAttributes` map, so it takes part in stream identity.
+    #[test]
+    fn searchbench_mapping_declares_k8s_pod_name() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/searchbench/ravel/otel_logs.mapping.toml");
+        let text = std::fs::read_to_string(&path).expect("searchbench mapping is readable");
+        let mapping = parse_mapping(&text).expect("searchbench mapping parses");
+
+        let (columns, skipped) = derive_columns_from_mapping(&mapping);
+        assert!(skipped.is_empty(), "no f64 entry: {skipped:?}");
+        let str_column = |key: &str| DeclaredTypedColumn {
+            key: key.to_string(),
+            ty: DeclaredColumnType::Str,
+        };
+        assert_eq!(
+            columns,
+            vec![
+                str_column("service.name"),
+                str_column("k8s.pod.name"),
+                str_column("scope.name"),
+            ],
+            "the declared columns are exactly these three string columns"
+        );
+
+        // The derivation declares resource and record attributes alike, so the
+        // entry's kind is pinned on the parsed mapping itself.
+        let resource: Vec<(&str, &str, Option<&str>)> = mapping
+            .resource_attributes
+            .iter()
+            .map(|a| (a.key.as_str(), a.column.as_str(), a.map_key.as_deref()))
+            .collect();
+        assert_eq!(
+            resource,
+            vec![
+                ("service.name", "ServiceName", None),
+                ("k8s.pod.name", "ResourceAttributes", Some("k8s.pod.name")),
+            ],
+            "k8s.pod.name is a resource attribute read by map_key from ResourceAttributes"
+        );
+        let record: Vec<&str> = mapping.attributes.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(record, vec!["scope.name"]);
+    }
+
     /// A key appearing twice across the merged resource+record view is rejected
     /// by the shared `validate_typed_attr_columns` gate, and nothing is written.
     #[tokio::test]

@@ -178,9 +178,17 @@ A `stats.jsonl` line carries these fields:
 | `SeverityText` | `severity_text` |
 | `TraceId`, `SpanId` | `trace_id`, `span_id`. An empty string stores no id, so it reads as NULL |
 | `ServiceName` | Resource attribute `service.name`, declared as a typed column |
+| `ResourceAttributes` key `k8s.pod.name` | Resource attribute `k8s.pod.name` (read with `map_key`), declared as a typed column |
 | `ScopeName` | Record attribute `scope.name`, declared as a typed column |
 
-The three map columns, the schema-URL columns, `ScopeVersion`,
+The resource attributes `service.name` and `k8s.pod.name` together form a
+log stream's identity, which picks its shard. With `service.name` alone the
+corpus has 17 identities and its dominant service sits in one shard; the pod
+splits each service into per-pod streams that spread across the shards
+(ADR-5008 decision 4).
+
+No other key of `ResourceAttributes` is loaded. The `ScopeAttributes` and
+`LogAttributes` map columns, the schema-URL columns, `ScopeVersion`,
 `TimestampTime` and `TraceFlags` are not loaded. No statement reads them.
 
 ## Statements

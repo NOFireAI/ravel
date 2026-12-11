@@ -78,6 +78,22 @@ check "queries.sql: regexp_like in exactly Q16-Q21, Q25-Q27, Q58, Q74, Q82, Q87 
   eq "$(awk -F'\t' '$2 ~ /regexp_like/ { print $1 }' "$TMP/pairs.tsv" | paste -sd' ' -)" \
   "Q16 Q17 Q18 Q19 Q20 Q21 Q25 Q26 Q27 Q58 Q74 Q82 Q87 Q92"
 
+# --- otel_logs.mapping.toml ---------------------------------------------------
+
+# One line per attribute entry: KIND KEY COLUMN MAP_KEY TYPE, "-" for no map_key.
+mapping_entries() {
+  python3 -I -c '
+import sys, tomllib
+logs = tomllib.load(open(sys.argv[1], "rb"))["logs"]
+for kind in ("resource_attribute", "attribute"):
+    for e in logs.get(kind, []):
+        print(kind, e["key"], e["column"], e.get("map_key", "-"), e["type"])
+' "$1"
+}
+check "otel_logs.mapping.toml: resource attributes are service.name from ServiceName and k8s.pod.name from ResourceAttributes by map_key; scope.name is a record attribute" \
+  eq "$(mapping_entries "$ADAPTER/otel_logs.mapping.toml" | paste -sd'|' -)" \
+  "resource_attribute service.name ServiceName - str|resource_attribute k8s.pod.name ResourceAttributes k8s.pod.name str|attribute scope.name ScopeName - str"
+
 # --- query against a stub /api/v1/sql ---------------------------------------
 
 STUB="$TMP/stub"

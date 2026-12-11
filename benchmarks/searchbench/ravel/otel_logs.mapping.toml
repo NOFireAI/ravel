@@ -3,19 +3,26 @@
 # and `ravel-cli typed-attr-column set --from-mapping otel_logs.mapping.toml`.
 #
 # Loaded: Timestamp, Body, SeverityNumber, SeverityText, TraceId, SpanId,
-# ServiceName (resource attribute "service.name") and ScopeName (record
-# attribute "scope.name"). Not loaded: TimestampTime, TraceFlags, the three
-# map columns (ResourceAttributes, ScopeAttributes, LogAttributes),
+# ServiceName (resource attribute "service.name"), ScopeName (record
+# attribute "scope.name") and one key of the ResourceAttributes map,
+# k8s.pod.name (resource attribute "k8s.pod.name", read with map_key). No
+# other key of ResourceAttributes is loaded. Not loaded: TimestampTime,
+# TraceFlags, the ScopeAttributes and LogAttributes map columns,
 # ResourceSchemaUrl, ScopeSchemaUrl and ScopeVersion. No statement in
 # queries.sql reads them.
+#
+# Why k8s.pod.name: resource attributes form the stream identity that routes a
+# row to a shard. With service.name alone the corpus has 17 identities and one
+# dominant service lands in a single shard; adding the pod splits each service
+# into per-pod streams that spread across the shards (ADR-5008 decision 4).
 #
 # TraceId and SpanId are hex strings, empty on rows that carry no id; the
 # loader stores no id for a string that does not decode to the id's width, so
 # an empty cell reads as NULL in SQL (queries.sql's `trace_id IS NOT NULL`).
 #
-# Both attribute entries are declared as typed str columns by
+# All three attribute entries are declared as typed str columns by
 # `typed-attr-column set --from-mapping`, so SQL reads them as the columns
-# "service.name" and "scope.name".
+# "service.name", "k8s.pod.name" and "scope.name".
 
 [logs]
 ts_column = "Timestamp"
@@ -32,6 +39,12 @@ span_id_column = "SpanId"
 [[logs.resource_attribute]]
 key = "service.name"
 column = "ServiceName"
+type = "str"
+
+[[logs.resource_attribute]]
+key = "k8s.pod.name"
+column = "ResourceAttributes"
+map_key = "k8s.pod.name"
 type = "str"
 
 [[logs.attribute]]
