@@ -16040,20 +16040,23 @@ mod tests {
         );
     }
 
-    /// Issue #3513: after a resolve over `RECORDS` unfolded commit records,
-    /// `/metrics` renders the record-cache gauges from the live catalog: the
-    /// commit cache holds `RECORDS` entries charged 896 bytes each (864 for
-    /// the record, 32 for its derivation slot), and the compaction cache,
-    /// which no L1 record reached, renders both families at 0.
+    /// Issue #3513: after a resolve over `RECORDS` unfolded commit records and
+    /// an L1 compaction record over two of them, `/metrics` renders the
+    /// record-cache gauges from the live catalog: the commit cache holds
+    /// `RECORDS` entries charged 896 bytes each (864 for the record, 32 for
+    /// its derivation slot), and the compaction cache holds the one L1 record,
+    /// charged 902 bytes.
     ///
     /// Prove-the-test: render `entries * RECORD_CACHE_ENTRY_BYTES` as the held
-    /// bytes and the commit line reads 5400 against 5376.
+    /// bytes and the commit line reads 5400 against 5376, the compaction line
+    /// 900 against 902.
     #[tokio::test]
     async fn record_cache_gauges_render_the_live_catalogs_charged_bytes() {
         const RECORDS: u64 = 6;
+        const COMPACTION_CHARGE: u64 = 902;
         let tenant = ravel_types::TenantHash([0x71; 16]);
         let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
-        publish_decoded_cache_segments(&store, tenant, RECORDS).await;
+        publish_record_cache_bucket(&store, tenant, DECODED_CACHE_SEALED_HOUR, RECORDS, 2).await;
         let catalog = ravel_catalog::Catalog::new(
             std::sync::Arc::clone(&store) as _,
             ravel_catalog::CatalogConfig {
@@ -16085,7 +16088,11 @@ mod tests {
             )
             .await
             .expect("resolve");
-        assert_eq!(snapshot.segments.len(), RECORDS as usize);
+        assert_eq!(
+            snapshot.segments.len(),
+            RECORDS as usize - 1,
+            "the L1 part replaces its two inputs"
+        );
 
         let charged = 896 * RECORDS;
         assert_ne!(
@@ -16093,19 +16100,24 @@ mod tests {
             RECORDS * ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
             "the fixture tells charged bytes from the planning rate"
         );
+        assert_ne!(
+            COMPACTION_CHARGE,
+            ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
+            "the fixture tells the compaction charge from the planning rate"
+        );
         let lines = rendered_catalog_lines(&catalog);
         assert_eq!(
             samples_of(&lines, held),
             vec![
                 format!("{held}{{mode=\"query\",cache=\"commit\"}} {charged}"),
-                format!("{held}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                format!("{held}{{mode=\"query\",cache=\"compaction\"}} {COMPACTION_CHARGE}"),
             ]
         );
         assert_eq!(
             samples_of(&lines, entries),
             vec![
                 format!("{entries}{{mode=\"query\",cache=\"commit\"}} {RECORDS}"),
-                format!("{entries}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                format!("{entries}{{mode=\"query\",cache=\"compaction\"}} 1"),
             ]
         );
         for family in [held, entries] {
