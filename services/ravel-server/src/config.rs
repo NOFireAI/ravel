@@ -3672,26 +3672,54 @@ pub struct CacheArgs {
     #[arg(long, value_name = "BYTES")]
     pub column_stats_cache_max_bytes: Option<u64>,
 
-    /// Per-tenant byte budget of the catalog's commit-record and compaction-record caches, 45 MB or more; default 45 MB (45000000).
+    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget, at least 90 MB (90000000).
     ///
-    /// The figure is per actively-queried tenant and sits outside the process
-    /// memory budget's shares: neither cache takes a share of
-    /// `--cache-max-bytes`, `--catalog-cache-max-bytes` or
-    /// `--column-stats-cache-max-bytes`, so budget host memory for it
-    /// separately, times the number of tenants queried concurrently
-    /// (ADR-3513). Each cache gets at most half of it. The per-tenant entry
-    /// bound is the capacity derived from `--shards` and `--max-flush-delay`,
-    /// held between the 10,000-entry floor and this budget divided by 1,800
-    /// bytes (900 bytes per entry in each of the two caches), and each cache is
-    /// held to that bound times 900 bytes. So the worst case for one
-    /// actively-queried tenant is at most this figure, both halves enforced
-    /// in bytes: 45 MB unset, 400 MB at `400000000`.
+    /// One budget covers both caches of every tenant (ADR-3513, process-wide
+    /// budget amendment). A tenant's caches grow as its queries need, charged
+    /// at what each entry holds, until the process total reaches this
+    /// figure; past it, the least recently used entries are evicted across
+    /// tenants, never taking a tenant's cache below its floor of 10,000
+    /// entries at the 900-byte planning rate (9,000,000 bytes per cache,
+    /// 18,000,000 per tenant). So the budget holds that many tenants' floors
+    /// (its value divided by 18,000,000); with more tenants than that
+    /// actively queried, the floors win and the caches hold up to 18,000,000
+    /// bytes per tenant, above the budget.
     ///
-    /// Raise it when a tenant's unsealed tail is larger than the default
-    /// 25,000-entry bound holds and every resolve pays a GET per record past
-    /// it. Startup refuses a value below the 45 MB default, the flag together
-    /// with `--disable-cache` (which holds the caches at the floor), and the
-    /// flag in `--mode gateway`, which runs no resolve and no fold, so nothing
+    /// The budget is the fourth hard carve of the process memory budget,
+    /// beside `--cache-max-bytes`, `--catalog-cache-max-bytes` and
+    /// `--column-stats-cache-max-bytes`: it comes out of the shared SQL and
+    /// fetch remainder, and startup refuses a combination of the four that
+    /// reaches the memory budget. Unset, it derives at 2% of the memory
+    /// budget and never below 90,000,000 bytes, except on a memory budget
+    /// below 900,000,000 bytes, where it is 10%; when the memory budget is
+    /// unknown there is no process-wide budget, and each tenant's caches are
+    /// held to the per-tenant bound of
+    /// `--catalog-record-cache-max-bytes-per-tenant` (45 MB by default) as
+    /// before. Startup refuses `0`, the flag together with `--disable-cache`
+    /// (which holds the caches at the 10,000-entry floor with no process
+    /// budget), and the flag in `--mode gateway`, which reads no record
+    /// cache. Read at startup only.
+    #[arg(long, value_name = "BYTES")]
+    pub catalog_record_cache_max_bytes: Option<u64>,
+
+    /// Per-tenant ceiling on the catalog's commit-record and compaction-record caches, 45 MB or more; unset, no per-tenant ceiling under the process-wide budget.
+    ///
+    /// Each cache gets at most half of it. The per-tenant entry bound is the
+    /// capacity derived from `--shards` and `--max-flush-delay`, held between
+    /// the 10,000-entry floor and this budget divided by 1,800 bytes (900
+    /// bytes per entry in each of the two caches), and each cache is held to
+    /// that bound times 900 bytes: 45 MB at `45000000`, 400 MB at
+    /// `400000000`. Set, that bound applies to every tenant under the
+    /// process-wide `--catalog-record-cache-max-bytes`, and the smaller of
+    /// the two binds. Unset, a process with a process-wide budget puts no
+    /// per-tenant bound on the caches (ADR-3513, process-wide budget
+    /// amendment), and a process without one (memory budget unknown, or
+    /// `--disable-cache`) applies the 45 MB default bound per actively
+    /// queried tenant, outside the memory budget's shares.
+    ///
+    /// Startup refuses a value below 45 MB, the flag together with
+    /// `--disable-cache` (which holds the caches at the floor), and the flag
+    /// in `--mode gateway`, which runs no resolve and no fold, so nothing
     /// reads the record caches there. Read at startup only.
     #[arg(long, value_name = "BYTES")]
     pub catalog_record_cache_max_bytes_per_tenant: Option<u64>,
@@ -3828,7 +3856,9 @@ pub struct CacheArgs {
     /// derived capacity (`query::build_catalog`), which is the lowest capacity
     /// short of disabling the resolve path's record cache entirely: 10,000
     /// entries and a 9 MB byte budget in each of the two caches, about 18 MB
-    /// per actively-queried tenant. It cannot be combined with
+    /// per actively-queried tenant, with no process-wide record-cache budget.
+    /// It cannot be combined with `--catalog-record-cache-max-bytes`, the
+    /// process-wide budget, or with
     /// `--catalog-record-cache-max-bytes-per-tenant`, the flag that raises the
     /// record caches' per-tenant budget above its 45 MB default.
     #[arg(long)]
@@ -4992,13 +5022,21 @@ pub struct QueryBudgets {
     /// `query_budgets`, beside the query-path figures, while the two byte
     /// cache caps ride on `ServerConfig` directly.
     pub column_stats_cache_max_bytes: u64,
-    /// The per-tenant byte budget of the catalog's two record caches,
-    /// `--catalog-record-cache-max-bytes-per-tenant` (ADR-3513), default
-    /// `ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT`.
-    /// [`crate::query::build_catalog_for_server`] derives the per-tenant entry
-    /// bound under it. Not a query budget; it rides here for the same reason as
+    /// The per-tenant ceiling on the catalog's two record caches,
+    /// `--catalog-record-cache-max-bytes-per-tenant` (ADR-3513), `None` when
+    /// the flag is unset. [`crate::query::build_catalog_for_server`] derives
+    /// the per-tenant entry bound under it, or under
+    /// `ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT` when it is `None`;
+    /// that bound applies when the flag is set or when
+    /// [`Self::record_cache_max_bytes`] is `None`. Not a query budget; it
+    /// rides here for the same reason as
     /// [`Self::column_stats_cache_max_bytes`].
-    pub record_cache_max_bytes_per_tenant: u64,
+    pub record_cache_max_bytes_per_tenant: Option<u64>,
+    /// The process-wide budget over both record caches of every tenant,
+    /// [`ResolvedPerformanceDefaults::record_cache_max_bytes`] (ADR-3513,
+    /// process-wide budget amendment). `None`: no process-wide budget.
+    /// Default `None`.
+    pub record_cache_max_bytes: Option<u64>,
     /// The MCP surface's settings (ADR-1374). Not a query budget; it rides
     /// here because this is the query-surface configuration `start` receives.
     pub mcp: McpConfig,
@@ -5066,7 +5104,8 @@ impl Default for QueryBudgets {
             store_cost_profile: StoreCostProfile::reference(),
             logs_max_fetch_run_bytes: ravel_query::DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
             column_stats_cache_max_bytes: ravel_catalog::DEFAULT_COLUMN_STATS_CACHE_MAX_BYTES,
-            record_cache_max_bytes_per_tenant: ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT,
+            record_cache_max_bytes_per_tenant: None,
+            record_cache_max_bytes: None,
             mcp: McpConfig::default(),
             agents: AgentsConfig::default(),
             fold_lag_interval: None,
@@ -6019,6 +6058,9 @@ pub struct PerformanceFlags {
     /// `--column-stats-cache-max-bytes` (ADR-1413 decision 5): independent of
     /// both cache flags above.
     pub column_stats_cache_max_bytes: Option<u64>,
+    /// `--catalog-record-cache-max-bytes` (ADR-3513, process-wide budget
+    /// amendment).
+    pub record_cache_max_bytes: Option<u64>,
     /// Whether this deployment's `--store s3`, `gcs` or `azure` points at a
     /// loopback endpoint, computed by [`Cli::store_is_loopback`]: the
     /// same predicate [`Cli::resolve_logs_fetch_policy`] uses. Three derivations
@@ -6157,6 +6199,16 @@ pub struct ResolvedPerformanceDefaults {
     /// `ravel_catalog::DEFAULT_COLUMN_STATS_CACHE_MAX_BYTES` when the budget
     /// is unknown, and `0` in a mode outside the budget (ADR-1413 decision 5).
     pub column_stats_cache_max_bytes: u64,
+    /// Reaches `CatalogConfig::record_cache_budget`
+    /// (`query::build_catalog_for_server`): the process-wide byte budget over
+    /// both record caches of every tenant (ADR-3513, process-wide budget
+    /// amendment), resolved from `--catalog-record-cache-max-bytes`. Unset, it
+    /// derives at `ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT` of
+    /// [`Self::memory_budget_bytes`] and never below
+    /// `ravel_catalog::MIN_RECORD_CACHE_PROCESS_BYTES`. `None` when the budget
+    /// is unknown, under [`Self::cache_disabled`], and in a mode outside the
+    /// budget: no process-wide budget, and the per-tenant bound decides.
+    pub record_cache_max_bytes: Option<u64>,
     /// Reaches `SqlConfig::max_query_bytes`. Never above
     /// [`Self::sql_tenant_max_bytes`].
     pub sql_max_query_bytes: usize,
@@ -6291,6 +6343,12 @@ pub struct PerformanceSources {
     pub cache_max_bytes: &'static str,
     pub catalog_cache_max_bytes: &'static str,
     pub column_stats_cache_max_bytes: &'static str,
+    /// [`ResolvedPerformanceDefaults::record_cache_max_bytes`]'s:
+    /// [`PERF_SOURCE_FLAG`], [`PERF_SOURCE_BUDGET_CARVE`],
+    /// [`PERF_SOURCE_FALLBACK`] when the budget is unknown (no process-wide
+    /// budget), or [`PERF_SOURCE_NOT_APPLICABLE`] under `--disable-cache` and
+    /// in a mode outside the budget.
+    pub record_cache_max_bytes: &'static str,
     pub sql_max_query_bytes: &'static str,
     pub sql_tenant_max_bytes: &'static str,
     pub query_deadline: &'static str,
@@ -6707,12 +6765,32 @@ pub fn resolve_performance_defaults(
     // share plus the catalog and column-statistics shares).
     // A mode outside the budget is charged nothing either: its caches are
     // never read through, so an explicit ceiling there bounds no memory.
+    // ADR-3513, process-wide budget amendment: one byte budget over both
+    // record caches of every tenant, the fourth hard carve. Derived only from
+    // a known budget; with the budget unknown, under --disable-cache, or in a
+    // mode outside the budget there is none, and the per-tenant bound decides
+    // as before.
+    let (record_cache_max_bytes, record_cache_source) = match flags.record_cache_max_bytes {
+        _ if flags.disable_cache || flags.memory_budget_not_applicable => {
+            (None, PERF_SOURCE_NOT_APPLICABLE)
+        }
+        Some(n) => (Some(n), PERF_SOURCE_FLAG),
+        None if memory_budget_known => (
+            Some(ravel_catalog::derive_record_cache_process_max_bytes(
+                memory_budget_bytes,
+            )),
+            PERF_SOURCE_BUDGET_CARVE,
+        ),
+        None => (None, PERF_SOURCE_FALLBACK),
+    };
+
     let memory_hard_caps_bytes = if flags.disable_cache || flags.memory_budget_not_applicable {
         0
     } else {
         cache_max_bytes
             .saturating_add(catalog_cache_max_bytes)
             .saturating_add(column_stats_cache_max_bytes)
+            .saturating_add(record_cache_max_bytes.unwrap_or(0))
     };
     let memory_remainder_bytes = memory_budget_bytes.saturating_sub(memory_hard_caps_bytes);
 
@@ -6805,6 +6883,7 @@ pub fn resolve_performance_defaults(
         cache_max_bytes,
         catalog_cache_max_bytes,
         column_stats_cache_max_bytes,
+        record_cache_max_bytes,
         sql_max_query_bytes,
         sql_tenant_max_bytes,
         query_deadline,
@@ -6827,6 +6906,7 @@ pub fn resolve_performance_defaults(
             cache_max_bytes: cache_source,
             catalog_cache_max_bytes: catalog_cache_source,
             column_stats_cache_max_bytes: column_stats_cache_source,
+            record_cache_max_bytes: record_cache_source,
             sql_max_query_bytes: query_bytes_source,
             sql_tenant_max_bytes: tenant_source,
             query_deadline: deadline_source,
@@ -6868,8 +6948,11 @@ pub struct MemoryBudgetExceeded {
     pub catalog_cache_max_bytes: u64,
     /// The resolved column-statistics cache ceiling (ADR-1413 decision 5).
     pub column_stats_cache_max_bytes: u64,
+    /// The resolved process-wide record-cache budget (ADR-3513), `0` when
+    /// there is none.
+    pub record_cache_max_bytes: u64,
     /// `cache_max_bytes + catalog_cache_max_bytes +
-    /// column_stats_cache_max_bytes`.
+    /// column_stats_cache_max_bytes + record_cache_max_bytes`.
     pub hard_caps_total: u64,
     /// The budget the three hard caps were checked against.
     pub memory_budget_bytes: u64,
@@ -6880,12 +6963,13 @@ impl std::fmt::Display for MemoryBudgetExceeded {
         write!(
             f,
             "cache_max_bytes ({}) + catalog_cache_max_bytes ({}) + \
-             column_stats_cache_max_bytes ({}) = {} bytes leaves no strictly positive \
-             remainder of memory_budget_bytes ({} bytes) for the shared SQL/fetch memory \
-             budget; ",
+             column_stats_cache_max_bytes ({}) + catalog_record_cache_max_bytes ({}) = {} \
+             bytes leaves no strictly positive remainder of memory_budget_bytes ({} bytes) \
+             for the shared SQL/fetch memory budget; ",
             self.cache_max_bytes,
             self.catalog_cache_max_bytes,
             self.column_stats_cache_max_bytes,
+            self.record_cache_max_bytes,
             self.hard_caps_total,
             self.memory_budget_bytes
         )?;
@@ -6906,8 +6990,9 @@ impl std::fmt::Display for MemoryBudgetExceeded {
             )
         } else {
             f.write_str(
-                "lower --cache-max-bytes, --catalog-cache-max-bytes or \
-                 --column-stats-cache-max-bytes, or raise the host's available memory",
+                "lower --cache-max-bytes, --catalog-cache-max-bytes, \
+                 --column-stats-cache-max-bytes or --catalog-record-cache-max-bytes, or raise \
+                 the host's available memory",
             )
         }
     }
@@ -7018,6 +7103,7 @@ impl ResolvedPerformanceDefaults {
                 cache_max_bytes: self.cache_max_bytes,
                 catalog_cache_max_bytes: self.catalog_cache_max_bytes,
                 column_stats_cache_max_bytes: self.column_stats_cache_max_bytes,
+                record_cache_max_bytes: self.record_cache_max_bytes.unwrap_or(0),
                 hard_caps_total: self.memory_hard_caps_bytes,
                 memory_budget_bytes: self.memory_budget_bytes,
             });
@@ -7168,6 +7254,22 @@ impl ResolvedPerformanceDefaults {
             source = self.sources.column_stats_cache_max_bytes,
             "performance default resolved"
         );
+        // ADR-3513, process-wide budget amendment: the fourth hard carve, or
+        // `none` when there is no process-wide budget.
+        match self.record_cache_max_bytes {
+            Some(value) => tracing::info!(
+                setting = "catalog_record_cache_max_bytes",
+                value,
+                source = self.sources.record_cache_max_bytes,
+                "performance default resolved"
+            ),
+            None => tracing::info!(
+                setting = "catalog_record_cache_max_bytes",
+                value = "none",
+                source = self.sources.record_cache_max_bytes,
+                "performance default resolved"
+            ),
+        }
         // ADR-1170 decision 3/4: the budget the three caches above were carved
         // from, the reserve subtracted to get it, the sum of the three hard
         // caps, and what's left for the shared SQL/fetch accountant. One line
@@ -9029,10 +9131,8 @@ impl Cli {
             store_cost_profile: self.resolve_store_cost_profile()?,
             logs_max_fetch_run_bytes: self.query.logs_max_fetch_run_bytes,
             column_stats_cache_max_bytes: resolved.column_stats_cache_max_bytes,
-            record_cache_max_bytes_per_tenant: self
-                .cache
-                .catalog_record_cache_max_bytes_per_tenant
-                .unwrap_or(ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT),
+            record_cache_max_bytes_per_tenant: self.cache.catalog_record_cache_max_bytes_per_tenant,
+            record_cache_max_bytes: resolved.record_cache_max_bytes,
             mcp: McpConfig {
                 enabled: self.mcp_server.mcp,
                 allowed_origins: self.mcp_server.mcp_allowed_origins.clone(),
@@ -10094,6 +10194,37 @@ impl Cli {
             );
         }
 
+        // ADR-3513, process-wide budget amendment: the process budget applies
+        // only where something reads the record caches, and never beside
+        // --disable-cache, which holds them at the flat floor.
+        if let Some(budget) = self.cache.catalog_record_cache_max_bytes {
+            if budget == 0 {
+                anyhow::bail!(
+                    "--catalog-record-cache-max-bytes '0' gives the record caches no process-wide \
+                     budget to hold: every tenant would sit at its {}-byte floor per cache. \
+                     Omit the flag to derive the budget, or set a positive byte count.",
+                    ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE
+                );
+            }
+            if self.cache.disable_cache {
+                anyhow::bail!(
+                    "--catalog-record-cache-max-bytes was set with --disable-cache: \
+                     --disable-cache holds the record caches at the {}-entry floor with no \
+                     process-wide budget, so the budget would be inert. Drop one of the two flags.",
+                    ravel_catalog::DEFAULT_CACHE_CAPACITY_PER_TENANT
+                );
+            }
+            if !self.mode.reads_record_caches() {
+                anyhow::bail!(
+                    "--catalog-record-cache-max-bytes was set with --mode {}: that mode runs no \
+                     resolve and no fold, so nothing reads the record caches and the budget \
+                     would be inert. It applies in --mode all, query and maintain. Drop the \
+                     flag, or run one of those modes.",
+                    format!("{:?}", self.mode).to_lowercase()
+                );
+            }
+        }
+
         // ADR-3513: the record-cache budget only ever raises the entry bound,
         // and only where something reads the record caches.
         if let Some(budget) = self.cache.catalog_record_cache_max_bytes_per_tenant {
@@ -10794,6 +10925,7 @@ impl Cli {
             cache_max_bytes: self.cache.cache_max_bytes,
             catalog_cache_max_bytes: self.cache.catalog_cache_max_bytes,
             column_stats_cache_max_bytes: self.cache.column_stats_cache_max_bytes,
+            record_cache_max_bytes: self.cache.catalog_record_cache_max_bytes,
             store_is_loopback: self.store_is_loopback(),
             sql_max_query_bytes: self.sql.sql_max_query_bytes,
             sql_tenant_max_bytes: self.sql.sql_tenant_max_bytes,
@@ -12334,7 +12466,7 @@ mod tests {
 
         for needle in [
             format!("{budget_mb} MB or more"),
-            format!("default {budget_mb} MB ({budget})"),
+            "unset, no per-tenant ceiling under the process-wide budget".to_owned(),
         ] {
             assert!(
                 short.contains(&needle),
@@ -12342,8 +12474,12 @@ mod tests {
             );
         }
         for needle in [
-            "per actively-queried tenant and sits outside the process memory budget's shares"
-                .to_owned(),
+            format!(
+                "a process without one (memory budget unknown, or `--disable-cache`) applies \
+                 the {budget_mb} MB default bound per actively queried tenant, outside the \
+                 memory budget's shares"
+            ),
+            "the smaller of the two binds".to_owned(),
             format!(
                 "between the {}-entry floor and this budget divided by {} bytes ({} bytes per \
                  entry in each of the two caches)",
@@ -12351,15 +12487,8 @@ mod tests {
                 grouped(pair),
                 ravel_catalog::RECORD_CACHE_ENTRY_BYTES
             ),
-            format!(
-                "the worst case for one actively-queried tenant is at most this figure, both \
-                 halves enforced in bytes: {budget_mb} MB unset"
-            ),
-            format!(
-                "default {}-entry bound",
-                grouped(ravel_catalog::MAX_CACHE_CAPACITY_PER_TENANT as u64)
-            ),
-            format!("refuses a value below the {budget_mb} MB default"),
+            format!("{budget_mb} MB at `{budget}`"),
+            format!("refuses a value below {budget_mb} MB"),
             "together with `--disable-cache`".to_owned(),
             "in `--mode gateway`".to_owned(),
         ] {
@@ -12388,7 +12517,8 @@ mod tests {
     }
 
     /// The budget reaches `QueryBudgets` through `Cli::query_budgets`, the
-    /// path `main` builds `ServerConfig` with; unset it is the 45 MB default.
+    /// path `main` builds `ServerConfig` with; unset it is `None`, and the
+    /// catalog derives the bound under the 45 MB default.
     #[test]
     fn record_cache_budget_flag_reaches_query_budgets() {
         let unset = cli(&[]);
@@ -12397,7 +12527,7 @@ mod tests {
                 .query_budgets(&resolved_from(&unset))
                 .expect("budgets resolve")
                 .record_cache_max_bytes_per_tenant,
-            ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT
+            None
         );
         let set = cli(&["--catalog-record-cache-max-bytes-per-tenant", "400000000"]);
         set.validate().expect("400 MB validates in --mode all");
@@ -12405,7 +12535,7 @@ mod tests {
             set.query_budgets(&resolved_from(&set))
                 .expect("budgets resolve")
                 .record_cache_max_bytes_per_tenant,
-            400_000_000
+            Some(400_000_000)
         );
     }
 
@@ -12481,6 +12611,249 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{args:?} accepts the budget: {err}"));
         }
         assert!(!Mode::Gateway.reads_record_caches());
+    }
+
+    /// `--catalog-record-cache-max-bytes`'s help states its derivation, the
+    /// floor per cache and per tenant, and the floors-win arithmetic, every
+    /// figure computed from the catalog constants.
+    ///
+    /// RED: change `RECORD_CACHE_PROCESS_MEMORY_PERCENT` to 3 and the short
+    /// help assertion reads "2%" against "3%".
+    #[test]
+    fn process_record_cache_budget_help_states_the_figures_the_constants_derive() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "catalog_record_cache_max_bytes")
+            .expect("--catalog-record-cache-max-bytes is defined on the command");
+        let short = arg.get_help().expect("short help").to_string();
+        let help = arg.get_long_help().expect("long help").to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let grouped = |n: u64| {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        let min = ravel_catalog::MIN_RECORD_CACHE_PROCESS_BYTES;
+        let floor = ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE;
+        let tenant_floor = floor * ravel_catalog::RECORD_CACHES_PER_TENANT;
+        let short_needle = format!(
+            "default {}% of the memory budget, at least {} MB ({min})",
+            ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
+            min / 1_000_000
+        );
+        assert!(short.contains(&short_needle), "{short_needle:?}: {short}");
+        for needle in [
+            format!(
+                "floor of {} entries at the {}-byte planning rate ({} bytes per cache, {} per \
+                 tenant)",
+                grouped(ravel_catalog::DEFAULT_CACHE_CAPACITY_PER_TENANT as u64),
+                ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
+                grouped(floor),
+                grouped(tenant_floor)
+            ),
+            format!("its value divided by {}", grouped(tenant_floor)),
+            format!(
+                "the caches hold up to {} bytes per tenant, above the budget",
+                grouped(tenant_floor)
+            ),
+            format!(
+                "derives at {}% of the memory budget and never below {} bytes",
+                ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
+                grouped(min)
+            ),
+            format!(
+                "except on a memory budget below {} bytes, where it is {}%",
+                grouped(min * 100 / ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT),
+                ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT
+            ),
+            "the fourth hard carve".to_owned(),
+            "Startup refuses `0`".to_owned(),
+            "in `--mode gateway`".to_owned(),
+        ] {
+            assert!(
+                help.contains(&needle),
+                "long help must state {needle:?}: {help}"
+            );
+        }
+    }
+
+    /// The process-wide record-cache budget (ADR-3513, process-wide budget
+    /// amendment) derives at 2% of a known memory budget, never below
+    /// 90,000,000 bytes, reaches `QueryBudgets`, and is the fourth hard cap:
+    /// the reference host's 30,064,771,072-byte budget gives 601,295,421, and
+    /// the hard caps grow by exactly that. Unknown memory, `--disable-cache`
+    /// and `--mode gateway` give none; the flag wins verbatim.
+    ///
+    /// RED: leave `record_cache_max_bytes` out of `memory_hard_caps_bytes` and
+    /// the hard-caps assertion reads 601,295,421 short.
+    #[test]
+    fn process_record_cache_budget_derives_and_is_a_hard_carve() {
+        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        assert_eq!(derived.memory_budget_bytes, 30_064_771_072);
+        assert_eq!(derived.record_cache_max_bytes, Some(601_295_421));
+        assert_eq!(
+            derived.memory_hard_caps_bytes,
+            derived.cache_max_bytes
+                + derived.catalog_cache_max_bytes
+                + derived.column_stats_cache_max_bytes
+                + 601_295_421
+        );
+        assert_eq!(
+            derived.memory_remainder_bytes,
+            derived.memory_budget_bytes - derived.memory_hard_caps_bytes
+        );
+
+        let small = resolve_performance_defaults(
+            reference_host(),
+            PerformanceFlags {
+                memory_budget_bytes: Some(1_000_000_000),
+                ..PerformanceFlags::default()
+            },
+        );
+        assert_eq!(
+            small.record_cache_max_bytes,
+            Some(90_000_000),
+            "2% of 1 GB is 20 MB, below the 90 MB minimum"
+        );
+
+        let unknown = resolve_performance_defaults(
+            HostProfile::new(REFERENCE_CORES, None, None, None, None, None),
+            PerformanceFlags::default(),
+        );
+        assert_eq!(unknown.record_cache_max_bytes, None);
+
+        for flags in [
+            PerformanceFlags {
+                disable_cache: true,
+                ..PerformanceFlags::default()
+            },
+            PerformanceFlags {
+                memory_budget_not_applicable: true,
+                ..PerformanceFlags::default()
+            },
+        ] {
+            let resolved = resolve_performance_defaults(reference_host(), flags);
+            assert_eq!(resolved.record_cache_max_bytes, None, "{flags:?}");
+        }
+
+        let set = cli(&["--catalog-record-cache-max-bytes", "123456789"]);
+        set.validate().expect("the flag validates in --mode all");
+        let resolved = resolved_from(&set);
+        assert_eq!(resolved.record_cache_max_bytes, Some(123_456_789));
+        assert_eq!(
+            set.query_budgets(&resolved)
+                .expect("budgets resolve")
+                .record_cache_max_bytes,
+            Some(123_456_789)
+        );
+        let unset = cli(&[]);
+        assert_eq!(
+            unset
+                .query_budgets(&resolved_from(&unset))
+                .expect("budgets resolve")
+                .record_cache_max_bytes,
+            Some(601_295_421)
+        );
+    }
+
+    /// Startup refuses a process-wide record-cache budget that, with the
+    /// three cache carves, reaches the memory budget, and names the flag.
+    #[test]
+    fn process_record_cache_budget_counts_in_the_startup_refusal() {
+        let cli = Cli::try_parse_from([
+            "ravel-server",
+            "--memory-budget-bytes",
+            "1000000000",
+            "--catalog-record-cache-max-bytes",
+            "700000000",
+        ])
+        .expect("flags parse");
+        let err = cli
+            .resolve_performance(reference_host())
+            .expect_err("320 MB of carves plus 700 MB reach a 1 GB budget");
+        let exceeded = err
+            .downcast_ref::<MemoryBudgetExceeded>()
+            .expect("typed MemoryBudgetExceeded error");
+        assert_eq!(exceeded.record_cache_max_bytes, 700_000_000);
+        assert_eq!(
+            exceeded.hard_caps_total,
+            exceeded.cache_max_bytes
+                + exceeded.catalog_cache_max_bytes
+                + exceeded.column_stats_cache_max_bytes
+                + 700_000_000
+        );
+        let message = exceeded.to_string();
+        assert!(
+            message.contains("catalog_record_cache_max_bytes (700000000)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--catalog-record-cache-max-bytes"),
+            "{message}"
+        );
+    }
+
+    /// Startup refuses the process-wide flag at `0`, beside `--disable-cache`
+    /// and in `--mode gateway`, naming it; the three modes that read the
+    /// record caches accept it, alone or beside the per-tenant flag.
+    #[test]
+    fn process_record_cache_budget_is_refused_where_it_would_be_inert() {
+        for (args, prefix) in [
+            (
+                vec!["--catalog-record-cache-max-bytes", "0"],
+                "--catalog-record-cache-max-bytes '0'",
+            ),
+            (
+                vec![
+                    "--catalog-record-cache-max-bytes",
+                    "100000000",
+                    "--disable-cache",
+                ],
+                "--catalog-record-cache-max-bytes was set with --disable-cache",
+            ),
+            (
+                vec![
+                    "--mode",
+                    "gateway",
+                    "--catalog-record-cache-max-bytes",
+                    "100000000",
+                ],
+                "--catalog-record-cache-max-bytes was set with --mode gateway",
+            ),
+        ] {
+            let err = cli(&args)
+                .validate()
+                .expect_err("an inert process-wide budget must refuse startup");
+            assert!(err.to_string().starts_with(prefix), "{args:?}: {err}");
+        }
+
+        let key = fragment_key_tmp();
+        let key_path = key.path().to_str().expect("utf8");
+        for args in [
+            vec!["--mode", "all"],
+            vec!["--mode", "query"],
+            vec!["--mode", "maintain", "--maintain-key-file", key_path],
+        ] {
+            let mut argv = args.clone();
+            argv.extend([
+                "--catalog-record-cache-max-bytes",
+                "100000000",
+                "--catalog-record-cache-max-bytes-per-tenant",
+                "45000000",
+            ]);
+            cli(&argv)
+                .validate()
+                .unwrap_or_else(|err| panic!("{args:?} accepts the budget: {err}"));
+        }
     }
 
     /// Records every event at `level` as one combined string (`" name=value"`
@@ -15096,10 +15469,12 @@ mod tests {
         assert_eq!(resolved.catalog_cache_max_bytes, 1_503_238_553);
         // The column-statistics cache's 2% (ADR-1413 decision 5), truncated.
         assert_eq!(resolved.column_stats_cache_max_bytes, 601_295_421);
-        // All three hard caps together, and what the derivation leaves for the
+        // The process-wide record-cache budget's 2% (ADR-3513), truncated.
+        assert_eq!(resolved.record_cache_max_bytes, Some(601_295_421));
+        // All four hard caps together, and what the derivation leaves for the
         // shared SQL/fetch MemoryBudget accountant: budget = hard_caps + remainder.
-        assert_eq!(resolved.memory_hard_caps_bytes, 9_620_726_742);
-        assert_eq!(resolved.memory_remainder_bytes, 20_444_044_330);
+        assert_eq!(resolved.memory_hard_caps_bytes, 10_222_022_163);
+        assert_eq!(resolved.memory_remainder_bytes, 19_842_748_909);
         assert_eq!(resolved.sql_max_query_bytes, 16_106_127_360);
         assert_eq!(resolved.sql_tenant_max_bytes, 16_106_127_360);
         assert_eq!(resolved.max_segments, 1_000_000);
@@ -15158,14 +15533,16 @@ mod tests {
         assert_eq!(resolved.catalog_cache_max_bytes, 322_122_547);
         // Column-statistics cache is 2% of the same budget, truncated.
         assert_eq!(resolved.column_stats_cache_max_bytes, 128_849_018);
-        assert_eq!(resolved.memory_hard_caps_bytes, 2_061_584_301);
-        assert_eq!(resolved.memory_remainder_bytes, 4_380_866_643);
+        // So is the process-wide record-cache budget (ADR-3513).
+        assert_eq!(resolved.record_cache_max_bytes, Some(128_849_018));
+        assert_eq!(resolved.memory_hard_caps_bytes, 2_190_433_319);
+        assert_eq!(resolved.memory_remainder_bytes, 4_252_017_625);
         // The 50%-of-total derived figure (4,294,967,296) exceeds
         // SQL_POOL_REMAINDER_CAP_PERCENT of the remainder above, so
         // ADR-1170, amended by issue #2367 item 3, caps both pools down to
-        // 90% of 4,380,866,643, truncated.
-        assert_eq!(resolved.sql_max_query_bytes, 3_942_779_978);
-        assert_eq!(resolved.sql_tenant_max_bytes, 3_942_779_978);
+        // 90% of 4,252,017,625, truncated.
+        assert_eq!(resolved.sql_max_query_bytes, 3_826_815_862);
+        assert_eq!(resolved.sql_tenant_max_bytes, 3_826_815_862);
         assert!(resolved.sql_pools_remainder_capped);
         // The two host-independent rules do not shrink with the host: a
         // segment-count cap and a deadline are not resident bytes.
@@ -15387,6 +15764,7 @@ mod tests {
             cache_max_bytes: 8 * 1024 * 1024 * 1024,
             catalog_cache_max_bytes: 8 * 1024 * 1024 * 1024,
             column_stats_cache_max_bytes: 0,
+            record_cache_max_bytes: 0,
             hard_caps_total: 16 * 1024 * 1024 * 1024,
             memory_budget_bytes: 14 * 1024 * 1024 * 1024,
         };
@@ -15956,20 +16334,22 @@ mod tests {
         );
     }
 
-    /// `memory_hard_caps_bytes` is the exact sum of the three cache caps, and
-    /// `0` under `--disable-cache`, which builds none of them.
+    /// `memory_hard_caps_bytes` is the exact sum of the three cache caps and
+    /// the process-wide record-cache budget, and `0` under `--disable-cache`,
+    /// which builds none of the caches and runs no process-wide budget.
     ///
     /// Prove-the-test: leave `column_stats_cache_max_bytes` out of the
-    /// hard-caps sum and the derived row reads 9,019,431,321 against
-    /// 9,620,726,742 and the flagged row 3,000 against 7,000.
+    /// hard-caps sum and the derived row reads 9,620,726,742 against
+    /// 10,222,022,163 and the flagged row 11,000 against 15,000.
     #[test]
     fn hard_caps_are_the_exact_sum_of_the_three_caches() {
         let derived = resolved_from(&cli(&[]));
         assert_eq!(derived.cache_max_bytes, 7_516_192_768);
         assert_eq!(derived.catalog_cache_max_bytes, 1_503_238_553);
         assert_eq!(derived.column_stats_cache_max_bytes, 601_295_421);
-        assert_eq!(derived.memory_hard_caps_bytes, 9_620_726_742);
-        assert_eq!(derived.memory_remainder_bytes, 20_444_044_330);
+        assert_eq!(derived.record_cache_max_bytes, Some(601_295_421));
+        assert_eq!(derived.memory_hard_caps_bytes, 10_222_022_163);
+        assert_eq!(derived.memory_remainder_bytes, 19_842_748_909);
 
         let flagged = resolved_from(&cli(&[
             "--cache-max-bytes",
@@ -15978,9 +16358,11 @@ mod tests {
             "2000",
             "--column-stats-cache-max-bytes",
             "4000",
+            "--catalog-record-cache-max-bytes",
+            "8000",
         ]));
-        assert_eq!(flagged.memory_hard_caps_bytes, 7_000);
-        assert_eq!(flagged.memory_remainder_bytes, 30_064_764_072);
+        assert_eq!(flagged.memory_hard_caps_bytes, 15_000);
+        assert_eq!(flagged.memory_remainder_bytes, 30_064_756_072);
 
         let disabled = resolved_from(&cli(&["--disable-cache"]));
         assert_eq!(disabled.column_stats_cache_max_bytes, 601_295_421);
@@ -15989,10 +16371,10 @@ mod tests {
     }
 
     /// The startup refusal counts the column-statistics cap: caps of
-    /// 400,000,000 + 400,000,000 against a 1,000,000,000-byte budget leave
-    /// room on their own, and a 200,000,000-byte column-statistics cap
-    /// brings the sum to exactly the budget, which refuses. One byte less
-    /// starts with a 1-byte remainder.
+    /// 400,000,000 + 300,000,000 and a 100,000,000-byte record-cache budget
+    /// against a 1,000,000,000-byte budget leave room on their own, and a
+    /// 200,000,000-byte column-statistics cap brings the sum to exactly the
+    /// budget, which refuses. One byte less starts with a 1-byte remainder.
     ///
     /// Prove-the-test: leave `column_stats_cache_max_bytes` out of the
     /// hard-caps sum and `expect_err` panics on `Ok` (800,000,000 is below
@@ -16005,7 +16387,9 @@ mod tests {
             "--cache-max-bytes",
             "400000000",
             "--catalog-cache-max-bytes",
-            "400000000",
+            "300000000",
+            "--catalog-record-cache-max-bytes",
+            "100000000",
         ];
         let two_caps = cli(&[&base[..], &["--column-stats-cache-max-bytes", "0"]].concat())
             .resolve_performance(reference_host())
@@ -16019,8 +16403,9 @@ mod tests {
             .downcast_ref::<MemoryBudgetExceeded>()
             .expect("typed MemoryBudgetExceeded error");
         assert_eq!(exceeded.cache_max_bytes, 400_000_000);
-        assert_eq!(exceeded.catalog_cache_max_bytes, 400_000_000);
+        assert_eq!(exceeded.catalog_cache_max_bytes, 300_000_000);
         assert_eq!(exceeded.column_stats_cache_max_bytes, 200_000_000);
+        assert_eq!(exceeded.record_cache_max_bytes, 100_000_000);
         assert_eq!(exceeded.hard_caps_total, 1_000_000_000);
         assert_eq!(exceeded.memory_budget_bytes, 1_000_000_000);
         let message = exceeded.to_string();
@@ -16261,7 +16646,8 @@ mod tests {
     /// ADR-2023 the two flags bound their own cache independently, so both
     /// must be set explicitly to make their sum exceed half the reference
     /// host's 30,064,771,072-byte budget. The column-statistics cap is set
-    /// to 0 so the total is the two flags alone.
+    /// to 0, so the total is the two flags and the record-cache budget's
+    /// derived 601,295,421 (ADR-3513).
     ///
     /// Prove-the-test: replace `self.memory_hard_caps_bytes >=
     /// self.memory_budget_bytes` in `check_memory_budget` with `false` and
@@ -16289,14 +16675,15 @@ mod tests {
         assert_eq!(exceeded.cache_max_bytes, 20_000_000_000);
         assert_eq!(exceeded.catalog_cache_max_bytes, 20_000_000_000);
         assert_eq!(exceeded.column_stats_cache_max_bytes, 0);
-        assert_eq!(exceeded.hard_caps_total, 40_000_000_000);
+        assert_eq!(exceeded.record_cache_max_bytes, 601_295_421);
+        assert_eq!(exceeded.hard_caps_total, 40_601_295_421);
         assert_eq!(exceeded.memory_budget_bytes, 30_064_771_072);
 
         // Every figure an operator needs to act on the refusal is in the
         // message itself, not just the typed struct.
         let message = exceeded.to_string();
         assert!(message.contains("20000000000"));
-        assert!(message.contains("40000000000"));
+        assert!(message.contains("40601295421"));
         assert!(message.contains("30064771072"));
     }
 
@@ -16334,9 +16721,11 @@ mod tests {
             "--cache-max-bytes",
             &half.to_string(),
             "--catalog-cache-max-bytes",
-            &half.to_string(),
+            &(half - 1_000).to_string(),
             "--column-stats-cache-max-bytes",
             "0",
+            "--catalog-record-cache-max-bytes",
+            "1000",
         ])
         .expect("flags parse");
         let err = cli
@@ -16970,9 +17359,10 @@ mod tests {
         for (setting, value) in [
             ("memory_budget_bytes", "30064771072"),
             ("memory_overhead_reserve_bytes", "2147483648"),
-            ("memory_hard_caps_bytes", "9620726742"),
-            ("memory_remainder_bytes", "20444044330"),
+            ("memory_hard_caps_bytes", "10222022163"),
+            ("memory_remainder_bytes", "19842748909"),
             ("column_stats_cache_max_bytes", "601295421"),
+            ("catalog_record_cache_max_bytes", "601295421"),
         ] {
             let needle = format!("setting=\"{setting}\"");
             let occurrences = joined.matches(&needle).count();
@@ -24453,8 +24843,9 @@ mod tests {
     /// `derived-available` budget of 27,775,004,672 B, a loopback store's
     /// fetcher cache is `floor(budget * 24 / 100)` = 6,666,001,121 B, the
     /// catalog cache keeps its 5% (1,388,750,233 B), the column-statistics
-    /// cache its 2% (555,500,093 B), and the remainder the SQL pools and logs
-    /// fetches share is 19,164,753,225 B. A remote S3 endpoint on the same
+    /// cache its 2% (555,500,093 B), the process-wide record-cache budget its
+    /// 2% (555,500,093 B), and the remainder the SQL pools and logs fetches
+    /// share is 18,609,253,132 B. A remote S3 endpoint on the same
     /// host keeps the 25% carve, 6,943,751,168 B, and the same 555,500,093 B
     /// column-statistics cap.
     /// The startup line for `cache_max_bytes` names the loopback value and
@@ -24491,14 +24882,16 @@ mod tests {
         );
         assert_eq!(resolved.catalog_cache_max_bytes, 1_388_750_233);
         assert_eq!(resolved.column_stats_cache_max_bytes, 555_500_093);
-        assert_eq!(resolved.memory_hard_caps_bytes, 8_610_251_447);
-        assert_eq!(resolved.memory_remainder_bytes, 19_164_753_225);
+        assert_eq!(resolved.record_cache_max_bytes, Some(555_500_093));
+        assert_eq!(resolved.memory_hard_caps_bytes, 9_165_751_540);
+        assert_eq!(resolved.memory_remainder_bytes, 18_609_253_132);
         assert_eq!(
             resolved.memory_remainder_bytes,
             AVAILABLE_ADR_EXPECTED_BUDGET_BYTES
                 - resolved.cache_max_bytes
                 - resolved.catalog_cache_max_bytes
                 - resolved.column_stats_cache_max_bytes
+                - 555_500_093
         );
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
@@ -24520,7 +24913,7 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.contains("setting=\"memory_remainder_bytes\"")
-                    && l.contains("value=19164753225")),
+                    && l.contains("value=18609253132")),
             "the remainder line must carry the remainder left by the 24% carve, lines: {lines:?}"
         );
         drop(lines);
@@ -24537,7 +24930,7 @@ mod tests {
         assert_eq!(resolved.cache_max_bytes, 6_943_751_168);
         assert_eq!(resolved.sources.cache_max_bytes, PERF_SOURCE_BUDGET_CARVE);
         assert_eq!(resolved.column_stats_cache_max_bytes, 555_500_093);
-        assert_eq!(resolved.memory_remainder_bytes, 18_887_003_178);
+        assert_eq!(resolved.memory_remainder_bytes, 18_331_503_085);
     }
 
     /// Under a finite cgroup limit the pre-amendment derivation is
@@ -24808,8 +25201,8 @@ mod tests {
     /// `--sql-max-query-bytes` then raised past the cap is not reported as
     /// capped: the logged value is the raised one. The explicit
     /// `--cache-max-bytes` is the earlier 40% loopback carve, which with the
-    /// catalog and column-statistics carves leaves a remainder of
-    /// 14,720,752,478 whose 90% (13,248,677,230) is below the derived
+    /// catalog, column-statistics and record-cache carves leaves a remainder
+    /// of 14,165,252,385 whose 90% (12,748,727,146) is below the derived
     /// 16,451,897,344 tenant pool, so the cap binds before the raise.
     ///
     /// Prove-the-test: drop the `tenant_remainder_capped = false` in the
@@ -24844,11 +25237,11 @@ mod tests {
         ])
         .resolve_performance(host)
         .expect("performance defaults resolve");
-        assert_eq!(unraised.memory_remainder_bytes, 14_720_752_478);
-        assert_eq!(unraised.sql_tenant_max_bytes, 13_248_677_230);
+        assert_eq!(unraised.memory_remainder_bytes, 14_165_252_385);
+        assert_eq!(unraised.sql_tenant_max_bytes, 12_748_727_146);
         assert!(unraised.sql_tenant_max_bytes_remainder_capped);
 
-        assert_eq!(resolved.memory_remainder_bytes, 14_720_752_478);
+        assert_eq!(resolved.memory_remainder_bytes, 14_165_252_385);
         assert_eq!(resolved.sql_tenant_max_bytes, 20_000_000_000);
         assert!(resolved.sql_tenant_max_bytes_raised);
         assert!(!resolved.sql_tenant_max_bytes_remainder_capped);
@@ -24968,7 +25361,9 @@ mod tests {
         assert_eq!(resolved.cache_max_bytes, 268_435_456);
         assert_eq!(resolved.catalog_cache_max_bytes, 53_687_091);
         assert_eq!(resolved.column_stats_cache_max_bytes, 21_474_836);
-        assert_eq!(resolved.memory_remainder_bytes, 730_144_441);
+        // 2% is below the 90 MB minimum, which is below 10% of the budget.
+        assert_eq!(resolved.record_cache_max_bytes, Some(90_000_000));
+        assert_eq!(resolved.memory_remainder_bytes, 640_144_441);
         assert!(resolved.cache_max_bytes > 0);
         assert!(resolved.catalog_cache_max_bytes > 0);
         assert!(resolved.column_stats_cache_max_bytes > 0);
@@ -25041,7 +25436,8 @@ mod tests {
             let cache = budget / 4;
             let catalog = budget * 5 / 100;
             let column_stats = budget * 2 / 100;
-            let remainder = budget - cache - catalog - column_stats;
+            let record = (budget * 2 / 100).max(90_000_000u64.min(budget / 10));
+            let remainder = budget - cache - catalog - column_stats - record;
             let pool = (total / 2).min(remainder * 9 / 10);
             let label = format!("MemTotal {total}, MemAvailable {available}, RSS {own_rss}");
             assert_eq!(
@@ -25057,7 +25453,7 @@ mod tests {
             );
             assert_eq!(
                 resolved.memory_hard_caps_bytes,
-                cache + catalog + column_stats,
+                cache + catalog + column_stats + record,
                 "{label}"
             );
             assert_eq!(resolved.memory_remainder_bytes, remainder, "{label}");

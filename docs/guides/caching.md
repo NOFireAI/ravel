@@ -155,7 +155,8 @@ reclaiming a pre-namespacing cache directory.
 | `--cache-max-bytes <n>` | derived: 25% of the process memory budget, or 24% against a loopback `--s3-endpoint` (`268435456`, 256 MiB, when memory cannot be read; `0` in `--mode gateway`) | Maximum bytes the fetcher cache's RAM tier holds. Bounds the fetcher cache only; the catalog byte cache has its own `--catalog-cache-max-bytes` below and this flag never reaches it. **Unset**, it derives from the process memory budget (effective, cgroup-capped memory minus an overhead reserve, not raw host memory -- fixed at 2 GiB from 8 GiB of memory up and scaled down below it at the default ingest ceiling, and raised above 2 GiB in `--mode all` by an ingest ceiling above 1.75 GiB, see the [configuration guide](operations/configuration.md)): 25% (`7516192768` on the 30 GiB reference host) normally, or 24% (`7215545057` there) when the store is `s3` against a loopback endpoint. The loopback share comes from a ClickBench measurement on a RustFS loopback store: a cache of about 7 GB in place of the earlier 40% carve cut the concurrent error ratio from 0.099 to 0.029 at the same hot time, because the cache is carved from the budget that queries and fetches share. That gain has a cost: with the smaller carve alone, concurrent throughput was 11% lower (0.512 QPS against 0.574), while the smaller carve together with the loopback `latency-first` default raised it to 0.678 QPS. Set `--cache-max-bytes` to keep a larger cache. Startup refuses to start, rather than silently clamping, if an explicit value here together with the catalog byte cache's and the column-statistics cache's ceilings brings their sum to or above the process memory budget (not under `--disable-cache`, which builds none of these caches, so no cap claims anything, and not in `--mode gateway`, which serves no query and derives no memory budget). Read once at startup; there is no live resize. |
 | `--catalog-cache-max-bytes <n>` | derived: 5% of the process memory budget (`268435456`, 256 MiB, when memory cannot be read; `0` in `--mode gateway`) | Maximum bytes the catalog byte cache's RAM tier holds. A separate ceiling from `--cache-max-bytes` above; unset, it derives its own 5% share of the process memory budget (`1503238553` on the 30 GiB reference host) regardless of `--cache-max-bytes` or the loopback share it may have taken. Counted in the same startup refusal as `--cache-max-bytes`. Read once at startup. |
 | `--column-stats-cache-max-bytes <n>` | derived: 2% of the process memory budget (`67108864`, 64 MiB, when memory cannot be read; `0` in `--mode gateway`) | Maximum bytes the catalog's column-statistics cache holds: the decoded `.cstat` objects the resolve path reuses, one entry per snapshot part holding that part's summaries and only the dictionaries statements have asked for. A separate ceiling from the two flags above, RAM only, with no disk tier under `--cache-dir`. An entry larger than the ceiling is served but not cached. Unset, it derives its own 2% share of the process memory budget (`601295421` on the 30 GiB reference host), the same on a loopback store. The share was sized when an entry held a whole decoded `.cstat` (266,736,092 bytes on that host, of which 1.83 MB is summaries and the rest per-value dictionaries); a part's entry now holds its summaries plus only the requested dictionaries. `0` builds no column-statistics cache, and so does `--disable-cache`. Counted in the same startup refusal as `--cache-max-bytes`. Read once at startup. |
-| `--catalog-record-cache-max-bytes-per-tenant <bytes>` | `45000000` (45 MB) | Per-tenant byte budget of the catalog's two record caches. It is per actively-queried tenant and sits outside the process memory budget's shares, so it is counted in no startup refusal above. Each cache gets at most half of it, and the derived capacity is capped at the budget divided by 1,800 bytes, so raising it lets a tenant keep more of its unsealed tail resident; see [the catalog record caches](#the-catalog-record-caches). Startup refuses a value below the default, the flag together with `--disable-cache`, and the flag in `--mode gateway`, which reads no record cache. Read once at startup. |
+| `--catalog-record-cache-max-bytes <bytes>` | derived: 2% of the process memory budget, at least `90000000` (none when memory cannot be read, under `--disable-cache`, and in `--mode gateway`) | Process-wide byte budget over both of the catalog's record caches of every tenant. It is the fourth hard carve of the process memory budget, counted in the same startup refusal as the three flags above. A tenant's caches grow as its resolves need until the process total reaches it; past it the least recently used entries are evicted across tenants, never below a tenant's floor. On a memory budget below 900,000,000 bytes the derived value is 10% of it. See [the process-wide budget](#the-process-wide-budget). Startup refuses `0`, the flag together with `--disable-cache`, and the flag in `--mode gateway`. Read once at startup. |
+| `--catalog-record-cache-max-bytes-per-tenant <bytes>` | unset; the bound it gives is `45000000` (45 MB) when there is no process-wide budget | Per-tenant ceiling on the catalog's two record caches. Set, it holds every tenant to the bound below under the process-wide budget, and the smaller of the two binds. Unset, a process with a process-wide budget has no per-tenant ceiling, and a process without one holds each tenant to the bound at the default. The per-tenant figure is per actively-queried tenant and sits outside the process memory budget's shares. Each cache gets at most half of it, and the derived capacity is capped at the budget divided by 1,800 bytes; see [the catalog record caches](#the-catalog-record-caches). Startup refuses a value below the default, the flag together with `--disable-cache`, and the flag in `--mode gateway`, which reads no record cache. Read once at startup. |
 | `--cache-dir <path>` | none | Directory for the local-disk tier. Set, both the fetcher cache and the catalog byte cache gain a disk tier at this path, each bounded by its own resolved RAM ceiling: the fetcher cache's disk tier by its resolved `--cache-max-bytes`, the catalog byte cache's by its resolved `--catalog-cache-max-bytes`. There is no separate disk-tier capacity flag. Absent, the process has a RAM tier only. Bytes written here are not SSE-KMS encrypted, and on Unix Ravel keeps what it writes here readable by its own user only (see "Two tiers" above for both). |
 | `--cache-bulk-share <fraction>` | `0.5` | Share of the fetcher cache's RAM tier (`--cache-max-bytes`) that `bulk_scan` reads hold against interactive admissions, strictly between 0 and 1. See [admission by access intent](#admission-by-access-intent) for what the region does with it and [which statements read as bulk](#which-statements-read-as-bulk) for what reaches it. It applies to the RAM tier only: the disk tier admits every read under its own policy whatever its intent. `0`, `1`, a value outside that range, and `NaN` are refused at startup. Ignored when the fetcher cache is off. Read once at startup. |
 | `--cache-bulk-scan-min-bytes <bytes>` | unset | Read bytes at or above which a filtered `logs` statement sent as SQL text reads as `bulk_scan` from its next execution, unless it is a KEY_IDX key lookup; a `samples` statement, or one that did not arrive as SQL text, is never affected; see [which statements read as bulk](#which-statements-read-as-bulk). The threshold in force is this value raised to `--cache-max-bytes`, the RAM tier's size, when that is larger (a `--cache-dir` disk tier adds nothing to it); with the fetcher cache off it is this value as given. Startup logs it on a `performance default resolved` line with `setting="cache_bulk_scan_min_bytes"`, whose `source` is `flag`, or `flag-floored-to-cache-max-bytes` when the cache size replaced it. Unset, only the predicate-free rule applies. Read once at startup. |
@@ -769,10 +770,16 @@ in-process, which is what the `ravel-bench` logs scan does.
 ## The catalog record caches
 
 The sections above describe read caches: caches of object bytes whose ceiling
-is a share of the process memory budget. The catalog also keeps two per-tenant
-caches of decoded commit and compaction records. Neither takes a share of that
-budget. Their memory comes out of what is left after the carved shares, never
-out of them. Budget for them separately.
+is a share of the process memory budget. The catalog also keeps two caches of
+decoded commit and compaction records, partitioned by tenant. Every query's
+resolve reads the unfolded tail of commit records through them, so a tail the
+caches do not hold is read again from the store on every query.
+
+By default one process-wide budget covers both caches of every tenant; see
+[the process-wide budget](#the-process-wide-budget). The per-tenant bound
+described next applies in its place when the process has no process-wide
+budget (its memory cannot be read, or `--disable-cache` is set), and as a
+ceiling under it when `--catalog-record-cache-max-bytes-per-tenant` is set.
 
 One capacity bounds both caches independently. The capacity is derived per
 deployment from the shard count, the signal count and the configured max flush
@@ -806,7 +813,8 @@ exists because neither record type has a bounded size:
   nor validation caps that list. One L1 record over 1,800 L0 segments charges
   about 137 KB, roughly 150 times the planning rate. An entry count alone
   lets a single tenant hold hundreds of times the figure below. The cache
-  evicts oldest-first until its charged bytes are back inside the budget.
+  evicts least-recently-used until its charged bytes are back inside the
+  budget.
 
 The 900 bytes is a PLANNING rate the capacity is derived against, not a
 per-entry cap: an ordinary stats-free commit entry charges 896 bytes (a
@@ -817,7 +825,35 @@ capacity is an entry cap rather than a guaranteed residency: a tenant whose
 records carry typed attribute column statistics holds proportionally fewer than
 `capacity` of them, and the memory stays inside the figure either way.
 
-### Budgeting the record caches
+### The process-wide budget
+
+`--catalog-record-cache-max-bytes` sets one byte budget over both record
+caches of every tenant. Unset, it derives at 2% of the process memory budget
+and never below 90,000,000 bytes (on a memory budget below 900,000,000 bytes,
+where that minimum would be more than 10% of it, it is 10%). It is the fourth
+hard carve of the memory budget, beside the fetcher, catalog byte and
+column-statistics caches, so it comes out of the shared SQL and fetch
+remainder rather than out of what the host has left.
+
+Under it, no per-tenant bound applies unless
+`--catalog-record-cache-max-bytes-per-tenant` is set: a tenant's caches grow
+as its resolves need, each entry charged at what it holds, until the summed
+charge of every cache of every tenant reaches the budget. Then eviction takes
+the least recently used entry across every tenant and both caches, from a
+cache that keeps at least its floor after giving it up. The floor is the
+`--disable-cache` capacity at the 900-byte planning rate: 9,000,000 bytes per
+cache, 18,000,000 bytes per tenant. A busy tenant therefore evicts its own
+cold entries and the colder entries other tenants hold above their floors,
+and never takes another tenant below its floor.
+
+The budget holds its value divided by 18,000,000 tenants' floors: 33 on the
+30 GiB reference host, whose 2% is 601,295,421 bytes. With more tenants than
+that actively queried, the floors win: no cache gives up an entry below its
+floor, and the caches hold up to 18,000,000 bytes per tenant, above the budget.
+Startup reports the budget, the floor and the number of tenants' floors it
+holds on the `catalog record caches sized` log line.
+
+### Budgeting the per-tenant bound
 
 So the worst case is 45 MB per actively-queried tenant, both halves enforced in
 bytes by their own eviction path rather than projected from a per-entry
@@ -863,14 +899,17 @@ enforces. The levers are a coarser `--max-flush-delay` or a lower shard
 count. Both shrink the tail itself. The other lever leaves the tail as
 it is and raises the bound: a larger
 `--catalog-record-cache-max-bytes-per-tenant`, paid for in memory per
-actively-queried tenant.
+actively-queried tenant, or, under the process-wide budget, a larger
+`--catalog-record-cache-max-bytes`, paid for once for the process.
 
 `--disable-cache` does not turn these caches off, because a resolve with no
 record cache re-reads every record from the store. It does hold the capacity
 at the 10,000-entry floor rather than the derived value, so the flag costs
 about 18 MB per actively-queried tenant: a 9 MB byte budget for each of the
-two caches, both enforced. Startup refuses it together with
-`--catalog-record-cache-max-bytes-per-tenant`, whose budget it would override.
+two caches, both enforced. There is no process-wide budget under it. Startup
+refuses it together with `--catalog-record-cache-max-bytes` or
+`--catalog-record-cache-max-bytes-per-tenant`, whose budgets it would
+override.
 
 Two gauges report what the record caches hold, summed over every tenant in
 the process, one sample per cache (`cache="commit"` and
@@ -892,6 +931,15 @@ are, so read them while the tenant you are sizing for dominates the caches.
 They are not the generic read-cache gauges:
 `ravel_cache_resident_bytes` covers the tiers of the fetch family only, and
 `ravel_cache_max_bytes` the fetch and catalog byte ceilings.
+
+Three counters report how the caches are used, with the same `cache` label:
+`ravel_catalog_record_cache_hits_total`, `ravel_catalog_record_cache_misses_total`
+and `ravel_catalog_record_cache_evictions_total`, which also carries
+`reason="tenant_ceiling"` or `reason="process_budget"`. On the resolve path
+every commit-record miss is followed by one GET of the record. A warm cache
+misses, per query, only the commits published since the previous query; misses
+per query that stay above that mean the unfolded tail is larger than the caches
+hold. [Observability](observability.md) lists them.
 
 ## Background
 

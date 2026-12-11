@@ -699,6 +699,64 @@ async fn the_catalog_hold_gauge_help_says_which_holds_pause_an_erasure() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// ADR-3513, process-wide budget amendment: the record caches' hit, miss and
+/// eviction counter families render on the served `/metrics` body of a query
+/// process, one `counter` header each, one sample per cache and, for
+/// evictions, per reason, all at 0 before any query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_render_the_record_cache_counter_families() {
+    let running = start_test_server(Mode::Query, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    let mut expected: Vec<String> = Vec::new();
+    for family in [
+        "ravel_catalog_record_cache_hits_total",
+        "ravel_catalog_record_cache_misses_total",
+    ] {
+        for cache in ["commit", "compaction"] {
+            expected.push(format!("{family}{{mode=\"query\",cache=\"{cache}\"}} 0"));
+        }
+    }
+    for cache in ["commit", "compaction"] {
+        for reason in ["tenant_ceiling", "process_budget"] {
+            expected.push(format!(
+                "ravel_catalog_record_cache_evictions_total{{mode=\"query\",cache=\"{cache}\",\
+                 reason=\"{reason}\"}} 0"
+            ));
+        }
+    }
+    for line in &expected {
+        assert_eq!(
+            body.lines().filter(|l| l == line).count(),
+            1,
+            "{line} exactly once:\n{body}"
+        );
+    }
+    for family in [
+        "ravel_catalog_record_cache_hits_total",
+        "ravel_catalog_record_cache_misses_total",
+        "ravel_catalog_record_cache_evictions_total",
+    ] {
+        let header = format!("# TYPE {family} counter");
+        assert_eq!(
+            body.lines().filter(|l| *l == header).count(),
+            1,
+            "{header} exactly once"
+        );
+        assert_eq!(
+            body.lines()
+                .filter(|l| l.starts_with(&format!("{family}{{")))
+                .count(),
+            if family.ends_with("evictions_total") {
+                4
+            } else {
+                2
+            },
+            "{family} sample count"
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// Bodies a versioned, locked, compliant bucket answers the control plane's
 /// three server-side GETs with.
 fn fake_bucket_body(subresource: &str) -> &'static str {

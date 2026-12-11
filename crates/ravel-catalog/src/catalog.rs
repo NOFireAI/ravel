@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::cache::{
     CachedCommit, CompactionRecordCache, DecodedCaches, HeadCache, L0Derived, PartCache,
-    PostingsCache, RecordCache, RecordCacheTotals,
+    PostingsCache, RecordCache, RecordCacheCounters, RecordCacheTotals, RecordCaches,
 };
 use crate::column_stats_resolve::{
     self, ColumnStatsRequest, LoadColumnStatsError, LoadedColumnStats, PartColumnStats,
@@ -849,11 +849,12 @@ impl Catalog {
             .then(|| ColumnStatsCache::new(config.column_stats_cache_max_bytes));
         let decoded = DecodedCaches::default();
         decoded.set_max_bytes(config.decoded_cache_max_bytes);
+        let (cache, compaction_cache) = RecordCaches::split(config.record_cache_budget);
         Ok(Catalog {
             store,
             config,
-            cache: RecordCache::default(),
-            compaction_cache: CompactionRecordCache::default(),
+            cache,
+            compaction_cache,
             head_cache: HeadCache::default(),
             decoded: Arc::new(decoded),
             byte_cache,
@@ -2319,6 +2320,22 @@ impl Catalog {
     /// `cache="compaction"`.
     pub fn compaction_record_cache_totals(&self) -> RecordCacheTotals {
         self.compaction_cache.totals()
+    }
+
+    /// Hits, misses and evictions of the commit-record cache since the
+    /// catalog was built, over every tenant (ADR-3513, process-wide budget
+    /// amendment). `ravel-server` exports them as
+    /// `ravel_catalog_record_cache_hits_total`,
+    /// `ravel_catalog_record_cache_misses_total` and
+    /// `ravel_catalog_record_cache_evictions_total` with `cache="commit"`.
+    pub fn commit_record_cache_counters(&self) -> RecordCacheCounters {
+        self.cache.counters()
+    }
+
+    /// [`Catalog::commit_record_cache_counters`] for the L1 compaction-record
+    /// cache; exported with `cache="compaction"`.
+    pub fn compaction_record_cache_counters(&self) -> RecordCacheCounters {
+        self.compaction_cache.counters()
     }
 
     /// Cumulative decompressed body bytes of the column-statistics objects

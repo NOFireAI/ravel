@@ -2264,13 +2264,16 @@ explicit `--catalog-cache-max-bytes` bounds the catalog byte cache, each on
 either path; neither flag reaches the other cache. The column-statistics
 cache is the third hard carve: 2% of the budget
 (`--column-stats-cache-max-bytes` overrides it), and a flat 64 MiB when
-memory cannot be read. Whatever remains after the three carves
-(`memory_budget_bytes` minus the sum of the three resolved cache ceilings)
+memory cannot be read. The catalog's process-wide record-cache budget is the
+fourth: 2% of the budget, never below 90,000,000 bytes
+(`--catalog-record-cache-max-bytes` overrides it), and none when memory
+cannot be read (ADR-3513). Whatever remains after the four carves
+(`memory_budget_bytes` minus the sum of the four resolved hard carves)
 sizes a single shared `ravel_memory::MemoryBudget`
 accountant, one instance per process, that the SQL executor's per-tenant
 memory accountants and the PromQL engine's RSEG and RLOG fetchers all reserve
 against. Startup **refuses** to start, rather
-than silently clamping, when the three resolved hard caps together leave no
+than silently clamping, when the four resolved hard carves together leave no
 strictly positive remainder of `memory_budget_bytes` -- caps at or above the
 budget, not only strictly above it (see ADR-1170's 2026-09-07 amendment): a
 remainder of exactly `0` is exactly as unusable as a negative one, since it

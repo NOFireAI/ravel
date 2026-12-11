@@ -40,7 +40,7 @@
 //! to a funnel GET, which counts its own `s3_bytes` instead, so a cached
 //! object's bytes are never counted twice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,6 +53,7 @@ use ravel_types::declared_stats::DeclaredColumnStat;
 use ravel_types::{Signal, TenantHash};
 
 use crate::charged::{Charged, ChargedPart, ChargedPostings};
+use crate::config::RecordCacheBudget;
 use crate::declared_stats::DeclaredColumnStats;
 
 /// What an L0 commit record's successful derivation leaves behind: proof that
@@ -166,20 +167,20 @@ struct RecordEntry {
 struct TenantCache {
     entries: HashMap<String, RecordEntry>,
     /// Recency index, least-recently-used first: `use_tick -> key`, in step
-    /// with `entries`. A monotonic tick keeps a touch O(log n) rather than
-    /// the O(n) a queue would cost, which matters because a single resolve
-    /// over a hot ingest hour touches every entry.
-    by_use: std::collections::BTreeMap<u64, String>,
-    next_tick: u64,
+    /// with `entries`. The tick comes from the shared [`RecordCaches`] clock,
+    /// so ticks order entries across tenants and across both caches, which
+    /// is what process-budget eviction reads. A tick keeps a touch O(log n)
+    /// rather than the O(n) a queue would cost, which matters because a
+    /// single resolve over a hot ingest hour touches every entry.
+    by_use: BTreeMap<u64, String>,
     /// Summed [`RecordEntry::resident_bytes`] of everything in `entries`.
     charged_bytes: u64,
 }
 
 impl TenantCache {
-    /// Return the entry for `key` and mark it most-recently-used, or `None`
-    /// when absent (an absent key leaves the recency order untouched).
-    fn touch(&mut self, key: &str) -> Option<(CachedCommit, u64)> {
-        let tick = self.next_tick;
+    /// Return the entry for `key` and mark it used at `tick`, or `None` when
+    /// absent (an absent key leaves the recency order untouched).
+    fn touch(&mut self, key: &str, tick: u64) -> Option<(CachedCommit, u64)> {
         let entry = self.entries.get_mut(key)?;
         let previous = entry.use_tick;
         entry.use_tick = tick;
@@ -192,34 +193,17 @@ impl TenantCache {
         );
         self.by_use.remove(&previous);
         self.by_use.insert(tick, key.to_string());
-        self.next_tick += 1;
         Some(hit)
     }
 
-    /// Admit `record` and evict least-recently-used until the cache is inside
-    /// BOTH bounds: `max_bytes` of charged residency and `capacity` entries.
-    /// The byte bound is the one that holds this cache to its share of
-    /// `MAX_RECORD_CACHE_BYTES_PER_TENANT`, because `CommitRecord` carries an
-    /// uncapped `declared_column_stats` list and so has no bounded per-entry
-    /// size (see [`commit_entry_resident_bytes`]).
-    fn insert(
-        &mut self,
-        key: String,
-        record: Arc<CommitRecord>,
-        bytes: u64,
-        capacity: usize,
-        max_bytes: u64,
-    ) {
-        if capacity == 0 {
-            return;
+    /// Admit `record` at recency `tick` and return what it is charged. A key
+    /// already held keeps its stored value (records are immutable), has its
+    /// recency refreshed, and is charged nothing more. Eviction is the
+    /// caller's ([`RecordCaches::settle`]).
+    fn insert(&mut self, key: String, record: Arc<CommitRecord>, bytes: u64, tick: u64) -> u64 {
+        if self.touch(&key, tick).is_some() {
+            return 0;
         }
-        // Already held: records are immutable, so keep the stored value and
-        // only refresh its recency.
-        if self.touch(&key).is_some() {
-            return;
-        }
-        let tick = self.next_tick;
-        self.next_tick += 1;
         let resident_bytes = commit_entry_admitted_bytes(&key, &record);
         self.charged_bytes = self.charged_bytes.saturating_add(resident_bytes);
         self.entries.insert(
@@ -233,43 +217,52 @@ impl TenantCache {
             },
         );
         self.by_use.insert(tick, key);
-        self.evict_to(capacity, max_bytes);
+        resident_bytes
     }
 
-    /// Store `derived` in the entry holding `record` under `key`, charge what
-    /// it holds, and evict back inside both bounds. A no-op when `key` was
-    /// evicted, holds a different decode of the record, or already carries a
-    /// derivation, since then nothing new is held.
+    /// Store `derived` in the entry holding `record` under `key` and return
+    /// what it adds to the charge. Adds nothing when `key` was evicted, holds
+    /// a different decode of the record, or already carries a derivation,
+    /// since then nothing new is held.
     fn store_derivation(
         &mut self,
         key: &str,
         record: &Arc<CommitRecord>,
         derived: L0Derived,
-        capacity: usize,
-        max_bytes: u64,
-    ) {
+    ) -> u64 {
         let Some(entry) = self.entries.get_mut(key) else {
-            return;
+            return 0;
         };
         if !Arc::ptr_eq(&entry.record, record) || entry.derived.is_some() {
-            return;
+            return 0;
         }
         let derived_bytes = l0_derived_resident_bytes(&derived);
         entry.derived = Some(derived);
         entry.resident_bytes = entry.resident_bytes.saturating_add(derived_bytes);
         self.charged_bytes = self.charged_bytes.saturating_add(derived_bytes);
-        self.evict_to(capacity, max_bytes);
+        derived_bytes
+    }
+}
+
+impl Partition for TenantCache {
+    fn charged(&self) -> u64 {
+        self.charged_bytes
     }
 
-    fn evict_to(&mut self, capacity: usize, max_bytes: u64) {
-        while self.entries.len() > capacity || self.charged_bytes > max_bytes {
-            let Some((_, evicted)) = self.by_use.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&evicted) {
-                self.charged_bytes = self.charged_bytes.saturating_sub(evicted.resident_bytes);
-            }
-        }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn lru(&self) -> Option<(u64, u64)> {
+        let (tick, key) = self.by_use.first_key_value()?;
+        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
+    }
+
+    fn pop_lru(&mut self) -> Option<u64> {
+        let (_, key) = self.by_use.pop_first()?;
+        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes);
+        self.charged_bytes = self.charged_bytes.saturating_sub(freed);
+        Some(freed)
     }
 }
 
@@ -277,6 +270,39 @@ impl TenantCache {
 /// ([`commit_entry_resident_bytes`]) and its still-empty derivation slot.
 fn commit_entry_admitted_bytes(key: &str, record: &CommitRecord) -> u64 {
     commit_entry_resident_bytes(key, record) + L0_DERIVED_SLOT_BYTES
+}
+
+/// One tenant's partition of one record cache, as eviction sees it.
+trait Partition {
+    /// Summed charge of every entry held.
+    fn charged(&self) -> u64;
+    /// Entries held.
+    fn len(&self) -> usize;
+    /// The least recently used entry's tick and charge.
+    fn lru(&self) -> Option<(u64, u64)>;
+    /// Drop the least recently used entry and return its charge; `None` when
+    /// the partition is empty.
+    fn pop_lru(&mut self) -> Option<u64>;
+}
+
+/// Evict `partition` least-recently-used first until it holds at most
+/// `capacity` entries and `max_bytes` of charge. Returns the entries evicted
+/// and the bytes they freed.
+fn evict_partition_to<P: Partition>(
+    partition: &mut P,
+    capacity: usize,
+    max_bytes: u64,
+) -> (u64, u64) {
+    let mut evicted = 0u64;
+    let mut freed = 0u64;
+    while partition.len() > capacity || partition.charged() > max_bytes {
+        let Some(bytes) = partition.pop_lru() else {
+            break;
+        };
+        evicted += 1;
+        freed = freed.saturating_add(bytes);
+    }
+    (evicted, freed)
 }
 
 /// What a record cache holds summed over every tenant in the process: the
@@ -290,14 +316,233 @@ pub struct RecordCacheTotals {
     pub entries: u64,
 }
 
+/// Cumulative lookups and evictions of one record cache since the process
+/// started, over every tenant (ADR-3513, process-wide budget amendment).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordCacheCounters {
+    /// Lookups the cache answered.
+    pub hits: u64,
+    /// Lookups it could not answer. On the resolve path each one is followed
+    /// by one GET of the record.
+    pub misses: u64,
+    /// Entries evicted to hold a tenant inside its own bound: the entry and
+    /// byte bound of `CatalogConfig::cache_capacity_per_tenant` when no
+    /// process-wide budget is set, or when the per-tenant ceiling is set
+    /// under one.
+    pub evictions_tenant_ceiling: u64,
+    /// Entries evicted to hold every tenant's caches inside the process-wide
+    /// budget (`CatalogConfig::record_cache_budget`).
+    pub evictions_process_budget: u64,
+}
+
+/// Which of the two record caches an operation is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Side {
+    Commit = 0,
+    Compaction = 1,
+}
+
+#[derive(Default)]
+struct SideCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions_tenant_ceiling: AtomicU64,
+    evictions_process_budget: AtomicU64,
+}
+
+impl SideCounters {
+    fn snapshot(&self) -> RecordCacheCounters {
+        RecordCacheCounters {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions_tenant_ceiling: self.evictions_tenant_ceiling.load(Ordering::Relaxed),
+            evictions_process_budget: self.evictions_process_budget.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordCachesState {
+    commit: HashMap<TenantHash, TenantCache>,
+    compaction: HashMap<TenantHash, CompactionTenantCache>,
+    /// The next recency tick, shared by every partition of both caches.
+    next_tick: u64,
+    /// Summed charge of every partition of both caches.
+    charged_total: u64,
+}
+
+impl RecordCachesState {
+    fn tick(&mut self) -> u64 {
+        let tick = self.next_tick;
+        self.next_tick += 1;
+        tick
+    }
+
+    /// The partition process-budget eviction takes from next: among every
+    /// partition of both caches whose least recently used entry it can give
+    /// up and still hold `floor` bytes, the one whose least recently used
+    /// entry is oldest. `None` when no partition can give one up.
+    fn process_victim(&self, floor: u64) -> Option<(Side, TenantHash)> {
+        fn scan<P: Partition>(
+            partitions: &HashMap<TenantHash, P>,
+            side: Side,
+            floor: u64,
+            best: &mut Option<(u64, Side, TenantHash)>,
+        ) {
+            for (tenant, partition) in partitions {
+                let Some((tick, bytes)) = partition.lru() else {
+                    continue;
+                };
+                if partition.charged().saturating_sub(bytes) < floor {
+                    continue;
+                }
+                if best.is_none_or(|(oldest, _, _)| tick < oldest) {
+                    *best = Some((tick, side, *tenant));
+                }
+            }
+        }
+        let mut best = None;
+        scan(&self.commit, Side::Commit, floor, &mut best);
+        scan(&self.compaction, Side::Compaction, floor, &mut best);
+        best.map(|(_, side, tenant)| (side, tenant))
+    }
+}
+
+/// The commit-record and compaction-record caches of every tenant, behind one
+/// lock so that one byte budget can cover both (ADR-3513, process-wide budget
+/// amendment). [`RecordCache`] and [`CompactionRecordCache`] are the two views
+/// the catalog reads through.
+///
+/// Without a [`RecordCacheBudget`] each tenant's partition of each cache is
+/// held to the entry and byte bound its caller passes, as before the
+/// process-wide budget existed. With one, the caller's bound applies only
+/// when [`RecordCacheBudget::per_tenant_ceiling`] is set, and after every
+/// admission the summed charge of every partition is brought back inside
+/// [`RecordCacheBudget::process_max_bytes`] by evicting, across all of them,
+/// the least recently used entry of a partition that keeps at least
+/// [`RecordCacheBudget::floor_bytes_per_cache`] after giving it up. The lock
+/// is held from admission to the end of that eviction, so when the lock is
+/// released the total is inside the budget, or no partition can give up an
+/// entry without going below its floor.
+pub(crate) struct RecordCaches {
+    state: Mutex<RecordCachesState>,
+    budget: Option<RecordCacheBudget>,
+    counters: [SideCounters; 2],
+}
+
+impl RecordCaches {
+    /// Both views over one shared store under `budget`.
+    pub(crate) fn split(budget: Option<RecordCacheBudget>) -> (RecordCache, CompactionRecordCache) {
+        let shared = Arc::new(RecordCaches {
+            state: Mutex::new(RecordCachesState::default()),
+            budget,
+            counters: Default::default(),
+        });
+        (
+            RecordCache {
+                shared: Arc::clone(&shared),
+            },
+            CompactionRecordCache { shared },
+        )
+    }
+
+    fn counters(&self, side: Side) -> &SideCounters {
+        &self.counters[side as usize]
+    }
+
+    /// Whether the caller's per-tenant entry and byte bound applies.
+    fn tenant_bound_applies(&self) -> bool {
+        self.budget.is_none_or(|budget| budget.per_tenant_ceiling)
+    }
+
+    /// Evict after `tenant`'s partition of `side` grew: first to the
+    /// per-tenant bound where it applies, then to the process budget.
+    fn settle(
+        &self,
+        state: &mut RecordCachesState,
+        side: Side,
+        tenant: &TenantHash,
+        capacity: usize,
+        max_bytes: u64,
+    ) {
+        if self.tenant_bound_applies() {
+            let (evicted, freed) = match side {
+                Side::Commit => state
+                    .commit
+                    .get_mut(tenant)
+                    .map_or((0, 0), |p| evict_partition_to(p, capacity, max_bytes)),
+                Side::Compaction => state.compaction.get_mut(tenant).map_or((0, 0), |p| {
+                    evict_partition_to(p, capacity.max(1), max_bytes)
+                }),
+            };
+            state.charged_total = state.charged_total.saturating_sub(freed);
+            self.counters(side)
+                .evictions_tenant_ceiling
+                .fetch_add(evicted, Ordering::Relaxed);
+        }
+        let Some(budget) = self.budget else {
+            return;
+        };
+        while state.charged_total > budget.process_max_bytes {
+            let Some((victim_side, victim)) = state.process_victim(budget.floor_bytes_per_cache)
+            else {
+                break;
+            };
+            let freed = match victim_side {
+                Side::Commit => state.commit.get_mut(&victim).and_then(Partition::pop_lru),
+                Side::Compaction => state
+                    .compaction
+                    .get_mut(&victim)
+                    .and_then(Partition::pop_lru),
+            };
+            let Some(freed) = freed else {
+                break;
+            };
+            state.charged_total = state.charged_total.saturating_sub(freed);
+            self.counters(victim_side)
+                .evictions_process_budget
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Summed charge of both caches of every tenant.
+    #[cfg(test)]
+    pub(crate) fn charged_total(&self) -> u64 {
+        self.state.lock().charged_total
+    }
+
+    /// Every non-empty partition of both caches: which cache, which tenant,
+    /// its charge, and its least recently used entry's charge.
+    #[cfg(test)]
+    fn partitions(&self) -> Vec<(Side, TenantHash, u64, u64)> {
+        let state = self.state.lock();
+        let commit = state
+            .commit
+            .iter()
+            .filter_map(|(t, p)| Some((Side::Commit, *t, p.charged(), p.lru()?.1)));
+        let compaction = state
+            .compaction
+            .iter()
+            .filter_map(|(t, p)| Some((Side::Compaction, *t, p.charged(), p.lru()?.1)));
+        commit.chain(compaction).collect()
+    }
+}
+
 /// Decoded-record cache, partitioned by tenant. Process-wide: one `Catalog`
 /// is built per process and held for its lifetime, so an entry admitted by one
 /// resolve is served to every later resolve over the same object key, which is
 /// what makes a repeated resolve over an unsealed ingest hour cost its LISTs
-/// and nothing else (issue #783).
-#[derive(Default)]
+/// and nothing else (issue #783). It shares its store, and any process-wide
+/// budget, with the [`CompactionRecordCache`] [`RecordCaches::split`] returns
+/// beside it.
 pub(crate) struct RecordCache {
-    tenants: Mutex<HashMap<TenantHash, TenantCache>>,
+    shared: Arc<RecordCaches>,
+}
+
+impl Default for RecordCache {
+    fn default() -> Self {
+        RecordCaches::split(None).0
+    }
 }
 
 impl RecordCache {
@@ -318,31 +563,33 @@ impl RecordCache {
         key: &str,
         accounting: &QueryAccounting,
     ) -> Option<CachedCommit> {
-        let hit = self
-            .tenants
-            .lock()
-            .get_mut(tenant)
-            .and_then(|c| c.touch(key));
+        let hit = {
+            let mut state = self.shared.state.lock();
+            let tick = state.tick();
+            state
+                .commit
+                .get_mut(tenant)
+                .and_then(|c| c.touch(key, tick))
+        };
+        let counters = self.shared.counters(Side::Commit);
         match hit {
             Some((cached, bytes)) => {
+                counters.hits.fetch_add(1, Ordering::Relaxed);
                 accounting.record_cache_hit();
                 accounting.add_cache_bytes(bytes);
                 Some(cached)
             }
             None => {
+                counters.misses.fetch_add(1, Ordering::Relaxed);
                 accounting.record_cache_miss();
                 None
             }
         }
     }
 
-    /// True if `key` is currently resident for `tenant`, without recording a
-    /// cache hit or miss and without changing recency. The resolve path uses
-    /// this at its single commit-record warming site (the prewarm pass) to
-    /// decide "served from cache" for the exact `commit_record_cache_hits`
-    /// count, separately from the pooled hit/miss accounting [`Self::get`]
-    /// performs on every touch; peeking here rather than counting a second
-    /// [`Self::get`] is what keeps the pooled counters untouched.
+    /// Admit `record` for `tenant` and evict back inside the bounds (see
+    /// [`RecordCaches`]). `capacity` and `max_bytes` are the tenant's own
+    /// bound; a `capacity` of `0` admits nothing.
     pub(crate) fn insert(
         &self,
         tenant: TenantHash,
@@ -352,15 +599,26 @@ impl RecordCache {
         capacity: usize,
         max_bytes: u64,
     ) {
-        self.tenants
-            .lock()
+        if capacity == 0 {
+            return;
+        }
+        let mut state = self.shared.state.lock();
+        let tick = state.tick();
+        let added = state
+            .commit
             .entry(tenant)
             .or_default()
-            .insert(key, record, bytes, capacity, max_bytes);
+            .insert(key, record, bytes, tick);
+        if added == 0 {
+            return;
+        }
+        state.charged_total = state.charged_total.saturating_add(added);
+        self.shared
+            .settle(&mut state, Side::Commit, &tenant, capacity, max_bytes);
     }
 
     /// Keep `derived` with the cached `record` it was derived from (see
-    /// [`TenantCache::store_derivation`]).
+    /// [`TenantCache::store_derivation`]), and evict back inside the bounds.
     pub(crate) fn store_derivation(
         &self,
         tenant: &TenantHash,
@@ -370,9 +628,17 @@ impl RecordCache {
         capacity: usize,
         max_bytes: u64,
     ) {
-        if let Some(cache) = self.tenants.lock().get_mut(tenant) {
-            cache.store_derivation(key, record, derived, capacity, max_bytes);
+        let mut state = self.shared.state.lock();
+        let Some(cache) = state.commit.get_mut(tenant) else {
+            return;
+        };
+        let added = cache.store_derivation(key, record, derived);
+        if added == 0 {
+            return;
         }
+        state.charged_total = state.charged_total.saturating_add(added);
+        self.shared
+            .settle(&mut state, Side::Commit, tenant, capacity, max_bytes);
     }
 
     /// Charged residency currently held for `tenant`, the figure eviction
@@ -380,8 +646,10 @@ impl RecordCache {
     /// [`CatalogConfig::commit_cache_max_bytes_per_tenant`](crate::CatalogConfig::commit_cache_max_bytes_per_tenant).
     #[cfg(test)]
     pub(crate) fn charged_bytes(&self, tenant: &TenantHash) -> u64 {
-        self.tenants
+        self.shared
+            .state
             .lock()
+            .commit
             .get(tenant)
             .map_or(0, |cache| cache.charged_bytes)
     }
@@ -389,54 +657,93 @@ impl RecordCache {
     /// Number of entries currently resident for `tenant`.
     #[cfg(test)]
     pub(crate) fn entry_count(&self, tenant: &TenantHash) -> usize {
-        self.tenants
+        self.shared
+            .state
             .lock()
+            .commit
             .get(tenant)
             .map_or(0, |cache| cache.entries.len())
+    }
+
+    /// Whether `key` is resident for `tenant`, without touching recency or
+    /// the counters.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, tenant: &TenantHash, key: &str) -> bool {
+        self.shared
+            .state
+            .lock()
+            .commit
+            .get(tenant)
+            .is_some_and(|cache| cache.entries.contains_key(key))
+    }
+
+    /// The store this view shares with its compaction view.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &RecordCaches {
+        &self.shared
     }
 
     /// Drop every cached record for `tenant` whose key starts with `prefix`.
     /// The tombstone-observation invalidation trigger ADR-0010 §10 promises:
     /// when a resolver lists a bucket's retention tombstone, the bucket's
     /// cached commit records are dropped so a later token-fallback GET cannot
-    /// serve a record the sweep is about to physically remove.
+    /// serve a record the sweep is about to physically remove. Not counted as
+    /// an eviction.
     pub(crate) fn invalidate_prefix(&self, tenant: &TenantHash, prefix: &str) {
-        if let Some(cache) = self.tenants.lock().get_mut(tenant) {
-            let mut dropped: u64 = 0;
-            cache.entries.retain(|k, entry| {
-                if k.starts_with(prefix) {
-                    dropped = dropped.saturating_add(entry.resident_bytes);
-                    false
-                } else {
-                    true
-                }
-            });
-            cache.charged_bytes = cache.charged_bytes.saturating_sub(dropped);
-            cache.by_use.retain(|_, k| !k.starts_with(prefix));
-        }
+        let mut state = self.shared.state.lock();
+        let Some(cache) = state.commit.get_mut(tenant) else {
+            return;
+        };
+        let mut dropped: u64 = 0;
+        cache.entries.retain(|k, entry| {
+            if k.starts_with(prefix) {
+                dropped = dropped.saturating_add(entry.resident_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        cache.charged_bytes = cache.charged_bytes.saturating_sub(dropped);
+        cache.by_use.retain(|_, k| !k.starts_with(prefix));
+        state.charged_total = state.charged_total.saturating_sub(dropped);
     }
 
     /// Charged residency and entry count summed over every tenant, the
     /// figures `/metrics` reports for this cache.
     pub(crate) fn totals(&self) -> RecordCacheTotals {
-        let tenants = self.tenants.lock();
-        tenants
-            .values()
-            .fold(RecordCacheTotals::default(), |acc, cache| {
-                RecordCacheTotals {
-                    charged_bytes: acc.charged_bytes.saturating_add(cache.charged_bytes),
-                    entries: acc.entries.saturating_add(cache.entries.len() as u64),
-                }
-            })
+        let state = self.shared.state.lock();
+        totals_of(&state.commit)
+    }
+
+    /// Hits, misses and evictions since the process started.
+    pub(crate) fn counters(&self) -> RecordCacheCounters {
+        self.shared.counters(Side::Commit).snapshot()
     }
 
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
     /// decision 2, idle-tenant state eviction). Returns whether an entry was
     /// present. Safe because commit records are immutable and re-derivable: a
-    /// later access re-GETs and re-decodes on a miss, never wrong data.
+    /// later access re-GETs and re-decodes on a miss, never wrong data. Not
+    /// counted as an eviction.
     pub(crate) fn evict_tenant(&self, tenant: &TenantHash) -> bool {
-        self.tenants.lock().remove(tenant).is_some()
+        let mut state = self.shared.state.lock();
+        let Some(cache) = state.commit.remove(tenant) else {
+            return false;
+        };
+        state.charged_total = state.charged_total.saturating_sub(cache.charged_bytes);
+        true
     }
+}
+
+fn totals_of<P: Partition>(partitions: &HashMap<TenantHash, P>) -> RecordCacheTotals {
+    partitions
+        .values()
+        .fold(RecordCacheTotals::default(), |acc, cache| {
+            RecordCacheTotals {
+                charged_bytes: acc.charged_bytes.saturating_add(cache.charged()),
+                entries: acc.entries.saturating_add(cache.len() as u64),
+            }
+        })
 }
 
 /// Charged cost of one cached compaction entry beyond its variable-length
@@ -524,38 +831,40 @@ struct CompactionEntry {
     /// What this entry is charged against the tenant's byte budget
     /// ([`compaction_entry_resident_bytes`]).
     resident_bytes: u64,
+    use_tick: u64,
 }
 
 #[derive(Default)]
 struct CompactionTenantCache {
     entries: HashMap<String, CompactionEntry>,
-    /// Insertion order, oldest first, for capacity-cap eviction.
-    order: std::collections::VecDeque<String>,
+    /// Recency index, least-recently-used first, on the shared
+    /// [`RecordCaches`] clock, as [`TenantCache::by_use`].
+    by_use: BTreeMap<u64, String>,
     /// Summed [`CompactionEntry::resident_bytes`] of everything in `entries`.
     charged_bytes: u64,
 }
 
 impl CompactionTenantCache {
-    /// Admit `record` and evict oldest-first until the cache is inside BOTH
-    /// bounds: `max_bytes` of charged residency and `capacity` entries. The
-    /// byte bound is the one that holds this cache to its share of
-    /// `MAX_RECORD_CACHE_BYTES_PER_TENANT`, because a single compaction record
-    /// can hold thousands of inputs and so cost hundreds of times what an
-    /// ordinary commit-record entry does (see
-    /// [`compaction_entry_resident_bytes`]). A
-    /// `max_bytes` of `0` is the disabled sentinel `cache_capacity_per_tenant
-    /// == 0` resolves to: the entry is admitted and immediately evicted, so
-    /// nothing is ever resident.
-    fn insert(
-        &mut self,
-        key: String,
-        record: Arc<CompactionRecord>,
-        bytes: u64,
-        capacity: usize,
-        max_bytes: u64,
-    ) {
-        if self.entries.contains_key(&key) {
-            return;
+    /// Return the record for `key` and mark it used at `tick`.
+    fn touch(&mut self, key: &str, tick: u64) -> Option<(Arc<CompactionRecord>, u64)> {
+        let entry = self.entries.get_mut(key)?;
+        let previous = entry.use_tick;
+        entry.use_tick = tick;
+        let hit = (entry.record.clone(), entry.bytes);
+        self.by_use.remove(&previous);
+        self.by_use.insert(tick, key.to_string());
+        Some(hit)
+    }
+
+    /// Admit `record` at recency `tick` and return what it is charged; a key
+    /// already held has its recency refreshed and is charged nothing more.
+    /// The charge is [`compaction_entry_resident_bytes`], because a single
+    /// compaction record can hold thousands of inputs and so cost hundreds of
+    /// times what an ordinary commit-record entry does. Eviction is the
+    /// caller's ([`RecordCaches::settle`]).
+    fn insert(&mut self, key: String, record: Arc<CompactionRecord>, bytes: u64, tick: u64) -> u64 {
+        if self.touch(&key, tick).is_some() {
+            return 0;
         }
         let resident_bytes = compaction_entry_resident_bytes(&key, &record);
         self.charged_bytes = self.charged_bytes.saturating_add(resident_bytes);
@@ -565,17 +874,33 @@ impl CompactionTenantCache {
                 record,
                 bytes,
                 resident_bytes,
+                use_tick: tick,
             },
         );
-        self.order.push_back(key);
-        while self.charged_bytes > max_bytes || self.order.len() > capacity.max(1) {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.charged_bytes = self.charged_bytes.saturating_sub(evicted.resident_bytes);
-            }
-        }
+        self.by_use.insert(tick, key);
+        resident_bytes
+    }
+}
+
+impl Partition for CompactionTenantCache {
+    fn charged(&self) -> u64 {
+        self.charged_bytes
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn lru(&self) -> Option<(u64, u64)> {
+        let (tick, key) = self.by_use.first_key_value()?;
+        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
+    }
+
+    fn pop_lru(&mut self) -> Option<u64> {
+        let (_, key) = self.by_use.pop_first()?;
+        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes);
+        self.charged_bytes = self.charged_bytes.saturating_sub(freed);
+        Some(freed)
     }
 }
 
@@ -586,6 +911,8 @@ impl CompactionTenantCache {
 /// grows with its input list, so an entry count does not bound its memory (see
 /// [`compaction_entry_resident_bytes`] and
 /// [`CatalogConfig::compaction_cache_max_bytes_per_tenant`](crate::CatalogConfig::compaction_cache_max_bytes_per_tenant)).
+/// Evicts least recently used, and shares its store and any process-wide
+/// budget with the [`RecordCache`] beside it ([`RecordCaches`]).
 /// Compaction records are immutable once published, so entries are only ever
 /// budget evicted, except for one trigger: when a resolver observes a
 /// bucket's retention tombstone it drops that bucket's cached compaction
@@ -594,9 +921,14 @@ impl CompactionTenantCache {
 /// itself already happens at resolution before the cache matters, so this is a
 /// hygiene trigger, not a correctness dependency; it keeps a later
 /// token-fallback GET from serving a record the sweep is about to remove.
-#[derive(Default)]
 pub(crate) struct CompactionRecordCache {
-    tenants: Mutex<HashMap<TenantHash, CompactionTenantCache>>,
+    shared: Arc<RecordCaches>,
+}
+
+impl Default for CompactionRecordCache {
+    fn default() -> Self {
+        RecordCaches::split(None).1
+    }
 }
 
 impl CompactionRecordCache {
@@ -606,25 +938,34 @@ impl CompactionRecordCache {
         key: &str,
         accounting: &QueryAccounting,
     ) -> Option<Arc<CompactionRecord>> {
-        let hit = self
-            .tenants
-            .lock()
-            .get(tenant)
-            .and_then(|c| c.entries.get(key))
-            .map(|entry| (entry.record.clone(), entry.bytes));
+        let hit = {
+            let mut state = self.shared.state.lock();
+            let tick = state.tick();
+            state
+                .compaction
+                .get_mut(tenant)
+                .and_then(|c| c.touch(key, tick))
+        };
+        let counters = self.shared.counters(Side::Compaction);
         match hit {
             Some((record, bytes)) => {
+                counters.hits.fetch_add(1, Ordering::Relaxed);
                 accounting.record_cache_hit();
                 accounting.add_cache_bytes(bytes);
                 Some(record)
             }
             None => {
+                counters.misses.fetch_add(1, Ordering::Relaxed);
                 accounting.record_cache_miss();
                 None
             }
         }
     }
 
+    /// Admit `record` for `tenant` and evict back inside the bounds (see
+    /// [`RecordCaches`]). Under the per-tenant bound, `max_bytes` of `0` (the
+    /// `cache_capacity_per_tenant == 0` disabled sentinel) admits the entry
+    /// and evicts it at once, so nothing stays resident.
     pub(crate) fn insert(
         &self,
         tenant: TenantHash,
@@ -634,29 +975,41 @@ impl CompactionRecordCache {
         capacity: usize,
         max_bytes: u64,
     ) {
-        self.tenants
-            .lock()
+        let mut state = self.shared.state.lock();
+        let tick = state.tick();
+        let added = state
+            .compaction
             .entry(tenant)
             .or_default()
-            .insert(key, record, bytes, capacity, max_bytes);
+            .insert(key, record, bytes, tick);
+        if added == 0 {
+            return;
+        }
+        state.charged_total = state.charged_total.saturating_add(added);
+        self.shared
+            .settle(&mut state, Side::Compaction, &tenant, capacity, max_bytes);
     }
 
     /// Drop every cached compaction record for `tenant` whose key starts with
-    /// `prefix` (ADR-0010 §10 tombstone-observation invalidation).
+    /// `prefix` (ADR-0010 §10 tombstone-observation invalidation). Not counted
+    /// as an eviction.
     pub(crate) fn invalidate_prefix(&self, tenant: &TenantHash, prefix: &str) {
-        if let Some(cache) = self.tenants.lock().get_mut(tenant) {
-            let mut dropped: u64 = 0;
-            cache.entries.retain(|k, entry| {
-                if k.starts_with(prefix) {
-                    dropped = dropped.saturating_add(entry.resident_bytes);
-                    false
-                } else {
-                    true
-                }
-            });
-            cache.charged_bytes = cache.charged_bytes.saturating_sub(dropped);
-            cache.order.retain(|k| !k.starts_with(prefix));
-        }
+        let mut state = self.shared.state.lock();
+        let Some(cache) = state.compaction.get_mut(tenant) else {
+            return;
+        };
+        let mut dropped: u64 = 0;
+        cache.entries.retain(|k, entry| {
+            if k.starts_with(prefix) {
+                dropped = dropped.saturating_add(entry.resident_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        cache.charged_bytes = cache.charged_bytes.saturating_sub(dropped);
+        cache.by_use.retain(|_, k| !k.starts_with(prefix));
+        state.charged_total = state.charged_total.saturating_sub(dropped);
     }
 
     /// Charged residency currently held for `tenant`, the figure eviction
@@ -664,8 +1017,10 @@ impl CompactionRecordCache {
     /// [`CatalogConfig::compaction_cache_max_bytes_per_tenant`](crate::CatalogConfig::compaction_cache_max_bytes_per_tenant).
     #[cfg(test)]
     pub(crate) fn charged_bytes(&self, tenant: &TenantHash) -> u64 {
-        self.tenants
+        self.shared
+            .state
             .lock()
+            .compaction
             .get(tenant)
             .map_or(0, |cache| cache.charged_bytes)
     }
@@ -673,8 +1028,10 @@ impl CompactionRecordCache {
     /// Number of entries currently resident for `tenant`.
     #[cfg(test)]
     pub(crate) fn entry_count(&self, tenant: &TenantHash) -> usize {
-        self.tenants
+        self.shared
+            .state
             .lock()
+            .compaction
             .get(tenant)
             .map_or(0, |cache| cache.entries.len())
     }
@@ -682,22 +1039,26 @@ impl CompactionRecordCache {
     /// Charged residency and entry count summed over every tenant, the
     /// figures `/metrics` reports for this cache.
     pub(crate) fn totals(&self) -> RecordCacheTotals {
-        let tenants = self.tenants.lock();
-        tenants
-            .values()
-            .fold(RecordCacheTotals::default(), |acc, cache| {
-                RecordCacheTotals {
-                    charged_bytes: acc.charged_bytes.saturating_add(cache.charged_bytes),
-                    entries: acc.entries.saturating_add(cache.entries.len() as u64),
-                }
-            })
+        let state = self.shared.state.lock();
+        totals_of(&state.compaction)
+    }
+
+    /// Hits, misses and evictions since the process started.
+    pub(crate) fn counters(&self) -> RecordCacheCounters {
+        self.shared.counters(Side::Compaction).snapshot()
     }
 
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
     /// decision 2). Returns whether an entry was present. Compaction records
     /// are immutable and re-derivable, so a later miss re-GETs and re-decodes.
+    /// Not counted as an eviction.
     pub(crate) fn evict_tenant(&self, tenant: &TenantHash) -> bool {
-        self.tenants.lock().remove(tenant).is_some()
+        let mut state = self.shared.state.lock();
+        let Some(cache) = state.compaction.remove(tenant) else {
+            return false;
+        };
+        state.charged_total = state.charged_total.saturating_sub(cache.charged_bytes);
+        true
     }
 }
 
@@ -4421,5 +4782,387 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod process_budget_tests {
+    //! The process-wide record-cache budget (ADR-3513, process-wide budget
+    //! amendment): one byte budget over both caches of every tenant, a
+    //! per-cache floor eviction never takes a tenant below, and least recently
+    //! used order across tenants and caches above the floors.
+
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn record(tenant: TenantHash) -> Arc<CommitRecord> {
+        Arc::new(CommitRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_proto::commit::v1::Signal::Logs as i32,
+            writer_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            content_hash: vec![0; 32],
+            segment_format_version: 1,
+            ..Default::default()
+        })
+    }
+
+    fn wide_record(tenant: TenantHash, columns: usize) -> Arc<CommitRecord> {
+        let mut wide = (*record(tenant)).clone();
+        wide.declared_column_stats = (0..columns)
+            .map(|i| ravel_proto::commit::v1::DeclaredColumnMinMax {
+                name: format!("c{i:03}"),
+                declared_type: 1,
+                ..Default::default()
+            })
+            .collect();
+        Arc::new(wide)
+    }
+
+    fn compaction(tenant: TenantHash, inputs: usize) -> Arc<CompactionRecord> {
+        Arc::new(CompactionRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_proto::commit::v1::Signal::Logs as i32,
+            level: 1,
+            inputs: (0..inputs)
+                .map(|i| ravel_proto::commit::v1::CompactionInputIdentity {
+                    writer_id: uuid::Uuid::from_u128(i as u128).to_string(),
+                    writer_epoch: 1,
+                    writer_seq: i as u64,
+                })
+                .collect(),
+            input_set_hash: vec![0; 32],
+            ..Default::default()
+        })
+    }
+
+    /// Every key the tests use has the same length, so every plain record is
+    /// charged the same.
+    fn key(prefix: char, i: usize) -> String {
+        format!("{prefix}{i:04}")
+    }
+
+    /// What one plain record under a [`key`] is charged.
+    fn entry_bytes() -> u64 {
+        commit_entry_admitted_bytes(&key('k', 0), &record(TenantHash([0; 16])))
+    }
+
+    fn budget(process_max_bytes: u64, floor_bytes_per_cache: u64) -> RecordCacheBudget {
+        RecordCacheBudget {
+            process_max_bytes,
+            floor_bytes_per_cache,
+            per_tenant_ceiling: false,
+        }
+    }
+
+    /// A per-tenant bound the process budget ignores unless the ceiling is
+    /// set: one entry.
+    const TENANT_CAPACITY: usize = 1;
+    const TENANT_MAX_BYTES: u64 = 1;
+
+    fn insert(cache: &RecordCache, tenant: TenantHash, key: String) {
+        cache.insert(
+            tenant,
+            key,
+            record(tenant),
+            1,
+            TENANT_CAPACITY,
+            TENANT_MAX_BYTES,
+        );
+    }
+
+    fn held(cache: &RecordCache, tenant: &TenantHash, prefix: char, n: usize) -> Vec<usize> {
+        (0..n)
+            .filter(|&i| cache.contains(tenant, &key(prefix, i)))
+            .collect()
+    }
+
+    /// A busy tenant growing past the budget evicts, in least recently used
+    /// order over both tenants, the quiet tenant's entries above its floor and
+    /// its own cold entries, and never takes the quiet tenant below its floor.
+    ///
+    /// Floor one entry, budget ten. Recency, oldest first, after the setup:
+    /// q0 q1 q2 q3 b0 b1 b2 b3 q4 q5 (q4 and q5 read again after b3). Busy
+    /// inserts b4..b13, one eviction each: q0..q3 (older than any busy
+    /// entry), then b0..b3 (older than q4), then q4 (the quiet tenant's last
+    /// entry above its floor), then b4, since the quiet tenant is at its floor.
+    #[test]
+    fn a_busy_tenant_evicts_in_lru_order_and_never_below_the_quiet_tenants_floor() {
+        let e = entry_bytes();
+        let (cache, _) = RecordCaches::split(Some(budget(10 * e, e)));
+        let quiet = TenantHash([1; 16]);
+        let busy = TenantHash([2; 16]);
+        let accounting = QueryAccounting::new();
+        for i in 0..6 {
+            insert(&cache, quiet, key('q', i));
+        }
+        for i in 0..4 {
+            insert(&cache, busy, key('b', i));
+        }
+        assert!(cache.get(&quiet, &key('q', 4), &accounting).is_some());
+        assert!(cache.get(&quiet, &key('q', 5), &accounting).is_some());
+        assert_eq!(cache.shared().charged_total(), 10 * e, "at the budget");
+        assert_eq!(cache.counters().evictions_process_budget, 0);
+
+        let mut expected_victims: Vec<(char, usize)> = Vec::new();
+        expected_victims.extend((0..4).map(|i| ('q', i)));
+        expected_victims.extend((0..4).map(|i| ('b', i)));
+        expected_victims.push(('q', 4));
+        expected_victims.push(('b', 4));
+        for (step, victim) in expected_victims.iter().enumerate() {
+            insert(&cache, busy, key('b', 4 + step));
+            let (prefix, i) = *victim;
+            let owner = if prefix == 'q' { &quiet } else { &busy };
+            assert!(
+                !cache.contains(owner, &key(prefix, i)),
+                "insert of b{} evicts {prefix}{i}",
+                4 + step
+            );
+            assert!(cache.shared().charged_total() <= 10 * e);
+            assert!(
+                cache.charged_bytes(&quiet) >= e,
+                "the quiet tenant never goes below its floor"
+            );
+        }
+        assert_eq!(held(&cache, &quiet, 'q', 6), vec![5], "the floor stays");
+        assert_eq!(held(&cache, &busy, 'b', 14), (5..14).collect::<Vec<_>>());
+        assert_eq!(cache.entry_count(&quiet), 1);
+        assert_eq!(cache.entry_count(&busy), 9);
+        let counters = cache.counters();
+        assert_eq!(counters.evictions_process_budget, 10);
+        assert_eq!(counters.evictions_tenant_ceiling, 0);
+        assert_eq!(counters.hits, 2);
+        assert_eq!(counters.misses, 0);
+    }
+
+    /// When the floors of every tenant add up past the budget, the floors
+    /// win: each tenant keeps its floor and the total stays above the budget.
+    /// Three tenants at a four-entry floor against a ten-entry budget hold
+    /// twelve entries.
+    #[test]
+    fn floors_win_when_tenants_times_floor_exceed_the_budget() {
+        let e = entry_bytes();
+        let (cache, _) = RecordCaches::split(Some(budget(10 * e, 4 * e)));
+        let tenants = [
+            TenantHash([1; 16]),
+            TenantHash([2; 16]),
+            TenantHash([3; 16]),
+        ];
+        for i in 0..6 {
+            for tenant in tenants {
+                insert(&cache, tenant, key('k', i));
+                assert!(
+                    cache.charged_bytes(&tenant) >= (i as u64 + 1).min(4) * e,
+                    "no tenant is taken below its floor"
+                );
+            }
+        }
+        for tenant in &tenants {
+            assert_eq!(cache.entry_count(tenant), 4, "each tenant holds its floor");
+            assert_eq!(held(&cache, tenant, 'k', 6), vec![2, 3, 4, 5]);
+        }
+        assert_eq!(cache.shared().charged_total(), 12 * e, "above the budget");
+        assert_eq!(cache.counters().evictions_process_budget, 6);
+    }
+
+    /// With the per-tenant ceiling set, a tenant is still held to its entry
+    /// bound under a process budget that would hold far more.
+    #[test]
+    fn the_per_tenant_ceiling_binds_under_a_larger_process_budget() {
+        let e = entry_bytes();
+        let tenant = TenantHash([1; 16]);
+        for (ceiling, expected) in [(true, 5), (false, 8)] {
+            let (cache, _) = RecordCaches::split(Some(RecordCacheBudget {
+                per_tenant_ceiling: ceiling,
+                ..budget(1_000 * e, 0)
+            }));
+            for i in 0..8 {
+                cache.insert(tenant, key('k', i), record(tenant), 1, 5, 5 * 900);
+            }
+            assert_eq!(cache.entry_count(&tenant), expected, "ceiling={ceiling}");
+            let counters = cache.counters();
+            assert_eq!(counters.evictions_tenant_ceiling, 8 - expected as u64);
+            assert_eq!(counters.evictions_process_budget, 0);
+        }
+    }
+
+    /// One budget covers both caches: a compaction entry is evicted by commit
+    /// admissions once it is the least recently used entry above a floor, and
+    /// a compaction read refreshes its recency.
+    #[test]
+    fn the_budget_spans_both_caches_in_one_lru_order() {
+        let e = entry_bytes();
+        let tenant = TenantHash([1; 16]);
+        let c = compaction(tenant, 4);
+        let ce = compaction_entry_resident_bytes(&key('c', 0), &c);
+        let (commits, compactions) = RecordCaches::split(Some(budget(3 * e + 2 * ce, 0)));
+        let accounting = QueryAccounting::new();
+        compactions.insert(tenant, key('c', 0), c.clone(), 1, 1, 1);
+        compactions.insert(tenant, key('c', 1), c.clone(), 1, 1, 1);
+        for i in 0..3 {
+            insert(&commits, tenant, key('k', i));
+        }
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 0), &accounting)
+                .is_some()
+        );
+        insert(&commits, tenant, key('k', 3));
+        assert_eq!(compactions.entry_count(&tenant), 1, "c1 was least recent");
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 0), &accounting)
+                .is_some()
+        );
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 1), &accounting)
+                .is_none()
+        );
+        assert_eq!(commits.entry_count(&tenant), 4);
+        assert_eq!(compactions.counters().evictions_process_budget, 1);
+        assert_eq!(compactions.counters().hits, 2);
+        assert_eq!(compactions.counters().misses, 1);
+        assert_eq!(commits.counters().evictions_process_budget, 0);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Commit { tenant: u8, key: u8, columns: u8 },
+        Compaction { tenant: u8, key: u8, inputs: u8 },
+        GetCommit { tenant: u8, key: u8 },
+        GetCompaction { tenant: u8, key: u8 },
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u8..4, 0u8..40, 0u8..6).prop_map(|(tenant, key, columns)| Op::Commit {
+                tenant,
+                key,
+                columns
+            }),
+            (0u8..4, 0u8..10, 0u8..12).prop_map(|(tenant, key, inputs)| Op::Compaction {
+                tenant,
+                key,
+                inputs
+            }),
+            (0u8..4, 0u8..40).prop_map(|(tenant, key)| Op::GetCommit { tenant, key }),
+            (0u8..4, 0u8..10).prop_map(|(tenant, key)| Op::GetCompaction { tenant, key }),
+        ]
+    }
+
+    /// The largest charge any [`Op`] admits: a commit record with five
+    /// declared columns, or a compaction record with eleven inputs.
+    fn max_entry_bytes() -> u64 {
+        let t = TenantHash([0; 16]);
+        commit_entry_admitted_bytes(&key('k', 0), &wide_record(t, 5)).max(
+            compaction_entry_resident_bytes(&key('c', 0), &compaction(t, 11)),
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Under any interleaving of tenants, admissions to either cache and
+        /// lookups, once a call returns:
+        /// - a lookup, or an admission of a key already held, leaves the total
+        ///   unchanged (it can reorder recency, so it is not where eviction
+        ///   runs);
+        /// - after an admission that charged bytes, the total is within the
+        ///   budget, or no partition can give up its least recently used
+        ///   entry and keep its floor;
+        /// - no partition the call shrank is below its floor;
+        /// - when the budget holds every partition's floor plus its largest
+        ///   entry (eight partitions here), the total is within the budget.
+        #[test]
+        fn charged_bytes_stay_within_the_budget_or_the_floors(
+            budget_entries in 0u64..40,
+            floor_entries in 0u64..6,
+            ops in proptest::collection::vec(op(), 1..200),
+        ) {
+            let e = entry_bytes();
+            let process_max_bytes = budget_entries * e;
+            let floor = floor_entries * e;
+            let (commits, compactions) =
+                RecordCaches::split(Some(budget(process_max_bytes, floor)));
+            let shared = commits.shared();
+            let floors_fit = process_max_bytes >= 8 * (floor + max_entry_bytes());
+            let accounting = QueryAccounting::new();
+            for op in ops {
+                let total_before = shared.charged_total();
+                let before: HashMap<(Side, TenantHash), u64> = shared
+                    .partitions()
+                    .into_iter()
+                    .map(|(side, tenant, charged, _)| ((side, tenant), charged))
+                    .collect();
+                match op {
+                    Op::Commit { tenant, key: k, columns } => {
+                        let t = TenantHash([tenant; 16]);
+                        commits.insert(
+                            t,
+                            key('k', usize::from(k)),
+                            wide_record(t, usize::from(columns)),
+                            1,
+                            TENANT_CAPACITY,
+                            TENANT_MAX_BYTES,
+                        );
+                    }
+                    Op::Compaction { tenant, key: k, inputs } => {
+                        let t = TenantHash([tenant; 16]);
+                        compactions.insert(
+                            t,
+                            key('c', usize::from(k)),
+                            compaction(t, usize::from(inputs)),
+                            1,
+                            TENANT_CAPACITY,
+                            TENANT_MAX_BYTES,
+                        );
+                    }
+                    Op::GetCommit { tenant, key: k } => {
+                        let _ = commits.get(&TenantHash([tenant; 16]), &key('k', usize::from(k)), &accounting);
+                    }
+                    Op::GetCompaction { tenant, key: k } => {
+                        let _ = compactions.get(&TenantHash([tenant; 16]), &key('c', usize::from(k)), &accounting);
+                    }
+                }
+                let after = shared.partitions();
+                let total = shared.charged_total();
+                prop_assert_eq!(
+                    total,
+                    after.iter().map(|(_, _, charged, _)| charged).sum::<u64>()
+                );
+                let none_evictable = after
+                    .iter()
+                    .all(|(_, _, charged, lru)| charged.saturating_sub(*lru) < floor);
+                let admitted = before.len() != after.len()
+                    || after.iter().any(|(side, tenant, charged, _)| {
+                        before.get(&(*side, *tenant)).is_none_or(|was| charged != was)
+                    });
+                if admitted {
+                    prop_assert!(total <= process_max_bytes || none_evictable);
+                } else {
+                    prop_assert_eq!(total, total_before);
+                }
+                if floors_fit {
+                    prop_assert!(total <= process_max_bytes);
+                }
+                for (side, tenant, charged, _) in &after {
+                    if let Some(was) = before.get(&(*side, *tenant))
+                        && charged < was
+                    {
+                        prop_assert!(*charged >= floor, "a shrunk partition keeps its floor");
+                    }
+                }
+                for (side, tenant) in before.keys() {
+                    let still = after.iter().any(|(s, t, _, _)| s == side && t == tenant);
+                    prop_assert!(still || floor == 0, "a partition emptied below a floor");
+                }
+            }
+        }
     }
 }

@@ -41,21 +41,30 @@ how to choose a value.
   processes, the clock assumptions, and the runbook for reconciling an effect
   in doubt.
 
-When you budget host memory, remember the catalog's two per-tenant record
-caches: they are bounded per tenant rather than by a share of the process
-memory budget, so they cost up to 45 MB per actively-queried tenant on top of
-the carved read-cache shares. Both halves are enforced in bytes, 22.5 MB each:
-neither a commit record nor a compaction record has a bounded size (each
-carries a repeated field the format does not cap), so each cache charges every
-entry an estimate of the live heap it holds and evicts until the tenant's
-summed charge is inside its budget. Those are the figures at the default
-per-tenant budget: `--catalog-record-cache-max-bytes-per-tenant` raises it,
-and the worst case per actively-queried tenant rises with it. Startup logs the
-budget in force, the entry bound and that worst case on the `catalog record
-caches sized` line. `ravel_catalog_record_cache_held_bytes{cache}` and
+When you budget host memory, remember the catalog's two record caches. By
+default one process-wide budget covers both caches of every tenant,
+`--catalog-record-cache-max-bytes`, derived at 2% of the process memory budget
+and never below 90,000,000 bytes, and carved from that budget like the read
+caches. Past it, the least recently used entries are evicted across tenants,
+never below a floor of 9,000,000 bytes per cache per tenant, so with more
+actively-queried tenants than the budget holds floors for, the caches hold up
+to 18,000,000 bytes per tenant above it. Where the process has no
+process-wide budget (its memory cannot be read, or `--disable-cache` is set),
+the caches are bounded per tenant instead: they cost up to 45 MB per
+actively-queried tenant on top of the carved read-cache shares. Both halves
+are enforced in bytes, 22.5 MB each: neither a commit record nor a compaction
+record has a bounded size (each carries a repeated field the format does not
+cap), so each cache charges every entry an estimate of the live heap it holds
+and evicts until the tenant's summed charge is inside its budget.
+`--catalog-record-cache-max-bytes-per-tenant` sets that per-tenant bound, and
+under the process-wide budget it becomes a ceiling beside it. Startup logs the
+budgets in force on the `catalog record caches sized` line.
+`ravel_catalog_record_cache_held_bytes{cache}` and
 `ravel_catalog_record_cache_entries{cache}` report the bytes each cache
 charges and the entries it holds, summed over tenants; their ratio is the
-measured bytes per entry. [Caching](caching.md) has the derivation and the
+measured bytes per entry. `ravel_catalog_record_cache_misses_total{cache}`
+shows a tail past the budget: per query it stays above the commits published
+since the previous query. [Caching](caching.md) has the derivation and the
 sizing.
 
 Related guides:
