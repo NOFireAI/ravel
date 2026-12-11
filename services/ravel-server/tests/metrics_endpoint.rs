@@ -721,7 +721,7 @@ fn fat_declared_stats() -> Vec<ravel_proto::commit::v1::DeclaredColumnMinMax> {
     let stats: Vec<DeclaredColumnStat> = (0..FAT_RECORD_STATS)
         .map(|i| {
             DeclaredColumnStat::new(
-                &format!("c{i:05}"),
+                format!("c{i:05}"),
                 DeclaredStatType::I64,
                 Some(DeclaredStatValue::I64(0)),
                 Some(DeclaredStatValue::I64(1)),
