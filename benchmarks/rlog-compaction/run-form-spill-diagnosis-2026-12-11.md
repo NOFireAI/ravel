@@ -577,7 +577,7 @@ every arm at both group memories.
 |---|---|
 | Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 7R13, `MemTotal` 32,132,576 kB, kernel 7.0.0-1014-aws; fleet executor, possibly shared with other sessions (the 1-minute load ran from 0.88 to 4.24 around the runs) |
 | Toolchain | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| Main | the RS-S2 change's parent on `origin/main`, the commit `run-form-spill-2026-12-11.md` names (8b81e05); this checkout is shallow, so `git merge-base` with `origin/main` reports the checkout's own commit and was not used |
+| Main | the merge base of this checkout with `origin/main`, 8b81e05, the commit `run-form-spill-2026-12-11.md` names (read after deepening the shallow clone; before that, `git merge-base` reported the checkout's own commit) |
 | This change | RS-S2 with Change 1 |
 | Cargo jobs | `CARGO_BUILD_JOBS=4` |
 | Input, real | ref `scratch/3853-m0-l0`, `bench-data/3853-m0-l0/`, read with `git archive` into `/tmp/m0`; 30 objects, 337,100 rows; never committed here |
