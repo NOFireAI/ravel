@@ -322,6 +322,88 @@ pub fn derive_cache_capacity_per_tenant_within(
     usize::try_from(derived).unwrap_or(usize::MAX)
 }
 
+/// Floor of the process-wide record-cache budget's per-tenant guarantee, per
+/// cache, in charged bytes (ADR-3513, process-wide budget amendment):
+/// [`DEFAULT_CACHE_CAPACITY_PER_TENANT`] entries at the
+/// [`RECORD_CACHE_ENTRY_BYTES`] planning rate, 9,000,000 bytes. Process-budget
+/// eviction never takes one tenant's commit or compaction cache below this
+/// charge, so one tenant's two caches together keep 18,000,000 bytes.
+pub const RECORD_CACHE_FLOOR_BYTES_PER_CACHE: u64 =
+    DEFAULT_CACHE_CAPACITY_PER_TENANT as u64 * RECORD_CACHE_ENTRY_BYTES;
+
+/// Smallest derived process-wide record-cache budget: two tenants' worth of
+/// [`MAX_RECORD_CACHE_BYTES_PER_TENANT`], 90,000,000 bytes (ADR-3513,
+/// process-wide budget amendment).
+pub const MIN_RECORD_CACHE_PROCESS_BYTES: u64 = 2 * MAX_RECORD_CACHE_BYTES_PER_TENANT;
+
+/// Share of the process memory budget the derived process-wide record-cache
+/// budget takes, in percent (ADR-3513, process-wide budget amendment).
+pub const RECORD_CACHE_PROCESS_MEMORY_PERCENT: u64 = 2;
+
+/// The default process-wide record-cache budget for a process whose memory
+/// budget is `memory_budget_bytes`: [`RECORD_CACHE_PROCESS_MEMORY_PERCENT`] of
+/// it, truncated, and never below [`MIN_RECORD_CACHE_PROCESS_BYTES`]. A
+/// process whose memory budget is unknown runs without a process-wide budget
+/// (`CatalogConfig::record_cache_budget` is `None`), so this has no input
+/// there.
+pub fn derive_record_cache_process_max_bytes(memory_budget_bytes: u64) -> u64 {
+    let share = u128::from(memory_budget_bytes) * u128::from(RECORD_CACHE_PROCESS_MEMORY_PERCENT)
+        / 100;
+    u64::try_from(share)
+        .unwrap_or(u64::MAX)
+        .max(MIN_RECORD_CACHE_PROCESS_BYTES)
+}
+
+/// One byte budget over both record caches of every tenant in the process
+/// (ADR-3513, process-wide budget amendment).
+///
+/// With it set, each tenant's commit and compaction caches grow as its
+/// resolves need, charged at what each entry holds, until the summed charge of
+/// every cache of every tenant passes [`Self::process_max_bytes`]. Eviction
+/// then takes the least recently used entry, across every tenant and both
+/// caches, from a cache that keeps at least [`Self::floor_bytes_per_cache`]
+/// after giving it up. When no cache can give one up, the floors win and the
+/// total stays above the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordCacheBudget {
+    /// The process-wide charge the eviction holds both caches of every
+    /// tenant to, floors permitting.
+    pub process_max_bytes: u64,
+    /// What process-budget eviction leaves each tenant's cache, per cache.
+    /// [`RECORD_CACHE_FLOOR_BYTES_PER_CACHE`] in a server.
+    pub floor_bytes_per_cache: u64,
+    /// Whether [`CatalogConfig::cache_capacity_per_tenant`] and its two byte
+    /// shares still bound each tenant's caches under this budget (the
+    /// `--catalog-record-cache-max-bytes-per-tenant` ceiling). `false`: no
+    /// per-tenant bound, only the process budget.
+    pub per_tenant_ceiling: bool,
+}
+
+impl RecordCacheBudget {
+    /// A budget of `process_max_bytes` at the server's floor, with no
+    /// per-tenant ceiling.
+    pub fn new(process_max_bytes: u64) -> Self {
+        RecordCacheBudget {
+            process_max_bytes,
+            floor_bytes_per_cache: RECORD_CACHE_FLOOR_BYTES_PER_CACHE,
+            per_tenant_ceiling: false,
+        }
+    }
+
+    /// How many tenants' floors (both caches) the budget holds before the
+    /// floors win.
+    pub fn tenant_floors_held(&self) -> u64 {
+        let per_tenant = self
+            .floor_bytes_per_cache
+            .saturating_mul(RECORD_CACHES_PER_TENANT);
+        if per_tenant == 0 {
+            u64::MAX
+        } else {
+            self.process_max_bytes / per_tenant
+        }
+    }
+}
+
 /// Default `max_flush_lifetime`: 1 hour, in nanoseconds. The GC interlock
 /// (ADR-0010 §11) forbids publishing a commit record after this long past
 /// its ingest hour's end; the seal watermark relies on that bound (ADR-0020).
@@ -564,6 +646,13 @@ pub struct CatalogConfig {
     /// [`DEFAULT_CACHE_CAPACITY_PER_TENANT`], which carries the per-entry size
     /// and the hot-region sizing rationale.
     pub cache_capacity_per_tenant: usize,
+    /// One byte budget over both record caches of every tenant (ADR-3513,
+    /// process-wide budget amendment). `None`: each tenant's caches are held
+    /// to [`cache_capacity_per_tenant`](Self::cache_capacity_per_tenant) and
+    /// its two byte shares and nothing bounds the process total. `Some`: see
+    /// [`RecordCacheBudget`]; the per-tenant bound then applies only when
+    /// [`RecordCacheBudget::per_tenant_ceiling`] is set. Default `None`.
+    pub record_cache_budget: Option<RecordCacheBudget>,
     /// Longest a writer may take to publish a commit record after its
     /// ingest hour ends, in nanoseconds. Part of the seal-watermark margin (ADR-0020). Default
     /// [`DEFAULT_MAX_FLUSH_LIFETIME_NS`].
@@ -962,6 +1051,7 @@ impl Default for CatalogConfig {
             max_ingest_lag_ns: DEFAULT_MAX_INGEST_LAG_NS,
             clock_skew_allowance_ns: DEFAULT_CLOCK_SKEW_ALLOWANCE_NS,
             cache_capacity_per_tenant: DEFAULT_CACHE_CAPACITY_PER_TENANT,
+            record_cache_budget: None,
             max_flush_lifetime_ns: DEFAULT_MAX_FLUSH_LIFETIME_NS,
             fold_safety_margin_ns: DEFAULT_FOLD_SAFETY_MARGIN_NS,
             head_cache_ttl_ns: DEFAULT_HEAD_CACHE_TTL_NS,
