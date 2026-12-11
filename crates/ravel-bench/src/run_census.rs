@@ -975,6 +975,29 @@ mod tests {
             b.sets_per_stream_by_breaks,
             vec![(0, 3.0), (1, 3.0), (2, 2.0), (3, 1.0), (5, 1.0), (10, 1.0)]
         );
+
+        // A flip seen from the earlier run: `q` is constant over object 0's
+        // run and varies over object 1's, so the sets are {q=1} and {}.
+        let three = vec![
+            vec![
+                rec(1, 1, &[("q", AttrValue::I64(1))]),
+                rec(1, 2, &[("q", AttrValue::I64(1))]),
+            ],
+            vec![
+                rec(1, 3, &[("q", AttrValue::I64(1))]),
+                rec(1, 4, &[("q", AttrValue::I64(2))]),
+            ],
+        ];
+        let b = set_breaks(&three, 2, &[0, 1]);
+        assert_eq!(
+            (b.boundaries, b.set_changes, b.changes, b.flips),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(
+            fields(&b.columns_by_breaks),
+            vec![("q".to_string(), 2, 0, 0.0, 0.0, 1, 1.0)]
+        );
+        assert_eq!(b.sets_per_stream_by_breaks, vec![(0, 2.0), (1, 1.0)]);
     }
 
     /// A seeded bucket: 3 objects of 5 streams in stream order. Each stream

@@ -133,7 +133,7 @@ of it). The sets per stream are the distinct constant sets of a stream's
 admitted runs, with the top `k` columns of a ranking left out of every
 set, averaged over the streams that have an admitted run. The test
 `set_breaks_match_the_hand_worked_buckets` pins every figure on the
-module's hand-worked bucket and on a second bucket worked by hand.
+module's hand-worked bucket and on two more buckets worked by hand.
 
 ```sh
 .gate-logs/bin/profile-census --l0-dir /tmp/m0/bench-data/3853-m0-l0 --census

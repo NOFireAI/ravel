@@ -2561,6 +2561,82 @@ mod prof {
             "samples_by_thread": thread_rows.iter().take(12).map(|(t, c)| json!({"thread": t, "samples": c, "share_pct": pct(*c)})).collect::<Vec<_>>(),
         })
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn stack(frames: &[&str]) -> Vec<String> {
+            frames.iter().map(|f| f.to_string()).collect()
+        }
+
+        /// Each spill part on a stack shaped as the spill's: the innermost
+        /// frame first. A nested part (lz4 inside the push, the cell tier's
+        /// builder inside the run tier's) is taken before its caller.
+        #[test]
+        fn spill_parts_take_the_nested_part_first() {
+            let spill = "ravel_maintain::rlog::scatter_spill::spill_inputs";
+            let push = "<ravel_maintain::rlog_scratch_extent::ExtentWriter>::push_run_pieces";
+            let partition = "ravel_maintain::rlog::scatter_spill::partition_group";
+            let run_builder = "<ravel_logseg::run_batch_builder::RunBatchBuilder>::append_row_runs";
+            let cases = [
+                (
+                    vec!["lz4_flex::block::compress::compress_internal", push, spill],
+                    SPILL_PARTS[0],
+                ),
+                (
+                    vec![
+                        "ravel_maintain::rlog_scratch_extent::encode_run_tier",
+                        push,
+                        spill,
+                    ],
+                    SPILL_PARTS[2],
+                ),
+                (
+                    vec![
+                        "ravel_maintain::rlog_scratch_extent::encode_payload",
+                        push,
+                        spill,
+                    ],
+                    SPILL_PARTS[3],
+                ),
+                (vec!["<RunLogBatch>::validate", push, spill], SPILL_PARTS[4]),
+                (
+                    vec![
+                        "<ravel_logseg::columnar_batch::ColumnarBatchBuilder>::append_row_runs",
+                        run_builder,
+                        partition,
+                        spill,
+                    ],
+                    SPILL_PARTS[5],
+                ),
+                (
+                    vec![
+                        "ravel_logseg::run_batch_builder::content_hash",
+                        run_builder,
+                        partition,
+                        spill,
+                    ],
+                    SPILL_PARTS[6],
+                ),
+                (vec![partition, spill], SPILL_PARTS[7]),
+                (
+                    vec![
+                        "ravel_logseg::gather::run_constant",
+                        "ravel_logseg::ranged::x",
+                        spill,
+                    ],
+                    SPILL_PARTS[8],
+                ),
+                (vec!["ravel_logseg::page::read_page", spill], SPILL_PARTS[9]),
+                (vec!["malloc", spill], SPILL_PARTS[10]),
+                (vec![spill], SPILL_PARTS[11]),
+            ];
+            for (frames, want) in cases {
+                assert_eq!(spill_part_of(&stack(&frames)), want, "{frames:?}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
