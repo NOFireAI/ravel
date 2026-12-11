@@ -363,6 +363,9 @@ pub enum Label {
     /// Which per-tenant record cache: `commit` or `compaction`. Shares the
     /// `cache` key with [`Label::Cache`].
     RecordCache(RecordCacheKind),
+    /// Why a record cache evicted: `tenant_ceiling` or `process_budget`.
+    /// Shares the `reason` key with the other reason labels.
+    RecordCacheEvictionReason(RecordCacheEvictionReason),
     CacheTier(CacheTier),
     /// Which access intent a read-cache lookup carried: `interactive`,
     /// `bulk_scan` or `maintenance`. A closed enum owned by `ravel_cache`.
@@ -687,6 +690,25 @@ impl RecordCacheKind {
     }
 }
 
+/// Why a record cache evicted an entry (ADR-3513, process-wide budget
+/// amendment), the `reason` label of `ravel_catalog_record_cache_evictions_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordCacheEvictionReason {
+    /// To hold one tenant inside its per-tenant entry and byte bound.
+    TenantCeiling,
+    /// To hold every tenant inside the process-wide budget.
+    ProcessBudget,
+}
+
+impl RecordCacheEvictionReason {
+    fn name(self) -> &'static str {
+        match self {
+            RecordCacheEvictionReason::TenantCeiling => "tenant_ceiling",
+            RecordCacheEvictionReason::ProcessBudget => "process_budget",
+        }
+    }
+}
+
 /// Which ADR-0046 cache tier a `ravel_cache_*` sample belongs to (#97), the
 /// second, orthogonal `tier=` label alongside `cache=`. Both caches (`fetch`,
 /// `catalog`) may carry a RAM tier and, when `--cache-dir` is set, a local-disk
@@ -789,6 +811,7 @@ impl Label {
             Label::Cache(_) => "cache",
             Label::DecodedCache(_) => "cache",
             Label::RecordCache(_) => "cache",
+            Label::RecordCacheEvictionReason(_) => "reason",
             Label::CacheTier(_) => "tier",
             Label::CacheIntent(_) => "intent",
             Label::MergeMemoryKind(_) => "kind",
@@ -866,6 +889,7 @@ impl Label {
             Label::Cache(family) => family.name().to_string(),
             Label::DecodedCache(kind) => kind.name().to_string(),
             Label::RecordCache(kind) => kind.name().to_string(),
+            Label::RecordCacheEvictionReason(reason) => reason.name().to_string(),
             Label::CacheTier(tier) => tier.name().to_string(),
             Label::CacheIntent(intent) => cache_intent_name(*intent).to_string(),
             Label::MergeMemoryKind(kind) => kind.name().to_string(),
@@ -3150,6 +3174,12 @@ pub struct CatalogCountersSnapshot {
     /// What the L1 compaction-record cache holds over every tenant, a gauge
     /// pair ([`ravel_catalog::Catalog::compaction_record_cache_totals`]).
     pub compaction_record_cache: ravel_catalog::RecordCacheTotals,
+    /// The commit-record cache's hits, misses and evictions, counters
+    /// ([`ravel_catalog::Catalog::commit_record_cache_counters`]).
+    pub commit_record_cache_counters: ravel_catalog::RecordCacheCounters,
+    /// The L1 compaction-record cache's hits, misses and evictions, counters
+    /// ([`ravel_catalog::Catalog::compaction_record_cache_counters`]).
+    pub compaction_record_cache_counters: ravel_catalog::RecordCacheCounters,
     /// Decompressed body bytes of the column-statistics objects the catalog
     /// decoded ([`ravel_catalog::Catalog::column_stats_decoded_bytes`]).
     pub column_stats_decoded_bytes: u64,
@@ -3202,6 +3232,8 @@ impl Default for CatalogCountersSnapshot {
             column_stats_cache_held_bytes: 0,
             commit_record_cache: ravel_catalog::RecordCacheTotals::default(),
             compaction_record_cache: ravel_catalog::RecordCacheTotals::default(),
+            commit_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
+            compaction_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
             column_stats_decoded_bytes: 0,
             decoded_part_cache_reserved_bytes: 0,
             decoded_postings_cache_reserved_bytes: 0,
@@ -3235,6 +3267,8 @@ impl CatalogCountersSnapshot {
             column_stats_cache_held_bytes: catalog.column_stats_cache_held_bytes(),
             commit_record_cache: catalog.commit_record_cache_totals(),
             compaction_record_cache: catalog.compaction_record_cache_totals(),
+            commit_record_cache_counters: catalog.commit_record_cache_counters(),
+            compaction_record_cache_counters: catalog.compaction_record_cache_counters(),
             column_stats_decoded_bytes: catalog.column_stats_decoded_bytes(),
             decoded_part_cache_reserved_bytes: catalog.decoded_part_cache_reserved_bytes(),
             decoded_postings_cache_reserved_bytes: catalog.decoded_postings_cache_reserved_bytes(),
@@ -3425,6 +3459,73 @@ fn render_catalog_family(out: &mut String, mode: Mode, snapshot: &CatalogCounter
             &[Label::Mode(mode), Label::RecordCache(kind)],
             totals.entries,
         );
+    }
+    let record_cache_counters = [
+        (
+            RecordCacheKind::Commit,
+            snapshot.commit_record_cache_counters,
+        ),
+        (
+            RecordCacheKind::Compaction,
+            snapshot.compaction_record_cache_counters,
+        ),
+    ];
+    write_header(
+        out,
+        "ravel_catalog_record_cache_hits_total",
+        "Lookups the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache answered, over every tenant.",
+        "counter",
+    );
+    for (kind, counters) in record_cache_counters {
+        write_sample(
+            out,
+            "ravel_catalog_record_cache_hits_total",
+            &[Label::Mode(mode), Label::RecordCache(kind)],
+            counters.hits,
+        );
+    }
+    write_header(
+        out,
+        "ravel_catalog_record_cache_misses_total",
+        "Lookups the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache could not answer, over every tenant; on the resolve path each is followed by one GET of the record. Misses per query that do not fall to the commits published since the previous query mean the unfolded tail is larger than the caches hold.",
+        "counter",
+    );
+    for (kind, counters) in record_cache_counters {
+        write_sample(
+            out,
+            "ravel_catalog_record_cache_misses_total",
+            &[Label::Mode(mode), Label::RecordCache(kind)],
+            counters.misses,
+        );
+    }
+    write_header(
+        out,
+        "ravel_catalog_record_cache_evictions_total",
+        "Entries the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache evicted, by reason: reason=\"tenant_ceiling\" holds one tenant inside its per-tenant bound, reason=\"process_budget\" holds every tenant inside the process-wide --catalog-record-cache-max-bytes. Tombstone invalidation and idle-tenant sweeps are not counted.",
+        "counter",
+    );
+    for (kind, counters) in record_cache_counters {
+        for (reason, value) in [
+            (
+                RecordCacheEvictionReason::TenantCeiling,
+                counters.evictions_tenant_ceiling,
+            ),
+            (
+                RecordCacheEvictionReason::ProcessBudget,
+                counters.evictions_process_budget,
+            ),
+        ] {
+            write_sample(
+                out,
+                "ravel_catalog_record_cache_evictions_total",
+                &[
+                    Label::Mode(mode),
+                    Label::RecordCache(kind),
+                    Label::RecordCacheEvictionReason(reason),
+                ],
+                value,
+            );
+        }
     }
 
     write_header(
@@ -4097,7 +4198,7 @@ fn render_memory_budget_family(out: &mut String, mode: Mode, budget: MemoryBudge
     write_header(
         out,
         "ravel_memory_budget_bytes",
-        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
+        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings and the record-cache budget), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
         "gauge",
     );
     write_sample(
@@ -12111,6 +12212,7 @@ mod tests {
             Label::Cache(CacheFamily::Fetch),
             Label::DecodedCache(DecodedCacheKind::Part),
             Label::RecordCache(RecordCacheKind::Commit),
+            Label::RecordCacheEvictionReason(RecordCacheEvictionReason::ProcessBudget),
             Label::CacheTier(CacheTier::Ram),
             Label::CacheIntent(ravel_cache::AccessIntent::BulkScan),
             Label::MergeMemoryKind(MergeMemoryKind::Transient),
@@ -12175,6 +12277,7 @@ mod tests {
                 Label::Cache(_) => "cache",
                 Label::DecodedCache(_) => "cache",
                 Label::RecordCache(_) => "cache",
+                Label::RecordCacheEvictionReason(_) => "reason",
                 Label::CacheTier(_) => "tier",
                 Label::CacheIntent(_) => "intent",
                 Label::MergeMemoryKind(_) => "kind",
@@ -12279,6 +12382,9 @@ mod tests {
                 "cache",
                 // RecordCache (ADR-3513 decision 2) reuses the `cache` key.
                 "cache",
+                // RecordCacheEvictionReason (ADR-3513, process-wide budget
+                // amendment) reuses the `reason` key.
+                "reason",
                 "tier",
                 // CacheIntent (ADR-3072 decision 3a) is a new key, for the
                 // fetcher cache's per-intent hit families only.
@@ -12364,8 +12470,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            56,
-            "exactly 56 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            57,
+            "exactly 57 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -15900,6 +16006,90 @@ mod tests {
         for family in [held, entries] {
             for header in [
                 format!("# TYPE {family} gauge"),
+                format!("# HELP {family} "),
+            ] {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|line| line.starts_with(header.as_str()))
+                        .count(),
+                    1,
+                    "exactly one `{header}` line"
+                );
+            }
+        }
+    }
+
+    /// ADR-3513, process-wide budget amendment: the record caches' hit, miss
+    /// and eviction counters render from the live catalog. A cold resolve over
+    /// `RECORDS` unfolded commit records misses each of them once and evicts
+    /// nothing; a second resolve hits each once. The compaction cache, which
+    /// no L1 record reached, renders every sample at 0, and the evictions
+    /// family renders both reasons for both caches.
+    ///
+    /// Prove-the-test: render `counters.hits` as the misses sample and the
+    /// cold commit line reads 0 against 6.
+    #[tokio::test]
+    async fn record_cache_counters_render_the_live_catalogs_lookups() {
+        const RECORDS: u64 = 6;
+        let tenant = ravel_types::TenantHash([0x72; 16]);
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        publish_decoded_cache_segments(&store, tenant, RECORDS).await;
+        let catalog = ravel_catalog::Catalog::new(
+            std::sync::Arc::clone(&store) as _,
+            ravel_catalog::CatalogConfig {
+                shard_count: 1,
+                record_cache_budget: Some(ravel_catalog::RecordCacheBudget::new(90_000_000)),
+                ..ravel_catalog::CatalogConfig::default()
+            },
+        )
+        .expect("catalog");
+        let hits = "ravel_catalog_record_cache_hits_total";
+        let misses = "ravel_catalog_record_cache_misses_total";
+        let evictions = "ravel_catalog_record_cache_evictions_total";
+        let resolve = || async {
+            catalog
+                .resolve(
+                    &tenant,
+                    Signal::Metrics,
+                    decoded_cache_range(),
+                    &[],
+                    decoded_cache_now_ns(),
+                )
+                .await
+                .expect("resolve")
+        };
+        let counter_lines = |lines: &[String], family: &str, commit: u64| {
+            assert_eq!(
+                samples_of(lines, family),
+                vec![
+                    format!("{family}{{mode=\"query\",cache=\"commit\"}} {commit}"),
+                    format!("{family}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                ]
+            );
+        };
+
+        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
+        let lines = rendered_catalog_lines(&catalog);
+        counter_lines(&lines, misses, RECORDS);
+        counter_lines(&lines, hits, 0);
+
+        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
+        let lines = rendered_catalog_lines(&catalog);
+        counter_lines(&lines, misses, RECORDS);
+        counter_lines(&lines, hits, RECORDS);
+        let mut expected = Vec::new();
+        for cache in ["commit", "compaction"] {
+            for reason in ["tenant_ceiling", "process_budget"] {
+                expected.push(format!(
+                    "{evictions}{{mode=\"query\",cache=\"{cache}\",reason=\"{reason}\"}} 0"
+                ));
+            }
+        }
+        assert_eq!(samples_of(&lines, evictions), expected);
+        for family in [hits, misses, evictions] {
+            for header in [
+                format!("# TYPE {family} counter"),
                 format!("# HELP {family} "),
             ] {
                 assert_eq!(

@@ -204,14 +204,27 @@ pub fn build_catalog(
         resolve_ceiling,
         max_ingest_lag_ns,
         max_flush_delay,
-        ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT,
+        RecordCacheSizing::default(),
     )
 }
 
+/// How [`build_catalog_from`] sizes the record caches: the per-tenant ceiling
+/// (`--catalog-record-cache-max-bytes-per-tenant`, `None` unset) and the
+/// process-wide budget (`--catalog-record-cache-max-bytes` or its derived
+/// value, `None` when there is none). The default is neither: the per-tenant
+/// bound derived under `ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT` and
+/// no process-wide budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RecordCacheSizing {
+    max_bytes_per_tenant: Option<u64>,
+    process_max_bytes: Option<u64>,
+}
+
 /// [`build_catalog`] over `base` instead of [`server_catalog_config_base`],
-/// with the record-cache entry bound derived under
-/// `record_cache_max_bytes_per_tenant` (ADR-3513) instead of the default
-/// budget.
+/// with the record caches sized by `record_caches` (ADR-3513): the entry
+/// bound derived under its per-tenant ceiling, or under the default budget
+/// when that is unset, and its process-wide budget, which `disable_cache`
+/// drops.
 #[allow(clippy::too_many_arguments)]
 fn build_catalog_from(
     base: CatalogConfig,
@@ -224,7 +237,7 @@ fn build_catalog_from(
     resolve_ceiling: Option<usize>,
     max_ingest_lag_ns: Option<i64>,
     max_flush_delay: Duration,
-    record_cache_max_bytes_per_tenant: u64,
+    record_caches: RecordCacheSizing,
 ) -> anyhow::Result<Arc<Catalog>> {
     // `0` is the byte cache's disabled sentinel (ravel_catalog::CatalogConfig):
     // Catalog::new then constructs no byte cache. Mirrors how build_cache turns
@@ -249,14 +262,28 @@ fn build_catalog_from(
         ravel_catalog::derive_cache_capacity_per_tenant_within(
             shard_count,
             max_flush_delay,
-            record_cache_max_bytes_per_tenant,
+            record_caches
+                .max_bytes_per_tenant
+                .unwrap_or(ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT),
         )
     };
+    // ADR-3513, process-wide budget amendment: with a process-wide budget the
+    // derived entry bound applies only as the per-tenant ceiling the operator
+    // set; unset, each tenant's caches grow until the process total reaches
+    // the budget.
+    let record_cache_budget = record_caches
+        .process_max_bytes
+        .filter(|_| !disable_cache)
+        .map(|process_max_bytes| ravel_catalog::RecordCacheBudget {
+            per_tenant_ceiling: record_caches.max_bytes_per_tenant.is_some(),
+            ..ravel_catalog::RecordCacheBudget::new(process_max_bytes)
+        });
     let mut catalog_config = CatalogConfig {
         shard_count,
         byte_cache_max_bytes,
         column_stats_cache_max_bytes,
         cache_capacity_per_tenant,
+        record_cache_budget,
         ..base
     };
     // Override the catalog listing window; see `crate::resolve_ingest_lag`.
@@ -367,20 +394,45 @@ pub fn build_catalog_for_server(
         config.catalog_resolve_concurrency,
         Some(catalog_window_ns),
         config.max_flush_delay,
-        config.query_budgets.record_cache_max_bytes_per_tenant,
+        RecordCacheSizing {
+            max_bytes_per_tenant: config.query_budgets.record_cache_max_bytes_per_tenant,
+            process_max_bytes: config.query_budgets.record_cache_max_bytes,
+        },
     )?;
     let sizing = catalog.config();
-    tracing::info!(
-        record_cache_budget_bytes_per_tenant =
-            config.query_budgets.record_cache_max_bytes_per_tenant,
-        cache_capacity_per_tenant = sizing.cache_capacity_per_tenant,
-        record_cache_worst_case_bytes_per_tenant = sizing
-            .commit_cache_max_bytes_per_tenant()
-            .saturating_add(sizing.compaction_cache_max_bytes_per_tenant()),
-        disable_cache = config.disable_cache,
-        "catalog record caches sized: worst case per actively-queried tenant, outside the \
-         process memory budget"
-    );
+    let per_tenant_bound_bytes = sizing
+        .commit_cache_max_bytes_per_tenant()
+        .saturating_add(sizing.compaction_cache_max_bytes_per_tenant());
+    match sizing.record_cache_budget {
+        Some(budget) => tracing::info!(
+            record_cache_process_max_bytes = budget.process_max_bytes,
+            record_cache_floor_bytes_per_cache = budget.floor_bytes_per_cache,
+            record_cache_floor_bytes_per_tenant = budget
+                .floor_bytes_per_cache
+                .saturating_mul(ravel_catalog::RECORD_CACHES_PER_TENANT),
+            record_cache_tenant_floors_held = budget.tenant_floors_held(),
+            record_cache_per_tenant_ceiling_bytes =
+                budget.per_tenant_ceiling.then_some(per_tenant_bound_bytes),
+            cache_capacity_per_tenant = budget
+                .per_tenant_ceiling
+                .then_some(sizing.cache_capacity_per_tenant),
+            "catalog record caches sized: one process-wide budget over both caches of every \
+             tenant, carved from the process memory budget; past tenant_floors_held actively \
+             queried tenants the floors win and the caches hold up to \
+             floor_bytes_per_tenant per tenant, above the budget"
+        ),
+        None => tracing::info!(
+            record_cache_budget_bytes_per_tenant = config
+                .query_budgets
+                .record_cache_max_bytes_per_tenant
+                .unwrap_or(ravel_catalog::MAX_RECORD_CACHE_BYTES_PER_TENANT),
+            cache_capacity_per_tenant = sizing.cache_capacity_per_tenant,
+            record_cache_worst_case_bytes_per_tenant = per_tenant_bound_bytes,
+            disable_cache = config.disable_cache,
+            "catalog record caches sized: no process-wide budget; worst case per \
+             actively-queried tenant, outside the process memory budget"
+        ),
+    }
     Ok(catalog)
 }
 
@@ -3259,7 +3311,7 @@ mod catalog_cache_tests {
             shard_count: 2,
             max_flush_delay: Duration::from_millis(100),
             query_budgets: crate::config::QueryBudgets {
-                record_cache_max_bytes_per_tenant: 400_000_000,
+                record_cache_max_bytes_per_tenant: Some(400_000_000),
                 ..crate::config::QueryBudgets::default()
             },
             ..server_config()
@@ -3288,6 +3340,67 @@ mod catalog_cache_tests {
             catalog.config().cache_capacity_per_tenant,
             ravel_catalog::MAX_CACHE_CAPACITY_PER_TENANT,
             "unset, the budget is 45 MB and the bound is the 25,000-entry cap"
+        );
+        assert_eq!(catalog.config().record_cache_budget, None);
+    }
+
+    /// The process-wide record-cache budget (ADR-3513, process-wide budget
+    /// amendment) reaches the catalog: alone it carries no per-tenant ceiling;
+    /// beside `--catalog-record-cache-max-bytes-per-tenant` the ceiling is set
+    /// and the entry bound is the one that flag gives; `--disable-cache` drops
+    /// it.
+    ///
+    /// RED: build `RecordCacheBudget::new` without the `per_tenant_ceiling`
+    /// override in `build_catalog_from` and the second arm reads `false`.
+    #[test]
+    fn build_catalog_for_server_applies_the_process_record_cache_budget() {
+        let build = |budgets: crate::config::QueryBudgets, disable_cache: bool| {
+            let config = crate::ServerConfig {
+                shard_count: 2,
+                max_flush_delay: Duration::from_millis(100),
+                disable_cache,
+                query_budgets: budgets,
+                ..server_config()
+            };
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            build_catalog_for_server(store, &config, 9_000_000_000_000).expect("catalog builds")
+        };
+        let process = crate::config::QueryBudgets {
+            record_cache_max_bytes: Some(615_126_220),
+            ..crate::config::QueryBudgets::default()
+        };
+        let catalog = build(process.clone(), false);
+        assert_eq!(
+            catalog.config().record_cache_budget,
+            Some(ravel_catalog::RecordCacheBudget {
+                process_max_bytes: 615_126_220,
+                floor_bytes_per_cache: 9_000_000,
+                per_tenant_ceiling: false,
+            })
+        );
+
+        let both = build(
+            crate::config::QueryBudgets {
+                record_cache_max_bytes_per_tenant: Some(45_000_000),
+                ..process.clone()
+            },
+            false,
+        );
+        assert_eq!(
+            both.config().record_cache_budget,
+            Some(ravel_catalog::RecordCacheBudget {
+                process_max_bytes: 615_126_220,
+                floor_bytes_per_cache: 9_000_000,
+                per_tenant_ceiling: true,
+            })
+        );
+        assert_eq!(both.config().cache_capacity_per_tenant, 25_000);
+
+        let disabled = build(process, true);
+        assert_eq!(disabled.config().record_cache_budget, None);
+        assert_eq!(
+            disabled.config().cache_capacity_per_tenant,
+            ravel_catalog::DEFAULT_CACHE_CAPACITY_PER_TENANT
         );
     }
 }

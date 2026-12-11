@@ -295,7 +295,8 @@ fn record_cache_figures_match_the_constants_they_are_derived_from() {
         CACHING_GUIDE,
         &caching,
         &format!(
-            "| `--catalog-record-cache-max-bytes-per-tenant <bytes>` | `{budget}` ({budget_mb} MB) |"
+            "| `--catalog-record-cache-max-bytes-per-tenant <bytes>` | unset; the bound it gives \
+             is `{budget}` ({budget_mb} MB) when there is no process-wide budget |"
         ),
         &marker_budget,
         3,
