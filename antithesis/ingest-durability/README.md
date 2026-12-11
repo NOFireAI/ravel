@@ -26,7 +26,7 @@ duplication is not asserted for metrics).
   against it, while RustFS is the backend the contract CI lane checks.
 - `init`: a one-shot that creates the bucket and runs `ravel-cli store
   qualify`, which ravel-server requires before it serves.
-- `ravel1`, `ravel2`: two `ravel-server --mode all` processes over one bucket.
+- `ravel1`, `ravel2`: two `ravel-server --mode all --disable-maintenance` processes over one bucket.
   Each one ingests, serves queries and folds the catalog. Two `all` processes
   over one bucket are supported: the fold's HEAD compare-and-swap serializes
   them (docs/catalog-and-mvcc.md). There is no `maintain` process, so nothing

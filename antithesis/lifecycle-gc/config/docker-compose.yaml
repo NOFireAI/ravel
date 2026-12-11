@@ -15,7 +15,7 @@
 # rustfs is the one durable component. init creates and qualifies the bucket.
 # The driver writes the ready marker the server entrypoints wait on
 # (SEED_MARKER), so no server starts before the driver has checked the bucket
-# is fresh. ravel1/ravel2 are `--mode all` (ingest, SQL, scheduled fold);
+# is fresh. ravel1/ravel2 are `--mode all --disable-maintenance` (ingest, SQL, scheduled fold);
 # maint1/maint2 are `--mode maintain` (fold, compaction, the erasure rewrite,
 # completion and `.dreq` sweep, the superseded-input sweep) every 20 s, with
 # bucket claims on (the default). The claims-off profile (scripts/launch.sh
@@ -167,6 +167,9 @@ services:
     command: &all-command
       - "--mode"
       - "all"
+      # Maintenance stays with the maintain nodes, or off where there are none:
+      # this workload was written for a default mode that ran only the fold.
+      - "--disable-maintenance"
       - "--store"
       - "s3"
       - "--startup-store-deadline"

@@ -22,7 +22,7 @@ the maintain key) as `ravel-antithesis-server:lifecycle-gc`.
 | `faketime` | Puts libfaketime, the run wrapper and the offset file (`+0`) on the shared volume, then exits. |
 | `rustfs` | The object store, RustFS 1.0.0 glibc, strict durability. The only durable component. |
 | `init` | Creates and qualifies the bucket, then exits. |
-| `ravel1`, `ravel2` | `--mode all`: ingest, SQL, the scheduled fold every 15 s. Two tenants: `lc-tenant` and the retention tenant `lc-retire`. |
+| `ravel1`, `ravel2` | `--mode all --disable-maintenance`: ingest, SQL, the scheduled fold every 15 s. Two tenants: `lc-tenant` and the retention tenant `lc-retire`. |
 | `maint1`, `maint2` | `--mode maintain` every 20 s for both tenants: fold, compaction, the erasure rewrite, completion (`.done`) and `.dreq` sweep, the superseded-input sweep, and retention (`--retention-tenant lc-retire=246m`, the shortest window the ADR-0019 floor allows). Bucket claims on (the default). |
 | `driver` | The workload. Excluded from faults; the only writer of the clock offset file. |
 
