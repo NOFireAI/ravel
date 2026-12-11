@@ -2408,6 +2408,28 @@ mod prof {
                 json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top12": top})
             })
             .collect();
+        // The whole route: every scatter stage but the last row.
+        let mut route_leaf: HashMap<String, u64> = HashMap::new();
+        for stage in &SCATTER_STAGES[..SCATTER_STAGES.len() - 1] {
+            for (name, n) in scatter_leaf.get(stage).into_iter().flatten() {
+                *route_leaf.entry(name.clone()).or_default() += n;
+            }
+        }
+        let route_samples: u64 = route_leaf.values().sum();
+        let mut route_leaves: Vec<(&String, u64)> =
+            route_leaf.iter().map(|(k, v)| (k, *v)).collect();
+        route_leaves.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let route_top: Vec<Value> = route_leaves
+            .into_iter()
+            .take(20)
+            .map(|(name, n)| {
+                json!({
+                    "function": name,
+                    "samples": n,
+                    "share_of_route_pct": if route_samples == 0 { 0.0 } else { n as f64 * 100.0 / route_samples as f64 },
+                })
+            })
+            .collect();
         let mut thread_rows: Vec<(String, u64)> = threads.into_iter().collect();
         thread_rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         json!({
@@ -2427,6 +2449,8 @@ mod prof {
             "phases": phase_rows,
             "levels": level_rows,
             "scatter_stages": scatter_rows,
+            "route_samples": route_samples,
+            "route_leaf_exclusive_top20": route_top,
             "zstd_decompress_samples_in_block_decode": zstd_decompress,
             "samples_by_thread": thread_rows.iter().take(12).map(|(t, c)| json!({"thread": t, "samples": c, "share_pct": pct(*c)})).collect::<Vec<_>>(),
         })
@@ -3618,6 +3642,26 @@ fn print_table(doc: &Value) {
                         f(&leaf["function"])
                     );
                 }
+            }
+        }
+        if p["route_samples"].as_u64().unwrap_or(0) > 0 {
+            let _ = writeln!(
+                out,
+                "top leaf functions of the whole scatter route (exclusive, % of {} route samples):",
+                f(&p["route_samples"])
+            );
+            for row in p["route_leaf_exclusive_top20"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let _ = writeln!(
+                    out,
+                    "  {:>6}%  {:>6}  {}",
+                    f(&row["share_of_route_pct"]),
+                    f(&row["samples"]),
+                    f(&row["function"])
+                );
             }
         }
         let _ = writeln!(out, "top leaf functions (exclusive):");

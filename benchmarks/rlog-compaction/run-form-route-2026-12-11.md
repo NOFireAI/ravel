@@ -253,4 +253,103 @@ wall per run.
 
 ## Flamegraph
 
-Pending.
+One run of the "both" arm on the real objects, with the same flags as the
+runs above, built with `cargo profile-build --locked --bin
+rlog_compaction_profile` from `crates/ravel-bench` (the `profiling` feature
+and `-C force-frame-pointers=yes`; the binary's frame-pointer prologue
+check passed), sampled at 997 Hz with `RLOG_COMPACTION_PROFILE_SAMPLE_LIBC=1`
+so allocator and libc leaves are counted, not dropped. 5,481 samples, 0 %
+unattributed; 5,306 of them on a scatter route stack (every stage row of
+the binary's stage split but "not on a scatter stack"). The run printed the
+same output identity as every other run, and route CPU 16.18 us per input
+row at a load of 4.8, about 10 % above the quiet "both" runs; this run
+also carried the sampler. At 5,306 samples a share of 1 % is about 53
+samples, so neighbouring ranks below the top five are not ordered with
+confidence.
+
+Stage split of the profile samples (the binary's stack-marker
+classification; the share is of all 5,481 samples):
+
+| Stage | Share % |
+|---|---|
+| spill: partition (`partition_group`) | 15.20 |
+| spill: push (`ExtentWriter`) | 5.73 |
+| spill: read, decode, gather | 12.08 |
+| build: part build and encode (writer, zstd) | 43.26 |
+| build: read back | 8.87 |
+| build: append | 3.87 |
+| build: cut and other | 3.61 |
+| build: part PUT | 3.65 |
+| build: order | 0.29 |
+| route other | 0.26 |
+| not on a scatter stack | 3.19 |
+
+Top 20 exclusive leaves of the whole route, as a share of the 5,306 route
+samples (`route_leaf_exclusive_top20` in the binary's document):
+
+| Rank | Leaf | Samples | Share % |
+|---|---|---|---|
+| 1 | `core::ptr::copy_nonoverlapping::<u8>` | 406 | 7.65 |
+| 2 | `__libc_realloc` | 280 | 5.28 |
+| 3 | `malloc` | 233 | 4.39 |
+| 4 | `RlogWriter::build_object_columnar` | 199 | 3.75 |
+| 5 | `ravel_object_store::memory::crc32c` | 193 | 3.64 |
+| 6 | `cfree` | 189 | 3.56 |
+| 7 | `ravel_codec::bloom::recent_index` | 159 | 3.00 |
+| 8 | `core::hash::sip::Hasher<Sip13Rounds>::write` | 142 | 2.68 |
+| 9 | `core::hash::sip::Sip13Rounds::d_rounds` | 124 | 2.34 |
+| 10 | `<u8 as SlicePartialEq<u8>>::equal_same_length` | 120 | 2.26 |
+| 11 | `core::str::validations::run_utf8_validation` | 117 | 2.21 |
+| 12 | `hashbrown::control::bitmask::BitMask::lowest_set_bit` | 103 | 1.94 |
+| 13 | `<*mut (usize, &ColumnValue)>::add` | 98 | 1.85 |
+| 14 | `ravel_logseg::dict_values::Validity::get` | 97 | 1.83 |
+| 15 | `<usize as Ord>::min` | 97 | 1.83 |
+| 16 | `calloc` | 96 | 1.81 |
+| 17 | `ZSTD_hash4` | 93 | 1.75 |
+| 18 | `ravel_codec::tokenizer::ascii_tokens` (bloom `insert_text`) | 70 | 1.32 |
+| 19 | `<u8>::to_ascii_lowercase` | 67 | 1.26 |
+| 20 | `ZSTD_compressBlock_doubleFast_noDict_generic` | 67 | 1.26 |
+
+The allocator leaves together (`__libc_realloc`, `malloc`, `cfree`,
+`calloc`) are 798 samples, 15.0 % of the route.
+
+What drives the five largest, read from their callers in the flamegraph
+(the caller counts below are taken from the SVG and cover the whole
+profile, so they can exceed the route counts by a few samples):
+
+1. **`copy_nonoverlapping::<u8>`, 7.65 %: per byte.** 136 of its 406
+   samples are under `BloomBuilder::finish_exact` in
+   `RlogWriter::build_object_columnar`, and 71 more under
+   `BloomBuilder::stage` from `insert_text`: the part writer's token bloom
+   copying token bytes. 24 are `VarBytes::extend_from` in the cell tier's
+   `copy_columns`, 10 `content_hash` in `RunBatchBuilder::map_set`. The
+   bulk scales with the text bytes the writer tokenizes, not with
+   attribute cells.
+2. **`__libc_realloc`, 5.28 %: per fragment.** Vector growth: 51 samples
+   under `VarBytes::extend_from` in `ColumnarBatchBuilder::copy_columns`,
+   18 under `copy_fixed` in `append_row_runs`, 18 growing the `DynColumn`
+   list, 17 reserving `RunColumn`s, and the rest in the writer's staging
+   vectors. These are vectors that grow while one fragment or batch is
+   built, so, reading the call sites, the count of calls follows fragments
+   and batches, and the bytes each call moves follow the cell-form cells.
+3. **`malloc`, 4.39 %: per fragment, with a per-set share.** The largest
+   callers are `RunBatchBuilder::intern_column` from `resolve_pairs` (a new
+   set's pairs, per set), the scratch read's `decode_payload`,
+   `Dec::var_bytes` and `Dec::string` (per fragment and per column of a
+   fragment), and `RunAppendSource::entry_slot` (per source set).
+4. **`RlogWriter::build_object_columnar`, 3.75 %: per cell.** All 199
+   samples are the function's own code under `build_sections` in the
+   encode task. The profile has no line attribution; the function's loops
+   run over every row of every dynamic column of the cell tier (`for row
+   in 0..b.num_rows` inside `for c in b.dyn_columns`) and over the run
+   tier's runs, so this reading assigns it to cell-tier slots, row times
+   column, and to rows for the run tier (each run adds its set's estimate
+   to every row it covers).
+5. **`ravel_object_store::memory::crc32c`, 3.64 %: per byte.**
+   `MemoryStore::verify_checksum` on every part PUT, through the binary's
+   `TimingStore`: a checksum over each L1 part's bytes. It is a cost of
+   the in-memory store the bench runs on, not of the route's own code.
+
+Of the five, only the fourth is attribute-cell work. The bloom copies and
+the checksum scale with bytes, and the allocator calls in number with
+fragments and batches; run form reduces neither directly.
