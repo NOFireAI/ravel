@@ -2394,9 +2394,15 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     .await;
                     let deferred = admission_deferred_total().saturating_sub(deferred_before);
                     let pass = PassPacing {
-                        // `MaintainReport::compacted` counts a bucket admission
-                        // deferred as compacted (its outcome is `Compacted`
-                        // with an abandoned publish), once per deferral.
+                        // `MaintainReport::compacted` counts a data-signal
+                        // bucket admission deferred as compacted (its outcome
+                        // is `Compacted` with an abandoned publish), once per
+                        // deferral. The query-audit shard's compaction goes
+                        // through the same admission counters and is not in
+                        // the report, so subtracting is exact only while it
+                        // is never deferred: it runs after every data unit of
+                        // the tick has joined, and admission admits any unit
+                        // when none is running.
                         compacted: report
                             .compacted
                             .saturating_sub(usize::try_from(deferred).unwrap_or(usize::MAX)),
@@ -9231,6 +9237,11 @@ mod tests {
     /// Serializes the tests that read the process-wide
     /// `buckets_held_out_of_window_total` counter.
     static HELD_OUT_OF_WINDOW_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serializes the real-pacing loop tests, which defer units through and
+    /// read the process-wide compaction admission deferral counters that
+    /// `run_loop` takes each pass's `deferred` from.
+    static PACING_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The ingest hour of the out-of-window bucket the D5b tests seed, and a
     /// later hour of two ordinary inputs that compacts when the scan goes on.
@@ -16142,6 +16153,7 @@ mod tests {
     /// the first gap reads the interval.
     #[tokio::test(start_paused = true)]
     async fn a_pass_that_compacted_is_followed_at_the_floor() {
+        let _serial = PACING_SERIAL.lock().await;
         let (passes, _store) =
             observed_passes(CompactorConfig::default(), FaultPlan::empty(), 3).await;
         let gaps = start_gaps(&passes);
@@ -16172,6 +16184,7 @@ mod tests {
     /// deferrals off, and the second gap reads the floor.
     #[tokio::test(start_paused = true)]
     async fn a_pass_that_only_deferred_is_followed_at_the_floor_once() {
+        let _serial = PACING_SERIAL.lock().await;
         let (compactor, occupant) = slot_held_by_another_unit().await;
         let (passes, _store) = observed_passes(compactor, FaultPlan::empty(), 3).await;
         occupant.abort();
@@ -16199,6 +16212,7 @@ mod tests {
     /// the floor.
     #[tokio::test(start_paused = true)]
     async fn a_pass_with_a_failed_unit_scan_waits_the_interval() {
+        let _serial = PACING_SERIAL.lock().await;
         let (compactor, occupant) = slot_held_by_another_unit().await;
         let logs_prefix = keys::commit_shard_prefix(&TenantId::new("acme").hash(), Signal::Logs, 0)
             .expect("valid logs shard prefix");
