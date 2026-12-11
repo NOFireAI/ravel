@@ -16143,6 +16143,9 @@ mod tests {
     async fn a_pass_that_compacted_is_followed_at_the_floor() {
         let (passes, _store) =
             observed_passes(CompactorConfig::default(), FaultPlan::empty(), 3).await;
+        let gaps = start_gaps(&passes);
+        assert!(at_once(gaps[0]), "after the compaction: {gaps:?}");
+        assert!(gaps[1] >= PACING_INTERVAL, "after nothing: {gaps:?}");
         let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
         assert_eq!(
             pacings,
@@ -16157,30 +16160,28 @@ mod tests {
             ],
             "{passes:?}"
         );
-        let gaps = start_gaps(&passes);
-        assert!(at_once(gaps[0]), "after the compaction: {gaps:?}");
-        assert!(gaps[1] >= PACING_INTERVAL, "after nothing: {gaps:?}");
     }
 
     /// A pass whose only work was deferred by admission is followed at the
     /// floor once; the next such pass waits the interval.
     ///
     /// Non-vacuity: in `run_loop`, compute the deferral delta the wrong way
-    /// round (`deferred_before.saturating_sub(admission_deferred_total())`)
-    /// and the first gap reads the interval.
+    /// round (`deferred_before.saturating_sub(admission_deferred_total())`),
+    /// or take `compacted` from `report.compacted` without taking the
+    /// deferrals off, and the second gap reads the floor.
     #[tokio::test(start_paused = true)]
     async fn a_pass_that_only_deferred_is_followed_at_the_floor_once() {
         let (compactor, occupant) = slot_held_by_another_unit().await;
         let (passes, _store) = observed_passes(compactor, FaultPlan::empty(), 3).await;
         occupant.abort();
-        let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
-        assert_eq!(pacings, vec![DEFERRED; 3], "{passes:?}");
         let gaps = start_gaps(&passes);
         assert!(at_once(gaps[0]), "after the first deferral: {gaps:?}");
         assert!(
             gaps[1] >= PACING_INTERVAL,
             "after a second deferral in a row: {gaps:?}"
         );
+        let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
+        assert_eq!(pacings, vec![DEFERRED; 3], "{passes:?}");
     }
 
     /// A pass in which an owned unit's scan failed and nothing compacted
@@ -16190,9 +16191,11 @@ mod tests {
     /// failed count must sum every maintained signal.
     ///
     /// Non-vacuity: in `run_loop`, read `failed` from
-    /// `safety.units_scan_failed(Signal::Metrics)` alone, or compute it
-    /// before `run_discovery_cycle_scoped` publishes the pass's gauge, and
-    /// the first gap reads the floor.
+    /// `safety.units_scan_failed(Signal::Metrics)` alone, compute it before
+    /// `run_discovery_cycle_scoped` publishes the pass's gauge, compute the
+    /// deferral delta the wrong way round, or take `compacted` from
+    /// `report.compacted` without taking the deferrals off, and a gap reads
+    /// the floor.
     #[tokio::test(start_paused = true)]
     async fn a_pass_with_a_failed_unit_scan_waits_the_interval() {
         let (compactor, occupant) = slot_held_by_another_unit().await;
@@ -16209,8 +16212,15 @@ mod tests {
         occupant.abort();
         assert!(
             store.fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient) >= 3,
-            "the logs shard listing must fail on every pass"
+            "the logs shard listing fault must fire"
         );
+        let gaps = start_gaps(&passes);
+        for (index, gap) in gaps.iter().enumerate() {
+            assert!(
+                *gap >= PACING_INTERVAL,
+                "gap {index} after a failed pass must be the interval: {gaps:?}"
+            );
+        }
         let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
         assert_eq!(
             pacings,
@@ -16224,13 +16234,6 @@ mod tests {
             ],
             "{passes:?}"
         );
-        let gaps = start_gaps(&passes);
-        for (index, gap) in gaps.iter().enumerate() {
-            assert!(
-                *gap >= PACING_INTERVAL,
-                "gap {index} after a failed pass must be the interval: {gaps:?}"
-            );
-        }
     }
 
     /// Deliverable 1+2: a completed cycle stamps
