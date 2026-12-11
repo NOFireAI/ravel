@@ -281,6 +281,8 @@ enum Expect {
 struct Leg {
     store: MemoryStore,
     run: Run,
+    /// The leg's pacing, when [`Knobs::lifetime_ns`] turned admission on.
+    pacing: Option<Arc<crate::compact::UnitPacing>>,
 }
 
 /// Seeds `fixture` on a fresh store and compacts it under `config` with the
@@ -316,7 +318,10 @@ async fn run_leg(
     PART_KEYS_OVERRIDE.with(|o| o.set(None));
     scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
     USABLE_CORES_OVERRIDE.with(|c| c.set(None));
-    (outcome, Leg { store, run })
+    let pacing = knobs
+        .lifetime_ns
+        .and(config.unit_pacing.as_ref().map(Arc::clone));
+    (outcome, Leg { store, run, pacing })
 }
 
 /// [`run_leg`], which must publish.
@@ -1341,6 +1346,17 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
         Expect::Fallback("estimate_over_lifetime"),
     )
     .await;
+    // Issue #3853: the refusal is kept for admission of the bucket's next
+    // attempt, which prices it as a unit that cannot take the route; the
+    // oracle never reached the route and records nothing.
+    let refused = |leg: &Leg| {
+        leg.pacing
+            .as_ref()
+            .expect("admission on")
+            .route_refused(&bucket())
+    };
+    assert!(refused(&pair.candidate));
+    assert!(!refused(&pair.oracle));
     let log = &pair.candidate.run.log;
     let line = pair.candidate.run.line("scatter route refused the unit");
     assert!(line.contains("at 1 spill and 1 range workers"), "{line}");
@@ -1375,6 +1391,7 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
     );
     let line = abandoned.run.line("scatter route refused the unit");
     assert!(line.contains("reason=\"estimate_over_lifetime\""), "{line}");
+    assert!(refused(&abandoned));
     let abandon = abandoned.run.line("compaction abandoned after its plan");
     assert!(
         abandon.contains("reason=\"estimate_after_plan\""),
