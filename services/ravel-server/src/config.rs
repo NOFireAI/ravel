@@ -2033,7 +2033,8 @@ pub struct MaintenanceArgs {
     /// under the system temporary directory, best effort: it is created
     /// owner-only (0700) and an existing path is used only when it is a real
     /// directory this user owns with no group or other permissions. When it
-    /// cannot be created or secured (a read-only root filesystem, for one),
+    /// cannot be created, secured or capped (a read-only root filesystem,
+    /// for one),
     /// the process logs one warning and runs without a scratch directory.
     /// The startup log names the directory and its source. Omitted in
     /// another mode, or with `--no-maintain-scratch-dir`, there is none.
@@ -2041,7 +2042,8 @@ pub struct MaintenanceArgs {
     pub maintain_scratch_dir: Option<std::path::PathBuf>,
 
     /// Run `--mode maintain` with no scratch directory, as releases before
-    /// the default directory did: no default directory is created or swept,
+    /// the default directory did: no default directory is created, capped or
+    /// swept,
     /// and a unit that needs scratch is refused under its existing reason
     /// (`ravel_maintain_compaction_refused_total{reason="geometry"}` for a
     /// bucket only the two-level merge could build). With

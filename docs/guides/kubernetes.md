@@ -633,10 +633,22 @@ by evicting the pod. With the max-bytes bound, the server refuses a unit whose
 need exceeds the volume size instead of filling the volume and being evicted
 mid-merge.
 
-Without `spec.maintain.scratch`, a maintain pod scratches under
-`ravel-maintain-scratch-<pid>` in the container's `/tmp`, which counts
-against the pod's `ephemeral-storage`; see
+Without `spec.maintain.scratch`, a maintain pod tries to scratch under
+`ravel-maintain-scratch-<pid>` in the container's `/tmp`; see
 [The default scratch directory](operations/maintenance.md#the-default-scratch-directory).
+The operator renders every container with a read-only root filesystem, so in
+an operator-rendered pod `/tmp` cannot be written: the server logs one
+warning, `maintenance: the default scratch directory cannot be used`, starts
+without a scratch directory, and refuses a bucket that needs scratch under
+`reason="geometry"`, as before the default existed. The pod does not
+crash-loop. In a pod you render yourself with a writable root, the default
+directory is on the container's writable layer, counts against the pod's
+`ephemeral-storage`, and is capped at half the node filesystem's available
+bytes, which knows nothing of the pod's limit. In both cases set
+`spec.maintain.scratch` (or mount a volume and pass `--maintain-scratch-dir`
+and `--maintain-scratch-max-bytes` yourself): a sized `emptyDir` gives the
+scatter route and the two-level merge room, and a cap the kubelet's eviction
+agrees with.
 
 ### Distributed query
 
