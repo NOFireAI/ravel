@@ -21,6 +21,10 @@
 //! admission on falls back with `estimate_over_lifetime` when the route's
 //! after-plan estimate passes the lifetime and the two-level merge's does
 //! not, and with both past it the two-level merge's check abandons the run.
+//! F11 runs inputs shaped for run form (columns constant per stream, one
+//! changing mid-run, one absent on some inputs) with a part cut inside a
+//! stream, and the route builds the unit. Every unit the route builds logs
+//! the run-form cells and sets its batches handed the writers.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;

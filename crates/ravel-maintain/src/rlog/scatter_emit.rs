@@ -12,6 +12,13 @@
 //! at and encodes it with [`RlogWriter::push_columnar`] on the writer
 //! [`PartBuilder::configured_writer`] returns.
 //!
+//! The scatter build holds [`RunLogBatch`] rows, whose constant sets carry a
+//! cell once per run. [`run_row_estimates`] gives the same per-row figures
+//! as [`row_estimates`] of the expansion, taking a set's byte sum and cell
+//! count once per set, and [`DeclaredRuns`] leaves a fold where
+//! [`DeclaredCells`] over the expansion leaves it, folding a stretch of rows
+//! that share a set and a stream, with no other declared occurrence, once.
+//!
 //! Two shapes are refused with [`ScatterIneligible`] rather than
 //! approximated:
 //!
@@ -26,7 +33,8 @@
 //!   The record layer resolves the name to its last occurrence, and the
 //!   gathered row no longer records where the moved one stood.
 //!
-//! Nothing calls this module in production yet.
+//! The scatter build calls [`run_row_estimates`] and [`DeclaredRuns`];
+//! [`ColumnarPartBuilder`] and [`ScatterRows`] have no production caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;

@@ -3387,9 +3387,10 @@ mod tests {
             }
         }
 
-        /// One stream of 3,000 rows whose `bucket` value changes every 4
-        /// rows: 750 distinct sets in a batch, past the 256 the batch's set
-        /// cap allows.
+        /// Two streams of 3,000 rows each, one input, in 4-row blocks, whose
+        /// `bucket` value changes every 4 rows, so each block is one gathered
+        /// run with its own set: 750 distinct sets in a stream's batch under
+        /// one window per stream, past the 256 the batch's set cap allows.
         fn past_the_set_cap() -> Self {
             RunShape {
                 seed: 9,
@@ -3445,11 +3446,8 @@ mod tests {
                 format!("m{i}")
             }),
         ));
-        if shape.bucket_rows > 0 {
-            out.push((
-                "bucket".to_string(),
-                AttrValue::I64((i / shape.bucket_rows) as i64),
-            ));
+        if let Some(bucket) = i.checked_div(shape.bucket_rows) {
+            out.push(("bucket".to_string(), AttrValue::I64(bucket as i64)));
         }
         out
     }
@@ -3550,7 +3548,7 @@ mod tests {
             block_target_records: block_rows,
             ..RlogConfig::default()
         };
-        let mut writer = RlogWriter::new(cfg.clone(), identity());
+        let mut writer = RlogWriter::new(cfg, identity());
         for r in &mine {
             writer.push(r.record.clone()).expect("push");
         }
