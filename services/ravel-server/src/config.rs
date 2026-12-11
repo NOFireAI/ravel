@@ -2029,15 +2029,19 @@ pub struct MaintenanceArgs {
     /// it merges: the scatter route admits a unit only when 300 percent of
     /// them is free, the two-level merge when 130 percent is. A directory
     /// given here that cannot be created stops startup. Omitted in
-    /// `--mode maintain`, the process uses `ravel-maintain-scratch-<pid>`
-    /// under the system temporary directory, best effort: it is created
-    /// owner-only (0700) and an existing path is used only when it is a real
-    /// directory this user owns with no group or other permissions. When it
-    /// cannot be created, secured or capped (a read-only root filesystem,
-    /// for one),
-    /// the process logs one warning and runs without a scratch directory.
-    /// The startup log names the directory and its source. Omitted in
-    /// another mode, or with `--no-maintain-scratch-dir`, there is none.
+    /// `--mode maintain`, the process uses
+    /// `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex
+    /// digits, under the system temporary directory, best effort: it is
+    /// created owner-only (0700) by a create that fails if anything is at the
+    /// path, and an existing path is never used. When it cannot be created,
+    /// secured or capped (a read-only root filesystem, for one), the process
+    /// logs one warning and runs without a scratch directory. The startup log
+    /// names the directory, its source, the cap and the bytes available. A
+    /// unit never creates that directory: if it is removed or replaced while
+    /// the process runs, a unit that needs it is refused and the process
+    /// tries, by the same rules, to create a fresh one before its next pass.
+    /// Omitted in another mode, or with
+    /// `--no-maintain-scratch-dir`, there is none.
     #[arg(long = "maintain-scratch-dir", value_name = "PATH")]
     pub maintain_scratch_dir: Option<std::path::PathBuf>,
 
@@ -9781,10 +9785,11 @@ impl Cli {
     /// `--maintain-scratch-dir` when given; otherwise, in `--mode maintain`,
     /// the one mode that runs the maintenance loop, and without
     /// `--no-maintain-scratch-dir`, [`default_maintain_scratch_dir`] under the
-    /// system temporary directory for this process; otherwise none. The
-    /// default is only a candidate:
-    /// [`crate::maintain_scratch::establish_maintain_scratch`] decides at
-    /// startup whether it can be used.
+    /// system temporary directory for this process, with a random suffix;
+    /// otherwise none. The default is only a first candidate, drawn afresh
+    /// on each call: [`crate::maintain_scratch::establish_maintain_scratch`]
+    /// decides at startup whether a directory can be used and which name it
+    /// gets.
     pub fn resolve_maintain_scratch_dir(&self) -> Option<(PathBuf, MaintainScratchDirSource)> {
         if let Some(dir) = &self.maintenance.maintain_scratch_dir {
             return Some((dir.clone(), MaintainScratchDirSource::Configured));
@@ -9793,7 +9798,11 @@ impl Cli {
             matches!(self.mode, Mode::Maintain) && !self.maintenance.no_maintain_scratch_dir;
         default.then(|| {
             (
-                default_maintain_scratch_dir(&std::env::temp_dir(), std::process::id()),
+                default_maintain_scratch_dir(
+                    &std::env::temp_dir(),
+                    std::process::id(),
+                    crate::maintain_scratch::random_suffix(),
+                ),
                 MaintainScratchDirSource::Default,
             )
         })
@@ -12004,15 +12013,18 @@ impl MaintainScratchDirSource {
     }
 }
 
-/// The scratch directory a maintain process with no `--maintain-scratch-dir`
-/// uses: `ravel-maintain-scratch-<pid>` under `temp_dir`. The process id keeps
-/// two processes on one host out of each other's scratch lock.
-/// [`crate::maintain_scratch::sweep_stale_default_scratch_dirs`] reclaims the
+/// A scratch directory name a maintain process with no
+/// `--maintain-scratch-dir` tries: `ravel-maintain-scratch-<pid>-<suffix>`
+/// under `temp_dir`, the suffix `suffix` in 16 lowercase hex digits. The
+/// suffix, random in production, keeps another local user from creating the
+/// path first; the process id lets
+/// [`crate::maintain_scratch::sweep_stale_default_scratch_dirs`] tell the
 /// ones dead processes left.
-pub fn default_maintain_scratch_dir(temp_dir: &Path, pid: u32) -> PathBuf {
+pub fn default_maintain_scratch_dir(temp_dir: &Path, pid: u32, suffix: u64) -> PathBuf {
     temp_dir.join(format!(
-        "{}{pid}",
-        crate::maintain_scratch::DEFAULT_SCRATCH_DIR_PREFIX
+        "{}{pid}-{suffix:0width$x}",
+        crate::maintain_scratch::DEFAULT_SCRATCH_DIR_PREFIX,
+        width = crate::maintain_scratch::DEFAULT_SCRATCH_SUFFIX_DIGITS
     ))
 }
 
@@ -19492,23 +19504,39 @@ mod tests {
     }
 
     /// Issue #3853: with no maintain flag a `--mode maintain` process resolves
-    /// `ravel-maintain-scratch-<pid>` under the system temporary directory as
-    /// its scratch directory, with the scatter route on at a 300 percent
-    /// need. A configured `--maintain-scratch-dir` wins over the default,
-    /// another mode resolves no directory, and the two-level flags that need
-    /// a directory are accepted in `--mode maintain` without one.
+    /// `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary
+    /// directory as its scratch directory, with the scatter route on at a 300
+    /// percent need, and each resolve draws a fresh suffix. A configured
+    /// `--maintain-scratch-dir` wins over the default, another mode resolves
+    /// no directory, and the two-level flags that need a directory are
+    /// accepted in `--mode maintain` without one.
     #[test]
     fn maintain_mode_defaults_to_a_temp_scratch_dir_and_the_scatter_route() {
-        let want =
-            std::env::temp_dir().join(format!("ravel-maintain-scratch-{}", std::process::id()));
+        let is_default = |dir: &Path| {
+            dir.parent() == Some(std::env::temp_dir().as_path())
+                && dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(crate::maintain_scratch::default_scratch_dir_pid)
+                    == Some(std::process::id())
+        };
         let bare = compactor(&["--mode", "maintain"]).expect("resolve");
-        assert_eq!(bare.scratch_dir.as_deref(), Some(want.as_path()));
+        assert!(
+            bare.scratch_dir.as_deref().is_some_and(is_default),
+            "{:?}",
+            bare.scratch_dir
+        );
         assert!(bare.rlog_scatter_route);
         assert_eq!(bare.rlog_scatter_scratch_need_percent, 300);
-        assert_eq!(
-            cli(&["--mode", "maintain"]).resolve_maintain_scratch_dir(),
-            Some((want.clone(), MaintainScratchDirSource::Default))
-        );
+        let (one, source) = cli(&["--mode", "maintain"])
+            .resolve_maintain_scratch_dir()
+            .expect("a default");
+        assert_eq!(source, MaintainScratchDirSource::Default);
+        assert!(is_default(&one), "{}", one.display());
+        let (two, _) = cli(&["--mode", "maintain"])
+            .resolve_maintain_scratch_dir()
+            .expect("a default");
+        assert_ne!(one, two, "each resolve draws a fresh suffix");
 
         let configured = compactor(&["--mode", "maintain", "--maintain-scratch-dir", "/scratch"])
             .expect("resolve");
@@ -19553,21 +19581,32 @@ mod tests {
         );
     }
 
-    /// Two processes on one host resolve different default scratch
-    /// directories, each named for its own process id, so neither meets the
-    /// other's `ravel-scratch.lock`.
+    /// A default scratch directory name carries the process id and the
+    /// suffix in 16 lowercase hex digits, so two processes, or one process
+    /// with two suffixes, name two directories.
     ///
-    /// Distinguishing: a default without the process id gives both the same
-    /// path, and the second process would refuse every merge that needs
-    /// scratch as `scratch_locked`.
+    /// Distinguishing: a name without the process id gives two processes
+    /// with one suffix the same path; one without the suffix is the
+    /// predictable `ravel-maintain-scratch-<pid>`.
     #[test]
-    fn the_default_scratch_dir_differs_per_process() {
+    fn the_default_scratch_dir_name_carries_the_pid_and_the_suffix() {
         let tmp = Path::new("/tmp");
-        let a = default_maintain_scratch_dir(tmp, 41);
-        let b = default_maintain_scratch_dir(tmp, 42);
-        assert_ne!(a, b);
-        assert_eq!(a, Path::new("/tmp/ravel-maintain-scratch-41"));
-        assert_eq!(b, Path::new("/tmp/ravel-maintain-scratch-42"));
+        assert_eq!(
+            default_maintain_scratch_dir(tmp, 41, 0xab),
+            Path::new("/tmp/ravel-maintain-scratch-41-00000000000000ab")
+        );
+        assert_eq!(
+            default_maintain_scratch_dir(tmp, 42, u64::MAX),
+            Path::new("/tmp/ravel-maintain-scratch-42-ffffffffffffffff")
+        );
+        assert_ne!(
+            default_maintain_scratch_dir(tmp, 41, 1),
+            default_maintain_scratch_dir(tmp, 42, 1)
+        );
+        assert_ne!(
+            default_maintain_scratch_dir(tmp, 41, 1),
+            default_maintain_scratch_dir(tmp, 41, 2)
+        );
     }
 
     /// `--no-maintain-rlog-scatter` turns the scatter route off, and the later

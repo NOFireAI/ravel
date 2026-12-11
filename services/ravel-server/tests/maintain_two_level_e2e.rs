@@ -31,7 +31,7 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
 use ravel_server::config::{Cli, HostProfile, MaintainScratchDirSource};
 use ravel_server::maintain_scratch::{
-    DefaultScratchDir, OWNER_LOCK_FILE, ScratchHost, establish_maintain_scratch,
+    DefaultScratch, OWNER_LOCK_FILE, ScratchHost, establish_maintain_scratch,
 };
 use ravel_server::{Mode, ServerConfig};
 use ravel_types::{Signal, TenantId};
@@ -343,10 +343,11 @@ fn compactor_with_default_scratch_under(
     root: &Path,
     flags: &[&str],
     available_bytes: &dyn Fn(&Path) -> std::io::Result<u64>,
-) -> (ravel_maintain::CompactorConfig, Option<DefaultScratchDir>) {
+) -> (ravel_maintain::CompactorConfig, Option<Arc<DefaultScratch>>) {
     let mut config = compactor(flags);
     let system = ScratchHost::system();
-    let dir = ravel_server::config::default_maintain_scratch_dir(root, system.pid);
+    let dir =
+        ravel_server::config::default_maintain_scratch_dir(root, system.pid, (system.suffix)());
     config.scratch_dir = Some(dir.clone());
     let host = ScratchHost {
         available_bytes,
@@ -370,6 +371,19 @@ async fn run_until<F>(
     tenant: &TenantId,
     compactor: ravel_maintain::CompactorConfig,
     waiting_for: &str,
+    done: F,
+) -> String
+where
+    F: AsyncFnMut(&MemoryStore, &str) -> bool,
+{
+    run_config_until(store, maintain_config(tenant, compactor), waiting_for, done).await
+}
+
+/// [`run_until`] over a whole server config.
+async fn run_config_until<F>(
+    store: &Arc<MemoryStore>,
+    config: ServerConfig,
+    waiting_for: &str,
     mut done: F,
 ) -> String
 where
@@ -377,7 +391,7 @@ where
 {
     let backend: Arc<dyn ObjectStoreBackend> = store.clone();
     let server = ravel_server::start(
-        maintain_config(tenant, compactor),
+        config,
         backend.clone(),
         backend,
         Arc::new(ravel_object_store::StoreMetrics::default()),
@@ -650,20 +664,18 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
 
 /// Issue #3853: a `--mode maintain` server given no maintain flag at all
 /// compacts the bucket through the scatter route in its default scratch
-/// directory, `ravel-maintain-scratch-<pid>` (here under a temporary root in
-/// place of the system temporary directory, so a panic leaves nothing
+/// directory, `ravel-maintain-scratch-<pid>-<suffix>` (here under a temporary
+/// root in place of the system temporary directory, so a panic leaves nothing
 /// behind): one compaction record, every row counted as a scatter row, no
 /// level-1 group, no refusal, and the directory holds only the locks
 /// afterwards. The startup sweep removes a stale sibling a dead process left.
 /// A running process's default directory, secured and locked throughout (the
-/// test holds the locks of the directory a process with id `u32::MAX`, above
-/// any Linux pid, would use), survives the sweep, and the run does not meet
-/// it.
+/// test holds the locks of a directory named for a process with id
+/// `u32::MAX`, above any Linux pid), survives the sweep, and the run does not
+/// meet it.
 ///
-/// Distinguishing: with a default directory that leaves the process id out,
-/// both processes resolve the locked directory, and the bucket is refused
-/// under `reason="scratch_locked"`; a sweep that ignores the owner lock
-/// removes the running process's directory.
+/// Distinguishing: a sweep that ignores the owner lock removes the running
+/// process's directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route() {
     let _serial = SERIAL.lock().await;
@@ -673,12 +685,16 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     let hour = sealed_hour();
     publish_inputs(store.as_ref(), &tenant, hour).await;
 
-    let sibling = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX);
+    let sibling = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX, 1);
     let sibling_owner = ravel_server::maintain_scratch::secure_default_scratch_dir(
         &sibling,
-        rustix::process::geteuid().as_raw(),
+        &ScratchHost {
+            pid: u32::MAX,
+            ..ScratchHost::system()
+        },
     )
     .expect("secure the sibling");
+    assert_eq!(sibling_owner.path(), sibling);
     let sibling_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -686,7 +702,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
         .open(sibling.join(SCRATCH_LOCK_FILE))
         .expect("open the sibling's lock");
     sibling_lock.try_lock().expect("hold the sibling's lock");
-    let stale = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX - 1);
+    let stale = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX - 1, 2);
     std::fs::create_dir(&stale).expect("stale sibling");
     std::fs::write(stale.join(OWNER_LOCK_FILE), b"").expect("stale owner lock file");
     std::fs::write(stale.join("leftover"), b"scratch").expect("stale scratch");
@@ -699,7 +715,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     );
     let held = held.expect("the default directory is secured");
     let dir = resolved.scratch_dir.clone().expect("a default scratch dir");
-    assert_eq!(dir, held.path());
+    assert_eq!(Some(dir.clone()), held.path());
     assert!(resolved.rlog_scatter_route);
     assert!(resolved.scratch_max_bytes.is_some_and(|cap| cap > 0));
     assert!(!stale.exists(), "the sweep removed the stale sibling");
@@ -796,7 +812,63 @@ async fn the_default_scratch_dir_is_capped_at_half_the_available_bytes() {
     );
     assert_eq!(refused(&body), expected);
     assert_eq!(
-        scratch_entries(held.path()),
+        scratch_entries(&held.path().expect("a directory")),
         Vec::<std::path::PathBuf>::new()
     );
+}
+
+/// A default scratch directory removed under a running maintain server, as
+/// an age-based temporary-file cleaner removes an idle one, costs one refused
+/// unit: the first pass refuses the bucket under
+/// `reason="scratch_root_changed"` on `/metrics` without creating the old
+/// path again, the server establishes a fresh directory before its next
+/// pass, and that pass compacts the bucket through the scatter route there.
+///
+/// Distinguishing: a server that does not re-establish refuses the bucket on
+/// every pass and never publishes, so the wait times out; one that recreates
+/// the removed root with `create_dir_all` publishes with no refusal counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_default_scratch_dir_costs_one_refused_unit() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().expect("temporary root");
+    let tenant = TenantId::new("maintain-scatter-default-recover-e2e");
+    let store = Arc::new(MemoryStore::new());
+    let hour = sealed_hour();
+    publish_inputs(store.as_ref(), &tenant, hour).await;
+    let (compactor, held) = compactor_with_default_scratch_under(
+        root.path(),
+        &[],
+        &ravel_server::maintain_scratch::available_bytes,
+    );
+    let held = held.expect("the default directory is secured");
+    let old = held.path().expect("a directory");
+    std::fs::remove_dir_all(&old).expect("remove the default directory");
+    let mut config = maintain_config(&tenant, compactor);
+    config.maintain.default_scratch = Some(Arc::clone(&held));
+    let expected = refused_now_plus(&[CompactionRefusedReason::ScratchRootChanged]);
+
+    let body = run_config_until(
+        &store,
+        config,
+        "a compaction record after a fresh default directory",
+        async |store, _| !compaction_records(store, &tenant, hour).await.is_empty(),
+    )
+    .await;
+
+    assert_eq!(
+        compaction_records(store.as_ref(), &tenant, hour)
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(refused(&body), expected);
+    assert!(!old.exists(), "the removed directory was created again");
+    let fresh = held.path().expect("a fresh directory");
+    assert_ne!(fresh, old);
+    assert_eq!(fresh.parent(), Some(root.path()));
+    assert!(
+        fresh.join(SCRATCH_LOCK_FILE).exists(),
+        "the route locked the fresh directory"
+    );
+    assert_eq!(scratch_entries(&fresh), Vec::<std::path::PathBuf>::new());
 }

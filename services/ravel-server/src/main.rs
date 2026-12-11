@@ -434,9 +434,10 @@ async fn main() -> anyhow::Result<()> {
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
     let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
-    // Held until main returns: the default scratch directory's owner lock is
-    // what keeps another process's startup sweep from removing it.
-    let _default_scratch_dir = if matches!(cli.mode, Mode::Maintain) {
+    // Held until main returns, and by the maintenance loop, which recovers it
+    // before each pass: the default scratch directory's owner lock is what
+    // keeps another process's startup sweep from removing it.
+    let default_scratch = if matches!(cli.mode, Mode::Maintain) {
         ravel_server::maintain_scratch::establish_maintain_scratch(
             &mut compactor,
             cli.resolve_maintain_scratch_dir(),
@@ -656,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
             interval: Duration::from_secs(cli.maintain_interval_secs),
             shard_count: cli.shards,
             compactor,
+            default_scratch: default_scratch.clone(),
             retention,
             unit_concurrency: cli.maintain_unit_concurrency,
             stalled_after_intervals: cli.maintain_stalled_after_intervals,
