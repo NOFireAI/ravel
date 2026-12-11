@@ -16,6 +16,8 @@
 //!   built, so a run-form cell is never copied into the cell tier.
 //! - RUN-B-CAP: RUN-B under ADR-3853 R6's starting set cap.
 //!
+//! The run arms intern set contents and table values as `plan_runs` in
+//! ravel-logseg does, so the cap counts distinct set contents, not runs.
 //! All five finish the same writer configuration, and their objects must be
 //! byte-identical.
 
@@ -1200,7 +1202,7 @@ fn build_run_batch(
         start = end;
     }
 
-    // Columns in (name, type) order; `rank[c]` is column c's position.
+    // Column ids in (name, type) order, the order of the cell and run tiers.
     let mut sorted: Vec<u32> = (0..plan.cols.len() as u32).collect();
     sorted.sort_unstable_by(|&a, &b| {
         let (x, y) = (&plan.cols[a as usize], &plan.cols[b as usize]);
