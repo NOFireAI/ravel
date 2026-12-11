@@ -73,6 +73,7 @@ pub mod rlog_scatter_order;
 pub mod rlog_scratch_extent;
 pub mod rspan_codec;
 pub mod scan;
+pub mod scratch_root;
 pub mod scrub;
 pub mod sweep;
 pub mod unnamed_marker;
@@ -181,6 +182,10 @@ pub use scan::{
     MEMO_SNAPSHOT_MAC_BYTES, MIN_MEMO_SNAPSHOT_FRAME_BYTES, MaintainMemo, MaintainReport,
     MemoSnapshotError, MemoSnapshotLimits, MemoSnapshotReject, MemoSnapshotRejects, ScanReport,
     SeedStats, VerifiedSnapshot, scan_and_compact, scan_and_maintain,
+};
+pub use scratch_root::{
+    EstablishedRoot, EstablishedScratchRoot, ScratchRootIdentity, ScratchRootMismatch,
+    ScratchRootRefusal, verify_established_root,
 };
 pub use scrub::{
     CoveringPostings, SCRUB_MAX_CATCHUP, SCRUB_REQUESTS_PER_ENTRY, SCRUB_REQUESTS_PER_OBJECT,

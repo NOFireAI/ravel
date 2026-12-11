@@ -1731,6 +1731,9 @@ fn fixture_parts(shape: FixtureShape) -> Result<Vec<(String, Vec<u8>)>, String> 
         let clock = FixedClock::new((i64::from(HOUR) + 4) * NS_PER_HOUR);
         let config = CompactorConfig {
             rlog_l1_part_memory_target_bytes: Some(shape.part_memory_target_bytes),
+            // Without a scratch directory the route can only refuse; keep it
+            // off so the A/B's compaction records no refusal.
+            rlog_scatter_route: false,
             ..CompactorConfig::default()
         };
         match compact_bucket(&store, &clock, &config, &bucket)

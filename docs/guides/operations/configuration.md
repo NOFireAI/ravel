@@ -1257,13 +1257,18 @@ single-level merge would be a cursor merge that decodes more than 16 rows per
 input record and more than 10 million rows in all. Every other bucket merges
 in one level as before. Level 1
 merges groups of inputs into sorted runs on local disk, and level 2 merges
-the runs into the L1 segments. The runs need a local directory. These flags
-configure it, the two levels' worker counts and the runs' block size:
+the runs into the L1 segments. By default the one-pass scatter route tries
+such a bucket first and builds the same segments from one decode per row,
+falling back to the two levels when it refuses the unit (see
+[One-pass scatter route](maintenance.md#one-pass-scatter-route-on-by-default-in-ravel-server)).
+Both need a local directory. These flags configure it, the two levels'
+worker counts and the runs' block size:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--maintain-scratch-dir` | unset | The directory the level-1 runs are written under. Without it, a bucket whose cursor merge would decode more than 16 rows per input record and more than 10 million rows in all is refused and counted under `ravel_maintain_compaction_refused_total{reason="geometry"}`. |
-| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, the volume's free bytes alone decide. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The directory the scatter route's extents and the level-1 runs are written under. Without it, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under `TMPDIR`, or `/tmp`, when it can create it owner-only (`0700`) at a path where nothing existed, and otherwise logs one warning and runs without a scratch directory. Compaction does not create that directory again: a unit that finds it removed or replaced is refused under `reason="scratch_root_changed"`, and the process tries to create a fresh one before its next pass; see [The default scratch directory](maintenance.md#the-default-scratch-directory). A configured directory that cannot be created stops startup. |
+| `--no-maintain-scratch-dir` | off | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: a unit that needs scratch is refused under `reason="geometry"`. With `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It conflicts with `--maintain-scratch-dir`. |
+| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, a configured directory has no cap and the volume's free bytes alone decide; the default directory is capped at half the bytes available on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`, divided by 2, rounded down), logged with the directory. |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one bucket merge at once, each under its share of the unit's memory ceiling. Without it, the count is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. |
 | `--maintain-level2-workers` | derived | How many level-2 range workers one bucket's level 2 runs on. Level 2 cuts the merged stream order into ranges, each closed at the first stream end at which it holds 2,500,000 records (the last may hold fewer), and each worker merges its own contiguous share of them into its own parts. Without it, the count is derived jointly with the level-1 count from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. The count does not change where parts are cut. |
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run. It changes the runs' blocks, and so what level 2 reads and holds per run. Leave it unset outside a measurement of level 2's read cost. |
@@ -1284,10 +1289,12 @@ The scratch directory is a cache, not storage:
   dead process left there. It leaves any other file in place, and under
   `--maintain-scratch-max-bytes` those files count against the cap.
 
-Size the directory at about 1.3 times the stored input bytes of the largest
-bucket the process merges. A unit is admitted only when that many bytes are
-free, counting the cap when one is set. A unit that does not fit is refused
-before it fetches a block and counted under `reason="scratch_headroom"`.
+Size the directory at about 3 times the stored input bytes of the largest
+bucket the process merges. The scatter route admits a unit only when 3 times
+them is free, and the two-level merge when 1.3 times is, counting the cap
+when one is set. A unit the route cannot admit falls back to the two-level
+merge; one the two-level merge cannot admit either is refused before it
+fetches a block and counted under `reason="scratch_headroom"`.
 
 The cap also holds while a unit runs. Its runs can come out larger than the
 1.3 times it was admitted for, and before each run write the process adds up
@@ -1308,9 +1315,17 @@ Several units of one process merging at once each reserve their own share,
 so a process at `--maintain-unit-concurrency` above 1 needs room for that
 many of its largest buckets at once.
 
-Startup refuses `--maintain-scratch-max-bytes`, `--maintain-level1-workers`,
-`--maintain-level2-workers` or `--maintain-run-block-records` given without
-`--maintain-scratch-dir`, and any of them set to `0`.
+Startup refuses any of `--maintain-scratch-max-bytes`,
+`--maintain-level1-workers`, `--maintain-level2-workers` or
+`--maintain-run-block-records` set to `0`, and any of them, or
+`--maintain-rlog-scatter`, given with no directory to use (with
+`--no-maintain-scratch-dir`). A process that does not run the maintenance
+loop (`--mode gateway`, `--mode query`, or `--mode all` with
+`--disable-maintenance`) has no scratch directory and the scatter route off,
+and refuses `--maintain-scratch-dir`, `--no-maintain-scratch-dir`,
+`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter` at startup, as it refuses
+`--maintain-key-file`.
 
 ## Withholding stamp sums
 
