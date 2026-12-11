@@ -1010,7 +1010,7 @@ is resolved against the object's own FIELD_DIR
 
 A statement whose block predicate is `has_word` arms only (ADR-5009 decision
 1: one or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
-included, with no other content arm, no prune arm, no stream filter and no
+included, an `OR` of them on one column counting as one arm, with no other content arm, no prune arm, no stream filter and no
 KEY_IDX arm; `LogQuery::plan_has_word_only`) is planned from the object's tail
 above `plan_whole_object_bound`. `plan_segment_keyed` reads the suffix probe,
 then whichever of SKIP_IDX, PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe
@@ -1047,9 +1047,14 @@ filter; an `attrs['k']='v'` equality on its own; and a stream filter. A
 `LogQuery` built directly with a lone `has_word` on an attribute
 (`FieldSel::Attr`) does too. SQL never builds one: `has_word` over any column
 but `body` or `severity_text` pushes no arm and stays a residual filter above
-the scan, and so do `has_word` arms under `OR`, so such a statement has no
-block predicate at all and takes the predicate-free route
-(`has_word_arms_under_or_keep_their_route`). A `has_word` arm beside a
+the scan, and so does an `OR` that mixes columns or holds an arm that is not
+`has_word`, so such a statement has no block predicate at all and takes the
+predicate-free route (`disjunctions_not_rewritten_keep_their_route`). An `OR`
+whose every arm is `has_word` on the same one of `body` or `severity_text` is
+pushed as one `AnyHasWord` arm (ADR-5009 decision 3), which counts as a
+`has_word` arm for the planning above: a block survives its BLOOM check when
+every token of some word passes (`or_of_has_word_prunes_blocks_and_matches_udf`).
+A `has_word` arm beside a
 KEY_IDX equality takes the keyed route below (`plan_segment_keyed`): the plan
 probes KEY_IDX, drops the segment when a key is absent, and when the probe
 names a present block set on an object above `plan_whole_object_bound` it

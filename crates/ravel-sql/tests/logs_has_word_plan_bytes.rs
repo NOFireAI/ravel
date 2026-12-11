@@ -6,7 +6,8 @@
 //! scan reads only BLOCKS; every other segment's scan reads its own footer and
 //! trailer and BLOOM. The fix round's tests pin that cap under a finite fetch
 //! memory budget, the refusal fallback, the peak and reuse figures, the `OR`
-//! route and the projection.
+//! route and the projection. Issue #5021 adds an OR of `has_word` on the
+//! body, pushed as one `AnyHasWord` arm, to the planned shapes.
 //!
 //! The fixture: six objects of sixteen blocks of a hundred rows in four row
 //! groups, more objects than the scan's two partitions, every object above
@@ -507,6 +508,7 @@ struct Run {
     batches: Vec<RecordBatch>,
     plan_full_reads: usize,
     blocks_scanned: usize,
+    blocks_total: usize,
     unplanned: usize,
     /// Every data-object GET, in issue order.
     gets: Vec<Get>,
@@ -578,6 +580,7 @@ async fn run_on(fx: &Fixture, fetcher: LogSegmentFetcher, route: Route, sql: &st
         batches,
         plan_full_reads: sum_metric(&scan, "plan_full_reads"),
         blocks_scanned: sum_metric(&scan, "blocks_scanned"),
+        blocks_total: sum_metric(&scan, "blocks_total"),
         unplanned: sum_metric(&scan, "segments_unplanned"),
         gets,
         phases,
@@ -630,7 +633,19 @@ fn word(field: FieldSel, w: &str) -> Predicate {
     }
 }
 
-const SHAPES: [Shape; 4] = [
+/// The OR of a phrase and a word on the body: block 7 holds the phrase (5
+/// rows), blocks 2 and 6 the word (10 rows each). Block 4 holds `connection`
+/// and block 6 `timeout`, each only part of the phrase.
+const OR_PREDICATE: &str = "has_word(body, 'connection timeout') OR has_word(body, 'disk')";
+
+fn or_content() -> Predicate {
+    Predicate::AnyHasWord {
+        field: FieldSel::Body,
+        words: vec!["connection timeout".to_string(), "disk".to_string()],
+    }
+}
+
+const SHAPES: [Shape; 5] = [
     Shape {
         label: "one word",
         predicate: "has_word(body, 'error')",
@@ -667,6 +682,14 @@ const SHAPES: [Shape; 4] = [
         column: COL_SEVERITY_TEXT,
         holders: &[5],
         rows_per_object: 4,
+    },
+    Shape {
+        label: "phrase OR word",
+        predicate: OR_PREDICATE,
+        content: or_content,
+        column: COL_BODY,
+        holders: &[2, 6, 7],
+        rows_per_object: 25,
     },
 ];
 
@@ -909,19 +932,17 @@ async fn non_has_word_statements_keep_their_route() {
     }
 }
 
-/// `has_word` arms under `OR` are not `has_word`-only: the pushdown extracts
-/// no content arm from an `OR`, so the scan holds no block predicate and
-/// DataFusion's residual filter decides every row. Over the full window that
-/// is the predicate-free fast path: no plan pass at all (no plan GET, nothing
-/// in `plan_full_reads`), every block read, GET for GET what a statement
-/// whose only filter is a residual on `body` reads. The answer is the
-/// whole-object route's: the rows of blocks 2, 4 and 6.
+/// A disjunction the pushdown does not rewrite keeps its route: one that
+/// mixes `has_word` with another shape, and one of `has_word` on two columns.
+/// The pushdown extracts no content arm from either, so the scan holds no
+/// block predicate and DataFusion's residual filter decides every row. Over
+/// the full window that is the predicate-free fast path: no plan pass at all
+/// (no plan GET, nothing in `plan_full_reads`), every block read, GET for GET
+/// what a statement whose only filter is a residual on `body` reads. The
+/// answer is the whole-object route's.
 #[tokio::test]
-async fn has_word_arms_under_or_keep_their_route() {
+async fn disjunctions_not_rewritten_keep_their_route() {
     let fx = fixture().await;
-    let or_sql =
-        "SELECT COUNT(*) FROM logs WHERE has_word(body, 'error') OR has_word(body, 'disk')";
-    let planned = run(&fx, Route::Planned, or_sql).await;
     let residual = run(
         &fx,
         Route::Planned,
@@ -944,29 +965,129 @@ async fn has_word_arms_under_or_keep_their_route() {
             gets,
         )
     };
-    assert_eq!(
-        shape(&planned),
-        shape(&residual),
-        "the OR statement reads what a residual-only statement reads"
-    );
-    assert_eq!(
+    // `error` in blocks 4 and 6 (20 rows), severity text `ERROR` in block 5
+    // (4 rows).
+    for (label, predicate) in [
         (
-            planned.plan_full_reads,
-            planned.phases.phase_requests(QueryPhase::Plan)
+            "has_word OR an equality",
+            "has_word(body, 'error') OR severity_text = 'ERROR'",
         ),
-        (0, 0),
-        "no plan pass"
-    );
-    assert_eq!(
-        planned.blocks_scanned,
-        OBJECTS * BLOCKS_PER_OBJECT,
-        "no block is pruned"
-    );
-    let whole = run(&fx, Route::WholeObject, or_sql).await;
-    // `error` in blocks 4 and 6 (20 rows), `disk` in 2 and 6 (20 rows), 10
-    // rows of block 6 holding both.
-    assert_eq!(count(&planned.batches), OBJECTS as i64 * 30);
-    assert_eq!(count(&planned.batches), count(&whole.batches));
+        (
+            "has_word on two columns",
+            "has_word(body, 'error') OR has_word(severity_text, 'error')",
+        ),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM logs WHERE {predicate}");
+        let planned = run(&fx, Route::Planned, &sql).await;
+        assert_eq!(
+            shape(&planned),
+            shape(&residual),
+            "{label}: the OR statement reads what a residual-only statement reads"
+        );
+        assert_eq!(
+            (
+                planned.plan_full_reads,
+                planned.phases.phase_requests(QueryPhase::Plan)
+            ),
+            (0, 0),
+            "{label}: no plan pass"
+        );
+        assert_eq!(
+            (planned.blocks_scanned, planned.blocks_total),
+            (OBJECTS * BLOCKS_PER_OBJECT, OBJECTS * BLOCKS_PER_OBJECT),
+            "{label}: no block is pruned"
+        );
+        let whole = run(&fx, Route::WholeObject, &sql).await;
+        assert_eq!(count(&planned.batches), OBJECTS as i64 * 24, "{label}");
+        assert_eq!(count(&planned.batches), count(&whole.batches), "{label}");
+    }
+}
+
+/// Issue #5021 (ADR-5009 decision 3), through the logs table provider and
+/// scan: an OR of `has_word` on the body is pushed as one `AnyHasWord`.
+///
+/// - (a) It bloom-prunes: of the 96 blocks, the scan decodes the 18 holding
+///   the phrase `connection timeout` (block 7) or `disk` (blocks 2 and 6) in
+///   each object, exactly the reader's own survivors. Blocks 4 and 6, which
+///   hold only one token of the phrase, are not kept for it.
+/// - (b) Its rows are the rows of the same disjunction left to DataFusion's
+///   `has_word` UDF: the statement with `OR length(body) < 0` appended, which
+///   matches no row and is not rewritten, so nothing is pushed and every block
+///   is scanned.
+/// - (c) and (d) are `disjunctions_not_rewritten_keep_their_route`.
+/// - (e) It takes the bloom-guided plan: no whole-object plan read, no BLOCKS
+///   byte in the plan phase.
+/// - (f) A phrase word inside the OR matches consecutive tokens only: block
+///   6's rows read `error timeout disk`, so the bloom keeps block 6 for `disk
+///   timeout`, and none of its rows match.
+#[tokio::test]
+async fn or_of_has_word_prunes_blocks_and_matches_udf() {
+    let fx = fixture().await;
+    let total = OBJECTS * BLOCKS_PER_OBJECT;
+    for (label, predicate, words, rows_per_object, scanned) in [
+        (
+            "phrase OR word",
+            OR_PREDICATE,
+            &["connection timeout", "disk"][..],
+            25,
+            18,
+        ),
+        (
+            "two phrases",
+            "has_word(body, 'connection timeout') OR has_word(body, 'disk timeout')",
+            &["connection timeout", "disk timeout"][..],
+            5,
+            12,
+        ),
+    ] {
+        let pushed_sql = format!("SELECT ts, body FROM logs WHERE {predicate}");
+        let udf_sql = format!("SELECT ts, body FROM logs WHERE {predicate} OR length(body) < 0");
+        let pushed = run(&fx, Route::Planned, &pushed_sql).await;
+        let udf = run(&fx, Route::Planned, &udf_sql).await;
+
+        // (a)
+        let content = Predicate::AnyHasWord {
+            field: FieldSel::Body,
+            words: words.iter().map(|w| w.to_string()).collect(),
+        };
+        let survivors: usize = fx
+            .layouts
+            .values()
+            .map(|l| l.survivors(&content).len())
+            .sum();
+        assert_eq!(pushed.blocks_total, total, "{label}");
+        assert_eq!(pushed.blocks_scanned, scanned, "{label}: blocks scanned");
+        assert_eq!(survivors, scanned, "{label}: the reader's survivors");
+        assert_eq!(
+            udf.blocks_scanned, total,
+            "{label}: the UDF path prunes nothing"
+        );
+
+        // (b) and (f)
+        let rows = sorted_rows(&pushed.batches);
+        assert_eq!(rows.len(), OBJECTS * rows_per_object, "{label}");
+        assert_eq!(
+            rows,
+            sorted_rows(&udf.batches),
+            "{label}: pushed rows equal the UDF's"
+        );
+
+        // (e)
+        assert_eq!(pushed.plan_full_reads, 0, "{label}: plan_full_reads");
+        assert_eq!(pushed.unplanned, 0, "{label}: every segment planned");
+        let plan_requests = pushed.phases.phase_requests(QueryPhase::Plan) as usize;
+        assert!(
+            plan_requests >= OBJECTS,
+            "{label}: one plan probe per object"
+        );
+        for g in &pushed.gets[..plan_requests] {
+            let l = &fx.layouts[&g.key];
+            assert!(
+                g.end <= l.blocks.0 || l.blocks.1 <= g.start,
+                "{label}: plan GET {g:?} reads BLOCKS"
+            );
+        }
+    }
 }
 
 /// The scan of a `has_word`-only statement applies the projection: with no

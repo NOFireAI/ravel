@@ -174,6 +174,15 @@ fn bloom_arm_skips_uncovered_column() {
     let rows = scan_unpruned(&object, &has_word(FieldSel::Attr("note".into()), "needle"));
     assert_eq!(bodies(&rows), ["request alpha"]);
     assert_pruned(&object, &has_word(FieldSel::Attr("region".into()), "east"));
+
+    // The same holds for an `AnyHasWord` arm.
+    let any = |name: &str, words: &[&str]| Predicate::AnyHasWord {
+        field: FieldSel::Attr(name.into()),
+        words: words.iter().map(|w| w.to_string()).collect(),
+    };
+    let rows = scan_unpruned(&object, &any("note", &["absent", "needle"]));
+    assert_eq!(bodies(&rows), ["request alpha"]);
+    assert_pruned(&object, &any("region", &["east", "north"]));
 }
 
 /// The Equals arm honours coverage the same way HasWord does. The value is a

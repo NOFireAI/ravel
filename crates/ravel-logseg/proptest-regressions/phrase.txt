@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 9e469c2eced4d851beca13545e409922f79c06c20dc75322420b85e8ef4e71ba # shrinks to value = [97, 44, 97, 44, 116, 105, 109, 101, 111, 117, 116, 32, 116, 105, 109, 101, 111, 117, 116, 32, 97, 32, 97, 32, 97, 32, 97, 32, 97, 32, 97, 32, 97, 32], word = "", from_body = true, start = Index(0), len = 11
 cc b3a30d8183ea3ef814e33b5655e3edadc113acb9ba42b421798b3f7556f0f59f # shrinks to value = [32, 97, 97, 97, 97, 97, 32, 32, 97, 32, 98, 32, 32, 98, 32, 98, 32, 97], word = "", from_body = true, start = Index(10679693937410793041), len = 7
+cc a29c21cb9ba898368c1d41bb606e5edff5552573ccfeed477e14c6536c6a6ef5 # shrinks to value = [97, 32], words = ["b ", "a "], from_body = [], many = false

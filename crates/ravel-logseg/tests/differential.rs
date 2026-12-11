@@ -269,6 +269,9 @@ fn eval(rec: &LogRecord, pred: &Predicate) -> bool {
         Predicate::HasWord { field, word } => {
             field_text(rec, field).is_some_and(|t| phrase_match(t, word))
         }
+        Predicate::AnyHasWord { field, words } => {
+            field_text(rec, field).is_some_and(|t| words.iter().any(|w| phrase_match(t, w)))
+        }
         Predicate::Equals { field, value } => match field {
             FieldSel::Body => matches!(value, AttrValue::Str(s) if *s == rec.body),
             FieldSel::SeverityText => {
@@ -805,6 +808,109 @@ proptest! {
     #[test]
     fn chunk_order_reads_equal_the_default_order(case in arb_chunk_order_case()) {
         check_chunk_order_reads(&chunk_order_reads(case))?;
+    }
+}
+
+/// The body vocabulary of [`arb_banded_corpus`]: [`WORDS`] plus non-ASCII
+/// words.
+const BANDED: &[&str] = &[
+    "timeout",
+    "connection",
+    "error",
+    "ok",
+    "retry",
+    "fail",
+    "cache",
+    "slow",
+    "İstanbul",
+    "straße",
+    "世界",
+];
+
+/// A corpus whose bodies draw from a three-word window of [`BANDED`] chosen
+/// by the stream, so the writer's stream-then-timestamp layout gives blocks
+/// different vocabularies and the bloom has blocks to prune.
+fn arb_banded_corpus() -> impl Strategy<Value = Vec<LogRecord>> {
+    proptest::collection::vec(
+        (
+            0u8..STREAMS,
+            0i64..TS_MAX,
+            proptest::collection::vec(0usize..3, 0..4),
+        ),
+        1..250,
+    )
+    .prop_map(|rows| {
+        rows.into_iter()
+            .map(|(stream, ts, picks)| {
+                let body: Vec<&str> = picks
+                    .iter()
+                    .map(|&p| BANDED[(usize::from(stream) * 2 + p) % BANDED.len()])
+                    .collect();
+                make_record(stream, ts, body.join(" "), 0, Vec::new(), None)
+            })
+            .collect()
+    })
+}
+
+/// Words for an `AnyHasWord` arm: corpus words, phrases that do and do not
+/// occur as consecutive tokens, a case-folded non-ASCII word, absent words,
+/// and a word with no tokens.
+fn arb_any_words() -> impl Strategy<Value = Vec<String>> {
+    proptest::collection::vec(
+        prop_oneof![
+            4 => proptest::sample::select(BANDED).prop_map(str::to_string),
+            1 => Just("ISTANBUL".to_string()),
+            1 => Just("error ok".to_string()),
+            1 => Just("ok error".to_string()),
+            1 => Just("absent".to_string()),
+            1 => Just("missing word".to_string()),
+            1 => Just(" - ".to_string()),
+        ],
+        0..5,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    /// An `AnyHasWord` scan returns exactly the rows the naive OR of
+    /// `phrase_match` over its words returns, and its bloom prune never drops
+    /// a block that holds a matching row.
+    #[test]
+    fn any_has_word_scan_equals_naive_or_and_keeps_matching_blocks(
+        corpus in arb_banded_corpus(),
+        words in arb_any_words(),
+        block_target_records in 2usize..16,
+    ) {
+        let cfg = RlogConfig {
+            block_target_records,
+            ..RlogConfig::default()
+        };
+        let bytes = write_with(cfg, &[], &corpus, false);
+        let reader = RlogReader::new(&bytes, &RlogConfig::default()).expect("open");
+        let pred = Predicate::AnyHasWord {
+            field: FieldSel::Body,
+            words,
+        };
+
+        let (got, _stats) = reader.scan(&pred).expect("scan");
+        prop_assert_eq!(normalize(got), normalize(naive_eval(&corpus, &pred)));
+
+        let kept: std::collections::HashSet<usize> = reader
+            .scan_blocks(&pred, &[], &ColumnSelection::all())
+            .expect("scan")
+            .survivor_block_indices()
+            .into_iter()
+            .collect();
+        let mut every = reader
+            .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+            .expect("scan");
+        while let Some(block) = every.next_block_index() {
+            let rows = every.next_block(&bytes[..]).expect("decode").expect("block");
+            if rows.iter().any(|r| eval(r, &pred)) {
+                prop_assert!(kept.contains(&block), "block {} holds a match", block);
+            }
+        }
     }
 }
 

@@ -21,8 +21,14 @@
 //! rows the residual `has_word` above the scan would remove, so no row the
 //! query needs is ever dropped. This is the same agreement that makes the
 //! metrics `label_match` regex pushdown sound (crate::udf): the pushed arm and
-//! the re-applied UDF call the identical [`ravel_logseg::reader::phrase_match`],
-//! not two implementations kept in sync by hand.
+//! the re-applied UDF match through the identical
+//! [`ravel_logseg::reader::PhraseMatcher`], not two implementations kept in
+//! sync by hand.
+//!
+//! An OR of `has_word` calls on one column is pushed as one
+//! [`ravel_logseg::Predicate::AnyHasWord`] (crate::logs_pushdown), whose row
+//! result is the OR of the same phrase match over its words, so it agrees with
+//! the OR of these UDF calls row for row.
 
 use std::sync::Arc;
 
@@ -33,6 +39,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
+use ravel_logseg::reader::PhraseMatcher;
 
 /// The name of the `has_word(text, 'word') -> Boolean` UDF.
 pub const HAS_WORD_UDF: &str = "has_word";
@@ -118,15 +125,19 @@ pub fn has_word_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(HasWordUdf::new())
 }
 
-/// Forwards to `ravel_logseg::reader::phrase_match`, the same function
-/// `RlogReader::scan` applies as the pushed [`ravel_logseg::Predicate::HasWord`]
-/// filter, so the two can no longer drift into disagreement (there is only one
-/// implementation). `text` is always valid UTF-8 here (it comes from an Arrow
-/// `StringArray`), so the byte conversion cannot itself change the result.
+/// Forwards to `ravel_logseg::reader::phrase_match`, which agrees with the
+/// [`PhraseMatcher`] [`has_word_impl`] builds on every input.
+#[cfg(test)]
 fn phrase_match(text: &str, word: &str) -> bool {
     ravel_logseg::reader::phrase_match(text.as_bytes(), word)
 }
 
+/// Evaluates `has_word` over a column through one [`PhraseMatcher`], built
+/// once per call: the matcher `RlogReader::scan` applies as the pushed
+/// [`ravel_logseg::Predicate::HasWord`] filter, so the two cannot disagree
+/// (there is only one implementation). `text` is always valid UTF-8 here (it
+/// comes from an Arrow `StringArray`), so the byte conversion cannot itself
+/// change the result.
 pub(crate) fn has_word_impl(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
     if args.len() != 2 {
         return Err(DataFusionError::Execution(format!(
@@ -135,6 +146,7 @@ pub(crate) fn has_word_impl(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
         )));
     }
     let word = scalar_utf8(&args[1], "has_word() word")?;
+    let matcher = PhraseMatcher::new(&word);
     let text = match &args[0] {
         ColumnarValue::Array(a) => Arc::clone(a),
         ColumnarValue::Scalar(s) => s.to_array()?,
@@ -148,14 +160,14 @@ pub(crate) fn has_word_impl(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
                     // an absent/undecodable text field as "no match".
                     Some(false)
                 } else {
-                    Some(phrase_match(strings.value(i), &word))
+                    Some(matcher.matches(strings.value(i).as_bytes()))
                 }
             })
             .collect();
         return Ok(ColumnarValue::Array(Arc::new(out)));
     }
     // Declared `Str` columns arrive dictionary-encoded (ADR-0099 decision 5).
-    // Evaluate `phrase_match` once per distinct dictionary value, then gather
+    // Evaluate the matcher once per distinct dictionary value, then gather
     // by key, so a column with few distinct values costs far less than one
     // match per row (the shape #479's LIKE pushdown builds on).
     if let Some(dict) = text.as_any().downcast_ref::<DictionaryArray<Int32Type>>() {
@@ -169,7 +181,7 @@ pub(crate) fn has_word_impl(args: &[ColumnarValue]) -> DFResult<ColumnarValue> {
                 )
             })?;
         let per_value: Vec<bool> = (0..values.len())
-            .map(|k| !values.is_null(k) && phrase_match(values.value(k), &word))
+            .map(|k| !values.is_null(k) && matcher.matches(values.value(k).as_bytes()))
             .collect();
         let keys = dict.keys();
         let mut out: Vec<Option<bool>> = Vec::with_capacity(dict.len());
