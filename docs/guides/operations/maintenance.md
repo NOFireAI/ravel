@@ -87,9 +87,10 @@ A `--mode maintain` process given neither `--maintain-scratch-dir` nor
 `--no-maintain-scratch-dir` tries to write compaction scratch to local
 temporary storage: `ravel-maintain-scratch-<pid>-<suffix>` under `TMPDIR`, or
 `/tmp` when `TMPDIR` is unset, where the suffix is 16 random hex digits (64
-bits). The random suffix means no other local user can create the path before
-the process does; the process id lets a later process tell a dead owner's
-directory from a running one's. Nothing durable is read from the directory, so
+bits). Another local user cannot practically guess the name to create it
+first, and if anything is at the path anyway the process takes another name;
+the process id lets a later process tell a dead owner's directory from a
+running one's. Nothing durable is read from the directory, so
 losing it loses no data: a unit whose scratch fails is retried from the
 bucket's objects in object storage on a later pass.
 
@@ -118,18 +119,19 @@ bucket's objects in object storage on a later pass.
   holds, or a directory removed in between sends it to a fresh name, up to 8
   names in all (with a 100 ms pause after either of the last two), and then
   to the warning.
-- **Never created again, never trusted once changed.** The process records
-  the directory's device and inode. Compaction never creates the default
+- **Not created again, not trusted once changed.** The process records the
+  directory's device and inode. Compaction does not create the default
   directory: before a unit writes anything under it, the unit opens the path
   without following a symlink and checks that it is still that directory,
-  owned by this user with no group or other permission bits, and creates its
-  own subdirectory through that descriptor. When the path is missing (an
+  owned by this user with no group or other permission bits, creates its own
+  subdirectory through that descriptor, and checks the path again once the
+  subdirectory is open. When the path is missing (an
   age-based temporary-file cleaner such as `systemd-tmpfiles` removing an
   idle directory is the ordinary cause), names another directory, is a
   symlink, or has been opened to other users, the unit is refused under
   `ravel_maintain_compaction_refused_total{reason="scratch_root_changed"}`,
-  with a warning naming what was found, and nothing is created under the
-  path. That refusal is not a failure of the pass, and the bucket is tried
+  with a warning naming what was found, and the unit writes nothing under
+  the path. That refusal is not a failure of the pass, and the bucket is tried
   again on the next pass. Before that next pass the process creates a fresh
   default directory by the rules above and logs one warning, `maintenance:
   the default scratch directory is no longer the directory this process

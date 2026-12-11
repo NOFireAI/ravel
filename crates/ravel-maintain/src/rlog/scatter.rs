@@ -79,9 +79,9 @@ use super::{
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
 use crate::config::CompactorConfig;
-use crate::scratch_root::ScratchRoot;
 use crate::error::{MaintainError, Result};
 use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
+use crate::scratch_root::ScratchRoot;
 
 /// Why the scatter route declined a unit, which the two-level merge then
 /// builds. Every variant is decided before the route's first part PUT.

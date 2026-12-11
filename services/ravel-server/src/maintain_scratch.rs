@@ -18,7 +18,7 @@
 //!
 //! The directory's device and inode are recorded on the compactor as an
 //! established root ([`ravel_maintain::EstablishedScratchRoot`]):
-//! ravel-maintain never creates it, and refuses a unit when the path no
+//! ravel-maintain does not create it, and refuses a unit when the path no
 //! longer names that directory. Before each maintenance pass the process
 //! reads such a refusal back and establishes a fresh directory
 //! ([`DefaultScratch::recover`]).
@@ -139,11 +139,8 @@ impl DefaultScratch {
         let refusal = self.root.take_refusal()?;
         let previous = refusal.path;
         let found = refusal.found.to_string();
-        let candidate = crate::config::default_maintain_scratch_dir(
-            &self.temp_dir,
-            host.pid,
-            (host.suffix)(),
-        );
+        let candidate =
+            crate::config::default_maintain_scratch_dir(&self.temp_dir, host.pid, (host.suffix)());
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match secure_default_scratch_dir(&candidate, host) {
             Ok(fresh) => {
@@ -939,7 +936,10 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let target = sibling(root.path(), "target");
         set_mode(&target, 0o700);
-        for (n, existing) in ["symlink", "private", "open", "file"].into_iter().enumerate() {
+        for (n, existing) in ["symlink", "private", "open", "file"]
+            .into_iter()
+            .enumerate()
+        {
             let first = named(root.path(), PID, 0x100 + n as u64);
             match existing {
                 "symlink" => std::os::unix::fs::symlink(&target, &first).expect("symlink"),
@@ -1175,7 +1175,10 @@ mod tests {
     #[test]
     fn a_configured_directory_triggers_no_sweep_and_no_cap() {
         let root = tempfile::tempdir().expect("tempdir");
-        let stale = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_007, 1)));
+        let stale = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_007, 1)),
+        );
         let resolved = Some((
             root.path().join("configured"),
             MaintainScratchDirSource::Configured,
@@ -1242,7 +1245,10 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(field(&warnings[0], "previous"), old.display().to_string());
         assert_eq!(field(&warnings[0], "dir"), dir.display().to_string());
-        assert!(warnings[0].contains("found=nothing at the path"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("found=nothing at the path"),
+            "{warnings:?}"
+        );
         assert_eq!(scratch.recover(&host), None, "one refusal, one recovery");
     }
 
@@ -1282,7 +1288,10 @@ mod tests {
     #[test]
     fn a_stale_sibling_with_files_is_removed() {
         let root = tempfile::tempdir().expect("tempdir");
-        let stale = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_001, 1)));
+        let stale = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_001, 1)),
+        );
         std::fs::create_dir_all(stale.join("rlog-merge-1")).expect("unit dir");
         std::fs::write(stale.join("rlog-merge-1").join("run"), vec![0u8; 1000]).expect("write");
         std::fs::write(stale.join("ravel-scratch.lock"), b"").expect("lock file");
@@ -1331,10 +1340,22 @@ mod tests {
     #[test]
     fn a_sibling_of_a_running_process_and_our_own_survive() {
         let root = tempfile::tempdir().expect("tempdir");
-        let running = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_003, 3)));
-        let own = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_004, 4)));
-        let own_other = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_004, 5)));
-        let dead = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_005, 6)));
+        let running = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_003, 3)),
+        );
+        let own = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_004, 4)),
+        );
+        let own_other = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_004, 5)),
+        );
+        let dead = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_005, 6)),
+        );
 
         let report =
             sweep_stale_default_scratch_dirs(root.path(), 4_000_000_004, own_uid(), |pid| {
@@ -1357,7 +1378,10 @@ mod tests {
     #[test]
     fn a_sibling_without_an_owner_lock_is_left_and_gets_none() {
         let root = tempfile::tempdir().expect("tempdir");
-        let bare = sibling(root.path(), &file_name(&named(root.path(), 4_000_000_008, 8)));
+        let bare = sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_008, 8)),
+        );
         std::fs::write(bare.join("extent"), b"x").expect("write");
 
         let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
@@ -1375,7 +1399,10 @@ mod tests {
     #[test]
     fn a_sibling_another_user_owns_is_left() {
         let root = tempfile::tempdir().expect("tempdir");
-        let foreign = stale_sibling(root.path(), &file_name(&named(root.path(), 4_000_000_009, 9)));
+        let foreign = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_009, 9)),
+        );
         let other_uid = own_uid().wrapping_add(1);
 
         let report = sweep_stale_default_scratch_dirs(root.path(), 1, other_uid, nobody_alive)
@@ -1398,7 +1425,10 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let target = root.path().join("victim");
         std::fs::write(&target, b"keep").expect("write");
-        let dir = sibling(root.path(), &file_name(&named(root.path(), 4_000_000_010, 10)));
+        let dir = sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_010, 10)),
+        );
         std::os::unix::fs::symlink(&target, dir.join(OWNER_LOCK_FILE)).expect("symlink");
 
         let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)

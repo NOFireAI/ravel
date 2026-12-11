@@ -2361,10 +2361,11 @@ pub struct CompactorConfig {
     /// configured (ADR-3853, scatter default amendment): ravel-server's
     /// default directory under the system temporary directory. When set it
     /// names the root in place of [`Self::scratch_dir`], and `None` inside it
-    /// means no scratch directory. A unit never creates an established root,
-    /// and writes under it only once
+    /// means no scratch directory. A unit does not create an established
+    /// root, and writes under it only once
     /// [`crate::scratch_root::verify_established_root`] has found the
-    /// recorded directory at its path; otherwise the unit is refused with
+    /// recorded directory at its path, before the unit's subdirectory is
+    /// created and again once it is open; otherwise the unit is refused with
     /// [`crate::error::MaintainError::ScratchRootChanged`] and the refusal is
     /// recorded on the handle for the embedding process to act on. `None`
     /// (the default) leaves [`Self::scratch_dir`] a configured root, created

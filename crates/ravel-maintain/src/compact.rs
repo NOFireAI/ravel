@@ -117,7 +117,7 @@ pub enum CompactionOutcome {
     /// The bucket needed scratch and the established scratch root at `path`
     /// is no longer the directory the embedding process created: `found`
     /// names what was there (ADR-3853, scatter default amendment). Refused
-    /// before anything is created under it and before the first block GET;
+    /// before anything is written under it and before the first block GET;
     /// the next pass tries the bucket again, after the embedding process has
     /// had the chance to establish a fresh root.
     ScratchRootChanged {
@@ -2061,7 +2061,7 @@ async fn compact_bucket_scoped(
                 path = %path.display(),
                 found = %found,
                 "compaction refused a bucket: the scratch directory this process \
-                 established is no longer the directory it created; nothing created \
+                 established is no longer the directory it created; nothing written \
                  under it, fetched or published (ADR-3853)"
             );
             CompactionOutcome::ScratchRootChanged { path, found }

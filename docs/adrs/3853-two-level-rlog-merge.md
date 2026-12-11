@@ -2474,7 +2474,7 @@ the six rules below; rule 6 also governs the directory after startup.
    the sibling. An error reading one listing entry skips that entry, and one
    on a sibling skips that sibling. One info line reports the count and
    bytes removed and each sibling skipped with its reason.
-6. **Never created again, never trusted once changed.** The server records
+6. **Not created again, not trusted once changed.** The server records
    the directory's device, inode and owner on the compactor as an
    established root (`CompactorConfig::established_scratch_root`, a
    `ravel_maintain::EstablishedScratchRoot`); a configured directory has
@@ -2482,21 +2482,31 @@ the six rules below; rule 6 also governs the directory after startup.
    change under a running process: an age-based temporary-file cleaner
    removing an idle directory is the ordinary cause, and an administrator,
    or another process of this user, can remove, replace or chmod it.
-   ravel-maintain never creates an established root, so a removed one is
-   not recreated with the process umask at a known path, and a directory
-   another user put there in the meantime is never written into. Before a
-   unit writes anything under it, both the
+   ravel-maintain does not create an established root, so a removed one is
+   not recreated with the process umask at a known path for units to write
+   into, and a unit does not write into a directory another user put there
+   in the meantime. Before a unit writes anything under it, both the
    two-level merge and the route (`prepare_and_lock_scratch_root` in
    `crates/ravel-maintain/src/rlog.rs`), and again when the unit creates
    its own subdirectory (`ScratchUnit::open`), open the path with
    `O_NOFOLLOW` and require the recorded device and inode, the recorded
    owner and no group or other permission bits
    (`verify_established_root` in `crates/ravel-maintain/src/scratch_root.rs`);
-   the subdirectory is created through that descriptor. A missing path, a
+   the subdirectory is created through that descriptor, and the path is
+   checked a third time once the unit's scratch store has opened it. One
+   window remains, outside ravel-maintain: the store (`ScratchStore::open`
+   in `crates/ravel-object-store/src/scratch.rs`) opens the subdirectory by
+   path with `create_dir_all`, so a root removed between the unit's
+   `mkdirat` and that call is created again, empty, with the process umask;
+   the third check then refuses the unit and removes the subdirectory, and
+   the empty directory stays until a person removes it (it has no owner
+   lock file, so rule 5 skips it). The unit's later writes go by path as
+   well; rule 2's temporary-directory requirement is what keeps another
+   user from swapping the directory while a unit runs. A missing path, a
    symlink, another directory, or a changed owner or mode refuses the unit
    with `MaintainError::ScratchRootChanged`, counted under
    `ravel_maintain_compaction_refused_total{reason="scratch_root_changed"}`,
-   before the first block GET and with nothing created under the path. The
+   before the first block GET and with nothing written under the path. The
    refusal is not a failure of the pass, and the maintain memo does not hold
    it, so the next pass tries the bucket again. The refusal is recorded on
    the established root, and before each maintenance pass the server reads
@@ -2545,9 +2555,10 @@ the scratch directory.**
   directory removed under a running process is created again before the
   route or the two-level merge locks it (`prepare_and_lock_scratch_root`),
   with `create_dir_all` and the process umask, as D2 has it. The default
-  directory is never created again (rule 6): a unit that finds it missing,
+  directory is not created again by a unit (rule 6, with its one stated
+  window): a unit that finds it missing,
   replaced, a symlink or opened to other users is refused under
-  `scratch_root_changed` with nothing created under the path (the
+  `scratch_root_changed` with nothing written under the path (the
   ravel-maintain tests
   `a_removed_established_root_is_refused_and_not_recreated`,
   `a_replaced_established_root_is_refused_and_left_untouched` and

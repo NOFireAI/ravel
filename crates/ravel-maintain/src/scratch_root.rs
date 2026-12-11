@@ -5,7 +5,7 @@
 //! created on demand. An established root
 //! ([`crate::CompactorConfig::established_scratch_root`]) is one the embedding
 //! process created at a path others can reach, such as the system temporary
-//! directory: it is never created here, and a unit writes under it only while
+//! directory: it is not created here, and a unit writes under it only while
 //! the path still names the directory its establish step recorded
 //! ([`verify_established_root`]).
 

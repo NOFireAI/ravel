@@ -2145,8 +2145,8 @@ mod tests {
                 &[0x5A; 32],
                 reservation,
             )
-                .await
-                .expect("unit");
+            .await
+            .expect("unit");
             let root = unit.store.root().to_path_buf();
             let allowance = Arc::new(ByteAllowance::new(limit));
             let tracker = MergeMemoryTracker::new();

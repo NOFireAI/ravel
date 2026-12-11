@@ -2037,7 +2037,7 @@ pub struct MaintenanceArgs {
     /// secured or capped (a read-only root filesystem, for one), the process
     /// logs one warning and runs without a scratch directory. The startup log
     /// names the directory, its source, the cap and the bytes available. A
-    /// unit never creates that directory: if it is removed or replaced while
+    /// unit does not create that directory: if it is removed or replaced while
     /// the process runs, a unit that needs it is refused and the process
     /// tries, by the same rules, to create a fresh one before its next pass.
     /// Omitted in another mode, or with

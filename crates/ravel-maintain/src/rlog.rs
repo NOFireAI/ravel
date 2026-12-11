@@ -1542,8 +1542,15 @@ async fn merge_catalogs_with_geometry(
             retain_bytes,
             scratch_dir: scratch_root.path(),
         };
-        return two_level_merge(&target, &scratch_root, shared, &stream_ids, width_ns, output)
-            .await;
+        return two_level_merge(
+            &target,
+            &scratch_root,
+            shared,
+            &stream_ids,
+            width_ns,
+            output,
+        )
+        .await;
     }
     let mut sink = PartSink {
         store,
@@ -2341,7 +2348,7 @@ static SCRATCH_LOCKS: std::sync::LazyLock<
 
 /// Make `root` ready for a unit and take this process's lock on it
 /// ([`lock_scratch_dir`]), before anything is written under it. A configured
-/// root is created on demand. An established root is never created: it must
+/// root is created on demand. An established root is not created here: it must
 /// still be the directory its establish step recorded, or the unit is
 /// refused with [`MaintainError::ScratchRootChanged`] ([`verify_root`]).
 async fn prepare_and_lock_scratch_root(config: &CompactorConfig, root: &ScratchRoot) -> Result<()> {
@@ -2702,8 +2709,8 @@ struct ScratchUnit {
 impl ScratchUnit {
     /// Open a unit directory under `root`. Under an established root the
     /// directory is created through a descriptor [`verify_root`] returned, so
-    /// it is created inside the verified directory or not at all, and the root
-    /// itself is never created.
+    /// it is created inside the verified directory or not at all, and the
+    /// root is verified again once the unit's store is open.
     async fn open(
         config: &CompactorConfig,
         root: &ScratchRoot,
@@ -2745,7 +2752,17 @@ impl ScratchUnit {
                     }
                 }
             }
-            Ok(ScratchStore::open(dir, SCRATCH_LIST_PAGE)?)
+            let store = ScratchStore::open(dir, SCRATCH_LIST_PAGE)?;
+            // The store opens its directory by path, and creates the path's
+            // missing parents; a root that changed meanwhile is refused here,
+            // before the unit writes anything.
+            if let Some(established) = &established
+                && let Err(e) = verify_root(established, handle.as_deref())
+            {
+                remove_scratch_unit(&store);
+                return Err(e);
+            }
+            Ok(store)
         })
         .await?;
         Ok(ScratchUnit {
@@ -21292,8 +21309,8 @@ mod tests {
                     &[7u8; 32],
                     reservation,
                 )
-                    .await
-                    .expect("open");
+                .await
+                .expect("open");
                 let root = unit.store.root().to_path_buf();
                 assert!(cap.charge(Self::WRITTEN));
                 std::fs::write(root.join("run-0.rlog"), [7u8; Self::WRITTEN as usize])
@@ -21402,9 +21419,8 @@ mod tests {
             dir: &std::path::Path,
             found: impl Fn(&crate::scratch_root::ScratchRootMismatch) -> bool,
         ) {
-            let before = crate::compaction_refused_total(
-                crate::CompactionRefusedReason::ScratchRootChanged,
-            );
+            let before =
+                crate::compaction_refused_total(crate::CompactionRefusedReason::ScratchRootChanged);
             let (outcome, run, store, _) = compact_two_level(config).await;
             match outcome {
                 Ok(CompactionOutcome::ScratchRootChanged { path, found: got }) => {
@@ -21414,9 +21430,8 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             assert!(
-                crate::compaction_refused_total(
-                    crate::CompactionRefusedReason::ScratchRootChanged
-                ) > before
+                crate::compaction_refused_total(crate::CompactionRefusedReason::ScratchRootChanged)
+                    > before
             );
             let r = &run.report;
             assert_eq!(r.block_read.requests, 0, "{r:?}");

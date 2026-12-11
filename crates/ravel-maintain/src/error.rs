@@ -550,10 +550,10 @@ pub enum MaintainError {
     /// ([`crate::CompactorConfig::established_scratch_root`]) is no longer
     /// the directory its establish step created: removed, replaced, a
     /// symlink, or opened to other users (ADR-3853, scatter default
-    /// amendment). Raised before the unit creates anything under it and
+    /// amendment). Raised before the unit writes anything under it and
     /// before the first block GET.
     #[error(
-        "RLOG compaction refused: the established scratch directory {path:?} is no longer the directory this process created (found {found}); nothing created under it or published, the L0 inputs stay live"
+        "RLOG compaction refused: the established scratch directory {path:?} is no longer the directory this process created (found {found}); nothing written under it or published, the L0 inputs stay live"
     )]
     ScratchRootChanged {
         /// The established root's path.
