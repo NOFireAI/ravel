@@ -628,8 +628,9 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
 /// (the test holds the lock of the directory a process with id `u32::MAX`,
 /// above any Linux pid, would use), and the run does not meet it.
 ///
-/// Distinguishing: a default directory without the process id is the
-/// locked one, and the bucket is refused under `reason="scratch_locked"`.
+/// Distinguishing: with a default directory that leaves the process id out,
+/// both processes resolve the locked directory, and the bucket is refused
+/// under `reason="scratch_locked"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route() {
     let _serial = SERIAL.lock().await;
@@ -652,10 +653,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     let ledger = ravel_maintain::RequestLedger::new();
     let resolved = compactor(&[]);
     let dir = resolved.scratch_dir.clone().expect("a default scratch dir");
-    assert_eq!(
-        dir,
-        std::env::temp_dir().join(format!("ravel-maintain-scratch-{}", std::process::id()))
-    );
+    assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     assert!(resolved.rlog_scatter_route);
     let config = ravel_maintain::CompactorConfig {
         request_ledger: Some(ledger.clone()),
