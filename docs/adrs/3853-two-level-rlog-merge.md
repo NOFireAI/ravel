@@ -2209,7 +2209,9 @@ from the first version, not added after a measurement:
 
 The values are set from task RS-M0's census. The starting values are a
 minimum run length of 4 and a cap of 256 distinct sets per 8,192 rows
-(predicted, the #3853 run-space design review).
+(predicted, the #3853 run-space design review). The cap does not apply to
+the spill's gather of input blocks, and the CPU model below was refuted by
+the first measurements; see the run-form measurements correction below.
 
 **The CPU model.** The predicted CPU ratio against the full bucket is
 
@@ -2367,3 +2369,71 @@ the old figure and expected near the whole-stream share. Any use of R6's
 `a` after this amendment needs the share re-measured under the default
 rule, and the effect of this rule on the route's CPU is measured with the
 spill change that first calls `gather_runs`.
+
+## Correction (2026-12-11): the run-form measurements correction, what the first run-form stages measured (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-10): the run-space input amendment, the scatter route's writer takes constant cells once per run (#3853)" pointer="run-form measurements correction" -->
+
+The run-space input amendment's R6 set a set-count cap for every run-form
+batch and predicted the route's CPU from a model. The first two run-form
+stages have been measured, and both parts of R6 change. R1 to R5 and R7
+stand: every measurement below published byte-identical output.
+
+**The cap is for batches handed to the writer, not for the spill's
+gather.** R6 states the cap per 8,192 rows of a batch, and it was sized
+from output windows. An input block of the benchmark's shape holds about
+610 stream runs in about 5,600 rows, each run with its own set, so at 256
+sets per 8,192 rows the gather refused more than half of a block's runs
+and kept the per-run work for the rest. The spill's gather therefore
+admits every run of at least the minimum length (a block of `n` rows holds
+at most `n / 4` such runs). The build's `RunBatchBuilder`, whose batches go
+to the writer, keeps R6's cap.
+
+| Spill's gather | Run-form share of attribute cells | Spill CPU per input row, against main | Source |
+|---|---|---|---|
+| R6's cap, 256 sets per 8,192 rows | 0.316 | 1.107 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, aarch64 host |
+| every run admitted | 0.723 | 0.926 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, diagnostic arm, aarch64 host |
+| every run admitted | 0.723 | 0.910 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md, x86_64 host |
+
+**The CPU model is withdrawn.** R6's model took its saving from an arm
+that deletes the constant cells from the L0 objects. That arm also removes
+those cells' page decode, their scratch bytes and their share of every
+fragment's column work, and run form keeps all three. Measured against
+the model's 0.573 for the route on the real objects:
+
+| Stage | Input and fragment size | CPU per input row, against main | Source |
+|---|---|---|---|
+| spill | 30 real L0 objects, 27.6 rows per fragment | 0.910 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
+| spill | 30 real L0 objects, 138 rows per fragment | 0.816 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
+| spill | cluster-shape synthetic, 49.8 rows per fragment | 0.795 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
+| spill | cluster-shape synthetic, 797 rows per fragment | 0.726 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
+| build, with the spill in run form | 30 real L0 objects | 0.805 | #3853 comment 7609274662 |
+| route, both stages in run form | 30 real L0 objects | 0.835 | #3853 comment 7609274662 |
+
+So run form as built pays about a sixth of the route's CPU on the real
+objects, not the 0.427 the model gave. R6's predicted route cost of 11.1
+us/row and task RS-M1's band of 10.5 to 13.3 us/row are withdrawn, and no
+figure replaces them until one is measured. The re-plan line of 0.75 was
+stated for the model's prediction; the measured 0.835 is recorded here
+against it without a verdict, because the two readings below say where the
+remaining cost is and neither is built yet.
+
+**Sets break on chance, not on changing values.** On the real objects a
+stream's consecutive runs almost never share a set: 26,583 sets for 29,142
+runs. The cause is not a stream attribute that changes. Between
+consecutive runs of one stream a value changed at 3 of 34,729 boundaries;
+what breaks the sets is 36,624 flips, a column that is constant over one
+run and not over the next, spread over ten low-cardinality columns that
+vary per row and are constant over a run of about nine rows by chance.
+With those ten columns left out of the set a stream has one set
+(benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md,
+Question A). Which columns may join a set is therefore part of the
+bound, beside the minimum run length; the consistent columns amendment
+above decides the rule.
+
+**A fragment has a run-tier cost of its own.** The spill's loss at small
+fragments is cost per fragment and column: about 16 to 20 us of run-tier
+work per fragment, against the 27 to 138 rows a fragment of the real
+objects holds
+(benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md,
+Questions B and C).
