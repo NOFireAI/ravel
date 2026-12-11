@@ -41,7 +41,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::arrow::array::Int64Array;
-use ravel_catalog::{Catalog, CatalogConfig, derive_cache_capacity_per_tenant};
+use ravel_catalog::{
+    Catalog, CatalogConfig, RecordCacheBudget, RecordCacheCounters,
+    derive_cache_capacity_per_tenant, derive_record_cache_process_max_bytes,
+};
 use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
@@ -459,15 +462,25 @@ fn count_of(outcome: &SqlOutcome) -> i64 {
 /// A query executor over `store` whose catalog holds `cache_entries` commit
 /// records per tenant and ages its HEAD cache on [`FrozenMono`].
 fn executor_over(store: &Arc<dyn ObjectStoreBackend>, cache_entries: usize) -> SqlExecutor {
-    let catalog = Arc::new(frozen_catalog(store, catalog_config(cache_entries)));
-    SqlExecutor::new(
-        catalog,
+    executor_with(store, catalog_config(cache_entries)).0
+}
+
+/// A query executor over `store` whose catalog is built from `config`, and
+/// that catalog, whose record-cache counters the caller reads.
+fn executor_with(
+    store: &Arc<dyn ObjectStoreBackend>,
+    config: CatalogConfig,
+) -> (SqlExecutor, Arc<Catalog>) {
+    let catalog = Arc::new(frozen_catalog(store, config));
+    let executor = SqlExecutor::new(
+        Arc::clone(&catalog),
         SegmentFetcher::new(Arc::clone(store)),
         LogSegmentFetcher::new(Arc::clone(store)),
         SpanSegmentFetcher::new(Arc::clone(store)),
         sql_config(),
         1 << 30,
-    )
+    );
+    (executor, catalog)
 }
 
 /// Run `req` once and return its GETs, after checking that it counted
@@ -677,6 +690,7 @@ struct Poller {
     counting: Arc<PrefixCountingStore>,
     store: Arc<dyn ObjectStoreBackend>,
     executor: SqlExecutor,
+    catalog: Arc<Catalog>,
     tid: TenantId,
     published: u64,
     /// The commit count the fixture's hour and timestamp layout is computed
@@ -687,13 +701,18 @@ struct Poller {
 
 impl Poller {
     fn new(planned: u64, cache_entries: usize) -> Self {
+        Self::with_config(planned, catalog_config(cache_entries))
+    }
+
+    fn with_config(planned: u64, config: CatalogConfig) -> Self {
         let counting = PrefixCountingStore::new(Arc::new(MemoryStore::new()));
         let store: Arc<dyn ObjectStoreBackend> = counting.clone();
-        let executor = executor_over(&store, cache_entries);
+        let (executor, catalog) = executor_with(&store, config);
         Poller {
             counting,
             store,
             executor,
+            catalog,
             tid: tenant(),
             published: 0,
             planned,
@@ -724,6 +743,23 @@ impl Poller {
     async fn poll_count(&self, label: &str) -> RunGets {
         let rows = i64::try_from(self.published).unwrap() * ROWS_PER_OBJECT as i64;
         self.poll(SQL, rows, label).await
+    }
+
+    /// [`Self::poll_count`], with what the poll moved on the commit-record
+    /// cache's counters.
+    async fn poll_count_counted(&self, label: &str) -> (RunGets, RecordCacheCounters) {
+        let before = self.catalog.commit_record_cache_counters();
+        let run = self.poll_count(label).await;
+        let after = self.catalog.commit_record_cache_counters();
+        let moved = RecordCacheCounters {
+            hits: after.hits - before.hits,
+            misses: after.misses - before.misses,
+            evictions_tenant_ceiling: after.evictions_tenant_ceiling
+                - before.evictions_tenant_ceiling,
+            evictions_process_budget: after.evictions_process_budget
+                - before.evictions_process_budget,
+        };
+        (run, moved)
     }
 }
 
@@ -799,16 +835,117 @@ async fn unfolded_poll_gets_only_new_commit_records_while_the_tail_fits() {
     }
 }
 
-/// DOCUMENTS CURRENT BEHAVIOUR (issue #3853), not the behaviour a fix wants.
-///
-/// Once the unfolded tail is larger than the commit-record cache's entry bound,
-/// every poll re-GETs `tail - bound` records, and the tail grows by what ingest
-/// published since the last poll, so GETs per poll climb by that much on every
-/// poll until a fold seals hours. That is the benchmark's curve: 25,000 entries
-/// at the shipped 45 MB per-tenant budget against a tail that reaches about
-/// 130,000. A cache that held the tail would GET only the new commits: 0 on the
-/// repeat poll and `STEP` on each later one. Here the bound is 200 and the
-/// tail runs 300, 300, 350, 400, 450.
+/// The growing-tail arm (issue #3853): the derived entry bound is 200 and the
+/// unfolded tail runs 300, 300, 350, 400, 450 over five polls on one process.
+const CLIMB_BOUND: usize = 200;
+const CLIMB_START: u64 = 300;
+const CLIMB_STEP: u64 = 50;
+const CLIMB_STEPS: u64 = 3;
+
+/// A process memory budget a 32 GB host derives from `MemTotal` (32,903,794,688
+/// bytes on the ADR-1170 reference host) minus the 2 GiB overhead reserve.
+const MEMORY_BUDGET_32_GB: u64 = 30_756_311_040;
+
+/// What one poll of the growing-tail arm moved.
+struct ClimbPoll {
+    commit_gets: u64,
+    hits: u64,
+    counters: RecordCacheCounters,
+}
+
+/// Run the growing-tail arm on a catalog built from `config` and return each
+/// poll's commit-record GETs, the resolve's commit-record cache hits, and the
+/// commit-record cache's counters. Every poll GETs only commit records, plus
+/// the catalog HEAD on the first.
+async fn climb(config: CatalogConfig, label: &str) -> (Vec<ClimbPoll>, Arc<Catalog>) {
+    let mut p = Poller::with_config(CLIMB_START + CLIMB_STEP * CLIMB_STEPS, config);
+    p.publish_to(CLIMB_START).await;
+    let mut runs = vec![
+        p.poll_count_counted("climb first").await,
+        p.poll_count_counted("climb repeat").await,
+    ];
+    for step in 1..=CLIMB_STEPS {
+        p.publish_to(CLIMB_START + CLIMB_STEP * step).await;
+        runs.push(p.poll_count_counted("climb after-step").await);
+    }
+    let mut polls = Vec::new();
+    for (i, (r, counters)) in runs.iter().enumerate() {
+        print_run(&format!("climb {label} poll={}", i + 1), r);
+        let commit_gets = r.store.get(KeyKind::CommitRecord);
+        let snapshot = u64::from(i == 0);
+        assert_eq!(
+            gets_by_kind(r),
+            kinds(commit_gets, 0, snapshot),
+            "{label} poll {}: commit records and the cold HEAD only",
+            i + 1
+        );
+        polls.push(ClimbPoll {
+            commit_gets,
+            hits: r.commit_record_cache_hits,
+            counters: *counters,
+        });
+    }
+    (polls, Arc::clone(&p.catalog))
+}
+
+fn commit_gets(polls: &[ClimbPoll]) -> Vec<u64> {
+    polls.iter().map(|p| p.commit_gets).collect()
+}
+
+fn hits(polls: &[ClimbPoll]) -> Vec<u64> {
+    polls.iter().map(|p| p.hits).collect()
+}
+
+/// The cache's miss counter moves by exactly the poll's commit-record GETs,
+/// and its hit counter by the resolve's commit-record cache hits.
+fn assert_counters_match_gets(polls: &[ClimbPoll], label: &str) {
+    for (i, p) in polls.iter().enumerate() {
+        assert_eq!(p.counters.misses, p.commit_gets, "{label} poll {}: misses", i + 1);
+        assert_eq!(p.counters.hits, p.hits, "{label} poll {}: hits", i + 1);
+    }
+}
+
+fn evictions(polls: &[ClimbPoll]) -> Vec<(u64, u64)> {
+    polls
+        .iter()
+        .map(|p| {
+            (
+                p.counters.evictions_tenant_ceiling,
+                p.counters.evictions_process_budget,
+            )
+        })
+        .collect()
+}
+
+/// What one commit-record entry of this fixture is charged, measured: the
+/// commit cache's held bytes over its entries once a cold poll has admitted
+/// the whole 300-record tail under a budget that holds it.
+async fn fixture_entry_bytes() -> u64 {
+    let (_, catalog) = climb(
+        CatalogConfig {
+            record_cache_budget: Some(RecordCacheBudget::new(u64::MAX)),
+            ..catalog_config(CLIMB_BOUND)
+        },
+        "measure",
+    )
+    .await;
+    let totals = catalog.commit_record_cache_totals();
+    assert_eq!(totals.entries, CLIMB_START + CLIMB_STEP * CLIMB_STEPS);
+    assert_eq!(
+        totals.charged_bytes % totals.entries,
+        0,
+        "every entry of the fixture is charged the same"
+    );
+    totals.charged_bytes / totals.entries
+}
+
+/// With no process-wide budget, which is what a process whose memory budget
+/// is unknown runs, the per-tenant entry bound decides: once the unfolded
+/// tail is larger than the bound, every poll re-GETs `tail - bound` records,
+/// and the tail grows by what ingest published since the last poll, so GETs
+/// per poll climb on every poll until a fold seals hours. That is the #3853
+/// benchmark's curve at today's figures: 25,000 entries at the 45 MB
+/// per-tenant budget against a tail that reaches about 130,000.
 ///
 /// The `tail - bound` floor is what any cache of `bound` entries pays when one
 /// resolve reads all `tail` records, because the resolve looks every key up
@@ -817,47 +954,96 @@ async fn unfolded_poll_gets_only_new_commit_records_while_the_tail_fits() {
 /// only capacity does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unfolded_poll_past_the_cache_bound_climbs_with_the_tail() {
-    const BOUND: usize = 200;
-    const START: u64 = 300;
-    const STEP: u64 = 50;
-    const STEPS: u64 = 3;
-    let mut p = Poller::new(START + STEP * STEPS, BOUND);
-    p.publish_to(START).await;
-    let mut runs = vec![
-        p.poll_count("climb first").await,
-        p.poll_count("climb repeat").await,
-    ];
-    for step in 1..=STEPS {
-        p.publish_to(START + STEP * step).await;
-        runs.push(p.poll_count("climb after-step").await);
-    }
-    for (i, r) in runs.iter().enumerate() {
-        print_run(&format!("climb bound={BOUND} poll={}", i + 1), r);
-    }
-    let commit_gets: Vec<u64> = runs
-        .iter()
-        .map(|r| r.store.get(KeyKind::CommitRecord))
-        .collect();
+    let (polls, _) = climb(catalog_config(CLIMB_BOUND), "no-process-budget").await;
     assert_eq!(
-        commit_gets,
+        commit_gets(&polls),
         vec![300, 100, 150, 200, 250],
         "commit-record GETs per poll: the cold tail, then tail - bound on every poll"
     );
-    let hits: Vec<u64> = runs.iter().map(|r| r.commit_record_cache_hits).collect();
     assert_eq!(
-        hits,
+        hits(&polls),
         vec![0, 200, 200, 200, 200],
         "the cache serves exactly its bound on every warm poll"
     );
-    for (i, r) in runs.iter().enumerate() {
-        let snapshot = u64::from(i == 0);
-        assert_eq!(
-            gets_by_kind(r),
-            kinds(commit_gets[i], 0, snapshot),
-            "poll {}: commit records and the cold HEAD only",
-            i + 1
-        );
-    }
+    assert_counters_match_gets(&polls, "no-process-budget");
+    assert_eq!(
+        evictions(&polls),
+        vec![(100, 0), (100, 0), (150, 0), (200, 0), (250, 0)],
+        "every record admitted past the bound evicts one, on the per-tenant bound"
+    );
+}
+
+/// At the default with a known memory budget the process-wide budget is on
+/// (2% of a 32 GB host's budget, 615,126,220 bytes), the derived entry bound
+/// no longer caps the tenant, and the cache holds the whole tail: after the
+/// cold poll, each poll GETs only the commits published since the previous
+/// one, 0 and then 50 per poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfolded_poll_at_the_default_process_budget_gets_only_new_commits() {
+    let process_max_bytes = derive_record_cache_process_max_bytes(MEMORY_BUDGET_32_GB);
+    assert_eq!(process_max_bytes, 615_126_220);
+    let (polls, _) = climb(
+        CatalogConfig {
+            record_cache_budget: Some(RecordCacheBudget::new(process_max_bytes)),
+            ..catalog_config(CLIMB_BOUND)
+        },
+        "default-process-budget",
+    )
+    .await;
+    assert_eq!(commit_gets(&polls), vec![300, 0, 50, 50, 50]);
+    assert_eq!(hits(&polls), vec![0, 300, 300, 350, 400]);
+    assert_counters_match_gets(&polls, "default-process-budget");
+    assert_eq!(evictions(&polls), vec![(0, 0); 5], "nothing is evicted");
+}
+
+/// A process-wide budget set one entry below the tail, over a floor below it,
+/// keeps re-reading: the cache holds 299 records, so each poll GETs the tail
+/// minus 299 plus nothing else, 1, 51, 101, 151 after the cold poll, and every
+/// eviction is a process-budget one. The same budget at the server's floor
+/// (10,000 entries per cache, above this 450-record tail) holds the whole tail,
+/// because process-budget eviction never takes a tenant below its floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfolded_poll_with_the_process_budget_below_the_tail() {
+    let e = fixture_entry_bytes().await;
+    println!("3853 fixture commit-record entry bytes={e}");
+    assert!(
+        (800..=900).contains(&e),
+        "a logs commit record with no declared statistics is charged {e} bytes, \
+         inside the 900-byte planning rate"
+    );
+    let held = CLIMB_START - 1;
+    let below_tail = RecordCacheBudget {
+        process_max_bytes: held * e,
+        floor_bytes_per_cache: 100 * e,
+        per_tenant_ceiling: false,
+    };
+    let (polls, _) = climb(
+        CatalogConfig {
+            record_cache_budget: Some(below_tail),
+            ..catalog_config(CLIMB_BOUND)
+        },
+        "below-tail",
+    )
+    .await;
+    assert_eq!(commit_gets(&polls), vec![300, 1, 51, 101, 151]);
+    assert_eq!(hits(&polls), vec![0, 299, 299, 299, 299]);
+    assert_counters_match_gets(&polls, "below-tail");
+    assert_eq!(
+        evictions(&polls),
+        vec![(0, 1), (0, 1), (0, 51), (0, 101), (0, 151)]
+    );
+
+    let (polls, _) = climb(
+        CatalogConfig {
+            record_cache_budget: Some(RecordCacheBudget::new(held * e)),
+            ..catalog_config(CLIMB_BOUND)
+        },
+        "below-tail-at-the-floor",
+    )
+    .await;
+    assert_eq!(commit_gets(&polls), vec![300, 0, 50, 50, 50]);
+    assert_counters_match_gets(&polls, "below-tail-at-the-floor");
+    assert_eq!(evictions(&polls), vec![(0, 0); 5], "the floor holds the tail");
 }
 
 /// A `ts` bound does not shrink the unfolded records a poll resolves, and a
