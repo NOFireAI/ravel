@@ -499,6 +499,7 @@ mod tests {
         crate::metrics::render_compat_family(
             &mut body,
             crate::config::Mode::All,
+            false,
             &crate::metrics::CompatSnapshot {
                 view_age_seconds: None,
                 epoch: 0,

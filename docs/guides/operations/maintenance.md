@@ -4,12 +4,16 @@ Keep a running deployment compact, within retention and readable by current
 builds: compact small segments, delete expired and superseded data, verify
 the catalog and stored objects, and raise on-object format versions.
 
-**Only a `--mode maintain` process runs maintenance**: compaction, retention,
-the sweeper that issues the deletes, and the at-rest integrity scrubber. A
-deployment made only of `--mode all` processes never compacts an object and
+**A `--mode maintain` process, and a `--mode all` process unless it is
+started with `--disable-maintenance`, run maintenance**: compaction,
+retention, the sweeper that issues the deletes, and the at-rest integrity
+scrubber. This guide calls either one a maintaining process. `all` is the
+default mode, so a server started with no `--mode` compacts what it ingests.
+A deployment with no maintaining process, made only of `gateway`, `query`
+and `all --disable-maintenance` processes, never compacts an object and
 never deletes one. Its L0 segments accumulate, retention windows have no
-effect, and nothing reclaims storage. The quickstart is such a deployment. If
-nothing is reclaimed, first make sure that a `maintain` process runs.
+effect, and nothing reclaims storage. If nothing is reclaimed, first make
+sure that a maintaining process runs.
 [Process modes](configuration.md#process-modes) lists what each mode runs,
 and [which processes fold](#which-processes-fold) covers the catalog fold.
 
@@ -36,6 +40,33 @@ It also requires `--maintain-key-file`, the keys that sign and verify the
 registry records maintain processes divide the work through, and refuses to
 start without it; see
 [the maintain key file](deployment.md#the-maintain-key-file).
+
+**In the default mode.** `ravel-server --mode all`, the default, runs the same
+loop beside ingest, queries and the fold: the same flags, ownership and
+claims as a maintain process, and the same need for the `multipart`
+capability, which it checks at startup. `--disable-maintenance` turns the
+loop off there; see [keeping the old default](#keeping-the-old-default).
+How it signs its registry record depends on `--maintain-key-file`, and
+[two maintaining processes without a shared key](#two-maintaining-processes-without-a-shared-key)
+covers running more than one:
+
+- With the flag, it signs and verifies registry records under that file, as
+  a maintain process does. Every process that maintains one bucket, `all` and
+  `maintain` alike, then divides the units with the others that hold the
+  same file.
+- Without it, the process generates one random key at startup, keeps it in
+  memory only and never writes it anywhere, and logs one `WARN` line saying
+  the key is ephemeral and that two processes maintaining one bucket need a
+  shared `--maintain-key-file`. The key signs only this process's registry
+  record and memo snapshots. No other process can verify them, so the
+  process admits no sibling, counts itself as the only live worker, and owns
+  every unit. That is what a single process needs. A restart generates a new
+  key: the previous process's record then fails verification and is counted
+  under `ravel_maintain_worker_record_rejects_total{reason="bad_mac"}` until
+  its modification time leaves the liveness window, and it is reaped once it
+  passes the reap horizon, as any dead worker's record is.
+
+`--mode maintain` still refuses to start without `--maintain-key-file`.
 
 `--maintain-tenant <name>`, repeatable, restricts the loop. With neither it
 nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
@@ -78,6 +109,87 @@ process that folds the pair, so a hold the sweep finds on any shard reaches
 that pair's fold. [The observability guide](../observability.md) catalogues the metric
 families that report ownership, stalls and merge memory.
 
+### Two maintaining processes without a shared key
+
+Two `--mode all` processes on one bucket, each without
+`--maintain-key-file`, each reject the other's registry record (both count
+`ravel_maintain_worker_record_rejects_total{reason="bad_mac"}` on every
+heartbeat, and both read `ravel_maintain_workers_live` 1). Each considers
+itself the owner of every unit, so both run retention, compaction, the
+sweeps, the scrubber and the fold over everything, for as long as both run.
+
+What keeps this correct is the step every compaction ends with, not the
+membership. The compaction record is written with a create-if-absent PUT at
+`l1.<input_set_hash16>.cmt` in the bucket's prefix, a key derived from the
+sealed bucket's input set, so two compactions of one sealed bucket race for
+one key and the store lets exactly one PUT land. The loser gets
+`AlreadyExists`, reads the winner's record, checks that it names the same
+input set and that every part it names is present, and reports that it
+converged; it publishes nothing of its own. Parts it wrote that the winning
+record does not name are collected by the unreferenced-part sweep. The bucket
+claim (`--maintain-claims on`, the default) is keyed by bucket and process
+id, not by the maintain key, so it still works between the two: the process
+that takes the claim builds the bucket, and the other skips it and counts
+`ravel_maintain_claims_skipped_total`, having paid one bucket listing and one
+GET per input commit record. The same claim keeps fencing a compaction
+against an erasure rewrite of the bucket. Retention tombstones are also
+create-if-absent, the sweeps are idempotent and horizon-gated, the scrubber
+only reads, and the fold publishes its HEAD by compare-and-swap. This is the
+overlap two maintain processes have while a membership change settles, held
+for the life of the two processes.
+
+What it wastes is work. Every listing, scrub read, sweep pass and fold runs
+twice, and a bucket whose claim one process holds still costs the other its
+listing and commit-record reads each pass. With `--maintain-claims off`,
+both processes merge every bucket in full and one merge is thrown away, and
+the compaction-rewrite fence falls back to the pre-publish re-list, as on any
+deployment with claims off.
+
+What to do: give every maintaining process of one bucket the same
+`--maintain-key-file` (see
+[the maintain key file](deployment.md#the-maintain-key-file)), so they divide
+the units, or start all but one with `--disable-maintenance`.
+
+### Resources in the default mode
+
+The loop shares the process's cores and memory with ingest and queries. Up
+to `--maintain-unit-concurrency` units (4 by default) run at once, and their
+log and audit merges share the merge cursor budget, a fixed 20 GiB that is
+not scaled to the host or to `--memory-budget-bytes`; unit admission decides
+each unit's share (see
+[Compaction lifetime](#compaction-lifetime-deadline-checks-and-unit-admission)).
+The memory split target of a compacted segment is derived from the process
+memory budget as [L1 segment size](#l1-segment-size) describes. Where the host memory is
+unknown and neither `--memory-budget-bytes` nor
+`--maintain-l1-part-memory-target-bytes` is set, it falls back to 256 MiB and
+every process that runs the loop logs a `WARN` line saying so.
+
+A default-mode process gets a scratch directory only from
+`--maintain-scratch-dir`, and the two-level merge needs one. Without it,
+metrics and spans buckets merge in one level as on any maintain process, and
+a logs or audit bucket merges in one level too, unless its cursor merge would
+decode more than 16 rows per input record and more than 10 million rows in
+all: that bucket is refused and counted under
+`ravel_maintain_compaction_refused_total{reason="geometry"}`, and its L0
+inputs stay live and queryable. Give the process a scratch directory, sized
+as [Compaction scratch](configuration.md#compaction-scratch) describes, to
+compact those buckets.
+
+Under per-role storage credentials, a maintaining `all` process writes and
+deletes what a maintain process does, so it needs the Maintain grants
+([storage credential roles](configuration.md#storage-credential-roles)), or
+`--disable-maintenance`.
+
+### Keeping the old default
+
+Before this release a `--mode all` process never compacted, applied
+retention, swept or scrubbed. `--disable-maintenance` keeps that behaviour:
+set it on every `all` process of a deployment that runs a separate `--mode
+maintain` tier, so that only that tier maintains, or on any `all` process
+that should spend no CPU, memory or object-store requests on maintenance. It
+is refused in every other mode, and `--maintain-key-file` and
+`--background-migrate` are refused with it.
+
 ## Catalog fold and verify
 
 The fold lowers query cost. It is not a durability mechanism. Resolve always
@@ -100,13 +212,13 @@ query time.
 | Mode | Scheduled fold | On-demand `POST /api/v1/admin/fold` |
 |---|---|---|
 | `maintain` | Yes, for the `(tenant, signal)` pairs it owns | No. It serves no query surface. |
-| `all` | Yes, for every pair. Its live set is itself. | Yes |
+| `all` | Yes. For every pair, its live set being itself, unless it runs the maintenance loop under a `--maintain-key-file` other maintaining processes share; then for the pairs it owns. | Yes |
 | `query` | No | Yes |
 | `gateway` | No | No. It cannot fold by any route. |
 
 A deployment with neither a `maintain` nor an `all` process never folds on a
 timer. Its catalog stays unsealed until someone calls the on-demand route. Run
-at least one `maintain` process.
+at least one `maintain` or `all` process.
 
 A `maintain` process folds only the `(tenant, signal)` pairs that it owns. It
 uses the same rendezvous hash and the same heartbeat live set that distribute
@@ -1039,13 +1151,13 @@ level-2 workers reach a check past the deadline.
 
 The `after_plan` check runs in every compaction, including
 `maintain compact-bucket` and `compact-tenant`. The two in-merge checks run
-only in `ravel-server --mode maintain`, which installs the shared wall clock
+only in a maintaining `ravel-server`, which installs the shared wall clock
 they read. An in-merge abandon logs a "cancelled at a claim checkpoint" line
 naming the checkpoint (`estimate_after_plan`, `deadline_between_levels` or
 `deadline_before_part_put`) as well.
 
 **Unit admission.** Before a logs or audit unit starts merging,
-`ravel-server --mode maintain` decides how much of the process it gets. It
+a maintaining `ravel-server` decides how much of the process it gets. It
 never refuses a unit: a deferred unit counts as compacted with nothing
 published for that tick, its claim is not taken, and it is planned again on
 the next tick.
@@ -1303,7 +1415,8 @@ are late, and a compaction can again publish next to an erasure rewrite that
 it only partly overlaps. The clock-skew allowance is compiled in. The flush
 lifetime is held at its default while the fence is on:
 
-- `ravel-server --mode maintain` refuses to start with a
+- A maintaining `ravel-server` (`--mode maintain`, or `--mode all` without
+  `--disable-maintenance`) refuses to start with a
   `--gc-max-flush-lifetime` other than the default.
 - `ravel-cli maintain compact-bucket` and `compact-tenant` refuse a
   `--max-flush-lifetime` other than the default.
@@ -2032,8 +2145,9 @@ After step 3:
 The scrubber re-verifies stored bytes on a schedule. Without it, the checksum
 hierarchy (a whole-object hash at write time and per-section checksums on
 read) is verified only when a query touches the covered bytes, and bytes that
-nobody queries are never checked. The scrubber runs only in `--mode maintain`,
-spawned per process alongside the maintenance loop.
+nobody queries are never checked. The scrubber runs only in a maintaining
+process (`--mode maintain`, or `--mode all` without
+`--disable-maintenance`), spawned per process alongside the maintenance loop.
 
 It detects and never repairs. An anomaly is reported. There is no redundant
 copy to repair a corrupt segment from.
@@ -2252,7 +2366,7 @@ walks again. A failed read of that record walks the family.
 
 ### Compat maintenance units
 
-A `--mode maintain` process started with `--tenant-hash-key-file` runs one
+A maintaining process started with `--tenant-hash-key-file` runs one
 `sys/compat` maintenance task beside the maintenance loop. The task waits
 until the process is in the maintain live set, then ticks once an hour,
 starting at once. Each tick reads
@@ -2296,8 +2410,8 @@ tenant whose fold unit this process owns, with a budget of 10,000 L0
 records per tenant and signal. A walk the budget stops resumes from its
 cursor on the next tick. Each walk logs one `INFO` line, or a `WARN` line
 naming the held buckets when some were held; a unit already at the active
-version logs nothing. The flag is refused outside `--mode maintain` and
-without `--tenant-hash-key-file`. It is off by default.
+version logs nothing. The flag is refused outside a maintaining process
+and without `--tenant-hash-key-file`. It is off by default.
 
 ## Format migration
 
