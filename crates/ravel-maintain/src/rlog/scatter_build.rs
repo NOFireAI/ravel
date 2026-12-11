@@ -21,10 +21,16 @@
 //! - A carry larger than the window budget is refused with
 //!   [`ScatterBuildError::CarryOverBudget`] rather than held.
 //!
-//! Emitted rows are appended into a [`ColumnarBatchBuilder`], taken as a
-//! batch at [`EMIT_BATCH_ROWS`] rows and at each window's end, and cut into
-//! parts by [`PartCutter`], which closes each part at the row
-//! `PartSink` closes it at. Closed parts encode on their own tasks through
+//! Fragments are read in run form ([`ExtentReader::read_entries_runs`]) and
+//! never expanded: the order reads only each row's timestamp, input and
+//! source row. Emitted rows are appended into a [`RunBatchBuilder`], one
+//! [`RunAppendSource`] per held fragment and window, so a fragment's sets are
+//! mapped once per source and batch, equal sets meet as one destination set
+//! and equal adjacent runs join. The batch is taken at [`EMIT_BATCH_ROWS`]
+//! rows and at each window's end, and cut into parts by [`PartCutter`],
+//! which closes each part at the row `PartSink` closes it at and hands each
+//! part's rows to its writer through [`RlogWriter::push_runs`]. Closed parts
+//! encode on their own tasks through
 //! the read gate, at most `max(E - 1, 1)` per worker waiting beside the open
 //! part as `PartSink`'s pipeline allows, and land through `finalize_part` in
 //! part-index order. A reader
@@ -44,14 +50,16 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::writer::{ObjectIdentity, WriteStats};
-use ravel_logseg::{ColumnarLogBatch, LogSegError, LogStreamId, RlogWriter};
+use ravel_logseg::{
+    ColumnarLogBatch, LogSegError, LogStreamId, RlogWriter, RunAppendSource, RunBatchBuilder,
+    RunLogBatch,
+};
 use ravel_object_store::ObjectStoreBackend;
 use tracing::instrument::WithSubscriber;
 
-use super::scatter_emit::{DeclaredCells, ScatterError, ScatterIneligible, row_estimates};
+use super::scatter_emit::{DeclaredRuns, ScatterError, ScatterIneligible, run_row_estimates};
 use super::{
     DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartLanding,
     PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing,
@@ -172,6 +180,12 @@ pub(super) struct ScatterBuildStats {
     pub(super) fragments_loaded: u64,
     /// Batches handed to the part cutter.
     pub(super) batches: u64,
+    /// Run-form cells in the batches handed to the part cutter: per run, its
+    /// rows times its set's pairs. Zero when no fragment carried a run tier.
+    pub(super) run_cells: u64,
+    /// Distinct non-empty constant sets some run names, per batch handed to
+    /// the part cutter, summed over the batches.
+    pub(super) run_sets: u64,
     /// Order statistics: counts summed, `peak_open_heads` and
     /// `overlap_depth` the largest of any window.
     pub(super) order: ScatterOrderStats,
@@ -179,12 +193,12 @@ pub(super) struct ScatterBuildStats {
     pub(super) peak_carried_bytes: u64,
     /// The most bytes one window held after its load.
     pub(super) peak_held_bytes: u64,
-    /// Time in [`ExtentReader::read_entries`].
+    /// Time in [`ExtentReader::read_entries_runs`].
     pub(super) read_ns: u64,
     /// Time building each fragment's keys and runs and ordering them.
     pub(super) order_ns: u64,
-    /// Time in [`AppendSource::new`], [`ColumnarBatchBuilder::append_row_runs`]
-    /// and [`ColumnarBatchBuilder::take`].
+    /// Time in [`RunAppendSource::new`], [`RunBatchBuilder::append_row_runs`]
+    /// and [`RunBatchBuilder::take`].
     pub(super) append_ns: u64,
     /// Time cutting batches into parts.
     pub(super) cut_ns: u64,
@@ -199,6 +213,8 @@ impl ScatterBuildStats {
         self.windows += o.windows;
         self.fragments_loaded += o.fragments_loaded;
         self.batches += o.batches;
+        self.run_cells += o.run_cells;
+        self.run_sets += o.run_sets;
         self.absorb_order(&o.order);
         self.peak_carried_bytes = self.peak_carried_bytes.max(o.peak_carried_bytes);
         self.peak_held_bytes = self.peak_held_bytes.max(o.peak_held_bytes);
@@ -290,8 +306,18 @@ fn entry_lower_bound(e: &ChunkEntry, w: i64) -> OrderKey {
 /// this cost before they exist: one `HeldRun` per piece at width 1, the
 /// width a route build runs at, and at most one per row at a larger width.
 fn held_heap_bytes(batch: &ColumnarLogBatch, rows: usize) -> u64 {
+    held_bytes(batch.heap_bytes(), rows)
+}
+
+/// [`held_heap_bytes`] of a fragment read back in run form: the run batch's
+/// heap, run tier included.
+fn held_run_heap_bytes(batch: &RunLogBatch, rows: usize) -> u64 {
+    held_bytes(batch.heap_bytes(), rows)
+}
+
+fn held_bytes(heap: usize, rows: usize) -> u64 {
     let per_row = std::mem::size_of::<u64>() + std::mem::size_of::<OrderKey>();
-    (batch.heap_bytes() as u64).saturating_add((rows as u64).saturating_mul(per_row as u64))
+    (heap as u64).saturating_add((rows as u64).saturating_mul(per_row as u64))
 }
 
 /// Each fragment's window cost, by stream ordinal and the fragment's
@@ -520,10 +546,10 @@ struct HeldRun {
 /// not exceed the one before it, which within a piece happens only when
 /// `W > 1` puts rows of one bucket out of row order.
 struct Held {
-    frag: ScratchFragment,
+    frag: ScratchFragment<RunLogBatch>,
     keys: Vec<OrderKey>,
     runs: Vec<HeldRun>,
-    /// What it holds charged to the tracker: [`held_heap_bytes`].
+    /// What it holds charged to the tracker: [`held_run_heap_bytes`].
     heap: u64,
     /// What it counts against a window ([`ScatterBuildPlan::costs`]).
     cost: u64,
@@ -533,29 +559,32 @@ impl Held {
     /// `frag`, read for `entry` of stream `ordinal` (id `id`), checked against
     /// both.
     fn new(
-        frag: ScratchFragment,
+        frag: ScratchFragment<RunLogBatch>,
         entry: &ChunkEntry,
         ordinal: u32,
         id: LogStreamId,
         w: i64,
     ) -> Result<Self, ScatterBuildError> {
-        let n = frag.batch.num_rows;
+        let n = frag.batch.num_rows();
         if frag.stream.ordinal != ordinal || frag.stream.id != id || frag.stream != entry.stream {
             return Err(invariant(format!(
                 "fragment of stream {:?} read for stream {ordinal} ({id:?})",
                 frag.stream
             )));
         }
-        if frag.source_rows.len() != n || frag.batch.ts_ns.len() != n || n != entry.rows as usize {
+        if frag.source_rows.len() != n
+            || frag.batch.cells().ts_ns.len() != n
+            || n != entry.rows as usize
+        {
             return Err(invariant(format!(
                 "fragment of stream {ordinal} has {n} rows, {} source rows and {} timestamps \
                  for an entry of {}",
                 frag.source_rows.len(),
-                frag.batch.ts_ns.len(),
+                frag.batch.cells().ts_ns.len(),
                 entry.rows
             )));
         }
-        let ts = &frag.batch.ts_ns;
+        let ts = &frag.batch.cells().ts_ns;
         let mut keys: Vec<OrderKey> = Vec::with_capacity(n);
         let mut runs = Vec::new();
         for (input, rows) in frag.runs() {
@@ -594,7 +623,7 @@ impl Held {
                 keys.len()
             )));
         }
-        let heap = held_heap_bytes(&frag.batch, n);
+        let heap = held_run_heap_bytes(&frag.batch, n);
         Ok(Held {
             frag,
             keys,
@@ -669,7 +698,7 @@ fn order_window(
             }
             views.push(RunView {
                 keys: &f.keys[run.next..cut],
-                ts: &f.frag.batch.ts_ns[run.next..cut],
+                ts: &f.frag.batch.cells().ts_ns[run.next..cut],
             });
             at.push((h, run.next));
             cuts.push((h, r, cut));
@@ -752,7 +781,7 @@ async fn load_window(
                 return Err(invariant(format!("no reader {r} for stream {ordinal}")));
             };
             let started = std::time::Instant::now();
-            let mut frags = reader.read_entries(std::slice::from_ref(&entry))?;
+            let mut frags = reader.read_entries_runs(std::slice::from_ref(&entry))?;
             read_ns += elapsed_ns(started);
             let (Some(frag), true) = (frags.pop(), frags.is_empty()) else {
                 return Err(invariant(format!(
@@ -1088,31 +1117,37 @@ impl PartCutter {
     }
 
     /// Push every row of `batch`, closing a part at each row whose estimate
-    /// takes the part to the memory split target.
-    fn push(&mut self, batch: ColumnarLogBatch) -> Result<(), ScatterBuildError> {
-        let n = batch.num_rows;
+    /// takes the part to the memory split target. The estimate is taken per
+    /// row ([`run_row_estimates`]); the declared stats fold each part's rows
+    /// once the part's share of the batch is known ([`DeclaredRuns`]), so a
+    /// run cut by a part boundary folds into each part only the rows it
+    /// holds.
+    fn push(&mut self, batch: RunLogBatch) -> Result<(), ScatterBuildError> {
+        let n = batch.num_rows();
         if n == 0 {
             return Ok(());
         }
-        if batch.ts_ns.len() != n {
+        let cells = batch.cells();
+        if cells.ts_ns.len() != n {
             return Err(invariant(format!(
                 "batch of {n} rows has short row columns"
             )));
         }
-        let blob_lens: Vec<usize> = batch.stream_attrs.iter().map(Vec::len).collect();
-        let estimates = row_estimates(&batch, &blob_lens)?;
+        let blob_lens: Vec<usize> = cells.stream_attrs.iter().map(Vec::len).collect();
+        let estimates = run_row_estimates(&batch, &blob_lens)?;
         // Rows `start..` are counted into the open part but not yet in its
-        // writer.
+        // writer or its declared fold.
         let mut start = 0;
         {
-            let mut cells = DeclaredCells::new(&self.declared, &batch);
+            let mut declared = DeclaredRuns::new(&self.declared, &batch)?;
             for (row, &estimate) in estimates.iter().enumerate() {
-                let stream_id = batch
+                let stream_id = cells
                     .stream_refs
                     .get(row)
-                    .and_then(|&r| batch.stream_ids.get(r as usize))
+                    .and_then(|&r| cells.stream_ids.get(r as usize))
                     .copied()
                     .ok_or_else(|| invariant(format!("row {row} has no stream")))?;
+                let memory_target = self.memory_target;
                 let part = self.open_part()?;
                 part.estimate = part.estimate.saturating_add(estimate);
                 part.rows += 1;
@@ -1120,13 +1155,19 @@ impl PartCutter {
                     Some(part.first_stream_id.map_or(stream_id, |m| m.min(stream_id)));
                 part.last_stream_id =
                     Some(part.last_stream_id.map_or(stream_id, |m| m.max(stream_id)));
-                cells.observe_next(&mut part.declared_accum)?;
-                if part.estimate >= self.memory_target {
+                if part.estimate >= memory_target {
+                    declared.observe_rows(&mut part.declared_accum, start..row + 1)?;
                     let rows = batch.slice(start..row + 1)?;
                     self.write(rows)?;
                     start = row + 1;
                     self.close_part(true)?;
                 }
+            }
+            if start < n {
+                let Some(part) = self.current.as_mut() else {
+                    return Err(invariant(format!("rows {start}..{n} have no open part")));
+                };
+                declared.observe_rows(&mut part.declared_accum, start..n)?;
             }
         }
         match start {
@@ -1200,14 +1241,14 @@ impl PartCutter {
             .ok_or_else(|| invariant("no open part".to_string()))
     }
 
-    fn write(&mut self, rows: ColumnarLogBatch) -> Result<(), ScatterBuildError> {
+    fn write(&mut self, rows: RunLogBatch) -> Result<(), ScatterBuildError> {
         let Some(part) = self.current.as_mut() else {
             return Err(invariant(format!(
                 "{} rows have no open part",
-                rows.num_rows
+                rows.num_rows()
             )));
         };
-        part.writer.push_columnar(rows)?;
+        part.writer.push_runs(rows)?;
         Ok(())
     }
 
@@ -1395,10 +1436,30 @@ struct BuildWork<'a> {
     scratch: &'a Arc<ScratchLive>,
 }
 
+/// The run-form cells of `batch`, one per row of a run per pair of the run's
+/// set, and its distinct non-empty sets some run names.
+fn run_form_counts(batch: &RunLogBatch) -> (u64, u64) {
+    let mut named = vec![false; batch.num_sets()];
+    let mut cells = 0u64;
+    let mut k = 0;
+    while let Some((rows, s)) = batch.run(k) {
+        k += 1;
+        let pairs = batch.set(s as usize).len() as u64;
+        if pairs == 0 {
+            continue;
+        }
+        cells = cells.saturating_add(pairs.saturating_mul(rows.len() as u64));
+        if let Some(n) = named.get_mut(s as usize) {
+            *n = true;
+        }
+    }
+    (cells, named.iter().filter(|n| **n).count() as u64)
+}
+
 /// One range worker's emission state: the batch being appended, the cutter
 /// and the landing.
 struct Emitter<'a> {
-    builder: ColumnarBatchBuilder,
+    builder: RunBatchBuilder,
     cutter: PartCutter,
     landing: Landing<'a>,
     charges: MergeCharges<'a>,
@@ -1415,6 +1476,9 @@ impl Emitter<'_> {
         let started = std::time::Instant::now();
         let batch = self.builder.take()?;
         self.stats.append_ns += elapsed_ns(started);
+        let (run_cells, run_sets) = run_form_counts(&batch);
+        self.stats.run_cells += run_cells;
+        self.stats.run_sets += run_sets;
         let heap = batch.heap_bytes() as u64;
         self.charges.add_pass_rows(heap);
         let started = std::time::Instant::now();
@@ -1480,7 +1544,7 @@ async fn build_worker_ranges(
     };
     let budget = plan.window_budget_bytes;
     let mut emit = Emitter {
-        builder: ColumnarBatchBuilder::new(),
+        builder: RunBatchBuilder::new(),
         cutter: PartCutter::new(output, config.rlog_memory_target_bytes(), cutter, first),
         landing: Landing {
             store: work.store,
@@ -1628,7 +1692,7 @@ async fn build_stream(
         emit.stats.order_ns += elapsed_ns(started);
         emit.stats.absorb_order(&order.stats);
         {
-            let mut sources: Vec<Option<AppendSource<'_>>> = held.iter().map(|_| None).collect();
+            let mut sources: Vec<Option<RunAppendSource<'_>>> = held.iter().map(|_| None).collect();
             for (h, rows) in &order.groups {
                 let started = std::time::Instant::now();
                 let (Some(slot), Some(f)) = (sources.get_mut(*h), held.get(*h)) else {
@@ -1636,7 +1700,7 @@ async fn build_stream(
                 };
                 let src = match slot {
                     Some(src) => src,
-                    None => slot.insert(AppendSource::new(&f.frag.batch)?),
+                    None => slot.insert(RunAppendSource::new(&f.frag.batch)?),
                 };
                 emit.builder.append_row_runs(src, rows)?;
                 emit.stats.append_ns += elapsed_ns(started);
@@ -1935,6 +1999,13 @@ pub(super) async fn build_parts(
         )));
     }
     scratch.check_drained()?;
+    tracing::info!(
+        rows = stats.rows,
+        batches = stats.batches,
+        run_cells = stats.run_cells,
+        run_sets = stats.run_sets,
+        "scatter build handed run-form batches to the writers"
+    );
     Ok(ScatterBuild {
         parts,
         stats,
