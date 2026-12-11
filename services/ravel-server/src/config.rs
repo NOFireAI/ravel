@@ -19614,6 +19614,52 @@ mod tests {
             .expect("turning the route off needs no directory");
     }
 
+    /// `--no-maintain-scratch-dir` resolves no scratch directory in
+    /// `--mode maintain`, so no default is created, swept or capped. The
+    /// scatter route flag still resolves, but has no directory to scatter
+    /// into. The two-level knobs are refused with it as without a directory,
+    /// and it conflicts with `--maintain-scratch-dir`.
+    ///
+    /// Distinguishing: a resolver that ignores the flag returns the default
+    /// directory.
+    #[test]
+    fn no_maintain_scratch_dir_resolves_no_directory() {
+        let none = cli(&["--mode", "maintain", "--no-maintain-scratch-dir"]);
+        assert_eq!(none.resolve_maintain_scratch_dir(), None);
+        let resolved =
+            compactor(&["--mode", "maintain", "--no-maintain-scratch-dir"]).expect("resolve");
+        assert_eq!(
+            (resolved.scratch_dir, resolved.scratch_max_bytes),
+            (None, None)
+        );
+
+        for flag in [
+            "--maintain-scratch-max-bytes",
+            "--maintain-level1-workers",
+            "--maintain-level2-workers",
+            "--maintain-run-block-records",
+        ] {
+            let err = compactor(&["--mode", "maintain", "--no-maintain-scratch-dir", flag, "2"])
+                .expect_err("refused");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{flag} has no effect without --maintain-scratch-dir")),
+                "{flag}: {err:#}"
+            );
+        }
+
+        let err = Cli::try_parse_from([
+            "ravel-server",
+            "--mode",
+            "maintain",
+            "--no-maintain-scratch-dir",
+            "--maintain-scratch-dir",
+            "/scratch",
+        ])
+        .expect_err("the two flags conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
     /// The startup step creates a missing scratch directory, accepts an
     /// existing one, and refuses a path that is a file.
     #[test]
