@@ -2084,6 +2084,82 @@ mod prof {
         }
     }
 
+    /// The spill stage's samples (the first three [`SCATTER_STAGES`]) split
+    /// by what the work is; the first row that matches wins, so compression
+    /// and the file write are taken before the encode that calls them, and
+    /// the cell tier's builder before the run tier's builder that calls it.
+    pub const SPILL_PARTS: [&str; 12] = [
+        "compression (zstd, lz4)",
+        "file write (ExtentWriter::flush, std::fs)",
+        "payload encode: run tier (encode_run_tier)",
+        "payload encode: cell tier (encode_payload)",
+        "push: validate, key checks, crc, other",
+        "partition: cell tier (ColumnarBatchBuilder)",
+        "partition: run tier (set mapping, interning)",
+        "partition: other (run index, sort)",
+        "run detection and gather",
+        "page decode (decompression, column decode)",
+        "allocation and memcpy, not attributable",
+        "spill other (fetch, plan, runtime)",
+    ];
+
+    fn spill_part_of(names: &[String]) -> &'static str {
+        let leaf = names.first().map(String::as_str).unwrap_or_default();
+        let push = any(names, &["push_pieces", "push_run_pieces", "ExtentWriter"]);
+        let lz4 = any(names, &["lz4_flex::block::compress"]);
+        if (zstd(names, false) && !zstd(names, true)) || lz4 {
+            SPILL_PARTS[0]
+        } else if any(
+            names,
+            &[
+                "ExtentWriter::flush",
+                "std::fs::",
+                "<std::fs::File",
+                "write_all",
+            ],
+        ) {
+            SPILL_PARTS[1]
+        } else if any(names, &["encode_run_tier"]) {
+            SPILL_PARTS[2]
+        } else if any(names, &["encode_payload"]) {
+            SPILL_PARTS[3]
+        } else if push {
+            SPILL_PARTS[4]
+        } else if any(names, &["partition_group"]) {
+            if any(names, &["ColumnarBatchBuilder", "columnar_batch::"]) {
+                SPILL_PARTS[5]
+            } else if any(
+                names,
+                &["run_batch_builder::", "RunBatchBuilder", "RunAppendSource"],
+            ) {
+                SPILL_PARTS[6]
+            } else {
+                SPILL_PARTS[7]
+            }
+        } else if any(
+            names,
+            &[
+                "gather_runs",
+                "plan_runs",
+                "run_constant",
+                "ravel_logseg::gather::",
+            ],
+        ) {
+            SPILL_PARTS[8]
+        } else if zstd(names, true) || any(names, DECODE) {
+            SPILL_PARTS[9]
+        } else if [
+            "malloc", "free", "realloc", "memcpy", "memmove", "memset", "__rust_", "alloc::",
+        ]
+        .iter()
+        .any(|p| leaf.contains(p))
+        {
+            SPILL_PARTS[10]
+        } else {
+            SPILL_PARTS[11]
+        }
+    }
+
     fn zstd(names: &[String], decompress: bool) -> bool {
         names.iter().any(|n| {
             let l = n.to_ascii_lowercase();
@@ -2247,6 +2323,9 @@ mod prof {
         let mut level_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
         let mut scatter_samples: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut scatter_leaf: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
+        let mut spill_parts: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut spill_leaf: HashMap<String, u64> = HashMap::new();
+        let mut spill_part_frames: HashMap<&'static str, HashMap<String, u64>> = HashMap::new();
         let unnamed: BTreeSet<usize> = report
             .data
             .keys()
@@ -2296,6 +2375,21 @@ mod prof {
             *level_samples.entry(level).or_default() += count;
             let stage = scatter_stage_of(&names);
             *scatter_samples.entry(stage).or_default() += count;
+            if SCATTER_STAGES[..3].contains(&stage) {
+                let part = spill_part_of(&names);
+                *spill_parts.entry(part).or_default() += count;
+                let frame = names
+                    .iter()
+                    .find(|n| n.contains("ravel_logseg::") || n.contains("ravel_maintain::"))
+                    .cloned()
+                    .unwrap_or_default();
+                *spill_part_frames
+                    .entry(part)
+                    .or_default()
+                    .entry(frame)
+                    .or_default() += count;
+                *spill_leaf.entry(leaf_name.clone()).or_default() += count;
+            }
             *scatter_leaf
                 .entry(stage)
                 .or_default()
@@ -2408,6 +2502,39 @@ mod prof {
                 json!({"stage": s, "samples": c, "share_pct": pct(c), "cpu_s_est": c as f64 / f64::from(HZ), "leaf_exclusive_top12": top})
             })
             .collect();
+        let spill_samples: u64 = spill_parts.values().sum();
+        let of_spill = |c: u64| {
+            if spill_samples == 0 {
+                0.0
+            } else {
+                c as f64 * 100.0 / spill_samples as f64
+            }
+        };
+        let spill_part_rows: Vec<Value> = SPILL_PARTS
+            .iter()
+            .map(|p| {
+                let c = spill_parts.get(p).copied().unwrap_or(0);
+                let mut frames: Vec<(&String, u64)> = spill_part_frames
+                    .get(p)
+                    .map(|m| m.iter().map(|(k, v)| (k, *v)).collect())
+                    .unwrap_or_default();
+                frames.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                let frames: Vec<Value> = frames
+                    .into_iter()
+                    .take(6)
+                    .map(|(name, n)| json!({"function": name, "samples": n}))
+                    .collect();
+                json!({"part": p, "samples": c, "share_of_spill_pct": of_spill(c), "innermost_ravel_frames_top6": frames})
+            })
+            .collect();
+        let mut spill_leaves: Vec<(&String, u64)> =
+            spill_leaf.iter().map(|(k, v)| (k, *v)).collect();
+        spill_leaves.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let spill_top: Vec<Value> = spill_leaves
+            .into_iter()
+            .take(15)
+            .map(|(name, n)| json!({"function": name, "samples": n, "share_of_spill_pct": of_spill(n)}))
+            .collect();
         let mut thread_rows: Vec<(String, u64)> = threads.into_iter().collect();
         thread_rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         json!({
@@ -2427,6 +2554,9 @@ mod prof {
             "phases": phase_rows,
             "levels": level_rows,
             "scatter_stages": scatter_rows,
+            "spill_samples": spill_samples,
+            "spill_parts": spill_part_rows,
+            "spill_leaf_exclusive_top15": spill_top,
             "zstd_decompress_samples_in_block_decode": zstd_decompress,
             "samples_by_thread": thread_rows.iter().take(12).map(|(t, c)| json!({"thread": t, "samples": c, "share_pct": pct(*c)})).collect::<Vec<_>>(),
         })
@@ -3595,6 +3725,49 @@ fn print_table(doc: &Value) {
                     );
                 }
             }
+            let _ = writeln!(
+                out,
+                "spill stage by part ({} samples, % of spill):",
+                f(&p["spill_samples"])
+            );
+            for row in p["spill_parts"].as_array().into_iter().flatten() {
+                let _ = writeln!(
+                    out,
+                    "  {:<46} {:>6} {:>7}",
+                    f(&row["part"]),
+                    f(&row["share_of_spill_pct"]),
+                    f(&row["samples"])
+                );
+                for fr in row["innermost_ravel_frames_top6"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let _ = writeln!(
+                        out,
+                        "      {:>7}  {}",
+                        f(&fr["samples"]),
+                        f(&fr["function"])
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "spill stage top leaf functions (exclusive, % of spill):"
+            );
+            for leaf in p["spill_leaf_exclusive_top15"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let _ = writeln!(
+                    out,
+                    "  {:>6}%  {:>6}  {}",
+                    f(&leaf["share_of_spill_pct"]),
+                    f(&leaf["samples"]),
+                    f(&leaf["function"])
+                );
+            }
         }
         let _ = writeln!(out, "top leaf functions (exclusive):");
         for row in p["leaf_exclusive_top15"].as_array().into_iter().flatten() {
@@ -3780,15 +3953,40 @@ const CENSUS_FIGURES: [&str; 13] = [
     "windows",
 ];
 
+/// The set-break figures `--census` reports once
+/// ([`run_census::set_breaks`] at [`run_census::SET_BREAK_MIN_RUN`]).
+const SET_BREAK_FIGURES: [&str; 7] = [
+    "set_break_min_run",
+    "set_break_streams",
+    "set_break_runs",
+    "set_break_boundaries",
+    "set_break_set_changes",
+    "set_break_changes",
+    "set_break_flips",
+];
+
 /// Every census key: [`CENSUS_FIGURES`], then each of
-/// [`CENSUS_PER_M_FIGURES`] at each of [`run_census::MIN_RUN_LENGTHS`].
+/// [`CENSUS_PER_M_FIGURES`] at each of [`run_census::MIN_RUN_LENGTHS`], then
+/// [`SET_BREAK_FIGURES`] and the sets per stream at each of
+/// [`run_census::SET_BREAK_KS`], with the columns ranked by changes and by
+/// breaks.
 fn census_keys() -> Vec<String> {
     let mut keys: Vec<String> = CENSUS_FIGURES.iter().map(|k| k.to_string()).collect();
     for m in run_census::MIN_RUN_LENGTHS {
         keys.extend(CENSUS_PER_M_FIGURES.iter().map(|k| format!("{k}_at_m{m}")));
     }
+    keys.extend(SET_BREAK_FIGURES.iter().map(|k| k.to_string()));
+    for k in run_census::SET_BREAK_KS {
+        keys.push(format!("sets_per_stream_at_k{k}"));
+        keys.push(format!("sets_per_stream_by_breaks_at_k{k}"));
+    }
     keys
 }
+
+/// The columns [`run_census_doc`] lists under `set_break_columns` (most
+/// changes first) and `set_break_columns_by_breaks` (most changes plus
+/// flips first).
+const SET_BREAK_TOP_COLUMNS: usize = 10;
 
 /// The run-space census of the objects as the run would compact them,
 /// decoded from their bytes, with each figure under its own key.
@@ -3840,6 +4038,53 @@ fn run_census_doc(objects: &[L0Object]) -> Value {
         doc[format!("constant_sets_per_8192_rows_max_at_m{m}")] = json!(f.sets_per_window_max);
         doc[format!("constant_sets_per_8192_rows_mean_at_m{m}")] = json!(f.sets_per_window_mean);
     }
+    let b = run_census::set_breaks(
+        &rows,
+        run_census::SET_BREAK_MIN_RUN,
+        &run_census::SET_BREAK_KS,
+    );
+    doc["set_break_min_run"] = json!(b.min_run);
+    doc["set_break_streams"] = json!(b.streams);
+    doc["set_break_runs"] = json!(b.runs);
+    doc["set_break_boundaries"] = json!(b.boundaries);
+    doc["set_break_set_changes"] = json!(b.set_changes);
+    doc["set_break_changes"] = json!(b.changes);
+    doc["set_break_flips"] = json!(b.flips);
+    doc["set_break_columns_changing"] = json!(b.columns.len());
+    doc["set_break_columns_breaking"] = json!(b.columns_by_breaks.len());
+    for (k, mean) in &b.sets_per_stream {
+        doc[format!("sets_per_stream_at_k{k}")] = json!(mean);
+    }
+    for (k, mean) in &b.sets_per_stream_by_breaks {
+        doc[format!("sets_per_stream_by_breaks_at_k{k}")] = json!(mean);
+    }
+    let top = |columns: &[run_census::ColumnBreaks]| {
+        let (mut changes, mut breaks) = (0.0, 0.0);
+        Value::Array(
+            columns
+                .iter()
+                .take(SET_BREAK_TOP_COLUMNS)
+                .map(|c| {
+                    changes += c.share_of_changes;
+                    breaks += c.share_of_breaks;
+                    json!({
+                        "name": c.name,
+                        "type_tag": c.type_tag,
+                        "occurrence": c.occurrence,
+                        "changes": c.changes,
+                        "share_of_boundaries": c.share_of_boundaries,
+                        "share_of_changes": c.share_of_changes,
+                        "cumulative_share_of_changes": changes,
+                        "flips": c.flips,
+                        "share_of_breaks": c.share_of_breaks,
+                        "cumulative_share_of_breaks": breaks,
+                    })
+                })
+                .collect(),
+        )
+    };
+    doc["set_break_columns"] = top(&b.columns);
+    doc["set_break_columns_by_breaks"] = top(&b.columns_by_breaks);
     doc
 }
 
@@ -3925,6 +4170,64 @@ fn print_census_table(c: &Value) {
             g("predicted_cpu_ratio"),
             g("constant_sets_per_8192_rows_max"),
             g("constant_sets_per_8192_rows_mean")
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  set breaks at m {}: {} streams, {} admitted runs, {} boundaries, {} with a changed set; {} value changes in {} columns, {} flips; {} columns change or flip",
+        f(&c["set_break_min_run"]),
+        f(&c["set_break_streams"]),
+        f(&c["set_break_runs"]),
+        f(&c["set_break_boundaries"]),
+        f(&c["set_break_set_changes"]),
+        f(&c["set_break_changes"]),
+        f(&c["set_break_columns_changing"]),
+        f(&c["set_break_flips"]),
+        f(&c["set_break_columns_breaking"])
+    );
+    for (title, list, key) in [
+        (
+            "by value changes",
+            "set_break_columns",
+            "sets_per_stream_at_k",
+        ),
+        (
+            "by changes plus flips",
+            "set_break_columns_by_breaks",
+            "sets_per_stream_by_breaks_at_k",
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "  top columns {title}: column (type#occurrence), changes, of boundaries, of changes, cumulative, flips, of breaks, cumulative"
+        );
+        for col in c[list].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "    {:<40} {:<7} {:<7} {:<7} {:<7} {:<7} {:<7} {}",
+                format!(
+                    "{} ({}#{})",
+                    f(&col["name"]),
+                    f(&col["type_tag"]),
+                    f(&col["occurrence"])
+                ),
+                f(&col["changes"]),
+                f(&col["share_of_boundaries"]),
+                f(&col["share_of_changes"]),
+                f(&col["cumulative_share_of_changes"]),
+                f(&col["flips"]),
+                f(&col["share_of_breaks"]),
+                f(&col["cumulative_share_of_breaks"])
+            );
+        }
+        let sets: Vec<String> = run_census::SET_BREAK_KS
+            .iter()
+            .map(|k| format!("k={k} {}", f(&c[format!("{key}{k}")])))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  distinct sets per stream, top k {title} left out: {}",
+            sets.join(", ")
         );
     }
     eprint!("{out}");
@@ -5738,7 +6041,7 @@ mod tests {
         let records: u64 = objects.iter().map(|o| o.records).sum();
         let census = run_census_doc(&objects);
         assert_eq!(check_census(&census, records), Vec::<String>::new());
-        assert_eq!(census_keys().len(), 13 + 8 * 4);
+        assert_eq!(census_keys().len(), 13 + 8 * 4 + 7 + 2 * 6);
         assert_eq!(census["rows"].as_u64(), Some(records));
 
         let (doc, failures) = census_report(&args, &objects, Value::Null);

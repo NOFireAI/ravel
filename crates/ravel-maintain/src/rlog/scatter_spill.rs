@@ -82,8 +82,7 @@ use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_logseg::ranged::RunGatherConfig;
 use ravel_logseg::{
-    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, SetCap,
-    StreamBlockLoc,
+    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, SetCap, StreamBlockLoc,
 };
 use ravel_object_store::ObjectStoreBackend;
 
@@ -1870,7 +1869,10 @@ mod tests {
         let config = spill_gather_config();
         assert_eq!(config.min_run_rows, RunGatherConfig::default().min_run_rows);
         let min_rows = config.min_run_rows.max(1);
-        for n in (0..=1 << 20).step_by(97).chain([1, 4, 5_618, 8_192, 65_536]) {
+        for n in (0..=1 << 20)
+            .step_by(97)
+            .chain([1, 4, 5_618, 8_192, 65_536])
+        {
             assert!(
                 config.set_cap.sets_for(n) >= n / min_rows,
                 "{n} rows: cap {}, runs {}",

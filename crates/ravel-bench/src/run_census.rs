@@ -473,6 +473,213 @@ pub fn census(objects: &[Vec<LogRecord>], min_runs: &[usize], window_rows: usize
     }
 }
 
+/// The minimum run length [`set_breaks`] is run at by the profile binary:
+/// `RunGatherConfig::default().min_run_rows`, the gather's admission.
+pub const SET_BREAK_MIN_RUN: usize = 4;
+/// The counts of most-changing columns [`set_breaks`] leaves out of the
+/// sets.
+pub const SET_BREAK_KS: [usize; 6] = [0, 1, 2, 3, 5, 10];
+
+/// One attribute column's changes between consecutive admitted runs of one
+/// stream ([`set_breaks`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnBreaks {
+    pub name: String,
+    /// The type tag, numbered as the canonical stream encoding numbers them.
+    pub type_tag: u8,
+    /// Which occurrence of `(name, type)` in a record; 0 for the first.
+    pub occurrence: u16,
+    /// Boundaries at which the column is constant over both runs and its
+    /// value differs.
+    pub changes: u64,
+    /// `changes` over [`SetBreaks::boundaries`].
+    pub share_of_boundaries: f64,
+    /// `changes` over [`SetBreaks::changes`].
+    pub share_of_changes: f64,
+    /// Boundaries at which the column is constant over exactly one of the
+    /// two runs: it varies over the other run or is absent from a row of
+    /// it.
+    pub flips: u64,
+    /// `changes + flips` over [`SetBreaks::changes`] plus
+    /// [`SetBreaks::flips`].
+    pub share_of_breaks: f64,
+}
+
+/// What breaks a stream's constant set from one object to the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetBreaks {
+    /// Runs shorter than this are not admitted and take no part.
+    pub min_run: usize,
+    /// Streams with at least one admitted run.
+    pub streams: u64,
+    /// Admitted runs.
+    pub runs: u64,
+    /// Pairs of consecutive admitted runs of one stream, the stream's runs
+    /// ordered by object sequence, then stored row.
+    pub boundaries: u64,
+    /// Boundaries whose two runs' constant sets differ.
+    pub set_changes: u64,
+    /// The sum of every column's [`ColumnBreaks::changes`].
+    pub changes: u64,
+    /// The sum of every column's [`ColumnBreaks::flips`].
+    pub flips: u64,
+    /// Every column with a change, most changes first, ties in `(name,
+    /// type, occurrence)` order.
+    pub columns: Vec<ColumnBreaks>,
+    /// Every column with a change or a flip, most `changes + flips` first,
+    /// ties in `(name, type, occurrence)` order.
+    pub columns_by_breaks: Vec<ColumnBreaks>,
+    /// For each `k` asked for, the mean over [`SetBreaks::streams`] of the
+    /// distinct constant sets of a stream's admitted runs with the first
+    /// `k` of [`SetBreaks::columns`] left out of every set. A set left
+    /// empty counts as one set.
+    pub sets_per_stream: Vec<(usize, f64)>,
+    /// As [`SetBreaks::sets_per_stream`], leaving out the first `k` of
+    /// [`SetBreaks::columns_by_breaks`].
+    pub sets_per_stream_by_breaks: Vec<(usize, f64)>,
+}
+
+/// Which columns break a stream's constant set between its consecutive
+/// admitted runs (runs of at least `min_run` rows), over `objects` in
+/// sequence order, and how many distinct sets a stream keeps with the `k`
+/// most-changing columns left out, for each `k` of `ks`.
+pub fn set_breaks(objects: &[Vec<LogRecord>], min_run: usize, ks: &[usize]) -> SetBreaks {
+    let mut interner = Interner::default();
+    let rows: Vec<Vec<Row>> = objects
+        .iter()
+        .map(|o| o.iter().map(|r| interner.row(r)).collect())
+        .collect();
+    let mut field_names: Vec<(String, u8)> = vec![(String::new(), 0); interner.fields.len()];
+    for (key, &id) in &interner.fields {
+        field_names[id as usize] = key.clone();
+    }
+
+    let mut by_stream: HashMap<LogStreamId, Vec<Vec<(Column, u32)>>> = HashMap::new();
+    let mut stream_order: Vec<LogStreamId> = Vec::new();
+    let mut admitted_runs = 0u64;
+    for object_rows in &rows {
+        for run in runs_of(object_rows) {
+            if run.len() < min_run.max(1) {
+                continue;
+            }
+            let members: Vec<&Row> = object_rows[run.clone()].iter().collect();
+            let stream = object_rows[run.start].stream;
+            let sets = by_stream.entry(stream).or_insert_with(|| {
+                stream_order.push(stream);
+                Vec::new()
+            });
+            sets.push(constant_columns(&members));
+            admitted_runs += 1;
+        }
+    }
+
+    // Per column: (changes, flips).
+    let mut breaks_of: HashMap<Column, (u64, u64)> = HashMap::new();
+    let mut boundaries = 0u64;
+    let mut set_changes = 0u64;
+    for sets in by_stream.values() {
+        for pair in sets.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            boundaries += 1;
+            set_changes += u64::from(before != after);
+            for &(column, cell) in before {
+                match after.binary_search_by_key(&column, |c| c.0) {
+                    Ok(i) if after[i].1 != cell => breaks_of.entry(column).or_default().0 += 1,
+                    Ok(_) => {}
+                    Err(_) => breaks_of.entry(column).or_default().1 += 1,
+                }
+            }
+            for &(column, _) in after {
+                if before.binary_search_by_key(&column, |c| c.0).is_err() {
+                    breaks_of.entry(column).or_default().1 += 1;
+                }
+            }
+        }
+    }
+    let changes: u64 = breaks_of.values().map(|b| b.0).sum();
+    let flips: u64 = breaks_of.values().map(|b| b.1).sum();
+    let ratio = |num: u64, den: u64| {
+        if den == 0 {
+            0.0
+        } else {
+            num as f64 / den as f64
+        }
+    };
+    let key = |c: &Column| (&field_names[c.0 as usize], c.1);
+    let ranked_by = |weight: &dyn Fn(&(u64, u64)) -> u64| {
+        let mut ranked: Vec<(Column, (u64, u64))> = breaks_of
+            .iter()
+            .filter(|(_, b)| weight(b) > 0)
+            .map(|(c, b)| (*c, *b))
+            .collect();
+        ranked.sort_by(|a, b| {
+            weight(&b.1)
+                .cmp(&weight(&a.1))
+                .then_with(|| key(&a.0).cmp(&key(&b.0)))
+        });
+        ranked
+    };
+    let by_changes = ranked_by(&|b| b.0);
+    let by_breaks = ranked_by(&|b| b.0 + b.1);
+    let describe = |ranked: &[(Column, (u64, u64))]| -> Vec<ColumnBreaks> {
+        ranked
+            .iter()
+            .map(|&(column, (n, f))| {
+                let (name, type_tag) = field_names[column.0 as usize].clone();
+                ColumnBreaks {
+                    name,
+                    type_tag,
+                    occurrence: column.1,
+                    changes: n,
+                    share_of_boundaries: ratio(n, boundaries),
+                    share_of_changes: ratio(n, changes),
+                    flips: f,
+                    share_of_breaks: ratio(n + f, changes + flips),
+                }
+            })
+            .collect()
+    };
+
+    let streams = by_stream.len() as u64;
+    let sets_left_out = |ranked: &[(Column, (u64, u64))]| -> Vec<(usize, f64)> {
+        ks.iter()
+            .map(|&k| {
+                let left_out: HashSet<Column> = ranked.iter().take(k).map(|c| c.0).collect();
+                let distinct: u64 = stream_order
+                    .iter()
+                    .map(|s| {
+                        by_stream[s]
+                            .iter()
+                            .map(|set| {
+                                set.iter()
+                                    .filter(|(column, _)| !left_out.contains(column))
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<HashSet<_>>()
+                            .len() as u64
+                    })
+                    .sum();
+                (k, ratio(distinct, streams))
+            })
+            .collect()
+    };
+
+    SetBreaks {
+        min_run,
+        streams,
+        runs: admitted_runs,
+        boundaries,
+        set_changes,
+        changes,
+        flips,
+        columns: describe(&by_changes),
+        columns_by_breaks: describe(&by_breaks),
+        sets_per_stream: sets_left_out(&by_changes),
+        sets_per_stream_by_breaks: sets_left_out(&by_breaks),
+    }
+}
+
 /// `objects` with every cell that is constant over its whole stream, across
 /// all of `objects`, removed; every other cell, and every row, kept in
 /// place. Returns the rows and the number of cells removed.
@@ -621,6 +828,153 @@ mod tests {
         assert_eq!(c.windows, 1);
         let sets: Vec<u64> = c.by_min_run.iter().map(|f| f.sets_per_window_max).collect();
         assert_eq!(sets, vec![2, 1, 1]);
+    }
+
+    /// The set breaks of the hand-worked bucket of
+    /// [`census_matches_a_hand_worked_bucket`] and of a second, worked by
+    /// hand too.
+    ///
+    /// Bucket one at m = 1: stream 1's runs are object 0's (constant {h=a})
+    /// and object 1's (constant {h=b, r=1}); `h` is constant on both sides
+    /// and changes, `r` is constant only after: one boundary, one change,
+    /// all of it `h`, and one flip, `r`. Stream 2 has one run, {h=a, r=1}.
+    /// Sets per stream: 2 and 1 at k = 0; with `h` left out, {} and {r=1}
+    /// against {r=1}, so 2 and 1 again; ranked by breaks, `h` and `r` tie
+    /// and `h` sorts first, and with both left out every set is {}, so 1
+    /// and 1. At m = 2 object 1's one-row run is not admitted: no boundary,
+    /// one set per stream.
+    ///
+    /// Bucket two: stream 1 in three objects, two rows each, constant sets
+    /// {h=a, z=1}, {h=a, z=2, r=5}, {h=b, z=3, r=5} (`r` varies in object
+    /// 0). Boundaries: 0 to 1 changes `z` and flips `r`; 1 to 2 changes `h`
+    /// and `z`, `r` holds. So `z` 2 changes, `h` 1, 3 in all, and 1 flip.
+    /// Sets: 3 at k = 0; 3 with `z` left out; {}, {r=5}, {r=5} with `z` and
+    /// `h` left out, so 2, and 2 for every larger k. By breaks the order is
+    /// `z`, `h`, `r`, and with all three left out one set remains.
+    #[test]
+    fn set_breaks_match_the_hand_worked_buckets() {
+        let one = vec![
+            vec![
+                rec(1, 10, &[("h", s("a")), ("r", AttrValue::I64(1))]),
+                rec(1, 11, &[("h", s("a")), ("r", AttrValue::I64(2))]),
+                rec(1, 12, &[("h", s("a")), ("r", AttrValue::I64(1))]),
+                rec(2, 10, &[("h", s("a")), ("r", AttrValue::I64(1))]),
+                rec(2, 11, &[("h", s("a")), ("r", AttrValue::I64(1))]),
+            ],
+            vec![rec(1, 20, &[("h", s("b")), ("r", AttrValue::I64(1))])],
+        ];
+        let b = set_breaks(&one, 1, &[0, 1, 2]);
+        assert_eq!(
+            (
+                b.streams,
+                b.runs,
+                b.boundaries,
+                b.set_changes,
+                b.changes,
+                b.flips
+            ),
+            (2, 3, 1, 1, 1, 1)
+        );
+        let h = ColumnBreaks {
+            name: "h".into(),
+            type_tag: 1,
+            occurrence: 0,
+            changes: 1,
+            share_of_boundaries: 1.0,
+            share_of_changes: 1.0,
+            flips: 0,
+            share_of_breaks: 0.5,
+        };
+        let r = ColumnBreaks {
+            name: "r".into(),
+            type_tag: 2,
+            occurrence: 0,
+            changes: 0,
+            share_of_boundaries: 0.0,
+            share_of_changes: 0.0,
+            flips: 1,
+            share_of_breaks: 0.5,
+        };
+        assert_eq!(b.columns, vec![h.clone()]);
+        assert_eq!(b.columns_by_breaks, vec![h, r]);
+        assert_eq!(b.sets_per_stream, vec![(0, 1.5), (1, 1.5), (2, 1.5)]);
+        assert_eq!(
+            b.sets_per_stream_by_breaks,
+            vec![(0, 1.5), (1, 1.5), (2, 1.0)]
+        );
+        let b = set_breaks(&one, 2, &[0]);
+        assert_eq!(
+            (
+                b.streams,
+                b.runs,
+                b.boundaries,
+                b.set_changes,
+                b.changes,
+                b.flips
+            ),
+            (2, 2, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            (b.columns.len(), b.sets_per_stream.clone()),
+            (0, vec![(0, 1.0)])
+        );
+
+        let row = |ts: i64, h: &str, z: i64, r: i64| {
+            rec(
+                1,
+                ts,
+                &[
+                    ("h", s(h)),
+                    ("z", AttrValue::I64(z)),
+                    ("r", AttrValue::I64(r)),
+                ],
+            )
+        };
+        let two = vec![
+            vec![row(1, "a", 1, 1), row(2, "a", 1, 2)],
+            vec![row(3, "a", 2, 5), row(4, "a", 2, 5)],
+            vec![row(5, "b", 3, 5), row(6, "b", 3, 5)],
+        ];
+        let b = set_breaks(&two, 2, &SET_BREAK_KS);
+        assert_eq!(
+            (
+                b.streams,
+                b.runs,
+                b.boundaries,
+                b.set_changes,
+                b.changes,
+                b.flips
+            ),
+            (1, 3, 2, 2, 3, 1)
+        );
+        let fields = |cols: &[ColumnBreaks]| -> Vec<(String, u8, u64, f64, f64, u64, f64)> {
+            cols.iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.type_tag,
+                        c.changes,
+                        c.share_of_boundaries,
+                        c.share_of_changes,
+                        c.flips,
+                        c.share_of_breaks,
+                    )
+                })
+                .collect()
+        };
+        let z = ("z".to_string(), 2, 2, 1.0, 2.0 / 3.0, 0, 0.5);
+        let h = ("h".to_string(), 1, 1, 0.5, 1.0 / 3.0, 0, 0.25);
+        let r = ("r".to_string(), 2, 0, 0.0, 0.0, 1, 0.25);
+        assert_eq!(fields(&b.columns), vec![z.clone(), h.clone()]);
+        assert_eq!(fields(&b.columns_by_breaks), vec![z, h, r]);
+        assert_eq!(
+            b.sets_per_stream,
+            vec![(0, 3.0), (1, 3.0), (2, 2.0), (3, 2.0), (5, 2.0), (10, 2.0)]
+        );
+        assert_eq!(
+            b.sets_per_stream_by_breaks,
+            vec![(0, 3.0), (1, 3.0), (2, 2.0), (3, 1.0), (5, 1.0), (10, 1.0)]
+        );
     }
 
     /// A seeded bucket: 3 objects of 5 streams in stream order. Each stream
