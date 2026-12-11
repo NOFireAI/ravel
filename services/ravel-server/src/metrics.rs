@@ -16175,9 +16175,11 @@ mod tests {
     /// holds 3; a compaction entry over two inputs 902, so the compaction
     /// cache holds 2), under a process budget of 4,492 bytes with a 1-byte
     /// floor, so a cache holding two entries or more can give one up to the
-    /// budget. Each resolve lists one ingest hour of one tenant. A resolve
-    /// looks every listed commit record up once and every compaction record
-    /// up twice; on a cold bucket the second lookup is a hit.
+    /// budget. With no ingest lag a resolve lists no hour before its own, and
+    /// each hour is published just before its first resolve, so each resolve
+    /// lists one bucket of one tenant. It looks every listed commit record up
+    /// once and every compaction record up twice; on a cold bucket the second
+    /// lookup is a hit.
     ///
     /// - Tenant A, hour 1: 4 commit records and a compaction record over two
     ///   of them. Commit: 4 misses, 1 eviction to the ceiling. Compaction: 1

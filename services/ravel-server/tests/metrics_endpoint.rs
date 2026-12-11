@@ -710,9 +710,11 @@ async fn the_catalog_hold_gauge_help_says_which_holds_pause_an_erasure() {
 }
 
 /// Declared-column statistics each record-cache fixture record carries, which
-/// puts its cache charge near 4,000,000 bytes: the server holds each tenant's
-/// cache to no less than 9,000,000 bytes, so only records this large reach
-/// either bound in a handful.
+/// puts its cache charge inside the band
+/// `metrics_render_the_record_cache_counter_families` asserts: the server's
+/// per-tenant ceiling and its process-budget floor are each at least
+/// 9,000,000 bytes per cache, so only records this large reach either bound
+/// in a handful.
 const FAT_RECORD_STATS: usize = 30_000;
 
 /// [`FAT_RECORD_STATS`] valid `I64` statistics, encoded for the wire.
@@ -901,13 +903,14 @@ fn expected_record_cache_counters(commit: [u64; 4], compaction: [u64; 4]) -> Vec
 ///
 /// The server runs with a 36,000,000-byte per-tenant ceiling (each cache of
 /// each tenant held to 18,000,000 bytes) and a process budget of 4.5 commit
-/// entries and 4 compaction entries; process-budget eviction leaves each
-/// cache the server's 9,000,000-byte floor. Every fixture record is charged
-/// between 3,600,000 and 4,500,000 bytes, so a cache holds 4 records, and a
-/// cache can give one up to the budget only while it holds 4. Each query
-/// lists one ingest hour of one tenant, looking every listed commit record up
-/// once and every compaction record up twice; on a cold bucket the second
-/// lookup is a hit.
+/// entries and 4 compaction entries; process-budget eviction never takes a
+/// cache below the server's 9,000,000-byte floor. Every fixture record is
+/// charged between 3,600,000 and 4,500,000 bytes, so a cache holds 4
+/// records, and a cache can give one up to the budget only while it holds 4.
+/// With no ingest lag a query lists no hour before its own, and each hour is
+/// published just before its first query, so each query lists one bucket of
+/// one tenant. It looks every listed commit record up once and every
+/// compaction record up twice; on a cold bucket the second lookup is a hit.
 ///
 /// - Tenant `acme`, hour 1: 5 commit records and a compaction record. Commit:
 ///   5 misses, 1 eviction to the ceiling. Compaction: 1 miss, 1 hit.
