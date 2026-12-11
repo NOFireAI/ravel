@@ -13,8 +13,11 @@
 //!    block once and gathers all its rows in run form with the ranged
 //!    gatherer's `gather_runs` under [`SpillParams::runs`], so no `LogRecord`
 //!    is built and a cell constant over a stream's run of rows, when the
-//!    gather admits the run, is held once for the run (ADR-3853, run-space
-//!    input amendment, R3);
+//!    gather admits the run and the cell's column, is held once for the run
+//!    (ADR-3853, run-space input amendment, R3). Which columns may join a
+//!    run's set is [`RunGatherConfig::admit`], by default
+//!    [`ravel_logseg::ranged::RunAdmit::ConsistentColumns`]: a column mixed
+//!    in any qualifying run of a block stays cell-form for the whole block;
 //! 2. for each stream present in the group, in the unit's stream order,
 //!    appends that stream's rows from every input of the group (inputs in
 //!    canonical order, each input's rows in stored order) into one
@@ -25,9 +28,13 @@
 //!    input ordinal being the input's index in canonical order, and each
 //!    row's source row ordinal its position in its input object.
 //!
-//! The build reads the fragments back through the extent reader's expanding
-//! reads ([`ExtentReader::read_entries`]), so it sees each fragment as
-//! [`RunLogBatch::into_columnar`] of the run batch read back.
+//! The build reads the fragments back in run form
+//! ([`ExtentReader::read_entries_runs`]) and holds each as the
+//! [`RunLogBatch`] read back, never expanded. For each fragment pushed the
+//! spill records its [`fragment_cost`] ([`Spilled::fragment_costs`]), the
+//! figure the build charges the fragment against its window and its
+//! tracker, unless the batch read back costs more
+//! (`scatter_build::Held::charge`).
 //!
 //! Each worker owns one [`ExtentWriter`] over the caller's output ranges, and
 //! [`Spilled`] hands the finished readers back with what the caller decides
@@ -140,11 +147,13 @@ impl SpillParams {
 }
 
 /// The spill's gather configuration: [`RunGatherConfig::default`]'s minimum
-/// run, with a set cap of one set per `min_run_rows` rows. A block of `n`
-/// rows holds at most `n / min_run_rows` runs long enough to carry a set, so
-/// this cap never refuses a set. An input block can hold hundreds of short
-/// stream runs with distinct sets, more than the 256 per 8,192 rows that
-/// [`SetCap::DEFAULT`] admits.
+/// run and column admission
+/// ([`ravel_logseg::ranged::RunAdmit::ConsistentColumns`]), with a set cap
+/// of one set per `min_run_rows` rows. A block of `n` rows holds at most
+/// `n / min_run_rows` runs long enough to carry a set, so this cap never
+/// refuses a set; which columns join a set is the admission rule's. An
+/// input block can hold hundreds of short stream runs with distinct sets,
+/// more than the 256 per 8,192 rows that [`SetCap::DEFAULT`] admits.
 pub(super) fn spill_gather_config() -> RunGatherConfig {
     let base = RunGatherConfig::default();
     RunGatherConfig {
@@ -244,8 +253,9 @@ pub(super) struct Spilled {
     pub(super) fetches: u64,
     /// Blocks decoded.
     pub(super) blocks: u64,
-    /// Every fragment's window cost ([`fragment_cost`] of the batch pushed) by stream
-    /// ordinal and smallest row key, for the build's windows.
+    /// Every fragment's recorded window cost ([`fragment_cost`] of the batch
+    /// pushed) by stream ordinal and smallest row key, for the build's
+    /// windows.
     pub(super) fragment_costs: FragmentCosts,
     /// What the fragments pushed hold in run form ([`RunTally`]).
     pub(super) run_tally: RunTally,
@@ -1850,11 +1860,16 @@ mod tests {
 
     /// The spill's gather cap admits a set for every run a block can hold:
     /// a block of `n` rows has at most `n / min_run_rows` runs of
-    /// `min_run_rows` rows or more.
+    /// `min_run_rows` rows or more. Its minimum run and column admission
+    /// are the default's, consistent columns.
     #[test]
     fn spill_gather_cap_admits_every_run_a_block_can_hold() {
         let config = spill_gather_config();
         assert_eq!(config.min_run_rows, RunGatherConfig::default().min_run_rows);
+        assert_eq!(
+            config.admit,
+            ravel_logseg::ranged::RunAdmit::ConsistentColumns
+        );
         let min_rows = config.min_run_rows.max(1);
         for n in (0..=1 << 20)
             .step_by(97)
@@ -2476,9 +2491,10 @@ mod tests {
     }
 
     /// Each fragment's recorded window cost is [`fragment_cost`] of the
-    /// pushed run-form batch, its cell tier and its run tier, replayed here over the same gathered blocks with a fresh builder; on
-    /// a fixture whose constant cells are run-form, the costs sum to less
-    /// than their expansions' would. The rows read back are the input rows.
+    /// pushed run-form batch, its cell tier and its run tier, replayed here
+    /// over the same gathered blocks with a fresh builder; on a fixture whose
+    /// constant cells are run-form, the costs sum to less than their
+    /// expansions' would. The rows read back are the input rows.
     #[tokio::test]
     async fn fragment_costs_count_the_run_form_not_the_expansion() {
         let f = cluster_fixture().await;
