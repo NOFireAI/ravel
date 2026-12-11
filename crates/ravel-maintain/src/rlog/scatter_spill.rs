@@ -10,25 +10,32 @@
 //! worker:
 //!
 //! 1. fetches each input's row groups with one ranged GET each, decodes each
-//!    block once and gathers all its rows with the ranged gatherer, so no
-//!    `LogRecord` is built;
+//!    block once and gathers all its rows in run form with the ranged
+//!    gatherer's `gather_runs` under [`SpillParams::runs`], so no `LogRecord`
+//!    is built and a cell constant over a stream's run of rows, when the
+//!    gather admits the run, is held once for the run (ADR-3853, run-space
+//!    input amendment, R3);
 //! 2. for each stream present in the group, in the unit's stream order,
 //!    appends that stream's rows from every input of the group (inputs in
 //!    canonical order, each input's rows in stored order) into one
-//!    [`ColumnarBatchBuilder`] and takes the stream's batch
+//!    [`RunBatchBuilder`] and takes the stream's batch
 //!    ([`partition_group`]);
-//! 3. pushes the batch with [`ExtentWriter::push_pieces`] as one fragment: one
-//!    piece per input that has rows of the stream, the piece's input ordinal
-//!    being the input's index in canonical order, and each row's source row
-//!    ordinal its position in its input object.
+//! 3. pushes the batch with [`ExtentWriter::push_run_pieces`] as one
+//!    fragment: one piece per input that has rows of the stream, the piece's
+//!    input ordinal being the input's index in canonical order, and each
+//!    row's source row ordinal its position in its input object.
+//!
+//! The build reads the fragments back through the extent reader's expanding
+//! reads ([`ExtentReader::read_entries`]), so it sees each fragment as
+//! [`RunLogBatch::into_columnar`] of the run batch read back.
 //!
 //! Each worker owns one [`ExtentWriter`] over the caller's output ranges, and
 //! [`Spilled`] hands the finished readers back with what the caller decides
 //! eligibility from. This stage never falls back on its own.
 //!
 //! An unkeyed input stores a stream's rows in `(ts, push order)` order, so a
-//! piece's rows are already in the `(ts, source row)` order `push_pieces`
-//! requires. An input with a sort descriptor is refused with
+//! piece's rows are already in the `(ts, source row)` order
+//! `push_run_pieces` requires. An input with a sort descriptor is refused with
 //! [`SpillError::KeyedInput`] before any block is fetched (ADR-3853 S2).
 //!
 //! # Bounds
@@ -38,7 +45,11 @@
 //! fetched bytes until its blocks are decoded, a decoded block as decoded
 //! bytes (its pre-decode ceiling, then its view's heap estimate) until it is
 //! gathered, and a group's gathered batches plus each built stream batch as
-//! pass rows until the group is pushed. The partition's run index, the
+//! pass rows until the group is pushed. A gathered or built batch is charged
+//! at [`RunLogBatch::heap_bytes`]: its cell tier plus its run tier, so a
+//! run-form value counts in its run column's table, not once per row it
+//! stands for. The
+//! partition's run index, the
 //! append sources and the builder's lookup tables are not charged.
 //! [`Spilled::peak_tracked_bytes`] is the high-water mark of those charges
 //! summed over the workers. Extent writes are charged to the caller's
@@ -69,8 +80,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
-use ravel_logseg::columnar_batch::{AppendSource, ColumnarBatchBuilder, ColumnarLogBatch};
-use ravel_logseg::{LogSegError, LogStreamId, StreamBlockLoc};
+use ravel_logseg::ranged::RunGatherConfig;
+use ravel_logseg::{
+    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, SetCap, StreamBlockLoc,
+};
 use ravel_object_store::ObjectStoreBackend;
 
 use super::scatter_build::{FragmentCosts, fragment_cost, fragment_first_key};
@@ -105,19 +118,41 @@ pub(super) struct SpillParams {
     pub(super) column_pair_cap: usize,
     /// Every worker's extent writer configuration.
     pub(super) extent: ExtentConfig,
+    /// How the gather admits run-form columns. Its set cap also bounds each
+    /// stream batch the partition builds.
+    pub(super) runs: RunGatherConfig,
 }
 
 impl SpillParams {
     /// The defaults for a unit run under `config`: a
-    /// [`DEFAULT_GROUP_MEMORY_BYTES`] group share and one decode worker per
-    /// core of the unit's share ([`CompactorConfig::unit_core_share`]).
+    /// [`DEFAULT_GROUP_MEMORY_BYTES`] group share, one decode worker per
+    /// core of the unit's share ([`CompactorConfig::unit_core_share`]) and
+    /// [`spill_gather_config`].
     pub(super) fn for_unit(config: &CompactorConfig) -> Self {
         SpillParams {
             group_memory_bytes: DEFAULT_GROUP_MEMORY_BYTES,
             decode_workers: config.unit_core_share(usable_cores()),
             column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
             extent: ExtentConfig::default(),
+            runs: spill_gather_config(),
         }
+    }
+}
+
+/// The spill's gather configuration: [`RunGatherConfig::default`]'s minimum
+/// run, with a set cap of one set per `min_run_rows` rows. A block of `n`
+/// rows holds at most `n / min_run_rows` runs long enough to carry a set, so
+/// this cap never refuses a set. An input block can hold hundreds of short
+/// stream runs with distinct sets, more than the 256 per 8,192 rows that
+/// [`SetCap::DEFAULT`] admits.
+pub(super) fn spill_gather_config() -> RunGatherConfig {
+    let base = RunGatherConfig::default();
+    RunGatherConfig {
+        set_cap: SetCap {
+            sets: 1,
+            per_rows: base.min_run_rows.max(1),
+        },
+        ..base
     }
 }
 
@@ -209,9 +244,69 @@ pub(super) struct Spilled {
     pub(super) fetches: u64,
     /// Blocks decoded.
     pub(super) blocks: u64,
-    /// Every fragment's window cost ([`fragment_cost`]) by stream ordinal
-    /// and smallest row key, for the build's windows.
+    /// Every fragment's window cost ([`run_fragment_cost`]) by stream
+    /// ordinal and smallest row key, for the build's windows.
     pub(super) fragment_costs: FragmentCosts,
+    /// What the fragments pushed hold in run form ([`RunTally`]).
+    pub(super) run_tally: RunTally,
+}
+
+/// What the fragments a spill pushed hold, in run form, summed over them.
+/// Every figure counts the batches as handed to
+/// [`ExtentWriter::push_run_pieces`], before each frame clips its runs at
+/// its piece boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RunTally {
+    /// Attribute cells the run tier carries, each counted once per row it
+    /// stands for: for each run, its rows times the pairs of its set. The
+    /// expansion would hold these as cells.
+    pub(super) run_form_cells: u64,
+    /// Dynamic column cells of the cell tier, one per present cell; residual
+    /// attributes are not counted.
+    pub(super) cell_form_cells: u64,
+    /// Runs, those of the empty set included.
+    pub(super) runs: u64,
+    /// Non-empty constant sets, counted per fragment.
+    pub(super) sets: u64,
+}
+
+impl RunTally {
+    fn add_fragment(&mut self, batch: &RunLogBatch) {
+        for k in 0..batch.num_runs() {
+            if let Some((rows, set)) = batch.run(k) {
+                let pairs = batch.set(set as usize).len() as u64;
+                self.run_form_cells += rows.len() as u64 * pairs;
+            }
+        }
+        self.cell_form_cells += batch
+            .cells()
+            .dyn_columns
+            .iter()
+            .map(|c| c.cells.len() as u64)
+            .sum::<u64>();
+        self.runs += batch.num_runs() as u64;
+        self.sets += batch.num_sets().saturating_sub(1) as u64;
+    }
+
+    fn absorb(&mut self, other: &RunTally) {
+        self.run_form_cells += other.run_form_cells;
+        self.cell_form_cells += other.cell_form_cells;
+        self.runs += other.runs;
+        self.sets += other.sets;
+    }
+}
+
+/// The window cost the spill records for a fragment pushed as `batch`: what
+/// the fragment holds, not its expansion. That is [`fragment_cost`] of its
+/// cell tier (the cell tier's heap plus a source row ordinal and an order
+/// key per row) plus its run tier's heap: run column tables, set pairs and
+/// the run list, so a run-form value counts in its table, not once per row
+/// it stands for.
+fn run_fragment_cost(batch: &RunLogBatch) -> u64 {
+    let run_tier = batch
+        .heap_bytes()
+        .saturating_sub(batch.cells().heap_bytes()) as u64;
+    fragment_cost(batch.cells()).saturating_add(run_tier)
 }
 
 impl Spilled {
@@ -439,7 +534,7 @@ impl Drop for SpillCharges {
 struct GatheredBlock {
     /// The input's index in canonical order.
     input: u32,
-    batch: ColumnarLogBatch,
+    batch: RunLogBatch,
     /// Each batch row's ordinal in its input object.
     source_rows: Vec<u64>,
     /// The batch's runs of one stream, as `(unit stream ordinal, start, end)`
@@ -508,12 +603,15 @@ struct WorkerTally {
     fetches: u64,
     blocks: u64,
     fragment_costs: FragmentCosts,
+    run_tally: RunTally,
 }
 
 /// A worker's owned state, moved into each of its blocking jobs and back.
 struct WorkerState {
     writer: Option<ExtentWriter>,
-    builder: ColumnarBatchBuilder,
+    builder: RunBatchBuilder,
+    /// How the worker's gathers admit run-form columns.
+    gather: RunGatherConfig,
     charges: SpillCharges,
     tally: WorkerTally,
     /// Extent bytes already noted on the request ledger.
@@ -556,7 +654,9 @@ impl WorkerState {
                 } else {
                     self.charges.release_decoded(ceiling - heap);
                 }
-                let gathered = view.gatherer().gather(0..view.row_count())?;
+                let gathered = view
+                    .gatherer()
+                    .gather_runs(0..view.row_count(), &self.gather)?;
                 let first_row = *plan.first_rows.get(block).ok_or_else(|| {
                     invariant(format!("input {input} block {block} past its SKIP_IDX"))
                 })?;
@@ -589,12 +689,17 @@ impl WorkerState {
                 }
                 drop(view);
                 self.charges.release_decoded(heap);
-                rows += gathered.batch.num_rows as u64;
+                rows += gathered.batch.num_rows() as u64;
                 self.tally.overflow_rows += gathered.overflow_rows as u64;
-                for c in &gathered.batch.dyn_columns {
+                for c in &gathered.batch.cells().dyn_columns {
                     self.tally
                         .column_pairs
                         .note(&c.name, c.field_type.to_u8(), pair_cap);
+                }
+                for c in gathered.batch.run_columns() {
+                    self.tally
+                        .column_pairs
+                        .note(c.name(), c.field_type().to_u8(), pair_cap);
                 }
                 let block = GatheredBlock {
                     input: input_ordinal,
@@ -644,16 +749,17 @@ impl WorkerState {
             &mut |key, pieces, rows, batch| {
                 let heap = batch.heap_bytes() as u64;
                 charges.held(heap);
-                let pushed = writer.push_pieces(key, pieces, rows, batch);
+                let pushed = writer.push_run_pieces(key, pieces, rows, batch);
                 charges.release_held(heap);
                 pushed?;
-                let first = fragment_first_key(pieces, rows, batch).ok_or_else(|| {
+                let first = fragment_first_key(pieces, rows, batch.cells()).ok_or_else(|| {
                     invariant(format!(
                         "stream {} pushed a fragment of no rows",
                         key.ordinal
                     ))
                 })?;
-                let cost = fragment_cost(batch);
+                let cost = run_fragment_cost(batch);
+                tally.run_tally.add_fragment(batch);
                 if tally
                     .fragment_costs
                     .insert((key.ordinal, first), cost)
@@ -687,7 +793,7 @@ impl WorkerState {
 
 /// What [`partition_group`] hands each stream's fragment to.
 type EmitFragment<'e> =
-    dyn FnMut(StreamKey, &[Piece], &[u64], &ColumnarLogBatch) -> Result<(), SpillError> + 'e;
+    dyn FnMut(StreamKey, &[Piece], &[u64], &RunLogBatch) -> Result<(), SpillError> + 'e;
 
 /// For each stream with rows in `blocks`, in unit stream order, append the
 /// stream's runs from every block, in block order, into `builder` and hand
@@ -698,12 +804,12 @@ type EmitFragment<'e> =
 fn partition_group(
     blocks: &[GatheredBlock],
     stream_ids: &[LogStreamId],
-    builder: &mut ColumnarBatchBuilder,
+    builder: &mut RunBatchBuilder,
     emit: &mut EmitFragment<'_>,
 ) -> Result<u64, SpillError> {
-    let sources = blocks
+    let mut sources = blocks
         .iter()
-        .map(|b| AppendSource::new(&b.batch))
+        .map(|b| RunAppendSource::new(&b.batch))
         .collect::<Result<Vec<_>, _>>()?;
     let mut order: Vec<(u32, u32, u32, u32)> =
         Vec::with_capacity(blocks.iter().map(|b| b.runs.len()).sum());
@@ -727,7 +833,8 @@ fn partition_group(
             if o != ordinal {
                 break;
             }
-            let (block, source) = match (blocks.get(slot as usize), sources.get(slot as usize)) {
+            let (block, source) = match (blocks.get(slot as usize), sources.get_mut(slot as usize))
+            {
                 (Some(b), Some(s)) => (b, s),
                 _ => return Err(invariant(format!("block slot {slot} past the group"))),
             };
@@ -885,7 +992,8 @@ pub(super) async fn spill_inputs(
         .into_iter()
         .map(|writer| WorkerState {
             writer: Some(writer),
-            builder: ColumnarBatchBuilder::new(),
+            builder: RunBatchBuilder::with_set_cap(params.runs.set_cap),
+            gather: params.runs,
             charges: SpillCharges::new(config.merge_memory_tracker.clone(), Arc::clone(&meter)),
             tally: WorkerTally {
                 stream_rows: vec![0; stream_ids.len()],
@@ -895,6 +1003,7 @@ pub(super) async fn spill_inputs(
                 fetches: 0,
                 blocks: 0,
                 fragment_costs: FragmentCosts::new(),
+                run_tally: RunTally::default(),
             },
             noted_scratch_bytes: 0,
         })
@@ -945,6 +1054,7 @@ pub(super) async fn spill_inputs(
         fetches: 0,
         blocks: 0,
         fragment_costs: FragmentCosts::new(),
+        run_tally: RunTally::default(),
     };
     let mut costs_recorded = 0usize;
     for (reader, tally) in finished {
@@ -958,6 +1068,7 @@ pub(super) async fn spill_inputs(
         pairs.absorb(&tally.column_pairs, params.column_pair_cap);
         costs_recorded += tally.fragment_costs.len();
         spilled.fragment_costs.extend(tally.fragment_costs);
+        spilled.run_tally.absorb(&tally.run_tally);
         add_counters(&mut spilled.counters, &reader.counters());
         spilled.readers.push(reader);
     }
@@ -991,6 +1102,10 @@ pub(super) async fn spill_inputs(
         peak_tracked_bytes = spilled.peak_tracked_bytes,
         overflow_rows = spilled.overflow_rows,
         column_pairs = spilled.column_pairs,
+        run_form_cells = spilled.run_tally.run_form_cells,
+        cell_form_cells = spilled.run_tally.cell_form_cells,
+        runs = spilled.run_tally.runs,
+        run_sets = spilled.run_tally.sets,
         "scatter spill wrote the unit's rows to scratch"
     );
     Ok(spilled)
@@ -1173,8 +1288,8 @@ mod tests {
     use async_trait::async_trait;
     use proptest::prelude::*;
     use ravel_logseg::{
-        AttrValue, FieldType, LogRecord, ObjectIdentity, Predicate, RlogConfig, RlogReader,
-        RlogWriter, stream_attrs_bytes,
+        AttrValue, ColumnarLogBatch, FieldType, LogRecord, ObjectIdentity, Predicate, RlogConfig,
+        RlogReader, RlogWriter, stream_attrs_bytes,
     };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
@@ -1742,6 +1857,28 @@ mod tests {
                 buffer_budget_bytes: 16 << 10,
                 ..ExtentConfig::default()
             },
+            runs: RunGatherConfig::default(),
+        }
+    }
+
+    /// The spill's gather cap admits a set for every run a block can hold:
+    /// a block of `n` rows has at most `n / min_run_rows` runs of
+    /// `min_run_rows` rows or more.
+    #[test]
+    fn spill_gather_cap_admits_every_run_a_block_can_hold() {
+        let config = spill_gather_config();
+        assert_eq!(config.min_run_rows, RunGatherConfig::default().min_run_rows);
+        let min_rows = config.min_run_rows.max(1);
+        for n in (0..=1 << 20)
+            .step_by(97)
+            .chain([1, 4, 5_618, 8_192, 65_536])
+        {
+            assert!(
+                config.set_cap.sets_for(n) >= n / min_rows,
+                "{n} rows: cap {}, runs {}",
+                config.set_cap.sets_for(n),
+                n / min_rows
+            );
         }
     }
 
@@ -2310,6 +2447,125 @@ mod tests {
         assert!(peaks[0] * 4 < peaks[1], "peaks {peaks:?}");
     }
 
+    /// The streams of [`cluster_fixture`].
+    const CLUSTER_STREAMS: u32 = 10;
+    /// The rows of each stream in each input of [`cluster_fixture`].
+    const CLUSTER_ROWS: usize = 6;
+
+    /// Six inputs of [`CLUSTER_STREAMS`] streams of [`CLUSTER_ROWS`] rows,
+    /// each input one block: over a stream's rows in one input, `cpu`,
+    /// `zone`, `ok` and `ratio` hold one value and `seq` varies.
+    async fn cluster_fixture() -> Fixture {
+        let idents: Vec<_> = (0..CLUSTER_STREAMS).map(stream_ident).collect();
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        let mut objects = Vec::new();
+        for i in 0..6usize {
+            let mut records = Vec::new();
+            for (s, ident) in idents.iter().enumerate() {
+                for k in 0..CLUSTER_ROWS {
+                    let n = i * 1000 + s * 50 + k;
+                    let attrs = vec![
+                        ("cpu".to_string(), AttrValue::I64(s as i64)),
+                        ("zone".to_string(), AttrValue::Str(format!("z{}", s % 3))),
+                        ("ok".to_string(), AttrValue::Bool(s % 2 == 0)),
+                        ("ratio".to_string(), AttrValue::F64(-0.0)),
+                        ("seq".to_string(), AttrValue::I64(n as i64)),
+                    ];
+                    let ts = T0 + k as i64 * 10 + i as i64;
+                    records.push(rec(ident, ts, format!("in{i} s{s} k{k}"), attrs, n));
+                }
+            }
+            let bytes = write_object(&records, RlogConfig::default(), i as u64 + 1);
+            let key = format!("spill/cluster-{i:04}.rlog");
+            store
+                .put(&key, bytes.clone(), PutOptions::default())
+                .await
+                .expect("put");
+            keys.push(key);
+            objects.push(bytes);
+        }
+        fixture_over(store, keys, objects).await
+    }
+
+    /// Each fragment's recorded window cost is what the pushed fragment
+    /// holds, its cell tier's [`fragment_cost`] plus its run tier's heap,
+    /// replayed here over the same gathered blocks with a fresh builder; on
+    /// a fixture whose constant cells are run-form, the costs sum to less
+    /// than their expansions' would. The rows read back are the input rows.
+    #[tokio::test]
+    async fn fragment_costs_count_the_run_form_not_the_expansion() {
+        let f = cluster_fixture().await;
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert_eq!(spilled.groups, 1);
+        let constant_cells = 6 * u64::from(CLUSTER_STREAMS) * CLUSTER_ROWS as u64 * 4;
+        assert_eq!(spilled.run_tally.run_form_cells, constant_cells);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "cluster",
+        );
+
+        let mut state = WorkerState {
+            writer: None,
+            builder: RunBatchBuilder::new(),
+            gather: RunGatherConfig::default(),
+            charges: SpillCharges::new(None, Arc::new(SpillMeter::default())),
+            tally: WorkerTally {
+                stream_rows: vec![0; f.stream_ids.len()],
+                rows: 0,
+                overflow_rows: 0,
+                column_pairs: ColumnPairs::default(),
+                fetches: 0,
+                blocks: 0,
+                fragment_costs: FragmentCosts::new(),
+                run_tally: RunTally::default(),
+            },
+            noted_scratch_bytes: 0,
+        };
+        let mut blocks = Vec::new();
+        for (i, catalog) in f.catalogs.iter().enumerate() {
+            let plan = plan_input(catalog, &f.stream_ids).expect("plan");
+            let mut fetched = Vec::new();
+            for (loc, _) in &plan.groups {
+                fetched.push(
+                    fetch_block(&*f.store, &catalog.object_key, loc, None)
+                        .await
+                        .expect("fetch"),
+                );
+            }
+            blocks.extend(
+                state
+                    .decode_input(catalog, &plan, i, fetched, DEFAULT_COLUMN_PAIR_CAP)
+                    .expect("decode"),
+            );
+        }
+        let mut want = FragmentCosts::new();
+        let mut expanded = 0u64;
+        let mut builder = RunBatchBuilder::new();
+        partition_group(
+            &blocks,
+            &f.stream_ids,
+            &mut builder,
+            &mut |key, pieces, rows, b| {
+                let first = fragment_first_key(pieces, rows, b.cells()).expect("first key");
+                let run_tier = (b.heap_bytes() - b.cells().heap_bytes()) as u64;
+                want.insert((key.ordinal, first), fragment_cost(b.cells()) + run_tier);
+                expanded += fragment_cost(&b.to_columnar()?);
+                Ok(())
+            },
+        )
+        .expect("partition");
+        assert_eq!(spilled.fragment_costs, want);
+        let recorded: u64 = spilled.fragment_costs.values().sum();
+        assert!(
+            recorded < expanded,
+            "{recorded} bytes recorded, {expanded} expanded"
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
     fn prop_spec() -> Spec {
         Spec {
             inputs: 12,
@@ -2401,7 +2657,7 @@ mod tests {
     /// Wall-clock cost per row of each spill phase over 100 inputs of the
     /// real shape (9,400 rows over 1,250 streams each, the mixed attribute
     /// shape), single worker, five repetitions with the load average beside
-    /// each: read plus decode plus gather, the partition, and `push_pieces`,
+    /// each: read plus decode plus gather, the partition, and `push_run_pieces`,
     /// with scratch bytes per row, plus one whole `spill_inputs` run per
     /// repetition. Each median is checked against a band. The band for
     /// partition plus push is set around what this fixture measures, which
@@ -2506,7 +2762,8 @@ mod tests {
                     )
                     .expect("writer"),
                 ),
-                builder: ColumnarBatchBuilder::new(),
+                builder: RunBatchBuilder::new(),
+                gather: RunGatherConfig::default(),
                 charges: SpillCharges::new(None, Arc::clone(&meter)),
                 tally: WorkerTally {
                     stream_rows: vec![0; stream_ids.len()],
@@ -2516,6 +2773,7 @@ mod tests {
                     fetches: 0,
                     blocks: 0,
                     fragment_costs: FragmentCosts::new(),
+                    run_tally: RunTally::default(),
                 },
                 noted_scratch_bytes: 0,
             };
@@ -2557,7 +2815,7 @@ mod tests {
                 let writer = writer.as_mut().expect("writer");
                 fragments += partition_group(&blocks, &stream_ids, builder, &mut |k, p, s, b| {
                     let t = std::time::Instant::now();
-                    writer.push_pieces(k, p, s, b)?;
+                    writer.push_run_pieces(k, p, s, b)?;
                     pushing += t.elapsed();
                     Ok(())
                 })
