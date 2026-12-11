@@ -12,6 +12,14 @@
 //! at and encodes it with [`RlogWriter::push_columnar`] on the writer
 //! [`PartBuilder::configured_writer`] returns.
 //!
+//! The scatter build holds [`RunLogBatch`] rows, whose constant sets carry a
+//! cell once per run. [`run_row_estimates`] gives the same per-row figures
+//! as [`row_estimates`] of the expansion, taking a set's byte sum and cell
+//! count once per set, and [`DeclaredRuns`] leaves every declared column's
+//! running statistics where [`DeclaredCells`] over the expansion leaves
+//! them, folding a stretch of rows
+//! that share a set and a stream, with no other declared occurrence, once.
+//!
 //! Two shapes are refused with [`ScatterIneligible`] rather than
 //! approximated:
 //!
@@ -26,7 +34,8 @@
 //!   The record layer resolves the name to its last occurrence, and the
 //!   gathered row no longer records where the moved one stood.
 //!
-//! Nothing calls this module in production yet.
+//! The scatter build calls [`run_row_estimates`] and [`DeclaredRuns`];
+//! [`ColumnarPartBuilder`] and [`ScatterRows`] have no production caller.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -37,13 +46,14 @@ use ravel_logseg::key_index::KeyType;
 use ravel_logseg::writer::{ObjectIdentity, WriteStats};
 use ravel_logseg::{
     AttrValue, ColumnarLogBatch, DynCells, DynColumn, LogSegError, LogStreamId, RlogWriter,
-    RowBlock,
+    RowBlock, RunLogBatch,
 };
 use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 
 use super::{
-    ATTR_SLOT_BYTES, DeclaredSchema, DeclaredStatAccum, PartBuilder, PartWriterSettings,
-    PendingValue, RECORD_SLOT_BYTES, RangeCutter, Running, alloc_estimate, attr_value_estimate,
+    ATTR_SLOT_BYTES, ColumnAccum, DeclaredSchema, DeclaredStatAccum, PartBuilder,
+    PartWriterSettings, PendingValue, RECORD_SLOT_BYTES, RangeCutter, Running, RunningValue,
+    alloc_estimate, attr_value_estimate,
 };
 #[cfg(doc)]
 use super::{PartSink, estimate_record, estimate_stored_record};
@@ -253,6 +263,73 @@ pub(super) fn row_estimates(
     batch: &ColumnarLogBatch,
     stream_blob_lens: &[usize],
 ) -> Result<Vec<u64>, ScatterError> {
+    let (mut est, attr_counts) = row_terms(batch, stream_blob_lens)?;
+    add_slot_terms(&mut est, &attr_counts);
+    Ok(est)
+}
+
+/// [`row_estimates`] of [`RunLogBatch::to_columnar`] of `batch`, without
+/// expanding it. A constant set's byte sum and cell count are taken once per
+/// set and added to every row of each run that names it; the attribute slot
+/// term, which is not linear in the cell count, is then taken per row over
+/// the row's cell-tier, residual and set cells together.
+pub(super) fn run_row_estimates(
+    batch: &RunLogBatch,
+    stream_blob_lens: &[usize],
+) -> Result<Vec<u64>, ScatterError> {
+    let (mut est, mut attr_counts) = row_terms(batch.cells(), stream_blob_lens)?;
+    let mut sets: Vec<(u64, u64)> = Vec::with_capacity(batch.num_sets());
+    for s in 0..batch.num_sets() {
+        let mut bytes = 0u64;
+        let pairs = batch.set(s);
+        for &(c, entry) in pairs {
+            let column = batch
+                .run_columns()
+                .get(c as usize)
+                .ok_or_else(|| invariant(format!("set {s} names run column {c}")))?;
+            bytes = bytes
+                .saturating_add(alloc_estimate(column.name().len() as u64))
+                .saturating_add(cell_estimate(column.values(), entry as usize)?);
+        }
+        sets.push((bytes, pairs.len() as u64));
+    }
+    for k in 0..batch.num_runs() {
+        let Some((rows, s)) = batch.run(k) else {
+            break;
+        };
+        let &(bytes, cells) = sets
+            .get(s as usize)
+            .ok_or_else(|| invariant(format!("run {k} names set {s}")))?;
+        if cells == 0 {
+            continue;
+        }
+        let (Some(est), Some(counts)) = (est.get_mut(rows.clone()), attr_counts.get_mut(rows))
+        else {
+            return Err(invariant(format!("run {k} passes the batch's rows")));
+        };
+        for (e, count) in est.iter_mut().zip(counts) {
+            *e = e.saturating_add(bytes);
+            *count += cells;
+        }
+    }
+    add_slot_terms(&mut est, &attr_counts);
+    Ok(est)
+}
+
+/// The attribute slot term of each row, added last: one allocation of
+/// `count * ATTR_SLOT_BYTES` over all of a row's attributes.
+fn add_slot_terms(est: &mut [u64], attr_counts: &[u64]) {
+    for (e, &count) in est.iter_mut().zip(attr_counts) {
+        *e = e.saturating_add(alloc_estimate(count.saturating_mul(ATTR_SLOT_BYTES)));
+    }
+}
+
+/// Every term of [`row_estimates`] but the slot term, and each row's
+/// attribute count, over the batch's residuals and dynamic column cells.
+fn row_terms(
+    batch: &ColumnarLogBatch,
+    stream_blob_lens: &[usize],
+) -> Result<(Vec<u64>, Vec<u64>), ScatterError> {
     let n = batch.num_rows;
     if stream_blob_lens.len() != batch.stream_ids.len() {
         return Err(invariant(format!(
@@ -302,10 +379,7 @@ pub(super) fn row_estimates(
             slot += 1;
         }
     }
-    for (e, count) in est.iter_mut().zip(attr_counts) {
-        *e = e.saturating_add(alloc_estimate(count.saturating_mul(ATTR_SLOT_BYTES)));
-    }
-    Ok(est)
+    Ok((est, attr_counts))
 }
 
 /// One batch's declared columns under `schema`, walked one row at a time in
@@ -447,6 +521,312 @@ impl<'a> DeclaredCells<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// One occurrence of a declared name on a row: the declared column, the
+/// occurrence's type byte, and its value.
+type Occurrence = (usize, u8, PendingValue);
+
+/// [`DeclaredCells`] over a [`RunLogBatch`]: rows folded in row order leave
+/// each declared column's running statistics in an accumulator where
+/// [`DeclaredCells`] over [`RunLogBatch::to_columnar`] leaves them, without
+/// expanding the batch. A set's declared occurrences are
+/// resolved once per set. A stretch of consecutive rows folded into one
+/// accumulator that carry one set, belong to one stream and hold no declared
+/// occurrence in the cell tier or the residuals is folded once, with its row
+/// count; every other row is folded on its own.
+pub(super) struct DeclaredRuns<'a> {
+    batch: &'a RunLogBatch,
+    /// `(declared column index, type byte, dynamic column, next cell slot)`
+    /// for every cell-tier dynamic column whose name is declared.
+    cols: Vec<(usize, u8, &'a DynColumn, usize)>,
+    /// Per set, its declared occurrences, one per declared column: the
+    /// highest type byte of that name, which FIELD_DIR order lists last.
+    sets: Vec<Vec<Occurrence>>,
+    /// The run holding `next_row`, or a run before it.
+    run: usize,
+    next_row: usize,
+    /// One row's occurrences, reused.
+    scratch: Vec<Occurrence>,
+}
+
+/// The value of a declared occurrence at cell `at` of `cells`.
+fn pending_at(cells: &DynCells, at: usize) -> Option<PendingValue> {
+    match cells {
+        DynCells::I64(v) => v.get(at).map(|v| PendingValue::I64(*v)),
+        DynCells::Bool(v) => v.get(at).map(|b| PendingValue::Bool(*b)),
+        cells => (at < cells.len()).then_some(PendingValue::Other),
+    }
+}
+
+impl<'a> DeclaredRuns<'a> {
+    pub(super) fn new(
+        schema: &DeclaredSchema,
+        batch: &'a RunLogBatch,
+    ) -> Result<Self, ScatterError> {
+        let cols = batch
+            .cells()
+            .dyn_columns
+            .iter()
+            .filter_map(|c| {
+                let i = *schema.index.get(c.name.as_str())?;
+                Some((i, c.field_type.to_u8(), c, 0))
+            })
+            .collect();
+        let mut sets = Vec::with_capacity(batch.num_sets());
+        for s in 0..batch.num_sets() {
+            let mut found: Vec<Occurrence> = Vec::new();
+            for &(c, entry) in batch.set(s) {
+                let column = batch
+                    .run_columns()
+                    .get(c as usize)
+                    .ok_or_else(|| invariant(format!("set {s} names run column {c}")))?;
+                let Some(&i) = schema.index.get(column.name()) else {
+                    continue;
+                };
+                let value = pending_at(column.values(), entry as usize).ok_or_else(|| {
+                    invariant(format!(
+                        "run column {:?} has no entry {entry}",
+                        column.name()
+                    ))
+                })?;
+                found.push((i, column.field_type().to_u8(), value));
+            }
+            found.sort_by_key(|&(i, ty, _)| (i, ty));
+            let mut resolved: Vec<Occurrence> = Vec::with_capacity(found.len());
+            for o in found {
+                match resolved.last_mut() {
+                    Some(last) if last.0 == o.0 => *last = o,
+                    _ => resolved.push(o),
+                }
+            }
+            sets.push(resolved);
+        }
+        Ok(Self {
+            batch,
+            cols,
+            sets,
+            run: 0,
+            next_row: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Fold rows `rows`, the next rows not yet folded, into `accum`.
+    pub(super) fn observe_rows(
+        &mut self,
+        accum: &mut DeclaredStatAccum,
+        rows: Range<usize>,
+    ) -> Result<(), ScatterError> {
+        if rows.start != self.next_row || rows.end > self.batch.num_rows() {
+            return Err(invariant(format!(
+                "declared fold of rows {rows:?} at row {} of {}",
+                self.next_row,
+                self.batch.num_rows()
+            )));
+        }
+        let cells = self.batch.cells();
+        let fold = !accum.cols.is_empty();
+        // `(set, stream ref, rows)` of the stretch not yet folded.
+        let mut pending: Option<(u32, u32, u64)> = None;
+        for row in rows.clone() {
+            let set = loop {
+                match self.batch.run(self.run) {
+                    Some((r, s)) if r.end > row => break s,
+                    Some(_) => self.run += 1,
+                    None => return Err(invariant(format!("row {row} is in no run"))),
+                }
+            };
+            self.scratch.clear();
+            for (i, ty, col, slot) in &mut self.cols {
+                if !col.validity.get(row) {
+                    continue;
+                }
+                let at = *slot;
+                *slot += 1;
+                let value = pending_at(&col.cells, at)
+                    .ok_or_else(|| invariant(format!("column {:?} has no cell {at}", col.name)))?;
+                self.scratch.push((*i, *ty, value));
+            }
+            if !fold {
+                continue;
+            }
+            let stream_ref = *cells
+                .stream_refs
+                .get(row)
+                .ok_or_else(|| invariant(format!("row {row} has no stream")))?;
+            let residuals = cells
+                .residual_attrs
+                .get(row)
+                .ok_or_else(|| invariant(format!("row {row} has no residual list")))?;
+            let schema = &accum.schema;
+            let declared_residual = residuals
+                .iter()
+                .any(|(name, _)| schema.index.contains_key(name.as_str()));
+            if self.scratch.is_empty() && !declared_residual {
+                match &mut pending {
+                    Some((s, r, count)) if *s == set && *r == stream_ref => *count += 1,
+                    _ => {
+                        if let Some(p) = pending.take() {
+                            self.fold_stretch(accum, p)?;
+                        }
+                        pending = Some((set, stream_ref, 1));
+                    }
+                }
+                continue;
+            }
+            if let Some(p) = pending.take() {
+                self.fold_stretch(accum, p)?;
+            }
+            let set_occurrences = self
+                .sets
+                .get(set as usize)
+                .ok_or_else(|| invariant(format!("row {row} names set {set}")))?;
+            self.scratch.extend_from_slice(set_occurrences);
+            self.scratch.sort_by_key(|&(i, ty, _)| (i, ty));
+            let stream_id = stream_of(cells, stream_ref)?;
+            let schema = Arc::clone(&accum.schema);
+            let residual_winners = residuals.iter().filter_map(|(name, value)| {
+                let i = *schema.index.get(name.as_str())?;
+                Some((
+                    i,
+                    match value {
+                        AttrValue::I64(v) => PendingValue::I64(*v),
+                        AttrValue::Bool(b) => PendingValue::Bool(*b),
+                        _ => PendingValue::Other,
+                    },
+                ))
+            });
+            let occurrences = self.scratch.iter().map(|&(i, _, v)| (i, v));
+            fold_occurrences(accum, occurrences.chain(residual_winners), stream_id, 1);
+        }
+        if let Some(p) = pending.take() {
+            self.fold_stretch(accum, p)?;
+        }
+        self.next_row = rows.end;
+        Ok(())
+    }
+
+    /// Fold `rows` rows of set `set` and stream ref `stream_ref`, none
+    /// holding a declared occurrence outside the set, at once.
+    fn fold_stretch(
+        &self,
+        accum: &mut DeclaredStatAccum,
+        (set, stream_ref, rows): (u32, u32, u64),
+    ) -> Result<(), ScatterError> {
+        let occurrences = self
+            .sets
+            .get(set as usize)
+            .ok_or_else(|| invariant(format!("a run names set {set}")))?;
+        let stream_id = stream_of(self.batch.cells(), stream_ref)?;
+        fold_occurrences(
+            accum,
+            occurrences.iter().map(|&(i, _, v)| (i, v)),
+            stream_id,
+            rows,
+        );
+        Ok(())
+    }
+}
+
+fn stream_of(batch: &ColumnarLogBatch, stream_ref: u32) -> Result<LogStreamId, ScatterError> {
+    batch
+        .stream_ids
+        .get(stream_ref as usize)
+        .copied()
+        .ok_or_else(|| invariant(format!("stream ref {stream_ref} past the batch's streams")))
+}
+
+/// Fold `rows` identical rows of stream `stream_id` into `accum`, each
+/// holding `occurrences` in record order, last occurrence of a name winning,
+/// as [`DeclaredStatAccum::observe_record`] folds each of them.
+fn fold_occurrences(
+    accum: &mut DeclaredStatAccum,
+    occurrences: impl Iterator<Item = (usize, PendingValue)>,
+    stream_id: LogStreamId,
+    rows: u64,
+) {
+    let DeclaredStatAccum {
+        schema,
+        cols,
+        touched,
+        epoch,
+    } = accum;
+    *epoch += 1;
+    touched.clear();
+    for (i, value) in occurrences {
+        let Some(c) = cols.get_mut(i) else {
+            continue;
+        };
+        if c.mention_epoch != *epoch {
+            c.mention_epoch = *epoch;
+            touched.push(i);
+        }
+        c.pending = Some(value);
+    }
+    for &i in touched.iter() {
+        let Some(c) = cols.get_mut(i) else {
+            continue;
+        };
+        let winner = c.pending.take();
+        match (schema.cols[i].1, winner) {
+            (DeclaredStatType::I64, Some(PendingValue::I64(v))) => observe_i64(c, v, rows),
+            (DeclaredStatType::Bool, Some(PendingValue::Bool(b))) => observe_bool(c, b, rows),
+            _ => {}
+        }
+    }
+    for (i, value) in schema.fallbacks_for(stream_id) {
+        let Some(c) = cols.get_mut(*i) else {
+            continue;
+        };
+        if c.mention_epoch == *epoch {
+            continue;
+        }
+        match value {
+            DeclaredStatValue::I64(v) => observe_i64(c, *v, rows),
+            DeclaredStatValue::Bool(b) => observe_bool(c, *b, rows),
+        }
+    }
+}
+
+/// `rows` observations of `v`, as many [`Running::observe`] calls leave it.
+fn observe_i64(c: &mut ColumnAccum, v: i64, rows: u64) {
+    if rows == 0 {
+        return;
+    }
+    let run = c.i64_run.get_or_insert_with(|| {
+        let mut run = Running::start(v);
+        run.non_null = 0;
+        run.zero_count = 0;
+        run.sum = 0;
+        run
+    });
+    run.min = run.min.min(v);
+    run.max = run.max.max(v);
+    run.non_null += rows;
+    if v.is_zero() {
+        run.zero_count += rows;
+    }
+    run.sum += i128::from(v) * i128::from(rows);
+}
+
+/// `rows` observations of `b`, as many [`Running::observe`] calls leave it.
+fn observe_bool(c: &mut ColumnAccum, b: bool, rows: u64) {
+    if rows == 0 {
+        return;
+    }
+    let run = c.bool_run.get_or_insert_with(|| {
+        let mut run = Running::start(b);
+        run.non_null = 0;
+        run.zero_count = 0;
+        run
+    });
+    run.min = run.min.min(b);
+    run.max = run.max.max(b);
+    run.non_null += rows;
+    if b.is_zero() {
+        run.zero_count += rows;
     }
 }
 
