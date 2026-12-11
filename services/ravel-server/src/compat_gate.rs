@@ -223,9 +223,10 @@ pub async fn enforce(
                 family,
                 watermark_unix_ns,
                 now_unix_ns,
-                "the late-write watermark is older than 7 days: the daily late-write pass in \
-                 `--mode maintain` has not completed recently; starting anyway (ADR-4233 \
-                 decision 7)"
+                "the late-write watermark is older than 7 days: the daily late-write pass of \
+                 the maintenance loop (`--mode maintain`, and `--mode all` without \
+                 `--disable-maintenance`) has not completed recently; starting anyway \
+                 (ADR-4233 decision 7)"
             );
         }
         families.push(CertifiedFamily {

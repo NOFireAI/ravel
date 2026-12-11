@@ -841,9 +841,11 @@ re-listing of the commit records instead. Only a process that runs the
 maintenance loop runs compaction, retention, the sweep, and the scrubber: a
 `maintain` mode process, and an `all` mode process not started with
 `--disable-maintenance`. A deployment with no such process deletes no
-durable data. Its one delete is the
-admission reconcile's reap of dead ingest processes' admission snapshots,
-which are mutable per-process state, not published data.
+durable data. What it still deletes is mutable per-process and scratch
+state, not published data: the admission reconcile's reap of dead ingest
+processes' admission snapshots, and the scratch object an HTTP Parquet table
+statement's bucket probe writes under `sys/pq-probe/`
+(docs/deletion-and-gc.md).
 
 A retention tombstone in a sealed part that carries key-index leaves is
 excluded logically by listing its hour in the part's `retired_hours`

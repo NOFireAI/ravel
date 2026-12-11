@@ -74,6 +74,9 @@ the sweep and the fold for a unit run in the same process.
    every discovered tenant under its solo live set, which is today's
    behavior exactly. A deployment that runs several `all` replicas keeps
    today's duplicated fold cost, and the maintenance guide says so.
+   (The default-mode maintenance amendment below supersedes the first
+   sentence's second clause: an `all` process now runs the maintenance loop
+   and its heartbeat unless started with `--disable-maintenance`.)
 
 4. **A deployment with no maintain process and no `all` process never
    folds.** That is stated, not softened. Correctness is unaffected: resolve
@@ -308,7 +311,8 @@ one maintain process, are queued for the fold and stay queued until folds of
 the pair that are not no-ops take them, at most
 `frontier_reconcile_max_hours` of the oldest per fold, unless the process
 restarts or the queue evicts them first. In `--mode all` no maintain loop
-runs, and a maintain process whose scheduled fold is disabled hands its
+runs (only with `--disable-maintenance`, since the default-mode maintenance
+amendment below), and a maintain process whose scheduled fold is disabled hands its
 sweeps no queue, so in neither is anything swept into the queue and no hold
 reaches the fold this way. A hold on another shard swept by another
 process reaches no fold and its inputs stay held until the fold's frontier
@@ -403,3 +407,41 @@ sweep that keeps failing still reaches the stalled-unit gauge. The cost is
 placement: a pair's sweep work concentrates on its shard 0 owner, and stays
 balanced across processes over many pairs because rendezvous hashing spreads
 shard 0 of each pair. No key layout, mode gate or hold rule changes.
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-10-05): the refold channel holds for shard 0 only" pointer="default-mode maintenance amendment" -->
+
+Decision 3 said an `all` process runs no maintenance loop and writes no
+heartbeat, and the 2026-10-05 refold channel amendment said no maintain loop
+runs in `--mode all`. ADR-3130's default-mode maintenance amendment changed
+that: `Cli::runs_maintenance` is true in `maintain`, and in `all` unless
+`--disable-maintenance` is set. The fold rules of this ADR are unchanged;
+what changes is which live set an `all` process folds under, and whether its
+sweeps feed its fold.
+
+1. **An `all` process folds under its maintenance loop's live set.**
+   `start` hands the same live-set `watch` channel to the fold and to
+   `maintain::spawn` in every mode (`services/ravel-server/src/lib.rs`, the
+   `live_set_tx` built beside `maintain_worker`), so an `all` process that
+   runs the loop folds exactly as decision 1 describes for a maintain
+   process. With a `--maintain-key-file` it shares with other maintaining
+   processes, it writes a heartbeat signed under that file, and those
+   processes partition the pairs among themselves. Without the file it signs
+   under a key it generates at startup that no other process verifies, so
+   its live set stays `{self}`, it owns every pair, and decision 3's
+   unpartitioned fold holds. Started with `--disable-maintenance`, it runs
+   no loop and writes no heartbeat; nothing publishes on the channel and it
+   folds every pair under its solo live set, which is decision 3 as written.
+2. **A maintaining `all` process feeds its own refold queue.**
+   `fold::refold_queue_for_maintain` hands the queue to the maintenance loop
+   wherever the scheduled fold runs with the fold enabled, and `all` is such
+   a mode, so the sweeps and erasure pass of a maintaining `all` process
+   queue held hours for its fold as a maintain process's do. Only an `all`
+   process started with `--disable-maintenance`, which runs no loop, and a
+   maintaining process started with `--disable-fold`, which hands its loop no
+   queue, send nothing to the fold this way.
+
+Decisions 4 and 5 stand: a deployment with neither a maintain nor an `all`
+process never folds, and the fold liveness family renders in `maintain` and
+`all` whatever `--disable-maintenance` says.

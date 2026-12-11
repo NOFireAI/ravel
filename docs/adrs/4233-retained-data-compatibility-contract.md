@@ -441,8 +441,9 @@ oldest release that can still read the store after the change.
 - Listings used by the walk, the re-audit and the census are strict: a key
   the census cannot address, a failed page, or a truncated listing fails
   the run instead of shortening the population.
-- `ravel-server --mode maintain --background-migrate` runs the same walk as
-  a low-priority maintenance unit under the existing cost budget, so
+- `ravel-server --mode maintain --background-migrate` (or a maintaining
+  `--mode all`, per the default-mode maintenance amendment below) runs the
+  same walk as a low-priority maintenance unit under the existing cost budget, so
   convergence does not need a CLI host. The cursor stays advisory (resume
   from it, or from the start, is correct: a bucket already converted has
   nothing raw-served below the version).
@@ -565,7 +566,8 @@ For a class A family:
     7 days only warns and sets `ravel_compat_late_write_watermark_age_seconds`,
     so a long maintenance outage does not stop processes from restarting
     (the gauge is rendered in maintain mode only: see the late-write budget
-    correction below).
+    correction below, and the default-mode maintenance amendment below,
+    which renders it in a maintaining `all` process too).
   - A late write is never a silent wrong answer: its object fails closed
     typed at read time and the retention version hold keeps it. The remedy
     is to roll back to the release that reads both versions, `migrate`, and
@@ -1154,7 +1156,8 @@ pass, and unexamined records never fall behind the watermark. Operators
 watch 'ravel_compat_late_write_watermark_age_seconds{family}': now minus
 the watermark, computed at scrape time, rendered in maintain mode only,
 absent without a certificate. The startup gate in other modes only logs the
-7-day warning.
+7-day warning. (The default-mode maintenance amendment below widens "maintain
+mode only" to every process that runs the maintenance loop.)
 
 ## Amendment (2026-11-18): the unmarked-bucket refusal (issue #4399)
 
@@ -1176,3 +1179,35 @@ This amendment narrows which stores are fresh; it does not change what
 happens to one. Nothing writes `sys/compat` on a fresh outcome today, so a
 fresh store is not yet bootstrapped into the contract as the paragraph says;
 issue #4483 tracks that bootstrap.
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="6. Migration under activation|7. Retiring a reader requires a certificate that stays checkable|Amendment (2026-11-18): correction to decision 7, the late-write pass budget and gauge (issue #4399)" pointer="default-mode maintenance amendment" -->
+
+Decision 7 and the late-write budget correction say
+`ravel_compat_late_write_watermark_age_seconds` is rendered in maintain mode
+only, and decision 6 names `--mode maintain` as the process that runs
+`--background-migrate`. Both were written while only `--mode maintain` ran
+the maintenance loop. ADR-3130's default-mode maintenance amendment changed
+that: `Cli::runs_maintenance` (`services/ravel-server/src/config.rs`) is
+true in `maintain`, and in `all` unless `--disable-maintenance` is set.
+
+1. **The compat maintenance units run wherever the maintenance loop runs.**
+   The late-write pass, certify finalization and the background migrate
+   unit (`services/ravel-server/src/compat_maintain.rs`) run in a
+   maintaining `all` process exactly as in a maintain process, on a bucket
+   whose processes hold the deployment key. `--background-migrate` is
+   accepted wherever the loop runs and refused, at validation, in `gateway`,
+   `query` and `all --disable-maintenance`.
+2. **The late-write gauges render wherever those units run.**
+   `render_compat_family` (`services/ravel-server/src/metrics.rs`) returns
+   before the late-write and finalization families unless its
+   `runs_maintenance` argument is set, and `/metrics` sets it exactly where
+   `start` builds the maintenance ownership metrics, which is where
+   `ServerConfig::runs_maintenance` holds. So
+   `ravel_compat_late_write_watermark_age_seconds` renders in `maintain` and
+   in `all` without `--disable-maintenance`, and stays absent without a
+   certificate. In `gateway`, `query` and `all --disable-maintenance` the
+   startup gate still only logs the 7-day warning.
+
+The pass, its budget, the watermark and the certificate are unchanged.
