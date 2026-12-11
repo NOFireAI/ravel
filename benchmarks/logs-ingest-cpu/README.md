@@ -260,6 +260,9 @@ with each of three landed encoder and merge changes reverted in turn (issue
 cluster shape with and without the identity-body decode from the contiguous
 slice (issue #4958); every run with that change fell below the cluster band's
 27 µs floor, and issue #4988 tracks moving the band.
+[writer-order-flush-2026-12-11.md](writer-order-flush-2026-12-11.md)
+measures the cluster shape with and without a row flush handing the writer
+its rows already in the writer's order (issue #3853).
 
 ## Runs of 2026-12-07, both shapes
 

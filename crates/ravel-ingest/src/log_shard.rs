@@ -485,9 +485,8 @@ enum FlushRowOrder {
     Arrival,
     /// The order the writer sorts an object without a clustering key into:
     /// by stream id, then timestamp, ties in arrival order. The writer's
-    /// stable sort then keeps every row where it is, so its column build,
-    /// page encode and bloom read the rows in sequence, and the object is
-    /// the one the arrival order writes.
+    /// stable sort on the same key then moves no row, and the object is the
+    /// one the arrival order writes.
     Writer,
 }
 
@@ -8173,7 +8172,7 @@ mod tests {
     }
 
     /// #3853: under a clustering key the flush leaves its rows in arrival
-    /// order, which here is neither the clustered nor the unclustered order.
+    /// order, which here differs from the writer's unclustered order.
     #[tokio::test]
     async fn a_clustered_row_flush_hands_the_writer_its_rows_in_arrival_order() {
         assert_eq!(
