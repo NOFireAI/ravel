@@ -224,10 +224,12 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     let heap = match cluster.first() {
         Some(first) => {
             let h = heap_bytes(first)?;
+            let attr_entries: usize = first.iter().map(|r| r.attrs.len()).sum();
             eprintln!(
-                "heap at push, cluster flush 0 ({} rows): R cell batch {} B, RUN-B run batch {} B, \
-                 RUN-B classification scratch {} B, RUN-B-CAP run batch {} B",
+                "heap at push, cluster flush 0 ({} rows, {} attribute entries): R cell batch {} B, \
+                 RUN-B run batch {} B, RUN-B classification scratch {} B, RUN-B-CAP run batch {} B",
                 first.len(),
+                attr_entries,
                 h.r_batch,
                 h.run_b_batch,
                 h.run_b_scratch,
@@ -235,6 +237,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             );
             json!({
                 "rows": first.len(),
+                "attr_entries": attr_entries,
                 "r_batch": h.r_batch,
                 "run_b_batch": h.run_b_batch,
                 "run_b_scratch": h.run_b_scratch,
