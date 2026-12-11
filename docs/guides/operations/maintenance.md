@@ -33,8 +33,9 @@ and [which processes fold](#which-processes-fold) covers the catalog fold.
 ## Running the maintenance loop
 
 **Continuously.** `ravel-server --mode maintain` runs the loop per tenant, over
-all three signals and every shard, on `--maintain-interval-secs` (default 300).
-It needs a backend that reports the `multipart` capability. It serves no
+all three signals and every shard, and pauses `--maintain-interval-secs`
+(default 300) after a pass that compacted nothing; see
+[how passes are paced](#how-passes-are-paced). It needs a backend that reports the `multipart` capability. It serves no
 ingest or query routes, and it still binds `--listen-http` for liveness.
 It also requires `--maintain-key-file`, the keys that sign and verify the
 registry records maintain processes divide the work through, and refuses to
@@ -68,6 +69,58 @@ covers running more than one:
 
 `--mode maintain` still refuses to start without `--maintain-key-file`.
 
+### How passes are paced
+
+What the last pass did decides when the next one starts:
+
+- A pass that compacted a bucket is followed at once, since more sealed work
+  may be waiting.
+- A pass that compacted nothing pauses `--maintain-interval-secs` (plus up to
+  10% jitter) when any owned unit's scan failed, so a failing pass cannot
+  spin, and when it found nothing to do.
+- A pass that compacted nothing, failed nowhere and left units deferred by
+  compaction admission is followed at once, but not twice in a row: the second
+  such pass in a row pauses the interval.
+- "At once" never means sooner than one second after the previous pass
+  started. That floor is fixed; no flag changes it.
+
+On a node that ingests continuously, compaction of a backlog of sealed hours is
+therefore no longer held to one pass per interval. The price is more
+object-store requests while the backlog drains.
+
+Not everything runs on a pass that starts at once. A pass runs everything
+when no pass has yet run everything since the process (or the loop, after a
+restart) started, or when at least `--maintain-interval-secs` has passed since
+the last such pass started; a loop paced at the interval therefore runs
+everything on every pass, as before. A pass that runs everything runs tenant
+discovery, each tenant's legal-hold refresh and the retention and compaction
+scan of every owned unit, and then the per-interval work: the shard sweeps, the
+idempotency-marker and catalog-object sweeps, the erasure pass, the query-audit
+and alert shards, the query-worker heartbeat reap, the memo snapshot write and
+the stalled-unit count behind `--maintain-stalled-after-intervals`. A pass that
+starts at once in between runs only discovery, the legal-hold refresh and the
+retention and compaction scan. Where this guide says a sweep or the erasure
+pass runs on every tick, it runs on every pass that runs the per-interval work.
+The erasure and catalog-hold gauges keep the values that pass computed until
+the next one. The worker heartbeat and the catalog fold run on their own
+timers and are unaffected.
+
+What a pass that starts at once and finds little costs: one delimited LIST of
+`t/` and each tenant's lifecycle read for discovery; per tenant, the legal-hold
+refresh; per tenant and signal, the shard-count provisioning check and the
+shard-generation read; per owned unit, one delimited LIST of the shard's hours
+and the tenant's retention-window read; and per sealed head or tail hour, a
+LIST of the hour, a GET of each of its commit, compaction and rewrite records
+when the tenant has a retention window (once tombstoned, its tombstone
+instead, and its rewrite records until the memo holds their answer), and, when retention leaves the hour live, the compaction check's
+own LIST of the hour. A head hour not yet sealed, and an interior hour the
+memo holds as done, cost no request. So with a retention window set, every
+such pass reads every record of each owned unit's sealed head hours. The
+one-second floor bounds a loop that compacts one small bucket per pass to that
+set of requests once a second, and the run of passes ends once a pass
+compacts nothing, apart from the one extra pass a pass that only deferred
+units buys.
+
 `--maintain-tenant <name>`, repeatable, restricts the loop. With neither it
 nor `--tenant-token` or `--tenant-token-file` set, the loop maintains every
 tenant that storage holds data for, so a deployment that authenticates
@@ -85,7 +138,7 @@ visible:
 
 | Flag | Default | What to change it for |
 |---|---|---|
-| `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
+| `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
@@ -96,7 +149,7 @@ visible:
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--no-maintain-rlog-scatter` | route on | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--no-maintain-scratch-dir` | default directory on | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
-| `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. |
+| `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. Only passes that run the per-interval work count, so the threshold stays a number of intervals while passes run back to back. |
 | `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
 
 **One-shot.** Every loop also has a `ravel-cli` form, for inspection or to run
