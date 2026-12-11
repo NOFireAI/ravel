@@ -649,3 +649,9 @@ census of one log bucket").
   scatter route with one worker, dropping the stream-constant cells (70.5 %)
   takes the mean CPU per input row from 19.42 to 10.11 us (B over A 0.521).
   No kill criterion of the pre-registration fired.
+- [run-form-spill-2026-12-11.md](run-form-spill-2026-12-11.md): the scatter
+  spill in run form (RS-S2, issue #3853) on the same thirty objects, one
+  core. Both registered bands missed: the spill took 1.107 of main's CPU per
+  input row and the whole process 1.029, with identical output. At the
+  default set cap the gather admits 0.316 of attribute cells run-form; with
+  the cap lifted, 0.723 and a spill at 0.926 of main's.
