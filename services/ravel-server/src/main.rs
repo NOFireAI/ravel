@@ -437,15 +437,13 @@ async fn main() -> anyhow::Result<()> {
     // Held until main returns, and by the maintenance loop, which recovers it
     // before each pass: the default scratch directory's owner lock is what
     // keeps another process's startup sweep from removing it.
-    let default_scratch = if matches!(cli.mode, Mode::Maintain) {
-        ravel_server::maintain_scratch::establish_maintain_scratch(
-            &mut compactor,
-            cli.resolve_maintain_scratch_dir(),
-            &ravel_server::maintain_scratch::ScratchHost::system(),
-        )?
-    } else {
-        None
-    };
+    // A process that runs no maintenance loop resolves no directory here.
+    let default_scratch = ravel_server::maintain_scratch::establish_process_scratch(
+        &cli,
+        &mut compactor,
+        &std::env::temp_dir(),
+        &ravel_server::maintain_scratch::ScratchHost::system(),
+    )?;
     let claim_lease_duration = compactor.claim_lease_duration;
     // ADR-1029 decision 3: a lease shorter than twice the time to encode and
     // PUT the largest L1 part at a conservative rate can expire, and be
@@ -1379,6 +1377,13 @@ mod tests {
                 .matches(concat!("matches!(cli.mode, ", "Mode::Maintain)"))
                 .count(),
             0
+        );
+        assert_eq!(
+            main_src
+                .matches(concat!("maintain_scratch::", "establish_process_scratch("))
+                .count(),
+            1,
+            "the scratch directory, which resolves none where no loop runs"
         );
     }
 

@@ -2182,9 +2182,18 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
 
                     // A unit of the last pass that found the default scratch
                     // directory changed refused itself; this pass gets a fresh
-                    // one (at most one per pass).
-                    if let Some(scratch) = &default_scratch {
-                        scratch.recover(&crate::maintain_scratch::ScratchHost::system());
+                    // one (at most one per pass), off the async worker. A panic
+                    // in it reaches the cycle's guard as one here would.
+                    if let Some(scratch) = &default_scratch
+                        && let Err(e) = crate::maintain_scratch::recover_off_worker(scratch).await
+                    {
+                        if e.is_panic() {
+                            std::panic::resume_unwind(e.into_panic());
+                        }
+                        tracing::warn!(
+                            error = %e,
+                            "maintenance: the default scratch directory check did not run"
+                        );
                     }
 
                     // Latest live set from the heartbeat task (fail-open: the

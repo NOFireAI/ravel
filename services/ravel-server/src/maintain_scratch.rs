@@ -3,7 +3,8 @@
 //! and reclaiming the ones dead processes left (ADR-3853, scatter default
 //! amendment).
 //!
-//! A `--mode maintain` process without `--maintain-scratch-dir` or
+//! A process that runs the maintenance loop (`--mode maintain`, and `--mode
+//! all` without `--disable-maintenance`) without `--maintain-scratch-dir` or
 //! `--no-maintain-scratch-dir` scratches under
 //! `ravel-maintain-scratch-<pid>-<suffix>` in the system temporary directory
 //! ([`crate::config::default_maintain_scratch_dir`]), the suffix 64 random
@@ -190,6 +191,25 @@ impl DefaultScratch {
     }
 }
 
+/// [`DefaultScratch::recover`] for this process on this host, run on tokio's
+/// blocking pool so its directory create, lock and retry pauses never stall
+/// an async worker, with its warnings logged to the caller's tracing
+/// dispatcher. The maintenance loop awaits it before each pass, so the pass
+/// starts only once it has run, and a pass still establishes at most one
+/// directory. `Err` only when the blocking task itself failed.
+pub async fn recover_off_worker(
+    scratch: &Arc<DefaultScratch>,
+) -> Result<Option<ScratchRecovery>, tokio::task::JoinError> {
+    let scratch = Arc::clone(scratch);
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || {
+            scratch.recover(&ScratchHost::system())
+        })
+    })
+    .await
+}
+
 /// Why a sweep left a matching sibling in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
@@ -290,8 +310,8 @@ pub fn default_scratch_cap(available: u64) -> u64 {
     available / 2
 }
 
-/// Set up the scratch directory `resolved` names for a `--mode maintain`
-/// process, writing the outcome into `compactor`. For the default directory,
+/// Set up the scratch directory `resolved` names for a process that runs the
+/// maintenance loop, writing the outcome into `compactor`. For the default directory,
 /// return what the process holds for its life: the caller keeps it and calls
 /// [`DefaultScratch::recover`] before each maintenance pass.
 ///
@@ -342,6 +362,25 @@ pub fn establish_maintain_scratch(
             }
         },
     }
+}
+
+/// [`establish_maintain_scratch`] for the directory a process started with
+/// `cli` resolves under `temp_dir` ([`Cli::resolve_maintain_scratch_dir_in`]),
+/// named for `host`'s process id and suffix. This is what `main` runs at
+/// startup. A process that does not run the maintenance loop
+/// ([`Cli::runs_maintenance`]) resolves no directory, so it creates none,
+/// sweeps no sibling, logs nothing and holds nothing.
+///
+/// [`Cli::resolve_maintain_scratch_dir_in`]: crate::config::Cli::resolve_maintain_scratch_dir_in
+/// [`Cli::runs_maintenance`]: crate::config::Cli::runs_maintenance
+pub fn establish_process_scratch(
+    cli: &crate::config::Cli,
+    compactor: &mut ravel_maintain::CompactorConfig,
+    temp_dir: &Path,
+    host: &ScratchHost<'_>,
+) -> anyhow::Result<Option<Arc<DefaultScratch>>> {
+    let resolved = cli.resolve_maintain_scratch_dir_in(temp_dir, host.pid, (host.suffix)());
+    establish_maintain_scratch(compactor, resolved, host)
 }
 
 /// [`establish_maintain_scratch`] for the default directory first named
@@ -1169,6 +1208,108 @@ mod tests {
         assert_eq!(default_scratch_cap(u64::MAX), u64::MAX / 2);
     }
 
+    /// What [`establish_process_scratch`] did for a process started with
+    /// `args` and no scratch flag, under a temporary directory that holds one
+    /// stale sibling a dead process left: the temporary directory, the
+    /// sibling, what the process holds, the compactor, the log and the
+    /// temporary directory's entries afterwards, sorted.
+    #[allow(clippy::type_complexity)]
+    fn start_process(
+        args: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        Option<Arc<DefaultScratch>>,
+        ravel_maintain::CompactorConfig,
+        CapturedLog,
+        Vec<PathBuf>,
+    ) {
+        use clap::Parser;
+        let root = tempfile::tempdir().expect("tempdir");
+        let stale = stale_sibling(
+            root.path(),
+            &file_name(&named(root.path(), 4_000_000_007, 1)),
+        );
+        let mut argv = vec!["ravel-server"];
+        argv.extend_from_slice(args);
+        let cli = crate::config::Cli::try_parse_from(argv).expect("flags parse");
+        let mut compactor = ravel_maintain::CompactorConfig::default();
+        let bytes = available(1 << 30);
+        let suffix = counting();
+        let host = host(&bytes, &suffix);
+        let (out, log) =
+            capture(|| establish_process_scratch(&cli, &mut compactor, root.path(), &host));
+        let held = out.expect("startup goes on");
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(root.path())
+            .expect("list the temporary directory")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        entries.sort();
+        (root, stale, held, compactor, log, entries)
+    }
+
+    /// Startup establishes the default directory in a process that runs the
+    /// maintenance loop, the default mode (`all`) included: one owner-only
+    /// directory named for this process under the temporary directory, the
+    /// compactor's scratch root, capped at half the available bytes; the
+    /// stale sibling swept; and one `scratch directory resolved` line with
+    /// `source="default"` naming it. A process that runs no maintenance loop
+    /// (`all --disable-maintenance`, `gateway`, `query`) establishes none:
+    /// nothing is created, the stale sibling stays, the compactor has no
+    /// directory and no scratch line is logged.
+    ///
+    /// Distinguishing: a gate on `--mode maintain` alone establishes nothing
+    /// for bare `all`; establishing in every mode creates a directory and
+    /// removes the sibling under `gateway`; a gate that ignores
+    /// `--disable-maintenance` does so under `all --disable-maintenance`.
+    #[test]
+    fn startup_establishes_the_default_directory_only_where_maintenance_runs() {
+        for args in [&[][..], &["--mode", "all"][..], &["--mode", "maintain"][..]] {
+            let (root, stale, held, compactor, log, entries) = start_process(args);
+            let held = held.unwrap_or_else(|| panic!("{args:?}: established"));
+            let dir = held.path().expect("a directory");
+            assert_eq!(dir.parent(), Some(root.path()), "{args:?}");
+            assert_eq!(
+                default_scratch_dir_pid(&file_name(&dir)),
+                Some(PID),
+                "{args:?}"
+            );
+            assert_eq!(mode(&dir), 0o700, "{args:?}");
+            assert_eq!(entries, vec![dir.clone()], "{args:?}: the sibling swept");
+            assert!(!stale.exists(), "{args:?}");
+            assert_eq!(compactor.scratch_dir.as_deref(), Some(dir.as_path()));
+            assert_eq!(compactor.scratch_max_bytes, Some(1 << 29), "{args:?}");
+            assert!(compactor.established_scratch_root.is_some(), "{args:?}");
+            let resolved: Vec<_> = log
+                .lines("INFO")
+                .into_iter()
+                .filter(|line| line.contains("scratch directory resolved"))
+                .collect();
+            assert_eq!(resolved.len(), 1, "{args:?}: {resolved:?}");
+            assert_eq!(field(&resolved[0], "source"), "\"default\"", "{args:?}");
+            assert_eq!(field(&resolved[0], "dir"), dir.display().to_string());
+            assert!(log.lines("WARN").is_empty(), "{args:?}");
+        }
+
+        for args in [
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "gateway"][..],
+            &["--mode", "query"][..],
+        ] {
+            let (_root, stale, held, compactor, log, entries) = start_process(args);
+            assert!(held.is_none(), "{args:?}");
+            assert_eq!(entries, vec![stale.clone()], "{args:?}: nothing created");
+            assert!(stale.join(OWNER_LOCK_FILE).exists(), "{args:?}: not swept");
+            assert_eq!(
+                (compactor.scratch_dir, compactor.scratch_max_bytes),
+                (None, None),
+                "{args:?}"
+            );
+            assert!(compactor.established_scratch_root.is_none(), "{args:?}");
+            assert!(log.lines("scratch").is_empty(), "{args:?}");
+        }
+    }
+
     /// A configured `--maintain-scratch-dir` runs no sweep, gets no default
     /// cap and is not an established root: a stale default sibling in its
     /// parent stays.
@@ -1250,6 +1391,54 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(scratch.recover(&host), None, "one refusal, one recovery");
+    }
+
+    /// `recover_off_worker`, which the maintenance loop awaits before each
+    /// pass, runs `recover` on the blocking pool with the caller's log: with
+    /// no refusal it does nothing; after one it establishes exactly one fresh
+    /// directory, makes it the compactor's root and logs one warning to the
+    /// caller's subscriber; a further call with no new refusal does nothing.
+    ///
+    /// Distinguishing: a blocking task that does not carry the caller's
+    /// dispatcher logs the warning nowhere the caller sees, so the count
+    /// reads 0; one that skips `recover` leaves the root at the removed path.
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_off_the_worker_establishes_one_directory_per_refusal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (out, compactor, _) = establish(default_in(root.path()), None, &available(1 << 30));
+        let scratch = out.expect("startup").expect("established");
+        let old = scratch.path().expect("a directory");
+        let handle = compactor
+            .established_scratch_root
+            .clone()
+            .expect("established root");
+        assert_eq!(recover_off_worker(&scratch).await.expect("ran"), None);
+
+        std::fs::remove_dir_all(&old).expect("remove the directory");
+        handle.record_refusal(&old, &ravel_maintain::ScratchRootMismatch::Missing);
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let recovered = recover_off_worker(&scratch).await.expect("ran");
+        drop(guard);
+        let Some(ScratchRecovery::Reestablished { previous, dir, .. }) = recovered else {
+            panic!("{recovered:?}");
+        };
+        assert_eq!(previous, old);
+        assert_ne!(dir, old);
+        assert!(!old.exists(), "the old path is not created again");
+        assert_eq!(handle.current().expect("a current root").path, dir);
+        assert_eq!(log.lines("WARN").len(), 1, "logged to the caller");
+        assert_eq!(
+            recover_off_worker(&scratch).await.expect("ran"),
+            None,
+            "one refusal, one recovery"
+        );
     }
 
     /// When no fresh directory can be established after a refusal, the
