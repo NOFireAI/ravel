@@ -58,7 +58,10 @@ clamped to `budget / (900 x 2)`. (Corrected by the implementation amendment
 at the end of this file: each cache gets at most half, `--gc-max-flush-lifetime`
 does not lengthen the tail, and only gateway mode refuses the flag.)
 
-- Unset, the budget is 45 MB and every figure is today's.
+- Unset, the budget is 45 MB and every figure is today's. (Since the
+  process-wide budget amendment at the end of this file, that holds only
+  where the process has no process-wide budget; unset under one, there is no
+  per-tenant ceiling.)
 - A value below 45 MB is refused at startup, because a lower cap would make
   the entry bound smaller than today's for every deployment whose derived
   bound is the 25,000-entry cap now. (A floor exists at all because the
@@ -83,7 +86,9 @@ times the number of tenants queried at once from what the host has left
 (`MAX_RECORD_CACHE_BYTES_PER_TENANT`'s doc,
 `crates/ravel-catalog/src/config.rs`). That stays so. A per-tenant budget
 cannot be charged against a process budget without knowing how many tenants
-are queried, which is the process-wide follow-up below.
+are queried, which is the process-wide follow-up below. (The process-wide
+budget amendment at the end of this file is that follow-up: the default is
+now one budget carved from the process memory budget.)
 
 The startup log names the budget, the entry bound it gives, and the
 worst case for one actively queried tenant. Two gauges report what the record
@@ -147,7 +152,8 @@ flowchart LR
   tenants queried at once.
 - The budget is per tenant: a process with many actively queried tenants
   multiplies it. A process-wide budget with a per-tenant floor is the
-  follow-up that removes that multiplication.
+  follow-up that removes that multiplication (the process-wide budget
+  amendment at the end of this file).
 - The cache is per process and starts cold; a restart or another query
   process pays the full tail once.
 - The benchmark's per-query `io` figures (`unfolded_segments_resolved`,
@@ -177,3 +183,146 @@ Building the flag (#3513) corrected four statements in decisions 1 and 3.
   (peak tail times bytes per entry times 2 caches, plus 25%) gives 450 MB for
   a 200,000-record tail. 400 MB is the floor, not the same sum: it holds that
   tail at the planning rate with 11% margin.
+
+## Amendment (2026-12-11, #3853): the process-wide budget amendment
+
+<!-- amendment-applies: sections="1. One flag sets the per-tenant record-cache byte budget|2. The budget stays outside ADR-1170's shares, and startup says so|Consequences" pointer="process-wide budget amendment" -->
+
+This is the process-wide budget amendment. It builds the follow-up the
+Consequences name, as the default, and replaces parts of decisions 1 and 2.
+
+**Why.** The logs benchmark's harness runs a count over the last seven days
+every 15 s and must run at defaults. At the default the per-tenant
+commit-record cache holds 25,000 records (45 MB per tenant shared by the two
+caches at 900 bytes per entry), and the unfolded tail on the benchmark node
+reaches about 130,000 records at about 18 commits per second. Every poll then
+re-reads the tail minus 25,000 records, about 105,000 GETs per poll, about
+7,000 per second, which took more than one core from an ingesting node
+(measured 2026-12-11, #3853).
+
+**D1. One process-wide budget.** `--catalog-record-cache-max-bytes` sets one
+byte budget `B` over both record caches (commit and compaction) of every
+tenant (`CatalogConfig::record_cache_budget`). Unset, when the process memory
+budget is known, `B` is 2% of it and never below 90,000,000 bytes, two
+tenants of the old 45 MB (`derive_record_cache_process_max_bytes`,
+`crates/ravel-catalog/src/config.rs`). One departure from the design as
+dispatched: on a memory budget below 900,000,000 bytes the 90,000,000-byte
+minimum would be more than 10% of it, so the derived `B` is 10% there. Without
+that clamp an explicit `--memory-budget-bytes` below about 132 MB, which
+starts today, would be refused, because the four carves would reach the
+budget (decision 3 of ADR-1170). The derived figure is 2% from a
+4,500,000,000-byte memory budget up and 90,000,000 bytes between 900,000,000
+and that (`the_process_record_cache_budget_derives_in_three_bands`). When the
+memory budget is unknown there is no process-wide budget and every figure is
+the pre-amendment one: 45 MB per tenant and the derived entry bound.
+
+**D2. No derived entry bound under it.** With `B` on, a tenant's caches are no
+longer capped by the derived entry bound: the derivation models a flush
+cadence that size-triggered flushes exceed (decision 1), so it binds below the
+real tail. A tenant's caches grow as its resolves need, each entry charged at
+what it holds, until the process total reaches `B`. This replaces decision 1's
+"the entry bound is `min(derived, budget / 1800)`" wherever `B` is on and the
+per-tenant flag is unset.
+
+**D3. A per-tenant floor and one least-recently-used order.** Each tenant's
+cache keeps a floor of 10,000 entries at the 900-byte planning rate,
+9,000,000 bytes per cache and 18,000,000 per tenant
+(`RECORD_CACHE_FLOOR_BYTES_PER_CACHE`). Both caches of every tenant now share
+one store, one lock and one recency clock (`RecordCaches`,
+`crates/ravel-catalog/src/cache.rs`), and the compaction-record cache evicts
+least recently used rather than in insertion order. After each admission that
+puts the total above `B`, eviction takes the least recently used entry across
+every tenant and both caches, from a cache that keeps at least its floor after
+giving it up, until the total is inside `B` or no cache can give one up. The
+order is exact, not approximated: each eviction compares the oldest entry of
+every partition, so its cost is one comparison per (tenant, cache) partition,
+paid only while the total is above `B`. A lookup only refreshes recency and
+never evicts. When the floors of the tenants actively queried add up past
+`B`, the floors win: `B` holds `B / 18,000,000` tenants' floors (33 at the
+30 GiB reference host's 601,295,421 bytes), and past that each tenant keeps
+up to 18,000,000 bytes, above `B`. Startup logs `B`, the floor per cache and
+per tenant, and the number of tenants' floors `B` holds on the `catalog record
+caches sized` line; the caching guide states the arithmetic.
+
+What the code guarantees, as the property test states it
+(`charged_bytes_stay_within_the_budget_or_the_floors`): when an admission
+returns, the total is within `B`, or no cache can give up its least recently
+used entry and keep its floor; no cache that an admission shrank is below its
+floor; and when `B` holds every partition's floor plus its largest entry, the
+total never exceeds `B`.
+
+**D4. The per-tenant flag is a ceiling under it.**
+`--catalog-record-cache-max-bytes-per-tenant`, when set, keeps its meaning: a
+per-tenant ceiling with the entry bound it gave before, applied under `B`, and
+the smaller binds (`RecordCacheBudget::per_tenant_ceiling`). Unset, there is
+no per-tenant ceiling while `B` is on. `--disable-cache` keeps its meaning:
+the caches stay at the flat 10,000-entry floor with no process-wide budget,
+and startup refuses either record-cache flag beside it. The new flag is
+refused in `--mode gateway`, as the per-tenant flag is, and refused at `0`.
+
+**D5. Inside the process memory budget.** This replaces decision 2's "That
+stays so". `B` is the fourth hard carve of ADR-1170 decision 3, beside the
+fetcher, catalog byte and column-statistics caches: `memory_hard_caps_bytes`
+includes it, so it comes out of the shared SQL and fetch remainder, and the
+startup refusal counts it and names its flag. No existing share's percentage
+moved. The remainder shrinks by `B`, and the derived SQL pools, which ADR-1170's
+available-memory amendment caps at 90% of the remainder, move only where that
+cap already binds or comes to bind. On a 32 GB host
+(`MemTotal` 32,903,794,688 bytes, the ADR-1170 reference):
+
+- with the budget derived from `MemTotal`, 30,756,311,040 bytes, `B` is
+  615,126,220; the four carves come to 10,457,145,752 and the remainder falls
+  from 20,914,291,508 to 20,299,165,288, whose 90% (18,269,248,759) is still
+  above the 16,451,897,344-byte SQL pools, which do not move;
+- with the budget derived from `MemAvailable` (27,775,004,672 bytes in
+  ADR-1170's run), `B` is 555,500,093; the remainder falls from 18,887,003,178
+  to 18,331,503,085 on a remote store and from 19,164,753,225 to
+  18,609,253,132 on a loopback one, and 90% of either stays above the SQL
+  pools (16,498,352,776 on the remote store), which do not move
+  (`loopback_carve_on_the_reference_box_is_24_percent_of_the_available_budget`).
+
+On an 8 GiB host the cap already binds, and the derived SQL pools fall from
+3,942,779,978 to 3,826,815,862 bytes (`small_host_resolves_proportional_settings`).
+ADR-1170's amendment of this date records the fourth carve in its own text.
+
+**D6. Counters.** Each record cache counts hits, misses and evictions, the
+evictions by reason (`tenant_ceiling`, `process_budget`):
+`ravel_catalog_record_cache_hits_total{cache}`,
+`ravel_catalog_record_cache_misses_total{cache}` and
+`ravel_catalog_record_cache_evictions_total{cache,reason}`, beside the two
+gauges. On the resolve path each commit-record miss is followed by one GET,
+so misses per query that stay above the commits published since the previous
+query show a tail past the budget.
+
+**The benchmark node, from the code.** On a 32 GB host `B` is 615,126,220
+bytes with the memory budget derived from `MemTotal` (555,500,093 from
+`MemAvailable` in ADR-1170's run). A logs commit record with no declared column
+statistics is charged 896 bytes, measured by
+`unfolded_poll_with_the_process_budget_below_the_tail` in
+`crates/ravel-sql/tests/logs_count_get_attribution.rs`; records carrying
+declared column statistics charge more, about 29 KB at 200 columns. With the
+compaction cache empty, 615,126,220 bytes hold 686,524 such records (619,977 at
+555,500,093), five times the 130,000-record tail; a 130,000-record tail fits
+while its records average up to 4,731 bytes each (4,273). Once warm, a poll
+then GETs only the commits published since the previous one: 270 per 15 s
+poll at 18 commits per second, against about 105,000 (130,000 minus 25,000)
+before. These are predictions from the code, not a measurement on the node.
+
+**Why this is not rejected alternative 2.** Raising the 45 MB constant for
+everyone multiplies it by the number of actively queried tenants, so a
+deployment with many quiet tenants would pay for a tail only one hot tenant
+has. A process-wide budget removes that multiplication: one figure, carved from
+the process memory budget, bounds every tenant together, and a quiet tenant
+holds only what its queries read, down to its floor.
+
+**Tests.** `crates/ravel-sql/tests/logs_count_get_attribution.rs`: the
+growing-tail arm (bound 200, tail 300, 300, 350, 400, 450) issues 300, 0, 50,
+50, 50 commit-record GETs at the default with a known memory budget; 300, 1,
+51, 101, 151 with `B` one entry below the tail over a floor below it; 300, 0,
+50, 50, 50 with that `B` at the server's floor, which holds the tail; and the
+pre-amendment 300, 100, 150, 200, 250 with no process-wide budget. Each arm
+also asserts that the miss counter equals the commit-record GETs and that the
+eviction counters move by the stated reason. `crates/ravel-catalog/src/cache.rs`
+pins the two-tenant least-recently-used order, the floors-win total, the
+per-tenant ceiling under a larger `B`, the shared order across both caches,
+and the property test above.

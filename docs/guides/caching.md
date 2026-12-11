@@ -906,8 +906,8 @@ actively-queried tenant, or, under the process-wide budget, a larger
 record cache re-reads every record from the store. It does hold the capacity
 at the 10,000-entry floor rather than the derived value, so the flag costs
 about 18 MB per actively-queried tenant: a 9 MB byte budget for each of the
-two caches, both enforced, with no process-wide budget. Startup refuses it
-together with `--catalog-record-cache-max-bytes` or
+two caches, both enforced. There is no process-wide budget under it. Startup
+refuses it together with `--catalog-record-cache-max-bytes` or
 `--catalog-record-cache-max-bytes-per-tenant`, whose budgets it would
 override.
 

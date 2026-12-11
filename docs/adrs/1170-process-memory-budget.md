@@ -467,7 +467,8 @@ than what the calibration run linked from decision 2 already computes. (The
 cgroup-capped effective memory minus an overhead reserve. The caches keep
 hard eviction caps carved from it (they cannot shed, so they cannot share);
 the catalog's column-statistics cache is the third such carve, see the
-column-statistics carve amendment below;
+column-statistics carve amendment below, and the catalog's record caches the
+fourth, see the record-cache carve amendment below;
 SQL and fetch draw from the remainder through the accountant (the catalog's
 decodes draw from it as fetch, see the catalog decode charge amendment
 below), with the
@@ -1979,3 +1980,35 @@ all of this, and `the_fetch_gauge_counts_the_catalogs_held_decodes` in
 `a_host_memory_refusal_evicts_the_catalog_cache` in
 `services/ravel-server/src/pressure_evictor.rs` pins the counter moving on
 a host-memory gate refusal.
+
+## Amendment (2026-12-11, #3853): the catalog's record caches are the fourth hard carve
+
+<!-- amendment-applies: sections="3. A static carve under one number" pointer="record-cache carve amendment" -->
+
+This is the record-cache carve amendment. The catalog's commit-record and
+compaction-record caches sat outside the budget with a per-tenant byte
+budget (ADR-3513 decision 2). ADR-3513's process-wide budget amendment gives
+them one process-wide byte budget, `catalog_record_cache_max_bytes`, and makes
+it the fourth hard carve beside the fetcher, catalog and column-statistics
+caches. The server derives it as 2% of `memory_budget_bytes`, never below
+90,000,000 bytes and never above 10% of the budget (ADR-3513 has the
+arithmetic). `--catalog-record-cache-max-bytes` overrides it, a gateway and
+`--disable-cache` resolve it to none, and a host whose memory cannot be read
+falls back to the per-tenant budget with no process-wide figure.
+
+The figure is a term of `memory_hard_caps_bytes`, so it comes out of the
+remainder, and the startup refusal counts it with the other three caps,
+naming its figure and its flag. No other share moves. On the reference host
+the remainder shrinks by the new carve: with the available-memory budget of
+27,775,004,672 bytes the carve is 555,500,093, and the remainder falls from
+18,887,003,178 to 18,331,503,085 on a remote store and from 19,164,753,225 to
+18,609,253,132 on a loopback one. 90% of either is still above the derived SQL
+pools, so they do not move there. On an 8 GiB host, where the 90% cap already
+binds, the derived SQL pools fall from 3,942,779,978 to 3,826,815,862 bytes.
+
+`process_record_cache_budget_derives_and_is_a_hard_carve` and
+`process_record_cache_budget_counts_in_the_startup_refusal` in
+`services/ravel-server/src/config.rs`, and
+`build_catalog_for_server_applies_the_process_record_cache_budget` in
+`services/ravel-server/src/query.rs`, pin the derivation, the sum, the
+refusal, and the value reaching the catalog.
