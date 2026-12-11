@@ -255,6 +255,7 @@ impl Partition for TenantCache {
     }
 
     fn lru(&self) -> Option<(u64, u64)> {
+        note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
         Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
     }
@@ -279,7 +280,8 @@ trait Partition {
     fn charged(&self) -> u64;
     /// Entries held.
     fn len(&self) -> usize;
-    /// The least recently used entry's tick and charge.
+    /// The least recently used entry's tick and charge. Implementations call
+    /// [`note_partition_inspection`] first, so tests can count inspections.
     fn lru(&self) -> Option<(u64, u64)>;
     /// Drop the least recently used entry and return its charge; `None` when
     /// the partition is empty.
@@ -379,9 +381,20 @@ struct RecordCachesState {
     /// victim. Kept in step by [`Self::reindexing`] around every change to a
     /// partition.
     evictable: BTreeMap<u64, (Side, TenantHash)>,
-    /// Partitions process-budget victim selection has examined.
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls to [`Partition::lru`] on this thread: every partition inspection
+    /// that eviction or victim selection makes, since any choice among
+    /// partitions has to read each candidate's least recently used entry.
+    static PARTITION_INSPECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one [`Partition::lru`] call; every implementation calls this first.
+fn note_partition_inspection() {
     #[cfg(test)]
-    victim_visits: u64,
+    PARTITION_INSPECTIONS.with(|n| n.set(n.get() + 1));
 }
 
 /// The tick `partition` is indexed under in [`RecordCachesState::evictable`]:
@@ -444,14 +457,8 @@ impl RecordCachesState {
     /// up and still hold the floor, the one whose least recently used entry
     /// is oldest. `None` when no partition can give one up. A lookup of the
     /// first key of [`Self::evictable`], whatever the number of partitions.
-    fn process_victim(&mut self) -> Option<(Side, TenantHash)> {
-        let (_, victim) = self.evictable.first_key_value()?;
-        let victim = *victim;
-        #[cfg(test)]
-        {
-            self.victim_visits += 1;
-        }
-        Some(victim)
+    fn process_victim(&self) -> Option<(Side, TenantHash)> {
+        self.evictable.first_key_value().map(|(_, victim)| *victim)
     }
 
     /// [`Self::process_victim`] by examining every partition, the oracle the
@@ -588,11 +595,11 @@ impl RecordCaches {
         self.state.lock().charged_total
     }
 
-    /// Partitions victim selection has examined since the last call, which
-    /// resets the count.
+    /// Partition inspections ([`Partition::lru`] calls) made on this thread
+    /// since the last call, which resets the count.
     #[cfg(test)]
-    fn take_victim_visits(&self) -> u64 {
-        std::mem::take(&mut self.state.lock().victim_visits)
+    fn take_partition_inspections(&self) -> u64 {
+        PARTITION_INSPECTIONS.with(|n| n.replace(0))
     }
 
     /// The evictable-partition index as kept, the same set found by examining
@@ -1019,6 +1026,7 @@ impl Partition for CompactionTenantCache {
     }
 
     fn lru(&self) -> Option<(u64, u64)> {
+        note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
         Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
     }
@@ -5232,21 +5240,26 @@ mod process_budget_tests {
         cache
     }
 
-    /// With every tenant at its floor and the total above the budget, an
-    /// admission that leaves every partition at or below its floor examines
-    /// no partition, and one that puts a single partition above its floor
-    /// examines that one, at 4 tenants and at 400 alike.
+    /// With every tenant at its floor and the total above the budget, the
+    /// partition inspections ([`Partition::lru`] calls, counted on this thread)
+    /// one admission makes do not depend on the number of tenants, at 4 and at
+    /// 400: a newcomer under its floor costs 1 (re-keying its own partition,
+    /// which had none to inspect before), and an admission that puts a single
+    /// partition above its floor costs 4 (2 to re-key it on admission, 2 to
+    /// re-key it after its one eviction). Victim selection itself inspects
+    /// nothing. A selection that examined every partition would add one
+    /// inspection per tenant to each admission.
     #[test]
-    fn an_admission_over_tenants_at_their_floors_examines_no_partition() {
+    fn an_admission_over_tenants_at_their_floors_inspects_a_bounded_number_of_partitions() {
         for tenants in [4, 400] {
             let cache = tenants_at_their_floors(tenants);
-            cache.shared().take_victim_visits();
+            cache.shared().take_partition_inspections();
 
             let newcomer = TenantHash([0xff; 16]);
             insert(&cache, newcomer, key('k', 0));
             assert_eq!(
-                cache.shared().take_victim_visits(),
-                0,
+                cache.shared().take_partition_inspections(),
+                1,
                 "{tenants} tenants: a newcomer under its floor"
             );
             assert_eq!(cache.counters().evictions_process_budget, 0);
@@ -5254,8 +5267,8 @@ mod process_budget_tests {
             let first = TenantHash(0u128.to_le_bytes());
             insert(&cache, first, key('k', 2));
             assert_eq!(
-                cache.shared().take_victim_visits(),
-                1,
+                cache.shared().take_partition_inspections(),
+                4,
                 "{tenants} tenants: one partition above its floor"
             );
             assert_eq!(cache.counters().evictions_process_budget, 1);
@@ -5263,12 +5276,16 @@ mod process_budget_tests {
         }
     }
 
-    /// One admission that evicts `k` entries examines `k` partitions, one per
-    /// eviction, however many tenants there are: 30 tenants each hold three
-    /// entries at a one-entry floor, filling the budget, and a newcomer admits
-    /// one record charged as several.
+    /// One admission that evicts `k` entries makes `1 + 2k` partition
+    /// inspections ([`Partition::lru`] calls, counted on this thread) however
+    /// many tenants there are, 13 for the six evictions here at 4 tenants and
+    /// at 30: 1 to key the newcomer's new partition and 2 to re-key each
+    /// victim. 30 tenants each hold three entries at a one-entry floor,
+    /// filling the budget, and a newcomer admits one record charged as
+    /// several. A selection that examined every partition would add one
+    /// inspection per tenant to each eviction.
     #[test]
-    fn a_run_of_evictions_examines_one_partition_per_eviction() {
+    fn a_run_of_evictions_inspects_two_partitions_per_eviction() {
         let e = entry_bytes();
         let newcomer = TenantHash([0xff; 16]);
         let wide = wide_record(newcomer, 20);
@@ -5283,7 +5300,7 @@ mod process_budget_tests {
                     insert(&cache, tenant, key('k', i));
                 }
             }
-            cache.shared().take_victim_visits();
+            cache.shared().take_partition_inspections();
 
             cache.insert(
                 newcomer,
@@ -5295,9 +5312,9 @@ mod process_budget_tests {
             );
             assert_eq!(cache.counters().evictions_process_budget, k);
             assert_eq!(
-                cache.shared().take_victim_visits(),
-                k,
-                "{tenants} tenants: one partition examined per eviction"
+                cache.shared().take_partition_inspections(),
+                13,
+                "{tenants} tenants: 1 + 2 per eviction"
             );
             assert!(cache.shared().charged_total() <= 3 * tenants * e);
         }
