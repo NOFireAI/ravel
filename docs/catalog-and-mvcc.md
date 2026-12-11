@@ -3044,11 +3044,17 @@ content-addressed, so both processes write byte-identical objects, and the
 retries on its next tick and finds the pair already fresh. The overlap costs
 bounded duplicate reads and never a torn or forked catalog.
 
-A `--mode all` process publishes no heartbeat and computes its live set as
-itself alone, so it owns every unit and folds everything. Two `all` processes
-over one bucket therefore both fold everything; the CAS still serializes them,
-but the duplicate read cost is not bounded by a transition window. Run
-`maintain` replicas, not multiple `all` processes, when fold cost matters.
+A `--mode all` process folds under the live set of its maintenance loop. With
+`--maintain-key-file`, it publishes a heartbeat signed under that file and
+divides the pairs with every maintaining process that holds the same file,
+as a `maintain` replica does. Without the file, it signs under a key it
+generates at startup that no other process can verify; started with
+`--disable-maintenance`, it publishes no heartbeat at all. In both of those
+cases its live set is itself alone, so it owns every unit and folds
+everything. Two such `all` processes over one bucket therefore both fold
+everything; the CAS still serializes them, but the duplicate read cost is not
+bounded by a transition window. Give every maintaining process one
+`--maintain-key-file`, or run `maintain` replicas, when fold cost matters.
 
 ## Fold reconcile pass (ADR-0063 section 4)
 
@@ -3357,11 +3363,13 @@ finds them, so an entry lost
 or evicted is sent again by its next pass. It does not send the hours in
 which the first-sight condition alone holds a request: that hold ends on any
 later HEAD version, and a re-fold of an hour in which HEAD names nothing
-writes no HEAD. Only a process that runs the scheduled fold feeds the queue: in
-`--mode all` no maintain loop runs, and a maintain process whose scheduled
-fold is disabled (`--disable-fold`) hands its sweeps and its erasure pass no
-queue, so neither queues anything and every fold request in `--mode all` is
-empty. A maintain process started with `--disable-fold` instead logs the
+writes no HEAD. Only a process that runs both the maintenance loop and the
+scheduled fold feeds the queue: an `--mode all` process started with
+`--disable-maintenance` runs no maintain loop, and a maintaining process
+whose scheduled fold is disabled (`--disable-fold`) hands its sweeps and its
+erasure pass no queue, so neither queues anything, and every fold request in
+an `all` process started with `--disable-maintenance` is empty. A
+maintaining process started with `--disable-fold` instead logs the
 hours its erasure pass would have sent, in up to two WARN lines per pair per
 pass whose messages contain `no refold route`: one for the hours that hold
 back a pending request's `.done`, and one for the hours that keep a

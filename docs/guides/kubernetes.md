@@ -17,9 +17,11 @@ custom-resource field, see the generated
 [server flag reference](../reference/ravel-server-flags.md). To choose a
 value, see [operations.md](operations.md).
 
-**Only the maintain Deployment deletes durable data.** Only a `maintain` mode
-process runs compaction, retention, the garbage-collection sweep and the
-at-rest scrubber. The gateway and query Deployments delete no durable data.
+**Only the maintain Deployment deletes durable data.** The operator renders
+`gateway`, `query` and `maintain` processes and no `all` process, and of
+those three only `maintain` runs the maintenance loop: compaction, retention,
+the garbage-collection sweep and the at-rest scrubber. The gateway and query
+Deployments delete no durable data.
 The one delete that the gateway makes removes the admission snapshots of dead
 ingest processes.
 
