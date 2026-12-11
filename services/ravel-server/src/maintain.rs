@@ -9238,9 +9238,10 @@ mod tests {
     /// `buckets_held_out_of_window_total` counter.
     static HELD_OUT_OF_WINDOW_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Serializes the real-pacing loop tests, which defer units through and
-    /// read the process-wide compaction admission deferral counters that
-    /// `run_loop` takes each pass's `deferred` from.
+    /// Serializes the real-pacing loop tests. Each one reads the process-wide
+    /// compaction admission deferral counters, which `run_loop` takes each
+    /// pass's `deferred` from, and the two that hold the admission slot move
+    /// them.
     static PACING_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The ingest hour of the out-of-window bucket the D5b tests seed, and a
