@@ -6414,6 +6414,9 @@ pub struct MaintenanceSafetySnapshot {
     /// [`ravel_maintain::compact::compaction_admission_granted_bytes`], read
     /// at scrape time.
     pub compaction_admission_granted_bytes: u64,
+    /// [`ravel_maintain::compact::compaction_deadline_widened_total`], read at
+    /// scrape time.
+    pub compaction_deadline_widened: u64,
     pub signals: Vec<MaintenanceSafetySignalSnapshot>,
 }
 
@@ -6498,6 +6501,8 @@ impl MaintenanceSafetySnapshot {
                 ravel_maintain::compact::compaction_admission_granted_ceiling_bytes(),
             compaction_admission_granted_bytes:
                 ravel_maintain::compact::compaction_admission_granted_bytes(),
+            compaction_deadline_widened: ravel_maintain::compact::compaction_deadline_widened_total(
+            ),
             signals: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
                 .map(|&signal| MaintenanceSafetySignalSnapshot {
@@ -6807,6 +6812,25 @@ fn render_maintain_safety_family(
         write_header(out, family, help, "gauge");
         write_sample(out, family, &[Label::Mode(mode)], value);
     }
+
+    write_header(
+        out,
+        "ravel_maintain_compaction_deadline_widened_total",
+        "RLOG compaction units planned past --maintain-cpu-share for their deadline, summed over \
+         every signal since process start (issue #3853). A unit whose wall-time estimate fits \
+         the admission limit at no grant on the share's cores runs alone, with the whole merge \
+         budget, on the least core count above the share at which it fits, or on every usable \
+         core when it fits at none. Its plan line logs cpu_share_reason=\"deadline_widening\" \
+         with the cores chosen and the share's cores. It does not move in --mode maintain or \
+         for a unit planned while ingest is idle.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_maintain_compaction_deadline_widened_total",
+        &[Label::Mode(mode)],
+        snapshot.compaction_deadline_widened,
+    );
 
     write_header(
         out,
@@ -17271,6 +17295,7 @@ mod tests {
             compaction_admission_granted_units: 2,
             compaction_admission_granted_ceiling_bytes: 10_737_418_240,
             compaction_admission_granted_bytes: 21_474_836_480,
+            compaction_deadline_widened: 47,
             signals: vec![
                 MaintenanceSafetySignalSnapshot {
                     signal: Signal::Metrics,
@@ -17498,6 +17523,17 @@ mod tests {
             let sample = format!("{family}{{mode=\"maintain\"}} {value}\n");
             assert!(body.contains(&sample), "missing {sample}in:\n{body}");
         }
+        // Issue #3853: units planned past the CPU share for their deadline.
+        assert!(body.contains(
+            "# HELP ravel_maintain_compaction_deadline_widened_total RLOG compaction units planned \
+             past --maintain-cpu-share for their deadline"
+        ));
+        assert!(body.contains("# TYPE ravel_maintain_compaction_deadline_widened_total counter\n"));
+        assert!(
+            body.contains(
+                "ravel_maintain_compaction_deadline_widened_total{mode=\"maintain\"} 47\n"
+            )
+        );
         assert!(
             body.contains(
                 "ravel_maintain_conservation_aborts_total{mode=\"maintain\",signal=\"metrics\"} 1"
@@ -19150,6 +19186,7 @@ mod tests {
             compaction_admission_granted_units: 1,
             compaction_admission_granted_ceiling_bytes: 1,
             compaction_admission_granted_bytes: 1,
+            compaction_deadline_widened: 1,
             signals: vec![MaintenanceSafetySignalSnapshot {
                 signal: Signal::Metrics,
                 conservation_aborts: 1,

@@ -1942,6 +1942,16 @@ fn derive_level_workers(
     best
 }
 
+/// Whether a compaction unit bound for the two-level merge would try the
+/// scatter route under `config` (issue #3853): the switch the merge reads
+/// before it calls the route, and the configuration half of the route's
+/// first check, with range cutting on as compaction always runs it. Only an
+/// input with a sort descriptor, which needs the unit's catalogs, is left to
+/// the route itself.
+pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
+    config.rlog_scatter_route && scatter::config_check(config, RangeCut::On).is_ok()
+}
+
 /// A [`Level1Shape`] from what the bucket listing gives before any catalog is
 /// read, for compaction admission (issue #4927): the stored size of the
 /// largest input stands in for its decoded cost `P`, the inputs' stored bytes
@@ -4534,6 +4544,8 @@ async fn merge_in_unit(
         part_target_bytes = part_target,
         ceiling_bytes = ceiling,
         cores_per_unit = layout.share,
+        cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
+        cpu_share_cores = config.unit_cpu.map(|c| c.cores),
         level1_workers = layout.workers,
         level1_ceiling_bytes = layout.worker_ceiling,
         level2_workers,
@@ -20100,6 +20112,45 @@ mod tests {
                 );
             }
             assert_eq!(CompactorConfig::default().unit_concurrency, 1);
+        }
+
+        /// Issue #3853: under a share of 2 of 8 cores, level 1 and level 2
+        /// derive from the share's cores: W1 and W2 of 2 for a unit alone,
+        /// 1 for one of two. With no share the unit alone derives from 8.
+        #[test]
+        fn level_workers_derive_from_the_cpu_share() {
+            use crate::cpu_share::{CpuShareReason, UnitCpuPlan};
+            const GIB: u64 = 1 << 30;
+            let share = UnitCpuPlan {
+                usable_cores: 8,
+                cores: 2,
+                reason: CpuShareReason::Share,
+            };
+            let at = |unit_concurrency: usize, plan: Option<UnitCpuPlan>| CompactorConfig {
+                unit_cpu: plan,
+                ..units(unit_concurrency)
+            };
+            let shape = Level1Shape {
+                per_input: 6_900_000,
+                inputs: 19_177,
+                block_rate: (3_000_000, 1_024),
+                run_block_records: 1_024,
+                input_records: 1 << 40,
+                in_flight: 32_000_000,
+                run_target: 256 << 20,
+                part_target: GIB,
+                ceiling: 20 * GIB,
+            };
+            let derive = |c: &CompactorConfig| {
+                derive_level_workers(&shape, c.unit_core_share(8), None).expect("fits")
+            };
+            assert_eq!(at(1, Some(share)).unit_core_share(8), 2);
+            assert_eq!(derive(&at(1, Some(share))), (2, 2));
+            assert_eq!(at(2, Some(share)).unit_core_share(8), 1);
+            assert_eq!(derive(&at(2, Some(share))), (1, 1));
+            assert_eq!(at(1, None).unit_core_share(8), 8);
+            let (w1, _) = derive(&at(1, None));
+            assert_eq!(w1, 8);
         }
 
         /// ADR-3853 D5 amendment, the joint derivation's predicted table: the

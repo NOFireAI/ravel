@@ -423,7 +423,8 @@ pub fn compaction_deadline_abandoned_total(reason: DeadlineAbandonReason) -> u64
 pub enum AdmissionDeferReason {
     /// The unit fits the limit at some grant, but the running units already
     /// number [`CompactorConfig::unit_concurrency`], or leave less of the
-    /// merge budget than the largest-`k` grant it fits at.
+    /// merge budget than the largest-`k` grant it fits at, or one of them is
+    /// a unit widened past the CPU share for its deadline.
     NoSlots,
     /// The unit's estimate passes the limit even with the whole budget and
     /// every core (`k = 1`), and other units are running; it starts alone
@@ -459,6 +460,18 @@ static ADMISSION_DEFERRED_ESTIMATE: AtomicU64 = AtomicU64::new(0);
 /// Units this process deferred to a later tick for `reason` since it started.
 pub fn compaction_admission_deferred_total(reason: AdmissionDeferReason) -> u64 {
     reason.counter().load(Ordering::Relaxed)
+}
+
+static DEADLINE_WIDENED: AtomicU64 = AtomicU64::new(0);
+
+/// Units this process admitted past their CPU share for their deadline since
+/// it started (issue #3853): planned with reason `deadline_widening`, on the
+/// least cores above the share at which a lone unit's estimate fits the
+/// admission limit, or on the whole machine when it fits at none and cannot
+/// take the scatter route. A unit held on the share for the route (reason
+/// `share_route`) is not counted.
+pub fn compaction_deadline_widened_total() -> u64 {
+    DEADLINE_WIDENED.load(Ordering::Relaxed)
 }
 
 static ADMISSION_GRANTED_UNITS: AtomicU64 = AtomicU64::new(0);
@@ -570,6 +583,14 @@ pub fn estimate_unit_levels_secs(
 /// contending for shared hardware threads, which is where D under-predicts.
 /// Any shape outside A to F is predicted, not measured. A unit that will
 /// merge in one level is priced as if it took two, an over-estimate.
+///
+/// The share column is what a unit was given, not what a node gives every
+/// unit. On an 8-core node planned on the whole machine (`--mode maintain`,
+/// or an `all` process whose ingest has been idle), a lone run D unit gets
+/// all 8 cores, 1,204.5 s with its stream estimate known. Under the default
+/// CPU share while ingest is active it gets 2, run D's row, 3,870.6 s, past
+/// the limit, so admission widens it to 4 cores, 1,985.6 s
+/// ([`decide_admission_under_plan`]).
 pub fn estimate_unit_wall_secs(
     rows: u64,
     level1_workers: usize,
@@ -590,12 +611,14 @@ pub fn estimate_unit_wall_secs(
 pub struct UnitPacing {
     clock: Arc<dyn Clock>,
     admission: Option<UnitAdmission>,
+    cpu_share: Option<crate::cpu_share::CpuSharePolicy>,
 }
 
 impl std::fmt::Debug for UnitPacing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnitPacing")
             .field("admission", &self.admission)
+            .field("cpu_share", &self.cpu_share)
             .finish_non_exhaustive()
     }
 }
@@ -618,6 +641,10 @@ struct RunningUnits {
 struct RunningUnit {
     id: u64,
     grant: UnitGrant,
+    /// A unit admitted past its CPU share for its deadline, or held on the
+    /// share for the scatter route ([`DeadlineWidening`]): no other unit is
+    /// admitted while it runs.
+    exclusive: bool,
 }
 
 /// What a run of a bucket measured that admission prices a later attempt of
@@ -632,6 +659,9 @@ struct LearnedUnit {
     /// The inputs of an attempt admission deferred, until a later attempt
     /// reads the bucket again.
     deferred: Option<UnitInputs>,
+    /// The scatter route refused an attempt of the bucket, so a later attempt
+    /// is priced as a unit that cannot take it ([`note_route_refused`]).
+    route_refused: bool,
 }
 
 /// The buckets [`UnitAdmission::learned`] remembers; the oldest is dropped
@@ -644,7 +674,47 @@ impl UnitPacing {
         UnitPacing {
             clock,
             admission: None,
+            cpu_share: None,
         }
+    }
+
+    /// Hold the process's units to `policy`'s CPU share while it ingests
+    /// (issue #3853). Without one, every unit is planned on the whole
+    /// machine, as `--mode maintain` is.
+    pub fn with_cpu_share(mut self, policy: crate::cpu_share::CpuSharePolicy) -> Self {
+        self.cpu_share = Some(policy);
+        self
+    }
+
+    /// The CPU share policy, when one is installed.
+    pub fn cpu_share(&self) -> Option<&crate::cpu_share::CpuSharePolicy> {
+        self.cpu_share.as_ref()
+    }
+
+    /// The usable cores a unit is planned on: admission's override when set,
+    /// else the host's available parallelism.
+    pub fn usable_cores(&self) -> usize {
+        self.admission
+            .as_ref()
+            .and_then(|a| a.cores)
+            .unwrap_or_else(host_parallelism)
+            .max(1)
+    }
+
+    /// The CPU plan of a unit planned now (issue #3853): the share's cores
+    /// while the process ingests, the whole machine once ingest has been
+    /// idle for the policy's period or with no policy.
+    pub fn plan_unit_cpu(&self) -> crate::cpu_share::UnitCpuPlan {
+        crate::cpu_share::plan_unit_cpu(self.cpu_share.as_ref(), self.usable_cores())
+    }
+
+    /// How many maintenance units a supervisor starting a fan-out now may run
+    /// at once, with `configured` its configured unit concurrency: at most
+    /// the share's cores under a limited plan (issue #3853), else
+    /// `configured`. Returned with the plan it was taken from.
+    pub fn unit_fan_out(&self, configured: usize) -> (usize, crate::cpu_share::UnitCpuPlan) {
+        let plan = self.plan_unit_cpu();
+        (plan.bound_units(configured), plan)
     }
 
     /// Turn admission on. A unit is admitted at the largest `k` up to
@@ -687,6 +757,15 @@ impl UnitPacing {
             .map_or(0, |a| lock_running(&a.running).units.len())
     }
 
+    /// Whether admission recorded a scatter route refusal for `bucket`.
+    #[cfg(test)]
+    pub(crate) fn route_refused(&self, bucket: &Bucket) -> bool {
+        self.admission
+            .as_ref()
+            .and_then(|a| learned_unit(a, bucket))
+            .is_some_and(|l| l.route_refused)
+    }
+
     /// The resident ceiling of each RLOG unit running under admission now.
     pub fn granted_ceilings(&self) -> Vec<u64> {
         self.admission.as_ref().map_or_else(Vec::new, |a| {
@@ -697,6 +776,10 @@ impl UnitPacing {
                 .collect()
         })
     }
+}
+
+fn host_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 fn lock_running(running: &Mutex<RunningUnits>) -> MutexGuard<'_, RunningUnits> {
@@ -721,6 +804,7 @@ fn learn(admission: &UnitAdmission, bucket: &Bucket, update: impl FnOnce(&mut Le
         shape: None,
         stream_estimate: None,
         deferred: None,
+        route_refused: false,
     };
     update(&mut entry);
     if learned.len() >= LEARNED_UNITS_CAP {
@@ -750,6 +834,16 @@ pub(crate) fn note_stream_estimate(config: &CompactorConfig, stream_estimate: u6
         learn(admission, &deadline.bucket, |l| {
             l.stream_estimate = Some(stream_estimate);
         });
+    }
+}
+
+/// Record that the scatter route refused this run's unit, for admission of a
+/// later attempt of the same bucket (issue #3853). Every refusal is recorded,
+/// since each sends the whole unit to the two-level merge on the cores
+/// admission planned for the route.
+pub(crate) fn note_route_refused(config: &CompactorConfig) {
+    if let Some((admission, deadline)) = run_admission(config) {
+        learn(admission, &deadline.bucket, |l| l.route_refused = true);
     }
 }
 
@@ -1016,15 +1110,42 @@ struct UnitEstimate {
     level2_workers: usize,
 }
 
+/// A unit planned under its CPU share that fits the admission limit at no
+/// grant on the share's cores (issue #3853). It runs alone on `cores`: the
+/// least count above the share at which a lone unit fits; else, `fits`
+/// false, the share's cores when it can take the scatter route (`route`),
+/// or the usable cores when it cannot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DeadlineWidening {
+    share_cores: usize,
+    share_secs: f64,
+    cores: usize,
+    fits: bool,
+    route: bool,
+}
+
+impl DeadlineWidening {
+    /// The plan the unit runs on, from the plan it was priced under.
+    fn plan(&self, cpu: &crate::cpu_share::UnitCpuPlan) -> crate::cpu_share::UnitCpuPlan {
+        if self.route {
+            cpu.share_route()
+        } else {
+            cpu.deadline_widened(self.cores)
+        }
+    }
+}
+
 /// What admission decided for one unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AdmissionDecision {
     /// Run now under `grant`. `forced` is a unit that fits at no grant but
-    /// runs because nothing else does.
+    /// runs because nothing else does. `widened` is set for a unit planned
+    /// past its CPU share ([`decide_admission_under_plan`]).
     Admit {
         grant: UnitGrant,
         estimate: UnitEstimate,
         forced: bool,
+        widened: Option<DeadlineWidening>,
     },
     Defer {
         reason: AdmissionDeferReason,
@@ -1038,7 +1159,8 @@ enum AdmissionDecision {
 /// ceiling fits in the budget the running units leave and fewer than
 /// `max_units` run, and deferred otherwise. A unit that fits at no `k` runs
 /// alone at `k = 1`. A running unit keeps the grant it was admitted with, so
-/// the granted ceilings never sum past `budget`.
+/// the granted ceilings never sum past `budget`. While an exclusive unit
+/// runs, every unit is deferred with `no_slots`.
 fn decide_admission(
     running: &[RunningUnit],
     max_units: usize,
@@ -1052,7 +1174,7 @@ fn decide_admission(
         .iter()
         .fold(0u64, |a, u| a.saturating_add(u.grant.ceiling));
     let left = budget.saturating_sub(held);
-    if running.len() >= max_units {
+    if running.len() >= max_units || running.iter().any(|u| u.exclusive) {
         return AdmissionDecision::Defer {
             reason: AdmissionDeferReason::NoSlots,
             estimate_secs: estimate(&grant_for(budget, cores, max_units)).secs,
@@ -1067,6 +1189,7 @@ fn decide_admission(
                     grant,
                     estimate: unit,
                     forced: false,
+                    widened: None,
                 };
             }
             return AdmissionDecision::Defer {
@@ -1082,11 +1205,84 @@ fn decide_admission(
             grant,
             estimate: unit,
             forced: true,
+            widened: None,
         };
     }
     AdmissionDecision::Defer {
         reason: AdmissionDeferReason::Estimate,
         estimate_secs: unit.secs,
+    }
+}
+
+/// [`decide_admission`] on `cpu`'s cores, with deadline widening (issue
+/// #3853): when a unit planned under the share (reason `share`, below the
+/// usable cores) fits at no grant on the share's cores and nothing else
+/// runs, the decision that would force-admit it at the share instead admits
+/// it alone at `k = 1` on the least core count above the share, up to the
+/// usable cores, at which its estimate fits `limit_secs`. When it fits at
+/// none and `route` says it can take the scatter route, it is force-admitted
+/// on the share's cores, where the route's own lifetime check decides
+/// whether it runs; when it cannot, it is force-admitted on the usable
+/// cores, as with no share. A unit planned on the whole machine, or one that
+/// fits at some grant on the share's cores, is decided exactly as
+/// [`decide_admission`] decides it.
+fn decide_admission_under_plan(
+    running: &[RunningUnit],
+    max_units: usize,
+    cpu: &crate::cpu_share::UnitCpuPlan,
+    budget: u64,
+    limit_secs: f64,
+    route: bool,
+    estimate: impl Fn(&UnitGrant) -> UnitEstimate,
+) -> AdmissionDecision {
+    let decision = decide_admission(running, max_units, cpu.cores, budget, limit_secs, &estimate);
+    let AdmissionDecision::Admit {
+        grant: share_grant,
+        estimate: at_share,
+        forced: true,
+        ..
+    } = decision
+    else {
+        return decision;
+    };
+    if cpu.reason != crate::cpu_share::CpuShareReason::Share || !cpu.limited() {
+        return decision;
+    }
+    let widening = |cores: usize, fits: bool, route: bool| {
+        Some(DeadlineWidening {
+            share_cores: cpu.cores,
+            share_secs: at_share.secs,
+            cores,
+            fits,
+            route,
+        })
+    };
+    for cores in cpu.cores + 1..=cpu.usable_cores {
+        let grant = grant_for(budget, cores, 1);
+        let unit = estimate(&grant);
+        if unit.secs <= limit_secs {
+            return AdmissionDecision::Admit {
+                grant,
+                estimate: unit,
+                forced: false,
+                widened: widening(cores, true, false),
+            };
+        }
+    }
+    if route {
+        return AdmissionDecision::Admit {
+            grant: share_grant,
+            estimate: at_share,
+            forced: true,
+            widened: widening(cpu.cores, false, true),
+        };
+    }
+    let grant = grant_for(budget, cpu.usable_cores, 1);
+    AdmissionDecision::Admit {
+        grant,
+        estimate: estimate(&grant),
+        forced: true,
+        widened: widening(cpu.usable_cores, false, false),
     }
 }
 
@@ -1134,6 +1330,48 @@ impl Drop for AdmissionTicket {
     }
 }
 
+/// The plan's log line for one unit that runs (issue #3853): the cores the
+/// process's units may use together, why, and the share this unit derives its
+/// workers from. A deadline-widened unit adds the share's cores and the
+/// estimates at the share and at the cores it was given; a unit held on the
+/// share for the scatter route adds the share's cores and its estimate there.
+fn log_unit_cpu_plan(
+    run_config: &CompactorConfig,
+    bucket: &Bucket,
+    cpu: &crate::cpu_share::UnitCpuPlan,
+    admitted: Option<&AdmittedUnit>,
+) {
+    let widened = admitted.and_then(|a| a.widened);
+    tracing::info!(
+        signal = ?bucket.signal,
+        shard = bucket.shard,
+        ingest_hour_bucket = bucket.ingest_hour_bucket,
+        cpu_share_reason = cpu.reason.label(),
+        cpu_share_cores = cpu.cores,
+        usable_cores = cpu.usable_cores,
+        unit_core_share = run_config.unit_core_share(cpu.usable_cores),
+        unit_concurrency = run_config.unit_concurrency,
+        admitted = admitted.is_some(),
+        share_cores = widened.map(|w| w.share_cores),
+        share_estimate_secs = widened.map(|w| w.share_secs),
+        widened_estimate_secs = admitted
+            .filter(|a| a.widened.is_some_and(|w| !w.route))
+            .map(|a| a.estimate_secs),
+        deadline_fits = widened.map(|w| w.fits),
+        "compaction unit planned under a CPU share"
+    );
+}
+
+/// An admitted unit's grant, the CPU plan it runs on, and its widening when
+/// it fit at no grant on its share.
+#[derive(Debug, Clone, Copy)]
+struct AdmittedUnit {
+    grant: UnitGrant,
+    cpu: crate::cpu_share::UnitCpuPlan,
+    estimate_secs: f64,
+    widened: Option<DeadlineWidening>,
+}
+
 /// What admission prices a unit by, from its bucket listing and commit
 /// records: their input count, their rows and the [`crate::rlog::Level1Shape`]
 /// [`crate::rlog::listing_level1_shape`] derives from them.
@@ -1166,24 +1404,43 @@ fn decide_unit<'a>(
     admission: &'a UnitAdmission,
     bucket: &Bucket,
     unit: &UnitInputs,
+    cpu: &crate::cpu_share::UnitCpuPlan,
 ) -> (MutexGuard<'a, RunningUnits>, AdmissionDecision, f64, bool) {
-    let cores = admission.cores.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-    });
+    let (_, max_units) = admission_limits(config, cpu);
     let learned = learned_unit(admission, bucket);
     let shape = learned
         .as_ref()
         .and_then(|l| l.shape.clone())
         .unwrap_or_else(|| unit.shape.clone());
-    let stream_estimate = learned.and_then(|l| l.stream_estimate);
-    let max_units = config.unit_concurrency.max(1);
+    let stream_estimate = learned.as_ref().and_then(|l| l.stream_estimate);
+    // A bucket the route refused before is priced as one that cannot take
+    // it, so it is widened rather than held on the share again.
+    let route = crate::rlog::scatter_route_available(config)
+        && !learned.as_ref().is_some_and(|l| l.route_refused);
     let budget = config.merge_cursor_budget_bytes;
     let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
     let running = lock_running(&admission.running);
-    let decision = decide_admission(&running.units, max_units, cores, budget, limit_secs, |g| {
-        unit_estimate(config, &shape, stream_estimate, unit.rows, g)
-    });
+    let decision = decide_admission_under_plan(
+        &running.units,
+        max_units,
+        cpu,
+        budget,
+        limit_secs,
+        route,
+        |g| unit_estimate(config, &shape, stream_estimate, unit.rows, g),
+    );
     (running, decision, limit_secs, stream_estimate.is_some())
+}
+
+/// The cores admission divides and the most units it admits at once under
+/// `cpu` (issue #3853): the plan's cores, and
+/// [`CompactorConfig::unit_concurrency`] held to at most those cores when the
+/// plan is limited, since a unit needs at least one core of the share.
+fn admission_limits(
+    config: &CompactorConfig,
+    cpu: &crate::cpu_share::UnitCpuPlan,
+) -> (usize, usize) {
+    (cpu.cores, cpu.bound_units(config.unit_concurrency))
 }
 
 /// Count and log one deferral of `unit`, keep its inputs for the pre-read
@@ -1261,11 +1518,15 @@ fn clear_deferral(admission: &UnitAdmission, bucket: &Bucket) {
 /// and while its grant is still not free it is deferred again before its
 /// bucket is listed. `None` lets the unit read its inputs and be admitted on
 /// them by [`admit_unit`]; a unit admission has not deferred always reads.
-fn defer_before_reads(config: &CompactorConfig, bucket: &Bucket) -> Option<CompactionOutcome> {
+fn defer_before_reads(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    cpu: &crate::cpu_share::UnitCpuPlan,
+) -> Option<CompactionOutcome> {
     let (_, admission) = unit_admission(config, bucket)?;
     let unit = learned_unit(admission, bucket)?.deferred?;
     let (running, decision, limit_secs, stream_estimate_known) =
-        decide_unit(config, admission, bucket, &unit);
+        decide_unit(config, admission, bucket, &unit, cpu);
     let running_units = running.units.len();
     drop(running);
     match decision {
@@ -1309,7 +1570,8 @@ fn admit_unit(
     bucket: &Bucket,
     object_sizes: &[u64],
     input_records: &[u64],
-) -> std::result::Result<Option<(AdmissionTicket, UnitGrant)>, CompactionOutcome> {
+    cpu: &crate::cpu_share::UnitCpuPlan,
+) -> std::result::Result<Option<(AdmissionTicket, AdmittedUnit)>, CompactionOutcome> {
     let Some((pacing, admission)) = unit_admission(config, bucket) else {
         return Ok(None);
     };
@@ -1319,16 +1581,24 @@ fn admit_unit(
         shape: crate::rlog::listing_level1_shape(config, object_sizes, input_records),
     };
     let (mut running, decision, limit_secs, stream_estimate_known) =
-        decide_unit(config, admission, bucket, &unit);
+        decide_unit(config, admission, bucket, &unit, cpu);
     match decision {
         AdmissionDecision::Admit {
             grant,
             estimate,
             forced,
+            widened,
         } => {
             let id = running.next_id;
             running.next_id = running.next_id.wrapping_add(1);
-            running.units.push(RunningUnit { id, grant });
+            running.units.push(RunningUnit {
+                id,
+                grant,
+                exclusive: widened.is_some(),
+            });
+            if widened.is_some_and(|w| !w.route) {
+                DEADLINE_WIDENED.fetch_add(1, Ordering::Relaxed);
+            }
             ADMISSION_GRANTED_BYTES_HELD.fetch_add(grant.ceiling, Ordering::Relaxed);
             ADMISSION_GRANTED_UNITS.store(grant.units as u64, Ordering::Relaxed);
             ADMISSION_GRANTED_CEILING_BYTES.store(grant.ceiling, Ordering::Relaxed);
@@ -1379,7 +1649,12 @@ fn admit_unit(
                     pacing: Arc::clone(pacing),
                     id,
                 },
-                grant,
+                AdmittedUnit {
+                    grant,
+                    cpu: widened.map_or(*cpu, |w| w.plan(cpu)),
+                    estimate_secs: estimate.secs,
+                    widened,
+                },
             )))
         }
         AdmissionDecision::Defer {
@@ -1749,7 +2024,17 @@ async fn compact_bucket_scoped(
     if !crate::late_commit::may_list_to_plan(bucket, start_ns, config) {
         return Ok((ClaimedCompaction::Ran(CompactionOutcome::NotSealed), None));
     }
-    if let Some(deferred) = defer_before_reads(config, bucket) {
+    // Issue #3853: the unit's CPU plan is fixed here, once, and kept for its
+    // whole run; a later change in ingest activity reaches only units planned
+    // after it.
+    let cpu_plan = config
+        .unit_pacing
+        .as_ref()
+        .map(|pacing| pacing.plan_unit_cpu());
+    if let Some(deferred) = cpu_plan
+        .as_ref()
+        .and_then(|cpu| defer_before_reads(config, bucket, cpu))
+    {
         return Ok((ClaimedCompaction::Ran(deferred), None));
     }
 
@@ -1831,12 +2116,18 @@ async fn compact_bucket_scoped(
     // its grant until this function returns.
     let object_sizes: Vec<u64> = inputs.iter().map(|i| i.record.object_size).collect();
     let input_records: Vec<u64> = inputs.iter().map(|i| i.record.sample_count).collect();
-    let (_admission_ticket, granted) =
-        match admit_unit(config, bucket, &object_sizes, &input_records) {
-            Ok(Some((ticket, grant))) => (Some(ticket), Some(grant)),
-            Ok(None) => (None, None),
-            Err(deferred) => return Ok((ClaimedCompaction::Ran(deferred), None)),
-        };
+    let admitted = match cpu_plan.as_ref() {
+        Some(cpu) => admit_unit(config, bucket, &object_sizes, &input_records, cpu),
+        None => Ok(None),
+    };
+    let (_admission_ticket, admitted) = match admitted {
+        Ok(Some((ticket, admitted))) => (Some(ticket), Some(admitted)),
+        Ok(None) => (None, None),
+        Err(deferred) => return Ok((ClaimedCompaction::Ran(deferred), None)),
+    };
+    // A unit admission widened past its share for its deadline, or held on it
+    // for the scatter route, runs on the plan admission gave it.
+    let cpu_plan = admitted.map(|a| a.cpu).or(cpu_plan);
 
     // ADR-4233 decision 3: the part version is fixed here, before the claim,
     // with `compaction-record` as a ceiling on the version 1 record this run
@@ -1887,10 +2178,14 @@ async fn compact_bucket_scoped(
             bucket: *bucket,
             abandoned: Arc::default(),
         }),
+        unit_cpu: cpu_plan,
         ..config.clone()
     };
-    if let Some(grant) = granted {
-        apply_grant(&mut run_config, &grant);
+    if let Some(admitted) = admitted {
+        apply_grant(&mut run_config, &admitted.grant);
+    }
+    if let Some(cpu) = cpu_plan {
+        log_unit_cpu_plan(&run_config, bucket, &cpu, admitted.as_ref());
     }
 
     // Everything up to here is signal-generic (seal, tombstone, already-done,
@@ -3652,6 +3947,7 @@ mod pacing_tests {
                         RunningUnit {
                             id: i as u64,
                             grant,
+                            exclusive: false,
                         },
                     ));
                     let total: u64 = running.iter().map(|(_, u)| u.grant.ceiling).sum();
@@ -3701,6 +3997,7 @@ mod pacing_tests {
             grant,
             estimate: unit,
             forced: false,
+            widened: None,
         } = first
         else {
             panic!("{first:?}");
@@ -3710,13 +4007,24 @@ mod pacing_tests {
         assert_eq!(grant.core_share, 16);
         assert_eq!((unit.level1_workers, unit.level2_workers), (8, 3));
         close(unit.secs, 1_454.9);
-        let running = [RunningUnit { id: 0, grant }];
+        let running = [RunningUnit {
+            id: 0,
+            grant,
+            exclusive: false,
+        }];
         let second = decide_admission(&running, 4, 32, BUDGET, limit, &estimate);
         assert!(
             matches!(second, AdmissionDecision::Admit { grant: g, forced: false, .. } if g == grant),
             "{second:?}"
         );
-        let running = [running[0], RunningUnit { id: 1, grant }];
+        let running = [
+            running[0],
+            RunningUnit {
+                id: 1,
+                grant,
+                exclusive: false,
+            },
+        ];
         let third = decide_admission(&running, 4, 32, BUDGET, limit, &estimate);
         assert!(
             matches!(
@@ -3801,7 +4109,11 @@ mod pacing_tests {
             };
             assert_eq!(grant, grant_for(BUDGET, 32, 4));
             assert_eq!(grant.ceiling, 5_368_709_120);
-            running.push(RunningUnit { id, grant });
+            running.push(RunningUnit {
+                id,
+                grant,
+                exclusive: false,
+            });
         }
         assert!(matches!(
             decide_admission(&running, 4, 32, BUDGET, limit, &estimate),
@@ -3822,6 +4134,7 @@ mod pacing_tests {
         let small = RunningUnit {
             id: 0,
             grant: grant_for(BUDGET, 8, 4),
+            exclusive: false,
         };
         assert!(matches!(
             decide_admission(&[small], 4, 8, BUDGET, limit, &estimate),
@@ -3865,7 +4178,11 @@ mod pacing_tests {
                     {
                         proptest::prop_assert_eq!(grant.ceiling, budget / grant.units as u64);
                         proptest::prop_assert!(grant.units >= 1 && grant.units <= max_units);
-                        running.push(RunningUnit { id: id as u64, grant });
+                        running.push(RunningUnit {
+                            id: id as u64,
+                            grant,
+                            exclusive: false,
+                        });
                     }
                 } else {
                     running.swap_remove(pick % running.len());
@@ -4344,6 +4661,7 @@ mod pacing_tests {
         running.units.push(RunningUnit {
             id,
             grant: grant_for(config.merge_cursor_budget_bytes, 8, 1),
+            exclusive: false,
         });
         AdmissionTicket {
             pacing: Arc::clone(pacing),
@@ -4587,5 +4905,982 @@ mod pacing_tests {
         for h in 0..PENDING_HOURS {
             assert!(compacted_at(&store, HOUR + h).await, "hour {h}");
         }
+    }
+
+    /// An `all` process's pacing on 8 cores at the default quarter share,
+    /// with admission on and `--maintain-unit-concurrency 4`.
+    fn share_pacing(clock: &FixedClock, fraction: f64) -> UnitPacing {
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            clock.clone(),
+        )));
+        UnitPacing::new(Arc::new(clock.clone()))
+            .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8))
+            .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                fraction,
+                crate::cpu_share::DEFAULT_INGEST_IDLE,
+                activity,
+            ))
+    }
+
+    fn four_units() -> CompactorConfig {
+        CompactorConfig {
+            merge_resident_ceiling_bytes: Some(BUDGET / 4),
+            unit_concurrency: 4,
+            ..CompactorConfig::default()
+        }
+    }
+
+    /// A unit's run config as `compact_bucket` builds it: the plan stamped,
+    /// then the admission grant applied.
+    fn planned_run(
+        base: &CompactorConfig,
+        plan: crate::cpu_share::UnitCpuPlan,
+        grant: &UnitGrant,
+    ) -> CompactorConfig {
+        let mut run = CompactorConfig {
+            unit_cpu: Some(plan),
+            ..base.clone()
+        };
+        apply_grant(&mut run, grant);
+        run
+    }
+
+    fn run_c_workers(config: &CompactorConfig, cores: usize) -> (usize, usize) {
+        crate::rlog::predicted_level_workers(
+            &run_c_shape(),
+            config.merge_resident_ceiling(),
+            config.unit_core_share(cores),
+            Some(RUN_C_STREAM_ESTIMATE),
+            None,
+            None,
+        )
+    }
+
+    /// Issue #3853: a share of 2 of 8 cores admits at most 2 units, each at
+    /// k = 2 on 1 core, and a unit alone at k = 1 derives its workers from
+    /// the share's 2 cores, not the host's 8.
+    #[test]
+    fn cpu_share_two_of_eight_bounds_admission_and_each_unit() {
+        let clock = FixedClock::new(0);
+        let pacing = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let plan = pacing.plan_unit_cpu();
+        assert_eq!(
+            (plan.usable_cores, plan.cores, plan.reason),
+            (8, 2, crate::cpu_share::CpuShareReason::Share)
+        );
+        let base = four_units();
+        let (cores, max_units) = admission_limits(&base, &plan);
+        assert_eq!((cores, max_units), (2, 2));
+        assert_eq!(pacing.unit_fan_out(4).0, 2);
+
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let shape = run_c_shape();
+        let small = estimate_at(&shape, None, 1_000);
+        let first = decide_admission(&[], max_units, cores, BUDGET, limit, &small);
+        let AdmissionDecision::Admit { grant, .. } = first else {
+            panic!("{first:?}");
+        };
+        assert_eq!((grant.units, grant.core_share), (2, 1));
+        let running = [RunningUnit {
+            id: 0,
+            grant,
+            exclusive: false,
+        }];
+        let second = decide_admission(&running, max_units, cores, BUDGET, limit, &small);
+        assert!(
+            matches!(second, AdmissionDecision::Admit { grant: g, .. } if g == grant),
+            "{second:?}"
+        );
+        let running = [
+            running[0],
+            RunningUnit {
+                id: 1,
+                grant,
+                exclusive: false,
+            },
+        ];
+        let third = decide_admission(&running, max_units, cores, BUDGET, limit, &small);
+        assert!(
+            matches!(
+                third,
+                AdmissionDecision::Defer {
+                    reason: AdmissionDeferReason::NoSlots,
+                    ..
+                }
+            ),
+            "{third:?}"
+        );
+
+        // Each admitted unit derives on its 1 core.
+        let shared = planned_run(&base, plan, &grant);
+        assert_eq!(shared.unit_core_share(8), 1);
+        assert_eq!(run_c_workers(&shared, 8).0, 1);
+        // A unit alone takes the whole share, and no more.
+        let alone = planned_run(&base, plan, &grant_for(BUDGET, cores, 1));
+        assert_eq!(alone.unit_core_share(8), 2);
+        assert_eq!(run_c_workers(&alone, 8).0, 2);
+        // Without the share the same unit derives on all 8 cores.
+        let mut unshared = base.clone();
+        apply_grant(&mut unshared, &grant_for(BUDGET, 8, 1));
+        assert_eq!(unshared.unit_core_share(8), 8);
+        assert!(run_c_workers(&unshared, 8).0 > 2);
+    }
+
+    /// `--mode maintain` installs no share: the whole machine, the configured
+    /// unit count, and the old derivation.
+    #[test]
+    fn cpu_share_maintain_mode_keeps_the_whole_machine() {
+        let clock = FixedClock::new(0);
+        let pacing = UnitPacing::new(Arc::new(clock.clone()))
+            .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8));
+        let plan = pacing.plan_unit_cpu();
+        assert_eq!(
+            (plan.cores, plan.reason),
+            (8, crate::cpu_share::CpuShareReason::MaintainMode)
+        );
+        let base = four_units();
+        assert_eq!(admission_limits(&base, &plan), (8, 4));
+        assert_eq!(pacing.unit_fan_out(4).0, 4);
+        for k in 1..=4 {
+            let run = planned_run(&base, plan, &grant_for(BUDGET, 8, k));
+            assert_eq!(run.unit_core_share(8), 8 / k, "k {k}");
+        }
+    }
+
+    /// `--maintain-cpu-share 1.0` derives exactly what no share derives, on a
+    /// host with more cores than units and on one with fewer.
+    #[test]
+    fn cpu_share_of_one_matches_the_old_derivation() {
+        let clock = FixedClock::new(0);
+        for cores in [2usize, 8, 32] {
+            let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+                clock.clone(),
+            )));
+            let pacing = UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(cores))
+                .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                    1.0,
+                    crate::cpu_share::DEFAULT_INGEST_IDLE,
+                    activity,
+                ));
+            let plan = pacing.plan_unit_cpu();
+            let base = four_units();
+            assert_eq!(admission_limits(&base, &plan), (cores, 4), "{cores}");
+            assert_eq!(pacing.unit_fan_out(4).0, 4);
+            for k in 1..=4 {
+                let grant = grant_for(BUDGET, cores, k);
+                let mut old = base.clone();
+                apply_grant(&mut old, &grant);
+                let new = planned_run(&base, plan, &grant);
+                assert_eq!(new.unit_core_share(cores), old.unit_core_share(cores));
+                assert_eq!(run_c_workers(&new, cores), run_c_workers(&old, cores));
+            }
+        }
+    }
+
+    /// Idle widening reaches only units planned after the idle period: a
+    /// unit planned under the share keeps its 1 core and its grant, and a
+    /// unit planned once ingest has been idle for 60 s is admitted beside it
+    /// on the whole machine's grant. The running unit's run config carries
+    /// the process's pacing, as `compact_bucket`'s does, so a derivation that
+    /// re-read the pacing mid-unit would widen it.
+    #[test]
+    fn cpu_share_idle_widening_applies_only_to_later_units() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let base = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            ..four_units()
+        };
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let shape = run_c_shape();
+        let small = estimate_at(&shape, None, 1_000);
+
+        let early = pacing.plan_unit_cpu();
+        let (cores, max_units) = admission_limits(&base, &early);
+        let AdmissionDecision::Admit { grant: held, .. } =
+            decide_admission(&[], max_units, cores, BUDGET, limit, &small)
+        else {
+            panic!("the first unit is admitted");
+        };
+        let running_unit = planned_run(&base, early, &held);
+        assert_eq!(running_unit.unit_core_share(8), 1);
+
+        clock.set(59_999_999_999);
+        assert_eq!(pacing.plan_unit_cpu(), early);
+
+        clock.set(60_000_000_000);
+        let late = pacing.plan_unit_cpu();
+        assert_eq!(
+            (late.cores, late.reason),
+            (8, crate::cpu_share::CpuShareReason::IdleWidening)
+        );
+        let (cores, max_units) = admission_limits(&base, &late);
+        assert_eq!((cores, max_units), (8, 4));
+        let running = [RunningUnit {
+            id: 0,
+            grant: held,
+            exclusive: false,
+        }];
+        let decision = decide_admission(&running, max_units, cores, BUDGET, limit, &small);
+        let AdmissionDecision::Admit { grant: wide, .. } = decision else {
+            panic!("{decision:?}");
+        };
+        assert_eq!((wide.units, wide.core_share), (4, 2));
+        // The running unit's plan is a value on its own run config: its
+        // core share and the workers derived from it stay at 1.
+        assert_eq!(running_unit.unit_core_share(8), 1);
+        assert_eq!(run_c_workers(&running_unit, 8).0, 1);
+        assert_eq!(running[0].grant, held);
+
+        // An ingest request ends the widening for units planned after it.
+        pacing
+            .cpu_share()
+            .expect("installed")
+            .activity()
+            .note_request();
+        assert_eq!(pacing.plan_unit_cpu().cores, 2);
+    }
+
+    /// The default share's plan on 8 cores while ingest is active: 2 cores.
+    fn share_plan() -> crate::cpu_share::UnitCpuPlan {
+        let clock = FixedClock::new(0);
+        let plan =
+            share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE).plan_unit_cpu();
+        assert_eq!(
+            (plan.usable_cores, plan.cores, plan.reason),
+            (8, 2, crate::cpu_share::CpuShareReason::Share)
+        );
+        plan
+    }
+
+    /// Issue #3853 deadline widening, on 8 cores at a share of 2. A unit
+    /// sized like run D (117,000,000 rows, its stream estimate known)
+    /// predicts 3,870.6 s alone on the share's 2 cores and 2,614.0 s on 3,
+    /// both past the 2,160 s limit, and 1,985.6 s on 4: it is planned alone
+    /// on 4 cores, not force-admitted on 2 and not widened to the whole
+    /// machine's 8 (1,204.5 s).
+    #[test]
+    fn deadline_widening_plans_run_d_at_the_least_cores_that_fit() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let plan = share_plan();
+        let (cores, max_units) = admission_limits(&four_units(), &plan);
+        assert_eq!((cores, max_units), (2, 2));
+        let shape = run_c_shape();
+        let estimate = estimate_at(&shape, Some(RUN_C_STREAM_ESTIMATE), 117_000_000);
+        // Two units on the share's 2 cores, 1 core each.
+        close(estimate(&grant_for(BUDGET, 2, 2)).secs, 7_640.6);
+        close(estimate(&grant_for(BUDGET, 2, 1)).secs, 3_870.6);
+        close(estimate(&grant_for(BUDGET, 3, 1)).secs, 2_614.0);
+        close(estimate(&grant_for(BUDGET, 4, 1)).secs, 1_985.6);
+        close(estimate(&grant_for(BUDGET, 8, 1)).secs, 1_204.5);
+        assert!(estimate(&grant_for(BUDGET, 3, 1)).secs > limit);
+        assert!(estimate(&grant_for(BUDGET, 4, 1)).secs <= limit);
+
+        // Without widening, admission force-admits it on the share's 2 cores.
+        let at_share = decide_admission(&[], max_units, cores, BUDGET, limit, &estimate);
+        assert!(
+            matches!(at_share, AdmissionDecision::Admit { grant, forced: true, widened: None, .. } if grant == grant_for(BUDGET, 2, 1)),
+            "{at_share:?}"
+        );
+
+        // A count above the share fits, so the route makes no difference.
+        let decision =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, false, &estimate);
+        assert_eq!(
+            decision,
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, &estimate)
+        );
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: false,
+            widened: Some(widened),
+        } = decision
+        else {
+            panic!("{decision:?}");
+        };
+        assert_eq!(widened.cores, 4);
+        assert_eq!((widened.share_cores, widened.fits), (2, true));
+        close(widened.share_secs, 3_870.6);
+        assert_eq!(grant, grant_for(BUDGET, 4, 1));
+        assert_eq!(
+            (grant.units, grant.core_share, grant.ceiling),
+            (1, 4, BUDGET)
+        );
+        assert_eq!((unit.level1_workers, unit.level2_workers), (4, 4));
+        close(unit.secs, 1_985.6);
+
+        // The run derives its workers on the widened plan's 4 cores.
+        let wide = plan.deadline_widened(widened.cores);
+        assert_eq!(
+            (wide.usable_cores, wide.cores, wide.reason),
+            (8, 4, crate::cpu_share::CpuShareReason::DeadlineWidening)
+        );
+        let run = planned_run(&four_units(), wide, &grant);
+        assert_eq!(run.unit_core_share(8), 4);
+        assert_eq!(run_c_workers(&run, 8), (4, 4));
+    }
+
+    /// A unit that fits at the share is not widened: 60,000,000 rows predict
+    /// 1,984.9 s alone on the share's 2 cores, under the 2,160 s limit, so
+    /// it is admitted there exactly as with no widening, whether or not it
+    /// can take the scatter route.
+    #[test]
+    fn deadline_widening_leaves_a_unit_that_fits_at_the_share() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let plan = share_plan();
+        let shape = run_c_shape();
+        let estimate = estimate_at(&shape, Some(RUN_C_STREAM_ESTIMATE), 60_000_000);
+        for route in [false, true] {
+            let decision =
+                decide_admission_under_plan(&[], 2, &plan, BUDGET, limit, route, &estimate);
+            let AdmissionDecision::Admit {
+                grant,
+                estimate: unit,
+                forced: false,
+                widened: None,
+            } = decision
+            else {
+                panic!("{route} {decision:?}");
+            };
+            assert_eq!(grant, grant_for(BUDGET, 2, 1));
+            assert_eq!(grant.core_share, 2);
+            close(unit.secs, 1_984.9);
+            assert_eq!(
+                decision,
+                decide_admission(&[], 2, 2, BUDGET, limit, &estimate)
+            );
+        }
+    }
+
+    /// A unit that fits at no core count and cannot take the scatter route
+    /// takes the path it took before the share, on the whole machine: run
+    /// D's 117,000,000 rows on a first attempt, with no stream estimate known
+    /// (level 2 priced at 1 worker), predict 5,807.6 s on the share's 2 cores
+    /// and 4,432.9 s on all 8. It is force-admitted alone on 8 with the
+    /// grant, estimate and core share a process with no share gives it.
+    #[test]
+    fn deadline_widening_takes_the_whole_machine_when_no_count_fits() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let plan = share_plan();
+        let shape = run_c_shape();
+        let estimate = estimate_at(&shape, None, 117_000_000);
+        close(estimate(&grant_for(BUDGET, 2, 1)).secs, 5_807.6);
+        close(estimate(&grant_for(BUDGET, 8, 1)).secs, 4_432.9);
+        let decision = decide_admission_under_plan(&[], 2, &plan, BUDGET, limit, false, &estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: true,
+            widened: Some(widened),
+        } = decision
+        else {
+            panic!("{decision:?}");
+        };
+        assert_eq!((widened.cores, widened.fits), (8, false));
+        close(widened.share_secs, 5_807.6);
+        // Before the share: the same forced admit on the usable cores.
+        let unshared = decide_admission(&[], 4, 8, BUDGET, limit, &estimate);
+        assert!(
+            matches!(unshared, AdmissionDecision::Admit { grant: g, estimate: e, forced: true, .. } if g == grant && e == unit),
+            "{unshared:?}"
+        );
+        assert_eq!(grant, grant_for(BUDGET, 8, 1));
+        close(unit.secs, 4_432.9);
+        let wide = plan.deadline_widened(widened.cores);
+        assert!(!wide.limited());
+        let mut old = four_units();
+        apply_grant(&mut old, &grant);
+        assert_eq!(
+            planned_run(&four_units(), wide, &grant).unit_core_share(8),
+            8
+        );
+        assert_eq!(old.unit_core_share(8), 8);
+    }
+
+    /// Idle widening, maintain mode and a share of 1.0 decide every unit
+    /// exactly as admission with no widening does, and widen none.
+    #[test]
+    fn deadline_widening_leaves_whole_machine_plans_alone() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let clock = FixedClock::new(0);
+        let idle = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        let plans = [
+            idle.plan_unit_cpu(),
+            crate::cpu_share::plan_unit_cpu(None, 8),
+            share_pacing(&clock, 1.0).plan_unit_cpu(),
+        ];
+        assert_eq!(
+            plans.map(|p| p.reason),
+            [
+                crate::cpu_share::CpuShareReason::IdleWidening,
+                crate::cpu_share::CpuShareReason::MaintainMode,
+                crate::cpu_share::CpuShareReason::Share,
+            ]
+        );
+        let shape = run_c_shape();
+        for plan in &plans {
+            assert_eq!(plan.cores, 8);
+            let (cores, max_units) = admission_limits(&four_units(), plan);
+            for (rows, known) in [
+                (60_000_000, Some(RUN_C_STREAM_ESTIMATE)),
+                (117_000_000, Some(RUN_C_STREAM_ESTIMATE)),
+                (117_000_000, None),
+                (1_000_000_000, None),
+            ] {
+                let estimate = estimate_at(&shape, known, rows);
+                for route in [false, true] {
+                    let decision = decide_admission_under_plan(
+                        &[],
+                        max_units,
+                        plan,
+                        BUDGET,
+                        limit,
+                        route,
+                        &estimate,
+                    );
+                    assert_eq!(
+                        decision,
+                        decide_admission(&[], max_units, cores, BUDGET, limit, &estimate),
+                        "{plan:?} {rows} {route}"
+                    );
+                    assert!(
+                        matches!(decision, AdmissionDecision::Admit { widened: None, .. }),
+                        "{decision:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// [`four_units`] on `pacing`, with the scatter route switched on or off
+    /// and a scratch root or none.
+    fn route_config(pacing: &Arc<UnitPacing>, route: bool, scratch: bool) -> CompactorConfig {
+        CompactorConfig {
+            unit_pacing: Some(Arc::clone(pacing)),
+            rlog_scatter_route: route,
+            scratch_dir: scratch.then(|| std::path::PathBuf::from("/nonexistent/ravel-scratch")),
+            ..four_units()
+        }
+    }
+
+    /// `bucket`'s run config as `compact_bucket` builds it, with the run's
+    /// deadline starting at `clock`'s now.
+    fn with_run_deadline(
+        config: &CompactorConfig,
+        clock: &FixedClock,
+        bucket: &Bucket,
+    ) -> CompactorConfig {
+        CompactorConfig {
+            run_deadline: Some(RunDeadline {
+                clock: Arc::new(clock.clone()),
+                start_ns: clock.now_ns(),
+                lifetime_ns: config.max_compaction_lifetime_ns,
+                bucket: *bucket,
+                abandoned: Arc::default(),
+            }),
+            ..config.clone()
+        }
+    }
+
+    /// Admit a unit of `rows` rows priced with run C's shape, and with run
+    /// C's stream estimate when `known`, under `plan`.
+    fn admit_run_c(
+        config: &CompactorConfig,
+        bucket: &Bucket,
+        rows: u64,
+        known: bool,
+        plan: &crate::cpu_share::UnitCpuPlan,
+    ) -> (AdmissionTicket, AdmittedUnit) {
+        let pacing = config.unit_pacing.as_ref().expect("pacing");
+        let admission = pacing.admission.as_ref().expect("admission on");
+        learn(admission, bucket, |l| {
+            l.shape = Some(run_c_shape());
+            l.stream_estimate = known.then_some(RUN_C_STREAM_ESTIMATE);
+        });
+        let Ok(Some(admitted)) = admit_unit(config, bucket, &[1], &[rows], plan) else {
+            panic!("the unit is admitted");
+        };
+        admitted
+    }
+
+    /// Issue #3853, the share-route rule, on 8 cores at a share of 2. Run
+    /// D's 117,000,000 rows on a first attempt (no stream estimate, level 2
+    /// priced at 1 worker) fit at no core count: 5,807.6 s on the share's 2
+    /// cores, 4,432.9 s on all 8, both past the 2,160 s limit. With the
+    /// scatter route on and a scratch root, the unit is force-admitted alone
+    /// on the share's 2 cores with reason `share_route`, the grant `k = 1`
+    /// on 2 cores and its estimate there, and registered exclusive; it is
+    /// not counted as widened. The same unit with its stream estimate known
+    /// fits on 4 cores, and deadline widening plans it there with or
+    /// without the route.
+    #[test]
+    fn share_route_holds_a_first_attempt_on_the_share_when_no_count_fits() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        let plan = share_plan();
+        let shape = run_c_shape();
+        let estimate = estimate_at(&shape, None, 117_000_000);
+        let decision = decide_admission_under_plan(&[], 2, &plan, BUDGET, limit, true, &estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: true,
+            widened: Some(held),
+        } = decision
+        else {
+            panic!("{decision:?}");
+        };
+        assert_eq!(grant, grant_for(BUDGET, 2, 1));
+        close(unit.secs, 5_807.6);
+        assert_eq!(
+            (held.cores, held.share_cores, held.fits, held.route),
+            (2, 2, false, true)
+        );
+        close(held.share_secs, 5_807.6);
+        let run_plan = held.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 2, crate::cpu_share::CpuShareReason::ShareRoute)
+        );
+        assert_eq!(run_plan.reason.label(), "share_route");
+        assert_eq!(
+            planned_run(&four_units(), run_plan, &grant).unit_core_share(8),
+            2
+        );
+
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        assert!(crate::rlog::scatter_route_available(&config));
+        let plan = pacing.plan_unit_cpu();
+        let (ticket, admitted) = admit_run_c(&config, &logs_bucket(1), 117_000_000, false, &plan);
+        assert_eq!(admitted.cpu, plan.share_route());
+        assert_eq!(admitted.grant, grant_for(BUDGET, 2, 1));
+        close(admitted.estimate_secs, 5_807.6);
+        let admission = pacing.admission.as_ref().expect("admission on");
+        {
+            let running = lock_running(&admission.running);
+            assert_eq!(running.units.len(), 1);
+            assert!(running.units[0].exclusive);
+        }
+        let small = UnitInputs {
+            inputs: 1,
+            rows: 1_000,
+            shape: run_c_shape(),
+        };
+        let (running, decision, ..) =
+            decide_unit(&config, admission, &logs_bucket(2), &small, &plan);
+        drop(running);
+        assert!(
+            matches!(
+                decision,
+                AdmissionDecision::Defer {
+                    reason: AdmissionDeferReason::NoSlots,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        drop(ticket);
+
+        let (_ticket, known) = admit_run_c(&config, &logs_bucket(3), 117_000_000, true, &plan);
+        assert_eq!(known.cpu, plan.deadline_widened(4));
+        close(known.estimate_secs, 1_985.6);
+    }
+
+    /// Without the route, the previous rule stands: with the switch off,
+    /// with no scratch root, or both, a first attempt of 117,000,000 rows is
+    /// force-admitted alone on all 8 cores (4,432.9 s), and with its stream
+    /// estimate known it is widened to 4 (1,985.6 s), the least count that
+    /// fits.
+    #[test]
+    fn without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine() {
+        for (route, scratch) in [(false, true), (true, false), (false, false)] {
+            let clock = FixedClock::new(0);
+            let pacing = Arc::new(share_pacing(
+                &clock,
+                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+            ));
+            let config = route_config(&pacing, route, scratch);
+            assert!(!crate::rlog::scatter_route_available(&config));
+            let plan = pacing.plan_unit_cpu();
+            let (ticket, first) = admit_run_c(&config, &logs_bucket(1), 117_000_000, false, &plan);
+            assert_eq!(first.cpu, plan.deadline_widened(8), "{route} {scratch}");
+            assert_eq!(first.grant, grant_for(BUDGET, 8, 1));
+            close(first.estimate_secs, 4_432.9);
+            let widened = first.widened.expect("widened");
+            assert_eq!((widened.fits, widened.route), (false, false));
+            drop(ticket);
+            let (_ticket, known) = admit_run_c(&config, &logs_bucket(2), 117_000_000, true, &plan);
+            assert_eq!(known.cpu, plan.deadline_widened(4), "{route} {scratch}");
+            close(known.estimate_secs, 1_985.6);
+        }
+    }
+
+    /// A bucket whose last attempt the route refused is priced as one that
+    /// cannot take the route, though the route is on and has a scratch root:
+    /// its next first-attempt-priced unit of 117,000,000 rows takes all 8
+    /// cores, not the share's 2. A bucket the route never refused is still
+    /// held on the share.
+    #[test]
+    fn a_route_refusal_prices_the_next_attempt_without_the_route() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        let plan = pacing.plan_unit_cpu();
+        let refused = logs_bucket(1);
+        note_route_refused(&with_run_deadline(&config, &clock, &refused));
+        let admission = pacing.admission.as_ref().expect("admission on");
+        assert!(
+            learned_unit(admission, &refused)
+                .expect("learned")
+                .route_refused
+        );
+        let (ticket, next) = admit_run_c(&config, &refused, 117_000_000, false, &plan);
+        assert_eq!(next.cpu, plan.deadline_widened(8));
+        assert_eq!(next.grant, grant_for(BUDGET, 8, 1));
+        drop(ticket);
+
+        let (_ticket, other) = admit_run_c(&config, &logs_bucket(2), 117_000_000, false, &plan);
+        assert_eq!(other.cpu, plan.share_route());
+    }
+
+    /// The route's own lifetime check ([`unit_estimate_past_lifetime`]) for
+    /// the benchmark's unit sizes on a share of 2 of 8 cores, where the
+    /// route runs 2 spill and 2 range workers on 2 cores
+    /// (`rlog::scatter`'s `route_plan_sizes_from_the_cpu_share`). It prices
+    /// them with the two-level merge's level constants: with no time
+    /// elapsed, 108,000,000 rows finish at 3,480.0 s, inside the 3,600 s
+    /// lifetime, so the route proceeds; 117,000,000 rows finish at 3,770.0 s
+    /// and the route refuses. It starts refusing at 111,724,138 rows.
+    #[test]
+    fn route_lifetime_check_at_the_share_for_the_benchmark_units() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let run = with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
+        assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
+        close(estimate_unit_levels_secs(108_000_000, 2, 2, 2), 3_480.0);
+        close(estimate_unit_levels_secs(117_000_000, 2, 2, 2), 3_770.0);
+        assert_eq!(
+            unit_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
+            None
+        );
+        let past = unit_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2).expect("refused");
+        assert_eq!(past.lifetime_ms, 3_600_000);
+        assert!(past.finish_ms.abs_diff(3_770_000) <= 1, "{past:?}");
+        assert_eq!(
+            unit_estimate_past_lifetime(&run, 111_724_137, 2, 2, 2),
+            None
+        );
+        assert!(unit_estimate_past_lifetime(&run, 111_724_138, 2, 2, 2).is_some());
+    }
+
+    /// A deadline-widened unit runs alone: admission registers it with the
+    /// whole budget and as exclusive, and while it runs a unit under the
+    /// share and one planned on the whole machine are both deferred with
+    /// `no_slots`. The exclusive mark defers them even where the budget left
+    /// would not (a budget of 1 byte, where a `k = 2` grant holds 0).
+    #[test]
+    fn a_deadline_widened_unit_runs_alone() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            ..four_units()
+        };
+        assert_eq!(config.merge_cursor_budget_bytes, BUDGET);
+        let admission = pacing.admission.as_ref().expect("admission on");
+        let big = logs_bucket(1);
+        learn(admission, &big, |l| {
+            l.shape = Some(run_c_shape());
+            l.stream_estimate = Some(RUN_C_STREAM_ESTIMATE);
+        });
+        let plan = pacing.plan_unit_cpu();
+        let before = compaction_deadline_widened_total();
+        let Ok(Some((ticket, admitted))) = admit_unit(&config, &big, &[1], &[117_000_000], &plan)
+        else {
+            panic!("the unit is admitted");
+        };
+        assert!(compaction_deadline_widened_total() > before);
+        assert_eq!(admitted.cpu, plan.deadline_widened(4));
+        assert_eq!(admitted.grant, grant_for(BUDGET, 4, 1));
+        close(admitted.estimate_secs, 1_985.6);
+        assert_eq!(pacing.admitted_units(), 1);
+        assert_eq!(pacing.granted_ceilings(), [BUDGET]);
+
+        let small = UnitInputs {
+            inputs: 1,
+            rows: 1_000,
+            shape: run_c_shape(),
+        };
+        clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        let idle = pacing.plan_unit_cpu();
+        assert_eq!(idle.cores, 8);
+        for cpu in [plan, idle] {
+            let (running, decision, ..) =
+                decide_unit(&config, admission, &logs_bucket(2), &small, &cpu);
+            drop(running);
+            assert!(
+                matches!(
+                    decision,
+                    AdmissionDecision::Defer {
+                        reason: AdmissionDeferReason::NoSlots,
+                        ..
+                    }
+                ),
+                "{cpu:?} {decision:?}"
+            );
+        }
+
+        let tiny = estimate_at(&small.shape, None, small.rows);
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        for exclusive in [true, false] {
+            let running = [RunningUnit {
+                id: 0,
+                grant: grant_for(1, 4, 1),
+                exclusive,
+            }];
+            let decision = decide_admission(&running, 2, 2, 1, limit, &tiny);
+            assert_eq!(
+                matches!(
+                    decision,
+                    AdmissionDecision::Defer {
+                        reason: AdmissionDeferReason::NoSlots,
+                        ..
+                    }
+                ),
+                exclusive,
+                "{decision:?}"
+            );
+        }
+
+        drop(ticket);
+        assert_eq!(pacing.admitted_units(), 0);
+        let (running, decision, ..) =
+            decide_unit(&config, admission, &logs_bucket(2), &small, &plan);
+        drop(running);
+        assert!(
+            matches!(decision, AdmissionDecision::Admit { widened: None, .. }),
+            "{decision:?}"
+        );
+    }
+
+    /// The text value of `name=` in a log line, quotes trimmed.
+    fn log_value<'a>(line: &'a str, name: &str) -> &'a str {
+        let needle = format!(" {name}=");
+        let at = line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{name} in {line}"));
+        line[at + needle.len()..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('"')
+    }
+
+    /// Issue #3853: every unit `compact_bucket` runs logs the share it was
+    /// planned under and why. On 8 cores at the default quarter share with
+    /// `--maintain-unit-concurrency 4`, a unit planned while ingest is active
+    /// logs `share` on 2 cores, admitted at k = 2 on 1 core; one planned 60 s
+    /// after the last ingest request logs `idle_widening` on 8, at k = 4 on
+    /// 2; a process with no policy logs `maintain_mode` on 8, at k = 4 on 2.
+    #[tokio::test]
+    async fn each_unit_logs_the_share_it_was_planned_under() {
+        let log = super::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let store = MemoryStore::new();
+        for shard in 1..=3 {
+            seed_bucket(&store, shard, 2, 50, 4).await;
+        }
+        let clock = FixedClock::new(sealed_now_ns());
+        let shared = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let whole = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let run = |pacing: &Arc<UnitPacing>| CompactorConfig {
+            unit_pacing: Some(Arc::clone(pacing)),
+            ..four_units()
+        };
+        let published = |outcome: CompactionOutcome| {
+            assert!(
+                matches!(
+                    outcome,
+                    CompactionOutcome::Compacted {
+                        publish: PublishOutcome::Published,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+        };
+
+        published(
+            compact_bucket(&store, &clock, &run(&shared), &logs_bucket(1))
+                .await
+                .expect("compact"),
+        );
+        clock.set(sealed_now_ns() + crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        published(
+            compact_bucket(&store, &clock, &run(&shared), &logs_bucket(2))
+                .await
+                .expect("compact"),
+        );
+        published(
+            compact_bucket(&store, &clock, &run(&whole), &logs_bucket(3))
+                .await
+                .expect("compact"),
+        );
+
+        let bytes = log.0.lock().expect("log buffer lock").clone();
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("compaction unit planned under a CPU share"))
+            .collect();
+        assert_eq!(lines.len(), 3, "one line per unit: {lines:?}");
+        let fields = |line: &str| {
+            (
+                log_value(line, "shard").to_string(),
+                log_value(line, "cpu_share_reason").to_string(),
+                log_value(line, "cpu_share_cores").to_string(),
+                log_value(line, "usable_cores").to_string(),
+                log_value(line, "unit_concurrency").to_string(),
+                log_value(line, "unit_core_share").to_string(),
+            )
+        };
+        let expect = |shard: &str, reason: &str, cores: &str, units: &str, unit: &str| {
+            (
+                shard.to_string(),
+                reason.to_string(),
+                cores.to_string(),
+                "8".to_string(),
+                units.to_string(),
+                unit.to_string(),
+            )
+        };
+        // Admission grants a unit that fits the largest k the plan allows:
+        // 2 under the share, so 1 core each; 4 on the whole machine, so 2.
+        assert_eq!(fields(lines[0]), expect("1", "share", "2", "2", "1"));
+        assert_eq!(
+            fields(lines[1]),
+            expect("2", "idle_widening", "8", "4", "2")
+        );
+        assert_eq!(
+            fields(lines[2]),
+            expect("3", "maintain_mode", "8", "4", "2")
+        );
+    }
+
+    /// A unit `compact_bucket` widens past the share for its deadline runs
+    /// on the widened cores and says so on its plan line. The 100-row unit
+    /// is priced with run C's shape and stream estimate against a 2.0 ms
+    /// limit (the admission fraction scaled down from the hour): alone it
+    /// predicts 3.308 ms on the share's 2 cores, 2.234 ms on 3 and 1.697 ms
+    /// on 4, so it runs on 4, alone, and publishes.
+    #[tokio::test]
+    async fn a_deadline_widened_unit_logs_its_cores_and_estimates() {
+        let log = super::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let store = MemoryStore::new();
+        seed_bucket(&store, 1, 2, 50, 4).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            clock.clone(),
+        )));
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(0.002 / LIFETIME_SECS, Some(8))
+                .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    crate::cpu_share::DEFAULT_INGEST_IDLE,
+                    activity,
+                )),
+        );
+        let bucket = logs_bucket(1);
+        learn(
+            pacing.admission.as_ref().expect("admission on"),
+            &bucket,
+            |l| {
+                l.shape = Some(run_c_shape());
+                l.stream_estimate = Some(RUN_C_STREAM_ESTIMATE);
+            },
+        );
+        let config = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            ..four_units()
+        };
+        let outcome = compact_bucket(&store, &clock, &config, &bucket)
+            .await
+            .expect("compact");
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+
+        let bytes = log.0.lock().expect("log buffer lock").clone();
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("compaction unit planned under a CPU share"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert_eq!(log_value(line, "cpu_share_reason"), "deadline_widening");
+        assert_eq!(log_value(line, "cpu_share_cores"), "4");
+        assert_eq!(log_value(line, "share_cores"), "2");
+        assert_eq!(log_value(line, "usable_cores"), "8");
+        assert_eq!(log_value(line, "unit_concurrency"), "1");
+        assert_eq!(log_value(line, "unit_core_share"), "4");
+        assert_eq!(log_value(line, "deadline_fits"), "true");
+        let secs = |name: &str| -> f64 { log_value(line, name).parse().expect("seconds") };
+        assert!(
+            (secs("share_estimate_secs") - 0.003_308).abs() < 1e-6,
+            "{line}"
+        );
+        assert!(
+            (secs("widened_estimate_secs") - 0.001_697).abs() < 1e-6,
+            "{line}"
+        );
     }
 }

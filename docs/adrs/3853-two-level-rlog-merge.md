@@ -322,7 +322,9 @@ level-1 builders does not move the final parts. The final part memory target
 is unchanged and still derived as ADR-2135's 2026-10-02 amendment states.
 `MergeCursorBudgetExceeded` stays fail-closed per worker. The
 `MergeMemoryTracker` becomes one instance per worker, and the unit's report
-sums their high-water marks.
+sums their high-water marks. In a `--mode all` process that is ingesting,
+the cores divided are the maintenance CPU share's, not all usable cores
+(see the CPU share amendment).
 
 Predicted sizing on hour 498273. Every cell follows from these inputs and
 rounding rules, all in MB (10^6 bytes): N = 19,177; raw 0.9 MB per input;
@@ -880,7 +882,9 @@ sets it to `--maintain-unit-concurrency` and `compact-tenant` to
 `--bucket-concurrency`, and the core share is the usable cores divided by
 it, at least 1. `level1_workers` still names `W1` outright and wins over
 the derivation. D4's figures, 8 workers at the server defaults on the
-32-core reference box and 32 at concurrency 1, are unchanged.
+32-core reference box and 32 at concurrency 1, are unchanged. The CPU share
+amendment bounds the cores divided in a `--mode all` process while it
+ingests.
 
 ## Amendment (2026-11-11): the range workers amendment, level 2 on `W2` workers (#4108)
 
@@ -2501,3 +2505,191 @@ inputs, a fixture past R6's set cap, and a high-flip fixture with no
 run-form cell), that the tracker's peak for the build equals the most a
 window counted and is at most the window budget plus the largest
 fragment's charge.
+
+## Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)
+
+<!-- amendment-applies: sections="D4. Parallel groups|Amendment (2026-11-08): the unit's core share is stated, not inferred (#3934)" pointer="CPU share amendment" -->
+
+D4 and the core share amendment divide all usable cores among the units a
+process runs at once. Since `--mode all`, the default, runs the maintenance
+loop (#5046), that process's units compete with ingest on the same cores.
+
+**Why.** A benchmark of an image with that default on one node with 8 vCPU,
+ingest ramping from 10,000 to 180,000 log lines per second, showed that
+whenever compaction units ran they took the CPU ingest needed. Compaction
+ran at the default unit concurrency of 4 with cores derived from the whole
+machine, so units used up to all 8 threads. At the 110,000 step the stored
+rate fell to 98,000, and 8.5 million lines were dropped over the run;
+between units ingest tracked its target up to 160,000 with none dropped.
+
+**The share.** A process that ingests and runs the maintenance loop
+(`--mode all` without `--disable-maintenance`), with unit admission on,
+installs a CPU share policy on its unit pacing. While it ingests, its units together may use
+`--maintain-cpu-share` of the usable cores, a fraction from 0.1 to 1,
+default 0.25, rounded up to whole cores and at least 1
+(`ravel_maintain::cpu_share::share_cores`): 2 of 8, 4 of 16, 1 of 4. The usable
+cores are the host's available parallelism, as before. A plan below the
+whole machine bounds two things:
+
+- The cores `CompactorConfig::unit_core_share` divides. That bounds every
+  derivation that reads the core share: D4's `W1`, the range workers
+  amendment's `W2` and its level-2 encode builders, and the scatter route's
+  spill decode workers, range workers and encode tasks per range worker.
+- How many units run at once: admission admits at most as many logs and
+  audit units as the share has cores, and the server's per-tenant fan-out
+  starts at most that many `(signal, shard)` units, both never more than
+  `--maintain-unit-concurrency`. A unit needs at least one core of the
+  share.
+
+A share of 1.0 is not a limited plan and derives exactly what no share
+derives. `--mode maintain` installs no policy and keeps the whole machine,
+since it ingests nothing.
+
+**The share needs admission.** Only admission prices a unit, and only
+admission widens a unit the share would hold below the cores its lifetime
+needs. Without it the share would still bound a unit's cores, and the
+deadline checks, which stay on, would abandon a unit too large for those
+cores on every tick of a node that never goes idle. So with
+`--no-maintain-unit-admission` the server installs no share policy and logs
+one warn line, `maintenance CPU share is off because unit admission is
+off`, and an explicit `--maintain-cpu-share` below 1.0 together with
+`--no-maintain-unit-admission` is refused at startup with an error naming
+both flags.
+
+**Why a quarter.** The node in the benchmark lost ingest whenever units
+ran on all 8 cores, and kept up between them, so ingest at its peak needs
+most of the machine. A quarter leaves three quarters to ingest and queries,
+rounding up keeps at least one core for compaction on any host so the
+backlog still moves, and on 8 cores it gives the units two cores: two units
+at a time on one core each, or one alone on two. Only the quarter was measured; no
+other fraction was.
+
+**Idle widening.** Every call to the process-wide in-flight ingest limit,
+admitted or shed, records the time of an ingest request: each OTLP HTTP,
+OTLP gRPC and Remote Write request and each OTAP batch. A process counts its
+own startup as one. Idle is the wall-clock time since the latest. A unit is
+planned once, when it starts: with idle at least
+`--maintain-ingest-idle-secs` (default 60) it gets the whole machine,
+otherwise the share. The plan is a value on the unit's own run config, so a
+running unit keeps the share it was planned under; a change in ingest
+activity reaches only units planned after it. A fan-out takes its bound when
+it starts. `--maintain-ingest-idle-secs 0` is refused at startup, since every
+unit would then be planned on the whole machine while ingest runs;
+`--maintain-cpu-share 1.0` is the way to turn the share off.
+
+**Deadline widening.** The share is a ceiling that a unit's deadline can
+raise, by the least amount that meets it. When admission finds no grant on
+the share's cores at which a logs or audit unit planned under the share fits
+its limit (by default 0.6 of the lifetime, 2,160 s), and no other admitted
+unit is running, it searches upward from one core above the share to the
+usable cores for the smallest count at which a lone unit (`k = 1`, the whole
+merge budget) fits, and plans the unit there with reason
+`deadline_widening`. A unit that fits at no count up to the whole machine
+and cannot take the scatter route is force-admitted on the whole machine,
+the path it took before this amendment, with the grant and cores it got
+then. Without widening, a unit that fits
+only above the share would be force-admitted on the share, and one whose
+estimate there also passes the lifetime, when it merges in two levels,
+stopped by the after-plan estimate check on every tick of a node that never
+goes idle: the share lowers the size at which a unit joins that class by the
+core ratio. Widening straight to the whole machine would bring back the
+ingest loss the share removes.
+
+**The share route.** A unit that fits at no count up to the whole machine
+but can take the scatter route is force-admitted alone on the share's
+cores, at `k = 1` with the whole merge budget, with reason `share_route`.
+"Can take the route" is the predicate the merge itself reads before it
+calls the route: the compactor's `rlog_scatter_route` switch, and the
+configuration half of the route's first check (a scratch directory, the
+stored-size target not below the memory split target, range cutting on,
+as compaction always runs it), shared as one function with that check
+(`rlog::scatter_route_available`). Only an input's sort descriptor, which
+needs the catalogs, is left to the route at run time. The route's own
+lifetime check then decides whether the route builds the unit. Every
+refusal the route returns sends the whole unit to the two-level merge on
+those cores, so every refusal is recorded on the bucket's learned state,
+and admission prices that bucket's next attempt as a unit that cannot take
+the route: deadline widening, and the whole machine when no count fits.
+Without the record, a unit the route keeps refusing would be held on the
+share and stopped after the two-level merge's plan on every tick. What the
+route returns other than a refusal (a built unit, or an error such as a
+deadline abandon after the spill) needs no record: it does not hand the
+unit to the two-level merge. No `ravel-server` or `ravel-cli` flag turns
+the route on, so in those binaries every unit takes the path without it.
+
+A widened unit and a `share_route` unit run alone. Each is admitted only
+when no admitted unit runs, holds the whole merge budget, and is marked
+exclusive by admission, so every logs or audit unit that asks while it runs
+is deferred with `no_slots`, even where the budget it leaves would cover
+that unit's grant. A `share_route` unit already uses all of the share's
+cores, so a unit beside it would pass the share. Units outside admission
+(metrics and spans compaction, sweeps) run beside it within the fan-out's
+bound, as beside any unit.
+
+The route's lifetime check (`unit_estimate_past_lifetime`) is a known
+limit: it prices the route's spill and build with the two-level merge's
+level-1 and level-2 constants at the route's worker counts, 2 spill and 2
+range workers on a share of 2, and so is expected to over-predict the route
+(predicted; no route run has been held to it). With no time elapsed before
+the check, 108,000,000 rows finish at 3,480.0 s, inside the 3,600 s
+lifetime, and the route proceeds; 117,000,000 rows finish at 3,770.0 s and
+the route refuses them. At a share of 2 it refuses from 111,724,138 rows
+(pinned by the ravel-maintain test
+`route_lifetime_check_at_the_share_for_the_benchmark_units`). A measured
+route price is to replace it.
+
+On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
+with its stream estimate known is predicted at 3,870.6 s alone on the
+share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
+(predicted, pinned by the ravel-maintain test
+`deadline_widening_plans_run_d_at_the_least_cores_that_fit`). Admission
+prices level 2 at one worker until an earlier attempt of the bucket has
+measured its stream estimate, and at that price the same unit fits at no
+count (5,807.6 s on 2, 4,432.9 s on 8). Its first attempt runs on the whole
+machine when it cannot take the route, and on the share's 2 cores with
+reason `share_route` when it can (pinned by the ravel-maintain tests
+`without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine` and
+`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`); after
+a route refusal its next attempt runs on the whole machine
+(`a_route_refusal_prices_the_next_attempt_without_the_route`).
+`ravel_maintain_compaction_deadline_widened_total` counts the widened units,
+not `share_route` units, and each widened unit's plan line carries
+`share_cores`, `share_estimate_secs`, `widened_estimate_secs` and
+`deadline_fits` beside the chosen `cpu_share_cores`.
+
+**Logs.** Each unit that runs logs `compaction unit planned under a CPU
+share` with `cpu_share_reason` (`share`, `idle_widening`, `maintain_mode`,
+`deadline_widening` or `share_route`), `cpu_share_cores`, `usable_cores`,
+`unit_concurrency` and `unit_core_share`. The two-level and scatter plan
+lines carry the reason and the share's cores.
+
+**Measured effect**, same node and ramp:
+
+| Build | Compaction cores while ingesting | First ingest target the stored rate fell short of | Source |
+|---|---|---|---|
+| before this amendment | all 8, at unit concurrency 4 | about 110,000 lines per second (98,000 stored, 8.5 million lines dropped) | measured 2026-12-09, issue #3853 |
+| an earlier build of this amendment, default share, every unit held to the share | 2 of 8 | about 135,000 lines per second | measured 2026-12-10, issue #3853 |
+| this amendment, `--maintain-cpu-share 1.0` | all 8 | about 110,000 lines per second, as before | predicted |
+
+The 135,000 figure was measured on a build that held every unit to the
+share's 2 cores, a unit that fit at no core count included. This amendment
+holds a unit there when it fits at the share, or when it fits at no count
+and can take the scatter route. A unit that fits only above the share runs
+past it, as does one that fits at no count and cannot take the route, and
+ingest competes with that unit for the extra cores while it runs. No run
+has measured ingest against deadline widening.
+
+**Consequences.** Compaction in a default-mode process is slower while it
+ingests, and its backlog drains mostly in idle periods. A unit's admission
+estimate is priced at its share of the share's cores, so a large unit is
+more often admitted alone at k = 1. One that fits at no grant on the share
+is widened to the least cores at which it fits. Only one that fits at no
+count up to the whole machine is admitted with an estimate past the limit:
+on the share's cores when it can take the scatter route, else on the whole
+machine. The deadline checks end it if it overruns the lifetime, as before
+(predicted, not measured). Not bounded by the share: worker counts set by flag, encode
+tasks multiplied across range workers, the one closed part a level-2 worker
+encodes while its next fills, and the read CPU gate, whose permits queries
+share and which is sized at startup; units run on the runtime threads
+ingest uses, so the share bounds how much work is started, not which
+threads run it.
