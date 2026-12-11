@@ -19462,12 +19462,13 @@ mod tests {
     /// The two-level merge flags (ADR-3853) reach `CompactorConfig`
     /// verbatim: `--maintain-scratch-dir` as `scratch_dir`,
     /// `--maintain-scratch-max-bytes` as `scratch_max_bytes` and
-    /// `--maintain-level1-workers` as `level1_workers`. Omitted, all three
-    /// stay `None`, so W1 is derived by ravel-maintain. A zero cap or worker
-    /// count, and either without a directory, fail resolution.
+    /// `--maintain-level1-workers` as `level1_workers`. Omitted with
+    /// `--no-maintain-scratch-dir`, all three stay `None`, so W1 is derived by
+    /// ravel-maintain. A zero cap or worker count, and either without a
+    /// directory, fail resolution.
     #[test]
     fn maintain_scratch_flags_reach_the_compactor_config() {
-        let unset = compactor(&[]).expect("resolve");
+        let unset = compactor(&["--no-maintain-scratch-dir"]).expect("resolve");
         assert_eq!(
             (
                 unset.scratch_dir,
@@ -19507,11 +19508,15 @@ mod tests {
 
         for (args, needle) in [
             (
-                &["--maintain-scratch-max-bytes", "1024"][..],
+                &[
+                    "--no-maintain-scratch-dir",
+                    "--maintain-scratch-max-bytes",
+                    "1024",
+                ][..],
                 "--maintain-scratch-max-bytes has no effect without --maintain-scratch-dir",
             ),
             (
-                &["--maintain-level1-workers", "2"][..],
+                &["--no-maintain-scratch-dir", "--maintain-level1-workers", "2"][..],
                 "--maintain-level1-workers has no effect without --maintain-scratch-dir",
             ),
             (
@@ -19571,17 +19576,22 @@ mod tests {
     }
 
     /// `--maintain-level2-workers` and `--maintain-run-block-records` are
-    /// refused at startup at zero and without `--maintain-scratch-dir`, with
-    /// the messages `--maintain-level1-workers` uses.
+    /// refused at startup at zero and with no scratch directory
+    /// (`--no-maintain-scratch-dir`), with the messages
+    /// `--maintain-level1-workers` uses.
     #[test]
     fn maintain_level2_flags_are_refused_at_zero_or_without_a_scratch_dir() {
         for (args, needle) in [
             (
-                &["--maintain-level2-workers", "2"][..],
+                &["--no-maintain-scratch-dir", "--maintain-level2-workers", "2"][..],
                 "--maintain-level2-workers has no effect without --maintain-scratch-dir",
             ),
             (
-                &["--maintain-run-block-records", "8192"][..],
+                &[
+                    "--no-maintain-scratch-dir",
+                    "--maintain-run-block-records",
+                    "8192",
+                ][..],
                 "--maintain-run-block-records has no effect without --maintain-scratch-dir",
             ),
             (
