@@ -132,7 +132,9 @@ tenants from storage, then runs the existing per-tenant `run_tick` for
 each discovered tenant (the `MaintainMemo` is already keyed by tenant
 and spans them). The fold task refreshes its tenant set from the same
 discovery on the same cadence. A tenant that first writes data mid-run
-is picked up on the next cycle without a restart.
+is picked up on the next cycle without a restart. When the next cycle
+starts depends on what the last one did; see the back-to-back pass amendment
+below.
 
 `--tenant-token` and `--maintain-tenant` stop being the source of the
 set and become an optional restriction: when either names any tenant,
@@ -336,3 +338,60 @@ calling `publish_record` with mismatched parts.
   quotas, and the credential split. The breaker bounds the blast radius
   of record loss to "halted and alarmed" but does not repair it; the
   rebuild tool is its own piece of work.
+
+## Amendment (2026-12-11): the next pass starts at once while work is pending (issue #3853)
+
+<!-- amendment-applies: sections="3. The maintenance tenant set is derived from storage" pointer="back-to-back pass amendment" -->
+
+The supervisor loop of decision 3 slept `--maintain-interval-secs` (plus up
+to 10% jitter) after every cycle, whatever the cycle did. On a node that
+ingests continuously, sealed shard-hours queue up: one pass compacts what
+admission lets it start, and the loop then sleeps while more sealed work
+waits, so compaction falls behind ingest for a reason that is pacing, not
+capacity. A benchmark image carrying the rule below (one 8 vCPU node, the logs
+benchmark ramp) ran its compaction passes back to back while work was pending
+(issue #3853, measured 2026-12-08 to 2026-12-10).
+
+**The rule.** The pass that just completed decides when the next one starts
+(`PassPacer` in `services/ravel-server/src/maintain.rs`):
+
+- A pass that compacted a bucket is followed at once, since more sealed work
+  may be waiting.
+- A pass that compacted nothing waits the interval when any owned unit's scan
+  failed, so a failing pass cannot spin, and when it found nothing to do.
+- A pass that compacted nothing, failed nowhere and left units deferred by
+  compaction admission is followed at once, but not twice in a row.
+
+**The floor.** "At once" is never sooner than one second after the previous
+pass started (`MIN_PASS_SPACING`, fixed, no flag). A loop that compacts one
+small bucket per pass therefore starts at most one pass a second.
+
+**What keeps the interval.** A pass runs everything when no pass has yet run
+everything in this loop attempt, or when at least the interval has passed since
+the last such pass started (`IntervalCadence`). A pass that follows an interval
+wait always qualifies, so a loop paced at the interval behaves exactly as
+before. A pass started at once in between runs tenant discovery, each tenant's
+legal-hold refresh, and the retention and compaction scan of every owned unit,
+and skips the per-interval work: the shard sweeps, the idempotency-marker and
+unreferenced-catalog-object sweeps, the erasure pass, the query-audit and alert
+shards, the query-worker heartbeat reap, the durable memo snapshot write, and
+the stalled-unit observation, so `--maintain-stalled-after-intervals` still
+counts intervals. The erasure and catalog-hold gauges, which only that work
+recomputes, keep the last full pass's values instead of reading zero. The
+worker heartbeat (ADR-0065 decision 1) and the scheduled fold keep their own
+timers. Because the legal-hold refresh runs on every pass, decision 1's hold
+exposure window of one maintain interval can only shrink.
+
+**What a back-to-back pass costs.** One that finds little issues, with the
+memo warm: the `t/` listing and each tenant's lifecycle read; per tenant, the
+hold refresh; per tenant and signal, the provisioning check and the
+shard-generation read; per owned unit, a delimited listing of the shard's hours
+and the retention-window read; and per sealed head or tail hour, a listing of
+the hour, a GET of each of its commit, compaction and rewrite records when the
+tenant has a retention window (once tombstoned, its tombstone instead, and its
+rewrite records until the memo holds their answer), and,
+when retention leaves the hour live, the compaction check's own listing. A head
+hour not yet sealed and an interior hour the memo holds as done issue nothing.
+That set, once a second at most, for as long as passes keep compacting, is the
+added request cost while a backlog drains; the run ends once a pass compacts
+nothing, apart from the one extra pass a pass that only deferred units buys.

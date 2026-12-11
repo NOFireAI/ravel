@@ -1216,10 +1216,14 @@ pub struct Cli {
     #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
     pub emit_declared_stat_aggregates: bool,
 
-    /// How often each tenant's maintenance task (`--mode maintain`, and
-    /// `--mode all` without `--disable-maintenance`) wakes up to run
-    /// retention, compaction, and the sweeper over every shard, in seconds.
-    /// Zero is refused at startup.
+    /// The pause, in seconds, after a maintenance pass (`--mode maintain`,
+    /// and `--mode all` without `--disable-maintenance`) that compacted
+    /// nothing. A pass that compacted a bucket is followed at once, at most
+    /// one pass start a second; so is one that compacted nothing, failed
+    /// nowhere and left units deferred by admission, but not twice in a row.
+    /// The sweeps, the erasure pass and the other per-interval work run at
+    /// most once per interval while passes run back to back. Zero is refused
+    /// at startup.
     #[arg(long, default_value_t = 300)]
     pub maintain_interval_secs: u64,
 
@@ -1263,7 +1267,11 @@ pub struct Cli {
     /// Consecutive failed ticks an owned `(tenant, signal, shard)` unit must
     /// accrue, with no intervening success, before it counts toward
     /// `ravel_maintain_units_stalled` (ADR-0065 decision 2's stuck-owner
-    /// mitigation). A single success resets a unit's counter to zero.
+    /// mitigation). A single success resets a unit's counter to zero. Only
+    /// the passes that run the per-interval work count, at most one per
+    /// `--maintain-interval-secs`; a pass started at once, less than an
+    /// interval after the last pass that counted, neither adds to nor resets
+    /// the counter.
     #[arg(long, default_value_t = 3)]
     pub maintain_stalled_after_intervals: u32,
 
