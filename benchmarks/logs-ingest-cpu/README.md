@@ -464,6 +464,65 @@ Inside the process, the `cpu` account's remainder is the CPU the bench cannot
 place in a stage: its only CPU clocks are the replays, and the in-place stage
 hooks measure wall time.
 
+## Run-form flush input (`logs_flush_runs`)
+
+`logs_flush_runs` (crates/ravel-bench/benches/logs_flush_runs.rs, arms and
+classification in crates/ravel-bench/benches/common/flush_runs.rs, issue
+#3853) asks whether the L0 flush should hand the RLOG writer run-form input
+(`RlogWriter::push_runs` with a `RunLogBatch`) instead of cells. It is a
+bench-only prototype: no production code builds a run batch at ingest.
+
+```sh
+CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_flush_runs
+# With the writer's section split (sort_group, column_build, bloom, ...)
+CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --features stage-timing \
+  --bench logs_flush_runs
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--flushes N` | 12 | cluster-shape flushes measured |
+| `--bypass-flushes N` | 6 | flushes of each bypass shape, derived from the first N cluster flushes |
+| `--rows-per-flush N` | 11,000 | a flush closes on the first whole request that takes the buffer to N rows |
+| `--rounds N` | 12 | interleaved rounds; each arm runs on every flush once per round, in an order that rotates by round and flush |
+| `--seed N` | 0x4956 | fixture seed |
+| `--fuzz-seeds N` | 500 | random flushes byte-checked before the rounds |
+
+The cluster fixture's requests are replayed in their original order through
+the server's projection and normalization, and the records that route to
+shard 0 of 4 are appended to one buffer, unsorted, as the shard actor
+appends them. Each flush is encoded by five arms with the flush's writer
+configuration (`IngestConfig::default()`, no indexed or key index field, no
+clustering key), timed on the thread CPU clock:
+
+- R: today's flush, `ColumnarLogBatch::try_from_rows` over the rows in
+  arrival order, `RunLogBatch::from_cells` and `push_runs` (the body of
+  `push_columnar`), finish.
+- R-SORTED: R with the rows put in writer order first (stream id, then
+  timestamp, ties in arrival order). A control: it separates what ordering
+  changes from what run form changes.
+- RUN-A: the cell batch built in writer order, then classified on its
+  columns: in each stream's rows, at least 4 of them, every column present
+  on all rows with one value moves into the run's constant set.
+- RUN-B: the rows classified in writer order before any cell is built, so a
+  run-form cell is never copied into the cell tier.
+- RUN-B-CAP: RUN-B with ADR-3853 R6's starting set cap (256 sets per 8,192
+  rows); later runs stay cell-form.
+
+Two bypass shapes test the case where nothing qualifies: `bypass-sparse`
+splits each stream's rows into new streams of 2 rows, and `bypass-churn`
+makes every attribute value distinct per row.
+
+The bench exits 1 when an arm's object differs from `push_columnar`'s on any
+flush, edge fixture or random flush; when a flush's rows fall outside the
+target plus 1,000; when the cell-only arms report runs, the run arms form none
+on the cluster shape or any on a bypass shape, or RUN-A and RUN-B classify
+differently; and when RUN-B-CAP passes its cap. The test target
+crates/ravel-bench/tests/logs_flush_runs.rs runs the byte checks small. The
+verdict line applies the kill thresholds of
+[run-form-flush-2026-12-11.md](run-form-flush-2026-12-11.md), which holds the
+run of 2026-12-11.
+
 ## Run of 2026-12-07, first round (grouped shape only)
 
 x86_64, 16 vCPU, 30 GB, `cargo bench` profile, three repetitions per row,
