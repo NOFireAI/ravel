@@ -2021,6 +2021,7 @@ mod tests {
 
     use proptest::prelude::*;
     use ravel_logseg::footer::WriteVersion;
+    use ravel_logseg::ranged::RunGatherConfig;
     use ravel_logseg::{AttrValue, BloomScope, LogRecord, PageChoice, stream_attrs_bytes};
     use ravel_object_store::memory::MemoryStore;
     use ravel_types::declared_stats::DeclaredStatType;
@@ -3317,5 +3318,591 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The shape a run-form fixture is drawn with ([`run_fixture`]).
+    #[derive(Clone, Copy, Debug)]
+    struct RunShape {
+        seed: u64,
+        streams: usize,
+        /// Rows per stream.
+        rows: u64,
+        /// Inputs per stream, at most [`INPUTS`].
+        inputs: u32,
+        /// In timestamp order, a stream's rows switch input every
+        /// `interleave` rows.
+        interleave: u64,
+        /// Rows per fragment.
+        per_frag: u64,
+        /// Typed attribute `ok` and attribute `tenant` only on even inputs.
+        absent_on_odd_inputs: bool,
+        /// Attribute `bucket` holds one value over this many rows of a
+        /// stream, a new one for each; 0 leaves it out.
+        bucket_rows: u64,
+        /// Rows per block of each input object.
+        block_rows: usize,
+        readers: usize,
+        reader_range: u32,
+    }
+
+    impl RunShape {
+        /// One input per stream: every constant column is constant over the
+        /// whole stream except `code`, which changes once, mid-stream.
+        fn long_runs() -> Self {
+            RunShape {
+                seed: 3,
+                streams: 6,
+                rows: 400,
+                inputs: 1,
+                interleave: 400,
+                per_frag: 90,
+                absent_on_odd_inputs: false,
+                bucket_rows: 0,
+                block_rows: 256,
+                readers: 3,
+                reader_range: 2,
+            }
+        }
+
+        /// Four inputs per stream, switching every 6 rows by timestamp,
+        /// carrying the same constant set, so output runs join across
+        /// inputs.
+        fn interleaved() -> Self {
+            RunShape {
+                seed: 5,
+                inputs: 4,
+                interleave: 6,
+                per_frag: 40,
+                ..Self::long_runs()
+            }
+        }
+
+        /// [`Self::interleaved`] with `ok` and `tenant` absent on odd
+        /// inputs, so a stream's set changes at every input switch.
+        fn absent_in_some_inputs() -> Self {
+            RunShape {
+                seed: 7,
+                absent_on_odd_inputs: true,
+                ..Self::interleaved()
+            }
+        }
+
+        /// One stream of 3,000 rows whose `bucket` value changes every 4
+        /// rows: 750 distinct sets in a batch, past the 256 the batch's set
+        /// cap allows.
+        fn past_the_set_cap() -> Self {
+            RunShape {
+                seed: 9,
+                streams: 2,
+                rows: 3_000,
+                inputs: 1,
+                interleave: 3_000,
+                per_frag: 200,
+                absent_on_odd_inputs: false,
+                bucket_rows: 4,
+                block_rows: 4,
+                readers: 2,
+                reader_range: 1,
+            }
+        }
+    }
+
+    /// Row `i` of `count` of stream `j`, from input `input`: run-shaped
+    /// attributes. `region`, `env` and, on even streams, `mixed` are
+    /// constant over the stream; typed `code` changes once, at the
+    /// stream's middle row; typed `ok` and `tenant` are constant over the
+    /// stream and absent on odd inputs under `absent`; `req`, `n` and, on
+    /// odd streams, `mixed` differ on every row.
+    fn run_attrs(
+        shape: &RunShape,
+        j: usize,
+        input: u32,
+        i: u64,
+        count: u64,
+    ) -> Vec<(String, AttrValue)> {
+        let mut out = vec![
+            (
+                "region".to_string(),
+                AttrValue::Str(["eu", "us", "ap"][j % 3].to_string()),
+            ),
+            ("env".to_string(), AttrValue::Str(format!("env-{}", j % 2))),
+            (
+                "code".to_string(),
+                AttrValue::I64(j as i64 + if i < count / 2 { 0 } else { 50 }),
+            ),
+        ];
+        if !shape.absent_on_odd_inputs || input.is_multiple_of(2) {
+            out.push(("ok".to_string(), AttrValue::Bool(j.is_multiple_of(2))));
+            out.push(("tenant".to_string(), AttrValue::Str(format!("t{}", j % 4))));
+        }
+        out.push(("req".to_string(), AttrValue::Str(format!("r{i}"))));
+        out.push(("n".to_string(), AttrValue::I64((i * 7 % 13) as i64)));
+        out.push((
+            "mixed".to_string(),
+            AttrValue::Str(if j.is_multiple_of(2) {
+                "m".to_string()
+            } else {
+                format!("m{i}")
+            }),
+        ));
+        if shape.bucket_rows > 0 {
+            out.push((
+                "bucket".to_string(),
+                AttrValue::I64((i / shape.bucket_rows) as i64),
+            ));
+        }
+        out
+    }
+
+    /// A fixture drawn from `shape` whose source rows are each input
+    /// object's row ordinals: an input's rows are numbered by `(stream,
+    /// ts, row)`, the order its object stores them in, so [`spill_runs`]
+    /// can write each input as an object and gather it back.
+    fn run_fixture(shape: &RunShape) -> Fixture {
+        let mut rng = Rng::new(shape.seed);
+        let n = shape.streams;
+        let ids: Vec<LogStreamId> = (0..n).map(stream_id).collect();
+        let blobs: Vec<Vec<u8>> = (0..n).map(blob).collect();
+        let mut next_source = [0u64; INPUTS as usize];
+        let mut rows = Vec::with_capacity(n);
+        let mut frags = Vec::with_capacity(n);
+        for (j, stream_blob) in blobs.iter().enumerate() {
+            let count = shape.rows;
+            let k = shape.inputs.clamp(1, INPUTS);
+            let inputs: Vec<u32> = (0..k).map(|x| (x + j as u32) % INPUTS).collect();
+            let mut stream_rows: Vec<Row> = (0..count)
+                .map(|i| {
+                    let ts = T0 + (i / 2) as i64 * TS_STEP;
+                    let input = inputs[((i / shape.interleave.max(1)) % u64::from(k)) as usize];
+                    let mut record = record(j, stream_blob, ts, i, &mut rng);
+                    record.body = format!("row {i} of {j}");
+                    record.attrs = run_attrs(shape, j, input, i, count);
+                    Row {
+                        input,
+                        source_row: 0,
+                        record,
+                    }
+                })
+                .collect();
+            for row in &mut stream_rows {
+                row.source_row = next_source[row.input as usize];
+                next_source[row.input as usize] += 1;
+            }
+            let per_frag = shape.per_frag.max(1);
+            let mut by_frag: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            for i in 0..stream_rows.len() {
+                by_frag.entry(i as u64 / per_frag).or_default().push(i);
+            }
+            let stream_frags = by_frag
+                .into_values()
+                .map(|members| {
+                    let mut pieces: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                    for i in members {
+                        pieces.entry(stream_rows[i].input).or_default().push(i);
+                    }
+                    Frag {
+                        reader: rng.below(shape.readers as u64) as usize,
+                        pieces: pieces.into_iter().collect(),
+                    }
+                })
+                .collect();
+            rows.push(stream_rows);
+            frags.push(stream_frags);
+        }
+        Fixture {
+            ids,
+            blobs,
+            rows,
+            frags,
+            reader_range: shape.reader_range,
+        }
+    }
+
+    /// One input's object, gathered block by block in run form.
+    struct GatheredInput {
+        blocks: Vec<RunLogBatch>,
+        /// Object row ordinal to `(block, batch row)`.
+        at: HashMap<u64, (usize, usize)>,
+    }
+
+    /// Input `input`'s rows of `fx`, written as one RLOG object in source
+    /// row order and gathered back with [`RangedGatherer::gather_runs`],
+    /// each gathered row checked to be the fixture row of its ordinal.
+    ///
+    /// [`RangedGatherer::gather_runs`]: ravel_logseg::ranged::RangedGatherer::gather_runs
+    fn gather_input(
+        fx: &Fixture,
+        input: u32,
+        block_rows: usize,
+        gather: &RunGatherConfig,
+    ) -> GatheredInput {
+        use ravel_logseg::footer::{kind, open};
+        use ravel_logseg::{RlogConfig, RlogRangeReader, read_section};
+
+        let mut mine: Vec<&Row> = fx
+            .rows
+            .iter()
+            .flatten()
+            .filter(|r| r.input == input)
+            .collect();
+        mine.sort_by_key(|r| r.source_row);
+        let cfg = RlogConfig {
+            block_target_records: block_rows,
+            ..RlogConfig::default()
+        };
+        let mut writer = RlogWriter::new(cfg.clone(), identity());
+        for r in &mine {
+            writer.push(r.record.clone()).expect("push");
+        }
+        let object = writer.finish().expect("finish");
+        let ftr = open(&object).expect("footer");
+        let section = |k: u32| {
+            read_section(&object, ftr.section(k).expect("section"), &cfg).expect("section")
+        };
+        let page_dir = ftr
+            .section(kind::PAGE_DIR)
+            .map(|d| read_section(&object, d, &cfg).expect("PAGE_DIR"));
+        let reader = RlogRangeReader::from_sections_with_page_dir(
+            &ftr,
+            &section(kind::STREAM_DIR),
+            &section(kind::FIELD_DIR),
+            &section(kind::SKIP_IDX),
+            page_dir.as_deref(),
+        )
+        .expect("range reader");
+        let mut locs = BTreeMap::new();
+        let ids: Vec<LogStreamId> = reader
+            .stream_dir()
+            .entries()
+            .iter()
+            .map(|e| e.stream_id)
+            .collect();
+        for id in &ids {
+            for loc in reader.stream_blocks(id).expect("blocks").expect("stream") {
+                for &b in loc.block_indices() {
+                    locs.entry(b).or_insert_with(|| loc.clone());
+                }
+            }
+        }
+        let mut out = GatheredInput {
+            blocks: Vec::new(),
+            at: HashMap::new(),
+        };
+        let mut first = 0u64;
+        for (b, loc) in locs {
+            let bytes = &object[loc.start() as usize..loc.end() as usize];
+            let view = reader
+                .block_rows_for_refs(&loc, b, bytes, |_| true)
+                .expect("block rows");
+            let gathered = view
+                .gatherer()
+                .gather_runs(0..view.row_count(), gather)
+                .expect("gather_runs");
+            let cells = gathered.batch.cells();
+            for (k, &row) in gathered.block_rows.iter().enumerate() {
+                let ordinal = first + u64::from(row);
+                let want = &mine[ordinal as usize].record;
+                assert_eq!(
+                    cells.body.get(k),
+                    want.body.as_bytes(),
+                    "input {input} row {ordinal}"
+                );
+                assert_eq!(cells.ts_ns[k], want.ts_ns, "input {input} row {ordinal}");
+                out.at.insert(ordinal, (out.blocks.len(), k));
+            }
+            first += view.row_count() as u64;
+            out.blocks.push(gathered.batch);
+        }
+        assert_eq!(
+            first,
+            mine.len() as u64,
+            "input {input}: every row gathered"
+        );
+        out
+    }
+
+    /// Run-form cells of `batch`: per run, its rows times its set's pairs.
+    fn run_cells_of(batch: &RunLogBatch) -> u64 {
+        run_form_counts(batch).0
+    }
+
+    /// `fx`'s fragments in run form: each input gathered in run form
+    /// ([`gather_input`]), each fragment's pieces partitioned through a
+    /// [`RunBatchBuilder`] and written with
+    /// [`ExtentWriter::push_run_pieces`]. Returns the readers and the
+    /// run-form cells the fragments carry.
+    fn spill_runs(
+        fx: &Fixture,
+        unit: &Path,
+        readers: usize,
+        block_rows: usize,
+        gather: &RunGatherConfig,
+    ) -> (Arc<[ExtentReader]>, u64) {
+        let inputs: BTreeMap<u32, GatheredInput> = (0..INPUTS)
+            .filter(|x| fx.rows.iter().flatten().any(|r| r.input == *x))
+            .map(|x| (x, gather_input(fx, x, block_rows, gather)))
+            .collect();
+        let ranges = fx.reader_ranges();
+        let mut writers: Vec<ExtentWriter> = (0..readers)
+            .map(|_| {
+                ExtentWriter::create(
+                    unit,
+                    ranges.clone(),
+                    extent_config(),
+                    Arc::new(ByteAllowance::new(u64::MAX)),
+                )
+                .expect("writer")
+            })
+            .collect();
+        let mut run_cells = 0u64;
+        for (j, frags) in fx.frags.iter().enumerate() {
+            for f in frags {
+                let mut builder = RunBatchBuilder::new();
+                let mut sources: HashMap<(u32, usize), RunAppendSource<'_>> = HashMap::new();
+                let mut source_rows = Vec::new();
+                let mut pieces = Vec::new();
+                for (input, rows) in &f.pieces {
+                    pieces.push(Piece {
+                        input_ordinal: *input,
+                        rows: rows.len() as u32,
+                    });
+                    let gathered = &inputs[input];
+                    for &r in rows {
+                        let row = &fx.rows[j][r];
+                        let (b, k) = gathered.at[&row.source_row];
+                        let src = sources.entry((*input, b)).or_insert_with(|| {
+                            RunAppendSource::new(&gathered.blocks[b]).expect("source")
+                        });
+                        builder.append_rows(src, k..k + 1).expect("append");
+                        source_rows.push(row.source_row);
+                    }
+                }
+                drop(sources);
+                let batch = builder.finish().expect("batch");
+                run_cells += run_cells_of(&batch);
+                let stream = StreamKey {
+                    ordinal: j as u32,
+                    id: fx.ids[j],
+                };
+                writers[f.reader % readers]
+                    .push_run_pieces(stream, &pieces, &source_rows, &batch)
+                    .expect("push");
+            }
+        }
+        let readers: Vec<ExtentReader> = writers
+            .into_iter()
+            .map(|w| w.finish().expect("finish"))
+            .collect();
+        (Arc::from(readers), run_cells)
+    }
+
+    /// Whether some part of `parts` opens inside the stream the part before
+    /// it closes in, so a cut falls inside one stream's rows.
+    fn cuts_inside_a_stream(parts: &[BuiltPart]) -> bool {
+        parts
+            .windows(2)
+            .any(|w| w[0].part.last_series_id == w[1].part.first_series_id)
+    }
+
+    /// The run-form route over every run fixture: fragments written in run
+    /// form build the row path's parts, keys, bytes and part metadata
+    /// (declared stats included), under one and two range workers, one
+    /// window per stream and windows of a few fragments, and one and three
+    /// readers; the cell-form spill of the same rows builds them too. Every
+    /// fixture cuts a part inside a stream whose constant columns are
+    /// run-form. Below the set cap every run-form cell of the fragments
+    /// reaches the writers run-form; past it some go cell-form and the rest
+    /// stay run-form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_build_publishes_the_row_paths_parts_from_run_form_fragments() {
+        let gather = RunGatherConfig::default();
+        for shape in [
+            RunShape::long_runs(),
+            RunShape::interleaved(),
+            RunShape::absent_in_some_inputs(),
+            RunShape::past_the_set_cap(),
+        ] {
+            let fx = run_fixture(&shape);
+            let memory_target = fx.estimate() / 7;
+            let quantum = fx.total() / 3;
+            let row_config = config(memory_target, quantum, false);
+            let reference = row_path(&fx, 1, &row_config).await;
+            assert!(reference.len() >= 4, "{shape:?}: {} parts", reference.len());
+            assert!(cuts_inside_a_stream(&reference), "{shape:?}");
+            let tiny = {
+                let unit = UnitDir::new();
+                let (readers, _) = spill_runs(&fx, &unit.0, 3, shape.block_rows, &gather);
+                3 * largest_heap(&readers)
+            };
+            for readers in [1, shape.readers] {
+                for workers in [1, 2] {
+                    for budget in [tiny, u64::MAX] {
+                        let case = Case {
+                            w: 1,
+                            workers,
+                            budget,
+                            encode: 2,
+                        };
+                        let what = format!("{shape:?} {readers} readers {case:?}");
+                        let unit = UnitDir::new();
+                        let (spilled, fragment_cells) =
+                            spill_runs(&fx, &unit.0, readers, shape.block_rows, &gather);
+                        assert!(fragment_cells > 0, "{what}: no run-form fragment");
+                        let config = config(memory_target, quantum, true);
+                        let built = scatter_path(
+                            &fx,
+                            Arc::clone(&spilled),
+                            &unit.0,
+                            &plan(&case),
+                            &config,
+                            &MemoryStore::new(),
+                            true,
+                        )
+                        .await
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert_same(&reference, &built.parts, &what);
+                        assert_eq!(built.stats.rows, fx.total(), "{what}");
+                        if shape.bucket_rows == 0 {
+                            assert_eq!(built.stats.run_cells, fragment_cells, "{what}");
+                        } else if budget == tiny {
+                            // Windows of a few fragments take batches too small
+                            // for their sets to pass the cap.
+                            assert!(built.stats.run_cells <= fragment_cells, "{what}");
+                        } else {
+                            assert!(
+                                built.stats.run_cells > 0 && built.stats.run_cells < fragment_cells,
+                                "{what}: {} run-form cells of {fragment_cells}",
+                                built.stats.run_cells
+                            );
+                        }
+                        assert!(built.stats.run_sets > 0, "{what}");
+                        if budget == tiny {
+                            assert!(built.stats.windows > built.stats.streams, "{what}");
+                        }
+                        let tracker = config.merge_memory_tracker.as_ref().expect("tracker");
+                        assert_eq!(tracker.live_bytes(), MergeLiveBytes::default(), "{what}");
+                        assert_eq!(live_scratch(&spilled), 0, "{what}");
+                    }
+                }
+            }
+            let unit = UnitDir::new();
+            let cells = spill(&fx, &unit.0, shape.readers);
+            let case = Case {
+                w: 1,
+                workers: 2,
+                budget: u64::MAX,
+                encode: 2,
+            };
+            let built = scatter_path(
+                &fx,
+                cells,
+                &unit.0,
+                &plan(&case),
+                &config(memory_target, quantum, false),
+                &MemoryStore::new(),
+                true,
+            )
+            .await
+            .expect("cell-form build");
+            assert_same(&reference, &built.parts, &format!("{shape:?} cell form"));
+            assert_eq!(built.stats.run_cells, 0, "{shape:?}");
+        }
+    }
+
+    /// The declared fold's state, without the per-record epochs, which
+    /// count folds rather than rows.
+    type FoldState = Vec<(
+        Option<(i64, i64, u64, u64, i128)>,
+        Option<(bool, bool, u64, u64)>,
+    )>;
+
+    fn fold_state(a: &DeclaredStatAccum) -> FoldState {
+        a.cols
+            .iter()
+            .map(|c| {
+                (
+                    c.i64_run
+                        .map(|r| (r.min, r.max, r.non_null, r.zero_count, r.sum)),
+                    c.bool_run.map(|r| (r.min, r.max, r.non_null, r.zero_count)),
+                )
+            })
+            .collect()
+    }
+
+    /// Every run-form fragment of every run fixture, and the batches its
+    /// rows build: [`run_row_estimates`] equals [`row_estimates`] of the
+    /// expansion row by row, and [`DeclaredRuns`] folding the rows in
+    /// segments, a new accumulator at each cut, leaves each accumulator as
+    /// [`DeclaredCells`] folding the same rows of the expansion one by one.
+    ///
+    /// [`row_estimates`]: super::super::scatter_emit::row_estimates
+    /// [`DeclaredCells`]: super::super::scatter_emit::DeclaredCells
+    #[test]
+    fn run_form_estimates_and_declared_folds_equal_the_expansions() {
+        use super::super::scatter_emit::{DeclaredCells, row_estimates};
+
+        let gather = RunGatherConfig::default();
+        let mut batches = 0;
+        for shape in [
+            RunShape::long_runs(),
+            RunShape::absent_in_some_inputs(),
+            RunShape::past_the_set_cap(),
+        ] {
+            let fx = run_fixture(&shape);
+            let schema = schema(&fx);
+            let unit = UnitDir::new();
+            let (readers, _) = spill_runs(&fx, &unit.0, 1, shape.block_rows, &gather);
+            let mut frags = Vec::new();
+            for k in 0..readers[0].ranges().len() {
+                frags.extend(readers[0].read_range_runs(k).expect("read"));
+            }
+            // Each stream's fragments joined, so batches span inputs and sets
+            // past the cap.
+            let mut joined: Vec<RunLogBatch> = Vec::new();
+            for j in 0..fx.ids.len() {
+                let mut builder = RunBatchBuilder::new();
+                for f in frags.iter().filter(|f| f.stream.ordinal == j as u32) {
+                    let mut src = RunAppendSource::new(&f.batch).expect("source");
+                    builder
+                        .append_rows(&mut src, 0..f.batch.num_rows())
+                        .expect("append");
+                }
+                joined.push(builder.finish().expect("joined"));
+            }
+            for batch in frags.iter().map(|f| &f.batch).chain(&joined) {
+                batches += 1;
+                let flat = batch.to_columnar().expect("expand");
+                let lens: Vec<usize> = flat.stream_attrs.iter().map(Vec::len).collect();
+                assert_eq!(
+                    run_row_estimates(batch, &lens).expect("run estimates"),
+                    row_estimates(&flat, &lens).expect("row estimates"),
+                    "{shape:?}"
+                );
+                let n = batch.num_rows();
+                for cuts in [vec![], vec![n / 3, n / 2 + 1], (1..n).step_by(7).collect()] {
+                    let mut runs = DeclaredRuns::new(&schema, batch).expect("runs");
+                    let mut cells = DeclaredCells::new(&schema, &flat);
+                    let mut start = 0;
+                    for end in cuts.into_iter().chain([n]) {
+                        if end <= start {
+                            continue;
+                        }
+                        let mut want = DeclaredStatAccum::new(Arc::clone(&schema));
+                        for _ in start..end {
+                            cells.observe_next(&mut want).expect("row fold");
+                        }
+                        let mut got = DeclaredStatAccum::new(Arc::clone(&schema));
+                        runs.observe_rows(&mut got, start..end).expect("run fold");
+                        assert_eq!(
+                            fold_state(&got),
+                            fold_state(&want),
+                            "{shape:?} {start}..{end}"
+                        );
+                        start = end;
+                    }
+                }
+            }
+        }
+        assert!(batches > 20, "{batches} batches");
     }
 }
