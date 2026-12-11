@@ -197,7 +197,9 @@ takeover is rejected below.
 ### 3. Durable incremental cursor: per-worker maintain-state snapshot
 
 Each worker persists, every tick (debounced: skipped when unchanged), a
-compact summary of what it has verified, to a second self-owned key:
+compact summary of what it has verified, to a second self-owned key (a tick
+here is a pass that runs the per-interval work, at most one per interval; see
+ADR-0048's back-to-back pass amendment, which defines the two cadences):
 
 ```
 sys/maintain/memo/<process_id>
@@ -242,6 +244,10 @@ into three zones with different change dynamics:
   L0 objects, sealing, first compaction. Evaluated every tick, as today.
 - **Tail** (hours inside the retention-expiry window widened by the
   protection horizon): tombstoning and physical sweep. Evaluated every tick.
+
+Here a tick is every pass, including a pass started at once without the
+per-interval work; see ADR-0048's back-to-back pass amendment, which defines
+the two cadences.
 - **Interior** (below the frontier, outside the tail): nothing can change a
   terminal interior bucket except a future retention expiry (computable:
   `hour + retention_window`), an operator action (tombstone, hold), or a

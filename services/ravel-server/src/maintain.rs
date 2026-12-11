@@ -1910,10 +1910,11 @@ pub(crate) struct PassPacing {
 /// Picks when the next maintenance pass starts. A pass that compacted a
 /// bucket is followed at once, since more sealed work may be waiting. A pass
 /// that compacted nothing waits the interval when any unit failed, so a pass
-/// that keeps failing cannot spin, and when it found nothing to do. One that
-/// only left units deferred by admission is followed at once, but not twice
-/// in a row: a deferral that a pass with nothing running does not clear waits
-/// the interval. "At once" is never sooner than [`MIN_PASS_SPACING`] after
+/// that fails and compacts nothing cannot spin, and when it found nothing to
+/// do; a pass that compacted is followed at once even when a unit failed in
+/// it. One that only left units deferred by admission is followed at once,
+/// but not twice in a row: a deferral that a pass with nothing running does
+/// not clear waits the interval. "At once" is never sooner than [`MIN_PASS_SPACING`] after
 /// the previous pass started.
 #[derive(Debug, Default)]
 struct PassPacer {
