@@ -11,9 +11,11 @@
 //!   their lower bound, the smallest [`OrderKey`] any of their rows can
 //!   carry ([`entry_lower_bound`]).
 //! - A window loads entries in that order until the bytes it holds,
-//!   carried rows included and each fragment at its run-form
-//!   [`fragment_cost`] ([`Held::charge`]), reach the window budget; it
-//!   always loads at least one. It charges the tracker the same figure.
+//!   carried rows included, reach the window budget; it always loads at
+//!   least one. Each fragment counts at its window charge ([`Held::charge`]):
+//!   the run-form [`fragment_cost`] the spill recorded for it, or that of
+//!   the batch read back where it is larger. The window charges the tracker
+//!   the same figure.
 //! - The window's bound is the lower bound of the first entry still
 //!   unloaded, and no unloaded row is below it. Every held row below the
 //!   bound is emitted in [`ScatterOrderIter`] order; the rows at or above it
@@ -153,12 +155,13 @@ pub(super) struct ScatterBuildPlan {
     /// The bytes at which a range worker's window stops loading: its loaded
     /// fragments, carried ones included, each at its window charge
     /// ([`Held::charge`]). The window charges the tracker the same figure,
-    /// so what a window holds and has charged after its load is less than
+    /// so what a window holds and has charged after its load is at most
     /// this plus the last fragment it loaded.
     pub(super) window_budget_bytes: u64,
     /// Each fragment's [`fragment_cost`] as the spill recorded it from the
     /// batch it pushed, so the windows, and with them every carry refusal,
-    /// follow from the readers' entries alone ([`plan_windows`]). `None`
+    /// follow from the readers' entries alone ([`plan_windows`]) while no
+    /// fragment reads back past its recorded cost ([`Held::charge`]). `None`
     /// charges each fragment its [`fragment_cost`] as read back instead.
     pub(super) costs: Option<Arc<FragmentCosts>>,
     /// The merge's coarse width `W` in nanoseconds; 1 when no input has a
@@ -654,9 +657,12 @@ impl Held {
     /// the recorded cost, or what it holds where that is more. The batch
     /// read back holds the pushed batch's content, but its buffers are
     /// allocated by the decoder, not by the builder that grew the pushed
-    /// ones, so the two heaps differ. Where the decoded heap is the larger,
-    /// the window holds fewer fragments than [`plan_windows`] replayed, and
-    /// [`ScatterBuildStats::fragments_past_recorded`] counts it.
+    /// ones, so the two heaps can differ. Where the decoded heap is the
+    /// larger, [`ScatterBuildStats::fragments_past_recorded`] counts the
+    /// fragment, and its window can load fewer fragments than
+    /// [`plan_windows`] replayed: the build's windows and carries then
+    /// follow the charges, not the plan, and the build goes on unless a
+    /// carry passes the budget.
     fn charge(&self) -> u64 {
         self.recorded.max(self.resident)
     }
@@ -3041,6 +3047,107 @@ mod tests {
         assert_eq!(tracker.live_bytes(), MergeLiveBytes::default());
         let after: Vec<usize> = readers.iter().map(ExtentReader::kept_entries).collect();
         assert_eq!(after, kept, "the plan kept decoded directory entries");
+    }
+
+    /// A fragment that reads back larger than the spill recorded is charged
+    /// what it holds. With every fragment's recorded cost set to 1 byte, far
+    /// below its [`fragment_cost`], a build under a window budget of 8
+    /// fragments counts every fragment in `fragments_past_recorded` and
+    /// charges each its [`fragment_cost`] as read back: its windows, carry,
+    /// window peak, largest and smallest charge and tracked peak equal those
+    /// of the same build without recorded costs, the tracked peak equals the
+    /// most a window held and is at most the budget plus the largest
+    /// fragment, and it publishes the same parts. The plan, replaying the
+    /// 1-byte costs, loads every stream in one window, fewer windows than
+    /// the build loads: the build follows its charges, not the plan, and
+    /// does not refuse.
+    #[tokio::test]
+    async fn a_fragment_past_its_recorded_cost_is_charged_what_it_holds() {
+        let fx = fixture(&Spec::cross(23));
+        let config = config(fx.estimate() / 5, fx.total() / 4, true);
+        let streams = fx.rows.len() as u64;
+        let mut builds = Vec::new();
+        for recorded in [None, Some(1u64)] {
+            let unit = UnitDir::new();
+            let readers = spill(&fx, &unit.0, 3);
+            let largest = largest_heap(&readers);
+            let budget = 8 * largest;
+            let costs = recorded.map(|cost| {
+                let mut costs = FragmentCosts::new();
+                for r in readers.iter() {
+                    for k in 0..r.ranges().len() {
+                        for e in r.peek_entries(k).expect("peek") {
+                            costs.insert((e.stream.ordinal, e.first), cost);
+                        }
+                    }
+                }
+                Arc::new(costs)
+            });
+            let plan = ScatterBuildPlan {
+                costs,
+                ..plan(&Case {
+                    w: 1,
+                    workers: 1,
+                    budget,
+                    encode: 2,
+                })
+            };
+            let planned = match plan.costs {
+                Some(_) => Some(
+                    plan_windows(Arc::clone(&readers), fx.stream_records(), &plan, None)
+                        .await
+                        .expect("plan"),
+                ),
+                None => None,
+            };
+            let built = scatter_path(
+                &fx,
+                readers,
+                &unit.0,
+                &plan,
+                &config,
+                &MemoryStore::new(),
+                true,
+            )
+            .await
+            .expect("build");
+            builds.push((budget, largest, planned, built));
+        }
+        let (_, _, _, unrecorded) = &builds[0];
+        let (budget, largest, planned, low) = &builds[1];
+        let (u, s) = (&unrecorded.stats, &low.stats);
+        assert_eq!(u.fragments_past_recorded, 0);
+        assert!(s.fragments_loaded > streams, "{s:?}");
+        assert_eq!(s.fragments_past_recorded, s.fragments_loaded, "{s:?}");
+        assert_eq!(s.largest_fragment_bytes, *largest, "{s:?}");
+        assert_eq!(
+            (
+                s.windows,
+                s.peak_carried_bytes,
+                s.peak_held_bytes,
+                s.largest_fragment_bytes,
+                s.smallest_fragment_bytes,
+                s.peak_window_tracked_bytes,
+            ),
+            (
+                u.windows,
+                u.peak_carried_bytes,
+                u.peak_held_bytes,
+                u.largest_fragment_bytes,
+                u.smallest_fragment_bytes,
+                u.peak_window_tracked_bytes,
+            ),
+            "charged other than read back without recorded costs"
+        );
+        assert_eq!(s.peak_window_tracked_bytes, s.peak_held_bytes, "{s:?}");
+        assert!(
+            s.peak_window_tracked_bytes <= budget + s.largest_fragment_bytes,
+            "{s:?} over a budget of {budget}"
+        );
+        assert!(s.windows > streams, "{s:?}");
+        let planned = planned.expect("planned");
+        assert_eq!(planned.windows, streams, "{planned:?}");
+        assert_same(&unrecorded.parts, &low.parts, "recorded below read back");
     }
 
     /// Each reader range of each reader is released once, in range order for

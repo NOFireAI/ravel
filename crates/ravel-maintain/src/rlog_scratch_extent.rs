@@ -14,9 +14,10 @@
 //! per write call, to large extent files under the unit's scratch
 //! directory; [`ExtentReader`] reads them back, verifying each frame's
 //! crc32c, either one whole range at a time or by any set of a range's
-//! chunk entries ([`ExtentReader::read_entries`]), so a stream too large to
-//! hold at once can be loaded in windows chosen from the entries' first and
-//! last keys, by several threads sharing one reader.
+//! chunk entries ([`ExtentReader::read_entries_runs`], the run-form read the
+//! scatter build uses, or [`ExtentReader::read_entries`]), so a stream too
+//! large to hold at once can be loaded in windows chosen from the entries'
+//! first and last keys, by several threads sharing one reader.
 //!
 //! # Not durable, not published
 //!
@@ -1450,6 +1451,10 @@ impl ExtentReader {
     /// Each batch is [`RunLogBatch::into_columnar`] of what
     /// [`Self::read_entries_runs`] returns; a fragment whose run tier does
     /// not expand is [`ExtentError::Expand`] for the whole call.
+    ///
+    /// Only tests call this form, to compare what a read hands back with
+    /// the cell-form batches pushed. The scatter build reads with
+    /// [`Self::read_entries_runs`] and never expands a fragment.
     pub fn read_entries(&self, entries: &[ChunkEntry]) -> Result<Vec<ScratchFragment>> {
         self.read_entries_as(entries, expand)
     }
