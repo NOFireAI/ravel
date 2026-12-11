@@ -3672,7 +3672,7 @@ pub struct CacheArgs {
     #[arg(long, value_name = "BYTES")]
     pub column_stats_cache_max_bytes: Option<u64>,
 
-    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget, at least 90 MB (90000000).
+    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget and at least 90000000 bytes, or 10% of a memory budget below 900000000 bytes; none when the memory budget is unknown.
     ///
     /// One budget covers both caches of every tenant (ADR-3513, process-wide
     /// budget amendment). A tenant's caches grow as its queries need, charged
@@ -12618,7 +12618,9 @@ mod tests {
     /// figure computed from the catalog constants.
     ///
     /// RED: change `RECORD_CACHE_PROCESS_MEMORY_PERCENT` to 3 and the short
-    /// help assertion reads "2%" against "3%".
+    /// help assertion reads "2%" against "3%"; drop the 10% band from the
+    /// short help and it fails on the missing "or 10% of a memory budget
+    /// below 900000000 bytes".
     #[test]
     fn process_record_cache_budget_help_states_the_figures_the_constants_derive() {
         use clap::CommandFactory;
@@ -12646,9 +12648,11 @@ mod tests {
         let floor = ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE;
         let tenant_floor = floor * ravel_catalog::RECORD_CACHES_PER_TENANT;
         let short_needle = format!(
-            "default {}% of the memory budget, at least {} MB ({min})",
+            "default {}% of the memory budget and at least {min} bytes, or {}% of a memory \
+             budget below {} bytes; none when the memory budget is unknown",
             ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
-            min / 1_000_000
+            ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT,
+            min * 100 / ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT
         );
         assert!(short.contains(&short_needle), "{short_needle:?}: {short}");
         for needle in [
