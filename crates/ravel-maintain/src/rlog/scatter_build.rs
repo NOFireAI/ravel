@@ -156,7 +156,7 @@ pub(super) struct ScatterBuildPlan {
     /// Each fragment's window cost as the spill recorded it
     /// ([`fragment_cost`]), so the windows, and with them every carry
     /// refusal, follow from the readers' entries alone ([`plan_windows`]).
-    /// `None` counts each fragment at [`held_heap_bytes`] of its decoded
+    /// `None` counts each fragment at [`held_run_heap_bytes`] of its decoded
     /// batch instead.
     pub(super) costs: Option<Arc<FragmentCosts>>,
     /// The merge's coarse width `W` in nanoseconds; 1 when no input has a
@@ -2464,8 +2464,8 @@ mod tests {
         for r in readers {
             for k in 0..r.ranges().len() {
                 let entries = r.entries(k).expect("entries");
-                for f in r.read_entries(&entries).expect("read") {
-                    largest = largest.max(held_heap_bytes(&f.batch, f.batch.num_rows));
+                for f in r.read_entries_runs(&entries).expect("read") {
+                    largest = largest.max(held_run_heap_bytes(&f.batch, f.batch.num_rows()));
                 }
             }
         }
@@ -2883,8 +2883,8 @@ mod tests {
         let readers = spill(&fx, &unit.0, 3);
         let first = {
             let entries = readers[0].entries(0).expect("entries");
-            let frags = readers[0].read_entries(&entries).expect("read");
-            held_heap_bytes(&frags[0].batch, frags[0].batch.num_rows)
+            let frags = readers[0].read_entries_runs(&entries).expect("read");
+            held_run_heap_bytes(&frags[0].batch, frags[0].batch.num_rows())
         };
         let store = MemoryStore::new();
         let case = Case {
