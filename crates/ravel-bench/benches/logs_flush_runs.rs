@@ -477,6 +477,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 "run_cell_share": counts.run_share(),
                 "runs_per_flush": counts.runs as f64 / flushes,
                 "distinct_sets_per_flush": counts.sets as f64 / flushes,
+                "table_entries_per_flush": counts.table_entries as f64 / flushes,
                 "attr_cells_per_flush": counts.attr_cells as f64 / flushes,
                 "object_bytes_per_flush": rounds[0].object_bytes as f64 / flushes,
             }));

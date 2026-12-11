@@ -344,6 +344,9 @@ pub struct RunCounts {
     /// values are the same share one set, as `plan_runs` in ravel-logseg
     /// interns them.
     pub sets: u64,
+    /// Values over all run columns' tables, each distinct value of a column
+    /// held once.
+    pub table_entries: u64,
 }
 
 impl RunCounts {
@@ -353,6 +356,7 @@ impl RunCounts {
         self.run_cells += o.run_cells;
         self.runs += o.runs;
         self.sets += o.sets;
+        self.table_entries += o.table_entries;
     }
 
     pub fn run_share(&self) -> f64 {
@@ -786,6 +790,11 @@ fn classify_batch(
             }
         }
         counts.sets = distinct.len() as u64;
+        counts.table_entries = tier
+            .run_columns
+            .iter()
+            .map(|c| c.values().len() as u64)
+            .sum();
     }
 
     // The cell tier without the moved cells.
@@ -1277,6 +1286,11 @@ fn build_run_batch(
         .zip(tables)
         .map(|(name, (values, _))| RunColumn::new(name.to_owned(), values))
         .collect();
+    counts.table_entries = tier
+        .run_columns
+        .iter()
+        .map(|c| c.values().len() as u64)
+        .sum();
     Ok((tier.into_batch(batch)?, counts))
 }
 

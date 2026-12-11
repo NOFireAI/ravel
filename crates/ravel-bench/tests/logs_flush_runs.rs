@@ -29,12 +29,16 @@ use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, now_ns};
 /// - stream c, 5 rows, 15 entries: `k` only; `d2`'s first occurrence varies:
 ///   5 run cells.
 /// - stream d, 4 rows, 12 entries: all 3 attributes: 12 run cells.
+///
+/// The three sets list 10 (column, value) pairs, and `k` is `same` in all
+/// three, so the tables hold 8 values.
 const EDGE_COUNTS: RunCounts = RunCounts {
     rows: 18,
     attr_cells: 113,
     run_cells: 53,
     runs: 3,
     sets: 3,
+    table_entries: 8,
 };
 
 #[test]
@@ -102,13 +106,19 @@ fn set_cap_leaves_runs_past_it_cell_form_with_identical_bytes() {
     byte_check(&rows, 3).expect("every arm writes push_columnar's object");
     let full = Arm::RunB.run(&rows, 3).expect("RUN-B").counts;
     let capped = Arm::RunBCapped.run(&rows, 3).expect("RUN-B-CAP").counts;
+    // Tables: one `host` per set, and `replicas` takes 7 values either way.
     assert_eq!(
-        (full.runs, full.sets, full.run_cells),
-        (300, 300, 300 * 4 * 2)
+        (full.runs, full.sets, full.run_cells, full.table_entries),
+        (300, 300, 300 * 4 * 2, 300 + 7)
     );
     assert_eq!(
-        (capped.runs, capped.sets, capped.run_cells),
-        (256, 256, 256 * 4 * 2)
+        (
+            capped.runs,
+            capped.sets,
+            capped.run_cells,
+            capped.table_entries
+        ),
+        (256, 256, 256 * 4 * 2, 256 + 7)
     );
 }
 
@@ -125,6 +135,7 @@ fn runs_with_one_set_content_share_one_set_and_spend_the_cap_once() {
         run_cells: 300 * 4 * 2,
         runs: 300,
         sets: 10,
+        table_entries: 13,
     };
     for arm in [Arm::RunA, Arm::RunB, Arm::RunBCapped] {
         let counts = arm.run(&rows, 4).expect("arm runs").counts;
@@ -158,13 +169,19 @@ fn set_cap_counts_distinct_contents_and_admits_repeats_past_it() {
     byte_check(&rows, 5).expect("every arm writes push_columnar's object");
     let full = Arm::RunB.run(&rows, 5).expect("RUN-B").counts;
     let capped = Arm::RunBCapped.run(&rows, 5).expect("RUN-B-CAP").counts;
+    // Tables: 300 or 256 `host` values and 3 `zone` values.
     assert_eq!(
-        (full.runs, full.sets, full.run_cells),
-        (600, 300, 600 * 4 * 2)
+        (full.runs, full.sets, full.run_cells, full.table_entries),
+        (600, 300, 600 * 4 * 2, 300 + 3)
     );
     assert_eq!(
-        (capped.runs, capped.sets, capped.run_cells),
-        (512, 256, 512 * 4 * 2)
+        (
+            capped.runs,
+            capped.sets,
+            capped.run_cells,
+            capped.table_entries
+        ),
+        (512, 256, 512 * 4 * 2, 256 + 3)
     );
 }
 
