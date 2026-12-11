@@ -19,7 +19,7 @@ mod logs_ingest_cpu;
 mod flush_runs;
 
 use flush_runs::{
-    Arm, ArmOutput, RunCounts, Sections, byte_check, churn_shape, edge_rows, fuzz_rows,
+    Arm, ArmOutput, RunCounts, Sections, byte_check, churn_shape, edge_rows, fuzz_rows, heap_bytes,
     literal_push_columnar, shard_flushes, sparse_shape,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, loadavg, now_ns};
@@ -220,6 +220,26 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             failures.push("R's from_cells + push_runs differs from push_columnar".to_string());
         }
     }
+    let heap = match cluster.first() {
+        Some(first) => {
+            let h = heap_bytes(first)?;
+            eprintln!(
+                "heap at push, cluster flush 0 ({} rows): R cell batch {} B, RUN-B run batch {} B, \
+                 RUN-B classification scratch {} B",
+                first.len(),
+                h.r_batch,
+                h.run_b_batch,
+                h.run_b_scratch
+            );
+            json!({
+                "rows": first.len(),
+                "r_batch": h.r_batch,
+                "run_b_batch": h.run_b_batch,
+                "run_b_scratch": h.run_b_scratch,
+            })
+        }
+        None => Value::Null,
+    };
     let sparse: Vec<_> = cluster[..args.bypass_flushes]
         .iter()
         .map(|f| sparse_shape(f))
@@ -520,6 +540,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         "killed": !kill_reasons.is_empty(),
         "kill_reasons": kill_reasons,
         "check_failures": failures,
+        "heap_bytes_cluster_flush_0": heap,
     });
     println!("{report}");
     Ok(failures.is_empty())

@@ -961,6 +961,37 @@ fn classify_rows<'a>(
     Ok(plan)
 }
 
+/// Heap bytes at the push of one flush: R's cell batch, RUN-B's run batch,
+/// and RUN-B's classification scratch (row order, per-attribute columns and
+/// row offsets) that lives until its batch is built.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapBytes {
+    pub r_batch: usize,
+    pub run_b_batch: usize,
+    pub run_b_scratch: usize,
+}
+
+pub fn heap_bytes(rows: &[NormalizedLogRecord]) -> anyhow::Result<HeapBytes> {
+    let r_batch = ColumnarLogBatch::try_from_rows(rows)?.heap_bytes();
+    let order = writer_order(rows);
+    let plan = classify_rows(rows, &order, None)?;
+    let run_b_scratch = order.capacity() * 4
+        + plan.attr_col.capacity() * 4
+        + plan.attr_start.capacity() * 4
+        + plan.groups.capacity() * std::mem::size_of::<(u32, Vec<(u32, &AttrValue)>)>()
+        + plan
+            .groups
+            .iter()
+            .map(|(_, m)| m.capacity() * std::mem::size_of::<(u32, &AttrValue)>())
+            .sum::<usize>();
+    let (batch, _) = build_run_batch(rows, &order, plan)?;
+    Ok(HeapBytes {
+        r_batch,
+        run_b_batch: batch.heap_bytes(),
+        run_b_scratch,
+    })
+}
+
 /// The run batch from RUN-B's plan: fixed columns and the stream directory
 /// in writer order, each attribute's cell pushed to its resolved column
 /// unless it is run-form or a residual, then the run tier.
