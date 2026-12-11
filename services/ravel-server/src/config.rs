@@ -19454,6 +19454,149 @@ mod tests {
         }
     }
 
+    /// Issue #3853: with no maintain flag a `--mode maintain` process resolves
+    /// `ravel-maintain-scratch-<pid>` under the system temporary directory as
+    /// its scratch directory, with the scatter route on at a 300 percent
+    /// need. A configured `--maintain-scratch-dir` wins over the default,
+    /// another mode resolves no directory, and the two-level flags that need
+    /// a directory are accepted in `--mode maintain` without one.
+    #[test]
+    fn maintain_mode_defaults_to_a_temp_scratch_dir_and_the_scatter_route() {
+        let want =
+            std::env::temp_dir().join(format!("ravel-maintain-scratch-{}", std::process::id()));
+        let bare = compactor(&["--mode", "maintain"]).expect("resolve");
+        assert_eq!(bare.scratch_dir.as_deref(), Some(want.as_path()));
+        assert!(bare.rlog_scatter_route);
+        assert_eq!(bare.rlog_scatter_scratch_need_percent, 300);
+        assert_eq!(
+            cli(&["--mode", "maintain"]).resolve_maintain_scratch_dir(),
+            Some((want.clone(), MaintainScratchDirSource::Default))
+        );
+
+        let configured = compactor(&["--mode", "maintain", "--maintain-scratch-dir", "/scratch"])
+            .expect("resolve");
+        assert_eq!(
+            configured.scratch_dir.as_deref(),
+            Some(Path::new("/scratch"))
+        );
+        assert_eq!(
+            cli(&["--mode", "maintain", "--maintain-scratch-dir", "/scratch"])
+                .resolve_maintain_scratch_dir(),
+            Some((
+                PathBuf::from("/scratch"),
+                MaintainScratchDirSource::Configured
+            ))
+        );
+
+        for mode in ["all", "query", "gateway"] {
+            assert_eq!(
+                compactor(&["--mode", mode]).expect("resolve").scratch_dir,
+                None,
+                "--mode {mode}"
+            );
+            assert_eq!(
+                cli(&["--mode", mode]).resolve_maintain_scratch_dir(),
+                None,
+                "--mode {mode}"
+            );
+        }
+
+        let knobs = compactor(&[
+            "--mode",
+            "maintain",
+            "--maintain-level1-workers",
+            "2",
+            "--maintain-scratch-max-bytes",
+            "1073741824",
+        ])
+        .expect("the default directory admits the two-level flags");
+        assert_eq!(
+            (knobs.level1_workers, knobs.scratch_max_bytes),
+            (Some(2), Some(1 << 30))
+        );
+    }
+
+    /// Two processes on one host resolve different default scratch
+    /// directories, each named for its own process id, so neither meets the
+    /// other's `ravel-scratch.lock`.
+    ///
+    /// Distinguishing: a default without the process id gives both the same
+    /// path, and the second process would refuse every merge that needs
+    /// scratch as `scratch_locked`.
+    #[test]
+    fn the_default_scratch_dir_differs_per_process() {
+        let tmp = Path::new("/tmp");
+        let a = default_maintain_scratch_dir(tmp, 41);
+        let b = default_maintain_scratch_dir(tmp, 42);
+        assert_ne!(a, b);
+        assert_eq!(a, Path::new("/tmp/ravel-maintain-scratch-41"));
+        assert_eq!(b, Path::new("/tmp/ravel-maintain-scratch-42"));
+    }
+
+    /// `--no-maintain-rlog-scatter` turns the scatter route off, and the later
+    /// of it and `--maintain-rlog-scatter` wins. The route flags leave the
+    /// scratch directory alone, and an explicit `--maintain-rlog-scatter`
+    /// with no directory to use (outside `--mode maintain`, without
+    /// `--maintain-scratch-dir`) is refused at startup.
+    #[test]
+    fn the_later_of_the_scatter_route_flags_wins() {
+        let route = |args: &[&str]| {
+            let mut argv = vec!["--mode", "maintain"];
+            argv.extend_from_slice(args);
+            compactor(&argv).expect("resolve").rlog_scatter_route
+        };
+        assert!(route(&[]));
+        assert!(route(&["--maintain-rlog-scatter"]));
+        assert!(!route(&["--no-maintain-rlog-scatter"]));
+        assert!(!route(&[
+            "--maintain-rlog-scatter",
+            "--no-maintain-rlog-scatter"
+        ]));
+        assert!(route(&[
+            "--no-maintain-rlog-scatter",
+            "--maintain-rlog-scatter"
+        ]));
+        assert!(!route(&[
+            "--no-maintain-rlog-scatter",
+            "--maintain-rlog-scatter",
+            "--no-maintain-rlog-scatter"
+        ]));
+
+        let off =
+            compactor(&["--mode", "maintain", "--no-maintain-rlog-scatter"]).expect("resolve");
+        assert!(
+            off.scratch_dir.is_some(),
+            "the two-level merge keeps its directory"
+        );
+
+        let err = compactor(&["--maintain-rlog-scatter"]).expect_err("refused");
+        assert!(
+            err.to_string()
+                .contains("--maintain-rlog-scatter has no effect without --maintain-scratch-dir"),
+            "{err:#}"
+        );
+        compactor(&["--no-maintain-rlog-scatter"])
+            .expect("turning the route off needs no directory");
+    }
+
+    /// The startup step creates a missing scratch directory, accepts an
+    /// existing one, and refuses a path that is a file.
+    #[test]
+    fn prepare_maintain_scratch_dir_creates_the_directory_and_refuses_a_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("a").join("scratch");
+        prepare_maintain_scratch_dir(&dir).expect("creates");
+        assert!(dir.is_dir());
+        prepare_maintain_scratch_dir(&dir).expect("an existing directory is accepted");
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").expect("write");
+        let err = prepare_maintain_scratch_dir(&file).expect_err("a file is refused");
+        assert!(
+            err.to_string().contains("maintain scratch directory"),
+            "{err:#}"
+        );
+    }
+
     /// The compactor's memory split target with the flag unset is derived
     /// from the reference host's memory budget (30 GiB less the 2 GiB reserve,
     /// 30064771072, less the 20 GiB merge cursor budget, 8589934592) over
