@@ -244,7 +244,7 @@ pub(super) struct Spilled {
     pub(super) fetches: u64,
     /// Blocks decoded.
     pub(super) blocks: u64,
-    /// Every fragment's window cost ([`run_fragment_cost`]) by stream
+    /// Every fragment's window cost ([`fragment_cost`] of the batch pushed) by stream
     /// ordinal and smallest row key, for the build's windows.
     pub(super) fragment_costs: FragmentCosts,
     /// What the fragments pushed hold in run form ([`RunTally`]).
@@ -294,19 +294,6 @@ impl RunTally {
         self.runs += other.runs;
         self.sets += other.sets;
     }
-}
-
-/// The window cost the spill records for a fragment pushed as `batch`: what
-/// the fragment holds, not its expansion. That is [`fragment_cost`] of its
-/// cell tier (the cell tier's heap plus a source row ordinal and an order
-/// key per row) plus its run tier's heap: run column tables, set pairs and
-/// the run list, so a run-form value counts in its table, not once per row
-/// it stands for.
-fn run_fragment_cost(batch: &RunLogBatch) -> u64 {
-    let run_tier = batch
-        .heap_bytes()
-        .saturating_sub(batch.cells().heap_bytes()) as u64;
-    fragment_cost(batch.cells()).saturating_add(run_tier)
 }
 
 impl Spilled {
@@ -758,7 +745,7 @@ impl WorkerState {
                         key.ordinal
                     ))
                 })?;
-                let cost = run_fragment_cost(batch);
+                let cost = fragment_cost(batch);
                 tally.run_tally.add_fragment(batch);
                 if tally
                     .fragment_costs
@@ -2488,9 +2475,8 @@ mod tests {
         fixture_over(store, keys, objects).await
     }
 
-    /// Each fragment's recorded window cost is what the pushed fragment
-    /// holds, its cell tier's [`fragment_cost`] plus its run tier's heap,
-    /// replayed here over the same gathered blocks with a fresh builder; on
+    /// Each fragment's recorded window cost is [`fragment_cost`] of the
+    /// pushed run-form batch, its cell tier and its run tier, replayed here over the same gathered blocks with a fresh builder; on
     /// a fixture whose constant cells are run-form, the costs sum to less
     /// than their expansions' would. The rows read back are the input rows.
     #[tokio::test]
@@ -2549,9 +2535,9 @@ mod tests {
             &mut builder,
             &mut |key, pieces, rows, b| {
                 let first = fragment_first_key(pieces, rows, b.cells()).expect("first key");
-                let run_tier = (b.heap_bytes() - b.cells().heap_bytes()) as u64;
-                want.insert((key.ordinal, first), fragment_cost(b.cells()) + run_tier);
-                expanded += fragment_cost(&b.to_columnar()?);
+                want.insert((key.ordinal, first), fragment_cost(b));
+                expanded +=
+                    fragment_cost(&RunLogBatch::from_cells(b.to_columnar()?).expect("cells"));
                 Ok(())
             },
         )
@@ -2659,9 +2645,12 @@ mod tests {
     /// shape), single worker, five repetitions with the load average beside
     /// each: read plus decode plus gather, the partition, and `push_run_pieces`,
     /// with scratch bytes per row, plus one whole `spill_inputs` run per
-    /// repetition. Each median is checked against a band. The band for
-    /// partition plus push is set around what this fixture measures, which
-    /// is above issue #3853's target of 700 ns/row. Run in release:
+    /// repetition. The hand-rolled phases run under the route's own gather
+    /// configuration ([`spill_gather_config`] for the gather and the
+    /// partition's builder), the one `spill_inputs` takes through
+    /// [`SpillParams::for_unit`]. Each median is checked against a band set
+    /// around what this fixture measured on a 16-vCPU x86_64 executor. Run
+    /// in release:
     /// `cargo test --release -p ravel-maintain --lib
     /// rlog::scatter_spill::tests::probe -- --ignored --nocapture`.
     #[test]
@@ -2762,8 +2751,8 @@ mod tests {
                     )
                     .expect("writer"),
                 ),
-                builder: RunBatchBuilder::new(),
-                gather: RunGatherConfig::default(),
+                builder: RunBatchBuilder::with_set_cap(spill_gather_config().set_cap),
+                gather: spill_gather_config(),
                 charges: SpillCharges::new(None, Arc::clone(&meter)),
                 tally: WorkerTally {
                     stream_rows: vec![0; stream_ids.len()],
@@ -2910,27 +2899,28 @@ mod tests {
              spill_inputs_ns_row={whole:.0}",
             partition + push
         );
+        // The bands are the medians this fixture measured on a 16-vCPU
+        // x86_64 executor, about 30 percent either side: read, decode and
+        // gather 541 ns/row, partition plus push 692 (issue #3853's target is
+        // 700), spill_inputs 1,326, scratch 13.1 bytes/row. Another host
+        // class needs its own bands.
         // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
         assert!(
-            (250.0..2_000.0).contains(&read),
+            (380.0..700.0).contains(&read),
             "read+decode+gather {read:.0} ns/row"
         );
         assert!(
-            (3.0..60.0).contains(&bytes_row),
+            (12.0..14.5).contains(&bytes_row),
             "{bytes_row:.1} scratch bytes/row"
         );
         // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
         assert!(
-            (500.0..3_000.0).contains(&whole),
+            (930.0..1_720.0).contains(&whole),
             "spill_inputs {whole:.0} ns/row"
         );
-        // The target for partition plus push is 700 ns/row and is not met: this
-        // fixture measured 738 to 772 on a 16-vCPU x86_64 executor. The band
-        // is that measurement with headroom, so the probe fails on a
-        // regression and not on the figure it is known to produce.
         // hygiene-allow: wall-clock -- an ignored measurement probe; wall time is its subject
         assert!(
-            (400.0..1_000.0).contains(&(partition + push)),
+            (480.0..900.0).contains(&(partition + push)),
             "partition+push {:.0} ns/row",
             partition + push
         );

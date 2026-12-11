@@ -11,8 +11,9 @@
 //!   their lower bound, the smallest [`OrderKey`] any of their rows can
 //!   carry ([`entry_lower_bound`]).
 //! - A window loads entries in that order until the bytes it holds,
-//!   carried rows included, reach the window budget; it always loads at
-//!   least one.
+//!   carried rows included and each fragment at its run-form
+//!   [`fragment_cost`] ([`Held::charge`]), reach the window budget; it
+//!   always loads at least one. It charges the tracker the same figure.
 //! - The window's bound is the lower bound of the first entry still
 //!   unloaded, and no unloaded row is below it. Every held row below the
 //!   bound is emitted in [`ScatterOrderIter`] order; the rows at or above it
@@ -150,14 +151,15 @@ pub(super) struct ScatterBuildPlan {
     /// next fills, so `E == 1` holds two, as `PartSink` does.
     pub(super) encode_tasks: usize,
     /// The bytes at which a range worker's window stops loading: its loaded
-    /// fragments, carried ones included, each at its window cost. A window
-    /// holds less than this plus the last fragment it loaded.
+    /// fragments, carried ones included, each at its window charge
+    /// ([`Held::charge`]). The window charges the tracker the same figure,
+    /// so what a window holds and has charged after its load is less than
+    /// this plus the last fragment it loaded.
     pub(super) window_budget_bytes: u64,
-    /// Each fragment's window cost as the spill recorded it
-    /// ([`fragment_cost`]), so the windows, and with them every carry
-    /// refusal, follow from the readers' entries alone ([`plan_windows`]).
-    /// `None` counts each fragment at [`held_run_heap_bytes`] of its decoded
-    /// batch instead.
+    /// Each fragment's [`fragment_cost`] as the spill recorded it from the
+    /// batch it pushed, so the windows, and with them every carry refusal,
+    /// follow from the readers' entries alone ([`plan_windows`]). `None`
+    /// charges each fragment its [`fragment_cost`] as read back instead.
     pub(super) costs: Option<Arc<FragmentCosts>>,
     /// The merge's coarse width `W` in nanoseconds; 1 when no input has a
     /// sort descriptor.
@@ -189,10 +191,24 @@ pub(super) struct ScatterBuildStats {
     /// Order statistics: counts summed, `peak_open_heads` and
     /// `overlap_depth` the largest of any window.
     pub(super) order: ScatterOrderStats,
-    /// The most bytes one window carried into the next.
+    /// The most bytes one window carried into the next, at the fragments'
+    /// window charges.
     pub(super) peak_carried_bytes: u64,
-    /// The most bytes one window held after its load.
+    /// The most bytes one window held after its load, at the fragments'
+    /// window charges: what the window charged the tracker.
     pub(super) peak_held_bytes: u64,
+    /// The largest window charge of any one fragment loaded.
+    pub(super) largest_fragment_bytes: u64,
+    /// The smallest window charge of any one fragment loaded, 0 when none
+    /// was.
+    pub(super) smallest_fragment_bytes: u64,
+    /// Fragments whose [`fragment_cost`] as read back passed the cost the
+    /// spill recorded, each charged its own figure ([`Held::charge`]).
+    pub(super) fragments_past_recorded: u64,
+    /// The most bytes any one range worker's windows had charged to its
+    /// tracker at once (its decoded term's peak), 0 without a tracker. It is
+    /// at most `window_budget_bytes` plus [`Self::largest_fragment_bytes`].
+    pub(super) peak_window_tracked_bytes: u64,
     /// Time in [`ExtentReader::read_entries_runs`].
     pub(super) read_ns: u64,
     /// Time building each fragment's keys and runs and ordering them.
@@ -208,6 +224,11 @@ pub(super) struct ScatterBuildStats {
 
 impl ScatterBuildStats {
     fn absorb(&mut self, o: &ScatterBuildStats) {
+        self.smallest_fragment_bytes = match (self.fragments_loaded, o.fragments_loaded) {
+            (_, 0) => self.smallest_fragment_bytes,
+            (0, _) => o.smallest_fragment_bytes,
+            _ => self.smallest_fragment_bytes.min(o.smallest_fragment_bytes),
+        };
         self.streams += o.streams;
         self.rows += o.rows;
         self.windows += o.windows;
@@ -218,6 +239,11 @@ impl ScatterBuildStats {
         self.absorb_order(&o.order);
         self.peak_carried_bytes = self.peak_carried_bytes.max(o.peak_carried_bytes);
         self.peak_held_bytes = self.peak_held_bytes.max(o.peak_held_bytes);
+        self.largest_fragment_bytes = self.largest_fragment_bytes.max(o.largest_fragment_bytes);
+        self.fragments_past_recorded += o.fragments_past_recorded;
+        self.peak_window_tracked_bytes = self
+            .peak_window_tracked_bytes
+            .max(o.peak_window_tracked_bytes);
         self.read_ns += o.read_ns;
         self.order_ns += o.order_ns;
         self.append_ns += o.append_ns;
@@ -300,36 +326,26 @@ fn entry_lower_bound(e: &ChunkEntry, w: i64) -> OrderKey {
     }
 }
 
-/// The bytes a held fragment of `rows` rows over `batch` counts against a
-/// window: the batch's heap, its source row ordinals and its keys. The runs
-/// the fragment is split into are not counted, because the spill records
-/// this cost before they exist: one `HeldRun` per piece at width 1, the
-/// width a route build runs at, and at most one per row at a larger width.
-fn held_heap_bytes(batch: &ColumnarLogBatch, rows: usize) -> u64 {
-    held_bytes(batch.heap_bytes(), rows)
-}
-
-/// [`held_heap_bytes`] of a fragment read back in run form: the run batch's
-/// heap, run tier included.
-fn held_run_heap_bytes(batch: &RunLogBatch, rows: usize) -> u64 {
-    held_bytes(batch.heap_bytes(), rows)
-}
-
-fn held_bytes(heap: usize, rows: usize) -> u64 {
+/// The bytes a fragment held in run form as `batch` costs a window: the
+/// batch's heap ([`RunLogBatch::heap_bytes`], its cell tier and its run tier,
+/// so a run-form value counts once in its run column's table, not once per
+/// row it stands for), plus a source row ordinal and an [`OrderKey`] per
+/// row. The build holds each loaded fragment as the [`RunLogBatch`]
+/// [`ExtentReader::read_entries_runs`] returns and never expands it; the
+/// runs it is split into are not counted (one `HeldRun` per piece at width
+/// 1, the width a route build runs at, and at most one per row at a larger
+/// width). This is the one cost the spill records for the batch it pushes
+/// and the build computes for the batch it reads back ([`Held::charge`]).
+pub(super) fn fragment_cost(batch: &RunLogBatch) -> u64 {
     let per_row = std::mem::size_of::<u64>() + std::mem::size_of::<OrderKey>();
-    (heap as u64).saturating_add((rows as u64).saturating_mul(per_row as u64))
+    (batch.heap_bytes() as u64)
+        .saturating_add((batch.num_rows() as u64).saturating_mul(per_row as u64))
 }
 
-/// Each fragment's window cost, by stream ordinal and the fragment's
-/// smallest row key, which no other fragment of the stream holds.
+/// Each fragment's [`fragment_cost`] as the spill recorded it, by stream
+/// ordinal and the fragment's smallest row key, which no other fragment of
+/// the stream holds.
 pub(super) type FragmentCosts = HashMap<(u32, FullKey), u64>;
-
-/// The window cost the spill records for the fragment it pushes as `batch`:
-/// [`held_heap_bytes`] of the batch as pushed. A decoded batch's heap may
-/// differ, so the build counts the recorded figure, not its own.
-pub(super) fn fragment_cost(batch: &ColumnarLogBatch) -> u64 {
-    held_heap_bytes(batch, batch.num_rows)
-}
 
 /// The smallest row key of a fragment pushed with `pieces`, `source_rows`
 /// and `batch`: each piece's rows are sorted by `(ts, source row)`, so it is
@@ -549,10 +565,11 @@ struct Held {
     frag: ScratchFragment<RunLogBatch>,
     keys: Vec<OrderKey>,
     runs: Vec<HeldRun>,
-    /// What it holds charged to the tracker: [`held_run_heap_bytes`].
-    heap: u64,
-    /// What it counts against a window ([`ScatterBuildPlan::costs`]).
-    cost: u64,
+    /// [`fragment_cost`] of the batch as read back: what it holds.
+    resident: u64,
+    /// [`fragment_cost`] as the spill recorded it ([`ScatterBuildPlan::costs`]),
+    /// or [`Self::resident`] without recorded costs.
+    recorded: u64,
 }
 
 impl Held {
@@ -623,14 +640,25 @@ impl Held {
                 keys.len()
             )));
         }
-        let heap = held_run_heap_bytes(&frag.batch, n);
+        let resident = fragment_cost(&frag.batch);
         Ok(Held {
             frag,
             keys,
             runs,
-            heap,
-            cost: heap,
+            resident,
+            recorded: resident,
         })
+    }
+
+    /// What the fragment counts against its window and charges the tracker:
+    /// the recorded cost, or what it holds where that is more. The batch
+    /// read back holds the pushed batch's content, but its buffers are
+    /// allocated by the decoder, not by the builder that grew the pushed
+    /// ones, so the two heaps differ. Where the decoded heap is the larger,
+    /// the window holds fewer fragments than [`plan_windows`] replayed, and
+    /// [`ScatterBuildStats::fragments_past_recorded`] counts it.
+    fn charge(&self) -> u64 {
+        self.recorded.max(self.resident)
     }
 
     fn done(&self) -> bool {
@@ -732,16 +760,16 @@ fn order_window(
     })
 }
 
-/// The window cost of `entry` of stream `ordinal`: its recorded cost when
-/// `costs` is given, else `heap`.
+/// The recorded cost of `entry` of stream `ordinal` when `costs` is given,
+/// else `resident`.
 fn window_cost(
     costs: Option<&FragmentCosts>,
     ordinal: u32,
     entry: &ChunkEntry,
-    heap: u64,
+    resident: u64,
 ) -> Result<u64, ScatterBuildError> {
     match costs {
-        None => Ok(heap),
+        None => Ok(resident),
         Some(costs) => costs.get(&(ordinal, entry.first)).copied().ok_or_else(|| {
             invariant(format!(
                 "no recorded cost for the fragment of stream {ordinal} at {:?}",
@@ -751,10 +779,10 @@ fn window_cost(
     }
 }
 
-/// One window's load: entries from `next` on until the window costs held
-/// reach `budget` with `carried` already held, at least one. Returns the
-/// entries back, the first one still unloaded, the fragments, and the time
-/// spent in reads and in building keys.
+/// One window's load: entries from `next` on until the window charges held
+/// ([`Held::charge`]) reach `budget` with `carried` already held, at least
+/// one. Returns the entries back, the first one still unloaded, the
+/// fragments, and the time spent in reads and in building keys.
 #[allow(clippy::too_many_arguments)]
 async fn load_window(
     readers: Arc<[ExtentReader]>,
@@ -791,8 +819,8 @@ async fn load_window(
             let started = std::time::Instant::now();
             let mut h = Held::new(frag, &entry, ordinal, id, w)?;
             key_ns += elapsed_ns(started);
-            h.cost = window_cost(costs.as_deref(), ordinal, &entry, h.heap)?;
-            bytes = bytes.saturating_add(h.cost);
+            h.recorded = window_cost(costs.as_deref(), ordinal, &entry, h.resident)?;
+            bytes = bytes.saturating_add(h.charge());
             held.push(h);
             next += 1;
         }
@@ -868,9 +896,9 @@ fn check_and_sort(
     Ok(())
 }
 
-/// The window costs `held` counts.
+/// The window charges `held` counts.
 fn window_bytes(held: &[Held]) -> u64 {
-    held.iter().fold(0u64, |a, h| a.saturating_add(h.cost))
+    held.iter().fold(0u64, |a, h| a.saturating_add(h.charge()))
 }
 
 /// What [`plan_windows`] found the build's windows to be. The route logs it
@@ -898,7 +926,10 @@ pub(super) const PLAN_ENTRY_BYTES: u64 =
 /// same entries in the same order, counts the same costs and holds a
 /// fragment into the next window exactly when its largest row key reaches
 /// the next window's bound, so a plan that passes is a build that never
-/// refuses a carry.
+/// refuses a carry, unless a fragment read back holds more than its
+/// recorded cost: the build charges that one what it holds
+/// ([`Held::charge`]) and counts it in
+/// [`ScatterBuildStats::fragments_past_recorded`].
 ///
 /// The pass runs reader range by reader range, every reader sharing one
 /// range list. Resident at once: one range's chunk entries over every
@@ -1677,7 +1708,17 @@ async fn build_stream(
             emit.stats.read_ns += read_ns;
             emit.stats.order_ns += key_ns;
             for h in loaded {
-                emit.charges.decoded(0, h.heap);
+                emit.charges.decoded(0, h.charge());
+                emit.stats.largest_fragment_bytes =
+                    emit.stats.largest_fragment_bytes.max(h.charge());
+                emit.stats.smallest_fragment_bytes = if emit.stats.fragments_loaded == 0 {
+                    h.charge()
+                } else {
+                    emit.stats.smallest_fragment_bytes.min(h.charge())
+                };
+                if h.resident > h.recorded {
+                    emit.stats.fragments_past_recorded += 1;
+                }
                 emit.stats.fragments_loaded += 1;
                 emit.stats.rows += h.keys.len() as u64;
                 held.push(h);
@@ -1717,7 +1758,7 @@ async fn build_stream(
         let charges = &mut emit.charges;
         held.retain(|h| {
             if h.done() {
-                charges.release_decoded(h.heap);
+                charges.release_decoded(h.charge());
                 false
             } else {
                 true
@@ -1982,6 +2023,14 @@ pub(super) async fn build_parts(
     for (worker_parts, worker_stats) in done {
         stats.absorb(&worker_stats);
         parts.extend(worker_parts);
+    }
+    // A range worker's tracker takes decoded charges from its windows alone.
+    if tracker.is_some() {
+        stats.peak_window_tracked_bytes = trackers
+            .iter()
+            .map(MergeMemoryTracker::peak_cursor_decoded_bytes)
+            .max()
+            .unwrap_or(0);
     }
     if let Some(w) = parts
         .windows(2)
@@ -2469,7 +2518,7 @@ mod tests {
             for k in 0..r.ranges().len() {
                 let entries = r.entries(k).expect("entries");
                 for f in r.read_entries_runs(&entries).expect("read") {
-                    largest = largest.max(held_run_heap_bytes(&f.batch, f.batch.num_rows()));
+                    largest = largest.max(fragment_cost(&f.batch));
                 }
             }
         }
@@ -2888,7 +2937,7 @@ mod tests {
         let first = {
             let entries = readers[0].entries(0).expect("entries");
             let frags = readers[0].read_entries_runs(&entries).expect("read");
-            held_run_heap_bytes(&frags[0].batch, frags[0].batch.num_rows())
+            fragment_cost(&frags[0].batch)
         };
         let store = MemoryStore::new();
         let case = Case {

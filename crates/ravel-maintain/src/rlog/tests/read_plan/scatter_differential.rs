@@ -420,6 +420,24 @@ async fn differential(
                     "{name}: the window plan and the build disagree on {built}: {line}"
                 );
             }
+            assert_eq!(
+                log_field(&line, "fragments_past_recorded"),
+                0,
+                "{name}: a fragment read back holds more than the spill recorded: {line}"
+            );
+            // Every leg runs with a tracker ([`compact_logged`]).
+            let tracked = log_field(&line, "peak_window_tracked_bytes");
+            assert_eq!(
+                tracked,
+                log_field(&line, "peak_held_bytes"),
+                "{name}: the windows charged the tracker other than they counted: {line}"
+            );
+            assert!(
+                tracked
+                    <= log_field(&line, "window_budget_bytes")
+                        .saturating_add(log_field(&line, "largest_fragment_bytes")),
+                "{name}: a window held more than its budget and one fragment: {line}"
+            );
             let spill = candidate.run.line("scatter spill wrote the unit's rows");
             assert_eq!(log_field(&spill, "rows"), rows, "{name}: {spill}");
             assert_eq!(log_field(&spill, "overflow_rows"), 0, "{name}: {spill}");
@@ -780,16 +798,45 @@ async fn f2_scatter_publishes_the_two_level_bytes_across_settings() {
 /// F2 with the groups whole and a window budget below what a late stream
 /// carries into its next window: the route refuses the unit after its
 /// spill, and the two-level merge publishes it.
+///
+/// The budget comes from what the fragments hold. A first pair runs at the
+/// route's own budget and builds; its build logs the smallest window charge
+/// of any fragment it loaded, each fragment's run-form [`fragment_cost`] as
+/// read back, which is the cost the spill recorded since no fragment held
+/// more (`fragments_past_recorded=0`, which [`differential`] asserts). Under
+/// one byte less than that, every window loads a single fragment, so a late
+/// stream whose next fragment starts below the last row of the one held
+/// carries a whole fragment, more than the budget.
+///
+/// [`fragment_cost`]: crate::rlog::scatter_build::fragment_cost
 #[tokio::test]
 async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
     let fixture = f2();
     let base = f2_config(&fixture).await;
+    let tuning = scatter::RouteTuning {
+        spill_workers: Some(1),
+        group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
+        window_budget_bytes: None,
+        column_pair_cap: None,
+    };
+    let sized = differential(
+        "scatter-f2-carry-sized",
+        &fixture,
+        &base,
+        Knobs {
+            tuning,
+            ..Knobs::default()
+        },
+        Expect::Scatter,
+    )
+    .await;
+    let built = sized.candidate.run.line("scatter route built the unit");
+    let smallest = log_field(&built, "smallest_fragment_bytes");
+    assert_eq!(smallest, F2_SMALLEST_FRAGMENT_BYTES, "{built}");
     let knobs = Knobs {
         tuning: scatter::RouteTuning {
-            spill_workers: Some(1),
-            group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
-            window_budget_bytes: Some(8192),
-            column_pair_cap: None,
+            window_budget_bytes: Some(smallest - 1),
+            ..tuning
         },
         ..Knobs::default()
     };
@@ -804,6 +851,12 @@ async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
     let line = pair.candidate.run.line("scatter route refused the unit");
     assert_eq!(log_field(&line, "rows_read"), unit_rows(&fixture), "{line}");
 }
+
+/// The smallest run-form [`fragment_cost`] of F2's fragments under whole
+/// groups and one spill worker, as measured.
+///
+/// [`fragment_cost`]: crate::rlog::scatter_build::fragment_cost
+const F2_SMALLEST_FRAGMENT_BYTES: u64 = 8_593;
 
 /// F3, the past-quantum fixture: 60 inputs of 40 streams in blocks of 20
 /// streams, every 60-record stream past a quantum of 10, and part keys of
@@ -1461,5 +1514,198 @@ async fn f10_scatter_spills_the_cluster_shape_in_run_form() {
             "{name}: {spill}"
         );
         assert!(log_field(&spill, "run_sets") > 0, "{name}: {spill}");
+    }
+}
+
+/// The inputs of the set cap and high-flip fixtures.
+const BOUND_INPUTS: u32 = 24;
+
+/// The cap fixture: [`BOUND_INPUTS`] inputs of 96 streams of 4 rows each,
+/// each input one block of 384 rows. Over a stream's rows in one input,
+/// `pid` holds a value no other run holds, and `seq` varies per row. A
+/// block holds 96 runs with 96 distinct sets, past R6's cap of 256 sets per
+/// 8,192 rows (12 for 384 rows) and inside the spill's cap of one per 4
+/// rows, so the spill carries `pid` run-form on every row.
+fn bound_cap() -> Vec<Seeded> {
+    let (streams, rows) = (96u32, 4u32);
+    let inputs = (0..BOUND_INPUTS)
+        .map(|i| {
+            (0..streams)
+                .flat_map(|s| {
+                    (0..rows).map(move |k| {
+                        let attrs = vec![
+                            ("pid".to_string(), AttrValue::I64(i64::from(i * 1000 + s))),
+                            ("seq".to_string(), AttrValue::I64(i64::from(k))),
+                        ];
+                        record(
+                            s,
+                            1_000 + i64::from(i / 3 * 3) * 100 + i64::from(k) * 10,
+                            &format!("in{i} s{s} k{k}"),
+                            attrs,
+                        )
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    plain(blocked(inputs, (streams * rows) as usize))
+}
+
+/// The high-flip fixture: [`BOUND_INPUTS`] inputs of 24 streams of 8 rows
+/// each, each input one block. Every attribute takes few values and changes
+/// inside most runs: `lvl` alternates per row, `code` changes half way
+/// through a run, and `bit` is constant over the runs where `(i + s) % 5 ==
+/// 0` and alternates over the rest. The gather's consistent columns rule
+/// leaves every column of every block cell-form, so no cell is run-form.
+fn bound_flip() -> Vec<Seeded> {
+    let (streams, rows) = (24u32, 8u32);
+    let inputs = (0..BOUND_INPUTS)
+        .map(|i| {
+            (0..streams)
+                .flat_map(|s| {
+                    (0..rows).map(move |k| {
+                        let bit = if (i + s).is_multiple_of(5) { 1 } else { k % 2 };
+                        let attrs = vec![
+                            (
+                                "lvl".to_string(),
+                                AttrValue::Str(["a", "b"][((k + i + s) % 2) as usize].into()),
+                            ),
+                            ("code".to_string(), AttrValue::I64(i64::from(k / 4 + s % 3))),
+                            ("bit".to_string(), AttrValue::I64(i64::from(bit))),
+                        ];
+                        record(
+                            s,
+                            1_000 + i64::from(i / 3 * 3) * 100 + i64::from(k) * 10,
+                            &format!("in{i} s{s} k{k}"),
+                            attrs,
+                        )
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    plain(blocked(inputs, (streams * rows) as usize))
+}
+
+/// What the bound test pins for one fixture: the spill's run-form cells,
+/// the largest fragment's window charge and the most a window held at the
+/// route's own budget, and the most bytes the windows charged the tracker
+/// at four times that charge.
+struct BoundCase {
+    name: &'static str,
+    fixture: fn() -> Vec<Seeded>,
+    run_form_cells: u64,
+    largest_fragment_bytes: u64,
+    sized_peak_held_bytes: u64,
+    peak_window_tracked_bytes: u64,
+}
+
+/// ADR-3853's window bound, over F11 (long runs, columns absent on odd
+/// inputs), the cap fixture ([`bound_cap`], more sets per block than R6's
+/// cap) and the high-flip fixture ([`bound_flip`], no cell run-form), each
+/// spilled a group per input by one worker and built by one range worker.
+/// A first pair at the route's own budget builds and logs its largest
+/// fragment's charge; a second pair at a budget of four such fragments
+/// builds over more windows than streams. In every leg [`differential`]
+/// asserts that the most bytes the build's windows charged the tracker at
+/// once equal the most a window counted after its load and are at most the
+/// window budget plus the largest fragment's charge, and that no fragment
+/// read back held more than the spill recorded for it. The run-form cells,
+/// the largest charge, the first pair's window peak and the second pair's
+/// tracked peak are pinned as measured. (F10 does not take part: its inputs
+/// all overlap in time, so a window that splits a stream carries everything
+/// it loaded, which is at least the budget, and the route refuses the carry
+/// unless the two are equal.)
+///
+/// [`fragment_cost`]: crate::rlog::scatter_build::fragment_cost
+#[tokio::test]
+async fn scatter_windows_charge_at_most_the_budget_and_one_fragment() {
+    let cases = [
+        BoundCase {
+            name: "f11",
+            fixture: f11,
+            run_form_cells: 17_280,
+            largest_fragment_bytes: 2_174,
+            sized_peak_held_bytes: 49_032,
+            peak_window_tracked_bytes: 10_366,
+        },
+        BoundCase {
+            name: "cap",
+            fixture: bound_cap,
+            run_form_cells: 9_216,
+            largest_fragment_bytes: 1_496,
+            sized_peak_held_bytes: 35_864,
+            peak_window_tracked_bytes: 7_476,
+        },
+        BoundCase {
+            name: "flip",
+            fixture: bound_flip,
+            run_form_cells: 0,
+            largest_fragment_bytes: 2_558,
+            sized_peak_held_bytes: 61_312,
+            peak_window_tracked_bytes: 12_782,
+        },
+    ];
+    for case in cases {
+        let fixture = (case.fixture)();
+        let base = CompactorConfig {
+            level2_workers: Some(1),
+            ..f10_config(&fixture).await
+        };
+        let streams: BTreeSet<LogStreamId> = fixture
+            .iter()
+            .flat_map(|s| s.input.records.iter().map(|r| r.stream_id))
+            .collect();
+        let tuning = scatter::RouteTuning {
+            spill_workers: Some(1),
+            group_memory_bytes: Some(1),
+            ..scatter::RouteTuning::default()
+        };
+        let knobs = |tuning| Knobs {
+            tuning,
+            need_percent: Some(400),
+            ..Knobs::default()
+        };
+        let name = format!("scatter-bound-{}", case.name);
+        let sized = differential(&name, &fixture, &base, knobs(tuning), Expect::Scatter).await;
+        let spill = sized
+            .candidate
+            .run
+            .line("scatter spill wrote the unit's rows");
+        let built = sized.candidate.run.line("scatter route built the unit");
+        assert_eq!(
+            log_field(&spill, "run_form_cells"),
+            case.run_form_cells,
+            "{name}: {spill}"
+        );
+        let largest = log_field(&built, "largest_fragment_bytes");
+        let held = log_field(&built, "peak_held_bytes");
+        assert_eq!(
+            (largest, held),
+            (case.largest_fragment_bytes, case.sized_peak_held_bytes),
+            "{name}: {built}"
+        );
+
+        let budget = 4 * largest;
+        let name = format!("{name}-small");
+        let small = differential(
+            &name,
+            &fixture,
+            &base,
+            knobs(scatter::RouteTuning {
+                window_budget_bytes: Some(budget),
+                ..tuning
+            }),
+            Expect::Scatter,
+        )
+        .await;
+        let built = small.candidate.run.line("scatter route built the unit");
+        assert!(
+            log_field(&built, "windows") > streams.len() as u64,
+            "{name}: the budget splits no stream: {built}"
+        );
+        let tracked = log_field(&built, "peak_window_tracked_bytes");
+        assert!(tracked <= budget + largest, "{name}: {built}");
+        assert_eq!(tracked, case.peak_window_tracked_bytes, "{name}: {built}");
     }
 }
