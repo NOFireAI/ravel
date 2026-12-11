@@ -86,6 +86,8 @@ visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
+| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
@@ -162,7 +164,9 @@ the units, or start all but one with `--disable-maintenance`.
 ### Resources in the default mode
 
 The loop shares the process's cores and memory with ingest and queries. Up
-to `--maintain-unit-concurrency` units (4 by default) run at once, and their
+to `--maintain-unit-concurrency` units (4 by default) run at once, fewer
+while the process ingests (see
+[the maintenance CPU share](#the-maintenance-cpu-share)), and their
 log and audit merges share the merge cursor budget, a fixed 20 GiB that is
 not scaled to the host or to `--memory-budget-bytes`; unit admission decides
 each unit's share (see
@@ -193,6 +197,78 @@ Under per-role storage credentials, a maintaining `all` process writes and
 deletes what a maintain process does, so it needs the Maintain grants
 ([storage credential roles](configuration.md#storage-credential-roles)), or
 `--disable-maintenance`.
+
+### The maintenance CPU share
+
+An `all` process ingests on the same cores its compaction units run on. A
+unit sized for the whole machine takes the CPU ingest needs: on one 8-core
+node ingesting a ramp from 10,000 to 180,000 log lines per second, the stored
+rate fell to 98,000 at the 110,000 step and 8.5 million lines were dropped
+while compaction units ran with workers derived from all 8 cores; between
+units, ingest tracked its target up to 160,000 with none dropped (measured
+2026-12-09). So while an `all` process ingests, its compaction units
+together get `--maintain-cpu-share` of the usable cores, default 0.25. The
+share is the fraction times the usable cores, rounded up to whole cores and
+at least 1: 2 of 8, 4 of 16, 1 of 4. The usable cores are the process's
+available parallelism (`std::thread::available_parallelism`). With the share
+on the same node, the first ingest dip moved from about 110,000 to about
+135,000 lines per second (measured 2026-12-10).
+
+The share applies where a unit derives work from cores:
+
+- Each logs or audit unit's core share divides the share's cores instead of
+  the usable cores. The core share sizes the scatter route's spill decode
+  workers, range workers and encode tasks per range worker, and the
+  two-level merge's level-1 and level-2 workers.
+- At most as many units run at once as the share has cores, since a unit
+  needs at least one. Unit admission admits at most that many logs and audit
+  units, and each tenant tick's fan-out starts at most that many `(signal,
+  shard)` units at once, sweeps and metrics and spans units included, never
+  more than `--maintain-unit-concurrency`. The fan-out takes its bound when
+  it starts and keeps it until it ends. With the defaults on 8 cores, two
+  units run at once on one core each, or one alone on two.
+
+**Ingesting and idle.** Every ingest request that asks the process-wide
+in-flight ingest limit for a permit records the time it asked, whether the
+permit was granted or the request was shed: each OTLP HTTP, OTLP gRPC and
+Remote Write request, and each OTAP batch. An OTLP or Remote Write request
+counts before its tenant credential is checked. Idle is the wall-clock time since the latest
+such request; a process counts its own startup as one. A unit is planned when
+it starts: if idle is then at least `--maintain-ingest-idle-secs` (default
+60), the unit uses the whole machine, as in `--mode maintain`; otherwise it
+gets the share. A unit keeps the plan it started with for its whole run: a
+unit started while idle keeps the whole machine after ingest resumes, and
+units planned after that wait under the share for a slot. A wall clock that
+steps back never moves the latest request earlier. `0` widens every unit.
+
+`--maintain-cpu-share 1.0` restores the whole-machine derivation. Values
+outside 0.1 to 1 are refused at startup. `--mode maintain` ignores both
+flags, since it ingests nothing, and so does an `all` process with
+`--disable-maintenance`.
+
+Each unit that runs logs `compaction unit planned under a CPU share` with
+`cpu_share_reason` (`share`, `idle_widening` or `maintain_mode`),
+`cpu_share_cores` (the cores the process's units share), `usable_cores`,
+`unit_concurrency` (the units its core share was divided among) and its
+own `unit_core_share`. The two-level merge and scatter route plan lines carry
+`cpu_share_reason` and `cpu_share_cores` too.
+
+What the share does not bound:
+
+- A worker count set by flag (`--maintain-level1-workers`,
+  `--maintain-level2-workers`) runs as given.
+- Encode tasks are sized per range worker, so a scatter unit with two range
+  workers of two encode tasks each can have four encodes in flight beside
+  its two workers. A level-2 range worker with one builder still encodes
+  one closed part while the next fills.
+- Part encodes run on the read CPU gate, whose permits
+  (`--cpu-gate-read-permits`, by default the usable cores less one) are
+  shared with queries and fixed at startup, and the workers themselves run
+  as tasks on the runtime ingest also uses. The share limits how much work a
+  unit starts, not which threads run it: holding the gate to the share
+  would hold queries to it too.
+- With `--no-maintain-unit-admission`, only the fan-out bounds how many
+  logs units run at once.
 
 ### Keeping the old default
 

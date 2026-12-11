@@ -48,6 +48,7 @@ pub mod compat_certify;
 pub mod compat_init;
 pub mod compat_policy;
 pub mod config;
+pub mod cpu_share;
 pub mod discover;
 pub mod erasure_rewrite;
 pub mod error;
