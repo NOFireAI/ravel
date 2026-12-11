@@ -3170,7 +3170,7 @@ mod tests {
     use super::*;
     use crate::harness::DelayedGetStore;
     use crate::sql_corpus::Modification;
-    use ravel_catalog::{AbsentPolicy, validate_or_adopt};
+    use ravel_catalog::{AbsentPolicy, append_generation, validate_or_adopt};
     use ravel_object_store::memory::MemoryStore;
 
     fn empty_store() -> Arc<dyn ObjectStoreBackend> {
@@ -4357,6 +4357,46 @@ mod tests {
         assert_eq!(
             report.dataset.object_count, 5,
             "run_tenant resolves both shards from the provisioning record"
+        );
+    }
+
+    /// A resharded tenant with generation 0 at 2 shards and generation 1 active
+    /// at or before `now_hour` with 4 shards resolves `shard_ceiling` (4), not
+    /// `gens[0].shard_count` (2), so objects on shards only the ceiling scans
+    /// are included in `object_count` (issue #685).
+    #[tokio::test]
+    async fn tenant_lane_resharded_tenant_scans_shard_ceiling() {
+        let store = empty_store();
+        let tenant = TenantId::new("resharded-tenant");
+        let th = tenant.hash();
+        write_shard_objects(&store, &tenant, 0, 2).await;
+        write_shard_objects(&store, &tenant, 1, 1).await;
+
+        validate_or_adopt(
+            store.as_ref(),
+            &th,
+            Signal::Logs,
+            2,
+            0,
+            AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("write generation 0 provisioning record");
+        // `append_generation` requires `activation_hour > now_hour`; pass
+        // `now_ns = 0` and `activation_hour = 2` so generation 1 is active
+        // when `run_tenant` measures at `NOW_NS` (`now_hour == 4`).
+        append_generation(store.as_ref(), &th, Signal::Logs, 4, 2, 0)
+            .await
+            .expect("append generation 1 provisioning record");
+
+        // Objects on shard 3 land only after resharding raises the ceiling to 4.
+        write_shard_objects(&store, &tenant, 3, 3).await;
+
+        let cfg = tenant_cfg(&store, "resharded-tenant", None, 0);
+        let report = run_tenant(&cfg).await.expect("tenant lane runs");
+        assert_eq!(
+            report.dataset.object_count, 6,
+            "run_tenant scans the shard ceiling (4), not generation 0 (2)"
         );
     }
 
