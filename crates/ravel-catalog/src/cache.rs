@@ -5180,6 +5180,38 @@ mod process_budget_tests {
         assert_eq!(commits.counters().evictions_process_budget, 0);
     }
 
+    /// Without a process-wide budget the compaction-record cache evicts least
+    /// recently used on its per-tenant bound too: a read of the oldest entry
+    /// keeps it past the next admission, which evicts the entry read least
+    /// recently instead.
+    #[test]
+    fn the_compaction_cache_evicts_least_recently_used_without_a_budget() {
+        let tenant = TenantHash([1; 16]);
+        let c = compaction(tenant, 4);
+        let (_, compactions) = RecordCaches::split(None);
+        let accounting = QueryAccounting::new();
+        compactions.insert(tenant, key('c', 0), c.clone(), 1, 2, u64::MAX);
+        compactions.insert(tenant, key('c', 1), c.clone(), 1, 2, u64::MAX);
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 0), &accounting)
+                .is_some()
+        );
+        compactions.insert(tenant, key('c', 2), c, 1, 2, u64::MAX);
+        assert_eq!(compactions.entry_count(&tenant), 2);
+        for (i, held) in [(1, false), (0, true), (2, true)] {
+            assert_eq!(
+                compactions
+                    .get(&tenant, &key('c', i), &accounting)
+                    .is_some(),
+                held,
+                "c{i}"
+            );
+        }
+        assert_eq!(compactions.counters().evictions_tenant_ceiling, 1);
+        assert_eq!(compactions.counters().evictions_process_budget, 0);
+    }
+
     /// `cache_capacity_per_tenant == 0` turns both record caches off under a
     /// process-wide budget too: neither admits an entry, so nothing is
     /// charged, evicted or served.

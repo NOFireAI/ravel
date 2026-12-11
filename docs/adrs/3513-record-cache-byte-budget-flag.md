@@ -240,15 +240,21 @@ entry's recency tick (`RecordCachesState::evictable`), brought up to date on
 every admission, lookup, derivation, prefix invalidation, eviction and tenant
 removal that changes the partition, at a cost logarithmic in the partition's
 entries and in the number of indexed partitions. Each eviction takes the
-index's first partition, and when the index is empty no partition is
-examined, so the number of partitions victim selection examines does not grow
-with the number of tenants: with every tenant at its floor and the total above
-`B`, an admission that leaves every partition at or below its floor examines
-none and one that puts a single partition above it examines that one, at 4
+index's first partition and reads no other, so the partitions an admission
+inspects (reads the least recently used entry of) are bounded per admission,
+independent of the number of tenants: each re-keying inspects the one
+partition it re-keys at most twice, and an admission re-keys only the
+admitting partition (once more when the per-tenant ceiling applies) and each
+victim it evicts.
+With every tenant at its floor and the total above `B`, an admission that
+leaves every partition at or below its floor makes 1 inspection and one that
+puts a single partition above it, which then evicts once, makes 4, at 4
 tenants and at 400
-(`an_admission_over_tenants_at_their_floors_examines_no_partition`), and an
-admission that evicts six entries examines six partitions, at 4 tenants and
-at 30 (`a_run_of_evictions_examines_one_partition_per_eviction`). A lookup
+(`an_admission_over_tenants_at_their_floors_inspects_a_bounded_number_of_partitions`),
+and an admission that evicts six entries makes 13, at 4 tenants and at 30
+(`a_run_of_evictions_inspects_two_partitions_per_eviction`). Choosing each
+victim by examining every partition instead makes 6 and 402 in the first
+case and 43 and 199 in the second, and both tests fail on it. A lookup
 only refreshes recency and never evicts. When the floors of the tenants actively queried add up past
 `B`, the floors win: `B` holds `B / 18,000,000` tenants' floors (33 at the
 30 GiB reference host's 601,295,421 bytes), and past that each tenant keeps
