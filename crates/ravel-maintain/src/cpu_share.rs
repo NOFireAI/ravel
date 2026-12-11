@@ -83,6 +83,10 @@ pub enum CpuShareReason {
     IdleWidening,
     /// No policy is installed, as in `--mode maintain`: the whole machine.
     MaintainMode,
+    /// Ingest was active, but a lone unit's estimate fits the admission limit
+    /// at no grant on the share's cores: the least cores above the share at
+    /// which it fits, or the whole machine when it fits at none.
+    DeadlineWidening,
 }
 
 impl CpuShareReason {
@@ -92,6 +96,7 @@ impl CpuShareReason {
             CpuShareReason::Share => "share",
             CpuShareReason::IdleWidening => "idle_widening",
             CpuShareReason::MaintainMode => "maintain_mode",
+            CpuShareReason::DeadlineWidening => "deadline_widening",
         }
     }
 }
@@ -115,6 +120,16 @@ impl UnitCpuPlan {
             usable_cores,
             cores: usable_cores,
             reason,
+        }
+    }
+
+    /// This plan widened to `cores` for a unit's deadline, within 1 and the
+    /// usable cores.
+    pub fn deadline_widened(&self, cores: usize) -> Self {
+        UnitCpuPlan {
+            usable_cores: self.usable_cores,
+            cores: cores.clamp(1, self.usable_cores.max(1)),
+            reason: CpuShareReason::DeadlineWidening,
         }
     }
 
