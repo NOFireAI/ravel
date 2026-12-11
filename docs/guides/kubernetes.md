@@ -655,7 +655,13 @@ without a scratch directory, and refuses a bucket that needs scratch under
 crash-loop. In a pod you render yourself with a writable root, the default
 directory is on the container's writable layer, counts against the pod's
 `ephemeral-storage`, and is capped at half the node filesystem's available
-bytes, which knows nothing of the pod's limit. In both cases set
+bytes, which knows nothing of the pod's limit. A restarted container
+reclaims its previous run's default directory at startup, crashed units'
+scratch included, although it usually runs under the same process id as
+before: the directory's owner lock, released when the previous run exited,
+decides, not the id in the name, and the startup line `maintenance:
+reclaimed stale default scratch directories` lists what it removed
+(`removed_dirs`). In both cases set
 `spec.maintain.scratch` (or mount a volume and pass `--maintain-scratch-dir`
 and `--maintain-scratch-max-bytes` yourself): a mounted volume with
 `--maintain-scratch-dir` remains the recommended setup. A sized `emptyDir`

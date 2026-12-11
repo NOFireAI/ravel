@@ -2611,8 +2611,10 @@ server test `scratch_flags_are_refused_where_no_maintenance_loop_runs`). The suf
 other local user can create the path first and leave the process without
 scratch (the server test
 `a_directory_at_the_old_predictable_name_does_not_stop_the_process` fails
-with the suffix removed). The process id is in the name so the sweep of rule
-5 can tell a dead owner's directory from a running one's. Two processes on
+with the suffix removed). The process id in the name is for an operator
+reading the listing; the sweep of rule 5 does not decide by it, because a
+restarted container usually runs under the id its previous run had and an
+unrelated process can hold a dead owner's id. Two processes on
 one host get two directories, and so never meet in D2's `scratch_locked`
 refusal, even with one id in two pid namespaces, because a path that exists
 is never used (rule 2; the server test
@@ -2636,20 +2638,27 @@ the six rules below; rule 6 also governs the directory after startup.
    candidate is created with mode `0700` by a create call that fails if
    anything exists at the path, and a path that exists is never used,
    whatever it is: the next try takes a fresh suffix
-   (`secure_default_scratch_dir`). The new directory is opened and must be
+   (`secure_default_scratch_dir`). The directory is created under the name
+   with `.staging` appended, which no sweep examines, and takes the default
+   name only once rule 3's lock is held, by a rename that fails if anything
+   exists at the name (`renameat2` with `RENAME_NOREPLACE`). The new
+   directory is opened and must be
    owned by the process's effective uid with no group or other permission
    bits. No step follows a symlink at the path's final component: the
    directory is opened with `O_NOFOLLOW`, the owner lock file inside it is
    opened with `O_NOFOLLOW` through that descriptor, and `remove_dir_all`
    does not follow symlinks.
-3. **Owned for the life of the process.** Once verified, the process opens
-   `ravel-scratch-owner.lock` in the directory, takes its lock without
-   waiting and holds it until it exits or rule 6 replaces the directory
-   (`DefaultScratch`, kept by `main` and the maintenance loop), then checks
-   that the path still names the directory it locked (device and inode). A
-   name that exists, a held lock or a replaced directory sends it to a fresh
-   name, up to `SECURE_ATTEMPTS` (8) names in all, with a 100 ms pause after
-   either of the last two. This is a separate file from D2's
+3. **Owned for the life of the process.** Once verified, and while the
+   directory still has its staging name, the process creates
+   `ravel-scratch-owner.lock` in it, takes its lock without waiting and holds
+   it until it exits or rule 6 replaces the directory (`DefaultScratch`,
+   kept by `main` and the maintenance loop). It then renames the directory to
+   the default name and checks that the name still names the directory it
+   locked (device and inode). A name that exists, a held lock or a removed,
+   replaced or moved directory sends it to a fresh name, up to
+   `SECURE_ATTEMPTS` (8) names in all, with a 100 ms pause after a held lock
+   or a removed, replaced or moved directory; a try that does not secure its
+   directory removes its staging directory while that name still names it. This is a separate file from D2's
    `ravel-scratch.lock`, which ravel-maintain takes at the first merge and
    would refuse as `scratch_locked` if the server already held it.
 4. **A default cap.** Without `--maintain-scratch-max-bytes`, the default
@@ -2668,25 +2677,36 @@ the six rules below; rule 6 also governs the directory after startup.
    and only when the default directory is in use, it sweeps the siblings
    under the temporary directory named exactly
    `ravel-maintain-scratch-<pid>-<suffix>` (the id in decimal digits, a dash,
-   16 lowercase hex digits, nothing after them; `default_scratch_dir_pid`),
-   other than those named for its own id
+   16 lowercase hex digits, nothing after them; `default_scratch_dir_pid`)
    (`sweep_stale_default_scratch_dirs`). It examines a sibling only through
-   a descriptor opened with `O_NOFOLLOW`, and skips one that is not a real
-   directory or that another user owns, before opening anything inside it.
-   It skips a sibling whose id is a running process, where `/proc` is
-   mounted. It opens the sibling's owner lock file with `O_NOFOLLOW` and
-   never creates one. It removes the sibling only while holding that lock,
-   taken without waiting, and only when the path still names the directory
-   it opened. A sibling with no owner lock file is skipped, never removed:
-   the sweep cannot tell a process that died before creating the file from
-   one creating it now. The race with a starting process is closed by rule
-   3: a starting process uses its directory only once it holds the lock and
-   has checked the path still names the locked directory, so either the
-   sweep holds the lock first and the starter, finding its directory gone,
-   creates one at a fresh name, or the starter holds it and the sweep skips
-   the sibling. An error reading one listing entry skips that entry, and one
-   on a sibling skips that sibling. One info line reports the count and
-   bytes removed and each sibling skipped with its reason.
+   a descriptor opened with `O_NOFOLLOW`, and leaves one that is not a real
+   directory, and the one directory this process established, compared by
+   device and inode, before opening anything inside it; it skips one that
+   another user owns. For every other sibling the owner lock decides,
+   whatever process id the name carries: the id is no veto either way, so a
+   restarted container, which usually runs under the id its previous run
+   had, reclaims that run's directory, and a dead owner's directory is
+   reclaimed when an unrelated live process has taken its id. It opens the
+   sibling's owner lock file with `O_NOFOLLOW` and never creates one. It
+   removes the sibling only while holding that lock, taken without waiting,
+   and only when the path still names the directory it opened; a sibling
+   whose lock is held is skipped. A sibling with no owner lock file is
+   skipped, never removed: rule 2 gives a directory its default name only
+   with the file in it, so such a sibling was not made by this naming. The
+   race with a starting process is closed by rules 2 and 3: a starting
+   process takes its lock while the directory has its staging name, which
+   the sweep never examines, and gives it the default name only after, so
+   every directory under a default name either has a live owner holding its
+   lock or has none (the server test
+   `a_directory_being_secured_is_invisible_to_a_sweep_until_locked` runs a
+   sweep between the lock file's creation and its lock, and fails when the
+   directory is built under its default name). A process killed between
+   creating its staging directory and renaming it leaves that staging
+   directory, holding at most an empty lock file, which no sweep removes. An error reading one listing
+   entry skips that entry, and one on a sibling skips that sibling. One
+   info line reports the count, paths and bytes removed and each sibling
+   skipped with its reason (the server test
+   `a_restarted_container_reclaims_its_previous_directory`).
 6. **Not created again, not trusted once changed.** The server records
    the directory's device, inode and owner on the compactor as an
    established root (`CompactorConfig::established_scratch_root`, a
@@ -2757,10 +2777,18 @@ the scratch directory.**
   test `an_unusable_temp_dir_starts_without_scratch_and_warns_once` pins a
   missing, a non-directory and a read-only temporary directory to one
   warning and no scratch directory.
-- No process's sweep removes a directory a running process holds. The sweep
-  removes only under the sibling's owner lock, which its owner holds from
-  securing to exit or to its replacement under rule 6 (rules 3 and 5), and
-  never follows a symlink or touches another user's directory.
+- No process's sweep removes a directory a running process holds, and the
+  process id in a name decides nothing. The sweep removes only under the
+  sibling's owner lock, which its owner takes before the directory has its
+  default name and holds to exit or to its replacement under rule 6 (rules
+  2, 3 and 5), never opens the lock of the directory its own process
+  established, and never follows a symlink or touches another user's
+  directory. A restarted process under its previous run's id removes that
+  run's directory, whose lock died with it (the server tests
+  `a_stale_sibling_named_for_this_process_id_is_removed`,
+  `a_stale_sibling_named_for_a_running_id_is_removed`,
+  `a_sibling_whose_owner_lock_is_held_survives_whatever_its_id` and
+  `this_process_s_own_directory_is_never_swept_by_its_own_sweep`).
 - It is wiped of other processes' units. The first merge that uses the
   directory takes the process's lock and removes every unit directory there
   (`lock_scratch_dir` in `crates/ravel-maintain/src/rlog.rs`), and each unit
