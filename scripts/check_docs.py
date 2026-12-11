@@ -737,6 +737,80 @@ def check_feature(repo):
 
 
 # --------------------------------------------------------------------------
+# METRICS (services/ravel-server/src/metrics.rs <-> observability guide)
+# --------------------------------------------------------------------------
+
+METRICS_SOURCE_REL = os.path.join("services", "ravel-server", "src", "metrics.rs")
+METRICS_DOC_REL = "docs/guides/observability.md"
+_METRIC_LIT_RE = re.compile(r'"((?:ravel|query_metadata_cache)_[a-z0-9_]+)"')
+_METRIC_DOC_RE = re.compile(r"\b(?:ravel|query_metadata_cache)_[a-z0-9_]+(?![a-z0-9_*:])")
+_HISTOGRAM_SUFFIXES = ("_bucket", "_count", "_sum")
+
+
+def _metric_family(name):
+    for suffix in _HISTOGRAM_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def rendered_metrics():
+    """Metric family names rendered by `services/ravel-server/src/metrics.rs`."""
+    path = os.path.join(REPO_ROOT, METRICS_SOURCE_REL)
+    if not os.path.isfile(path):
+        raise CheckError(f"cannot read metrics renderer source: {path} missing")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CheckError(f"cannot read {METRICS_SOURCE_REL}: {exc}") from exc
+
+    prod = src.split("#[cfg(test)]", 1)[0]
+    names = set()
+    for line in prod.splitlines():
+        if line.lstrip().startswith("//"):
+            continue
+        for match in _METRIC_LIT_RE.finditer(line):
+            tok = match.group(1)
+            if tok.endswith("_"):
+                continue
+            names.add(_metric_family(tok))
+    if not names:
+        raise CheckError(f"no metric family names found in {path}")
+    return names
+
+
+def documented_metrics(text):
+    """Metric family names documented in the observability guide."""
+    names = set()
+    for match in _METRIC_DOC_RE.finditer(text):
+        tok = match.group(0)
+        if tok.endswith("_"):
+            continue
+        names.add(_metric_family(tok))
+    return names
+
+
+def check_metrics(repo):
+    findings = []
+    metrics_path = os.path.join(REPO_ROOT, METRICS_SOURCE_REL)
+    has_doc = METRICS_DOC_REL in repo.md_files
+    has_src = os.path.isfile(metrics_path)
+    if not has_doc and not has_src:
+        return findings
+    if not has_doc:
+        raise CheckError(f"observability guide {METRICS_DOC_REL} is missing")
+
+    rendered = rendered_metrics()
+    documented = documented_metrics(repo.read(METRICS_DOC_REL))
+    for name in sorted(rendered - documented):
+        findings.append(Finding(METRICS_DOC_REL, "METRICS", f"{name} (undocumented)"))
+    for name in sorted(documented - rendered):
+        findings.append(Finding(METRICS_DOC_REL, "METRICS", f"{name} (not rendered)"))
+    return findings
+
+
+# --------------------------------------------------------------------------
 # SVG validity
 # --------------------------------------------------------------------------
 
@@ -905,6 +979,7 @@ def collect_findings(repo):
     findings.extend(check_orphan(repo))
     findings.extend(check_adrindex(repo))
     findings.extend(check_feature(repo))
+    findings.extend(check_metrics(repo))
     return findings
 
 

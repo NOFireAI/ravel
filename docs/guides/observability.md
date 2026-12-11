@@ -126,6 +126,7 @@ error counter only.
 | Metric | Meaning |
 |---|---|
 | `ravel_store_calls_total` | Completed object-store calls, by operation. |
+| `ravel_store_attempts_total` | Billed HTTP requests, by operation. Greater than or equal to `ravel_store_calls_total` when every store shares this metrics handle: retries, multi-part writes, and chunked whole-object reads each issue multiple HTTP requests per logical call. Zero on non-HTTP backends. |
 | `ravel_store_ok_total` | Object-store calls that returned Ok, by operation. |
 | `ravel_store_errors_total` | Object-store call failures, by operation and error kind. |
 | `ravel_store_bytes_total` | Bytes returned by a successful get or offered by a put, by operation. |
@@ -144,6 +145,7 @@ Four more store counters carry `mode` and no `op` label:
 | Metric | Meaning |
 |---|---|
 | `ravel_store_get_unverified_total` | Full-object reads served without verifying the body against a stored checksum. |
+| `ravel_store_list_unaddressable_total` | Listed keys and common prefixes skipped because no operation can address them. |
 | `ravel_store_control_plane_requests_total` | Bucket-protection control-plane GETs sent, counted before dispatch. |
 | `ravel_store_control_plane_calls_total` | Bucket-protection control-plane GETs that got an HTTP response back, whatever its status. |
 | `ravel_store_control_plane_response_bytes_total` | Wire bytes of the control-plane response bodies, as received. |
@@ -191,6 +193,8 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned by retry-budget or lifetime exhaustion. |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
+| `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned by their flush-open deadline while queued for a permit or waiting on the write gate, before any store call, by signal. |
+| `ravel_ingest_flush_gate_faults_total` | Flushes whose write-gate encode panicked or was cancelled, failing their writes retryably with nothing stored, by signal. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
@@ -207,6 +211,11 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_stale_provisioning_flushes_total` | Writes the router refused with the retryable `StaleProvisioningView` (503) before buffering them, because its cached shard-generation view could not be trusted for them (for example, older than the refresh interval and past the bounded grace window), and buffers whose flush stayed closed because that view was too old to trust when the flush opened (counted once per buffer until it clears). A rising figure means the provisioning re-read is failing for longer than the grace window allows. A buffer held closed this way for `max_flush_lifetime` with no successful provisioning read is kept while a background read is requested, and dropped once a read issued after the hold was spent failed, or `max_flush_lifetime` more passed with no read confirming the view, or a teardown drain did not confirm it; the drop is counted on `ravel_ingest_abandoned_stale_provisioning_total`. |
 | `ravel_ingest_abandoned_stale_provisioning_total` | Buffers dropped unwritten because their flush was held closed on an untrusted provisioning view for `max_flush_lifetime` with no provisioning read succeeding since the hold began, and then a read issued after the hold was spent failed, or `max_flush_lifetime` more passed with no read confirming the view, or a teardown drain did not confirm it (case nine of the consistency model's acknowledged-loss cases). Their buffered-mode rows were acknowledged and are lost; a strict waiter got the retryable `Abandoned` (503), and the byte budget charge is refunded. Each drop logs an ERROR with the tenant, shard, rows and bytes. Counted once per buffer, by signal. Alert on any increase. |
 | `ravel_ingest_grace_extended_stale_flushes_total` | Flushes routed on a last-known-good provisioning view inside the bounded grace window. A rising figure means the store is slow to serve the provisioning re-read and this router is running degraded-but-available. |
+| `ravel_ingest_provisioning_read_failures_total` | Provisioning-record reads issued by the ingest router that failed, by `signal` and `cause` (`store` when the GET failed, `decode` when the record failed decoding or its checked read). Counts reads rather than refused writes, because a failed read enters a backoff window while refused writes increment `ravel_ingest_stale_provisioning_flushes_total`. |
+| `ravel_ingest_metadata_flush_gets_total` | Metric metadata record GETs issued by the flush window (`signal="metrics"` only). |
+| `ravel_ingest_metadata_flush_puts_total` | Metric metadata record CAS PUT attempts issued by the flush window (`signal="metrics"` only), counting conflicted retries as separate attempts. |
+| `ravel_ingest_metadata_flush_dropped_total` | Flush windows whose metric metadata update was dropped after CAS retries were exhausted or a read/write failed (`signal="metrics"` only). Never fatal to an ingest request. |
+| `ravel_ingest_metadata_entries_dropped_total` | Metric family names not stored in a tenant's metadata record because the record was at the per-tenant entry cap (`signal="metrics"` only). The points themselves are still ingested and queryable. |
 | `ravel_ingest_rerouted_flushes_total` | Flushes that handed their rows to another shard set instead of writing them, by `reason`. `reason="retired_index"`: after a shard-count decrease, a flush that would have written under a shard index readers no longer scan for the ingest hour it pinned, handed to the tenant's current shard count. `reason="generation_mismatch"`: after a decrease or an increase, a flush that would have written into an ingest hour owned by a shard generation that routes at another count, handed to that generation's shards. Both series render from zero for every signal, and each is its own counter. Every hand-back is counted under exactly one reason. Counted once per flush attempt that delivered rows to at least one target, so a hand-back that delivers part of a buffer and the rest on a later attempt counts twice. The rows are written once, where queries find them; a strict write still waiting on them was answered 503 (outcome unknown). Expected after a reshard when flushes ran late; a sustained figure with no recent reshard is worth a look. |
 | `ravel_ingest_hand_back_failures_total` | Hand-backs that kept their rows: one after a shard-count decrease that found a target shard dead, condemned, or closed, and one into an hour another shard generation owns that found a target's mailbox full on a hand-back to a larger shard set. Counted once per buffer until a hand-back from it delivers. Nothing is lost: the rows stay with the shard that held them and a later flush retries. A hand-back into an hour another shard generation owns is retried only until the flush deferral cap, and a drain (`flush_all`, shutdown) does not wait that long; past either, the shard that held the rows writes them in place, where readers find them but a distributed query over that hour can split their series across two slices, and counts the write on `ravel_ingest_generation_mismatch_in_place_writes_total`. It logs a WARN only for the first such write on that shard per tenant, cause (a target not live or, on a drain, still full; or the retry run out) and ingest hour, and may repeat once a shard tracks more than 4096 tenant and cause pairs, so count these writes on the counter, not the WARN. Such a hand-back whose target is dead, condemned, or closed is not counted here and not retried: the flush that finds it writes the rows in place at once, the same way. A dead metrics shard is respawned by the next write routed to it; a condemned logs or spans shard stays down until the process is replaced, so on those signals a rise after a decrease means rows that wait for shutdown, alongside `ravel_ingest_shards_condemned_total`. |
 | `ravel_ingest_teardown_unscanned_writes_total` | Flushes a shutdown or channel-close drain wrote in place under a shard index readers do not scan for their ingest hour, because no live shard of the current shard count could take the rows. Those rows are stored but no query returns them; each write also logs an ERROR with the tenant, shard and hour. Alert on any increase. |
@@ -226,6 +235,13 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_clock_lag_bypassed_at_shutdown_total` | Flush-open attempts on a `Shutdown` or channel-close drain that found a lagging reading and went on with the lag check bypassed, rather than strand rows buffered mode had already acknowledged. It counts the bypass, not the publication: the monotonic floor still applies on those passes. Those rows can land in an ingest hour the fold has sealed, invisible to token-less reads until a catalog HEAD rebuild. Each bypass also logs at WARN naming the measured lag. A nonzero figure means a writer was shut down with a lagging clock: fix the host clock, and rebuild the HEAD if a token-less read is missing the rows. |
 | `ravel_ingest_flush_phase_seconds` | Logs flush latency histogram by `phase`: `permit_wait`, `resolve`, `encode`, `data_put`, `commit_build`, `commit_publish` and `total`. See the ingest guide's [logs latency histograms](../ingest.md#logs-latency-histograms) for what each phase spans. |
 | `ravel_ingest_strict_ack_seconds` | Logs strict-write acknowledgement latency histogram by `phase`: `queued`, `request` and `shard_skew`. See the ingest guide's [logs latency histograms](../ingest.md#logs-latency-histograms). |
+| `ravel_ingest_concurrency_shed_total` | Ingest requests rejected immediately by the process-wide in-flight concurrency ceiling (`--max-inflight-ingest-requests`), `mode` label only. |
+| `ravel_ingest_head_refusal_undrained_total` | HTTP/1 ingest requests shed by the in-flight ceiling and answered without reading their body (`mode` and `reason` labels only: `unauthenticated`, `over_cap`, `busy`, `timeout`). |
+| `ravel_ingest_pending_strict_acks` | Gauge. Strict ingest requests holding a pending-ack permit until their durability acknowledgement, process-wide (`mode` label only). |
+| `ravel_ingest_pending_ack_shed_total` | Strict ingest writes refused by the process-wide pending strict-acknowledgement ceiling (`--max-pending-strict-acks`), `mode` label only. |
+| `ravel_ingest_buffer_bytes` | Gauge. Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state (`mode` label only). |
+| `ravel_ingest_buffer_bytes_limit` | Gauge. Configured ingest buffer byte budget ceiling (`--max-ingest-buffer-bytes`), where `0` means unlimited (`mode` label only). |
+| `ravel_ingest_buffer_shed_total` | Ingest requests shed before buffering by the process-wide ingest byte budget ceiling (`--max-ingest-buffer-bytes`), `mode` label only. |
 
 Several families carry fewer signals. The missing samples are structurally
 absent, not zero:
@@ -410,6 +426,8 @@ Labels: `mode`.
 |---|---|
 | `ravel_catalog_interlock_violations_total` | Unlisted L0 commit records observed postdating a compaction record in their bucket. |
 | `ravel_catalog_compaction_input_set_conflicts_total` | Buckets observed holding two compaction records with different input_set_hash. |
+| `ravel_catalog_dominated_compaction_records_total` | Version 1 compaction records a bucket resolution dropped because one live erasure rewrite covers every input they name. Counted once per resolution that drops the record. |
+| `ravel_catalog_erasure_overlap_conflicts_total` | Compaction records of either version, not dominated and not named by any rewrite's chain, that a bucket resolution found sharing inputs with a live erasure rewrite that does not cover all of them. Counted once per resolution; the record is not dropped and each pair logs at WARN. |
 | `ravel_catalog_isolation_breach_total` | Hard-failed queries, fold ticks and scrub checks from a HEAD, snapshot part or postings tenant_hash mismatch or an out-of-prefix listing result, plus on-demand fold entry comparisons that refused a foreign snapshot part (these fail nothing: the route treats the snapshot as changed). |
 | `ravel_catalog_column_stats_decode_refusals_total` | Column-statistics objects the HEAD referenced that the reader refused to decode: an oversized declared body, corruption, or a checksum or header failure. Counted on every load, not once per object. |
 | `ravel_catalog_column_stats_budget_skips_total` | Column-statistics part loads the process memory budget refused. The part is left uncovered and the query scans it, with the same answer. Counted on every load: nothing remembers the refusal, so while the budget stays short each query fetches that part's statistics object again and discards it. |
@@ -972,6 +990,15 @@ the tail while the carried rate stays flat means the carry is falling back
 [catalog spec](../catalog-and-mvcc.md#per-part-key-index-leaves-adr-2707)
 states the rules behind each figure.
 
+### Typed attribute columns (`ravel_typed_attr_columns_stale_fallback_total`)
+
+Labels: `mode`, `signal` (`signal="logs"` only, since typed attribute columns
+exist only on the `logs` table).
+
+| Metric | Meaning |
+|---|---|
+| `ravel_typed_attr_columns_stale_fallback_total` | Query-time typed attribute column resolutions served from a stale cache entry, a backoff-suppressed read, a failed tenant config read, or a malformed durable declaration, cumulative. |
+
 ### Tenancy adoption (`ravel_tenancy_v1_unkeyed_adoptions_total`)
 
 Labels: `mode`.
@@ -1323,6 +1350,15 @@ credential break. It climbs as soon as the loop cannot read `sys/auth`, long
 before the hard-stale horizon starts to refuse tokens. The operations guide
 gives its alert rule.
 
+### Auth subject extraction (`ravel_auth_subject_dropped_total`)
+
+Labels: `mode`, `source`, `reason`. Renders one sample per `(source, reason)`
+pair from zero.
+
+| Metric | Meaning |
+|---|---|
+| `ravel_auth_subject_dropped_total` | Authenticated requests whose subject was left absent because the configured claim was missing, not a string, or outside the subject length bound, by `source` and `reason`. The request still authenticated. |
+
 ### Maintenance discovery
 
 Labels: `mode`.
@@ -1335,7 +1371,7 @@ Labels: `mode`.
 
 ### Maintenance safety
 
-Labels: `mode` and `signal`, with ten exceptions. No series carries a
+Labels: `mode` and `signal`, with seventeen exceptions. No series carries a
 `tenant_hash` label.
 
 | Series | Labels |
@@ -1346,6 +1382,12 @@ Labels: `mode` and `signal`, with ten exceptions. No series carries a
 | `ravel_maintain_retention_unaddressable_held_buckets_total` | `mode` only. |
 | `ravel_maintain_buckets_held_out_of_window_total` | `mode` only. |
 | `ravel_maintain_buckets_held_unknown_section_total` | `mode` only. |
+| `ravel_maintain_compaction_refused_total` | `mode` and `reason`, no `signal`. |
+| `ravel_maintain_compaction_deadline_abandoned_total` | `mode` and `reason`, no `signal`. |
+| `ravel_maintain_compaction_admission_deferred_total` | `mode` and `reason`, no `signal`. |
+| `ravel_maintain_compaction_admission_granted_units` | `mode` only. |
+| `ravel_maintain_compaction_admission_granted_ceiling_bytes` | `mode` only. |
+| `ravel_maintain_compaction_admission_granted_bytes` | `mode` only. |
 | `ravel_maintain_objects_deleted_total` | `mode` and `kind`, no `signal`. |
 | `ravel_maintain_catalog_objects_deleted_total` | `mode` and `kind`, no `signal`. |
 | `ravel_maintain_superseded_inputs_held_total` | `mode`, `signal`, and `reason`. |
@@ -1360,6 +1402,12 @@ Labels: `mode` and `signal`, with ten exceptions. No series carries a
 | `ravel_maintain_retention_unaddressable_held_buckets_total` | Tombstoned buckets the retention sweep kept because its verifying listing found a key under the bucket's commit or `l1/` prefix that the store cannot address, counted once per bucket per pass and summed over every signal. It must not stay nonzero: inspect the keys under the bucket's prefixes, which the sweep's warning names. |
 | `ravel_maintain_buckets_held_out_of_window_total` | Buckets compaction left uncompacted because an input object's format version is outside this build's reader window and its bytes match its commit record's content hash, counted once per bucket per pass and summed over every signal. Later hours still compact, the bucket is retried every pass, and the unit is not counted as stalled. An input whose bytes do not match its content hash is corruption and fails the scan instead. The counter resets on restart, so alert on an increase, not on a level: a rising total means an upgrade is unfinished, and rolling back does not clear it. See [maintenance](operations/maintenance.md#an-input-outside-this-builds-reader-window). |
 | `ravel_maintain_buckets_held_unknown_section_total` | Buckets compaction left uncompacted because an input object carries a section kind this build does not know, which a rewrite would drop, counted once per bucket per pass and summed over every signal; not counted in `ravel_maintain_buckets_held_out_of_window_total`. Nothing is written for the bucket, later hours still compact, and the bucket is retried every pass. A rising total means a newer release wrote the object: the bucket compacts once a build that knows the section kind runs here. See [maintenance](operations/maintenance.md#an-input-with-section-kinds-this-build-does-not-know). |
+| `ravel_maintain_compaction_refused_total` | Bucket compactions refused before the first block GET or merge start, by `reason` (`geometry`, `two_level`, `scratch_headroom`, or `scratch_locked`), summed across signals. Nothing is published, the claim is released, L0 inputs stay live, and the in-memory maintain memo stops retrying the bucket until restart. |
+| `ravel_maintain_compaction_deadline_abandoned_total` | Compaction units abandoned after crossing `max_compaction_lifetime` or estimated unable to publish inside it, by checkpoint `reason` (`after_plan`, `estimate_after_plan`, `between_levels`, or `before_part_put`), summed across signals. Nothing is published and the claim is released so the next tick can retry. |
+| `ravel_maintain_compaction_admission_deferred_total` | RLOG compaction units deferred to the next maintain tick by unit admission, by `reason` (`no_slots` when running units hit `--maintain-unit-concurrency` or leave too little budget, `estimate` when the unit needs the whole budget and other units are running), summed across signals. |
+| `ravel_maintain_compaction_admission_granted_units` | Gauge. The `k` of the last RLOG compaction unit admission granted, up to `--maintain-unit-concurrency`, or `0` before the first admission. Each admitted unit gets `1/k` of the merge cursor budget and cores. |
+| `ravel_maintain_compaction_admission_granted_ceiling_bytes` | Gauge. The resident ceiling, in bytes, of the last RLOG compaction unit admission granted (merge cursor budget divided by `ravel_maintain_compaction_admission_granted_units`), or `0` before the first admission. |
+| `ravel_maintain_compaction_admission_granted_bytes` | Gauge. Sum of the resident ceilings, in bytes, held by RLOG compaction units that were admitted and are still running. |
 | `ravel_maintain_l0_records_pending` | Gauge. L0 commit records sitting below `min_compaction_inputs` in a sealed bucket, by signal, summed over every tenant and shard this process maintains. |
 | `ravel_maintain_objects_deleted_total` | Objects the sweep physically deleted, by `kind`: `superseded_records_deleted`, `superseded_data_deleted`, `unreferenced_parts_deleted`, `quarantine_reaped`. |
 | `ravel_maintain_catalog_objects_deleted_total` | Unreferenced catalog objects the catalog sweep physically deleted past the protection horizon, by `kind`: `csnap` (snapshot parts), `npost` (name postings), `cstat` (column statistics), `kidx` (key-index leaves), `other` (any other key under the catalog's `snap/` and `idx/` prefixes). `kidx` also counts the leaves a fold superseded by re-encoding their part, so it rises in normal operation. The fold builds leaves by default; `--no-fold-key-index-leaves` (ravel-server) and `--no-key-index-leaves` (`ravel-cli catalog fold`) turn the build off, and a logs tenant that declares no key-index field gets no leaves either way, so `key_index (field 8): ABSENT` in `ravel-cli catalog inspect` is normal there. A part sealed before the build was on keeps showing `ABSENT` until a fold re-encodes it or `ravel-cli catalog fold --rebuild-key-index` attaches its leaves without re-encoding it, so `ABSENT` alone says nothing. What points at a fold or sweeper that predates key-index leaves is `ABSENT` on a part that a fold with the setting on has re-encoded since, while `kidx` rises; such parts are scanned until a fold re-encodes them again or the rebuild runs. A fold that re-encodes a part with the setting off drops the refs the rebuild attached, so rerun the rebuild after one. See [catalog and MVCC](../catalog-and-mvcc.md#per-part-key-index-leaves-adr-2707). |
@@ -1676,6 +1724,11 @@ dimension.
 | `ravel_maintain_units_stalled` | Gauge. Owned units with consecutive failing ticks past the configured threshold. A pair's shard 0 unit also fails a tick when this process's sweep of another shard of the pair fails, since the owner of shard 0 sweeps every shard of the pair. Alert on a sustained nonzero value, not on any single scrape. |
 | `ravel_maintain_memo_warm_start_units_total` | Units seeded from a durable memo snapshot on handoff or startup, instead of rescanning cold. |
 | `ravel_maintain_full_sweep_passes_total` | Full (unscoped) sweep passes run, as opposed to a zone-scoped sweep. |
+| `ravel_maintain_claims_acquired_total` | Bucket claims acquired for a compaction or erasure rewrite, by `signal`, fresh or taken over from an expired claim (counted from completed shard passes). |
+| `ravel_maintain_claims_stolen_total` | Subset of `ravel_maintain_claims_acquired_total` taken over from an expired claim rather than created fresh, by `signal`. |
+| `ravel_maintain_claims_lost_total` | Claims held and lost before publishing because another process took over an expired lease or the claim object was deleted, by `signal`. |
+| `ravel_maintain_claim_renew_failures_total` | Compaction claim renewals that failed with an object-store error rather than losing the claim, by `signal`. |
+| `ravel_maintain_claims_skipped_total` | Bucket evaluations skipped because this process could not take the bucket's claim (`held_by_another`, `steal_lost`, `unreadable_claim`, `version_protected_claim`, or `vanished_twice`), by `signal`. |
 
 A merge counted by `ravel_maintain_compactions_in_flight` starts once the
 bucket has passed its gates and, for a run that takes a claim, its claim is
@@ -2201,6 +2254,25 @@ catalog limits. A tiered cache of either kind can therefore hold up to twice
 its configured bytes in total. Read its held-vs-budgeted ratio per tier, not
 summed across tiers.
 
+### Decoded column-block cache (`ravel_decoded_cache_*`)
+
+Labels: `mode` only. Present when the decoded column-block cache is configured
+on a query-capable process (`all` or `query`).
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `ravel_decoded_cache_resident_bytes` | gauge | Bytes of decoded columns currently held in the decoded column-block cache. |
+| `ravel_decoded_cache_max_bytes` | gauge | Configured byte ceiling (`--decoded-cache-max-bytes`) of the decoded column-block cache. |
+| `ravel_decoded_cache_entries` | gauge | Decoded columns currently held in the cache index. |
+| `ravel_decoded_cache_hits_total` | counter | Decoded columns served from the cache. |
+| `ravel_decoded_cache_misses_total` | counter | Decoded-column lookups not found in the cache. |
+| `ravel_decoded_cache_admissions_total` | counter | Decoded columns admitted to the cache. |
+| `ravel_decoded_cache_evictions_total` | counter | Entries evicted by the CLOCK policy to make room for an admission. |
+| `ravel_decoded_cache_ghost_hits_total` | counter | Second touches by a bulk scan that found the column on the ghost list and admitted it. |
+| `ravel_decoded_cache_margin_skips_total` | counter | Admissions skipped because reserving the entry would leave less than the admission margin unreserved. |
+| `ravel_decoded_cache_pressure_evictions_total` | counter | Entries dropped by the process memory budget's evictor to satisfy a refused reservation. |
+| `ravel_decoded_cache_expired_drops_total` | counter | Entries dropped for exceeding the age bound, at access or by the periodic sweep. |
+
 ### Admission
 
 Labels: `mode`, `tenant_hash`, `signal`, plus `reason` on the rejection
@@ -2615,6 +2687,25 @@ and `max_timers` refuse past their cap with a typed error counted in
 | `ravel_agents_max_timers` | The `--agents-max-timers` setting: most pending timers one agent may hold. |
 | `ravel_agents_sweep_interval_ms` | The `agents.sweep_interval_ms` setting: milliseconds between the interval sweeps of each tenant this process has served, 0 for none. It has no command-line flag in this release; the server sets 5000. |
 
+The runtime coordinator and worker counters below carry `mode` only and report
+in-memory agent turns, long-poll waits, and outcome resolution on this process:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `ravel_agents_loaded` | gauge | Agents whose root a coordinator in this process holds loaded in memory. |
+| `ravel_agents_turns_active` | gauge | Loaded agents whose root records an active turn. |
+| `ravel_agents_turns_committed_total` | counter | Turn completions this process published, including a lost acknowledgement confirmed by re-reading HEAD. |
+| `ravel_agents_turns_failed_total` | counter | `FailTurn` publications this process made, retryable or final. |
+| `ravel_agents_turns_dead_lettered_total` | counter | Inputs this process dead-lettered after their last attempt. |
+| `ravel_agents_takeovers_total` | counter | Takeover commands this process published. |
+| `ravel_agents_ownership_lost_refusals_total` | counter | Commits, failures, heartbeats and activations refused `ownership_lost` because caller ownership moved on. |
+| `ravel_agents_incompatible_handler_refusals_total` | counter | Polls and commands refused `incompatible_handler` for a handler pin mismatch. |
+| `ravel_agents_outcome_unknown_resolved_total` | counter | `outcome_unknown` errors the coordinator settled into the caller's answer once the settle succeeded. |
+| `ravel_agents_polls_waited_total` | counter | Worker polls that found no work at first and waited. |
+| `ravel_agents_result_waits_total` | counter | Result and call long polls that found their operation not yet terminal and waited. |
+| `ravel_agents_result_wakes_total` | counter | Waiting result and call long polls woken by a commit or cancel through this process rather than by their periodic HEAD re-read. |
+| `ravel_agents_result_wait_expiries_total` | counter | Result and call long polls that reached their wait deadline with the operation not terminal. |
+
 The sweep counters below sum every tenant this process has served. Each is a
 counter with the `mode` label; `ravel_agents_sweep_list_pages_total` adds
 `phase`. `ravel_agents_sweep_last_directory_cycle_ms` is a gauge with the
@@ -2639,6 +2730,20 @@ each tenant this process has served (`docs/agents.md`, "Wire"):
 | Metric | Meaning |
 |---|---|
 | `ravel_agents_evidence_dropped_total` | Late effect results the evidence index could not list, because every slot held an effect still in doubt or the effect already listed 16. The result object is still stored; `GET /api/v1/agents/effects/{effect}` does not name it. |
+
+The agents store counters below carry `mode` and `phase` (`resolve`, `build`,
+`store`, or `publish`), counting object-store operations and body bytes issued
+by the agents store:
+
+| Metric | Meaning |
+|---|---|
+| `ravel_agents_store_gets_total` | Object-store GETs and head probes the agents store issued, by publication `phase`. |
+| `ravel_agents_store_puts_total` | Create-if-absent and advisory object-store PUTs the agents store issued, by publication `phase` (`HEAD` creation counts under `publish`). |
+| `ravel_agents_store_cas_total` | Compare-and-swap HEAD writes the agents store issued, by publication `phase`, refused ones included. |
+| `ravel_agents_store_lists_total` | Object-store LIST calls the agents store issued, by publication `phase`. |
+| `ravel_agents_store_conflicts_total` | Conditional writes the object store refused, by publication `phase`: a moved HEAD under `publish`, an already-written dependency under `store`. |
+| `ravel_agents_store_bytes_in_total` | GET body bytes the agents store received, by publication `phase`, retries included, excluding wire overhead. |
+| `ravel_agents_store_bytes_out_total` | PUT and CAS body bytes the agents store sent, by publication `phase`, retries included, excluding wire overhead. |
 
 The projection family reports how far the projection of committed agent
 history into logs and traces (`docs/agents.md`, "Projection") trails the
@@ -2982,6 +3087,21 @@ or why the gate is off).
 | `ravel_memory_gate_refusals_total{site}` | Counter. Memory reservations refused because the gate was closed, by check site: `admission`, `reserve` or `grow`. Only `reserve` counts today; the `admission` and `grow` checks are a later change, so those two sites read 0 until then. |
 | `ravel_memory_budget_refusals_total{site}` | Counter. Memory reservations refused because the process memory budget's ledger was full, by check site: `reserve` or `grow`. `grow` reads 0. A rise here with a flat `ravel_memory_gate_refusals_total` means the budget, not the host, is the limit. |
 | `ravel_memory_gate_samples_below_floor_total` | Counter. Samples whose available reading was below the close floor, whether or not the sample closed the gate. Rising while the gate stays open (`ravel_memory_gate_available_floor_bytes` above `ravel_memory_gate_available_bytes` only briefly, no `ravel_memory_gate_refusals_total` movement) means dips too short to close the gate; raise `--memory-gate-close-after-samples` only if the refusals that do come are from dips you would rather ride out. |
+
+### Process memory budget and allocator (`ravel_memory_*`, `ravel_process_allocator_*`)
+
+Labels: `mode`, plus `component` (`sql` or `fetch`) on `ravel_memory_reserved_bytes`,
+and `allocator` (and `stat` on `ravel_process_allocator_bytes`) on the process
+allocator gauges.
+
+| Metric | Meaning |
+|---|---|
+| `ravel_memory_budget_bytes` | Gauge. Ceiling of the shared SQL/fetch process memory budget (after carving out the three cache ceilings), where `u64::MAX` means unlimited. |
+| `ravel_memory_reserved_bytes{component}` | Gauge. Bytes currently reserved against the shared process memory budget, split between disjoint `component="sql"` and `component="fetch"` reservations. |
+| `ravel_memory_handoff_overlap_bytes` | Gauge. Bytes of live fetch reservations marked handed off to the read cache (`0` when no read cache is configured), bounding the overlap counted in both `component="fetch"` and the read cache cap. |
+| `ravel_process_allocator_bytes{allocator,stat}` | Gauge. jemalloc byte figures (`allocated`, `active`, `resident`, `mapped`, `retained`) read together at scrape time. |
+| `ravel_process_allocator_background_thread{allocator}` | Gauge. `1` when jemalloc's background purge thread is enabled, `0` when it is off or failed to start. |
+| `ravel_process_allocator_info{allocator}` | Gauge. `1`-valued info series naming the process allocator when the build is not using jemalloc. |
 
 ## Flight SQL statement figures
 
