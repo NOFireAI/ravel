@@ -1269,8 +1269,9 @@ pub struct Cli {
     /// `ravel_maintain_units_stalled` (ADR-0065 decision 2's stuck-owner
     /// mitigation). A single success resets a unit's counter to zero. Only
     /// the passes that run the per-interval work count, at most one per
-    /// `--maintain-interval-secs`; a pass started at once after one that
-    /// compacted neither adds to nor resets the counter.
+    /// `--maintain-interval-secs`; a pass started at once, less than an
+    /// interval after the last pass that counted, neither adds to nor resets
+    /// the counter.
     #[arg(long, default_value_t = 3)]
     pub maintain_stalled_after_intervals: u32,
 

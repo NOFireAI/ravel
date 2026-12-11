@@ -84,9 +84,9 @@ What the last pass did decides when the next one starts:
 - "At once" never means sooner than one second after the previous pass
   started. That floor is fixed; no flag changes it.
 
-On a node that ingests continuously, compaction therefore catches up with a
-backlog of sealed hours at the rate the merges allow, instead of one pass per
-interval. The price is more object-store requests while the backlog drains.
+On a node that ingests continuously, compaction of a backlog of sealed hours is
+therefore no longer held to one pass per interval. The price is more
+object-store requests while the backlog drains.
 
 Not everything runs on a pass that starts at once. A pass runs everything
 when no pass has yet run everything since the process (or the loop, after a
@@ -111,8 +111,8 @@ refresh; per tenant and signal, the shard-count provisioning check and the
 shard-generation read; per owned unit, one delimited LIST of the shard's hours
 and the tenant's retention-window read; and per sealed head or tail hour, a
 LIST of the hour, a GET of each of its commit, compaction and rewrite records
-when the tenant has a retention window (its tombstone instead, once
-tombstoned), and, when retention leaves the hour live, the compaction check's
+when the tenant has a retention window (once tombstoned, its tombstone
+instead, and its rewrite records until the memo holds their answer), and, when retention leaves the hour live, the compaction check's
 own LIST of the hour. A head hour not yet sealed, and an interior hour the
 memo holds as done, cost no request. So with a retention window set, every
 such pass reads every record of each owned unit's sealed head hours. The

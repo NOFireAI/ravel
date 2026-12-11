@@ -1939,9 +1939,8 @@ const MIN_PASS_SPACING: Duration = Duration::from_secs(1);
 /// Which work one maintenance pass runs.
 ///
 /// The loop runs every pass at [`PassScope::Full`] while it is paced at the
-/// interval. A pass that starts at once after a pass that compacted, less than
-/// one interval after the last full pass started, runs at
-/// [`PassScope::Scan`]: the work whose cost or meaning assumes one run per
+/// interval. A pass that starts at once, less than one interval after the last
+/// full pass started, runs at [`PassScope::Scan`]: the work whose cost or meaning assumes one run per
 /// interval keeps that cadence instead of running back to back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassScope {

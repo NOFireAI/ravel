@@ -388,7 +388,8 @@ hold refresh; per tenant and signal, the provisioning check and the
 shard-generation read; per owned unit, a delimited listing of the shard's hours
 and the retention-window read; and per sealed head or tail hour, a listing of
 the hour, a GET of each of its commit, compaction and rewrite records when the
-tenant has a retention window (its tombstone instead, once tombstoned), and,
+tenant has a retention window (once tombstoned, its tombstone instead, and its
+rewrite records until the memo holds their answer), and,
 when retention leaves the hour live, the compaction check's own listing. A head
 hour not yet sealed and an interior hour the memo holds as done issue nothing.
 That set, once a second at most, for as long as passes keep compacting, is the
