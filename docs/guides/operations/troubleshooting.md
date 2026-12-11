@@ -1067,7 +1067,11 @@ levels instead of refusing them; see
 [Compaction scratch](configuration.md#compaction-scratch) for sizing. A
 two-level merge that cannot run is refused instead, and counted under
 `reason="two_level"` (its groups or runs do not fit the memory ceiling),
-`reason="scratch_headroom"` or `reason="scratch_locked"`.
+`reason="scratch_headroom"` or `reason="scratch_locked"`, or under
+`reason="scratch_root_changed"` when the default scratch directory was
+removed or replaced while the process ran; the process then creates a fresh
+one before its next pass, which tries the bucket again (see
+[The default scratch directory](maintenance.md#the-default-scratch-directory)).
 
 ### Legal hold refresh fails
 

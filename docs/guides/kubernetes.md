@@ -634,8 +634,17 @@ need exceeds the volume size instead of filling the volume and being evicted
 mid-merge.
 
 Without `spec.maintain.scratch`, a maintain pod tries to scratch under
-`ravel-maintain-scratch-<pid>` in the container's `/tmp`; see
+`ravel-maintain-scratch-<pid>-<suffix>` in the container's `/tmp` (or
+`TMPDIR`); see
 [The default scratch directory](operations/maintenance.md#the-default-scratch-directory).
+The server uses that default only when the temporary directory is writable by
+the container's user and is either private to that user (no group or other
+write permission) or carries the sticky bit. A volume mounted there
+world-writable without the sticky bit, such as an `emptyDir` at `/tmp` whose
+mode is `0777`, is refused with the startup warning: in such a directory any
+other user in the pod could rename or remove the server's scratch directory
+and put their own in its place. Mode `1777`, as a normal `/tmp` has, or a
+directory owned by the server's user with mode `0700` or `0755`, serves.
 The operator renders every container with a read-only root filesystem, so in
 an operator-rendered pod `/tmp` cannot be written: the server logs one
 warning, `maintenance: the default scratch directory cannot be used`, starts
@@ -646,9 +655,10 @@ directory is on the container's writable layer, counts against the pod's
 `ephemeral-storage`, and is capped at half the node filesystem's available
 bytes, which knows nothing of the pod's limit. In both cases set
 `spec.maintain.scratch` (or mount a volume and pass `--maintain-scratch-dir`
-and `--maintain-scratch-max-bytes` yourself): a sized `emptyDir` gives the
-scatter route and the two-level merge room, and a cap the kubelet's eviction
-agrees with.
+and `--maintain-scratch-max-bytes` yourself): a mounted volume with
+`--maintain-scratch-dir` remains the recommended setup. A sized `emptyDir`
+gives the scatter route and the two-level merge room, and a cap the kubelet's
+eviction agrees with.
 
 ### Distributed query
 
