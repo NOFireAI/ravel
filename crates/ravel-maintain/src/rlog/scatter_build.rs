@@ -3277,7 +3277,7 @@ mod tests {
         };
         let mixed: Arc<[ExtentReader]> = Arc::from(vec![
             empty(fx.reader_ranges()),
-            empty(vec![0..fx.rows.len() as u32]),
+            empty(std::iter::once(0..fx.rows.len() as u32).collect()),
         ]);
         refused(
             plan_windows(mixed, fx.stream_records(), &base, None).await,
