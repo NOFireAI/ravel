@@ -340,18 +340,28 @@ pub const MIN_RECORD_CACHE_PROCESS_BYTES: u64 = 2 * MAX_RECORD_CACHE_BYTES_PER_T
 /// budget takes, in percent (ADR-3513, process-wide budget amendment).
 pub const RECORD_CACHE_PROCESS_MEMORY_PERCENT: u64 = 2;
 
+/// Most of the process memory budget the derived record-cache budget's
+/// [`MIN_RECORD_CACHE_PROCESS_BYTES`] minimum may take, in percent: on a
+/// memory budget below 900,000,000 bytes the minimum would take more than
+/// this, so the derived budget is this share instead (ADR-3513, process-wide
+/// budget amendment).
+pub const RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT: u64 = 10;
+
 /// The default process-wide record-cache budget for a process whose memory
 /// budget is `memory_budget_bytes`: [`RECORD_CACHE_PROCESS_MEMORY_PERCENT`] of
-/// it, truncated, and never below [`MIN_RECORD_CACHE_PROCESS_BYTES`]. A
-/// process whose memory budget is unknown runs without a process-wide budget
-/// (`CatalogConfig::record_cache_budget` is `None`), so this has no input
-/// there.
+/// it, truncated, and never below [`MIN_RECORD_CACHE_PROCESS_BYTES`] unless
+/// that minimum is more than [`RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT`] of
+/// the memory budget, where that share is the minimum instead. So 2% from a
+/// 4,500,000,000-byte memory budget up, 90,000,000 bytes from 900,000,000 to
+/// there, and 10% below. A process whose memory budget is unknown runs
+/// without a process-wide budget (`CatalogConfig::record_cache_budget` is
+/// `None`), so this has no input there.
 pub fn derive_record_cache_process_max_bytes(memory_budget_bytes: u64) -> u64 {
-    let share = u128::from(memory_budget_bytes) * u128::from(RECORD_CACHE_PROCESS_MEMORY_PERCENT)
-        / 100;
-    u64::try_from(share)
-        .unwrap_or(u64::MAX)
-        .max(MIN_RECORD_CACHE_PROCESS_BYTES)
+    let percent = |p: u64| {
+        u64::try_from(u128::from(memory_budget_bytes) * u128::from(p) / 100).unwrap_or(u64::MAX)
+    };
+    let minimum = MIN_RECORD_CACHE_PROCESS_BYTES.min(percent(RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT));
+    percent(RECORD_CACHE_PROCESS_MEMORY_PERCENT).max(minimum)
 }
 
 /// One byte budget over both record caches of every tenant in the process
@@ -1090,6 +1100,32 @@ mod tests {
     use super::*;
 
     use ravel_types::Signal;
+
+    /// The derived process-wide record-cache budget is 2% of the memory
+    /// budget, 90,000,000 bytes where 2% is less, and 10% where 90,000,000
+    /// would be more than that: the three bands meet at 4,500,000,000 and
+    /// 900,000,000 bytes of memory budget.
+    #[test]
+    fn the_process_record_cache_budget_derives_in_three_bands() {
+        for (memory_budget, expected) in [
+            (30_756_311_040, 615_126_220),
+            (27_775_004_672, 555_500_093),
+            (4_500_000_000, 90_000_000),
+            (4_500_000_050, 90_000_001),
+            (1_000_000_000, 90_000_000),
+            (900_000_000, 90_000_000),
+            (899_999_990, 89_999_999),
+            (268_435_456, 26_843_545),
+            (0, 0),
+            (u64::MAX, 368_934_881_474_191_032),
+        ] {
+            assert_eq!(
+                derive_record_cache_process_max_bytes(memory_budget),
+                expected,
+                "memory budget {memory_budget}"
+            );
+        }
+    }
 
     /// Issue #4376: the repair's default section hold cap is
     /// `max(0, 2,000,000,000 - 88 x key_index_build_max_pairs)`:

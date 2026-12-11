@@ -12359,6 +12359,9 @@ mod tests {
                 "cache",
                 // RecordCache (ADR-3513 decision 2) reuses the `cache` key.
                 "cache",
+                // RecordCacheEvictionReason (ADR-3513, process-wide budget
+                // amendment) reuses the `reason` key.
+                "reason",
                 "tier",
                 // CacheIntent (ADR-3072 decision 3a) is a new key, for the
                 // fetcher cache's per-intent hit families only.
@@ -12444,8 +12447,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            56,
-            "exactly 56 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            57,
+            "exactly 57 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -15980,6 +15983,90 @@ mod tests {
         for family in [held, entries] {
             for header in [
                 format!("# TYPE {family} gauge"),
+                format!("# HELP {family} "),
+            ] {
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|line| line.starts_with(header.as_str()))
+                        .count(),
+                    1,
+                    "exactly one `{header}` line"
+                );
+            }
+        }
+    }
+
+    /// ADR-3513, process-wide budget amendment: the record caches' hit, miss
+    /// and eviction counters render from the live catalog. A cold resolve over
+    /// `RECORDS` unfolded commit records misses each of them once and evicts
+    /// nothing; a second resolve hits each once. The compaction cache, which
+    /// no L1 record reached, renders every sample at 0, and the evictions
+    /// family renders both reasons for both caches.
+    ///
+    /// Prove-the-test: render `counters.hits` as the misses sample and the
+    /// cold commit line reads 0 against 6.
+    #[tokio::test]
+    async fn record_cache_counters_render_the_live_catalogs_lookups() {
+        const RECORDS: u64 = 6;
+        let tenant = ravel_types::TenantHash([0x72; 16]);
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        publish_decoded_cache_segments(&store, tenant, RECORDS).await;
+        let catalog = ravel_catalog::Catalog::new(
+            std::sync::Arc::clone(&store) as _,
+            ravel_catalog::CatalogConfig {
+                shard_count: 1,
+                record_cache_budget: Some(ravel_catalog::RecordCacheBudget::new(90_000_000)),
+                ..ravel_catalog::CatalogConfig::default()
+            },
+        )
+        .expect("catalog");
+        let hits = "ravel_catalog_record_cache_hits_total";
+        let misses = "ravel_catalog_record_cache_misses_total";
+        let evictions = "ravel_catalog_record_cache_evictions_total";
+        let resolve = || async {
+            catalog
+                .resolve(
+                    &tenant,
+                    Signal::Metrics,
+                    decoded_cache_range(),
+                    &[],
+                    decoded_cache_now_ns(),
+                )
+                .await
+                .expect("resolve")
+        };
+        let counter_lines = |lines: &[String], family: &str, commit: u64| {
+            assert_eq!(
+                samples_of(lines, family),
+                vec![
+                    format!("{family}{{mode=\"query\",cache=\"commit\"}} {commit}"),
+                    format!("{family}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                ]
+            );
+        };
+
+        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
+        let lines = rendered_catalog_lines(&catalog);
+        counter_lines(&lines, misses, RECORDS);
+        counter_lines(&lines, hits, 0);
+
+        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
+        let lines = rendered_catalog_lines(&catalog);
+        counter_lines(&lines, misses, RECORDS);
+        counter_lines(&lines, hits, RECORDS);
+        let mut expected = Vec::new();
+        for cache in ["commit", "compaction"] {
+            for reason in ["tenant_ceiling", "process_budget"] {
+                expected.push(format!(
+                    "{evictions}{{mode=\"query\",cache=\"{cache}\",reason=\"{reason}\"}} 0"
+                ));
+            }
+        }
+        assert_eq!(samples_of(&lines, evictions), expected);
+        for family in [hits, misses, evictions] {
+            for header in [
+                format!("# TYPE {family} counter"),
                 format!("# HELP {family} "),
             ] {
                 assert_eq!(
