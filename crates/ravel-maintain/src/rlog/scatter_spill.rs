@@ -2619,6 +2619,24 @@ mod tests {
         assert_eq!(p.decode_workers, 4);
         assert_eq!(p.group_memory_bytes, 256 << 20);
         assert_eq!(p.column_pair_cap, DEFAULT_COLUMN_PAIR_CAP);
+        assert_eq!(p.runs, spill_gather_config());
+    }
+
+    /// The spill's set cap admits a set for every run a range can hold: at
+    /// least `n / min_run_rows` sets for `n` rows, past the 8,192 rows the
+    /// default cap is stated for and at an input block's size.
+    #[test]
+    fn spill_set_cap_never_binds_below_the_run_bound() {
+        let gather = spill_gather_config();
+        assert_eq!(gather.min_run_rows, RunGatherConfig::default().min_run_rows);
+        for n in (0..=40_000).chain([5_618, 8_192, 1 << 20]) {
+            let runs = n / gather.min_run_rows;
+            assert!(
+                gather.set_cap.sets_for(n) >= runs,
+                "{n} rows: cap {} below {runs} runs",
+                gather.set_cap.sets_for(n)
+            );
+        }
     }
 
     /// The groups close before the input that would pass the share, hold at
