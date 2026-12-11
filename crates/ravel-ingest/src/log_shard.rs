@@ -554,7 +554,7 @@ fn in_writer_order(records: &[NormalizedLogRecord]) -> Vec<RecordRef<'_>> {
         .enumerate()
         .map(|(i, r)| (u128::from_be_bytes(r.stream_id.0), r.ts_ns, i, r))
         .collect();
-    keyed.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    keyed.sort_unstable_by_key(|&(stream, ts, arrival, _)| (stream, ts, arrival));
     keyed.into_iter().map(|(.., r)| RecordRef(r)).collect()
 }
 
@@ -4330,7 +4330,10 @@ mod tests {
                 else {
                     panic!("the flush batch refuses the records from finish");
                 };
-                assert_eq!(flush_msg, row_msg, "{order:?}, diverging ts {diverging_ts:?}");
+                assert_eq!(
+                    flush_msg, row_msg,
+                    "{order:?}, diverging ts {diverging_ts:?}"
+                );
             }
         }
     }
@@ -8030,8 +8033,8 @@ mod tests {
             .await
             .expect("ack sender not dropped")
             .expect("strict write commits");
-        let commit_key = keys::commit_key_for_token(&tenant.hash(), Signal::Logs, &token)
-            .expect("commit key");
+        let commit_key =
+            keys::commit_key_for_token(&tenant.hash(), Signal::Logs, &token).expect("commit key");
         let commit = store
             .get(&commit_key, GetRange::Full)
             .await
@@ -8084,7 +8087,10 @@ mod tests {
             prop_oneof![
                 proptest::collection::vec(inner.clone(), 0..3).prop_map(AttrValue::List),
                 proptest::collection::vec(
-                    (prop_oneof![Just("a"), Just("b")].prop_map(String::from), inner),
+                    (
+                        prop_oneof![Just("a"), Just("b")].prop_map(String::from),
+                        inner
+                    ),
                     0..3
                 )
                 .prop_map(AttrValue::Map),
