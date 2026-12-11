@@ -2607,6 +2607,9 @@ fn two_level_report(
 
 /// The event the scatter route's spill emits once every input is in scratch.
 const SPILL_EVENT: &str = "scatter spill wrote the unit's rows to scratch";
+/// The event the scatter build emits with the run-form cells and sets of the
+/// batches it handed the writers.
+const HANDED_EVENT: &str = "scatter build handed run-form batches to the writers";
 /// The event the scatter route emits once it has built the unit.
 const BUILT_EVENT: &str = "scatter route built the unit";
 /// The event the scatter route emits when it refuses the unit.
@@ -3042,8 +3045,35 @@ async fn run_tuned(
         "fragment_len_per_row": per_row("fragment_len_bytes"),
         "scratch_per_row": per_row("scratch_bytes"),
     });
+    let handed: Vec<&CapturedEvent> = evs
+        .iter()
+        .filter(|e| e.message.contains(HANDED_EVENT))
+        .collect();
+    let handed_sum = |key: &str| {
+        handed
+            .iter()
+            .map(|e| field_u64(Some(e), key))
+            .sum::<Option<u64>>()
+            .filter(|_| !handed.is_empty())
+    };
+    let spill_run_cells = field_u64(spill_event, "run_form_cells");
+    let writer_run_cells = handed_sum("run_cells");
+    let run_form = json!({
+        "spill_run_form_cells": spill_run_cells,
+        "spill_cell_form_cells": field_u64(spill_event, "cell_form_cells"),
+        "spill_runs": field_u64(spill_event, "runs"),
+        "spill_run_sets": field_u64(spill_event, "run_sets"),
+        "handed_events": handed.len(),
+        "writer_run_cells": writer_run_cells,
+        "writer_run_sets": handed_sum("run_sets"),
+        "writer_batches": handed_sum("batches"),
+        "build_fallback_cells": spill_run_cells
+            .zip(writer_run_cells)
+            .map(|(s, w)| s as i128 - w as i128),
+    });
     let scatter = json!({
         "spill_shape": spill_shape,
+        "run_form": run_form,
         "scatter_rows": lr.scatter_rows,
         "fallback_rows": lr.fallback_rows,
         "fallback_reason": lr.fallback_reason,
@@ -3481,6 +3511,20 @@ fn print_table(doc: &Value) {
         f(&st["build_cut_wall_us_per_record"]),
         f(&st["build_encode_wall_us_per_record"]),
         f(&st["part_put_wall_us_per_record"]),
+    );
+    let rf = &sc["run_form"];
+    let _ = writeln!(
+        out,
+        "run form: spill run-form cells {} cell-form cells {} runs {} sets {} | writer run-form cells {} sets {} batches {} (events {}) | build cell-form fallback cells {} (spill run-form minus writer run-form)",
+        f(&rf["spill_run_form_cells"]),
+        f(&rf["spill_cell_form_cells"]),
+        f(&rf["spill_runs"]),
+        f(&rf["spill_run_sets"]),
+        f(&rf["writer_run_cells"]),
+        f(&rf["writer_run_sets"]),
+        f(&rf["writer_batches"]),
+        f(&rf["handed_events"]),
+        f(&rf["build_fallback_cells"]),
     );
     let id = &r["output_identity"];
     for key in id["l1_segment_keys"].as_array().into_iter().flatten() {
