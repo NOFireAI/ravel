@@ -651,7 +651,12 @@ census of one log bucket").
   No kill criterion of the pre-registration fired.
 - [run-form-spill-2026-12-11.md](run-form-spill-2026-12-11.md): the scatter
   spill in run form (RS-S2, issue #3853) on the same thirty objects, one
-  core. Both registered bands missed: the spill took 1.107 of main's CPU per
-  input row and the whole process 1.029, with identical output. At the
-  default set cap the gather admits 0.316 of attribute cells run-form; with
-  the cap lifted, 0.723 and a spill at 0.926 of main's.
+  core. Before the port onto a main whose build reads run form, both
+  registered bands missed: the spill took 1.107 of main's CPU per input row
+  and the whole process 1.029, with identical output. At the default set cap
+  the gather admits 0.316 of attribute cells run-form; with the cap lifted,
+  0.723 and a spill at 0.926 of main's. After the port, with spill and build
+  both in run form under the consistent columns rule, the route took 0.777
+  of main's CPU per input row on the real objects (registered 0.78 to 0.90,
+  a miss below) and 0.728 on the synthetic cluster fixture (registered 0.72
+  to 0.84), with identical output on both.
