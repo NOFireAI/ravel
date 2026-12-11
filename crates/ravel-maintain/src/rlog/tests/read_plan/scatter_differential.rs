@@ -21,6 +21,12 @@
 //! admission on falls back with `estimate_over_lifetime` when the route's
 //! after-plan estimate passes the lifetime and the two-level merge's does
 //! not, and with both past it the two-level merge's check abandons the run.
+//! F10 is the cluster shape the spill carries in run form (ADR-3853,
+//! run-space input amendment, R5): fields constant per stream over its run,
+//! one changing mid-run, one absent in some inputs and one constant in some
+//! streams and varying in others, which the consistent columns rule leaves
+//! cell-form; the spill logs the run-form cell count the fixture's shape
+//! gives.
 //! F11 runs inputs shaped for run form (columns constant per stream, one
 //! changing mid-run, one absent on some inputs) with a part cut inside a
 //! stream, and the route builds the unit. Every unit the route builds logs
@@ -782,7 +788,7 @@ async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
         tuning: scatter::RouteTuning {
             spill_workers: Some(1),
             group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
-            window_budget_bytes: Some(65536),
+            window_budget_bytes: Some(8192),
             column_pair_cap: None,
         },
         ..Knobs::default()
@@ -1326,4 +1332,134 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
     );
     assert_eq!(abandoned.run.report.scratch_write_bytes, 0, "{log}");
     assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
+}
+
+/// The inputs of F10.
+const F10_INPUTS: u32 = 24;
+
+/// The streams of F10, every one in every input.
+const F10_STREAMS: u32 = 24;
+
+/// The rows each stream has in each input of F10: one run per stream and
+/// input, past the gather's minimum run length of 4.
+const F10_ROWS: u32 = 8;
+
+/// The attributes of row `k` of stream `s` in input `i` of F10. Over a
+/// stream's rows in one input, `cpu`, `ratio` (-0.0, a NaN payload or a
+/// plain float), `ok` and `zone` hold one value; `opt` holds one value and
+/// is absent when `(i + s) % 3 == 0`; `mixed` holds one value in an even
+/// stream and varies in an odd one; `phase` changes half way through the
+/// run; `seq` varies per row. Neighbouring streams differ in `cpu`, `ratio`
+/// and `ok`.
+fn f10_attrs(i: u32, s: u32, k: u32) -> Vec<(String, AttrValue)> {
+    let ratio = match s % 3 {
+        0 => -0.0,
+        1 => f64::from_bits(0x7ff8_0000_0000_0123),
+        _ => f64::from(s) / 4.0,
+    };
+    let mut attrs = vec![
+        ("cpu".to_string(), AttrValue::I64(i64::from(s) * 10)),
+        ("ratio".to_string(), AttrValue::F64(ratio)),
+        ("ok".to_string(), AttrValue::Bool(s.is_multiple_of(2))),
+        (
+            "zone".to_string(),
+            AttrValue::Str(format!("zone-{}", s % 4)),
+        ),
+        (
+            "phase".to_string(),
+            AttrValue::I64(i64::from(k >= F10_ROWS / 2)),
+        ),
+        (
+            "seq".to_string(),
+            AttrValue::I64(i64::from(i * 1000 + s * 50 + k)),
+        ),
+    ];
+    if !(i + s).is_multiple_of(3) {
+        attrs.push(("opt".to_string(), AttrValue::I64(i64::from(s) + 100)));
+    }
+    let mixed = if s.is_multiple_of(2) { 7 } else { i64::from(k) };
+    attrs.push(("mixed".to_string(), AttrValue::I64(mixed)));
+    attrs
+}
+
+/// F10: [`F10_INPUTS`] inputs of [`F10_STREAMS`] streams of [`F10_ROWS`]
+/// rows each ([`f10_attrs`]), each input one block, so a block holds every
+/// stream boundary of its input. Inputs `i` and `i + 3` share timestamps.
+fn f10() -> Vec<Seeded> {
+    let per_block = (F10_STREAMS * F10_ROWS) as usize;
+    let inputs = (0..F10_INPUTS)
+        .map(|i| {
+            (0..F10_STREAMS)
+                .flat_map(|s| {
+                    (0..F10_ROWS).map(move |k| {
+                        record(
+                            s,
+                            1_000 + i64::from(k) * 10 + i64::from(i % 3),
+                            &format!("in{i} s{s} k{k}"),
+                            f10_attrs(i, s, k),
+                        )
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    plain(blocked(inputs, per_block))
+}
+
+/// F10's config: F2's run blocks under four times the ceiling of 2 groups,
+/// since one block per input prices a stream past twice that ceiling at
+/// level 2.
+async fn f10_config(fixture: &[Seeded]) -> CompactorConfig {
+    let ceiling = two_level_ceiling(fixture, 2, 4).await;
+    CompactorConfig {
+        rlog_run_block_target_records: 8,
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+    }
+}
+
+/// F10 through the route with whole groups and one spill worker, then with
+/// a group per input and three: both publish the two-level merge's bytes,
+/// and the spill logs the same run-form figures. Every run of the fixture
+/// is one stream's 8 rows in one input, and the gather's default admission
+/// rule (consistent columns) takes run-form each column that is consistent
+/// over every run of the block: one value on every row, or absent on every
+/// row. That is `cpu`, `ratio`, `ok` and `zone` on all 576 runs (24 inputs
+/// by 24 streams) and `opt` on the 384 where `(i + s) % 3 != 0` (16 inputs
+/// per stream): (576 x 4 + 384) x 8 = 21,504 cells. `mixed` varies inside
+/// the runs of the odd streams, so the rule leaves it cell-form for the
+/// whole block, even streams included. What stays cell-form is `phase`,
+/// `seq` and `mixed` on all 4,608 rows: 13,824 cells.
+#[tokio::test]
+async fn f10_scatter_spills_the_cluster_shape_in_run_form() {
+    let fixture = f10();
+    assert_eq!(unit_rows(&fixture), 4_608);
+    let base = f10_config(&fixture).await;
+    for (spill_workers, group_memory, need_percent) in [(1, None, None), (3, Some(1), Some(400))] {
+        let knobs = Knobs {
+            tuning: scatter::RouteTuning {
+                spill_workers: Some(spill_workers),
+                group_memory_bytes: group_memory,
+                ..scatter::RouteTuning::default()
+            },
+            need_percent,
+            ..Knobs::default()
+        };
+        let name = format!("scatter-f10-{spill_workers}");
+        let pair = differential(&name, &fixture, &base, knobs, Expect::Scatter).await;
+        let spill = pair
+            .candidate
+            .run
+            .line("scatter spill wrote the unit's rows");
+        assert_eq!(
+            log_field(&spill, "run_form_cells"),
+            21_504,
+            "{name}: {spill}"
+        );
+        assert_eq!(
+            log_field(&spill, "cell_form_cells"),
+            13_824,
+            "{name}: {spill}"
+        );
+        assert!(log_field(&spill, "run_sets") > 0, "{name}: {spill}");
+    }
 }
