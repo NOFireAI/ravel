@@ -21,6 +21,10 @@
 //! admission on falls back with `estimate_over_lifetime` when the route's
 //! after-plan estimate passes the lifetime and the two-level merge's does
 //! not, and with both past it the two-level merge's check abandons the run.
+//! F11 runs inputs shaped for run form (columns constant per stream, one
+//! changing mid-run, one absent on some inputs) with a part cut inside a
+//! stream, and the route builds the unit. Every unit the route builds logs
+//! the run-form cells and sets its batches handed the writers.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -413,6 +417,13 @@ async fn differential(
             let spill = candidate.run.line("scatter spill wrote the unit's rows");
             assert_eq!(log_field(&spill, "rows"), rows, "{name}: {spill}");
             assert_eq!(log_field(&spill, "overflow_rows"), 0, "{name}: {spill}");
+            let runs = candidate
+                .run
+                .line("scatter build handed run-form batches to the writers");
+            assert_eq!(log_field(&runs, "rows"), rows, "{name}: {runs}");
+            for field in ["batches", "run_cells", "run_sets"] {
+                log_field(&runs, field);
+            }
         }
         Expect::Fallback(reason) => {
             assert_eq!(
@@ -813,6 +824,108 @@ async fn f3_scatter_numbers_a_stream_past_the_quantum_as_two_level_does() {
         let name = format!("scatter-f3-{spill_workers}-{range_workers}");
         let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
         assert!(pair.parts >= 4, "{name}: {} segments", pair.parts);
+    }
+}
+
+/// F11, the run-shaped fixture: 24 inputs of 40 streams with 6 rows each in
+/// blocks of 192 records, F2's streams and typed attributes. A stream's
+/// `region` and `env` are constant over the unit; typed `status` changes
+/// once, at the fourth row of every input's run; typed `cached` and
+/// `tenant` are constant per stream and absent on odd inputs; `req`
+/// differs on every row. Inputs `3j` to `3j + 2` share timestamps, so one
+/// stream's constant values arrive from several inputs interleaved.
+fn f11() -> Vec<Seeded> {
+    (0..24u32)
+        .map(|i| {
+            let mut records = Vec::new();
+            for s in 0..F2_STREAMS {
+                let (stream_id, stream_attrs) = f2_stream(s);
+                for k in 0..6u32 {
+                    let ts = 1_000 + i64::from(i / 3 * 3) * 100 + i64::from(k) * 10;
+                    let at = |key: &str, v: AttrValue| (key.to_string(), v);
+                    let mut attrs = vec![
+                        at(
+                            "region",
+                            AttrValue::Str(["eu", "us", "ap"][(s % 3) as usize].into()),
+                        ),
+                        at("env", AttrValue::Str(format!("env-{}", s % 2))),
+                        at(
+                            STATUS,
+                            AttrValue::I64(i64::from(s) + if k < 3 { 0 } else { 100 }),
+                        ),
+                        at("req", AttrValue::Str(format!("i{i}s{s}k{k}"))),
+                    ];
+                    if i.is_multiple_of(2) {
+                        attrs.push(at(CACHED, AttrValue::Bool(s.is_multiple_of(2))));
+                        attrs.push(at("tenant", AttrValue::Str(format!("t{}", s % 4))));
+                    }
+                    records.push(LogRecord {
+                        stream_id,
+                        stream_attrs: stream_attrs.clone(),
+                        ts_ns: ts,
+                        observed_ts_ns: ts + i64::from(i),
+                        severity_num: 9,
+                        severity_text: "INFO".into(),
+                        body: format!("in{i} s{s} k{k}"),
+                        trace_id: None,
+                        span_id: None,
+                        flags: 0,
+                        attrs,
+                    });
+                }
+            }
+            Seeded {
+                input: L0Input {
+                    records,
+                    cfg: RlogConfig {
+                        block_target_records: 192,
+                        group_target_blocks: 2,
+                        ..RlogConfig::default()
+                    },
+                    clustering: None,
+                },
+                writer: 0xC3,
+                seq: u64::from(i + 1),
+                typed: vec![
+                    (STATUS, DeclaredStatType::I64),
+                    (CACHED, DeclaredStatType::Bool),
+                ],
+            }
+        })
+        .collect()
+}
+
+/// F11 under one and three spill workers and one and two range workers,
+/// with a memory split target that cuts parts inside streams: the route
+/// publishes the two-level merge's segment keys, segment bytes and
+/// compaction record bytes.
+#[tokio::test]
+async fn f11_scatter_publishes_the_two_level_bytes_for_run_shaped_inputs() {
+    let fixture = f11();
+    let base = f2_config(&fixture).await;
+    for (spill_workers, range_workers) in [(1, 1), (3, 2)] {
+        let config = CompactorConfig {
+            level2_workers: Some(range_workers),
+            ..base.clone()
+        };
+        let knobs = Knobs {
+            tuning: scatter::RouteTuning {
+                spill_workers: Some(spill_workers),
+                ..scatter::RouteTuning::default()
+            },
+            need_percent: Some(400),
+            ..Knobs::default()
+        };
+        let name = format!("scatter-f11-{spill_workers}-{range_workers}");
+        let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
+        assert!(pair.parts >= 4, "{name}: {} segments", pair.parts);
+        let (rec, _) = read_output(&pair.oracle.store).await;
+        assert!(
+            rec.parts
+                .windows(2)
+                .any(|w| w[0].last_series_id == w[1].first_series_id),
+            "{name}: no part cut inside a stream"
+        );
     }
 }
 
