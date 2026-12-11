@@ -51,6 +51,9 @@ pub struct IngestConcurrencyController {
     /// `crate::start`) its own owned clone to publish into, independent of
     /// this controller's own lifetime.
     ingest_hold: Arc<IngestHoldGate>,
+    /// The maintenance CPU share's ingest activity (issue #3853): every
+    /// [`Self::try_admit`] call, admitted or shed, is an ingest request.
+    ingest_activity: Option<Arc<ravel_maintain::cpu_share::IngestActivity>>,
 }
 
 /// A held admission slot. Carries no reference back to the controller: the
@@ -120,7 +123,18 @@ impl IngestConcurrencyController {
             shed_total: AtomicU64::new(0),
             head_refusal_drain: HeadRefusalDrain::default(),
             ingest_hold: Arc::new(hold),
+            ingest_activity: None,
         }
+    }
+
+    /// This controller, recording every ingest request on `activity`, the
+    /// tracker the maintenance CPU share reads idle time from.
+    pub fn with_ingest_activity(
+        mut self,
+        activity: Option<Arc<ravel_maintain::cpu_share::IngestActivity>>,
+    ) -> Self {
+        self.ingest_activity = activity;
+        self
     }
 
     pub fn shared(limit: IngestConcurrencyLimit) -> Arc<Self> {
@@ -143,6 +157,9 @@ impl IngestConcurrencyController {
     /// transport layers there call this for every ingest route; a handler
     /// takes a permit itself only when no layer did.
     pub fn try_admit(&self) -> Result<IngestPermit, IngestShed> {
+        if let Some(activity) = &self.ingest_activity {
+            activity.note_request();
+        }
         let Some(semaphore) = &self.semaphore else {
             return Ok(IngestPermit { _permit: None });
         };
@@ -268,5 +285,24 @@ mod tests {
             assert!(controller.try_admit().is_err());
         }
         assert_eq!(controller.shed_total(), 3);
+    }
+
+    /// Issue #3853: every admission attempt, admitted or shed, is an ingest
+    /// request for the maintenance CPU share's idle time.
+    #[test]
+    fn try_admit_records_ingest_activity_admitted_or_shed() {
+        let clock = ravel_maintain::FixedClock::new(0);
+        let activity = Arc::new(ravel_maintain::cpu_share::IngestActivity::new(Arc::new(
+            clock.clone(),
+        )));
+        let controller = IngestConcurrencyController::new(IngestConcurrencyLimit::Bounded(1))
+            .with_ingest_activity(Some(Arc::clone(&activity)));
+        clock.set(10);
+        let _held = controller.try_admit().expect("the only permit");
+        assert_eq!(activity.idle_ns(), 0);
+        clock.set(25);
+        assert_eq!(activity.idle_ns(), 15);
+        assert!(controller.try_admit().is_err());
+        assert_eq!(activity.idle_ns(), 0);
     }
 }
