@@ -1425,8 +1425,8 @@ mod tests {
     /// and nowhere else; and the maintain tasks' compactor is the one
     /// `resolve_compactor_config` built, which carries the same flag (startup
     /// changes only its scratch fields, through
-    /// `establish_maintain_scratch`). The field's type accepts a literal `true` just as well, so this is
-    /// asserted over the source, as above. Whitespace is stripped so the
+    /// `establish_maintain_scratch`). The field's type accepts a literal
+    /// `true` just as well, so this is asserted over the source, as above. Whitespace is stripped so the
     /// needles survive rustfmt's line breaks.
     #[test]
     fn server_config_takes_the_declared_stat_aggregates_flag() {
