@@ -6,8 +6,8 @@
 //! What keeps that correct is the compaction record's `CreateIfAbsent` PUT:
 //! its key is derived from the bucket and the hash of its input set, so two
 //! runs over one sealed bucket race for one key and exactly one PUT lands. The
-//! bucket claim (ADR-1029) is keyed by bucket and process id, not by the
-//! maintain key, so with claims on (the default) it still keeps the second
+//! bucket claim (ADR-1029) is keyed by the bucket alone, not by the process or
+//! the maintain key, so with claims on (the default) it still keeps the second
 //! process from building; with claims off both build and the loser converges.
 //!
 //! Its own binary because it counts log lines through a process-global

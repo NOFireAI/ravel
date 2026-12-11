@@ -25,9 +25,9 @@
 # rustfs is the one durable component. init creates the bucket and qualifies
 # it, then exits. The driver then seeds the tenant through `ravel-cli load` and
 # writes the seed marker; every ravel-server entrypoint waits for that marker.
-# ravel1 and ravel2 are `--mode all`: each ingests, serves queries and runs the
-# scheduled fold, but runs no compaction, retention or sweep (those run only in
-# `--mode maintain`). maint1 and maint2 are `--mode maintain`: each folds,
+# ravel1 and ravel2 are `--mode all --disable-maintenance`: each ingests, serves
+# queries and runs the scheduled fold, but runs no compaction, retention or
+# sweep. maint1 and maint2 are `--mode maintain`: each folds,
 # compacts, applies retention and sweeps, sharing the work through the
 # maintain-worker registry. driver is the workload and is the only container
 # excluded from faults.
@@ -174,6 +174,9 @@ services:
     command: &all-command
       - "--mode"
       - "all"
+      # Maintenance stays with the maintain nodes, or off where there are none:
+      # this workload was written for a default mode that ran only the fold.
+      - "--disable-maintenance"
       - "--store"
       - "s3"
       # ravel-server retries its startup store reads while the store returns a

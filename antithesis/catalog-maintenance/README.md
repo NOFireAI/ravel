@@ -13,7 +13,7 @@ written.
 | `faketime` | Copies libfaketime, the run wrapper and the clock offset file (`+0`) onto the shared `faketime` volume, then exits. |
 | `rustfs` | The object store, and the only durable component. RustFS 1.0.0, the release ingest-durability runs, as the pinned `1.0.0-glibc` image (pinned by digest), under the same glibc libfaketime as every other container. There is no musl build of libfaketime here, and RustFS's default image is static-pie musl, which no `LD_PRELOAD` reaches. |
 | `init` | Creates the bucket and runs `ravel-cli store qualify`, then exits. |
-| `ravel1`, `ravel2` | `ravel-server --mode all`: ingest, SQL, and the scheduled fold every 15 s. |
+| `ravel1`, `ravel2` | `ravel-server --mode all --disable-maintenance`: ingest, SQL, and the scheduled fold every 15 s. |
 | `maint1`, `maint2` | `ravel-server --mode maintain`: the scheduled fold every 15 s, and compaction, retention and the sweep every 20 s. |
 | `s3proxy` | The `s3-proxy` binary of the driver image. Every ravel-server container reaches rustfs through it (`RAVEL_S3_ENDPOINT=http://s3proxy:9000`); `init`, the driver and its `ravel-cli` reach rustfs directly. It forwards every byte unchanged until the driver sets a rule over its control port (`s3proxy:9001`); see "The forced races". Its 512-connection cap needs an open-file limit of 5200 (`proxy::NOFILE_NEEDED`): the service sets `nofile` to 65536, and the proxy raises its soft limit to the hard limit and refuses to start below 5200. `local-run.sh` fails a run whose s3proxy log has any `Too many open files` line (`scripts/proxy-log-check.sh`). |
 | `driver` | The workload. The only container excluded from faults, and the only writer of the clock offset file. |
@@ -25,11 +25,12 @@ clock serves it. It is a container of its own, not a thread of the driver,
 because the driver is excluded from faults: a killed `s3proxy` is a network
 outage between the servers and the store, and it restarts with no rules.
 
-Does `--mode all` run maintenance? Only the fold. `Mode::runs_scheduled_fold`
+Does `--mode all` run maintenance? Here, only the fold. `Mode::runs_scheduled_fold`
 is true for `all` and `maintain`. Compaction, retention and the sweep
-(`maintain::spawn`) run only in `--mode maintain`. That mode requires
-`--maintain-key-file` (ADR-3130), and every other mode refuses the flag,
-`all` included. So in this topology, compaction and the sweep come from
+(`maintain::spawn`) run in `--mode maintain`, and in `--mode all` unless
+`--disable-maintenance` is set. `ravel1` and `ravel2` set that flag, so the
+`maint` nodes, which share one `--maintain-key-file` (ADR-3130), are the only
+maintainers. So in this topology, compaction and the sweep come from
 `maint1`/`maint2` and from the driver's on-demand `ravel-cli` runs. Folds come
 from all four servers and from the driver.
 

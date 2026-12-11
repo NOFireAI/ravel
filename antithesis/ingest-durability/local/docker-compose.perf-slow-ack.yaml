@@ -18,6 +18,9 @@
 x-perf-slow-ack-command: &perf-slow-ack-command
   - "--mode"
   - "all"
+  # Maintenance stays with the maintain nodes, or off where there are none:
+  # this workload was written for a default mode that ran only the fold.
+  - "--disable-maintenance"
   - "--store"
   - "s3"
   - "--listen-http"
