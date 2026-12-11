@@ -292,14 +292,17 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     // sums[shape][arm][round]
-    let mut sums =
-        vec![vec![vec![RoundSums::default(); args.rounds]; Arm::ALL.len()]; shapes.len()];
+    let mut sums: Vec<Vec<Vec<RoundSums>>> =
+        vec![vec![Vec::with_capacity(args.rounds); Arm::ALL.len()]; shapes.len()];
     let mut loads: Vec<String> = Vec::with_capacity(args.rounds);
     let mut mismatches = 0u64;
     for round in 0..args.rounds {
         let load = loadavg();
         eprintln!("round {round}: load average {load}");
         loads.push(load);
+        for per_arm in sums.iter_mut().flatten() {
+            per_arm.push(RoundSums::default());
+        }
         for (si, shape) in shapes.iter().enumerate() {
             for (fi, rows) in shape.flushes.iter().enumerate() {
                 for k in 0..Arm::ALL.len() {
@@ -323,7 +326,9 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                             shape.name, out.counts.sets
                         ));
                     }
-                    sums[si][a][round].add(&out);
+                    if let Some(this_round) = sums[si][a].last_mut() {
+                        this_round.add(&out);
+                    }
                 }
             }
         }
@@ -506,7 +511,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     if !byte_ok {
         kill_reasons.push("byte difference".to_string());
     }
-    if !(saving >= KILL_NET_SAVING_US) {
+    if saving.is_nan() || saving < KILL_NET_SAVING_US {
         kill_reasons.push(format!(
             "net saving of RUN-B on cluster {saving:.3} µs/line, below {KILL_NET_SAVING_US}"
         ));

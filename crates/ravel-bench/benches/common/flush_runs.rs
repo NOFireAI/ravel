@@ -36,6 +36,9 @@ use ravel_types::{TenantId, shard_for_log};
 
 use crate::logs_ingest_cpu::{Fixture, TENANT};
 
+/// A stream id and its STREAM_DIR blob, shared by its records.
+type StreamIdentity = (LogStreamId, Arc<[u8]>);
+
 /// The fewest rows of one stream that form a run.
 pub const MIN_RUN_ROWS: usize = 4;
 
@@ -93,7 +96,7 @@ pub fn shard_flushes(
 /// pair its own stream: one or two rows per stream, so no run qualifies.
 pub fn sparse_shape(rows: &[NormalizedLogRecord]) -> Vec<NormalizedLogRecord> {
     let mut seen: HashMap<LogStreamId, usize> = HashMap::new();
-    let mut ids: HashMap<(LogStreamId, usize), (LogStreamId, Arc<[u8]>)> = HashMap::new();
+    let mut ids: HashMap<(LogStreamId, usize), StreamIdentity> = HashMap::new();
     rows.iter()
         .map(|r| {
             let k = seen.entry(r.stream_id).or_insert(0);
@@ -1195,7 +1198,7 @@ impl Rng {
 }
 
 /// One stream's identity, as normalization builds it.
-fn stream_identity(name: &str) -> (LogStreamId, Arc<[u8]>) {
+fn stream_identity(name: &str) -> StreamIdentity {
     let blob = stream_attrs_bytes(
         &[("edge.stream".to_string(), AttrValue::Str(name.to_string()))],
         "",
@@ -1206,7 +1209,7 @@ fn stream_identity(name: &str) -> (LogStreamId, Arc<[u8]>) {
 }
 
 fn record(
-    stream: &(LogStreamId, Arc<[u8]>),
+    stream: &StreamIdentity,
     ts_ns: i64,
     body: String,
     attrs: Vec<(String, AttrValue)>,
