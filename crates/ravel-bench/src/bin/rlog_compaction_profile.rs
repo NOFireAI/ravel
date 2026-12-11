@@ -125,6 +125,10 @@ const NS_PER_HOUR: i64 = 3_600_000_000_000;
 /// skew allowance and fold margin, so the bucket reads as sealed.
 const SEAL_PADDING_NS: i64 = 3 * NS_PER_HOUR;
 const OBJECT_SPAN_NS: i64 = 700 * NS_PER_MS;
+/// The scatter route's scratch need, in percent of its inputs' stored bytes,
+/// when --scatter-scratch-need-percent is not given: the two-level merge's
+/// 130, which every run recorded before the compactor's default moved.
+const SCATTER_SCRATCH_NEED_PERCENT: u32 = 130;
 
 /// The attribute fields every record may carry, in name order.
 const FIELDS: [&str; 57] = [
@@ -310,14 +314,15 @@ struct Args {
     census_min_rows: u32,
     /// Sets `CompactorConfig::rlog_scatter_route`: a unit bound for the
     /// two-level merge first tries the one-pass scatter route (ADR-3853 S2).
-    /// Off unless given. Needs --scratch-dir. The run exits non-zero unless
+    /// Off unless given, whatever the compactor's default. Needs
+    /// --scratch-dir. The run exits non-zero unless
     /// the route built every record of the bucket.
     #[arg(long)]
     scatter: bool,
     /// Sets `CompactorConfig::rlog_scatter_scratch_need_percent`, the scatter
     /// route's scratch need in percent of its inputs' stored bytes. Unless
-    /// given, the compactor default (130, the two-level merge's figure).
-    /// Needs --scatter.
+    /// given, 130, the two-level merge's figure, whatever the compactor's
+    /// default. Needs --scatter.
     #[arg(long)]
     scatter_scratch_need_percent: Option<u32>,
     /// Sets `CompactorConfig::rlog_scatter_group_memory_bytes`, the spill's
@@ -2456,9 +2461,9 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         config.rlog_range_records = records;
     }
     config.rlog_scatter_route = args.scatter;
-    if let Some(percent) = args.scatter_scratch_need_percent {
-        config.rlog_scatter_scratch_need_percent = percent;
-    }
+    config.rlog_scatter_scratch_need_percent = args
+        .scatter_scratch_need_percent
+        .unwrap_or(SCATTER_SCRATCH_NEED_PERCENT);
     config.rlog_scatter_group_memory_bytes = args.scatter_group_memory_bytes;
     config.rlog_scatter_spill_workers = args.scatter_spill_workers;
     config.rlog_scatter_encode_tasks = args.scatter_encode_tasks;
@@ -5107,16 +5112,38 @@ mod tests {
 
         let (config, resolved) = compactor_config(&parse(&[]), RequestLedger::new());
         assert!(!config.rlog_scatter_route);
-        assert_eq!(
-            config.rlog_scatter_scratch_need_percent,
-            ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT
-        );
+        assert_eq!(config.rlog_scatter_scratch_need_percent, 130);
         assert_eq!(resolved["rlog_scatter_route"], false);
         assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 130);
         assert_eq!(config.rlog_scatter_group_memory_bytes, None);
         assert_eq!(config.rlog_scatter_spill_workers, None);
         assert_eq!(config.rlog_scatter_encode_tasks, None);
         assert_eq!(resolved["attribute_fields"], 57);
+    }
+
+    /// The route and its need come from the flags, not from
+    /// `CompactorConfig::default()`, whose route is on and whose need is 300:
+    /// a run without --scatter takes the two-level or single-level merge.
+    #[test]
+    fn the_route_follows_its_flag_whatever_the_library_default() {
+        let default = CompactorConfig::default();
+        assert!(default.rlog_scatter_route);
+        assert_ne!(default.rlog_scatter_scratch_need_percent, 130);
+
+        for flags in [&[][..], &["--scratch-dir", "s"][..]] {
+            let (config, resolved) = compactor_config(&parse(flags), RequestLedger::new());
+            assert!(!config.rlog_scatter_route, "{flags:?}");
+            assert_eq!(resolved["rlog_scatter_route"], false, "{flags:?}");
+        }
+
+        let (config, resolved) = compactor_config(
+            &parse(&["--scratch-dir", "s", "--scatter"]),
+            RequestLedger::new(),
+        );
+        assert!(config.rlog_scatter_route);
+        assert_eq!(resolved["rlog_scatter_route"], true);
+        assert_eq!(config.rlog_scatter_scratch_need_percent, 130);
+        assert_eq!(resolved["rlog_scatter_scratch_need_percent"], 130);
     }
 
     #[test]

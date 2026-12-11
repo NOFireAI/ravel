@@ -181,7 +181,14 @@ $B ... --range-records 1000000000000   # one range
 ```
 
 To try the scatter route first, add `--scatter`. The route's knobs need
-it, and it needs `--scratch-dir`. To bring a bucket of a few dozen objects
+it, and it needs `--scratch-dir`. The bin sets the route from the flag, not
+from `CompactorConfig`'s default (on since ADR-3853's scatter default
+amendment): without `--scatter` the route is off and the call takes the
+two-level or single-level merge. With `--scatter` and without
+`--scatter-scratch-need-percent`, the route's scratch need is 130 percent,
+the two-level merge's figure and the compactor's default before that
+amendment, not its default of 300 since. Every recorded scatter run in this
+directory gives `--scatter-scratch-need-percent 600`. To bring a bucket of a few dozen objects
 onto the route, lower the part and run targets (see "Objects from a
 directory and the run census"):
 
@@ -210,7 +217,8 @@ $B ... --scatter --scatter-encode-tasks 2 --level2-workers 1
 | `--zstd-level` | `rlog_zstd_level` | |
 
 An unset knob keeps the compactor default, or for the part target the
-host-derived one. Pinning one worker count leaves the other derived, and the
+host-derived one; `--scatter` and `--scatter-scratch-need-percent` are the
+exceptions above. Pinning one worker count leaves the other derived, and the
 joint derivation can move it: `--level2-workers 1` alone derives W1 = 2 on
 the 460-input bucket. To change W2 alone, pin both. `--scatter-spill-workers`
 runs as given, even above the unit's core share; the route refuses the unit
