@@ -973,7 +973,8 @@ impl RangedGatherer<'_> {
     /// column of the object's FIELD_DIR whose value is present and the same
     /// on every row of the run (a dictionary key, an `i64`, an `f64` bit
     /// pattern, a `bool`) is carried once in the run's constant set instead
-    /// of per row. A plain string page stays cell-form, as does a column
+    /// of per row, if [`RunGatherConfig::admit`] admits the column for the
+    /// call (see [`RunAdmit`]). A plain string page stays cell-form, as does a column
     /// whose `(name, type)` an earlier FIELD_DIR column of the block also
     /// holds, and every `attrs_raw` attribute. A run whose set would be a
     /// distinct set past [`SetCap::sets_for`] the range's rows keeps
@@ -1003,25 +1004,59 @@ impl RangedGatherer<'_> {
     }
 }
 
+/// Which columns [`RangedGatherer::gather_runs`] lets join a qualifying
+/// stream run's constant set (a run of at least
+/// [`RunGatherConfig::min_run_rows`] rows).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunAdmit {
+    /// A column joins a qualifying run's set whenever it is present and
+    /// equal on every row of that run, decided run by run. A per-row column
+    /// that happens to be constant over one short run joins that run's set
+    /// and not the set of a run of the same stream it varies over, so the
+    /// two runs' set contents differ.
+    EveryRun,
+    /// A column may join sets within one call only if it is consistent over
+    /// every qualifying run of the call: on each such run it is present and
+    /// equal on every row, or absent on every row. A column mixed in any
+    /// qualifying run (two values, or present on some rows only) stays
+    /// cell-form on every row of the call; the admitted columns then join
+    /// each qualifying run's set where they are present.
+    ///
+    /// A call over a single long run of one stream admits as
+    /// [`RunAdmit::EveryRun`] does, since that run alone decides. A column
+    /// constant on some streams' runs and absent on every row of the others
+    /// is admitted, and the runs it is absent on do not list it. A
+    /// stream-constant column that changes value once inside a qualifying
+    /// run is excluded for that call only, which costs only that call's
+    /// saving on the column. Expansion is unchanged under either rule.
+    #[default]
+    ConsistentColumns,
+}
+
 /// How [`RangedGatherer::gather_runs`] admits run-form columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunGatherConfig {
     /// The fewest rows a stream run needs for its constant columns to join
-    /// its set; shorter runs stay cell-form. 0 acts as 1.
+    /// its set; shorter runs stay cell-form and do not take part in the
+    /// [`RunAdmit::ConsistentColumns`] decision. 0 acts as 1.
     pub min_run_rows: usize,
     /// The bound on distinct non-empty constant sets in the batch: a range
     /// of `rows` rows holds at most [`SetCap::sets_for`] of `rows`, the
     /// rule [`crate::RunBatchBuilder`] applies.
     pub set_cap: SetCap,
+    /// Which columns may join a set.
+    pub admit: RunAdmit,
 }
 
 impl Default for RunGatherConfig {
     /// A minimum run of 4 rows and [`SetCap::DEFAULT`], ADR-3853's starting
-    /// values (run-space input amendment, R6).
+    /// values (run-space input amendment, R6), under
+    /// [`RunAdmit::ConsistentColumns`].
     fn default() -> Self {
         RunGatherConfig {
             min_run_rows: 4,
             set_cap: SetCap::DEFAULT,
+            admit: RunAdmit::ConsistentColumns,
         }
     }
 }

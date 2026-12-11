@@ -15,8 +15,9 @@
 //!
 //! [`BlockPlan::gather_runs`] yields the same rows as a [`RunLogBatch`]: a
 //! FIELD_DIR column it admits for a stream run (one value on every row of a
-//! long enough run, under the set cap) is held once in that run's constant
-//! set, and its cells there stay out of the cell tier.
+//! long enough run, under the set cap, and by default consistent over every
+//! long enough run of the call) is held once in that run's constant set, and
+//! its cells there stay out of the cell tier.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use crate::columnar_batch::{
 use crate::dict_values::DictValues;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
-use crate::ranged::RunGatherConfig;
+use crate::ranged::{RunAdmit, RunGatherConfig};
 use crate::reader::decode_canonical_attrs_into;
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
@@ -533,8 +534,11 @@ impl<'b> BlockPlan<'b> {
     /// FIELD_DIR column that is the first of its `(name, type)` the block
     /// holds and holds one value on every row of the run (a present
     /// dictionary key compared by key, an `i64`, an `f64` by bit pattern, a
-    /// `bool`) joins the run's constant set; a `Str` value must be UTF-8. A
-    /// plain string page and everything else stays cell-form. Each run is
+    /// `bool`) joins the run's constant set; a `Str` value must be UTF-8.
+    /// Under [`RunAdmit::ConsistentColumns`] a first pass over the call's
+    /// qualifying runs first excludes, for the whole call, every column some
+    /// qualifying run holds mixed (two values, or present on some rows only).
+    /// A plain string page and everything else stays cell-form. Each run is
     /// one run of the batch, of set 0 when nothing joins. A run whose set
     /// would be a new distinct one past [`crate::SetCap::sets_for`] the rows
     /// keeps set 0 and its cells cell-form.
@@ -587,13 +591,15 @@ impl<'b> BlockPlan<'b> {
             .collect();
         let limit = config.set_cap.sets_for(n);
         let min_rows = config.min_run_rows.max(1);
+        let consistent = config.admit == RunAdmit::ConsistentColumns;
 
-        let mut set_of: HashMap<Vec<(usize, RunValue)>, u32> = HashMap::new();
-        let mut sets: Vec<Vec<(usize, u32)>> = vec![Vec::new()];
-        let mut tables: Vec<Option<TableBuild>> = (0..self.entries.len()).map(|_| None).collect();
-        let mut run_sets = Vec::new();
-        let mut run_ends = Vec::new();
-        let mut content: Vec<(usize, RunValue)> = Vec::new();
+        // First pass: each run's constant columns, and under
+        // `ConsistentColumns` the columns some qualifying run holds mixed.
+        // A column is not compared again once excluded.
+        let mut excluded = vec![false; self.entries.len()];
+        let mut constants: Vec<(usize, RunValue)> = Vec::new();
+        // Per run: its end row and the end of its pairs in `constants`.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
         while start < n {
             let sref = local_refs[start];
@@ -602,46 +608,66 @@ impl<'b> BlockPlan<'b> {
                     .iter()
                     .take_while(|&&r| r == sref)
                     .count();
-            let mut set = 0u32;
             if end - start >= min_rows {
-                content.clear();
                 for (ei, e) in self.entries.iter().enumerate() {
-                    if first[ei]
-                        && let Some(v) = run_constant(e, &rows[start..end])
-                    {
-                        content.push((ei, v));
+                    if !first[ei] || excluded[ei] {
+                        continue;
+                    }
+                    match run_class(e, &rows[start..end]) {
+                        RunClass::Constant(v) => constants.push((ei, v)),
+                        RunClass::Absent => {}
+                        RunClass::Mixed => excluded[ei] = consistent,
                     }
                 }
-                if !content.is_empty() {
-                    if let Some(&id) = set_of.get(&content) {
-                        set = id;
-                    } else if set_of.len() < limit {
-                        let mut pairs = Vec::with_capacity(content.len());
-                        for &(ei, v) in &content {
-                            let table = tables[ei].get_or_insert_with(|| TableBuild {
-                                values: DynCells::new(self.entries[ei].ty),
-                                entry_of: HashMap::new(),
-                            });
-                            let entry = match table.entry_of.get(&v) {
-                                Some(&entry) => entry,
-                                None => {
-                                    let entry = to_u32(table.values.len())?;
-                                    push_run_value(&mut table.values, &self.entries[ei], v)?;
-                                    table.entry_of.insert(v, entry);
-                                    entry
-                                }
-                            };
-                            pairs.push((ei, entry));
-                        }
-                        set = to_u32(sets.len())?;
-                        sets.push(pairs);
-                        set_of.insert(content.clone(), set);
+            }
+            runs.push((end, constants.len()));
+            start = end;
+        }
+
+        let mut set_of: HashMap<Vec<(usize, RunValue)>, u32> = HashMap::new();
+        let mut sets: Vec<Vec<(usize, u32)>> = vec![Vec::new()];
+        let mut tables: Vec<Option<TableBuild>> = (0..self.entries.len()).map(|_| None).collect();
+        let mut run_sets = Vec::with_capacity(runs.len());
+        let mut run_ends = Vec::with_capacity(runs.len());
+        let mut content: Vec<(usize, RunValue)> = Vec::new();
+        let mut pairs_start = 0usize;
+        for &(end, pairs_end) in &runs {
+            let mut set = 0u32;
+            content.clear();
+            content.extend(
+                constants[pairs_start..pairs_end]
+                    .iter()
+                    .filter(|&&(ei, _)| !excluded[ei]),
+            );
+            pairs_start = pairs_end;
+            if !content.is_empty() {
+                if let Some(&id) = set_of.get(&content) {
+                    set = id;
+                } else if set_of.len() < limit {
+                    let mut pairs = Vec::with_capacity(content.len());
+                    for &(ei, v) in &content {
+                        let table = tables[ei].get_or_insert_with(|| TableBuild {
+                            values: DynCells::new(self.entries[ei].ty),
+                            entry_of: HashMap::new(),
+                        });
+                        let entry = match table.entry_of.get(&v) {
+                            Some(&entry) => entry,
+                            None => {
+                                let entry = to_u32(table.values.len())?;
+                                push_run_value(&mut table.values, &self.entries[ei], v)?;
+                                table.entry_of.insert(v, entry);
+                                entry
+                            }
+                        };
+                        pairs.push((ei, entry));
                     }
+                    set = to_u32(sets.len())?;
+                    sets.push(pairs);
+                    set_of.insert(content.clone(), set);
                 }
             }
             run_sets.push(set);
             run_ends.push(to_u32(end)?);
-            start = end;
         }
 
         // Run columns in `(name, type)` order, as `RunLogBatch::new` takes
@@ -970,44 +996,66 @@ pub(crate) fn gather_rows(
         .map(|g| g.batch)
 }
 
-/// The value entry `e` holds on every one of block rows `rows`, or `None`
-/// when a row lacks it, two rows differ, the column is a plain string page,
-/// or a `Str` dictionary entry is not UTF-8 (an absent cell to
-/// `rebuild_record`).
-fn run_constant<R: BlockRow>(e: &EntryPlan<'_>, rows: &[R]) -> Option<RunValue> {
-    let (head, rest) = rows.split_first()?;
-    match e.cells {
+/// How one FIELD_DIR column reads over the rows of one stream run.
+enum RunClass {
+    /// The same value on every row.
+    Constant(RunValue),
+    /// Absent on every row, including a `Str` dictionary entry that is not
+    /// UTF-8 on every row (an absent cell to `rebuild_record`).
+    Absent,
+    /// Two rows differ, present on some rows only, or a plain string page,
+    /// which never joins a set.
+    Mixed,
+}
+
+/// How entry `e` reads over block rows `rows`: one compare per row, against
+/// the first row's stored cell.
+fn run_class<R: BlockRow>(e: &EntryPlan<'_>, rows: &[R]) -> RunClass {
+    fn class<T: PartialEq + Copy>(
+        head: Option<T>,
+        mut rest: impl Iterator<Item = Option<T>>,
+    ) -> Option<Option<T>> {
+        rest.all(|v| v == head).then_some(head)
+    }
+    let Some((head, rest)) = rows.split_first() else {
+        return RunClass::Absent;
+    };
+    let held = match e.cells {
         EntryCells::Str(StrColumn::Dict(d)) => {
-            let key = d.key(head.at())?;
-            if rest.iter().any(|r| d.key(r.at()) != Some(key)) {
-                return None;
-            }
-            let key = usize::try_from(key).ok()?;
-            let bytes = d.values().entry(key)?;
-            if e.ty == FieldType::Str && std::str::from_utf8(bytes).is_err() {
-                return None;
-            }
-            Some(RunValue::Key(key))
+            let Some(key) = class(d.key(head.at()), rest.iter().map(|r| d.key(r.at()))) else {
+                return RunClass::Mixed;
+            };
+            let Some(key) = key.and_then(|k| usize::try_from(k).ok()) else {
+                return RunClass::Absent;
+            };
+            let utf8 = d
+                .values()
+                .entry(key)
+                .is_some_and(|b| e.ty != FieldType::Str || std::str::from_utf8(b).is_ok());
+            return if utf8 {
+                RunClass::Constant(RunValue::Key(key))
+            } else {
+                RunClass::Absent
+            };
         }
-        EntryCells::Str(StrColumn::Plain(_)) => None,
-        EntryCells::I64(c) => {
-            let v = c.get(head.at())?;
-            rest.iter()
-                .all(|r| c.get(r.at()) == Some(v))
-                .then_some(RunValue::I64(v))
-        }
-        EntryCells::F64(c) => {
-            let v = c.get(head.at()).copied().flatten()?;
-            rest.iter()
-                .all(|r| c.get(r.at()).copied().flatten() == Some(v))
-                .then_some(RunValue::F64(v))
-        }
-        EntryCells::Bool(c) => {
-            let v = c.get(head.at()).copied().flatten()?;
-            rest.iter()
-                .all(|r| c.get(r.at()).copied().flatten() == Some(v))
-                .then_some(RunValue::Bool(v))
-        }
+        EntryCells::Str(StrColumn::Plain(_)) => return RunClass::Mixed,
+        EntryCells::I64(c) => class(c.get(head.at()), rest.iter().map(|r| c.get(r.at())))
+            .map(|v| v.map(RunValue::I64)),
+        EntryCells::F64(c) => class(
+            c.get(head.at()).copied().flatten(),
+            rest.iter().map(|r| c.get(r.at()).copied().flatten()),
+        )
+        .map(|v| v.map(RunValue::F64)),
+        EntryCells::Bool(c) => class(
+            c.get(head.at()).copied().flatten(),
+            rest.iter().map(|r| c.get(r.at()).copied().flatten()),
+        )
+        .map(|v| v.map(RunValue::Bool)),
+    };
+    match held {
+        None => RunClass::Mixed,
+        Some(None) => RunClass::Absent,
+        Some(Some(v)) => RunClass::Constant(v),
     }
 }
 
