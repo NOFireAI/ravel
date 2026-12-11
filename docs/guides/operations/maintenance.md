@@ -94,7 +94,9 @@ in it. So during a partial store degradation, while some unit keeps
 compacting, a unit whose scan keeps failing is retried on every pass, at most
 once a second, instead of once per interval; so is a tenant whose legal-hold
 refresh keeps failing, which skips that tenant's tick without counting as a
-failed scan. The retries stop once a pass compacts nothing. To spot it, look
+failed scan. The back-to-back retries stop once a pass compacts nothing, apart
+from the one extra pass a pass that only deferred units buys when the only
+failure was a legal-hold refresh. To spot it, look
 for `ravel_maintain_units_scan_failed` above zero, or
 `ravel_maintain_legal_hold_refresh_failures_total` rising, while
 `ravel_maintain_last_cycle_completed_timestamp_seconds` advances about once a
