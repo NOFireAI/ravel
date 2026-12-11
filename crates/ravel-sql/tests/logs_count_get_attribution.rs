@@ -28,6 +28,11 @@
 //!   state in miniature, where the unfolded tail (about 179k data objects,
 //!   one L0 commit record each) is larger than the 25,000-entry bound;
 //! - N = 1,000 and 5,000 folded before the first query.
+//!
+//! Issue #3853 adds the poll as a sequence on one process, with commits
+//! published between polls as ingest publishes them: a tail that fits the
+//! cache (N = 100 and 1,000, then 10 new commits), a tail past the bound that
+//! grows between polls, and a `ts`-bounded count.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
