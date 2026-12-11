@@ -801,9 +801,10 @@ async fn f2_scatter_publishes_the_two_level_bytes_across_settings() {
 ///
 /// The budget comes from what the fragments hold. A first pair runs at the
 /// route's own budget and builds; its build logs the smallest window charge
-/// of any fragment it loaded, each fragment's run-form [`fragment_cost`] as
-/// read back, which is the cost the spill recorded since no fragment held
-/// more (`fragments_past_recorded=0`, which [`differential`] asserts). Under
+/// of any fragment it loaded, a fragment's charge being the larger of the
+/// run-form [`fragment_cost`] the spill recorded and that of the batch read
+/// back, so the recorded cost since no fragment held more
+/// (`fragments_past_recorded=0`, which [`differential`] asserts). Under
 /// one byte less than that, every window loads a single fragment, so a late
 /// stream whose next fragment starts below the last row of the one held
 /// carries a whole fragment, more than the budget.
@@ -852,8 +853,9 @@ async fn f2_scatter_refuses_a_carry_past_the_window_budget() {
     assert_eq!(log_field(&line, "rows_read"), unit_rows(&fixture), "{line}");
 }
 
-/// The smallest run-form [`fragment_cost`] of F2's fragments under whole
-/// groups and one spill worker, as measured.
+/// The smallest window charge of F2's fragments under whole groups and one
+/// spill worker, as measured: their recorded run-form [`fragment_cost`],
+/// since none reads back past it.
 ///
 /// [`fragment_cost`]: crate::rlog::scatter_build::fragment_cost
 const F2_SMALLEST_FRAGMENT_BYTES: u64 = 8_593;
