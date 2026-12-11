@@ -1088,11 +1088,15 @@ fn thread_cpu_ns() -> u64 {
 /// page here; `Exhaustive` writes this shape's string columns as plain
 /// pages, which never join a set. Prints, per rule, the run-form
 /// share of attribute cells, distinct set contents per stream and
-/// `gather_runs` thread CPU per row (median of 10 interleaved rounds), and
-/// fails outside the bands registered before the first run: the share drop
-/// within 0.005..0.03 (low) and 0.22..0.30 (high), one content per stream
-/// under `ConsistentColumns`, and CPU per row within 10 percent of
-/// `EveryRun`'s.
+/// `gather_runs` thread CPU per row (median of 10 interleaved rounds). The
+/// share drop's pre-registration, carried from issue #3853, is at most 0.06
+/// in both regimes; the test prints it as a hit or a miss and does not fail
+/// on it (the high regime misses it, since the rule gives up the cells
+/// constant over a run by chance). The share drop bands it fails outside,
+/// 0.005..0.03 (low) and 0.22..0.30 (high), are regression bands set from
+/// the 2026-12-11 run, not the pre-registration. It also fails unless
+/// `ConsistentColumns` gives one content per stream and CPU per row within
+/// 10 percent of `EveryRun`'s.
 ///
 /// Run with `cargo test --release -p ravel-logseg --test rlog_run_gather
 /// measure -- --ignored --nocapture`.

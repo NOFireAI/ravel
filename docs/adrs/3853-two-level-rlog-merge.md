@@ -2217,8 +2217,10 @@ the first measurements; see the run-form measurements correction below.
 
 `1 - s x min(1, a / d) x (1 - 1/L)`
 
-with `a` the share of attribute cells admitted run-form, `L` the mean
-admitted run length, and `s` and `d` taken from one dropping arm on one
+with `a` the share of attribute cells admitted run-form (measured under
+the per-run rule; the consistent columns amendment below makes that rule
+non-default, and the run-form measurements correction below withdraws
+this model), `L` the mean admitted run length, and `s` and `d` taken from one dropping arm on one
 data set: `s` is one minus that arm's measured B over A, and `d` is the
 share of attribute cells that arm dropped. Both arms drop the cells
 constant over their whole stream: the real arm through
@@ -2246,8 +2248,11 @@ form, at the census's own `a` and `L` (measured, the census table of
 | 4 | 0.723 | 9.29 | 1 (capped, 1.026) | 0.892 | 0.573 | 0.618 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
 | 8 | 0.588 | 10.64 | 0.834 | 0.906 | 0.638 | 0.685 | predicted; `a`, `L` measured in run-census-2026-12-10.md, #5010 |
 
-The predicted ratio is `1 - 0.479 x min(1, a / 0.705) x (1 - 1/L)`; the
-0.82 column is `1 - 0.485 x (a / 0.82) x (1 - 1/L)`, the census's own
+The `a` column above was measured under the per-run rule, which the
+consistent columns amendment below made non-default, and the run-form
+measurements correction below withdraws the model; the numbers stand as
+registered. The predicted ratio is
+`1 - 0.479 x min(1, a / 0.705) x (1 - 1/L)`; the 0.82 column is `1 - 0.485 x (a / 0.82) x (1 - 1/L)`, the census's own
 predicted column. At m = 1 to 4 the cap binds, so the prediction is
 `1 - 0.479 x (1 - 1/L)`, above the measured floor of 0.521 by the run
 form's one value per run.
@@ -2341,7 +2346,10 @@ stays cell-form on every row of the call. This is
 - A column constant for some streams and wholly absent for others is
   admitted; the runs where it is absent do not list it.
 - A stream-constant column that changes value inside one run is left out
-  for that call only, at the cost of that call's saving.
+  for that call only, at the cost of that call's saving. It also costs the
+  join: a column excluded for one call and admitted for another leaves the
+  stream with a set content in each call that differs from the other, so
+  the two do not join downstream.
 - Expansion is unchanged: `gather_runs(r).to_columnar()` equals
   `gather(r)` under both rules, so the rule changes cost and never bytes
   (R2 item 1).
@@ -2377,23 +2385,32 @@ spill change that first calls `gather_runs`.
 The run-space input amendment's R6 set a set-count cap for every run-form
 batch and predicted the route's CPU from a model. The first two run-form
 stages have been measured, and both parts of R6 change. R1 to R5 and R7
-stand: every measurement below published byte-identical output.
+stand: every measurement below published byte-identical output. The
+figures marked "before the port" were taken with the build still reading
+fragments through the expanding reads and the gather under the per-run
+admission rule; those marked "after the port" with both stages in run form
+under the consistent columns rule.
 
-**The cap is for batches handed to the writer, not for the spill's
-gather.** R6 states the cap per 8,192 rows of a batch, and it was sized
-from output windows. An input block of the benchmark's shape holds about
-610 stream runs in about 5,600 rows, each run with its own set, so at 256
-sets per 8,192 rows the gather refused more than half of a block's runs
-and kept the per-run work for the rest. The spill's gather therefore
-admits every run of at least the minimum length (a block of `n` rows holds
-at most `n / 4` such runs). The build's `RunBatchBuilder`, whose batches go
-to the writer, keeps R6's cap.
+**The cap is lifted wherever a batch's runs come from an input block, and
+kept for the build's output batches.** R6 states the cap per 8,192 rows of
+a batch, and it was sized from output windows. An input block of the
+benchmark's shape holds about 610 stream runs in about 5,600 rows, each run
+with its own set, so at 256 sets per 8,192 rows the gather refused more
+than half of a block's runs and kept the per-run work for the rest. The
+spill therefore admits every run of at least the minimum length (a block of
+`n` rows holds at most `n / 4` such runs), in its gather and in the
+partition's `RunBatchBuilder` alike: both take the cap of one set per 4
+rows (`spill_gather_config` and `RunBatchBuilder::with_set_cap` in
+`crates/ravel-maintain/src/rlog/scatter_spill.rs`), so a scratch fragment
+may carry up to one set per 4 rows. The build's `RunBatchBuilder`, whose
+batches the part cutter hands to the part writers, keeps R6's cap.
 
 | Spill's gather | Run-form share of attribute cells | Spill CPU per input row, against main | Source |
 |---|---|---|---|
-| R6's cap, 256 sets per 8,192 rows | 0.316 | 1.107 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, aarch64 host |
-| every run admitted | 0.723 | 0.926 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, diagnostic arm, aarch64 host |
-| every run admitted | 0.723 | 0.910 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md, x86_64 host |
+| R6's cap, 256 sets per 8,192 rows, before the port | 0.316 | 1.107 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, aarch64 host |
+| every run admitted, before the port | 0.723 | 0.926 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, diagnostic arm, aarch64 host |
+| every run admitted, before the port | 0.723 | 0.910 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md, x86_64 host |
+| every run admitted, consistent columns rule, after the port | 0.701 | 0.885 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, "After the port", x86_64 host |
 
 **The CPU model is withdrawn.** R6's model took its saving from an arm
 that deletes the constant cells from the L0 objects. That arm also removes
@@ -2407,16 +2424,21 @@ the model's 0.573 for the route on the real objects:
 | spill | 30 real L0 objects, 138 rows per fragment | 0.816 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
 | spill | cluster-shape synthetic, 49.8 rows per fragment | 0.795 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
 | spill | cluster-shape synthetic, 797 rows per fragment | 0.726 | benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md |
-| build, with the spill in run form | 30 real L0 objects | 0.805 | #3853 comment 7609274662 |
-| route, both stages in run form | 30 real L0 objects | 0.835 | #3853 comment 7609274662 |
+| build, with the spill in run form, before the port | 30 real L0 objects | 0.805 | #3853 comment 7609274662 |
+| route, both stages in run form, before the port | 30 real L0 objects | 0.835 | #3853 comment 7609274662 |
+| build, after the port | 30 real L0 objects, 27.6 rows per fragment | 0.727 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, "After the port" |
+| route, after the port | 30 real L0 objects, 27.6 rows per fragment | 0.777 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, "After the port" |
+| route, after the port | cluster-shape synthetic, 797 rows per fragment | 0.728 | benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, "After the port" |
 
-So run form as built pays about a sixth of the route's CPU on the real
-objects, not the 0.427 the model gave. R6's predicted route cost of 11.1
-us/row and task RS-M1's band of 10.5 to 13.3 us/row are withdrawn, and no
-figure replaces them until one is measured. The re-plan line of 0.75 was
-stated for the model's prediction; the measured 0.835 is recorded here
-against it without a verdict, because the two readings below say where the
-remaining cost is and neither is built yet.
+So run form as built saved about a sixth of the route's CPU on the real
+objects before the port and about 0.22 after it, not the 0.427 the model
+gave. R6's predicted route cost of 11.1 us/row and task RS-M1's band of
+10.5 to 13.3 us/row are withdrawn, and no figure replaces them until one is
+measured. The re-plan line of 0.75 was stated for the model's prediction;
+the measured 0.835, and 0.777 after the port, are recorded here against it
+without a verdict. Of the two readings below that say where the cost was,
+the first is now built (the consistent columns amendment) and the second
+is not.
 
 **Sets break on chance, not on changing values.** On the real objects a
 stream's consecutive runs almost never share a set: 26,583 sets for 29,142
@@ -2429,7 +2451,11 @@ With those ten columns left out of the set a stream has one set
 (benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md,
 Question A). Which columns may join a set is therefore part of the
 bound, beside the minimum run length; the consistent columns amendment
-above decides the rule.
+above decides the rule. Under it the real objects' spill wrote 12,209 sets
+for 13,118 runs over 12,210 fragments, and admitted 0.701 of attribute
+cells run-form, the share that amendment left to measure
+(benchmarks/rlog-compaction/run-form-spill-2026-12-11.md, "After the
+port").
 
 **A fragment has a run-tier cost of its own.** The spill's loss at small
 fragments is cost per fragment and column: about 16 to 20 us of run-tier
@@ -2437,3 +2463,30 @@ work per fragment, against the 27 to 138 rows a fragment of the real
 objects holds
 (benchmarks/rlog-compaction/run-form-spill-diagnosis-2026-12-11.md,
 Questions B and C).
+
+**What the window budget counts.** With both stages in run form, the
+spill records for each fragment `fragment_cost` of the run-form batch it
+pushes: the batch's heap, cell tier and run tier together, plus a source
+row ordinal and an order key per row
+(`crates/ravel-maintain/src/rlog/scatter_build.rs`). The build holds every
+loaded fragment as the `RunLogBatch` the scratch reader returns and never
+expands it. It charges each fragment, against the window budget and to its
+range worker's tracker alike, the larger of the recorded cost and the same
+figure over the batch it read back (`Held::charge`): the reader allocates
+its own buffers, so the two heaps differ. `window_budget_bytes` therefore
+counts what a window holds in run form, and the window's tracked decoded
+bytes are exactly what it counts. S5 bounds the route's tracked bytes by
+`U` through that budget, which the route sizes so that a range worker's
+window and parts fit its share of `U` (the #4982 correction), and the
+bound holds for that reason, loose by one fragment per window as the
+#4982 correction states. A fragment read back that holds more than was
+recorded makes its window load fewer fragments than `plan_windows`
+replayed; the build log counts such fragments (`fragments_past_recorded`),
+and every scatter differential fixture asserts zero. The test
+`scatter_windows_charge_at_most_the_budget_and_one_fragment`
+(`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`)
+pins, on three fixtures (F11's long runs with columns absent on odd
+inputs, a fixture past R6's set cap, and a high-flip fixture with no
+run-form cell), that the tracker's peak for the build equals the most a
+window counted and is at most the window budget plus the largest
+fragment's charge.
