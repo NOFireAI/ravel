@@ -756,6 +756,17 @@ name = "logs_ingest_cpu"
 path = "tests/logs_ingest_cpu.rs"
 bench = false
 
+# Run-form writer input from the logs L0 flush, prototyped in the bench
+# (issue #3853). The test target pins its byte checks; the bench measures.
+[[bench]]
+name = "logs_flush_runs"
+harness = false
+
+[[test]]
+name = "logs_flush_runs"
+path = "tests/logs_flush_runs.rs"
+bench = false
+
 [[bin]]
 name = "page_codec_bakeoff"
 path = "src/bin/page_codec_bakeoff.rs"
