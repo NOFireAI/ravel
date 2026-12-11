@@ -270,7 +270,8 @@ fn run(args: &Args) -> anyhow::Result<bool> {
     }
 
     // sums[shape][arm][round]
-    let mut sums = vec![vec![vec![RoundSums::default(); args.rounds]; 3]; shapes.len()];
+    let mut sums =
+        vec![vec![vec![RoundSums::default(); args.rounds]; Arm::ALL.len()]; shapes.len()];
     let mut loads: Vec<String> = Vec::with_capacity(args.rounds);
     let mut mismatches = 0u64;
     for round in 0..args.rounds {
@@ -279,8 +280,8 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         loads.push(load);
         for (si, shape) in shapes.iter().enumerate() {
             for (fi, rows) in shape.flushes.iter().enumerate() {
-                for k in 0..3 {
-                    let a = (round + fi + k) % 3;
+                for k in 0..Arm::ALL.len() {
+                    let a = (round + fi + k) % Arm::ALL.len();
                     let arm = Arm::ALL[a];
                     let out = arm.run(rows, fi as u64)?;
                     if out.hash != shape.hashes[fi] {
@@ -313,14 +314,18 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             args.rounds
         );
         eprintln!(
-            "{:<7} {:>10} {:>10} {:>10} {:>10} {:>11} {:>8} {:>8}",
+            "{:<8} {:>10} {:>10} {:>10} {:>10} {:>11} {:>8} {:>8}",
             "arm", "classify", "build", "encode", "total", "run share", "runs/fl", "sets/fl"
         );
         let mut arms_json = Vec::new();
-        let r_totals: Vec<f64> = sums[si][0]
-            .iter()
-            .map(|s| s.per_line(s.total_ns()))
-            .collect();
+        let totals_of = |a: Arm| -> Vec<f64> {
+            sums[si][a.index()]
+                .iter()
+                .map(|s| s.per_line(s.total_ns()))
+                .collect()
+        };
+        let r_totals = totals_of(Arm::R);
+        let sorted_totals = totals_of(Arm::Sorted);
         for (a, arm) in Arm::ALL.iter().enumerate() {
             let rounds = &sums[si][a];
             let col = |f: &dyn Fn(&RoundSums) -> u64| {
@@ -333,7 +338,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             let total = median(totals.clone());
             let counts = rounds[0].counts;
             eprintln!(
-                "{:<7} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10.1}% {:>8.0} {:>8.0}",
+                "{:<8} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10.1}% {:>8.0} {:>8.0}",
                 arm.name(),
                 classify,
                 build,
@@ -347,6 +352,11 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             let diffs: Vec<f64> = totals.iter().zip(&r_totals).map(|(x, r)| x - r).collect();
             let (dlo, dhi) = min_max(&diffs);
             let dmed = median(diffs.clone());
+            let vs_sorted: Vec<f64> = totals
+                .iter()
+                .zip(&sorted_totals)
+                .map(|(x, r)| x - r)
+                .collect();
             let sections: Vec<Value> = Sections::NAMES
                 .iter()
                 .enumerate()
@@ -371,6 +381,8 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 "minus_r_us_per_line_min": dlo,
                 "minus_r_us_per_line_max": dhi,
                 "minus_r_us_per_line_by_round": diffs,
+                "minus_r_sorted_us_per_line_median": median(vs_sorted.clone()),
+                "minus_r_sorted_us_per_line_by_round": vs_sorted,
                 "encode_sections": if cfg!(feature = "stage-timing") { Value::from(sections) } else { Value::Null },
                 "run_cell_share": counts.run_share(),
                 "runs_per_flush": counts.runs as f64 / flushes,
@@ -379,30 +391,35 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 "object_bytes_per_flush": rounds[0].object_bytes as f64 / flushes,
             }));
         }
-        eprintln!("paired per round, arm total minus R total, µs per line (median [min, max]):");
-        for (a, arm) in Arm::ALL.iter().enumerate().skip(1) {
-            let diffs: Vec<f64> = sums[si][a]
-                .iter()
-                .zip(&r_totals)
-                .map(|(s, r)| s.per_line(s.total_ns()) - r)
-                .collect();
-            let (lo, hi) = min_max(&diffs);
+        for (base, base_totals) in [(Arm::R, &r_totals), (Arm::Sorted, &sorted_totals)] {
             eprintln!(
-                "  {:<6} {:+.3} [{:+.3}, {:+.3}]",
-                arm.name(),
-                median(diffs),
-                lo,
-                hi
+                "paired per round, arm total minus {} total, µs per line (median [min, max]):",
+                base.name()
             );
+            for arm in Arm::ALL.iter().filter(|a| a.index() > base.index()) {
+                let diffs: Vec<f64> = totals_of(*arm)
+                    .iter()
+                    .zip(base_totals)
+                    .map(|(x, r)| x - r)
+                    .collect();
+                let (lo, hi) = min_max(&diffs);
+                eprintln!(
+                    "  {:<8} {:+.3} [{:+.3}, {:+.3}]",
+                    arm.name(),
+                    median(diffs),
+                    lo,
+                    hi
+                );
+            }
         }
         if cfg!(feature = "stage-timing") {
             eprintln!("encode sections (writer clock, wall on this thread), µs per line:");
             eprintln!(
-                "  {:<14} {:>9} {:>9} {:>9}",
-                "section", "R", "RUN-A", "RUN-B"
+                "  {:<14} {:>9} {:>9} {:>9} {:>9}",
+                "section", "R", "R-SORTED", "RUN-A", "RUN-B"
             );
             for (k, name) in Sections::NAMES.iter().enumerate() {
-                let v: Vec<f64> = (0..3)
+                let v: Vec<f64> = (0..Arm::ALL.len())
                     .map(|a| {
                         median(
                             sums[si][a]
@@ -412,7 +429,10 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                         )
                     })
                     .collect();
-                eprintln!("  {:<14} {:>9.3} {:>9.3} {:>9.3}", name, v[0], v[1], v[2]);
+                eprintln!(
+                    "  {:<14} {:>9.3} {:>9.3} {:>9.3} {:>9.3}",
+                    name, v[0], v[1], v[2], v[3]
+                );
             }
         }
         shape_json.push(
@@ -422,8 +442,12 @@ fn run(args: &Args) -> anyhow::Result<bool> {
 
     // Expected figures: the cluster shape forms runs, the bypass shapes none.
     for (si, shape) in shapes.iter().enumerate() {
-        for a in [1, 2] {
-            let runs = sums[si][a][0].counts.runs;
+        let runs_of = |a: Arm| sums[si][a.index()][0].counts.runs;
+        if runs_of(Arm::R) != 0 || runs_of(Arm::Sorted) != 0 {
+            failures.push(format!("{}: a cell-only arm reported runs", shape.name));
+        }
+        for arm in [Arm::RunA, Arm::RunB] {
+            let runs = runs_of(arm);
             let ok = if shape.name == "cluster" {
                 runs > 0
             } else {
@@ -433,11 +457,11 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 failures.push(format!(
                     "{} {}: {runs} runs over the shape's flushes",
                     shape.name,
-                    Arm::ALL[a].name()
+                    arm.name()
                 ));
             }
         }
-        if sums[si][1][0].counts != sums[si][2][0].counts {
+        if sums[si][Arm::RunA.index()][0].counts != sums[si][Arm::RunB.index()][0].counts {
             failures.push(format!(
                 "{}: RUN-A and RUN-B classified differently",
                 shape.name

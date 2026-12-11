@@ -431,24 +431,33 @@ pub struct ArmOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
     R,
+    /// Control: R with the rows in writer order, no run tier. It separates
+    /// what ordering alone changes from what run form changes.
+    Sorted,
     RunA,
     RunB,
 }
 
 impl Arm {
-    pub const ALL: [Arm; 3] = [Arm::R, Arm::RunA, Arm::RunB];
+    pub const ALL: [Arm; 4] = [Arm::R, Arm::Sorted, Arm::RunA, Arm::RunB];
 
     pub fn name(self) -> &'static str {
         match self {
             Arm::R => "R",
+            Arm::Sorted => "R-SORTED",
             Arm::RunA => "RUN-A",
             Arm::RunB => "RUN-B",
         }
     }
 
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn run(self, rows: &[NormalizedLogRecord], seq: u64) -> anyhow::Result<ArmOutput> {
         match self {
             Arm::R => arm_r(rows, seq),
+            Arm::Sorted => arm_sorted(rows, seq),
             Arm::RunA => arm_run_a(rows, seq),
             Arm::RunB => arm_run_b(rows, seq),
         }
@@ -562,6 +571,31 @@ fn arm_run_a(rows: &[NormalizedLogRecord], seq: u64) -> anyhow::Result<ArmOutput
     let times = ArmTimes {
         classify_ns: (t1 - t0) + (t3 - t2),
         build_ns: (t2 - t1) + (t4 - t3),
+        encode_ns,
+    };
+    Ok(output(times, sections, counts, bytes))
+}
+
+/// R-SORTED: RUN-A's ordering and batch build, no classification.
+fn arm_sorted(rows: &[NormalizedLogRecord], seq: u64) -> anyhow::Result<ArmOutput> {
+    let t0 = thread_cpu_ns();
+    let order = writer_order(rows);
+    let t1 = thread_cpu_ns();
+    check_stream_attrs(rows)?;
+    let sorted: Vec<RowRef<'_>> = order.iter().map(|&i| RowRef(&rows[i as usize])).collect();
+    let cells = ColumnarLogBatch::try_from_rows(&sorted)?;
+    drop(sorted);
+    let batch = RunLogBatch::from_cells(cells).map_err(LogSegError::from)?;
+    let t2 = thread_cpu_ns();
+    let (bytes, sections, encode_ns) = encode(batch, seq)?;
+    let counts = RunCounts {
+        rows: rows.len() as u64,
+        attr_cells: attr_entries(rows),
+        ..RunCounts::default()
+    };
+    let times = ArmTimes {
+        classify_ns: t1 - t0,
+        build_ns: t2 - t1,
         encode_ns,
     };
     Ok(output(times, sections, counts, bytes))
