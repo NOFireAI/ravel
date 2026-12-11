@@ -8,7 +8,11 @@
 //! within the cap. A fixed fixture pins the run, set and run-form cell
 //! counts, and two fixtures pin the cases a wrong implementation gets wrong:
 //! a dictionary key read through another block's dictionary, and a run with
-//! an absent row taken as constant.
+//! an absent row taken as constant. Every check runs under both
+//! [`RunAdmit`] rules, and four fixtures pin what
+//! [`RunAdmit::ConsistentColumns`] changes: a per-row column constant over
+//! most runs by chance, a column present for half the streams, a value that
+//! changes inside one run, and a single-run call.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "support/parity.rs"]
@@ -22,7 +26,9 @@ use proptest::prelude::*;
 use ravel_logseg::SetCap;
 use ravel_logseg::footer::kind;
 use ravel_logseg::footer::{WriteVersion, open};
-use ravel_logseg::ranged::{GatheredRows, GatheredRunRows, RangedGatherer, RunGatherConfig};
+use ravel_logseg::ranged::{
+    GatheredRows, GatheredRunRows, RangedGatherer, RunAdmit, RunGatherConfig,
+};
 use ravel_logseg::{
     AttrValue, ColumnarLogBatch, LogRecord, LogStreamId, ObjectIdentity, PageChoice, RlogConfig,
     RlogRangeReader, RlogWriter, RunLogBatch, StreamBlockLoc, StreamBlockRows, read_section,
@@ -230,15 +236,19 @@ fn assert_runs(
     Ok(())
 }
 
-fn configs() -> Vec<RunGatherConfig> {
+fn configs(admit: RunAdmit) -> Vec<RunGatherConfig> {
     vec![
-        RunGatherConfig::default(),
+        RunGatherConfig {
+            admit,
+            ..RunGatherConfig::default()
+        },
         RunGatherConfig {
             min_run_rows: 1,
             set_cap: SetCap {
                 sets: 1,
                 per_rows: 0,
             },
+            admit,
         },
         RunGatherConfig {
             min_run_rows: 2,
@@ -246,6 +256,7 @@ fn configs() -> Vec<RunGatherConfig> {
                 sets: 0,
                 per_rows: 0,
             },
+            admit,
         },
     ]
 }
@@ -267,12 +278,13 @@ fn check_gatherer(
     g: &RangedGatherer<'_>,
     n: usize,
     runs: &[Range<usize>],
+    admit: RunAdmit,
     what: &str,
     seen: &mut Seen,
 ) -> Result<(), TestCaseError> {
     for range in ranges(n, runs) {
         let want = g.gather(range.clone()).expect("gather");
-        for config in configs() {
+        for config in configs(admit) {
             let got = g.gather_runs(range.clone(), &config).expect("gather_runs");
             assert_runs(&got, &want, &range, &config, what, seen)?;
         }
@@ -281,8 +293,8 @@ fn check_gatherer(
 }
 
 /// For every block of `object`, every range [`ranges`] lists under every
-/// [`configs`] entry.
-fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
+/// [`configs`] entry of rule `admit`.
+fn check_object(object: &[u8], admit: RunAdmit, what: &str) -> Result<Seen, TestCaseError> {
     let reader = range_reader(object);
     let mut seen = Seen::default();
     for (b, loc) in block_locs(&reader) {
@@ -293,6 +305,7 @@ fn check_object(object: &[u8], what: &str) -> Result<Seen, TestCaseError> {
             &v.gatherer(),
             n,
             &runs,
+            admit,
             &format!("{what}, block {b}"),
             &mut seen,
         )?;
@@ -387,18 +400,21 @@ proptest! {
         group_target in 1usize..4,
         estimated in any::<bool>(),
         low_cap in any::<bool>(),
+        consistent in any::<bool>(),
     ) {
+        let admit = if consistent { RunAdmit::ConsistentColumns } else { RunAdmit::EveryRun };
         let page_choice = if estimated { PageChoice::Estimated } else { PageChoice::Exhaustive };
         let cap = if low_cap { 3 } else { 1000 };
         for version in write_versions() {
             let object = write_object(&records, (block_target, group_target, page_choice, cap), version);
-            check_object(&object, &format!("version {}", version.number()))?;
+            check_object(&object, admit, &format!("version {} {admit:?}", version.number()))?;
         }
     }
 }
 
-/// The proptest's generator over a fixed seed reaches every path: run-form
-/// cells, runs of the empty set, the set cap, several streams per block.
+/// The proptest's generator over a fixed seed reaches every path under each
+/// rule: run-form cells, runs of the empty set, the set cap, several streams
+/// per block.
 #[test]
 fn fixed_corpus_reaches_every_path() {
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -435,24 +451,26 @@ fn fixed_corpus_reaches_every_path() {
             }
         })
         .collect();
-    let mut total = Seen::default();
-    for shape in [
-        (64, 2, PageChoice::Exhaustive, 1000),
-        (97, 1, PageChoice::Estimated, 1000),
-        (40, 3, PageChoice::Exhaustive, 3),
-    ] {
-        let object = write_object(&records, shape, WriteVersion::CURRENT);
-        let seen = check_object(&object, &format!("{shape:?}")).expect("parity");
-        total.gathers += seen.gathers;
-        total.runs += seen.runs;
-        total.set_runs += seen.set_runs;
-        total.run_form_cells += seen.run_form_cells;
-        total.capped_runs += seen.capped_runs;
+    for admit in [RunAdmit::EveryRun, RunAdmit::ConsistentColumns] {
+        let mut total = Seen::default();
+        for shape in [
+            (64, 2, PageChoice::Exhaustive, 1000),
+            (97, 1, PageChoice::Estimated, 1000),
+            (40, 3, PageChoice::Exhaustive, 3),
+        ] {
+            let object = write_object(&records, shape, WriteVersion::CURRENT);
+            let seen = check_object(&object, admit, &format!("{shape:?}")).expect("parity");
+            total.gathers += seen.gathers;
+            total.runs += seen.runs;
+            total.set_runs += seen.set_runs;
+            total.run_form_cells += seen.run_form_cells;
+            total.capped_runs += seen.capped_runs;
+        }
+        assert!(total.set_runs > 0, "{admit:?} {total:?}");
+        assert!(total.runs > total.set_runs, "{admit:?} {total:?}");
+        assert!(total.run_form_cells > 0, "{admit:?} {total:?}");
+        assert!(total.capped_runs > 0, "{admit:?} {total:?}");
     }
-    assert!(total.set_runs > 0, "{total:?}");
-    assert!(total.runs > total.set_runs, "{total:?}");
-    assert!(total.run_form_cells > 0, "{total:?}");
-    assert!(total.capped_runs > 0, "{total:?}");
 }
 
 fn rec(s: u32, i: i64, attrs: Vec<(&str, AttrValue)>) -> LogRecord {
@@ -486,10 +504,12 @@ fn only_block<'r>(reader: &'r RlogRangeReader, object: &[u8]) -> StreamBlockRows
 /// Three streams in one block: stream 1, six rows, `env`, `code`, `ratio`
 /// (-0.0) and `on` constant; stream 2, five rows, `code` constant and `env`
 /// absent on one row; stream 3, three rows, below the minimum run of 4.
-/// Under a flat cap of 256 sets, pins three runs, two non-empty sets plus set
-/// 0, and 6 x 4 + 5 x 3 = 39 run-form cells (stream 2 carries `code`,
-/// `ratio` and `on`). At the default 256 sets per 8,192 rows, 14 rows admit
-/// one set, so stream 2 stays cell-form.
+/// Under [`RunAdmit::EveryRun`] and a flat cap of 256 sets, pins three runs,
+/// two non-empty sets plus set 0, and 6 x 4 + 5 x 3 = 39 run-form cells
+/// (stream 2 carries `code`, `ratio` and `on`). Under the default
+/// [`RunAdmit::ConsistentColumns`], `env`, mixed in stream 2's run, is
+/// cell-form on every row: 6 x 3 + 5 x 3 = 33. A cap of one set per 8,192
+/// rows admits one set in 14 rows, so stream 2 stays cell-form.
 #[test]
 fn run_and_set_counts_are_pinned_on_a_fixture() {
     let mut records = Vec::new();
@@ -533,6 +553,7 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
                 sets: 256,
                 per_rows: 0,
             },
+            admit: RunAdmit::EveryRun,
             ..RunGatherConfig::default()
         };
         let got = g.gather_runs(0..14, &flat).expect("gather_runs");
@@ -571,9 +592,30 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
         // The default cap is the builder's: 14 rows admit
         // `SetCap::DEFAULT.sets_for(14)` = 256 sets, so both streams' sets
         // stay run-form, as under the flat cap.
+        let every_run = RunGatherConfig {
+            admit: RunAdmit::EveryRun,
+            ..RunGatherConfig::default()
+        };
+        assert_eq!(every_run.set_cap, SetCap::DEFAULT);
+        assert_eq!(every_run.set_cap.sets_for(14), 256);
+        let got = g.gather_runs(0..14, &every_run).expect("gather_runs");
+        assert_runs(
+            &got,
+            &want,
+            &(0..14),
+            &every_run,
+            "every run",
+            &mut Seen::default(),
+        )
+        .expect("parity");
+        let sets: Vec<u32> = (0..3).map(|k| got.batch.run(k).expect("run").1).collect();
+        assert_eq!(sets, vec![1, 2, 0], "{page_choice:?}");
+        assert_eq!(run_form_cells(&got.batch), 39, "{page_choice:?}");
+
+        // The default rule: `env` is present on four of stream 2's five rows,
+        // so it is cell-form on every row of the call, stream 1's included.
         let default = RunGatherConfig::default();
-        assert_eq!(default.set_cap, SetCap::DEFAULT);
-        assert_eq!(default.set_cap.sets_for(14), 256);
+        assert_eq!(default.admit, RunAdmit::ConsistentColumns);
         let got = g.gather_runs(0..14, &default).expect("gather_runs");
         assert_runs(
             &got,
@@ -584,9 +626,15 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
             &mut Seen::default(),
         )
         .expect("parity");
-        let sets: Vec<u32> = (0..3).map(|k| got.batch.run(k).expect("run").1).collect();
+        let b = &got.batch;
+        let sets: Vec<u32> = (0..3).map(|k| b.run(k).expect("run").1).collect();
         assert_eq!(sets, vec![1, 2, 0], "{page_choice:?}");
-        assert_eq!(run_form_cells(&got.batch), 39, "{page_choice:?}");
+        assert_eq!(b.set(1).len(), 3, "{page_choice:?}");
+        assert_eq!(b.set(2).len(), 3, "{page_choice:?}");
+        assert_eq!(run_form_cells(b), 33, "{page_choice:?}");
+        let names: Vec<&str> = b.run_columns().iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["code", "on", "ratio"], "{page_choice:?}");
+        assert_eq!(cell_count(b, "env"), 6 + 4 + 3, "{page_choice:?}");
 
         // A cap of one set per 8,192 rows admits one set in 14 rows: the
         // second distinct set falls back and stream 2 stays cell-form.
@@ -595,6 +643,7 @@ fn run_and_set_counts_are_pinned_on_a_fixture() {
                 sets: 1,
                 per_rows: 8_192,
             },
+            admit: RunAdmit::EveryRun,
             ..RunGatherConfig::default()
         };
         assert_eq!(capped.set_cap.sets_for(14), 1);
@@ -718,4 +767,475 @@ fn a_range_past_the_view_is_refused() {
     let empty = g.gather_runs(5..5, &config).expect("empty range");
     assert_eq!(empty.batch.num_rows(), 0);
     assert_eq!(empty.batch.num_runs(), 0);
+}
+
+/// Cells column `name` holds in the cell tier.
+fn cell_count(b: &RunLogBatch, name: &str) -> usize {
+    b.cells()
+        .dyn_columns
+        .iter()
+        .filter(|c| c.name == name)
+        .map(|c| c.cells.len())
+        .sum()
+}
+
+/// The content of set `set` read through the public accessors: each pair's
+/// column name and value, an `f64` by bit pattern.
+fn set_content(b: &RunLogBatch, set: u32) -> Vec<(String, String)> {
+    b.set(set as usize)
+        .iter()
+        .map(|&(c, e)| {
+            let col = &b.run_columns()[c as usize];
+            let value = match col.values().value(e as usize).expect("run value") {
+                AttrValue::F64(f) => format!("F64 bits {:#x}", f.to_bits()),
+                other => format!("{other:?}"),
+            };
+            (col.name().to_string(), value)
+        })
+        .collect()
+}
+
+/// Each run's stream and set content, in run order.
+fn run_contents(b: &RunLogBatch) -> Vec<(LogStreamId, Vec<(String, String)>)> {
+    (0..b.num_runs())
+        .map(|k| {
+            let (rows, set) = b.run(k).expect("run");
+            let cells = b.cells();
+            let stream = cells.stream_ids[cells.stream_refs[rows.start] as usize];
+            (stream, set_content(b, set))
+        })
+        .collect()
+}
+
+/// Run-form cells, distinct set contents, and each stream's set contents in
+/// call order, over a sequence of calls.
+#[derive(Default, Debug)]
+struct Calls {
+    run_form_cells: usize,
+    distinct: std::collections::BTreeSet<Vec<(String, String)>>,
+    by_stream: BTreeMap<LogStreamId, Vec<Vec<(String, String)>>>,
+}
+
+impl Calls {
+    /// Gathers `range` of `g` under `config`, checks it against the gather,
+    /// and adds it.
+    fn add(&mut self, g: &RangedGatherer<'_>, range: Range<usize>, config: &RunGatherConfig) {
+        let got = g.gather_runs(range.clone(), config).expect("gather_runs");
+        let want = g.gather(range.clone()).expect("gather");
+        assert_runs(&got, &want, &range, config, "fixture", &mut Seen::default()).expect("parity");
+        self.run_form_cells += run_form_cells(&got.batch);
+        for (stream, content) in run_contents(&got.batch) {
+            if !content.is_empty() {
+                self.distinct.insert(content.clone());
+            }
+            self.by_stream.entry(stream).or_default().push(content);
+        }
+    }
+
+    fn distinct_per_stream(&self) -> Vec<usize> {
+        self.by_stream
+            .values()
+            .map(|c| c.iter().collect::<std::collections::BTreeSet<_>>().len())
+            .collect()
+    }
+}
+
+fn admit_config(admit: RunAdmit) -> RunGatherConfig {
+    RunGatherConfig {
+        admit,
+        ..RunGatherConfig::default()
+    }
+}
+
+const RULES: [RunAdmit; 2] = [RunAdmit::EveryRun, RunAdmit::ConsistentColumns];
+
+/// Fixture (a): four objects, each one block holding one six-row run of each
+/// of four streams, as consecutive L0 objects do. `svc`, `zone` and `code`
+/// are constant per stream. `status` varies per row: in object `k` stream
+/// `s` holds 200 or 503 on every row by `(k + s) % 2`, except stream `k`,
+/// whose row 2 holds 404. Each call has one mixed run, so under
+/// `ConsistentColumns` `status` is cell-form everywhere and a stream's runs
+/// carry one set content: 4 x 4 x 6 x 3 = 288 run-form cells, 4 contents.
+/// Under `EveryRun` a stream's runs carry `status` 200, `status` 503, or
+/// neither: 4 x (3 x 6 x 4 + 6 x 3) = 360 cells, 3 contents per stream, 12.
+#[test]
+fn a_per_row_column_constant_by_chance_stays_out_of_sets() {
+    for page_choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+        let objects: Vec<Vec<u8>> = (0..4u32)
+            .map(|k| {
+                let mut records = Vec::new();
+                for s in 0..4u32 {
+                    for i in 0..6i64 {
+                        let status = if k == s && i == 2 {
+                            404
+                        } else if (k + s).is_multiple_of(2) {
+                            200
+                        } else {
+                            503
+                        };
+                        records.push(rec(
+                            s,
+                            i64::from(k) * 100 + i64::from(s) * 10 + i,
+                            vec![
+                                ("svc", str_value(&format!("svc{s}"))),
+                                ("zone", str_value(if s % 2 == 0 { "a" } else { "b" })),
+                                ("code", AttrValue::I64(i64::from(s) * 10)),
+                                ("status", AttrValue::I64(status)),
+                            ],
+                        ));
+                    }
+                }
+                write_object(&records, (64, 1, page_choice, 1000), WriteVersion::CURRENT)
+            })
+            .collect();
+        for admit in RULES {
+            let mut calls = Calls::default();
+            let mut status_cells = 0;
+            for object in &objects {
+                let reader = range_reader(object);
+                let v = only_block(&reader, object);
+                assert_eq!(v.row_count(), 24);
+                calls.add(&v.gatherer(), 0..24, &admit_config(admit));
+                let got = v
+                    .gatherer()
+                    .gather_runs(0..24, &admit_config(admit))
+                    .expect("gather_runs");
+                status_cells += cell_count(&got.batch, "status");
+            }
+            let consecutive_equal = calls
+                .by_stream
+                .values()
+                .all(|c| c.windows(2).all(|w| w[0] == w[1]));
+            match admit {
+                RunAdmit::ConsistentColumns => {
+                    assert!(consecutive_equal, "{page_choice:?} {calls:?}");
+                    assert_eq!(calls.run_form_cells, 288, "{page_choice:?}");
+                    assert_eq!(calls.distinct.len(), 4, "{page_choice:?}");
+                    assert_eq!(calls.distinct_per_stream(), vec![1; 4], "{page_choice:?}");
+                    assert_eq!(status_cells, 96, "{page_choice:?}");
+                    for content in &calls.distinct {
+                        let names: Vec<&str> = content.iter().map(|(n, _)| n.as_str()).collect();
+                        assert_eq!(names, vec!["code", "svc", "zone"], "{page_choice:?}");
+                    }
+                }
+                RunAdmit::EveryRun => {
+                    assert!(!consecutive_equal, "{page_choice:?} {calls:?}");
+                    assert_eq!(calls.run_form_cells, 360, "{page_choice:?}");
+                    assert_eq!(calls.distinct.len(), 12, "{page_choice:?}");
+                    assert_eq!(calls.distinct_per_stream(), vec![3; 4], "{page_choice:?}");
+                    assert_eq!(status_cells, 4 * 6, "{page_choice:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Fixture (b): four streams of six rows in one block; `svc` per stream on
+/// every row, `tier` on every row of streams 0 and 1 and on no row of
+/// streams 2 and 3. Absent on whole runs, `tier` is consistent and joins the
+/// sets of streams 0 and 1 under both rules: 2 x 6 x 2 + 2 x 6 = 36 run-form
+/// cells, 4 set contents.
+#[test]
+fn a_column_absent_on_whole_runs_is_admitted_where_present() {
+    let mut records = Vec::new();
+    for s in 0..4u32 {
+        for i in 0..6i64 {
+            let mut attrs = vec![("svc", str_value(&format!("svc{s}")))];
+            if s < 2 {
+                attrs.push(("tier", str_value(if s == 0 { "gold" } else { "silver" })));
+            }
+            records.push(rec(s, i64::from(s) * 10 + i, attrs));
+        }
+    }
+    for page_choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+        let object = write_object(&records, (64, 1, page_choice, 1000), WriteVersion::CURRENT);
+        let reader = range_reader(&object);
+        let v = only_block(&reader, &object);
+        for admit in RULES {
+            let mut calls = Calls::default();
+            calls.add(&v.gatherer(), 0..24, &admit_config(admit));
+            assert_eq!(calls.run_form_cells, 36, "{page_choice:?} {admit:?}");
+            assert_eq!(calls.distinct.len(), 4, "{page_choice:?} {admit:?}");
+            let with_tier = calls
+                .distinct
+                .iter()
+                .filter(|c| c.iter().any(|(n, _)| n == "tier"))
+                .count();
+            assert_eq!(with_tier, 2, "{page_choice:?} {admit:?}");
+            let got = v
+                .gatherer()
+                .gather_runs(0..24, &admit_config(admit))
+                .expect("gather_runs");
+            assert_eq!(
+                cell_count(&got.batch, "tier"),
+                0,
+                "{page_choice:?} {admit:?}"
+            );
+        }
+    }
+}
+
+/// Fixture (c): three streams of eight rows in one block; `svc` per stream,
+/// `ver` per stream except that stream 1's changes from 2 to 9 at its row 4.
+/// Under `ConsistentColumns` `ver` is cell-form on all 24 rows of the call:
+/// 3 x 8 = 24 run-form cells. Under `EveryRun` streams 0 and 2 carry it: 40.
+/// A call over stream 0's run alone admits `ver` under both: 16.
+#[test]
+fn a_value_change_inside_one_run_excludes_the_column_for_the_call() {
+    let mut records = Vec::new();
+    for s in 0..3u32 {
+        for i in 0..8i64 {
+            let ver = if s == 1 && i >= 4 {
+                9
+            } else {
+                i64::from(s) + 1
+            };
+            records.push(rec(
+                s,
+                i64::from(s) * 10 + i,
+                vec![
+                    ("svc", str_value(&format!("svc{s}"))),
+                    ("ver", AttrValue::I64(ver)),
+                ],
+            ));
+        }
+    }
+    for page_choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+        let object = write_object(&records, (64, 1, page_choice, 1000), WriteVersion::CURRENT);
+        let reader = range_reader(&object);
+        let v = only_block(&reader, &object);
+        let runs: Vec<Range<usize>> = v.stream_runs().map(|(_, r)| r).collect();
+        assert_eq!(runs, vec![0..8, 8..16, 16..24]);
+        for admit in RULES {
+            let mut calls = Calls::default();
+            calls.add(&v.gatherer(), 0..24, &admit_config(admit));
+            let got = v
+                .gatherer()
+                .gather_runs(0..24, &admit_config(admit))
+                .expect("gather_runs");
+            let (cells, ver_cells) = match admit {
+                RunAdmit::ConsistentColumns => (24, 24),
+                RunAdmit::EveryRun => (40, 8),
+            };
+            assert_eq!(calls.run_form_cells, cells, "{page_choice:?} {admit:?}");
+            assert_eq!(calls.distinct.len(), 3, "{page_choice:?} {admit:?}");
+            assert_eq!(
+                cell_count(&got.batch, "ver"),
+                ver_cells,
+                "{page_choice:?} {admit:?}"
+            );
+
+            let mut alone = Calls::default();
+            alone.add(&v.gatherer(), 0..8, &admit_config(admit));
+            assert_eq!(alone.run_form_cells, 16, "{page_choice:?} {admit:?}");
+        }
+    }
+}
+
+/// Fixture (d): one stream of ten rows, `svc` and `status` on every row
+/// alike and `seq` per row. A single run decides alone, so both rules carry
+/// `status` and `svc` run-form: 2 x 10 = 20 cells, one set content.
+#[test]
+fn a_single_run_call_admits_as_every_run() {
+    let records: Vec<LogRecord> = (0..10)
+        .map(|i| {
+            rec(
+                1,
+                i,
+                vec![
+                    ("svc", str_value("svc1")),
+                    ("status", AttrValue::I64(200)),
+                    ("seq", AttrValue::I64(i)),
+                ],
+            )
+        })
+        .collect();
+    for page_choice in [PageChoice::Exhaustive, PageChoice::Estimated] {
+        let object = write_object(&records, (64, 1, page_choice, 1000), WriteVersion::CURRENT);
+        let reader = range_reader(&object);
+        let v = only_block(&reader, &object);
+        for admit in RULES {
+            let mut calls = Calls::default();
+            calls.add(&v.gatherer(), 0..10, &admit_config(admit));
+            assert_eq!(calls.run_form_cells, 20, "{page_choice:?} {admit:?}");
+            assert_eq!(calls.distinct.len(), 1, "{page_choice:?} {admit:?}");
+            let names: Vec<&str> = calls
+                .distinct
+                .iter()
+                .flat_map(|c| c.iter().map(|(n, _)| n.as_str()))
+                .collect();
+            assert_eq!(names, vec!["status", "svc"], "{page_choice:?} {admit:?}");
+        }
+    }
+}
+
+/// This thread's CPU time in nanoseconds, from `/proc/thread-self/schedstat`.
+fn thread_cpu_ns() -> u64 {
+    let text = std::fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+    text.split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .expect("schedstat cpu ns")
+}
+
+/// The fixture (a) shape at about 600 stream runs (issue #3853): four
+/// one-block objects of 150 streams, nine rows each, with 21 columns
+/// constant per stream and 8 per-row columns whose dominant value has
+/// probability `q` per row (0.726 makes a nine-row run constant with
+/// probability 0.056, 0.99362 with 0.944: the two roots of the measured
+/// 0.105 flips per column per run boundary). The objects are written with
+/// `PageChoice::Estimated`, which gives every string column a dictionary
+/// page here; `Exhaustive` writes this shape's string columns as plain
+/// pages, which never join a set. Prints, per rule, the run-form
+/// share of attribute cells, distinct set contents per stream and
+/// `gather_runs` thread CPU per row (median of 10 interleaved rounds), and
+/// fails outside the bands registered before the first run: the share drop
+/// within 0.005..0.03 (low) and 0.22..0.30 (high), one content per stream
+/// under `ConsistentColumns`, and CPU per row within 10 percent of
+/// `EveryRun`'s.
+///
+/// Run with `cargo test --release -p ravel-logseg --test rlog_run_gather
+/// measure -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement; run in release with --ignored --nocapture"]
+fn measure_consistent_admission() {
+    const STREAMS: u32 = 150;
+    const ROWS: i64 = 9;
+    const OBJECTS: u32 = 4;
+    let total_cells = (21 + 8) * (STREAMS as usize) * (ROWS as usize) * (OBJECTS as usize);
+    for (regime, q, drop_band) in [("low", 0.726, 0.005..0.03), ("high", 0.99362, 0.22..0.30)] {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let objects: Vec<Vec<u8>> = (0..OBJECTS)
+            .map(|k| {
+                let mut records = Vec::new();
+                for s in 0..STREAMS {
+                    for i in 0..ROWS {
+                        let mut attrs: Vec<(String, AttrValue)> = (0..21)
+                            .map(|c| {
+                                let v = if c % 3 == 0 {
+                                    AttrValue::I64(i64::from(s) * 100 + c)
+                                } else {
+                                    AttrValue::Str(format!("c{c}-{s}"))
+                                };
+                                (format!("c{c:02}"), v)
+                            })
+                            .collect();
+                        for c in 0..8 {
+                            let r = next();
+                            let pick = if (r % 1_000_000) as f64 / 1e6 < q {
+                                0
+                            } else {
+                                1 + (r >> 32) % 3
+                            };
+                            let v = if c % 2 == 0 {
+                                AttrValue::Str(["ok", "a", "b", "c"][pick as usize].to_string())
+                            } else {
+                                AttrValue::I64(pick as i64)
+                            };
+                            attrs.push((format!("r{c}"), v));
+                        }
+                        let mut r = rec(s, i64::from(k) * 1_000 + i, Vec::new());
+                        r.attrs = attrs;
+                        records.push(r);
+                    }
+                }
+                write_object(
+                    &records,
+                    (2_000, 1, PageChoice::Estimated, 1000),
+                    WriteVersion::CURRENT,
+                )
+            })
+            .collect();
+        let readers: Vec<RlogRangeReader> = objects.iter().map(|o| range_reader(o)).collect();
+        let views: Vec<StreamBlockRows<'_>> = readers
+            .iter()
+            .zip(&objects)
+            .map(|(r, o)| only_block(r, o))
+            .collect();
+        let gatherers: Vec<RangedGatherer<'_>> = views.iter().map(|v| v.gatherer()).collect();
+        let rows: usize = views.iter().map(StreamBlockRows::row_count).sum();
+        assert_eq!(
+            rows,
+            (STREAMS as usize) * (ROWS as usize) * (OBJECTS as usize)
+        );
+
+        let mut share = [0.0f64; 2];
+        let mut per_stream = [0.0f64; 2];
+        for (ri, admit) in RULES.into_iter().enumerate() {
+            let config = admit_config(admit);
+            let mut calls = Calls::default();
+            let mut cell_tier = 0;
+            for (g, v) in gatherers.iter().zip(&views) {
+                calls.add(g, 0..v.row_count(), &config);
+                let got = g
+                    .gather_runs(0..v.row_count(), &config)
+                    .expect("gather_runs");
+                cell_tier += got
+                    .batch
+                    .cells()
+                    .dyn_columns
+                    .iter()
+                    .map(|c| c.cells.len())
+                    .sum::<usize>();
+            }
+            assert_eq!(calls.run_form_cells + cell_tier, total_cells, "{admit:?}");
+            assert_eq!(calls.by_stream.len(), STREAMS as usize, "{admit:?}");
+            share[ri] = calls.run_form_cells as f64 / total_cells as f64;
+            let d = calls.distinct_per_stream();
+            per_stream[ri] = d.iter().sum::<usize>() as f64 / d.len() as f64;
+        }
+
+        let mut cpu: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for step in 0..2 {
+                let ri = (round + step) % 2;
+                let config = admit_config(RULES[ri]);
+                let start = thread_cpu_ns();
+                for _ in 0..20 {
+                    for (g, v) in gatherers.iter().zip(&views) {
+                        let got = g
+                            .gather_runs(0..v.row_count(), &config)
+                            .expect("gather_runs");
+                        std::hint::black_box(&got);
+                    }
+                }
+                let spent = thread_cpu_ns() - start;
+                cpu[ri].push(spent as f64 / (20 * rows) as f64);
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[4] + v[5]) / 2.0
+        };
+        let cpu_old = median(&mut cpu[0]);
+        let cpu_new = median(&mut cpu[1]);
+        let drop = share[0] - share[1];
+        let ratio = cpu_new / cpu_old;
+        println!(
+            "{regime}: share every_run {:.4} consistent {:.4} drop {drop:.4} (registered <= 0.06: {}); \
+             contents per stream every_run {:.3} consistent {:.3}; \
+             gather_runs cpu ns/row every_run {cpu_old:.1} consistent {cpu_new:.1} ratio {ratio:.3}",
+            share[0],
+            share[1],
+            if drop <= 0.06 { "hit" } else { "miss" },
+            per_stream[0],
+            per_stream[1],
+        );
+        assert!(drop_band.contains(&drop), "{regime}: share drop {drop:.4}");
+        assert!(
+            (per_stream[1] - 1.0).abs() < f64::EPSILON,
+            "{regime}: {}",
+            per_stream[1]
+        );
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "{regime}: cpu ratio {ratio:.3}"
+        );
+    }
 }
