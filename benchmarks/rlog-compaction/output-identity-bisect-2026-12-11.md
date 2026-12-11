@@ -138,9 +138,15 @@ single-level merge on the real objects, and at the override target on
 the synthetic fixture. The synthetic fixture's two-level merge ran at
 0eee6ef66 at the derived target and at HEAD at the override target only,
 so that route is not compared between the two at one target. The bisect
-stopped there: 89531ffd2, 0718925da, 6e02efc78 and 44c77e5c6 were not
-built. That reading assumes no commit in the range changed the output and
-a later one changed it back; the HEAD runs exclude only a net change.
+stopped there. The range 0eee6ef66..8b81e0573 holds 15 commits, and only
+its two ends were built: the 14 between them were not, among them
+58da6aa13 (a tokenizer and `has_word` change), 0718925da (the writer
+rewrite, whose parent is 89531ffd2, not 0eee6ef66), 6e02efc78, 44c77e5c6,
+and seven later commits to the run batch builder, the run gather and the
+scatter scratch (712895a56, 3b53d1b06, afbe5950c, c14a4a0f3, a8562e58b,
+ac6415658, 64361e76a). That reading assumes no commit in the range changed
+the output and a later one changed it back; the HEAD runs exclude only a
+net change over the whole range.
 The fixture's bytes are also the same at 7756894b0 (two-level merge) and
 at the side-branch commit 1de2ac2f4 that the 2026-12-07 baseline used.
 The merge base of that side branch with main, 4e5a75285, was built but
