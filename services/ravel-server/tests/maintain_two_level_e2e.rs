@@ -1,7 +1,8 @@
 //! ADR-3853 task T5 reachability: a `Mode::Maintain` server built from parsed
 //! `--maintain-*` flags runs the two-level RLOG merge on a bucket the
 //! single-level merge refuses, and counts each refusal under its own reason on
-//! `/metrics`.
+//! `/metrics`. With no maintain flag it builds the same bucket through the
+//! scatter route in its default scratch directory (issue #3853).
 //!
 //! The bucket is 60 L0 RLOG inputs in one sealed hour, each one block of 2000
 //! records over the same 20 streams, so a cursor merge decodes every block once
@@ -374,10 +375,11 @@ where
     body
 }
 
-/// With `--maintain-scratch-dir`, the bucket the single-level merge refuses is
-/// compacted in two levels: the tick publishes one compaction record, the
-/// scratch directory holds only the lock the two-level merge took (each
-/// unit's runs are wiped when it ends), and no reason's refusal counter moved.
+/// With `--maintain-scratch-dir` and the scatter route off, the bucket the
+/// single-level merge refuses is compacted in two levels: the tick publishes
+/// one compaction record, the scratch directory holds only the lock the
+/// two-level merge took (each unit's runs are wiped when it ends), and no
+/// reason's refusal counter moved.
 ///
 /// Fails against a server that parses `--maintain-scratch-dir` but never sets
 /// `CompactorConfig::scratch_dir`: the bucket is then refused under
@@ -391,16 +393,30 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
     let stored = publish_inputs(store.as_ref(), &tenant, hour).await;
     let scratch = tempfile::tempdir().expect("scratch dir");
     let scratch_dir = scratch.path().to_str().expect("utf-8 path");
-    let config = compactor(&["--maintain-scratch-dir", scratch_dir]);
+    let ledger = ravel_maintain::RequestLedger::new();
+    let config = ravel_maintain::CompactorConfig {
+        request_ledger: Some(ledger.clone()),
+        ..compactor(&[
+            "--maintain-scratch-dir",
+            scratch_dir,
+            "--no-maintain-rlog-scatter",
+        ])
+    };
+    assert!(!config.rlog_scatter_route);
     let expected = refused_now_plus(&[]);
 
+    let mut seen = None;
     let body = run_until(
         &store,
         &tenant,
         config,
         "a compaction record or a refusal counter to move",
         async |store, body| {
-            !compaction_records(store, &tenant, hour).await.is_empty() || refused(body) != expected
+            if !compaction_records(store, &tenant, hour).await.is_empty() {
+                seen = Some(ledger.report());
+                return true;
+            }
+            refused(body) != expected
         },
     )
     .await;
@@ -416,6 +432,9 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
         "two-level e2e: {INPUTS} inputs, {stored} stored bytes, record {}",
         records[0]
     );
+    let report = seen.expect("the ledger was read when the record appeared");
+    assert!(report.level1_groups > 0, "{report:?}");
+    assert_eq!(report.scatter_rows, 0, "{report:?}");
     assert!(
         scratch.path().join(SCRATCH_LOCK_FILE).exists(),
         "the two-level merge locked the scratch directory"
@@ -429,7 +448,8 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
 
 /// Without a scratch directory the same bucket is refused under ADR-3853 D0:
 /// `reason="geometry"` moves by one, no other reason moves, and nothing is
-/// published.
+/// published. A `--mode maintain` server always resolves a directory, so the
+/// test clears it on the resolved config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let _serial = SERIAL.lock().await;
@@ -437,8 +457,10 @@ async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let store = Arc::new(MemoryStore::new());
     let hour = sealed_hour();
     publish_inputs(store.as_ref(), &tenant, hour).await;
-    let config = compactor(&[]);
-    assert_eq!(config.scratch_dir, None);
+    let config = ravel_maintain::CompactorConfig {
+        scratch_dir: None,
+        ..compactor(&[])
+    };
     let before = refused_now_plus(&[]);
     let expected = refused_now_plus(&[CompactionRefusedReason::Geometry]);
 
@@ -461,7 +483,8 @@ async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
 /// `--maintain-scratch-max-bytes` reaches the headroom admission: a cap far
 /// below 1.3 times the inputs' stored bytes refuses the two-level merge under
 /// `reason="scratch_headroom"`, not under `reason="geometry"`, and nothing is
-/// published.
+/// published. The scatter route, on by default, refuses the unit first at
+/// the same admission; only the two-level merge's refusal is counted.
 ///
 /// Fails against a counter that counts every refusal under `geometry`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -513,7 +536,8 @@ const RANGES: u64 = 4;
 const LEVEL2_WORKERS_FLAG: &str = "8";
 
 /// ADR-3853 phase B through `Mode::Maintain`: with `--maintain-scratch-dir`,
-/// `--maintain-level1-workers 1` and `--maintain-level2-workers 8`, the tick
+/// the scatter route off, `--maintain-level1-workers 1` and
+/// `--maintain-level2-workers 8`, the tick
 /// publishes one compaction record and the unit's request ledger shows level
 /// 2 ran on 4 workers over 4 ranges: the flag reached the merge, capped at
 /// the range count. The range quantum has no server flag, so the test sets
@@ -539,6 +563,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         ..compactor(&[
             "--maintain-scratch-dir",
             scratch_dir,
+            "--no-maintain-rlog-scatter",
             "--maintain-level1-workers",
             "1",
             "--maintain-level2-workers",
@@ -592,4 +617,92 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         Vec::<std::path::PathBuf>::new()
     );
     assert_eq!(refused(&body), expected);
+}
+
+/// Issue #3853: a `--mode maintain` server given no maintain flag at all
+/// compacts the bucket through the scatter route in its default scratch
+/// directory, `ravel-maintain-scratch-<pid>` under the system temporary
+/// directory: one compaction record, every row counted as a scatter row, no
+/// level-1 group, no refusal, and the directory holds only the lock
+/// afterwards. Another process's default directory is locked throughout
+/// (the test holds the lock of the directory a process with id `u32::MAX`,
+/// above any Linux pid, would use), and the run does not meet it.
+///
+/// Distinguishing: with a default directory that leaves the process id out,
+/// both processes resolve the locked directory, and the bucket is refused
+/// under `reason="scratch_locked"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route() {
+    let _serial = SERIAL.lock().await;
+    let tenant = TenantId::new("maintain-scatter-default-e2e");
+    let store = Arc::new(MemoryStore::new());
+    let hour = sealed_hour();
+    publish_inputs(store.as_ref(), &tenant, hour).await;
+
+    let sibling =
+        ravel_server::config::default_maintain_scratch_dir(&std::env::temp_dir(), u32::MAX);
+    std::fs::create_dir_all(&sibling).expect("sibling scratch dir");
+    let sibling_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(sibling.join(SCRATCH_LOCK_FILE))
+        .expect("open the sibling's lock");
+    sibling_lock.try_lock().expect("hold the sibling's lock");
+
+    let ledger = ravel_maintain::RequestLedger::new();
+    let resolved = compactor(&[]);
+    let dir = resolved.scratch_dir.clone().expect("a default scratch dir");
+    assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    assert!(resolved.rlog_scatter_route);
+    let config = ravel_maintain::CompactorConfig {
+        request_ledger: Some(ledger.clone()),
+        ..resolved
+    };
+    let expected = refused_now_plus(&[]);
+
+    let mut seen = None;
+    let body = run_until(
+        &store,
+        &tenant,
+        config,
+        "a compaction record or a refusal counter to move",
+        async |store, body| {
+            if !compaction_records(store, &tenant, hour).await.is_empty() {
+                seen = Some(ledger.report());
+                return true;
+            }
+            refused(body) != expected
+        },
+    )
+    .await;
+    drop(sibling_lock);
+    std::fs::remove_dir_all(&sibling).expect("remove the sibling dir");
+
+    assert_eq!(
+        compaction_records(store.as_ref(), &tenant, hour)
+            .await
+            .len(),
+        1,
+        "one compaction record: {:?}",
+        refused(&body)
+    );
+    let report = seen.expect("the ledger was read when the record appeared");
+    assert_eq!(
+        (
+            report.scatter_rows,
+            report.fallback_rows,
+            report.fallback_reason,
+            report.level1_groups
+        ),
+        (u64::from(INPUTS * RECORDS_PER_INPUT), 0, None, 0),
+        "{report:?}"
+    );
+    assert!(
+        dir.join(SCRATCH_LOCK_FILE).exists(),
+        "the route locked the default directory"
+    );
+    assert_eq!(scratch_entries(&dir), Vec::<std::path::PathBuf>::new());
+    assert_eq!(refused(&body), expected);
+    std::fs::remove_dir_all(&dir).expect("remove the default scratch dir");
 }
