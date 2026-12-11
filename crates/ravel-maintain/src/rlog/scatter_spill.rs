@@ -2406,6 +2406,125 @@ mod tests {
         assert!(peaks[0] * 4 < peaks[1], "peaks {peaks:?}");
     }
 
+    /// The streams of [`cluster_fixture`].
+    const CLUSTER_STREAMS: u32 = 10;
+    /// The rows of each stream in each input of [`cluster_fixture`].
+    const CLUSTER_ROWS: usize = 6;
+
+    /// Six inputs of [`CLUSTER_STREAMS`] streams of [`CLUSTER_ROWS`] rows,
+    /// each input one block: over a stream's rows in one input, `cpu`,
+    /// `zone`, `ok` and `ratio` hold one value and `seq` varies.
+    async fn cluster_fixture() -> Fixture {
+        let idents: Vec<_> = (0..CLUSTER_STREAMS).map(stream_ident).collect();
+        let store = Arc::new(CountingStore::default());
+        let mut keys = Vec::new();
+        let mut objects = Vec::new();
+        for i in 0..6usize {
+            let mut records = Vec::new();
+            for (s, ident) in idents.iter().enumerate() {
+                for k in 0..CLUSTER_ROWS {
+                    let n = i * 1000 + s * 50 + k;
+                    let attrs = vec![
+                        ("cpu".to_string(), AttrValue::I64(s as i64)),
+                        ("zone".to_string(), AttrValue::Str(format!("z{}", s % 3))),
+                        ("ok".to_string(), AttrValue::Bool(s % 2 == 0)),
+                        ("ratio".to_string(), AttrValue::F64(-0.0)),
+                        ("seq".to_string(), AttrValue::I64(n as i64)),
+                    ];
+                    let ts = T0 + k as i64 * 10 + i as i64;
+                    records.push(rec(ident, ts, format!("in{i} s{s} k{k}"), attrs, n));
+                }
+            }
+            let bytes = write_object(&records, RlogConfig::default(), i as u64 + 1);
+            let key = format!("spill/cluster-{i:04}.rlog");
+            store
+                .put(&key, bytes.clone(), PutOptions::default())
+                .await
+                .expect("put");
+            keys.push(key);
+            objects.push(bytes);
+        }
+        fixture_over(store, keys, objects).await
+    }
+
+    /// Each fragment's recorded window cost is what the pushed fragment
+    /// holds, its cell tier's [`fragment_cost`] plus its run tier's heap,
+    /// replayed here over the same gathered blocks with a fresh builder; on
+    /// a fixture whose constant cells are run-form, the costs sum to less
+    /// than their expansions' would. The rows read back are the input rows.
+    #[tokio::test]
+    async fn fragment_costs_count_the_run_form_not_the_expansion() {
+        let f = cluster_fixture().await;
+        let (spilled, unit) = spill(&f, &params(u64::MAX, 1)).await;
+        assert_eq!(spilled.groups, 1);
+        let constant_cells = 6 * u64::from(CLUSTER_STREAMS) * CLUSTER_ROWS as u64 * 4;
+        assert_eq!(spilled.run_tally.run_form_cells, constant_cells);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "cluster",
+        );
+
+        let mut state = WorkerState {
+            writer: None,
+            builder: RunBatchBuilder::new(),
+            gather: RunGatherConfig::default(),
+            charges: SpillCharges::new(None, Arc::new(SpillMeter::default())),
+            tally: WorkerTally {
+                stream_rows: vec![0; f.stream_ids.len()],
+                rows: 0,
+                overflow_rows: 0,
+                column_pairs: ColumnPairs::default(),
+                fetches: 0,
+                blocks: 0,
+                fragment_costs: FragmentCosts::new(),
+                run_tally: RunTally::default(),
+            },
+            noted_scratch_bytes: 0,
+        };
+        let mut blocks = Vec::new();
+        for (i, catalog) in f.catalogs.iter().enumerate() {
+            let plan = plan_input(catalog, &f.stream_ids).expect("plan");
+            let mut fetched = Vec::new();
+            for (loc, _) in &plan.groups {
+                fetched.push(
+                    fetch_block(&*f.store, &catalog.object_key, loc, None)
+                        .await
+                        .expect("fetch"),
+                );
+            }
+            blocks.extend(
+                state
+                    .decode_input(catalog, &plan, i, fetched, DEFAULT_COLUMN_PAIR_CAP)
+                    .expect("decode"),
+            );
+        }
+        let mut want = FragmentCosts::new();
+        let mut expanded = 0u64;
+        let mut builder = RunBatchBuilder::new();
+        partition_group(
+            &blocks,
+            &f.stream_ids,
+            &mut builder,
+            &mut |key, pieces, rows, b| {
+                let first = fragment_first_key(pieces, rows, b.cells()).expect("first key");
+                let run_tier = (b.heap_bytes() - b.cells().heap_bytes()) as u64;
+                want.insert((key.ordinal, first), fragment_cost(b.cells()) + run_tier);
+                expanded += fragment_cost(&b.to_columnar()?);
+                Ok(())
+            },
+        )
+        .expect("partition");
+        assert_eq!(spilled.fragment_costs, want);
+        let recorded: u64 = spilled.fragment_costs.values().sum();
+        assert!(
+            recorded < expanded,
+            "{recorded} bytes recorded, {expanded} expanded"
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
     fn prop_spec() -> Spec {
         Spec {
             inputs: 12,
