@@ -69,12 +69,13 @@ registry like a `maintain` process. With `--maintain-key-file` it divides the
 units with every process holding the same file. Without it, it signs its
 registry record with a random key generated at startup and kept in memory, so
 no other process admits it and it admits no other: it owns every unit. Two
-such processes on one bucket both own every unit. With `--maintain-claims on`,
-the default, only the one holding a bucket's claim builds that bucket and the
-other skips it; with claims off both build and the create-if-absent on the
-compaction record lets one publish. Either way the result is correct, and the
-cost is duplicated listings, sweeps, scrub reads and folds, and with claims
-off duplicated merges;
+such processes on one bucket both own every unit. What keeps that correct is
+the create-if-absent on the compaction record, which lets exactly one of them
+publish whoever built. Claims decide only who builds: with
+`--maintain-claims on`, the default, the process holding a bucket's claim
+builds it and the other skips it, and with claims off both build. The cost is
+duplicated listings, sweeps, scrub reads and folds, and with claims off
+duplicated merges;
 the [maintenance guide](guides/operations/maintenance.md#two-maintaining-processes-without-a-shared-key)
 states what is duplicated and what to configure instead.
 A deployment with neither a `maintain` nor an `all` process never folds on a
