@@ -62,10 +62,12 @@ impl Mode {
     }
 
     /// Whether [`crate::start`] spawns the scheduled background catalog fold
-    /// for this mode (ADR-1693 decisions 1 to 3): true for [`Mode::Maintain`],
-    /// which partitions the tenant/signal pairs across the maintenance
-    /// [`ravel_maintain::WorkerSet`]'s live set, and for [`Mode::All`], which
-    /// folds everything as a solo process. [`Mode::Gateway`] and
+    /// for this mode (ADR-1693 decisions 1 to 3): true for [`Mode::Maintain`]
+    /// and [`Mode::All`], which partition the tenant/signal pairs across the
+    /// maintenance [`ravel_maintain::WorkerSet`]'s live set. An all process
+    /// started with `--disable-maintenance`, or one maintaining under the key
+    /// it generates when `--maintain-key-file` is absent, keeps the solo live
+    /// set and folds everything. [`Mode::Gateway`] and
     /// [`Mode::Query`] scale on request load rather than on fold work, so they
     /// no longer fold on a timer. [`Mode::Query`] still serves the on-demand
     /// route ([`Mode::mounts_on_demand_fold`]); [`Mode::Gateway`] mounts no
@@ -10838,8 +10840,10 @@ impl Cli {
     /// Resolve `--gc-max-flush-lifetime` (or its compiled-in default) to
     /// nanoseconds and refuse a value below the ingest floor; see
     /// [`ravel_maintain::ingest_max_flush_lifetime_floor_ns`] for why (issue
-    /// #1744). In `--mode maintain` with the late-commit fence on, also refuse
-    /// any value other than the default ([`check_fenced_gc_max_flush_lifetime`]).
+    /// #1744). In a process that runs the maintenance loop (`--mode maintain`,
+    /// and `--mode all` without `--disable-maintenance`) with the late-commit
+    /// fence on, also refuse any value other than the default
+    /// ([`check_fenced_gc_max_flush_lifetime`]).
     /// Shared by [`Cli::validate`] and [`Cli::resolve_gc_runtime`] so
     /// both are checked against the exact same resolved value, whether it
     /// came from the flag or from the compiled-in default.
@@ -22283,7 +22287,9 @@ mod tests {
     /// `--gc-max-flush-lifetime` other than the default, through both
     /// `validate` and `resolve_gc_runtime`. `--late-commit-fence off` takes the
     /// same value, the default given explicitly in any spelling is not
-    /// refused, and no other mode is refused.
+    /// refused, `--mode all` is refused the same way, and neither
+    /// `--mode all --disable-maintenance` nor `--mode query`, which run no
+    /// maintenance loop, is refused.
     #[test]
     fn maintain_refuses_a_non_default_flush_lifetime_under_the_late_commit_fence() {
         let key = fragment_key_tmp();

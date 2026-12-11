@@ -32,9 +32,12 @@
 //! lifecycle config record included, so a pair this process does not own costs
 //! zero requests. The per-tick cost of a pair nobody on this process owns is
 //! therefore its share of the one `t/` listing and nothing else.
-//! In `--mode all` the live set is the solo one (`{self}`), every pair is
-//! owned, and the behavior is byte-for-byte the unpartitioned fold
-//! (ADR-1693 decision 3).
+//! In `--mode all` started with `--disable-maintenance`, or maintaining under
+//! the key it generates when `--maintain-key-file` is absent, the live set is
+//! the solo one (`{self}`), every pair is owned, and the behavior is
+//! byte-for-byte the unpartitioned fold (ADR-1693 decision 3). An all process
+//! that maintains under a shared `--maintain-key-file` partitions the pairs
+//! with its siblings as a maintain process does.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;

@@ -2039,8 +2039,8 @@ where
 }
 
 /// The [`CompactorConfig`] `maintain sweep` runs with, from the durable
-/// `sys/gc` (ADR-1133 decision 4), validated the way the server's maintain mode
-/// validates its own before it sweeps.
+/// `sys/gc` (ADR-1133 decision 4), validated the way the server's maintenance
+/// loop validates its own before it sweeps.
 ///
 /// `protection_horizon`, `grace`, `max_flush_lifetime`, `max_query_duration`
 /// and `head_cache_ttl` come from `sys/gc`, which is bootstrapped from the
@@ -2101,7 +2101,8 @@ pub async fn sweep_compactor_config(
 ///
 /// The pass runs with [`sweep_compactor_config`]'s configuration: protection
 /// horizon, grace, maximum flush lifetime and the two pinned-query terms from
-/// `sys/gc`, refused on the same skew violation as the server's maintain mode.
+/// `sys/gc`, refused on the same skew violation as the server's maintenance
+/// loop.
 /// The server takes its maximum flush lifetime from `--gc-max-flush-lifetime`
 /// instead, so the two orphan gates can differ when that flag and `sys/gc`
 /// disagree.

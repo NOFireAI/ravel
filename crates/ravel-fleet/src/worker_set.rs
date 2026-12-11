@@ -84,7 +84,7 @@
 //!   itself. The extra width is the clock-skew margin between the object
 //!   store's clock (which sets the modification time) and the reader's.
 //!   [`WorkerSet::live_set_read`] returns those keys from the SAME listing it
-//!   makes for the live set, and the maintain tier's heartbeat tick deletes
+//!   makes for the live set, and the maintenance loop's heartbeat tick deletes
 //!   them through [`WorkerSet::reap_keys`], so the reap costs no listing of its
 //!   own. [`WorkerSet::reap_dead_workers`] is the standalone form for a caller
 //!   that is not already reading the live set, and it does pay one listing.

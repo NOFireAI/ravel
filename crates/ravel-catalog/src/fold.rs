@@ -130,7 +130,7 @@ pub struct Transaction {
 /// the hour that leaks (the sweep's HEAD-reachability gate holds the
 /// pre-rewrite inputs because the snapshot still names them).
 ///
-/// The maintain tier's superseded-input sweep already pays for those LISTs and
+/// The maintenance loop's superseded-input sweep already pays for those LISTs and
 /// already computes the answer: a bucket it holds on
 /// `SnapshotBlock::Named` is an hour whose snapshot entries still name inputs a
 /// published compaction or rewrite record superseded. Those hours are what
@@ -4784,7 +4784,7 @@ impl Catalog {
     /// retirement frontier. A compaction or rewrite record that lands in an
     /// already-folded hour between those two bands is never observed by any
     /// later fold, so the snapshot keeps naming that hour's pre-rewrite
-    /// inputs, the maintain tier's superseded-input sweep holds those objects
+    /// inputs, the maintenance loop's superseded-input sweep holds those objects
     /// on its HEAD-reachability gate (ADR-0020), and they occupy storage until
     /// retention drops the hour. This entry point is how the holder tells the
     /// fold which hours to re-list; see [`RefoldRequest`] for why the fold

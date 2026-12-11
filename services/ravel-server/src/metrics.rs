@@ -10626,10 +10626,11 @@ fn render_sql_slice_tls_dial_family(out: &mut String, mode: Mode, dials: Option<
 /// entirely rather than rendered with no samples, since the pipelines
 /// structurally do not exist in that mode. `store` and `catalog` are always
 /// present: the store and the catalog are built in every mode. `maintain` is
-/// `None` in every mode but [`Mode::Maintain`], the only mode that runs
-/// [`crate::maintain::spawn`]. `admission` is always present: the controller
-/// is built in every mode (ADR-0051), and renders no per-tenant samples in a
-/// mode that serves no ingest.
+/// `Some` only in a process that runs [`crate::maintain::spawn`]
+/// ([`crate::ServerConfig::runs_maintenance`]: [`Mode::Maintain`], and
+/// [`Mode::All`] without `--disable-maintenance`). `admission` is always
+/// present: the controller is built in every mode (ADR-0051), and renders no
+/// per-tenant samples in a mode that serves no ingest.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     mode: Mode,
@@ -18141,8 +18142,9 @@ mod tests {
         }
     }
 
-    /// A `None` scrub snapshot (every non-Maintain mode) renders no scrub
-    /// series at all, matching the maintain families' Maintain-only gating.
+    /// A `None` scrub snapshot (every process that runs no maintenance loop)
+    /// renders no scrub series at all, matching the other maintenance
+    /// families' gating.
     #[test]
     fn render_omits_scrub_family_when_absent() {
         let body = render(

@@ -2514,7 +2514,7 @@ pub struct CompactorConfig {
     pub protection_horizon_ns: i64,
     /// The longest a single query may run, set from `sys/gc`'s
     /// `max_query_duration_ns` by every sweep driver that reads `sys/gc` (the
-    /// server's maintain mode and `ravel-cli maintain sweep`). A term of the
+    /// server's maintenance loop and `ravel-cli maintain sweep`). A term of the
     /// pinned-query window (ADR-1133 decision 3). Default
     /// [`DEFAULT_MAX_QUERY_DURATION_NS`] (1 h).
     pub max_query_duration_ns: i64,
