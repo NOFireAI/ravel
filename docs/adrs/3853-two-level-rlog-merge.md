@@ -322,7 +322,9 @@ level-1 builders does not move the final parts. The final part memory target
 is unchanged and still derived as ADR-2135's 2026-10-02 amendment states.
 `MergeCursorBudgetExceeded` stays fail-closed per worker. The
 `MergeMemoryTracker` becomes one instance per worker, and the unit's report
-sums their high-water marks.
+sums their high-water marks. In a `--mode all` process that is ingesting,
+the cores divided are the maintenance CPU share's, not all usable cores
+(see the CPU share amendment).
 
 Predicted sizing on hour 498273. Every cell follows from these inputs and
 rounding rules, all in MB (10^6 bytes): N = 19,177; raw 0.9 MB per input;
@@ -880,7 +882,9 @@ sets it to `--maintain-unit-concurrency` and `compact-tenant` to
 `--bucket-concurrency`, and the core share is the usable cores divided by
 it, at least 1. `level1_workers` still names `W1` outright and wins over
 the derivation. D4's figures, 8 workers at the server defaults on the
-32-core reference box and 32 at concurrency 1, are unchanged.
+32-core reference box and 32 at concurrency 1, are unchanged. The CPU share
+amendment bounds the cores divided in a `--mode all` process while it
+ingests.
 
 ## Amendment (2026-11-11): the range workers amendment, level 2 on `W2` workers (#4108)
 
@@ -2501,3 +2505,87 @@ inputs, a fixture past R6's set cap, and a high-flip fixture with no
 run-form cell), that the tracker's peak for the build equals the most a
 window counted and is at most the window budget plus the largest
 fragment's charge.
+
+## Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)
+
+<!-- amendment-applies: sections="D4. Parallel groups|Amendment (2026-11-08): the unit's core share is stated, not inferred (#3934)" pointer="CPU share amendment" -->
+
+D4 and the core share amendment divide all usable cores among the units a
+process runs at once. Since `--mode all`, the default, runs the maintenance
+loop (#5046), that process's units compete with ingest on the same cores.
+
+**Why.** A benchmark of an image with that default on one node with 8 vCPU,
+ingest ramping from 10,000 to 180,000 log lines per second, showed that
+whenever compaction units ran they took the CPU ingest needed. Compaction
+ran at the default unit concurrency of 4 with cores derived from the whole
+machine, so units used up to all 8 threads. At the 110,000 step the stored
+rate fell to 98,000, and 8.5 million lines were dropped over the run;
+between units ingest tracked its target up to 160,000 with none dropped.
+
+**The share.** A process that ingests and runs the maintenance loop
+(`--mode all` without `--disable-maintenance`) installs a CPU share policy
+on its unit pacing. While it ingests, its units together may use
+`--maintain-cpu-share` of the usable cores, a fraction from 0.1 to 1,
+default 0.25, rounded up to whole cores and at least 1
+(`ravel_maintain::cpu_share::share_cores`): 2 of 8, 4 of 16, 1 of 4. The usable
+cores are the host's available parallelism, as before. A plan below the
+whole machine bounds two things:
+
+- The cores `CompactorConfig::unit_core_share` divides. That bounds every
+  derivation that reads the core share: D4's `W1`, the range workers
+  amendment's `W2` and its level-2 encode builders, and the scatter route's
+  spill decode workers, range workers and encode tasks per range worker.
+- How many units run at once: admission admits at most as many logs and
+  audit units as the share has cores, and the server's per-tenant fan-out
+  starts at most that many `(signal, shard)` units, both never more than
+  `--maintain-unit-concurrency`. A unit needs at least one core of the
+  share.
+
+A share of 1.0 is not a limited plan and derives exactly what no share
+derives. `--mode maintain` installs no policy and keeps the whole machine,
+since it ingests nothing.
+
+**Why a quarter.** The node in the benchmark lost ingest whenever units
+ran on all 8 cores, and kept up between them, so ingest at its peak needs
+most of the machine. A quarter leaves three quarters to ingest and queries,
+rounding up keeps at least one core for compaction on any host so the
+backlog still moves, and on 8 cores it gives the units two cores: two units
+at a time on one core each, or one alone on two. Only the quarter was measured; no
+other fraction was.
+
+**Idle widening.** Every call to the process-wide in-flight ingest limit,
+admitted or shed, records the time of an ingest request: each OTLP HTTP,
+OTLP gRPC and Remote Write request and each OTAP batch. A process counts its
+own startup as one. Idle is the wall-clock time since the latest. A unit is
+planned once, when it starts: with idle at least
+`--maintain-ingest-idle-secs` (default 60) it gets the whole machine,
+otherwise the share. The plan is a value on the unit's own run config, so a
+running unit keeps the share it was planned under; a change in ingest
+activity reaches only units planned after it. A fan-out takes its bound when
+it starts.
+
+**Logs.** Each unit that runs logs `compaction unit planned under a CPU
+share` with `cpu_share_reason` (`share`, `idle_widening` or
+`maintain_mode`), `cpu_share_cores`, `usable_cores`, `unit_concurrency` and
+`unit_core_share`. The two-level and scatter plan lines carry the reason and
+the share's cores.
+
+**Measured effect**, same node and ramp:
+
+| Build | Compaction cores while ingesting | First ingest target the stored rate fell short of | Source |
+|---|---|---|---|
+| before this amendment | all 8, at unit concurrency 4 | about 110,000 lines per second (98,000 stored, 8.5 million lines dropped) | measured 2026-12-09, issue #3853 |
+| this amendment, default share | 2 of 8 | about 135,000 lines per second | measured 2026-12-10, issue #3853 |
+| this amendment, `--maintain-cpu-share 1.0` | all 8 | about 110,000 lines per second, as before | predicted |
+
+**Consequences.** Compaction in a default-mode process is slower while it
+ingests, and its backlog drains mostly in idle periods. A unit's admission
+estimate is priced at its share of the share's cores, so a large unit is
+more often admitted alone at k = 1, and one that overruns the compaction
+lifetime is ended by the deadline checks as before (predicted, not
+measured). Not bounded by the share: worker counts set by flag, encode
+tasks multiplied across range workers, the one closed part a level-2 worker
+encodes while its next fills, and the read CPU gate, whose permits queries
+share and which is sized at startup; units run on the runtime threads
+ingest uses, so the share bounds how much work is started, not which
+threads run it.

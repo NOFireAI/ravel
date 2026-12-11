@@ -889,6 +889,8 @@ pub(super) async fn scatter_merge(
                 scratch_need_bytes = need,
                 stored_bytes = stored,
                 spill_workers = plan.spill.decode_workers,
+                cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
+                cpu_share_cores = config.unit_cpu.map(|c| c.cores),
                 group_memory_bytes = plan.spill.group_memory_bytes,
                 spill_worker_bound = plan.spill_bound.label(),
                 group_memory_bound = plan.group_bound.label(),
@@ -1368,6 +1370,50 @@ mod tests {
             spill_sizing(4 * gib, 16, 8 * gib, configured, &pinned),
             Ok((3, 7, Configured))
         );
+    }
+
+    /// Issue #3853: under a share of 2 of 8 cores the route sizes its spill
+    /// decode workers, range workers and encode tasks from the share: 2
+    /// each for a unit alone (k = 1), 1 each for one of two (k = 2). With no
+    /// share the same unit alone sizes all three from the 8 host cores. The
+    /// spill's default decode workers ([`SpillParams::for_unit`]) follow the
+    /// same share, and the build starts the plan's range workers with its
+    /// `E` each ([`ScatterBuildPlan`] takes both from the route plan).
+    #[test]
+    fn route_plan_sizes_from_the_cpu_share() {
+        use crate::cpu_share::{CpuShareReason, UnitCpuPlan};
+        let gib = 1u64 << 30;
+        let share = UnitCpuPlan {
+            usable_cores: 8,
+            cores: 2,
+            reason: CpuShareReason::Share,
+        };
+        let at = |units: usize, plan: Option<UnitCpuPlan>| CompactorConfig {
+            merge_cursor_budget_bytes: 1024 * gib,
+            merge_resident_ceiling_bytes: Some(1024 * gib),
+            unit_concurrency: units,
+            unit_cpu: plan,
+            ..config()
+        };
+        let counts = |c: &CompactorConfig| {
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(Some(8)));
+            let plan = RoutePlan::new(c, &RouteTuning::default(), 0);
+            let spill_default = SpillParams::for_unit(c).decode_workers;
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
+            let plan = plan.expect("fits");
+            (
+                plan.share,
+                plan.spill.decode_workers,
+                spill_default,
+                plan.range_workers,
+                plan.encode_tasks,
+            )
+        };
+        assert_eq!(counts(&at(1, Some(share))), (2, 2, 2, 2, 2));
+        assert_eq!(counts(&at(2, Some(share))), (1, 1, 1, 1, 1));
+        assert_eq!(counts(&at(1, None)), (8, 8, 8, 8, 8));
+        let whole = UnitCpuPlan::whole(8, CpuShareReason::MaintainMode);
+        assert_eq!(counts(&at(1, Some(whole))), (8, 8, 8, 8, 8));
     }
 
     /// The plan logs each configured knob's bound as `configured`, and a
