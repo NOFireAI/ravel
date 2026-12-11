@@ -581,6 +581,14 @@ pub fn estimate_unit_levels_secs(
 /// contending for shared hardware threads, which is where D under-predicts.
 /// Any shape outside A to F is predicted, not measured. A unit that will
 /// merge in one level is priced as if it took two, an over-estimate.
+///
+/// The share column is what a unit was given, not what a node gives every
+/// unit. On an 8-core node planned on the whole machine (`--mode maintain`,
+/// or an `all` process whose ingest has been idle), a lone run D unit gets
+/// all 8 cores, 1,204.5 s with its stream estimate known. Under the default
+/// CPU share while ingest is active it gets 2, run D's row, 3,870.6 s, past
+/// the limit, so admission widens it to 4 cores, 1,985.6 s
+/// ([`decide_admission_under_plan`]).
 pub fn estimate_unit_wall_secs(
     rows: u64,
     level1_workers: usize,
@@ -5098,6 +5106,8 @@ mod pacing_tests {
         assert_eq!((cores, max_units), (2, 2));
         let shape = run_c_shape();
         let estimate = estimate_at(&shape, Some(RUN_C_STREAM_ESTIMATE), 117_000_000);
+        // Two units on the share's 2 cores, 1 core each.
+        close(estimate(&grant_for(BUDGET, 2, 2)).secs, 7_640.6);
         close(estimate(&grant_for(BUDGET, 2, 1)).secs, 3_870.6);
         close(estimate(&grant_for(BUDGET, 3, 1)).secs, 2_614.0);
         close(estimate(&grant_for(BUDGET, 4, 1)).secs, 1_985.6);

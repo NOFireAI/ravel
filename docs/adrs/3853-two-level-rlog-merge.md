@@ -2562,13 +2562,52 @@ planned once, when it starts: with idle at least
 otherwise the share. The plan is a value on the unit's own run config, so a
 running unit keeps the share it was planned under; a change in ingest
 activity reaches only units planned after it. A fan-out takes its bound when
-it starts.
+it starts. `--maintain-ingest-idle-secs 0` is refused at startup, since every
+unit would then be planned on the whole machine while ingest runs;
+`--maintain-cpu-share 1.0` is the way to turn the share off.
+
+**Deadline widening.** The share is a ceiling that a unit's deadline can
+raise, by the least amount that meets it. When admission finds no grant on
+the share's cores at which a logs or audit unit planned under the share fits
+its limit (by default 0.6 of the lifetime, 2,160 s), and no other admitted
+unit is running, it searches upward from one core above the share to the
+usable cores for the smallest count at which a lone unit (`k = 1`, the whole
+merge budget) fits, and plans the unit there with reason
+`deadline_widening`. A unit that fits at no count up to the whole machine is
+force-admitted on the whole machine, the path it took before this amendment,
+so the share never leaves a unit that used to be admitted on the whole
+machine on fewer cores. Without widening, such a unit would be force-admitted
+on the share and, when it merges in two levels, stopped by the after-plan
+estimate check on every tick of a node that never goes idle: the share
+lowers the size at which a unit joins that class by the core ratio. Widening
+straight to the whole machine would bring back the ingest loss the share
+removes.
+
+A widened unit runs alone. It is admitted only when no admitted unit runs,
+it holds the whole merge budget, and admission marks it exclusive, so every
+logs or audit unit that asks while it runs is deferred with `no_slots`, even
+where the budget it leaves would cover that unit's grant. Units outside
+admission (metrics and spans compaction, sweeps) run beside it within the
+fan-out's bound, as beside any unit.
+
+On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
+with its stream estimate known is predicted at 3,870.6 s alone on the
+share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
+(predicted, pinned by the ravel-maintain test
+`deadline_widening_plans_run_d_at_the_least_cores_that_fit`). Admission
+prices level 2 at one worker until an earlier attempt of the bucket has
+measured its stream estimate, and at that price the same unit fits at no
+count (4,432.9 s on 8), so its first attempt runs on the whole machine.
+`ravel_maintain_compaction_deadline_widened_total` counts the widened units,
+and each one's plan line carries `share_cores`, `share_estimate_secs`,
+`widened_estimate_secs` and `deadline_fits` beside the chosen
+`cpu_share_cores`.
 
 **Logs.** Each unit that runs logs `compaction unit planned under a CPU
-share` with `cpu_share_reason` (`share`, `idle_widening` or
-`maintain_mode`), `cpu_share_cores`, `usable_cores`, `unit_concurrency` and
-`unit_core_share`. The two-level and scatter plan lines carry the reason and
-the share's cores.
+share` with `cpu_share_reason` (`share`, `idle_widening`, `maintain_mode`
+or `deadline_widening`), `cpu_share_cores`, `usable_cores`,
+`unit_concurrency` and `unit_core_share`. The two-level and scatter plan
+lines carry the reason and the share's cores.
 
 **Measured effect**, same node and ramp:
 
@@ -2581,9 +2620,11 @@ the share's cores.
 **Consequences.** Compaction in a default-mode process is slower while it
 ingests, and its backlog drains mostly in idle periods. A unit's admission
 estimate is priced at its share of the share's cores, so a large unit is
-more often admitted alone at k = 1, and one that overruns the compaction
-lifetime is ended by the deadline checks as before (predicted, not
-measured). Not bounded by the share: worker counts set by flag, encode
+more often admitted alone at k = 1. One that fits at no grant on the share
+is widened to the least cores at which it fits. Only one that fits at no
+count up to the whole machine is admitted with an estimate past the limit,
+on the whole machine, and the deadline checks end it if it overruns the
+lifetime, as before (predicted, not measured). Not bounded by the share: worker counts set by flag, encode
 tasks multiplied across range workers, the one closed part a level-2 worker
 encodes while its next fills, and the read CPU gate, whose permits queries
 share and which is sized at startup; units run on the runtime threads
