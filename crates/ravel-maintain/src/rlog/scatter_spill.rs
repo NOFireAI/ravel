@@ -82,7 +82,7 @@ use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_logseg::ranged::RunGatherConfig;
 use ravel_logseg::{
-    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, StreamBlockLoc,
+    LogSegError, LogStreamId, RunAppendSource, RunBatchBuilder, RunLogBatch, SetCap, StreamBlockLoc,
 };
 use ravel_object_store::ObjectStoreBackend;
 
@@ -127,15 +127,31 @@ impl SpillParams {
     /// The defaults for a unit run under `config`: a
     /// [`DEFAULT_GROUP_MEMORY_BYTES`] group share, one decode worker per
     /// core of the unit's share ([`CompactorConfig::unit_core_share`]) and
-    /// [`RunGatherConfig::default`].
+    /// [`spill_gather_config`].
     pub(super) fn for_unit(config: &CompactorConfig) -> Self {
         SpillParams {
             group_memory_bytes: DEFAULT_GROUP_MEMORY_BYTES,
             decode_workers: config.unit_core_share(usable_cores()),
             column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
             extent: ExtentConfig::default(),
-            runs: RunGatherConfig::default(),
+            runs: spill_gather_config(),
         }
+    }
+}
+
+/// [`RunGatherConfig::default`]'s minimum run under a set cap of one set per
+/// minimum run of rows. A range of `n` rows holds at most
+/// `n / min_run_rows` runs that can carry a set, and a stream batch the
+/// partition builds holds only such runs, so the cap never refuses a set
+/// either holds.
+pub(super) fn spill_gather_config() -> RunGatherConfig {
+    let min_run_rows = RunGatherConfig::default().min_run_rows.max(1);
+    RunGatherConfig {
+        min_run_rows,
+        set_cap: SetCap {
+            sets: 1,
+            per_rows: min_run_rows,
+        },
     }
 }
 
