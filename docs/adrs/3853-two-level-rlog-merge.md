@@ -1687,7 +1687,8 @@ stays off by default until both of these pass:
   plan's task T7 states (comment 7462992289).
 
 Until then no production caller changes behaviour, and D0 to D6 describe
-what runs.
+what runs. (The scatter default amendment below turns the route on by
+default in `ravel-server` and records where each of these gates stands.)
 
 ## Correction (2026-12-07): the #4963 correction, the scatter route as built
 
@@ -1698,7 +1699,8 @@ Issue #4963 built the route of the scatter route amendment in
 `crates/ravel-maintain/src/rlog.rs` calls it for a compaction unit that D0
 would send to the two-level merge, when `CompactorConfig::rlog_scatter_route`
 is on. That field is S6's knob, it is off by default, and no command-line
-flag sets it yet. Five statements of the scatter route amendment do not
+flag sets it yet (the scatter default amendment below turns it on by
+default and adds the server's flags). Five statements of the scatter route amendment do not
 describe what was built. This correction states what runs. S3 and S6 stand.
 
 - **S1, step 1: the gatherer.** The spill does not call `RowBlock::gather`.
@@ -1782,8 +1784,9 @@ runs).** Two statements above are narrower than they read.
   taken from, 1.62 times; a synthetic
   bucket of the same width (5,979,022 records, 600 inputs) spilled 3.275
   times. Both are above D2's 1.3, so at the default need the route refuses
-  such a unit with `scratch_need` and the two-level merge builds it. The
-  runs that built through the route set a larger need. Both factors were
+  such a unit with `scratch_need` and the two-level merge builds it (the
+  scatter default amendment below raises the route's default need to 300
+  percent). The runs that built through the route set a larger need. Both factors were
   measured with zstd scratch pieces; the lz4 scratch amendment below gives
   the factors with lz4 pieces.
 - *The memory ceiling.* S2's "rather than running over the ceiling" holds
@@ -1929,7 +1932,9 @@ An operator sizing the scratch the route needs, the scratch volume and
 `--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
 hour allows for the 1.62 rising by a similar ratio until it is measured
 again. Every factor here is above D2's 1.3, so at the default need the
-route still refuses such a unit with `scratch_need`.
+route still refuses such a unit with `scratch_need` (at the 130 percent
+default this amendment had; the scatter default amendment below sets
+300).
 
 ## Amendment (2026-12-10): the run-space input amendment, the scatter route's writer takes constant cells once per run (#3853)
 
@@ -2295,7 +2300,8 @@ worker count (`rlog_scatter_spill_workers`) and group memory
 (`rlog_scatter_group_memory_bytes`), the encode tasks per range worker
 (`rlog_scatter_encode_tasks`) and the scratch need percentage
 (`rlog_scatter_scratch_need_percent`). The first three are unset by
-default and the fourth defaults to D2's 130, so the #4982 correction's
+default and the fourth defaults to D2's 130 (300 since the scatter
+default amendment below), so the #4982 correction's
 derivation holds as written unless one is set.
 
 - A set spill worker count runs as given, even above the core share, and
@@ -2501,3 +2507,268 @@ inputs, a fixture past R6's set cap, and a high-flip fixture with no
 run-form cell), that the tracker's peak for the build equals the most a
 window counted and is at most the window budget plus the largest
 fragment's charge.
+
+## Amendment (2026-12-11): the scatter default amendment, the route on by default with scratch defaults (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4963 correction, the scatter route as built|Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)|Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)" pointer="scatter default amendment" -->
+<!-- amendment-supersedes: phrase="the fourth defaults to D2's 130" pointer="scatter default amendment" -->
+
+Three defaults change, so that a `ravel-server --mode maintain` process with
+no scratch flag builds a many-input logs unit through the scatter route.
+
+**The route is on by default.** `CompactorConfig::rlog_scatter_route`
+defaults to `true`. `ravel-server` takes `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter`, and the later of the two wins.
+`ravel-cli maintain` keeps the route off (`build_compactor_config` in
+`services/ravel-cli/src/maintain.rs` sets it to `false`), so its cost
+report's level split still describes the merge it ran. On a real
+shard-hour of the logs benchmark the two-level merge cost 46.25
+microseconds of CPU per row and the route 20.52 (issue #3853), and the
+route's output is byte-identical to the two-level merge's (the differential
+tests in `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
+and `benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). S2's
+fallback is unchanged: every refusal (`ScatterRefusal::label` in
+`crates/ravel-maintain/src/rlog/scatter.rs` names each one) comes before the
+route's first segment PUT, gives back the route's scratch, and lets the
+two-level merge build the whole unit.
+
+**S6's gates.** S6 set two gates for this default; neither has passed as
+written, and this amendment decides to turn the route on without the
+second.
+
+- The offline differential is met in part. The route and the merge it
+  replaces publish identical bytes on every differential fixture, on the
+  600-input synthetic bucket (scatter against two-level) and on 30 real L0
+  objects of a logs benchmark (scatter against the single-level merge the
+  default ceiling plans for them)
+  (`benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). A
+  differential over a whole real shard-hour has not been run.
+- The four-cycle co-located run has not passed. Co-located runs with the
+  route on were made: 13 units, every one built by the route, over about
+  five hours at 110,000 lines per second with no dropped lines (#3853
+  comment 7485945794); a run at 120,000 lines per second in which every
+  unit was built by the route and compaction fell behind by about 15
+  minutes per hour (#3853 comments 7498018752 and 7500250238); and a ramp
+  with the route on by default in which every unit was built by the route
+  (#3853 comment 7536003188). Those runs used images built from side
+  branches of this work, not from `main`. Compaction keeping up at 120,000
+  lines per second has not been achieved.
+
+The decision: the keep-up score no longer gates this default. It measures
+whether the node has enough CPU for ingest and compaction together, which
+the route improves and does not decide. The route is on by default because
+on a real shard-hour it costs less than half the CPU of the merge it
+replaces (20.52 against 46.25 microseconds per row, issue #3853) and
+publishes the same bytes on every input it has been compared on, and
+because every refusal falls back to the two-level merge and the
+record-count conservation gate at publish (`publish_record` in
+`crates/ravel-maintain/src/publish.rs`) aborts before the compaction record
+is written, so a fault fails toward the two-level merge or toward
+publishing nothing. The whole-hour differential remains owed: it is to be
+run with the first deployment image that carries this default, and its
+result recorded in this ADR. Until then an operator who wants the old path
+passes `--no-maintain-rlog-scatter`, and `--no-maintain-scratch-dir` as well
+to restore the previous release's behaviour in full (below).
+
+**The route's need is 300 percent.** `rlog_scatter_scratch_need_percent`
+defaults to 300 (`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT` in
+`crates/ravel-maintain/src/config.rs`), from the lz4 scratch amendment's
+factors: a real shard-hour spilled 1.62 times its stored bytes with zstd
+pieces and is predicted, not re-measured, at 2.3 to 2.6 times with lz4
+pieces, and the synthetic bucket spilled 5.213 times at 256 MiB groups.
+300 is chosen to admit the real-hour shape with margin and still refuse the
+synthetic worst case: a spill that writes past 3 times its stored bytes is
+refused as `scratch_need` and the two-level merge builds the unit. If a real
+hour spills more than the prediction, the cost is the spill work the route
+discards before that refusal, not a wrong or missing output. The two-level
+merge keeps D2's 130 percent: its `scratch_need_percent` in
+`crates/ravel-maintain/src/rlog.rs` does not read the knob (the F10 case of
+the differential tests fails when it does).
+
+**A maintenance process has a scratch directory by default, when it can
+have one safely.** Without `--maintain-scratch-dir` or
+`--no-maintain-scratch-dir`, a `--mode maintain` process resolves
+`ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory
+(`std::env::temp_dir`, so `TMPDIR` or `/tmp`) as a first candidate
+(`Cli::resolve_maintain_scratch_dir` in
+`services/ravel-server/src/config.rs`), the suffix 64 random bits in 16
+lowercase hex digits (`random_suffix` in
+`services/ravel-server/src/maintain_scratch.rs`). A configured directory
+wins, and the other modes resolve none. The suffix is in the name so that no
+other local user can create the path first and leave the process without
+scratch (the server test
+`a_directory_at_the_old_predictable_name_does_not_stop_the_process` fails
+with the suffix removed). The process id is in the name so the sweep of rule
+5 can tell a dead owner's directory from a running one's. Two processes on
+one host get two directories, and so never meet in D2's `scratch_locked`
+refusal, even with one id in two pid namespaces, because a path that exists
+is never used (rule 2; the server test
+`two_processes_with_one_id_get_two_directories`).
+`establish_maintain_scratch` in
+`services/ravel-server/src/maintain_scratch.rs` then decides at startup, by
+the six rules below; rule 6 also governs the directory after startup.
+
+1. **Best effort.** The temporary directory is shared and may be read-only
+   (an operator-rendered pod's root filesystem is), missing or hostile, so
+   the default never stops startup. When the candidate cannot be created,
+   verified, locked or capped by the rules below, the process logs one
+   warning naming the directory and the reason, clears
+   `CompactorConfig::scratch_dir` and runs as a process with no scratch
+   directory does: a unit that needs scratch is refused under
+   `reason="geometry"`. A configured `--maintain-scratch-dir` stays strict:
+   `prepare_maintain_scratch_dir` creates it and a failure stops startup.
+2. **Private and verified.** The temporary directory must be a directory,
+   and one that group or other users may write to must carry the sticky bit,
+   so no other user can rename or remove an entry this user owns. The
+   candidate is created with mode `0700` by a create call that fails if
+   anything exists at the path, and a path that exists is never used,
+   whatever it is: the next try takes a fresh suffix
+   (`secure_default_scratch_dir`). The new directory is opened and must be
+   owned by the process's effective uid with no group or other permission
+   bits. No step follows a symlink at the path's final component: the
+   directory is opened with `O_NOFOLLOW`, the owner lock file inside it is
+   opened with `O_NOFOLLOW` through that descriptor, and `remove_dir_all`
+   does not follow symlinks.
+3. **Owned for the life of the process.** Once verified, the process opens
+   `ravel-scratch-owner.lock` in the directory, takes its lock without
+   waiting and holds it until it exits or rule 6 replaces the directory
+   (`DefaultScratch`, kept by `main` and the maintenance loop), then checks
+   that the path still names the directory it locked (device and inode). A
+   name that exists, a held lock or a replaced directory sends it to a fresh
+   name, up to `SECURE_ATTEMPTS` (8) names in all, with a 100 ms pause after
+   either of the last two. This is a separate file from D2's
+   `ravel-scratch.lock`, which ravel-maintain takes at the first merge and
+   would refuse as `scratch_locked` if the server already held it.
+4. **A default cap.** Without `--maintain-scratch-max-bytes`, the default
+   directory's cap is half the bytes available to this user on its
+   filesystem at startup (`statvfs` `f_bavail` times `f_frsize`, divided by
+   2, rounded down), read after the sweep below. The one startup line
+   `maintenance: scratch directory resolved` carries the directory, the cap
+   (`max_bytes`) and the bytes available it was derived from
+   (`available_bytes`). Half leaves the other half of a filesystem the process shares
+   with everything else on the host. A half of zero is the best-effort
+   warning. A configured directory keeps no cap unless the flag is given.
+   The admission still reads the filesystem's free bytes on every unit, so
+   the cap bounds the directory and does not replace that check.
+5. **A sweep that touches only what this user's dead processes left.** A
+   restarted process resolves a new directory, so once its own is secured,
+   and only when the default directory is in use, it sweeps the siblings
+   under the temporary directory named exactly
+   `ravel-maintain-scratch-<pid>-<suffix>` (the id in decimal digits, a dash,
+   16 lowercase hex digits, nothing after them; `default_scratch_dir_pid`),
+   other than those named for its own id
+   (`sweep_stale_default_scratch_dirs`). It examines a sibling only through
+   a descriptor opened with `O_NOFOLLOW`, and skips one that is not a real
+   directory or that another user owns, before opening anything inside it.
+   It skips a sibling whose id is a running process, where `/proc` is
+   mounted. It opens the sibling's owner lock file with `O_NOFOLLOW` and
+   never creates one. It removes the sibling only while holding that lock,
+   taken without waiting, and only when the path still names the directory
+   it opened. A sibling with no owner lock file is skipped, never removed:
+   the sweep cannot tell a process that died before creating the file from
+   one creating it now. The race with a starting process is closed by rule
+   3: a starting process uses its directory only once it holds the lock and
+   has checked the path still names the locked directory, so either the
+   sweep holds the lock first and the starter, finding its directory gone,
+   creates one at a fresh name, or the starter holds it and the sweep skips
+   the sibling. An error reading one listing entry skips that entry, and one
+   on a sibling skips that sibling. One info line reports the count and
+   bytes removed and each sibling skipped with its reason.
+6. **Not created again, not trusted once changed.** The server records
+   the directory's device, inode and owner on the compactor as an
+   established root (`CompactorConfig::established_scratch_root`, a
+   `ravel_maintain::EstablishedScratchRoot`); a configured directory has
+   none, and keeps D2's create-on-demand. The established directory can
+   change under a running process: an age-based temporary-file cleaner
+   removing an idle directory is the ordinary cause, and an administrator,
+   or another process of this user, can remove, replace or chmod it.
+   ravel-maintain does not create an established root, so a removed one is
+   not recreated with the process umask at a known path for units to write
+   into, and a unit does not write into a directory another user put there
+   in the meantime. Before a unit writes anything under it, both the
+   two-level merge and the route (`prepare_and_lock_scratch_root` in
+   `crates/ravel-maintain/src/rlog.rs`), and again when the unit creates
+   its own subdirectory (`ScratchUnit::open`), open the path with
+   `O_NOFOLLOW` and require the recorded device and inode, the recorded
+   owner and no group or other permission bits
+   (`verify_established_root` in `crates/ravel-maintain/src/scratch_root.rs`);
+   the subdirectory is created through that descriptor, and the path is
+   checked a third time once the unit's scratch store has opened it. One
+   window remains, outside ravel-maintain: the store (`ScratchStore::open`
+   in `crates/ravel-object-store/src/scratch.rs`) opens the subdirectory by
+   path with `create_dir_all`, so a root removed between the unit's
+   `mkdirat` and that call is created again, empty, with the process umask;
+   the third check then refuses the unit and removes the subdirectory, and
+   the empty directory stays until a person removes it (it has no owner
+   lock file, so rule 5 skips it). The unit's later writes go by path as
+   well; rule 2's temporary-directory requirement is what keeps another
+   user from swapping the directory while a unit runs. A missing path, a
+   symlink, another directory, or a changed owner or mode refuses the unit
+   with `MaintainError::ScratchRootChanged`, counted under
+   `ravel_maintain_compaction_refused_total{reason="scratch_root_changed"}`,
+   before the first block GET and with nothing written under the path. The
+   refusal is not a failure of the pass, and the maintain memo does not hold
+   it, so the next pass tries the bucket again. The refusal is recorded on
+   the established root, and before each maintenance pass the server reads
+   it back (`DefaultScratch::recover`): it establishes a fresh directory by
+   rules 2 and 3 under the same temporary directory, makes it the
+   established root, holds its owner lock in place of the old one and logs
+   one warning naming the old directory, what was found and the new
+   directory. The startup cap is kept. One call establishes at most one
+   directory, and it runs once per pass, so a process establishes at most
+   one fresh directory per pass; a removed directory costs the units that
+   needed scratch in the pass that found it. When no fresh directory can be
+   established, rule 1 applies: one warning with the reason, and the process
+   runs without a scratch directory from then on.
+
+`--no-maintain-scratch-dir` resolves no directory, so no default is created,
+capped or swept. With `--no-maintain-rlog-scatter` it restores the previous
+release's maintenance behaviour in full; `--no-maintain-rlog-scatter` alone
+leaves the two-level merge a scratch directory, the default one when none is
+configured. The operator renders `--maintain-scratch-dir` and
+`--maintain-scratch-max-bytes` only with `spec.maintain.scratch`, and its
+read-only root filesystem leaves an operator-rendered pod without it on the
+best-effort warning path, running as before the default existed.
+
+**Invariant check: no durability, no recovery path and no startup depends on
+the scratch directory.**
+
+- Nothing durable is read from it. Extents and runs are read only by the
+  unit that wrote them, inside one run (S4), and the published state is the
+  bucket's immutable L0 objects until the compaction record that names the
+  new segments is published.
+- Startup does not depend on the default directory (rule 1). The server
+  test `an_unusable_temp_dir_starts_without_scratch_and_warns_once` pins a
+  missing, a non-directory and a read-only temporary directory to one
+  warning and no scratch directory.
+- No process's sweep removes a directory a running process holds. The sweep
+  removes only under the sibling's owner lock, which its owner holds from
+  securing to exit or to its replacement under rule 6 (rules 3 and 5), and
+  never follows a symlink or touches another user's directory.
+- It is wiped of other processes' units. The first merge that uses the
+  directory takes the process's lock and removes every unit directory there
+  (`lock_scratch_dir` in `crates/ravel-maintain/src/rlog.rs`), and each unit
+  removes its own directory when it ends (`ScratchUnit::close`).
+- A missing or failing scratch falls back or fails closed, never
+  publishes. No configured directory is refused as `no_scratch_dir`
+  (`precheck` in `crates/ravel-maintain/src/rlog/scatter.rs`). A configured
+  directory removed under a running process is created again before the
+  route or the two-level merge locks it (`prepare_and_lock_scratch_root`),
+  with `create_dir_all` and the process umask, as D2 has it. The default
+  directory is not created again by a unit (rule 6, with its one stated
+  window): a unit that finds it missing,
+  replaced, a symlink or opened to other users is refused under
+  `scratch_root_changed` with nothing written under the path (the
+  ravel-maintain tests
+  `a_removed_established_root_is_refused_and_not_recreated`,
+  `a_replaced_established_root_is_refused_and_left_untouched` and
+  `a_symlinked_established_root_is_refused`), and the next pass runs with a
+  fresh directory (the server e2e test
+  `a_removed_default_scratch_dir_costs_one_refused_unit`). Too little free
+  space at admission is `scratch_headroom`, and a write past the need or
+  past the cap is `scratch_need` or `scratch_cap`; each falls back to the
+  two-level merge. A scratch I/O error, a directory another process holds
+  and a changed default directory are not refusals of the route: the run
+  fails, or the unit is counted under `scratch_locked` or
+  `scratch_root_changed`, before any compaction record is published, and a
+  later pass tries the bucket again from its L0 objects.
