@@ -1254,8 +1254,9 @@ worker counts and the runs' block size:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>` under the system temporary directory | The directory the scatter route's extents and the level-1 runs are written under. Without it, the process creates `ravel-maintain-scratch-<pid>` under `TMPDIR`, or `/tmp`, at startup; see [The default scratch directory](maintenance.md#the-default-scratch-directory). |
-| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, the volume's free bytes alone decide. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>` under the system temporary directory | The directory the scatter route's extents and the level-1 runs are written under. Without it, the process uses `ravel-maintain-scratch-<pid>` under `TMPDIR`, or `/tmp`, when it can create it owner-only (`0700`) or verify an existing one at startup, and otherwise logs one warning and runs without a scratch directory; see [The default scratch directory](maintenance.md#the-default-scratch-directory). A configured directory that cannot be created stops startup. |
+| `--no-maintain-scratch-dir` | off | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: a unit that needs scratch is refused under `reason="geometry"`. With `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It conflicts with `--maintain-scratch-dir`. |
+| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, a configured directory has no cap and the volume's free bytes alone decide; the default directory is capped at half the bytes available on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`, divided by 2, rounded down), logged with the directory. |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one bucket merge at once, each under its share of the unit's memory ceiling. Without it, the count is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. |
 | `--maintain-level2-workers` | derived | How many level-2 range workers one bucket's level 2 runs on. Level 2 cuts the merged stream order into ranges, each closed at the first stream end at which it holds 2,500,000 records (the last may hold fewer), and each worker merges its own contiguous share of them into its own parts. Without it, the count is derived jointly with the level-1 count from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. The count does not change where parts are cut. |
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run. It changes the runs' blocks, and so what level 2 reads and holds per run. Leave it unset outside a measurement of level 2's read cost. |
@@ -1304,8 +1305,9 @@ many of its largest buckets at once.
 
 Startup refuses any of `--maintain-scratch-max-bytes`,
 `--maintain-level1-workers`, `--maintain-level2-workers` or
-`--maintain-run-block-records` set to `0`, and outside `--mode maintain`
-any of them, or `--maintain-rlog-scatter`, given without
+`--maintain-run-block-records` set to `0`, and any of them, or
+`--maintain-rlog-scatter`, given with no directory to use: outside
+`--mode maintain` or with `--no-maintain-scratch-dir`, and without
 `--maintain-scratch-dir`.
 
 ## Withholding stamp sums
