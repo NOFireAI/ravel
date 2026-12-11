@@ -946,17 +946,19 @@ async fn f6_scatter_refuses_a_stored_target_below_the_memory_target() {
     );
 }
 
-/// F7: F1 under one-byte group memory at D2's default 130% need, with a
-/// scratch cap of 1.5 times that need. The spill writes past the need and
-/// the route refuses the unit. The two-level merge then needs the same
-/// admission, which fits under the cap only once the route's reservation
-/// is released: the cap leaves less than one need beside a second one.
+/// F7: F1 under one-byte group memory with the route's need set to D2's 130%,
+/// the two-level merge's, and a scratch cap of 1.5 times that need. The
+/// spill writes past the need and the route refuses the unit. The two-level
+/// merge then needs the same admission, which fits under the cap only once
+/// the route's reservation is released: the cap leaves less than one need
+/// beside a second one.
 #[tokio::test]
 async fn f7_scatter_releases_its_scratch_before_the_two_level_merge() {
     let fixture = f1();
     let need = (stored_bytes(&fixture).await * 130).div_ceil(100);
     let base = CompactorConfig {
         scratch_max_bytes: Some(need + need / 2),
+        rlog_scatter_scratch_need_percent: 130,
         ..f1_config(&fixture).await
     };
     let knobs = Knobs {
@@ -978,6 +980,38 @@ async fn f7_scatter_releases_its_scratch_before_the_two_level_merge() {
     assert!(
         written > 0 && written <= need,
         "the two-level merge writes {written} of its need {need}"
+    );
+}
+
+/// F10 (issue #3853): F1 at the default route need, 300%, under a scratch cap
+/// of 200% of its stored bytes. The route's admission refuses the unit as
+/// `scratch_headroom`, and the two-level merge, whose need stays at D2's
+/// 130%, fits under the cap and publishes the bytes it publishes with the
+/// route off.
+#[tokio::test]
+async fn f10_scatter_at_the_default_need_falls_back_under_a_cap_the_two_level_need_fits() {
+    let fixture = f1();
+    let stored = stored_bytes(&fixture).await;
+    let base = CompactorConfig {
+        scratch_max_bytes: Some(stored * 2),
+        ..f1_config(&fixture).await
+    };
+    assert_eq!(
+        base.rlog_scatter_scratch_need_percent,
+        crate::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT
+    );
+    let pair = differential(
+        "scatter-f10",
+        &fixture,
+        &base,
+        Knobs::default(),
+        Expect::Fallback("scratch_headroom"),
+    )
+    .await;
+    let line = pair.candidate.run.line("scatter route refused the unit");
+    assert!(
+        line.contains(&format!("a need of {} bytes", (stored * 300).div_ceil(100))),
+        "{line}"
     );
 }
 

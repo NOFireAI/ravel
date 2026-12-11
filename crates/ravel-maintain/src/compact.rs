@@ -3290,6 +3290,7 @@ mod pacing_tests {
             rlog_run_block_target_records: 40,
             scratch_dir: Some(scratch_dir),
             geometry_floor_decoded_rows: 0,
+            rlog_scatter_route: false,
             ..CompactorConfig::default()
         }
     }

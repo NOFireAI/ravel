@@ -1405,12 +1405,13 @@ mod tests {
     }
 
     #[test]
-    fn route_need_reads_the_config_field_and_defaults_to_the_two_level_need() {
+    fn route_need_reads_the_config_field_and_defaults_to_300_apart_from_the_two_level_need() {
         assert_eq!(
-            u64::from(crate::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT),
-            super::super::scratch_need_percent()
+            crate::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
+            300
         );
-        assert_eq!(route_need_percent(&config()), 130);
+        assert_eq!(super::super::scratch_need_percent(), 130);
+        assert_eq!(route_need_percent(&config()), 300);
         let wide = CompactorConfig {
             rlog_scatter_scratch_need_percent: 600,
             ..config()

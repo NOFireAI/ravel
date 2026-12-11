@@ -1687,7 +1687,8 @@ stays off by default until both of these pass:
   plan's task T7 states (comment 7462992289).
 
 Until then no production caller changes behaviour, and D0 to D6 describe
-what runs.
+what runs. (The scatter default amendment below turns the route on by
+default in `ravel-server` and records where each of these gates stands.)
 
 ## Correction (2026-12-07): the #4963 correction, the scatter route as built
 
@@ -1698,7 +1699,8 @@ Issue #4963 built the route of the scatter route amendment in
 `crates/ravel-maintain/src/rlog.rs` calls it for a compaction unit that D0
 would send to the two-level merge, when `CompactorConfig::rlog_scatter_route`
 is on. That field is S6's knob, it is off by default, and no command-line
-flag sets it yet. Five statements of the scatter route amendment do not
+flag sets it yet (the scatter default amendment below turns it on by
+default and adds the server's flags). Five statements of the scatter route amendment do not
 describe what was built. This correction states what runs. S3 and S6 stand.
 
 - **S1, step 1: the gatherer.** The spill does not call `RowBlock::gather`.
@@ -1782,8 +1784,9 @@ runs).** Two statements above are narrower than they read.
   taken from, 1.62 times; a synthetic
   bucket of the same width (5,979,022 records, 600 inputs) spilled 3.275
   times. Both are above D2's 1.3, so at the default need the route refuses
-  such a unit with `scratch_need` and the two-level merge builds it. The
-  runs that built through the route set a larger need. Both factors were
+  such a unit with `scratch_need` and the two-level merge builds it (the
+  scatter default amendment below raises the route's default need to 300
+  percent). The runs that built through the route set a larger need. Both factors were
   measured with zstd scratch pieces; the lz4 scratch amendment below gives
   the factors with lz4 pieces.
 - *The memory ceiling.* S2's "rather than running over the ceiling" holds
@@ -1929,7 +1932,9 @@ An operator sizing the scratch the route needs, the scratch volume and
 `--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
 hour allows for the 1.62 rising by a similar ratio until it is measured
 again. Every factor here is above D2's 1.3, so at the default need the
-route still refuses such a unit with `scratch_need`.
+route still refuses such a unit with `scratch_need` (at the 130 percent
+default this amendment had; the scatter default amendment below sets
+300).
 
 ## Amendment (2026-12-10): the run-space input amendment, the scatter route's writer takes constant cells once per run (#3853)
 
@@ -2286,7 +2291,8 @@ worker count (`rlog_scatter_spill_workers`) and group memory
 (`rlog_scatter_group_memory_bytes`), the encode tasks per range worker
 (`rlog_scatter_encode_tasks`) and the scratch need percentage
 (`rlog_scatter_scratch_need_percent`). The first three are unset by
-default and the fourth defaults to D2's 130, so the #4982 correction's
+default and the fourth defaults to D2's 130 (300 since the scatter
+default amendment below), so the #4982 correction's
 derivation holds as written unless one is set.
 
 - A set spill worker count runs as given, even above the core share, and
@@ -2301,3 +2307,128 @@ derivation holds as written unless one is set.
 
 No command-line flag or server option sets the knobs; the profile binary
 `rlog_compaction_profile` does.
+
+## Amendment (2026-12-11): the scatter default amendment, the route on by default with scratch defaults (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4963 correction, the scatter route as built|Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)|Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)" pointer="scatter default amendment" -->
+<!-- amendment-supersedes: phrase="the fourth defaults to D2's 130" pointer="scatter default amendment" -->
+
+Three defaults change, so that a `ravel-server --mode maintain` process with
+no scratch flag builds a many-input logs unit through the scatter route.
+
+**The route is on by default.** `CompactorConfig::rlog_scatter_route`
+defaults to `true`. `ravel-server` takes `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter`, and the later of the two wins.
+`ravel-cli maintain` keeps the route off (`build_compactor_config` in
+`services/ravel-cli/src/maintain.rs` sets it to `false`), so its cost
+report's level split still describes the merge it ran. On a real
+shard-hour of the logs benchmark the two-level merge cost 46.25
+microseconds of CPU per row and the route 20.52 (issue #3853), and the
+route's output is byte-identical to the two-level merge's (the differential
+tests in `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
+and `benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). S2's
+fallback is unchanged: every refusal (`ScatterRefusal::label` in
+`crates/ravel-maintain/src/rlog/scatter.rs` names each one) comes before the
+route's first segment PUT, gives back the route's scratch, and lets the
+two-level merge build the whole unit.
+
+**S6's gates.** S6 set two gates for this default; neither has passed as
+written, and this amendment decides to turn the route on without the
+second.
+
+- The offline differential is met in part. The route and the merge it
+  replaces publish identical bytes on every differential fixture, on the
+  600-input synthetic bucket (scatter against two-level) and on 30 real L0
+  objects of a logs benchmark (scatter against the single-level merge the
+  default ceiling plans for them)
+  (`benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). A
+  differential over a whole real shard-hour has not been run.
+- The four-cycle co-located run has not passed. Co-located runs with the
+  route on were made: 13 units, every one built by the route, over about
+  five hours at 110,000 lines per second with no dropped lines (#3853
+  comment 7485945794); a run at 120,000 lines per second in which every
+  unit was built by the route and compaction fell behind by about 15
+  minutes per hour (#3853 comments 7498018752 and 7500250238); and a ramp
+  with the route on by default in which every unit was built by the route
+  (#3853 comment 7536003188). Those runs used images built from side
+  branches of this work, not from `main`. Compaction keeping up at 120,000
+  lines per second has not been achieved.
+
+The decision: the keep-up score no longer gates this default. It measures
+whether the node has enough CPU for ingest and compaction together, which
+the route improves and does not decide. The route is on by default because
+on a real shard-hour it costs less than half the CPU of the merge it
+replaces (20.52 against 46.25 microseconds per row, issue #3853) and
+publishes the same bytes on every input it has been compared on, and
+because every refusal falls back to the two-level merge and the
+record-count conservation gate at publish (`publish_record` in
+`crates/ravel-maintain/src/publish.rs`) aborts before the compaction record
+is written, so a fault fails toward the two-level merge or toward
+publishing nothing. The whole-hour differential remains owed: it is to be
+run with the first deployment image that carries this default, and its
+result recorded in this ADR. Until then an operator who wants the old path
+passes `--no-maintain-rlog-scatter`.
+
+**The route's need is 300 percent.** `rlog_scatter_scratch_need_percent`
+defaults to 300 (`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT` in
+`crates/ravel-maintain/src/config.rs`), from the lz4 scratch amendment's
+factors: a real shard-hour spilled 1.62 times its stored bytes with zstd
+pieces and is predicted, not re-measured, at 2.3 to 2.6 times with lz4
+pieces, and the synthetic bucket spilled 5.213 times at 256 MiB groups.
+300 is chosen to admit the real-hour shape with margin and still refuse the
+synthetic worst case: a spill that writes past 3 times its stored bytes is
+refused as `scratch_need` and the two-level merge builds the unit. If a real
+hour spills more than the prediction, the cost is the spill work the route
+discards before that refusal, not a wrong or missing output. The two-level
+merge keeps D2's 130 percent: its `scratch_need_percent` in
+`crates/ravel-maintain/src/rlog.rs` does not read the knob (the F10 case of
+the differential tests fails when it does).
+
+**A maintenance process has a scratch directory by default.** Without
+`--maintain-scratch-dir`, a `--mode maintain` process uses
+`ravel-maintain-scratch-<pid>` under the system temporary directory
+(`std::env::temp_dir`, so `TMPDIR` or `/tmp`), creates it at startup and
+logs it once with its source, `default` or `configured`
+(`Cli::resolve_maintain_scratch_dir` and `prepare_maintain_scratch_dir` in
+`services/ravel-server/src/config.rs`). A configured directory wins, and
+the other modes resolve none. The process id is in the name because D2's
+lock refuses a second process in one directory as `scratch_locked`; two
+processes on one host get two directories (the server e2e test
+`a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route`
+holds another process's lock throughout and fails with a default that
+leaves the id out). A process restarted under a new id resolves a new
+directory, so at startup, and only when the default directory is in use, it
+removes every sibling under the temporary directory named exactly
+`ravel-maintain-scratch-<pid>` (decimal digits, nothing after them) whose
+owner is gone: no running process has that id, where `/proc` is mounted,
+and the sweep can take the sibling's `ravel-scratch.lock` without blocking.
+It removes the sibling while holding that lock, skips a sibling whose lock
+is held or whose id is running, leaves a configured directory and any
+other name alone, and logs one line with the count and bytes reclaimed
+(`sweep_stale_default_scratch_dirs` in
+`services/ravel-server/src/maintain_scratch.rs`; its tests cover each
+case). The id check is there because a process takes the lock only at its
+first merge, so a live process that has not merged yet holds no lock.
+
+**Invariant check: no durability and no recovery path depends on the
+scratch directory.**
+
+- Nothing durable is read from it. Extents and runs are read only by the
+  unit that wrote them, inside one run (S4), and the published state is the
+  bucket's immutable L0 objects until the compaction record that names the
+  new segments is published.
+- It is wiped of other processes' units. The first merge that uses the
+  directory takes the process's lock and removes every unit directory there
+  (`lock_scratch_dir` in `crates/ravel-maintain/src/rlog.rs`), and each unit
+  removes its own directory when it ends (`ScratchUnit::close`).
+- A missing or failing scratch falls back or fails closed, never
+  publishes. No configured directory is refused as `no_scratch_dir`
+  (`precheck` in `crates/ravel-maintain/src/rlog/scatter.rs`). A directory
+  removed under a running process is created again before the route locks
+  it (`scatter_merge`). Too little free space at admission is
+  `scratch_headroom`, and a write past the need or past
+  `--maintain-scratch-max-bytes` is `scratch_need` or `scratch_cap`; each
+  falls back to the two-level merge. A scratch I/O error and a directory
+  another process holds are not refusals of the route: the run fails, or the
+  unit is counted under `scratch_locked`, before any compaction record is
+  published, and a later pass tries the bucket again from its L0 objects.
