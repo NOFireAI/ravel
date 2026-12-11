@@ -284,7 +284,8 @@ count at which its estimate fits. When it fits at none:
 - If it can (the compactor setting `rlog_scatter_route` is on, a scratch
   directory is configured, the stored-size segment target is not below the
   memory split target, and the route refused no earlier attempt of the
-  same bucket in this process), it is admitted alone on the share's cores, with the whole
+  same bucket among the last 256 buckets this process's admission
+  remembers), it is admitted alone on the share's cores, with the whole
   merge budget and reason `share_route`. The route's own estimate check
   then decides whether the route builds it; when the route refuses it for
   any reason, the two-level merge runs on those cores, and admission prices
