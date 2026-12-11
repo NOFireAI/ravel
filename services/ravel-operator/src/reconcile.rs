@@ -1688,14 +1688,17 @@ fn probes_on(port: i32) -> (Probe, Probe) {
 /// root filesystem read-only.
 ///
 /// `read_only_root_filesystem` is correct for every container the operator
-/// renders: ravel-server's only local-disk write path is the opt-in ADR-0046
-/// disk cache tier (`--cache-dir`), which the operator renders no flag for, so
-/// the server and the ingest-router run RAM-only and write nothing outside the
-/// read-only mounts the pod already carries (the deployment-key Secret, mounted
-/// read-only). Object storage is the only durable backend, so no rendered
-/// container needs a writable root. A future CRD field that wires `--cache-dir`
-/// must back it with its own writable volume mount, which is writable
-/// independently of the root filesystem.
+/// renders. ravel-server writes local disk in two places. One is the opt-in
+/// ADR-0046 disk cache tier (`--cache-dir`), which the operator renders no
+/// flag for. The other is maintain scratch: `spec.maintain.scratch` mounts its
+/// own writable `emptyDir` and passes `--maintain-scratch-dir`. Without it, a
+/// `--mode maintain` server tries a default directory under `/tmp`. On this
+/// read-only root that fails, the server logs one warning and runs without
+/// scratch (ADR-3853, scatter default amendment). It does not exit. Object
+/// storage is the only durable backend, so no rendered container needs a
+/// writable root. A future CRD field that wires `--cache-dir` must back it with
+/// its own writable volume mount, which is writable independently of the root
+/// filesystem.
 fn container_security_context() -> SecurityContext {
     SecurityContext {
         run_as_non_root: Some(true),

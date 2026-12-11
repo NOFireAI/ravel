@@ -67,6 +67,7 @@ pub mod lifecycle_refresh;
 mod listen;
 pub mod logs_ingest;
 pub mod maintain;
+pub mod maintain_scratch;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mem_stats;
