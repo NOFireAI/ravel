@@ -456,8 +456,10 @@ hand, or re-provision the tenant:
 **Symptom.** Startup error that names a configured and a stored
 garbage-collection value and the rule violated.
 
-**Cause.** A `--gc-*` flag disagrees with the durable `sys/gc` object. In
-maintain mode the horizon and grace must be equal to the stored values. It is
+**Cause.** A `--gc-*` flag disagrees with the durable `sys/gc` object. In a
+process that runs the maintenance loop (`--mode maintain`, and `--mode all`
+without `--disable-maintenance`) the horizon and grace must be equal to the
+stored values. It is
 not sufficient that they satisfy the inequality.
 
 **Confirm.** `ravel-cli gc-config show` prints the stored values and whether
@@ -922,7 +924,7 @@ into it.
 
 ## Maintenance is not running, or not finishing
 
-### No maintain process
+### No process runs maintenance
 
 **Symptom.** Storage keeps growing, retention deletes nothing, and object
 counts per hour stay in the thousands.
