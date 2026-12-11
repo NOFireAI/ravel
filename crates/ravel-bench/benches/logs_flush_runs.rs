@@ -3,8 +3,9 @@
 //! input".
 //!
 //! Replays the cluster-shape fixture's requests, unsorted, into one shard
-//! buffer, cuts it into flushes, and encodes every flush with arms R, RUN-A
-//! and RUN-B in interleaved rounds under the thread CPU clock, on the cluster
+//! buffer, cuts it into flushes, and encodes every flush with arms R,
+//! R-SORTED, RUN-A, RUN-B and RUN-B-CAP in interleaved rounds under the
+//! thread CPU clock, on the cluster
 //! shape and on two bypass shapes. Prints text tables to stderr and one JSON
 //! object to stdout, and exits 1 when any check fails, a byte difference
 //! between the arms first among them.

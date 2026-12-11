@@ -3,18 +3,20 @@
 //! `tests/logs_flush_runs.rs` pins its byte checks small; see
 //! benchmarks/logs-ingest-cpu/README.md.
 //!
-//! One shard buffer's flush, rows in arrival order, is encoded three ways:
+//! One shard buffer's flush, rows in arrival order, is encoded five ways:
 //!
 //! - R, the flush today: the stream-attribute check,
 //!   `ColumnarLogBatch::try_from_rows` over the rows as they arrived, the
 //!   cell batch into the writer, finish.
-//! - RUN-A: the rows put in the order the writer sorts them into, the same
-//!   cell batch built from them, then runs classified on the batch's
-//!   columns and their cells moved out of the cell tier into a run tier.
+//! - R-SORTED: R over the rows put in the order the writer sorts them into.
+//! - RUN-A: the cell batch built in writer order, then runs classified on
+//!   the batch's columns and their cells moved out of the cell tier into a
+//!   run tier.
 //! - RUN-B: the rows put in writer order and classified before any cell is
 //!   built, so a run-form cell is never copied into the cell tier.
+//! - RUN-B-CAP: RUN-B under ADR-3853 R6's starting set cap.
 //!
-//! All three finish the same writer configuration, and their objects must be
+//! All five finish the same writer configuration, and their objects must be
 //! byte-identical.
 
 use std::collections::HashMap;

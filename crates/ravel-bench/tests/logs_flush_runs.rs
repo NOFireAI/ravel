@@ -1,5 +1,5 @@
-//! Byte checks of the run-form flush input prototype (issue #3853): R,
-//! RUN-A and RUN-B write the object `push_columnar` writes, on the edge
+//! Byte checks of the run-form flush input prototype (issue #3853): every
+//! arm writes the object `push_columnar` writes, on the edge
 //! fixture, on random flushes, and on small cluster-shape flushes and their
 //! bypass shapes.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
