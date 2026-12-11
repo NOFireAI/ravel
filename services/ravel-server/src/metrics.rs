@@ -15852,6 +15852,111 @@ mod tests {
             .collect()
     }
 
+    /// Publish `l0s` metrics flushes for `tenant` in ingest hour `hour`, one
+    /// commit record each, unfolded, and, when `compacted` is above 0, an L1
+    /// compaction record in the same bucket naming the first `compacted` of
+    /// them as its inputs.
+    async fn publish_record_cache_bucket(
+        store: &ravel_object_store::memory::MemoryStore,
+        tenant: ravel_types::TenantHash,
+        hour: u32,
+        l0s: u64,
+        compacted: usize,
+    ) {
+        use prost::Message as _;
+        use ravel_commit::publish::{self, RetryPolicy};
+        use ravel_commit::record::{self, NewCommitRecord};
+        use ravel_object_store::{ObjectStoreBackend as _, PutOptions};
+        use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionPart, CompactionRecord};
+
+        let start = i64::from(hour) * DECODED_CACHE_NS_PER_HOUR;
+        let mut inputs = Vec::new();
+        for seq in 1..=l0s {
+            let created = start + DECODED_CACHE_NS_PER_HOUR / 2 + i64::try_from(seq).expect("seq");
+            let writer_id = uuid::Uuid::new_v4();
+            let payload = format!("segment-{hour}-{seq}-{writer_id}").into_bytes();
+            let commit = record::build(NewCommitRecord {
+                tenant_hash: tenant,
+                signal: Signal::Metrics,
+                shard: 0,
+                writer_id,
+                writer_epoch: 1,
+                writer_seq: seq,
+                object_size: payload.len() as u64,
+                content_hash: *blake3::hash(&payload).as_bytes(),
+                sample_count: 1,
+                series_count: 1,
+                min_event_ts_ns: created - 1_000,
+                max_event_ts_ns: created,
+                min_ingest_ts_ns: created - 1_000,
+                max_ingest_ts_ns: created,
+                segment_format_version: 1,
+                created_unix_ns: created,
+                ingest_hour_bucket: hour,
+            })
+            .expect("valid commit record");
+            publish::publish(store, &commit, &RetryPolicy::default())
+                .await
+                .expect("publish commit record");
+            inputs.push(commit);
+        }
+        if compacted == 0 {
+            return;
+        }
+        let compaction = CompactionRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard: 0,
+            ingest_hour_bucket: hour,
+            level: 1,
+            inputs: inputs
+                .iter()
+                .take(compacted)
+                .map(|commit| CompactionInputIdentity {
+                    writer_id: commit.writer_id.clone(),
+                    writer_epoch: commit.writer_epoch,
+                    writer_seq: commit.writer_seq,
+                })
+                .collect(),
+            input_set_hash: vec![0x3c; 32],
+            parts: vec![CompactionPart {
+                part_index: 0,
+                first_series_id: vec![0u8; 16],
+                last_series_id: vec![0xff; 16],
+                content_hash: vec![0x5d; 32],
+                object_size: 4096,
+                sample_count: 2,
+                series_count: 1,
+                run_count: 2,
+                min_event_ts_ns: inputs[0].min_event_ts_ns,
+                max_event_ts_ns: inputs[compacted - 1].max_event_ts_ns,
+                segment_format_version: 1,
+                declared_column_stats: Vec::new(),
+            }],
+            created_unix_ns: start + DECODED_CACHE_NS_PER_HOUR - 1,
+            superseded_record_key: String::new(),
+        };
+        let key = ravel_commit::keys::compaction_record_key_for(&compaction)
+            .expect("compaction record key");
+        store
+            .put(
+                &key,
+                compaction.encode_to_vec().into(),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put compaction record");
+    }
+
+    /// The range covering ingest hour `hour`.
+    fn record_cache_hour_range(hour: u32) -> ravel_types::TimeRange {
+        ravel_types::TimeRange {
+            start_ns: i64::from(hour) * DECODED_CACHE_NS_PER_HOUR,
+            end_ns: (i64::from(hour) + 1) * DECODED_CACHE_NS_PER_HOUR - 1,
+        }
+    }
+
     /// Issue #3244: after one pruned resolve on the server's default
     /// (unlimited) catalog budget, `/metrics` renders exactly one
     /// `ravel_catalog_decoded_cache_reserved_bytes` sample per cache, each
@@ -15935,20 +16040,23 @@ mod tests {
         );
     }
 
-    /// Issue #3513: after a resolve over `RECORDS` unfolded commit records,
-    /// `/metrics` renders the record-cache gauges from the live catalog: the
-    /// commit cache holds `RECORDS` entries charged 896 bytes each (864 for
-    /// the record, 32 for its derivation slot), and the compaction cache,
-    /// which no L1 record reached, renders both families at 0.
+    /// Issue #3513: after a resolve over `RECORDS` unfolded commit records and
+    /// an L1 compaction record over two of them, `/metrics` renders the
+    /// record-cache gauges from the live catalog: the commit cache holds
+    /// `RECORDS` entries charged 896 bytes each (864 for the record, 32 for
+    /// its derivation slot), and the compaction cache holds the one L1 record,
+    /// charged 902 bytes.
     ///
     /// Prove-the-test: render `entries * RECORD_CACHE_ENTRY_BYTES` as the held
-    /// bytes and the commit line reads 5400 against 5376.
+    /// bytes and the commit line reads 5400 against 5376, the compaction line
+    /// 900 against 902.
     #[tokio::test]
     async fn record_cache_gauges_render_the_live_catalogs_charged_bytes() {
         const RECORDS: u64 = 6;
+        const COMPACTION_CHARGE: u64 = 902;
         let tenant = ravel_types::TenantHash([0x71; 16]);
         let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
-        publish_decoded_cache_segments(&store, tenant, RECORDS).await;
+        publish_record_cache_bucket(&store, tenant, DECODED_CACHE_SEALED_HOUR, RECORDS, 2).await;
         let catalog = ravel_catalog::Catalog::new(
             std::sync::Arc::clone(&store) as _,
             ravel_catalog::CatalogConfig {
@@ -15980,7 +16088,11 @@ mod tests {
             )
             .await
             .expect("resolve");
-        assert_eq!(snapshot.segments.len(), RECORDS as usize);
+        assert_eq!(
+            snapshot.segments.len(),
+            RECORDS as usize - 1,
+            "the L1 part replaces its two inputs"
+        );
 
         let charged = 896 * RECORDS;
         assert_ne!(
@@ -15988,19 +16100,24 @@ mod tests {
             RECORDS * ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
             "the fixture tells charged bytes from the planning rate"
         );
+        assert_ne!(
+            COMPACTION_CHARGE,
+            ravel_catalog::RECORD_CACHE_ENTRY_BYTES,
+            "the fixture tells the compaction charge from the planning rate"
+        );
         let lines = rendered_catalog_lines(&catalog);
         assert_eq!(
             samples_of(&lines, held),
             vec![
                 format!("{held}{{mode=\"query\",cache=\"commit\"}} {charged}"),
-                format!("{held}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                format!("{held}{{mode=\"query\",cache=\"compaction\"}} {COMPACTION_CHARGE}"),
             ]
         );
         assert_eq!(
             samples_of(&lines, entries),
             vec![
                 format!("{entries}{{mode=\"query\",cache=\"commit\"}} {RECORDS}"),
-                format!("{entries}{{mode=\"query\",cache=\"compaction\"}} 0"),
+                format!("{entries}{{mode=\"query\",cache=\"compaction\"}} 1"),
             ]
         );
         for family in [held, entries] {
@@ -16020,74 +16137,158 @@ mod tests {
         }
     }
 
+    /// The `ravel_catalog_record_cache_{hits,misses,evictions}_total` samples
+    /// `render_catalog_family` writes in `Mode::Query`, in render order, for
+    /// each cache's `[hits, misses, tenant_ceiling evictions, process_budget
+    /// evictions]`.
+    fn record_cache_counter_samples(commit: [u64; 4], compaction: [u64; 4]) -> Vec<String> {
+        let caches = [("commit", commit), ("compaction", compaction)];
+        let mut lines = Vec::new();
+        for (family, at) in [("hits", 0), ("misses", 1)] {
+            for (cache, values) in caches {
+                lines.push(format!(
+                    "ravel_catalog_record_cache_{family}_total{{mode=\"query\",cache=\"{cache}\"}} {}",
+                    values[at]
+                ));
+            }
+        }
+        for (cache, values) in caches {
+            for (reason, at) in [("tenant_ceiling", 2), ("process_budget", 3)] {
+                lines.push(format!(
+                    "ravel_catalog_record_cache_evictions_total{{mode=\"query\",cache=\"{cache}\",\
+                     reason=\"{reason}\"}} {}",
+                    values[at]
+                ));
+            }
+        }
+        lines
+    }
+
     /// ADR-3513, process-wide budget amendment: the record caches' hit, miss
-    /// and eviction counters render from the live catalog. A cold resolve over
-    /// `RECORDS` unfolded commit records misses each of them once and evicts
-    /// nothing; a second resolve hits each once. The compaction cache, which
-    /// no L1 record reached, renders every sample at 0, and the evictions
-    /// family renders both reasons for both caches.
+    /// and eviction counters render from the live catalog. Within each cache
+    /// the four samples differ, and each family's two caches differ, so a
+    /// sample read off the wrong counter, the wrong cache or the wrong reason
+    /// does not match.
     ///
-    /// Prove-the-test: render `counters.hits` as the misses sample and the
-    /// cold commit line reads 0 against 6.
+    /// The catalog holds each tenant's caches to 3 entries and 2,700 bytes
+    /// apiece (a commit entry here is charged 896 bytes, so the commit cache
+    /// holds 3; a compaction entry over two inputs 902, so the compaction
+    /// cache holds 2), under a process budget of 4,492 bytes with a 1-byte
+    /// floor, so a cache holding two entries or more can give one up to the
+    /// budget. With no ingest lag a resolve lists no hour before its own, and
+    /// each hour is published just before its first resolve, so each resolve
+    /// lists one bucket of one tenant. It looks every listed commit record up
+    /// once and every compaction record up twice; on a cold bucket the second
+    /// lookup is a hit.
+    ///
+    /// - Tenant A, hour 1: 4 commit records and a compaction record over two
+    ///   of them. Commit: 4 misses, 1 eviction to the ceiling. Compaction: 1
+    ///   miss, 1 hit.
+    /// - Tenant A, hours 2 to 5: 2 commit records and a compaction record over
+    ///   both, each hour. Commit: 2 misses and 2 ceiling evictions an hour.
+    ///   Compaction: 1 miss and 1 hit an hour, and from hour 3 on a third
+    ///   record evicts the oldest to the ceiling. Tenant A then holds
+    ///   3 × 896 + 2 × 902 = 4,492 bytes, the whole budget.
+    /// - Tenant A, hour 5 again: 2 commit hits, 2 compaction hits.
+    /// - Tenant B: 3 commit records, 3 misses. Each admission takes the
+    ///   process total over the budget and evicts the least recently used
+    ///   entry of a cache that can give one up: A's hour-4 commit record, then
+    ///   A's hour-4 compaction record, then one of A's hour-5 commit records.
+    /// - Tenant B again: 3 commit hits.
     #[tokio::test]
     async fn record_cache_counters_render_the_live_catalogs_lookups() {
-        const RECORDS: u64 = 6;
-        let tenant = ravel_types::TenantHash([0x72; 16]);
+        let a = ravel_types::TenantHash([0x72; 16]);
+        let b = ravel_types::TenantHash([0x73; 16]);
+        let last = DECODED_CACHE_SEALED_HOUR;
+        let first = last - 4;
         let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
-        publish_decoded_cache_segments(&store, tenant, RECORDS).await;
         let catalog = ravel_catalog::Catalog::new(
             std::sync::Arc::clone(&store) as _,
             ravel_catalog::CatalogConfig {
                 shard_count: 1,
-                record_cache_budget: Some(ravel_catalog::RecordCacheBudget::new(90_000_000)),
+                max_ingest_lag_ns: 0,
+                cache_capacity_per_tenant: 3,
+                record_cache_budget: Some(ravel_catalog::RecordCacheBudget {
+                    process_max_bytes: 4_492,
+                    floor_bytes_per_cache: 1,
+                    per_tenant_ceiling: true,
+                }),
                 ..ravel_catalog::CatalogConfig::default()
             },
         )
         .expect("catalog");
-        let hits = "ravel_catalog_record_cache_hits_total";
-        let misses = "ravel_catalog_record_cache_misses_total";
-        let evictions = "ravel_catalog_record_cache_evictions_total";
-        let resolve = || async {
-            catalog
-                .resolve(
-                    &tenant,
-                    Signal::Metrics,
-                    decoded_cache_range(),
-                    &[],
-                    decoded_cache_now_ns(),
-                )
-                .await
-                .expect("resolve")
-        };
-        let counter_lines = |lines: &[String], family: &str, commit: u64| {
-            assert_eq!(
-                samples_of(lines, family),
-                vec![
-                    format!("{family}{{mode=\"query\",cache=\"commit\"}} {commit}"),
-                    format!("{family}{{mode=\"query\",cache=\"compaction\"}} 0"),
-                ]
-            );
-        };
-
-        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
-        let lines = rendered_catalog_lines(&catalog);
-        counter_lines(&lines, misses, RECORDS);
-        counter_lines(&lines, hits, 0);
-
-        assert_eq!(resolve().await.segments.len(), RECORDS as usize);
-        let lines = rendered_catalog_lines(&catalog);
-        counter_lines(&lines, misses, RECORDS);
-        counter_lines(&lines, hits, RECORDS);
-        let mut expected = Vec::new();
-        for cache in ["commit", "compaction"] {
-            for reason in ["tenant_ceiling", "process_budget"] {
-                expected.push(format!(
-                    "{evictions}{{mode=\"query\",cache=\"{cache}\",reason=\"{reason}\"}} 0"
-                ));
+        let resolve = |tenant: ravel_types::TenantHash, hour: u32| {
+            let catalog = &catalog;
+            async move {
+                catalog
+                    .resolve(
+                        &tenant,
+                        Signal::Metrics,
+                        record_cache_hour_range(hour),
+                        &[],
+                        decoded_cache_now_ns(),
+                    )
+                    .await
+                    .expect("resolve")
+                    .segments
+                    .len()
             }
+        };
+        let counters = |lines: &[String]| {
+            [
+                "ravel_catalog_record_cache_hits_total",
+                "ravel_catalog_record_cache_misses_total",
+                "ravel_catalog_record_cache_evictions_total",
+            ]
+            .iter()
+            .flat_map(|family| samples_of(lines, family))
+            .collect::<Vec<_>>()
+        };
+
+        publish_record_cache_bucket(&store, a, first, 4, 2).await;
+        assert_eq!(resolve(a, first).await, 3, "one L1 part and 2 L0s");
+        for hour in first + 1..=last {
+            publish_record_cache_bucket(&store, a, hour, 2, 2).await;
+            assert_eq!(resolve(a, hour).await, 1, "the L1 part alone");
         }
-        assert_eq!(samples_of(&lines, evictions), expected);
-        for family in [hits, misses, evictions] {
+        let lines = rendered_catalog_lines(&catalog);
+        assert_eq!(
+            counters(&lines),
+            record_cache_counter_samples([0, 12, 9, 0], [5, 5, 3, 0])
+        );
+        assert_eq!(
+            samples_of(&lines, "ravel_catalog_record_cache_held_bytes"),
+            vec![
+                "ravel_catalog_record_cache_held_bytes{mode=\"query\",cache=\"commit\"} 2688",
+                "ravel_catalog_record_cache_held_bytes{mode=\"query\",cache=\"compaction\"} 1804",
+            ],
+            "tenant A fills the 4,492-byte budget"
+        );
+
+        assert_eq!(resolve(a, last).await, 1);
+        assert_eq!(
+            counters(&rendered_catalog_lines(&catalog)),
+            record_cache_counter_samples([2, 12, 9, 0], [7, 5, 3, 0])
+        );
+
+        publish_record_cache_bucket(&store, b, last, 3, 0).await;
+        assert_eq!(resolve(b, last).await, 3);
+        assert_eq!(
+            counters(&rendered_catalog_lines(&catalog)),
+            record_cache_counter_samples([2, 15, 9, 2], [7, 5, 3, 1])
+        );
+
+        assert_eq!(resolve(b, last).await, 3);
+        let lines = rendered_catalog_lines(&catalog);
+        assert_eq!(
+            counters(&lines),
+            record_cache_counter_samples([5, 15, 9, 2], [7, 5, 3, 1])
+        );
+        for family in [
+            "ravel_catalog_record_cache_hits_total",
+            "ravel_catalog_record_cache_misses_total",
+            "ravel_catalog_record_cache_evictions_total",
+        ] {
             for header in [
                 format!("# TYPE {family} counter"),
                 format!("# HELP {family} "),

@@ -4293,8 +4293,11 @@ recency order, so a process-wide budget (`record_cache_budget`, set from
 place of the per-tenant bound unless the per-tenant flag is also set (step 2
 above). Each record cache counts its hits, misses and evictions, the
 evictions by reason (`Catalog::commit_record_cache_counters`,
-`Catalog::compaction_record_cache_counters`). `PartCache` and `PostingsCache` are bounded by their entry count
-alone and evict by insertion order. `HeadCache` additionally carries a
+`Catalog::compaction_record_cache_counters`). `PartCache` and `PostingsCache`
+evict least-recently-used: each tenant to its entry cap
+(`snapshot_cache_parts`, `postings_cache_entries`) and, when
+`decoded_cache_max_bytes` is set, both caches together to that byte bound.
+`HeadCache` additionally carries a
 process-wide capacity bound (`head_cache_capacity`, default 10,000 (tenant,
 signal) entries, FIFO eviction). An entry recording a
 missing HEAD counts against the same bound, but when the cache is full a new
