@@ -9,8 +9,12 @@ timing and preconditions of every sweep rule.
 Only a process that runs the maintenance loop runs compaction, retention, the
 sweep, and the scrubber: a `maintain` mode process, and an `all` mode process
 not started with `--disable-maintenance`. A deployment with no such process
-never deletes an object: its L0 segments accumulate unmerged, retention windows have
-no effect, and nothing reclaims storage. See
+deletes no durable data: its L0 segments accumulate unmerged, retention
+windows have no effect, and nothing reclaims storage. It still deletes
+mutable per-process and scratch objects: a `gateway` or `all` process's
+admission reconcile reaps the admission snapshots of dead ingest processes,
+and the bucket probe of an HTTP Parquet table statement in a `query` or
+`all` process deletes the scratch object it wrote under `sys/pq-probe/`. See
 docs/guides/operations/maintenance.md.
 
 ## The sweep and its anchors

@@ -290,8 +290,9 @@ process unless it is started with `--disable-maintenance`.
 evaluation and the maintenance loop in one process. Started with
 `--disable-maintenance`, it does not compact, expire, or sweep anything. A
 deployment with no process that runs the maintenance loop deletes no durable
-data, and its L0 segments accumulate unmerged. Its one delete is the reap of
-dead ingest processes' admission snapshots. The quickstart stack runs one
+data, and its L0 segments accumulate unmerged. It still deletes two kinds of
+mutable scratch state: dead ingest processes' admission snapshots, and the
+probe object of an HTTP Parquet table statement. The quickstart stack runs one
 `all` mode process, which maintains its bucket on its own.
 
 Maintenance supervisors derive the tenant set from storage by listing tenant

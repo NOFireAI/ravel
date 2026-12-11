@@ -207,9 +207,9 @@ pub fn check_required_capabilities(
     }
 }
 
-/// Backward-compatible mandatory-only check (every non-maintain mode). Kept as
-/// a thin wrapper over [`check_capabilities`] for callers and tests that only
-/// care about the always-mandatory set.
+/// Backward-compatible mandatory-only check (every process that runs no
+/// maintenance loop). Kept as a thin wrapper over [`check_capabilities`] for
+/// callers and tests that only care about the always-mandatory set.
 pub fn check_mandatory_capabilities(
     backend: &dyn ObjectStoreBackend,
 ) -> Result<(), UnsatisfiedCapabilities> {
@@ -804,9 +804,9 @@ mod tests {
     /// `S3Store` permanently reports as unsupported (`object_store` 0.14 has
     /// no way to put a caller-supplied CRC32C on the wire). This stub
     /// reports exactly the S3Store/MemoryStore-shaped set: every mandatory
-    /// flag, no `upload_checksum`, no `multipart`. It must pass the
-    /// non-maintain gate, and `upload_checksum` must not be requestable by
-    /// any mode.
+    /// flag, no `upload_checksum`, no `multipart`. It must pass the gate of a
+    /// process that runs no maintenance loop, and `upload_checksum` must not
+    /// be requestable by any mode.
     #[test]
     fn s3_shaped_backend_missing_only_upload_checksum_and_multipart_now_starts() {
         let caps = Capabilities {
@@ -836,8 +836,9 @@ mod tests {
     }
 
     /// The real `S3Store`, not a stub: the backend `--store s3` builds must
-    /// satisfy the startup gate for every non-maintain mode. `S3Store::new`
-    /// only validates configuration, so this needs no endpoint.
+    /// satisfy the startup gate of every process that runs no maintenance
+    /// loop. `S3Store::new` only validates configuration, so this needs no
+    /// endpoint.
     #[test]
     fn s3_store_satisfies_mandatory_capabilities() {
         let store = S3Store::new(S3Config {
@@ -1025,7 +1026,9 @@ mod tests {
     #[test]
     fn non_maintain_modes_do_not_require_multipart() {
         // multipart is NOT globally mandatory: the always-mandatory set (no
-        // multipart) must satisfy every non-maintain mode.
+        // multipart) must satisfy the per-mode view of every mode but
+        // maintain. A maintaining `all` process needs multipart; the next
+        // test checks that through `required_capabilities_for`.
         let backend = StubBackend {
             caps: Capabilities::mandatory(),
         };
