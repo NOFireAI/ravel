@@ -336,7 +336,7 @@ pub struct RecordCacheCounters {
 }
 
 /// Which of the two record caches an operation is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Side {
     Commit = 0,
     Compaction = 1,
@@ -512,16 +512,19 @@ impl RecordCaches {
         self.state.lock().charged_total
     }
 
-    /// Each non-empty partition's charge and its least recently used entry's
-    /// charge, both caches.
+    /// Every non-empty partition of both caches: which cache, which tenant,
+    /// its charge, and its least recently used entry's charge.
     #[cfg(test)]
-    fn partitions(&self) -> Vec<(u64, u64)> {
+    fn partitions(&self) -> Vec<(Side, TenantHash, u64, u64)> {
         let state = self.state.lock();
-        let commit = state.commit.values().filter_map(|p| Some((p.charged(), p.lru()?.1)));
+        let commit = state
+            .commit
+            .iter()
+            .filter_map(|(t, p)| Some((Side::Commit, *t, p.charged(), p.lru()?.1)));
         let compaction = state
             .compaction
-            .values()
-            .filter_map(|p| Some((p.charged(), p.lru()?.1)));
+            .iter()
+            .filter_map(|(t, p)| Some((Side::Compaction, *t, p.charged(), p.lru()?.1)));
         commit.chain(compaction).collect()
     }
 }
@@ -4784,5 +4787,370 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod process_budget_tests {
+    //! The process-wide record-cache budget (ADR-3513, process-wide budget
+    //! amendment): one byte budget over both caches of every tenant, a
+    //! per-cache floor eviction never takes a tenant below, and least recently
+    //! used order across tenants and caches above the floors.
+
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn record(tenant: TenantHash) -> Arc<CommitRecord> {
+        Arc::new(CommitRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_proto::commit::v1::Signal::Logs as i32,
+            writer_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            content_hash: vec![0; 32],
+            segment_format_version: 1,
+            ..Default::default()
+        })
+    }
+
+    fn wide_record(tenant: TenantHash, columns: usize) -> Arc<CommitRecord> {
+        let mut wide = (*record(tenant)).clone();
+        wide.declared_column_stats = (0..columns)
+            .map(|i| ravel_proto::commit::v1::DeclaredColumnMinMax {
+                name: format!("c{i:03}"),
+                declared_type: 1,
+                ..Default::default()
+            })
+            .collect();
+        Arc::new(wide)
+    }
+
+    fn compaction(tenant: TenantHash, inputs: usize) -> Arc<CompactionRecord> {
+        Arc::new(CompactionRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_proto::commit::v1::Signal::Logs as i32,
+            level: 1,
+            inputs: (0..inputs)
+                .map(|i| ravel_proto::commit::v1::CompactionInputIdentity {
+                    writer_id: uuid::Uuid::from_u128(i as u128).to_string(),
+                    writer_epoch: 1,
+                    writer_seq: i as u64,
+                })
+                .collect(),
+            input_set_hash: vec![0; 32],
+            ..Default::default()
+        })
+    }
+
+    /// Every key the tests use has the same length, so every plain record is
+    /// charged the same.
+    fn key(prefix: char, i: usize) -> String {
+        format!("{prefix}{i:04}")
+    }
+
+    /// What one plain record under a [`key`] is charged.
+    fn entry_bytes() -> u64 {
+        commit_entry_admitted_bytes(&key('k', 0), &record(TenantHash([0; 16])))
+    }
+
+    fn budget(process_max_bytes: u64, floor_bytes_per_cache: u64) -> RecordCacheBudget {
+        RecordCacheBudget {
+            process_max_bytes,
+            floor_bytes_per_cache,
+            per_tenant_ceiling: false,
+        }
+    }
+
+    /// A per-tenant bound the process budget ignores unless the ceiling is
+    /// set: one entry.
+    const TENANT_CAPACITY: usize = 1;
+    const TENANT_MAX_BYTES: u64 = 1;
+
+    fn insert(cache: &RecordCache, tenant: TenantHash, key: String) {
+        cache.insert(
+            tenant,
+            key,
+            record(tenant),
+            1,
+            TENANT_CAPACITY,
+            TENANT_MAX_BYTES,
+        );
+    }
+
+    fn held(cache: &RecordCache, tenant: &TenantHash, prefix: char, n: usize) -> Vec<usize> {
+        (0..n)
+            .filter(|&i| cache.contains(tenant, &key(prefix, i)))
+            .collect()
+    }
+
+    /// A busy tenant growing past the budget evicts, in least recently used
+    /// order over both tenants, the quiet tenant's entries above its floor and
+    /// its own cold entries, and never takes the quiet tenant below its floor.
+    ///
+    /// Floor one entry, budget ten. Recency, oldest first, after the setup:
+    /// q0 q1 q2 q3 b0 b1 b2 b3 q4 q5 (q4 and q5 read again after b3). Busy
+    /// inserts b4..b13, one eviction each: q0..q3 (older than any busy
+    /// entry), then b0..b3 (older than q4), then q4 (the quiet tenant's last
+    /// entry above its floor), then b4, since the quiet tenant is at its floor.
+    #[test]
+    fn a_busy_tenant_evicts_in_lru_order_and_never_below_the_quiet_tenants_floor() {
+        let e = entry_bytes();
+        let (cache, _) = RecordCaches::split(Some(budget(10 * e, e)));
+        let quiet = TenantHash([1; 16]);
+        let busy = TenantHash([2; 16]);
+        let accounting = QueryAccounting::new();
+        for i in 0..6 {
+            insert(&cache, quiet, key('q', i));
+        }
+        for i in 0..4 {
+            insert(&cache, busy, key('b', i));
+        }
+        assert!(cache.get(&quiet, &key('q', 4), &accounting).is_some());
+        assert!(cache.get(&quiet, &key('q', 5), &accounting).is_some());
+        assert_eq!(cache.shared().charged_total(), 10 * e, "at the budget");
+        assert_eq!(cache.counters().evictions_process_budget, 0);
+
+        let mut expected_victims: Vec<(char, usize)> = Vec::new();
+        expected_victims.extend((0..4).map(|i| ('q', i)));
+        expected_victims.extend((0..4).map(|i| ('b', i)));
+        expected_victims.push(('q', 4));
+        expected_victims.push(('b', 4));
+        for (step, victim) in expected_victims.iter().enumerate() {
+            insert(&cache, busy, key('b', 4 + step));
+            let (prefix, i) = *victim;
+            let owner = if prefix == 'q' { &quiet } else { &busy };
+            assert!(
+                !cache.contains(owner, &key(prefix, i)),
+                "insert of b{} evicts {prefix}{i}",
+                4 + step
+            );
+            assert!(cache.shared().charged_total() <= 10 * e);
+            assert!(
+                cache.charged_bytes(&quiet) >= e,
+                "the quiet tenant never goes below its floor"
+            );
+        }
+        assert_eq!(held(&cache, &quiet, 'q', 6), vec![5], "the floor stays");
+        assert_eq!(held(&cache, &busy, 'b', 14), (5..14).collect::<Vec<_>>());
+        assert_eq!(cache.entry_count(&quiet), 1);
+        assert_eq!(cache.entry_count(&busy), 9);
+        let counters = cache.counters();
+        assert_eq!(counters.evictions_process_budget, 10);
+        assert_eq!(counters.evictions_tenant_ceiling, 0);
+        assert_eq!(counters.hits, 2);
+        assert_eq!(counters.misses, 0);
+    }
+
+    /// When the floors of every tenant add up past the budget, the floors
+    /// win: each tenant keeps its floor and the total stays above the budget.
+    /// Three tenants at a four-entry floor against a ten-entry budget hold
+    /// twelve entries.
+    #[test]
+    fn floors_win_when_tenants_times_floor_exceed_the_budget() {
+        let e = entry_bytes();
+        let (cache, _) = RecordCaches::split(Some(budget(10 * e, 4 * e)));
+        let tenants = [TenantHash([1; 16]), TenantHash([2; 16]), TenantHash([3; 16])];
+        for i in 0..6 {
+            for tenant in tenants {
+                insert(&cache, tenant, key('k', i));
+                assert!(
+                    cache.charged_bytes(&tenant) >= (i as u64 + 1).min(4) * e,
+                    "no tenant is taken below its floor"
+                );
+            }
+        }
+        for tenant in &tenants {
+            assert_eq!(cache.entry_count(tenant), 4, "each tenant holds its floor");
+            assert_eq!(held(&cache, tenant, 'k', 6), vec![2, 3, 4, 5]);
+        }
+        assert_eq!(cache.shared().charged_total(), 12 * e, "above the budget");
+        assert_eq!(cache.counters().evictions_process_budget, 6);
+    }
+
+    /// With the per-tenant ceiling set, a tenant is still held to its entry
+    /// bound under a process budget that would hold far more.
+    #[test]
+    fn the_per_tenant_ceiling_binds_under_a_larger_process_budget() {
+        let e = entry_bytes();
+        let tenant = TenantHash([1; 16]);
+        for (ceiling, expected) in [(true, 5), (false, 8)] {
+            let (cache, _) = RecordCaches::split(Some(RecordCacheBudget {
+                per_tenant_ceiling: ceiling,
+                ..budget(1_000 * e, 0)
+            }));
+            for i in 0..8 {
+                cache.insert(tenant, key('k', i), record(tenant), 1, 5, 5 * 900);
+            }
+            assert_eq!(cache.entry_count(&tenant), expected, "ceiling={ceiling}");
+            let counters = cache.counters();
+            assert_eq!(counters.evictions_tenant_ceiling, 8 - expected as u64);
+            assert_eq!(counters.evictions_process_budget, 0);
+        }
+    }
+
+    /// One budget covers both caches: a compaction entry is evicted by commit
+    /// admissions once it is the least recently used entry above a floor, and
+    /// a compaction read refreshes its recency.
+    #[test]
+    fn the_budget_spans_both_caches_in_one_lru_order() {
+        let e = entry_bytes();
+        let tenant = TenantHash([1; 16]);
+        let c = compaction(tenant, 4);
+        let ce = compaction_entry_resident_bytes(&key('c', 0), &c);
+        let (commits, compactions) = RecordCaches::split(Some(budget(3 * e + 2 * ce, 0)));
+        let accounting = QueryAccounting::new();
+        compactions.insert(tenant, key('c', 0), c.clone(), 1, 1, 1);
+        compactions.insert(tenant, key('c', 1), c.clone(), 1, 1, 1);
+        for i in 0..3 {
+            insert(&commits, tenant, key('k', i));
+        }
+        assert!(compactions.get(&tenant, &key('c', 0), &accounting).is_some());
+        insert(&commits, tenant, key('k', 3));
+        assert_eq!(compactions.entry_count(&tenant), 1, "c1 was least recent");
+        assert!(compactions.get(&tenant, &key('c', 0), &accounting).is_some());
+        assert!(compactions.get(&tenant, &key('c', 1), &accounting).is_none());
+        assert_eq!(commits.entry_count(&tenant), 4);
+        assert_eq!(compactions.counters().evictions_process_budget, 1);
+        assert_eq!(compactions.counters().hits, 2);
+        assert_eq!(compactions.counters().misses, 1);
+        assert_eq!(commits.counters().evictions_process_budget, 0);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Commit { tenant: u8, key: u8, columns: u8 },
+        Compaction { tenant: u8, key: u8, inputs: u8 },
+        GetCommit { tenant: u8, key: u8 },
+        GetCompaction { tenant: u8, key: u8 },
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0u8..4, 0u8..40, 0u8..6).prop_map(|(tenant, key, columns)| Op::Commit {
+                tenant,
+                key,
+                columns
+            }),
+            (0u8..4, 0u8..10, 0u8..12).prop_map(|(tenant, key, inputs)| Op::Compaction {
+                tenant,
+                key,
+                inputs
+            }),
+            (0u8..4, 0u8..40).prop_map(|(tenant, key)| Op::GetCommit { tenant, key }),
+            (0u8..4, 0u8..10).prop_map(|(tenant, key)| Op::GetCompaction { tenant, key }),
+        ]
+    }
+
+    /// The largest charge any [`Op`] admits: a commit record with five
+    /// declared columns, or a compaction record with eleven inputs.
+    fn max_entry_bytes() -> u64 {
+        let t = TenantHash([0; 16]);
+        commit_entry_admitted_bytes(&key('k', 0), &wide_record(t, 5))
+            .max(compaction_entry_resident_bytes(&key('c', 0), &compaction(t, 11)))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Under any interleaving of tenants, admissions to either cache and
+        /// lookups, once a call returns:
+        /// - a lookup, or an admission of a key already held, leaves the total
+        ///   unchanged (it can reorder recency, so it is not where eviction
+        ///   runs);
+        /// - after an admission that charged bytes, the total is within the
+        ///   budget, or no partition can give up its least recently used
+        ///   entry and keep its floor;
+        /// - no partition the call shrank is below its floor;
+        /// - when the budget holds every partition's floor plus its largest
+        ///   entry (eight partitions here), the total is within the budget.
+        #[test]
+        fn charged_bytes_stay_within_the_budget_or_the_floors(
+            budget_entries in 0u64..40,
+            floor_entries in 0u64..6,
+            ops in proptest::collection::vec(op(), 1..200),
+        ) {
+            let e = entry_bytes();
+            let process_max_bytes = budget_entries * e;
+            let floor = floor_entries * e;
+            let (commits, compactions) =
+                RecordCaches::split(Some(budget(process_max_bytes, floor)));
+            let shared = commits.shared();
+            let floors_fit = process_max_bytes >= 8 * (floor + max_entry_bytes());
+            let accounting = QueryAccounting::new();
+            for op in ops {
+                let total_before = shared.charged_total();
+                let before: HashMap<(Side, TenantHash), u64> = shared
+                    .partitions()
+                    .into_iter()
+                    .map(|(side, tenant, charged, _)| ((side, tenant), charged))
+                    .collect();
+                match op {
+                    Op::Commit { tenant, key: k, columns } => {
+                        let t = TenantHash([tenant; 16]);
+                        commits.insert(
+                            t,
+                            key('k', usize::from(k)),
+                            wide_record(t, usize::from(columns)),
+                            1,
+                            TENANT_CAPACITY,
+                            TENANT_MAX_BYTES,
+                        );
+                    }
+                    Op::Compaction { tenant, key: k, inputs } => {
+                        let t = TenantHash([tenant; 16]);
+                        compactions.insert(
+                            t,
+                            key('c', usize::from(k)),
+                            compaction(t, usize::from(inputs)),
+                            1,
+                            TENANT_CAPACITY,
+                            TENANT_MAX_BYTES,
+                        );
+                    }
+                    Op::GetCommit { tenant, key: k } => {
+                        let _ = commits.get(&TenantHash([tenant; 16]), &key('k', usize::from(k)), &accounting);
+                    }
+                    Op::GetCompaction { tenant, key: k } => {
+                        let _ = compactions.get(&TenantHash([tenant; 16]), &key('c', usize::from(k)), &accounting);
+                    }
+                }
+                let after = shared.partitions();
+                let total = shared.charged_total();
+                prop_assert_eq!(
+                    total,
+                    after.iter().map(|(_, _, charged, _)| charged).sum::<u64>()
+                );
+                let none_evictable = after
+                    .iter()
+                    .all(|(_, _, charged, lru)| charged.saturating_sub(*lru) < floor);
+                let admitted = before.len() != after.len()
+                    || after.iter().any(|(side, tenant, charged, _)| {
+                        before.get(&(*side, *tenant)).is_none_or(|was| charged != was)
+                    });
+                if admitted {
+                    prop_assert!(total <= process_max_bytes || none_evictable);
+                } else {
+                    prop_assert_eq!(total, total_before);
+                }
+                if floors_fit {
+                    prop_assert!(total <= process_max_bytes);
+                }
+                for (side, tenant, charged, _) in &after {
+                    if let Some(was) = before.get(&(*side, *tenant))
+                        && charged < was
+                    {
+                        prop_assert!(*charged >= floor, "a shrunk partition keeps its floor");
+                    }
+                }
+                for (side, tenant) in before.keys() {
+                    let still = after.iter().any(|(s, t, _, _)| s == side && t == tenant);
+                    prop_assert!(still || floor == 0, "a partition emptied below a floor");
+                }
+            }
+        }
     }
 }
