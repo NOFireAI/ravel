@@ -247,7 +247,9 @@ commit record, stop (or restrict via `--maintain-tenant`) every running
 `commit reconstruct`, verify via `ravel-cli maintain verify-custody` and
 `ravel-cli catalog verify`, then resume maintenance. This closes the
 stop-maintain-first gap and fulfills the promise ADR-0048's Consequences
-section made but did not deliver.
+section made but did not deliver. (The default-mode maintenance amendment
+below widens "every running `--mode maintain` process" to every process that
+runs the maintenance loop.)
 
 ### 5. Honest DR-posture document
 
@@ -409,3 +411,20 @@ the fix is a few lines against data the sweeper already computes.
 - **Does not build cross-region failover or automated backups.** Filed
   explicitly as future work in the new DR document, not silently
   deferred.
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="4. Stop-maintain-first runbook" pointer="default-mode maintenance amendment" -->
+
+Decision 4 tells the operator to stop every running `--mode maintain`
+process before reconstructing a commit record. ADR-3130's default-mode
+maintenance amendment made `--mode all` run the same maintenance loop
+unless `--disable-maintenance` is set, and that loop runs the sweeper whose
+orphan rule quarantines record-less L0 objects. Stopping only the maintain
+processes would leave a default-mode process quarantining the objects under
+repair. The runbook step is therefore: stop every process that runs the
+maintenance loop, that is every `--mode maintain` process and every
+`--mode all` process not started with `--disable-maintenance` (restart the
+latter with the flag), or restrict them with `--maintain-tenant` where the
+tenant carries no durable config record. The troubleshooting guide's
+"Commit records were deleted out of band" runbook states it this way.

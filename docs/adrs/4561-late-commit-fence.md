@@ -389,7 +389,9 @@ its resolved `--gc-max-flush-lifetime` differs from the default
 the one resolution both `Cli::validate` and `Cli::resolve_gc_runtime` call,
 so the value the compactor gets is the value checked. It compares the
 resolved value, so the default written out (`1h`, `60m`) is accepted. Other
-modes plan no compaction or rewrite and are not refused.
+modes plan no compaction or rewrite and are not refused (since the
+default-mode maintenance amendment below, `--mode all` is refused too unless
+started with `--disable-maintenance`).
 `--late-commit-fence off` takes any value at or above the floor, as before.
 
 With every maintainer held to the default while the fence is on, the
@@ -400,3 +402,21 @@ by draining. A maintainer on an earlier release is checked by nothing here.
 
 Test: `maintain_refuses_a_non_default_flush_lifetime_under_the_late_commit_fence`
 (`ravel-server`, `config.rs`).
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="Amendment (2026-11-22, #4579): the server flush-lifetime refusal" pointer="default-mode maintenance amendment" -->
+
+The server flush-lifetime refusal amendment names `--mode maintain` as the
+process refused and says other modes plan no compaction or rewrite. ADR-3130's
+default-mode maintenance amendment made `--mode all` run the maintenance loop
+unless `--disable-maintenance` is set, so a default-mode process plans
+compaction and rewrites too. The refusal follows the loop, not the mode:
+`check_fenced_gc_max_flush_lifetime` (`services/ravel-server/src/config.rs`)
+takes `Cli::runs_maintenance` as its first argument, so with the fence on a
+non-default `--gc-max-flush-lifetime` is refused in `maintain` and in `all`,
+and this check refuses nothing in `all --disable-maintenance`, `gateway` and
+`query`. The same
+test pins it: it expects the refusal for `--mode all` and acceptance for
+`--mode all --disable-maintenance` and `--mode query`. The cutoff rule, the
+fence and the escape (`--late-commit-fence off`) are unchanged.

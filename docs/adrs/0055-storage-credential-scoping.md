@@ -164,7 +164,7 @@ to reject an in-process authorization side channel.
 |---|---|---|---|---|
 | **Gateway** | `Mode::Gateway`, or the gateway half of `Mode::All` | `prov`, `idem/<key>` (dedup lookup), `sys/tenancy`, `sys/qualification`, `sys/gc` (bootstrap reads); `l0/`, `c/` (fold's own read-back of what it just built on); `catalog/<sig>/**` (HEAD, snap parts, name postings — fold reads its own prior output to fold incrementally, `fold.rs` `get_head`/part/postings reads) | `l0/**` (CreateIfAbsent), `c/**cmt` (CreateIfAbsent, L0 commit records only), `idem/**` (Put), `prov` (CreateIfAbsent, adopt path only; create-only per the prov write conditions amendment below), `catalog/<sig>/snap/**` (CreateIfAbsent), `catalog/<sig>/HEAD` (CasVersion), `catalog/<sig>/idx/**` (CreateIfAbsent); `sys/tenancy` (CreateIfAbsent, first-boot race, see §4) | no durable object; only the mutable per-process admission snapshots `t/<hash>/<sig>/admission/*` of dead processes (see the 2026-10-02 amendment below) |
 | **Query** | `Mode::Query`, or the query half of `Mode::All` | `c/**` (Phase 1 listing), `l0/**`, `l1/**` (the query fetchers GET segment data directly — footer-first ranged reads — not just commit-record metadata; `ravel-query`'s fetcher, `ravel-server`'s exemplar/log/span fetchers), `catalog/<sig>/**` (snap/HEAD/idx), `prov`, `admission/query/**` (fleet-global query concurrency reconciliation, ADR-0061 decision 2: LIST the bucket-root `admission/query/` prefix and GET each sibling process's snapshot), `sys/tenancy`, `sys/qualification`, `sys/gc` | `catalog/<sig>/snap/**`, `catalog/<sig>/HEAD` (CasVersion), `catalog/<sig>/idx/**` — same fold grants as Gateway, per the code fact above; `t/<hash>/u/<QUERY_AUDIT_SHARD>/**` (Put, append-only query audit); `admission/query/<process_id>.snapshot` (Overwrite, this process's own fleet-concurrency snapshot, ADR-0061 decision 2 — a bucket-root key, deliberately **not** under a `t/<hash>/` prefix since the ceiling is fleet-global, not per-tenant); `sys/tenancy` (CreateIfAbsent, first-boot race); `t/<hash>/pq/t/**` (CreateIfAbsent only, HTTP Parquet DDL manifests) and `sys/pq-probe/*` (Overwrite, the bucket probe), see the HTTP DDL amendment below | no durable object; only the bucket probe's scratch object `sys/pq-probe/*` (see the HTTP DDL amendment below). A draining query worker overwrites its own `sys/query/workers/<process_id>` record instead of deleting it; see the query-worker reap amendment below |
-| **Maintain** | `Mode::Maintain` | `l0/**`, `c/**` (compaction input read, footer-first ranged reads); `l1/**` (HEAD, the lost-CAS-race convergence path re-verifies a part's existence before retrying publish); `maint/<shard>/cursor` (read before its own CAS mutation); `t/<hash>/u/<AUDIT>/**` (legal-hold refresh); `sys/tenancy`, `sys/qualification`, `sys/gc`, `prov` | `l1/**` (CreateIfAbsent); `c/**l1.cmt` (CreateIfAbsent, compaction records); `c/**retire.tmb` (Put, tombstones); `maint/<shard>/cursor` (mutable CAS); `sys/gc` (CreateIfAbsent bootstrap only — see §4 for the CasVersion mutation, which stays Admin); `sys/tenancy` (CreateIfAbsent, first-boot race); `catalog/<sig>/snap/**` (CreateIfAbsent), `catalog/<sig>/HEAD` (CasVersion, or CreateIfAbsent on the first fold), `catalog/<sig>/idx/**` (CreateIfAbsent) — the scheduled fold, see the maintain-tier fold amendment below | `l0/**`, `c/**` (records and tombstones, superseded/retention/orphan sweep), `l1/**` (unreferenced-part sweep), `idem/**` (marker sweep), `t/<hash>/u/<QUERY_AUDIT_SHARD>/**` (query-audit compaction + 90-day retention sweep — see the query-audit shard amendment below), `sys/maintain/workers/*` (dead-worker heartbeat reap, see the worker-heartbeat amendment below), `sys/query/workers/*` (dead query-worker record reap, see the query-worker reap amendment below), `t/<hash>/<sig>/del/*.dreq` (see the selective-erasure `del/` amendment below), `t/<hash>/pq/t/**` (superseded Parquet table manifests, `ravel-cli parquet sweep`, see the 2026-10-02 amendment below) — **the only role with durable-data deletion** |
+| **Maintain** | `Mode::Maintain`, or the maintenance loop of `Mode::All` (see the default-mode maintenance amendment below) | `l0/**`, `c/**` (compaction input read, footer-first ranged reads); `l1/**` (HEAD, the lost-CAS-race convergence path re-verifies a part's existence before retrying publish); `maint/<shard>/cursor` (read before its own CAS mutation); `t/<hash>/u/<AUDIT>/**` (legal-hold refresh); `sys/tenancy`, `sys/qualification`, `sys/gc`, `prov` | `l1/**` (CreateIfAbsent); `c/**l1.cmt` (CreateIfAbsent, compaction records); `c/**retire.tmb` (Put, tombstones); `maint/<shard>/cursor` (mutable CAS); `sys/gc` (CreateIfAbsent bootstrap only — see §4 for the CasVersion mutation, which stays Admin); `sys/tenancy` (CreateIfAbsent, first-boot race); `catalog/<sig>/snap/**` (CreateIfAbsent), `catalog/<sig>/HEAD` (CasVersion, or CreateIfAbsent on the first fold), `catalog/<sig>/idx/**` (CreateIfAbsent) — the scheduled fold, see the maintain-tier fold amendment below | `l0/**`, `c/**` (records and tombstones, superseded/retention/orphan sweep), `l1/**` (unreferenced-part sweep), `idem/**` (marker sweep), `t/<hash>/u/<QUERY_AUDIT_SHARD>/**` (query-audit compaction + 90-day retention sweep — see the query-audit shard amendment below), `sys/maintain/workers/*` (dead-worker heartbeat reap, see the worker-heartbeat amendment below), `sys/query/workers/*` (dead query-worker record reap, see the query-worker reap amendment below), `t/<hash>/<sig>/del/*.dreq` (see the selective-erasure `del/` amendment below), `t/<hash>/pq/t/**` (superseded Parquet table manifests, `ravel-cli parquet sweep`, see the 2026-10-02 amendment below) — **the only role with durable-data deletion** |
 | **Admin** (`ravel-cli`, operator/CI use only, never a long-running server) | n/a — invoked out of band | everything the roles above read, plus `idem/<key>` single-key inspect | `sys/tenancy` (CreateIfAbsent bootstrap), `sys/qualification` (CreateIfAbsent, `store qualify`), `sys/qualify/<run-id>/**` (CreateIfAbsent, the same command's transient scratch prefix — `store qualify` exercises PUT/GET/LIST/CAS under this prefix as part of running the conformance suite, not just the final record write), `sys/gc` (CasVersion, `gc-config set`), `prov` (CasVersion, `provision reshard` / `provision adopt`; CAS-only and create-only grants per the prov write conditions amendment below), `t/<hash>/u/<AUDIT>/**` (legal hold set/clear, append-only), `c/**cmt` (CreateIfAbsent, reconstructed L0 commit records only, `commit reconstruct`, ADR-0058 — see the `c/**cmt` write amendment below) | the qualification scratch prefix `sys/qualify/*`, so `store qualify` can exercise the delete probe (see the qualification scratch delete amendment below), and the Parquet bucket probe prefix `sys/pq-probe/*` (see the 2026-10-02 amendment below); Admin still never deletes tenant data or any protected key |
 
 **Correction:**
@@ -1041,7 +1041,9 @@ scratch objects only; see the HTTP DDL amendment below.) Concretely:
   view of the maintain membership, briefly two while views disagree, which is
   harmless because the delete is idempotent. A deployment with no
   `Mode::Maintain` process, including one that runs a single `Mode::All`
-  process, reaps nothing.
+  process, reaps nothing. (The default-mode maintenance amendment below
+  supersedes the last sentence: a `Mode::All` process that runs the
+  maintenance loop reaps too.)
   `MaintainList` and `MaintainDelete` gain `sys/query/workers/*`, and
   nothing wider. The reap reads and writes no record, so `MaintainRead` and
   `MaintainWrite` are unchanged.
@@ -1944,3 +1946,38 @@ three write statements now stand as these conditioned statements.
 Recorded as an appended amendment, with an inline pointer added to §1, the
 `t/<hash>/enc` key-epoch amendment, the control-plane key amendment and the
 tenant-KMS `ravel-cli` amendment.
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="1. Four roles, mapped to existing process boundaries|Amendment (2026-09-29): Maintain deletes dead query-worker records under `sys/query/workers/`" pointer="default-mode maintenance amendment" -->
+
+§1 maps the Maintain role to `Mode::Maintain` alone, and the query-worker
+reap amendment says a deployment that runs a single `Mode::All` process
+reaps nothing. Both held while only `Mode::Maintain` ran the maintenance
+loop. ADR-3130's default-mode maintenance amendment changed that:
+`Cli::runs_maintenance` (`services/ravel-server/src/config.rs`) is true in
+`maintain`, and in `all` unless `--disable-maintenance` is set, and `start`
+runs the same loop in both.
+
+1. **The Maintain role covers the maintenance loop of an `all` process.**
+   §1 already maps the ingest half of `Mode::All` to Gateway and its query
+   half to Query; its maintenance loop, when it runs, does everything the
+   Maintain row lists (compaction, retention, the sweeps, the scrubber, the
+   reaps and the compat units). A maintaining `all` process therefore needs
+   the Gateway, Query and Maintain grants together, which in practice is one
+   shared credential holding all three, and one started with
+   `--disable-maintenance` needs Gateway and Query only. The grants
+   themselves, the deny-deletes of §3 and the rule of §2 that only the
+   Maintain role deletes durable data are unchanged; what changes is which
+   process exercises that role. The operations configuration guide's role
+   table and `deploy/iam/README.md` state the same mapping.
+2. **A maintaining `all` process reaps dead query-worker records.** The reap
+   runs at the top of every maintenance discovery cycle
+   (`reap_query_worker_heartbeats` in `services/ravel-server/src/maintain.rs`)
+   on the process that owns its fixed rendezvous unit under the live set.
+   An `all` process that maintains under the key it generates when
+   `--maintain-key-file` is absent has the live set `{self}`, so it owns the
+   unit and reaps; one that shares a key file with other maintaining
+   processes reaps when the rendezvous hash picks it. A deployment reaps
+   nothing only when no process in it runs the maintenance loop: one made
+   of `gateway`, `query` and `all --disable-maintenance` processes.

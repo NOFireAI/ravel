@@ -1063,8 +1063,10 @@ S3 and kept it off for both signals; the day seal (below, ADR-3939) bounds
 an advance by the tail's day rather than the whole history, and the
 binaries' default turned on with it. The switch is one per process, so a
 metrics fold builds the `label_value` leaf by default as well. Every process that runs a fold for a tenant
-(a maintain-mode process, and a query-mode process serving on-demand
-folds) MUST agree on the switch, since the switch also governs the
+(a maintain-mode or all-mode process, both of which run the scheduled fold
+unless started with `--disable-fold`, all-mode with or without
+`--disable-maintenance`; and a query-mode or
+all-mode process serving on-demand folds) MUST agree on the switch, since the switch also governs the
 partition (the day seal below, and "Rollout of the day seal"): a fold
 without it writes every part it re-encodes without refs;
 `ravel-cli catalog fold --rebuild-key-index` (under "Rollout") attaches
@@ -1085,9 +1087,11 @@ day's leaves: a one-time rebuild whose cost "Rollout of the day seal"
 (below) states, about 39.2 GB of leaves over about 750 passes for a 30-day
 logs tenant. Later advances build leaves only for the tail and for days a
 late record changed. Before the upgrade, every process that folds a tenant
-(each `ravel-server --mode maintain` process, a `--mode query` or
-`--mode all` process serving on-demand folds, and any scheduled or manual
-`ravel-cli catalog fold`) MUST run a version with this default, and all of
+(each `ravel-server --mode maintain` and `--mode all` process, both of which
+run the scheduled fold unless started with `--disable-fold`, `--mode all`
+with or without
+`--disable-maintenance`; a `--mode query` or `--mode all` process serving
+on-demand folds; and any scheduled or manual `ravel-cli catalog fold`) MUST run a version with this default, and all of
 them MUST agree on the switch: either all of them build leaves, or all of
 them pass the opt-out (`--no-fold-key-index-leaves`,
 `--no-key-index-leaves`). A folder left on the switch-off side re-partitions

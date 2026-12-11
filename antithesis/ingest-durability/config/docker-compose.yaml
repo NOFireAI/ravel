@@ -2,9 +2,10 @@
 # (antithesis/ingest-durability/README.md).
 #
 # rustfs is the one durable component. init creates the bucket and qualifies
-# it, then exits. ravel1 and ravel2 are two `--mode all` processes over that
-# one bucket: each ingests, serves queries and folds. driver is the workload
-# and is the only container excluded from faults.
+# it, then exits. ravel1 and ravel2 are two `--mode all --disable-maintenance`
+# processes over that one bucket: each ingests, serves queries and folds, and
+# neither compacts, applies retention or sweeps. driver is the workload and is
+# the only container excluded from faults.
 #
 # No service has a restart policy: Antithesis restarts the containers it
 # kills or stops, and a policy would restart them early and cancel the fault.
