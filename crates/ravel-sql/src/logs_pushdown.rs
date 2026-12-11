@@ -3,8 +3,9 @@
 //! ever *widen* the read set relative to the query's true need, never narrow
 //! it. `LogsTableProvider::supports_filters_pushdown` returns `Inexact` for
 //! every filter except one it can prove the scan evaluates per row
-//! ([`filter_is_exact`]: a pure `ts` bound and/or `has_word` call, which the
-//! reader re-verifies, and a declared `Str` column's `<>` against a string
+//! ([`filter_is_exact`]: a pure `ts` bound and/or `has_word` call or
+//! same-column OR of `has_word` calls, which the reader re-verifies, and a
+//! declared `Str` column's `<>` against a string
 //! literal or a declared `I64` column's `=` against an integer literal, which
 //! the scan's row filter evaluates), so DataFusion re-applies
 //! every other original above the scan; exactness comes from that residual
@@ -18,6 +19,19 @@
 //!   the metrics `ts_lo`/`ts_hi` shape.
 //! - **word/phrase search** `has_word(col, 'literal')` on `body` or
 //!   `severity_text`, pushed as [`Predicate::HasWord`].
+//! - **any of several words** a disjunction whose every arm, at any nesting of
+//!   `OR`, is `has_word(col, 'literal')` on the same one of those two columns,
+//!   pushed as one [`Predicate::AnyHasWord`] (ADR-5009 decision 3). The reader
+//!   bloom-prunes it, keeping a block when every token of some word passes
+//!   the block's bloom, and matches each row's value against every word in one
+//!   tokenization. Its row result is the OR of the `has_word` calls, so it is
+//!   `Exact` like `HasWord`. Such a disjunction under a top-level AND is
+//!   recognized where that conjunct is visited. A disjunction that mixes
+//!   columns, or holds any arm that is not such a call (`has_word(body, 'x')
+//!   OR severity_text = 'ERROR'`), is not rewritten: it contributes nothing
+//!   and stays `Inexact`, evaluated by DataFusion's filter as before. This is
+//!   the one `OR` shape that reaches the content channel: `Predicate` has no
+//!   general disjunction, and the reader ANDs its content arms.
 //! - **substring search** `col LIKE '%literal%'` and `col NOT LIKE
 //!   '%literal%'` on a declared `Str` column, pushed as
 //!   [`Predicate::Contains`]: see below.
@@ -266,8 +280,10 @@ pub struct LogsPushdown {
     pub ts_hi: Option<i64>,
     /// Content predicates handed straight to `RlogReader::scan` as the per-row
     /// filter: `has_word` as [`Predicate::HasWord`], whose semantics equal the
-    /// SQL call, and `LIKE '%literal%'` on a declared `Str` column as
-    /// [`Predicate::Contains`], which never drops a row the SQL `LIKE` keeps.
+    /// SQL call, a same-column OR of `has_word` calls as
+    /// [`Predicate::AnyHasWord`], whose semantics equal that OR, and `LIKE
+    /// '%literal%'` on a declared `Str` column as [`Predicate::Contains`],
+    /// which never drops a row the SQL `LIKE` keeps.
     pub content: Vec<Predicate>,
     /// Prune-only attribute equalities (`attrs['k'] = 'v'`), each a
     /// `Predicate::Equals` on `FieldSel::Attr`. These drive POSTINGS block
@@ -384,10 +400,11 @@ pub fn extract_logs_keyed(
 /// every conjunct of `filter` must be a shape whose pushed predicate is
 /// *equivalent* to it, not merely implied by it.
 ///
-/// Four shapes qualify. Two because the reader re-verifies them per row
-/// (`ravel_logseg::reader`'s `eval`, its `Predicate::TsRange` and
-/// `Predicate::HasWord` arms both read the row's own value): a `ts` bound and a
-/// `has_word(col, 'literal')` call. The other two go to
+/// Five shapes qualify. Three because the reader re-verifies them per row
+/// (`ravel_logseg::reader`'s `eval`, its `Predicate::TsRange`,
+/// `Predicate::HasWord` and `Predicate::AnyHasWord` arms all read the row's own
+/// value): a `ts` bound, a `has_word(col, 'literal')` call, and an OR of such
+/// calls on one column. The other two go to
 /// [`LogsPushdown::row_filters`], whose expressions the scan evaluates on the
 /// columns it builds: a declared `Str` column's `<>` against a non-NULL
 /// string literal (ADR-0093, exact not-equal amendment), and a declared `I64`
@@ -442,6 +459,10 @@ fn leaf_is_exact(expr: &Expr, declared: &[DeclaredColumn]) -> bool {
         return false;
     }
     match expr {
+        // The reader evaluates the whole disjunction as one `AnyHasWord` arm.
+        Expr::BinaryExpr(_) if matches!(out.content.as_slice(), [Predicate::AnyHasWord { .. }]) => {
+            true
+        }
         // A `ts` comparison denotes one bound, or two for `=`; all of them must
         // have survived `apply_ts_bound`.
         Expr::BinaryExpr(be) => match ts_comparison(be) {
@@ -602,7 +623,11 @@ fn walk_conjunct(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn
 
 fn handle_leaf(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn]) {
     match expr {
-        Expr::BinaryExpr(be) => handle_binary(be, out, declared),
+        // An OR of `has_word` calls on one text column is one content arm.
+        Expr::BinaryExpr(be) => match any_has_word_predicate(expr) {
+            Some(p) => out.content.push(p),
+            None => handle_binary(be, out, declared),
+        },
         Expr::Between(bt) if !bt.negated => {
             // BETWEEN low AND high desugars to `ts >= low AND ts <= high`. A
             // negated BETWEEN is an OR of two ranges: not sound to narrow.
@@ -1267,6 +1292,41 @@ fn has_word_predicate(args: &[Expr]) -> Option<Predicate> {
     Some(Predicate::HasWord { field, word })
 }
 
+/// A disjunction, at any nesting of `OR`, whose every arm is
+/// `has_word(col, 'literal')` on the same recognized text column -> one
+/// [`Predicate::AnyHasWord`] over the arms' words in order (ADR-5009 decision
+/// 3). An arm of any other shape, or on another column, yields nothing.
+fn any_has_word_predicate(expr: &Expr) -> Option<Predicate> {
+    fn collect(expr: &Expr, field: &mut Option<FieldSel>, words: &mut Vec<String>) -> Option<()> {
+        match expr {
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) if *op == Operator::Or => {
+                collect(left, field, words)?;
+                collect(right, field, words)
+            }
+            Expr::ScalarFunction(sf) if sf.func.name() == HAS_WORD_UDF => {
+                let Predicate::HasWord { field: f, word } = has_word_predicate(&sf.args)? else {
+                    return None;
+                };
+                match field {
+                    Some(existing) if *existing != f => return None,
+                    Some(_) => {}
+                    None => *field = Some(f),
+                }
+                words.push(word);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+    let mut field = None;
+    let mut words = Vec::new();
+    collect(expr, &mut field, &mut words)?;
+    Some(Predicate::AnyHasWord {
+        field: field?,
+        words,
+    })
+}
+
 fn text_field_sel(e: &Expr) -> Option<FieldSel> {
     match e {
         Expr::Column(c) if c.name == "body" => Some(FieldSel::Body),
@@ -1344,6 +1404,56 @@ mod tests {
         // has_word over a non-text/unrecognized column contributes nothing.
         let e = has_word_udf().call(vec![col("attrs"), lit("timeout")]);
         assert!(extract_logs(&[e], &[]).content.is_empty());
+    }
+
+    fn hw(column: &str, word: &str) -> Expr {
+        has_word_udf().call(vec![col(column), lit(word)])
+    }
+
+    /// ADR-5009 decision 3: an OR of `has_word` on one column, nested ORs
+    /// included and under an AND, is one exact `AnyHasWord` arm; a
+    /// disjunction mixing columns or holding another shape is not rewritten.
+    #[test]
+    fn or_of_has_word_on_one_column_is_one_exact_any_has_word() {
+        let any = |field: FieldSel, words: &[&str]| Predicate::AnyHasWord {
+            field,
+            words: words.iter().map(|w| w.to_string()).collect(),
+        };
+
+        let e = hw("body", "a").or(hw("body", "b c"));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&e), &[]).content,
+            vec![any(FieldSel::Body, &["a", "b c"])]
+        );
+        assert!(filter_is_exact(&e, &[]));
+
+        let nested = hw("severity_text", "a")
+            .or(hw("severity_text", "b").or(hw("severity_text", "c")))
+            .or(hw("severity_text", "d"));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&nested), &[]).content,
+            vec![any(FieldSel::SeverityText, &["a", "b", "c", "d"])]
+        );
+        assert!(filter_is_exact(&nested, &[]));
+
+        let ts = col("ts").gt_eq(ts_lit(5));
+        let under_and = ts.and(hw("body", "a").or(hw("body", "b")));
+        let p = extract_logs(std::slice::from_ref(&under_and), &[]);
+        assert_eq!(p.content, vec![any(FieldSel::Body, &["a", "b"])]);
+        assert_eq!(p.ts_lo, Some(5));
+        assert!(filter_is_exact(&under_and, &[]));
+
+        for declined in [
+            hw("body", "a").or(hw("severity_text", "b")),
+            hw("body", "a").or(col("severity_text").eq(lit("ERROR"))),
+            hw("body", "a").or(hw("attrs", "b")),
+            hw("body", "a").or(hw("body", "b").and(hw("body", "c"))),
+            Expr::Not(Box::new(hw("body", "a").or(hw("body", "b")))),
+        ] {
+            let p = extract_logs(std::slice::from_ref(&declined), &[]);
+            assert!(p.content.is_empty(), "{declined}");
+            assert!(!filter_is_exact(&declined, &[]), "{declined}");
+        }
     }
 
     fn like(

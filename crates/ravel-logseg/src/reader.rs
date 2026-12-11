@@ -28,7 +28,7 @@ use crate::field_dir::FieldDir;
 use crate::footer::{COMP_ZSTD, LogFooter, SectionDesc, kind, open_source};
 use crate::page::{DEFAULT_MAX_UNCOMP, read_page};
 use crate::page_dir::{PageDir, PageLoc};
-pub use crate::phrase::{PhraseMatcher, phrase_match};
+pub use crate::phrase::{AnyPhraseMatcher, PhraseMatcher, phrase_match};
 use crate::postings::{POSTINGS_VERSION_V1, PostingsSection, term_key};
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
@@ -1019,16 +1019,16 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         }
     }
 
-    /// The bloom-eligible arms: HasWord on any field, and Equals on a short
-    /// string field. Each yields `(column_id, key tokens)` where all tokens must
-    /// probe positive for a block to survive. An arm that cannot map to a bloom
-    /// column (e.g. HasWord over a name that is not a string column), or whose
-    /// column `section` does not cover, is omitted so it never prunes.
-    fn bloom_arms(
-        &self,
-        arms: &[&Predicate],
-        section: &RlogBloomSection<'_>,
-    ) -> Vec<(u32, Vec<Vec<u8>>)> {
+    /// The bloom-eligible arms: HasWord and AnyHasWord on any field, and Equals
+    /// on a short string field. Each yields `(column_id, alternatives)`, where
+    /// each alternative is a list of key tokens: a block survives the arm when
+    /// every token of at least one alternative probes positive. HasWord and
+    /// Equals yield one alternative, AnyHasWord one per word. An arm that
+    /// cannot map to a bloom column (e.g. HasWord over a name that is not a
+    /// string column), whose column `section` does not cover, or with a word
+    /// that has no tokens, is omitted so it never prunes. An AnyHasWord with no
+    /// words has no alternative, so it prunes every block: it matches no row.
+    fn bloom_arms(&self, arms: &[&Predicate], section: &RlogBloomSection<'_>) -> Vec<BloomArm> {
         let covered_column =
             |field: &FieldSel| self.word_column(field).filter(|&cid| section.covers(cid));
         let mut out = Vec::new();
@@ -1038,7 +1038,16 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                     if let Some(cid) = covered_column(field) {
                         let toks = tokens(word);
                         if !toks.is_empty() {
-                            out.push((cid, toks));
+                            out.push((cid, vec![toks]));
+                        }
+                    }
+                }
+                Predicate::AnyHasWord { field, words } => {
+                    if let Some(cid) = covered_column(field) {
+                        let alternatives: Vec<Vec<Vec<u8>>> =
+                            words.iter().map(|w| tokens(w)).collect();
+                        if alternatives.iter().all(|toks| !toks.is_empty()) {
+                            out.push((cid, alternatives));
                         }
                     }
                 }
@@ -1047,10 +1056,16 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                     value: AttrValue::Str(s),
                 } if s.len() <= 64 => {
                     if let Some(cid) = covered_column(field) {
-                        out.push((cid, vec![s.clone().into_bytes()]));
+                        out.push((cid, vec![vec![s.clone().into_bytes()]]));
                     }
                 }
-                _ => {}
+                Predicate::And(_)
+                | Predicate::TsRange { .. }
+                | Predicate::StreamIn(_)
+                | Predicate::Equals { .. }
+                | Predicate::Contains { .. }
+                | Predicate::NumRange { .. }
+                | Predicate::NumNotEq { .. } => {}
             }
         }
         out
@@ -1162,7 +1177,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         &self,
         section: &RlogBloomSection<'_>,
         block: usize,
-        arms: &[(u32, Vec<Vec<u8>>)],
+        arms: &[BloomArm],
     ) -> bool {
         if arms.is_empty() {
             return false;
@@ -1172,8 +1187,11 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
             // A corrupt entry cannot prune: scan the block instead.
             Err(_) => return false,
         };
-        for (cid, toks) in arms {
-            if !toks.iter().all(|t| view.may_contain(*cid, t)) {
+        for (cid, alternatives) in arms {
+            if !alternatives
+                .iter()
+                .any(|toks| toks.iter().all(|t| view.may_contain(*cid, t)))
+            {
                 return true;
             }
         }
@@ -1282,7 +1300,7 @@ impl FilterSectionReads {
                     self.add(a, content);
                 }
             }
-            Predicate::HasWord { .. } | Predicate::Equals { .. } => {
+            Predicate::HasWord { .. } | Predicate::AnyHasWord { .. } | Predicate::Equals { .. } => {
                 self.bloom |= content && bloom_shaped(arm);
                 self.postings |= postings_shaped(arm);
             }
@@ -1308,10 +1326,11 @@ fn postings_shaped(arm: &Predicate) -> bool {
 }
 
 /// Whether `arm` has a shape [`RlogReader::bloom_arms`] can map to BLOOM:
-/// `HasWord` on any field, or `Equals` on a string of at most 64 bytes.
+/// `HasWord` or `AnyHasWord` on any field, or `Equals` on a string of at most
+/// 64 bytes.
 fn bloom_shaped(arm: &Predicate) -> bool {
     match arm {
-        Predicate::HasWord { .. } => true,
+        Predicate::HasWord { .. } | Predicate::AnyHasWord { .. } => true,
         Predicate::Equals {
             value: AttrValue::Str(s),
             ..
@@ -1319,6 +1338,10 @@ fn bloom_shaped(arm: &Predicate) -> bool {
         _ => false,
     }
 }
+
+/// One bloom-pruning arm: a column and its alternatives, each a list of key
+/// tokens that must all probe positive (see [`RlogReader::bloom_arms`]).
+type BloomArm = (u32, Vec<Vec<Vec<u8>>>);
 
 /// Which surviving block to decode: its whole-object block index, resolved to
 /// the block's pages through the [`BlockScan`]'s shared PAGE_DIR at decode time
@@ -2271,6 +2294,23 @@ fn verify_and_read(
 
 // --- per-block evaluation (ADR-2773 decision D2) ----------------------------
 
+/// The tokenized query of a `HasWord` or `AnyHasWord` arm, built once per
+/// scan.
+#[derive(Clone, Debug)]
+enum WordQuery {
+    One(PhraseMatcher),
+    Any(AnyPhraseMatcher),
+}
+
+impl WordQuery {
+    fn matches(&self, value: &[u8]) -> bool {
+        match self {
+            WordQuery::One(m) => m.matches(value),
+            WordQuery::Any(m) => m.matches(value),
+        }
+    }
+}
+
 /// One arm of the exact content predicate, resolved against the object's
 /// STREAM_DIR and FIELD_DIR once per scan.
 #[derive(Clone, Debug)]
@@ -2303,10 +2343,11 @@ enum Arm {
         col: u32,
         target: bool,
     },
-    /// `HasWord` on a string column, its query tokenized once per scan.
+    /// `HasWord` or `AnyHasWord` on a string column, its query tokenized once
+    /// per scan.
     Word {
         col: u32,
-        matcher: PhraseMatcher,
+        matcher: WordQuery,
     },
     /// `Contains` on attribute `key`: `col` is its FIELD_DIR `Str` column, if
     /// any, and `others` its columns of every other type, whose present cell
@@ -2323,12 +2364,38 @@ enum Arm {
     /// An attribute arm whose field has no FIELD_DIR column of the type the
     /// value resolves to: evaluated per row against `attrs_raw`.
     Overflow(Predicate),
-    /// `HasWord` on attribute `name` with no FIELD_DIR `Str` column: evaluated
-    /// per row against `attrs_raw`, with its query tokenized once per scan.
+    /// `HasWord` or `AnyHasWord` on attribute `name` with no FIELD_DIR `Str`
+    /// column: evaluated per row against `attrs_raw`, with its query tokenized
+    /// once per scan.
     OverflowWord {
         name: String,
-        matcher: PhraseMatcher,
+        matcher: WordQuery,
     },
+}
+
+/// The arm for a word query on `field`: its string column, or the attribute's
+/// `attrs_raw` overflow when FIELD_DIR has no `Str` column for it.
+fn word_arm(field_dir: &FieldDir, field: &FieldSel, matcher: WordQuery) -> Arm {
+    match field {
+        FieldSel::Body => Arm::Word {
+            col: COL_BODY,
+            matcher,
+        },
+        FieldSel::SeverityText => Arm::Word {
+            col: COL_SEVERITY_TEXT,
+            matcher,
+        },
+        FieldSel::Attr(name) => match field_dir.column(name, FieldType::Str) {
+            Some(e) => Arm::Word {
+                col: e.column_id,
+                matcher,
+            },
+            None => Arm::OverflowWord {
+                name: name.clone(),
+                matcher,
+            },
+        },
+    }
 }
 
 /// Resolves the flattened exact arms. `NumRange` is prune-only and matches
@@ -2352,26 +2419,14 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
                 refs.dedup();
                 Arm::Stream { refs }
             }
-            Predicate::HasWord { field, word } => match field {
-                FieldSel::Body => Arm::Word {
-                    col: COL_BODY,
-                    matcher: PhraseMatcher::new(word),
-                },
-                FieldSel::SeverityText => Arm::Word {
-                    col: COL_SEVERITY_TEXT,
-                    matcher: PhraseMatcher::new(word),
-                },
-                FieldSel::Attr(name) => match field_dir.column(name, FieldType::Str) {
-                    Some(e) => Arm::Word {
-                        col: e.column_id,
-                        matcher: PhraseMatcher::new(word),
-                    },
-                    None => Arm::OverflowWord {
-                        name: name.clone(),
-                        matcher: PhraseMatcher::new(word),
-                    },
-                },
-            },
+            Predicate::HasWord { field, word } => {
+                word_arm(field_dir, field, WordQuery::One(PhraseMatcher::new(word)))
+            }
+            Predicate::AnyHasWord { field, words } => word_arm(
+                field_dir,
+                field,
+                WordQuery::Any(AnyPhraseMatcher::new(words)),
+            ),
             Predicate::Equals { field, value } => match field {
                 FieldSel::Body | FieldSel::SeverityText => {
                     let col = if matches!(field, FieldSel::Body) {
@@ -2611,10 +2666,10 @@ fn block_survivors(
         .iter()
         .any(|(_, a)| matches!(a, Arm::Overflow(_) | Arm::OverflowWord { .. }))
         && block.str_column(COL_ATTRS_RAW).is_some();
-    let mut deferred: Vec<&Arm> = Vec::new();
+    let mut deferred: Vec<(usize, &Arm)> = Vec::new();
     for (i, arm) in live {
         match arm {
-            Arm::Overflow(_) | Arm::OverflowWord { .. } if attrs_raw => deferred.push(arm),
+            Arm::Overflow(_) | Arm::OverflowWord { .. } if attrs_raw => deferred.push((i, arm)),
             _ => {
                 if sel.is_empty() {
                     break;
@@ -2625,7 +2680,7 @@ fn block_survivors(
             }
         }
     }
-    for arm in deferred {
+    for (i, arm) in deferred {
         if sel.is_empty() {
             break;
         }
@@ -2636,7 +2691,17 @@ fn block_survivors(
                 ))
             })?,
             Arm::Overflow(p) => sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?,
-            _ => {}
+            // Only the two overflow arms are deferred today; any other arm
+            // that lands here still filters, through its block kernel.
+            Arm::Ts { .. }
+            | Arm::Stream { .. }
+            | Arm::BytesEq { .. }
+            | Arm::I64Eq { .. }
+            | Arm::F64Eq { .. }
+            | Arm::BoolEq { .. }
+            | Arm::Word { .. }
+            | Arm::Contains { .. }
+            | Arm::Never => apply_arm(arm, i, stream_dir, block, memo, stats, &mut sel)?,
         }
     }
     sel.extend_rows(out);
@@ -3437,6 +3502,13 @@ fn eval(
             let value = field_text(field_dir, field, block, row)?;
             match value {
                 Some(bytes) => phrase_match(&bytes, word),
+                None => false,
+            }
+        }
+        Predicate::AnyHasWord { field, words } => {
+            let value = field_text(field_dir, field, block, row)?;
+            match value {
+                Some(bytes) => AnyPhraseMatcher::new(words).matches(&bytes),
                 None => false,
             }
         }
@@ -5117,6 +5189,56 @@ mod tests {
         assert_eq!(rows[0].ts_ns, 7);
         // Bloom leaves at most a few blocks (target FPR ~1%).
         assert!(stats.blocks_scanned <= 2);
+    }
+
+    /// An `AnyHasWord` arm keeps a block when every token of at least one
+    /// word passes its bloom: one survivor per block holding a word, none
+    /// for a block holding only part of a phrase word.
+    #[test]
+    fn any_has_word_keeps_blocks_holding_any_whole_word() {
+        let cfg = RlogConfig {
+            block_target_records: 1,
+            ..RlogConfig::default()
+        };
+        let mut recs: Vec<LogRecord> = (0..20).map(|i| rec(0, i, "delta epsilon")).collect();
+        recs[3].body = "alpha one".into();
+        recs[8].body = "beta two".into();
+        recs[12].body = "gamma three".into();
+        recs[16].body = "alpha beta".into();
+        let obj = build(cfg, recs);
+        let reader = RlogReader::new(&obj, &cfg).expect("open");
+        let scan = |words: &[&str]| {
+            let (rows, stats) = reader
+                .scan(&Predicate::AnyHasWord {
+                    field: FieldSel::Body,
+                    words: words.iter().map(|w| w.to_string()).collect(),
+                })
+                .expect("scan");
+            let ts: Vec<i64> = rows.iter().map(|r| r.ts_ns).collect();
+            (ts, stats)
+        };
+
+        // Either word keeps its blocks: 3 and 16 hold alpha, 12 gamma.
+        let (ts, stats) = scan(&["alpha", "gamma"]);
+        assert_eq!(ts, vec![3, 12, 16]);
+        assert_eq!(stats.blocks_total, 20);
+        assert_eq!(stats.blocks_after_bloom, 3);
+
+        // A phrase word needs all its tokens in one block: block 3 holds
+        // alpha and block 8 beta, but only block 16 holds both.
+        let (ts, stats) = scan(&["alpha beta", "three"]);
+        assert_eq!(ts, vec![12, 16]);
+        assert_eq!(stats.blocks_after_bloom, 2);
+        assert_eq!(stats.blocks_scanned, 2);
+
+        // No word in any block prunes everything; a word with no tokens
+        // matches every row and prunes nothing.
+        let (ts, stats) = scan(&["absent", "missing word"]);
+        assert!(ts.is_empty());
+        assert_eq!(stats.blocks_after_bloom, 0);
+        let (ts, stats) = scan(&["absent", " - "]);
+        assert_eq!(ts.len(), 20);
+        assert_eq!(stats.blocks_after_bloom, 20);
     }
 
     #[test]
@@ -8974,6 +9096,17 @@ mod tests {
                     prop_oneof![covering_ts_arm(), covering_stream_arm()],
                     0..=2,
                 ),
+                // An `AnyHasWord` arm on the body, a dictionary or plain
+                // string attribute, or an overflowing one.
+                any_word in proptest::option::of((
+                    0usize..4,
+                    proptest::collection::vec(
+                        proptest::sample::select(
+                            &["alpha", "beta", "gamma delta", "x", "u1", "p", "q", "1", ""][..],
+                        ),
+                        0..4,
+                    ),
+                )),
             ) {
                 let (recs, columns) = corpus(&rows);
                 let cfg = RlogConfig {
@@ -8985,6 +9118,17 @@ mod tests {
                 let obj = build(cfg, recs);
                 let reader = RlogReader::new(&obj, &cfg).expect("open object");
                 let (sd, fd) = (&*reader.stream_dir, &*reader.field_dir);
+                let mut arms = arms;
+                if let Some((f, words)) = any_word {
+                    let field = match f {
+                        0 => FieldSel::Body,
+                        f => FieldSel::Attr(["lo", "hi", "zz"][f - 1].into()),
+                    };
+                    arms.push(Predicate::AnyHasWord {
+                        field,
+                        words: words.into_iter().map(str::to_string).collect(),
+                    });
+                }
                 let pred = Predicate::And(arms);
 
                 // Every block, decoded whole: the kernel sees windows and

@@ -770,6 +770,60 @@ async fn has_word_plan_carries_its_tail_into_the_scan() {
     assert_eq!(rows, vec![1, 1], "one matching row either way");
 }
 
+/// ADR-5009 decision 3: an OR of `has_word` on the body, pushed as one
+/// `AnyHasWord`, takes the same bloom-guided plan as `HasWord`. The plan reads
+/// the tail probe alone, places BLOOM, and keeps exactly the blocks holding
+/// one of the words.
+#[tokio::test]
+async fn any_has_word_plan_reads_only_the_tail() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let seg = seg_ref(total);
+    // `request 2 ok` and `request 4 ok` are blocks 2 and 4's bodies alone.
+    let query = LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::AnyHasWord {
+        field: FieldSel::Body,
+        words: vec!["2".to_string(), "4".to_string(), "absent".to_string()],
+    });
+    assert!(query.plan_has_word_only());
+
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = ranged_fetcher(store, tail);
+    assert!(fetcher.plans_from_blooms(&seg, &query));
+    let acc = QueryAccounting::new();
+    let keyed = fetcher
+        .plan_segment_keyed(&seg, TENANT, &query, &acc, &acc)
+        .await
+        .expect("plan");
+    assert_eq!(
+        recording.take(),
+        vec![(total - tail, total)],
+        "the plan reads the tail probe and nothing else"
+    );
+    let (survivors, _dirs, stats, _footer, whole) = keyed.plan.expect("relevant");
+    assert!(whole.is_none(), "no whole object is read");
+    assert_eq!(
+        survivors,
+        vec![2, 4],
+        "bloom keeps the blocks holding a word"
+    );
+    assert_eq!(
+        (stats.blocks_total, stats.blocks_after_bloom),
+        (N as u32, 2)
+    );
+
+    // An `AnyHasWord` on an attribute is not `has_word`-only.
+    let attr = LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::AnyHasWord {
+        field: FieldSel::Attr("k".to_string()),
+        words: vec!["2".to_string()],
+    });
+    assert!(!attr.plan_has_word_only());
+}
+
 /// [`ravel_query::CarriedPlanSections`] is bound to the object and tenant its
 /// plan read fetched: a subset open handed them for another object or tenant
 /// is refused before it places a byte.
