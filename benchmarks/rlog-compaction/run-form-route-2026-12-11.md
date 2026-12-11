@@ -163,7 +163,93 @@ after the run. CPU in us per input row; timers in wall us per input row.
 
 ## Synthetic cluster fixture
 
-Pending.
+Arm A of run-space-ablation-2026-12-09.md: the cluster field rule, 920
+inputs of about 9,400 records over 1,250 streams, 7.75 rows per stream per
+object, 256 MiB group memory. The spill groups 6.6 inputs, so a fragment
+holds 50.3 rows on average (8,737,484 rows over 173,750 fragments). No band
+was registered for this input; the registered figures are stated for the
+real objects.
+
+### Result
+
+**Output identical; route CPU 0.770 of main's, build 0.766, 0.808 of
+attribute cells run-form at the writer.** Every run published segments
+blake3 `d4784e2767744032cc761cd2fa8733cf701983fa69b522d1bc12121f194f92aa`
+and compaction record blake3
+`f618717b010e766c5e6dca231911ec69253d3252de50a273c9513015e5aa9b9f`, 28 L1
+parts of 849,217,141 bytes in total.
+
+| Figure | main median | both median | both / main, ratio of medians | Per repetition | Median of per-repetition ratios |
+|---|---|---|---|---|---|
+| Process CPU | 20.565 | 15.901 | 0.773 | 0.773, 0.802, 0.774 | 0.774 |
+| Route CPU (spill + build) | 20.342 | 15.663 | 0.770 | 0.770, 0.804, 0.767 | 0.770 |
+| Spill CPU | 6.116 | 5.028 | 0.822 | 0.780, 0.808, 0.829 | 0.808 |
+| Build CPU | 14.226 | 10.895 | 0.766 | 0.766, 0.802, 0.740 | 0.766 |
+| Build read back (wall) | 6.012 | 5.941 | 0.988 | 0.988, 0.780, 0.793 | 0.793 |
+| Build order (wall) | 0.153 | 0.064 | 0.418 | 0.376, 0.405, 1.164 | 0.405 |
+| Build append (wall) | 1.074 | 0.639 | 0.595 | 0.595, 0.661, 0.566 | 0.595 |
+| Build cut (wall) | 1.105 | 0.132 | 0.120 | 0.113, 0.127, 0.117 | 0.117 |
+| Build encode (wall) | 13.914 | 10.410 | 0.748 | 0.752, 0.793, 0.737 | 0.752 |
+
+The read-back wall timer swings from 3.66 to 13.83 over the runs of one
+arm (scratch is 1.55 to 1.60 GB on the local disk per run, read back while
+other sessions use the same volume), so its ratios say little; the build's
+CPU figure does not include the time the read waits.
+
+Run-form counts, identical in every "both" run:
+
+| Figure | both |
+|---|---|
+| Attribute cells (the generator's count) | 261,173,495 |
+| Stream-constant cells (the generator's count) | 214,022,993 |
+| Attribute cells run-form at the spill | 211,037,236 |
+| Dynamic column cells cell-form at the spill | 50,136,259 |
+| Runs at the spill | 263,489 |
+| Distinct sets at the spill, per fragment, summed | 182,297 |
+| Attribute cells run-form at the writer | 211,037,236 (0.808 of all attribute cells) |
+| Distinct sets at the writer, per batch, summed | 6,690 |
+| Batches handed to the part cutter | 1,250 |
+| Cells that fell back to cell form at the builder's cap (derived) | 0 |
+
+The spill's run-form and cell-form cells sum to the generator's attribute
+cell count. The fallback is 0, so the "both-uncapped" arm was not run on
+this input either.
+
+### Commands
+
+```sh
+S=.gate-logs/scratch/syn-<arm>-<rep>    # fresh per run, removed after it
+taskset -c 0 .gate-logs/bin/profile-<arm> \
+  --shape cluster --streams 1250 --min-streams-per-object 1200 \
+  --max-streams-per-object 1250 --records-sigma 0.1 --scratch-dir $S \
+  --merge-resident-ceiling-bytes 4294967296 --scatter \
+  --scatter-scratch-need-percent 600 --scatter-spill-workers 1 \
+  --scatter-encode-tasks 1 --level2-workers 1 \
+  --scatter-group-memory-bytes 268435456 \
+  --l1-part-memory-target-bytes 1160184320 \
+  --inputs 920 --median-records 9400 --min-records 8000 --max-records 11000 \
+  --expect-rows-per-stream-per-object 6,9
+```
+
+The part target is the host-derived value arm A ran with on the same host
+class, passed explicitly. Seed 3819, the default. Every run exited 0 with
+`scatter_rows` 8,737,484, `fallback_rows` 0, 139 spill groups, one spill
+worker, one range worker and one encode task. Order: main-1, both-1,
+main-2, both-2, both-3, main-3. The plan was two repetitions; the third pair
+was added in reverse order because the load ran from 1.2 to 9.0 over the
+first two pairs. Generation, outside the measured call, took 261 to 304 s of
+wall per run.
+
+### Runs
+
+| Run | Process | Route | Spill | Build | Read | Order | Append | Cut | Encode | Scratch bytes | L1 parts | L1 bytes | Load before | Load after |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| main-1 | 20.565 | 20.342 | 6.116 | 14.226 | 6.012 | 0.153 | 1.074 | 1.105 | 13.837 | 1,603,621,057 | 28 | 849,217,141 | 1.17 | 4.31 |
+| both-1 | 15.901 | 15.663 | 4.768 | 10.895 | 5.941 | 0.057 | 0.639 | 0.124 | 10.410 | 1,550,623,825 | 28 | 849,217,141 | 3.96 | 3.32 |
+| main-2 | 22.398 | 21.997 | 6.721 | 15.276 | 13.833 | 0.173 | 1.061 | 1.079 | 14.134 | 1,603,621,057 | 28 | 849,217,141 | 3.13 | 8.96 |
+| both-2 | 17.974 | 17.688 | 5.433 | 12.255 | 10.788 | 0.070 | 0.701 | 0.137 | 11.211 | 1,550,623,825 | 28 | 849,217,141 | 8.96 | 5.62 |
+| both-3 | 15.829 | 15.507 | 5.028 | 10.479 | 3.658 | 0.064 | 0.619 | 0.132 | 10.261 | 1,550,623,825 | 28 | 849,217,141 | 4.76 | 4.17 |
+| main-3 | 20.455 | 20.229 | 6.064 | 14.165 | 4.610 | 0.055 | 1.094 | 1.131 | 13.914 | 1,603,621,057 | 28 | 849,217,141 | 4.17 | 2.89 |
 
 ## Flamegraph
 
