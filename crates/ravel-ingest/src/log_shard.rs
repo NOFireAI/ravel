@@ -7914,6 +7914,9 @@ mod size_walk_measurement {
         }
     }
 
+    type Attrs = Vec<(String, AttrValue)>;
+    type Stream = (LogStreamId, Arc<[u8]>);
+
     /// The logs ingest CPU bench's cluster shape (benchmarks/logs-ingest-cpu):
     /// 125 hosts with 3 fields each, 40 apps with 22 to 32 fields each, of
     /// which `(n + 5) / 10` are per-line enums and as many are per-line
@@ -7922,7 +7925,7 @@ mod size_walk_measurement {
     /// values (one holding a `List`) and one `List`.
     fn cluster_records(seed: u64, n: usize, nested: bool) -> Vec<NormalizedLogRecord> {
         let mut rng = Rng(seed);
-        let hosts: Vec<(String, Vec<(String, AttrValue)>)> = (0..125)
+        let hosts: Vec<(String, Attrs)> = (0..125)
             .map(|h| {
                 let fields = ["zone", "instance_type", "os_image"]
                     .iter()
@@ -7931,7 +7934,7 @@ mod size_walk_measurement {
                 (format!("web{h:02}"), fields)
             })
             .collect();
-        let apps: Vec<(String, usize, Vec<(String, AttrValue)>)> = (0..40)
+        let apps: Vec<(String, usize, Attrs)> = (0..40)
             .map(|a| {
                 let fields = 22 + rng.below(11) as usize;
                 let per_line = (fields + 5) / 10;
@@ -7943,7 +7946,7 @@ mod size_walk_measurement {
                 (format!("checkout{a}"), per_line, consts)
             })
             .collect();
-        let mut blobs: HashMap<(usize, usize), (LogStreamId, Arc<[u8]>)> = HashMap::new();
+        let mut blobs: HashMap<(usize, usize), Stream> = HashMap::new();
         (0..n)
             .map(|i| {
                 let h = rng.below(hosts.len() as u64) as usize;
