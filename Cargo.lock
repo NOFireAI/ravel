@@ -4835,8 +4835,10 @@ dependencies = [
  "blake3",
  "crc32c",
  "proptest",
+ "rustix",
  "stats_alloc",
  "thiserror",
+ "tikv-jemallocator",
  "zstd",
 ]
 
