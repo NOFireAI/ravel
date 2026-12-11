@@ -1170,6 +1170,15 @@ impl MaintenanceSafetyMetrics {
     /// run at the end of that same cycle; between the two the published gauge
     /// still holds the previous cycle's complete total.
     pub fn begin_scan_cycle(&self) {
+        self.begin_scan_cycle_scoped(PassScope::Full);
+    }
+
+    /// [`begin_scan_cycle`](Self::begin_scan_cycle) for a pass at `scope`. At
+    /// [`PassScope::Scan`] it clears only the accumulators the retention and
+    /// compaction scan feeds (L0 pending, retention lag, units whose scan
+    /// failed); the erasure and catalog-hold accumulators, which only the
+    /// interval work feeds, are left for the next full pass.
+    pub fn begin_scan_cycle_scoped(&self, scope: PassScope) {
         for accum in &self.l0_records_pending_accum {
             accum.store(0, Ordering::Relaxed);
         }
@@ -1178,6 +1187,9 @@ impl MaintenanceSafetyMetrics {
         }
         for accum in &self.units_scan_failed_accum {
             accum.store(0, Ordering::Relaxed);
+        }
+        if !scope.runs_interval_work() {
+            return;
         }
         for accum in &self.erasure_oldest_pending_age_ns_accum {
             accum.store(0, Ordering::Relaxed);
@@ -1207,6 +1219,15 @@ impl MaintenanceSafetyMetrics {
     /// value for one signal with the previous value for another, which is the
     /// ordinary cross-series skew of any multi-series scrape, not a partial sum.
     pub fn publish_scan_cycle(&self) {
+        self.publish_scan_cycle_scoped(PassScope::Full);
+    }
+
+    /// [`publish_scan_cycle`](Self::publish_scan_cycle) for a pass at `scope`,
+    /// pairing with [`begin_scan_cycle_scoped`](Self::begin_scan_cycle_scoped).
+    /// At [`PassScope::Scan`] the erasure and catalog-hold gauges keep the last
+    /// full pass's values, since that pass ran no erasure pass or catalog sweep
+    /// to recompute them.
+    pub fn publish_scan_cycle_scoped(&self, scope: PassScope) {
         for (published, accum) in self
             .l0_records_pending
             .iter()
@@ -1227,6 +1248,9 @@ impl MaintenanceSafetyMetrics {
             .zip(self.units_scan_failed_accum.iter())
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        if !scope.runs_interval_work() {
+            return;
         }
         for (published, accum) in self
             .erasure_oldest_pending_age_ns
@@ -1765,6 +1789,7 @@ pub fn spawn(
         // Production has no test seam, so the per-cycle hook is a no-op. Tests
         // pass a closure that panics to exercise the supervisor's restart path.
         cycle_hook: Arc::new(|| {}),
+        pass_hook: Arc::new(|pass, _scope| pass),
     };
     let handle = tokio::spawn(run_supervisor(
         ctx,
@@ -1869,6 +1894,124 @@ struct LoopContext {
     /// boundary. A no-op in production; a test seam for driving a panic through
     /// the supervisor.
     cycle_hook: Arc<dyn Fn() + Send + Sync>,
+    /// Maps each completed pass's [`PassPacing`] before the loop reads it to
+    /// pick the next pass's start, and sees the [`PassScope`] the pass ran
+    /// with. The identity in production; a test seam for driving the pacing
+    /// with scripted passes.
+    pass_hook: Arc<dyn Fn(PassPacing, PassScope) -> PassPacing + Send + Sync>,
+}
+
+/// What one completed maintenance pass did, as far as the loop's pacing
+/// reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PassPacing {
+    /// Buckets the pass compacted ([`MaintainReport::compacted`]).
+    pub(crate) compacted: usize,
+    /// Units compaction admission deferred to a later pass during this one.
+    pub(crate) deferred: u64,
+    /// Owned units whose scan failed this pass.
+    pub(crate) failed: u64,
+}
+
+/// Picks when the next maintenance pass starts. A pass that compacted a
+/// bucket is followed at once, since more sealed work may be waiting. A pass
+/// that compacted nothing waits the interval when any unit failed, so a pass
+/// that keeps failing cannot spin, and when it found nothing to do. One that
+/// only left units deferred by admission is followed at once, but not twice
+/// in a row: a deferral that a pass with nothing running does not clear waits
+/// the interval. "At once" is never sooner than [`MIN_PASS_SPACING`] after
+/// the previous pass started.
+#[derive(Debug, Default)]
+struct PassPacer {
+    /// The previous pass was rerun at once for deferred units alone.
+    deferred_rerun: bool,
+}
+
+impl PassPacer {
+    /// Whether the pass after `pass` starts at once instead of after the
+    /// interval.
+    fn rerun_now(&mut self, pass: PassPacing) -> bool {
+        let deferred_rerun =
+            pass.compacted == 0 && pass.failed == 0 && pass.deferred > 0 && !self.deferred_rerun;
+        self.deferred_rerun = deferred_rerun;
+        pass.compacted > 0 || deferred_rerun
+    }
+}
+
+/// The least time between the starts of two maintenance passes, whatever the
+/// pacer decides. It bounds a loop that compacts one small bucket per pass to
+/// one pass a second.
+const MIN_PASS_SPACING: Duration = Duration::from_secs(1);
+
+/// Which work one maintenance pass runs.
+///
+/// The loop runs every pass at [`PassScope::Full`] while it is paced at the
+/// interval. A pass that starts at once after a pass that compacted, less than
+/// one interval after the last full pass started, runs at
+/// [`PassScope::Scan`]: the work whose cost or meaning assumes one run per
+/// interval keeps that cadence instead of running back to back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassScope {
+    /// Everything: tenant discovery, the legal-hold refresh, retention and
+    /// compaction of every owned unit, and the interval work: the shard
+    /// sweeps, the idempotency-marker and catalog-object sweeps, the erasure
+    /// pass, the query-audit and alert shards, the query-worker reap, the
+    /// stalled-unit observation, the erasure and catalog-hold gauges, and the
+    /// memo snapshot write.
+    Full,
+    /// Tenant discovery, the legal-hold refresh, and retention and compaction
+    /// of every owned unit only; none of the interval work.
+    Scan,
+}
+
+impl PassScope {
+    /// Whether this pass runs the interval work.
+    pub fn runs_interval_work(self) -> bool {
+        self == PassScope::Full
+    }
+}
+
+/// Decides each pass's [`PassScope`]: full when no full pass has run yet in
+/// this loop attempt, or when at least `interval` has passed since the last
+/// full pass started. A pass that follows an interval wait always starts at
+/// least `interval` after the previous pass started, so a loop paced at the
+/// interval runs every pass full, as it did before passes could run back to
+/// back.
+#[derive(Debug)]
+struct IntervalCadence {
+    interval: Duration,
+    last_full_start: Option<tokio::time::Instant>,
+}
+
+impl IntervalCadence {
+    fn new(interval: Duration) -> Self {
+        IntervalCadence {
+            interval,
+            last_full_start: None,
+        }
+    }
+
+    /// The scope of a pass starting at `start`, recording it when full.
+    fn scope_at(&mut self, start: tokio::time::Instant) -> PassScope {
+        let due = self
+            .last_full_start
+            .is_none_or(|last| start.saturating_duration_since(last) >= self.interval);
+        if due {
+            self.last_full_start = Some(start);
+            PassScope::Full
+        } else {
+            PassScope::Scan
+        }
+    }
+}
+
+/// Units this process's compaction admission has deferred since it started,
+/// over every reason.
+fn admission_deferred_total() -> u64 {
+    ravel_maintain::compact::AdmissionDeferReason::ALL
+        .into_iter()
+        .map(ravel_maintain::compact::compaction_admission_deferred_total)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Backoff before the first restart after a panic. Doubles up to
@@ -2003,6 +2146,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         live_tx,
         refold,
         cycle_hook,
+        pass_hook,
     } = ctx;
     // One memo for the whole process, held across every tick and every
     // discovered tenant until shutdown. Its key includes
@@ -2146,14 +2290,24 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
     // the loop, so a spurious wakeup would silently restart this countdown from
     // zero before it can ever elapse -- discovery would then never run. Pin one
     // `Sleep` outside the loop so `select!` only ever polls the same underlying
-    // timer across iterations, and reset it (with a fresh jittered duration)
-    // only when it actually fires.
+    // timer across iterations, and reset it only when it actually fires: to
+    // the next pass's start, which the pacer picks from the pass that just
+    // completed (issue #3853).
     let discovery_sleep = tokio::time::sleep(jittered(interval, rng.as_ref()));
     tokio::pin!(discovery_sleep);
     let mut completed_cycles: u64 = 0;
+    let mut pacer = PassPacer::default();
+    let mut cadence = IntervalCadence::new(interval);
     let exit = loop {
+        // Biased toward shutdown: a pass that starts at once after a long one
+        // finds its timer already elapsed, and an unbiased `select!` would
+        // pick between that timer and a pending shutdown at random.
         tokio::select! {
+            biased;
+            _ = &mut shutdown => break LoopExit::Shutdown,
             () = &mut discovery_sleep => {
+                let pass_start = tokio::time::Instant::now();
+                let scope = cadence.scope_at(pass_start);
                 // The whole cycle body runs inside `catch_unwind` so a panic
                 // anywhere in the discovery or sweep call graph is caught here,
                 // counted, and turned into a supervised restart rather than a
@@ -2226,7 +2380,8 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         }
                     }
 
-                    run_discovery_cycle(
+                    let deferred_before = admission_deferred_total();
+                    let report = run_discovery_cycle_scoped(
                         store.as_ref(),
                         fallback_allow.as_deref(),
                         &compactor,
@@ -2240,35 +2395,53 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         &live_set,
                         &SharedClock(Arc::clone(&clock)),
                         refold.as_deref(),
+                        scope,
                     )
                     .await;
+                    let pass = PassPacing {
+                        compacted: report.compacted,
+                        deferred: admission_deferred_total().saturating_sub(deferred_before),
+                        failed: MAINTAINED_SIGNALS
+                            .iter()
+                            .map(|signal| safety.units_scan_failed(*signal))
+                            .sum(),
+                    };
 
                     // Persist the updated memo, debounced (ADR-0065 decision 3): a
                     // tick whose terminal set and verify times are unchanged writes
                     // nothing. Fail-open: a write fault logs and retries next cycle.
-                    persist_memo_snapshot(
-                        store.as_ref(),
-                        &worker,
-                        membership.keys(),
-                        &memo,
-                        &mut last_memo_body,
-                        clock.now_ns(),
-                        MemoSnapshotLimits::DEFAULT,
-                    )
-                    .await;
+                    // Full passes only, so a backlog drained by back-to-back passes
+                    // writes at most one snapshot per interval, as before.
+                    if scope.runs_interval_work() {
+                        persist_memo_snapshot(
+                            store.as_ref(),
+                            &worker,
+                            membership.keys(),
+                            &memo,
+                            &mut last_memo_body,
+                            clock.now_ns(),
+                            MemoSnapshotLimits::DEFAULT,
+                        )
+                        .await;
+                    }
+                    (*pass_hook)(pass, scope)
                 });
 
                 match cycle.catch_unwind().await {
-                    Ok(()) => {
+                    Ok(pass) => {
                         // The liveness stamp is written only on a cycle that
                         // actually completed, from the same injected clock the
                         // rest of the loop reads (issue #1683, mirroring
                         // `ravel_catalog_fold_last_success_timestamp_seconds`).
                         ownership.set_last_cycle_completed(clock.now_ns());
                         completed_cycles = completed_cycles.saturating_add(1);
-                        discovery_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + jittered(interval, rng.as_ref()));
+                        let now = tokio::time::Instant::now();
+                        let next = if pacer.rerun_now(pass) {
+                            (pass_start + MIN_PASS_SPACING).max(now)
+                        } else {
+                            now + jittered(interval, rng.as_ref())
+                        };
+                        discovery_sleep.as_mut().reset(next);
                     }
                     Err(_panic) => {
                         // Count the panic and end this attempt; the supervisor
@@ -2280,7 +2453,6 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     }
                 }
             }
-            _ = &mut shutdown => break LoopExit::Shutdown,
         }
     };
 
@@ -2382,9 +2554,52 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
     clock: &C,
     refold: Option<&RefoldQueue>,
 ) -> MaintainReport {
+    run_discovery_cycle_scoped(
+        store,
+        fallback_allow,
+        compactor,
+        retention,
+        shard_count,
+        memo,
+        metrics,
+        safety,
+        ownership,
+        worker,
+        live_set,
+        clock,
+        refold,
+        PassScope::Full,
+    )
+    .await
+}
+
+/// [`run_discovery_cycle`] at a given [`PassScope`]. At [`PassScope::Scan`]
+/// it skips the query-worker reap, runs each tenant tick at that scope
+/// ([`run_tick_scoped`]), and leaves the gauges only the interval work feeds
+/// at their last full pass's values
+/// ([`MaintenanceSafetyMetrics::publish_scan_cycle_scoped`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
+    store: &dyn ObjectStoreBackend,
+    fallback_allow: Option<&[TenantHash]>,
+    compactor: &CompactorConfig,
+    retention: &RetentionConfig,
+    shard_count: u32,
+    memo: &mut MaintainMemo,
+    metrics: &TenantDiscoveryMetrics,
+    safety: &MaintenanceSafetyMetrics,
+    ownership: &MaintenanceOwnershipMetrics,
+    worker: &WorkerSet,
+    live_set: &[Uuid],
+    clock: &C,
+    refold: Option<&RefoldQueue>,
+    scope: PassScope,
+) -> MaintainReport {
     // Before discovery, so a failed tenant listing does not also stall the
     // query-worker prefix.
-    reap_query_worker_heartbeats(store, worker, live_set, clock.now_ns()).await;
+    if scope.runs_interval_work() {
+        reap_query_worker_heartbeats(store, worker, live_set, clock.now_ns()).await;
+    }
 
     let outcome = match discover_and_restrict_by_lifecycle(store, fallback_allow).await {
         Ok(outcome) => outcome,
@@ -2417,11 +2632,11 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
     // below moves the finished total into the exported gauge. The per-tenant
     // call is `run_tick_with_clock` rather than `run_tick` so the begin/publish
     // pair spans the whole cycle instead of one tenant.
-    safety.begin_scan_cycle();
+    safety.begin_scan_cycle_scoped(scope);
 
     let mut total = MaintainReport::default();
     for tenant in &outcome.maintained {
-        let report = run_tick_with_refold(
+        let report = run_tick_scoped(
             clock,
             store,
             tenant,
@@ -2434,6 +2649,7 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
             worker,
             live_set,
             refold,
+            scope,
         )
         .await;
         total.retired += report.retired;
@@ -2464,7 +2680,7 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
     // so this prunes only genuinely-unowned units, never a still-owned one
     // whose tick a transient fault skipped.
     ownership.end_cycle();
-    safety.publish_scan_cycle();
+    safety.publish_scan_cycle_scoped(scope);
     total
 }
 
@@ -2776,6 +2992,47 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     live_set: &[Uuid],
     refold: Option<&RefoldQueue>,
 ) -> MaintainReport {
+    run_tick_scoped(
+        clock,
+        store,
+        tenant,
+        compactor,
+        retention,
+        shard_count,
+        memo,
+        safety,
+        ownership,
+        worker,
+        live_set,
+        refold,
+        PassScope::Full,
+    )
+    .await
+}
+
+/// [`run_tick_with_refold`] at a given [`PassScope`]. At [`PassScope::Scan`]
+/// the tick runs the legal-hold refresh and each owned unit's retention and
+/// compaction scan, and nothing else: no shard sweep, no idempotency-marker
+/// or catalog-object sweep, no erasure pass, no query-audit or alert shard
+/// work, and no stalled-unit observation, so `--maintain-stalled-after-intervals`
+/// keeps counting passes that run at the interval.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
+    clock: &C,
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantHash,
+    compactor: &CompactorConfig,
+    retention: &RetentionConfig,
+    shard_count: u32,
+    memo: &mut MaintainMemo,
+    safety: &MaintenanceSafetyMetrics,
+    ownership: &MaintenanceOwnershipMetrics,
+    worker: &WorkerSet,
+    live_set: &[Uuid],
+    refold: Option<&RefoldQueue>,
+    scope: PassScope,
+) -> MaintainReport {
+    let interval_work = scope.runs_interval_work();
     // Advisory-claim participation (ADR-1029 decision 5). The supervisor is one
     // of the two actors the ADR names, so every per-unit tick below claims the
     // buckets it merges, inside the ownership gate that already decides which
@@ -2951,7 +3208,8 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // then found by the process that folds the pair, so it reaches the
         // fold through the in-process queue. Retention and compaction stay
         // with each shard's own owner.
-        let sweeps_pair = worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD);
+        let sweeps_pair =
+            interval_work && worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD);
         let unit_shards: Vec<(u32, bool)> = (0..scan_shards)
             .filter_map(|shard| {
                 let owned = owned_shards.contains(&shard);
@@ -3127,7 +3385,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         let mut blocked_named_hours: BTreeSet<u32> = BTreeSet::new();
         for (shard, owned, unit_memo, scan_result, sweep_result) in unit_results {
             memo.merge_unit(unit_memo);
-            if owned {
+            if owned && interval_work {
                 let sweeps_ok = sweep_result.as_ref().is_none_or(Result::is_ok)
                     && (shard != FOLD_UNIT_SHARD || unscanned_sweeps_ok);
                 ownership.observe_unit_tick(
@@ -3288,7 +3546,8 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // the whole-signal marker sweep, so replicas do not double-pay it.
         // Logged like the GC sweep pass, not folded into `MaintainReport`'s
         // summed fields.
-        if matches!(signal, Signal::Logs | Signal::Spans)
+        if interval_work
+            && matches!(signal, Signal::Logs | Signal::Spans)
             && worker.owns_unit(live_set, tenant, signal, 0)
         {
             match sweep_idempotency_markers(store, clock, compactor, &hold, tenant, signal).await {
@@ -3333,7 +3592,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // nothing) is what makes it safe on a signal that has never folded.
         // Logged like the other per-signal sweeps, not folded into
         // `MaintainReport`'s summed fields.
-        if worker.owns_unit(live_set, tenant, signal, 0) {
+        if interval_work && worker.owns_unit(live_set, tenant, signal, 0) {
             match sweep_unreferenced_catalog_objects(store, clock, compactor, &hold, tenant, signal)
                 .await
             {
@@ -3387,7 +3646,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         // to `refold`, the queue of the fold loop that folds this pair in this
         // same process (ADR-4747 decision (a) rule 1, and "A `.done` already
         // written").
-        if worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD) {
+        if interval_work && worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD) {
             let erasure = run_erasure_pass(
                 store,
                 clock,
@@ -3469,7 +3728,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     // `MaintenanceSafetyMetrics`' per-signal arrays, which cover only
     // MAINTAINED_SIGNALS; a breaker trip and rule 2's refusals and holds here
     // are counted apart from them, under `signal="audit"`.
-    if worker.owns_unit(live_set, tenant, Signal::Audit, QUERY_AUDIT_SHARD) {
+    if interval_work && worker.owns_unit(live_set, tenant, Signal::Audit, QUERY_AUDIT_SHARD) {
         match sweep_audit_retention(store, clock, compactor, &hold, tenant).await {
             Ok(outcome) => {
                 deleted += outcome.records_deleted + outcome.data_deleted + outcome.parts_deleted;
@@ -3560,7 +3819,7 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
     // and the orphan sweep is what reclaims them. Logged, not folded into
     // `MaintainReport` or the per-signal safety arrays, for the same reasons as
     // the query-audit block above.
-    if worker.owns_unit(live_set, tenant, Signal::Alerts, ALERT_SHARD) {
+    if interval_work && worker.owns_unit(live_set, tenant, Signal::Alerts, ALERT_SHARD) {
         deleted += run_alert_retention(store, clock, compactor, &hold, tenant, safety).await;
     }
 
@@ -12344,6 +12603,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass, _scope| pass),
             },
             shutdown_rx,
         ));
@@ -14923,6 +15183,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass, _scope| pass),
             },
             shutdown_rx,
         ));
@@ -15015,6 +15276,7 @@ mod tests {
                 live_tx,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass, _scope| pass),
             },
             shutdown_rx,
         ));
@@ -15101,6 +15363,7 @@ mod tests {
                 worker,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
+                pass_hook: Arc::new(|pass, _scope| pass),
             }
         };
 
@@ -15207,6 +15470,7 @@ mod tests {
             worker,
             refold: Some(Arc::new(RefoldQueue::default())),
             cycle_hook,
+            pass_hook: Arc::new(|pass, _scope| pass),
         };
         (ctx, ownership, metrics)
     }
