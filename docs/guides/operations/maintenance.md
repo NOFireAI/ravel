@@ -248,7 +248,7 @@ bucket's objects in object storage on a later pass.
   default name, with a rename that fails if anything is at that name, and
   check that the name still names the directory it locked. So a directory
   has a default name only while its owner holds its lock, or after its owner
-  has died. A name that already exists, a lock another process holds, or a
+  has released it by exiting or by replacing the directory. A name that already exists, a lock another process holds, or a
   directory removed or moved in between sends it to a fresh name, up to 8
   names in all (with a 100 ms pause after either of the last two), and then
   to the warning; the staging directory of a try that failed is removed. A
@@ -325,8 +325,9 @@ bucket's objects in object storage on a later pass.
   For every other entry the owner lock decides, whatever process id the name
   carries. A restarted container usually runs under the process id its
   previous run had, often 1, and an unrelated live process can have taken a
-  dead owner's id, so the id is no guide: a restarted container reclaims its
-  previous run's directory, crashed units' scratch included. The process
+  dead owner's id, so the id is no guide: a restarted container whose
+  temporary directory survived the restart reclaims its previous run's
+  directory, crashed units' scratch included. The process
   opens the entry's `ravel-scratch-owner.lock` without following a symlink
   and never creates it: an entry with no owner lock file is skipped, because
   a directory gets its default name only with that file in it, so such an

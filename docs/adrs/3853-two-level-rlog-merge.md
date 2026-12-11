@@ -2685,7 +2685,8 @@ the six rules below; rule 6 also governs the directory after startup.
    another user owns. For every other sibling the owner lock decides,
    whatever process id the name carries: the id is no veto either way, so a
    restarted container, which usually runs under the id its previous run
-   had, reclaims that run's directory, and a dead owner's directory is
+   had, reclaims that run's directory where the temporary directory
+   survived the restart, and a dead owner's directory is
    reclaimed when an unrelated live process has taken its id. It opens the
    sibling's owner lock file with `O_NOFOLLOW` and never creates one. It
    removes the sibling only while holding that lock, taken without waiting,
